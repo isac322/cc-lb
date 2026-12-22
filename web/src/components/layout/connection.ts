@@ -28,7 +28,6 @@ export function useConnection() {
     connection,
     /** The first request is still under way, which is not a problem yet. */
     settling: health.isLoading && health.failureCount === 0,
-    version:
-      import.meta.env.VITE_CC_LB_VERSION || health.data?.version || null,
+    version: import.meta.env.VITE_CC_LB_VERSION || health.data?.version || null,
   };
 }

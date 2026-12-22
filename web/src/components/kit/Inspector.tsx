@@ -118,11 +118,10 @@ export function Inspector({
           {typeof children === 'function' ? children(docked) : children}
         </div>
         {docked ? (
-          // biome-ignore lint/a11y/noNoninteractiveElementInteractions: keyboard shortcuts of the panel; every action also has a button.
           <aside
             aria-label={ariaLabel}
             onKeyDown={onKeyDown}
-            className="sticky top-4 max-h-[calc(100dvh-7rem)] surface-raise overflow-y-auto rounded-md px-5 py-4"
+            className="sticky top-[calc(var(--shell-top)+1rem)] max-h-[calc(100dvh-var(--shell-chrome)-2rem)] surface-raise overflow-y-auto rounded-md px-5 py-4"
           >
             <header className="flex items-start justify-between gap-3">
               <div className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-0.5 pt-1">
@@ -169,7 +168,6 @@ export function Inspector({
           returnFocus ? () => returnFocusRef.current?.() ?? true : undefined
         }
       >
-        {/* biome-ignore lint/a11y/noStaticElementInteractions: keyboard shortcuts of the panel; every action also has a button. */}
         <div onKeyDown={onKeyDown} className="px-4 py-4">
           {content}
         </div>

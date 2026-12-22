@@ -451,6 +451,8 @@ export interface SummaryTotals {
   error_rate: number;
   virtual_cost_micros: number;
   avg_latency_ms: number;
+  /** Average wait for the first byte of the provider's response. */
+  avg_upstream_ttfb_ms?: number;
   pricing_completeness?: PricingCompleteness;
   priced_request_count?: number;
   unpriced_request_count?: number;
@@ -485,6 +487,8 @@ export interface UsageBucket {
   server_side_tool_usage?: Record<string, number> | null;
   latency_ms_sum: number;
   latency_count: number;
+  upstream_ttfb_ms_sum?: number;
+  upstream_ttfb_ms_count?: number;
   pricing_completeness?: PricingCompleteness;
   priced_request_count?: number;
   unpriced_request_count?: number;

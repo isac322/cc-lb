@@ -1,6 +1,6 @@
 import { Link, useNavigate } from '@tanstack/react-router';
 import { ChevronDown } from 'lucide-react';
-import { type ReactNode, useId, useMemo, useState } from 'react';
+import { type ReactNode, useMemo, useState } from 'react';
 import { VERDICT_COLUMN_LABEL, VERDICT_HELP } from '../../lib/limitVerdict';
 import { duration, percent } from '../../lib/numbers';
 import {
@@ -63,13 +63,7 @@ function laneText(limit: LimitView): string {
     .join(', ');
 }
 
-function LimitLane({
-  limit,
-  size,
-}: {
-  limit: LimitView;
-  size?: 'sm' | 'md';
-}) {
+function LimitLane({ limit, size }: { limit: LimitView; size?: 'sm' | 'md' }) {
   if (limit.usedPct === null) return null;
   return (
     <Lane
@@ -129,7 +123,7 @@ function ResetCell({ limit, now }: { limit: LimitView; now: number }) {
       <span className="sr-only">Not reported</span>
     </span>
   ) : (
-    <>{text}</>
+    text
   );
 }
 
@@ -209,10 +203,7 @@ function LimitCells({
             {lead ? `${limitName}${limit ? ', ' : ''}` : null}
             {limit ? (
               <span
-                className={cx(
-                  'font-medium',
-                  TONE_TEXT[limit.verdict.tone],
-                )}
+                className={cx('font-medium', TONE_TEXT[limit.verdict.tone])}
               >
                 {lead
                   ? limit.verdict.title.charAt(0).toLowerCase() +
@@ -340,7 +331,6 @@ export function LimitRow({
   const toggle = () => onExpandedChange?.(!expanded);
   return (
     <>
-      {/* biome-ignore lint/a11y/useKeyWithClickEvents: the grid handles the keyboard. */}
       <div
         role="row"
         aria-level={1}
@@ -417,10 +407,7 @@ export function LimitRow({
             role="row"
             aria-level={2}
             data-nav-row={`${upstream.id}/more`}
-            className={cx(
-              'rounded-xs border-b border-subtle',
-              ROW_FOCUS,
-            )}
+            className={cx('rounded-xs border-b border-subtle', ROW_FOCUS)}
           >
             <div
               role="gridcell"
@@ -582,7 +569,7 @@ function limitColumnsOf(states: readonly UpstreamState[]): string[] {
 function AllLimitsGrid({
   provider,
   states,
-  extras,
+  extras: renderExtras,
   width,
   heading,
 }: {
@@ -598,6 +585,11 @@ function AllLimitsGrid({
       void navigate({ to: '/upstreams', search: { selectedId: id } }),
   });
   const columns = useMemo(() => limitColumnsOf(states), [states]);
+  // No column for a provider that has nothing to put in it.
+  const extras =
+    renderExtras && states.some((state) => renderExtras(state) != null)
+      ? renderExtras
+      : undefined;
   const cells = columns.length + (extras ? 1 : 0);
   const fits = width === 0 || width >= NAME_COLUMN + cells * LIMIT_COLUMN;
   const label = PROVIDER_LABELS[provider];
@@ -606,13 +598,14 @@ function AllLimitsGrid({
       {heading ? (
         <h3 className="mb-1 text-body font-medium text-text">{label}</h3>
       ) : null}
-      {/* biome-ignore lint/a11y/useSemanticElements: rows restack on narrow containers, which a table element cannot. */}
       <div {...nav} role="grid" aria-label={`${label}, all limits`}>
         {fits ? (
           <div
             role="row"
             className="grid items-end gap-x-6 border-b border-subtle py-2 text-caption font-medium text-text-faint"
-            style={{ gridTemplateColumns: allLimitsTemplate(columns, !!extras) }}
+            style={{
+              gridTemplateColumns: allLimitsTemplate(columns, !!extras),
+            }}
           >
             <span role="columnheader">Upstream</span>
             {columns.map((column) => (
@@ -620,7 +613,9 @@ function AllLimitsGrid({
                 {column}
               </span>
             ))}
-            {extras ? <span role="columnheader">Credits and resets</span> : null}
+            {extras ? (
+              <span role="columnheader">Credits and resets</span>
+            ) : null}
           </div>
         ) : null}
         {states.map((state) => (
@@ -672,11 +667,12 @@ function ClosestLimitGrid({
     (state, index) => index >= FOLD_AFTER && !isNearLimit(state),
   );
   const hidden =
-    unfolded || foldable.length < 2 ? new Set<UpstreamState>() : new Set(foldable);
+    unfolded || foldable.length < 2
+      ? new Set<UpstreamState>()
+      : new Set(foldable);
   const header = 'text-caption font-medium text-text-faint';
   return (
     <>
-      {/* biome-ignore lint/a11y/useSemanticElements: rows restack on narrow containers, which a table element cannot. */}
       <div {...nav} role="treegrid" aria-label="Closest limit of each upstream">
         {layout === 'phone' ? null : (
           <div
@@ -790,7 +786,6 @@ export function LimitsTable({
   className?: string;
 }) {
   const [frameRef, width] = useElementWidth<HTMLDivElement>();
-  const switchId = useId();
   const sorted = useMemo(
     () => [...states].sort(compareByClosestLimit),
     [states],
@@ -800,10 +795,10 @@ export function LimitsTable({
   );
   const sentence =
     states.length === 0 ? null : (
-      <span id={switchId}>
+      <>
         {lead ? `${lead}. ` : null}
         {limitsSentence(states)}
-      </span>
+      </>
     );
   return (
     <Section
@@ -813,7 +808,7 @@ export function LimitsTable({
       action={
         states.length === 0 ? undefined : (
           <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
-            <LaneKey />
+            {width >= 640 ? <LaneKey /> : null}
             <SegmentedControl<LimitsMode>
               ariaLabel="Limits shown"
               value={mode}
@@ -828,6 +823,9 @@ export function LimitsTable({
       }
     >
       <div ref={frameRef} className="flex min-w-0 flex-col">
+        {states.length > 0 && width > 0 && width < 640 ? (
+          <LaneKey className="mb-1" />
+        ) : null}
         {states.length === 0 ? (
           <p className="py-3 text-body text-text-muted">
             No subscription upstream is turned on.

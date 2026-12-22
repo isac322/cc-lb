@@ -75,7 +75,9 @@ function useTableKeyboard() {
             '[data-selected="true"], [aria-current="true"], [aria-selected="true"]',
           ),
         );
-        const preferred = selected ? [selected, ...body, ...rows] : [...body, ...rows];
+        const preferred = selected
+          ? [selected, ...body, ...rows]
+          : [...body, ...rows];
         current =
           preferred
             .flatMap((entry) => entry.stops)
@@ -259,7 +261,6 @@ export function TableScroll({
   return (
     <section
       aria-label={label}
-      // biome-ignore lint/a11y/noNoninteractiveTabindex: a scroll region must be reachable by keyboard.
       tabIndex={0}
       className={cx(
         '-mx-3 min-w-0 overflow-x-auto rounded-xs px-3 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2',

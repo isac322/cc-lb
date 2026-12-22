@@ -1,12 +1,6 @@
-import { memo } from 'react';
 import type { QuotaSnapshot } from '../../lib/api';
-import {
-  type CreditMiniData,
-  formatCreditInteger,
-} from '../../lib/creditHistory';
-import { useTimezone } from '../../lib/locale';
-import { formatInTimezone } from '../../lib/timezone';
-import { cx, Skeleton, StatusBadge } from '../ui/primitives';
+import { formatCreditInteger } from '../../lib/creditHistory';
+import { StatusBadge } from '../ui/primitives';
 
 export interface CodexCreditFacts {
   status:
@@ -452,48 +446,3 @@ export function CodexCreditSummary({ facts }: { facts: CodexCreditFacts }) {
     </span>
   );
 }
-
-/** Current credit balance for the Overview credits column. */
-export const CodexCreditMini = memo(function CodexCreditMini({
-  data,
-  pending = false,
-  balance = null,
-}: {
-  data?: CreditMiniData;
-  pending?: boolean;
-  balance?: string | null;
-}) {
-  const { effective: timeZone } = useTimezone();
-  const latest = data?.history?.latest;
-  const current =
-    latest == null ? balance : latest.state === 'fresh' ? latest.balance : null;
-  const value = formatCreditInteger(current);
-  const observed = latest?.observed_at_unix_millis;
-  const title =
-    value !== '—'
-      ? `Credits: ${value}${observed == null ? '' : ` · ${formatInTimezone(observed, timeZone)}`}`
-      : latest?.state === 'stale'
-        ? 'Stale credit reading'
-        : 'No credit balance reading';
-  return (
-    <span
-      className={cx(
-        'inline-flex max-w-full min-w-0 items-center text-body font-medium tabular-nums',
-        value === '—' ? 'text-text-faint' : 'text-text',
-      )}
-      data-testid="codex-credit-mini"
-      title={title}
-    >
-      {pending && data == null && balance == null ? (
-        <Skeleton as="span" className="inline-block h-5 w-12" />
-      ) : (
-        <span
-          className="truncate"
-          aria-label={value === '—' ? title : `Credits: ${value}`}
-        >
-          {value}
-        </span>
-      )}
-    </span>
-  );
-});

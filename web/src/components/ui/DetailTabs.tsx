@@ -91,7 +91,10 @@ function DetailIndex<T extends string>({
     const line = index.getBoundingClientRect().bottom + 32;
     let reached: T | undefined;
     for (const [id, section] of sections.current) {
-      if (reached === undefined || section.getBoundingClientRect().top <= line) {
+      if (
+        reached === undefined ||
+        section.getBoundingClientRect().top <= line
+      ) {
         reached = id;
       }
     }

@@ -1,4 +1,8 @@
 import {
+  geminiRetainedReading,
+  selectQuotaCardSnapshots,
+} from '../components/upstreams/quotaWindowVisibility';
+import {
   apiKeyAccessOf,
   type KeyUsageMonth,
   type PeriodUnknownQuotaMeter,
@@ -21,17 +25,17 @@ import {
   limitVerdict,
 } from './limitVerdict';
 import { duration } from './numbers';
-import type { OAuthReconnectNudge, OAuthReconnectReason } from './oauthReconnect';
+import type {
+  OAuthReconnectNudge,
+  OAuthReconnectReason,
+} from './oauthReconnect';
 import {
+  classifyVertexCredential,
   isMissingCredentialError,
   isOAuthUpstreamKind,
   type ProviderFamily,
   providerOf,
 } from './providers';
-import {
-  geminiRetainedReading,
-  selectQuotaCardSnapshots,
-} from '../components/upstreams/quotaWindowVisibility';
 
 export type FaultCode =
   | OAuthReconnectReason
@@ -121,6 +125,7 @@ export function upstreamFaults({
   const oauth = isOAuthUpstreamKind(upstream.kind);
   const applyError = upstream.status.last_apply_error;
   const error = applyError ?? runtime?.last_apply_error ?? null;
+  const vertexHealth = classifyVertexCredential(error);
   const accessEndsAt = upstream.oauth_reconnect?.expires_at_unix_secs ?? null;
   const accessEnded = accessEndsAt != null && accessEndsAt <= nowUnixSecs;
   const notServingSince = (at: number) =>
@@ -184,6 +189,20 @@ export function upstreamFaults({
       detail: error,
       action: open('Open upstream'),
     });
+  } else if (vertexHealth !== 'ok') {
+    faults.push({
+      code: vertexHealth === 'rejected' ? 'key_rejected' : 'key_check_failed',
+      severity: vertexHealth === 'rejected' ? 'bad' : 'warn',
+      cause:
+        vertexHealth === 'rejected'
+          ? 'Google rejected this credential'
+          : 'The last credential check failed',
+      effect: null,
+      detail: error,
+      action: open(
+        vertexHealth === 'rejected' ? 'Replace credential' : 'Check again',
+      ),
+    });
   } else if (applyError != null || runtime?.status === 'error') {
     faults.push({
       code: 'apply_failed',
@@ -208,7 +227,11 @@ export function upstreamFaults({
 
   const access = apiKeyAccessOf(upstream);
   const checked = access ?? upstream.api_key_access;
-  if (checked && faults[0]?.code !== 'credential_missing') {
+  if (
+    checked &&
+    vertexHealth === 'ok' &&
+    faults[0]?.code !== 'credential_missing'
+  ) {
     if (checked.inference === 'denied') {
       faults.push({
         code: 'key_rejected',
@@ -218,7 +241,10 @@ export function upstreamFaults({
         detail: checked.last_error ?? null,
         action: open('Replace key'),
       });
-    } else if (access?.verified === false && access.checked_at_unix_secs == null) {
+    } else if (
+      access?.verified === false &&
+      access.checked_at_unix_secs == null
+    ) {
       faults.push({
         code: 'key_unchecked',
         severity: 'warn',

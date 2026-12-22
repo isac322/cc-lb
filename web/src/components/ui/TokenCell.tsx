@@ -1,7 +1,7 @@
 import { splitNum } from '../../lib/format';
 import type { RequestEventWithPhase } from '../../lib/RequestEventTypes';
 import { BreakdownPopover, fmtTokens } from './BreakdownPopover';
-import { MetricCell } from './MetricCell';
+import { EmptyMetricCell, MetricCell } from './MetricCell';
 import { cx } from './primitives';
 import { USAGE_CATEGORIES, type UsageCategoryKey } from './usage/sliceColors';
 
@@ -29,107 +29,11 @@ function cacheHitPercent(b: TokenBreakdown, promptTokens: number) {
   return Math.floor((b.cache_read / promptTokens) * 100);
 }
 
-type CompactVariant = '9col' | '10col';
-
-const TOKEN_COMPACT_CLASSES: Record<
-  CompactVariant,
-  {
-    unit: string;
-    inSlot: string;
-    arrow: string;
-    outSlot: string;
-    hit: string;
-    hitWord: string;
-  }
-> = {
-  '9col': {
-    unit: '@min-[43.25rem]/events:@max-[57.5rem]/events:w-[1ch]',
-    inSlot: '@min-[43.25rem]/events:@max-[57.5rem]/events:w-[4.75ch]',
-    arrow: '@min-[43.25rem]/events:@max-[57.5rem]/events:w-[1.5ch]',
-    outSlot: '@min-[43.25rem]/events:@max-[57.5rem]/events:w-[4.25ch]',
-    hit: '@min-[43.25rem]/events:@max-[57.5rem]/events:ml-1 @min-[43.25rem]/events:@max-[57.5rem]/events:w-[3.5ch]',
-    hitWord: '@min-[43.25rem]/events:@max-[57.5rem]/events:hidden',
-  },
-  '10col': {
-    unit: '@min-[43.25rem]/events:@max-[64.25rem]/events:w-[1ch]',
-    inSlot:
-      '@min-[43.25rem]/events:@max-[52rem]/events:w-[4.75ch] @min-[52rem]/events:@max-[64.25rem]/events:w-[4.75ch]',
-    arrow:
-      '@min-[43.25rem]/events:@max-[52rem]/events:w-[1.25ch] @min-[52rem]/events:@max-[64.25rem]/events:w-[1.5ch]',
-    outSlot:
-      '@min-[43.25rem]/events:@max-[52rem]/events:w-[3.75ch] @min-[52rem]/events:@max-[64.25rem]/events:w-[4.25ch]',
-    hit: '@min-[43.25rem]/events:@max-[52rem]/events:ml-0.5 @min-[43.25rem]/events:@max-[52rem]/events:w-[3.5ch] @min-[52rem]/events:@max-[64.25rem]/events:ml-1 @min-[52rem]/events:@max-[64.25rem]/events:w-[3.5ch]',
-    hitWord: '@min-[43.25rem]/events:@max-[64.25rem]/events:hidden',
-  },
-};
-
-/**
- * One token count in a fixed-width slot: the figure right-aligned, its k / m
- * unit in a fixed trailing slot, so every row's digits line up whatever the
- * magnitude ("21", "2.8k", "120k", "1.2M").
- */
-function TokenFigure({
-  tokens,
-  slot,
-  unitClassName,
-  className,
-}: {
-  tokens: number;
-  slot: string;
-  unitClassName: string;
-  className?: string;
-}) {
-  const { value, unit } = splitNum(tokens);
-  return (
-    <span
-      data-slot={slot}
-      className={cx(
-        'inline-flex w-[5.5ch] shrink-0 justify-end @max-[43.25rem]/events:w-auto',
-        className,
-      )}
-    >
-      <span className="text-text">{value}</span>
-      <span
-        className={cx(
-          'w-[1.5ch] shrink-0 text-left text-text-muted @max-[43.25rem]/events:w-auto',
-          unitClassName,
-        )}
-      >
-        {unit}
-      </span>
-    </span>
-  );
-}
-
-/**
- * "2.8k → 812   94% hit" (prompt tokens in, output tokens out, the share of
- * the prompt served from cache) over a bar of the request's token
- * composition in `USAGE_CATEGORIES` order. Each figure sits in a fixed-width,
- * right-aligned slot so the columns of in, out and hit line up down the table.
- * The "hit" word stays in the cell rather than the header because the card
- * layout has no header.
- */
-export function TokenCell({
-  event,
-  className,
-  compactVariant = '10col',
-}: {
-  event: RequestEventWithPhase;
-  className?: string;
-  compactVariant?: CompactVariant;
-}) {
-  const compact = TOKEN_COMPACT_CLASSES[compactVariant];
+/** The request's tokens by category, in the order every bar draws them. */
+export function tokenSegments(event: RequestEventWithPhase) {
   const b = tokenBreakdown(event);
   const nativeWrite = event.cache_write_input_tokens ?? 0;
   const toolPrompt = Math.max(0, event.tool_use_prompt_tokens ?? 0);
-  const prompt =
-    b.cache_read +
-    b.cache_create_5m +
-    b.cache_create_1h +
-    nativeWrite +
-    b.input +
-    toolPrompt;
-  const hit = cacheHitPercent(b, prompt);
   const segments = USAGE_CATEGORIES.map((category) => ({
     label: category.label as string,
     color: category.color as string,
@@ -153,6 +57,54 @@ export function TokenCell({
       value: residualWrite,
     });
   }
+  return segments;
+}
+
+/**
+ * One token count in a fixed-width slot: the figure right-aligned, its k / M
+ * unit in a fixed trailing slot, so every row's digits line up whatever the
+ * magnitude ("21", "2.8k", "120k", "1.2M").
+ */
+function TokenFigure({ tokens, slot }: { tokens: number; slot: string }) {
+  const { value, unit } = splitNum(tokens);
+  return (
+    <span
+      data-slot={slot}
+      className="inline-flex w-[5.5ch] shrink-0 justify-end"
+    >
+      <span className="text-text">{value}</span>
+      <span className="w-[1.5ch] shrink-0 text-left text-text-muted">
+        {unit}
+      </span>
+    </span>
+  );
+}
+
+/**
+ * "2.8k → 812  94%" (prompt tokens in, output tokens out, the share of the
+ * prompt served from cache) over a bar of the request's token composition in
+ * `USAGE_CATEGORIES` order. The column header names the three figures.
+ */
+export function TokenCell({
+  event,
+  className,
+}: {
+  event: RequestEventWithPhase;
+  className?: string;
+}) {
+  const b = tokenBreakdown(event);
+  const nativeWrite = event.cache_write_input_tokens ?? 0;
+  const toolPrompt = Math.max(0, event.tool_use_prompt_tokens ?? 0);
+  const prompt =
+    b.cache_read +
+    b.cache_create_5m +
+    b.cache_create_1h +
+    nativeWrite +
+    b.input +
+    toolPrompt;
+  const hit = cacheHitPercent(b, prompt);
+  const segments = tokenSegments(event);
+  if (prompt + b.output === 0) return <EmptyMetricCell className={className} />;
 
   const popover = (
     <BreakdownPopover
@@ -175,69 +127,23 @@ export function TokenCell({
       popover={popover}
       segments={segments}
     >
-      <span className="inline-flex items-baseline @max-[43.25rem]/events:flex @max-[43.25rem]/events:w-full">
-        <TokenFigure
-          tokens={prompt}
-          slot="in"
-          unitClassName={compact.unit}
-          className={compact.inSlot}
-        />
+      <span className="inline-flex items-baseline">
+        <TokenFigure tokens={prompt} slot="in" />
         <span
           aria-hidden="true"
-          className={cx(
-            'w-[2ch] shrink-0 text-center text-text-faint',
-            compact.arrow,
-          )}
+          className="w-[2ch] shrink-0 text-center text-text-faint"
         >
           →
         </span>
-        <TokenFigure
-          tokens={b.output}
-          slot="out"
-          unitClassName={compact.unit}
-          className={compact.outSlot}
-        />
-        <span
-          aria-hidden="true"
-          className="hidden text-caption text-text-faint @max-[43.25rem]/events:ml-1.5 @max-[43.25rem]/events:inline"
-        >
-          tokens
-        </span>
+        <TokenFigure tokens={b.output} slot="out" />
         <span
           data-slot="hit"
           className={cx(
-            'ml-2 w-[4.5ch] shrink-0 text-right @max-[43.25rem]/events:ml-auto @max-[43.25rem]/events:w-auto',
-            compact.hit,
-            hit == null
-              ? 'text-text-faint'
-              : hit < 30
-                ? 'text-text @max-[43.25rem]/events:font-medium @max-[43.25rem]/events:text-danger-text'
-                : hit < 80
-                  ? 'text-text @max-[43.25rem]/events:font-medium @max-[43.25rem]/events:text-warn-text'
-                  : 'text-text',
+            'w-[5ch] shrink-0 text-right',
+            hit == null ? 'text-text-faint' : 'text-text',
           )}
         >
           {hit == null ? '—' : `${hit}%`}
-        </span>
-        <span
-          className={cx(
-            'ml-1 text-caption text-text-faint',
-            compact.hitWord,
-            hit == null ? 'invisible' : '',
-            hit != null && hit < 30
-              ? '@max-[43.25rem]/events:text-danger-text'
-              : hit != null && hit < 80
-                ? '@max-[43.25rem]/events:text-warn-text'
-                : '',
-          )}
-        >
-          <span
-            aria-hidden="true"
-            className="hidden @max-[43.25rem]/events:inline"
-          >
-            cache{' '}
-          </span>
-          hit
         </span>
       </span>
     </MetricCell>

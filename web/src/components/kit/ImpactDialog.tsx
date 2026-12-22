@@ -1,18 +1,18 @@
-import {
-  Dialog,
-  DialogBackdrop,
-  DialogContent,
-  DialogTitle,
-  DialogViewport,
-} from '@ui-sdk/react/dialog';
-import { type ReactNode, type RefObject, useId, useRef, useState } from 'react';
+import { type ReactNode, useId, useState } from 'react';
 import { CheckboxInput } from '../ui/NativeControls';
-import { Button, cx, Notice } from '../ui/primitives';
+import {
+  Button,
+  ConfirmDialog,
+  type DialogFinalFocusOption,
+  Notice,
+} from '../ui/primitives';
 
 export interface ImpactDialogProps {
   open: boolean;
   /** Names the object: "Turn off claude-max-platform?" */
   title: ReactNode;
+  /** One line under the title. */
+  description?: ReactNode;
   /** What stops or changes, how many are affected, when it was last used. */
   stops: readonly ReactNode[];
   /** What will not come back. */
@@ -32,6 +32,12 @@ export interface ImpactDialogProps {
   error?: ReactNode;
   /** A sentence the user must tick before the action is available. */
   requireCheck?: ReactNode;
+  /** Disables the action and says why beside it. */
+  confirmDisabledReason?: ReactNode;
+  /** Quiet secondary buttons at the footer's left. */
+  footerStart?: ReactNode;
+  /** Focus owner on close, for flows that swap one dialog for another. */
+  finalFocus?: DialogFinalFocusOption;
   children?: ReactNode;
 }
 
@@ -50,7 +56,6 @@ function ImpactList({
       </h3>
       <ul className="mt-1.5 flex flex-col gap-1.5 text-body text-text">
         {items.map((item, index) => (
-          // biome-ignore lint/suspicious/noArrayIndexKey: static sentences without identity.
           <li key={index} className="relative pl-4">
             <span
               aria-hidden="true"
@@ -64,8 +69,15 @@ function ImpactList({
   );
 }
 
-function ImpactDialogBody({
+/**
+ * The one dialog for risky actions: what stops, the reversible alternative,
+ * and what cannot be restored. Focus starts on Cancel. It stays open while
+ * `pending` and shows `error` in place; the caller closes it on success.
+ */
+export function ImpactDialog({
+  open,
   title,
+  description,
   stops,
   lost = [],
   alternative,
@@ -76,116 +88,82 @@ function ImpactDialogBody({
   pending = false,
   error,
   requireCheck,
+  confirmDisabledReason,
+  footerStart,
+  finalFocus,
   children,
-  cancelRef,
-}: Omit<ImpactDialogProps, 'open'> & {
-  cancelRef: RefObject<HTMLButtonElement | null>;
-}) {
+}: ImpactDialogProps) {
   const [checked, setChecked] = useState(false);
   const checkId = useId();
   const reasonId = useId();
-  const blocked = requireCheck != null && !checked;
+  // Every opening asks again.
+  if (!open && checked) setChecked(false);
+  const blockedReason =
+    confirmDisabledReason ??
+    (requireCheck != null && !checked ? 'Tick the box to continue' : null);
+  const blocked = blockedReason != null;
+  const reason = blocked ? (
+    <span id={reasonId} className="text-caption text-text-faint">
+      {blockedReason}
+    </span>
+  ) : undefined;
   return (
-    <>
-      <div className="min-h-0 overflow-y-auto px-5 pt-5 pb-5">
-        <DialogTitle className="text-title-section text-text [overflow-wrap:anywhere]">
-          {title}
-        </DialogTitle>
-        <div className="mt-4 flex flex-col gap-5">
-          {alternative ? (
-            <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-3 surface-raise rounded-md px-4 py-3">
-              <p className="min-w-0 flex-1 basis-56 text-body text-text">
-                {alternative.description ?? 'You can undo this instead.'}
-              </p>
-              <Button disabled={pending} onClick={alternative.onSelect}>
-                {alternative.label}
-              </Button>
-            </div>
-          ) : null}
-          {stops.length > 0 ? (
-            <ImpactList heading="What happens" items={stops} />
-          ) : null}
-          {lost.length > 0 ? (
-            <ImpactList heading="What will not come back" items={lost} />
-          ) : null}
-          {children}
-          {requireCheck != null ? (
-            <label
-              htmlFor={checkId}
-              className="flex min-h-11 cursor-pointer items-start gap-2.5 py-2.5 text-body text-text lg:min-h-0 lg:py-0"
-            >
-              <CheckboxInput
-                id={checkId}
-                className="mt-0.5 size-4 shrink-0 accent-accent"
-                checked={checked}
-                disabled={pending}
-                onChange={(event) => setChecked(event.currentTarget.checked)}
-              />
-              <span>{requireCheck}</span>
-            </label>
-          ) : null}
-          {error ? <Notice tone="danger">{error}</Notice> : null}
-        </div>
-      </div>
-      <div className="flex flex-wrap items-center justify-end gap-2 border-t border-subtle px-5 py-3 max-sm:flex-col-reverse max-sm:items-stretch">
-        {blocked ? (
-          <p
-            id={reasonId}
-            className="mr-auto text-caption text-text-faint max-sm:order-1"
-          >
-            Tick the box to continue
-          </p>
-        ) : null}
-        <Button ref={cancelRef} disabled={pending} onClick={onCancel}>
-          Cancel
-        </Button>
-        <Button
-          variant={tone === 'danger' ? 'danger-solid' : 'primary'}
-          disabled={blocked}
-          aria-describedby={blocked ? reasonId : undefined}
-          loading={pending}
-          onClick={onConfirm}
-          className="h-auto min-h-8 whitespace-normal py-1.5 text-center [overflow-wrap:anywhere]"
-        >
-          {confirmLabel}
-        </Button>
-      </div>
-    </>
-  );
-}
-
-/**
- * The one dialog for risky actions: what stops, the reversible alternative,
- * and what cannot be restored. Focus starts on Cancel. It stays open while
- * `pending` and shows `error` in place; the caller closes it on success.
- */
-export function ImpactDialog({ open, ...body }: ImpactDialogProps) {
-  const cancelRef = useRef<HTMLButtonElement>(null);
-  return (
-    <Dialog
+    <ConfirmDialog
       open={open}
-      closeOnOutsidePress={false}
-      dismissible={!body.pending}
-      container={typeof document === 'undefined' ? undefined : document.body}
-      onOpenChange={(next, details) => {
-        if (next) return;
-        if (body.pending) details.cancel();
-        else body.onCancel();
+      onOpenChange={(next) => {
+        if (!next) onCancel();
       }}
+      size="md"
+      title={title}
+      description={description}
+      confirmLabel={confirmLabel}
+      destructive={tone === 'danger'}
+      initialFocus="cancel"
+      pending={pending}
+      confirmDisabled={blocked}
+      confirmDescribedBy={blocked ? reasonId : undefined}
+      closeOnConfirm={false}
+      finalFocus={finalFocus}
+      onConfirm={onConfirm}
+      footerStart={footerStart ?? reason}
     >
-      <DialogBackdrop className="fixed inset-0 z-50 bg-modal-backdrop transition-opacity duration-150 ease-out motion-reduce:transition-none data-[ending-style]:opacity-0 data-[starting-style]:opacity-0" />
-      <DialogViewport className="fixed inset-0 z-50 flex items-center justify-center p-4 md:p-6">
-        <DialogContent
-          render={<div role="alertdialog" />}
-          initialFocus={() => cancelRef.current}
-          className={cx(
-            'relative grid w-full max-w-[32rem] grid-rows-[minmax(0,1fr)_auto] overflow-hidden surface-overlay rounded-lg border border-subtle outline-none',
-            'max-h-[calc(100dvh-2rem)] transition-opacity duration-150 ease-out motion-reduce:transition-none data-[ending-style]:opacity-0 data-[starting-style]:opacity-0',
-          )}
-        >
-          <ImpactDialogBody {...body} cancelRef={cancelRef} />
-        </DialogContent>
-      </DialogViewport>
-    </Dialog>
+      <div className="flex flex-col gap-5">
+        {alternative ? (
+          <div className="surface-raise flex flex-wrap items-center justify-between gap-x-4 gap-y-3 rounded-md px-4 py-3">
+            <p className="min-w-0 flex-1 basis-56 text-body text-text">
+              {alternative.description ?? 'You can undo this instead.'}
+            </p>
+            <Button disabled={pending} onClick={alternative.onSelect}>
+              {alternative.label}
+            </Button>
+          </div>
+        ) : null}
+        {stops.length > 0 ? (
+          <ImpactList heading="What happens" items={stops} />
+        ) : null}
+        {lost.length > 0 ? (
+          <ImpactList heading="What will not come back" items={lost} />
+        ) : null}
+        {children}
+        {requireCheck != null ? (
+          <label
+            htmlFor={checkId}
+            className="flex min-h-11 cursor-pointer items-start gap-2.5 py-2.5 text-body text-text lg:min-h-0 lg:py-0"
+          >
+            <CheckboxInput
+              id={checkId}
+              className="mt-0.5 size-4 shrink-0 accent-accent"
+              checked={checked}
+              disabled={pending}
+              onChange={(event) => setChecked(event.currentTarget.checked)}
+            />
+            <span>{requireCheck}</span>
+          </label>
+        ) : null}
+        {error ? <Notice tone="danger">{error}</Notice> : null}
+        {/* Beside other footer buttons the reason would be squeezed. */}
+        {footerStart != null ? reason : null}
+      </div>
+    </ConfirmDialog>
   );
 }

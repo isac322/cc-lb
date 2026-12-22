@@ -11,7 +11,8 @@ export interface StepListItem {
 
 /**
  * Numbered progress of a wizard. Finished steps are buttons when `onSelect`
- * is given. Narrow containers show the current step's name only.
+ * is given. Narrow containers show only the current step's name, on its own
+ * line, so any number of steps keeps full touch targets.
  */
 export function StepList({
   steps,
@@ -29,7 +30,7 @@ export function StepList({
   const currentIndex = steps.findIndex((step) => step.id === current);
   return (
     <nav aria-label={ariaLabel} className={cx('@container', className)}>
-      <ol className="flex items-center gap-2 @lg:gap-3">
+      <ol className="flex items-center gap-1 @xs:gap-2 @lg:gap-3">
         {steps.map((step, index) => {
           const done = index < currentIndex;
           const active = index === currentIndex;
@@ -55,10 +56,8 @@ export function StepList({
               </span>
               <span
                 className={cx(
-                  'min-w-0 text-left text-body',
-                  active
-                    ? 'font-medium text-text'
-                    : 'text-text-muted @max-lg:sr-only',
+                  'min-w-0 text-left text-body @max-lg:sr-only',
+                  active ? 'font-medium text-text' : 'text-text-muted',
                 )}
               >
                 <span className="sr-only">{`Step ${index + 1} of ${steps.length}: `}</span>
@@ -76,15 +75,12 @@ export function StepList({
             <li
               key={step.id}
               aria-current={active ? 'step' : undefined}
-              className={cx(
-                'flex min-w-0 items-center gap-2 @lg:gap-3',
-                active && '@max-lg:flex-1',
-              )}
+              className="flex min-w-0 items-center gap-2 @lg:gap-3"
             >
               {index > 0 ? (
                 <span
                   aria-hidden="true"
-                  className="h-px w-3 shrink-0 bg-border-strong @lg:w-6"
+                  className="hidden h-px w-3 shrink-0 bg-border-strong @xs:block @lg:w-6"
                 />
               ) : null}
               {canSelect ? (
@@ -104,6 +100,12 @@ export function StepList({
           );
         })}
       </ol>
+      <p
+        aria-hidden="true"
+        className="mt-1 text-body font-medium text-text @lg:hidden"
+      >
+        {steps[currentIndex]?.label}
+      </p>
     </nav>
   );
 }

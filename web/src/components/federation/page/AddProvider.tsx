@@ -1,0 +1,697 @@
+// "Add identity provider": choose a provider, fill in the details, then finish
+// here or hand the same details to an agent or a shell.
+import { Input } from '@ui-sdk/react/input';
+import { Check, ChevronLeft, ChevronRight, Copy } from 'lucide-react';
+import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
+import { toast } from 'sonner';
+import type { FederationIssuer } from '../../../lib/api';
+import { normalizeAuthorityUrl } from '../../../lib/federationRuleSummary';
+import { resolveDefaultProxyOrigin } from '../../../lib/proxyOrigin';
+import {
+  useCreateFederationIssuer,
+  useCreateFederationRule,
+  useStatus,
+} from '../../../lib/queries';
+import { useCopyButton } from '../../../lib/useCopyButton';
+import { CodeBlock } from '../../kit/CopyField';
+import { DirtyGuardDialog, useDirtyGuard } from '../../kit/DirtyGuard';
+import { StepList } from '../../kit/StepList';
+import { DetailRow, DetailRows } from '../../ui/DetailPane';
+import { DocumentFrame } from '../../ui/PageFrame';
+import {
+  Button,
+  cx,
+  Field,
+  INPUT_CLASS,
+  Notice,
+  Section,
+  SegmentedControl,
+} from '../../ui/primitives';
+import {
+  type AdminIdpPreset,
+  type AdminSetupInput,
+  buildAdminManualSnippets,
+  buildAdminSetupPrompt,
+  IDP_PRESETS,
+  resolveEffectiveJwksUri,
+  validateEndpointInput,
+} from '../setupGenerators';
+import {
+  claimsOf,
+  conditionIsBlank,
+  createRuleBody,
+  hasRuleErrors,
+  type IssuerDraft,
+  issuerBody,
+  issuerErrors,
+  mergeDraft,
+  type RuleDraft,
+  ruleErrors,
+  sameValue,
+  splitList,
+  suggestedRuleName,
+  templateOf,
+  ttlSecs,
+} from './drafts';
+import { RulePreview } from './EditorDrawers';
+import { errorText } from './errors';
+import { IssuerFields } from './IssuerFields';
+import { focusFirstError, useShownErrors } from './parts';
+import { PRESET_GUIDES, type PresetGuide, presetDrafts } from './presets';
+import { RuleFields } from './RuleFields';
+import { countOf, matchesEveryone } from './ruleWords';
+import type { FederationData } from './useFederationData';
+
+type Step = 'provider' | 'details' | 'finish';
+type Ending = 'here' | 'agent' | 'commands';
+
+const STEPS: readonly { id: Step; label: string }[] = [
+  { id: 'provider', label: 'Provider' },
+  { id: 'details', label: 'Details' },
+  { id: 'finish', label: 'Finish' },
+];
+const GUARDED_SEARCH = ['tab', 'selectedId'] as const;
+
+const SNIPPET_WORDS: Record<
+  string,
+  { title: string; description: string; file: string }
+> = {
+  'admin-api': {
+    title: 'Add the provider and its rule',
+    description:
+      'Creates the identity provider if its address is not known yet, then the rule. It never overwrites another provider.',
+    file: 'Shell (curl and jq)',
+  },
+  'toml-seed': {
+    title: 'Or declare them in cc-lb.toml',
+    description:
+      'cc-lb creates them at startup if they are missing. Later changes made in this console win.',
+    file: 'cc-lb.toml',
+  },
+  'verify-exchange': {
+    title: 'Check that a sign-in works',
+    description:
+      'Shows the signing keys and exchanges a token from your provider. No token is printed.',
+    file: 'Shell (curl and jq)',
+  },
+  'rotate-key': {
+    title: 'Rotate the signing key, only if you mean to',
+    description:
+      'Not needed for the setup. Tokens already handed out keep working until they expire.',
+    file: 'Shell (curl and jq)',
+  },
+};
+
+/** The claims as the generators take them; blank means "use the example". */
+function claimInput(
+  rule: RuleDraft,
+): Pick<AdminSetupInput, 'matchHint' | 'allowUnrestricted'> {
+  if (rule.conditions.length === 0) return { allowUnrestricted: true };
+  const claims = claimsOf(rule);
+  if (matchesEveryone(claims)) return {};
+  const filled = Object.fromEntries(
+    Object.entries(claims).filter(([, value]) =>
+      Array.isArray(value)
+        ? value.length > 0
+        : value && typeof value === 'object'
+          ? Object.keys(value).length > 0
+          : Boolean(value),
+    ),
+  );
+  return { matchHint: JSON.stringify(filled) };
+}
+
+function ProviderStep({
+  chosen,
+  existing,
+  onChoose,
+}: {
+  chosen: AdminIdpPreset | null;
+  existing: ReactNode;
+  onChoose: (guide: PresetGuide) => void;
+}) {
+  return (
+    <Section title="Which sign-in do you use?" subtitle={existing}>
+      <ul className="-mx-3 flex flex-col">
+        {PRESET_GUIDES.map((guide) => (
+          <li
+            key={guide.id}
+            className="border-b border-border-row last:border-b-0"
+          >
+            <button
+              type="button"
+              aria-pressed={chosen === guide.id}
+              onClick={() => onChoose(guide)}
+              className="flex min-h-14 w-full cursor-pointer items-center gap-4 rounded-sm px-3 py-2.5 text-left transition-colors hover:bg-hover-bg focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2"
+            >
+              <span className="min-w-0 flex-1">
+                <span className="block text-body font-medium text-text">
+                  {guide.name}
+                </span>
+                <span className="block text-body-sm text-text-muted">
+                  {guide.audience}
+                </span>
+              </span>
+              {chosen === guide.id ? (
+                <span className="text-body-sm text-text-muted">Chosen</span>
+              ) : null}
+              <ChevronRight
+                aria-hidden="true"
+                strokeWidth={1.75}
+                className="size-4 shrink-0 text-text-faint"
+              />
+            </button>
+          </li>
+        ))}
+      </ul>
+    </Section>
+  );
+}
+
+function CopyButton({
+  text,
+  label,
+  noun,
+  onCopied,
+}: {
+  text: string;
+  label: string;
+  noun: string;
+  onCopied: () => void;
+}) {
+  const { copied, copy } = useCopyButton();
+  return (
+    <Button
+      variant="primary"
+      className="self-start"
+      iconLeft={
+        copied ? <Check strokeWidth={1.75} /> : <Copy strokeWidth={1.75} />
+      }
+      onClick={() => {
+        void copy(text, noun).then((ok) => {
+          if (ok) onCopied();
+        });
+      }}
+    >
+      {copied ? 'Copied' : label}
+    </Button>
+  );
+}
+
+export function AddProvider({
+  data,
+  canCreate,
+  onLeave,
+}: {
+  data: FederationData;
+  canCreate: boolean;
+  /** Back to the page, on the given provider if there is one. */
+  onLeave: (issuerId?: string) => void;
+}) {
+  const createIssuer = useCreateFederationIssuer();
+  const createRule = useCreateFederationRule();
+  const statusQuery = useStatus();
+  const pending = createIssuer.isPending || createRule.isPending;
+
+  const [preset, setPreset] = useState<AdminIdpPreset | null>(null);
+  const [step, setStep] = useState<Step>('provider');
+  const [ending, setEnding] = useState<Ending>(canCreate ? 'here' : 'agent');
+  const [start, setStart] = useState(() => presetDrafts('custom_oidc'));
+  const [issuer, setIssuer] = useState<IssuerDraft>(start.issuer);
+  const [rule, setRule] = useState<RuleDraft>(start.rule);
+  const [created, setCreated] = useState<FederationIssuer | null>(null);
+  /** Blank required fields count as errors once the user came back to fill them. */
+  const [strict, setStrict] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [handedOver, setHandedOver] = useState(false);
+  const [adminUrl, setAdminUrl] = useState(() => window.location.origin);
+  const [typedProxyUrl, setProxyUrl] = useState<string | null>(null);
+  const proxyUrl =
+    typedProxyUrl ??
+    resolveDefaultProxyOrigin(statusQuery.data?.public_proxy_url);
+
+  const issuerShown = useShownErrors();
+  const ruleShown = useShownErrors();
+  const detailsRef = useRef<HTMLDivElement>(null);
+  const stepRef = useRef<HTMLDivElement>(null);
+  const firstRender = useRef(true);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: focus follows the step.
+  useEffect(() => {
+    if (firstRender.current) {
+      firstRender.current = false;
+      return;
+    }
+    stepRef.current?.focus({ preventScroll: true });
+    window.scrollTo({ top: 0 });
+  }, [step]);
+
+  const guard = useDirtyGuard({
+    dirty:
+      !handedOver &&
+      !(sameValue(issuer, start.issuer) && sameValue(rule, start.rule)),
+    searchKeys: GUARDED_SEARCH,
+  });
+
+  const guide = PRESET_GUIDES.find(({ id }) => id === preset);
+  const issuers = data.issuersQuery.data?.issuers;
+  const rules = data.rulesQuery.data?.rules;
+  const existing = data.issuersQuery.isError
+    ? 'The identity providers you already have could not be loaded.'
+    : !issuers
+      ? undefined
+      : issuers.length === 0
+        ? 'This is the first one.'
+        : `You already have ${countOf(issuers.length, 'identity provider')}${
+            data.rulesQuery.isError
+              ? ', rules could not be loaded'
+              : rules
+                ? ` and ${countOf(rules.length, 'rule')}`
+                : ''
+          }.`;
+  const twin = issuer.issuerUrl.trim()
+    ? issuers?.find(
+        (other) =>
+          other.id !== created?.id &&
+          normalizeAuthorityUrl(other.issuer_url) ===
+            normalizeAuthorityUrl(issuer.issuerUrl),
+      )
+    : undefined;
+
+  // Choosing again replaces only what is still as the last choice left it.
+  const choose = ({ id }: PresetGuide) => {
+    const next = presetDrafts(id);
+    if (id !== preset) {
+      setIssuer(mergeDraft(start.issuer, issuer, next.issuer).draft);
+      setRule(mergeDraft(start.rule, rule, next.rule).draft);
+      setStart(next);
+      setPreset(id);
+    }
+    setStep('details');
+  };
+
+  const audiences = splitList(issuer.audiences);
+  const typedIssuerErrors = issuerErrors(issuer, { allowBlank: true });
+  const typedRuleErrors = ruleErrors(rule, { audiences, allowBlank: true });
+  const allIssuerErrors = issuerErrors(issuer);
+  const allRuleErrors = ruleErrors(rule, { audiences });
+  const mistyped =
+    Object.values(typedIssuerErrors).some(Boolean) ||
+    hasRuleErrors(typedRuleErrors);
+  const missing = [
+    ...(allIssuerErrors.name ? ['a name'] : []),
+    ...(issuer.issuerUrl.trim() ? [] : ['the issuer URL']),
+    ...(audiences.length > 0 ? [] : ['an accepted audience']),
+    ...(rule.conditions.some(conditionIsBlank) ||
+    rule.conditions.some(
+      ({ field, value }) => field === 'exact_claim' && !value.trim(),
+    )
+      ? ['who signs in']
+      : []),
+    ...(allRuleErrors.target ? ['the shared principal'] : []),
+  ];
+
+  const showMistakes = () => {
+    issuerShown.showAll();
+    ruleShown.showAll();
+    focusFirstError(detailsRef.current);
+  };
+  // Blanks may stay: an agent can ask for them. Wrong values may not.
+  const toFinish = () => {
+    if (mistyped) showMistakes();
+    else setStep('finish');
+  };
+  const backToDetails = () => {
+    setStrict(true);
+    setStep('details');
+    issuerShown.showAll();
+    ruleShown.showAll();
+    requestAnimationFrame(() => focusFirstError(detailsRef.current));
+  };
+
+  const presetId = preset ?? 'custom_oidc';
+  const jwksFromPreset = issuer.issuerUrl.trim()
+    ? resolveEffectiveJwksUri(IDP_PRESETS[presetId], issuer.issuerUrl)
+    : null;
+
+  const create = async () => {
+    setError(null);
+    let target = created;
+    try {
+      if (!target) {
+        const body = issuerBody(issuer);
+        target = await createIssuer.mutateAsync({
+          ...body,
+          jwks_uri: body.jwks_uri ?? (body.inline_jwks ? null : jwksFromPreset),
+        });
+        setCreated(target);
+      }
+    } catch (cause) {
+      setError(errorText(cause, 'Could not add the identity provider.'));
+      return;
+    }
+    try {
+      await createRule.mutateAsync(createRuleBody(rule, target.id));
+    } catch (cause) {
+      setError(
+        `${target.name} was added, but its rule was not, so nobody can sign in yet. ${errorText(cause, 'The rule could not be saved.')}`,
+      );
+      return;
+    }
+    toast.success(`Added ${target.name}`);
+    guard.release();
+    onLeave(target.id);
+  };
+
+  const urlErrors = {
+    admin: validateEndpointInput(adminUrl, 'Admin URL'),
+    proxy: validateEndpointInput(proxyUrl, 'Proxy URL', {
+      allowClusterHttp: true,
+    }),
+  };
+  const setupInput = useMemo<AdminSetupInput>(
+    () => ({
+      adminUrl,
+      proxyUrl,
+      idpPreset: presetId,
+      mappingMode: rule.mode,
+      customIssuerUrl: issuer.issuerUrl,
+      customAudiences: issuer.audiences,
+      proxyHeader: issuer.proxyHeader,
+      fallbackSubjectClaim: issuer.fallbackSubjectClaim,
+      issuerName: issuer.name,
+      jwksUri: issuer.jwksUri,
+      inlineJwks: issuer.inlineJwks,
+      ...claimInput(rule),
+      rule: {
+        name: rule.name.trim() || suggestedRuleName(rule),
+        tokenTtlSecs: ttlSecs(rule),
+        targetPrincipalId: rule.targetPrincipalId || undefined,
+        jitTemplate: rule.mode === 'jit_human' ? templateOf(rule) : undefined,
+        enabled: rule.enabled,
+      },
+    }),
+    [adminUrl, proxyUrl, presetId, issuer, rule],
+  );
+  const canGenerate = !urlErrors.admin && !urlErrors.proxy;
+
+  const addresses = (
+    <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+      <Field
+        label="Admin URL"
+        hint="Where this console is reached."
+        error={urlErrors.admin ?? undefined}
+      >
+        <Input
+          type="url"
+          className={cx(INPUT_CLASS, 'font-mono text-data')}
+          placeholder="https://admin.example.com"
+          value={adminUrl}
+          onChange={(event) => setAdminUrl(event.target.value)}
+        />
+      </Field>
+      <Field
+        label="Proxy URL"
+        hint="Where clients send requests. It can differ from the admin URL."
+        error={urlErrors.proxy ?? undefined}
+      >
+        <Input
+          type="url"
+          className={cx(INPUT_CLASS, 'font-mono text-data')}
+          placeholder="https://proxy.example.com"
+          value={proxyUrl}
+          onChange={(event) => setProxyUrl(event.target.value)}
+        />
+      </Field>
+    </div>
+  );
+  const askNote =
+    missing.length > 0 ? (
+      <Notice action={<Button onClick={backToDetails}>Fill in</Button>}>
+        {ending === 'agent'
+          ? `The agent will ask you for: ${missing.join(', ')}.`
+          : `Replace the values in <angle brackets> first: ${missing.join(', ')}.`}
+      </Notice>
+    ) : null;
+
+  return (
+    <DocumentFrame
+      title="Federation"
+      width="reading"
+      back={
+        <Button
+          variant="ghost"
+          className="-ml-3 self-start"
+          iconLeft={<ChevronLeft strokeWidth={1.75} />}
+          onClick={() => onLeave(created?.id)}
+        >
+          All identity providers
+        </Button>
+      }
+    >
+      <div className="flex flex-col gap-4">
+        <h2 className="text-title-page text-text">Add identity provider</h2>
+        <StepList
+          ariaLabel="Steps to add an identity provider"
+          steps={STEPS.map((item) =>
+            item.id === 'provider' && guide
+              ? { ...item, summary: guide.name }
+              : item,
+          )}
+          current={step}
+          onSelect={(id) => {
+            const target = STEPS.find((item) => item.id === id);
+            if (target && !pending) setStep(target.id);
+          }}
+        />
+      </div>
+      <div
+        ref={stepRef}
+        tabIndex={-1}
+        role="group"
+        aria-label={STEPS.find(({ id }) => id === step)?.label}
+        className="outline-none"
+      >
+        {step === 'provider' ? (
+          <ProviderStep chosen={preset} existing={existing} onChoose={choose} />
+        ) : step === 'details' ? (
+          <div ref={detailsRef} className="flex max-w-[40rem] flex-col gap-10">
+            {guide ? (
+              <Section
+                title={`At ${guide.name === 'Another provider' ? 'your provider' : guide.name}`}
+              >
+                <p className="max-w-[65ch] text-body text-text-muted">
+                  {guide.prepare}
+                </p>
+              </Section>
+            ) : null}
+            <Section title="Connection">
+              <IssuerFields
+                draft={issuer}
+                onChange={(patch) => setIssuer({ ...issuer, ...patch })}
+                errors={strict ? allIssuerErrors : typedIssuerErrors}
+                shown={issuerShown}
+                disabled={created !== null}
+                namePlaceholder={guide?.name}
+                placeholders={{
+                  issuerUrl: IDP_PRESETS[presetId].issuerUrlPlaceholder,
+                  audiences: IDP_PRESETS[presetId].audienceExample,
+                }}
+                jwksHint={
+                  jwksFromPreset
+                    ? `Leave empty to use ${jwksFromPreset}`
+                    : undefined
+                }
+                aside={
+                  created ? (
+                    <Notice>
+                      {created.name} is already added. Only the rule is left.
+                    </Notice>
+                  ) : twin ? (
+                    <Notice
+                      tone="warning"
+                      title={`${twin.name} already uses this address`}
+                      action={
+                        <Button
+                          onClick={() => onLeave(twin.id)}
+                        >{`Open ${twin.name}`}</Button>
+                      }
+                    >
+                      Add a rule there instead of adding it twice.
+                    </Notice>
+                  ) : null
+                }
+              />
+            </Section>
+            <Section title="First rule" subtitle="you can add more later">
+              <div className="flex flex-col gap-8">
+                <div
+                  className="surface-raise rounded-md px-4 py-3"
+                  aria-live="polite"
+                >
+                  <RulePreview draft={rule} data={data} />
+                </div>
+                <RuleFields
+                  draft={rule}
+                  onChange={(patch) => setRule({ ...rule, ...patch })}
+                  errors={strict ? allRuleErrors : typedRuleErrors}
+                  shown={ruleShown}
+                  issuerName={issuer.name.trim() || 'this provider'}
+                  principals={data.principalsQuery.data?.principals ?? null}
+                  disabled={pending}
+                />
+              </div>
+            </Section>
+            <div className="flex flex-wrap gap-2 border-t border-subtle pt-5">
+              <Button variant="primary" onClick={toFinish}>
+                Continue
+              </Button>
+              <Button variant="ghost" onClick={() => setStep('provider')}>
+                Back
+              </Button>
+            </div>
+          </div>
+        ) : (
+          <div className="@container flex flex-col gap-6">
+            <SegmentedControl<Ending>
+              ariaLabel="How to finish"
+              className="-ml-3 self-start"
+              value={ending}
+              onChange={setEnding}
+              options={[
+                { value: 'here', label: 'Add it here' },
+                { value: 'agent', label: 'Give this to an agent' },
+                { value: 'commands', label: 'Run commands' },
+              ]}
+            />
+            {ending === 'here' ? (
+              <>
+                <DetailRows>
+                  <DetailRow label="Identity provider">
+                    {issuer.name.trim() || (
+                      <span className="text-text-faint">Not filled in</span>
+                    )}
+                  </DetailRow>
+                  <DetailRow label="Issuer URL">
+                    {issuer.issuerUrl.trim() ? (
+                      <span className="font-mono text-data [overflow-wrap:anywhere]">
+                        {issuer.issuerUrl.trim()}
+                      </span>
+                    ) : (
+                      <span className="text-text-faint">Not filled in</span>
+                    )}
+                  </DetailRow>
+                  <DetailRow label="Accepted audiences">
+                    {audiences.length > 0 ? (
+                      <span className="font-mono text-data [overflow-wrap:anywhere]">
+                        {audiences.join(', ')}
+                      </span>
+                    ) : (
+                      <span className="text-text-faint">Not filled in</span>
+                    )}
+                  </DetailRow>
+                  <DetailRow label="First rule">
+                    <RulePreview draft={rule} data={data} />
+                  </DetailRow>
+                </DetailRows>
+                {error ? (
+                  <Notice tone="danger" title="Not finished">
+                    {error}
+                  </Notice>
+                ) : null}
+                {!canCreate ? (
+                  <Notice title="Your role cannot add identity providers">
+                    Give the prompt or the commands to someone who can.
+                  </Notice>
+                ) : missing.length > 0 ? (
+                  <Notice
+                    title="A few details are missing"
+                    action={<Button onClick={backToDetails}>Fill in</Button>}
+                  >
+                    Still needed: {missing.join(', ')}.
+                  </Notice>
+                ) : null}
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    variant="primary"
+                    loading={pending}
+                    disabled={!canCreate || missing.length > 0}
+                    onClick={() => void create()}
+                  >
+                    {created
+                      ? 'Try adding the rule again'
+                      : `Add ${issuer.name.trim() || 'identity provider'}`}
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    disabled={pending}
+                    onClick={() => setStep('details')}
+                  >
+                    Back
+                  </Button>
+                </div>
+              </>
+            ) : (
+              <>
+                <p className="max-w-[65ch] text-body text-text-muted">
+                  {ending === 'agent'
+                    ? 'A coding agent can do the setup through the admin API. The prompt contains your details but no secret: the agent reads the admin token from CC_LB_ADMIN_TOKEN.'
+                    : 'The same setup as commands for the admin API, or as cc-lb.toml. They read the admin token from CC_LB_ADMIN_TOKEN.'}
+                </p>
+                {addresses}
+                {askNote}
+                {!canGenerate ? null : ending === 'agent' ? (
+                  <div className="flex flex-col gap-4">
+                    <CopyButton
+                      text={buildAdminSetupPrompt(setupInput)}
+                      label="Copy prompt"
+                      noun="Setup prompt"
+                      onCopied={() => setHandedOver(true)}
+                    />
+                    <div data-agent-secret="">
+                      <CodeBlock
+                        label="Setup prompt"
+                        code={buildAdminSetupPrompt(setupInput)}
+                        wrap
+                        maxLines={16}
+                      />
+                    </div>
+                  </div>
+                ) : (
+                  <div className="flex flex-col gap-8" data-agent-secret="">
+                    {buildAdminManualSnippets(setupInput).map(
+                      ({ id, title, subtitle, code }) => {
+                        const words = SNIPPET_WORDS[id];
+                        return (
+                          <Section key={id} title={words?.title ?? title}>
+                            <p className="-mt-2 max-w-[65ch] text-body-sm text-text-muted">
+                              {words?.description ?? subtitle}
+                            </p>
+                            <CodeBlock
+                              label={words?.file ?? 'Shell'}
+                              copyLabel={`Copy: ${words?.title ?? title}`}
+                              code={code}
+                              maxLines={12}
+                            />
+                          </Section>
+                        );
+                      },
+                    )}
+                  </div>
+                )}
+                <div className="flex flex-wrap items-center gap-2 border-t border-subtle pt-5">
+                  <Button onClick={() => onLeave()}>
+                    Done, show identity providers
+                  </Button>
+                  <Button variant="ghost" onClick={() => setStep('details')}>
+                    Back
+                  </Button>
+                </div>
+              </>
+            )}
+          </div>
+        )}
+      </div>
+      <DirtyGuardDialog guard={guard} subject="the new identity provider" />
+    </DocumentFrame>
+  );
+}

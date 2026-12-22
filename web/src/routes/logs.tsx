@@ -1,74 +1,91 @@
 import { createFileRoute, useNavigate } from '@tanstack/react-router';
-import { Button as SdkButton } from '@ui-sdk/react/button';
-import { Input } from '@ui-sdk/react/input';
-import { Toggle } from '@ui-sdk/react/toggle';
 import {
-  AlertTriangle,
+  Check,
   Download,
+  Gauge,
   RefreshCw,
-  SlidersHorizontal,
-  X,
+  Rows3,
+  TriangleAlert,
 } from 'lucide-react';
-import type React from 'react';
 import {
+  type ReactNode,
   useCallback,
   useEffect,
-  useId,
-  useImperativeHandle,
-  useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from 'react';
 import * as z from 'zod';
+import {
+  FilterBar,
+  type FilterField,
+  type FilterOption,
+  type FilterValue,
+} from '../components/kit/FilterBar';
+import { OverflowMenu } from '../components/kit/OverflowMenu';
+import { RangeControl, type RangeValue } from '../components/kit/RangeControl';
 import { LOGS_EMPTY_COPY } from '../components/onboarding/logsEmptyCopy';
 import { HarnessLogo } from '../components/ui/HarnessLogo';
-import { ConsoleFrame } from '../components/ui/PageFrame';
+import { DocumentFrame } from '../components/ui/PageFrame';
 import { PermissionState } from '../components/ui/PermissionState';
-import {
-  Button,
-  buttonClassName,
-  cx,
-  Field,
-  INPUT_SM_CLASS,
-  SegmentedControl,
-  type SegmentedOption,
-} from '../components/ui/primitives';
+import { ProviderLogo } from '../components/ui/ProviderLogo';
+import { Button, buttonClassName, cx, Hint } from '../components/ui/primitives';
+import { RequestEventInspector } from '../components/ui/RequestEventDrawer';
 import { RequestEventsFeed } from '../components/ui/RequestEventsFeed';
-import { Select, type SelectOption } from '../components/ui/Select';
-import { SessionChip } from '../components/ui/SessionChip';
-import { TimeRangeBounds } from '../components/ui/TimeRangeBounds';
-import { TimeRangeStrip } from '../components/ui/TimeRangeStrip';
 import {
-  eventTime,
+  findRequestRow,
+  type OnRequestFilter,
+  type RequestDensity,
+  RequestEventsTable,
+} from '../components/ui/RequestEventsTable';
+import {
+  eventIdentity,
+  providerFromModel,
+} from '../components/ui/requestResult';
+import {
+  type StripBucket,
+  TimeRangeStrip,
+  type TimeSpan,
+} from '../components/ui/TimeRangeStrip';
+import {
+  ApiError,
+  type EventsHistogramRange,
   isPermissionDenied,
-  type RequestEvent,
   type RequestEventKind,
   RequestEventKindSchema,
 } from '../lib/api';
 import { useOrdinaryPermission } from '../lib/authSession';
 import { HARNESS_LABELS, harnessLabel } from '../lib/harnessIdentity';
 import {
+  filterLogRows,
   GENERATION_REQUEST_EVENT_KINDS,
   LOG_STATUS_FILTER_VALUES,
+  type LogStatusFilter,
   REQUEST_EVENT_KIND_LABELS,
   REQUEST_EVENT_KINDS,
 } from '../lib/logRows';
 import { LOGS_PAGE_SIZE } from '../lib/logsPagination';
-import { providerOf } from '../lib/providers';
+import { usePreviewVariant } from '../lib/previewVariants';
+import {
+  PROVIDER_LABELS,
+  type ProviderFamily,
+  providerOf,
+  useInstallation,
+} from '../lib/providers';
 import {
   useEventsHistogram,
   usePrincipalNameMap,
+  useRequestEventDetail,
   useUpstreams,
 } from '../lib/queries';
+import type { RequestEventWithPhase } from '../lib/RequestEventTypes';
 import {
   BUCKET_LADDER_MS,
   bucketCountFor,
-  chooseBucketMs,
   MAX_HISTOGRAM_BUCKETS,
 } from '../lib/timeBuckets';
 import {
-  TIME_PRESET_OPTIONS_WITH_ALL,
+  TIME_PRESET_OPTIONS,
   TIME_PRESET_SECONDS,
   type TimePreset,
 } from '../lib/timePresets';
@@ -76,6 +93,7 @@ import { MAX_FORMATTABLE_UNIX_SECONDS } from '../lib/timezone';
 import {
   buildRequestEventsHistoryFilters,
   buildRequestEventsLiveFilters,
+  type RequestEventsFeedState,
   useRequestEventsFeed,
 } from '../lib/useRequestEventsFeed';
 
@@ -133,8 +151,12 @@ export const logsSearchSchema = z
       ])
       .optional()
       .catch(undefined),
+    // Explicit bounds win over the shared `range`; `since_unix_secs=0` is
+    // "All time", since an absent range opens the last hour.
     since_unix_secs: unixSecondsSearchParam,
     until_unix_secs: unixSecondsSearchParam,
+    /** The open request, by event or request ID, whatever the filters show. */
+    request: z.string().min(1).optional().catch(undefined),
   })
   .transform((filters) => {
     // Normalize links from the previous raw-thread picker. The router
@@ -195,20 +217,20 @@ export function getLogsRouteState({
 }
 
 const LOGS_RESERVED_ROW_COUNT = 10;
-// Every committed model value re-runs the historical query and reconnects the
-// live SSE stream, so typing has to settle before the URL changes.
-const MODEL_FILTER_DEBOUNCE_MS = 300;
+/** Rows drawn when loaded rows are ordered by duration. */
+const SLOWEST_ROW_COUNT = 50;
 
-/** Relative presets, shared with every range control. Each computes `since` at selection time. */
-const LOGS_PRESET_SECONDS = TIME_PRESET_SECONDS;
 type LogsPreset = 'all' | TimePreset;
-const LOGS_PRESET_OPTIONS: readonly SegmentedOption<LogsPreset>[] =
-  TIME_PRESET_OPTIONS_WITH_ALL;
+const DEFAULT_PRESET = '1h' satisfies TimePreset;
+const RANGE_PRESETS: readonly { value: LogsPreset; label: string }[] = [
+  ...TIME_PRESET_OPTIONS,
+  { value: 'all', label: 'All' },
+];
 
 /**
  * The preset an applied range still matches, or null for a custom range. A
- * preset's `since` is fixed when chosen, so it keeps matching until the window
- * has grown by more than a minute or 2% of its width, whichever is larger.
+ * link's `since` is fixed when made, so it keeps matching until the window has
+ * grown by more than a minute or 2% of its width, whichever is larger.
  */
 export function presetFor(
   since: number | undefined,
@@ -216,38 +238,116 @@ export function presetFor(
   nowSecs: number,
 ): LogsPreset | null {
   if (until != null) return null;
-  if (since == null) return 'all';
+  if (!since) return 'all';
   const width = nowSecs - since;
-  for (const [preset, secs] of Object.entries(LOGS_PRESET_SECONDS)) {
+  for (const [preset, secs] of Object.entries(TIME_PRESET_SECONDS)) {
     if (Math.abs(width - secs) <= Math.max(60, secs * 0.02)) {
-      return preset as LogsPreset;
+      return preset as TimePreset;
     }
   }
   return null;
 }
 
-interface LogsTimeStripHandle {
-  focusAround: (tsMs: number, radiusSecs: number) => void;
-  applyPreset: (widthSecs: number | null) => void;
+const DENSITY_KEY = 'cclb.logs.density';
+
+function readDensity(): RequestDensity | null {
+  try {
+    const stored = window.localStorage.getItem(DENSITY_KEY);
+    return stored === 'quiet' || stored === 'detailed' ? stored : null;
+  } catch {
+    return null;
+  }
 }
 
-/**
- * Back to the first row of a new page. From `md` the rows scroll inside the
- * card; below it the page scrolls, so bring the rows' top back on screen when
- * the reader has scrolled past it (e.g. from the pager at the bottom).
- */
-function resetRowsScroll(el: HTMLElement | null) {
-  if (!el) return;
-  el.scrollTop = 0;
-  if (el.getBoundingClientRect().top < 0) el.scrollIntoView({ block: 'start' });
+/** Quiet or detailed rows, remembered in this browser. */
+function useDensity() {
+  const initial = usePreviewVariant('logs');
+  const [chosen, setChosen] = useState(readDensity);
+  return [
+    chosen ?? initial,
+    (next: RequestDensity) => {
+      setChosen(next);
+      try {
+        window.localStorage.setItem(DENSITY_KEY, next);
+      } catch {
+        // Storage can be unavailable; the choice still holds for this visit.
+      }
+    },
+  ] as const;
+}
+
+/** A pasted request or session ID: long, one word, with digits, not a model. */
+function parseId(text: string): FilterOption | null {
+  return /^[\w:.-]{12,}$/.test(text) &&
+    /\d/.test(text) &&
+    providerFromModel(text) == null
+    ? { value: text, label: text }
+    : null;
+}
+
+const HARNESS_OPTIONS: readonly FilterOption[] = Object.entries(
+  HARNESS_LABELS,
+).map(([value, label]) => ({
+  value,
+  label,
+  icon: <HarnessLogo harness={value} />,
+}));
+
+const STATUS_LABELS: Record<LogStatusFilter, string> = {
+  errors: 'Errors only',
+  '2xx': '2xx',
+  '3xx': '3xx',
+  '4xx': '4xx',
+  '5xx': '5xx',
+};
+const STATUS_OPTIONS: readonly FilterOption[] = [
+  {
+    value: 'errors',
+    label: STATUS_LABELS.errors,
+    hint: '4xx, 5xx and responses that failed midway',
+  },
+  ...(['2xx', '3xx', '4xx', '5xx'] as const).map((value) => ({
+    value,
+    label: STATUS_LABELS[value],
+  })),
+];
+
+const KIND_LABELS: Record<EffectiveEventKind, string> = {
+  ...REQUEST_EVENT_KIND_LABELS,
+  generation: 'Model requests',
+  all: 'Everything',
+};
+// Model requests are what no choice means, so they are not an option here.
+const KIND_OPTIONS: readonly FilterOption[] = [
+  {
+    value: ALL_EVENT_KINDS,
+    label: KIND_LABELS.all,
+    hint: 'Token counts and renewals too',
+  },
+  ...REQUEST_EVENT_KINDS.map((value) => ({
+    value,
+    label: KIND_LABELS[value],
+  })),
+];
+
+function downloadJson(rows: readonly RequestEventWithPhase[]) {
+  const url = URL.createObjectURL(
+    new Blob([JSON.stringify(rows, null, 2)], { type: 'application/json' }),
+  );
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `cc-lb-events-${new Date().toISOString().slice(0, 16)}.json`;
+  link.click();
+  URL.revokeObjectURL(url);
 }
 
 function LogsPage() {
   const canTail = useOrdinaryPermission()('request_events:get');
   const filters = Route.useSearch();
   const navigate = useNavigate({ from: Route.fullPath });
-  const { session: sessionFilter } = filters;
   const upstreams = useUpstreams();
+  const principalNameMap = usePrincipalNameMap();
+  const installation = useInstallation();
   const providerByUpstream = useMemo(
     () =>
       new Map(
@@ -258,881 +358,829 @@ function LogsPage() {
       ),
     [upstreams.data],
   );
-  const eventKindFilter = effectiveEventKind(filters.event_kind);
-  const feedFilters = useMemo(
-    () => ({
-      ...filters,
-      event_kind:
-        eventKindFilter === 'generation' ? undefined : eventKindFilter,
-      event_kind_set:
-        eventKindFilter === 'generation'
-          ? GENERATION_REQUEST_EVENT_KINDS
-          : undefined,
-    }),
-    [eventKindFilter, filters],
-  );
-  const [userRequestedTailing, setUserRequestedTailing] = useState(true);
-  const [modelDraft, setModelDraft] = useState(filters.model ?? '');
-  const lastCommittedModelRef = useRef(filters.model ?? '');
-  const scrollContainerRef = useRef<HTMLDivElement>(null);
-  const nextPaginationIdentity = JSON.stringify([
-    filters.principal_id,
-    filters.upstream_id,
-    filters.session,
-    filters.harness,
-    filters.model,
-    filters.status,
-    eventKindFilter,
-    filters.since_unix_secs,
-    filters.until_unix_secs,
-  ]);
-  const [paginationIdentity, setPaginationIdentity] = useState(
-    nextPaginationIdentity,
-  );
-  const pendingScrollRestoreRef = useRef<number | null>(null);
-  const paginationIdentityChanged =
-    paginationIdentity !== nextPaginationIdentity;
-  if (paginationIdentityChanged) {
-    setPaginationIdentity(nextPaginationIdentity);
-    pendingScrollRestoreRef.current =
-      scrollContainerRef.current?.scrollTop ?? null;
-  }
 
+  // ── Range ────────────────────────────────────────────────────────────────
+  const { since_unix_secs: since, until_unix_secs: until } = filters;
+  const explicit = since != null || until != null;
+  const preset: LogsPreset | null = explicit
+    ? presetFor(since, until, Math.floor(Date.now() / 1000))
+    : (filters.range ?? DEFAULT_PRESET);
+  // A preset counts back from the moment it was chosen or refreshed: a moving
+  // bound would make every render a new query.
+  const [anchor, setAnchor] = useState(() => ({
+    range: filters.range,
+    secs: Math.floor(Date.now() / 1000),
+  }));
+  if (anchor.range !== filters.range) {
+    setAnchor({ range: filters.range, secs: Math.floor(Date.now() / 1000) });
+  }
+  const sinceSecs = explicit
+    ? since || undefined
+    : anchor.secs - TIME_PRESET_SECONDS[filters.range ?? DEFAULT_PRESET];
+
+  const [zoomed, setZoomed] = useState<ZoomedView | null>(null);
+  const setRange = (next: RangeValue<LogsPreset>, view?: ZoomedView) => {
+    setZoomed(view ?? null);
+    void navigate({
+      resetScroll: false,
+      search: (prev) => ({
+        ...prev,
+        range: typeof next === 'string' && next !== 'all' ? next : undefined,
+        since_unix_secs:
+          next === 'all'
+            ? 0
+            : typeof next === 'string'
+              ? undefined
+              : next.since,
+        until_unix_secs: typeof next === 'string' ? undefined : next.until,
+      }),
+    });
+  };
+  const showAround = (tsMs: number, radiusSecs: number) => {
+    const nowSecs = Math.floor(Date.now() / 1000);
+    const center = Math.floor(tsMs / 1000);
+    // A fresh row must not write a bound in the future: that would freeze the
+    // tail on a window that has not happened yet.
+    const end = center + radiusSecs;
+    const viewEnd = Math.min(nowSecs, center + radiusSecs * 3);
+    setRange(
+      {
+        since: center - radiusSecs,
+        until: end >= nowSecs - 60 ? undefined : end,
+      },
+      {
+        view: { a: (center - radiusSecs * 3) * 1000, b: viewEnd * 1000 },
+        follow: viewEnd === nowSecs,
+      },
+    );
+  };
+
+  // ── Feed ─────────────────────────────────────────────────────────────────
+  const eventKind = effectiveEventKind(filters.event_kind);
+  const [wantsTail, setWantsTail] = useState(true);
+  const feedFilters = {
+    principal_id: filters.principal_id,
+    upstream_id: filters.upstream_id,
+    session: filters.session,
+    harness: filters.harness,
+    model: filters.model,
+    status: filters.status,
+    event_kind: eventKind === 'generation' ? undefined : eventKind,
+    event_kind_set:
+      eventKind === 'generation' ? GENERATION_REQUEST_EVENT_KINDS : undefined,
+    since_unix_secs: sinceSecs,
+    until_unix_secs: until,
+  };
   const feed = useRequestEventsFeed({
     filters: feedFilters,
-    live: userRequestedTailing,
+    live: wantsTail,
     initialHistoryLimit: LOGS_PAGE_SIZE,
     pageSize: LOGS_PAGE_SIZE,
   });
-  const principalNameMap = usePrincipalNameMap();
-  const effectiveTailing = feed.liveEnabled;
-  const {
-    rows,
-    tailStatus,
-    statusLabel,
-    statusColor,
-    filteredRows: visibleRows,
-    firstPageEvents,
-    historyFilters: feedHistoricalFilters,
-  } = feed;
-  const historicalFilters = useMemo(
-    () =>
-      Object.fromEntries(
-        Object.entries(feedHistoricalFilters).filter(
-          (entry): entry is [string, string] => entry[1] !== undefined,
-        ),
-      ),
-    [feedHistoricalFilters],
-  );
-  const refreshLogs = feed.refresh;
+  const refresh = () => {
+    setAnchor({ range: filters.range, secs: Math.floor(Date.now() / 1000) });
+    feed.refresh();
+  };
 
-  const routeModel = filters.model ?? '';
-  useEffect(() => {
-    if (routeModel !== lastCommittedModelRef.current) {
-      lastCommittedModelRef.current = routeModel;
-      setModelDraft(routeModel);
-    }
-  }, [routeModel]);
-  useEffect(() => {
-    const next = modelDraft.trim();
-    if (next === routeModel) return;
-    const timer = setTimeout(() => {
-      lastCommittedModelRef.current = next;
-      navigate({
+  const [slowestFirst, setSlowestFirst] = useState(false);
+  const slowest = useMemo(
+    () =>
+      slowestFirst
+        ? feed.filteredRows
+            .filter((row) => row._phase === 'final')
+            .sort((left, right) => right.duration_ms - left.duration_ms)
+            .slice(0, SLOWEST_ROW_COUNT)
+        : [],
+    [feed.filteredRows, slowestFirst],
+  );
+  const listed = slowestFirst ? slowest : feed.pageRows;
+
+  // ── Open request ─────────────────────────────────────────────────────────
+  const requestId = filters.request ?? null;
+  const isRequest = (row: RequestEventWithPhase) =>
+    eventIdentity(row) === requestId || row.request_id === requestId;
+  const listedIndex = requestId ? listed.findIndex(isRequest) : -1;
+  const loadedRow =
+    listed[listedIndex] ??
+    (requestId ? feed.filteredRows.find(isRequest) : undefined);
+  const lookup = useRequestEventDetail(
+    loadedRow || feed.loading ? null : requestId,
+  );
+  const openEvent = useMemo<RequestEventWithPhase | null>(
+    () =>
+      loadedRow ?? (lookup.data ? { ...lookup.data, _phase: 'final' } : null),
+    [loadedRow, lookup.data],
+  );
+  const outsideFilter =
+    openEvent != null &&
+    loadedRow == null &&
+    (filterLogRows([openEvent], {
+      ...feedFilters,
+      event_kind: eventKind === ALL_EVENT_KINDS ? undefined : eventKind,
+    }).length === 0 ||
+      (openEvent.ts ?? 0) < (sinceSecs ?? 0) ||
+      (openEvent.ts ?? 0) > (until ?? Number.POSITIVE_INFINITY));
+  const openRequest = useCallback(
+    (id: string | null) => {
+      void navigate({
         resetScroll: false,
-        search: (prev) => ({ ...prev, model: next || undefined }),
+        replace: true,
+        search: (prev) => ({ ...prev, request: id ?? undefined }),
       });
-    }, MODEL_FILTER_DEBOUNCE_MS);
-    return () => clearTimeout(timer);
-  }, [modelDraft, routeModel, navigate]);
-
-  useLayoutEffect(() => {
-    const pending = pendingScrollRestoreRef.current;
-    const el = scrollContainerRef.current;
-    if (pending == null || !el) return;
-    if (el.scrollHeight > el.clientHeight) {
-      el.scrollTop = Math.min(pending, el.scrollHeight - el.clientHeight);
-      pendingScrollRestoreRef.current = null;
-    } else if (!feed.loading) {
-      pendingScrollRestoreRef.current = null;
-    }
-  });
-
-  const stripRef = useRef<LogsTimeStripHandle>(null);
-  const focusAround = useCallback((tsMs: number, radiusSecs: number) => {
-    stripRef.current?.focusAround(tsMs, radiusSecs);
-  }, []);
-  const activePreset = presetFor(
-    filters.since_unix_secs,
-    filters.until_unix_secs,
-    Math.floor(Date.now() / 1000),
+    },
+    [navigate],
   );
-  const [filtersOpen, setFiltersOpen] = useState(false);
-  const filterPanelId = useId();
+  const listRef = useRef<HTMLDivElement>(null);
+  // Closing clears the URL first, so focus needs the last open request.
+  const lastRequestRef = useRef(requestId);
+  if (requestId) lastRequestRef.current = requestId;
 
-  const sessionOptions = useMemo(() => {
-    const seen = new Set<string>();
-    const out: string[] = [];
-    for (const r of rows) {
-      const id = r.thread_id;
-      if (id && !seen.has(id)) {
-        seen.add(id);
-        out.push(id);
-      }
-    }
-    return out;
-  }, [rows]);
-  const principalSelectOptions = useMemo<SelectOption[]>(
-    () =>
-      Array.from(principalNameMap.entries()).map(([id, name]) => ({
-        value: id,
-        label: <span className="truncate">{name}</span>,
-      })),
-    [principalNameMap],
+  // ── Filters ──────────────────────────────────────────────────────────────
+  const upstreamName = (id: string) =>
+    upstreams.data?.upstreams.find((upstream) => upstream.id === id)?.name ??
+    id;
+  const setFilter = useCallback<OnRequestFilter>(
+    (field, value) => {
+      void navigate({
+        resetScroll: false,
+        search: (prev) => ({ ...prev, [field]: value }),
+      });
+    },
+    [navigate],
   );
-
-  const upstreamSelectOptions = useMemo<SelectOption[]>(
-    () =>
-      (upstreams.data?.upstreams ?? []).map((u) => ({
-        value: u.id,
-        label: <span className="truncate">{u.name}</span>,
-      })),
-    [upstreams.data],
-  );
-
-  const sessionSelectOptions = useMemo<SelectOption[]>(() => {
-    const list: SelectOption[] = [];
-    if (sessionFilter && !sessionOptions.includes(sessionFilter)) {
-      list.push({
-        value: sessionFilter,
-        label: <SessionChip sessionId={sessionFilter} />,
-        hint: 'not in view',
+  const { rows } = feed;
+  const fields = useMemo<FilterField[]>(() => {
+    const sessions = new Map<string, FilterOption>();
+    const models = new Set<string>();
+    for (const row of rows) {
+      if (row.model) models.add(row.model);
+      if (!row.thread_id || sessions.has(row.thread_id)) continue;
+      sessions.set(row.thread_id, {
+        value: row.thread_id,
+        label: row.thread_id,
+        hint: row.principal_id
+          ? principalNameMap.get(row.principal_id)
+          : undefined,
       });
     }
-    for (const id of sessionOptions) {
-      list.push({
-        value: id,
-        label: <SessionChip sessionId={id} />,
-      });
-    }
-    return list;
-  }, [sessionOptions, sessionFilter]);
-
-  const statusSelectOptions = useMemo<SelectOption[]>(
-    () => [
-      { value: '2xx', label: '2xx' },
-      { value: '3xx', label: '3xx' },
-      { value: '4xx', label: '4xx' },
-      { value: '5xx', label: '5xx' },
-      // Client-side only: abnormal outcomes — HTTP >= 400 or a recorded
-      // error_code on a delivered 2xx (mid-stream error, upstream refusal, …).
-      { value: 'errors', label: 'Errors' },
-    ],
-    [],
-  );
-
-  const eventKindSelectOptions = useMemo<SelectOption[]>(
-    () => [
+    return [
       {
-        value: 'generation',
-        label: 'All requests',
+        id: 'principal_id',
+        label: 'Principal',
+        description: 'Who sent it',
+        options: Array.from(principalNameMap, ([value, label]) => ({
+          value,
+          label,
+        })),
       },
-      ...REQUEST_EVENT_KINDS.map((kind) => ({
-        value: kind,
-        label: REQUEST_EVENT_KIND_LABELS[kind],
-      })),
-    ],
-    [],
+      {
+        id: 'upstream_id',
+        label: 'Upstream',
+        description: 'Which upstream served it',
+        options: (upstreams.data?.upstreams ?? []).map((upstream) => ({
+          value: upstream.id,
+          label: upstream.name,
+          icon: <ProviderLogo provider={providerOf(upstream.kind)} size={14} />,
+        })),
+      },
+      ...(installation.providers.length > 1
+        ? [
+            {
+              id: 'provider',
+              label: 'Provider',
+              description: 'Anthropic, OpenAI, Gemini or xAI',
+              options: installation.providers.map((provider) => ({
+                value: provider,
+                label: PROVIDER_LABELS[provider],
+                icon: <ProviderLogo provider={provider} size={14} />,
+              })),
+            },
+          ]
+        : []),
+      {
+        id: 'model',
+        label: 'Model',
+        description: 'Full name or how it starts',
+        free: true,
+        options: [...models].sort().map((value) => ({ value, label: value })),
+      },
+      {
+        id: 'harness',
+        label: 'Harness',
+        description: 'The coding tool that sent it',
+        options: HARNESS_OPTIONS,
+      },
+      {
+        id: 'session',
+        label: 'Session',
+        description: 'Paste an ID or choose a loaded one',
+        parse: parseId,
+        options: [...sessions.values()],
+      },
+      {
+        id: 'status',
+        label: 'Status',
+        description: 'Errors only, or an HTTP status class',
+        options: STATUS_OPTIONS,
+      },
+      {
+        id: 'event_kind',
+        label: 'Kind',
+        description: 'Model requests unless you choose another',
+        anyLabel: KIND_LABELS.generation,
+        options: KIND_OPTIONS,
+      },
+      {
+        id: 'request',
+        label: 'Request ID',
+        description: 'Paste an ID to open that request',
+        parse: parseId,
+      },
+    ];
+  }, [installation.providers, principalNameMap, rows, upstreams.data]);
+
+  const scope = filters.provider === 'all' ? undefined : filters.provider;
+  const values = (
+    [
+      [
+        'principal_id',
+        filters.principal_id,
+        (id) => principalNameMap.get(id) ?? id,
+      ],
+      ['upstream_id', filters.upstream_id, upstreamName],
+      ['provider', scope, (id) => PROVIDER_LABELS[id as ProviderFamily]],
+      ['model', filters.model, (model) => model],
+      ['harness', filters.harness, harnessLabel],
+      [
+        'session',
+        filters.session,
+        (id) => (id.length > 16 ? `${id.slice(0, 8)}…${id.slice(-4)}` : id),
+      ],
+      [
+        'status',
+        filters.status,
+        (status) => STATUS_LABELS[status as LogStatusFilter],
+      ],
+      [
+        'event_kind',
+        eventKind === 'generation' ? undefined : eventKind,
+        (kind) => KIND_LABELS[kind as EffectiveEventKind],
+      ],
+    ] satisfies [string, string | undefined, (value: string) => string][]
+  ).flatMap<FilterValue>(([field, value, label]) =>
+    value ? [{ field, value, label: label(value) }] : [],
   );
-
-  const setFilter = (key: keyof typeof filters, value: string) => {
-    navigate({
-      search: { ...filters, [key]: value || undefined },
+  const setValues = (next: readonly FilterValue[]) => {
+    const of = (field: string) =>
+      next.find((entry) => entry.field === field)?.value;
+    void navigate({
       resetScroll: false,
+      search: (prev) => ({
+        ...prev,
+        principal_id: of('principal_id'),
+        upstream_id: of('upstream_id'),
+        provider: of('provider') as ProviderFamily | undefined,
+        model: of('model'),
+        harness: of('harness'),
+        session: of('session'),
+        status: of('status') as LogStatusFilter | undefined,
+        event_kind: of('event_kind') as EffectiveEventKind | undefined,
+        request: of('request') ?? prev.request,
+      }),
     });
   };
 
-  const downloadJson = () => {
-    const blob = new Blob([JSON.stringify(visibleRows, null, 2)], {
-      type: 'application/json',
-    });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `cc-lb-events-${new Date().toISOString().slice(0, 16)}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
-  };
-
-  const activeFilterCount = [
-    filters.principal_id,
-    filters.upstream_id,
-    filters.session,
-    filters.harness,
-    filters.model,
-    filters.status,
-    // The raw param: the default kind is not an applied filter, `all` is.
-    filters.event_kind,
-    filters.since_unix_secs ?? filters.until_unix_secs,
-  ].filter((value) => value != null && value !== '').length;
-  const emptyCopy =
-    LOGS_EMPTY_COPY[activeFilterCount > 0 ? 'filtered' : 'unfiltered'];
-
-  // Chips name every applied filter the toolbar does not already show: a
-  // preset range is visible in the segmented control, a custom one is not.
-  const hasCustomRange =
-    activePreset == null &&
-    (filters.since_unix_secs != null || filters.until_unix_secs != null);
-  const filterChips: FilterChipSpec[] = [
-    ...(filters.principal_id
-      ? [
-          {
-            key: 'principal_id' as const,
-            label: 'Principal',
-            value:
-              principalNameMap.get(filters.principal_id) ??
-              filters.principal_id,
-          },
-        ]
-      : []),
-    ...(filters.upstream_id
-      ? [
-          {
-            key: 'upstream_id' as const,
-            label: 'Upstream',
-            value:
-              upstreams.data?.upstreams.find(
-                (u) => u.id === filters.upstream_id,
-              )?.name ?? filters.upstream_id,
-          },
-        ]
-      : []),
-    ...(filters.harness
-      ? [
-          {
-            key: 'harness' as const,
-            label: 'Harness',
-            value: harnessLabel(filters.harness),
-          },
-        ]
-      : []),
-    ...(sessionFilter
-      ? [
-          {
-            key: 'session' as const,
-            label: 'Session',
-            value: <SessionChip sessionId={sessionFilter} />,
-          },
-        ]
-      : []),
-    ...(filters.model
-      ? [
-          {
-            key: 'model' as const,
-            label: 'Model',
-            value: <span className="font-mono text-data">{filters.model}</span>,
-          },
-        ]
-      : []),
-    ...(filters.status && filters.status !== 'errors'
-      ? [
-          {
-            key: 'status' as const,
-            label: 'Status',
-            value: filters.status,
-          },
-        ]
-      : []),
-    // Only a kind that differs from the default gets a chip; removing it
-    // returns to the default kind.
-    ...(filters.event_kind
-      ? [
-          {
-            key: 'event_kind' as const,
-            label: 'Kind',
-            value:
-              eventKindFilter === ALL_EVENT_KINDS
-                ? 'All kinds'
-                : eventKindFilter === 'generation'
-                  ? 'All requests'
-                  : REQUEST_EVENT_KIND_LABELS[eventKindFilter],
-          },
-        ]
-      : []),
-  ];
-  const panelFilterCount = filterChips.length + (hasCustomRange ? 1 : 0);
+  const [density, setDensity] = useDensity();
 
   if (isPermissionDenied(feed.error)) {
     return (
-      <ConsoleFrame title="Logs">
+      <DocumentFrame title="Logs" width="full">
         <PermissionState />
-      </ConsoleFrame>
+      </DocumentFrame>
     );
   }
 
+  const errorsOnly = filters.status === 'errors';
+  const loadedCount = feed.filteredRows.length;
+  const searchAllTime = (
+    <Button onClick={() => setRange('all')}>Search all time</Button>
+  );
+  const empty =
+    values.length > 0
+      ? {
+          title: 'No matching requests',
+          description:
+            preset === 'all'
+              ? 'No recorded request matches these filters.'
+              : 'No request in this time range matches these filters.',
+          action: (
+            <div className="flex flex-wrap gap-2">
+              <Button onClick={() => setValues([])}>Clear filters</Button>
+              {preset === 'all' ? null : searchAllTime}
+            </div>
+          ),
+        }
+      : preset === 'all'
+        ? LOGS_EMPTY_COPY.unfiltered
+        : {
+            title: 'No requests in this time range',
+            description:
+              'Requests appear here as soon as a client sends one through cc-lb.',
+            action: searchAllTime,
+          };
+
+  const tableProps = {
+    principalNameMap,
+    providerByUpstream,
+    density,
+    onFilter: setFilter,
+    selectedId: requestId,
+    onSelect: openRequest,
+    reservedRowCount: LOGS_RESERVED_ROW_COUNT,
+    emptyTitle: empty.title,
+    emptyDescription: empty.description,
+    emptyAction: empty.action,
+    emptyHeadingLevel: 2,
+  } as const;
+
   return (
-    <ConsoleFrame title="Logs">
-      {/* Filters and the density strip sit on the ground; only the table
-          keeps a flat surface. */}
-      <div className="flex flex-col gap-3 shrink-0">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-2 max-md:w-full">
-            <SegmentedControl<LogsPreset | 'custom'>
-              ariaLabel="Time range preset"
-              className="max-md:flex max-md:w-full max-md:[&>button]:flex-1"
-              value={activePreset ?? 'custom'}
-              options={LOGS_PRESET_OPTIONS}
-              onChange={(preset) =>
-                stripRef.current?.applyPreset(
-                  preset === 'all' || preset === 'custom'
-                    ? null
-                    : LOGS_PRESET_SECONDS[preset],
-                )
+    <DocumentFrame title="Logs" width="full">
+      <RequestEventInspector
+        event={openEvent}
+        lookup={
+          requestId && !openEvent
+            ? {
+                id: requestId,
+                state:
+                  !canTail || isPermissionDenied(lookup.error)
+                    ? 'denied'
+                    : lookup.isError
+                      ? lookup.error instanceof ApiError &&
+                        lookup.error.status === 404
+                        ? 'missing'
+                        : 'failed'
+                      : 'loading',
               }
-            />
-            <Button
-              iconLeft={<SlidersHorizontal />}
-              aria-expanded={filtersOpen}
-              aria-controls={filterPanelId}
-              onClick={() => setFiltersOpen((open) => !open)}
-              className={filtersOpen ? 'bg-overlay-4' : undefined}
-            >
-              Filters
-              {panelFilterCount > 0 ? (
-                <span className="tabular-nums text-text-muted">
-                  {panelFilterCount}
-                </span>
-              ) : null}
-            </Button>
-            <Toggle
-              aria-label="Errors only"
-              pressed={filters.status === 'errors'}
-              onPressedChange={(pressed) =>
-                setFilter('status', pressed ? 'errors' : '')
-              }
-              className={cx(
-                buttonClassName('secondary', 'md'),
-                'data-[pressed]:border-danger/60 data-[pressed]:bg-danger/10 data-[pressed]:text-danger-text',
-              )}
-            >
-              <AlertTriangle className="size-3.5" aria-hidden="true" />
-              Errors only
-            </Toggle>
-            {activeFilterCount > 0 ? (
-              <Button
-                variant="ghost"
-                iconLeft={<X />}
-                onClick={() => navigate({ search: {}, resetScroll: false })}
-              >
-                Clear
-              </Button>
-            ) : null}
-          </div>
-          <div className="ml-auto flex flex-wrap items-center gap-2 max-md:w-full max-md:justify-between">
-            <div className="flex items-center gap-2 text-caption tabular-nums text-text-faint">
-              <span>{visibleRows.length} loaded</span>
-              {effectiveTailing &&
-              tailStatus !== 'live' &&
-              tailStatus !== 'idle' ? (
-                <span
+            : null
+        }
+        principalName={
+          openEvent?.principal_id
+            ? (principalNameMap.get(openEvent.principal_id) ?? null)
+            : null
+        }
+        onRetryLookup={() => void lookup.refetch()}
+        providerByUpstream={providerByUpstream}
+        onClose={() => openRequest(null)}
+        onStep={(direction) => {
+          const next = listed[listedIndex + direction];
+          if (listedIndex >= 0 && next) openRequest(eventIdentity(next));
+        }}
+        canStep={{
+          previous: listedIndex > 0,
+          next: listedIndex >= 0 && listedIndex < listed.length - 1,
+        }}
+        returnFocus={() =>
+          findRequestRow(listRef.current, lastRequestRef.current)
+        }
+        onFilter={setFilter}
+        onAnchorRange={showAround}
+        outsideFilter={outsideFilter}
+      >
+        <div className="flex min-w-0 flex-col gap-3">
+          <FilterBar
+            fields={fields}
+            value={values}
+            onChange={setValues}
+            placeholder="Filter, or paste a request or session ID"
+            ariaLabel="Filter requests"
+            trailing={
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  aria-pressed={errorsOnly}
+                  onClick={() =>
+                    setValues([
+                      ...values.filter((entry) => entry.field !== 'status'),
+                      ...(errorsOnly
+                        ? []
+                        : [
+                            {
+                              field: 'status',
+                              value: 'errors',
+                              label: STATUS_LABELS.errors,
+                            },
+                          ]),
+                    ])
+                  }
                   className={cx(
-                    'inline-flex items-center gap-1.5 text-label',
-                    tailStatus === 'failed' || tailStatus === 'error'
-                      ? 'text-danger-text'
-                      : tailStatus === 'stale' || tailStatus === 'reconnecting'
-                        ? 'text-warn-text'
-                        : 'text-text-muted',
+                    buttonClassName('ghost'),
+                    'max-sm:hidden',
+                    errorsOnly && 'bg-raise-2 text-text',
                   )}
                 >
-                  {tailStatus === 'failed' ? (
-                    <AlertTriangle aria-hidden className="size-3.5" />
-                  ) : (
-                    <span className={cx('status-dot', statusColor)} />
-                  )}
-                  {statusLabel}
-                </span>
-              ) : null}
-            </div>
-            <span
-              aria-hidden="true"
-              className="hidden h-4 w-px bg-border lg:block"
-            />
-            <div className="flex flex-wrap items-center gap-2">
-              <Toggle
-                aria-label="Live tail logs"
-                className={cx(
-                  buttonClassName('secondary', 'md'),
-                  'data-[pressed]:bg-panel-strong',
-                )}
-                onPressedChange={setUserRequestedTailing}
-                pressed={effectiveTailing}
-                disabled={!canTail || filters.until_unix_secs != null}
-                title={
-                  !canTail
-                    ? 'Your current permissions allow request history only.'
-                    : filters.until_unix_secs != null
-                      ? 'Live tail is off while the range has a fixed end. Extend the range to now to resume.'
-                      : undefined
-                }
-              >
-                <span
-                  aria-hidden
-                  className={cx(
-                    'status-dot',
-                    effectiveTailing === false ? 'neutral' : statusColor,
-                  )}
+                  <TriangleAlert aria-hidden="true" strokeWidth={1.75} />
+                  Errors only
+                </button>
+                <RangeControl<LogsPreset>
+                  value={preset ?? { since: since || undefined, until }}
+                  onChange={(next) => setRange(next)}
+                  presets={RANGE_PRESETS}
+                  allowCustom
                 />
-                Live tail
-              </Toggle>
-              <Button iconLeft={<RefreshCw />} onClick={refreshLogs}>
-                Refresh
-              </Button>
-              <Button iconLeft={<Download />} onClick={downloadJson}>
-                Export
-              </Button>
-            </div>
-          </div>
-        </div>
-        {filterChips.length > 0 || hasCustomRange ? (
-          <div className="flex flex-wrap items-center gap-1.5">
-            {filterChips.map((chip) => (
-              <FilterChip
-                key={chip.key}
-                label={chip.label}
-                value={chip.value}
-                onRemove={() => setFilter(chip.key, '')}
-              />
-            ))}
-            {hasCustomRange ? (
-              <FilterChip
-                label="Range"
-                value="Custom"
-                onRemove={() => stripRef.current?.applyPreset(null)}
-              />
-            ) : null}
-          </div>
-        ) : null}
-        <div
-          id={filterPanelId}
-          hidden={!filtersOpen}
-          className="grid grid-cols-2 gap-3 md:flex md:flex-wrap md:items-end"
-        >
-          <Field label="Principal">
-            <Select
-              size="sm"
-              value={filters.principal_id ?? ''}
-              options={principalSelectOptions}
-              onChange={(v) => setFilter('principal_id', v)}
-              allLabel="All principals"
-              className={FILTER_CONTROL_WIDTH}
-            />
-          </Field>
-          <Field label="Upstream">
-            <Select
-              size="sm"
-              value={filters.upstream_id ?? ''}
-              options={upstreamSelectOptions}
-              onChange={(v) => setFilter('upstream_id', v)}
-              allLabel="All upstreams"
-              className={FILTER_CONTROL_WIDTH}
-            />
-          </Field>
-          <Field label="Harness">
-            <Select
-              size="sm"
-              value={filters.harness ?? ''}
-              options={HARNESS_OPTIONS}
-              onChange={(v) => setFilter('harness', v)}
-              allLabel="All harnesses"
-              className={FILTER_CONTROL_WIDTH}
-            />
-          </Field>
-          <Field label="Session">
-            <Select
-              size="sm"
-              value={sessionFilter ?? ''}
-              options={sessionSelectOptions}
-              onChange={(v) => setFilter('session', v)}
-              allLabel="All sessions"
-              className={FILTER_CONTROL_WIDTH}
-            />
-          </Field>
-          <Field label="Model">
-            <Input
-              className={cx(
-                INPUT_SM_CLASS,
-                FILTER_CONTROL_WIDTH,
-                'font-mono placeholder:font-sans',
-              )}
-              value={modelDraft}
-              onChange={(e) => setModelDraft(e.target.value)}
-              placeholder="Search models"
-            />
-          </Field>
-          <Field label="Status">
-            <Select
-              size="sm"
-              value={filters.status ?? ''}
-              options={statusSelectOptions}
-              onChange={(v) => setFilter('status', v)}
-              allLabel="All statuses"
-              className={FILTER_CONTROL_WIDTH}
-            />
-          </Field>
-          <Field label="Kind">
-            <Select
-              size="sm"
-              value={eventKindFilter === ALL_EVENT_KINDS ? '' : eventKindFilter}
-              options={eventKindSelectOptions}
-              // The default kind keeps the URL clean; "All kinds" is written
-              // out, since an absent kind means the default.
-              onChange={(v) =>
-                setFilter(
-                  'event_kind',
-                  v === ''
-                    ? ALL_EVENT_KINDS
-                    : v === DEFAULT_EVENT_KIND
-                      ? ''
-                      : v,
-                )
-              }
-              allLabel="All kinds"
-              className={FILTER_CONTROL_WIDTH}
-            />
-          </Field>
-          {/* Phones stack From, To and Apply at full width: two 12rem fields
-              and a button beside them wrap into a ragged staircase. */}
+                <LiveButton
+                  feed={feed}
+                  blockedReason={
+                    !canTail
+                      ? 'Your role can read past requests but not follow new ones.'
+                      : until != null
+                        ? 'The time range has a fixed end. Choose one that runs to now to follow new requests.'
+                        : null
+                  }
+                  onToggle={() => setWantsTail((wanted) => !wanted)}
+                />
+                <OverflowMenu
+                  label="More actions for logs"
+                  items={[
+                    {
+                      id: 'refresh',
+                      label: 'Refresh',
+                      icon: <RefreshCw />,
+                      onSelect: refresh,
+                    },
+                    {
+                      id: 'export',
+                      label: `Export ${loadedCount} loaded ${loadedCount === 1 ? 'row' : 'rows'}`,
+                      icon: <Download />,
+                      description: 'As JSON, with the current filters',
+                      disabledReason:
+                        loadedCount === 0 ? 'Nothing is loaded.' : undefined,
+                      onSelect: () => downloadJson(feed.filteredRows),
+                    },
+                    {
+                      id: 'slowest',
+                      label: slowestFirst ? 'Newest first' : 'Slowest first',
+                      icon: <Gauge />,
+                      description: slowestFirst
+                        ? undefined
+                        : 'Orders the rows loaded so far',
+                      onSelect: () => setSlowestFirst((slow) => !slow),
+                    },
+                    {
+                      id: 'quiet',
+                      label: 'Quiet rows',
+                      icon: density === 'quiet' ? <Check /> : <Rows3 />,
+                      description: 'Plain figures and one duration bar',
+                      onSelect: () => setDensity('quiet'),
+                    },
+                    {
+                      id: 'detailed',
+                      label: 'Detailed rows',
+                      icon: density === 'detailed' ? <Check /> : <Rows3 />,
+                      description:
+                        'What each duration, token and cost is made of',
+                      onSelect: () => setDensity('detailed'),
+                    },
+                  ]}
+                />
+              </div>
+            }
+          />
+          <LogsTimeStrip
+            filters={feed.historyFilters}
+            status={filters.status}
+            preset={preset}
+            sinceSecs={sinceSecs}
+            untilSecs={until}
+            zoomed={zoomed}
+            onZoom={setZoomed}
+            onRange={setRange}
+          />
           <div
-            role="group"
-            aria-label="Custom range"
-            className="col-span-full flex flex-wrap items-end gap-3 md:basis-full max-md:flex-col max-md:items-stretch"
+            ref={listRef}
+            className="scroll-mt-[calc(var(--shell-top)+1rem)]"
           >
-            <TimeRangeBounds
-              since={filters.since_unix_secs}
-              until={filters.until_unix_secs}
-              onCommit={({ since, until }) => {
-                navigate({
-                  resetScroll: false,
-                  search: (prev) => ({
-                    ...prev,
-                    since_unix_secs: since,
-                    until_unix_secs: until,
-                  }),
-                });
-              }}
-            />
+            {slowestFirst ? (
+              <SlowestRows
+                feed={feed}
+                shown={slowest.length}
+                onExit={() => setSlowestFirst(false)}
+              >
+                <RequestEventsTable
+                  {...tableProps}
+                  events={slowest}
+                  loading={feed.loading}
+                />
+              </SlowestRows>
+            ) : (
+              <RequestEventsFeed
+                feed={feed}
+                {...tableProps}
+                onPageChange={() => {
+                  if ((listRef.current?.getBoundingClientRect().top ?? 0) < 0) {
+                    listRef.current?.scrollIntoView({ block: 'start' });
+                  }
+                }}
+              />
+            )}
           </div>
         </div>
-      </div>
-      <div className="shrink-0">
-        <LogsTimeStrip
-          handleRef={stripRef}
-          sinceUnixSecs={filters.since_unix_secs}
-          untilUnixSecs={filters.until_unix_secs}
-          historicalFilters={historicalFilters}
-          firstPageEvents={firstPageEvents}
-        />
-      </div>
-
-      <RequestEventsFeed
-        feed={feed}
-        useLogicalSession
-        onPageChange={() => resetRowsScroll(scrollContainerRef.current)}
-        tableContainerRef={scrollContainerRef}
-        onAnchorRange={focusAround}
-        principalNameMap={principalNameMap}
-        providerByUpstream={providerByUpstream}
-        reservedRowCount={LOGS_RESERVED_ROW_COUNT}
-        emptyTitle={emptyCopy.title}
-        emptyDescription={emptyCopy.description}
-        emptyAction={emptyCopy.action}
-        emptyHeadingLevel={2}
-      />
-    </ConsoleFrame>
+      </RequestEventInspector>
+    </DocumentFrame>
   );
 }
 
-const FILTER_CONTROL_WIDTH = 'w-full md:w-40';
-
-const HARNESS_OPTIONS: SelectOption[] = Object.entries(HARNESS_LABELS).map(
-  ([value, label]) => ({
-    value,
-    label: (
-      <span className="inline-flex items-center gap-2 align-middle">
-        <HarnessLogo harness={value} />
-        {label}
-      </span>
-    ),
-  }),
-);
-
-interface FilterChipSpec {
-  key:
-    | 'principal_id'
-    | 'upstream_id'
-    | 'session'
-    | 'harness'
-    | 'model'
-    | 'status'
-    | 'event_kind';
-  label: string;
-  value: React.ReactNode;
-}
-
-/** An applied filter, readable at a glance and removable in one click. */
-function FilterChip({
-  label,
-  value,
-  onRemove,
+function LiveButton({
+  feed,
+  blockedReason,
+  onToggle,
 }: {
-  label: string;
-  value: React.ReactNode;
-  onRemove: () => void;
+  feed: RequestEventsFeedState;
+  blockedReason: string | null;
+  onToggle: () => void;
 }) {
+  const on = feed.liveEnabled;
+  const troubled =
+    on && feed.statusColor !== 'ok' && feed.statusColor !== 'neutral';
   return (
-    <span className="inline-flex h-7 max-md:h-8 max-w-full items-center gap-1.5 rounded-sm bg-overlay-3 pl-2 pr-0.5 text-caption">
-      <span className="text-text-muted">{label}</span>
-      <span className="min-w-0 truncate text-text">{value}</span>
-      <SdkButton
+    <Hint label={blockedReason} openOnActivate>
+      <button
         type="button"
-        aria-label={`Remove ${label.toLowerCase()} filter`}
-        onClick={onRemove}
-        className="relative inline-flex size-6 max-md:size-7 shrink-0 items-center justify-center rounded-sm text-text-faint after:absolute after:-inset-1 after:content-[''] hover:bg-overlay-5 hover:text-text focus-visible:outline-2 focus-visible:outline-accent"
+        aria-label="Live updates"
+        aria-pressed={on}
+        aria-disabled={blockedReason != null || undefined}
+        onClick={blockedReason == null ? onToggle : undefined}
+        className={cx(
+          buttonClassName('secondary'),
+          blockedReason != null && 'cursor-not-allowed text-text-faint!',
+          troubled && 'text-warn-text!',
+        )}
       >
-        <X aria-hidden className="size-3.5" />
-      </SdkButton>
-    </span>
+        <span
+          aria-hidden="true"
+          className={cx(
+            'status-dot',
+            !on
+              ? 'neutral'
+              : feed.tailStatus === 'live'
+                ? 'live'
+                : feed.statusColor,
+          )}
+        />
+        <span role="status">{on ? feed.statusLabel : 'Live off'}</span>
+      </button>
+    </Hint>
   );
 }
+
+/** Loaded rows by duration: the API cannot sort, so it says how many it has. */
+function SlowestRows({
+  feed,
+  shown,
+  onExit,
+  children,
+}: {
+  feed: RequestEventsFeedState;
+  shown: number;
+  onExit: () => void;
+  children: ReactNode;
+}) {
+  const { page, pageCount, loadingNext, nextPage, previousPage } = feed;
+  // Loading continues from the last loaded page, so walk there first.
+  useEffect(() => {
+    if (page < pageCount - 1) void nextPage();
+  }, [nextPage, page, pageCount]);
+  const loaded = feed.filteredRows.length;
+  return (
+    <>
+      <div className="mb-1 flex flex-wrap items-center gap-x-1 gap-y-1 text-body text-text">
+        <span className="mr-2" role="status">
+          {loaded > shown
+            ? `Slowest ${shown} of ${loaded} loaded requests`
+            : `Slowest of ${loaded} loaded requests`}
+        </span>
+        <Button
+          variant="ghost"
+          loading={loadingNext}
+          disabled={!feed.hasMore}
+          onClick={() => void nextPage()}
+        >
+          {feed.hasMore ? 'Load more' : 'All loaded'}
+        </Button>
+        <Button
+          variant="ghost"
+          onClick={() => {
+            for (let i = 0; i < page; i++) previousPage();
+            onExit();
+          }}
+        >
+          Newest first
+        </Button>
+      </div>
+      {children}
+    </>
+  );
+}
+
+interface ZoomedView {
+  view: TimeSpan;
+  /** The right edge moves with the clock. */
+  follow: boolean;
+}
+
+/** How often a strip that ends now moves on. */
+const STRIP_TICK_MS = 5_000;
+/** Narrower bars than this many across the strip cannot be told apart. */
+const MAX_BARS = 170;
+/** What "All" frames; history has no cheap first request to start from. */
+const ALL_TIME_VIEW_MS = 7 * 86_400_000;
 
 function LogsTimeStrip({
-  handleRef,
-  sinceUnixSecs,
-  untilUnixSecs,
-  historicalFilters,
-  firstPageEvents,
+  filters,
+  status,
+  preset,
+  sinceSecs,
+  untilSecs,
+  zoomed,
+  onZoom,
+  onRange,
 }: {
-  handleRef: React.Ref<LogsTimeStripHandle>;
-  sinceUnixSecs: number | undefined;
-  untilUnixSecs: number | undefined;
-  historicalFilters: ReturnType<typeof buildHistoricalFilters>;
-  firstPageEvents: readonly RequestEvent[] | undefined;
+  filters: Record<string, string | undefined>;
+  status: LogStatusFilter | undefined;
+  preset: LogsPreset | null;
+  sinceSecs: number | undefined;
+  untilSecs: number | undefined;
+  zoomed: ZoomedView | null;
+  onZoom: (next: ZoomedView | null) => void;
+  onRange: (next: RangeValue<LogsPreset>, view?: ZoomedView) => void;
 }) {
-  const navigate = useNavigate({ from: Route.fullPath });
-  // The initial strip domain comes from the first page we already fetched, so
-  // it costs no extra query and adapts to traffic density instead of assuming
-  // a fixed lookback. Global min/max is deliberately never queried.
-  const [view, setView] = useState<{ a: number; b: number } | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const follows = zoomed ? zoomed.follow : untilSecs == null;
   useEffect(() => {
-    if (view != null || firstPageEvents == null) return;
-    const now = Date.now();
-    // A URL that pins the right edge is asking about a past window, so the
-    // domain brackets that window instead of stretching to now.
-    const fixedEnd = untilUnixSecs == null ? null : untilUnixSecs * 1000;
-    if (firstPageEvents.length === 0) {
-      const end = fixedEnd ?? now;
-      setView({ a: end - 3_600_000, b: end });
-      setFollowRight(fixedEnd == null);
-      return;
-    }
-    let oldest = Number.POSITIVE_INFINITY;
-    let newest = 0;
-    for (const event of firstPageEvents) {
-      const at = eventTime(event);
-      if (at == null) continue;
-      const ts = at.getTime();
-      if (ts < oldest) oldest = ts;
-      if (ts > newest) newest = ts;
-    }
-    if (newest === 0) {
-      const end = fixedEnd ?? now;
-      setView({ a: end - 3_600_000, b: end });
-      setFollowRight(fixedEnd == null);
-      return;
-    }
-    if (fixedEnd != null) {
-      // The URL bounds are authoritative: on a dense range the first page only
-      // reaches back 200 events, which would start the domain after the
-      // selection begins and push the highlight off the left edge.
-      const start = sinceUnixSecs == null ? oldest : sinceUnixSecs * 1000;
-      const pad = Math.max(60_000, (fixedEnd - start) * 0.15);
-      setView({ a: start - pad, b: Math.min(now, fixedEnd + pad) });
-      setFollowRight(false);
-      return;
-    }
-    // Otherwise the right edge is now, not the newest row: an idle proxy would
-    // open on a domain that ends in the past and never shows arriving traffic.
-    setView({ a: Math.min(oldest, now - 60_000), b: now });
-    setFollowRight(true);
-  }, [firstPageEvents, view, sinceUnixSecs, untilUnixSecs]);
+    if (!follows) return;
+    setNowMs(Date.now());
+    const timer = setInterval(() => setNowMs(Date.now()), STRIP_TICK_MS);
+    return () => clearInterval(timer);
+  }, [follows]);
 
-  const histogramBucketMs = chooseBucketMs(
-    view == null ? 3_600_000 : view.b - view.a,
+  let view: TimeSpan;
+  if (zoomed) {
+    const width = zoomed.view.b - zoomed.view.a;
+    view = zoomed.follow ? { a: nowMs - width, b: nowMs } : zoomed.view;
+  } else if (preset === 'all') {
+    view = { a: nowMs - ALL_TIME_VIEW_MS, b: nowMs };
+  } else if (preset) {
+    view = { a: nowMs - TIME_PRESET_SECONDS[preset] * 1000, b: nowMs };
+  } else {
+    // A custom range sits inside a little context on both sides.
+    const end = untilSecs == null ? nowMs : untilSecs * 1000;
+    const start = sinceSecs == null ? end - ALL_TIME_VIEW_MS : sinceSecs * 1000;
+    const pad = Math.max(60_000, (end - start) * 0.15);
+    view = { a: start - pad, b: Math.min(nowMs, end + pad) };
+  }
+
+  const span = view.b - view.a;
+  const bucketMs =
+    BUCKET_LADDER_MS.find((ms) => span / ms <= MAX_BARS) ??
+    BUCKET_LADDER_MS[BUCKET_LADDER_MS.length - 1];
+  // Snapping to bucket boundaries keeps bucket identities (and the query key)
+  // stable, so the last bar grows instead of every bar shifting sideways.
+  let fromSecs = (Math.floor(view.a / bucketMs) * bucketMs) / 1000;
+  const toSecs = (Math.ceil(view.b / bucketMs) * bucketMs) / 1000 - 1;
+  // Snapping widens the window, so a view at the cap can spill one bucket past
+  // it and the server would reject the range. Give up the oldest buckets.
+  const overflow =
+    bucketCountFor(fromSecs, toSecs, bucketMs) - MAX_HISTOGRAM_BUCKETS;
+  if (overflow > 0) fromSecs += (overflow * bucketMs) / 1000;
+  const range = useMemo<EventsHistogramRange>(
+    () => ({ sinceSecs: fromSecs, untilSecs: toSecs, bucketMs }),
+    [bucketMs, fromSecs, toSecs],
   );
 
-  // Whether the domain follows now. Held explicitly rather than inferred from
-  // the current gap: a throttled background tab can leave an arbitrarily large
-  // gap, and inferring "the user panned away" from that would freeze the strip
-  // permanently with no way back.
-  const [followRight, setFollowRight] = useState(true);
-  useEffect(() => {
-    if (!followRight) return;
-    const timer = setInterval(() => {
-      setView((current) => {
-        if (current == null) return current;
-        const nowMs = Date.now();
-        const behind = nowMs - current.b;
-        if (behind <= 0) return current;
-        return { a: current.a + behind, b: nowMs };
-      });
-    }, 1_000);
-    return () => clearInterval(timer);
-  }, [followRight]);
-  // Snapping the queried domain to bucket boundaries keeps bucket identities
-  // (and the query key) stable across polls, so live tail grows the trailing
-  // bar instead of shifting all 240 buckets sideways.
-  const histogramRange = useMemo(() => {
-    if (view == null) return null;
-    const sinceMs = Math.floor(view.a / histogramBucketMs) * histogramBucketMs;
-    const untilMs = Math.ceil(view.b / histogramBucketMs) * histogramBucketMs;
-    let sinceSecs = Math.floor(sinceMs / 1000);
-    const untilSecs = Math.floor(untilMs / 1000);
-    // Snapping widens the window, so a domain sized right at the cap can spill
-    // one bucket past it and the server would reject the range. Give up the
-    // oldest buckets rather than the request.
-    const overflow =
-      bucketCountFor(sinceSecs, untilSecs, histogramBucketMs) -
-      MAX_HISTOGRAM_BUCKETS;
-    if (overflow > 0) {
-      sinceSecs += (overflow * histogramBucketMs) / 1000;
-    }
-    return { sinceSecs, untilSecs, bucketMs: histogramBucketMs };
-  }, [view, histogramBucketMs]);
-  // The histogram spans the whole view, bounded by `histogramRange`; the
-  // request overwrites the selection's since/until with it. Keeping them in the
-  // query key would make every committed drag a new, empty query, blanking the
-  // bars behind the fresh selection until the refetch lands.
-  const {
-    since_unix_secs: _selectionSince,
-    until_unix_secs: _selectionUntil,
-    ...histogramFilters
-  } = historicalFilters;
-  const histogram = useEventsHistogram(histogramFilters, histogramRange, {
-    poll: followRight,
-  });
-
-  const selection = useMemo(() => {
-    if (sinceUnixSecs == null && untilUnixSecs == null) {
-      return null;
-    }
-    return {
-      a: (sinceUnixSecs ?? 0) * 1000,
-      b: (untilUnixSecs ?? Math.floor(Date.now() / 1000)) * 1000,
-    };
-  }, [sinceUnixSecs, untilUnixSecs]);
-
-  // The strip is free to pan and zoom, but a domain reaching past now would
-  // render dead space and put "the right edge of the strip" somewhere other
-  // than now, which is what makes a pinned-to-now selection recognisable.
-  // Clamp both the end and the span once, here.
-  const changeView = (next: { a: number; b: number }) => {
-    const nowMs = Date.now();
-    // Beyond this the coarsest bucket on the ladder still needs more than
-    // MAX_HISTOGRAM_BUCKETS buckets and the server rejects the range, so a
-    // wheel-out would land the strip in a permanent failure state.
-    const maxSpan =
-      MAX_HISTOGRAM_BUCKETS * BUCKET_LADDER_MS[BUCKET_LADDER_MS.length - 1];
-    const span = Math.min(next.b - next.a, maxSpan);
-    const end = Math.min(next.b, nowMs);
-    const clamped = { a: Math.max(0, end - span), b: end };
-    setFollowRight(nowMs - clamped.b <= Math.max(histogramBucketMs, 5_000));
-    setView(clamped);
+  // The strip spans the whole view, so the list's own bounds stay out of its
+  // query: a committed drag would otherwise blank the bars until a refetch.
+  const base = {
+    ...filters,
+    since_unix_secs: undefined,
+    until_unix_secs: undefined,
   };
+  const options = { poll: follows };
+  // The status classes exclude each other. "errors" also holds responses that
+  // failed after a 2xx, which is what remains once 4xx and 5xx are taken out.
+  const split = status == null || status === 'errors';
+  const total = useEventsHistogram(base, range, options);
+  const client = useEventsHistogram(
+    { ...base, status_class: '4xx' },
+    split ? range : null,
+    options,
+  );
+  const server = useEventsHistogram(
+    { ...base, status_class: '5xx' },
+    split ? range : null,
+    options,
+  );
+  const errors = useEventsHistogram(
+    { ...base, status_class: 'errors' },
+    status == null ? range : null,
+    options,
+  );
 
-  const commitSelection = (sel: { a: number; b: number } | null) => {
-    const nowSecs = Math.floor(Date.now() / 1000);
-    const since =
-      sel == null ? undefined : Math.max(0, Math.floor(sel.a / 1000));
-    // A right edge inside the trailing bucket means "still pinned to now", so
-    // the bound is dropped rather than frozen. It is never written ahead of now.
-    const untilRaw =
-      sel == null ? undefined : Math.min(nowSecs, Math.ceil(sel.b / 1000));
-    const until =
-      untilRaw == null || untilRaw >= nowSecs - histogramBucketMs / 1000
-        ? undefined
-        : untilRaw;
-    if (since === sinceUnixSecs && until === untilUnixSecs) {
-      return;
-    }
-    navigate({
-      resetScroll: false,
-      search: (prev) => ({
-        ...prev,
-        since_unix_secs: since,
-        until_unix_secs: until,
-      }),
+  const splitFailed =
+    split && (client.isError || server.isError || errors.isError);
+  const buckets = useMemo<StripBucket[]>(() => {
+    const countsByStart = (data: typeof client.data) =>
+      new Map(
+        data?.buckets.map((bucket) => [
+          bucket.bucket_start_unix_secs,
+          bucket.total_count,
+        ]),
+      );
+    const clientCounts = countsByStart(client.data);
+    const serverCounts = countsByStart(server.data);
+    const errorCounts = countsByStart(errors.data);
+    return (total.data?.buckets ?? []).map((bucket) => {
+      const at = bucket.bucket_start_unix_secs;
+      const count = bucket.total_count;
+      const bar = { startMs: at * 1000, total: count };
+      if (status === '4xx')
+        return { ...bar, client: count, server: 0, stream: 0 };
+      if (status === '5xx')
+        return { ...bar, client: 0, server: count, stream: 0 };
+      if (!split || splitFailed) {
+        // The server's own error count: 5xx and streams that broke.
+        return status == null
+          ? { ...bar, client: 0, server: bucket.error_count, stream: 0 }
+          : { ...bar, client: 0, server: 0, stream: bucket.error_count };
+      }
+      const clientCount = clientCounts.get(at) ?? 0;
+      const serverCount = serverCounts.get(at) ?? 0;
+      const failed = status === 'errors' ? count : (errorCounts.get(at) ?? 0);
+      return {
+        ...bar,
+        client: clientCount,
+        server: serverCount,
+        stream: Math.max(0, failed - clientCount - serverCount),
+      };
     });
-  };
+  }, [
+    client.data,
+    errors.data,
+    server.data,
+    split,
+    splitFailed,
+    status,
+    total.data,
+  ]);
 
-  const focusAround = (tsMs: number, radiusSecs: number) => {
-    const nowMs = Date.now();
-    const nowSecs = Math.floor(nowMs / 1000);
-    const centerSecs = Math.floor(tsMs / 1000);
-    const viewEnd = Math.min(nowMs, (centerSecs + radiusSecs * 3) * 1000);
-    setFollowRight(nowMs - viewEnd <= Math.max(histogramBucketMs, 5_000));
-    setView({ a: (centerSecs - radiusSecs * 3) * 1000, b: viewEnd });
-    // Anchoring a fresh row would otherwise write a future upper bound and
-    // freeze tailing on a window that has not happened yet.
-    const untilRaw = centerSecs + radiusSecs;
-    navigate({
-      resetScroll: false,
-      search: (prev) => ({
-        ...prev,
-        since_unix_secs: centerSecs - radiusSecs,
-        until_unix_secs:
-          untilRaw >= nowSecs - histogramBucketMs / 1000 ? undefined : untilRaw,
-      }),
-    });
-  };
-
-  const applyPreset = (widthSecs: number | null) => {
-    if (widthSecs == null) {
-      navigate({
-        resetScroll: false,
-        search: (prev) => ({
-          ...prev,
-          since_unix_secs: undefined,
-          until_unix_secs: undefined,
-        }),
-      });
-      return;
-    }
-    const nowMs = Date.now();
-    const since = Math.floor(nowMs / 1000) - widthSecs;
-    // Frame the whole preset with a little lead-in so its left edge shows.
-    changeView({ a: (since - Math.max(60, widthSecs * 0.1)) * 1000, b: nowMs });
-    navigate({
-      resetScroll: false,
-      search: (prev) => ({
-        ...prev,
-        since_unix_secs: since,
-        until_unix_secs: undefined,
-      }),
-    });
-  };
-
-  useImperativeHandle(handleRef, () => ({ focusAround, applyPreset }));
+  const selection =
+    preset == null
+      ? {
+          a: (sinceSecs ?? 0) * 1000,
+          b: untilSecs == null ? nowMs : untilSecs * 1000,
+        }
+      : null;
 
   return (
     <TimeRangeStrip
-      buckets={histogram.data?.buckets ?? []}
-      bucketMs={histogramBucketMs}
-      view={view ?? { a: Date.now() - 3_600_000, b: Date.now() }}
+      buckets={buckets}
+      bucketMs={bucketMs}
+      view={view}
       selection={selection}
-      loading={histogram.data === undefined && histogram.isPending}
-      failed={histogram.isError}
-      onViewChange={changeView}
-      onSelectionCommit={commitSelection}
+      loading={total.data === undefined && total.isPending}
+      failed={total.isError && total.data === undefined}
+      coverageNote={splitFailed ? '4xx responses not counted' : null}
+      onViewChange={(next) => {
+        const now = Date.now();
+        // The coarsest bucket still needs a bounded number of bars.
+        const width = Math.min(
+          next.b - next.a,
+          MAX_HISTOGRAM_BUCKETS * BUCKET_LADDER_MS[BUCKET_LADDER_MS.length - 1],
+        );
+        const end = Math.min(next.b, now);
+        onZoom({
+          view: { a: Math.max(0, end - width), b: end },
+          follow: now - end <= Math.max(bucketMs, 5_000),
+        });
+      }}
+      onSelectionCommit={(next) => {
+        const shown = { view, follow: follows };
+        if (next == null) {
+          onRange(DEFAULT_PRESET);
+          return;
+        }
+        const nowSecs = Math.floor(Date.now() / 1000);
+        const end = Math.min(nowSecs, Math.ceil(next.b / 1000));
+        onRange(
+          {
+            since: Math.max(1, Math.floor(next.a / 1000)),
+            // An edge inside the last bar means "until now", so it is dropped
+            // rather than frozen.
+            until: end >= nowSecs - bucketMs / 1000 ? undefined : end,
+          },
+          shown,
+        );
+      }}
+      onFit={zoomed && preset !== null ? () => onZoom(null) : undefined}
+      onRetry={() => void total.refetch()}
     />
   );
 }

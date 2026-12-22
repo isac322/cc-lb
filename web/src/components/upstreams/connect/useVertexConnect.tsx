@@ -18,9 +18,17 @@ import {
   useUpdateUpstream,
 } from '../../../lib/queries';
 import { FileInput } from '../../ui/NativeControls';
-import { Button, cx, Field, INPUT_CLASS } from '../../ui/primitives';
+import { Button, cx, Field, INPUT_CLASS, Notice } from '../../ui/primitives';
 import { isStaleRevision, STALE_EDITOR_MESSAGE } from '../staleRevision';
-import { ChoiceCard, StepHeading } from './parts';
+import {
+  AddedNote,
+  ChoiceList,
+  ChoiceRow,
+  NextNote,
+  StepHeading,
+  WizardFacts,
+  type WizardStep,
+} from './parts';
 
 type VertexConnectMode = 'express' | 'cloud_api_key' | 'credential';
 type VertexStep = 'mode' | 'input' | 'finish';
@@ -32,11 +40,13 @@ const CREDENTIAL_LABEL: Record<VertexCredentialType, string> = {
 };
 
 export interface VertexConnect {
-  rail: ReadonlyArray<{ title: string; hint: string }>;
+  rail: readonly WizardStep[];
   activeIndex: number;
   body: ReactNode;
   footer: ReactNode;
   busy: boolean;
+  /** Something was entered that closing would lose. */
+  dirty: boolean;
 }
 
 export function useVertexConnect({
@@ -120,19 +130,19 @@ export function useVertexConnect({
       : isCredential
         ? 'Save credential'
         : 'Save key';
-  const rail = revertingFromWif
-    ? [{ title: 'Google credential', hint: 'Upload JSON & switch' }]
+  const rail: readonly WizardStep[] = revertingFromWif
+    ? [{ title: 'Google credential' }]
     : [
-        { title: 'Google Cloud', hint: 'Choose a connection' },
-        opened && canEditTarget
-          ? { title: 'Connection', hint: 'Project and location' }
-          : isCredential
-            ? { title: 'Credential', hint: 'Add access' }
-            : { title: 'API key', hint: 'Add access' },
+        { title: 'Type' },
         {
-          title: opened ? saveLabel : 'Name & save',
-          hint: 'Confirm the upstream',
+          title:
+            opened && canEditTarget
+              ? 'Connection'
+              : isCredential
+                ? 'Credential'
+                : 'Key',
         },
+        { title: opened ? 'Save' : 'Name' },
       ];
   const target = isExpress
     ? { express: true }
@@ -305,55 +315,48 @@ export function useVertexConnect({
   };
 
   const requestNotice = requestError ? (
-    <p role="alert" className="text-caption text-danger-text">
+    <Notice tone="danger" role="alert">
       {requestError}
-    </p>
+    </Notice>
   ) : null;
 
   let body: ReactNode;
   if (step === 'mode') {
     body = (
       <div className="flex flex-col gap-4">
-        <StepHeading
-          title="Connect Google Cloud"
-          subtitle="Use Vertex AI through the Gemini-compatible API."
-        />
-        <fieldset className="flex flex-col gap-2">
-          <legend className="sr-only">Google Cloud connection</legend>
-          <ChoiceCard
-            selected={mode === 'express'}
-            icon={<KeyRound className="w-4 h-4" />}
+        <StepHeading title="How should cc-lb sign in to Vertex AI?" />
+        <ChoiceList legend="Google Cloud connection">
+          <ChoiceRow
+            icon={<KeyRound className="size-4" strokeWidth={1.75} />}
             title="Express key"
-            description="Generate and count content only."
+            description="A key without a project. Generates and counts tokens only."
             onClick={() => {
               setMode('express');
               setFieldError(null);
               setStep('input');
             }}
           />
-          <ChoiceCard
-            selected={mode === 'cloud_api_key'}
-            icon={<KeyRound className="w-4 h-4" />}
+          <ChoiceRow
+            icon={<KeyRound className="size-4" strokeWidth={1.75} />}
             title="Cloud API key"
-            description="A project-bound key for generation, streaming, and token counting."
+            description="A key of one project. Generation, streaming and token counting."
             onClick={() => {
               setMode('cloud_api_key');
               setFieldError(null);
               setStep('input');
             }}
           />
-          <ChoiceCard
-            selected={isCredential}
-            icon={<UserRound className="w-4 h-4" />}
+          <ChoiceRow
+            icon={<UserRound className="size-4" strokeWidth={1.75} />}
             title="Credential file"
-            description="A Google credential for Vertex generation, caching, model discovery, and Live."
+            description="A Google JSON credential. Adds caching, the model list and Live."
             onClick={() => {
               setMode('credential');
               setFieldError(null);
               setStep('input');
             }}
           />
-        </fieldset>
+        </ChoiceList>
       </div>
     );
   } else if (step === 'finish') {
@@ -365,25 +368,33 @@ export function useVertexConnect({
               ? 'Review changes'
               : opened
                 ? saveLabel
-                : 'Name & save'
+                : 'Name the upstream'
           }
           subtitle={
             targetChanged
               ? hasSecret
-                ? 'cc-lb saves the target before installing the replacement.'
+                ? 'cc-lb saves the project and location first, then installs the new credential.'
                 : undefined
               : isCredential
                 ? 'cc-lb checks the credential before installing it.'
-                : 'Vertex preflight passed.'
+                : 'Vertex AI accepted the key.'
           }
         />
         {targetChanged ? (
-          <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 text-body-sm">
-            <dt className="text-text-muted">Project ID</dt>
-            <dd className="wrap-anywhere font-mono text-data">{projectId}</dd>
-            <dt className="text-text-muted">Location</dt>
-            <dd className="wrap-anywhere font-mono text-data">{region}</dd>
-          </dl>
+          <WizardFacts
+            items={[
+              {
+                label: 'Project ID',
+                value: projectId,
+                note: projectChanged ? 'changed' : undefined,
+              },
+              {
+                label: 'Location',
+                value: region,
+                note: locationChanged ? 'changed' : undefined,
+              },
+            ]}
+          />
         ) : null}
         {!opened ? (
           <Field label="Upstream name">
@@ -403,6 +414,16 @@ export function useVertexConnect({
               : `Upstream created. Retry installing its ${isCredential ? 'credential' : 'key'} here or from the upstream page.`}
           </p>
         ) : null}
+        {opened ? (
+          hasSecret ? (
+            <NextNote title="After you save">
+              Requests use the new {isCredential ? 'credential' : 'key'}, and
+              cc-lb deletes the old one.
+            </NextNote>
+          ) : null
+        ) : (
+          <AddedNote />
+        )}
         {requestNotice}
       </div>
     );
@@ -476,7 +497,7 @@ export function useVertexConnect({
               />
             </SdkField>
             {credential ? (
-              <p className="mt-1 text-caption text-text-muted">
+              <p className="mt-1 text-body-sm text-text">
                 Credential loaded: {CREDENTIAL_LABEL[credential.type]}
               </p>
             ) : null}
@@ -520,26 +541,20 @@ export function useVertexConnect({
           </Field>
         )}
         {revertingFromWif ? (
-          <div className="well p-3">
-            <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 text-body-sm">
-              {opened?.wif_config?.identity_id ? (
-                <>
-                  <dt className="text-text-muted">Current WIF</dt>
-                  <dd className="break-all font-mono text-data text-text">
-                    {opened.wif_config.identity_id}
-                  </dd>
-                </>
-              ) : null}
-              <dt className="text-text-muted">Project ID</dt>
-              <dd className="break-all font-mono text-data text-text">
-                {projectId || '—'}
-              </dd>
-              <dt className="text-text-muted">Location</dt>
-              <dd className="break-all font-mono text-data text-text">
-                {region}
-              </dd>
-            </dl>
-          </div>
+          <WizardFacts
+            items={[
+              ...(opened?.wif_config?.identity_id
+                ? [
+                    {
+                      label: 'Current identity',
+                      value: opened.wif_config.identity_id,
+                    },
+                  ]
+                : []),
+              { label: 'Project ID', value: projectId || 'Not set' },
+              { label: 'Location', value: region },
+            ]}
+          />
         ) : !isExpress ? (
           <>
             <Field label="Project ID">
@@ -550,7 +565,10 @@ export function useVertexConnect({
                 onChange={(event) => setProject(event.target.value)}
               />
             </Field>
-            <Field label="Location" hint="Defaults to global.">
+            <Field
+              label="Location"
+              hint="Leave as global unless your project needs a region."
+            >
               <Input
                 className={INPUT_CLASS}
                 value={canEditTarget ? location : region}
@@ -630,5 +648,9 @@ export function useVertexConnect({
       </>
     ),
     busy,
+    dirty:
+      parsedKey !== '' ||
+      credential !== null ||
+      (opened ? targetChanged : project.trim() !== '' || name.trim() !== ''),
   };
 }

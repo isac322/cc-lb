@@ -1,0 +1,285 @@
+import { memo, useEffect, useMemo, useState } from 'react';
+import { formatAbsolute, useLocale, useTimezone } from '../../lib/locale';
+import { ValueRow } from '../kit/ValueRow';
+import { Select } from '../ui/Select';
+import { PlaceHeading } from './PlaceHeading';
+
+const ALL_BCP47_LOCALES = [
+  'af-ZA',
+  'am-ET',
+  'ar-AE',
+  'ar-BH',
+  'ar-DZ',
+  'ar-EG',
+  'ar-IQ',
+  'ar-JO',
+  'ar-KW',
+  'ar-LB',
+  'ar-LY',
+  'ar-MA',
+  'ar-OM',
+  'ar-QA',
+  'ar-SA',
+  'ar-SY',
+  'ar-TN',
+  'ar-YE',
+  'as-IN',
+  'az-Latn-AZ',
+  'be-BY',
+  'bg-BG',
+  'bn-BD',
+  'bn-IN',
+  'bs-BA',
+  'ca-ES',
+  'cs-CZ',
+  'cy-GB',
+  'da-DK',
+  'de-AT',
+  'de-CH',
+  'de-DE',
+  'de-LI',
+  'de-LU',
+  'el-CY',
+  'el-GR',
+  'en-AU',
+  'en-CA',
+  'en-GB',
+  'en-IE',
+  'en-IN',
+  'en-NZ',
+  'en-PH',
+  'en-SG',
+  'en-US',
+  'en-ZA',
+  'es-AR',
+  'es-BO',
+  'es-CL',
+  'es-CO',
+  'es-CR',
+  'es-DO',
+  'es-EC',
+  'es-ES',
+  'es-GT',
+  'es-HN',
+  'es-MX',
+  'es-NI',
+  'es-PA',
+  'es-PE',
+  'es-PR',
+  'es-PY',
+  'es-SV',
+  'es-US',
+  'es-UY',
+  'es-VE',
+  'et-EE',
+  'eu-ES',
+  'fa-IR',
+  'fi-FI',
+  'fil-PH',
+  'fr-BE',
+  'fr-CA',
+  'fr-CH',
+  'fr-FR',
+  'fr-LU',
+  'fr-MC',
+  'ga-IE',
+  'gl-ES',
+  'gu-IN',
+  'he-IL',
+  'hi-IN',
+  'hr-BA',
+  'hr-HR',
+  'hu-HU',
+  'hy-AM',
+  'id-ID',
+  'is-IS',
+  'it-CH',
+  'it-IT',
+  'ja-JP',
+  'ka-GE',
+  'kk-KZ',
+  'km-KH',
+  'kn-IN',
+  'ko-KR',
+  'lo-LA',
+  'lt-LT',
+  'lv-LV',
+  'mk-MK',
+  'ml-IN',
+  'mn-MN',
+  'mr-IN',
+  'ms-BN',
+  'ms-MY',
+  'mt-MT',
+  'nb-NO',
+  'ne-NP',
+  'nl-BE',
+  'nl-NL',
+  'nn-NO',
+  'or-IN',
+  'pa-IN',
+  'pl-PL',
+  'ps-AF',
+  'pt-BR',
+  'pt-PT',
+  'ro-MD',
+  'ro-RO',
+  'ru-RU',
+  'si-LK',
+  'sk-SK',
+  'sl-SI',
+  'sq-AL',
+  'sr-Cyrl-RS',
+  'sr-Latn-RS',
+  'sv-FI',
+  'sv-SE',
+  'sw-KE',
+  'sw-TZ',
+  'ta-IN',
+  'ta-LK',
+  'te-IN',
+  'th-TH',
+  'tr-TR',
+  'uk-UA',
+  'ur-IN',
+  'ur-PK',
+  'uz-Latn-UZ',
+  'vi-VN',
+  'zh-CN',
+  'zh-HK',
+  'zh-MO',
+  'zh-SG',
+  'zh-TW',
+  'zu-ZA',
+];
+
+function getAvailableLocales(
+  displayLocale: string,
+): { tag: string; label: string }[] {
+  try {
+    const supported = Intl.DateTimeFormat.supportedLocalesOf(ALL_BCP47_LOCALES);
+    const dn = new Intl.DisplayNames([displayLocale], { type: 'language' });
+    const regionDn = new Intl.DisplayNames([displayLocale], { type: 'region' });
+    const items = supported.map((tag) => {
+      try {
+        const loc = new Intl.Locale(tag);
+        const lang = dn.of(loc.language) ?? loc.language;
+        const region = loc.region
+          ? (regionDn.of(loc.region) ?? loc.region)
+          : '';
+        const label = region
+          ? `${lang} (${region}), ${tag}`
+          : `${lang}, ${tag}`;
+        return { tag, label };
+      } catch {
+        return { tag, label: tag };
+      }
+    });
+    items.sort((a, b) => a.label.localeCompare(b.label, displayLocale));
+    return items;
+  } catch {
+    return ALL_BCP47_LOCALES.map((tag) => ({ tag, label: tag }));
+  }
+}
+
+/** Used when the runtime cannot enumerate IANA zones. */
+const FALLBACK_TIMEZONES = [
+  'UTC',
+  'Asia/Seoul',
+  'Asia/Tokyo',
+  'Asia/Shanghai',
+  'Europe/London',
+  'Europe/Berlin',
+  'America/New_York',
+  'America/Los_Angeles',
+];
+
+/** Owns the 1 Hz tick so only this line renders each second. */
+const LivePreviewClock = memo(function LivePreviewClock({
+  locale,
+  timezone,
+}: {
+  locale: string;
+  timezone: string;
+}) {
+  const [now, setNow] = useState(() => new Date());
+  useEffect(() => {
+    const id = setInterval(() => setNow(new Date()), 1000);
+    return () => clearInterval(id);
+  }, []);
+  return (
+    <span className="tabular-nums">
+      {formatAbsolute(now, locale, timezone)}
+    </span>
+  );
+});
+
+export function DisplaySettings() {
+  const { locale, effective, setLocale } = useLocale();
+  const { timezone, effective: effectiveTz, setTimezone } = useTimezone();
+  const locales = useMemo(
+    () => [
+      { value: 'auto', label: 'Same as the browser' },
+      ...getAvailableLocales(effective).map((entry) => ({
+        value: entry.tag,
+        label: entry.label,
+      })),
+    ],
+    [effective],
+  );
+  const timezones = useMemo(
+    () => [
+      { value: 'auto', label: 'Same as the browser' },
+      ...(Intl.supportedValuesOf
+        ? Intl.supportedValuesOf('timeZone')
+        : FALLBACK_TIMEZONES
+      ).map((zone) => ({ value: zone, label: zone })),
+    ],
+    [],
+  );
+  return (
+    <>
+      <PlaceHeading
+        title="Display"
+        description="Applies at once, in this browser only."
+      />
+      <div className="border-t border-subtle">
+        <ValueRow
+          label="Language and region"
+          value={effective}
+          help="How dates and numbers are written. The console itself stays in English."
+          editLabel="Edit language and region"
+          editor={
+            <Select
+              className="w-full max-w-md"
+              aria-label="Language and region"
+              value={locale}
+              onChange={setLocale}
+              options={locales}
+            />
+          }
+        />
+        <ValueRow
+          label="Time zone"
+          value={effectiveTz}
+          help="Used for every absolute time in the console."
+          editLabel="Edit time zone"
+          editor={
+            <Select
+              className="w-full max-w-md"
+              aria-label="Time zone"
+              value={timezone}
+              onChange={setTimezone}
+              options={timezones}
+            />
+          }
+        />
+        <ValueRow
+          label="Example"
+          value={<LivePreviewClock locale={effective} timezone={effectiveTz} />}
+          editLabel="Edit example"
+        />
+      </div>
+    </>
+  );
+}

@@ -58,7 +58,6 @@ function UndoToast({
   };
 
   return (
-    // biome-ignore lint/a11y/noStaticElementInteractions: hover and focus only pause the timer.
     <div
       className="flex w-[min(22.5rem,calc(100vw-2rem))] items-center gap-1 py-2 pr-2 pl-4 text-body text-text"
       onPointerEnter={() => setHovered(true)}

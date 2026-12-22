@@ -33,7 +33,7 @@ export function LogsPagination({
       aria-label="Log pagination"
       aria-busy={loading || showNextPending}
       // Phones get 40px buttons (Button's touch height), so the bar grows too.
-      className="h-12 max-md:h-14 shrink-0 flex items-center justify-between gap-4 px-4 border-t border-row"
+      className="h-12 max-md:h-14 shrink-0 flex items-center justify-between gap-4"
     >
       <div
         aria-live="polite"
@@ -45,24 +45,24 @@ export function LogsPagination({
           </div>
         ) : (
           <span>
-            Showing {startRow}–{endRow} of {totalLabel}
+            {totalRows === 0
+              ? 'No requests'
+              : `Showing ${startRow} to ${endRow} of ${totalLabel}`}
           </span>
         )}
       </div>
       <div className="flex items-center gap-2">
         <Button
           variant="secondary"
-          size="sm"
           onClick={onPrev}
           disabled={loading || page <= 0}
           aria-label="Previous page"
           iconLeft={<ChevronLeft />}
         >
-          Prev
+          Previous
         </Button>
         <Button
           variant="secondary"
-          size="sm"
           onClick={onNext}
           disabled={
             loading || showNextPending || (page >= pageCount - 1 && !hasMore)

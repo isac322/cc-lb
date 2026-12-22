@@ -65,6 +65,7 @@ const ActorSchema = z.object({
   email: z.string().nullable(),
   display_name: z.string().nullable(),
   disabled_at_unix_secs: counter.nullable(),
+  first_seen_at_unix_secs: counter.optional(),
   etag: counter,
 });
 const ActorsSchema = z.object({
@@ -232,7 +233,7 @@ export type DefaultRoleRisk = {
 };
 
 export function analyzeDefaultRoleRisk(
-  role: RbacRole,
+  role: Pick<RbacRole, 'permissions'>,
   starred: ReadonlySet<string>,
 ): DefaultRoleRisk {
   const accessManagement: string[] = [];

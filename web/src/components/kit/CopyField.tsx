@@ -33,7 +33,6 @@ export function CopyField({
       >
         {label}
       </div>
-      {/* biome-ignore lint/a11y/useSemanticElements: groups a value with its button, not form controls. */}
       <div
         role="group"
         aria-labelledby={id}
@@ -109,7 +108,6 @@ export function CodeBlock({
       <section
         id={bodyId}
         aria-labelledby={labelId}
-        // biome-ignore lint/a11y/noNoninteractiveTabindex: a scroll area must be reachable by keyboard.
         tabIndex={0}
         className="overflow-auto rounded-md px-4 pb-4 focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2"
         style={{

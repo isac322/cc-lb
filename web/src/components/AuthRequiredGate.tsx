@@ -387,11 +387,7 @@ export function AuthRequiredGate({ children }: { children: ReactNode }) {
           : 'Paste the admin token set when cc-lb was deployed.'
       }
     >
-      <form
-        className="flex flex-col gap-5"
-        noValidate
-        onSubmit={handleSubmit}
-      >
+      <form className="flex flex-col gap-5" noValidate onSubmit={handleSubmit}>
         <Field
           className="flex flex-col gap-1.5"
           invalid={tokenError ? true : undefined}

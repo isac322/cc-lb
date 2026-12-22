@@ -68,8 +68,7 @@ const RECENT_SHORT = {
   bucketSecs: 300,
 } as const;
 const RECENT_WEEKLY = {
-  windows:
-    '7d,7d_fable,7d_sonnet,7d_opus,gemini_7d,third_party_7d,xai_weekly',
+  windows: '7d,7d_fable,7d_sonnet,7d_opus,gemini_7d,third_party_7d,xai_weekly',
   source: 'merged',
   rangeSecs: 20 * 3_600,
   bucketSecs: 1_800,
@@ -83,7 +82,9 @@ function useBillingStops(upstreams: readonly Upstream[] | undefined) {
   const allowed = useOrdinaryPermission()('usage:read');
   return useQueries({
     queries: (upstreams ?? [])
-      .filter((upstream) => upstream.enabled && !isOAuthUpstreamKind(upstream.kind))
+      .filter(
+        (upstream) => upstream.enabled && !isOAuthUpstreamKind(upstream.kind),
+      )
       .map((upstream) => ({
         queryKey: qk.upstreamKeyUsage(
           upstream.id,
@@ -112,7 +113,9 @@ function useBillingStops(upstreams: readonly Upstream[] | undefined) {
   });
 }
 
-type BillingStop = NonNullable<UpstreamKeyUsageResponse['month']>['billing_stop'];
+type BillingStop = NonNullable<
+  UpstreamKeyUsageResponse['month']
+>['billing_stop'];
 
 function combineBillingStops(
   results: { data: { id: string; stop: BillingStop } | undefined }[],

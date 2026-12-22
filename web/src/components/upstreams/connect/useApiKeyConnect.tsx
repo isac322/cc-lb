@@ -40,15 +40,7 @@ import {
   useInstallUpstreamApiKey,
   usePreflightApiKey,
 } from '../../../lib/queries';
-import { DetailFact, DetailFacts } from '../../ui/DetailPane';
-import {
-  Button,
-  cx,
-  Field,
-  INPUT_CLASS,
-  Notice,
-  StatusBadge,
-} from '../../ui/primitives';
+import { Button, cx, Field, INPUT_CLASS, Notice } from '../../ui/primitives';
 import { Select } from '../../ui/Select';
 import { isStaleRevision, STALE_EDITOR_MESSAGE } from '../staleRevision';
 import {
@@ -60,13 +52,17 @@ import {
 } from './apiKeyCopy';
 import { parseApiKeyPaste } from './parseApiKeyPaste';
 import {
+  AddedNote,
   ANCHOR_CLASS,
   ConsoleLink,
   CustomEndpointDisclosure,
   KindOption,
+  NextNote,
   QUIET_LINK_CLASS,
   StepHeading,
   SuccessHeader,
+  WizardFacts,
+  type WizardStep,
   WorkspaceIdHelp,
 } from './parts';
 import { errorMessage } from './useOAuthConnectSession';
@@ -106,11 +102,11 @@ const GUIDE_PROBLEMS: readonly KeyProblem[] = [
   'key_invalid',
 ];
 
-const STEP_META: Record<ApiKeyStep, { title: string; hint: string }> = {
-  guide: { title: 'Create the key', hint: 'In Anthropic Console' },
-  key: { title: 'Key', hint: 'Paste and check' },
-  workspace: { title: 'Workspace', hint: 'Where requests bill' },
-  finish: { title: 'Name & save', hint: 'Confirm what it can do' },
+// The guide is a detour inside the Key step, not a step of its own.
+const STEP_META: Record<Exclude<ApiKeyStep, 'guide'>, WizardStep> = {
+  key: { title: 'Key' },
+  workspace: { title: 'Workspace' },
+  finish: { title: 'Name' },
 };
 
 function problemOf(res: PreflightResponse): KeyProblem | null {
@@ -149,11 +145,13 @@ function saveErrorMessage(error: unknown): string {
 }
 
 export interface ApiKeyConnect {
-  rail: ReadonlyArray<{ title: string; hint: string }>;
+  rail: readonly WizardStep[];
   activeIndex: number;
   body: ReactNode;
   footer: ReactNode;
   busy: boolean;
+  /** Something was typed that closing would lose. */
+  dirty: boolean;
 }
 
 export function useApiKeyConnect({
@@ -188,7 +186,6 @@ export function useApiKeyConnect({
   const kind = `${provider}_api_key` as const;
   const previousKind = useRef(kind);
   const [step, setStep] = useState<ApiKeyStep>('key');
-  const [guideVisited, setGuideVisited] = useState(false);
   const [guideTier, setGuideTier] = useState<GuideTier>('full');
   const [keyValue, setKeyValue] = useState('');
   const [baseUrl, setBaseUrl] = useState(
@@ -226,7 +223,6 @@ export function useApiKeyConnect({
     previousKind.current = kind;
     createdShell.current = null;
     setStep('key');
-    setGuideVisited(false);
     setKeyValue('');
     setBaseUrl(defaultEndpointFor(kind));
     setChecked(null);
@@ -262,7 +258,6 @@ export function useApiKeyConnect({
   const keyRejected =
     !requestError && problem !== null && GUIDE_PROBLEMS.includes(problem);
   const openGuide = () => {
-    setGuideVisited(true);
     setStep('guide');
   };
   const workspaceList =
@@ -289,8 +284,7 @@ export function useApiKeyConnect({
       ? currentWorkspace
       : '';
 
-  const steps: ApiKeyStep[] = [
-    ...(guideVisited ? (['guide'] as const) : []),
+  const steps: Exclude<ApiKeyStep, 'guide'>[] = [
     'key',
     ...(checked?.verdict === 'needs_workspace' ||
     final?.workspace.mode === 'selected'
@@ -581,7 +575,7 @@ export function useApiKeyConnect({
             setStep('key');
           }}
         >
-          I created it — continue
+          I have the key
         </Button>
       </>
     );
@@ -725,17 +719,17 @@ export function useApiKeyConnect({
   } else if (step === 'key') {
     const keyError =
       problem === 'key_admin'
-        ? "This is an Admin key — it manages the org and can't call models."
+        ? "This is an Admin key. It manages the organization and can't call models."
         : problem === 'key_enterprise_scoped'
-          ? "This is an Enterprise management key — it can't call models."
+          ? "This is an Enterprise management key. It can't call models."
           : problem === 'key_invalid'
             ? provider === 'anthropic'
               ? anthropicHost
-                ? "Anthropic rejected this key — check for a typo, or it's expired or deleted."
+                ? 'Anthropic rejected this key. Check for a typo, or whether it expired or was deleted.'
                 : 'Your endpoint rejected this key.'
-              : `${PROVIDER_LABELS[provider]} rejected this key — check the key or endpoint.`
+              : `${PROVIDER_LABELS[provider]} rejected this key. Check the key or the endpoint.`
             : problem === 'key_oat'
-              ? 'That is an OAuth token, not an API key — it expires and cc-lb cannot refresh it.'
+              ? 'That is a sign-in token, not an API key. It expires and cc-lb cannot renew it.'
               : (keyFieldError ??
                 (parsed.kind === 'invalid' ? parsed.reason : undefined));
     const onKeyPaste = (e: ClipboardEvent<HTMLInputElement>) => {
@@ -758,22 +752,11 @@ export function useApiKeyConnect({
               ? 'Paste the new key'
               : `Paste your ${PROVIDER_LABELS[provider]} key`
           }
-          subtitle={`cc-lb checks the ${PROVIDER_LABELS[provider]} key before anything is saved.`}
+          subtitle={`cc-lb checks it at ${baseUrl || defaultEndpoint} before anything is saved.`}
         />
-        <p className="text-body-sm text-text-muted">
-          Requests and checks use{' '}
-          <span className="font-mono text-data">
-            {baseUrl || defaultEndpoint}
-          </span>
-          .
-        </p>
         <Field
           label="API key"
-          hint={
-            provider === 'anthropic'
-              ? 'Starts with sk-ant-'
-              : 'Use the key issued by this provider.'
-          }
+          hint={provider === 'anthropic' ? 'Starts with sk-ant-' : undefined}
           error={keyError}
           required
         >
@@ -810,7 +793,7 @@ export function useApiKeyConnect({
           (keyRejected ? null : (
             <SdkButton
               type="button"
-              className={cx(QUIET_LINK_CLASS, '-mt-1')}
+              className={QUIET_LINK_CLASS}
               disabled={busy}
               onClick={openGuide}
             >
@@ -858,7 +841,7 @@ export function useApiKeyConnect({
     );
   } else if (step === 'workspace') {
     const notFound = workspaceNotFound
-      ? `This key can't see workspace ${workspaceId.trim()} — check the id, or the key's account lacks access.`
+      ? `This key can't see workspace ${workspaceId.trim()}. Check the ID, or whether the key's account has access.`
       : undefined;
     body = (
       <div className="flex flex-col gap-3">
@@ -866,8 +849,8 @@ export function useApiKeyConnect({
           title="Pick a workspace"
           subtitle={
             workspaceList
-              ? 'This key can act in several workspaces — choose the one it bills.'
-              : 'This key can act in several workspaces — paste the one it bills.'
+              ? 'This key works in several workspaces. Choose the one requests are billed to.'
+              : 'This key works in several workspaces. Paste the ID of the one requests are billed to.'
           }
         />
         {workspaceList ? (
@@ -894,7 +877,7 @@ export function useApiKeyConnect({
               }}
             />
             <span className="text-caption text-text-faint">
-              You can change this later in Access.
+              You can change this later in Setup.
             </span>
           </div>
         ) : (
@@ -935,9 +918,9 @@ export function useApiKeyConnect({
           // The key itself failed since the Key step: say so, then the fix.
           <Notice tone="danger" role="alert">
             {anthropicHost
-              ? "Anthropic rejected this key — check for a typo, or it's expired or deleted."
+              ? 'Anthropic rejected this key. Check for a typo, or whether it expired or was deleted.'
               : 'Your endpoint rejected this key.'}{' '}
-            Back → paste a fresh key.
+            Go back and paste a new key.
           </Notice>
         ) : null}
         <KeyProblemNotice
@@ -973,14 +956,13 @@ export function useApiKeyConnect({
 
   return {
     rail: steps.map((s) =>
-      s === 'finish' && isReplace
-        ? { title: 'Save', hint: 'Confirm what it can do' }
-        : STEP_META[s],
+      s === 'finish' && isReplace ? { title: 'Save' } : STEP_META[s],
     ),
-    activeIndex: Math.max(0, steps.indexOf(step)),
+    activeIndex: Math.max(0, steps.indexOf(step === 'guide' ? 'key' : step)),
     body,
     footer,
     busy,
+    dirty: keyValue.trim() !== '',
   };
 }
 
@@ -1045,44 +1027,39 @@ function KeyProblemNotice({
     case 'key_admin':
       return (
         <Notice role="alert">
-          Use a standard API key → get inference.
+          Use a standard API key instead.
           {guideAction}
         </Notice>
       );
     case 'key_enterprise_scoped':
       return (
         <Notice role="alert">
-          Use a Console API key → paste it here.
+          Use an API key from Console instead.
           {guideAction}
         </Notice>
       );
     case 'key_invalid':
       return provider === 'anthropic' ? (
         customEndpoint ? (
-          <Notice role="alert">Check the key and Base URL → Check key.</Notice>
+          <Notice role="alert">
+            Check the key and the base URL, then check the key again.
+          </Notice>
         ) : (
           <Notice role="alert">
             Paste it again or create a fresh key.
             {guideAction}
           </Notice>
         )
-      ) : (
-        <Notice role="alert">
-          {PROVIDER_LABELS[provider]} rejected this key. Check the key or
-          endpoint, then try again.
-          {detail ? (
-            <span className="mt-0.5 block text-caption text-text-faint">
-              {detail}
-            </span>
-          ) : null}
-        </Notice>
-      );
+      ) : detail ? (
+        // The field already says the key was rejected; this is the reply.
+        <Notice role="alert">{detail}</Notice>
+      ) : null;
     case 'key_oat':
       return (
         <Notice role="alert">
-          Sign in with Claude → get a managed session.
-          <span className="mt-0.5 block text-caption text-text-faint">
-            Workload identity federation tokens won't work either.
+          Sign in with Claude instead, so cc-lb can renew it.
+          <span className="mt-0.5 block text-body-sm text-text-faint">
+            Workload identity tokens do not work here either.
           </span>
         </Notice>
       );
@@ -1090,10 +1067,10 @@ function KeyProblemNotice({
       return (
         <Notice tone="warning" role="alert">
           {provider === 'anthropic'
-            ? "Valid key, but Anthropic won't let it count tokens. Save anyway → add it unverified."
-            : `Valid ${PROVIDER_LABELS[provider]} key, but the provider denied the check. Save without checking → add it unverified.`}
+            ? 'The key is valid, but Anthropic does not let it count tokens. Save anyway to add it unverified.'
+            : `The ${PROVIDER_LABELS[provider]} key is valid, but the provider refused the check. Save without checking to add it unverified.`}
           {detail ? (
-            <span className="mt-0.5 block text-caption text-text-faint">
+            <span className="mt-0.5 block text-body-sm text-text-faint">
               {detail}
             </span>
           ) : null}
@@ -1105,9 +1082,9 @@ function KeyProblemNotice({
           {customEndpoint
             ? "Couldn't reach your endpoint."
             : `Couldn't reach ${PROVIDER_LABELS[provider]}.`}{' '}
-          Try again → check the {checks}.
+          Try again to check the {checks}.
           {detail ? (
-            <span className="mt-0.5 block text-caption text-text-faint">
+            <span className="mt-0.5 block text-body-sm text-text-faint">
               {detail}
             </span>
           ) : null}
@@ -1129,7 +1106,7 @@ function GuideStep({
     <div className="flex flex-col gap-4">
       <StepHeading
         title="Create the key"
-        subtitle="A few picks in Anthropic Console → paste it back here."
+        subtitle="Choose what the key may do, create it in Anthropic Console, then paste it here."
       />
       <RadioGroup<GuideTier>
         name="key-coverage"
@@ -1145,7 +1122,7 @@ function GuideStep({
           icon={<Layers className="w-4 h-4" strokeWidth={1.75} />}
           title="Full access"
           badge="Recommended"
-          description="All workspaces + an admin-linked account → reported usage, workspace switching."
+          description="All workspaces, linked to an admin account. Shows Anthropic's own usage figures and lets you switch workspace."
           onActivate={() => onTierChange('full')}
         />
         <KindOption
@@ -1153,55 +1130,56 @@ function GuideStep({
           selected={tier === 'one'}
           icon={<KeyRound className="w-4 h-4" strokeWidth={1.75} />}
           title="One workspace"
-          description="Bound at creation → inference only, usage stays an estimate."
+          description="Fixed when you create it. Requests only; usage stays an estimate."
           onActivate={() => onTierChange('one')}
         />
       </RadioGroup>
-      <ol className="flex list-decimal flex-col gap-2 pl-5 text-body-sm text-text marker:text-text-faint">
+      <ol className="flex list-decimal flex-col gap-2 pl-5 text-body text-text marker:text-text-faint">
         <li>
           <ConsoleLink href={CONSOLE_KEYS_URL}>
             Open the API keys page
           </ConsoleLink>{' '}
-          → Create key
+          and select Create key
         </li>
         {tier === 'full' ? (
           <>
             <li>
-              Linked account → a service account with the{' '}
-              <span className="font-semibold">Admin</span> role
-              <span className="block text-caption text-text-faint">
-                The safe pick — the minimum role isn't documented.
+              Linked account: a service account with the{' '}
+              <span className="font-medium text-text">Admin</span> role
+              <span className="block text-body-sm text-text-faint">
+                Anthropic does not document the smallest role that works.
               </span>
             </li>
             <li>
-              Workspace → <span className="font-semibold">All workspaces</span>
-              <span className="block text-caption text-text-faint">
-                This unlocks usage reports and workspace switching.
+              Workspace:{' '}
+              <span className="font-medium text-text">All workspaces</span>
+              <span className="block text-body-sm text-text-faint">
+                This allows usage reports and workspace switching.
               </span>
             </li>
             <li>
-              Expiration → your org's policy
-              <span className="block text-caption text-text-faint">
-                Some orgs cap key lifetime.
+              Expiration: as your organization requires
+              <span className="block text-body-sm text-text-faint">
+                Some organizations limit how long a key lasts.
               </span>
             </li>
           </>
         ) : (
           <>
             <li>
-              Workspace → the one requests should bill
-              <span className="block text-caption text-text-faint">
+              Workspace: the one requests should be billed to
+              <span className="block text-body-sm text-text-faint">
                 Any single workspace; usage stays an estimate for this key.
               </span>
             </li>
-            <li>Linked account → you or a service account</li>
+            <li>Linked account: you or a service account</li>
           </>
         )}
-        <li>Copy the key → paste it on the next step</li>
+        <li>Copy the key and paste it in the next step</li>
       </ol>
       <Notice>
-        Org policies can hide options — if a pick is missing, the key still
-        pastes fine; cc-lb tells you what it can do.
+        Organization policies can hide options. If one is missing, the key still
+        works here, and cc-lb tells you what it can do.
       </Notice>
     </div>
   );
@@ -1246,15 +1224,15 @@ function FinishStep({
         {showUnverified ? (
           <StepHeading
             title="Key not verified"
-            subtitle="The upstream remains unverified until a provider check passes."
+            subtitle="The upstream stays unverified until a check passes."
           />
         ) : (
           <SuccessHeader
             title={`${label} key verified`}
             subtitle={
               replacing
-                ? 'Check the summary, then save the key.'
-                : 'Check the summary, then name the upstream.'
+                ? 'Save it to use it for this upstream.'
+                : 'Give the upstream a name.'
             }
           />
         )}
@@ -1263,34 +1241,38 @@ function FinishStep({
             {final.detail}
           </Notice>
         ) : null}
-        <div className="well @container p-3">
-          <DetailFacts>
-            <DetailFact label="Provider">{label}</DetailFact>
-            <DetailFact label="Inference">
-              {final?.inference === 'ok' ? (
-                <StatusBadge tone="ok" label="Key accepted" />
-              ) : (
-                <StatusBadge tone="warn" label="Key not verified" />
-              )}
-            </DetailFact>
-            <DetailFact label="Endpoint">
-              <span className="break-all font-mono text-data">
-                {final ? 'Provider-native check' : 'Not checked'}
-              </span>
-            </DetailFact>
-            {provider === 'openai' || provider === 'gemini' ? (
-              <DetailFact label="Project">
-                <span className="break-all font-mono text-data">
-                  {projectId || 'Not configured'}
-                </span>
-              </DetailFact>
-            ) : null}
-          </DetailFacts>
-        </div>
+        <WizardFacts
+          items={[
+            {
+              label: 'Key',
+              value:
+                final?.inference === 'ok' ? (
+                  `Accepted by ${label}`
+                ) : (
+                  <span className="text-warn-text">Not verified</span>
+                ),
+              note: final ? undefined : 'not checked',
+            },
+            ...(replacing && (provider === 'openai' || provider === 'gemini')
+              ? [
+                  {
+                    label: 'Project',
+                    value: projectId ? (
+                      <span className="font-mono text-[0.8125rem] font-normal">
+                        {projectId}
+                      </span>
+                    ) : (
+                      'Not set'
+                    ),
+                  },
+                ]
+              : []),
+          ]}
+        />
         {name === null ? null : (
           <Field
             label="Upstream name"
-            hint="Only used inside cc-lb — pick something recognizable."
+            hint="Only used inside cc-lb. Pick something you will recognize."
           >
             <Input
               className={cx(INPUT_CLASS, PENDING_INPUT_CLASS)}
@@ -1307,8 +1289,8 @@ function FinishStep({
         {replacing ||
         (provider !== 'openai' && provider !== 'gemini') ? null : (
           <Field
-            label="Project ID"
-            hint="Optional provider project provenance. It never authorizes administrator reporting."
+            label="Project ID (optional)"
+            hint="Optional. Shown with the upstream; it does not turn on usage reports."
           >
             <Input
               className={cx(
@@ -1321,6 +1303,13 @@ function FinishStep({
               onChange={(e) => onProjectIdChange(e.target.value)}
             />
           </Field>
+        )}
+        {replacing ? (
+          <NextNote title="After you save">
+            Requests use the new key, and cc-lb deletes the old credential.
+          </NextNote>
+        ) : (
+          <AddedNote />
         )}
         {saveError ? (
           <Notice tone="danger" role="alert">
@@ -1337,8 +1326,8 @@ function FinishStep({
           title="Key not verified"
           subtitle={
             inferenceDenied
-              ? "Anthropic accepted the key but wouldn't let it count tokens. The upstream shows Key not verified until a re-check passes."
-              : 'The upstream shows Key not verified until a Re-check passes.'
+              ? "Anthropic accepted the key but wouldn't let it count tokens. The upstream shows “Key not verified” until a re-check passes."
+              : 'The upstream shows “Key not verified” until a re-check passes.'
           }
         />
       ) : (
@@ -1346,71 +1335,64 @@ function FinishStep({
           title="Key verified"
           subtitle={
             replacing
-              ? 'Check what it can do, then save the key.'
-              : 'Check what it can do, then name the upstream.'
+              ? 'This is what it can do. Save it when it looks right.'
+              : 'This is what it can do. Give the upstream a name.'
           }
         />
       )}
-      <div className="well @container p-3">
-        <DetailFacts>
-          <DetailFact label="Inference">
-            {final?.inference === 'ok' ? (
-              <StatusBadge tone="ok" label="Key accepted" />
-            ) : (
-              <StatusBadge tone="warn" label="Key not verified" />
-            )}
-          </DetailFact>
-          <DetailFact
-            label="Workspace"
-            hint={
-              ws?.mode === 'bound' && ws.id ? (
-                <span className="font-mono text-data">
-                  {shortWorkspaceId(ws.id)}
-                </span>
-              ) : ws?.mode === 'selected' ? (
-                'Change it later in Access'
-              ) : undefined
-            }
-          >
-            {ws?.mode === 'bound' ? (
-              'Fixed by the key'
-            ) : ws?.mode === 'selected' ? (
-              (ws.name ?? (
-                <span className="font-mono text-data" title={ws.id}>
-                  {ws.id ? shortWorkspaceId(ws.id) : null}
-                </span>
-              ))
-            ) : (
-              <span className="text-text-muted">Not checked</span>
-            )}
-          </DetailFact>
-          <DetailFact label="Usage">
-            {final === null || unverified ? (
-              <span className="text-text-muted">Not checked</span>
-            ) : usageOk ? (
-              'Reported by Anthropic'
-            ) : final.usage_report === 'error' ? (
-              'Estimates for now'
-            ) : (
-              'Estimates only'
-            )}
-          </DetailFact>
-          <DetailFact label="Key type">
-            {final?.key_type ? KEY_TYPE_LABEL[final.key_type] : 'API key'}
-          </DetailFact>
-        </DetailFacts>
-      </div>
+      <WizardFacts
+        items={[
+          {
+            label: 'Key',
+            value:
+              final?.inference === 'ok' ? (
+                'Accepted by Anthropic'
+              ) : (
+                <span className="text-warn-text">Not verified</span>
+              ),
+            note: final?.key_type
+              ? `${KEY_TYPE_LABEL[final.key_type]} key`
+              : undefined,
+          },
+          {
+            label: 'Workspace',
+            value:
+              ws?.mode === 'bound'
+                ? 'Fixed by the key'
+                : ws?.mode === 'selected'
+                  ? (ws.name ?? (ws.id ? shortWorkspaceId(ws.id) : 'Not set'))
+                  : 'Not checked',
+            note:
+              ws?.mode === 'bound' && ws.id
+                ? shortWorkspaceId(ws.id)
+                : ws?.mode === 'selected'
+                  ? 'change it later in Setup'
+                  : undefined,
+          },
+          {
+            label: 'Usage figures',
+            value:
+              final === null || unverified
+                ? 'Not checked'
+                : usageOk
+                  ? 'Reported by Anthropic'
+                  : final.usage_report === 'error'
+                    ? 'Estimated for now'
+                    : 'Estimated by cc-lb',
+          },
+        ]}
+      />
       {final &&
       !unverified &&
       final.remediation.some((r) => r.code === 'non_anthropic_base_url') ? (
         <Notice>
-          Org checks (workspaces, usage reporting) need api.anthropic.com —
-          usage stays estimated.
+          Workspace and usage checks need api.anthropic.com, so usage stays
+          estimated.
         </Notice>
       ) : final && !unverified && final.usage_report === 'error' ? (
         <Notice>
-          Anthropic didn't answer the usage check. Re-check in Access → get
-          reported usage.
+          Anthropic didn't answer the usage check. Re-check it later in Setup to
+          get reported usage.
         </Notice>
       ) : final &&
         !unverified &&
@@ -1423,7 +1405,7 @@ function FinishStep({
       {name === null ? null : (
         <Field
           label="Upstream name"
-          hint="Only used inside cc-lb — pick something recognizable."
+          hint="Only used inside cc-lb. Pick something you will recognize."
         >
           <Input
             className={cx(INPUT_CLASS, PENDING_INPUT_CLASS)}
@@ -1436,6 +1418,13 @@ function FinishStep({
             }}
           />
         </Field>
+      )}
+      {replacing ? (
+        <NextNote title="After you save">
+          Requests use the new key, and cc-lb deletes the old credential.
+        </NextNote>
+      ) : (
+        <AddedNote />
       )}
       {saveError ? (
         <Notice tone="danger" role="alert">

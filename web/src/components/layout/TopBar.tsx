@@ -18,6 +18,7 @@ import { CONNECTION_COPY, useConnection } from './connection';
 import { HelpMenu } from './HelpMenu';
 import { NeedsActionBadge } from './NeedsActionBadge';
 import { PAGE_TITLE_ID } from './pageTitle';
+import { SettingsBadge } from './SettingsBadge';
 import { modShortcut } from './shortcuts';
 
 export type ShellLayout = 'rail' | 'bar' | 'phone';
@@ -133,9 +134,7 @@ export function TitleBar({
       ref={ref}
       className="shell-sticky sticky top-[var(--shell-role,0px)] z-30 bg-ground pt-[var(--shell-inset)] pr-[var(--shell-inset)]"
     >
-      <header
-        className="@container/shell flex min-h-13 flex-wrap items-center gap-x-3 border-b border-subtle bg-bg py-1 pl-4 pr-2 md:px-6 lg:rounded-t-[10px] lg:px-7"
-      >
+      <header className="@container/shell flex min-h-13 flex-wrap items-center gap-x-3 border-b border-subtle bg-bg py-1 pl-4 pr-2 md:px-6 lg:rounded-t-[10px] lg:px-7">
         <PageTitle title={title} />
         <Tools layout={layout} onCommandPalette={onCommandPalette} />
       </header>
@@ -185,6 +184,7 @@ function BarMenu({
         )}
       >
         {group.label}
+        {group.id === 'admin' ? <SettingsBadge form="dot" /> : null}
         <ChevronDown
           className="size-3.5 text-text-faint"
           strokeWidth={1.75}
@@ -213,8 +213,11 @@ function BarMenu({
             <MenuItemIcon className="mt-0.5 flex size-4 shrink-0 text-text-muted">
               <item.Icon className="size-4" strokeWidth={1.75} />
             </MenuItemIcon>
-            <span className="min-w-0">
-              <span className="block font-medium">{item.label}</span>
+            <span className="min-w-0 flex-1">
+              <span className="flex items-baseline gap-3">
+                <span className="font-medium">{item.label}</span>
+                {item.path === '/settings' ? <SettingsBadge /> : null}
+              </span>
               <span className="block text-body-sm text-text-faint">
                 {item.description}
               </span>

@@ -1,22 +1,17 @@
-// Where an upstream sends requests, as one settings row shared by both kinds:
-// Access row 1 on API-key panes, the Credential footer on OAuth panes. The
-// effective endpoint is always shown — `Provider (default)` or the custom
-// URL — with a quiet `Change` that swaps the row into its inline editor.
-// Each provider's official base URL is the default and is never stored as a
-// custom value.
-
-import { Button as SdkButton } from '@ui-sdk/react/button';
+// Where an upstream sends requests, as one row of its Connection section. The
+// effective endpoint always shows: the provider's own, or the custom URL. The
+// provider's official base URL is the default and is never stored as custom.
 import { Input } from '@ui-sdk/react/input';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { useOrdinaryPermission } from '../../lib/authSession';
 import { defaultEndpointFor } from '../../lib/providers';
 import { type Upstream, useUpdateUpstreamDestination } from '../../lib/queries';
-import { undoToast } from '../../lib/undoToast';
-import { DetailRow } from '../ui/DetailPane';
+import { DirtyGuardDialog, useDirtyGuard } from '../kit/DirtyGuard';
+import { undoToast } from '../kit/undoToast';
+import { ValueRow } from '../kit/ValueRow';
 import { Button, cx, INPUT_SM_CLASS } from '../ui/primitives';
 import { isAnthropicBaseUrl } from './connect/apiKeyCopy';
-import { QUIET_LINK_CLASS } from './connect/parts';
 import { errorMessage } from './connect/useOAuthConnectSession';
 import { isStaleRevision, STALE_EDITOR_MESSAGE } from './staleRevision';
 
@@ -77,6 +72,7 @@ function isDefaultBaseUrl(baseUrl: string, defaultBaseUrl: string) {
     return false;
   }
 }
+
 export function EndpointRow({
   upstream,
   kind,
@@ -85,10 +81,7 @@ export function EndpointRow({
 }: {
   upstream: Upstream;
   kind: 'api_key' | 'oauth' | 'credential';
-  /**
-   * Controlled editor, so the pane's parent can keep one inline editor (and
-   * one primary Save) open at a time. Uncontrolled if omitted.
-   */
+  /** Controlled, so another part of the page can open it; else on its own. */
   editing?: boolean;
   onEditingChange?: (editing: boolean) => void;
 }) {
@@ -116,12 +109,11 @@ export function EndpointRow({
   // instead of a silent overwrite.
   const baseUrlBaseline = useRef(customUrl);
   const revisionBaseline = useRef(upstream.spec_revision);
-  const changeRef = useRef<HTMLButtonElement>(null);
-  const refocusChange = useRef(false);
+  const hintId = useId();
   // Failures render next to the input; Undo reports its own.
   const update = useUpdateUpstreamDestination();
 
-  // Opening (from Change or from Access's nudge) starts from the stored URL.
+  // Opening (from Edit or from the usage section) starts from the stored URL.
   const wasEditing = useRef(editing);
   const specRevision = upstream.spec_revision;
   useEffect(() => {
@@ -131,15 +123,16 @@ export function EndpointRow({
       revisionBaseline.current = specRevision;
       update.reset();
     }
-    if (!editing && refocusChange.current) {
-      refocusChange.current = false;
-      changeRef.current?.focus();
-    }
     wasEditing.current = editing;
   }, [editing, customUrl, specRevision, update]);
 
   const trimmed = baseUrl.trim();
   const unchanged = trimmed === baseUrlBaseline.current;
+  const guard = useDirtyGuard({
+    dirty: editing && !unchanged,
+    onDiscard: () => setEditing(false),
+    searchKeys: ['selectedId', 'view'],
+  });
 
   const restore = (previous: string, specRevision: number) =>
     update
@@ -163,7 +156,6 @@ export function EndpointRow({
       },
       {
         onSuccess: (updated) => {
-          refocusChange.current = true;
           setEditing(false);
           if (!previous) return;
           undoToast({
@@ -191,108 +183,97 @@ export function EndpointRow({
       {
         onSuccess: () => {
           toast.success('Custom endpoint saved');
-          refocusChange.current = true;
           setEditing(false);
         },
       },
     );
   };
 
-  const cancel = () => {
-    refocusChange.current = true;
-    setEditing(false);
-  };
-
-  if (editing) {
-    return (
-      <DetailRow
-        label="Endpoint"
-        data-testid="upstream-endpoint-row"
-        aria-busy={update.isPending}
-        action={
-          <>
-            {custom ? (
-              <Button
-                size="sm"
-                variant="ghost"
-                disabled={update.isPending}
-                onClick={switchToDefault}
-              >
-                Use default
-              </Button>
-            ) : null}
-            <Button size="sm" disabled={update.isPending} onClick={cancel}>
-              Cancel
-            </Button>
-            <Button
-              size="sm"
-              variant="primary"
-              loading={update.isPending}
-              disabled={update.isPending || trimmed === '' || unchanged}
-              onClick={save}
-            >
-              {update.isPending ? 'Saving…' : 'Save'}
-            </Button>
-          </>
-        }
-      >
-        <div className="flex max-w-md flex-col gap-1">
-          <Input
-            type="text"
-            aria-label="Base URL"
-            aria-invalid={update.error ? true : undefined}
-            className={cx(INPUT_SM_CLASS, 'font-mono')}
-            value={baseUrl}
-            autoFocus
-            spellCheck={false}
-            placeholder="https://proxy.example.com"
-            disabled={update.isPending}
-            onChange={(e) => setBaseUrl(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') save();
-            }}
-          />
-          <span className="text-caption text-text-faint">{hint}</span>
-          {update.error ? (
-            <span role="alert" className="text-caption text-danger-text">
-              {isStaleRevision(update.error)
-                ? STALE_EDITOR_MESSAGE
-                : errorMessage(update.error)}
-            </span>
-          ) : null}
-        </div>
-      </DetailRow>
-    );
-  }
+  const cancel = () => setEditing(false);
 
   return (
-    <DetailRow
-      label="Endpoint"
-      data-testid="upstream-endpoint-row"
-      action={
-        canEdit ? (
-          <SdkButton
-            ref={changeRef}
-            type="button"
-            className={QUIET_LINK_CLASS}
-            aria-label="Change endpoint"
-            onClick={() => setEditing(true)}
-          >
-            Change
-          </SdkButton>
-        ) : undefined
-      }
-    >
-      {custom ? (
-        <span className="break-all font-mono text-data text-text">
-          {upstream.base_url}
-        </span>
-      ) : (
-        <>
-          {endpoint.label}
-          <span className="text-text-muted"> (default)</span>
-        </>
-      )}
-    </DetailRow>
+    <>
+      <ValueRow
+        label="Endpoint"
+        data-testid="upstream-endpoint-row"
+        value={
+          custom ? (
+            <span className="font-mono text-data font-normal break-all">
+              {upstream.base_url}
+            </span>
+          ) : (
+            endpoint.label
+          )
+        }
+        note={custom || editing ? undefined : 'default'}
+        editLabel="Change endpoint"
+        onEdit={canEdit ? () => setEditing(true) : undefined}
+        editor={
+          editing ? (
+            <div
+              className="flex max-w-lg flex-col gap-2"
+              aria-busy={update.isPending}
+            >
+              <Input
+                type="text"
+                aria-label="Base URL"
+                aria-describedby={hintId}
+                aria-invalid={update.error ? true : undefined}
+                className={cx(INPUT_SM_CLASS, 'font-mono')}
+                value={baseUrl}
+                autoFocus
+                spellCheck={false}
+                placeholder="https://proxy.example.com"
+                disabled={update.isPending}
+                onChange={(event) => setBaseUrl(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter') save();
+                  if (event.key === 'Escape') {
+                    event.stopPropagation();
+                    guard.guardClose(cancel);
+                  }
+                }}
+              />
+              <p id={hintId} className="text-body-sm text-text-faint">
+                {hint}
+              </p>
+              {update.error ? (
+                <p role="alert" className="text-body-sm text-danger-text">
+                  {isStaleRevision(update.error)
+                    ? STALE_EDITOR_MESSAGE
+                    : errorMessage(update.error)}
+                </p>
+              ) : null}
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  variant="primary"
+                  loading={update.isPending}
+                  disabled={update.isPending || trimmed === '' || unchanged}
+                  onClick={save}
+                >
+                  Save endpoint
+                </Button>
+                <Button disabled={update.isPending} onClick={cancel}>
+                  Cancel
+                </Button>
+                {custom ? (
+                  <Button
+                    variant="ghost"
+                    disabled={update.isPending}
+                    onClick={switchToDefault}
+                  >
+                    Use default
+                  </Button>
+                ) : null}
+              </div>
+            </div>
+          ) : undefined
+        }
+      />
+      <DirtyGuardDialog
+        guard={guard}
+        subject={`the ${upstream.name} endpoint`}
+      />
+    </>
   );
 }

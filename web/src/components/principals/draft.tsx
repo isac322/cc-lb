@@ -1,0 +1,134 @@
+import type { ReactNode } from 'react';
+import { ApiError } from '../../lib/api';
+import { Button, Notice } from '../ui/primitives';
+
+/** True when the server refused a write because the record moved on. */
+export function isEditConflict(error: unknown): boolean {
+  if (!(error instanceof ApiError)) return false;
+  return error.status === 409 || error.status === 412;
+}
+
+const same = (a: unknown, b: unknown) =>
+  a === b || JSON.stringify(a) === JSON.stringify(b);
+
+export function changedKeys<T extends object>(before: T, after: T) {
+  const keys = [
+    ...new Set([...Object.keys(before), ...Object.keys(after)]),
+  ] as (keyof T)[];
+  return keys.filter((key) => !same(before[key], after[key]));
+}
+
+/**
+ * Puts my edits on top of the latest record. `clashes` are the fields that
+ * were changed on both sides to different values; mine wins there.
+ */
+export function mergeDraft<T extends object>({
+  base,
+  mine,
+  latest,
+}: {
+  base: T;
+  mine: T;
+  latest: T;
+}): { draft: T; clashes: (keyof T)[] } {
+  const edited = changedKeys(base, mine);
+  const draft: Partial<T> = { ...latest };
+  for (const key of edited) {
+    if (mine[key] === undefined) delete draft[key];
+    else draft[key] = mine[key];
+  }
+  const clashes = edited.filter(
+    (key) => !same(base[key], latest[key]) && !same(mine[key], latest[key]),
+  );
+  return { draft: draft as T, clashes };
+}
+
+/** Scrolls a notice into view when it appears above a long form. */
+export function reveal(element: HTMLElement | null) {
+  element?.scrollIntoView?.({ block: 'nearest' });
+}
+
+/** Says a save failed, where it can be seen, next to the kept draft. */
+export function SaveFailure({
+  title,
+  children,
+}: {
+  title: string;
+  children: ReactNode;
+}) {
+  return (
+    <div ref={reveal} className="scroll-m-5">
+      <Notice tone="danger" title={title}>
+        {children}
+      </Notice>
+    </div>
+  );
+}
+
+/** Shown when the record changed while the form was open. */
+export function ConflictNotice({
+  subject,
+  ready,
+  onKeep,
+  onDiscard,
+}: {
+  subject: string;
+  /** The latest record has been read. */
+  ready: boolean;
+  onKeep: () => void;
+  onDiscard: () => void;
+}) {
+  return (
+    <div ref={reveal} className="scroll-m-5">
+      <Notice
+        tone="warning"
+        role="alert"
+        title={`${subject} was changed somewhere else`}
+      >
+        Nothing was saved. Your edits are still here.
+        <div className="mt-3 flex flex-wrap gap-2">
+          <Button disabled={!ready} onClick={onKeep}>
+            Load latest and keep my changes
+          </Button>
+          <Button variant="ghost" disabled={!ready} onClick={onDiscard}>
+            Discard mine
+          </Button>
+        </div>
+      </Notice>
+    </div>
+  );
+}
+
+/** Cancel and Save of a draft; `left` holds a quiet extra action. */
+export function DraftFooter({
+  dirty,
+  saving,
+  disabled = false,
+  left,
+  onCancel,
+  onSave,
+}: {
+  dirty: boolean;
+  saving: boolean;
+  disabled?: boolean;
+  left?: ReactNode;
+  onCancel: () => void;
+  onSave: () => void;
+}) {
+  return (
+    <>
+      {left ? <div className="mr-auto -ml-3">{left}</div> : null}
+      <Button variant="ghost" disabled={saving} onClick={onCancel}>
+        Cancel
+      </Button>
+      <Button
+        variant="primary"
+        loading={saving}
+        disabled={disabled || !dirty}
+        onClick={onSave}
+      >
+        {saving ? 'Saving…' : 'Save changes'}
+      </Button>
+    </>
+  );
+}

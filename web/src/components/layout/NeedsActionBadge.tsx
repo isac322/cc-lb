@@ -18,7 +18,7 @@ export function NeedsActionBadge({ compact = false }: { compact?: boolean }) {
       className={cx(
         'text-caption font-semibold tabular-nums',
         bad ? 'text-danger-text' : 'text-warn-text',
-        compact ? 'absolute left-[calc(50%+0.4375rem)] top-0.5' : 'ml-auto',
+        compact ? 'absolute left-[calc(50%+0.5625rem)] top-1' : 'ml-auto',
       )}
     >
       <span aria-hidden="true">{count}</span>

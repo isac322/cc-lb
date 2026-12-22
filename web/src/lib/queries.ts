@@ -118,7 +118,7 @@ import {
 import { type ProviderFamily, providerOf } from './providers';
 import { useVisibility } from './visibilityManager';
 
-const PRINCIPAL_WRITE_MUTATION_KEY = ['principal-write'] as const;
+export const PRINCIPAL_WRITE_MUTATION_KEY = ['principal-write'] as const;
 
 export const POLLING_INTERVALS = {
   SUMMARY_MS: 5_000,
@@ -463,7 +463,7 @@ export const qk = {
   federationSigningKeys: ['federation', 'signing-keys'] as const,
 };
 
-async function invalidatePrincipalRecordQueries(
+export async function invalidatePrincipalRecordQueries(
   client: QueryClient,
   id: string,
 ) {
@@ -756,6 +756,8 @@ export function useRequestEventDetail(eventId: string | null) {
     },
     enabled: !!eventId,
     staleTime: Infinity,
+    // The inspector says what is missing; a toast would repeat it.
+    meta: { inlineError: true },
   });
 }
 
@@ -867,7 +869,11 @@ export function useUpstreamNameMap(): Map<string, string> {
 }
 export function useAudit(filters: {
   category?: AuditCategory;
+  /** The affected principal. The server rejects it with an actor filter. */
   principal_id?: string;
+  /** Who made the change: the server needs both parts of the identity. */
+  actor_authority?: string;
+  actor_subject?: string;
   since?: string;
   until?: string;
 }) {
@@ -986,6 +992,7 @@ export function useConfigEditor() {
 export function useConfigHistory() {
   return usePermittedQuery('config:read', {
     queryKey: qk.configHistory,
+    meta: { inlineError: true },
     queryFn: () =>
       getJson<ConfigHistoryResponse>('/admin/v1/config/history?limit=20'),
   });
@@ -1959,6 +1966,7 @@ export function useCreatePrincipal() {
       default_limits?: PrincipalDefaultLimit[];
     }) => postJson<Principal, typeof body>('/admin/v1/principals', body),
     onSuccess: () => qc.invalidateQueries({ queryKey: qk.principals }),
+    meta: { inlineError: true },
   });
 }
 export function usePrincipalWritePending(id: string) {
@@ -1984,6 +1992,7 @@ export function useDeletePrincipal() {
       qc.invalidateQueries({ queryKey: qk.status });
       qc.invalidateQueries({ queryKey: ['plugin-chain', vars.id] });
     },
+    meta: { inlineError: true },
   });
 }
 export function useTogglePrincipal() {
@@ -2007,6 +2016,7 @@ export function useTogglePrincipal() {
     onSuccess: async (_data, vars) => {
       await invalidatePrincipalRecordQueries(qc, vars.id);
     },
+    meta: { inlineError: true },
   });
 }
 export function useSetAllowedModels() {
@@ -2029,6 +2039,7 @@ export function useSetAllowedModels() {
     onSuccess: async (_data, vars) => {
       await invalidatePrincipalRecordQueries(qc, vars.id);
     },
+    meta: { inlineError: true },
   });
 }
 export function useUpdatePrincipalDefaultLimits() {
@@ -2052,6 +2063,7 @@ export function useUpdatePrincipalDefaultLimits() {
     onSuccess: async (_data, vars) => {
       await invalidatePrincipalRecordQueries(qc, vars.id);
     },
+    meta: { inlineError: true },
   });
 }
 
@@ -2059,6 +2071,8 @@ export function useUpdatePrincipalCacheKeepalive() {
   const qc = useQueryClient();
   return useMutation({
     mutationKey: PRINCIPAL_WRITE_MUTATION_KEY,
+    // Callers show the error beside the setting.
+    meta: { inlineError: true },
     mutationFn: ({
       id,
       cache_keepalive,
@@ -2085,6 +2099,8 @@ export function useUpdatePrincipalOpenaiOauthCompat() {
   const qc = useQueryClient();
   return useMutation({
     mutationKey: PRINCIPAL_WRITE_MUTATION_KEY,
+    // Callers show the error beside the setting.
+    meta: { inlineError: true },
     mutationFn: ({
       id,
       openai_oauth_compat,
@@ -2118,6 +2134,7 @@ export function useIssueKey() {
       ),
     onSuccess: (_d, vars) =>
       qc.invalidateQueries({ queryKey: qk.principalKeys(vars.id) }),
+    meta: { inlineError: true },
   });
 }
 /**
@@ -2469,6 +2486,7 @@ export function useUpdateRouterTerminalStrategy() {
 export function useValidateConfig() {
   const qc = useQueryClient();
   return useMutation({
+    meta: { inlineError: true },
     mutationFn: ({
       expected_revision,
       storage_url_replacement,
@@ -2504,6 +2522,7 @@ export function useValidateConfig() {
 export function useSaveDraft() {
   const qc = useQueryClient();
   return useMutation({
+    meta: { inlineError: true },
     mutationFn: ({
       draft,
       expected_revision,
@@ -2523,6 +2542,7 @@ export function useSaveDraft() {
 export function useSaveConfigFile() {
   const qc = useQueryClient();
   return useMutation({
+    meta: { inlineError: true },
     mutationFn: ({
       expected_revision,
       expected_fingerprint,

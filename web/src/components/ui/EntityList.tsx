@@ -353,10 +353,7 @@ export function EntityToolbar<T extends string>({
           <PopoverTrigger
             type="button"
             data-testid={`${entity}-sort-trigger`}
-            className={cx(
-              buttonClassName('ghost', 'sm'),
-              'shrink-0 px-2',
-            )}
+            className={cx(buttonClassName('ghost', 'sm'), 'shrink-0 px-2')}
           >
             <ArrowUpDown className="size-3.5" aria-hidden="true" />
             <span className="text-text-muted">
@@ -459,9 +456,9 @@ export function EntityList<T, F extends string, S extends string>({
   const [focusId, setFocusId] = useState<string | null>(null);
   const { visible, narrowed } = result;
   const ids = useMemo(() => visible.map(getId), [getId, visible]);
-  const stopId = [focusId, selectedId].find(
-    (id) => id != null && ids.includes(id),
-  ) ?? ids[0];
+  const stopId =
+    [focusId, selectedId].find((id) => id != null && ids.includes(id)) ??
+    ids[0];
 
   // Closing the detail, or losing the open row, hands focus back to that row
   // or to the one that took its place, but only when nothing else holds it.
@@ -699,7 +696,7 @@ export function EntityList<T, F extends string, S extends string>({
                   }
                   className="flex flex-col"
                 >
-                  {group.items.map(renderItem)}
+                  {group.items.map((item) => renderItem(item))}
                 </ul>
               );
               return group.label === undefined ? (

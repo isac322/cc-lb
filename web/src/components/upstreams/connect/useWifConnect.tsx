@@ -46,12 +46,10 @@ import {
 } from '../../../lib/wifPrompt';
 import { HelpIcon } from '../../ui/HelpIcon';
 import {
-  Badge,
   Button,
   cx,
   Field,
   INPUT_CLASS,
-  INPUT_SM_CLASS,
   Notice,
   SegmentedControl,
   Skeleton,
@@ -70,7 +68,14 @@ import {
   type WifFormDraft,
 } from '../WifConfigForm';
 import { WifPreflightStages, WifSetupGuide } from '../WifSetupGuide';
-import { StepHeading } from './parts';
+import {
+  AddedNote,
+  ANCHOR_CLASS,
+  NextNote,
+  StepHeading,
+  WizardFacts,
+  type WizardStep,
+} from './parts';
 
 const EMPTY_IDENTITIES: WifDeploymentIdentity[] = [];
 
@@ -82,14 +87,15 @@ const DEFAULT_PROVIDER_AUDIENCE: Partial<Record<WifExchangeKind, string>> = {
 };
 
 export interface WifConnectFlow {
-  rail: ReadonlyArray<{ title: string; hint: string }>;
+  rail: readonly WizardStep[];
   activeIndex: number;
   stepKey: string;
-  hideRail: boolean;
   body: ReactNode;
   statusSlot?: ReactNode;
   footer: ReactNode;
   busy: boolean;
+  /** Something was entered that closing would lose. */
+  dirty: boolean;
 }
 
 export function wifUpstreamKindForProvider(
@@ -133,6 +139,96 @@ function defaultWifName(
   return `${base} ${suffix}`;
 }
 
+function CodeText({ children }: { children: ReactNode }) {
+  return (
+    <code className="font-mono text-[0.8125rem] text-text">{children}</code>
+  );
+}
+
+/** One of the two things to do, in order; its controls align with its title. */
+function NumberedPart({
+  number,
+  title,
+  aside,
+  actions,
+  children,
+}: {
+  number: number;
+  title: string;
+  aside?: ReactNode;
+  actions?: ReactNode;
+  children?: ReactNode;
+}) {
+  return (
+    <section className="grid grid-cols-[1.5rem_minmax(0,1fr)] gap-x-3 gap-y-2 border-t border-subtle pt-4">
+      <span
+        aria-hidden="true"
+        className="mt-1 inline-flex size-6 items-center justify-center rounded-full border border-subtle-strong text-caption tabular-nums text-text-muted"
+      >
+        {number}
+      </span>
+      <div className="flex min-h-8 min-w-0 flex-wrap items-center justify-between gap-x-4 gap-y-2">
+        <div className="flex min-w-0 flex-wrap items-baseline gap-x-3">
+          <h4 className="text-title-card text-text">{title}</h4>
+          {aside ? (
+            <span className="text-body-sm text-text-faint wrap-anywhere">
+              {aside}
+            </span>
+          ) : null}
+        </div>
+        {actions ? (
+          <div className="flex flex-wrap items-center gap-1.5">{actions}</div>
+        ) : null}
+      </div>
+      {children ? (
+        <div className="col-start-2 flex min-w-0 flex-col gap-3">
+          {children}
+        </div>
+      ) : null}
+    </section>
+  );
+}
+
+/** A disclosure line with a short summary of what it holds. */
+function Disclosure({
+  open,
+  onToggle,
+  label,
+  summary,
+  children,
+}: {
+  open: boolean;
+  onToggle: () => void;
+  label: string;
+  summary?: string;
+  children: ReactNode;
+}) {
+  const Chevron = open ? ChevronDown : ChevronRight;
+  return (
+    <div className="border-y border-subtle">
+      <SdkButton
+        type="button"
+        aria-expanded={open}
+        onClick={onToggle}
+        className="flex min-h-11 w-full items-center gap-2 rounded-xs text-left text-body font-medium text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+      >
+        <Chevron
+          aria-hidden="true"
+          strokeWidth={1.75}
+          className="size-4 shrink-0 text-text-faint"
+        />
+        {label}
+        {summary ? (
+          <span className="min-w-0 font-normal text-text-faint wrap-anywhere">
+            {summary}
+          </span>
+        ) : null}
+      </SdkButton>
+      {open ? <div className="pb-4">{children}</div> : null}
+    </div>
+  );
+}
+
 interface ParsedSummaryToken {
   label: string;
   value: string;
@@ -145,14 +241,14 @@ function parsedSummaryTokens(parsed: ParsedWifHandoff): ParsedSummaryToken[] {
   };
   switch (parsed.exchange_kind) {
     case 'anthropic_rfc7523':
-      push('Rule', parsed.federation_rule_id);
-      push('SA', parsed.service_account_id);
-      push('WS', parsed.workspace_id);
+      push('Federation rule', parsed.federation_rule_id);
+      push('Service account', parsed.service_account_id);
+      push('Workspace', parsed.workspace_id);
       break;
     case 'openai_rfc8693':
-      push('IdP', parsed.identity_provider_id);
-      push('SA', parsed.service_account_id);
-      push('Org', parsed.openai_org_id);
+      push('Identity provider', parsed.identity_provider_id);
+      push('Service account', parsed.service_account_id);
+      push('Organization', parsed.openai_org_id);
       push('Project', parsed.project_id);
       break;
     case 'google_sts': {
@@ -160,13 +256,13 @@ function parsedSummaryTokens(parsed: ParsedWifHandoff): ParsedSummaryToken[] {
         ?.split('/providers/')
         .pop();
       push('Project', parsed.project_id ?? 'Gemini Direct');
-      push('Provider', providerTail);
+      push('Workload identity provider', providerTail);
       break;
     }
     case 'google_direct_metadata':
       push('Project', parsed.project_id ?? 'Gemini Direct');
       push('Location', parsed.location);
-      push('Quota', parsed.quota_project_id);
+      push('Quota project', parsed.quota_project_id);
       break;
   }
   return tokens;
@@ -291,6 +387,11 @@ function applyHandoffToDraft(
       break;
   }
   return next;
+}
+
+/** Opened below the fold of the dialog, so bring it into view once. */
+function revealOnMount(element: HTMLElement | null) {
+  element?.scrollIntoView?.({ block: 'start' });
 }
 
 export function useWifConnect({
@@ -458,6 +559,13 @@ export function useWifConnect({
     return base;
   });
 
+  const [touched, setTouched] = useState(false);
+  const editDraft = (next: WifFormDraft) => {
+    setTouched(true);
+    setDraft(next);
+  };
+  const dirty =
+    touched || handoffRaw.trim() !== '' || creditGrantDraft !== null;
   const [error, setError] = useState<string | null>(null);
   const [nameConflict, setNameConflict] = useState(false);
   const [submitStages, setSubmitStages] =
@@ -706,7 +814,7 @@ export function useWifConnect({
           setInspectError(
             err instanceof Error
               ? err.message
-              : 'Could not load Stage 1 identity claims.',
+              : 'Could not load the claims of this identity.',
           );
           setInspectLoading(false);
         }
@@ -778,6 +886,7 @@ export function useWifConnect({
     setCreditGrantDraft(data.credit_grant ?? null);
     if (options?.collapse) {
       setEditingPaste(false);
+      setPromptOpen(false);
     }
     setDraft((prev) => {
       const next = applyHandoffToDraft(prev, data);
@@ -973,7 +1082,7 @@ export function useWifConnect({
       (!isEditWif || projectId.trim() || location.trim())
     ) {
       if (!projectId.trim()) {
-        setError('Enter a Google Cloud project ID for Vertex WIF.');
+        setError('Enter a Google Cloud project ID.');
         return;
       }
       if (!location.trim()) {
@@ -1036,7 +1145,7 @@ export function useWifConnect({
           },
         });
         await saveCreditGrantIfPresent(updated.id, updated.name);
-        toast.success(`${updated.name} WIF configuration saved`);
+        toast.success(`${updated.name} now signs in with workload identity`);
         onDone(updated);
         return;
       }
@@ -1110,7 +1219,7 @@ export function useWifConnect({
       setError(
         err instanceof Error
           ? err.message
-          : 'Could not save WIF configuration.',
+          : 'Could not save the workload identity settings.',
       );
     }
   };
@@ -1129,7 +1238,9 @@ export function useWifConnect({
           className="size-3.5 shrink-0 animate-spin"
           aria-hidden="true"
         />
-        <span>Checking workload token · provider exchange · API probe…</span>
+        <span>
+          Checking the workload token, the provider exchange and a test request…
+        </span>
       </div>
     ) : busy ? (
       <div
@@ -1140,7 +1251,7 @@ export function useWifConnect({
           className="size-3.5 shrink-0 animate-spin"
           aria-hidden="true"
         />
-        <span>Saving WIF configuration…</span>
+        <span>Saving the settings…</span>
       </div>
     ) : submitStages ? (
       <div className="flex flex-col gap-2">
@@ -1166,7 +1277,7 @@ export function useWifConnect({
             }
           >
             {error ||
-              'Workload token and provider exchange passed, but the API probe could not be verified.'}
+              'The workload token and the exchange work, but the test request could not be verified.'}
           </Notice>
         ) : null}
       </div>
@@ -1187,7 +1298,7 @@ export function useWifConnect({
         }
       >
         {error ||
-          'The API probe could not be verified. You can retry or save unverified.'}
+          'The test request could not be verified. Try again, or save it unverified.'}
       </Notice>
     ) : error && !nameConflict ? (
       <Notice tone="danger" role="alert">
@@ -1195,11 +1306,8 @@ export function useWifConnect({
       </Notice>
     ) : splitMode ? (
       <Notice tone="info" role="status">
-        Live 3-stage verification is unavailable in split admin-server mode (
-        <code className="rounded-xs bg-overlay-3 px-1 py-0.5 font-mono text-data">
-          skip_preflight: true
-        </code>
-        ).
+        This admin server cannot check the sign-in before saving. It is saved
+        unverified; run Re-check afterwards.
       </Notice>
     ) : undefined;
 
@@ -1207,9 +1315,9 @@ export function useWifConnect({
     <>
       {!isReplace && provider === 'gemini' ? (
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <Field label="Google WIF API target">
+          <Field label="Google API">
             <Select
-              aria-label="Google WIF API target"
+              aria-label="Google API"
               value={geminiTargetKind}
               options={[
                 { value: 'vertex_credential', label: 'Vertex AI (Cloud)' },
@@ -1280,7 +1388,10 @@ export function useWifConnect({
               placeholder="my-gcp-project"
               spellCheck={false}
               disabled={busy}
-              onChange={(e) => setProjectId(e.target.value)}
+              onChange={(e) => {
+                setTouched(true);
+                setProjectId(e.target.value);
+              }}
             />
           </Field>
           <Field label="Location">
@@ -1291,7 +1402,10 @@ export function useWifConnect({
               placeholder="global"
               spellCheck={false}
               disabled={busy}
-              onChange={(e) => setLocation(e.target.value)}
+              onChange={(e) => {
+                setTouched(true);
+                setLocation(e.target.value);
+              }}
             />
           </Field>
         </div>
@@ -1348,33 +1462,28 @@ export function useWifConnect({
         />
       </Field>
     ) : compatibleIdentities.length === 0 ? (
-      <Notice tone="warning" role="status">
-        {catalogQ?.data?.wif_runtime && !catalogQ.data.wif_runtime.enabled ? (
-          <>
-            Server{' '}
-            <code className="rounded-xs bg-overlay-3 px-1 py-0.5 font-mono text-data">
-              [upstream_wif]
-            </code>{' '}
-            is disabled in deployment config.
-          </>
-        ) : (
-          <>
-            No deployment workload identity supports this provider. Configure{' '}
-            <code className="rounded-xs bg-overlay-3 px-1 py-0.5 font-mono text-data">
-              [[upstream_wif.identities]]
-            </code>{' '}
-            in <span className="font-mono">cc-lb.toml</span> or Helm, then check{' '}
-            <Link
-              to="/settings"
-              search={{ category: undefined, field: undefined, q: undefined }}
-              hash="workload-identities"
-              className="underline underline-offset-2 text-accent-text hover:text-text"
-            >
-              Settings → Workload identities
-            </Link>
-            .
-          </>
-        )}
+      <Notice
+        tone="warning"
+        role="status"
+        title={
+          catalogQ?.data?.wif_runtime && !catalogQ.data.wif_runtime.enabled
+            ? 'Workload identity is turned off on this server'
+            : 'No identity on this server fits this provider'
+        }
+        action={
+          <Link
+            to="/settings"
+            search={{ category: undefined, field: undefined, q: undefined }}
+            hash="workload-identities"
+            className={ANCHOR_CLASS}
+          >
+            Open workload identities
+          </Link>
+        }
+      >
+        Add one to <CodeText>[[upstream_wif.identities]]</CodeText> in{' '}
+        <CodeText>cc-lb.toml</CodeText> or the Helm values, then restart cc-lb.
+        Settings shows an example to copy.
       </Notice>
     ) : null;
 
@@ -1422,9 +1531,11 @@ export function useWifConnect({
 
   const displayTarget = targetDisplayLabel(effectiveProvider, geminiTargetKind);
   const creditGrantEditor = creditGrantDraft ? (
-    <div className="well flex flex-col gap-2.5 p-3">
+    <div className="flex flex-col gap-3 border-t border-subtle pt-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="text-label text-text">Credit grant (optional)</span>
+        <span className="text-title-card text-text">
+          Credit grant to track (optional)
+        </span>
         <Button
           size="sm"
           variant="ghost"
@@ -1441,7 +1552,7 @@ export function useWifConnect({
             type="number"
             step="0.01"
             min="0"
-            className={INPUT_SM_CLASS}
+            className={INPUT_CLASS}
             disabled={busy}
             value={String(creditGrantDraft.total_amount_usd)}
             onChange={(e) =>
@@ -1462,7 +1573,7 @@ export function useWifConnect({
             type="number"
             step="0.01"
             min="0"
-            className={INPUT_SM_CLASS}
+            className={INPUT_CLASS}
             disabled={busy}
             value={String(creditGrantDraft.baseline_spent_usd ?? 0)}
             onChange={(e) =>
@@ -1481,7 +1592,7 @@ export function useWifConnect({
           <Input
             aria-label="Credit grant tracking start"
             type="date"
-            className={INPUT_SM_CLASS}
+            className={INPUT_CLASS}
             disabled={busy}
             value={creditGrantDraft.tracking_start ?? ''}
             onChange={(e) =>
@@ -1497,7 +1608,7 @@ export function useWifConnect({
           <Input
             aria-label="Credit grant expires at"
             type="date"
-            className={INPUT_SM_CLASS}
+            className={INPUT_CLASS}
             disabled={busy}
             value={creditGrantDraft.expires_at ?? ''}
             onChange={(e) =>
@@ -1511,7 +1622,7 @@ export function useWifConnect({
       <Field label="Label">
         <Input
           aria-label="Credit grant label"
-          className={INPUT_SM_CLASS}
+          className={INPUT_CLASS}
           disabled={busy}
           value={creditGrantDraft.label ?? ''}
           placeholder="e.g. Monthly subscription credit"
@@ -1526,7 +1637,7 @@ export function useWifConnect({
   ) : null;
 
   if (isEditWif) {
-    const rail = [{ title: 'Edit WIF', hint: 'Bound identity & exchange' }];
+    const rail: readonly WizardStep[] = [{ title: 'Workload identity' }];
     const noCompatibleIdentity =
       compatibleIdentities.length === 0 && !draft.legacySubjectSource;
     const hideIdentity =
@@ -1539,12 +1650,9 @@ export function useWifConnect({
     const body = (
       <div className="flex flex-col gap-4">
         {hideIdentity && boundSummary ? (
-          <div className="well flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-body-sm">
-            <span className="text-text-faint">Workload identity</span>
-            <span className="break-all font-mono text-data text-text">
-              {boundSummary}
-            </span>
-          </div>
+          <WizardFacts
+            items={[{ label: 'Workload identity', value: boundSummary }]}
+          />
         ) : null}
         {effectiveKind === 'vertex_credential' ? (
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -1556,7 +1664,10 @@ export function useWifConnect({
                 placeholder="my-gcp-project"
                 spellCheck={false}
                 disabled={busy}
-                onChange={(e) => setProjectId(e.target.value)}
+                onChange={(e) => {
+                  setTouched(true);
+                  setProjectId(e.target.value);
+                }}
               />
             </Field>
             <Field label="Location">
@@ -1567,7 +1678,10 @@ export function useWifConnect({
                 placeholder="global"
                 spellCheck={false}
                 disabled={busy}
-                onChange={(e) => setLocation(e.target.value)}
+                onChange={(e) => {
+                  setTouched(true);
+                  setLocation(e.target.value);
+                }}
               />
             </Field>
           </div>
@@ -1576,7 +1690,7 @@ export function useWifConnect({
         <WifConfigForm
           kind={effectiveKind}
           draft={draft}
-          onChange={setDraft}
+          onChange={editDraft}
           catalog={catalogQ?.data ?? null}
           busy={busy}
           hideIdentitySelector={hideIdentity}
@@ -1584,38 +1698,21 @@ export function useWifConnect({
           showAnthropicQuickFill={false}
         />
         {selectedIdentity ? (
-          <div className="well">
-            <SdkButton
-              type="button"
-              className="flex w-full max-md:min-h-10 items-center justify-between gap-2 px-3 py-2 text-left text-body-sm font-medium text-text-muted transition-colors hover:text-text focus-visible:outline-2 focus-visible:outline-accent"
-              aria-expanded={editStage1Open}
-              onClick={() => setEditStage1Open((prev) => !prev)}
-            >
-              <span className="inline-flex items-center gap-1.5">
-                {editStage1Open ? (
-                  <ChevronDown className="size-3.5" aria-hidden="true" />
-                ) : (
-                  <ChevronRight className="size-3.5" aria-hidden="true" />
-                )}
-                <span>Workload identity claims &amp; trust setup</span>
-              </span>
-              <span className="font-mono text-caption text-text-faint">
-                {selectedIdentity.id}
-              </span>
-            </SdkButton>
-            {editStage1Open ? (
-              <div className="border-t border-subtle p-3">
-                <WifSetupGuide
-                  identityId={selectedIdentity.id}
-                  provider={effectiveProvider}
-                  targetProvider={targetProvider}
-                  exchangeKind={draft.exchangeKind}
-                  displayLabel={displayTarget}
-                  onInspectChange={setInspectResponse}
-                />
-              </div>
-            ) : null}
-          </div>
+          <Disclosure
+            open={editStage1Open}
+            onToggle={() => setEditStage1Open((prev) => !prev)}
+            label="Provider setup and identity claims"
+            summary={selectedIdentity.id}
+          >
+            <WifSetupGuide
+              identityId={selectedIdentity.id}
+              provider={effectiveProvider}
+              targetProvider={targetProvider}
+              exchangeKind={draft.exchangeKind}
+              displayLabel={displayTarget}
+              onInspectChange={setInspectResponse}
+            />
+          </Disclosure>
         ) : null}
       </div>
     );
@@ -1624,7 +1721,7 @@ export function useWifConnect({
         ? 'Saving…'
         : 'Saving…'
       : submitVerdict === 'unverified'
-        ? 'Re-verify & save'
+        ? 'Verify again and save'
         : draft.skipPreflight && preflightSupported
           ? 'Save unverified'
           : 'Save changes';
@@ -1648,26 +1745,16 @@ export function useWifConnect({
       rail,
       activeIndex: 0,
       stepKey: 'edit',
-      hideRail: true,
       body,
       statusSlot,
       footer,
       busy,
+      dirty,
     };
   }
 
-  const rail = [
-    {
-      title: isSwitchToWif
-        ? 'Switch to WIF'
-        : setupMode === 'ai'
-          ? 'Connect with AI'
-          : 'Manual setup',
-      hint:
-        setupMode === 'ai'
-          ? 'Copy prompt, paste JSON & save'
-          : 'Register trust & bind IDs',
-    },
+  const rail: readonly WizardStep[] = [
+    { title: isReplace ? 'Workload identity' : 'Set up and save' },
   ];
   const activeIndex = 0;
 
@@ -1689,6 +1776,8 @@ export function useWifConnect({
         disabled={busy}
         onChange={(e) => {
           nameDirtyRef.current = true;
+          setTouched(true);
+
           setName(e.target.value);
         }}
         onKeyDown={(e) => {
@@ -1708,11 +1797,19 @@ export function useWifConnect({
         : 'Adding…'
       : 'Saving…'
     : submitVerdict === 'unverified'
-      ? 'Re-verify & save'
+      ? 'Verify again and save'
       : isSwitchToWif
-        ? 'Switch to WIF'
-        : 'Add WIF';
+        ? 'Switch to workload identity'
+        : 'Add upstream';
 
+  const nextNote = isSwitchToWif ? (
+    <NextNote title="After you switch">
+      cc-lb checks the sign-in, uses it for every request, and deletes the
+      stored secret.
+    </NextNote>
+  ) : (
+    <AddedNote />
+  );
   const showPrePasteAzureAudience =
     selectedIdentity?.kind === 'azure_imds' && !selectedIdentity.fixed_audience;
 
@@ -1743,51 +1840,49 @@ export function useWifConnect({
           <StepHeading
             title={
               isSwitchToWif
-                ? `Switch ${replace?.name} to WIF`
-                : `Connect ${displayTarget} WIF`
+                ? 'Set up workload identity'
+                : `Set up workload identity for ${displayTarget}`
             }
-            subtitle="Configure a deployment workload identity before adding a WIF upstream."
+            subtitle="cc-lb signs in with an identity of the server it runs on. Set one up there first."
           />
           {identitySelector}
         </>
       ) : (
         <>
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <SegmentedControl<SetupMode>
-              ariaLabel="Setup method"
-              size="sm"
-              value={setupMode}
-              onChange={(next) => {
-                if (next === setupMode) return;
-                setSetupMode(next);
-              }}
-              options={[
-                { value: 'ai', label: 'With AI agent' },
-                { value: 'manual', label: 'Manual' },
-              ]}
-            />
-          </div>
+          <StepHeading
+            title={
+              isSwitchToWif
+                ? 'Set up workload identity'
+                : `Set up workload identity for ${displayTarget}`
+            }
+            subtitle={
+              setupMode === 'ai'
+                ? 'Your AI agent sets up the provider side and returns the IDs cc-lb needs.'
+                : preflightSupported
+                  ? 'Register the identity with the provider, then enter the IDs it gives you. cc-lb verifies them when you save.'
+                  : 'Register the identity with the provider, then enter the IDs it gives you.'
+            }
+          />
+          <SegmentedControl<SetupMode>
+            ariaLabel="Setup method"
+            value={setupMode}
+            onChange={(next) => {
+              if (next === setupMode) return;
+              setSetupMode(next);
+            }}
+            options={[
+              { value: 'ai', label: 'With AI agent' },
+              { value: 'manual', label: 'By hand' },
+            ]}
+          />
 
           {setupMode === 'ai' ? (
             <>
-              <StepHeading
-                title={
-                  isSwitchToWif
-                    ? `Switch ${replace?.name} to WIF`
-                    : `Connect ${displayTarget} WIF`
-                }
-                subtitle={
-                  isSwitchToWif
-                    ? 'Copy the prompt, then paste the returned JSON below.'
-                    : 'Copy the prompt into your AI agent, then paste the returned JSON below.'
-                }
-              />
-
               {!isReplace && provider === 'gemini' ? (
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <Field label="Google WIF API target">
+                  <Field label="Google API">
                     <Select
-                      aria-label="Google WIF API target"
+                      aria-label="Google API"
                       value={geminiTargetKind}
                       options={[
                         {
@@ -1875,150 +1970,118 @@ export function useWifConnect({
               ) : null}
 
               {selectedIdentity ? (
-                <div className="well">
-                  <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
-                    <div className="flex min-w-0 items-center gap-2">
-                      <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full border border-subtle-strong bg-bg text-caption font-medium tabular-nums text-text">
-                        1
-                      </span>
-                      <span className="text-body-sm font-medium text-text">
-                        Run prompt in your AI agent
-                      </span>
-                      <Badge tone="neutral">{selectedIdentity.id}</Badge>
-                    </div>
-                    <div className="flex shrink-0 items-center gap-1.5">
+                <NumberedPart
+                  number={1}
+                  title="Run the prompt in your AI agent"
+                  aside={`identity ${selectedIdentity.id}`}
+                  actions={
+                    <>
                       <Button
-                        size="sm"
                         variant="ghost"
-                        className="max-md:min-h-10"
                         aria-expanded={promptOpen}
-                        iconLeft={
-                          promptOpen ? (
-                            <ChevronDown className="size-3.5" />
-                          ) : (
-                            <ChevronRight className="size-3.5" />
-                          )
-                        }
                         onClick={() => setPromptOpen((prev) => !prev)}
                       >
-                        Preview prompt
+                        {promptOpen ? 'Hide prompt' : 'Show prompt'}
                       </Button>
                       <Button
-                        size="sm"
                         variant={parsedHandoff ? 'secondary' : 'primary'}
                         data-testid="wif-copy-prompt"
                         disabled={
                           busy || inspectBlockingPrompt || !stage1Compatible
                         }
                         loading={inspectLoading && !splitMode}
-                        iconLeft={
-                          promptCopied ? (
-                            <Check className="text-traffic-success-text" />
-                          ) : (
-                            <Copy />
-                          )
-                        }
+                        iconLeft={promptCopied ? <Check /> : <Copy />}
                         onClick={() => void copyPrompt(promptText)}
                       >
                         {inspectLoading && !splitMode
-                          ? 'Loading claims…'
+                          ? 'Loading details…'
                           : promptCopied
                             ? 'Copied'
                             : 'Copy prompt'}
                       </Button>
-                    </div>
-                  </div>
-
+                    </>
+                  }
+                >
                   {effectiveProvider === 'anthropic' ? (
-                    <div className="flex items-center border-t border-subtle px-3 py-1.5">
-                      <ToggleSwitch
-                        variant="compact"
-                        size="sm"
-                        className="w-full justify-between"
-                        checked={wantOrgAdmin}
-                        disabled={busy}
-                        label="Include org:admin for reported usage"
-                        labelHelp={
-                          <HelpIcon
-                            tone="warn"
-                            label="org:admin scope warning"
-                            text="Anthropic has no read-only usage scope. org:admin grants full organization and key management to the service account. Leave off for serving-only setup."
-                          />
-                        }
-                        onChange={(e) => setWantOrgAdmin(e.target.checked)}
-                      />
-                    </div>
+                    <ToggleSwitch
+                      variant="compact"
+                      className="justify-between"
+                      checked={wantOrgAdmin}
+                      disabled={busy}
+                      label="Ask for Anthropic’s own usage figures (org:admin)"
+                      labelHelp={
+                        <HelpIcon
+                          tone="warn"
+                          label="org:admin scope warning"
+                          text="Anthropic has no read-only usage scope. org:admin lets the service account manage the whole organization and its keys. Turn it off if the upstream only needs to take requests."
+                        />
+                      }
+                      onChange={(e) => setWantOrgAdmin(e.target.checked)}
+                    />
                   ) : null}
-
                   {promptOpen ? (
-                    <pre className="max-h-40 overflow-y-auto whitespace-pre-wrap break-words border-t border-subtle bg-bg p-3 font-mono text-caption text-text">
-                      {promptText}
-                    </pre>
+                    <section
+                      aria-label="Prompt"
+                      tabIndex={0}
+                      className="max-h-56 overflow-y-auto surface-raise rounded-md px-4 py-3 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                    >
+                      <pre className="font-mono text-[0.8125rem] leading-5 whitespace-pre-wrap text-text wrap-anywhere">
+                        {promptText}
+                      </pre>
+                    </section>
                   ) : null}
-                </div>
+                </NumberedPart>
               ) : null}
 
-              <div className="flex flex-col gap-2">
-                <div className="flex items-center gap-2">
-                  <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full border border-subtle-strong bg-bg text-caption font-medium tabular-nums text-text">
-                    2
-                  </span>
-                  <span className="text-label text-text">
-                    Paste handoff JSON
-                  </span>
-                </div>
-                {parsedHandoff && !editingPaste ? (
-                  <div
-                    className="well flex flex-wrap items-center justify-between gap-2 px-3 py-2"
-                    data-testid="wif-parsed-bar"
-                  >
-                    <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-body-sm">
-                      <Check
-                        className="size-3.5 shrink-0 text-traffic-success-text"
-                        aria-hidden="true"
-                      />
-                      {parsedSummaryTokens(parsedHandoff).map((token) => (
-                        <span
-                          key={`${token.label}:${token.value}`}
-                          title={token.value}
-                          className="inline-flex max-w-[14rem] items-center gap-1 rounded-xs bg-bg px-1.5 py-0.5 text-caption"
-                        >
-                          <span className="text-text-faint">{token.label}</span>
-                          <span className="truncate font-mono text-data text-text">
-                            {token.value}
-                          </span>
-                        </span>
-                      ))}
-                      {creditGrantDraft ? (
-                        <span className="shrink-0 rounded-xs bg-bg px-1.5 py-0.5 font-mono text-caption text-text-muted tabular-nums">
-                          ${creditGrantDraft.total_amount_usd.toFixed(0)} credit
-                          grant
-                        </span>
-                      ) : null}
-                    </div>
-                    <div className="flex shrink-0 items-center gap-1.5">
+              <NumberedPart
+                number={2}
+                title="Paste what the agent returned"
+                actions={
+                  parsedHandoff && !editingPaste ? (
+                    <>
                       <Button
-                        size="sm"
                         variant="ghost"
-                        className="max-md:min-h-10"
                         aria-expanded={reviewFieldsOpen}
                         onClick={() => setReviewFieldsOpen((prev) => !prev)}
                       >
                         {reviewFieldsOpen ? 'Hide fields' : 'Edit fields'}
                       </Button>
                       <Button
-                        size="sm"
-                        variant="secondary"
                         iconLeft={<Pencil />}
                         disabled={busy}
                         onClick={() => setEditingPaste(true)}
                       >
                         Paste again
                       </Button>
-                    </div>
+                    </>
+                  ) : null
+                }
+              >
+                {parsedHandoff && !editingPaste ? (
+                  <div data-testid="wif-parsed-bar">
+                    <WizardFacts
+                      items={[
+                        ...parsedSummaryTokens(parsedHandoff).map((token) => ({
+                          label: token.label,
+                          value: (
+                            <span className="font-mono text-[0.8125rem] font-normal">
+                              {token.value}
+                            </span>
+                          ),
+                        })),
+                        ...(creditGrantDraft
+                          ? [
+                              {
+                                label: 'Credit grant',
+                                value: `$${creditGrantDraft.total_amount_usd.toFixed(0)}`,
+                              },
+                            ]
+                          : []),
+                      ]}
+                    />
                   </div>
                 ) : (
-                  <div className="flex flex-col gap-1.5">
+                  <div className="flex flex-col gap-2">
                     <Textarea
                       aria-label="Agent handoff JSON"
                       data-agent-secret
@@ -2045,7 +2108,6 @@ export function useWifConnect({
                     {lastValidHandoff && editingPaste ? (
                       <div className="flex justify-end gap-1.5">
                         <Button
-                          size="sm"
                           variant="ghost"
                           disabled={busy}
                           onClick={() => {
@@ -2057,7 +2119,6 @@ export function useWifConnect({
                           Cancel
                         </Button>
                         <Button
-                          size="sm"
                           variant="secondary"
                           disabled={busy || !handoffRaw.trim()}
                           onClick={() => {
@@ -2074,15 +2135,13 @@ export function useWifConnect({
                 )}
                 {handoffError ? (
                   <div
-                    className="flex flex-wrap items-center justify-between gap-2 text-caption text-danger-text"
+                    className="flex flex-wrap items-center justify-between gap-2 text-body-sm text-danger-text"
                     role="alert"
                     data-agent-secret
                   >
                     <span>{handoffError}</span>
                     {mismatchSwitch ? (
                       <Button
-                        size="sm"
-                        variant="secondary"
                         disabled={busy}
                         onClick={() => {
                           applyValidatedHandoff(handoffRaw, {
@@ -2097,10 +2156,13 @@ export function useWifConnect({
                     ) : null}
                   </div>
                 ) : null}
-              </div>
+              </NumberedPart>
 
               {reviewFieldsOpen ? (
-                <div className="well flex flex-col gap-3 p-3">
+                <div
+                  ref={revealOnMount}
+                  className="flex flex-col gap-4 border-t border-subtle pt-4"
+                >
                   {effectiveKind === 'vertex_credential' ? (
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                       <Field label="Project ID">
@@ -2111,7 +2173,10 @@ export function useWifConnect({
                           placeholder="my-gcp-project"
                           spellCheck={false}
                           disabled={busy}
-                          onChange={(e) => setProjectId(e.target.value)}
+                          onChange={(e) => {
+                            setTouched(true);
+                            setProjectId(e.target.value);
+                          }}
                         />
                       </Field>
                       <Field label="Location">
@@ -2122,7 +2187,10 @@ export function useWifConnect({
                           placeholder="global"
                           spellCheck={false}
                           disabled={busy}
-                          onChange={(e) => setLocation(e.target.value)}
+                          onChange={(e) => {
+                            setTouched(true);
+                            setLocation(e.target.value);
+                          }}
                         />
                       </Field>
                     </div>
@@ -2130,7 +2198,7 @@ export function useWifConnect({
                   <WifConfigForm
                     kind={effectiveKind}
                     draft={draft}
-                    onChange={setDraft}
+                    onChange={editDraft}
                     catalog={catalogQ?.data ?? null}
                     busy={busy}
                     hideIdentitySelector
@@ -2142,25 +2210,15 @@ export function useWifConnect({
                 </div>
               ) : null}
 
-              {parsedHandoff ? nameField : null}
+              {parsedHandoff ? (
+                <>
+                  {nameField}
+                  {nextNote}
+                </>
+              ) : null}
             </>
           ) : (
             <>
-              <StepHeading
-                title={
-                  isSwitchToWif
-                    ? `Switch ${replace?.name} to WIF`
-                    : `Connect ${displayTarget} WIF`
-                }
-                subtitle={
-                  isSwitchToWif
-                    ? 'Register trust in the provider console, then enter the generated IDs below.'
-                    : preflightSupported
-                      ? 'Register trust in the provider console, enter the IDs below, and verify on save.'
-                      : 'Register trust in the provider console, enter the IDs below, and name this upstream.'
-                }
-              />
-
               {googleTargetAndLocationFields}
 
               {isSwitchToWif && effectiveProvider === 'gemini'
@@ -2170,56 +2228,36 @@ export function useWifConnect({
               {identitySelector}
 
               {selectedIdentity ? (
-                <div className="well">
-                  <button
-                    type="button"
-                    className="flex w-full max-md:min-h-10 items-center justify-between gap-2 px-3 py-2 text-left text-body-sm font-medium text-text-muted transition-colors hover:text-text focus-visible:outline-2 focus-visible:outline-accent"
-                    aria-expanded={manualGuideOpen}
-                    onClick={() => setManualGuideOpen((prev) => !prev)}
-                  >
-                    <span className="inline-flex items-center gap-1.5">
-                      {manualGuideOpen ? (
-                        <ChevronDown className="size-3.5" aria-hidden="true" />
-                      ) : (
-                        <ChevronRight className="size-3.5" aria-hidden="true" />
-                      )}
-                      <span>{displayTarget} console setup guide</span>
-                    </span>
-                    <span className="font-mono text-caption text-text-faint">
-                      {selectedIdentity.id}
-                    </span>
-                  </button>
-                  {manualGuideOpen ? (
-                    <div className="border-t border-subtle p-3">
-                      <WifSetupGuide
-                        identityId={selectedIdentity.id}
-                        provider={effectiveProvider}
-                        targetProvider={targetProvider}
-                        exchangeKind={draft.exchangeKind}
-                        displayLabel={displayTarget}
-                        onInspectChange={setInspectResponse}
-                      />
-                    </div>
-                  ) : null}
-                </div>
+                <Disclosure
+                  open={manualGuideOpen}
+                  onToggle={() => setManualGuideOpen((prev) => !prev)}
+                  label={`Set up in the ${displayTarget} console`}
+                  summary={selectedIdentity.id}
+                >
+                  <WifSetupGuide
+                    identityId={selectedIdentity.id}
+                    provider={effectiveProvider}
+                    targetProvider={targetProvider}
+                    exchangeKind={draft.exchangeKind}
+                    displayLabel={displayTarget}
+                    onInspectChange={setInspectResponse}
+                  />
+                </Disclosure>
               ) : null}
 
               {effectiveProvider === 'anthropic' ? (
-                <Notice tone="warning" role="status">
-                  For reported usage on Anthropic WIF, grant{' '}
-                  <code className="rounded-xs bg-overlay-3 px-1 py-0.5 font-mono text-data">
-                    org:admin
-                  </code>{' '}
-                  in the Claude Console rule and set the service account role to{' '}
-                  <strong>Admin</strong>. Anthropic has no read-only usage
-                  scope.
-                </Notice>
+                <p className="max-w-[65ch] text-body-sm text-text-muted">
+                  To see Anthropic’s own usage figures later, grant{' '}
+                  <CodeText>org:admin</CodeText> in the Console rule and give
+                  the service account the Admin role. Anthropic has no read-only
+                  usage scope, so leave it out if you do not need the figures.
+                </p>
               ) : null}
 
               <WifConfigForm
                 kind={effectiveKind}
                 draft={draft}
-                onChange={setDraft}
+                onChange={editDraft}
                 catalog={catalogQ?.data ?? null}
                 busy={busy}
                 hideIdentitySelector
@@ -2231,6 +2269,7 @@ export function useWifConnect({
               {creditGrantEditor}
 
               {nameField}
+              {nextNote}
             </>
           )}
         </>
@@ -2238,8 +2277,27 @@ export function useWifConnect({
     </div>
   );
 
+  const submitBlocked =
+    setupMode === 'manual' ? manualSubmitBlocked : aiSubmitBlocked;
+  const blockedReason =
+    !submitBlocked || busy || noIdentitiesConfigured
+      ? null
+      : !stage1Compatible
+        ? 'Choose an identity that fits this provider to continue'
+        : hasPendingHandoffEdit
+          ? 'Apply the JSON to continue'
+          : 'Paste the agent’s answer to continue';
+
   const footer = (
     <>
+      {blockedReason ? (
+        <p
+          id="wif-submit-reason"
+          className="basis-full text-caption text-text-faint sm:text-right"
+        >
+          {blockedReason}
+        </p>
+      ) : null}
       {onBackToKind ? (
         <Button className="mr-auto" disabled={busy} onClick={onBackToKind}>
           Back
@@ -2252,10 +2310,8 @@ export function useWifConnect({
         <Button
           variant="primary"
           loading={busy}
-          disabled={
-            busy ||
-            (setupMode === 'manual' ? manualSubmitBlocked : aiSubmitBlocked)
-          }
+          disabled={busy || submitBlocked}
+          aria-describedby={blockedReason ? 'wif-submit-reason' : undefined}
           data-testid="wif-connect-submit"
           onClick={() => void submit(false)}
         >
@@ -2269,10 +2325,10 @@ export function useWifConnect({
     rail,
     activeIndex,
     stepKey: `${setupMode}:${isSwitchToWif ? 'switch' : 'create'}`,
-    hideRail: isReplace,
     body,
     statusSlot,
     footer,
     busy,
+    dirty,
   };
 }

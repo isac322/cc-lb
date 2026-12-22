@@ -1,0 +1,605 @@
+import { Link } from '@tanstack/react-router';
+import { ArrowLeft } from 'lucide-react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import { isPermissionDenied } from '../../lib/api';
+import { useOrdinaryPermission } from '../../lib/authSession';
+import {
+  buildConfigEditorModel,
+  classifyConfigLeaf,
+  configSettingName,
+} from '../../lib/configEditorModel';
+import { usePreviewVariant } from '../../lib/previewVariants';
+import { useConfigEditor, useConfigHistory } from '../../lib/queries';
+import { useElementWidth } from '../kit/useElementWidth';
+import { PermissionState } from '../ui/PermissionState';
+import { Button, cx, Notice } from '../ui/primitives';
+import { RelativeTime } from '../ui/RelativeTime';
+import {
+  ConfigPlace,
+  ConfigPlaceSkeleton,
+  ConfigUnavailable,
+} from './ConfigPlace';
+import { DisplaySettings } from './DisplaySettings';
+import {
+  adoptServerVersion,
+  editSettings,
+  isBehind,
+  isLocallyEdited,
+  loadLatestKeepingEdits,
+  restartFrom,
+  useSettingsDraft,
+} from './draftStore';
+import { HistoryBackup } from './HistoryBackup';
+import { IssueList, type ListedIssue } from './IssueList';
+import { updateSettingsMarker, useRestartPending } from './marker';
+import { PlaceHeading } from './PlaceHeading';
+import { ProviderCredentials } from './ProviderCredentials';
+import { ReviewDialog } from './ReviewDialog';
+import { SaveBar } from './SaveBar';
+import { SettingsContext, type SettingsContextValue } from './SettingsContext';
+import { SettingsNav } from './SettingsNav';
+import { SettingsSearch } from './SettingsSearch';
+import type { JsonObject } from './schema';
+import {
+  ADMIN_PROVIDERS_PATH,
+  buildGroups,
+  CONFIG_PLACES,
+  countAwaitingRestart,
+  isConfigPlace,
+  isPlace,
+  listChanges,
+  localError,
+  missingProviderFields,
+  OTHER_PLACES,
+  type PlaceId,
+  reportIssues,
+  reportIsValid,
+  rowForPath,
+  SECRET_PATHS,
+  scalarInfo,
+  searchSettings,
+} from './settingRows';
+import { useSettingsSave } from './useSettingsSave';
+
+export interface SettingsSearchParams {
+  category?: string;
+  field?: string;
+  q?: string;
+}
+
+const FOCUSABLE =
+  'input:not([type="hidden"]):not(:disabled), [role="combobox"], button:not(:disabled), a[href]';
+
+/** Moves the keyboard to a setting that is on screen now. */
+function focusSetting(path: string): boolean {
+  const byPath = (attribute: string) =>
+    [...document.querySelectorAll<HTMLElement>(`[${attribute}]`)]
+      .filter((element) => {
+        const own = element.getAttribute(attribute) ?? '';
+        return (
+          path === own ||
+          path.startsWith(`${own}.`) ||
+          path.startsWith(`${own}[`)
+        );
+      })
+      .sort(
+        (left, right) =>
+          (right.getAttribute(attribute)?.length ?? 0) -
+          (left.getAttribute(attribute)?.length ?? 0),
+      )[0];
+  const row = byPath('data-config-path');
+  if (!row) return false;
+  const field = byPath('data-field-path');
+  const target =
+    field && row.contains(field)
+      ? field
+      : (row.querySelector<HTMLElement>(FOCUSABLE) ?? row);
+  row.scrollIntoView({
+    block: row.clientHeight > window.innerHeight / 2 ? 'start' : 'center',
+  });
+  target.focus({ preventScroll: true });
+  return true;
+}
+
+export function SettingsPage({
+  search,
+  hash,
+  onNavigate,
+}: {
+  search: SettingsSearchParams;
+  hash: string;
+  onNavigate: (next: SettingsSearchParams) => void;
+}) {
+  const canEdit = useOrdinaryPermission()('config:update');
+  const form = usePreviewVariant('settings') === 'form';
+  const editor = useConfigEditor();
+  const history = useConfigHistory();
+  const data = editor.data;
+  const draft = useSettingsDraft();
+  const save = useSettingsSave(data);
+  const restart = useRestartPending();
+
+  const missing = draft === null;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `missing` starts over after a reset.
+  useEffect(() => {
+    if (data) adoptServerVersion(data);
+  }, [data, missing]);
+
+  // ── Place ──
+  const requested: PlaceId | null = isPlace(search.category)
+    ? search.category
+    : search.field
+      ? (classifyConfigLeaf(search.field).categoryId as PlaceId)
+      : hash === 'workload-identities'
+        ? 'credentials'
+        : search.category
+          ? 'network'
+          : null;
+  const place = requested ?? 'network';
+  const [frameRef, frameWidth] = useElementWidth<HTMLDivElement>();
+  // The width at which `@2xl` puts the list beside the settings.
+  const besideList = frameWidth >= 672;
+  const placeLabel =
+    [...CONFIG_PLACES, ...OTHER_PLACES].find((entry) => entry.id === place)
+      ?.label ?? '';
+
+  // ── Draft, problems, changes ──
+  const validation = useMemo(() => {
+    if (!draft || !data) return null;
+    if (draft.report) return draft.report;
+    return data.last_validation?.revision === draft.revision &&
+      !isLocallyEdited(draft)
+      ? data.last_validation
+      : null;
+  }, [data, draft]);
+  const reported = useMemo(() => reportIssues(validation), [validation]);
+  const value = draft?.value;
+  const model = useMemo(
+    () =>
+      data && value && draft
+        ? buildConfigEditorModel(
+            {
+              ...data,
+              last_validation: validation,
+              last_validated_revision: validation?.revision ?? null,
+            },
+            value,
+          )
+        : null,
+    [data, draft, validation, value],
+  );
+  const changes = useMemo(
+    () =>
+      data && draft ? listChanges(data, draft.value, draft.replacements) : [],
+    [data, draft],
+  );
+  const issues = useMemo((): ListedIssue[] => {
+    if (!model || !data) return [];
+    const local = model.leaves.flatMap((leaf): ListedIssue[] => {
+      if (!leaf.modified || !leaf.active || leaf.unknown) return [];
+      const message = localError(
+        leaf.pathString,
+        scalarInfo(data.schema, leaf.schema),
+        leaf.editorValue,
+      );
+      return message
+        ? [{ path: leaf.pathString, message, severity: 'error', code: 'local' }]
+        : [];
+    });
+    const missing = changes.some(
+      (change) => change.path === ADMIN_PROVIDERS_PATH,
+    )
+      ? missingProviderFields(data.schema, model.source).map(
+          (path): ListedIssue => ({
+            path,
+            message: `Provider ${Number(/\d+/.exec(path)?.[0] ?? 0) + 1} needs a value`,
+            severity: 'error',
+            code: 'local',
+          }),
+        )
+      : [];
+    return [...local, ...missing, ...reported];
+  }, [changes, data, model, reported]);
+  const hasLocalErrors = issues.some((issue) => issue.code === 'local');
+  const errorCount = issues.filter(
+    (issue) => issue.severity === 'error',
+  ).length;
+  const pendingRestart = useMemo(
+    () => (data && model ? countAwaitingRestart(data, model) : null),
+    [data, model],
+  );
+  const edited = draft !== null && isLocallyEdited(draft);
+  useEffect(() => {
+    if (!draft) return;
+    updateSettingsMarker({
+      unsaved: changes.length,
+      onlyInThisTab: edited && changes.length > 0,
+      pendingRestart,
+    });
+  }, [changes.length, draft, edited, pendingRestart]);
+
+  // ── Rows ──
+  const [openRows, setOpenRows] = useState<ReadonlySet<string>>(new Set());
+  const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({});
+  const [conflicts, setConflicts] = useState<readonly string[]>([]);
+  const setOpen = useCallback((path: string, open: boolean) => {
+    setOpenRows((current) => {
+      if (current.has(path) === open) return current;
+      const next = new Set(current);
+      if (open) next.add(path);
+      else next.delete(path);
+      return next;
+    });
+  }, []);
+  const groups = useMemo(
+    () =>
+      model && data && isConfigPlace(place)
+        ? buildGroups(model, data.schema, place)
+        : [],
+    [data, model, place],
+  );
+  const context = useMemo(
+    (): SettingsContextValue | null =>
+      data && draft
+        ? {
+            data,
+            value: draft.value,
+            replacements: draft.replacements,
+            issues: reported,
+            canEdit,
+            form,
+            isOpen: (path) => openRows.has(path),
+            setOpen,
+            onChange: (next: JsonObject) => editSettings(next),
+          }
+        : null,
+    [canEdit, data, draft, form, openRows, reported, setOpen],
+  );
+
+  // ── Jump to a setting ──
+  const [target, setTarget] = useState<string | null>(search.field ?? null);
+  useEffect(() => {
+    if (search.field) setTarget(search.field);
+  }, [search.field]);
+  const prepared = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    if (!target || groups.length === 0) return;
+    if (classifyConfigLeaf(target).categoryId !== place) return;
+    if (prepared.current !== target) {
+      prepared.current = target;
+      const row = rowForPath(groups, target);
+      if (!row) {
+        prepared.current = null;
+        setTarget(null);
+        return;
+      }
+      const group = groups.find((entry) => entry.rows.includes(row));
+      if (group?.quiet)
+        setOpenGroups((current) => ({ ...current, [group.id]: true }));
+      const provider = /^admin\.auth\.providers\[\d+\]/.exec(target)?.[0];
+      setOpen(provider ?? row.path, true);
+      return;
+    }
+    prepared.current = null;
+    focusSetting(target);
+    setTarget(null);
+  });
+  const reveal = (path: string) => {
+    setTarget(path);
+    onNavigate({
+      category: classifyConfigLeaf(path).categoryId,
+      field: path,
+      q: search.q,
+    });
+  };
+
+  // Without room for the list beside it, opening a place is a page change.
+  const shownPlace = useRef(requested);
+  useEffect(() => {
+    if (shownPlace.current === requested) return;
+    shownPlace.current = requested;
+    if (search.field || !requested) return;
+    if (!besideList) document.getElementById('settings-place-title')?.focus();
+  }, [besideList, requested, search.field]);
+  useEffect(() => {
+    if (hash !== 'workload-identities' || place !== 'credentials') return;
+    document
+      .getElementById('workload-identities')
+      ?.scrollIntoView({ block: 'start' });
+  }, [hash, place]);
+
+  const searchFor = useCallback(
+    (query: string) => searchSettings(model, data?.schema ?? null, query),
+    [data, model],
+  );
+  const behind = Boolean(
+    data && draft && save.stage === null && isBehind(draft, data),
+  );
+  const denied = isPermissionDenied(editor.error);
+  const errorPlaces = issues
+    .filter((issue) => issue.severity === 'error' && issue.path)
+    .map((issue) => classifyConfigLeaf(issue.path).categoryId);
+
+  const notices =
+    isConfigPlace(place) && !denied ? (
+      <div
+        className="flex flex-col gap-3 pb-6 empty:hidden"
+        data-testid="config-status-zone"
+      >
+        {restart.pending ? (
+          <Notice
+            tone="warning"
+            title={
+              <span data-testid="restart-drift-banner">
+                {restart.count
+                  ? `Restart cc-lb to apply ${restart.count} ${restart.count === 1 ? 'change' : 'changes'}`
+                  : 'Restart cc-lb to apply the saved settings'}
+              </span>
+            }
+          >
+            Saved <RelativeTime ts={new Date(restart.savedAtUnixSecs * 1000)} />
+            . Until then cc-lb runs with the settings it started with.
+          </Notice>
+        ) : null}
+        {history.isError && !isPermissionDenied(history.error) ? (
+          <Notice
+            tone="warning"
+            title="cc-lb may need a restart"
+            action={
+              <Button
+                loading={history.isFetching}
+                onClick={() => void history.refetch()}
+              >
+                Retry
+              </Button>
+            }
+          >
+            The saved versions could not be loaded, so a due restart cannot be
+            told.
+          </Notice>
+        ) : null}
+        {data && editor.isError ? (
+          <Notice
+            tone="warning"
+            title="These settings may be out of date"
+            action={
+              <Button
+                loading={editor.isFetching}
+                onClick={() => void editor.refetch()}
+              >
+                Retry
+              </Button>
+            }
+          >
+            The latest version could not be loaded.
+          </Notice>
+        ) : null}
+        {behind && data ? (
+          <Notice
+            tone="danger"
+            title="Someone saved a newer version of these settings"
+            action={
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  onClick={() => {
+                    save.clearProblem();
+                    setConflicts(loadLatestKeepingEdits(data));
+                  }}
+                >
+                  Load latest and keep my changes
+                </Button>
+                <Button
+                  variant="ghost"
+                  onClick={() => {
+                    save.clearProblem();
+                    restartFrom(data);
+                  }}
+                >
+                  Discard mine
+                </Button>
+              </div>
+            }
+          >
+            Your changes are still here but cannot be saved on top of it yet.
+          </Notice>
+        ) : null}
+        {conflicts.length > 0 ? (
+          <Notice
+            tone="warning"
+            title="Changed by you and by someone else"
+            action={
+              <Button variant="ghost" onClick={() => setConflicts([])}>
+                Dismiss
+              </Button>
+            }
+          >
+            <div className="flex flex-col gap-2">
+              <span>Your values are kept. Check them before you save.</span>
+              <IssueList
+                issues={conflicts.map((path) => ({
+                  path,
+                  message: 'changed on both sides',
+                  severity: 'warning',
+                }))}
+                onOpen={reveal}
+              />
+            </div>
+          </Notice>
+        ) : null}
+        {reported.length > 0 && !save.reviewing ? (
+          <Notice
+            tone={
+              reported.some((issue) => issue.severity === 'error')
+                ? 'danger'
+                : 'warning'
+            }
+            title="Result of the last check"
+          >
+            <div data-testid="config-validation-summary" className="pt-1">
+              <IssueList issues={reported} onOpen={reveal} />
+            </div>
+          </Notice>
+        ) : null}
+      </div>
+    ) : null;
+
+  const content = () => {
+    if (place === 'credentials') return <ProviderCredentials />;
+    if (place === 'display') return <DisplaySettings />;
+    if (place === 'history')
+      return (
+        <HistoryBackup
+          data={data}
+          draft={draft}
+          changeCount={changes.length}
+          save={save}
+          configError={editor.error}
+        />
+      );
+    if (denied)
+      return (
+        <>
+          <PlaceHeading
+            title={placeLabel}
+            description="Read at startup. Changes apply after cc-lb restarts."
+          />
+          <PermissionState headingLevel={3} />
+        </>
+      );
+    if (!data && editor.isError)
+      return (
+        <ConfigUnavailable
+          title={placeLabel}
+          action={
+            <Button
+              loading={editor.isFetching}
+              onClick={() => void editor.refetch()}
+            >
+              Retry
+            </Button>
+          }
+        />
+      );
+    if (!context) return <ConfigPlaceSkeleton title={placeLabel} />;
+    return (
+      <SettingsContext.Provider value={context}>
+        <ConfigPlace
+          key={place}
+          title={placeLabel}
+          groups={groups}
+          changes={changes.filter((change) => change.place === place)}
+          openGroups={openGroups}
+          onToggleGroup={(id, open) =>
+            setOpenGroups((current) => ({ ...current, [id]: open }))
+          }
+        />
+      </SettingsContext.Provider>
+    );
+  };
+
+  const writable = data?.file.mode !== 'read_only';
+  return (
+    <div ref={frameRef} className="@container" data-testid="settings">
+      <div className="grid grid-cols-1 gap-x-8 @2xl:grid-cols-[11.875rem_minmax(0,47.5rem)] @4xl:gap-x-11">
+        <SettingsNav
+          current={requested ?? (besideList ? place : null)}
+          chosen={requested !== null}
+          changes={changes}
+          errorPlaces={errorPlaces}
+          search={
+            <SettingsSearch
+              initialText={search.q ?? ''}
+              search={searchFor}
+              onActivate={(result, query) => {
+                if (result.path) setTarget(result.path);
+                onNavigate({
+                  category: result.place,
+                  field: result.path,
+                  q: query || undefined,
+                });
+              }}
+            />
+          }
+        />
+        <div
+          className={cx(
+            'min-w-0 @2xl:block',
+            // Fields scrolled into view by the keyboard stay clear of the bar.
+            '[&_:is(input,button,a)]:scroll-mb-24',
+            requested === null && 'hidden',
+          )}
+        >
+          <Link
+            to="/settings"
+            search={{}}
+            className="-ml-1 mb-2 inline-flex min-h-11 items-center gap-1.5 rounded-sm px-1 text-body text-text-muted hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 @2xl:hidden"
+          >
+            <ArrowLeft
+              aria-hidden="true"
+              strokeWidth={1.75}
+              className="size-4"
+            />
+            All settings
+          </Link>
+          {notices}
+          {content()}
+        </div>
+      </div>
+      {data && draft ? (
+        <SaveBar
+          save={save}
+          count={changes.length}
+          errorCount={errorCount}
+          hasLocalErrors={hasLocalErrors}
+          writable={writable}
+          behind={behind}
+          storedOnServer={draft.onServer && !edited}
+          onDiscarded={() => {
+            setOpenRows(new Set());
+            // The bar that had the focus is gone.
+            document
+              .getElementById('settings-place-title')
+              ?.focus({ preventScroll: true });
+          }}
+        />
+      ) : null}
+      {data && draft ? (
+        <ReviewDialog
+          save={save}
+          changes={changes}
+          issues={issues.map((issue) =>
+            issue.code === 'local' ? { ...issue, code: undefined } : issue,
+          )}
+          replacedPaths={SECRET_PATHS.filter(
+            (path) => draft.replacements[path] !== null,
+          )}
+          file={data.file}
+          writable={writable}
+          valid={
+            !hasLocalErrors &&
+            (writable
+              ? reportIsValid(validation)
+              : validation?.file.valid === true)
+          }
+          problem={save.reviewing ? save.problem : null}
+          onOpenSetting={(path) => {
+            save.closeReview();
+            reveal(path);
+          }}
+        />
+      ) : null}
+      <span className="sr-only" role="status">
+        {conflicts.length > 0
+          ? `${conflicts.map(configSettingName).join(', ')} changed on both sides`
+          : ''}
+      </span>
+    </div>
+  );
+}

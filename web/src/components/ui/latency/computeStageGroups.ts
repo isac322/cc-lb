@@ -95,7 +95,7 @@ export const LATENCY_RESPONSIBILITY_META: Record<
   LatencyResponsibilityMeta
 > = {
   downstream: {
-    label: 'Downstream',
+    label: 'Client',
     color: 'bg-series-latency-downstream',
     description:
       'Combines client pacing and downstream transit with runtime scheduling after handler entry. It is not a network RTT measurement.',
@@ -107,19 +107,19 @@ export const LATENCY_RESPONSIBILITY_META: Record<
       'Local request handling, routing, cache analysis, queueing, relay processing, and finalization.',
   },
   'upstream-net': {
-    label: 'Upstream net',
+    label: 'Connecting',
     color: 'bg-series-latency-net',
     description:
       'DNS resolution and TCP/TLS connection establishment. Reused connections report no connector timing.',
   },
   'upstream-wait': {
-    label: 'Upstream wait',
+    label: 'Waiting for provider',
     color: 'bg-series-latency-wait',
     description:
       'Combines provider generation, upstream transit, and runtime scheduling. Those parts cannot be separated.',
   },
   unattributed: {
-    label: 'Unattributed',
+    label: 'Not attributed',
     color:
       'bg-overlay-6 bg-[repeating-linear-gradient(45deg,_transparent_0_4px,_var(--color-border-strong)_4px_8px)]',
     description:
@@ -132,6 +132,9 @@ export const LATENCY_RESPONSIBILITY_META: Record<
       'The complete cache-keepalive renewal cycle performed by the scheduler.',
   },
 };
+
+/** Name of unattributed time that is mostly the response itself. */
+export const RESPONSE_BODY_LABEL = 'Response body';
 
 export interface LatencyResponsibilityGroup extends LatencyResponsibilityMeta {
   key: LatencyResponsibilityKey;
@@ -409,6 +412,11 @@ export function computeLatencyAttribution(
     responsibilities: responsibilityValues.map(([key, valueMs, observed]) => ({
       key,
       ...LATENCY_RESPONSIBILITY_META[key],
+      // Older events time the response as a whole. That is the response being
+      // sent, not a gap in the measurement.
+      ...(key === 'unattributed' && responseBodyOtherMs > unattributedMs / 2
+        ? { label: RESPONSE_BODY_LABEL }
+        : null),
       valueMs,
       observed,
     })),

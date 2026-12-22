@@ -53,7 +53,9 @@ export function VersionLine({
   return (
     <div
       className={
-        collapsed ? 'sr-only' : 'wrap-anywhere px-3 text-caption text-text-faint'
+        collapsed
+          ? 'sr-only'
+          : 'wrap-anywhere px-3 text-caption text-text-faint'
       }
     >
       {version ? `cc-lb v${version}` : 'cc-lb'}

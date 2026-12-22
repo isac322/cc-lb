@@ -1,121 +1,195 @@
-import { ArrowRight } from 'lucide-react';
-import { getWindowColor } from '../../lib/colors';
+import type { ReactNode } from 'react';
 import type {
   CouponEffectRow,
   CouponEffects as Effects,
 } from '../../lib/couponPresentation';
+import { useUpstreamStates } from '../../lib/hooks/useUpstreamStates';
+import { limitName } from '../../lib/limitNames';
+import type { ProviderFamily } from '../../lib/providers';
 import { formatQuotaPercent } from '../../lib/quotaSeverity';
+import type { LimitView } from '../../lib/upstreamState';
+import { Lane } from '../ui/Lane';
 import { ResetCountdown } from '../ui/RelativeTime';
 
-const COMPARISON_GRID =
-  'grid grid-cols-[5.5rem_4rem_0.75rem_minmax(0,1fr)] gap-x-2 md:grid-cols-[6.5rem_4rem_1rem_minmax(0,1fr)] md:gap-x-3';
+const ROW_CLASS =
+  'grid grid-cols-2 gap-x-6 gap-y-1.5 @md:grid-cols-[8.5rem_minmax(0,1fr)_minmax(0,1fr)]';
 
-function afterUse(row: CouponEffectRow): string {
-  switch (row.effect) {
-    case 'reset':
-      return '0% used';
-    case 'unchanged':
-      return 'Unchanged';
-    case 'fable_weekly':
-      return 'Fable portion restored';
-  }
+/** The limit's name everywhere in the console; the wire label otherwise. */
+export function couponRowName(
+  row: CouponEffectRow,
+  provider: ProviderFamily,
+): string {
+  const window = row.window === '7d_overage_included' ? '7d_fable' : row.window;
+  const { full } = limitName(provider, window);
+  return full === window ? row.label : full;
 }
 
-function ResetSchedule({ row }: { row: CouponEffectRow }) {
-  switch (row.schedule) {
-    case 'unchanged':
-      return row.resetsAtUnixSecs != null ? (
-        <>
-          <ResetCountdown ts={row.resetsAtUnixSecs * 1000} /> · unchanged
-        </>
-      ) : (
-        'Reset time unchanged'
-      );
-    case 'confirmed_after_use':
-      return 'Reset time · Confirmed after use';
-    case 'updated_after_use':
-      return 'Reset time · Updated after use';
+function resetNote(row: CouponEffectRow): ReactNode {
+  if (row.schedule === 'unchanged') {
+    return row.resetsAtUnixSecs != null ? (
+      <>
+        <ResetCountdown ts={row.resetsAtUnixSecs * 1000} />, as before
+      </>
+    ) : (
+      'Reset time stays the same'
+    );
   }
+  return 'New reset time known after use';
 }
 
-/** An expected before/after view, never an optimistic quota update. */
-export function CouponEffects({ effects }: { effects: Effects }) {
+/** The page's own view of the same limit, when it is the same reading. */
+function sameReading(
+  row: CouponEffectRow,
+  limits: readonly LimitView[] | undefined,
+): LimitView | undefined {
+  const window = row.window === '7d_overage_included' ? '7d_fable' : row.window;
+  const used = row.current.percentUsed;
+  return limits?.find(
+    (limit) =>
+      limit.window === window &&
+      limit.usedPct != null &&
+      used != null &&
+      Math.abs(limit.usedPct - used) < 1,
+  );
+}
+
+function LaneCell({
+  heading,
+  label,
+  usedPct,
+  pacePct,
+  tone,
+  words,
+  note,
+  strong = false,
+}: {
+  heading: string;
+  label: string;
+  usedPct: number | null;
+  pacePct?: number | null;
+  tone?: 'neutral' | 'warn' | 'bad';
+  words: string;
+  note?: ReactNode;
+  strong?: boolean;
+}) {
+  return (
+    <div className="flex min-w-0 flex-col gap-1">
+      <span className="text-caption text-text-faint @md:sr-only">
+        {heading}
+      </span>
+      <Lane
+        size="sm"
+        label={`${label}, ${heading.toLowerCase()}`}
+        usedPct={usedPct}
+        pacePct={pacePct}
+        tone={tone}
+        valueText={words}
+      />
+      <span
+        className={
+          strong
+            ? 'text-body font-medium text-text'
+            : 'text-body text-text-muted'
+        }
+      >
+        {words}
+      </span>
+      {note ? (
+        <span className="text-caption text-text-faint">{note}</span>
+      ) : null}
+    </div>
+  );
+}
+
+/** Every limit before and after a reset. Expected, never an optimistic update. */
+export function CouponEffects({
+  effects,
+  upstreamId,
+  provider,
+}: {
+  effects: Effects;
+  upstreamId: string;
+  provider: ProviderFamily;
+}) {
+  const { byId } = useUpstreamStates();
+  const limits = byId.get(upstreamId)?.limits;
   if (effects.rows.length === 0) {
     return (
-      <p className="text-body-sm text-text-muted">
-        Quota effects are not reported for this coupon.
+      <p className="text-body text-text-muted">
+        The provider does not say which limits this reset empties.
       </p>
     );
   }
+
+  const nameOf = (row: CouponEffectRow) => couponRowName(row, provider);
+  const nowWords = (row: CouponEffectRow) => {
+    const used = row.current.percentUsed;
+    if (used == null) return 'no reading';
+    return row.current.state === 'stale'
+      ? `${formatQuotaPercent(used)} when last read`
+      : `${formatQuotaPercent(used)} used`;
+  };
+  const changed = effects.rows.filter((row) => row.effect !== 'unchanged');
+  const unchanged = effects.rows.filter((row) => row.effect === 'unchanged');
+
   return (
-    <div>
+    <div className="@container">
       <div
         aria-hidden="true"
-        className={`${COMPARISON_GRID} pb-2 text-caption text-text-faint`}
+        className={`${ROW_CLASS} hidden border-b border-subtle pb-2 text-caption text-text-faint @md:grid`}
       >
-        <span>Quota</span>
-        <span className="text-right">Now</span>
-        <span />
-        <span>After use</span>
+        <span>Limit</span>
+        <span>Now</span>
+        <span>After the reset</span>
       </div>
-      <dl
-        aria-label="Expected quota changes"
-        className="divide-y divide-row border-t border-row"
-      >
-        {effects.rows.map((row) => (
-          <div
-            key={row.window}
-            className={`${COMPARISON_GRID} items-baseline gap-y-1 py-3`}
-          >
-            <dt className="flex min-w-0 items-baseline gap-2 text-label text-text">
-              <span
-                aria-hidden="true"
-                className="size-2 shrink-0 self-center"
-                style={{ backgroundColor: getWindowColor(row.window).stroke }}
-              />
-              <span className="min-w-0">{row.label}</span>
-            </dt>
-            <dd className="contents">
-              <span className="min-w-0 text-right text-body-sm tabular-nums text-text-muted">
-                <span className="sr-only">Current usage: </span>
-                {row.current.state === 'fresh' &&
-                row.current.percentUsed != null
-                  ? `${formatQuotaPercent(row.current.percentUsed)} used`
-                  : 'Unknown'}
-                {row.current.state === 'stale' ? (
-                  <span className="text-text-faint"> · stale</span>
-                ) : null}
+      <ul className="divide-y divide-border-row">
+        {changed.map((row) => {
+          const name = nameOf(row);
+          const used = row.current.percentUsed;
+          const same = sameReading(row, limits);
+          const after =
+            row.effect === 'reset'
+              ? { usedPct: 0, words: '0% used' }
+              : { usedPct: null, words: 'Fable share given back' };
+          return (
+            <li key={row.window} className={`${ROW_CLASS} py-3`}>
+              <span className="col-span-2 text-body font-medium text-text @md:col-span-1">
+                {name}
               </span>
-              <ArrowRight
-                className="mt-1 size-3 self-start text-text-faint md:size-4"
-                strokeWidth={1.75}
-                aria-hidden="true"
+              <LaneCell
+                heading="Now"
+                label={name}
+                usedPct={used}
+                pacePct={same?.verdict.pacePct}
+                tone={same?.verdict.tone}
+                words={used == null ? 'No reading' : nowWords(row)}
               />
-              <span
-                className={`min-w-0 break-words ${
-                  row.effect === 'unchanged'
-                    ? 'text-body-sm text-text-muted'
-                    : 'text-body font-medium text-text'
-                }`}
-              >
-                <span className="sr-only">After use: </span>
-                {afterUse(row)}
-              </span>
-              <p className="col-span-4 text-caption text-text-faint">
-                <ResetSchedule row={row} />
-              </p>
-              {row.effect === 'fable_weekly' ? (
-                <p className="col-span-4 text-caption text-text-faint">
-                  Other-model weekly usage unchanged.
-                </p>
-              ) : null}
-            </dd>
-          </div>
-        ))}
-      </dl>
-      {effects.otherLimitsUnchanged ? (
-        <p className="mt-2 text-caption text-text-faint">
-          Other model and feature limits unchanged.
+              <LaneCell
+                heading="After the reset"
+                label={name}
+                usedPct={after.usedPct}
+                words={after.words}
+                strong
+                note={
+                  <>
+                    {resetNote(row)}
+                    {row.effect === 'fable_weekly'
+                      ? '. Use by other models stays counted.'
+                      : null}
+                  </>
+                }
+              />
+            </li>
+          );
+        })}
+      </ul>
+      {unchanged.length > 0 || effects.otherLimitsUnchanged ? (
+        <p className="border-t border-subtle pt-3 text-body-sm text-text-muted">
+          {unchanged.length > 0
+            ? `Stays as it is: ${unchanged
+                .map((row) => `${nameOf(row)} (${nowWords(row)})`)
+                .join('; ')}.`
+            : 'Other model and feature limits stay as they are.'}
         </p>
       ) : null}
     </div>

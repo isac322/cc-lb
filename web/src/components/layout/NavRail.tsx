@@ -7,6 +7,7 @@ import { cx, Hint, IconButton } from '../ui/primitives';
 import { BrandMark } from './BrandMark';
 import { NeedsActionBadge } from './NeedsActionBadge';
 import { StarOnGitHub, VersionLine } from './ProjectLinks';
+import { SettingsBadge } from './SettingsBadge';
 import { modShortcut } from './shortcuts';
 
 function RailLink({
@@ -36,6 +37,9 @@ function RailLink({
         {label}
       </span>
       {path === '/upstreams' ? <NeedsActionBadge compact={collapsed} /> : null}
+      {path === '/settings' ? (
+        <SettingsBadge form={collapsed ? 'corner' : 'words'} />
+      ) : null}
     </Link>
   );
   return (

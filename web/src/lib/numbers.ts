@@ -12,6 +12,9 @@ export interface NumberContext {
   timeZone: string;
 }
 
+/** Number formatting needs only the locale. */
+export type LocaleContext = Pick<NumberContext, 'locale'>;
+
 const DEFAULT_CONTEXT: NumberContext = { locale: 'en-US', timeZone: 'UTC' };
 
 type Maybe = number | null | undefined;
@@ -42,7 +45,10 @@ const COMPACT_UNITS = [
 ] as const;
 
 /** `5,669`, `12.3k`, `383.7M`: lists and headlines. */
-export function compact(value: Maybe, { locale } = DEFAULT_CONTEXT): string {
+export function compact(
+  value: Maybe,
+  { locale }: LocaleContext = DEFAULT_CONTEXT,
+): string {
   if (!isAmount(value)) return NONE;
   if (value < 10_000) return numberFormat(locale, 0, 0).format(value);
   // 0.99995 so a value that would round to 1000.0k already reads 1M.
@@ -53,12 +59,18 @@ export function compact(value: Maybe, { locale } = DEFAULT_CONTEXT): string {
 }
 
 /** Every digit, grouped. */
-export function exact(value: Maybe, { locale } = DEFAULT_CONTEXT): string {
+export function exact(
+  value: Maybe,
+  { locale }: LocaleContext = DEFAULT_CONTEXT,
+): string {
   return isAmount(value) ? numberFormat(locale, 0, 20).format(value) : NONE;
 }
 
 /** Micro-dollars as a total: `$261.07`, `<$0.01`. */
-export function cost(micros: Maybe, { locale } = DEFAULT_CONTEXT): string {
+export function cost(
+  micros: Maybe,
+  { locale }: LocaleContext = DEFAULT_CONTEXT,
+): string {
   if (!isAmount(micros)) return NONE;
   if (micros > 0 && micros < 10_000) {
     return `<$${numberFormat(locale, 2, 2).format(0.01)}`;
@@ -69,7 +81,7 @@ export function cost(micros: Maybe, { locale } = DEFAULT_CONTEXT): string {
 /** Micro-dollars of one request, to four decimals. */
 export function requestCost(
   micros: Maybe,
-  { locale } = DEFAULT_CONTEXT,
+  { locale }: LocaleContext = DEFAULT_CONTEXT,
 ): string {
   if (!isAmount(micros)) return NONE;
   if (micros > 0 && micros < 100) {
@@ -110,7 +122,10 @@ export function ago(secs: Maybe): string {
 }
 
 /** Request timing: `840 ms`, `4.2 s`, `2m 5s`. */
-export function latency(ms: Maybe, { locale } = DEFAULT_CONTEXT): string {
+export function latency(
+  ms: Maybe,
+  { locale }: LocaleContext = DEFAULT_CONTEXT,
+): string {
   if (!isAmount(ms)) return NONE;
   if (Math.round(ms) < 1_000) return `${Math.round(ms)} ms`;
   if (ms < 59_950) return `${numberFormat(locale, 1, 1).format(ms / 1e3)} s`;
@@ -123,7 +138,10 @@ export function latency(ms: Maybe, { locale } = DEFAULT_CONTEXT): string {
 const BYTE_UNITS = ['B', 'KB', 'MB', 'GB', 'TB'] as const;
 
 /** Binary multiples: `512 B`, `1.5 KB`, `32 MB`. */
-export function bytesHuman(bytes: Maybe, { locale } = DEFAULT_CONTEXT): string {
+export function bytesHuman(
+  bytes: Maybe,
+  { locale }: LocaleContext = DEFAULT_CONTEXT,
+): string {
   if (!isAmount(bytes)) return NONE;
   let value = bytes;
   let unit = 0;

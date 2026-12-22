@@ -15,9 +15,7 @@ export const LOGS_EMPTY_COPY = {
   unfiltered: {
     title: 'No requests yet',
     description:
-      "Requests appear here once a client sends traffic through the proxy with a principal's proxy key.",
-    action: (
-      <OnboardingLink target="principals">Issue a proxy key</OnboardingLink>
-    ),
+      'Requests show here as soon as a client sends one with a key of a principal.',
+    action: <OnboardingLink target="principals">Issue a key</OnboardingLink>,
   },
 } as const;

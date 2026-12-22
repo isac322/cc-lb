@@ -7,7 +7,10 @@ import {
 } from '@ui-sdk/react/popover';
 import { ChevronRight, KeyRound } from 'lucide-react';
 import { type ReactNode, useState } from 'react';
-import { type AdminSession, useAuthSessionContext } from '../../lib/authSession';
+import {
+  type AdminSession,
+  useAuthSessionContext,
+} from '../../lib/authSession';
 import { useLocale, useTimezone } from '../../lib/locale';
 import { ThemeToggle } from '../ThemeToggle';
 import { cx } from '../ui/primitives';

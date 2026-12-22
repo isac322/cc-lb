@@ -17,6 +17,7 @@ import { HelpContent } from './HelpMenu';
 import { NeedsActionBadge } from './NeedsActionBadge';
 import { StarOnGitHub, VersionLine } from './ProjectLinks';
 import { PAGE_TITLE_SELECTOR } from './pageTitle';
+import { SettingsBadge } from './SettingsBadge';
 
 const TAB =
   'gate relative flex min-h-12 min-w-0 flex-col items-center justify-center gap-1 rounded-sm py-1 text-caption font-medium transition-colors hover:text-text ' +
@@ -84,6 +85,7 @@ export function PhoneBar({ ref }: { ref: Ref<HTMLElement> }) {
             aria-hidden="true"
           />
           <span>More</span>
+          <SettingsBadge form="corner" />
         </SdkButton>
       </nav>
       <Dialog open={open} onOpenChange={setOpen}>
@@ -128,6 +130,7 @@ export function PhoneBar({ ref }: { ref: Ref<HTMLElement> }) {
                           aria-hidden="true"
                         />
                         {item.label}
+                        {item.path === '/settings' ? <SettingsBadge /> : null}
                       </Link>
                     </li>
                   ))}

@@ -101,7 +101,7 @@ function readings<T extends PlotPoint>(
     point?.value == null ? null : { text: text(point), at: point.at };
   return {
     read: (at) => reading(pointAt(points, at)),
-    latest: reading(points.findLast((point) => point.value !== null)),
+    latest: reading(points.filter((point) => point.value !== null).at(-1)),
   };
 }
 
@@ -279,8 +279,7 @@ export function HistoryStrips({
   const height = soloStrip ? SOLO_HEIGHT : STRIP_HEIGHT;
   const span = Math.max(1, end - start);
   // A reload can move the range under a resting cursor.
-  const at =
-    cursor === null ? null : Math.min(end, Math.max(start, cursor));
+  const at = cursor === null ? null : Math.min(end, Math.max(start, cursor));
 
   // Touch has no leave event: a tap outside the chart puts the cursor away.
   const hasCursor = cursor !== null;
@@ -318,9 +317,7 @@ export function HistoryStrips({
   const moveTo = (event: PointerEvent<HTMLElement>) => {
     const box = event.currentTarget.getBoundingClientRect();
     if (box.width === 0) return;
-    setCursor(
-      snap(start + ((event.clientX - box.left) / box.width) * span),
-    );
+    setCursor(snap(start + ((event.clientX - box.left) / box.width) * span));
   };
   const pointer = {
     onPointerDown: (event: PointerEvent<HTMLElement>) => {
@@ -375,7 +372,9 @@ export function HistoryStrips({
     at === null
       ? `${formats.full(start)} to ${formats.full(end)}`
       : `${formats.full(at)}: ${shown
-          .map((strip) => `${strip.label} ${strip.read(at)?.text ?? 'no reading'}`)
+          .map(
+            (strip) => `${strip.label} ${strip.read(at)?.text ?? 'no reading'}`,
+          )
           .join(', ')}`;
   const gaps = shown.some((strip) => hasGap(strip.points, end, span / 100));
   const resets = shown.some((strip) =>
@@ -418,7 +417,9 @@ export function HistoryStrips({
                           aria-pressed={isolated}
                           aria-label={`Show only ${strip.label}`}
                           title={
-                            isolated ? 'Show all limits' : 'Show only this limit'
+                            isolated
+                              ? 'Show all limits'
+                              : 'Show only this limit'
                           }
                           className="relative rounded-sm text-left text-body-sm text-text-muted after:absolute after:-inset-x-1 after:-inset-y-3 hover:text-text hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 lg:after:-inset-y-1"
                           onClick={() => setSolo(isolated ? null : strip.id)}
@@ -445,7 +446,9 @@ export function HistoryStrips({
                     >
                       {reading?.text ?? 'No reading'}
                     </span>
-                    {wide && reading && age >= (at === null ? span / 50 : 60) ? (
+                    {wide &&
+                    reading &&
+                    age >= (at === null ? span / 50 : 60) ? (
                       <span className="text-caption text-text-faint tabular-nums">
                         {`${at === null ? 'read' : 'since'} ${
                           age < 43_200
@@ -541,7 +544,10 @@ export function HistoryStrips({
             >
               {resets ? (
                 <span className="inline-flex items-center gap-1.5">
-                  <span aria-hidden="true" className="h-1.5 w-px bg-text-faint" />
+                  <span
+                    aria-hidden="true"
+                    className="h-1.5 w-px bg-text-faint"
+                  />
                   Limit reset
                 </span>
               ) : null}
@@ -568,11 +574,7 @@ export function HistoryStripsSkeleton({ count = 2 }: { count?: number }) {
   return (
     <div aria-hidden="true" className="flex flex-col gap-4">
       {Array.from({ length: count }, (_, index) => (
-        <Skeleton
-          // biome-ignore lint/suspicious/noArrayIndexKey: identical placeholders.
-          key={index}
-          className="h-[69px]"
-        />
+        <Skeleton key={index} className="h-[69px]" />
       ))}
       <div className="h-6" />
     </div>

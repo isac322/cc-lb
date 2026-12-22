@@ -7,7 +7,6 @@ import { ProviderLogo } from '../ui/ProviderLogo';
 import { Button, cx, Skeleton } from '../ui/primitives';
 import {
   type CreditHistoryStrip,
-  formatReading,
   HistoryStrips,
   HistoryStripsSkeleton,
 } from './HistoryStrips';
@@ -29,8 +28,7 @@ function PoolTrend({ pool }: { pool: PoolHistory }) {
       points.map(({ at, usedPct }) => ({ at, value: usedPct })),
       (at) => ((Math.min(end, Math.max(start, at)) - start) / span) * width,
       (value) =>
-        1 +
-        (TREND_HEIGHT - 2) * (1 - Math.min(100, Math.max(0, value)) / 100),
+        1 + (TREND_HEIGHT - 2) * (1 - Math.min(100, Math.max(0, value)) / 100),
     );
   }, [points, start, end, width]);
   return (
@@ -112,6 +110,7 @@ export function PoolStrip({
   credits,
   help,
   onRetry,
+  renderCurrent,
   className,
 }: {
   pools: readonly PoolHistory[];
@@ -124,6 +123,8 @@ export function PoolStrip({
   /** Weighting and coverage help, e.g. a `HelpIcon`. */
   help?: ReactNode;
   onRetry?: () => void;
+  /** The pool's current figures, above its history. */
+  renderCurrent?: (pool: PoolHistory) => ReactNode;
   className?: string;
 }) {
   const historyId = useId();
@@ -214,6 +215,7 @@ export function PoolStrip({
                     {name}
                   </h3>
                 ) : null}
+                {renderCurrent?.(pool)}
                 {pool.isPending ? (
                   <HistoryStripsSkeleton
                     count={Math.max(1, pool.series.length)}

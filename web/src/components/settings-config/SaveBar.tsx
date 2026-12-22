@@ -1,0 +1,167 @@
+import { toast } from 'sonner';
+import { useOrdinaryPermission } from '../../lib/authSession';
+import { OverflowMenu, type OverflowMenuItem } from '../kit/OverflowMenu';
+import { Button } from '../ui/primitives';
+import { currentDraft } from './draftStore';
+import type { SaveStage, SettingsSave } from './useSettingsSave';
+
+const STAGE_TEXT: Record<SaveStage, string> = {
+  draft: 'Saving the draft…',
+  check: 'Checking the settings…',
+  write: 'Writing the config file…',
+  download: 'Preparing the TOML…',
+  discard: 'Discarding the draft…',
+};
+
+const FAILED_TEXT: Record<SaveStage, string> = {
+  draft: 'The draft could not be saved.',
+  check: 'The draft is saved, but the check did not run.',
+  write: 'The draft is checked, but the config file was not written.',
+  download: 'The draft is checked, but the TOML was not downloaded.',
+  discard: 'Discarded here, but the draft on the server could not be removed.',
+};
+
+/** Follows the page while the draft differs from the config file. */
+export function SaveBar({
+  save,
+  count,
+  errorCount,
+  hasLocalErrors,
+  writable,
+  behind,
+  storedOnServer,
+  onDiscarded,
+}: {
+  save: SettingsSave;
+  count: number;
+  errorCount: number;
+  hasLocalErrors: boolean;
+  writable: boolean;
+  /** Another session saved a newer version. */
+  behind: boolean;
+  storedOnServer: boolean;
+  onDiscarded: () => void;
+}) {
+  const can = useOrdinaryPermission();
+  const canEdit = can('config:update');
+  const canExport = can('config:export');
+  const { stage } = save;
+  // A newer version explains the failure and has its own notice.
+  const problem = behind ? null : save.problem;
+  if (count === 0 && !problem && stage === null) return null;
+  const busy = stage !== null;
+  const blocked = busy || behind;
+  const review = () => save.review(hasLocalErrors);
+  const waitReason = behind ? 'Load the latest version first' : undefined;
+  const exportReason = canExport
+    ? waitReason
+    : 'You need permission to export the config';
+  const items: OverflowMenuItem[] = [
+    {
+      id: 'draft',
+      label: 'Save draft only',
+      description:
+        'Keeps your changes on the server. The config file stays as it is.',
+      disabledReason: waitReason,
+      onSelect: save.saveDraftOnly,
+    },
+    {
+      id: 'validate',
+      label: 'Validate only',
+      description: 'Saves the draft and checks it.',
+      disabledReason: waitReason,
+      onSelect: save.checkOnly,
+    },
+    {
+      id: 'download',
+      label: 'Download TOML',
+      description: 'Saves and checks the draft, then downloads the whole file.',
+      disabledReason: exportReason,
+      onSelect: save.download,
+    },
+    {
+      id: 'copy',
+      label: 'Copy draft as JSON',
+      onSelect: () => {
+        const state = currentDraft();
+        if (!state) return;
+        navigator.clipboard
+          .writeText(JSON.stringify(state.value, null, 2))
+          .then(() => toast.success('Draft copied as JSON'))
+          .catch(() => toast.error('The draft could not be copied'));
+      },
+    },
+  ];
+  const status = stage
+    ? STAGE_TEXT[stage]
+    : problem
+      ? null
+      : behind
+        ? 'waiting for the latest version'
+        : !canEdit
+          ? 'saved as a draft by an administrator'
+          : !writable
+            ? 'This file is managed outside cc-lb. Apply the downloaded TOML there.'
+            : storedOnServer
+              ? 'saved as a draft, not in the config file yet'
+              : 'not saved yet';
+  return (
+    <section
+      aria-label="Unsaved settings"
+      data-testid="settings-save-bar"
+      className="shell-sticky sticky bottom-[calc(var(--shell-bottom,0px)+var(--shell-inset,0px))] z-20 mt-7 bg-bg pb-3 @2xl:ml-[13.875rem] @2xl:max-w-[47.5rem] @4xl:ml-[14.625rem]"
+    >
+      <div className="surface-overlay flex flex-col gap-x-4 gap-y-2 rounded-md px-4 py-3 @xl:flex-row @xl:items-center">
+        <div role="status" className="min-w-0 flex-1 text-body text-text-muted">
+          {count > 0 ? (
+            <span className="mr-3 font-medium text-text tabular-nums">
+              {count} {count === 1 ? 'change' : 'changes'}
+            </span>
+          ) : null}
+          {status ? <span>{status}</span> : null}
+          {problem && !stage ? (
+            <span className="text-danger-text">
+              {FAILED_TEXT[problem.stage]} {problem.message}
+            </span>
+          ) : null}
+          {errorCount > 0 && !stage && !problem ? (
+            <span className="ml-3 text-danger-text">
+              {errorCount} {errorCount === 1 ? 'error' : 'errors'}
+            </span>
+          ) : null}
+        </div>
+        {canEdit ? (
+          <div className="flex items-center gap-2">
+            <OverflowMenu label="More ways to save" items={items} />
+            {count > 0 ? (
+              <>
+                <Button
+                  variant="ghost"
+                  disabled={busy}
+                  onClick={() => {
+                    save.discard(count, !behind);
+                    onDiscarded();
+                  }}
+                >
+                  Discard
+                </Button>
+                <Button
+                  variant="primary"
+                  className="@max-xl:flex-1"
+                  loading={stage === 'draft' || stage === 'check'}
+                  disabled={blocked || (!writable && !canExport)}
+                  title={!writable && !canExport ? exportReason : undefined}
+                  onClick={review}
+                >
+                  {writable ? 'Review and save' : 'Review and download'}
+                </Button>
+              </>
+            ) : problem?.stage === 'discard' ? (
+              <Button onClick={save.saveDraftOnly}>Try again</Button>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+    </section>
+  );
+}

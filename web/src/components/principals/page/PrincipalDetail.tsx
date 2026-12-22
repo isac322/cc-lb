@@ -1,0 +1,373 @@
+import { getRouteApi, useLocation } from '@tanstack/react-router';
+import { Copy, FileClock, List, Power, Trash2 } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { toast } from 'sonner';
+import { useOrdinaryPermission } from '../../../lib/authSession';
+import { auditLink, logsLink } from '../../../lib/links';
+import { useNumbers } from '../../../lib/numbers';
+import { useProviderScope } from '../../../lib/previewControls';
+import { capabilitiesOf, providerOf } from '../../../lib/providers';
+import {
+  type Principal,
+  useFederationIdentities,
+  usePrincipalKeys,
+  usePrincipalWritePending,
+  useTogglePrincipal,
+  useUpstreams,
+} from '../../../lib/queries';
+import {
+  PRINCIPAL_LIMITS_ANCHOR,
+  PRINCIPAL_ROUTER_ANCHOR,
+} from '../../../lib/requestErrorCodes';
+import type { TimePreset } from '../../../lib/timePresets';
+import { useCopyButton } from '../../../lib/useCopyButton';
+import { OverflowMenu, type OverflowMenuItem } from '../../kit/OverflowMenu';
+import { type StatusPart, StatusSentence } from '../../kit/StatusSentence';
+import { undoToast } from '../../kit/undoToast';
+import {
+  DetailHeader,
+  DetailHeaderSkeleton,
+  DetailPane,
+} from '../../ui/DetailPane';
+import { DetailTabs } from '../../ui/DetailTabs';
+import { cx, Skeleton } from '../../ui/primitives';
+import { saveErrorText } from './accessMutations';
+import { KeysTab } from './KeysTab';
+import { KIND_LABEL, type PrincipalView, plural } from './model';
+import { PolicyTab } from './PolicyTab';
+import { DeletePrincipalDialog, TurnOffDialog } from './PrincipalImpactDialogs';
+import { UsageTab } from './UsageTab';
+
+const route = getRouteApi('/principals');
+
+/** People are round, everything that runs on its own is square. */
+function Avatar({ principal }: { principal: Principal }) {
+  return (
+    <span
+      aria-hidden="true"
+      className={cx(
+        'flex size-7 items-center justify-center bg-raise text-caption text-text-muted',
+        principal.kind === 'human' ? 'rounded-full' : 'rounded-sm',
+      )}
+    >
+      {principal.name.charAt(0).toUpperCase()}
+    </span>
+  );
+}
+
+export function PrincipalDetailSkeleton() {
+  return (
+    <DetailPane
+      aria-busy="true"
+      aria-label="Loading principal"
+      data-testid="principal-detail-loading-shell"
+      role="status"
+      header={<DetailHeaderSkeleton />}
+    >
+      <div className="flex gap-6 border-b border-row pb-3">
+        <Skeleton className="h-5 w-14" />
+        <Skeleton className="h-5 w-28" />
+        <Skeleton className="h-5 w-14" />
+      </div>
+      <div className="grid grid-cols-2 gap-6 @2xl:grid-cols-5">
+        {['requests', 'errors', 'tokens', 'cache', 'cost'].map((figure) => (
+          <div key={figure} className="flex flex-col gap-2">
+            <Skeleton className="h-3 w-16" />
+            <Skeleton className="h-8 w-24" />
+            <Skeleton className="h-3 w-20" />
+          </div>
+        ))}
+      </div>
+      <div className="flex flex-col gap-4">
+        <Skeleton className="h-6" />
+        <Skeleton className="h-6" />
+        <Skeleton className="h-6" />
+      </div>
+    </DetailPane>
+  );
+}
+
+function accessSentence(principal: Principal): string {
+  const models = principal.allowed_models.length;
+  const upstreams = principal.allowed_upstreams.length;
+  const caps = principal.default_limits.length;
+  return `Can use ${models > 0 ? plural(models, 'selected model') : 'any model'} on ${
+    upstreams > 0 ? plural(upstreams, 'selected upstream') : 'all upstreams'
+  }, with ${caps > 0 ? plural(caps, 'cap') : 'no caps'}.`;
+}
+
+export function PrincipalDetail({
+  principal,
+  view,
+  issueKey,
+  requests,
+  range,
+  onBack,
+}: {
+  principal: Principal;
+  view: PrincipalView;
+  /** The URL asks to open Issue key. */
+  issueKey: boolean;
+  /** Requests in the shared range; undefined while unknown. */
+  requests: number | undefined;
+  range: TimePreset;
+  onBack: () => void;
+}) {
+  const can = useOrdinaryPermission();
+  const canEdit = can('principals:update');
+  const canDelete = can('principals:delete');
+  const numbers = useNumbers();
+  const navigate = route.useNavigate();
+  const { copy } = useCopyButton();
+  const hash = useLocation({ select: (location) => location.hash }).replace(
+    /^#/,
+    '',
+  );
+  const { providers: scoped } = useProviderScope();
+  const inventory = useUpstreams();
+  const keys = usePrincipalKeys(principal.id);
+  const identities = useFederationIdentities(principal.id);
+  const toggle = useTogglePrincipal();
+  const writing = usePrincipalWritePending(principal.id) > 0;
+  const [dialog, setDialog] = useState<'off' | 'delete' | null>(null);
+
+  // What this principal can reach decides which provider features apply to it.
+  const reachable = (inventory.data?.upstreams ?? []).filter(
+    (upstream) =>
+      (scoped === undefined || scoped.includes(providerOf(upstream.kind))) &&
+      (principal.allowed_upstreams.length === 0 ||
+        principal.allowed_upstreams.includes(upstream.id)),
+  );
+  const supportsKeepalive = reachable.some(
+    (upstream) => capabilitiesOf(upstream.kind).cacheKeepalive,
+  );
+  const supportsSubscriptions = reachable.some(
+    (upstream) => capabilitiesOf(upstream.kind).routingQuota,
+  );
+  const supportsCompat = reachable.some(
+    (upstream) => upstream.kind === 'openai_oauth',
+  );
+
+  const setView = (next: PrincipalView) =>
+    void navigate({
+      search: (previous) => ({ ...previous, view: next }),
+      hash: '',
+      replace: true,
+      resetScroll: false,
+    });
+
+  // Links from a failed request point at one policy row.
+  const policyAnchor =
+    hash === PRINCIPAL_LIMITS_ANCHOR || hash === PRINCIPAL_ROUTER_ANCHOR;
+  useEffect(() => {
+    if (!policyAnchor || view === 'policy') return;
+    void navigate({
+      search: (previous) => ({ ...previous, view: 'policy' as const }),
+      hash: true,
+      replace: true,
+      resetScroll: false,
+    });
+  }, [policyAnchor, view, navigate]);
+
+  const lastUsed = Math.max(
+    0,
+    ...(keys.data?.keys ?? []).map((key) => key.last_used_at_unix_secs ?? 0),
+    ...(identities.data?.identities ?? []).map(
+      (identity) => identity.last_seen_unix_secs,
+    ),
+  );
+  const status: StatusPart[] = principal.enabled
+    ? [{ text: accessSentence(principal) }]
+    : [{ text: 'Turned off. Every request is refused.', tone: 'warn' }];
+  if (lastUsed > 0) {
+    status.push({
+      text: `Last seen ${numbers.ago(Date.now() / 1000 - lastUsed)}.`,
+    });
+  }
+
+  const setEnabled = (enabled: boolean, revision: number, undo: boolean) =>
+    toggle.mutate(
+      { id: principal.id, enabled, revision },
+      {
+        onSuccess: (saved) => {
+          setDialog(null);
+          if (!undo) return;
+          undoToast({
+            message: enabled
+              ? `${principal.name} is on. Its keys and sign-ins work again.`
+              : `${principal.name} is off. Its requests are refused.`,
+            onUndo: () => setEnabled(!enabled, saved.revision, false),
+          });
+        },
+        onError: (error) => {
+          // Turning off shows the failure in its dialog.
+          if (enabled || !undo) toast.error(saveErrorText(error));
+        },
+      },
+    );
+
+  const noEdit = 'Your role cannot change principals.';
+  const menu: OverflowMenuItem[] = [
+    {
+      id: 'copy',
+      label: 'Copy principal ID',
+      icon: <Copy aria-hidden="true" />,
+      description: principal.id,
+      onSelect: () => void copy(principal.id, 'Principal ID'),
+    },
+    {
+      id: 'logs',
+      label: 'Open in Logs',
+      icon: <List aria-hidden="true" />,
+      to: logsLink({ principal: principal.id, range }),
+    },
+    {
+      id: 'audit',
+      label: 'View changes in Audit',
+      icon: <FileClock aria-hidden="true" />,
+      to: auditLink({ kind: 'principal', id: principal.id }),
+    },
+    {
+      id: 'toggle',
+      label: principal.enabled ? 'Turn off' : 'Turn on',
+      icon: <Power aria-hidden="true" />,
+      disabledReason: canEdit
+        ? writing
+          ? 'Wait for the change in progress.'
+          : undefined
+        : noEdit,
+      onSelect: () =>
+        principal.enabled
+          ? setDialog('off')
+          : setEnabled(true, principal.revision, true),
+    },
+    {
+      id: 'delete',
+      label: 'Delete',
+      icon: <Trash2 aria-hidden="true" />,
+      tone: 'danger',
+      disabledReason: canDelete
+        ? writing
+          ? 'Wait for the change in progress.'
+          : undefined
+        : 'Your role cannot delete principals.',
+      onSelect: () => setDialog('delete'),
+    },
+  ];
+
+  const titleId = `principal-detail-title-${principal.id}`;
+  const activeKeys = keys.data?.keys.filter(
+    (key) => !key.revoked_at_unix_secs,
+  ).length;
+
+  return (
+    <DetailPane
+      aria-labelledby={titleId}
+      header={
+        <DetailHeader
+          backLabel="All principals"
+          onBack={onBack}
+          logo={<Avatar principal={principal} />}
+          title={principal.name}
+          titleId={titleId}
+          kind={KIND_LABEL[principal.kind]}
+          statusSentence={<StatusSentence parts={status} />}
+          id={principal.id}
+          idLabel="Principal ID"
+          enabled={principal.enabled}
+          switchLabel={`Requests from ${principal.name}`}
+          onEnabledChange={(next) =>
+            next ? setEnabled(true, principal.revision, true) : setDialog('off')
+          }
+          enabledDisabled={!canEdit || writing}
+          pendingLabel={
+            toggle.isPending
+              ? toggle.variables.enabled
+                ? 'Turning on...'
+                : 'Turning off...'
+              : null
+          }
+          menu={
+            <OverflowMenu
+              label={`More actions for ${principal.name}`}
+              items={menu}
+            />
+          }
+        />
+      }
+    >
+      <DetailTabs<PrincipalView>
+        ariaLabel={`${principal.name} details`}
+        value={view}
+        onChange={setView}
+        items={[
+          {
+            id: 'usage',
+            label: 'Usage',
+            content: (
+              <UsageTab
+                principal={principal}
+                supportsKeepalive={supportsKeepalive}
+                onEditCaps={
+                  canEdit
+                    ? () =>
+                        void navigate({
+                          search: (previous) => ({
+                            ...previous,
+                            view: 'policy' as const,
+                          }),
+                          hash: PRINCIPAL_LIMITS_ANCHOR,
+                          resetScroll: false,
+                        })
+                    : undefined
+                }
+              />
+            ),
+          },
+          {
+            id: 'keys',
+            label: 'Keys and sign-in',
+            count: activeKeys || undefined,
+            content: <KeysTab principal={principal} issueKey={issueKey} />,
+          },
+          {
+            id: 'policy',
+            label: 'Policy',
+            content: (
+              <PolicyTab
+                principal={principal}
+                supportsKeepalive={supportsKeepalive}
+                supportsSubscriptions={supportsSubscriptions}
+                supportsCompat={supportsCompat}
+              />
+            ),
+          },
+        ]}
+      />
+      <TurnOffDialog
+        open={canEdit && dialog === 'off'}
+        principal={principal}
+        requests={requests}
+        range={range}
+        pending={toggle.isPending}
+        error={toggle.error ? saveErrorText(toggle.error) : undefined}
+        onCancel={() => {
+          setDialog(null);
+          toggle.reset();
+        }}
+        onConfirm={() => setEnabled(false, principal.revision, true)}
+      />
+      <DeletePrincipalDialog
+        open={canDelete && dialog === 'delete'}
+        principal={principal}
+        requests={requests}
+        range={range}
+        onCancel={() => setDialog(null)}
+        onTurnOff={
+          canEdit && principal.enabled ? () => setDialog('off') : undefined
+        }
+        onDeleted={onBack}
+      />
+    </DetailPane>
+  );
+}

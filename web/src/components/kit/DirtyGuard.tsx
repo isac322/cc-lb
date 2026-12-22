@@ -97,8 +97,13 @@ export function useDirtyGuard({
       proceed();
       return;
     }
-    released.current = true;
-    leave?.();
+    if (!leave) return;
+    // Let the question close and hand focus back to the editor first. Closing
+    // both at once leaves focus on the page body instead of the opener.
+    setTimeout(() => {
+      released.current = true;
+      leave();
+    }, 0);
   }, [leave, proceed]);
 
   const asking = leave !== null || status === 'blocked';

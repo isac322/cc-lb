@@ -89,7 +89,7 @@ export function usageFix(keyClass: ApiKeyClass): {
 /** The same fix as one sentence, for the stopped banner and the dialog. */
 export function usageFixLine(keyClass: ApiKeyClass): string {
   const { action, result } = usageFix(keyClass);
-  return `${action} → ${result}`;
+  return `${action} to ${result}`;
 }
 
 /** `wrkspc_…4f2a`: enough to recognize an id without a full-width string. */

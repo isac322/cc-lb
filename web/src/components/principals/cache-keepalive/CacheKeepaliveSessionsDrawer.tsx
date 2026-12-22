@@ -1,41 +1,36 @@
 import { useQueryClient } from '@tanstack/react-query';
-import { Button as SdkButton } from '@ui-sdk/react/button';
-import {
-  ArrowLeft,
-  ChevronDown,
-  ChevronRight,
-  CornerDownRight,
-  Terminal,
-} from 'lucide-react';
+import { ChevronRight } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type {
+  CacheKeepaliveGroup,
   CacheKeepaliveHorizon,
   CacheKeepaliveRow,
   CacheKeepaliveSummary,
 } from '../../../lib/cacheKeepaliveApi';
+import { useNumbers } from '../../../lib/numbers';
 import {
   type Principal,
   qk,
   useCacheKeepaliveSessions,
 } from '../../../lib/queries';
+import { useRowNavigation } from '../../kit/useRowNavigation';
 import { HelpIcon } from '../../ui/HelpIcon';
 import {
-  Badge,
   Button,
   cx,
   Drawer,
   EmptyState,
+  Notice,
   SegmentedControl,
   type SegmentedOption,
   Skeleton,
+  StatusBadge,
 } from '../../ui/primitives';
+import { RelativeTime } from '../../ui/RelativeTime';
 import { mergeLiveSessions } from './liveMergeSessions';
-import {
-  fmtUsdPlain,
-  fmtUsdSigned,
-  SessionDetailPane,
-} from './SessionDetailPane';
-import { type StateTone, sessionStateDisplay } from './sessionStateDisplay';
+import { fmtUsdPlain, fmtUsdSigned, savedDetail, savedHeadline } from './money';
+import { BackToSessions, SessionDetailPane } from './SessionDetailPane';
+import { sessionStateDisplay } from './sessionStateDisplay';
 
 interface Props {
   open: boolean;
@@ -51,86 +46,8 @@ const HORIZON_OPTIONS: SegmentedOption<CacheKeepaliveHorizon>[] = [
   { value: 'all', label: 'All time' },
 ];
 
-export interface SplitUsdParts {
-  intPart: string;
-  fracDigits: string;
-  hasDot: boolean;
-}
-
-/**
- * Formats a USD amount, retaining cents from $0.10, and splits at the decimal point `.`
- * so all rows in the same alignment scope align their `.` at the exact same X coordinate.
- */
-export function splitUsdNoTrailingZeros(
-  val: number | null,
-  signed: boolean,
-): SplitUsdParts {
-  if (val === null) {
-    return { intPart: '—', fracDigits: '', hasDot: false };
-  }
-  if (Math.abs(val) < 0.00005) {
-    return { intPart: '$0', fracDigits: '', hasDot: false };
-  }
-  const formatted = signed || val < 0 ? fmtUsdSigned(val) : fmtUsdPlain(val);
-  const fixed = formatted.slice(formatted.indexOf('$') + 1);
-  const sign = val > 0 ? (signed ? '+' : '') : '−';
-  const dotIdx = fixed.indexOf('.');
-  if (dotIdx === -1) {
-    return { intPart: `${sign}$${fixed}`, fracDigits: '', hasDot: false };
-  }
-  return {
-    intPart: `${sign}$${fixed.slice(0, dotIdx)}`,
-    fracDigits: fixed.slice(dotIdx + 1),
-    hasDot: true,
-  };
-}
-
-function pnlTone(value: number | null): string {
-  if (value == null) return 'text-text-muted';
-  if (value > 0) return 'text-traffic-success-text';
-  if (value < 0) return 'text-warn-text';
-  return 'text-text-muted';
-}
-
-export function DecimalAlignedUsd({
-  value,
-  signed = true,
-  maxFracDigits,
-  scope,
-  className,
-}: {
-  value: number | null;
-  signed?: boolean;
-  maxFracDigits: number;
-  scope: 'group' | 'item';
-  className?: string;
-}) {
-  const { intPart, fracDigits, hasDot } = splitUsdNoTrailingZeros(
-    value,
-    signed,
-  );
-  const padRightCh = Math.max(0, maxFracDigits - fracDigits.length);
-
-  return (
-    <span
-      data-decimal-scope={scope}
-      style={padRightCh > 0 ? { paddingRight: `${padRightCh}ch` } : undefined}
-      className={cx(
-        'inline-flex shrink-0 whitespace-nowrap items-baseline justify-end text-caption tabular-nums',
-        pnlTone(value),
-        className,
-      )}
-    >
-      {intPart}
-      {hasDot ? (
-        <span data-decimal-dot={scope}>.</span>
-      ) : maxFracDigits > 0 ? (
-        <span aria-hidden="true" className="invisible after:content-['.']" />
-      ) : null}
-      {fracDigits}
-    </span>
-  );
-}
+const count = (value: number, one: string, many: string) =>
+  `${value.toLocaleString('en-US')} ${value === 1 ? one : many}`;
 
 function threadId(id: string): string {
   const threadIdx = id.indexOf('thread:');
@@ -189,216 +106,193 @@ function sessionLabels(
   return assigned;
 }
 
-function SessionMasterRow({
+const ROW_CLASS =
+  'w-full rounded-sm px-2.5 text-left transition-colors focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2';
+
+function SessionRow({
   row,
   label,
   selected,
-  maxItemFracDigits,
   onSelect,
 }: {
   row: CacheKeepaliveRow;
   label: string;
   selected: boolean;
-  maxItemFracDigits: number;
   onSelect: () => void;
 }) {
-  const renewals = row.retained_renewals ?? row.attempts ?? 0;
-  const renewalLabel = `${renewals.toLocaleString('en-US')} ${renewals === 1 ? 'renewal' : 'renewals'}`;
-  const display = sessionStateDisplay(row.state);
-  const tone: StateTone = row.error != null ? 'danger' : display.tone;
-  const badgeTone = tone === 'live' ? 'accent' : tone;
-
+  const state = sessionStateDisplay(row.state);
   return (
-    <SdkButton
+    <button
       type="button"
+      data-nav-row={`session:${row.id}`}
       data-session-id={row.id}
-      title={row.id}
-      className={cx(
-        'flex w-full items-start justify-between gap-2 rounded-sm pl-5 pr-3.5 py-1.5 text-left transition-colors',
-        selected
-          ? 'bg-selected text-text'
-          : 'text-text-muted hover:bg-overlay-2 hover:text-text',
-        'focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-[-2px]',
-      )}
       aria-current={selected ? 'true' : undefined}
       onClick={onSelect}
+      className={cx(
+        ROW_CLASS,
+        'gate-quiet grid min-h-14 grid-cols-[minmax(0,1fr)_auto] content-center gap-x-3 gap-y-0.5 py-1.5 tabular-nums',
+        !selected && 'hover:bg-hover-bg',
+      )}
     >
-      <span className="grid min-w-0 flex-1 grid-cols-[auto_minmax(0,1fr)] items-center gap-x-2 gap-y-1">
-        <span aria-hidden="true" className={cx('status-dot shrink-0', tone)} />
-        <span className="min-w-0 truncate font-mono text-data text-text">
-          {label}
-        </span>
-        <span className="col-start-2 flex flex-wrap items-center gap-2">
-          <span className="shrink-0 text-caption text-text-faint tabular-nums">
-            {renewalLabel}
-          </span>
-          <span
-            role="status"
-            aria-label={`Session state: ${display.label}`}
-            className="shrink-0"
-          >
-            <Badge tone={badgeTone}>{display.label}</Badge>
-          </span>
+      <span className="min-w-0 font-mono text-data leading-5 text-text [overflow-wrap:anywhere]">
+        {label}
+      </span>
+      <span className="text-right text-body font-medium text-text">
+        {fmtUsdSigned(row.net_pnl)}
+      </span>
+      <span className="flex min-w-0 flex-wrap items-center gap-x-2 text-body-sm text-text-muted">
+        <StatusBadge
+          tone={row.error !== null ? 'danger' : state.tone}
+          label={state.label}
+        />
+        <span>
+          {count(
+            row.retained_renewals ?? row.attempts ?? 0,
+            'renewal',
+            'renewals',
+          )}
         </span>
       </span>
-      <DecimalAlignedUsd
-        value={row.net_pnl}
-        signed={row.net_pnl !== null && Math.abs(row.net_pnl) >= 0.00005}
-        maxFracDigits={maxItemFracDigits}
-        scope="item"
-        className="font-medium"
-      />
-    </SdkButton>
+      <span className="text-right text-body-sm text-text-faint">
+        <RelativeTime ts={row.last_message_at_ms} compact />
+      </span>
+    </button>
   );
 }
-function DeletedSessionsRow({
-  summary,
-  maxFracDigits,
+
+function GroupHeading({
+  group,
+  collapsed,
+  onToggle,
 }: {
-  summary: CacheKeepaliveSummary;
-  maxFracDigits: number;
+  group: CacheKeepaliveGroup;
+  collapsed: boolean;
+  onToggle: () => void;
 }) {
   return (
+    <button
+      type="button"
+      data-nav-row={`group:${group.key}`}
+      aria-expanded={!collapsed}
+      onClick={onToggle}
+      className={cx(
+        ROW_CLASS,
+        'grid min-h-8 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-1.5 py-1 text-caption text-text-muted tabular-nums hover:text-text max-lg:min-h-11',
+      )}
+    >
+      <ChevronRight
+        aria-hidden="true"
+        strokeWidth={1.75}
+        className={cx(
+          'size-4 transition-transform motion-reduce:transition-none',
+          !collapsed && 'rotate-90',
+        )}
+      />
+      <span className="min-w-0 [overflow-wrap:anywhere]">
+        {group.kind === 'tool' ? (
+          <>
+            After <span className="font-mono text-data">{group.label}</span>
+          </>
+        ) : (
+          group.label
+        )}
+        , {count(group.sessions, 'session', 'sessions')}
+      </span>
+      <span>{fmtUsdSigned(group.net_pnl)}</span>
+    </button>
+  );
+}
+
+function DeletedSessions({ summary }: { summary: CacheKeepaliveSummary }) {
+  return (
     <div
-      className="flex w-full items-start justify-between gap-2 rounded-sm bg-overlay-2 pl-5 pr-3.5 py-1.5 text-left"
+      className="mt-2 grid grid-cols-[minmax(0,1fr)_auto] gap-x-3 border-t border-subtle px-2.5 pt-3 text-body-sm text-text-muted tabular-nums"
       data-testid="cache-keepalive-deleted-sessions"
     >
-      <span className="min-w-0">
-        <span className="flex items-center gap-1.5 truncate text-label text-text">
-          <span>
-            Deleted sessions (
-            {summary.unlisted_sessions.toLocaleString('en-US')})
-          </span>
-          <HelpIcon
-            label="Deleted sessions retention note"
-            text="Session records were removed after retention, but their renewal cost stays in the totals."
-          />
-        </span>
-        <span className="block text-caption text-text-faint">
-          {summary.unlisted_renewals.toLocaleString('en-US')} renewals · Spent{' '}
-          <span className="whitespace-nowrap">
-            {fmtUsdPlain(summary.unlisted_spent)}
-          </span>
-        </span>
-      </span>
-      <span className="flex shrink-0 items-baseline gap-1 text-caption text-text-muted">
-        Net
-        <DecimalAlignedUsd
-          value={summary.unlisted_net}
-          maxFracDigits={maxFracDigits}
-          scope="group"
+      <span className="flex items-center gap-1.5 text-text">
+        {count(
+          summary.unlisted_sessions,
+          'deleted session',
+          'deleted sessions',
+        )}
+        <HelpIcon
+          label="Deleted sessions help"
+          text="Session records are removed after the retention period, but their renewal cost stays in the totals."
         />
+      </span>
+      <span className="text-right text-text">
+        {fmtUsdSigned(summary.unlisted_net)}
+      </span>
+      <span className="col-span-2">
+        {count(summary.unlisted_renewals, 'renewal', 'renewals')},{' '}
+        {fmtUsdPlain(summary.unlisted_spent)} spent
       </span>
     </div>
   );
 }
 
-function SheetSummaryHeader({
+function DrawerSummary({
   horizon,
   summary,
-  isLoading,
+  loading,
   onHorizonChange,
-  showHorizon,
 }: {
   horizon: CacheKeepaliveHorizon;
   summary: CacheKeepaliveSummary | undefined;
-  isLoading: boolean;
-  onHorizonChange: (h: CacheKeepaliveHorizon) => void;
-  showHorizon: boolean;
+  loading: boolean;
+  onHorizonChange: (horizon: CacheKeepaliveHorizon) => void;
 }) {
-  const effectiveCostSaved = summary?.cost_saved ?? null;
-  const effectiveTotalAvoided = summary?.total_avoided ?? null;
-  const qualification = summary
-    ? [
-        effectiveCostSaved === null
-          ? 'Price unknown'
-          : summary.evidence_status !== 'observed'
-            ? `Follow-up ${summary.evidence_status}`
-            : null,
-        summary.not_needed_cycles > 0
-          ? `${summary.not_needed_cycles} not needed`
-          : null,
-      ]
-        .filter(Boolean)
-        .join(' · ')
-    : null;
-
+  const numbers = useNumbers();
   return (
     <header
-      className="shrink-0 border-b border-subtle px-4 py-3"
+      className="flex shrink-0 flex-wrap items-start justify-between gap-x-6 gap-y-3 border-b border-subtle px-4 py-4"
       data-testid="cache-keepalive-pnl-equation"
     >
-      <div className="flex flex-col gap-3 md:flex-row md:flex-wrap md:items-center md:justify-between">
-        <div className="order-2 min-w-0 md:order-1 md:flex-1">
-          {isLoading ? (
-            <Skeleton className="h-5 w-52" />
-          ) : summary ? (
-            <>
-              <dl className="grid grid-cols-3 gap-x-5 tabular-nums md:flex md:gap-x-6">
-                <div>
-                  <dt className="text-caption text-text-faint">Net</dt>
-                  <dd
-                    className={cx(
-                      'text-body font-medium',
-                      pnlTone(effectiveCostSaved),
-                    )}
-                  >
-                    {fmtUsdSigned(effectiveCostSaved)}
-                  </dd>
-                </div>
-                <div>
-                  <dt className="text-caption text-text-faint">Saved</dt>
-                  <dd className="text-body text-text">
-                    {fmtUsdPlain(effectiveTotalAvoided)}
-                  </dd>
-                </div>
-                <div>
-                  <dt className="text-caption text-text-faint">Spent</dt>
-                  <dd className="text-body text-text">
-                    {fmtUsdPlain(summary.total_spent)}
-                  </dd>
-                </div>
-              </dl>
-              {qualification ? (
-                <p className="mt-1 text-caption text-text-faint">
-                  {qualification}
-                </p>
-              ) : null}
-            </>
-          ) : (
-            <span className="text-caption text-text-faint">
-              No summary available
-            </span>
-          )}
-        </div>
-
-        {showHorizon ? (
-          <div className="order-1 flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-2 md:order-2 md:justify-end">
-            <SegmentedControl
-              ariaLabel="Time range"
-              size="sm"
-              value={horizon}
-              onChange={onHorizonChange}
-              options={HORIZON_OPTIONS}
-              className="max-md:w-full max-md:[&>button]:flex-1"
-            />
-          </div>
-        ) : null}
+      <div className="min-w-0 flex-1 basis-80 tabular-nums">
+        {loading ? (
+          <>
+            <Skeleton className="h-6 w-44" />
+            <Skeleton className="mt-2 h-4 w-72 max-w-full" />
+          </>
+        ) : summary ? (
+          <>
+            <p className="text-body text-text-muted">
+              <span className="text-title-page text-text">
+                {savedHeadline(summary.cost_saved, numbers)}
+              </span>{' '}
+              {horizon === 'all' ? 'in all recorded time' : `in ${horizon}`}
+            </p>
+            <p className="mt-0.5 max-w-[70ch] text-body text-text-muted">
+              {savedDetail(summary, numbers)}
+            </p>
+          </>
+        ) : (
+          <p className="text-body text-text-muted">No summary available</p>
+        )}
       </div>
+      <SegmentedControl
+        ariaLabel="Time range"
+        value={horizon}
+        onChange={onHorizonChange}
+        options={HORIZON_OPTIONS}
+      />
     </header>
   );
 }
 
 function SessionListSkeleton() {
   return (
-    <div className="divide-y divide-row px-2 py-2" aria-hidden="true">
-      {Array.from({ length: 5 }).map((_, i) => (
+    <div className="flex flex-col gap-1 px-4 py-3" aria-hidden="true">
+      {Array.from({ length: 6 }).map((_, i) => (
         <div
           key={i}
           data-testid="cache-keepalive-session-skeleton-row"
-          className="flex items-center justify-between gap-2 px-2 py-2"
+          className="flex min-h-14 items-center justify-between gap-4"
         >
-          <Skeleton className="h-4 w-28" />
+          <div className="flex flex-col gap-2">
+            <Skeleton className="h-4 w-24" />
+            <Skeleton className="h-3 w-36" />
+          </div>
           <Skeleton className="h-4 w-14" />
         </div>
       ))}
@@ -486,322 +380,244 @@ export function CacheKeepaliveSessionsDrawer({
     }
   }, [horizon, open, principal.id, query.data, queryClient]);
 
-  // Group totals come from the overview response, not from the loaded page subset.
-  const maxGroupFracDigits = useMemo(
-    () =>
-      groups.reduce((max, group) => {
-        const { fracDigits } = splitUsdNoTrailingZeros(
-          group.net_pnl,
-          group.net_pnl !== null && Math.abs(group.net_pnl) >= 0.00005,
-        );
-        return Math.max(max, fracDigits.length);
-      }, 0),
-    [groups],
-  );
-
-  const maxItemFracDigits = useMemo(
-    () =>
-      loadedRows.reduce((max, row) => {
-        const { fracDigits } = splitUsdNoTrailingZeros(
-          row.net_pnl,
-          row.net_pnl !== null && Math.abs(row.net_pnl) >= 0.00005,
-        );
-        return Math.max(max, fracDigits.length);
-      }, 0),
-    [loadedRows],
-  );
-
+  const listRef = useRef<HTMLDivElement>(null);
+  const titleRef = useRef<HTMLHeadingElement>(null);
   const hasSelection = selectedSessionId !== null;
   // A selected row can sit on a page that is not loaded. Only claim it left
   // the list once every page is loaded and it is still absent.
-  const selectedSessionHidden =
+  const selectionGone =
     hasSelection &&
     pagesComplete &&
     !loadedRows.some((row) => row.id === selectedSessionId);
-  const desktopSessionId = hasSelection
-    ? selectedSessionHidden
+  const shownSessionId = hasSelection
+    ? selectionGone
       ? null
       : selectedSessionId
     : (loadedRows[0]?.id ?? null);
-  const selectedDetailRow = loadedRows.find(
-    (row) => row.id === desktopSessionId,
-  );
-  const detailRowFingerprint = selectedDetailRow
+  const shownRow = loadedRows.find((row) => row.id === shownSessionId);
+  const rowFingerprint = shownRow
     ? JSON.stringify([
-        selectedDetailRow.generation,
-        selectedDetailRow.is_active,
-        selectedDetailRow.state,
-        selectedDetailRow.evidence_status,
-        selectedDetailRow.net_pnl,
-        selectedDetailRow.total_spent,
-        selectedDetailRow.total_avoided,
-        selectedDetailRow.retained_renewals ?? null,
+        shownRow.generation,
+        shownRow.is_active,
+        shownRow.state,
+        shownRow.evidence_status,
+        shownRow.net_pnl,
+        shownRow.total_spent,
+        shownRow.total_avoided,
+        shownRow.retained_renewals ?? null,
       ])
     : null;
-  const showMobileDetail = hasSelection;
-  const summary = query.data?.pages[0]?.summary ?? undefined;
-  const hasSplitContent =
-    !query.isLoading &&
-    !(query.isError && !query.data) &&
-    (groups.length > 0 || (summary?.unlisted_sessions ?? 0) > 0);
-  const totalSessions = groups.reduce(
-    (total, group) => total + group.sessions,
-    0,
-  );
 
-  const handleOpenChange = (nextOpen: boolean) => {
-    if (!nextOpen) setSelectedSessionId(null);
-    onOpenChange(nextOpen);
+  const summary = query.data?.pages[0]?.summary ?? undefined;
+  const hasContent = groups.length > 0 || (summary?.unlisted_sessions ?? 0) > 0;
+  const failed = query.isError && !query.data;
+  const totalSessions = groups.reduce((sum, group) => sum + group.sessions, 0);
+
+  // On narrow screens the detail replaces the list, so focus follows it.
+  const select = (id: string) => {
+    setSelectedSessionId(id);
+    requestAnimationFrame(() => {
+      if (listRef.current?.offsetParent === null) titleRef.current?.focus();
+    });
   };
+  const back = () => {
+    const id = selectedSessionId;
+    setSelectedSessionId(null);
+    requestAnimationFrame(() => {
+      const rows =
+        listRef.current?.querySelectorAll<HTMLElement>('[data-nav-row]');
+      const row = Array.from(rows ?? []).find(
+        (item) => item.dataset.sessionId === id,
+      );
+      (row ?? rows?.[0])?.focus();
+    });
+  };
+  const toggleGroup = (key: string, collapsed: boolean) =>
+    setCollapsedTriggers((current) => ({ ...current, [key]: collapsed }));
+  const navigation = useRowNavigation({
+    onActivate: (rowId) => {
+      const [kind, key] = [
+        rowId.slice(0, rowId.indexOf(':')),
+        rowId.slice(rowId.indexOf(':') + 1),
+      ];
+      if (kind === 'session') select(key);
+      else toggleGroup(key, !(collapsedTriggers[key] ?? false));
+    },
+    onExpand: (rowId, expanded) =>
+      toggleGroup(rowId.slice(rowId.indexOf(':') + 1), !expanded),
+  });
 
   return (
     <Drawer
       open={open}
-      onOpenChange={handleOpenChange}
+      onOpenChange={(next) => {
+        if (!next) setSelectedSessionId(null);
+        onOpenChange(next);
+      }}
       title="Cache keepalive sessions"
-      description={principal.name}
+      description={
+        enabled
+          ? principal.name
+          : `${principal.name}. Keepalive is off, so these are past sessions.`
+      }
       width="xl"
       bodyScroll={false}
     >
       <div
-        className="flex h-full min-h-0 flex-col"
+        className="flex h-full min-h-0 flex-col max-md:overflow-y-auto [@media(max-height:500px)]:overflow-y-auto"
         data-testid="cache-keepalive-sessions-body"
       >
-        <SheetSummaryHeader
-          horizon={horizon}
-          summary={summary}
-          isLoading={query.isLoading}
-          onHorizonChange={handleHorizonChange}
-          showHorizon
-        />
-
+        <div className={cx('shrink-0', hasSelection && 'max-md:hidden')}>
+          <DrawerSummary
+            horizon={horizon}
+            summary={summary}
+            loading={query.isLoading}
+            onHorizonChange={handleHorizonChange}
+          />
+        </div>
         {query.isError && query.data ? (
-          <div
-            className="flex items-center justify-between gap-3 border-b border-subtle bg-danger/8 px-4 py-2 text-caption"
-            role="alert"
-          >
-            <span className="text-danger-text">
-              Could not refresh sessions. Showing the last successful read.
-            </span>
-            <Button variant="ghost" size="sm" onClick={() => query.refetch()}>
-              Retry
-            </Button>
+          <div className="shrink-0 px-4 pt-3">
+            <Notice
+              tone="danger"
+              variant="banner"
+              title="Refresh failed."
+              action={<Button onClick={() => query.refetch()}>Retry</Button>}
+            >
+              Showing the sessions read before.
+            </Notice>
           </div>
         ) : null}
-
-        {!enabled ? (
-          <p
-            className="shrink-0 border-b border-subtle px-4 py-2.5 text-body-sm text-text-muted"
-            data-testid="cache-keepalive-sessions-off"
-          >
-            Keepalive is off — showing historical sessions only.
-          </p>
-        ) : null}
-
         <div
-          className={cx(
-            'min-h-0 flex-1 overflow-y-auto',
-            hasSplitContent && 'md:overflow-hidden',
-          )}
+          className="md:min-h-0 md:flex-1"
           data-testid="cache-keepalive-session-list-region"
           aria-busy={query.isLoading}
         >
           {query.isLoading ? (
             <SessionListSkeleton />
-          ) : query.isError && !query.data ? (
-            <div
-              className="flex min-h-[340px] flex-col items-center justify-center gap-3 px-4 text-center"
-              role="alert"
-            >
-              <p className="text-body text-danger-text">
-                Unable to load cache keepalive sessions.
-              </p>
-              <Button
-                variant="secondary"
-                size="sm"
-                onClick={() => query.refetch()}
+          ) : failed ? (
+            <div className="p-4">
+              <Notice
+                tone="danger"
+                title="The sessions could not be loaded"
+                action={
+                  <Button onClick={() => query.refetch()}>
+                    Retry sessions
+                  </Button>
+                }
               >
-                Retry sessions
-              </Button>
+                {query.error?.message}
+              </Notice>
             </div>
-          ) : !enabled &&
-            groups.length === 0 &&
-            (summary?.unlisted_sessions ?? 0) === 0 ? (
-            <EmptyState title="No sessions recorded" />
-          ) : groups.length === 0 && (summary?.unlisted_sessions ?? 0) === 0 ? (
-            <EmptyState title="No sessions in this range" />
+          ) : !hasContent ? (
+            <div className="px-4">
+              {enabled ? (
+                <EmptyState
+                  title="No sessions in this range"
+                  description="A session appears once a client goes idle and its prompt cache can be renewed. Try a longer range."
+                />
+              ) : (
+                <EmptyState
+                  title={
+                    horizon === 'all'
+                      ? 'No sessions recorded'
+                      : 'No past sessions in this range'
+                  }
+                  description={`Turn cache keepalive on for ${principal.name} to record sessions.`}
+                />
+              )}
+            </div>
           ) : (
-            <div className="min-h-full md:grid md:h-full md:min-h-0 md:grid-cols-[248px_minmax(0,1fr)] md:divide-x md:divide-subtle lg:grid-cols-[272px_minmax(0,1fr)]">
-              {/* Left Pane: Collapsible Trigger groups + Decimal-aligned USD columns */}
+            <div className="md:grid md:h-full md:grid-cols-[18rem_minmax(0,1fr)] md:divide-x md:divide-subtle lg:grid-cols-[20rem_minmax(0,1fr)]">
               <div
+                ref={listRef}
                 className={cx(
-                  showMobileDetail ? 'hidden md:block' : 'block',
-                  'min-h-0 divide-y divide-row px-2 py-2 md:h-full md:overflow-y-auto',
+                  'min-h-0 px-2 py-3 md:h-full md:overflow-y-auto',
+                  hasSelection && 'max-md:hidden',
                 )}
               >
-                {groups.map((group) => {
-                  const loadedGroupRows =
-                    loadedRowsByGroup.get(group.key) ?? [];
-                  const isCollapsed = collapsedTriggers[group.key] ?? false;
-                  return (
-                    <div
-                      key={group.key}
-                      data-trigger-group={group.key}
-                      className="py-1.5 first:pt-0 last:pb-0"
-                    >
-                      <SdkButton
-                        type="button"
-                        aria-expanded={!isCollapsed}
-                        onClick={() =>
-                          setCollapsedTriggers((prev) => ({
-                            ...prev,
-                            [group.key]: !prev[group.key],
-                          }))
-                        }
-                        className="flex w-full items-center justify-between gap-2 rounded-sm px-2 py-1 text-left transition-colors hover:bg-overlay-2 focus-visible:outline-2 focus-visible:outline-accent"
+                <div {...navigation} role="group" aria-label="Sessions">
+                  {groups.map((group) => {
+                    const collapsed = collapsedTriggers[group.key] ?? false;
+                    return (
+                      <div
+                        key={group.key}
+                        data-trigger-group={group.key}
+                        className="not-first:mt-3"
                       >
-                        <span className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
-                          {isCollapsed ? (
-                            <ChevronRight
-                              aria-hidden="true"
-                              strokeWidth={1.75}
-                              className="h-3.5 w-3.5 shrink-0 text-text-faint"
-                            />
-                          ) : (
-                            <ChevronDown
-                              aria-hidden="true"
-                              strokeWidth={1.75}
-                              className="h-3.5 w-3.5 shrink-0 text-text-faint"
-                            />
-                          )}
-                          {group.kind === 'tool' ? (
-                            <>
-                              <Terminal
-                                aria-hidden="true"
-                                strokeWidth={1.75}
-                                className="h-3.5 w-3.5 shrink-0 text-text-faint"
-                              />
-                              <span
-                                title={group.label}
-                                className="min-w-0 truncate rounded-sm bg-overlay-4 px-1.5 py-0.5 font-mono text-data text-text"
-                              >
-                                {group.label}
-                              </span>
-                            </>
-                          ) : (
-                            <>
-                              <CornerDownRight
-                                aria-hidden="true"
-                                strokeWidth={1.75}
-                                className="h-3.5 w-3.5 shrink-0 text-text-faint"
-                              />
-                              <span
-                                title={group.label}
-                                className="min-w-0 truncate text-label text-text-muted"
-                              >
-                                {group.label}
-                              </span>
-                            </>
-                          )}
-                          <span className="shrink-0 text-caption text-text-faint tabular-nums">
-                            ({group.sessions})
-                          </span>
-                        </span>
-                        <DecimalAlignedUsd
-                          value={group.net_pnl}
-                          signed={
-                            group.net_pnl !== null &&
-                            Math.abs(group.net_pnl) >= 0.00005
-                          }
-                          maxFracDigits={maxGroupFracDigits}
-                          scope="group"
+                        <GroupHeading
+                          group={group}
+                          collapsed={collapsed}
+                          onToggle={() => toggleGroup(group.key, !collapsed)}
                         />
-                      </SdkButton>
-
-                      {!isCollapsed ? (
-                        <div className="mt-0.5 space-y-0.5">
-                          {loadedGroupRows.map((row) => (
-                            <SessionMasterRow
-                              key={row.id}
-                              row={row}
-                              label={labels.get(row.id) ?? threadId(row.id)}
-                              selected={row.id === desktopSessionId}
-                              maxItemFracDigits={maxItemFracDigits}
-                              onSelect={() => setSelectedSessionId(row.id)}
-                            />
-                          ))}
-                        </div>
-                      ) : null}
-                    </div>
-                  );
-                })}
+                        {collapsed
+                          ? null
+                          : (loadedRowsByGroup.get(group.key) ?? []).map(
+                              (row) => (
+                                <SessionRow
+                                  key={row.id}
+                                  row={row}
+                                  label={labels.get(row.id) ?? threadId(row.id)}
+                                  selected={row.id === shownSessionId}
+                                  onSelect={() => select(row.id)}
+                                />
+                              ),
+                            )}
+                      </div>
+                    );
+                  })}
+                </div>
                 {summary && summary.unlisted_sessions > 0 ? (
-                  <DeletedSessionsRow
-                    summary={summary}
-                    maxFracDigits={maxGroupFracDigits}
-                  />
+                  <DeletedSessions summary={summary} />
                 ) : null}
                 {query.isFetchingNextPage ? (
                   <p
-                    className="px-2 py-2 text-caption text-text-muted"
+                    role="status"
+                    className="px-2.5 py-3 text-body-sm text-text-muted"
                     data-testid="cache-keepalive-loading-sessions"
                   >
-                    Loading sessions… ({loadedRows.length} loaded)
+                    Loading more, {loadedRows.length} so far
                   </p>
                 ) : query.hasNextPage ? (
-                  <div className="flex flex-wrap items-center justify-between gap-2 px-2 py-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-3">
                     <p
-                      className="text-caption text-text-muted"
+                      className="text-body-sm text-text-muted"
                       data-testid="cache-keepalive-session-count"
                     >
                       {loadedRows.length} of {totalSessions} sessions shown
                     </p>
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      onClick={() => void query.fetchNextPage()}
-                    >
+                    <Button onClick={() => void query.fetchNextPage()}>
                       Load more sessions
                     </Button>
                   </div>
                 ) : null}
               </div>
 
-              {/* Right Pane: Single compact context bar + D3 Proportional Time-Rail */}
               <div
                 className={cx(
-                  showMobileDetail ? 'block' : 'hidden',
-                  'min-h-0 min-w-0 md:block md:h-full md:overflow-y-auto',
+                  'min-w-0 md:h-full md:overflow-y-auto',
+                  !hasSelection && 'max-md:hidden',
                 )}
               >
-                {selectedSessionHidden ? (
+                {selectionGone ? (
                   <div
-                    className="flex h-full min-h-[340px] flex-col items-center justify-center gap-3 p-6 text-center"
+                    className="px-4 py-6 md:px-6"
                     data-testid="cache-keepalive-session-no-longer-listed"
                   >
-                    <p className="text-body-sm text-text-muted">
-                      This session is no longer in this list.
+                    <p className="text-body text-text-muted">
+                      This session is no longer in this list. It may be outside
+                      the chosen range.
                     </p>
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      className="min-h-11"
-                      iconLeft={
-                        <ArrowLeft aria-hidden="true" strokeWidth={1.75} />
-                      }
-                      onClick={() => setSelectedSessionId(null)}
-                    >
-                      Back to sessions
-                    </Button>
+                    <BackToSessions onClick={back} className="mt-3 -ml-3" />
                   </div>
-                ) : desktopSessionId ? (
+                ) : shownSessionId ? (
                   <SessionDetailPane
                     principalId={principal.id}
-                    sessionId={desktopSessionId}
-                    rowLifecycle={selectedDetailRow}
+                    sessionId={shownSessionId}
+                    rowLifecycle={shownRow}
                     horizon={horizon}
-                    rowFingerprint={detailRowFingerprint}
-                    onClose={() => setSelectedSessionId(null)}
+                    rowFingerprint={rowFingerprint}
+                    onClose={back}
+                    titleRef={titleRef}
                   />
                 ) : null}
               </div>

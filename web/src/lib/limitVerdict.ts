@@ -156,7 +156,9 @@ export function limitVerdict(
 
   const cumulative = reading.cumulative !== false;
   const elapsed =
-    startedAt != null && cumulative ? Math.max(0, observedAt - startedAt) : null;
+    startedAt != null && cumulative
+      ? Math.max(0, observedAt - startedAt)
+      : null;
   const pacePct =
     elapsed != null && durationSecs != null
       ? Math.min(100, (elapsed / durationSecs) * 100)
@@ -290,9 +292,7 @@ export function compareLimits(
   return usedB - usedA;
 }
 
-export function rankLimits<T extends RankableLimit>(
-  limits: readonly T[],
-): T[] {
+export function rankLimits<T extends RankableLimit>(limits: readonly T[]): T[] {
   return [...limits].sort(compareLimits);
 }
 

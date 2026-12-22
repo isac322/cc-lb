@@ -56,11 +56,11 @@ const GROUP_META: Record<
   // the accent, warn and danger tokens so brand and severity keep their
   // meaning inside the timeline.
   renewal: { label: 'Renewal', hue: 259, chroma: 0.1 },
-  internal_pre: { label: 'Internal pre', hue: 259, chroma: 0.1 },
-  wait: { label: 'Wait', hue: 128, chroma: 0.1 },
-  upstream: { label: 'Upstream', hue: 193, chroma: 0.08 },
-  body: { label: 'Body', hue: 335, chroma: 0.11 },
-  internal_post: { label: 'Finalize', hue: 260, chroma: 0.012 },
+  internal_pre: { label: 'Before sending', hue: 259, chroma: 0.1 },
+  wait: { label: 'Queue and DNS', hue: 128, chroma: 0.1 },
+  upstream: { label: 'Provider', hue: 193, chroma: 0.08 },
+  body: { label: 'Response body', hue: 335, chroma: 0.11 },
+  internal_post: { label: 'Finishing', hue: 260, chroma: 0.012 },
 };
 
 const PROXY_GROUP_ORDER: StageGroup[] = [
@@ -781,7 +781,9 @@ function ResponsibilityOverview({
       className="@container space-y-1.5"
     >
       <div className="flex items-center justify-between">
-        <span className="text-label text-text-muted">Responsibility</span>
+        <span className="text-body-sm font-medium text-text">
+          Where the time went
+        </span>
         <span className="text-caption text-text-faint">Share of total</span>
       </div>
       <div
@@ -842,8 +844,10 @@ function ResponsibilityOverview({
                 aria-hidden
                 className={cx('h-2 w-2 shrink-0 rounded-xs', group.color)}
               />
-              <span className="min-w-0 flex-1 truncate border-b border-dashed border-text-faint/50 text-text">
-                {group.label}
+              <span className="min-w-0 flex-1 truncate text-text">
+                <span className="border-b border-dashed border-text-faint/60">
+                  {group.label}
+                </span>
                 {group.key === 'upstream-net' &&
                 event.connection_reused === true ? (
                   <span className="ml-1 rounded-sm bg-ok/12 px-1 py-0.5 text-caption leading-none text-success-text">
@@ -1107,11 +1111,13 @@ function SegmentButton({
     >
       <button
         type="button"
+        // The list below holds the same facts at a reachable size.
+        tabIndex={-1}
         {...active.bind(stage.key)}
         data-testid={`latency-segment-${stage.key}`}
         aria-label={`${stage.label} ${formatStageMs(stage)}${stage.detail ? `, ${stage.detail}` : ''}`}
         className={cx(
-          'absolute top-0 h-full rounded-sm transition-colors cursor-pointer -outline-offset-2 focus-visible:outline-2 focus-visible:outline-accent',
+          'absolute top-0 h-full cursor-pointer -outline-offset-2 focus-visible:outline-2 focus-visible:outline-accent',
           isSticky
             ? 'z-10 outline-2 outline-text'
             : isActive
@@ -1152,10 +1158,11 @@ function UnaccountedRow({
         <InfoPopover content={<UnaccountedInfo ms={ms} total={total} />}>
           <button
             type="button"
+            tabIndex={-1}
             {...active.bind('unaccounted')}
             className={cx(
               UNACCOUNTED_BG,
-              'absolute top-0 h-full rounded-sm transition-colors cursor-pointer -outline-offset-2 focus-visible:outline-2 focus-visible:outline-accent',
+              'absolute top-0 h-full cursor-pointer -outline-offset-2 focus-visible:outline-2 focus-visible:outline-accent',
               isActive
                 ? 'z-10 outline-2 outline-text/70'
                 : 'hover:outline-2 hover:outline-text/40',
@@ -1213,6 +1220,8 @@ function MarkerDot({
       >
         <button
           type="button"
+          // The list below holds the same facts at a reachable size.
+          tabIndex={-1}
           {...active.bind(marker.key)}
           aria-label={`${marker.label} ${fmtMs(marker.absMs)}`}
           className={cx(
@@ -1503,7 +1512,7 @@ function CollapsibleSummary({
     <summary
       className={cx(
         'text-label cursor-pointer select-none flex items-center gap-2 px-1.5 py-1 max-md:min-h-10 rounded-sm transition [&::-webkit-details-marker]:hidden list-none',
-        suggested ? 'bg-warn/8 text-warn-text' : 'text-text-muted',
+        suggested ? 'bg-overlay-5 text-text' : 'text-text-muted',
       )}
     >
       <ChevronRight
@@ -1512,7 +1521,7 @@ function CollapsibleSummary({
       />
       {children}
       {suggested ? (
-        <span className="ml-auto text-caption text-warn-text">
+        <span className="ml-auto text-caption text-text-muted">
           Click to expand
         </span>
       ) : null}
@@ -1788,7 +1797,7 @@ function clampPct(v: number): number {
 // Entry component
 // -----------------------------------------------------------------------------
 
-const LATENCY_LAYOUT_CLASS = 'space-y-3 min-h-80';
+const LATENCY_LAYOUT_CLASS = 'space-y-4';
 
 /** Below this total the responsibility and timeline bars are not drawn. */
 export const MIN_CHARTABLE_LATENCY_MS = 5;
@@ -1912,11 +1921,11 @@ export function LatencyTimeline({
             className="space-y-2"
           >
             <div className="flex items-center justify-between">
-              <span className="text-label text-text-muted">
+              <span className="text-body-sm font-medium text-text">
                 Request timeline
               </span>
               <span className="text-caption text-text-faint">
-                Chronological stages
+                In the order they happened
               </span>
             </div>
             <div className="space-y-2" data-testid="latency-stage-groups">

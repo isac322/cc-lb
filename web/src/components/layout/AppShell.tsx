@@ -1,7 +1,13 @@
 import './shell.css';
 
 import { useRouterState } from '@tanstack/react-router';
-import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
+import {
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from 'react';
 import { navItemFor, useDesignNavigation } from '../../designs/registry';
 import { useAuthSessionContext } from '../../lib/authSession';
 import { useUpstreamStates } from '../../lib/hooks/useUpstreamStates';
@@ -24,9 +30,7 @@ const NARROW_DESKTOP_QUERY = '(max-width: 79.98rem)';
 
 function useRailCollapsed() {
   const narrow = useMediaQuery(NARROW_DESKTOP_QUERY);
-  const [choice, setChoice] = useState(() =>
-    localStorage.getItem(SIDEBAR_KEY),
-  );
+  const [choice, setChoice] = useState(() => localStorage.getItem(SIDEBAR_KEY));
   const collapsed = choice === null ? narrow : choice === '1';
   const toggle = useCallback(() => {
     const next = collapsed ? '0' : '1';
@@ -35,10 +39,7 @@ function useRailCollapsed() {
   }, [collapsed]);
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (
-        (event.metaKey || event.ctrlKey) &&
-        event.key.toLowerCase() === 'b'
-      ) {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'b') {
         event.preventDefault();
         toggle();
       }

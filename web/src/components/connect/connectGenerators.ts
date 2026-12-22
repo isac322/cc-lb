@@ -17,11 +17,17 @@ export type ConnectAuthKind = 'federation' | 'static';
 export type ConnectClientId =
   'claude' | 'codex' | 'gemini' | 'omp' | 'opencode' | 'sdk';
 
+export type ConnectAudience = 'self' | 'other';
+
 export interface ConnectGeneratorInput {
   authKind: ConnectAuthKind;
   client: ConnectClientId;
   proxyOrigin: string;
   adminOrigin?: string;
+  /** `other`: the reader has no admin access, so the text never sends them to it. */
+  audience?: ConnectAudience;
+  /** Version of the running cc-lb server; picks the helper install method. */
+  serverVersion?: string;
   federation: {
     authMode: UserAuthMode;
     profileName: string;
@@ -34,15 +40,41 @@ export interface ConnectGeneratorInput {
   };
 }
 
+type SnippetLang = 'json' | 'toml' | 'yaml' | 'sh' | 'ts' | 'python';
+
 export interface ConnectSnippet {
   id: string;
+  /** The numbered step: "2. ~/.codex/config.toml". */
   title: string;
+  /** The same step without its number. */
+  name: string;
   subtitle: string;
+  /** A command to run; otherwise text that belongs in a file. */
+  run: boolean;
+  lang: SnippetLang;
+  code: string;
+}
+
+/** One thing the generated text does, in words: `text`, then `code`. */
+export interface ConnectPlanStep {
+  text: string;
+  /** The file or address the step touches. */
+  code?: string;
+  /** What the reader would otherwise be surprised by. */
+  note?: string;
+}
+
+export interface ConnectExample {
+  id: string;
+  label: string;
   code: string;
 }
 
 export interface ProviderEndpointRow {
+  id: 'anthropic' | 'openai' | 'codex' | 'gemini' | 'xai';
   provider: 'Anthropic' | 'OpenAI' | 'Gemini' | 'xAI';
+  /** Set when a provider has more than one address. */
+  purpose?: string;
   baseUrl: string;
   authHeaders: string;
   notes: string;
@@ -54,25 +86,37 @@ export function buildProviderEndpointRows(
   const origin = normalizeBaseUrl(proxyOrigin, 'https://proxy.example.com');
   return [
     {
+      id: 'anthropic',
       provider: 'Anthropic',
       baseUrl: `${origin}/anthropic`,
       authHeaders: 'Authorization: Bearer or x-api-key',
       notes: 'Messages (/v1/messages), count_tokens; /v1/models check.',
     },
     {
+      id: 'openai',
       provider: 'OpenAI',
-      baseUrl: `${origin}/openai/v1 (Codex: /openai/backend-api/codex)`,
+      baseUrl: `${origin}/openai/v1`,
       authHeaders: 'Authorization: Bearer (or x-api-key)',
-      notes:
-        'Responses HTTP + WebSocket; Codex catalog uses ?client_version=...',
+      notes: 'Responses over HTTP and WebSocket.',
     },
     {
+      id: 'codex',
+      provider: 'OpenAI',
+      purpose: 'for Codex CLI',
+      baseUrl: `${origin}/openai/backend-api/codex`,
+      authHeaders: 'Authorization: Bearer (or x-api-key)',
+      notes:
+        'Responses over HTTP and WebSocket; the model catalog uses ?client_version=...',
+    },
+    {
+      id: 'gemini',
       provider: 'Gemini',
       baseUrl: `${origin}/gemini`,
       authHeaders: 'x-goog-api-key or Authorization: Bearer',
       notes: 'v1beta generateContent/countTokens, /v1/models, /gemini/ws.',
     },
     {
+      id: 'xai',
       provider: 'xAI',
       baseUrl: `${origin}/xai/v1`,
       authHeaders: 'Authorization: Bearer (or x-api-key)',
@@ -94,10 +138,60 @@ function unixShellConfigExpr(configPath: string): string {
   return shellSingleQuote(configPath);
 }
 
-function buildFederationPrepSteps(input: ConnectGeneratorInput): {
+/** Saves a pasted proxy key with mode 0600, unseen and out of the history. */
+export const SAVE_PROXY_KEY_COMMAND = [
+  'umask 077 && mkdir -p "$HOME/.config/cc-lb"',
+  'read -rsp "Paste cc-lb proxy key: " K && echo && printf "%s" "$K" > "$HOME/.config/cc-lb/proxy-key" && unset K',
+].join('\n');
+
+/** The last release published without ready-made `cc-lb-auth` binaries. */
+const LAST_RELEASE_WITHOUT_HELPER = [2, 2, 1] as const;
+
+export type AuthHelperInstallMethod = 'installer' | 'cargo' | 'either';
+
+/**
+ * How `cc-lb-auth` can be installed for a given server: from its release
+ * binaries, or from source while the release has none. `either` when the
+ * version is unknown.
+ */
+export function authHelperInstallMethod(
+  serverVersion?: string,
+): AuthHelperInstallMethod {
+  const match = /^v?(\d+)\.(\d+)\.(\d+)/.exec(serverVersion?.trim() ?? '');
+  if (!match) return 'either';
+  for (const [index, last] of LAST_RELEASE_WITHOUT_HELPER.entries()) {
+    const part = Number(match[index + 1]);
+    if (part !== last) return part > last ? 'installer' : 'cargo';
+  }
+  return 'cargo';
+}
+
+const HELPER_INSTALLER_STEP =
+  'download `https://raw.githubusercontent.com/isac322/cc-lb/master/scripts/install-auth.sh` (or `install-auth.ps1` on Windows) to a temp file, run it, remove the temp file';
+const HELPER_CARGO_COMMAND =
+  '`cargo install --git https://github.com/isac322/cc-lb.git cc-lb-auth-cli --locked`';
+
+const HELPER_INSTALL_STEP: Record<AuthHelperInstallMethod, string> = {
+  installer: HELPER_INSTALLER_STEP,
+  cargo: `build it with ${HELPER_CARGO_COMMAND} (needs a Rust toolchain)`,
+  either: `${HELPER_INSTALLER_STEP}, or build via ${HELPER_CARGO_COMMAND}`,
+};
+
+const HELPER_INSTALL_NOTE: Record<AuthHelperInstallMethod, string | undefined> =
+  {
+    installer: undefined,
+    cargo:
+      'This server version has no ready-made download, so the helper is built from source. That needs Rust.',
+    either: undefined,
+  };
+
+interface PrepSteps {
   contextLines: string[];
   setupSteps: string[];
-} {
+  plan: ConnectPlanStep[];
+}
+
+function buildFederationPrepSteps(input: ConnectGeneratorInput): PrepSteps {
   const origin = normalizeBaseUrl(
     input.proxyOrigin,
     'https://proxy.example.com',
@@ -123,6 +217,12 @@ function buildFederationPrepSteps(input: ConnectGeneratorInput): {
       ],
       setupSteps: [
         `1. Confirm requests to \`${origin}\` traverse your IAP / WARP tunnel so upstream injects \`${headerName}\`.`,
+      ],
+      plan: [
+        {
+          text: 'Confirm that requests go through your access proxy on the way to',
+          code: origin,
+        },
       ],
     };
   }
@@ -152,6 +252,22 @@ function buildFederationPrepSteps(input: ConnectGeneratorInput): {
       : input.federation.authMode === 'cloudflare_access'
         ? `3. Verify Cloudflare Access session (\`cloudflared access login\` if needed), then test \`${tokenCmd} >/dev/null && ${statusCmd}\` without printing tokens.`
         : `3. Confirm \`${input.federation.assertionFilePath || '/var/run/secrets/oidc/token'}\` exists as a regular file (symlinked Kubernetes projected token and Secret mounts are fine), then verify \`${tokenCmd} >/dev/null && ${statusCmd}\` without printing tokens.`;
+  const loginPlan: ConnectPlanStep =
+    input.federation.authMode === 'oidc'
+      ? {
+          text: `Sign in to ${input.federation.issuer?.name ?? 'your identity provider'} once in the browser`,
+        }
+      : input.federation.authMode === 'cloudflare_access'
+        ? {
+            text: 'Check the Cloudflare Access session, and sign in again if it has ended',
+          }
+        : {
+            text: 'Check that the token file exists at',
+            code:
+              input.federation.assertionFilePath ||
+              '/var/run/secrets/oidc/token',
+          };
+  const installMethod = authHelperInstallMethod(input.serverVersion);
 
   return {
     contextLines: [
@@ -161,31 +277,56 @@ function buildFederationPrepSteps(input: ConnectGeneratorInput): {
       `- \`cc-lb-auth\` config: \`${configPath}\` · Profile: \`${profileName}\``,
     ],
     setupSteps: [
-      '1. Ensure `cc-lb-auth` is installed (`command -v cc-lb-auth`); if missing, download `https://raw.githubusercontent.com/isac322/cc-lb/master/scripts/install-auth.sh` (or `install-auth.ps1` on Windows) to a temp file, run it, remove the temp file, or build via `cargo install --git https://github.com/isac322/cc-lb.git cc-lb-auth-cli --locked`.',
+      `1. Ensure \`cc-lb-auth\` is installed (\`command -v cc-lb-auth\`); if missing, ${HELPER_INSTALL_STEP[installMethod]}.`,
       `2. Write or merge \`[profiles.${profileKey}]\` into \`${configPath}\` safely (refuse symlinks, stage at \`0600\`, preserve existing unrelated profiles):\n\`\`\`toml\n${configToml}\n\`\`\``,
       loginStep,
+    ],
+    plan: [
+      {
+        text: 'Install the cc-lb sign-in helper if it is missing',
+        note: HELPER_INSTALL_NOTE[installMethod],
+      },
+      {
+        text: 'Add a sign-in profile to',
+        code: configPath.replace(/^\$HOME\//, '~/'),
+      },
+      loginPlan,
     ],
   };
 }
 
 function buildStaticKeyPrepSteps(
   origin: string,
-  adminOrigin?: string,
-): {
-  contextLines: string[];
-  setupSteps: string[];
-} {
+  { client, audience, adminOrigin }: ConnectGeneratorInput,
+): PrepSteps {
   const adminUrl = normalizeBaseUrl(
     adminOrigin || origin,
     'https://admin.example.com',
   );
+  const getKey =
+    audience === 'other'
+      ? 'Ask my cc-lb admin for a proxy key'
+      : `Issue a proxy key at \`${adminUrl}/principals\` (create a principal first if none exists)`;
   return {
+    plan: [
+      client === 'sdk'
+        ? {
+            text: 'Save a proxy key in',
+            code: '~/.config/cc-lb/proxy-key',
+            note: 'The example reads it from there, so the key never sits in the code.',
+          }
+        : {
+            text: 'Check that a proxy key is saved in',
+            code: '~/.config/cc-lb/proxy-key',
+            note: 'If there is none, it stops and shows how to save one. The key itself never goes into the chat.',
+          },
+    ],
     contextLines: [
       `- Proxy Origin: \`${origin}\``,
       '- Authentication: Static proxy key (`sk-cclb-...` stored at `"$HOME/.config/cc-lb/proxy-key"`, mode `0600`)',
     ],
     setupSteps: [
-      `1. Check whether \`"$HOME/.config/cc-lb/proxy-key"\` exists as a non-symlink, non-empty regular file (\`chmod 600\`). If missing or empty, **STOP here** without asking for the secret in chat; instruct me to:\n   - Issue a proxy key at \`${adminUrl}/principals\` (create a principal first if none exists)\n   - Run this exact command in a terminal so the key is saved with \`0600\` and never echoed:\n     \`umask 077 && mkdir -p "$HOME/.config/cc-lb" && read -rsp 'Paste cc-lb proxy key: ' K && echo && printf '%s' "$K" > "$HOME/.config/cc-lb/proxy-key" && unset K\``,
+      `1. Check whether \`"$HOME/.config/cc-lb/proxy-key"\` exists as a non-symlink, non-empty regular file (\`chmod 600\`). If missing or empty, **STOP here** without asking for the secret in chat; instruct me to:\n   - ${getKey}\n   - Run this exact command in a terminal so the key is saved with \`0600\` and never echoed:\n     \`umask 077 && mkdir -p "$HOME/.config/cc-lb" && read -rsp 'Paste cc-lb proxy key: ' K && echo && printf '%s' "$K" > "$HOME/.config/cc-lb/proxy-key" && unset K\``,
     ],
   };
 }
@@ -248,8 +389,16 @@ interface ClientArtifact {
   id: string;
   title: string;
   subtitle: string;
-  lang: 'json' | 'toml' | 'yaml' | 'sh' | 'ts' | 'python';
+  lang: SnippetLang;
   code: string;
+  /** Absent for code the reader places in a project themselves. */
+  plan?: ConnectPlanStep;
+}
+
+/** A shell command that lists models, and how many calls it makes. */
+interface VerifyCheck {
+  command: string;
+  calls: number;
 }
 
 interface ClientSetup {
@@ -257,7 +406,7 @@ interface ClientSetup {
   /** Prompt-only guidance placed before the artifacts. */
   instructions: string[];
   artifacts: ClientArtifact[];
-  verifyCommand: string;
+  verify: VerifyCheck;
 }
 
 /**
@@ -266,6 +415,18 @@ interface ClientSetup {
  */
 function serializedUrl(url: string): string {
   return URL.canParse(url) ? new URL(url).href : url;
+}
+
+function tokenLifetimeWords(cred: ClientCredential): string {
+  const secs = cred.tokenTtlSecs;
+  if (!secs) return 'the sign-in';
+  const [count, unit] =
+    secs % 3600 === 0
+      ? [secs / 3600, 'hour']
+      : secs % 60 === 0
+        ? [secs / 60, 'minute']
+        : [secs, 'second'];
+  return `the ${count}-${unit} sign-in`;
 }
 
 function tokenLifetimeHint(cred: ClientCredential): string {
@@ -298,12 +459,17 @@ function buildClientSetup(
     : '-H "x-goog-api-key: $TOKEN"';
   const credAssignment = isProxyHeader ? null : `TOKEN="$(${cred.helperCmd})"`;
 
-  function buildSingleVerifyCommand(curlArgs: string): string {
+  function buildSingleVerifyCommand(curlArgs: string): VerifyCheck {
     const prefix = credAssignment ? `${credAssignment} && ` : '';
-    return `( ${prefix}r=$(curl -sS -o /dev/null -w '%{http_code} %{content_type}' ${curlArgs}) && case "$r" in "200 application/json"*) echo "OK" ;; *) echo "Unexpected response: $r" >&2; exit 1 ;; esac )`;
+    return {
+      command: `( ${prefix}r=$(curl -sS -o /dev/null -w '%{http_code} %{content_type}' ${curlArgs}) && case "$r" in "200 application/json"*) echo "OK" ;; *) echo "Unexpected response: $r" >&2; exit 1 ;; esac )`,
+      calls: 1,
+    };
   }
 
-  function buildMultiVerifyCommand(curlArgLines: readonly string[]): string {
+  function buildMultiVerifyCommand(
+    curlArgLines: readonly string[],
+  ): VerifyCheck {
     const lines = [
       '(',
       '  cclb_check() { r=$(curl -sS -o /dev/null -w \'%{http_code} %{content_type}\' "$@") || return 1; case "$r" in "200 application/json"*) return 0 ;; *) echo "Unexpected response: $r" >&2; return 1 ;; esac; }',
@@ -315,7 +481,7 @@ function buildClientSetup(
       ),
       ')',
     ];
-    return lines.join('\n');
+    return { command: lines.join('\n'), calls: curlArgLines.length };
   }
 
   const anthropicModelsCheck = `${verifyAuthHeaderFlag} -H "anthropic-version: 2023-06-01" ${shellSingleQuote(`${anthropicUrl}/v1/models`)}`;
@@ -341,6 +507,13 @@ function buildClientSetup(
         artifacts: [
           {
             id: 'claude-json',
+            plan: {
+              text: 'Point Claude Code at this proxy in',
+              code: '~/.claude/settings.json',
+              note: isProxyHeader
+                ? undefined
+                : 'It also removes ANTHROPIC_API_KEY and ANTHROPIC_AUTH_TOKEN there and in your shell files, because either one would take over.',
+            },
             title: '~/.claude/settings.json',
             subtitle: isProxyHeader
               ? 'Merge without overwriting unrelated settings. Placeholder key; the proxy injects identity.'
@@ -363,7 +536,7 @@ function buildClientSetup(
             ),
           },
         ],
-        verifyCommand: buildSingleVerifyCommand(anthropicModelsCheck),
+        verify: buildSingleVerifyCommand(anthropicModelsCheck),
       };
 
     case 'codex':
@@ -381,6 +554,13 @@ function buildClientSetup(
         artifacts: [
           {
             id: 'codex-toml',
+            plan: {
+              text: 'Point Codex CLI at this proxy in',
+              code: '~/.codex/config.toml',
+              note: isProxyHeader
+                ? 'It also sets CC_LB_PROXY_KEY to a placeholder in the shell that starts Codex.'
+                : 'It replaces an earlier cc-lb entry and removes any CC_LB_PROXY_KEY export, which Codex would refuse.',
+            },
             title: '~/.codex/config.toml',
             subtitle: isProxyHeader
               ? `Codex provider block (${codexBackendUrl}) with the placeholder key.`
@@ -428,7 +608,7 @@ function buildClientSetup(
             ].join('\n'),
           },
         ],
-        verifyCommand: buildSingleVerifyCommand(codexModelsCheck),
+        verify: buildSingleVerifyCommand(codexModelsCheck),
       };
 
     case 'gemini': {
@@ -448,6 +628,10 @@ function buildClientSetup(
         artifacts: [
           {
             id: 'gemini-settings',
+            plan: {
+              text: 'Switch Gemini CLI to API key sign-in in',
+              code: '~/.gemini/settings.json',
+            },
             title: '~/.gemini/settings.json',
             subtitle: 'Merge without overwriting unrelated settings.',
             lang: 'json',
@@ -459,6 +643,14 @@ function buildClientSetup(
           },
           {
             id: 'gemini-env',
+            plan: {
+              text: 'Make the gemini command start through this proxy, in',
+              code: '~/.zshrc or ~/.bashrc',
+              note:
+                cred.federated && !isProxyHeader
+                  ? `Gemini CLI reads its key only at launch, so restart it when a session outlasts ${tokenLifetimeWords(cred)}.`
+                  : undefined,
+            },
             title: 'Shell rc (~/.zshrc or ~/.bashrc)',
             subtitle:
               cred.federated && !isProxyHeader
@@ -474,7 +666,7 @@ function buildClientSetup(
             ].join('\n'),
           },
         ],
-        verifyCommand: buildSingleVerifyCommand(geminiModelsCheck),
+        verify: buildSingleVerifyCommand(geminiModelsCheck),
       };
     }
 
@@ -499,6 +691,10 @@ function buildClientSetup(
         artifacts: [
           {
             id: 'omp-models',
+            plan: {
+              text: 'Point Anthropic, OpenAI, Gemini and xAI at this proxy in',
+              code: '~/.omp/agent/models.yml',
+            },
             title: '~/.omp/agent/models.yml',
             subtitle: isProxyHeader
               ? 'Provider overrides with the placeholder key.'
@@ -536,7 +732,7 @@ function buildClientSetup(
             ].join('\n'),
           },
         ],
-        verifyCommand: buildMultiVerifyCommand([
+        verify: buildMultiVerifyCommand([
           anthropicModelsCheck,
           openaiModelsCheck,
           codexModelsCheck,
@@ -592,6 +788,13 @@ function buildClientSetup(
         artifacts: [
           {
             id: 'opencode-json',
+            plan: {
+              text: 'Point Anthropic, OpenAI, Gemini and xAI at this proxy in',
+              code: '~/.config/opencode/opencode.json',
+              note: usePlugin
+                ? 'Needs OpenCode 2.x.'
+                : 'Needs OpenCode 2.x. If an earlier sign-in setup left its cc-lb-auth plugin, that is deleted.',
+            },
             title: '~/.config/opencode/opencode.json',
             subtitle: usePlugin
               ? 'Provider base URLs only; the plugin supplies credentials.'
@@ -603,6 +806,10 @@ function buildClientSetup(
             ? [
                 {
                   id: 'opencode-plugin',
+                  plan: {
+                    text: 'Add a small plugin that signs each request, in',
+                    code: '~/.config/opencode/plugins/cc-lb-auth/index.ts',
+                  },
                   title: '~/.config/opencode/plugins/cc-lb-auth/index.ts',
                   subtitle:
                     'Loaded automatically from the global plugins directory. Runs the helper for every model request to this cc-lb origin and never attaches the token to other destinations.',
@@ -641,7 +848,7 @@ function buildClientSetup(
               ]
             : []),
         ],
-        verifyCommand: buildMultiVerifyCommand([
+        verify: buildMultiVerifyCommand([
           anthropicModelsCheck,
           openaiModelsCheck,
           geminiModelsCheck,
@@ -657,7 +864,7 @@ function buildClientSetup(
         `- Google Gen AI SDK: base URL \`${geminiUrl}\` with API version \`v1beta\` (\`x-goog-api-key\` or \`Authorization: Bearer\`)`,
         `- xAI through the OpenAI SDK: base URL \`${xaiUrl}\` (\`Authorization: Bearer\`)`,
       ];
-      const verifyCommand = buildMultiVerifyCommand([
+      const verify = buildMultiVerifyCommand([
         anthropicModelsCheck,
         openaiModelsCheck,
         geminiModelsCheck,
@@ -687,9 +894,13 @@ function buildClientSetup(
                 `# xAI: OpenAI(base_url="${xaiUrl}", api_key="warp")`,
                 'XAI_API_KEY=warp',
               ].join('\n'),
+              plan: {
+                text: 'Set the proxy addresses and a placeholder key in',
+                code: '.env',
+              },
             },
           ],
-          verifyCommand,
+          verify,
         };
       }
       const helper = JSON.stringify(cred.helperCmd);
@@ -774,7 +985,7 @@ function buildClientSetup(
             ].join('\n'),
           },
         ],
-        verifyCommand,
+        verify,
       };
     }
   }
@@ -789,22 +1000,111 @@ const CLIENT_TITLES: Record<ConnectClientId, string> = {
   sdk: 'Anthropic / OpenAI / Gemini / xAI SDKs',
 };
 
-export function buildConnectAgentPrompt(input: ConnectGeneratorInput): string {
-  const origin = normalizeBaseUrl(
-    input.proxyOrigin,
-    'https://proxy.example.com',
+function buildPrepSteps(input: ConnectGeneratorInput): PrepSteps {
+  if (input.authKind === 'federation') return buildFederationPrepSteps(input);
+  return buildStaticKeyPrepSteps(
+    normalizeBaseUrl(input.proxyOrigin, 'https://proxy.example.com'),
+    input,
   );
-  const prep =
-    input.authKind === 'federation'
-      ? buildFederationPrepSteps(input)
-      : buildStaticKeyPrepSteps(origin, input.adminOrigin);
-  const { providerPaths, instructions, artifacts, verifyCommand } =
-    buildClientSetup(input, buildClientCredential(input));
+}
+
+/**
+ * The generated setup in words, one entry per thing it does. For the SDKs it
+ * is what has to be in place before the example code runs.
+ */
+export function buildConnectPlan(
+  input: ConnectGeneratorInput,
+): ConnectPlanStep[] {
+  const { artifacts, verify } = buildClientSetup(
+    input,
+    buildClientCredential(input),
+  );
+  return [
+    ...buildPrepSteps(input).plan,
+    ...artifacts.flatMap((artifact) => artifact.plan ?? []),
+    ...(input.client === 'sdk'
+      ? []
+      : [
+          {
+            text:
+              verify.calls === 1
+                ? 'Send one test call that uses no tokens'
+                : `Send ${verify.calls} test calls that use no tokens`,
+          },
+        ]),
+  ];
+}
+
+/** Lists models through the proxy: proves sign-in and addresses, costs nothing. */
+export function buildConnectVerifyCommand(
+  input: ConnectGeneratorInput,
+): string {
+  return buildClientSetup(input, buildClientCredential(input)).verify.command;
+}
+
+/** Code to paste into a project, for clients that are not agents themselves. */
+export function buildConnectExamples(
+  input: ConnectGeneratorInput,
+): ConnectExample[] {
+  const { artifacts, verify } = buildClientSetup(
+    input,
+    buildClientCredential(input),
+  );
+  return [
+    ...artifacts.map(({ id, lang, code }) => ({
+      id,
+      label:
+        lang === 'python'
+          ? 'Python'
+          : lang === 'ts'
+            ? 'TypeScript'
+            : 'Environment file',
+      code,
+    })),
+    { id: 'curl', label: 'curl', code: verify.command },
+  ];
+}
+
+/** The steps by hand as one message, for a developer without this console. */
+export function buildConnectHandoverGuide(
+  input: ConnectGeneratorInput,
+): string {
+  return [
+    `Connect ${CLIENT_TITLES[input.client]} to our cc-lb proxy.`,
+    ...(input.authKind === 'static'
+      ? ['', 'You need a proxy key. Ask your cc-lb admin for one.']
+      : []),
+    ...buildConnectManualSnippets(input).flatMap((snippet) => [
+      '',
+      snippet.title,
+      snippet.subtitle,
+      `\`\`\`${snippet.lang}`,
+      snippet.code,
+      '```',
+    ]),
+  ].join('\n');
+}
+
+export function buildConnectAgentPrompt(input: ConnectGeneratorInput): string {
+  const forOther = input.audience === 'other';
+  const prep = buildPrepSteps(input);
+  const { providerPaths, instructions, artifacts, verify } = buildClientSetup(
+    input,
+    buildClientCredential(input),
+  );
 
   const clientStepNum = prep.setupSteps.length + 1;
   const verifyStepNum = clientStepNum + 1;
 
   return [
+    ...(forOther
+      ? [
+          input.client === 'sdk'
+            ? 'Paste this into your coding agent, inside your project.'
+            : `Paste this into ${CLIENT_TITLES[input.client]}, or into another coding agent on your machine.`,
+          '',
+        ]
+      : []),
     `Configure ${CLIENT_TITLES[input.client]} on this workstation to connect to cc-lb.`,
     '',
     'Target cc-lb context:',
@@ -823,10 +1123,15 @@ export function buildConnectAgentPrompt(input: ConnectGeneratorInput): string {
     ]),
     `${verifyStepNum}. Verify connectivity with 0 generation tokens (must exit 0 without printing credentials):`,
     '```sh',
-    verifyCommand,
+    verify.command,
     '```',
     '',
     'Report which files were updated and whether verification passed.',
+    ...(forOther
+      ? [
+          'If a request is refused with HTTP 401 or 403, stop, tell me the status code, and ask me to contact my cc-lb admin.',
+        ]
+      : []),
   ].join('\n');
 }
 
@@ -838,6 +1143,8 @@ export function buildConnectManualSnippets(
     'https://proxy.example.com',
   );
   const snippets: ConnectSnippet[] = [];
+  const addStep = (step: Omit<ConnectSnippet, 'title'>) =>
+    snippets.push({ ...step, title: `${snippets.length + 1}. ${step.name}` });
   const cred = buildClientCredential(input);
 
   if (input.authKind === 'federation' && cred.mode === 'command') {
@@ -854,46 +1161,52 @@ export function buildConnectManualSnippets(
       oidcClientId: input.federation.oidcClientId,
       assertionFilePath: input.federation.assertionFilePath,
     };
-    snippets.push({
+    const install = buildInstallCommands();
+    const fromSource = authHelperInstallMethod(input.serverVersion) === 'cargo';
+    addStep({
       id: 'install-auth',
-      title: '1. Install cc-lb-auth CLI (macOS / Linux)',
-      subtitle: 'Installs verified cc-lb-auth into ~/.local/bin.',
-      code: buildInstallCommands().unix,
+      name: fromSource
+        ? 'Install cc-lb-auth CLI from source (macOS / Linux / Windows)'
+        : 'Install cc-lb-auth CLI (macOS / Linux)',
+      subtitle: fromSource
+        ? 'Builds the sign-in helper with Cargo. Needs a Rust toolchain.'
+        : 'Downloads the sign-in helper, checks it, and puts it in ~/.local/bin.',
+      run: true,
+      lang: 'sh',
+      code: fromSource ? install.cargo : install.unix,
     });
-    snippets.push({
+    addStep({
       id: 'auth-toml',
-      title: `2. ${configPath} (chmod 600)`,
-      subtitle: `Profile [${tomlKey(profileName)}] for ${input.federation.authMode} — creates atomically if absent or preserves existing profiles with a non-destructive merge block.`,
+      name: `${configPath} (chmod 600)`,
+      subtitle: `Adds the profile [${tomlKey(profileName)}]. An existing file is kept; you then get the lines to merge into it.`,
+      run: true,
+      lang: 'sh',
       code: buildUnixAuthConfigSnippetCode(fedInput),
     });
   } else if (input.authKind !== 'federation') {
-    snippets.push({
+    addStep({
       id: 'save-static-key',
-      title: '1. Store proxy key safely (chmod 600)',
-      subtitle: 'Reads key once without echoing into shell history.',
-      code: [
-        'umask 077 && mkdir -p "$HOME/.config/cc-lb"',
-        'read -rsp "Paste cc-lb proxy key: " K && echo && printf "%s" "$K" > "$HOME/.config/cc-lb/proxy-key" && unset K',
-      ].join('\n'),
+      name: 'Store proxy key safely (chmod 600)',
+      subtitle:
+        'Asks for the key once, without showing it or leaving it in the shell history.',
+      run: true,
+      lang: 'sh',
+      code: SAVE_PROXY_KEY_COMMAND,
     });
   }
 
-  const { artifacts, verifyCommand } = buildClientSetup(input, cred);
-  for (const artifact of artifacts) {
-    snippets.push({
-      id: artifact.id,
-      title: `${snippets.length + 1}. ${artifact.title}`,
-      subtitle: artifact.subtitle,
-      code: artifact.code,
-    });
+  const { artifacts, verify } = buildClientSetup(input, cred);
+  for (const { id, title, subtitle, lang, code } of artifacts) {
+    addStep({ id, name: title, subtitle, run: false, lang, code });
   }
 
-  snippets.push({
+  addStep({
     id: 'verify-zero-token',
-    title: `${snippets.length + 1}. 0-token endpoint check`,
-    subtitle:
-      'Confirms auth + exact provider path routing without spending tokens.',
-    code: verifyCommand,
+    name: '0-token endpoint check',
+    subtitle: 'Prints OK when sign-in and addresses work. Uses no tokens.',
+    run: true,
+    lang: 'sh',
+    code: verify.command,
   });
 
   return snippets;

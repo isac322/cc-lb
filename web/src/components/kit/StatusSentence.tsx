@@ -26,7 +26,6 @@ export function StatusSentence({
   return (
     <p className={cx('max-w-[75ch] text-body text-text-muted', className)}>
       {parts.map((part, index) => (
-        // biome-ignore lint/suspicious/noArrayIndexKey: ordered sentence parts.
         <Fragment key={index}>
           {index > 0 ? ' ' : null}
           <span

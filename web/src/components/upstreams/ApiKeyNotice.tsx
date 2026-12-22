@@ -53,18 +53,18 @@ export function ApiKeyNotice({
   onReplace?: () => void;
   onRecheck?: () => void;
   rechecking: boolean;
-  /** Why the last Re-check from this notice failed. */
+  /** Why the last check from this notice failed. */
   recheckError: string | null;
 }) {
   const providerLabel = provider ? PROVIDER_LABELS[provider] : null;
   const failure = recheckError ? (
     <p role="alert" className="mt-1 text-danger-text">
-      Re-check failed: {recheckError}
+      The check failed: {recheckError}
     </p>
   ) : null;
   const recheckButton = onRecheck ? (
-    <Button size="sm" loading={rechecking} onClick={onRecheck}>
-      {rechecking ? 'Checking…' : 'Re-check'}
+    <Button loading={rechecking} onClick={onRecheck}>
+      {rechecking ? 'Checking…' : 'Check again'}
     </Button>
   ) : undefined;
   const remediation = apiKeyRemediationMessage(lastError);
@@ -82,7 +82,7 @@ export function ApiKeyNotice({
         }
         action={
           onReplace ? (
-            <Button size="sm" iconLeft={<KeyRound />} onClick={onReplace}>
+            <Button iconLeft={<KeyRound />} onClick={onReplace}>
               Replace key
             </Button>
           ) : undefined
@@ -90,7 +90,7 @@ export function ApiKeyNotice({
       >
         <p className="break-words">
           {withLastError(
-            'Replace the key → requests through this upstream succeed again.',
+            'Replace it to serve requests through this upstream again.',
           )}
         </p>
         {failure}
@@ -99,9 +99,13 @@ export function ApiKeyNotice({
   }
   if (kind === 'never_checked') {
     return (
-      <Notice tone="warning" title="Key not checked yet" action={recheckButton}>
+      <Notice
+        tone="warning"
+        title="This key was never checked"
+        action={recheckButton}
+      >
         <p>
-          Re-check → see what this key can do at{' '}
+          Check it to see what it can do at{' '}
           {providerLabel ? providerLabel : 'your endpoint'}.
         </p>
         {failure}
@@ -109,9 +113,13 @@ export function ApiKeyNotice({
     );
   }
   return (
-    <Notice tone="warning" title="Last check failed" action={recheckButton}>
+    <Notice
+      tone="warning"
+      title="The last key check failed"
+      action={recheckButton}
+    >
       <p className="break-words">
-        {withLastError('Re-check → confirm the key works.')}
+        {withLastError('Check again to confirm that the key works.')}
       </p>
       {failure}
     </Notice>

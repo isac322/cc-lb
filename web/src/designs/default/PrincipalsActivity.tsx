@@ -1,15 +1,31 @@
+import { Link } from '@tanstack/react-router';
 import type { ReactNode } from 'react';
+import { RangeControl } from '../../components/kit/RangeControl';
+import { RANGE_LABEL, rangeStep } from '../../components/principals/page/model';
+import { useUsageRange } from '../../components/principals/page/useUsageRange';
 import { DetailSection } from '../../components/ui/DetailPane';
 import { HelpIcon } from '../../components/ui/HelpIcon';
 import { PermissionState } from '../../components/ui/PermissionState';
+import { ProviderLogo } from '../../components/ui/ProviderLogo';
 import {
+  Button,
   cx,
   EmptyState,
-  SegmentedControl,
+  Notice,
   Skeleton,
 } from '../../components/ui/primitives';
+import {
+  EmptyValue,
+  Table,
+  TableCell,
+  TableHead,
+  TableHeadCell,
+  TableRow,
+} from '../../components/ui/Table';
 import { isPermissionDenied, type UsageBucket } from '../../lib/api';
-import { formatCostMicrosInteger, formatCount } from '../../lib/format';
+import { cacheHitRatio } from '../../lib/format';
+import { logsLink } from '../../lib/links';
+import { useNumbers } from '../../lib/numbers';
 import {
   usePreviewInstallation,
   useProviderScope,
@@ -21,70 +37,106 @@ import {
 } from '../../lib/pricingCompleteness';
 import { PROVIDER_LABELS } from '../../lib/providers';
 import { useUpstreams, useUsage } from '../../lib/queries';
-import {
-  TIME_PRESET_OPTIONS,
-  type TimePreset,
-  useSharedTimeRange,
-} from '../../lib/timePresets';
+import { TIME_PRESET_OPTIONS, type TimePreset } from '../../lib/timePresets';
 
-type AggregatedUsage = {
-  requests: number;
-  input: number;
-  output: number;
-  errors: number;
-  cost: number;
-} & ReturnType<typeof sumBucketPricing>;
-
-function aggregateBuckets(buckets: readonly UsageBucket[]): AggregatedUsage {
-  const totals = buckets.reduce(
-    (sum, bucket) => ({
-      requests: sum.requests + (bucket.request_count ?? 0),
-      input:
-        sum.input +
-        (bucket.input_tokens ?? 0) +
-        (bucket.cache_creation_input_tokens ?? 0) +
-        (bucket.cache_read_input_tokens ?? 0),
-      output: sum.output + (bucket.output_tokens ?? 0),
-      errors: sum.errors + (bucket.error_count ?? 0),
-      cost: sum.cost + (bucket.virtual_cost_micros ?? 0),
+function aggregate(buckets: readonly UsageBucket[]) {
+  let requests = 0;
+  let errors = 0;
+  let uncached = 0;
+  let cacheWrite = 0;
+  let cacheRead = 0;
+  let output = 0;
+  let cost = 0;
+  for (const bucket of buckets) {
+    requests += bucket.request_count ?? 0;
+    errors += bucket.error_count ?? 0;
+    uncached += bucket.input_tokens ?? 0;
+    cacheWrite += bucket.cache_creation_input_tokens ?? 0;
+    cacheRead += bucket.cache_read_input_tokens ?? 0;
+    output += bucket.output_tokens ?? 0;
+    cost += bucket.virtual_cost_micros ?? 0;
+  }
+  return {
+    requests,
+    errors,
+    input: uncached + cacheWrite + cacheRead,
+    output,
+    cacheHit: cacheHitRatio({
+      input_tokens: uncached,
+      cache_creation_input_tokens: cacheWrite,
+      cache_read_input_tokens: cacheRead,
     }),
-    { requests: 0, input: 0, output: 0, errors: 0, cost: 0 },
-  );
-  return { ...totals, ...sumBucketPricing(buckets) };
+    cost,
+    pricing: sumBucketPricing(buckets),
+  };
 }
 
-function RangeControl({
-  range,
-  onChange,
+const LINK_CLASS =
+  'rounded-xs underline-offset-4 decoration-text-faint hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2';
+
+function Figure({
+  label,
+  value,
+  exact,
+  caption,
+  tone,
+  to,
+  'data-testid': testId,
 }: {
-  range: TimePreset;
-  onChange: (next: TimePreset) => void;
+  label: string;
+  value: ReactNode;
+  exact?: string;
+  caption?: ReactNode;
+  tone?: 'warn';
+  to: ReturnType<typeof logsLink>;
+  'data-testid'?: string;
 }) {
   return (
-    <SegmentedControl<TimePreset>
-      ariaLabel="Usage time range"
-      value={range}
-      options={TIME_PRESET_OPTIONS}
-      onChange={onChange}
-      className="max-md:grid max-md:w-full max-md:grid-cols-4"
-    />
+    <div className="flex min-w-0 flex-col gap-1">
+      <dt className="text-caption text-text-faint">{label}</dt>
+      <dd className="min-w-0">
+        <Link
+          {...to}
+          title={exact}
+          data-testid={testId}
+          className={cx(
+            LINK_CLASS,
+            'inline-block min-h-8 text-figure tabular-nums',
+            tone === 'warn' ? 'text-warn-text' : 'text-text',
+          )}
+        >
+          {value}
+          <span className="sr-only">, open in Logs</span>
+        </Link>
+        {caption ? (
+          <div className="mt-0.5 text-body-sm text-text-muted tabular-nums">
+            {caption}
+          </div>
+        ) : null}
+      </dd>
+    </div>
   );
 }
 
-const USAGE_HELP_TEXT =
-  'Shared time range with Overview. Recorded input includes observed cache-read and cache-creation tokens; cache policies differ by provider, so no combined cache-miss rate is inferred.';
+// Below 48rem of section width each provider is a block of labelled figures.
+const BLOCK_CELL =
+  '@max-3xl:flex @max-3xl:min-w-0 @max-3xl:flex-col @max-3xl:p-0! @max-3xl:text-left';
 
-export function PrincipalsActivity({
-  principalId,
-  logsAction,
-}: {
-  principalId: string;
-  logsAction?: ReactNode;
-}) {
+function CellLabel({ children }: { children: ReactNode }) {
+  return (
+    <span className="text-caption text-text-faint @3xl:hidden">{children}</span>
+  );
+}
+
+const HELP =
+  'Tokens in include cached tokens. Cache hit is the share of tokens in that came from a prompt cache. Cost is what the same use would cost at API list prices, not what you pay for a subscription.';
+
+export function PrincipalsActivity({ principalId }: { principalId: string }) {
   const installation = usePreviewInstallation();
   const inventory = useUpstreams();
+  const numbers = useNumbers();
   const { scope } = useProviderScope();
-  const { range, setRange } = useSharedTimeRange();
+  const { range, setRange } = useUsageRange();
   const providers =
     scope === 'all'
       ? installation.providers
@@ -93,308 +145,312 @@ export function PrincipalsActivity({
         : [];
   const query = useUsage(
     range,
-    range === '7d' || range === '24h' ? 'hour' : 'minute',
+    rangeStep(range),
     'provider',
     undefined,
     'totals',
-    {
-      providers: scope === 'all' ? undefined : [scope],
-      principalId,
-    },
+    { providers: scope === 'all' ? undefined : [scope], principalId },
   );
-
-  const seriesBuckets = query.data?.series ?? [];
-  const totalsByProvider = new Map(
-    seriesBuckets.map((series) => [
-      series.key,
-      aggregateBuckets(series.buckets),
-    ]),
+  // Requests refused before an upstream was chosen belong to no provider.
+  const everything = useUsage(
+    range,
+    rangeStep(range),
+    'none',
+    undefined,
+    'totals',
+    { providers: scope === 'all' ? undefined : [scope], principalId },
   );
+  const series = query.data?.series ?? [];
+  const byProvider = new Map(
+    series.map((entry) => [entry.key, aggregate(entry.buckets)]),
+  );
+  const rows = providers.flatMap((provider) => {
+    const totals = byProvider.get(provider);
+    return totals ? [{ provider, totals }] : [];
+  });
+  const idle = providers.filter((provider) => !byProvider.has(provider));
+  const routed = aggregate(series.flatMap((entry) => entry.buckets));
+  const total = everything.data
+    ? aggregate(everything.data.series.flatMap((entry) => entry.buckets))
+    : routed;
+  const unrouted = {
+    requests: total.requests - routed.requests,
+    errors: total.errors - routed.errors,
+  };
 
-  const activeProviders = providers
-    .map((provider) => ({
-      provider,
-      label: PROVIDER_LABELS[provider],
-      totals: totalsByProvider.get(provider),
-    }))
-    .filter(
-      (
-        entry,
-      ): entry is {
-        provider: (typeof providers)[number];
-        label: string;
-        totals: AggregatedUsage;
-      } => entry.totals !== undefined,
+  const errorRate = (totals: { errors: number; requests: number }) =>
+    totals.requests > 0 ? totals.errors / totals.requests : 0;
+  const costText = (totals: ReturnType<typeof aggregate>) =>
+    isIndeterminatePricing(totals.pricing.pricing_completeness)
+      ? '-'
+      : numbers.cost(totals.cost);
+  const exactCost = (totals: ReturnType<typeof aggregate>) =>
+    isIndeterminatePricing(totals.pricing.pricing_completeness)
+      ? undefined
+      : `$${(totals.cost / 1e6).toFixed(6)}`;
+
+  const body = () => {
+    // Per-provider usage needs both the usage read and the upstream inventory.
+    if (
+      isPermissionDenied(query.error) ||
+      isPermissionDenied(inventory.error)
+    ) {
+      return <PermissionState headingLevel={4} />;
+    }
+    if (installation.mode === 'unknown' && installation.stale) {
+      return (
+        <Notice
+          tone="danger"
+          title="The list of upstreams could not be loaded"
+          action={
+            <Button onClick={() => void inventory.refetch()}>Retry</Button>
+          }
+        />
+      );
+    }
+    if (query.isError && query.data === undefined) {
+      return (
+        <Notice
+          tone="danger"
+          title="Usage could not be loaded"
+          action={<Button onClick={() => void query.refetch()}>Retry</Button>}
+        />
+      );
+    }
+    if (
+      installation.mode === 'unknown' ||
+      (providers.length > 0 && (query.isPending || everything.isPending))
+    ) {
+      return (
+        <div
+          aria-busy="true"
+          className="grid grid-cols-2 gap-x-6 gap-y-6 @lg:grid-cols-3 @2xl:grid-cols-5"
+        >
+          {['requests', 'errors', 'tokens', 'cache', 'cost'].map((figure) => (
+            <div key={figure} className="flex flex-col gap-2">
+              <Skeleton className="h-3 w-16" />
+              <Skeleton className="h-7 w-24" />
+              <Skeleton className="h-3 w-20" />
+            </div>
+          ))}
+        </div>
+      );
+    }
+    if (providers.length === 0) {
+      return (
+        <EmptyState
+          headingLevel={4}
+          title="No upstream yet"
+          description="Usage appears here once an upstream serves requests from this principal."
+        />
+      );
+    }
+    if (total.requests === 0) {
+      return (
+        <p className="border-y border-row py-3.5 text-body text-text-muted">
+          No requests in the {RANGE_LABEL[range]}.
+        </p>
+      );
+    }
+    const link = (extra: Parameters<typeof logsLink>[0] = {}) =>
+      logsLink({ principal: principalId, range, ...extra });
+    const qualifier = pricingQualifier(total.pricing);
+    return (
+      <div className="flex flex-col gap-7">
+        {query.isError ? (
+          <p role="status" className="text-body-sm text-warn-text">
+            Could not refresh. These are the last figures read.
+          </p>
+        ) : null}
+        <dl
+          data-testid="principal-usage-columns"
+          className="grid grid-cols-2 gap-x-6 gap-y-6 @lg:grid-cols-3 @2xl:grid-cols-5"
+        >
+          <Figure
+            label="Requests"
+            value={numbers.compact(total.requests)}
+            exact={numbers.exact(total.requests)}
+            to={link()}
+          />
+          <Figure
+            label="Errors"
+            value={numbers.compact(total.errors)}
+            exact={numbers.exact(total.errors)}
+            tone={errorRate(total) >= 0.05 ? 'warn' : undefined}
+            caption={
+              total.errors > 0
+                ? `${numbers.share(errorRate(total))} of requests`
+                : 'none'
+            }
+            to={link({ status: 'errors' })}
+          />
+          <Figure
+            label="Tokens in"
+            value={numbers.compact(total.input)}
+            exact={numbers.exact(total.input)}
+            caption={
+              <span title={numbers.exact(total.output)}>
+                {numbers.compact(total.output)} out
+              </span>
+            }
+            to={link()}
+          />
+          <Figure
+            label="Cache hit"
+            value={
+              total.cacheHit === null ? '-' : numbers.share(total.cacheHit)
+            }
+            caption={
+              total.cacheHit === null ? 'no prompt tokens' : 'of tokens in'
+            }
+            to={link()}
+          />
+          <Figure
+            label="Cost"
+            data-testid="principal-usage-total-cost"
+            value={costText(total)}
+            exact={exactCost(total)}
+            caption={qualifier ?? 'at API prices'}
+            to={link()}
+          />
+        </dl>
+        <Table aria-label="Usage by provider" className="@max-3xl:block">
+          <TableHead sticky={false} className="@max-3xl:sr-only">
+            <tr>
+              <TableHeadCell>Provider</TableHeadCell>
+              <TableHeadCell numeric>Requests</TableHeadCell>
+              <TableHeadCell numeric>Errors</TableHeadCell>
+              <TableHeadCell numeric>Tokens in</TableHeadCell>
+              <TableHeadCell numeric>Tokens out</TableHeadCell>
+              <TableHeadCell numeric>Cache hit</TableHeadCell>
+              <TableHeadCell numeric>Cost</TableHeadCell>
+            </tr>
+          </TableHead>
+          <tbody className="@max-3xl:block @max-3xl:border-t @max-3xl:border-row">
+            {rows.map(({ provider, totals }) => (
+              <TableRow
+                key={provider}
+                data-testid="usage-provider-row"
+                className="@max-3xl:grid @max-3xl:h-auto @max-3xl:grid-cols-2 @max-3xl:gap-x-6 @max-3xl:gap-y-3 @max-3xl:py-4 @lg:@max-3xl:grid-cols-3 @2xl:@max-3xl:grid-cols-6"
+              >
+                <TableCell className={cx(BLOCK_CELL, '@max-3xl:col-span-full')}>
+                  <Link
+                    {...link({ provider })}
+                    className={cx(
+                      LINK_CLASS,
+                      'inline-flex items-center gap-2.5 self-start align-middle font-medium',
+                    )}
+                  >
+                    <span aria-hidden="true" className="flex text-text-muted">
+                      <ProviderLogo provider={provider} title="" />
+                    </span>
+                    {PROVIDER_LABELS[provider]}
+                  </Link>
+                </TableCell>
+                <TableCell numeric className={BLOCK_CELL}>
+                  <CellLabel>Requests</CellLabel>
+                  {numbers.exact(totals.requests)}
+                </TableCell>
+                <TableCell numeric className={BLOCK_CELL}>
+                  <CellLabel>Errors</CellLabel>
+                  {totals.errors > 0 ? (
+                    <Link
+                      {...link({ provider, status: 'errors' })}
+                      className={cx(LINK_CLASS, 'self-start')}
+                    >
+                      {numbers.exact(totals.errors)}{' '}
+                      <span
+                        className={
+                          errorRate(totals) >= 0.05
+                            ? 'text-warn-text'
+                            : 'text-text-faint'
+                        }
+                      >
+                        {numbers.share(errorRate(totals))}
+                      </span>
+                    </Link>
+                  ) : (
+                    '0'
+                  )}
+                </TableCell>
+                <TableCell numeric className={BLOCK_CELL}>
+                  <CellLabel>Tokens in</CellLabel>
+                  {numbers.exact(totals.input)}
+                </TableCell>
+                <TableCell numeric className={BLOCK_CELL}>
+                  <CellLabel>Tokens out</CellLabel>
+                  {numbers.exact(totals.output)}
+                </TableCell>
+                <TableCell numeric className={BLOCK_CELL}>
+                  <CellLabel>Cache hit</CellLabel>
+                  {totals.cacheHit === null ? (
+                    <EmptyValue label="No prompt tokens" />
+                  ) : (
+                    numbers.share(totals.cacheHit)
+                  )}
+                </TableCell>
+                <TableCell numeric className={BLOCK_CELL}>
+                  <CellLabel>Cost</CellLabel>
+                  <span title={exactCost(totals)}>{costText(totals)}</span>
+                  {pricingQualifier(totals.pricing) ? (
+                    <span className="block text-caption text-text-faint">
+                      {pricingQualifier(totals.pricing)}
+                    </span>
+                  ) : null}
+                </TableCell>
+              </TableRow>
+            ))}
+            {unrouted.requests > 0 ? (
+              <TableRow className="@max-3xl:grid @max-3xl:h-auto @max-3xl:grid-cols-2 @max-3xl:gap-x-6 @max-3xl:gap-y-3 @max-3xl:py-4 @lg:@max-3xl:grid-cols-3 @2xl:@max-3xl:grid-cols-6">
+                <TableCell
+                  className={cx(
+                    BLOCK_CELL,
+                    'text-text-muted @max-3xl:col-span-full',
+                  )}
+                >
+                  Not sent to an upstream
+                </TableCell>
+                <TableCell numeric className={BLOCK_CELL}>
+                  <CellLabel>Requests</CellLabel>
+                  {numbers.exact(unrouted.requests)}
+                </TableCell>
+                <TableCell numeric className={BLOCK_CELL}>
+                  <CellLabel>Errors</CellLabel>
+                  {numbers.exact(Math.max(0, unrouted.errors))}
+                </TableCell>
+                <TableCell colSpan={4} className="@max-3xl:hidden" />
+              </TableRow>
+            ) : null}
+          </tbody>
+        </Table>
+        {idle.length > 0 ? (
+          <p className="-mt-3 text-body-sm text-text-faint">
+            No requests to{' '}
+            {idle.map((provider) => PROVIDER_LABELS[provider]).join(' or ')} in
+            the {RANGE_LABEL[range]}.
+          </p>
+        ) : null}
+      </div>
     );
-
-  const allBuckets = seriesBuckets.flatMap((series) => series.buckets);
-  const grandTotals =
-    allBuckets.length > 0 ? aggregateBuckets(allBuckets) : null;
-  const idleProviderCount = providers.length - activeProviders.length;
-
-  const grandErrorRate =
-    grandTotals && grandTotals.requests > 0
-      ? `${((grandTotals.errors / grandTotals.requests) * 100).toFixed(1)}%`
-      : null;
+  };
 
   return (
     <DetailSection
-      span="full"
-      title="Usage"
-      titleAddon={<HelpIcon label="Usage details" text={USAGE_HELP_TEXT} />}
+      title="Requests and cost"
+      titleAddon={<HelpIcon label="How usage is counted" text={HELP} />}
+      description={<span className="@max-lg:hidden">{RANGE_LABEL[range]}</span>}
       action={
-        <div className="flex flex-wrap items-center justify-end gap-3 max-md:w-full">
-          {logsAction}
-          <RangeControl range={range} onChange={setRange} />
-        </div>
+        <RangeControl<TimePreset>
+          ariaLabel="Usage time range"
+          value={range}
+          presets={TIME_PRESET_OPTIONS}
+          onChange={(next) => {
+            if (typeof next === 'string') setRange(next);
+          }}
+        />
       }
     >
-      {/* Per-provider usage needs both the usage read and the upstream inventory. */}
-      {isPermissionDenied(query.error) ||
-      isPermissionDenied(inventory.error) ? (
-        <PermissionState headingLevel={3} />
-      ) : installation.mode === 'unknown' ? (
-        <p role="status" className="text-body-sm text-text-muted">
-          {installation.stale
-            ? 'Provider inventory unavailable.'
-            : 'Loading providers…'}
-        </p>
-      ) : !providers.length ? (
-        <EmptyState title="No providers configured" />
-      ) : query.isError ? (
-        <p role="alert" className="text-body-sm text-danger-text">
-          Provider consumption unavailable.
-        </p>
-      ) : query.isPending ? (
-        <Skeleton className="h-24 w-full" />
-      ) : !grandTotals || activeProviders.length === 0 ? (
-        <p className="text-body-sm text-text-muted">
-          No recorded activity in this range.
-        </p>
-      ) : (
-        <div className="space-y-2.5">
-          {/* U1: Metric-primary 4 columns with aligned provider row baselines,
-              fixed '/' input/output split, quiet zero-error rows, and whole-dollar cost. */}
-          <div
-            data-testid="principal-usage-columns"
-            className="grid grid-cols-2 gap-y-6 border-y border-row py-5 @2xl:grid-cols-4"
-          >
-            {/* 1. Requests (inline proportional bar keeps row height aligned with siblings) */}
-            <div className="flex min-w-0 flex-col gap-3.5 pr-4 @2xl:pr-5">
-              <div>
-                <div className="text-caption text-text-faint">Requests</div>
-                <div className="mt-0.5 text-display tabular-nums text-text">
-                  {formatCount(grandTotals.requests)}
-                </div>
-              </div>
-              <div className="grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-x-2.5 gap-y-1.5 text-body-sm">
-                {activeProviders.map(({ provider, label, totals }) => {
-                  const pct =
-                    grandTotals.requests > 0
-                      ? Math.round(
-                          (totals.requests / grandTotals.requests) * 100,
-                        )
-                      : 0;
-                  return (
-                    <div
-                      key={`${principalId}-${provider}-req`}
-                      data-testid="usage-row-req"
-                      className="col-span-3 grid min-h-7 grid-cols-subgrid items-center"
-                    >
-                      <span className="truncate text-text-muted">{label}</span>
-                      <span
-                        aria-hidden="true"
-                        className="h-[3px] w-12 overflow-hidden rounded-xs bg-progress-track"
-                      >
-                        <span
-                          className="block h-full rounded-xs bg-ok"
-                          style={{ width: `${pct}%` }}
-                        />
-                      </span>
-                      <span className="text-right tabular-nums text-text">
-                        {formatCount(totals.requests)}
-                      </span>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-
-            {/* 2. Input / output: shared parent grid fixes '/' vertically; both sides right-aligned */}
-            <div className="flex min-w-0 flex-col gap-3.5 border-l border-row pl-4 @2xl:px-5">
-              <div>
-                <div className="flex items-baseline justify-between gap-2 text-caption text-text-faint">
-                  <span>Input / output</span>
-                  <span className="font-mono text-caption text-text-faint/75">
-                    in / out
-                  </span>
-                </div>
-                <div className="mt-0.5 text-display tabular-nums text-text">
-                  {formatCount(grandTotals.input + grandTotals.output)}
-                </div>
-              </div>
-              <div
-                data-testid="principal-usage-io-grid"
-                className="grid grid-cols-[minmax(0,1fr)_auto_auto_auto] items-center gap-y-1.5 text-body-sm"
-              >
-                {activeProviders.map(({ provider, label, totals }) => (
-                  <div
-                    key={`${principalId}-${provider}-tok`}
-                    data-testid="usage-row-io"
-                    className="col-span-4 grid min-h-7 grid-cols-subgrid items-center"
-                  >
-                    <span className="truncate pr-2.5 text-text-muted">
-                      {label}
-                    </span>
-                    <span
-                      data-testid="usage-io-in"
-                      className="text-right tabular-nums text-text"
-                    >
-                      {formatCount(totals.input)}
-                    </span>
-                    <span
-                      data-testid="usage-io-sep"
-                      aria-hidden="true"
-                      className="px-1.5 text-center text-text-faint/70 select-none"
-                    >
-                      /
-                    </span>
-                    <span
-                      data-testid="usage-io-out"
-                      className="text-right tabular-nums text-text-muted"
-                    >
-                      {formatCount(totals.output)}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            </div>
-
-            {/* 3. Errors: fixed 2-col count + rate; quiet 0 without redundant 0.0% */}
-            <div className="flex min-w-0 flex-col gap-3.5 pr-4 @2xl:border-l @2xl:border-row @2xl:px-5">
-              <div>
-                <div className="text-caption text-text-faint">Errors</div>
-                <div className="mt-0.5 flex items-baseline gap-1.5 tabular-nums">
-                  <span
-                    className={cx(
-                      'text-display',
-                      grandTotals.errors > 0 ? 'text-warn-text' : 'text-text',
-                    )}
-                  >
-                    {formatCount(grandTotals.errors)}
-                  </span>
-                  {grandTotals.errors > 0 && grandErrorRate ? (
-                    <span className="text-caption text-text-faint">
-                      {grandErrorRate}
-                    </span>
-                  ) : null}
-                </div>
-              </div>
-              <div className="grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-x-2 gap-y-1.5 text-body-sm">
-                {activeProviders.map(({ provider, label, totals }) => {
-                  const rateText =
-                    totals.errors > 0 && totals.requests > 0
-                      ? `${((totals.errors / totals.requests) * 100).toFixed(1)}%`
-                      : '';
-                  return (
-                    <div
-                      key={`${principalId}-${provider}-err`}
-                      data-testid="usage-row-err"
-                      className="col-span-3 grid min-h-7 grid-cols-subgrid items-center"
-                    >
-                      <span className="truncate text-text-muted">{label}</span>
-                      <span
-                        className={cx(
-                          'text-right tabular-nums',
-                          totals.errors > 0
-                            ? 'text-warn-text'
-                            : 'text-text-faint',
-                        )}
-                      >
-                        {formatCount(totals.errors)}
-                      </span>
-                      <span className="text-right text-caption tabular-nums text-text-faint">
-                        {rateText}
-                      </span>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-
-            {/* 4. Est. catalog cost: whole dollars only (exact 6-decimal micros on hover) */}
-            <div className="flex min-w-0 flex-col gap-3.5 border-l border-row pl-4 @2xl:pl-5">
-              <div>
-                <div className="text-caption text-text-faint">
-                  Est. catalog cost
-                </div>
-                <div className="mt-0.5 flex items-baseline gap-1.5 tabular-nums">
-                  <span
-                    data-testid="principal-usage-total-cost"
-                    title={
-                      isIndeterminatePricing(grandTotals.pricing_completeness)
-                        ? undefined
-                        : `Exact: $${(grandTotals.cost / 1_000_000).toFixed(6)}`
-                    }
-                    className="text-display text-text"
-                  >
-                    {isIndeterminatePricing(grandTotals.pricing_completeness)
-                      ? '—'
-                      : formatCostMicrosInteger(grandTotals.cost)}
-                  </span>
-                  {isIndeterminatePricing(grandTotals.pricing_completeness) ||
-                  grandTotals.pricing_completeness === 'partial' ? (
-                    <span className="truncate text-caption text-text-faint">
-                      {pricingQualifier(grandTotals)}
-                    </span>
-                  ) : null}
-                </div>
-              </div>
-              <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2.5 gap-y-1.5 text-body-sm">
-                {activeProviders.map(({ provider, label, totals }) => {
-                  const indeterminate = isIndeterminatePricing(
-                    totals.pricing_completeness,
-                  );
-                  const rowQualifier =
-                    totals.pricing_completeness === 'partial'
-                      ? pricingQualifier(totals)
-                      : undefined;
-                  const costText = indeterminate
-                    ? '—'
-                    : formatCostMicrosInteger(totals.cost);
-                  const exactTitle = indeterminate
-                    ? undefined
-                    : `Exact: $${(totals.cost / 1_000_000).toFixed(6)}${rowQualifier ? ` (${rowQualifier})` : ''}`;
-
-                  return (
-                    <div
-                      key={`${principalId}-${provider}-cost`}
-                      data-testid="usage-row-cost"
-                      className="col-span-2 grid min-h-7 grid-cols-subgrid items-center"
-                    >
-                      <span className="truncate text-text-muted">{label}</span>
-                      <span
-                        title={exactTitle}
-                        className="text-right tabular-nums text-text"
-                      >
-                        {costText}
-                      </span>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          </div>
-
-          {idleProviderCount > 0 ? (
-            <p className="text-caption text-text-faint">
-              {idleProviderCount} other configured{' '}
-              {idleProviderCount === 1 ? 'provider' : 'providers'} had no
-              activity in {range}.
-            </p>
-          ) : null}
-        </div>
-      )}
+      {body()}
     </DetailSection>
   );
 }

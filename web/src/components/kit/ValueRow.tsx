@@ -1,11 +1,5 @@
 import { ChevronDown } from 'lucide-react';
-import {
-  type ReactNode,
-  useEffect,
-  useId,
-  useRef,
-  useState,
-} from 'react';
+import { type ReactNode, useEffect, useId, useRef, useState } from 'react';
 import { Button, cx } from '../ui/primitives';
 
 const FIRST_FIELD =
@@ -37,8 +31,8 @@ export function ValueRow({
   help?: ReactNode;
   editor?: ReactNode;
   onEdit?: () => void;
-  /** Accessible name with the object: "Edit proxy address". */
-  editLabel: string;
+  /** Accessible name of Edit, naming its object. Needed with `onEdit`. */
+  editLabel?: string;
   disabledReason?: ReactNode;
   details?: ReactNode;
   id?: string;
@@ -93,7 +87,6 @@ export function ValueRow({
           {label}
         </div>
         {editing ? (
-          // biome-ignore lint/a11y/useSemanticElements: a fieldset would change the form layout.
           <div
             ref={editorRef}
             role="group"

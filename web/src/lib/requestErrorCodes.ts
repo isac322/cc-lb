@@ -100,8 +100,9 @@ const KNOWN: Record<string, ErrorCodeCopy> = {
     target: 'upstream',
   },
   limit_rejected: {
-    summary: 'A rate limit on this principal or key rejected the request.',
-    nextStep: 'Wait for the window to reset, or raise the principal’s limits.',
+    summary:
+      'A cap set in cc-lb for this principal or key refused the request.',
+    nextStep: 'Wait for the cap’s window to reset, or raise the cap.',
     target: 'principal-limits',
   },
   signer_failed: {
@@ -118,7 +119,7 @@ const KNOWN: Record<string, ErrorCodeCopy> = {
   },
   upstream_4xx: {
     summary: 'The upstream rejected the request with a client error.',
-    nextStep: 'See the upstream error below for the reason.',
+    nextStep: 'Read what the provider said for the reason.',
     target: 'upstream',
   },
   upstream_5xx: {
@@ -128,7 +129,7 @@ const KNOWN: Record<string, ErrorCodeCopy> = {
   },
   upstream_stream_error: {
     summary: 'The upstream reported an error while streaming the response.',
-    nextStep: 'See the upstream error below; retry if it was transient.',
+    nextStep: 'Read what the provider said; retry if it was transient.',
     target: 'upstream',
   },
   upstream_refusal: {
@@ -190,8 +191,8 @@ const KNOWN: Record<string, ErrorCodeCopy> = {
   },
   limit_unsatisfiable: {
     summary:
-      'This single request’s estimated size exceeds the configured limit cap and cannot fit even in an empty window.',
-    nextStep: 'Reduce the request size or raise the principal’s limit cap.',
+      'This single request’s estimated size exceeds the configured cap and cannot fit even in an empty window.',
+    nextStep: 'Reduce the request size or raise the principal’s cap.',
     target: 'principal-limits',
   },
   limit_unavailable: {

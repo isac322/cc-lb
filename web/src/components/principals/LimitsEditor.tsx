@@ -2,8 +2,9 @@ import { NumberInput, NumberInputControl } from '@ui-sdk/react/number-input';
 import { Plus, Trash2 } from 'lucide-react';
 import { useState } from 'react';
 import type { LimitKind, PrincipalDefaultLimit } from '../../lib/queries';
-import { Button, cx, Field, INPUT_CLASS } from '../ui/primitives';
+import { Button, cx, Field, IconButton, INPUT_CLASS } from '../ui/primitives';
 import { Select } from '../ui/Select';
+import { DURATION_UNITS, UnitNumberField } from './UnitNumberField';
 
 export const PENDING_INPUT_CLASS =
   'disabled:cursor-not-allowed disabled:border-subtle disabled:text-text-faint';
@@ -14,7 +15,7 @@ export const LIMIT_KIND_OPTIONS: { value: LimitKind; label: string }[] = [
   { value: 'output_tokens', label: 'Output tokens' },
   { value: 'total_tokens', label: 'Total tokens' },
   { value: 'cost_usd', label: 'Cost (USD)' },
-  { value: 'concurrent', label: 'Concurrent' },
+  { value: 'concurrent', label: 'Requests at once' },
 ];
 
 export const LIMIT_KIND_LABEL: Record<LimitKind, string> =
@@ -46,6 +47,7 @@ export function formatLimitCap(limit: PrincipalDefaultLimit): string {
 }
 
 const MAX_LIMIT_WINDOW_SECS = 604_800;
+const WINDOW_UNITS = [...DURATION_UNITS, { label: 'days', size: 86_400 }];
 const CAP_MICROS_PER_DOLLAR = 1_000_000;
 const NUMBER_LOCALE = new Intl.NumberFormat().resolvedOptions().locale;
 
@@ -198,37 +200,30 @@ export function LimitsEditor({
       {value.map((row, idx) => {
         const isCost = row.kind === 'cost_usd';
         return (
-          <div
+          <fieldset
             key={idx}
-            className="grid grid-cols-1 @sm:grid-cols-2 items-end gap-3 pb-3 border-b border-row @xl:grid-cols-[minmax(0,1fr)_9.5rem_minmax(0,1fr)_auto]"
+            aria-label={`Cap ${idx + 1}`}
+            className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-end gap-3 border-b border-subtle pb-4 @xl:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,1.4fr)_auto] @xl:pb-3"
           >
-            <div className="min-w-0">
-              <Field label="Kind">
-                <Select
-                  className="w-full"
-                  disabled={disabled}
-                  value={row.kind}
-                  options={LIMIT_KIND_OPTIONS}
-                  onChange={(next) =>
-                    updateRow(idx, { kind: next as LimitKind })
-                  }
-                />
-              </Field>
-            </div>
-            <div className="min-w-0">
-              <Field label="Window (sec)" labelHelp="Max 7d (604,800s).">
-                <LimitNumberInput
-                  ariaLabel="Window (sec)"
-                  disabled={disabled}
-                  min={1}
-                  max={MAX_LIMIT_WINDOW_SECS}
-                  value={row.window_secs}
-                  onChange={(window_secs) => updateRow(idx, { window_secs })}
-                />
-              </Field>
-            </div>
-            <div className="min-w-0">
-              <Field label={isCost ? 'Cap (USD)' : 'Cap'}>
+            <Field label="Limits">
+              <Select
+                className="w-full"
+                disabled={disabled}
+                value={row.kind}
+                options={LIMIT_KIND_OPTIONS}
+                onChange={(next) => updateRow(idx, { kind: next as LimitKind })}
+              />
+            </Field>
+            <IconButton
+              label={`Remove the ${LIMIT_KIND_LABEL[row.kind].toLowerCase()} cap`}
+              className="@xl:order-last"
+              disabled={disabled}
+              onClick={() => removeRow(idx)}
+            >
+              <Trash2 aria-hidden="true" strokeWidth={1.75} />
+            </IconButton>
+            <div className="col-span-2 min-w-0 @xl:col-span-1">
+              <Field label={isCost ? 'At most (USD)' : 'At most'}>
                 <LimitNumberInput
                   key={isCost ? 'cost' : 'count'}
                   disabled={disabled}
@@ -238,26 +233,29 @@ export function LimitsEditor({
                 />
               </Field>
             </div>
-            <Button
-              variant="ghost"
-              size="lg"
-              className="justify-self-start hover:text-danger-text"
-              iconLeft={<Trash2 />}
-              disabled={disabled}
-              onClick={() => removeRow(idx)}
-            >
-              Remove
-            </Button>
-          </div>
+            <div className="col-span-2 min-w-0 @xl:col-span-1">
+              <UnitNumberField
+                label="Every (up to 7 days)"
+                units={WINDOW_UNITS}
+                disabled={disabled}
+                min={1}
+                max={MAX_LIMIT_WINDOW_SECS}
+                emptyValue={1}
+                value={row.window_secs}
+                onChange={(window_secs) =>
+                  updateRow(idx, { window_secs: window_secs ?? 1 })
+                }
+              />
+            </div>
+          </fieldset>
         );
       })}
       <Button
-        size="sm"
-        iconLeft={<Plus className="w-3 h-3" />}
+        iconLeft={<Plus aria-hidden="true" strokeWidth={1.75} />}
         disabled={disabled}
         onClick={addRow}
       >
-        Add limit
+        Add cap
       </Button>
     </div>
   );

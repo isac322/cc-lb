@@ -93,8 +93,7 @@ interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   loading?: boolean;
 }
 const BTN_VARIANTS: Record<ButtonVariant, string> = {
-  primary:
-    'bg-accent border-transparent text-accent-ink hover:bg-accent-hover',
+  primary: 'bg-accent border-transparent text-accent-ink hover:bg-accent-hover',
   secondary: 'bg-raise border-transparent text-text hover:bg-raise-2',
   ghost:
     'border-transparent text-text-muted hover:bg-overlay-5 hover:text-text',
@@ -378,7 +377,7 @@ export function EmptyState({
 
 // ─── Modal ────────────────────────────────────────────────────────────────────
 type DialogInteraction = 'mouse' | 'touch' | 'pen' | 'keyboard' | '';
-type DialogFinalFocusOption =
+export type DialogFinalFocusOption =
   | boolean
   | RefObject<HTMLElement | null>
   | ((
@@ -467,11 +466,12 @@ const OVERLAY_CLOSE_CLASS =
   'inline-flex h-11 w-11 -mr-2 shrink-0 items-center justify-center rounded-sm text-text-muted transition-colors hover:bg-overlay-5 hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 disabled:control-disabled lg:-mr-1.5 lg:h-8 lg:w-8';
 
 const EMPTY_FIELD_SELECTOR =
-  'input:not([type="hidden"], [type="checkbox"], [type="radio"], [type="file"]):placeholder-shown, input:not([type="hidden"], [type="checkbox"], [type="radio"], [type="file"], [placeholder])[value=""], textarea:placeholder-shown';
+  'input:not([type="hidden"], [type="checkbox"], [type="radio"], [type="file"], [type="search"]):placeholder-shown, input:not([type="hidden"], [type="checkbox"], [type="radio"], [type="file"], [type="search"], [placeholder])[value=""], textarea:placeholder-shown';
 
 /**
  * Where focus lands when a dialog or drawer opens: a field the content focused
- * itself, else the first empty field, else the title (read-only content).
+ * itself, else the first empty field, else the title (read-only content). A
+ * search box filters the content and is not a field to fill in.
  */
 function useOpeningFocus() {
   const titleRef = useRef<HTMLHeadingElement>(null);
@@ -643,6 +643,9 @@ export function ConfirmDialog({
   pending = false,
   closeOnConfirm = true,
   finalFocus,
+  footerStart,
+  initialFocus = destructive ? 'cancel' : 'confirm',
+  confirmDescribedBy,
   children,
 }: {
   open: boolean;
@@ -660,6 +663,15 @@ export function ConfirmDialog({
   pending?: boolean;
   closeOnConfirm?: boolean;
   finalFocus?: DialogFinalFocusOption;
+  /** Left side of the footer (a safer alternative); its own row on phones. */
+  footerStart?: ReactNode;
+  /**
+   * The button that takes focus on open. A destructive confirm must not be one
+   * stray Enter away, so it defaults to Cancel there and to confirm otherwise.
+   */
+  initialFocus?: 'cancel' | 'confirm';
+  /** ID of the text that explains the confirm button, e.g. why it is disabled. */
+  confirmDescribedBy?: string;
 }) {
   const actionFocusRef = useRef<HTMLButtonElement>(null);
   const dialog = useDialogBindings(
@@ -707,17 +719,21 @@ export function ConfirmDialog({
             {children ? <div className="mt-3">{children}</div> : null}
           </div>
           <div data-slot="dialog-footer" className={MODAL_FOOTER_CLASS}>
-            {/* A destructive confirm must not be one stray Enter away: focus
-              lands on Cancel, and on the confirm button otherwise. */}
+            {footerStart ? (
+              <div className="max-md:w-full md:mr-auto">{footerStart}</div>
+            ) : null}
             <DialogClose
               className={buttonClassName()}
               disabled={pending}
-              ref={destructive ? actionFocusRef : undefined}
+              ref={initialFocus === 'cancel' ? actionFocusRef : undefined}
             >
               {cancelLabel}
             </DialogClose>
             <Button
-              ref={!destructive ? actionFocusRef : undefined}
+              ref={initialFocus === 'confirm' ? actionFocusRef : undefined}
+              aria-describedby={confirmDescribedBy}
+              // A label that names its object may need a second line.
+              className="h-auto! min-h-8 min-w-0 py-1 whitespace-normal!"
               disabled={confirmDisabled}
               loading={pending}
               onClick={() => {
@@ -1481,10 +1497,7 @@ export function Drawer({
               </DialogDescription>
             ) : null}
           </div>
-          <DialogClose
-            aria-label="Close"
-            className={OVERLAY_CLOSE_CLASS}
-          >
+          <DialogClose aria-label="Close" className={OVERLAY_CLOSE_CLASS}>
             <X className="w-4 h-4" aria-hidden="true" />
           </DialogClose>
         </div>

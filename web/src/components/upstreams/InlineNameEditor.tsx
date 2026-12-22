@@ -1,4 +1,5 @@
 import { Input } from '@ui-sdk/react/input';
+import { Pencil } from 'lucide-react';
 import { type KeyboardEvent, useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { useOrdinaryPermission } from '../../lib/authSession';
@@ -100,6 +101,7 @@ export function InlineNameEditor({ upstream, className }: Props) {
           onKeyDown={handleKeyDown}
           ref={inputRef}
           type="text"
+          aria-label="Upstream name"
           value={name}
         />
         {updateUpstream.isPending && (
@@ -110,9 +112,11 @@ export function InlineNameEditor({ upstream, className }: Props) {
   }
 
   return (
-    <span
+    <button
+      type="button"
+      title="Rename"
       className={cx(
-        'text-title-page text-text cursor-text rounded-sm border-b border-transparent hover:border-dotted hover:border-text-faint transition-colors',
+        'group/name inline-flex max-w-full items-baseline gap-2 rounded-sm text-left text-title-page text-text wrap-anywhere focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 max-lg:min-h-11 max-lg:items-center',
         className,
       )}
       onClick={() => {
@@ -120,9 +124,13 @@ export function InlineNameEditor({ upstream, className }: Props) {
         setName(upstream.name);
         setIsEditing(true);
       }}
-      title="Click to edit name"
     >
       {upstream.name}
-    </span>
+      <Pencil
+        aria-hidden="true"
+        strokeWidth={1.75}
+        className="size-4 shrink-0 self-center text-text-faint group-hover/name:text-text"
+      />
+    </button>
   );
 }

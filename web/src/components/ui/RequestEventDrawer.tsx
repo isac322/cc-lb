@@ -1,340 +1,872 @@
-import { Link } from '@tanstack/react-router';
-import { Button as SdkButton } from '@ui-sdk/react/button';
-import { Copy } from 'lucide-react';
-import { useRef } from 'react';
-import { type ApiKeyProvider, isPermissionDenied } from '../../lib/api';
+import { ChevronDown, ChevronUp, ListFilter } from 'lucide-react';
+import { type ReactNode, useRef } from 'react';
+import {
+  type ApiKeyProvider,
+  eventTime,
+  isPermissionDenied,
+} from '../../lib/api';
 import { useOrdinaryPermission } from '../../lib/authSession';
-import { fmtBytes, fmtMs, fmtN } from '../../lib/format';
+import { useUpstreamStates } from '../../lib/hooks/useUpstreamStates';
 import { effectiveRequestEventKind } from '../../lib/logRows';
+import { type Numbers, useNumbers } from '../../lib/numbers';
 import type { ProviderFamily } from '../../lib/providers';
 import { useRequestEventDetail } from '../../lib/queries';
 import type { RequestEventWithPhase } from '../../lib/RequestEventTypes';
-import { useCopyButton } from '../../lib/useCopyButton';
-import { LatencyTimeline } from './latency/LatencyTimeline';
-import { PermissionState } from './PermissionState';
-import { Badge, Drawer, Skeleton } from './primitives';
 import {
-  COPY_BUTTON_CLASS,
-  DetailSection,
-  KvRow,
-  RequestEventIdentity,
+  explainErrorCode,
+  PRINCIPAL_LIMITS_ANCHOR,
+  PRINCIPAL_ROUTER_ANCHOR,
+} from '../../lib/requestErrorCodes';
+import type { UpstreamState } from '../../lib/upstreamState';
+import { useCopyButton } from '../../lib/useCopyButton';
+import { Inspector, InspectorGroup } from '../kit/Inspector';
+import {
+  computeLatencyAttribution,
+  RESPONSE_BODY_LABEL,
+} from './latency/computeStageGroups';
+import { buildSseMarkers, LatencyTimeline } from './latency/LatencyTimeline';
+import { PermissionState } from './PermissionState';
+import { ProviderLogo } from './ProviderLogo';
+import {
+  Button,
+  buttonClassName,
+  cx,
+  EmptyState,
+  IconButton,
+  Skeleton,
+} from './primitives';
+import {
+  AppLink,
+  type AppLinkTarget,
+  ClientFacts,
+  clientSummary,
+  Fact,
+  FactList,
+  IdentifierFacts,
+  RoutingFacts,
+  TEXT_LINK_CLASS,
 } from './RequestEventIdentity';
+import type { OnRequestFilter, RequestFilterField } from './RequestEventsTable';
+import {
+  eventIdentity,
+  isProviderFailure,
+  promptTokens,
+  providerForEvent,
+  providerName,
+  type RequestResult,
+  requestResult,
+  tookMs,
+} from './requestResult';
+import { SessionChip } from './SessionChip';
 import { CostBreakdown, TokenBreakdown } from './usage/UsageBreakdown';
 
-const DASH = '—';
+/** Minutes either side of a request that "Show around" offers. */
+const ANCHOR_MINUTES = [1, 5, 30] as const;
 
-function formatServerSideToolName(tool: string): string {
-  const normalized = tool
+export interface RequestEventInspectorProps {
+  event: RequestEventWithPhase | null;
+  principalName: string | null;
+  onClose: () => void;
+  /** Up and Down, and the two buttons, move between the listed requests. */
+  onStep?: (direction: 1 | -1) => void;
+  canStep?: { previous: boolean; next: boolean };
+  returnFocus?: () => HTMLElement | null | undefined;
+  providerByUpstream?: ReadonlyMap<string, ProviderFamily>;
+  providerScope?: ProviderFamily;
+  /** Filters the page in place; without it the filters link to Logs. */
+  onFilter?: OnRequestFilter;
+  /** Narrows the page to the minutes around the request. */
+  onAnchorRange?: (tsMs: number, radiusSecs: number) => void;
+  /** The request was opened by ID and the list does not contain it. */
+  outsideFilter?: boolean;
+  /** Set while a request opened by ID has no event yet. */
+  lookup?: {
+    id: string;
+    state: 'loading' | 'missing' | 'denied' | 'failed';
+  } | null;
+  onRetryLookup?: () => void;
+  /** Never dock beside the feed, for feeds that share a page. */
+  alwaysDrawer?: boolean;
+  /** The feed; a function learns whether the inspector is docked beside it. */
+  children?: ReactNode | ((docked: boolean) => ReactNode);
+}
+
+/**
+ * A feed with the inspector of its open request: the outcome and what to do
+ * about it first, then who, where and how much, then collapsed groups that
+ * each show their value while closed.
+ */
+export function RequestEventInspector({
+  event,
+  principalName,
+  onClose,
+  onStep,
+  canStep,
+  returnFocus,
+  providerByUpstream,
+  providerScope,
+  onFilter,
+  onAnchorRange,
+  outsideFilter = false,
+  lookup = null,
+  onRetryLookup,
+  alwaysDrawer = false,
+  children,
+}: RequestEventInspectorProps) {
+  const provider = event
+    ? providerForEvent(event, providerByUpstream, providerScope)
+    : null;
+  const result = event ? requestResult(event, provider) : null;
+  return (
+    <Inspector
+      open={event != null || lookup != null}
+      onClose={onClose}
+      ariaLabel="Request details"
+      title={
+        result ? (
+          <span className={result.tone === 'bad' ? 'text-danger-text' : ''}>
+            {result.label}
+          </span>
+        ) : (
+          'Request'
+        )
+      }
+      meta={result?.code}
+      onStep={onStep}
+      returnFocus={returnFocus}
+      minMain={alwaysDrawer ? Number.POSITIVE_INFINITY : undefined}
+      content={
+        event && result ? (
+          <RequestDetail
+            event={event}
+            result={result}
+            provider={provider}
+            principalName={principalName}
+            onStep={onStep}
+            canStep={canStep}
+            onFilter={onFilter}
+            onAnchorRange={onAnchorRange}
+            outsideFilter={outsideFilter}
+          />
+        ) : lookup ? (
+          <RequestLookup {...lookup} onRetry={onRetryLookup} />
+        ) : null
+      }
+    >
+      {children}
+    </Inspector>
+  );
+}
+
+function RequestLookup({
+  id,
+  state,
+  onRetry,
+}: NonNullable<RequestEventInspectorProps['lookup']> & {
+  onRetry?: () => void;
+}) {
+  if (state === 'failed') {
+    return (
+      <EmptyState
+        title="This request could not be loaded"
+        action={<Button onClick={onRetry}>Retry</Button>}
+      />
+    );
+  }
+  if (state === 'denied') return <PermissionState headingLevel={3} />;
+  if (state === 'missing') {
+    return (
+      <EmptyState
+        title="No request with this ID"
+        description={
+          <>
+            <span className="font-mono text-data [overflow-wrap:anywhere]">
+              {id}
+            </span>{' '}
+            is not recorded. Check the ID; old requests are removed after the
+            retention period.
+          </>
+        }
+      />
+    );
+  }
+  return (
+    <div role="status" aria-label="Loading request" className="space-y-3 py-2">
+      <Skeleton className="h-5 w-4/5" />
+      <Skeleton className="h-5 w-3/5" />
+      <Skeleton className="mt-6 h-40 w-full" />
+    </div>
+  );
+}
+
+const lowerFirst = (text: string) =>
+  text.charAt(0).toLowerCase() + text.slice(1);
+
+/** What happened, using only what the event records, and what to do next. */
+function verdictText({
+  event,
+  result,
+  who,
+  principal,
+  state,
+  numbers: n,
+}: {
+  event: RequestEventWithPhase;
+  result: RequestResult;
+  who: string;
+  principal: string;
+  state: UpstreamState | undefined;
+  numbers: Numbers;
+}): string[] {
+  const took = n.latency(tookMs(event));
+  const upstream = event.upstream_name ?? who;
+  switch (result.kind) {
+    case 'progress':
+      return [`${upstream} is still answering. Figures update as it does.`];
+    case 'ok': {
+      const first = buildSseMarkers(event).find((marker) => marker.starred);
+      const firstOutput =
+        first && first.absMs < (tookMs(event) ?? 0)
+          ? ` First output came after ${n.latency(first.absMs)}.`
+          : '';
+      return [`${upstream} answered in ${took}.${firstOutput}`];
+    }
+    case 'cancelled':
+      return [
+        `The client closed the connection after ${took}, before the response finished.`,
+      ];
+    case 'rate-limited': {
+      const closest = state?.closest;
+      const reading =
+        closest?.usedPct != null && closest.observedAt != null
+          ? `${upstream} last read ${n.percent(closest.usedPct)} of its ${lowerFirst(closest.name.full)} at ${n.momentLabel(closest.observedAt)}.`
+          : `cc-lb has no limit reading for ${upstream}.`;
+      return [`${who} refused this request because of a rate limit.`, reading];
+    }
+    case 'overloaded':
+      return [
+        `${who} was overloaded and did not answer this request.`,
+        'The overload is at the provider, not a limit of this upstream. Retry; if it repeats, check the provider’s status page.',
+      ];
+    case 'cap':
+      return [
+        `A cap set in cc-lb for ${principal} refused this request. It is not a provider limit.`,
+        'Wait for the cap’s window to reset, or raise the cap.',
+      ];
+    case 'error': {
+      if (event._phase !== 'final') return [];
+      if (isProviderFailure(event)) {
+        return [`${who} ended this request with an error after ${took}.`];
+      }
+      if (!event.error_code) {
+        return [`The request ended with HTTP ${event.status} after ${took}.`];
+      }
+      const { summary, nextStep } = explainErrorCode(
+        event.error_code,
+        event.status,
+      );
+      return nextStep ? [summary, nextStep] : [summary];
+    }
+  }
+}
+
+function fixLink(
+  event: RequestEventWithPhase,
+  result: RequestResult,
+): { label: string; target: AppLinkTarget } | null {
+  if (result.fix === 'principal-caps' || result.fix === 'principal-routing') {
+    if (!event.principal_id) return null;
+    const caps = result.fix === 'principal-caps';
+    return {
+      label: caps ? 'Open principal caps' : 'Open principal routing',
+      target: {
+        to: '/principals',
+        search: { selectedId: event.principal_id, view: 'policy' },
+        hash: caps ? PRINCIPAL_LIMITS_ANCHOR : PRINCIPAL_ROUTER_ANCHOR,
+      },
+    };
+  }
+  const providerSide =
+    result.fix === 'upstream' || result.kind === 'rate-limited';
+  if (!providerSide || !event.upstream_id) return null;
+  return {
+    label:
+      result.kind === 'rate-limited' ? 'Open upstream limits' : 'Open upstream',
+    target: { to: '/upstreams', search: { selectedId: event.upstream_id } },
+  };
+}
+
+/** The dominant share of the time in words: "all of it waiting for OpenAI". */
+function tookNote(event: RequestEventWithPhase, who: string): string | null {
+  if (event._phase !== 'final') return null;
+  const { totalMs, responsibilities } = computeLatencyAttribution(event);
+  if (totalMs <= 0 || responsibilities.length === 0) return null;
+  const top = responsibilities.reduce((max, group) =>
+    group.valueMs > max.valueMs ? group : max,
+  );
+  const recorded = responsibilities.reduce(
+    (sum, group) => sum + group.valueMs,
+    0,
+  );
+  // Parts that add up to more than the whole overlap, so no share is true.
+  if (recorded > totalMs * 1.03) return null;
+  const share = top.valueMs / totalMs;
+  const where = {
+    downstream: 'waiting for the client',
+    'cc-lb': 'inside cc-lb',
+    'upstream-net': `connecting to ${who}`,
+    'upstream-wait': `waiting for ${who}`,
+    renewal: 'one renewal cycle',
+    unattributed:
+      top.label === RESPONSE_BODY_LABEL ? 'receiving the response' : null,
+  }[top.key];
+  if (!where || share < 0.5) return null;
+  if (share >= 0.97) return `all of it ${where}`;
+  return `${Math.floor(share * 100)}% of it ${where}`;
+}
+
+function FilterAction({
+  field,
+  value,
+  label,
+  onFilter,
+}: {
+  field: RequestFilterField;
+  value: string;
+  label: string;
+  onFilter?: OnRequestFilter;
+}) {
+  const name = `Filter by ${label}`;
+  if (onFilter) {
+    return (
+      <IconButton
+        label={name}
+        title={name}
+        className="-my-1.5 max-lg:-my-3"
+        onClick={() => onFilter(field, value, label)}
+      >
+        <ListFilter aria-hidden="true" strokeWidth={1.75} />
+      </IconButton>
+    );
+  }
+  return (
+    <AppLink
+      target={{ to: '/logs', search: { [field]: value } }}
+      aria-label={`${name} in Logs`}
+      title={`${name} in Logs`}
+      className={cx(
+        buttonClassName('ghost'),
+        '-my-1.5 w-8 px-0! max-lg:-my-3 max-lg:w-11',
+      )}
+    >
+      <ListFilter aria-hidden="true" strokeWidth={1.75} />
+    </AppLink>
+  );
+}
+
+/**
+ * The full event behind a list row. Lists carry only what they show, so the
+ * single-item endpoint supplies the rest. Fields already on screen stay until
+ * it answers, and never carry over to another request.
+ */
+function useFullEvent(event: RequestEventWithPhase) {
+  const canReadDetail = useOrdinaryPermission()('request_events:get');
+  const isPartial = event._phase === 'partial';
+  const key = `${eventIdentity(event)}:${event.ts_ms ?? event.ts ?? 'unknown'}`;
+  const lastKnown = useRef<{
+    key: string;
+    event: RequestEventWithPhase;
+  } | null>(null);
+  const detailId =
+    isPartial || !canReadDetail ? null : eventIdentity(event) || null;
+  const detail = useRequestEventDetail(detailId);
+  const denied = !canReadDetail || isPermissionDenied(detail.error);
+
+  const previous =
+    !denied && lastKnown.current?.key === key ? lastKnown.current.event : null;
+  const listed = previous
+    ? ({ ...previous, ...event } as RequestEventWithPhase)
+    : event;
+  const full =
+    !denied && detail.data
+      ? ({
+          ...listed,
+          ...detail.data,
+          _phase: 'final',
+        } as RequestEventWithPhase)
+      : listed;
+  lastKnown.current = denied ? null : { key, event: full };
+  return {
+    event: full,
+    denied,
+    pending: Boolean(detailId) && detail.isPending,
+    failed: !denied && detail.isError ? detail.refetch : null,
+  };
+}
+
+const LATENCY_PROVIDER_BY_KIND: Partial<
+  Record<ReturnType<typeof effectiveRequestEventKind>, ApiKeyProvider>
+> = {
+  messages: 'anthropic',
+  openai_responses: 'openai',
+  chat_completions: 'openai',
+  images: 'openai',
+  audio: 'openai',
+};
+
+function serverToolName(tool: string): string {
+  const name = tool
     .replace(/^SERVER_SIDE_TOOL_/i, '')
     .replaceAll('_', ' ')
     .trim()
     .toLowerCase();
-  if (!normalized) return tool;
-  if (normalized === 'mcp') return 'MCP';
-  if (normalized === 'x search') return 'X search';
-  return normalized.charAt(0).toUpperCase() + normalized.slice(1);
-}
-
-export function RequestEventDrawer({
-  event,
-  principalName,
-  onClose,
-  providerByUpstream,
-  providerScope,
-}: {
-  event: RequestEventWithPhase | null;
-  principalName: string | null;
-  onClose: () => void;
-  providerByUpstream?: ReadonlyMap<string, ProviderFamily>;
-  providerScope?: ProviderFamily;
-}) {
-  return (
-    <Drawer
-      open={!!event}
-      onOpenChange={(open) => {
-        if (!open) onClose();
-      }}
-      title="Request detail"
-      width="lg"
-    >
-      {event ? (
-        <RequestDetail
-          event={event}
-          principalName={principalName}
-          providerByUpstream={providerByUpstream}
-          providerScope={providerScope}
-        />
-      ) : null}
-    </Drawer>
-  );
+  if (!name) return tool;
+  if (name === 'mcp') return 'MCP';
+  return name.charAt(0).toUpperCase() + name.slice(1);
 }
 
 function RequestDetail({
-  event,
+  event: listed,
+  result,
+  provider,
   principalName,
-  providerByUpstream,
-  providerScope,
+  onStep,
+  canStep,
+  onFilter,
+  onAnchorRange,
+  outsideFilter,
 }: {
   event: RequestEventWithPhase;
+  result: RequestResult;
+  provider: ProviderFamily | null;
   principalName: string | null;
-  providerByUpstream?: ReadonlyMap<string, ProviderFamily>;
-  providerScope?: ProviderFamily;
+  onStep?: (direction: 1 | -1) => void;
+  canStep?: { previous: boolean; next: boolean };
+  onFilter?: OnRequestFilter;
+  onAnchorRange?: (tsMs: number, radiusSecs: number) => void;
+  outsideFilter: boolean;
 }) {
-  const { copy } = useCopyButton();
-  const canReadDetail = useOrdinaryPermission()('request_events:get');
+  const n = useNumbers();
+  const { copied, copy } = useCopyButton();
+  const { byId } = useUpstreamStates();
+  const { event, denied, pending, failed } = useFullEvent(listed);
   const isPartial = event._phase === 'partial';
-  const snapshotKey =
-    event.event_id ??
-    `${event.request_id}:${event.ts_ms ?? event.ts ?? 'unknown'}`;
-  const lastKnownEventRef = useRef<{
-    key: string;
-    event: RequestEventWithPhase;
-  } | null>(null);
-
-  // The list view only carries the fields it displays (see RequestEventListItem
-  // in cc-lb-storage-api); fetch the full payload here, on the single-item
-  // detail path, so latency/body/error diagnostics render for finalized rows
-  // regardless of whether this row came from a slim list page or an
-  // already-complete live-tail update.
-  const detailId =
-    isPartial || !canReadDetail
-      ? null
-      : (event.event_id ?? (event.request_id || null));
-  const detail = useRequestEventDetail(detailId);
-  const detailDenied = !canReadDetail || isPermissionDenied(detail.error);
-
-  // Partial and slim final list payloads describe the same request
-  // incrementally. Preserve fields already shown for that identity until the
-  // detail payload arrives, but reset immediately when the drawer switches to
-  // another request or loses detail-read permission.
-  const previousEvent =
-    !detailDenied && lastKnownEventRef.current?.key === snapshotKey
-      ? lastKnownEventRef.current.event
-      : null;
-  const listEvent = previousEvent
-    ? ({ ...previousEvent, ...event } as RequestEventWithPhase)
-    : event;
-
-  const merged: RequestEventWithPhase =
-    !detailDenied && detail.data
-      ? ({
-          ...listEvent,
-          ...detail.data,
-          _phase: 'final',
-        } as RequestEventWithPhase)
-      : listEvent;
-  lastKnownEventRef.current = detailDenied
-    ? null
-    : { key: snapshotKey, event: merged };
-
-  const isDetailPending = Boolean(detailId) && detail.isPending;
-  const hasLatencyTimelineData = isPartial
-    ? (merged.elapsed_ms ?? 0) > 0
-    : merged._phase === 'final' && merged.duration_ms > 0;
-  const hasUpstreamFailure = Boolean(
-    merged.upstream_error_type ||
-      merged.upstream_error_code ||
-      merged.upstream_error_message,
+  const who = provider ? providerName(provider) : 'The upstream';
+  const principal = principalName ?? event.principal_id ?? null;
+  const at = eventTime(event);
+  const atSecs = at == null ? null : at.getTime() / 1000;
+  const took = tookMs(event);
+  const note = tookNote(event, provider ? who : 'the upstream');
+  const fix = fixLink(event, result);
+  const sentences = verdictText({
+    event,
+    result,
+    who,
+    principal: principal ?? 'this principal',
+    state: event.upstream_id ? byId.get(event.upstream_id) : undefined,
+    numbers: n,
+  });
+  const tokens = promptTokens(event);
+  const hasTokens = tokens.prompt + tokens.output > 0;
+  const tools = Object.entries(event.server_side_tool_usage ?? {}).filter(
+    ([, count]) => Number.isFinite(count) && count > 0,
   );
-
-  const hasAnyToken =
-    (merged.input_tokens ?? 0) > 0 ||
-    (merged.output_tokens ?? 0) > 0 ||
-    (merged.tool_use_prompt_tokens ?? 0) > 0 ||
-    (merged.cache_creation_input_tokens ?? 0) > 0 ||
-    (merged.cache_write_input_tokens ?? 0) > 0 ||
-    (merged.cache_write_input_tokens_30m ?? 0) > 0 ||
-    (merged.cache_write_input_tokens_12h ?? 0) > 0 ||
-    (merged.cache_read_input_tokens ?? 0) > 0;
-
-  const serverSideTools = Object.entries(
-    merged.server_side_tool_usage ?? {},
-  ).filter(([, count]) => Number.isFinite(count) && count > 0);
-  const hasCostSection =
-    hasAnyToken || merged.cost_usd_micros != null || serverSideTools.length > 0;
-
-  const principalLabel = principalName ?? merged.principal_id ?? DASH;
-  const upstreamProvider =
-    (merged.upstream_id == null
-      ? undefined
-      : providerByUpstream?.get(merged.upstream_id)) ??
-    providerScope ??
-    (merged.provider === 'google' ||
-    merged.provider === 'gemini' ||
-    /^(?:gemini|imagen|veo)_/.test(merged.event_kind ?? '')
-      ? 'gemini'
-      : undefined);
-  // Legacy rows without provider metadata still get endpoint-specific timing hints.
-  let latencyProvider: ApiKeyProvider | undefined = upstreamProvider;
-  if (latencyProvider === undefined) {
-    const normalizedModel = (merged.model ?? '')
-      .trim()
-      .toLowerCase()
-      .replace(/^.*\//, '');
-    switch (effectiveRequestEventKind(merged)) {
-      case 'messages':
-        latencyProvider = 'anthropic';
-        break;
-      case 'openai_responses':
-      case 'chat_completions':
-      case 'images':
-      case 'audio':
-        latencyProvider = normalizedModel.startsWith('grok') ? 'xai' : 'openai';
-        break;
-    }
-  }
-
-  const costSection = (
-    <DetailSection title={isPartial ? 'Estimated cost' : 'Cost'}>
-      <CostBreakdown event={merged} />
-      {serverSideTools.length > 0 ? (
-        <div
-          className="mt-3 pt-3 border-t border-row space-y-1.5"
-          data-testid="server-side-tool-usage"
-        >
-          <div className="text-caption text-text-faint">Server tools</div>
-          {serverSideTools.map(([tool, count]) => (
-            <KvRow
-              key={tool}
-              label={formatServerSideToolName(tool)}
-              value={<span className="tabular-nums">{fmtN(count)}</span>}
-            />
-          ))}
-        </div>
-      ) : null}
-    </DetailSection>
-  );
+  const costText =
+    event.cost_usd_micros == null ? null : n.requestCost(event.cost_usd_micros);
+  const bodySizes =
+    event._phase === 'final'
+      ? [
+          ...(event.request_body_bytes == null
+            ? []
+            : [`Request body ${n.bytesHuman(event.request_body_bytes)}`]),
+          ...(event.body_bytes == null
+            ? []
+            : [`response body ${n.bytesHuman(event.body_bytes)}`]),
+        ]
+      : [];
+  const providerFailed = isProviderFailure(event);
+  const errorCode = event._phase === 'final' ? event.error_code : null;
 
   return (
     <>
-      <div className="px-4 py-3 border-b border-row min-w-0">
-        <div className="text-body text-text truncate">
-          {principalLabel} →{' '}
-          {merged.upstream_id && merged.upstream_name ? (
-            <Link
-              to="/upstreams"
-              search={{ selectedId: merged.upstream_id }}
-              className="text-accent-text underline underline-offset-2 hover:text-text"
-            >
-              {merged.upstream_name}
-            </Link>
-          ) : (
-            (merged.upstream_name ?? DASH)
-          )}
-        </div>
-        <div className="mt-1 flex items-center gap-1.5 flex-wrap min-w-0">
-          <span
-            className="font-mono text-data text-text-faint break-all min-w-0"
-            title={merged.request_id}
+      <div className="space-y-2">
+        {sentences.map((sentence, index) => (
+          <p
+            key={sentence}
+            className={cx(
+              'm-0 text-body [overflow-wrap:anywhere]',
+              index === 0 ? 'text-text' : 'text-text-muted',
+            )}
           >
-            {merged.request_id}
-          </span>
-          <SdkButton
-            type="button"
-            aria-label="Copy request id"
-            className={COPY_BUTTON_CLASS}
-            onClick={() => void copy(merged.request_id, 'Request ID')}
-          >
-            <Copy className="w-3 h-3" />
-          </SdkButton>
-          {isPartial && (
-            <Badge tone="neutral" className="animate-pulse shrink-0">
-              Live
-            </Badge>
-          )}
-        </div>
+            {sentence}
+          </p>
+        ))}
+        {outsideFilter ? (
+          <p className="m-0 text-body-sm text-warn-text">
+            Outside the current filter, so the list does not show it.
+          </p>
+        ) : null}
       </div>
-      <div className="overflow-x-hidden p-4 pb-8 space-y-6 text-body min-w-0">
-        <RequestEventIdentity
-          event={merged}
-          principalLabel={principalLabel}
-          isPartial={isPartial}
-          isDetailPending={isDetailPending}
-          provider={upstreamProvider}
-        />
 
-        {merged._phase === 'final' && hasUpstreamFailure ? (
-          <DetailSection title="Upstream failure">
-            <div className="rounded-sm bg-danger/8 p-3 space-y-2 min-w-0">
-              {merged.upstream_error_type ? (
-                <div className="font-mono text-data text-danger-text break-all min-w-0">
-                  {merged.upstream_error_type}
-                </div>
-              ) : null}
-              {merged.upstream_error_code &&
-              merged.upstream_error_code !== merged.upstream_error_type ? (
-                <div className="font-mono text-data text-danger-text break-all min-w-0">
-                  {merged.upstream_error_code}
-                </div>
-              ) : null}
-              {merged.upstream_error_message ? (
-                <div className="text-text-muted whitespace-pre-wrap break-words select-text min-w-0">
-                  {merged.upstream_error_message}
-                </div>
-              ) : null}
-            </div>
-          </DetailSection>
+      <div className="mt-3 flex flex-wrap items-center gap-1">
+        {fix ? (
+          <AppLink
+            target={fix.target}
+            className={cx(
+              buttonClassName(result.tone === 'bad' ? 'primary' : 'secondary'),
+              'mr-1',
+            )}
+          >
+            {fix.label}
+          </AppLink>
         ) : null}
-
-        {hasAnyToken ? (
-          <div className="grid grid-cols-1 min-[420px]:grid-cols-2 gap-x-6 gap-y-6 min-w-0">
-            <DetailSection title="Tokens">
-              <TokenBreakdown event={merged} />
-            </DetailSection>
-            {costSection}
-          </div>
-        ) : hasCostSection ? (
-          costSection
+        <Button
+          variant={fix ? 'ghost' : 'secondary'}
+          onClick={() =>
+            void copy(
+              `${window.location.origin}/logs?request=${encodeURIComponent(eventIdentity(event))}`,
+              'Link',
+            )
+          }
+        >
+          {copied ? 'Copied' : 'Copy link'}
+        </Button>
+        {onStep ? (
+          <span className="ml-auto flex">
+            <IconButton
+              label="Previous request in the list"
+              title="Previous request (Up)"
+              disabled={!canStep?.previous}
+              onClick={() => onStep(-1)}
+            >
+              <ChevronUp aria-hidden="true" strokeWidth={1.75} />
+            </IconButton>
+            <IconButton
+              label="Next request in the list"
+              title="Next request (Down)"
+              disabled={!canStep?.next}
+              onClick={() => onStep(1)}
+            >
+              <ChevronDown aria-hidden="true" strokeWidth={1.75} />
+            </IconButton>
+          </span>
         ) : null}
+      </div>
 
-        <DetailSection title="Latency">
-          <div className="space-y-1.5 mb-3">
-            <KvRow
-              label="Total"
-              value={
-                <span className="tabular-nums">
-                  {isPartial
-                    ? merged.elapsed_ms != null
-                      ? fmtMs(merged.elapsed_ms)
-                      : DASH
-                    : merged._phase === 'final'
-                      ? fmtMs(merged.duration_ms)
-                      : DASH}
-                </span>
+      <div className="mt-4 border-b border-subtle pb-4">
+        <FactList>
+          <Fact label="Principal">
+            <Entity
+              name={principal}
+              none="No principal"
+              link={
+                event.principal_id
+                  ? {
+                      to: '/principals',
+                      search: { selectedId: event.principal_id },
+                    }
+                  : null
+              }
+              action={
+                event.principal_id ? (
+                  <FilterAction
+                    field="principal_id"
+                    value={event.principal_id}
+                    label={principal ?? event.principal_id}
+                    onFilter={onFilter}
+                  />
+                ) : null
               }
             />
-            {merged._phase === 'final' &&
-            (merged.body_bytes != null || isDetailPending) ? (
-              <KvRow
-                label="Body bytes"
-                value={
-                  merged.body_bytes != null ? (
-                    <span className="tabular-nums">
-                      {fmtBytes(merged.body_bytes)}
-                    </span>
-                  ) : (
-                    <Skeleton className="ml-auto h-3 w-20" />
-                  )
-                }
-              />
-            ) : null}
-          </div>
-          <LatencyTimeline
-            event={merged}
-            isPartial={isPartial}
-            isLoading={isDetailPending && !hasLatencyTimelineData}
-            provider={latencyProvider}
-          />
-        </DetailSection>
-
-        {/* The list row is all a reader without `request_events:get` gets;
-            say the full detail is withheld instead of showing it as complete. */}
-        {detailDenied ? (
-          <DetailSection title="Full request detail">
-            <PermissionState headingLevel={3} />
-          </DetailSection>
-        ) : null}
+          </Fact>
+          <Fact label="Upstream">
+            <Entity
+              name={event.upstream_name ?? event.upstream_id ?? null}
+              none="No upstream"
+              link={
+                event.upstream_id
+                  ? {
+                      to: '/upstreams',
+                      search: { selectedId: event.upstream_id },
+                    }
+                  : null
+              }
+              action={
+                event.upstream_id ? (
+                  <FilterAction
+                    field="upstream_id"
+                    value={event.upstream_id}
+                    label={event.upstream_name ?? event.upstream_id}
+                    onFilter={onFilter}
+                  />
+                ) : null
+              }
+            />
+          </Fact>
+          <Fact label="Model">
+            <Entity
+              name={
+                event.model ? (
+                  <span className="inline-flex items-center gap-2 font-mono text-data">
+                    {provider ? (
+                      <ProviderLogo
+                        provider={provider}
+                        size={14}
+                        className="shrink-0 text-text-muted"
+                      />
+                    ) : null}
+                    {event.model}
+                  </span>
+                ) : null
+              }
+              none="No model"
+              action={
+                event.model ? (
+                  <FilterAction
+                    field="model"
+                    value={event.model}
+                    label={event.model}
+                    onFilter={onFilter}
+                  />
+                ) : null
+              }
+            />
+          </Fact>
+          <Fact label="Session">
+            <Entity
+              name={
+                event.thread_id ? (
+                  <SessionChip sessionId={event.thread_id} />
+                ) : null
+              }
+              none="Not recorded"
+              action={
+                event.thread_id ? (
+                  <FilterAction
+                    field="session"
+                    value={event.thread_id}
+                    label="this session"
+                    onFilter={onFilter}
+                  />
+                ) : null
+              }
+            />
+          </Fact>
+          <Fact label="Time">
+            {atSecs == null ? (
+              'Not recorded'
+            ) : (
+              <>
+                {n.dayLabel(atSecs)}, {n.clockTime(atSecs, { seconds: true })}{' '}
+                <span className="text-text-faint">
+                  ({n.ago(Math.max(0, Date.now() / 1000 - atSecs))})
+                </span>
+                {onAnchorRange ? (
+                  <span className="mt-0.5 -ml-1.5 flex flex-wrap items-center">
+                    {ANCHOR_MINUTES.map((minutes) => (
+                      <Button
+                        key={minutes}
+                        variant="ghost"
+                        size="sm"
+                        className="px-1.5!"
+                        aria-label={`Show ${minutes} min before and after this request`}
+                        onClick={() =>
+                          onAnchorRange(atSecs * 1000, minutes * 60)
+                        }
+                      >
+                        {minutes === 1 ? 'Show ±1' : `±${minutes}`}
+                        {minutes === 30 ? ' min' : ''}
+                      </Button>
+                    ))}
+                  </span>
+                ) : null}
+              </>
+            )}
+          </Fact>
+          <Fact label="Took">
+            {took == null ? 'Not recorded' : n.latency(took)}
+            {isPartial && took != null ? ' so far' : null}
+            {note ? <span className="text-text-muted">, {note}</span> : null}
+          </Fact>
+          <Fact label={isPartial ? 'Estimated cost' : 'Cost'}>
+            {costText ?? 'Not recorded'}
+          </Fact>
+        </FactList>
       </div>
+
+      {providerFailed && event._phase === 'final' ? (
+        <InspectorGroup
+          title={`What ${provider ? who : 'the upstream'} said`}
+          summary={event.upstream_error_type ?? event.upstream_error_code}
+          defaultOpen
+        >
+          <div className="space-y-2">
+            {event.upstream_error_message ? (
+              <p className="m-0 whitespace-pre-wrap text-body text-text select-text [overflow-wrap:anywhere]">
+                {event.upstream_error_message}
+              </p>
+            ) : (
+              <p className="m-0 text-text-muted">No message was recorded.</p>
+            )}
+            <p className="m-0 font-mono text-data text-text-faint [overflow-wrap:anywhere]">
+              {[
+                ...new Set(
+                  [
+                    event.upstream_error_type,
+                    event.upstream_error_code,
+                    errorCode,
+                  ].filter(Boolean),
+                ),
+              ].join(', ')}
+            </p>
+          </div>
+        </InspectorGroup>
+      ) : errorCode ? (
+        <InspectorGroup title="Error code" summary={errorCode}>
+          <p
+            className="m-0 font-mono text-data text-text"
+            data-testid="request-error-code"
+          >
+            {errorCode}
+          </p>
+          <p className="m-0 mt-1 text-body text-text-muted">
+            {
+              explainErrorCode(
+                errorCode,
+                listed._phase === 'final' ? listed.status : null,
+              ).summary
+            }
+          </p>
+        </InspectorGroup>
+      ) : null}
+
+      <InspectorGroup
+        title="Timing"
+        summary={
+          took == null
+            ? 'Not recorded'
+            : isPartial
+              ? 'Still running'
+              : `cc-lb added ${n.latency(computeLatencyAttribution(event).ccLbMs)}`
+        }
+      >
+        {bodySizes.length > 0 ? (
+          <p className="m-0 mb-3 text-body-sm text-text-muted">
+            {bodySizes.join(', ')}
+          </p>
+        ) : null}
+        <LatencyTimeline
+          event={event}
+          isPartial={isPartial}
+          isLoading={pending && !(took != null && took > 0)}
+          provider={
+            provider ??
+            LATENCY_PROVIDER_BY_KIND[effectiveRequestEventKind(event)]
+          }
+        />
+      </InspectorGroup>
+
+      <InspectorGroup
+        title="Tokens and cost"
+        summary={
+          hasTokens
+            ? [
+                `${n.compact(tokens.prompt)} in`,
+                `${n.compact(tokens.output)} out`,
+                ...(tokens.cached == null
+                  ? []
+                  : [`${n.share(tokens.cached)} cached`]),
+              ].join(', ')
+            : 'No token usage'
+        }
+      >
+        <div className="space-y-6">
+          <TokenBreakdown event={event} />
+          <CostBreakdown event={event} />
+          {tools.length > 0 ? (
+            <div data-testid="server-side-tool-usage">
+              <h4 className="m-0 mb-2 text-body font-medium text-text">
+                Server tools
+              </h4>
+              <FactList>
+                {tools.map(([tool, count]) => (
+                  <Fact key={tool} label={serverToolName(tool)}>
+                    <span className="tabular-nums">{n.exact(count)}</span>
+                  </Fact>
+                ))}
+              </FactList>
+            </div>
+          ) : null}
+        </div>
+      </InspectorGroup>
+
+      <InspectorGroup title="Client" summary={clientSummary(event)}>
+        <ClientFacts event={event} />
+      </InspectorGroup>
+
+      <InspectorGroup
+        title="Routing"
+        summary={
+          event._phase === 'final' && event.route_ms != null
+            ? `Chosen in ${n.latency(event.route_ms)}`
+            : 'Not recorded'
+        }
+      >
+        <RoutingFacts event={event} />
+      </InspectorGroup>
+
+      <InspectorGroup
+        title="Identifiers"
+        summary={
+          <span className="font-mono text-data">
+            {event.request_id.length > 13
+              ? `${event.request_id.slice(0, 8)}…${event.request_id.slice(-4)}`
+              : event.request_id}
+          </span>
+        }
+      >
+        <IdentifierFacts event={event} isDetailPending={pending} />
+      </InspectorGroup>
+
+      {denied ? (
+        <div className="mt-4">
+          <PermissionState headingLevel={3} />
+        </div>
+      ) : failed ? (
+        <div className="mt-4 flex flex-wrap items-center gap-2 text-body text-danger-text">
+          The full request could not be loaded. These are the fields the list
+          has.
+          <Button onClick={() => void failed()}>Retry</Button>
+        </div>
+      ) : null}
     </>
+  );
+}
+
+function Entity({
+  name,
+  none,
+  link,
+  action,
+}: {
+  name: ReactNode;
+  none: string;
+  link?: AppLinkTarget | null;
+  action: ReactNode;
+}) {
+  if (name == null) return <span className="text-text-faint">{none}</span>;
+  return (
+    <span className="flex min-w-0 items-start gap-1">
+      <span className="min-w-0 flex-1">
+        {link ? (
+          <AppLink target={link} className={TEXT_LINK_CLASS}>
+            {name}
+          </AppLink>
+        ) : (
+          name
+        )}
+      </span>
+      {action}
+    </span>
   );
 }

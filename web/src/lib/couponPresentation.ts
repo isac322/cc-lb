@@ -14,16 +14,16 @@ export type CouponQuotaWindow = Pick<
 > & { window: string };
 
 const WINDOW_LABELS: Record<string, string> = {
-  '5h': '5-hour',
-  '7d': 'Weekly',
-  '7d_sonnet': 'Weekly (Sonnet)',
-  '7d_opus': 'Weekly (Opus)',
-  '7d_fable': 'Weekly (Fable)',
-  '7d_cowork': 'Weekly (Cowork)',
-  '7d_omelette': 'Weekly (Omelette)',
-  '7d_oauth_apps': 'Weekly (OAuth apps)',
+  '5h': '5-hour limit',
+  '7d': 'Weekly limit',
+  '7d_sonnet': 'Weekly limit, Sonnet only',
+  '7d_opus': 'Weekly limit, Opus only',
+  '7d_fable': 'Weekly limit, Fable only',
+  '7d_cowork': 'Weekly limit, Cowork only',
+  '7d_omelette': 'Weekly limit, Omelette only',
+  '7d_oauth_apps': 'Weekly limit, connected apps',
   // Anthropic's cedar_ember reports the Fable/overage-included weekly bucket under this key.
-  '7d_overage_included': 'Weekly (Fable)',
+  '7d_overage_included': 'Weekly limit, Fable only',
   overage: 'Extra usage',
   monthly: 'Monthly',
 };
@@ -44,7 +44,7 @@ function grantClearsWindow(
 
 export function couponWindowLabel(window: string): string {
   // Keep provider keys unaliased unless a 1:1 equivalence is confirmed.
-  return WINDOW_LABELS[window] ?? 'Provider-defined scope';
+  return WINDOW_LABELS[window] ?? 'Another limit of the provider';
 }
 export function isFableRebateGrant(grant: LimitResetGrant): boolean {
   return grant.type === 'full' && grant.gives_back_weekly === true;
@@ -52,16 +52,16 @@ export function isFableRebateGrant(grant: LimitResetGrant): boolean {
 
 export function openAIResetLabel(resetType: string): string {
   return resetType === 'codex_rate_limits'
-    ? 'Codex allowance reset'
-    : 'Reset coupon';
+    ? 'Codex limit reset'
+    : 'Limit reset';
 }
 
 export function couponProductLabel(grant: LimitResetGrant): string {
   if (grant.openai_credit)
     return openAIResetLabel(grant.openai_credit.reset_type);
-  if (isFableRebateGrant(grant)) return 'Fable usage reset';
-  if (grant.type === 'weekly') return 'Weekly reset';
-  return 'Reset coupon';
+  if (isFableRebateGrant(grant)) return 'Fable reset';
+  if (grant.type === 'weekly') return 'Weekly limit reset';
+  return 'Limit reset';
 }
 
 /** Adapt presentation only. Native provider inventory and claim IDs stay intact. */
@@ -124,24 +124,24 @@ export function couponClaimMessage(
     return (
       response.reason?.trim() ||
       (response.result === 'not_limited'
-        ? 'No coupon was used.'
-        : 'The selected coupon is unavailable.')
+        ? 'No limit reset was spent.'
+        : 'This limit reset is not available.')
     );
   }
   if (response.result === 'not_limited') {
-    return 'No reset was needed. No coupon was used.';
+    return 'No reset was needed. No limit reset was spent.';
   }
   const applied =
     response.result === 'already_used'
-      ? 'This reset was already applied. No additional coupon was used.'
-      : 'Reset completed.';
+      ? 'This reset was already applied. No other limit reset was spent.'
+      : 'The limits were reset.';
   if (response.usage_refresh === 'refreshed') {
-    return `${applied} Usage reloaded from the provider.`;
+    return `${applied} The new readings are in.`;
   }
   if (response.usage_refresh === 'failed') {
-    return `${applied} The quota refresh failed. Refresh usage to check the current quota.`;
+    return `${applied} The new readings could not be loaded yet.`;
   }
-  return `${applied} Check the current usage for the updated quota.`;
+  return `${applied} New readings follow shortly.`;
 }
 
 export function couponScopeLabel(
@@ -153,9 +153,9 @@ export function couponScopeLabel(
   if (fable) {
     const fiveIdx = parts.indexOf(WINDOW_LABELS['5h']!);
     if (fiveIdx >= 0) {
-      parts.splice(fiveIdx + 1, 0, 'Weekly (Fable portion)');
+      parts.splice(fiveIdx + 1, 0, 'Weekly limit, Fable share');
     } else {
-      parts.unshift('Weekly (Fable portion)');
+      parts.unshift('Weekly limit, Fable share');
     }
     if (!parts.includes(WINDOW_LABELS['7d_fable']!)) {
       parts.push(WINDOW_LABELS['7d_fable']!);
@@ -169,10 +169,11 @@ export function couponScopeLabel(
 function couponTypeLabel(grant: LimitResetGrant): string {
   if (grant.openai_credit)
     return grant.openai_credit.reset_type === 'codex_rate_limits'
-      ? 'Codex'
-      : 'Reset';
-  if (isFableRebateGrant(grant)) return 'Fable';
-  return grant.type === 'weekly' ? 'Weekly' : 'Reset';
+      ? 'Codex limits'
+      : 'Limit reset';
+  if (isFableRebateGrant(grant)) return 'Fable reset';
+  if (grant.type === 'weekly') return 'Weekly limit';
+  return grant.clears.length > 0 ? couponScopeLabel(grant) : 'Limit reset';
 }
 
 export interface CouponGroup {
@@ -388,13 +389,15 @@ export function isFullCouponWindow(reading: CouponWindowUsage): boolean {
 }
 
 export function couponUsageLabel(reading: CouponWindowUsage): string {
-  if (reading.state === 'unknown') return 'Usage unknown';
+  if (reading.state === 'unknown') return 'use unknown';
   const percent = `${formatQuotaPercent(reading.percentUsed)} used`;
   const source =
-    reading.source === 'coupon' ? 'coupon snapshot' : 'quota snapshot';
+    reading.source === 'coupon'
+      ? 'from the reset offer'
+      : 'from the last limit reading';
   return reading.state === 'stale'
-    ? `${percent} · stale ${source}`
-    : `${percent} · ${source}`;
+    ? `${percent}, old reading ${source}`
+    : `${percent}, ${source}`;
 }
 
 export type CouponQuotaEffect = 'reset' | 'unchanged' | 'fable_weekly';

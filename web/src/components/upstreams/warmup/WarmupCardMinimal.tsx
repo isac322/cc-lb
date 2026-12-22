@@ -1,10 +1,8 @@
+import { Link } from '@tanstack/react-router';
 import { Button as SdkButton } from '@ui-sdk/react/button';
-import { History, Zap } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { type ReactNode, useEffect, useId, useRef, useState } from 'react';
 import { toast } from 'sonner';
-import { windowLabel } from '../../../lib/api';
 import { useOrdinaryPermission } from '../../../lib/authSession';
-import { getWindowColor } from '../../../lib/colors';
 import {
   COPY,
   FIRE_NOW_COOLDOWN_MS,
@@ -12,6 +10,8 @@ import {
   LEASE_PANEL_AUTO_DISMISS_MS,
   TOAST_DURATIONS,
 } from '../../../lib/copy/warmup';
+import { useUpstreamStates } from '../../../lib/hooks/useUpstreamStates';
+import { limitName } from '../../../lib/limitNames';
 import {
   capabilitiesOf,
   type ProviderFamily,
@@ -30,32 +30,28 @@ import {
   type WarmupLane,
   type WarmupLaneSummary,
 } from '../../../lib/queries';
-import { DetailRow, DetailRows, DetailSection } from '../../ui/DetailPane';
-import { HelpIcon } from '../../ui/HelpIcon';
+import { ImpactDialog } from '../../kit/ImpactDialog';
+import { undoToast } from '../../kit/undoToast';
+import { ValueRow } from '../../kit/ValueRow';
+import { DetailSection } from '../../ui/DetailPane';
 import {
   Button,
-  buttonClassName,
-  ConfirmDialog,
   cx,
+  Notice,
   SegmentedControl,
   Skeleton,
-  StatusBadge,
   ToggleSwitch,
 } from '../../ui/primitives';
 import { RelativeTime } from '../../ui/RelativeTime';
 import { Select } from '../../ui/Select';
+import { ANCHOR_CLASS } from '../connect/parts';
 import { OUTCOME_LABEL, REASON_LABEL } from './parts/copy';
 import {
   laneFailureAttempt,
   OUTCOME_SEVERITY,
-  worstLaneStatus,
+  SEVERITY_TEXT_CLASS,
 } from './parts/warmupViewModel';
 import { WarmupHistoryDrawer } from './WarmupHistoryDrawer';
-
-const WARN_PANEL_CLASS =
-  'rounded-sm bg-warn/8 px-3 py-2 text-body-sm text-warn-text';
-const DANGER_PANEL_CLASS =
-  'rounded-sm bg-danger/8 px-3 py-2 text-body-sm text-danger-text';
 
 function pluginSupportsWarmup(
   p: PluginEntry,
@@ -103,34 +99,19 @@ function currentRevisionFromError(err: unknown): number | null {
   return Number.isFinite(current) ? current : null;
 }
 
-function WarmupHelpHover() {
-  return (
-    <HelpIcon
-      label="Warm-up help"
-      text={COPY.helpText}
-      touchTarget="comfortable"
-    />
-  );
-}
-
-function ShapePluginHelpHover() {
-  return (
-    <HelpIcon
-      label="Shape plugin help"
-      text="The shape plugin transforms the provider's small native warm-up request before OAuth signing. Only plugins with a shape hook for this provider are offered."
-      touchTarget="comfortable"
-    />
-  );
-}
-
-// Failure reasons caused by the stored OAuth credential. When the detail view
-// already shows the reconnect notice, the card points there instead of
-// repeating the diagnosis.
+// Failure reasons caused by the stored sign-in: only a reconnect fixes them.
 const CREDENTIAL_FAILURE_REASONS: Record<string, true> = {
   credential_decrypt_failed: true,
   oauth_credentials_missing: true,
   oauth_refresh_failed: true,
   auth_failed: true,
+};
+
+const PROVIDER_NAME: Record<ProviderFamily, string> = {
+  anthropic: 'Anthropic',
+  openai: 'OpenAI',
+  gemini: 'Google',
+  xai: 'xAI',
 };
 
 type FireLaneChoice = 'both' | WarmupLane;
@@ -153,142 +134,115 @@ function LanePrefix({ lane }: { lane: FireTarget }) {
   );
 }
 
-function WindowSwatches({ windows }: { windows: readonly string[] }) {
+/** What one attempt did, in words: outcome, reason and age. */
+function AttemptValue({ attempt }: { attempt: WarmupAttempt }) {
   return (
-    <span className="flex flex-wrap items-center gap-x-3 gap-y-1">
-      {windows.map((window) => (
-        <span
-          key={window}
-          className="inline-flex items-center gap-1.5"
-          title={windowLabel(window, { long: true })}
-        >
-          <span
-            aria-hidden="true"
-            data-slot="window-swatch"
-            className="size-2.5 shrink-0 rounded-xs"
-            style={{ backgroundColor: getWindowColor(window).stroke }}
-          />
-          {windowLabel(window)}
-        </span>
-      ))}
+    <span className={SEVERITY_TEXT_CLASS[OUTCOME_SEVERITY[attempt.status]]}>
+      {OUTCOME_LABEL[attempt.status]}
     </span>
   );
 }
 
-function NextRunValue({
-  pending,
-  nextAt,
-  testId,
-}: {
-  pending: boolean;
-  nextAt: number | null | undefined;
-  testId: string;
-}) {
-  return (
-    <div className="flex flex-col gap-1">
-      <span className="text-label text-text-faint">Next run</span>
-      <div
-        className="flex min-h-5 items-center text-body text-text"
-        data-testid={testId}
-      >
-        {pending ? (
-          <Skeleton className="h-4 w-24" />
-        ) : nextAt ? (
-          <RelativeTime compact ts={nextAt * 1000} />
-        ) : (
-          <span className="text-text-muted">Not scheduled</span>
-        )}
-      </div>
-    </div>
-  );
-}
-
-function LastRunValue({
-  pending,
+function AttemptNote({
   attempt,
-  fallbackAt,
   onOpen,
   openLabel,
-  testId,
 }: {
-  pending: boolean;
-  attempt: WarmupAttempt | null | undefined;
-  /** Shown when no attempt is on record (any-lane success time). */
-  fallbackAt: number | null;
+  attempt: WarmupAttempt;
   onOpen: () => void;
   openLabel: string;
-  testId: string;
 }) {
   return (
-    <div className="flex flex-col gap-1">
-      <span className="text-label text-text-faint">Last run</span>
-      <div
-        className="flex min-h-5 items-center text-body text-text"
-        data-testid={testId}
+    <span className="inline-flex flex-wrap items-baseline gap-x-3">
+      <span>
+        {attempt.reason ? `${REASON_LABEL[attempt.reason]}, ` : null}
+        <RelativeTime ts={attempt.attempted_at_unix_secs * 1000} />
+      </span>
+      <SdkButton
+        type="button"
+        aria-label={openLabel}
+        onClick={onOpen}
+        className={cx(ANCHOR_CLASS, 'rounded-xs max-lg:min-h-11')}
       >
-        {pending ? (
-          <Skeleton className="h-4 w-28" />
-        ) : attempt ? (
-          <SdkButton
-            type="button"
-            onClick={onOpen}
-            className="-mx-1 rounded-sm px-1 text-left transition-colors hover:bg-overlay-2 max-md:min-h-10 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent"
-            aria-label={openLabel}
-          >
-            <span className="flex flex-wrap items-center gap-2">
-              <StatusBadge
-                tone={OUTCOME_SEVERITY[attempt.status]}
-                label={OUTCOME_LABEL[attempt.status]}
-              />
-              <RelativeTime
-                compact
-                ts={attempt.attempted_at_unix_secs * 1000}
-              />
-            </span>
-          </SdkButton>
-        ) : fallbackAt ? (
-          <RelativeTime compact ts={fallbackAt * 1000} />
-        ) : (
-          <span className="text-text-muted">Never</span>
-        )}
-      </div>
-    </div>
+        See run
+      </SdkButton>
+    </span>
   );
 }
 
-function FailurePanel({
-  attempt,
+/** The last and the next run of one model group. */
+function LaneRows({
   lane,
-  credentialNoticeShown,
+  pending,
+  fallbackAt,
+  suffix,
+  onOpen,
+  openLabel,
 }: {
-  attempt: WarmupAttempt;
-  lane: FireTarget;
-  credentialNoticeShown: boolean;
+  lane: WarmupLaneSummary | undefined;
+  pending: boolean;
+  /** Shown when no attempt is on record (any-lane success time). */
+  fallbackAt: number | null;
+  suffix: string;
+  onOpen: () => void;
+  openLabel: string;
 }) {
+  const last = lane?.last_attempt ?? null;
+  const failure = lane ? laneFailureAttempt(lane) : null;
+  const nextAt = lane?.next_scheduled_at_unix_secs;
   return (
-    <div
-      data-testid="warmup-failure-panel"
-      data-lane={lane}
-      className={cx(
-        'min-h-12',
-        attempt.status === 'permanent_failure'
-          ? DANGER_PANEL_CLASS
-          : WARN_PANEL_CLASS,
-      )}
-    >
-      <p>
-        <LanePrefix lane={lane} />
-        {attempt.status === 'permanent_failure'
-          ? 'Last warm-up failure'
-          : 'Last warm-up retry error'}
-        {attempt.reason ? `: ${REASON_LABEL[attempt.reason]}.` : '.'}
-        {credentialNoticeShown &&
-        attempt.reason &&
-        CREDENTIAL_FAILURE_REASONS[attempt.reason]
-          ? ' Reconnect from the notice above.'
-          : null}
-      </p>
-    </div>
+    <>
+      <ValueRow
+        label="Last run"
+        editLabel="Last run"
+        data-testid={`warmup-last${suffix}`}
+        value={
+          pending ? (
+            <Skeleton as="span" className="inline-block h-4 w-28" />
+          ) : last ? (
+            <AttemptValue attempt={last} />
+          ) : fallbackAt ? (
+            <RelativeTime ts={fallbackAt * 1000} />
+          ) : (
+            'Never'
+          )
+        }
+        note={
+          last ? (
+            <AttemptNote attempt={last} onOpen={onOpen} openLabel={openLabel} />
+          ) : undefined
+        }
+      />
+      {/* A skipped run does not settle an earlier failure. */}
+      {failure && failure.id !== last?.id ? (
+        <ValueRow
+          label="Last failure"
+          editLabel="Last failure"
+          data-testid={`warmup-last-failure${suffix}`}
+          value={<AttemptValue attempt={failure} />}
+          note={
+            <>
+              {failure.reason ? `${REASON_LABEL[failure.reason]}, ` : null}
+              <RelativeTime ts={failure.attempted_at_unix_secs * 1000} />
+            </>
+          }
+        />
+      ) : null}
+      <ValueRow
+        label="Next run"
+        editLabel="Next run"
+        data-testid={`warmup-next-value${suffix}`}
+        value={
+          pending ? (
+            <Skeleton as="span" className="inline-block h-4 w-24" />
+          ) : nextAt ? (
+            <RelativeTime ts={nextAt * 1000} />
+          ) : (
+            'Not scheduled'
+          )
+        }
+      />
+    </>
   );
 }
 
@@ -353,11 +307,13 @@ function WarmupCardMinimalInner({
   const [firing, setFiring] = useState(false);
   const [fireLaneChoice, setFireLaneChoice] = useState<FireLaneChoice>('both');
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [historyAttempt, setHistoryAttempt] = useState<WarmupAttempt | null>(
+    null,
+  );
   const [historyLane, setHistoryLane] = useState<WarmupLane | 'all'>('all');
 
   const isMountedRef = useRef(true);
   const cooldownTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const focusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -367,15 +323,14 @@ function WarmupCardMinimalInner({
         clearTimeout(cooldownTimerRef.current);
         cooldownTimerRef.current = null;
       }
-      if (focusTimerRef.current !== null) {
-        clearTimeout(focusTimerRef.current);
-        focusTimerRef.current = null;
-      }
     };
   }, []);
 
   const [confirmFireOpen, setConfirmFireOpen] = useState(false);
   const [confirmClearPluginOpen, setConfirmClearPluginOpen] = useState(false);
+  const [pluginEditing, setPluginEditing] = useState(false);
+  const runReasonId = useId();
+  const { byId } = useUpstreamStates();
   const unavailableFireLane =
     fireLaneChoice !== 'both' && !fireLaneChoices.includes(fireLaneChoice)
       ? fireLaneChoice
@@ -410,106 +365,112 @@ function WarmupCardMinimalInner({
     setRevisionOverride(null);
   }, [upstream.spec_revision]);
 
+  const undoSetting = (
+    revision: number,
+    body: Parameters<typeof updateSettings.mutateAsync>[0]['body'],
+  ) => {
+    updateSettings
+      .mutateAsync({ id: upstream.id, spec_revision: revision, body })
+      .catch((err: unknown) => {
+        toast.error(errorMessage(err, 'Could not undo the change'));
+      });
+  };
+
   const handleToggle = () => {
+    const wasOn = upstream.warmup_enabled;
     updateSettings.mutate(
       {
         id: upstream.id,
         spec_revision: revisionOverride ?? upstream.spec_revision,
-        body: { warmup_enabled: !upstream.warmup_enabled },
+        body: { warmup_enabled: !wasOn },
       },
       {
-        onSuccess: () => {
+        onSuccess: (updated) => {
           setStaleRevisionVisible(false);
           setRevisionOverride(null);
-          toast.success(
-            !upstream.warmup_enabled
-              ? COPY.toggleEnabledSuccess
-              : COPY.toggleDisabledSuccess,
-            { duration: TOAST_DURATIONS.success },
-          );
+          undoToast({
+            message: `Warm-up turned ${wasOn ? 'off' : 'on'} for ${upstream.name}`,
+            onUndo: () =>
+              undoSetting(updated.spec_revision, { warmup_enabled: wasOn }),
+          });
         },
         onError: (err: unknown) => {
           if (isStaleRevisionError(err)) {
             setStaleRevisionVisible(true);
             setRevisionOverride(currentRevisionFromError(err));
           } else {
-            toast.error(errorMessage(err, 'Failed to update warmup settings'));
+            toast.error(errorMessage(err, 'Could not change warm-up'));
           }
         },
       },
     );
   };
 
-  const handlePluginChange = (val: string) => {
+  // A saved plugin remounts this section (the plugin is part of its key), so
+  // the outcome is reported from the promise, which outlives it.
+  const handlePluginChange = async (val: string) => {
+    const previous = upstream.warmup_dialect_plugin;
     if (!val) {
-      if (upstream.warmup_dialect_plugin) {
-        setConfirmClearPluginOpen(true);
-      }
+      if (previous) setConfirmClearPluginOpen(true);
+      else setPluginEditing(false);
       return;
     }
     if (val === storedPluginId) return;
     setPendingPluginValue(val);
-
-    updateSettings.mutate(
-      {
+    try {
+      await updateSettings.mutateAsync({
         id: upstream.id,
         spec_revision: revisionOverride ?? upstream.spec_revision,
-        body: {
-          warmup_dialect_plugin: {
-            wasm_registry_id: val,
-            config: {},
-          },
-        },
-      },
-      {
-        onSuccess: () => {
-          setPendingPluginValue(null);
-          setStaleRevisionVisible(false);
-          setRevisionOverride(null);
-          toast.success(COPY.dialectPluginSaveSuccess, {
-            duration: TOAST_DURATIONS.success,
-          });
-        },
-        onError: (err: unknown) => {
-          if (isStaleRevisionError(err)) {
-            setStaleRevisionVisible(true);
-            setRevisionOverride(currentRevisionFromError(err));
-          } else {
-            setPendingPluginValue(null);
-            toast.error(errorMessage(err, 'Failed to update shape plugin'));
-          }
-        },
-      },
-    );
+        body: { warmup_dialect_plugin: { wasm_registry_id: val, config: {} } },
+      });
+      toast.success(COPY.dialectPluginSaveSuccess, {
+        duration: TOAST_DURATIONS.success,
+      });
+      if (!isMountedRef.current) return;
+      setPendingPluginValue(null);
+      setPluginEditing(false);
+      setStaleRevisionVisible(false);
+      setRevisionOverride(null);
+    } catch (err) {
+      if (!isStaleRevisionError(err)) {
+        toast.error(errorMessage(err, 'Could not change the request plugin'));
+      }
+      if (!isMountedRef.current) return;
+      if (isStaleRevisionError(err)) {
+        setStaleRevisionVisible(true);
+        setRevisionOverride(currentRevisionFromError(err));
+      } else {
+        setPendingPluginValue(null);
+      }
+    }
   };
 
-  const handleClearPlugin = () => {
-    clearPlugin.mutate(
-      {
+  const handleClearPlugin = async () => {
+    try {
+      await clearPlugin.mutateAsync({
         id: upstream.id,
         spec_revision: revisionOverride ?? upstream.spec_revision,
-      },
-      {
-        onSuccess: () => {
-          setPendingPluginValue(null);
-          setStaleRevisionVisible(false);
-          setRevisionOverride(null);
-          setConfirmClearPluginOpen(false);
-          toast.success(COPY.dialectPluginClearSuccess, {
-            duration: TOAST_DURATIONS.success,
-          });
-        },
-        onError: (err: unknown) => {
-          if (isStaleRevisionError(err)) {
-            setStaleRevisionVisible(true);
-            setRevisionOverride(currentRevisionFromError(err));
-            setConfirmClearPluginOpen(false);
-          } else {
-            toast.error(errorMessage(err, 'Failed to clear dialect plugin'));
-          }
-        },
-      },
-    );
+      });
+      toast.success(COPY.dialectPluginClearSuccess, {
+        duration: TOAST_DURATIONS.success,
+      });
+      if (!isMountedRef.current) return;
+      setPendingPluginValue(null);
+      setPluginEditing(false);
+      setConfirmClearPluginOpen(false);
+      setStaleRevisionVisible(false);
+      setRevisionOverride(null);
+    } catch (err) {
+      if (!isStaleRevisionError(err)) {
+        toast.error(errorMessage(err, 'Could not remove the request plugin'));
+      }
+      if (!isMountedRef.current) return;
+      if (isStaleRevisionError(err)) {
+        setStaleRevisionVisible(true);
+        setRevisionOverride(currentRevisionFromError(err));
+        setConfirmClearPluginOpen(false);
+      }
+    }
   };
 
   const handleFireNow = async () => {
@@ -542,7 +503,10 @@ function WarmupCardMinimalInner({
         const lane = targets[index];
         const name = laneName(lane);
         if (result.status === 'rejected') {
-          const message = errorMessage(result.reason, 'Failed to fire warmup');
+          const message = errorMessage(
+            result.reason,
+            'The warm-up could not run',
+          );
           const laneMessage = name ? `${name}: ${message}` : message;
           toast.error(
             mounted ? laneMessage : `${upstreamName}: ${laneMessage}`,
@@ -608,27 +572,16 @@ function WarmupCardMinimalInner({
   };
 
   const openFireConfirm = () => {
+    if (fireCooldown || runBlocked) return;
     setFireLaneChoice('both');
     setConfirmFireOpen(true);
   };
 
-  const handleConfirmFireOpenChange = (open: boolean) => {
-    setConfirmFireOpen(open);
-    if (!open) {
-      if (focusTimerRef.current !== null) {
-        clearTimeout(focusTimerRef.current);
-      }
-      focusTimerRef.current = setTimeout(() => {
-        focusTimerRef.current = null;
-        if (!isMountedRef.current || typeof document === 'undefined') return;
-        document
-          .querySelector<HTMLButtonElement>('[data-testid="warmup-fire-now"]')
-          ?.focus();
-      }, 0);
-    }
-  };
-
-  const openHistory = (lane: WarmupLane | 'all' = 'all') => {
+  const openHistory = (
+    lane: WarmupLane | 'all' = 'all',
+    attempt: WarmupAttempt | null = null,
+  ) => {
+    setHistoryAttempt(attempt);
     setHistoryLane(multiLane ? lane : 'all');
     setDrawerOpen(true);
   };
@@ -646,225 +599,255 @@ function WarmupCardMinimalInner({
 
   const plugin = summary?.dialect_plugin ?? upstream.warmup_dialect_plugin;
 
-  let statusTone: 'ok' | 'warn' | 'danger' | 'neutral' | 'live' = 'neutral';
-  let statusLabel = 'Paused';
+  const provider = providerOf(upstream.kind);
 
-  const credentialRequiresReconnect =
-    upstream.status.last_apply_error === 'status_400' ||
-    upstream.status.last_apply_error === 'status_401' ||
-    upstream.status.last_apply_error === 'refresh_token_expired';
-  if (upstream.enabled && upstream.warmup_enabled) {
-    if (credentialRequiresReconnect) {
-      statusTone = 'danger';
-      statusLabel = 'Down';
-    } else if (summaryQ.isError) {
-      statusTone = 'danger';
-      statusLabel = 'Unavailable';
-    } else {
-      // Paused and Down-for-reconnect above are card-wide; otherwise the
-      // most severe eligible lane sets the badge.
-      const worst = worstLaneStatus(lanes);
-      statusTone = worst.tone;
-      statusLabel = worst.label;
-    }
-  }
-
-  const headerTitle = (
-    <span className="inline-flex flex-wrap items-center gap-2">
-      <span className="inline-flex items-center gap-1.5">
-        <span>Warm-up</span>
-        <WarmupHelpHover />
-      </span>
-      <span
-        className="inline-flex min-h-5 items-center"
-        data-testid="warmup-status-value"
-      >
-        {summaryPending &&
-        upstream.enabled &&
-        upstream.warmup_enabled &&
-        !credentialRequiresReconnect ? (
-          <Skeleton className="h-4 w-16 rounded-sm" />
-        ) : (
-          <StatusBadge tone={statusTone} label={statusLabel} />
-        )}
-      </span>
-    </span>
-  );
-
-  const headerActions = (
-    <div className="flex flex-wrap items-center gap-2">
-      <Button
-        size="sm"
-        data-testid="warmup-fire-now"
-        onClick={openFireConfirm}
-        // Lane choices come from the summary; firing before it loads would
-        // silently drop the default "Both" on multi-lane upstreams.
-        disabled={
-          !canFire ||
-          !summary ||
-          firing ||
-          fireWarmup.isPending ||
-          fireCooldown ||
-          !upstream.warmup_enabled
-        }
-        iconLeft={<Zap />}
-      >
-        {COPY.fireNowButtonLabel}
-      </Button>
-      <Button
-        size="sm"
-        data-testid="warmup-history-button"
-        onClick={() => openHistory()}
-        iconLeft={<History />}
-      >
-        History
-      </Button>
-      <ToggleSwitch
-        variant="compact"
-        role="switch"
-        aria-label="Toggle warmup"
-        checked={upstream.warmup_enabled}
-        data-testid="warmup-switch"
-        disabled={!canEdit || settingsPending}
-        onChange={handleToggle}
-        className="ml-1"
-      />
-    </div>
-  );
-
-  // `lanes` may be empty (non-warm-up kinds, or a degraded response).
+  const applyError = upstream.status.last_apply_error;
+  const signInBroken =
+    applyError === 'status_400' ||
+    applyError === 'status_401' ||
+    applyError === 'refresh_token_expired' ||
+    Boolean(
+      byId
+        .get(upstream.id)
+        ?.faults.some((fault) => fault.effect?.startsWith('Not serving')),
+    );
+  // `lanes` may be empty (a degraded response).
   const primaryLane: WarmupLaneSummary | undefined = lanes[0];
-  const failures: { lane: FireTarget; attempt: WarmupAttempt }[] = [];
-  for (const lane of lanes) {
-    if (!lane.eligible && multiLane) continue;
-    const attempt = laneFailureAttempt(lane);
-    if (attempt)
-      failures.push({ lane: multiLane ? lane.lane : undefined, attempt });
-  }
+  const failedOnSignIn = lanes.some((lane) => {
+    const reason = laneFailureAttempt(lane)?.reason;
+    return reason != null && CREDENTIAL_FAILURE_REASONS[reason];
+  });
+  const runBlocked: ReactNode = !canFire
+    ? 'Your role cannot run a warm-up.'
+    : signInBroken || (credentialNoticeShown && failedOnSignIn)
+      ? 'Reconnect this upstream first. Warm-up needs a working sign-in.'
+      : !upstream.enabled
+        ? 'Turn this upstream on first.'
+        : !upstream.warmup_enabled
+          ? 'Turn warm-up on to run it.'
+          : noEligibleFireLanes
+            ? 'This account reports no limits to warm up.'
+            : null;
+  const pluginName =
+    shapePlugins.find((p) => p.id === selectedPluginValue)?.name ??
+    COPY.unknownPluginTemplate.replace('{id}', selectedPluginValue);
+  const vendor = PROVIDER_NAME[provider];
 
   return (
     <>
       <DetailSection
-        // Full width like the neighbouring Credential and Account metadata
-        // sections: half-width pairing leaves a tall dead gap in the other
-        // column whenever card heights differ.
-        span="full"
         data-testid="warmup-card"
-        data-variant="minimal"
         tabIndex={-1}
         className="outline-none"
-        title={headerTitle}
-        action={headerActions}
-      >
-        <div className="space-y-4">
-          {staleRevisionVisible && (
-            <div
-              role="status"
-              aria-live="polite"
-              data-testid="warmup-stale-hint"
-              className={WARN_PANEL_CLASS}
+        title="Warm-up"
+        description={COPY.cardSubtitle}
+        action={
+          <>
+            <Button
+              variant="ghost"
+              data-testid="warmup-history-button"
+              onClick={() => openHistory()}
             >
+              History
+            </Button>
+            <Button
+              data-testid="warmup-fire-now"
+              onClick={openFireConfirm}
+              // Model groups come from the summary; running before it loads
+              // would silently drop one of them.
+              disabled={
+                runBlocked != null || !summary || firing || fireWarmup.isPending
+              }
+              aria-disabled={fireCooldown || undefined}
+              aria-describedby={runBlocked ? runReasonId : undefined}
+            >
+              {COPY.fireNowButtonLabel}
+            </Button>
+            <ToggleSwitch
+              variant="compact"
+              role="switch"
+              aria-label="Warm-up"
+              checked={upstream.warmup_enabled}
+              data-testid="warmup-switch"
+              disabled={!canEdit || settingsPending}
+              title={canEdit ? undefined : 'Your role cannot change warm-up'}
+              onChange={handleToggle}
+              className="ml-1"
+            />
+          </>
+        }
+      >
+        {runBlocked ? (
+          <p
+            id={runReasonId}
+            data-testid="warmup-run-reason"
+            className="text-body-sm text-text-faint"
+          >
+            {runBlocked}
+          </p>
+        ) : null}
+        {staleRevisionVisible ? (
+          <Notice tone="warning" role="status">
+            <span data-testid="warmup-stale-hint">
               {COPY.staleRevisionHint}
-            </div>
-          )}
-
-          <div className="flex flex-col gap-4">
-            {multiLane ? (
-              <DetailRows data-testid="warmup-lanes">
-                {lanes.map((lane) => (
-                  <DetailRow
-                    key={lane.lane}
-                    data-testid={`warmup-lane-${lane.lane}`}
-                    data-eligible={lane.eligible}
-                    label={COPY.laneLabels[lane.lane]}
-                    description={
-                      lane.eligible && lane.target_windows.length > 0 ? (
-                        <WindowSwatches windows={lane.target_windows} />
-                      ) : undefined
-                    }
-                  >
-                    {lane.eligible ? (
-                      <div className="grid grid-cols-2 gap-4">
-                        <NextRunValue
-                          pending={false}
-                          nextAt={lane.next_scheduled_at_unix_secs}
-                          testId={`warmup-next-value-${lane.lane}`}
-                        />
-                        <LastRunValue
-                          pending={false}
-                          attempt={lane.last_attempt}
-                          fallbackAt={null}
-                          onOpen={() => openHistory(lane.lane)}
-                          openLabel={`Open last ${COPY.laneLabels[lane.lane]} warm-up attempt detail`}
-                          testId={`warmup-last-${lane.lane}`}
-                        />
-                      </div>
-                    ) : (
-                      <span
-                        className="text-body-sm text-text-muted"
-                        data-testid={`warmup-lane-not-reported-${lane.lane}`}
-                      >
-                        {COPY.laneNotReported}
-                      </span>
-                    )}
-                  </DetailRow>
-                ))}
-              </DetailRows>
-            ) : (
-              <div className="grid grid-cols-2 gap-4">
-                <NextRunValue
-                  pending={summaryPending}
-                  nextAt={primaryLane?.next_scheduled_at_unix_secs}
-                  testId="warmup-next-value"
-                />
-                <LastRunValue
-                  pending={summaryPending}
-                  attempt={primaryLane?.last_attempt}
-                  fallbackAt={upstream.status.last_warmup_at_unix_secs}
-                  onOpen={() => openHistory()}
-                  openLabel="Open last warm-up attempt detail"
-                  testId="warmup-last"
-                />
-              </div>
-            )}
-
-            <DetailRows data-testid="warmup-plugin-row">
-              <DetailRow
-                label={
-                  <span className="inline-flex items-center gap-1.5">
-                    <span>Shape plugin</span>
-                    <ShapePluginHelpHover />
-                  </span>
-                }
-                description={
-                  plugin?.config_set ? 'Plugin config set' : undefined
-                }
+            </span>
+          </Notice>
+        ) : null}
+        {summaryQ.isError ? (
+          <Notice
+            tone="danger"
+            title="Could not load the warm-up status"
+            action={
+              <Button
+                loading={summaryQ.isFetching}
+                onClick={() => void summaryQ.refetch()}
               >
-                {pluginRegistryPending ? (
-                  <Skeleton className="h-8 w-48 rounded-sm" />
-                ) : shapePlugins.length === 0 &&
-                  !upstream.warmup_dialect_plugin ? (
-                  <span className="inline-flex flex-wrap items-center gap-1.5 text-body-sm text-text-muted">
-                    <span>None ·</span>
-                    <a
-                      href="/plugins"
-                      className={cx(
-                        buttonClassName('ghost', 'sm'),
-                        'text-accent-text hover:text-accent-text',
-                      )}
-                    >
-                      Plugins
-                    </a>
+                Retry
+              </Button>
+            }
+          />
+        ) : null}
+        {leasePanels.map(({ lane, heldBy }) => (
+          <Notice
+            key={`lease-${lane ?? 'primary'}`}
+            tone="warning"
+            role="status"
+          >
+            <span data-testid="warmup-lease-panel" data-lane={lane}>
+              <LanePrefix lane={lane} />
+              {COPY.leaseHeldTemplate.replace('{heldBy}', heldBy)}
+            </span>
+          </Notice>
+        ))}
+        {errorPanels.map(({ lane, reason }) => (
+          <Notice key={`error-${lane ?? 'primary'}`} tone="danger" role="alert">
+            <span
+              data-testid="warmup-error-panel"
+              data-reason={reason}
+              data-lane={lane}
+            >
+              <LanePrefix lane={lane} />
+              {COPY.fireErrorReasons[reason]}
+            </span>
+          </Notice>
+        ))}
+
+        {summaryQ.isError && !summary ? null : multiLane ? (
+          <div data-testid="warmup-lanes" className="flex flex-col gap-6">
+            {lanes.map((lane) => (
+              <section
+                key={lane.lane}
+                aria-label={COPY.laneLabels[lane.lane]}
+                data-testid={`warmup-lane-${lane.lane}`}
+                data-eligible={lane.eligible}
+              >
+                <div className="flex flex-wrap items-baseline gap-x-3 border-b border-subtle pb-2">
+                  <h4 className="text-title-card text-text">
+                    {COPY.laneLabels[lane.lane]}
+                  </h4>
+                  <span className="text-body-sm text-text-faint">
+                    {lane.eligible
+                      ? lane.target_windows
+                          // The heading already names the model group.
+                          .map(
+                            (window) =>
+                              limitName(provider, window).full.split(',')[0],
+                          )
+                          .join(' and ')
+                          .replace(' and Weekly', ' and weekly')
+                      : COPY.laneNotReported}
                   </span>
-                ) : (
-                  <div className="w-56 max-w-full min-w-0 max-md:w-full">
+                </div>
+                {lane.eligible ? (
+                  <LaneRows
+                    lane={lane}
+                    pending={false}
+                    fallbackAt={null}
+                    suffix={`-${lane.lane}`}
+                    onOpen={() => openHistory(lane.lane, lane.last_attempt)}
+                    openLabel={`See the last run for ${COPY.laneLabels[lane.lane]}`}
+                  />
+                ) : null}
+              </section>
+            ))}
+          </div>
+        ) : (
+          <div>
+            <LaneRows
+              lane={primaryLane}
+              pending={summaryPending}
+              fallbackAt={upstream.status.last_warmup_at_unix_secs ?? null}
+              suffix=""
+              onOpen={() =>
+                openHistory('all', primaryLane?.last_attempt ?? null)
+              }
+              openLabel="See the last warm-up run"
+            />
+          </div>
+        )}
+
+        <div data-testid="warmup-plugin-row">
+          <ValueRow
+            label="Request plugin"
+            editLabel="Edit the warm-up request plugin"
+            value={
+              pluginRegistryPending ? (
+                <Skeleton as="span" className="inline-block h-4 w-40" />
+              ) : storedPluginId ? (
+                pluginName
+              ) : (
+                'None'
+              )
+            }
+            note={
+              storedPluginId
+                ? plugin?.config_set
+                  ? 'with its own settings'
+                  : undefined
+                : 'default request'
+            }
+            disabledReason={
+              canEdit &&
+              !pluginRegistryPending &&
+              shapePlugins.length === 0 &&
+              !storedPluginId ? (
+                <>
+                  {COPY.noShapePluginsAvailable}{' '}
+                  <Link
+                    to="/plugins"
+                    search={{
+                      plugin: undefined,
+                      action: undefined,
+                      tab: undefined,
+                    }}
+                    className={ANCHOR_CLASS}
+                  >
+                    Open plugins
+                  </Link>
+                </>
+              ) : undefined
+            }
+            onEdit={
+              canEdit && !pluginRegistryPending
+                ? () => setPluginEditing(true)
+                : undefined
+            }
+            help={
+              pluginEditing
+                ? 'Changes the small request before it is signed. Only plugins that support this provider are listed.'
+                : undefined
+            }
+            editor={
+              pluginEditing ? (
+                <div className="flex max-w-lg flex-wrap items-center gap-2">
+                  <div className="min-w-0 flex-1 basis-56">
                     <Select
                       id="dialect-plugin-select"
                       data-testid="warmup-plugin-select"
-                      size="sm"
+                      className="w-full"
                       value={selectedPluginValue}
-                      onChange={handlePluginChange}
-                      disabled={!canEdit || settingsPending}
+                      onChange={(val) => void handlePluginChange(val)}
+                      disabled={settingsPending}
                       aria-label={COPY.dialectPluginLabel}
                       allLabel={COPY.defaultPluginOption}
                       options={[
@@ -886,102 +869,52 @@ function WarmupCardMinimalInner({
                       ]}
                     />
                   </div>
-                )}
-              </DetailRow>
-            </DetailRows>
-
-            {(summaryPending || summaryQ.isError || failures.length > 0) && (
-              <div data-testid="warmup-failure-slot">
-                {summaryPending ? (
-                  <Skeleton className="h-12 w-full rounded-sm" />
-                ) : summaryQ.isError ? (
-                  <p className="text-body-sm text-danger-text">
-                    Warm-up status could not be loaded. Refresh this page to try
-                    again.
-                  </p>
-                ) : failures.length > 0 ? (
-                  <div className="flex flex-col gap-2">
-                    {failures.map(({ lane, attempt }) => (
-                      <FailurePanel
-                        key={lane ?? 'primary'}
-                        attempt={attempt}
-                        lane={lane}
-                        credentialNoticeShown={credentialNoticeShown}
-                      />
-                    ))}
-                  </div>
-                ) : null}
-              </div>
-            )}
-
-            {(leasePanels.length > 0 || errorPanels.length > 0) && (
-              <div className="flex flex-col gap-2">
-                {leasePanels.map(({ lane, heldBy }) => (
-                  <div
-                    key={`lease-${lane ?? 'primary'}`}
-                    data-testid="warmup-lease-panel"
-                    data-lane={lane}
-                    role="status"
-                    aria-live="polite"
-                    className={WARN_PANEL_CLASS}
+                  <Button
+                    disabled={settingsPending}
+                    onClick={() => setPluginEditing(false)}
                   >
-                    <LanePrefix lane={lane} />
-                    {COPY.leaseHeldTemplate.replace('{heldBy}', heldBy)}
-                  </div>
-                ))}
-                {errorPanels.map(({ lane, reason }) => (
-                  <div
-                    key={`error-${lane ?? 'primary'}`}
-                    data-testid="warmup-error-panel"
-                    data-reason={reason}
-                    data-lane={lane}
-                    role="alert"
-                    aria-live="polite"
-                    className={DANGER_PANEL_CLASS}
-                  >
-                    <LanePrefix lane={lane} />
-                    {COPY.fireErrorReasons[reason]}
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
+                    Close
+                  </Button>
+                </div>
+              ) : undefined
+            }
+          />
         </div>
 
-        <ConfirmDialog
+        <ImpactDialog
           open={canFire && confirmFireOpen}
-          onOpenChange={handleConfirmFireOpenChange}
-          title={COPY.confirmFireTitle}
-          description={COPY.confirmFireBody.replace(
-            '{upstreamName}',
-            upstream.name,
-          )}
+          title={`Run a warm-up on ${upstream.name}?`}
+          tone="neutral"
+          stops={[
+            `cc-lb sends one small real request to ${vendor}${fireLaneChoices.length > 1 ? ' for each model group' : ''}. It counts toward this account's limits.`,
+            'If a limit window is not open yet, it opens now and its reset time starts counting.',
+          ]}
+          lost={['The use this request adds.']}
           confirmLabel={COPY.confirmFireConfirmLabel}
-          cancelLabel={COPY.confirmFireCancelLabel}
-          onConfirm={() => {
-            void handleFireNow();
-          }}
-          closeOnConfirm={false}
-          pending={firing}
-          confirmDisabled={
-            !summary ||
-            firing ||
-            fireWarmup.isPending ||
-            !!unavailableFireLane ||
-            noEligibleFireLanes
+          confirmDisabledReason={
+            unavailableFireLane
+              ? COPY.fireLaneUnavailableTemplate.replace(
+                  '{lane}',
+                  COPY.laneLabels[unavailableFireLane],
+                )
+              : !summary
+                ? 'Waiting for the warm-up status'
+                : (runBlocked ?? undefined)
           }
+          pending={firing || fireWarmup.isPending}
+          onCancel={() => setConfirmFireOpen(false)}
+          onConfirm={() => void handleFireNow()}
         >
           {fireLaneChoices.length > 1 ? (
             <div
-              className="flex flex-wrap items-center justify-between gap-3"
+              className="flex flex-wrap items-center gap-x-3 gap-y-2"
               data-testid="warmup-fire-lane-choice"
             >
-              <span className="text-body-sm text-text-muted">
+              <span className="text-body text-text-muted">
                 {COPY.laneFilterLabel}
               </span>
               <SegmentedControl
                 ariaLabel={COPY.laneFilterLabel}
-                size="sm"
                 value={fireLaneChoice}
                 onChange={setFireLaneChoice}
                 options={[
@@ -994,29 +927,27 @@ function WarmupCardMinimalInner({
               />
             </div>
           ) : null}
-          {unavailableFireLane && (
-            <div role="status" className={WARN_PANEL_CLASS}>
-              {COPY.fireLaneUnavailableTemplate.replace(
-                '{lane}',
-                COPY.laneLabels[unavailableFireLane],
-              )}
-            </div>
-          )}
-        </ConfirmDialog>
-
-        <ConfirmDialog
+        </ImpactDialog>
+        <ImpactDialog
           open={confirmClearPluginOpen}
-          onOpenChange={setConfirmClearPluginOpen}
-          title={COPY.confirmClearPluginTitle}
-          description={COPY.confirmClearPluginBody}
+          title={`Remove ${pluginName} from warm-up?`}
+          stops={['Warm-up goes back to the default request.']}
+          lost={
+            plugin?.config_set
+              ? [
+                  "The plugin's saved settings. You can add the plugin again later.",
+                ]
+              : []
+          }
           confirmLabel={COPY.confirmClearPluginConfirmLabel}
-          onConfirm={handleClearPlugin}
-          confirmDisabled={clearPlugin.isPending}
-          destructive={true}
+          pending={clearPlugin.isPending}
+          onCancel={() => setConfirmClearPluginOpen(false)}
+          onConfirm={() => void handleClearPlugin()}
         />
       </DetailSection>
-
       <WarmupHistoryDrawer
+        key={historyAttempt?.id ?? 'all'}
+        initialAttempt={historyAttempt}
         open={drawerOpen}
         onOpenChange={setDrawerOpen}
         upstream={upstream}

@@ -1,116 +1,19 @@
-import { History, SlidersHorizontal } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
-import { toast } from 'sonner';
-import { ApiError, isPermissionDenied } from '../../../lib/api';
+import { useState } from 'react';
+import { isPermissionDenied } from '../../../lib/api';
 import { useOrdinaryPermission } from '../../../lib/authSession';
-import {
-  type Principal,
-  useCacheKeepaliveSummary,
-  usePrincipalWritePending,
-  useUpdatePrincipalCacheKeepalive,
-} from '../../../lib/queries';
-import { undoToast } from '../../../lib/undoToast';
+import { useNumbers } from '../../../lib/numbers';
+import { type Principal, useCacheKeepaliveSummary } from '../../../lib/queries';
 import { DetailSection } from '../../ui/DetailPane';
 import { HelpIcon } from '../../ui/HelpIcon';
 import { PermissionState } from '../../ui/PermissionState';
-import {
-  Button,
-  cx,
-  Skeleton,
-  StatusBadge,
-  ToggleSwitch,
-} from '../../ui/primitives';
+import { Button, Notice, Skeleton } from '../../ui/primitives';
 import { CacheKeepaliveSessionsDrawer } from './CacheKeepaliveSessionsDrawer';
-import { CacheKeepaliveSettingsDrawer } from './CacheKeepaliveSettingsDrawer';
+import { savedDetail, savedHeadline } from './money';
 
-declare global {
-  interface Window {
-    PAUSE_ANIMATIONS?: boolean;
-  }
-}
-
-if (typeof window !== 'undefined' && window.PAUSE_ANIMATIONS === undefined) {
-  window.PAUSE_ANIMATIONS = false;
-}
-
-function CacheKeepaliveHelpHover() {
-  return (
-    <HelpIcon
-      label="Cache keepalive help"
-      text="Keeps prompt caches warm during idle gaps. OpenAI Responses keepalive is for GPT-5.6+ models: 30m sessions may renew during idle gaps, while 12h retention is recorded without read re-anchoring."
-    />
-  );
-}
-
-function MetricTile({
-  label,
-  helpText,
-  value,
-  isLoading,
-  subtext,
-}: {
-  label: string;
-  helpText?: string;
-  value?: string | number;
-  isLoading: boolean;
-  subtext?: string | null;
-}) {
-  const [flash, setFlash] = useState(false);
-  const prevValueRef = useRef(value);
-
-  useEffect(() => {
-    if (isLoading) return;
-    if (prevValueRef.current !== value) {
-      prevValueRef.current = value;
-      if (!window.PAUSE_ANIMATIONS) {
-        setFlash(true);
-        const timer = setTimeout(() => setFlash(false), 1000);
-        return () => clearTimeout(timer);
-      }
-    }
-  }, [isLoading, value]);
-
-  return (
-    <div className="grid grid-rows-[1fr_auto_auto] gap-1">
-      <span className="inline-flex min-h-[1.125rem] flex-wrap items-center gap-1.5 text-label text-text-muted">
-        <span>{label}</span>
-        {helpText ? <HelpIcon label={`${label} info`} text={helpText} /> : null}
-      </span>
-      <div
-        data-testid="cache-keepalive-metric-value"
-        aria-busy={isLoading}
-        className={cx(
-          'flex h-9 items-center whitespace-nowrap text-display text-text tabular-nums',
-          flash && 'flash-text-active',
-        )}
-        style={
-          flash && !window.PAUSE_ANIMATIONS
-            ? {
-                animation: 'flash-text 1s ease-out',
-              }
-            : undefined
-        }
-      >
-        {isLoading ? <Skeleton className="h-7 w-20" /> : value}
-      </div>
-      {subtext ? (
-        <span className="text-caption text-text-faint">{subtext}</span>
-      ) : null}
-    </div>
-  );
-}
-
+/** What keepalive earned this principal, with the way into its sessions. */
 export function CacheKeepaliveCard({ principal }: { principal: Principal }) {
-  const can = useOrdinaryPermission();
-  const canEdit = can('cache_keepalive:update');
-  const canRead = can('cache_keepalive:read');
-  const updateSettings = useUpdatePrincipalCacheKeepalive();
-  // Sibling principal writes bump the revision this toggle would submit, so the
-  // switch stays locked for the whole shared write, not just its own request.
-  const principalWritePending = usePrincipalWritePending(principal.id) > 0;
-  const togglePending = updateSettings.isPending;
-  const toggleLocked = !canEdit || togglePending || principalWritePending;
-  const [settingsOpen, setSettingsOpen] = useState(false);
+  const canRead = useOrdinaryPermission()('cache_keepalive:read');
+  const numbers = useNumbers();
   const [sessionsOpen, setSessionsOpen] = useState(false);
   const enabled = principal.cache_keepalive?.enabled ?? false;
   const summaryQ = useCacheKeepaliveSummary(
@@ -118,234 +21,123 @@ export function CacheKeepaliveCard({ principal }: { principal: Principal }) {
     enabled && !sessionsOpen,
   );
   const summary = summaryQ.data;
-  const effectiveCostSaved = summary?.cost_saved ?? null;
-
-  const applyEnabled = (
-    nextEnabled: boolean,
-    base: Pick<Principal, 'revision' | 'cache_keepalive'>,
-    offerUndo: boolean,
-  ) => {
-    updateSettings.mutate(
-      {
-        id: principal.id,
-        expected_revision: base.revision,
-        cache_keepalive: {
-          ...(base.cache_keepalive ?? {
-            refresh_lead_time_5m_secs: 10,
-            refresh_lead_time_1h_secs: 300,
-            max_refreshes_per_session: 4,
-            max_total_duration_secs: 14400,
-            snapshot_max_bytes: 8_388_608,
-            min_cache_tokens: 10_000,
-            classifier: {
-              extra_wait_for_user_tools: [],
-              treat_end_turn_as_ambiguous: false,
-              openai_responses_enabled: false,
-            },
-          }),
-          enabled: nextEnabled,
-        },
-      },
-      {
-        onSuccess: (updated) => {
-          const message = nextEnabled
-            ? 'Cache keepalive enabled'
-            : 'Cache keepalive disabled';
-          if (!offerUndo) {
-            toast.success(message);
-            return;
-          }
-          // Undo re-applies the previous value against the revision this
-          // write produced, so it is rejected if someone else wrote since.
-          undoToast({
-            message,
-            onUndo: () => applyEnabled(!nextEnabled, updated, false),
-          });
-        },
-        onError: (error) => {
-          if (error instanceof ApiError && error.status === 412) {
-            toast.error(
-              'Principal was modified by another user. Please refresh and try again.',
-            );
-          } else {
-            toast.error(
-              error instanceof Error
-                ? error.message
-                : 'Failed to update settings',
-            );
-          }
-        },
-      },
-    );
-  };
-
-  const handleToggle = () => {
-    if (toggleLocked) return;
-    applyEnabled(!enabled, principal, true);
-  };
-
-  const headerTitle = (
-    <span className="inline-flex flex-wrap items-center gap-2">
-      <span className="inline-flex items-center gap-1.5">
-        <span>Cache keepalive</span>
-        <CacheKeepaliveHelpHover />
-      </span>
-      {!enabled ? <StatusBadge tone="neutral" label="Off" /> : null}
-    </span>
-  );
-
-  const headerActions = (
-    <div className="flex flex-wrap items-center gap-2">
-      <Button
-        variant={!enabled ? 'ghost' : 'secondary'}
-        iconLeft={<History />}
-        size="sm"
-        disabled={!canRead}
-        onClick={() => setSessionsOpen(true)}
-      >
-        Sessions
-      </Button>
-      <Button
-        variant={!enabled ? 'ghost' : 'secondary'}
-        iconLeft={<SlidersHorizontal />}
-        size="sm"
-        disabled={!canEdit}
-        onClick={() => setSettingsOpen(true)}
-      >
-        Settings
-      </Button>
-      <ToggleSwitch
-        variant="compact"
-        role="switch"
-        aria-label="Toggle cache keepalive"
-        aria-busy={togglePending || undefined}
-        checked={enabled}
-        data-testid="cache-keepalive-switch"
-        disabled={toggleLocked}
-        onChange={handleToggle}
-        className="ml-1 flex-row-reverse"
-      />
-    </div>
-  );
-
-  const formatMoney = (val: number) => {
-    if (val < 0) return `−$${Math.abs(val).toFixed(2)}`;
-    return `$${val.toFixed(2)}`;
-  };
 
   return (
     <>
       <DetailSection
         span="full"
         data-testid="cache-keepalive-card"
-        title={headerTitle}
-        action={headerActions}
-      >
-        {!enabled ? null : isPermissionDenied(summaryQ.error) ? (
-          <PermissionState headingLevel={3} />
-        ) : summaryQ.isError && !summary ? (
-          <div
-            className="flex items-center justify-between gap-3 rounded-sm bg-danger/8 px-3 py-2 text-body"
-            role="alert"
-          >
-            <span className="text-danger-text">
-              Unable to load cache keepalive summary.
-            </span>
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={() => summaryQ.refetch()}
-            >
-              Retry summary
+        title="Cache keepalive"
+        titleAddon={
+          <HelpIcon
+            label="Cache keepalive help"
+            text="Renews idle prompt caches before they expire, so the next message reads from cache instead of paying to write it again. OpenAI Responses keepalive is for GPT-5.6 and later: 30-minute caches may be renewed, 12-hour retention is only recorded."
+          />
+        }
+        action={
+          canRead ? (
+            <Button onClick={() => setSessionsOpen(true)}>
+              {enabled ? 'View sessions' : 'View past sessions'}
             </Button>
+          ) : undefined
+        }
+      >
+        {!enabled ? (
+          <p className="max-w-[65ch] text-body text-text-muted">
+            Off. When it is on, idle prompt caches are renewed before they
+            expire. Turn it on under Policy.
+          </p>
+        ) : isPermissionDenied(summaryQ.error) || !canRead ? (
+          <PermissionState headingLevel={4} />
+        ) : summaryQ.isLoading ? (
+          <div aria-busy="true" className="flex flex-col gap-2 py-1">
+            <span className="sr-only" role="status">
+              Loading cache keepalive
+            </span>
+            <Skeleton className="h-7 w-56" />
+            <Skeleton className="h-4 w-80 max-w-full" />
           </div>
-        ) : (
-          <>
-            {summaryQ.isError && summary ? (
-              <div
-                className="mb-3 flex items-center justify-between gap-3 rounded-sm bg-danger/8 px-3 py-2 text-caption"
-                role="alert"
-              >
-                <span className="text-danger-text">
-                  Refresh failed. Showing the last successful summary.
-                </span>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => summaryQ.refetch()}
-                >
-                  Retry
+        ) : !summary ? (
+          summaryQ.isError ? (
+            <Notice
+              tone="danger"
+              title="The keepalive summary could not be loaded"
+              action={
+                <Button onClick={() => summaryQ.refetch()}>
+                  Retry summary
                 </Button>
-              </div>
+              }
+            >
+              Renewals keep running; only this summary is missing.
+            </Notice>
+          ) : (
+            <p className="text-body text-text-muted">
+              No sessions recorded in 24h.
+            </p>
+          )
+        ) : (
+          <div className="flex flex-col gap-5">
+            {summaryQ.isError ? (
+              <Notice
+                tone="danger"
+                variant="banner"
+                title="Refresh failed."
+                action={
+                  <Button onClick={() => summaryQ.refetch()}>Retry</Button>
+                }
+              >
+                Showing the last successful summary.
+              </Notice>
             ) : null}
-            <div className="grid grid-cols-2 gap-y-5 md:grid-cols-4 *:border-l *:border-subtle *:px-4 *:odd:border-l-0 *:odd:pl-0 *:even:pr-0 md:*:px-5 md:*:first:pl-0 md:*:last:pr-0 md:*:nth-3:border-l md:*:nth-3:pl-5">
-              <MetricTile
-                label="Renewing now"
-                helpText="Current scheduled or mid-renewal sessions."
-                isLoading={summaryQ.isLoading}
-                value={
-                  summaryQ.isLoading
-                    ? undefined
-                    : summary
-                      ? summary.renewing_now.toLocaleString('en-US')
-                      : '—'
-                }
-                subtext={null}
-              />
-              <MetricTile
-                label="Sessions (last 5m)"
-                isLoading={summaryQ.isLoading}
-                value={
-                  summaryQ.isLoading
-                    ? undefined
-                    : summary
-                      ? summary.sessions_last_5m.toLocaleString('en-US')
-                      : '—'
-                }
-                subtext={null}
-              />
-              <MetricTile
-                label="Successful renewals · 24h"
-                helpText="Renewals that hit the prompt cache."
-                isLoading={summaryQ.isLoading}
-                value={
-                  summaryQ.isLoading
-                    ? undefined
-                    : summary
-                      ? summary.retained_successful_hits.toLocaleString('en-US')
-                      : '—'
-                }
-                subtext={null}
-              />
-              <MetricTile
-                label="Cost saved · 24h"
-                helpText="Net savings after renewal spend."
-                isLoading={summaryQ.isLoading}
-                value={
-                  summaryQ.isLoading
-                    ? undefined
-                    : effectiveCostSaved === null || !summary
-                      ? '—'
-                      : formatMoney(effectiveCostSaved)
-                }
-                subtext={
-                  summary?.evidence_status === 'unknown'
-                    ? 'follow-up unknown'
-                    : summary?.evidence_status === 'pending'
-                      ? 'follow-up pending'
-                      : null
-                }
-              />
+            <div>
+              <p
+                className="text-text"
+                data-testid="cache-keepalive-metric-value"
+              >
+                <span className="text-figure tabular-nums">
+                  {savedHeadline(summary.cost_saved, numbers)}
+                </span>{' '}
+                <span className="text-body text-text-muted">in 24h</span>
+              </p>
+              <p className="mt-1 max-w-[70ch] text-body text-text-muted tabular-nums">
+                {savedDetail(summary, numbers)}
+              </p>
             </div>
-          </>
+            <dl className="grid grid-cols-1 gap-x-8 gap-y-2 tabular-nums @md:grid-cols-3">
+              {(
+                [
+                  [
+                    'Being kept warm now',
+                    summary.renewing_now,
+                    'Sessions with a renewal scheduled or running.',
+                  ],
+                  ['Active in the last 5 min', summary.sessions_last_5m, null],
+                  [
+                    'Cache renewals, 24h',
+                    summary.retained_successful_hits,
+                    'Renewals that found the prompt still in cache.',
+                  ],
+                ] as const
+              ).map(([label, value, help]) => (
+                <div
+                  key={label}
+                  className="flex items-baseline justify-between gap-3 border-t border-subtle pt-2 @md:flex-col @md:justify-start @md:gap-0.5"
+                >
+                  <dt className="flex items-center gap-1.5 text-body-sm text-text-muted">
+                    {label}
+                    {help ? (
+                      <HelpIcon label={`${label}: help`} text={help} />
+                    ) : null}
+                  </dt>
+                  <dd className="text-body font-medium text-text">
+                    {numbers.exact(value)}
+                  </dd>
+                </div>
+              ))}
+            </dl>
+          </div>
         )}
       </DetailSection>
-
-      <CacheKeepaliveSettingsDrawer
-        open={canEdit && settingsOpen}
-        onOpenChange={setSettingsOpen}
-        principal={principal}
-      />
       <CacheKeepaliveSessionsDrawer
         open={canRead && sessionsOpen}
         onOpenChange={setSessionsOpen}

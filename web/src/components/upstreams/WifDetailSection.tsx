@@ -1,5 +1,6 @@
+import { Button as SdkButton } from '@ui-sdk/react/button';
 import { Input } from '@ui-sdk/react/input';
-import { Check, Copy, KeyRound, RefreshCw, ShieldCheck } from 'lucide-react';
+import { Check, Copy } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import {
@@ -17,34 +18,66 @@ import {
   useWifRecheck,
 } from '../../lib/queries';
 import { useCopyButton } from '../../lib/useCopyButton';
-import {
-  DetailFact,
-  DetailFacts,
-  DetailRow,
-  DetailRows,
-  DetailSection,
-} from '../ui/DetailPane';
+import { CopyField } from '../kit/CopyField';
+import { DirtyGuardDialog, useDirtyGuard } from '../kit/DirtyGuard';
+import { ValueRow } from '../kit/ValueRow';
+import { DetailSection } from '../ui/DetailPane';
 import { HelpIcon } from '../ui/HelpIcon';
-import { Badge, Button, INPUT_SM_CLASS, StatusBadge } from '../ui/primitives';
+import {
+  Button,
+  cx,
+  Field,
+  IconButton,
+  INPUT_CLASS,
+  Notice,
+} from '../ui/primitives';
 import { shortWorkspaceId } from './connect/apiKeyCopy';
+import { ANCHOR_CLASS } from './connect/parts';
 import { EndpointRow } from './EndpointRow';
 import { isStaleRevision, STALE_EDITOR_MESSAGE } from './staleRevision';
-import { WIF_AUTH_BLOCKED_LABEL } from './upstreamHealth';
 
-function CopyIdButton({ value, label }: { value: string; label: string }) {
+/** A named object with its machine ID one click from the clipboard. */
+function IdRow({
+  label,
+  copyLabel,
+  name,
+  id,
+}: {
+  label: string;
+  copyLabel: string;
+  name: string | null | undefined;
+  id: string;
+}) {
   const { copied, copy } = useCopyButton();
+  const Icon = copied ? Check : Copy;
   return (
-    <Button
-      size="sm"
-      variant="ghost"
-      aria-label={`Copy ${label}`}
-      iconLeft={
-        copied ? <Check className="text-traffic-success-text" /> : <Copy />
+    <ValueRow
+      label={label}
+      editLabel={label}
+      value={
+        name ?? (
+          <span className="font-mono text-[0.8125rem] font-normal">
+            {shortWorkspaceId(id)}
+          </span>
+        )
       }
-      onClick={() => void copy(value)}
-    >
-      {copied ? 'Copied' : 'Copy'}
-    </Button>
+      note={
+        <span className="inline-flex items-center gap-1">
+          {name ? (
+            <span className="font-mono text-caption">
+              {shortWorkspaceId(id)}
+            </span>
+          ) : null}
+          <IconButton
+            label={`Copy ${copyLabel}`}
+            className="-my-3 lg:-my-1.5 lg:h-7 lg:w-7"
+            onClick={() => void copy(id)}
+          >
+            <Icon aria-hidden="true" strokeWidth={1.75} />
+          </IconButton>
+        </span>
+      }
+    />
   );
 }
 
@@ -56,25 +89,31 @@ function legacySubjectSummary(wif: WifConfig): {
   if (!src) return null;
   switch (src.kind) {
     case 'file':
-      return { id: 'legacy-file', detail: `Projected file · ${src.path}` };
+      return { id: 'legacy-file', detail: `token file ${src.path}` };
     case 'k8s_token_request':
       return {
         id: 'legacy-k8s',
-        detail: `K8s TokenRequest · ${src.namespace}/${src.service_account}`,
+        detail: `Kubernetes service account ${src.namespace}/${src.service_account}`,
       };
     case 'gcp_metadata':
       return {
         id: 'legacy-gcp',
-        detail: `GCP Metadata · ${src.service_account ?? 'default'}`,
+        detail: `Google metadata server, ${src.service_account ?? 'default'}`,
       };
     case 'aws_sts':
-      return { id: 'legacy-aws', detail: `AWS STS · ${src.region ?? 'auto'}` };
+      return {
+        id: 'legacy-aws',
+        detail: `AWS, region ${src.region ?? 'auto'}`,
+      };
     case 'azure_imds':
-      return { id: 'legacy-azure', detail: `Azure IMDS · ${src.resource}` };
+      return {
+        id: 'legacy-azure',
+        detail: `Azure managed identity, ${src.resource}`,
+      };
     case 'spiffe_socket':
       return {
         id: 'legacy-spiffe',
-        detail: `SPIFFE UDS · ${src.spiffe_id ?? 'default SVID'}`,
+        detail: `SPIFFE, ${src.spiffe_id ?? 'default SVID'}`,
       };
   }
 }
@@ -94,7 +133,7 @@ function exchangeSummary(wif: WifConfig): {
         { label: 'Service account ID', value: ex.service_account_id },
       ];
       return {
-        method: 'Anthropic JWT-bearer',
+        method: 'Anthropic federation',
         audience:
           override ?? ex.expected_audience ?? 'https://api.anthropic.com',
         ids,
@@ -124,18 +163,18 @@ function exchangeSummary(wif: WifConfig): {
         });
       }
       return {
-        method: 'Google Cloud STS',
+        method: 'Google Cloud token exchange (STS)',
         audience:
           override ??
           ex.expected_audience ??
-          'Auto (Workload Identity Provider)',
+          'Automatic, from the workload identity provider',
         ids,
       };
     }
     case 'google_direct_metadata':
       return {
-        method: 'GCP metadata access token',
-        audience: 'Not used (direct access token)',
+        method: 'Google metadata token, used directly',
+        audience: 'Not used with a direct token',
         ids: ex.service_account
           ? [{ label: 'Service account', value: ex.service_account }]
           : [],
@@ -246,7 +285,7 @@ export function WifDetailSection({
         spec_revision: upstream.spec_revision,
         body,
       });
-      toast.success('OpenAI reporting scope saved');
+      toast.success('Reporting scope saved');
       setScopeEditing(false);
     } catch (err) {
       setScopeError(
@@ -254,7 +293,7 @@ export function WifDetailSection({
           ? STALE_EDITOR_MESSAGE
           : err instanceof Error
             ? err.message
-            : 'Could not save OpenAI reporting scope.',
+            : 'Could not save the reporting scope.',
       );
     }
   };
@@ -272,7 +311,7 @@ export function WifDetailSection({
         result === 'ok'
           ? {
               tone: 'ok',
-              text: 'WIF exchange verified. This check does not confirm billing recovery.',
+              text: 'The exchange works. This check does not test billing.',
             }
           : { tone: 'error', text: wifRecheckFailureMessage(result) },
       );
@@ -284,7 +323,7 @@ export function WifDetailSection({
           ? wifRecheckFailureMessage('superseded')
           : err instanceof Error
             ? err.message
-            : 'WIF verification failed.',
+            : 'The check failed.',
       });
     } finally {
       checkController.current = null;
@@ -302,333 +341,261 @@ export function WifDetailSection({
   const workspaceIdValue =
     principal?.workspace?.id ?? configuredAnthropicWorkspace;
 
+  const identityMissing = Boolean(wif?.identity_id) && !matchedIdentity;
+  const scopeDirty =
+    scopeEditing &&
+    (orgDraft.trim() !== (effectiveOpenaiOrg ?? '') ||
+      projDraft.trim() !== (effectiveOpenaiProject ?? ''));
+  const guard = useDirtyGuard({
+    dirty: scopeDirty,
+    onDiscard: () => setScopeEditing(false),
+    searchKeys: ['selectedId', 'view'],
+  });
+  const status = missingCred
+    ? { className: 'text-warn-text', label: 'Not set up' }
+    : authBlocked
+      ? { className: 'text-danger-text', label: 'Needs new settings' }
+      : applyError
+        ? { className: 'text-danger-text', label: 'Last check failed' }
+        : isVerified
+          ? { className: undefined, label: 'Verified' }
+          : { className: 'text-warn-text', label: 'Not verified yet' };
+
   return (
     <DetailSection
-      span="full"
-      title="Workload identity (WIF)"
+      title="Connection"
       titleAddon={
+        <HelpIcon
+          label="Workload identity"
+          text="cc-lb proves who it is with an identity of the server it runs on and gets a short-lived token from the provider. No secret is stored."
+        />
+      }
+      action={
         <>
-          <HelpIcon
-            tone="help"
-            label="Two-stage Workload Identity Federation"
-            text="Binds a deployment-level workload identity (configured in cc-lb.toml or Helm) to this provider exchange. Short-lived tokens are minted dynamically with the audience this upstream needs."
-          />
-          {missingCred || applyError ? (
-            <span role="status">
-              <StatusBadge
-                tone={missingCred ? 'warn' : 'danger'}
-                label={
-                  missingCred
-                    ? 'Missing'
-                    : authBlocked
-                      ? WIF_AUTH_BLOCKED_LABEL
-                      : 'Apply failed'
-                }
-              />
-            </span>
+          {canSwitchToStoredSecret && onSwitchToStoredSecret ? (
+            <Button variant="ghost" onClick={onSwitchToStoredSecret}>
+              {upstream.kind === 'vertex_credential'
+                ? 'Switch to a Google credential'
+                : 'Switch to an API key'}
+            </Button>
+          ) : null}
+          {showRecheck ? (
+            <Button
+              loading={recheck.isPending}
+              onClick={() => void handleRecheck()}
+            >
+              {recheck.isPending ? 'Checking…' : 'Re-check'}
+            </Button>
+          ) : null}
+          {canEdit ? (
+            <Button onClick={onEditWif}>Edit workload identity</Button>
           ) : null}
         </>
       }
-      action={
-        canEdit ||
-        showRecheck ||
-        (canSwitchToStoredSecret && onSwitchToStoredSecret) ? (
-          <div className="flex flex-wrap items-center gap-2">
-            {showRecheck ? (
-              <Button
-                size="sm"
-                variant="ghost"
-                iconLeft={<RefreshCw />}
-                loading={recheck.isPending}
-                onClick={() => void handleRecheck()}
-              >
-                {recheck.isPending ? 'Checking…' : 'Re-check'}
-              </Button>
-            ) : null}
-            {canEdit ? (
-              <Button size="sm" iconLeft={<ShieldCheck />} onClick={onEditWif}>
-                Edit WIF
-              </Button>
-            ) : null}
-            {canSwitchToStoredSecret && onSwitchToStoredSecret ? (
-              <Button
-                size="sm"
-                variant="ghost"
-                iconLeft={<KeyRound />}
-                onClick={onSwitchToStoredSecret}
-              >
-                {upstream.kind === 'vertex_credential'
-                  ? 'Switch to Google credential'
-                  : 'Switch to API key'}
-              </Button>
-            ) : null}
-          </div>
-        ) : undefined
-      }
     >
-      {authBlocked ? (
-        <p className="mb-3 text-body-sm text-text-muted">
-          The provider rejected the token exchange configuration. Review the
-          federation settings, then re-check before routing can resume.
-        </p>
-      ) : applyError ? (
-        <p className="mb-3 text-body-sm break-words text-danger-text">
-          {applyError}
-        </p>
-      ) : null}
-      {!upstream.enabled ? (
-        <p className="mb-3 text-body-sm text-text-muted">
-          This upstream is disabled and does not receive traffic.
-        </p>
-      ) : null}
       {checkMessage ? (
-        <p
+        <Notice
+          tone={checkMessage.tone === 'error' ? 'danger' : 'success'}
           role={checkMessage.tone === 'error' ? 'alert' : 'status'}
-          className={
-            checkMessage.tone === 'error'
-              ? 'mb-3 text-body-sm break-words text-danger-text'
-              : 'mb-3 text-body-sm text-text-muted'
-          }
         >
           {checkMessage.text}
-        </p>
+        </Notice>
       ) : null}
-
-      <DetailFacts className="grid-cols-1 @sm:grid-cols-2">
-        <DetailFact label="Identity">
-          {wif?.identity_id ? (
-            <span className="break-words">
-              <span className="font-mono text-data">{wif.identity_id}</span>
-              {matchedIdentity ? (
-                <span className="text-text-muted">
-                  {' '}
-                  · {matchedIdentity.label}
-                </span>
-              ) : (
-                <span className="text-warn-text"> (missing from server)</span>
-              )}
+      {upstream.enabled ? null : (
+        <p className="text-body text-text-muted">
+          This upstream is turned off and takes no requests.
+        </p>
+      )}
+      <div>
+        <ValueRow
+          label="Workload identity"
+          editLabel="Workload identity"
+          value={
+            <span role="status" className={status.className}>
+              {status.label}
             </span>
-          ) : legacyStage1 ? (
-            <span>{legacyStage1.detail}</span>
-          ) : (
-            '—'
-          )}
-        </DetailFact>
-        <DetailFact label="Exchange">
-          {exchange ? exchange.method : '—'}
-        </DetailFact>
+          }
+          note={
+            authBlocked
+              ? 'The provider refused the exchange. Edit the settings, then re-check.'
+              : applyError
+                ? applyError
+                : !isVerified && !missingCred
+                  ? canRecheck
+                    ? 'Re-check to verify it.'
+                    : 'Someone with re-check access can verify it.'
+                  : undefined
+          }
+        />
+        <ValueRow
+          label="Identity"
+          editLabel="Identity"
+          value={
+            wif?.identity_id ? (
+              <span className="font-mono text-[0.8125rem] font-normal">
+                {wif.identity_id}
+              </span>
+            ) : legacyStage1 ? (
+              legacyStage1.detail
+            ) : (
+              'Not set'
+            )
+          }
+          note={
+            matchedIdentity ? (
+              matchedIdentity.label
+            ) : identityMissing && catalogQ?.data ? (
+              <span className="text-warn-text">missing from the server</span>
+            ) : undefined
+          }
+        />
         {principal?.organization ? (
-          <DetailFact label="Organization">
-            <span className="break-words">{principal.organization.name}</span>
-          </DetailFact>
+          <ValueRow
+            label="Organization"
+            editLabel="Organization"
+            value={principal.organization.name}
+          />
         ) : null}
         {principal?.service_account ? (
-          <DetailFact label="Service account">
-            <span className="break-words">
-              {principal.service_account.name}
-              {principal.service_account.organization_role
-                ? ` · ${principal.service_account.organization_role}`
-                : null}
-            </span>
-          </DetailFact>
+          <ValueRow
+            label="Service account"
+            editLabel="Service account"
+            value={principal.service_account.name}
+            note={
+              principal.service_account.organization_role
+                ? `role ${principal.service_account.organization_role}`
+                : undefined
+            }
+          />
         ) : null}
         {upstream.kind === 'vertex_credential' && upstream.vertex ? (
           <>
-            <DetailFact label="GCP project">
-              <span className="font-mono text-data">
-                {upstream.vertex.project_id ?? '—'}
-              </span>
-            </DetailFact>
-            <DetailFact label="Location">
-              <span className="font-mono text-data">
-                {upstream.vertex.location ?? '—'}
-              </span>
-            </DetailFact>
+            <ValueRow
+              label="Google Cloud project"
+              editLabel="Google Cloud project"
+              value={upstream.vertex.project_id ?? 'Not set'}
+            />
+            <ValueRow
+              label="Location"
+              editLabel="Location"
+              value={upstream.vertex.location ?? 'global'}
+            />
           </>
         ) : null}
-        {applyError && !authBlocked ? (
-          <DetailFact label="Last error">
-            <span className="text-danger-text break-words">{applyError}</span>
-          </DetailFact>
-        ) : null}
-      </DetailFacts>
-
-      {!isVerified && !missingCred ? (
-        <p className="mt-2 text-caption text-text-faint">
-          Not yet verified — run Re-check to verify credentials
-          {upstream.kind === 'anthropic_api_key'
-            ? ' and inspect granted scopes'
-            : ''}
-          .
-        </p>
-      ) : null}
-
-      <DetailRows className="mt-3">
-        {principal ? (
-          <DetailRow
-            label="Granted scope"
-            action={
-              onLinkUsageReports ? (
-                <Button size="sm" variant="ghost" onClick={onLinkUsageReports}>
-                  Finish report setup
-                </Button>
-              ) : undefined
-            }
-          >
-            <span className="flex flex-wrap items-center gap-1">
-              {principal.scopes.length
-                ? principal.scopes.map((scope) => (
-                    <Badge key={scope} tone="mono">
-                      {scope}
-                    </Badge>
-                  ))
-                : 'None'}
-            </span>
-          </DetailRow>
-        ) : null}
-
         {workspaceIdValue ? (
-          <DetailRow
+          <IdRow
             label="Workspace"
-            action={
-              <CopyIdButton value={workspaceIdValue} label="Workspace ID" />
-            }
-          >
-            <span className="inline-flex flex-wrap items-center gap-1.5">
-              {principal?.workspace?.name ? (
-                <span>{principal.workspace.name}</span>
-              ) : null}
-              <span
-                className="font-mono text-data text-text-muted"
-                title={workspaceIdValue}
-              >
-                {shortWorkspaceId(workspaceIdValue)}
-              </span>
-            </span>
-          </DetailRow>
+            copyLabel="Workspace ID"
+            name={principal?.workspace?.name}
+            id={workspaceIdValue}
+          />
         ) : null}
-
-        {exchange?.ids.map((item) => (
-          <DetailRow
-            key={item.label}
-            label={item.label}
-            action={<CopyIdButton value={item.value} label={item.label} />}
-          >
-            <span className="font-mono text-data break-all">{item.value}</span>
-          </DetailRow>
-        ))}
-
-        {quotaProject &&
-        (upstream.kind !== 'vertex_credential' ||
-          quotaProject !== upstream.vertex?.project_id) ? (
-          <DetailRow
-            label="Quota project"
-            action={<CopyIdButton value={quotaProject} label="Quota project" />}
-          >
-            <span className="font-mono text-data break-all">
-              {quotaProject}
-            </span>
-          </DetailRow>
-        ) : null}
-
-        {exchange ? (
-          <DetailRow label="Token audience">
-            <span className="font-mono text-data break-all">
-              {exchange.audience}
-            </span>
-          </DetailRow>
-        ) : null}
-
-        {upstream.kind === 'openai_api_key' ? (
-          scopeEditing && canEditScope ? (
-            <DetailRow label="OpenAI reporting scope">
-              <div className="flex w-full flex-col gap-2">
-                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                  <Input
-                    aria-label="OpenAI organization ID"
-                    className={INPUT_SM_CLASS}
-                    placeholder="org-..."
-                    spellCheck={false}
-                    value={orgDraft}
-                    disabled={updateUpstream.isPending}
-                    onChange={(e) => setOrgDraft(e.target.value)}
-                  />
-                  <Input
-                    aria-label="OpenAI project ID"
-                    className={INPUT_SM_CLASS}
-                    placeholder="proj_..."
-                    spellCheck={false}
-                    value={projDraft}
-                    disabled={updateUpstream.isPending}
-                    onChange={(e) => setProjDraft(e.target.value)}
-                  />
-                </div>
-                {scopeError ? (
-                  <p role="alert" className="text-caption text-danger-text">
-                    {scopeError}
-                  </p>
-                ) : null}
-                <div className="flex items-center gap-2">
-                  <Button
-                    size="sm"
-                    variant="primary"
-                    loading={updateUpstream.isPending}
-                    data-testid="wif-openai-scope-save"
-                    onClick={() => void saveScope()}
-                  >
-                    Save
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    disabled={updateUpstream.isPending}
-                    onClick={() => setScopeEditing(false)}
-                  >
-                    Cancel
-                  </Button>
-                </div>
-              </div>
-            </DetailRow>
-          ) : (
-            <DetailRow
-              label="OpenAI reporting scope"
-              action={
-                <div className="flex items-center gap-1.5">
-                  {onOpenOpenaiReporting ? (
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      onClick={onOpenOpenaiReporting}
-                    >
-                      Admin key
-                    </Button>
-                  ) : null}
-                  {canEditScope ? (
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      data-testid="wif-openai-scope-edit"
-                      onClick={openScopeEditor}
-                    >
-                      {effectiveOpenaiOrg || effectiveOpenaiProject
-                        ? 'Edit'
-                        : 'Set'}
-                    </Button>
-                  ) : null}
-                </div>
-              }
-            >
-              {effectiveOpenaiOrg || effectiveOpenaiProject ? (
-                <span className="font-mono text-data break-all">
-                  {[effectiveOpenaiOrg, effectiveOpenaiProject]
-                    .filter(Boolean)
-                    .join(' · ')}
+        {principal ? (
+          <ValueRow
+            label="Granted scopes"
+            editLabel="Granted scopes"
+            value={
+              principal.scopes.length ? (
+                <span className="font-mono text-[0.8125rem] font-normal">
+                  {principal.scopes.join(', ')}
                 </span>
               ) : (
-                <span className="text-text-faint">Not set</span>
-              )}
-            </DetailRow>
-          )
+                'None'
+              )
+            }
+            note={
+              onLinkUsageReports ? (
+                <SdkButton
+                  type="button"
+                  className={cx(ANCHOR_CLASS, 'rounded-xs max-lg:min-h-11')}
+                  onClick={onLinkUsageReports}
+                >
+                  Finish report setup
+                </SdkButton>
+              ) : undefined
+            }
+          />
+        ) : null}
+        {upstream.kind === 'openai_api_key' ? (
+          <ValueRow
+            label="Usage reports cover"
+            editLabel="Edit OpenAI reporting scope"
+            data-testid="wif-openai-scope"
+            onEdit={canEditScope ? openScopeEditor : undefined}
+            value={
+              effectiveOpenaiOrg || effectiveOpenaiProject ? (
+                <span className="font-mono text-[0.8125rem] font-normal">
+                  {[effectiveOpenaiOrg, effectiveOpenaiProject]
+                    .filter(Boolean)
+                    .join(', ')}
+                </span>
+              ) : (
+                'Not set'
+              )
+            }
+            note={
+              scopeEditing ? undefined : onOpenOpenaiReporting ? (
+                <SdkButton
+                  type="button"
+                  className={cx(ANCHOR_CLASS, 'rounded-xs max-lg:min-h-11')}
+                  onClick={onOpenOpenaiReporting}
+                >
+                  Set the reporting key
+                </SdkButton>
+              ) : undefined
+            }
+            editor={
+              scopeEditing && canEditScope ? (
+                <div className="flex max-w-lg flex-col gap-3">
+                  <Field label="OpenAI organization ID">
+                    <Input
+                      className={INPUT_CLASS}
+                      placeholder="org-..."
+                      spellCheck={false}
+                      value={orgDraft}
+                      disabled={updateUpstream.isPending}
+                      onChange={(e) => setOrgDraft(e.target.value)}
+                    />
+                  </Field>
+                  <Field
+                    label="OpenAI project ID"
+                    hint="Leave empty to cover the whole organization."
+                  >
+                    <Input
+                      className={INPUT_CLASS}
+                      placeholder="proj_..."
+                      spellCheck={false}
+                      value={projDraft}
+                      disabled={updateUpstream.isPending}
+                      onChange={(e) => setProjDraft(e.target.value)}
+                    />
+                  </Field>
+                  {scopeError ? (
+                    <p role="alert" className="text-body-sm text-danger-text">
+                      {scopeError}
+                    </p>
+                  ) : null}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      variant="primary"
+                      loading={updateUpstream.isPending}
+                      disabled={!scopeDirty}
+                      data-testid="wif-openai-scope-save"
+                      onClick={() => void saveScope()}
+                    >
+                      Save scope
+                    </Button>
+                    <Button
+                      disabled={updateUpstream.isPending}
+                      onClick={() => setScopeEditing(false)}
+                    >
+                      Cancel
+                    </Button>
+                  </div>
+                </div>
+              ) : undefined
+            }
+          />
         ) : null}
         <EndpointRow
           upstream={upstream}
@@ -636,7 +603,35 @@ export function WifDetailSection({
           editing={endpointEditing}
           onEditingChange={onEndpointEditingChange}
         />
-      </DetailRows>
+        {exchange ? (
+          <ValueRow
+            label="Token exchange"
+            editLabel="Token exchange"
+            value={exchange.method}
+            details={
+              <div className="flex flex-col gap-3 pt-1">
+                {exchange.ids.map((item) => (
+                  <CopyField
+                    key={item.label}
+                    label={item.label}
+                    value={item.value}
+                  />
+                ))}
+                {quotaProject &&
+                (upstream.kind !== 'vertex_credential' ||
+                  quotaProject !== upstream.vertex?.project_id) ? (
+                  <CopyField label="Quota project" value={quotaProject} />
+                ) : null}
+                <CopyField label="Token audience" value={exchange.audience} />
+              </div>
+            }
+          />
+        ) : null}
+      </div>
+      <DirtyGuardDialog
+        guard={guard}
+        subject={`the reporting scope of ${upstream.name}`}
+      />
     </DetailSection>
   );
 }

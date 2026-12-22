@@ -1,0 +1,52 @@
+import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { ApiError, apiErrorDetail, patchJson } from '../../../lib/api';
+import {
+  PRINCIPAL_WRITE_MUTATION_KEY,
+  type Principal,
+  qk,
+} from '../../../lib/queries';
+import { isEditConflict } from '../draft';
+
+export function useSetAllowedUpstreams() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationKey: PRINCIPAL_WRITE_MUTATION_KEY,
+    mutationFn: ({
+      id,
+      upstreams,
+      expected_revision,
+    }: {
+      id: string;
+      upstreams: string[];
+      expected_revision: number;
+    }) =>
+      patchJson<Principal, { allowed_upstreams: string[] }>(
+        `/admin/v1/principals/${id}`,
+        { allowed_upstreams: upstreams },
+        { ifMatch: expected_revision },
+      ),
+    onSuccess: () => client.invalidateQueries({ queryKey: qk.principals }),
+    meta: { inlineError: true },
+  });
+}
+
+/** One sentence for the form that failed to save. */
+export function saveErrorText(error: unknown): string {
+  if (isEditConflict(error)) {
+    return 'This principal changed while you were editing. The latest version is loaded now. Check your change and try again.';
+  }
+  if (error instanceof ApiError) {
+    return apiErrorDetail(error) ?? error.message;
+  }
+  return error instanceof Error ? error.message : 'The change was not saved.';
+}
+
+/** After a rejected revision, reads the principal again so a retry can work. */
+export function useRefreshOnConflict() {
+  const client = useQueryClient();
+  return (error: unknown) => {
+    if (isEditConflict(error)) {
+      void client.invalidateQueries({ queryKey: qk.principals });
+    }
+  };
+}

@@ -193,7 +193,9 @@ export function DetailHeader({
               {title}
             </h2>
           </div>
-          {kind ? <span className="text-body text-text-faint">{kind}</span> : null}
+          {kind ? (
+            <span className="text-body text-text-faint">{kind}</span>
+          ) : null}
           {badge}
           {status}
         </div>

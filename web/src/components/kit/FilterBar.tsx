@@ -38,6 +38,8 @@ export interface FilterField {
    * field first. With `free`, it also validates typed text.
    */
   parse?: (text: string) => FilterOption | null;
+  /** What applies without a value, when that is not "Any": a default. */
+  anyLabel?: string;
   /** Keep several values of this field; one value replaces the last by default. */
   multiple?: boolean;
 }
@@ -201,7 +203,7 @@ function InlineFilterBar({
   const loaded = useFieldOptions(field, query);
 
   const suggestions = useMemo<Suggestion[]>(() => {
-    const valueOf = (
+    const readValue = (
       owner: FilterField,
       option: FilterOption,
       typed = false,
@@ -218,8 +220,8 @@ function InlineFilterBar({
         (option) => option.value === typed?.value,
       );
       return [
-        ...(typed && !exact ? [valueOf(field, typed, true)] : []),
-        ...loaded.options.map((option) => valueOf(field, option)),
+        ...(typed && !exact ? [readValue(field, typed, true)] : []),
+        ...loaded.options.map((option) => readValue(field, option)),
       ];
     }
     if (query === '') {
@@ -234,13 +236,13 @@ function InlineFilterBar({
       // Pasted IDs first, then named values, then fields, then free text.
       ...fields.flatMap((entry) => {
         const parsed = entry.parse?.(query);
-        return parsed ? [valueOf(entry, parsed, true)] : [];
+        return parsed ? [readValue(entry, parsed, true)] : [];
       }),
       ...fields.flatMap((entry) =>
         (entry.options ?? [])
           .filter((option) => matches(option, query))
           .slice(0, MAX_VALUES_PER_FIELD)
-          .map((option) => valueOf(entry, option)),
+          .map((option) => readValue(entry, option)),
       ),
       ...fields
         .filter((entry) => entry.label.toLowerCase().includes(lower))
@@ -251,7 +253,7 @@ function InlineFilterBar({
         })),
       ...fields
         .filter((entry) => entry.free && !entry.parse)
-        .map((entry) => valueOf(entry, { value: query, label: query }, true)),
+        .map((entry) => readValue(entry, { value: query, label: query }, true)),
     ];
   }, [field, fields, loaded.options, query]);
 
@@ -359,7 +361,6 @@ function InlineFilterBar({
         setActive(0);
       }}
     >
-      {/* biome-ignore lint/a11y/noStaticElementInteractions: a press on the frame focuses the input inside it. */}
       <div
         className="flex min-h-11 flex-wrap items-center gap-1.5 rounded-md border border-subtle-strong px-2 py-1 focus-within:border-accent focus-within:outline-2 focus-within:outline-accent focus-within:outline-offset-1 lg:min-h-9"
         onMouseDown={(event) => {
@@ -481,8 +482,6 @@ function InlineFilterBar({
                       entry.value === suggestion.option.value,
                   );
                 return (
-                  // biome-ignore lint/a11y/useFocusableInteractive: focus stays in the combobox input.
-                  // biome-ignore lint/a11y/useKeyWithClickEvents: the combobox input handles Enter.
                   <div
                     key={suggestion.key}
                     id={optionId(index)}
@@ -654,7 +653,7 @@ function SheetFieldValues({
               className="flex min-h-12 w-full items-center border-b border-subtle text-left text-body text-accent-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2"
               onClick={onClear}
             >
-              {`Any ${field.label.toLowerCase()}`}
+              {field.anyLabel ?? `Any ${field.label.toLowerCase()}`}
             </button>
           </li>
         ) : null}
@@ -810,7 +809,7 @@ function FilterSheet({
                       >
                         {applied.length > 0
                           ? applied.map((other) => other.label).join(', ')
-                          : 'Any'}
+                          : (entry.anyLabel ?? 'Any')}
                       </span>
                       <ChevronRight
                         aria-hidden="true"

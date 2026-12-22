@@ -23,7 +23,6 @@ import {
 import {
   CircleAlert,
   KeyRound,
-  LayoutDashboard,
   type LucideIcon,
   Monitor,
   Moon,
@@ -174,14 +173,10 @@ function useSettingsItems(searching: boolean): PaletteItem[] {
     return leaves
       .filter((leaf) => leaf.active)
       .map((leaf) => {
-        const title = leaf.schema.title;
         const section = sectionLabels.get(leaf.sectionId);
         return {
           value: `setting:${leaf.pathString}`,
-          label:
-            typeof title === 'string' && title
-              ? title
-              : model.configKeyLabel(String(leaf.path.at(-1) ?? '')),
+          label: model.configSettingName(leaf.pathString),
           description: section ? `Setting, ${section}` : 'Setting',
           synonyms: ['settings', leaf.pathString, section ?? ''],
           icon: glyph(Settings),
@@ -404,7 +399,8 @@ function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
     ...THEMES.map(({ theme: id, label, Icon }) => ({
       value: `theme:${id}`,
       label,
-      description: id === theme ? 'In use now' : 'Change how this browser looks',
+      description:
+        id === theme ? 'In use now' : 'Change how this browser looks',
       synonyms: ['dark light mode appearance display colour color'],
       icon: glyph(Icon),
       run: () => setTheme(id),

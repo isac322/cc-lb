@@ -138,7 +138,8 @@ function coverageNote(current: PoolHistoryCurrent | null | undefined) {
   const notes: string[] = [];
   const { contributing_upstreams: counted, eligible_upstreams: eligible } =
     current;
-  if (counted < eligible) notes.push(`${counted} of ${eligible} upstreams read`);
+  if (counted < eligible)
+    notes.push(`${counted} of ${eligible} upstreams read`);
   if (current.stale_upstreams > 0) {
     notes.push(
       `${current.stale_upstreams} ${current.stale_upstreams === 1 ? 'reading is' : 'readings are'} old`,
@@ -180,15 +181,18 @@ function useProviderPool(
     const series: HistorySeries[] = [];
     const current: PoolLimit[] = [];
     for (const window of windows) {
-      const live = data?.windows.find((entry) => entry.window === window)
-        ?.current;
+      const live = data?.windows.find(
+        (entry) => entry.window === window,
+      )?.current;
       const name = limitName(provider, window).full;
       current.push({
         window,
         name,
         usedPct: live?.utilization_percent ?? null,
         pacePct:
-          live?.pool_pace_fraction == null ? null : live.pool_pace_fraction * 100,
+          live?.pool_pace_fraction == null
+            ? null
+            : live.pool_pace_fraction * 100,
         nextResetAt: live?.next_reset_unix_secs ?? null,
       });
       const points = buildPoolQuotaChartData(data?.windows, {
@@ -199,7 +203,13 @@ function useProviderPool(
       if (!hasReading(points)) continue;
       const note = coverageNote(live);
       // Accounts reset at different times and the API keeps no pool resets.
-      series.push({ window, name, points, resets: [], ...(note ? { note } : {}) });
+      series.push({
+        window,
+        name,
+        points,
+        resets: [],
+        ...(note ? { note } : {}),
+      });
     }
     const limiting = current.reduce<PoolLimit | null>(
       (worst, limit) =>
@@ -253,7 +263,11 @@ export function usePoolHistory(
       pooled.add(provider);
     }
   }
-  const anthropic = useProviderPool('anthropic', range, pooled.has('anthropic'));
+  const anthropic = useProviderPool(
+    'anthropic',
+    range,
+    pooled.has('anthropic'),
+  );
   const openai = useProviderPool('openai', range, pooled.has('openai'));
   const gemini = useProviderPool('gemini', range, pooled.has('gemini'));
   const xai = useProviderPool('xai', range, pooled.has('xai'));

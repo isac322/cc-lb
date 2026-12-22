@@ -3464,3 +3464,828 @@ export function buildConfigEditorModel(
     },
   };
 }
+
+// ─── Settings page wording ──────────────────────────────────────────────────
+
+export interface ConfigSettingText {
+  /** What the setting does, in plain words. The config key stays in details. */
+  name: string;
+  /** Replaces the schema or guidance sentence where that one says too little. */
+  help?: string;
+  /** The key says "disabled": the switch shows and stores the opposite. */
+  inverted?: true;
+  /** Replaces a risk text that is worded for the raw key. */
+  risk?: string;
+  /** Words for enum values. */
+  options?: Readonly<Record<string, string>>;
+}
+
+const COMPAT_OPTIONS = {
+  coerce: 'Change to a supported value',
+  reject: 'Reject the request',
+  drop: 'Ignore the option',
+  emulate: 'Emulate it',
+  drop_echo: 'Remove, repeat in the response',
+  drop_tool: 'Remove the tool',
+  passthrough: 'Forward unchanged',
+  disabled: 'Off',
+  enabled: 'On',
+} as const;
+
+const compat = (name: string, help: string): ConfigSettingText => ({
+  name,
+  help,
+  options: COMPAT_OPTIONS,
+});
+
+const described = (name: string, help: string): ConfigSettingText => ({
+  name,
+  help,
+});
+
+/** First match wins; the order of the table is the order of the rows. */
+const CONFIG_SETTING_TEXT: readonly (readonly [
+  ConfigPathMatcher,
+  ConfigSettingText,
+])[] = [
+  [
+    'listener.public_proxy_url',
+    {
+      name: 'Public proxy URL',
+      help: 'The address clients use to reach the proxy. Connect and Federation put it in the setup they write.',
+    },
+  ],
+  [
+    'listener.proxy_addr',
+    {
+      name: 'Proxy address',
+      help: 'Where the proxy listens for client requests.',
+    },
+  ],
+  [
+    'listener.admin_addr',
+    {
+      name: 'Admin address',
+      help: 'Where this console and its API listen.',
+    },
+  ],
+  [
+    'listener.metrics_addr',
+    { name: 'Metrics address', help: 'Where Prometheus reads metrics.' },
+  ],
+  [
+    'listener.tls',
+    {
+      name: 'Serve over TLS',
+      help: 'The proxy answers HTTPS itself. Leave it off when a load balancer in front handles HTTPS.',
+    },
+  ],
+  ['listener.tls.cert_path', { name: 'Certificate file' }],
+  ['listener.tls.key_path', { name: 'Private key file' }],
+  [
+    'listener.tls.handshake_timeout_secs',
+    {
+      name: 'TLS handshake timeout',
+      help: 'How long a client may take to finish the TLS handshake.',
+    },
+  ],
+  ['listener.tls.reload_on_sighup', { name: 'Reload certificate on SIGHUP' }],
+  ['openai_public_api.realtime_origin', { name: 'OpenAI Realtime address' }],
+  [
+    'body.messages_cap_bytes',
+    {
+      name: 'Largest message request',
+      help: 'Bigger requests are refused before they reach an upstream.',
+    },
+  ],
+  [
+    'body.files_cap_bytes',
+    {
+      name: 'Largest file upload',
+      help: 'Total size of the files one request may carry.',
+    },
+  ],
+  [
+    'body.max_buffered_response_bytes',
+    {
+      name: 'Largest buffered response',
+      help: 'The most of one response cc-lb holds in memory when it has to read the whole response first.',
+    },
+  ],
+  [
+    'timeouts.upstream_connect_secs',
+    {
+      name: 'Upstream connect timeout',
+      help: 'How long cc-lb waits for a connection to a provider.',
+    },
+  ],
+  ['timeouts.upstream_total_secs', { name: 'Upstream total timeout' }],
+  ['timeouts.drain_secs', { name: 'Wait for requests at shutdown' }],
+
+  [
+    'storage.kind',
+    {
+      name: 'Database',
+      help: 'SQLite is one file on this host. PostgreSQL is needed to run more than one instance.',
+      options: { sqlite: 'SQLite', postgres: 'PostgreSQL' },
+    },
+  ],
+  ['storage.path', { name: 'Database file' }],
+  ['storage.url', { name: 'Database URL' }],
+  ['storage.pool.max_connections', { name: 'Most open connections' }],
+  ['storage.pool.min_connections', { name: 'Connections kept open' }],
+  ['storage.pool.acquire_timeout_secs', { name: 'Wait for a connection' }],
+  ['storage.pool.idle_timeout_secs', { name: 'Close idle connections after' }],
+  ['storage.pool.max_lifetime_secs', { name: 'Replace connections after' }],
+  ['storage.pool.statement_timeout_secs', { name: 'Query timeout' }],
+  ['storage.pool.sslmode', { name: 'Database TLS mode' }],
+  [
+    'storage.pool.pgbouncer_transaction_pooling',
+    { name: 'Connects through PgBouncer' },
+  ],
+  ['storage.pool.listener_url', { name: 'Direct database URL' }],
+  [
+    'storage.pool.statement_cache_capacity',
+    { name: 'Prepared statements per connection' },
+  ],
+  [
+    'storage.pool.test_before_acquire',
+    { name: 'Check connections before use' },
+  ],
+  ['aead.key_env', { name: 'Encryption key variable' }],
+  ['request_event_retention_days', { name: 'Keep request history for' }],
+  [
+    'event_bus.storage_tail_poll_interval_ms',
+    { name: 'Check for missed events every' },
+  ],
+  ['event_bus.broadcast_capacity', { name: 'Events buffered per listener' }],
+  ['event_bus.pg_notify_channel', { name: 'PostgreSQL channel for events' }],
+
+  [
+    'scheduler.recurring_jobs.oauth_usage_poll',
+    { name: 'Read subscription limits' },
+  ],
+  [
+    'scheduler.recurring_jobs.api_key_usage_poll',
+    {
+      name: 'Read API key usage',
+      help: 'Asks providers for the reported usage and cost of API key upstreams.',
+    },
+  ],
+  [
+    'scheduler.recurring_jobs.oauth_refresh_watchdog',
+    { name: 'Refresh expiring sign-ins' },
+  ],
+  ['scheduler.recurring_jobs.warmup_watchdog', { name: 'Check warm-ups' }],
+  [
+    'scheduler.recurring_jobs.pool_quota_snapshot',
+    { name: 'Record pool history' },
+  ],
+  ['scheduler.recurring_jobs.usage_rollup', { name: 'Summarize usage' }],
+  [
+    'scheduler.recurring_jobs.price_catalog_refresh',
+    { name: 'Update model prices' },
+  ],
+  [
+    'scheduler.recurring_jobs.anthropic_compat_refresh',
+    { name: 'Update Claude client versions' },
+  ],
+  [
+    'scheduler.recurring_jobs.usage_prune',
+    { name: 'Delete old request history' },
+  ],
+  [
+    'scheduler.recurring_jobs.prompt_cache_purge',
+    { name: 'Delete expired cache records' },
+  ],
+  [
+    'scheduler.recurring_jobs.upstream_affinity_purge',
+    { name: 'Forget expired upstream choices' },
+  ],
+  [
+    'scheduler.recurring_jobs.apalis_housekeeping',
+    { name: 'Clean up finished jobs' },
+  ],
+  ['warmup.openai_model', { name: 'OpenAI warm-up model' }],
+  ['warmup.gemini_model', { name: 'Gemini CLI warm-up model' }],
+  [
+    'warmup.gemini_antigravity_model',
+    { name: 'Antigravity warm-up model, Gemini' },
+  ],
+  [
+    'warmup.gemini_third_party_model',
+    { name: 'Antigravity warm-up model, Claude and GPT' },
+  ],
+  ['scheduler.entity_concurrency', { name: 'Upstream jobs at the same time' }],
+  [
+    'scheduler.singleton_concurrency',
+    { name: 'Maintenance jobs at the same time' },
+  ],
+  [
+    'scheduler.keepalive_concurrency',
+    {
+      name: 'Keepalives at the same time',
+      help: 'How many prompt cache keepalives may run at once.',
+    },
+  ],
+  ['scheduler.keepalive_dispatch_timeout_secs', { name: 'Keepalive timeout' }],
+  ['scheduler.dlq_retention_days', { name: 'Keep failed jobs for' }],
+  [
+    'scheduler.separate_pool.max_connections',
+    { name: 'Most open connections' },
+  ],
+  [
+    'scheduler.separate_pool.min_connections',
+    { name: 'Connections kept open' },
+  ],
+  [
+    'scheduler.separate_pool.acquire_timeout_secs',
+    { name: 'Wait for a connection' },
+  ],
+  [
+    'scheduler.separate_pool.idle_timeout_secs',
+    { name: 'Close idle connections after' },
+  ],
+  ['scheduler.separate_pool.statement_timeout_secs', { name: 'Query timeout' }],
+  ['scheduler.separate_pool.sslmode', { name: 'Database TLS mode' }],
+
+  [
+    'upstream_affinity.ttl_days',
+    {
+      name: 'Remember the upstream for',
+      help: 'A conversation returns to the upstream it started on for this long, so its prompt cache stays useful.',
+    },
+  ],
+  [
+    'upstream_affinity.unavailable_openai_reasoning_owner',
+    {
+      name: 'When that OpenAI upstream is off',
+      help: 'Encrypted reasoning only opens on the upstream that wrote it. This decides what happens to a conversation when that upstream cannot serve.',
+      options: {
+        fail_closed: 'Refuse the request',
+        strip_and_failover: 'Drop the reasoning and use another upstream',
+      },
+    },
+  ],
+  [
+    'upstream_affinity.unknown_openai_reasoning',
+    {
+      name: 'When the OpenAI upstream is unknown',
+      help: 'What happens to encrypted reasoning when cc-lb has no record of the upstream that wrote it.',
+      options: {
+        fail_closed: 'Refuse the request',
+        hybrid: 'Try to continue',
+      },
+    },
+  ],
+  [
+    'prompt_cache_shadow.grace_margin_secs',
+    {
+      name: 'Treat prompt cache as expired early by',
+      help: 'Counts a cached prompt as gone this long before the provider would drop it. 0 uses the provider’s full time.',
+    },
+  ],
+  [
+    'circuit_breaker.failures_to_open',
+    {
+      name: 'Failures before pausing an upstream',
+      help: 'About this many failures in a row stop new requests to an overloaded or unreachable upstream.',
+    },
+  ],
+  [
+    'circuit_breaker.half_open_after_secs',
+    {
+      name: 'Try a paused upstream after',
+      help: 'The first pause before one test request goes through. Each failed test doubles the pause, up to 16 times this value.',
+    },
+  ],
+  [
+    'circuit_breaker.window_secs',
+    {
+      name: 'Failure window (no longer used)',
+      help: 'Kept so older config files still load. Changing it has no effect.',
+    },
+  ],
+  [
+    'bulkhead.semaphore_per_upstream',
+    {
+      name: 'Requests per upstream at the same time',
+      help: 'The most HTTP requests in progress on one upstream. WebSocket connections are counted separately with the same number.',
+    },
+  ],
+  [
+    'bulkhead.max_conns_per_upstream',
+    {
+      name: 'Idle connections kept per upstream',
+      help: 'Connections held open for reuse. More of them start requests faster and use more memory.',
+    },
+  ],
+  [
+    'limit_reservation_ttl.ttl_secs',
+    {
+      name: 'Hold a cap reservation for',
+      help: 'A running request reserves part of its principal’s cap. The reservation is given back after this time if the request never reports its use.',
+    },
+  ],
+  [
+    'limit_reservation_ttl.tick_secs',
+    {
+      name: 'Release expired reservations every',
+      help: 'How often cc-lb looks for reservations to give back.',
+    },
+  ],
+
+  [
+    'admin.auth.providers',
+    {
+      name: 'Admin sign-in providers',
+      help: 'How administrators sign in to this console. They are tried in this order. Tokens are read from environment variables and never shown.',
+    },
+  ],
+  [
+    'admin.auth.providers.*.kind',
+    {
+      name: 'Type',
+      options: {
+        static_token: 'Shared token',
+        cloudflare_access: 'Cloudflare Access',
+      },
+    },
+  ],
+  [
+    'admin.auth.providers.*.id',
+    { name: 'Name', help: 'Unique name used in logs and session records.' },
+  ],
+  ['admin.auth.providers.*.token_env', { name: 'Token variable' }],
+  ['admin.auth.providers.*.team_domain', { name: 'Team domain' }],
+  ['admin.auth.providers.*.audiences', { name: 'Audience tags' }],
+  ['admin.auth.providers.*.header', { name: 'Token header' }],
+  [
+    'proxy_keys.disabled',
+    {
+      name: 'Accept proxy keys',
+      help: 'When off, no proxy key can sign in and none can be issued. Existing keys are kept and work again when you turn this back on.',
+      inverted: true,
+      risk: 'Turning this off stops every client that signs in with a proxy key.',
+    },
+  ],
+  [
+    'federation.enabled',
+    {
+      name: 'Federation',
+      help: 'Lets people and workloads sign in with your identity provider instead of a proxy key.',
+    },
+  ],
+  [
+    'federation.token_issuer',
+    {
+      name: 'Issuer name in cc-lb tokens',
+      help: 'The issuer written into the short-lived tokens cc-lb gives out after a federated sign-in.',
+    },
+  ],
+  [
+    'federation.allow_loopback_jwks_http',
+    {
+      name: 'Allow plain HTTP keys from this host',
+      help: 'Accepts identity provider addresses over HTTP on this machine. For local testing only.',
+    },
+  ],
+  [
+    'federation.issuers',
+    {
+      name: 'Identity providers in the file',
+      help: 'Added to the ones on the Federation page when cc-lb starts.',
+    },
+  ],
+  [
+    'federation.rules',
+    {
+      name: 'Federation rules in the file',
+      help: 'Added to the ones on the Federation page when cc-lb starts.',
+    },
+  ],
+  ['federation.issuers.**', { name: 'Identity providers in the file' }],
+  ['federation.rules.**', { name: 'Federation rules in the file' }],
+  [
+    'oauth.anthropic',
+    {
+      name: 'Own Anthropic sign-in client',
+      help: 'When off, cc-lb uses its built-in client to connect Claude subscriptions.',
+    },
+  ],
+  ['oauth.anthropic.client_id', { name: 'Anthropic client ID' }],
+  ['oauth.anthropic.auth_url', { name: 'Anthropic sign-in URL' }],
+  ['oauth.anthropic.token_url', { name: 'Anthropic token URL' }],
+  ['oauth.anthropic.redirect_uri', { name: 'Anthropic redirect URL' }],
+  ['oauth.anthropic.scopes', { name: 'Anthropic scopes' }],
+  [
+    'oauth.openai',
+    {
+      name: 'Own OpenAI sign-in client',
+      help: 'When off, cc-lb uses its built-in client to connect ChatGPT subscriptions.',
+    },
+  ],
+  [
+    'oauth.openai.client_id',
+    described('OpenAI client ID', 'The OAuth client registered with OpenAI.'),
+  ],
+  [
+    'oauth.openai.authorize_url',
+    described('OpenAI sign-in URL', 'Where the browser is sent to sign in.'),
+  ],
+  [
+    'oauth.openai.token_url',
+    described(
+      'OpenAI token URL',
+      'Where codes are exchanged and tokens refreshed.',
+    ),
+  ],
+  [
+    'oauth.openai.browser_redirect_uri',
+    described(
+      'OpenAI browser redirect URL',
+      'Where OpenAI returns the browser after sign-in.',
+    ),
+  ],
+  [
+    'oauth.openai.device_usercode_url',
+    described('OpenAI device code URL', 'Where cc-lb requests a device code.'),
+  ],
+  [
+    'oauth.openai.device_verification_url',
+    described(
+      'OpenAI device sign-in page',
+      'The page where the device code is entered.',
+    ),
+  ],
+  [
+    'oauth.openai.device_token_url',
+    described(
+      'OpenAI device token URL',
+      'Where cc-lb checks if the device code was approved.',
+    ),
+  ],
+  [
+    'oauth.openai.device_redirect_uri',
+    described(
+      'OpenAI device redirect URL',
+      'The redirect URL sent with a device sign-in.',
+    ),
+  ],
+  [
+    'oauth.gemini',
+    {
+      name: 'Own Gemini CLI addresses',
+      help: 'When off, cc-lb uses the addresses built in for Gemini CLI sign-ins.',
+    },
+  ],
+  [
+    'oauth.gemini.code_assist_url',
+    described(
+      'Gemini Code Assist URL',
+      'The Google service that serves Gemini CLI accounts.',
+    ),
+  ],
+  [
+    'oauth.gemini.userinfo_url',
+    described(
+      'Gemini account info URL',
+      'Where cc-lb reads the account email.',
+    ),
+  ],
+  [
+    'oauth.antigravity',
+    {
+      name: 'Own Antigravity sign-in client',
+      help: 'When off, cc-lb uses its built-in client to connect Antigravity accounts.',
+    },
+  ],
+  [
+    'oauth.antigravity.client_id',
+    described(
+      'Antigravity client ID',
+      'The OAuth client registered with Google.',
+    ),
+  ],
+  [
+    'oauth.antigravity.client_secret',
+    described(
+      'Antigravity client secret',
+      'The secret of that OAuth client. A stored secret is never shown.',
+    ),
+  ],
+  [
+    'oauth.antigravity.authorize_url',
+    described(
+      'Antigravity sign-in URL',
+      'Where the browser is sent to sign in.',
+    ),
+  ],
+  [
+    'oauth.antigravity.token_url',
+    described(
+      'Antigravity token URL',
+      'Where codes are exchanged and tokens refreshed.',
+    ),
+  ],
+  [
+    'oauth.antigravity.redirect_uri',
+    described(
+      'Antigravity redirect URL',
+      'Where Google returns the browser after sign-in.',
+    ),
+  ],
+  [
+    'oauth.antigravity.scopes',
+    described('Antigravity scopes', 'The access requested at sign-in.'),
+  ],
+  [
+    'oauth.antigravity.code_assist_url',
+    described(
+      'Antigravity Code Assist URL',
+      'The Google service that serves Antigravity accounts.',
+    ),
+  ],
+  [
+    'oauth.antigravity.userinfo_url',
+    described(
+      'Antigravity account info URL',
+      'Where cc-lb reads the account email.',
+    ),
+  ],
+  [
+    'oauth.antigravity.user_agent',
+    described(
+      'Antigravity user agent',
+      'The client name sent with Antigravity requests.',
+    ),
+  ],
+  [
+    'openai_oauth_compat.store_true',
+    compat(
+      'Requests to store responses',
+      'Requests that ask OpenAI to store a response.',
+    ),
+  ],
+  [
+    'openai_oauth_compat.sampling',
+    compat('Sampling controls', 'Temperature and top-p.'),
+  ],
+  [
+    'openai_oauth_compat.logprobs',
+    compat(
+      'Log probabilities',
+      'Log-probability fields in Responses requests.',
+    ),
+  ],
+  [
+    'openai_oauth_compat.truncation_auto',
+    compat(
+      'Automatic truncation',
+      'truncation: auto when the context is too large.',
+    ),
+  ],
+  [
+    'openai_oauth_compat.prompt_cache_in_memory',
+    compat(
+      'In-memory prompt cache retention',
+      'Requests that ask for in-memory prompt caching.',
+    ),
+  ],
+  [
+    'openai_oauth_compat.prompt_cache_breakpoint',
+    compat(
+      'Prompt cache breakpoints',
+      'Plain breakpoint markers on default prompt cache requests. Markers in requests with explicit, TTL or unknown cache options are always kept.',
+    ),
+  ],
+  [
+    'openai_oauth_compat.prompt_cache_options',
+    compat(
+      'Implicit prompt cache options',
+      'prompt_cache_options that are empty or only set mode: implicit. Explicit, TTL or unknown options are always kept.',
+    ),
+  ],
+  [
+    'openai_oauth_compat.system_message_type',
+    compat(
+      'System message type',
+      'type: message on system input items. Role, content and order are always kept.',
+    ),
+  ],
+  [
+    'openai_oauth_compat.service_tier',
+    compat('Service tier', 'Requests for the auto and flex service tiers.'),
+  ],
+  [
+    'openai_oauth_compat.web_search_preview',
+    compat(
+      'Web search preview tool',
+      'The preview web search tool in Responses requests.',
+    ),
+  ],
+  [
+    'openai_oauth_compat.metadata',
+    compat('Request metadata', 'Metadata, user and safety identifier fields.'),
+  ],
+  [
+    'openai_oauth_compat.max_tool_calls',
+    compat('Maximum tool calls', 'The max_tool_calls request limit.'),
+  ],
+  [
+    'openai_oauth_compat.background',
+    compat(
+      'Background responses',
+      'Background responses when no API key upstream can take them.',
+    ),
+  ],
+  [
+    'openai_oauth_compat.hosted_tools',
+    compat('Hosted tools', 'File search and code interpreter tools.'),
+  ],
+  [
+    'openai_oauth_compat.compact',
+    compat('Compact responses', 'The Responses compact endpoint.'),
+  ],
+  [
+    'openai_oauth_compat.chat_n',
+    compat(
+      'Multiple chat choices',
+      'Chat Completions requests with n greater than one.',
+    ),
+  ],
+  [
+    'openai_oauth_compat.chat_stop',
+    compat(
+      'Chat stop sequences',
+      'Stop sequences in Chat Completions requests.',
+    ),
+  ],
+  [
+    'openai_oauth_compat.chat_seed_penalties',
+    compat(
+      'Chat seed and penalties',
+      'Seed, frequency penalty and presence penalty.',
+    ),
+  ],
+  [
+    'openai_oauth_compat.transcription',
+    compat(
+      'Audio transcription',
+      'Audio transcription through the subscription dictation endpoint. The provider keeps submitted audio for 30 days.',
+    ),
+  ],
+  ['upstream_wif.**', { name: 'Workload identity' }],
+
+  ['price_catalog.url', { name: 'Price list URL' }],
+  ['price_catalog.cache_path', { name: 'Price list file' }],
+  [
+    'subscription_quota.routing_max_staleness_secs',
+    {
+      name: 'Trust a limit reading for',
+      help: 'Older readings no longer influence which upstream is chosen.',
+    },
+  ],
+  [
+    'subscription_quota.writer_flush_ms',
+    { name: 'Write readings at least every' },
+  ],
+  [
+    'subscription_quota.writer_batch_max_records',
+    { name: 'Readings per write' },
+  ],
+  [
+    'subscription_quota.writer_channel_capacity',
+    { name: 'Readings waiting to be written' },
+  ],
+
+  [
+    'observability.tracing_level',
+    {
+      name: 'Log level',
+      help: 'The least severe messages to log: error, warn, info, debug or trace.',
+    },
+  ],
+  ['observability.log_redaction', { name: 'Hide secrets in logs' }],
+  ['observability.user_prompt_redaction', { name: 'Hide prompts in logs' }],
+  [
+    'observability.request_diagnostics_log',
+    {
+      name: 'Log request diagnostics',
+      help: 'Writes one JSON line per request to standard output, with cache breakpoints, the routing trace, iterations and internal errors.',
+    },
+  ],
+  ['observability.otlp_endpoint', { name: 'OpenTelemetry address' }],
+  ['runtime.data_dir', { name: 'Data directory' }],
+  [
+    'runtime.wasmtime.execution_timeout_ms',
+    {
+      name: 'Plugin timeout',
+      help: 'The longest one plugin call may run. 1 second when not set.',
+    },
+  ],
+  [
+    'runtime.wasmtime.shape_origin_policy',
+    {
+      name: 'Where plugins may send requests',
+      help: 'Whether a plugin that changes requests may point them at another host.',
+      options: {
+        selected_upstream_origin: 'Only the chosen upstream',
+        unrestricted: 'Any address',
+      },
+    },
+  ],
+  ['runtime.wasmtime.cookie_redaction', { name: 'Hide cookies from plugins' }],
+  [
+    'runtime.wasmtime.allocation_strategy',
+    {
+      name: 'Plugin memory',
+      help: 'Whether memory for plugins is reserved ahead of time.',
+      options: {
+        ondemand: 'Reserve when needed',
+        pooling: 'Reserve at startup',
+      },
+    },
+  ],
+  ['runtime.wasmtime.memory_max_pages', { name: 'Memory pages per plugin' }],
+  [
+    'runtime.wasmtime.memory_reservation_bytes',
+    { name: 'Address space per plugin memory' },
+  ],
+  [
+    'runtime.wasmtime.memory_guard_bytes',
+    { name: 'Guard space per plugin memory' },
+  ],
+  [
+    'runtime.wasmtime.pool_total_core_instances',
+    { name: 'Plugin instances kept ready' },
+  ],
+  [
+    'runtime.wasmtime.pool_total_memories',
+    { name: 'Plugin memories kept ready' },
+  ],
+  [
+    'runtime.wasmtime.wire_bounds.output_body_bytes',
+    { name: 'Largest body from a plugin' },
+  ],
+  [
+    'runtime.wasmtime.wire_bounds.max_headers',
+    { name: 'Headers per plugin message' },
+  ],
+  [
+    'runtime.wasmtime.wire_bounds.max_header_value_bytes',
+    { name: 'Largest header value' },
+  ],
+  [
+    'runtime.wasmtime.wire_bounds.reason_bytes',
+    { name: 'Longest plugin error message' },
+  ],
+];
+
+const CONFIG_JOB_FIELD_NAMES: Readonly<Record<string, string>> = {
+  enabled: 'on or off',
+  interval_secs: 'how often',
+  jitter_secs: 'random delay',
+};
+
+const settingTextCache = new Map<
+  string,
+  { order: number; text: ConfigSettingText | null }
+>();
+
+/** The wording of a config path and its place in the page's row order. */
+export function configSettingText(path: string): {
+  order: number;
+  text: ConfigSettingText | null;
+} {
+  const cached = settingTextCache.get(path);
+  if (cached) return cached;
+  const segments = parseConfigPath(path);
+  const order = CONFIG_SETTING_TEXT.findIndex(([pattern]) =>
+    matchPathSegments(pattern.split('.'), segments),
+  );
+  const entry = CONFIG_SETTING_TEXT[order];
+  const result = entry
+    ? { order, text: entry[1] }
+    : { order: CONFIG_SETTING_TEXT.length, text: null };
+  settingTextCache.set(path, result);
+  return result;
+}
+
+/** Plain name of a setting, unique enough to stand alone in search results. */
+export function configSettingName(path: string): string {
+  const [, jobPath, jobField] =
+    /^(scheduler\.recurring_jobs\.[^.]+)(?:\.(\w+))?$/.exec(path) ?? [];
+  if (jobPath) {
+    const name =
+      configSettingText(jobPath).text?.name ??
+      configKeyLabel(jobPath.split('.').at(-1) ?? jobPath);
+    return jobField
+      ? `${name}, ${CONFIG_JOB_FIELD_NAMES[jobField] ?? configKeyLabel(jobField).toLowerCase()}`
+      : name;
+  }
+  return (
+    configSettingText(path).text?.name ??
+    configKeyLabel(path.split('.').at(-1) ?? path)
+  );
+}

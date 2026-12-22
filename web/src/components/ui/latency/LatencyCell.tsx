@@ -2,10 +2,10 @@ import { type ReactNode, useId } from 'react';
 import {
   fmtBytes,
   fmtMs,
-  fmtMsCompact,
   fmtSetupMs,
   resolveRequestProtocol,
 } from '../../../lib/format';
+import { useNumbers } from '../../../lib/numbers';
 import type { RequestEventWithPhase } from '../../../lib/RequestEventTypes';
 import { MetricCell } from '../MetricCell';
 import { cx } from '../primitives';
@@ -149,7 +149,8 @@ export function LatencyCell({
     hasRequestBodyBreakdown,
     hasResponseBodyBreakdown,
   } = attribution;
-  const { value, unit } = fmtMsCompact(e._phase === 'final' ? duration : 0);
+  const numbers = useNumbers();
+  const took = numbers.latency(e._phase === 'final' ? duration : null);
   const setup_overhead_ms = deriveSetupOverhead(e);
   const hasSetupBreakdown = hasSetupTimingBreakdown(e);
   const internalPreItems: SectionItem[] = hasSetupBreakdown
@@ -218,7 +219,7 @@ export function LatencyCell({
       ? [`Ingress body ${fmtBytes(e.request_body_bytes)}`]
       : []),
   ];
-  const triggerLabel = `Latency ${value} ${unit}, show breakdown`;
+  const triggerLabel = `Took ${took}, show breakdown`;
 
   const proxySections = (
     <div className="flex flex-col">
@@ -352,7 +353,11 @@ export function LatencyCell({
       />
 
       <Section
-        title={LATENCY_RESPONSIBILITY_META.unattributed.label}
+        title={
+          attribution.responsibilities.find(
+            (group) => group.key === 'unattributed',
+          )?.label ?? LATENCY_RESPONSIBILITY_META.unattributed.label
+        }
         color={LATENCY_RESPONSIBILITY_META.unattributed.color}
         description={unattributedDescription}
         duration={duration}
@@ -459,15 +464,7 @@ export function LatencyCell({
           {triggerStages.join(', ')}
         </span>
       ) : null}
-      {/* One right-aligned figure in tables; the card layout's `text-left`
-          on the cell pulls it (and the bar) to the row's left column. The
-          unit must not sit in a fixed-width left-aligned slot: a short unit
-          ('s') then leaves a visible gap between the figure and the bar's
-          right edge. */}
-      <span className="text-text">
-        {value}
-        <span className="text-text-muted">{unit ? ` ${unit}` : ''}</span>
-      </span>
+      {took}
     </MetricCell>
   );
 }

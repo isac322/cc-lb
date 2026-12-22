@@ -28,8 +28,7 @@ export function useRowNavigation({
     const rows = Array.from(
       ref.current?.querySelectorAll<HTMLElement>('[data-nav-row]') ?? [],
     );
-    const stop =
-      rows.find((row) => row.dataset.navRow === current) ?? rows[0];
+    const stop = rows.find((row) => row.dataset.navRow === current) ?? rows[0];
     for (const row of rows) {
       row.tabIndex = row === stop ? 0 : -1;
       for (const control of row.querySelectorAll<HTMLElement>(CONTROL)) {

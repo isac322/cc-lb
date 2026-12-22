@@ -1,29 +1,44 @@
 import { Button as SdkButton } from '@ui-sdk/react/button';
 import { Input } from '@ui-sdk/react/input';
 import { X } from 'lucide-react';
-import { useEffect, useId, useRef, useState } from 'react';
+import {
+  type KeyboardEvent,
+  type PointerEvent,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+} from 'react';
 import { toast } from 'sonner';
-import { ApiError } from '../../../lib/api';
 import {
   type Principal,
   usePrincipals,
   usePrincipalWritePending,
   useUpdatePrincipalCacheKeepalive,
 } from '../../../lib/queries';
-import { HelpIcon } from '../../ui/HelpIcon';
+import { DirtyGuardDialog, useDirtyGuard } from '../../kit/DirtyGuard';
+import { InspectorGroup } from '../../kit/Inspector';
+import { Button, Drawer, Section, ToggleSwitch } from '../../ui/primitives';
 import {
-  Button,
-  cx,
-  Drawer,
-  Field,
-  INPUT_CLASS,
-  ToggleSwitch,
-} from '../../ui/primitives';
-
-// INPUT_CLASS carries no disabled affordance of its own; a control locked by an
-// in-flight write must read as unavailable, not merely inert.
-const PENDING_INPUT_CLASS =
-  'disabled:cursor-not-allowed disabled:border-subtle disabled:text-text-faint';
+  ConflictNotice,
+  changedKeys,
+  DraftFooter,
+  isEditConflict,
+  mergeDraft,
+  SaveFailure,
+} from '../draft';
+import {
+  DURATION_UNITS,
+  inUnits,
+  SIZE_UNITS,
+  UnitNumberField,
+} from '../UnitNumberField';
+import {
+  configOf,
+  draftOf,
+  type KeepaliveDraft,
+  type NUMBER_KEYS,
+} from './settingsDraft';
 
 interface Props {
   open: boolean;
@@ -31,542 +46,390 @@ interface Props {
   principal: Principal;
 }
 
-interface CacheKeepaliveDraftSnapshot {
-  enabled: boolean;
-  lead5m: number | null;
-  lead1h: number | null;
-  maxRenewals: number | null;
-  maxDuration: number | null;
-  snapshotBytes: number | null;
-  extraTools: string[];
-  treatAmbiguous: boolean;
-  openaiResponsesEnabled: boolean;
-}
+const CLASH = 'Also changed somewhere else. Your value is kept.';
 
-function getDraftSnapshot(principal: Principal): CacheKeepaliveDraftSnapshot {
-  const config = principal.cache_keepalive;
-  return {
-    enabled: config?.enabled ?? false,
-    lead5m: config?.refresh_lead_time_5m_secs ?? 10,
-    lead1h: config?.refresh_lead_time_1h_secs ?? 300,
-    maxRenewals: config?.max_refreshes_per_session ?? 4,
-    maxDuration: config?.max_total_duration_secs ?? 14400,
-    snapshotBytes: config?.snapshot_max_bytes ?? 8_388_608,
-    extraTools: [...(config?.classifier?.extra_wait_for_user_tools ?? [])],
-    treatAmbiguous: config?.classifier?.treat_end_turn_as_ambiguous ?? false,
-    openaiResponsesEnabled:
-      config?.classifier?.openai_responses_enabled ?? false,
-  };
-}
 export function CacheKeepaliveSettingsDrawer({
   open,
   onOpenChange,
   principal,
 }: Props) {
-  const updateMutation = useUpdatePrincipalCacheKeepalive();
-  const principalsQuery = usePrincipals(false);
-  const principalWritePending = usePrincipalWritePending(principal.id) > 0;
-  const saving = updateMutation.isPending;
+  const update = useUpdatePrincipalCacheKeepalive();
+  const principals = usePrincipals(false);
+  const saving = update.isPending;
+  const busy = usePrincipalWritePending(principal.id) > 0 || saving;
+  const formRef = useRef<HTMLFieldSetElement>(null);
+  // The record this draft started from; a refetch must not replace it.
+  const [base, setBase] = useState(principal);
+  const [draft, setDraft] = useState<KeepaliveDraft>(() => draftOf(principal));
+  const [clashes, setClashes] = useState<readonly (keyof KeepaliveDraft)[]>([]);
   const [conflict, setConflict] = useState(false);
-  const [conflictPrincipal, setConflictPrincipal] = useState<Principal | null>(
-    null,
-  );
-  const editingBasePrincipalRef = useRef(principal);
-  const busy = saving || principalWritePending;
+  const [latest, setLatest] = useState<Principal | null>(null);
+  const [showErrors, setShowErrors] = useState(false);
+  const [failure, setFailure] = useState<string | null>(null);
 
-  // A save in flight owns the drawer: backdrop clicks, Escape and the X control
-  // must not discard the draft or hide the outcome mid-request. The success path
-  // calls `onOpenChange` directly, so it is never swallowed here.
-  const handleOpenChange = (next: boolean) => {
-    if (saving && !next) return;
-    onOpenChange(next);
+  const restart = (record: Principal) => {
+    setBase(record);
+    setDraft(draftOf(record));
+    setClashes([]);
+    setConflict(false);
+    setLatest(null);
+    setShowErrors(false);
+    setFailure(null);
   };
 
-  const [enabled, setEnabled] = useState(false);
-  const [lead5m, setLead5m] = useState<number | null>(10);
-  const [lead1h, setLead1h] = useState<number | null>(300);
-  const [maxRenewals, setMaxRenewals] = useState<number | null>(4);
-  const [maxDuration, setMaxDuration] = useState<number | null>(14400);
-  const [snapshotBytes, setSnapshotBytes] = useState<number | null>(8_388_608);
-  const [extraTools, setExtraTools] = useState<string[]>([]);
-  const [treatAmbiguous, setTreatAmbiguous] = useState(false);
-  const [openaiResponsesEnabled, setOpenaiResponsesEnabled] = useState(false);
-  const [newTool, setNewTool] = useState('');
-  const toolInputId = useId();
-  const toolHintId = useId();
-  const initialDraftRef = useRef<CacheKeepaliveDraftSnapshot | null>(null);
-  const [editingRevision, setEditingRevision] = useState(principal.revision);
-
-  // The open principal identity defines the editing session. Same-principal
-  // refetches must not replace an in-progress draft or its optimistic-lock
-  // revision.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: open/id intentionally define the draft snapshot boundary
+  // biome-ignore lint/correctness/useExhaustiveDependencies: open and id define one editing session
   useEffect(() => {
-    if (!open) return;
-
-    const snapshot = getDraftSnapshot(principal);
-    editingBasePrincipalRef.current = principal;
-    initialDraftRef.current = snapshot;
-    setEditingRevision(principal.revision);
-    setConflict(false);
-    setConflictPrincipal(null);
-    setEnabled(snapshot.enabled);
-    setLead5m(snapshot.lead5m);
-    setLead1h(snapshot.lead1h);
-    setMaxRenewals(snapshot.maxRenewals);
-    setMaxDuration(snapshot.maxDuration);
-    setSnapshotBytes(snapshot.snapshotBytes);
-    setExtraTools(snapshot.extraTools);
-    setTreatAmbiguous(snapshot.treatAmbiguous);
-    setOpenaiResponsesEnabled(snapshot.openaiResponsesEnabled);
-    setNewTool('');
+    if (open) restart(principal);
   }, [open, principal.id]);
 
-  const reset = () => {
-    const snapshot = initialDraftRef.current;
-    if (!snapshot) return;
-
-    setEnabled(snapshot.enabled);
-    setLead5m(snapshot.lead5m);
-    setLead1h(snapshot.lead1h);
-    setMaxRenewals(snapshot.maxRenewals);
-    setMaxDuration(snapshot.maxDuration);
-    setSnapshotBytes(snapshot.snapshotBytes);
-    setExtraTools(snapshot.extraTools);
-    setTreatAmbiguous(snapshot.treatAmbiguous);
-    setOpenaiResponsesEnabled(snapshot.openaiResponsesEnabled);
-    setNewTool('');
+  const dirty = open && changedKeys(draftOf(base), draft).length > 0;
+  const guard = useDirtyGuard({ dirty });
+  const close = () => {
+    if (saving) return;
+    guard.guardClose(() => onOpenChange(false));
   };
-  const latestPrincipal =
-    conflictPrincipal ??
-    principalsQuery.data?.principals.find((item) => item.id === principal.id);
+  const set = (patch: Partial<KeepaliveDraft>) =>
+    setDraft((current) => ({ ...current, ...patch }));
 
-  const applyLatestPrincipal = (latest: Principal, preserveDraft: boolean) => {
-    const initial = initialDraftRef.current;
-    const server = getDraftSnapshot(latest);
-    const current = {
-      enabled,
-      lead5m,
-      lead1h,
-      maxRenewals,
-      maxDuration,
-      snapshotBytes,
-      extraTools,
-      treatAmbiguous,
-      openaiResponsesEnabled,
+  const numberField = (key: (typeof NUMBER_KEYS)[number]) => {
+    const value = draft[key];
+    return {
+      value,
+      onChange: (next: number | null) =>
+        set({ [key]: next } as Partial<KeepaliveDraft>),
+      disabled: busy,
+      error:
+        showErrors && !(value !== null && value >= 0)
+          ? 'Enter a number, 0 or more.'
+          : clashes.includes(key)
+            ? CLASH
+            : null,
     };
-    const next =
-      preserveDraft && initial
-        ? {
-            enabled:
-              current.enabled !== initial.enabled
-                ? current.enabled
-                : server.enabled,
-            lead5m:
-              current.lead5m !== initial.lead5m
-                ? current.lead5m
-                : server.lead5m,
-            lead1h:
-              current.lead1h !== initial.lead1h
-                ? current.lead1h
-                : server.lead1h,
-            maxRenewals:
-              current.maxRenewals !== initial.maxRenewals
-                ? current.maxRenewals
-                : server.maxRenewals,
-            maxDuration:
-              current.maxDuration !== initial.maxDuration
-                ? current.maxDuration
-                : server.maxDuration,
-            snapshotBytes:
-              current.snapshotBytes !== initial.snapshotBytes
-                ? current.snapshotBytes
-                : server.snapshotBytes,
-            extraTools:
-              current.extraTools.join('\u0000') !==
-              initial.extraTools.join('\u0000')
-                ? current.extraTools
-                : server.extraTools,
-            treatAmbiguous:
-              current.treatAmbiguous !== initial.treatAmbiguous
-                ? current.treatAmbiguous
-                : server.treatAmbiguous,
-            openaiResponsesEnabled:
-              current.openaiResponsesEnabled !== initial.openaiResponsesEnabled
-                ? current.openaiResponsesEnabled
-                : server.openaiResponsesEnabled,
-          }
-        : server;
-
-    editingBasePrincipalRef.current = latest;
-    setEditingRevision(latest.revision);
-    setEnabled(next.enabled);
-    setLead5m(next.lead5m);
-    setLead1h(next.lead1h);
-    setMaxRenewals(next.maxRenewals);
-    setMaxDuration(next.maxDuration);
-    setSnapshotBytes(next.snapshotBytes);
-    setExtraTools(next.extraTools);
-    setTreatAmbiguous(next.treatAmbiguous);
-    setOpenaiResponsesEnabled(next.openaiResponsesEnabled);
-    if (!preserveDraft) initialDraftRef.current = server;
-    setConflict(false);
-    setConflictPrincipal(null);
   };
 
-  const refreshLatestPrincipal = async () => {
-    const result = await principalsQuery.refetch();
-    const latest = result.data?.principals.find(
-      (item) => item.id === principal.id,
-    );
-    if (latest) setConflictPrincipal(latest);
-  };
-
-  const resetToLatest = () => {
-    if (latestPrincipal) applyLatestPrincipal(latestPrincipal, false);
-  };
-
-  const handleSave = () => {
+  const save = () => {
     if (busy || conflict) return;
-    if (
-      lead5m === null ||
-      lead1h === null ||
-      maxRenewals === null ||
-      maxDuration === null ||
-      snapshotBytes === null ||
-      ![lead5m, lead1h, maxRenewals, maxDuration, snapshotBytes].every(
-        (value) => Number.isFinite(value) && value >= 0,
-      )
-    ) {
-      toast.error('Numeric fields must be valid non-negative numbers');
+    const config = configOf(draft, base.cache_keepalive);
+    if (!config) {
+      setShowErrors(true);
+      requestAnimationFrame(() =>
+        formRef.current
+          ?.querySelector<HTMLElement>('[aria-invalid="true"]')
+          ?.focus(),
+      );
       return;
     }
-
-    updateMutation.mutate(
+    setFailure(null);
+    update.mutate(
       {
         id: principal.id,
-        expected_revision: editingRevision,
-        cache_keepalive: {
-          enabled,
-          refresh_lead_time_5m_secs: lead5m,
-          refresh_lead_time_1h_secs: lead1h,
-          max_refreshes_per_session: maxRenewals,
-          max_total_duration_secs: maxDuration,
-          snapshot_max_bytes: snapshotBytes,
-          min_cache_tokens:
-            editingBasePrincipalRef.current.cache_keepalive?.min_cache_tokens ??
-            10_000,
-          classifier: {
-            extra_wait_for_user_tools: extraTools,
-            treat_end_turn_as_ambiguous: treatAmbiguous,
-            openai_responses_enabled: openaiResponsesEnabled,
-          },
-        },
+        expected_revision: base.revision,
+        cache_keepalive: config,
       },
       {
         onSuccess: () => {
-          toast.success('Cache keepalive settings updated');
+          toast.success(`Cache keepalive settings saved for ${principal.name}`);
+          guard.release();
           onOpenChange(false);
         },
         onError: (error) => {
-          if (
-            error instanceof ApiError &&
-            (error.status === 412 ||
-              (error.status === 409 &&
-                (error.code === 'stale_revision' ||
-                  error.code === 'storage_conflict')))
-          ) {
-            setConflict(true);
-            void refreshLatestPrincipal();
-            toast.error(
-              'Principal was modified by another user. Review the latest revision before saving again.',
-            );
-          } else {
-            toast.error(
-              error instanceof Error
-                ? error.message
-                : 'Failed to update settings',
-            );
+          if (!isEditConflict(error)) {
+            setFailure(error.message);
+            return;
           }
+          setConflict(true);
+          void principals.refetch().then((result) => {
+            const record = result.data?.principals.find(
+              (item) => item.id === principal.id,
+            );
+            if (record) setLatest(record);
+          });
         },
       },
     );
   };
 
-  const handleAddTool = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === 'Enter' && newTool.trim()) {
-      e.preventDefault();
-      if (!extraTools.includes(newTool.trim())) {
-        setExtraTools([...extraTools, newTool.trim()]);
-      }
-      setNewTool('');
-    }
-  };
-
-  const removeTool = (tool: string) => {
-    setExtraTools(extraTools.filter((t) => t !== tool));
-  };
-
-  // The tool field is a framed token box: a tap anywhere inside the frame —
-  // padding, gaps, a chip's text — should put the caret in the input, so the
-  // whole frame is the touch target. Buttons inside keep their own behavior.
-  const focusToolInput = (e: React.PointerEvent<HTMLDivElement>) => {
-    if ((e.target as HTMLElement).closest('input, button')) return;
-    e.preventDefault();
-    e.currentTarget.querySelector('input')?.focus();
+  const keepMine = () => {
+    if (!latest) return;
+    const merged = mergeDraft({
+      base: draftOf(base),
+      mine: draft,
+      latest: draftOf(latest),
+    });
+    restart(latest);
+    setDraft(merged.draft);
+    setClashes(merged.clashes);
   };
 
   return (
-    <Drawer
-      open={open}
-      onOpenChange={handleOpenChange}
-      title="Cache keepalive settings"
-      description={principal.name}
-      width="md"
-      footer={
-        <>
-          <Button variant="ghost" onClick={reset} disabled={busy}>
-            Reset
-          </Button>
-          <Button
-            variant="primary"
-            loading={saving}
+    <>
+      <Drawer
+        open={open}
+        onOpenChange={(next) => (next ? onOpenChange(true) : close())}
+        title="Cache keepalive settings"
+        description={principal.name}
+        width="lg"
+        footer={
+          <DraftFooter
+            dirty={dirty}
+            saving={saving}
             disabled={busy || conflict}
-            onClick={handleSave}
-          >
-            {saving ? 'Saving...' : 'Save changes'}
-          </Button>
-        </>
-      }
-    >
-      <fieldset
-        aria-busy={saving}
-        className="min-w-0 p-4 space-y-10"
-        data-testid="cache-keepalive-settings-form"
-        disabled={busy}
-      >
-        {conflict ? (
-          <div
-            className="flex flex-col gap-2 rounded-sm bg-warn/10 p-3 text-body-sm"
-            role="alert"
-          >
-            <p className="text-warn-text">
-              This principal changed while you were editing. Your edits are
-              preserved; choose how to recover before saving.
-            </p>
-            <div className="flex flex-wrap gap-2">
-              <Button
-                variant="secondary"
-                size="sm"
-                disabled={!latestPrincipal}
-                onClick={() => {
-                  if (latestPrincipal) {
-                    applyLatestPrincipal(latestPrincipal, true);
-                  }
-                }}
-              >
-                Use latest revision
-              </Button>
-              <Button
-                variant="ghost"
-                size="sm"
-                disabled={!latestPrincipal}
-                onClick={resetToLatest}
-              >
-                Reset to latest config
-              </Button>
-            </div>
-          </div>
-        ) : null}
-        <ToggleSwitch
-          role="switch"
-          label="Cache keepalive enabled"
-          aria-label="Cache keepalive enabled"
-          checked={enabled}
-          onChange={(e) => setEnabled(e.target.checked)}
-          disabled={busy}
-        />
-
-        <div className="space-y-5">
-          <h3 className="text-title-section text-text">Renewal</h3>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-5">
-            <Field
-              label="Renewal lead time · 5m / 30m"
-              hint={`Seconds (= ${formatSecs(lead5m)})`}
-              labelHelp="Seconds before an Anthropic 5m or OpenAI 30m cache expires."
-            >
-              <Input
-                type="number"
-                min={0}
-                value={String(lead5m ?? '')}
-                onChange={(e) => setLead5m(parseDraftNumber(e.target.value))}
-                disabled={busy}
-                className={cx(INPUT_CLASS, PENDING_INPUT_CLASS)}
-              />
-            </Field>
-
-            <Field
-              label="Renewal lead time · 1h / 12h"
-              hint={`Seconds (= ${formatSecs(lead1h)})`}
-              labelHelp="Seconds before an Anthropic 1h cache expires (OpenAI 12h retention is recorded, not renewed)."
-            >
-              <Input
-                type="number"
-                min={0}
-                value={String(lead1h ?? '')}
-                onChange={(e) => setLead1h(parseDraftNumber(e.target.value))}
-                disabled={busy}
-                className={cx(INPUT_CLASS, PENDING_INPUT_CLASS)}
-              />
-            </Field>
-
-            <Field label="Max renewals per session">
-              <Input
-                type="number"
-                min={0}
-                value={String(maxRenewals ?? '')}
-                onChange={(e) =>
-                  setMaxRenewals(parseDraftNumber(e.target.value))
-                }
-                disabled={busy}
-                className={cx(INPUT_CLASS, PENDING_INPUT_CLASS)}
-              />
-            </Field>
-
-            <Field
-              label="Max total duration"
-              hint={`Seconds. = ${formatSecs(maxDuration)}`}
-            >
-              <Input
-                type="number"
-                min={0}
-                value={String(maxDuration ?? '')}
-                onChange={(e) =>
-                  setMaxDuration(parseDraftNumber(e.target.value))
-                }
-                disabled={busy}
-                className={cx(INPUT_CLASS, PENDING_INPUT_CLASS)}
-              />
-            </Field>
-
-            <Field
-              label="Snapshot max bytes"
-              hint={`= ${formatBytes(snapshotBytes)}`}
-            >
-              <Input
-                type="number"
-                min={0}
-                value={String(snapshotBytes ?? '')}
-                onChange={(e) =>
-                  setSnapshotBytes(parseDraftNumber(e.target.value))
-                }
-                disabled={busy}
-                className={cx(INPUT_CLASS, PENDING_INPUT_CLASS)}
-              />
-            </Field>
-          </div>
-        </div>
-
-        <div className="space-y-5">
-          <h3 className="text-title-section text-text">Classifier</h3>
-          <div className="flex flex-col gap-1.5">
-            <label htmlFor={toolInputId} className="text-label text-text-muted">
-              Extra wait-for-user tools
-            </label>
-            <div
-              onPointerDown={focusToolInput}
-              className="flex flex-wrap gap-1.5 p-1.5 min-h-9 max-md:min-h-10 cursor-text bg-input-bg border border-subtle-strong rounded-sm focus-within:outline-2 focus-within:outline-accent focus-within:outline-offset-1"
-            >
-              {extraTools.map((tool) => (
-                <span
-                  key={tool}
-                  className="inline-flex h-6 items-center gap-0.5 pl-2 font-mono text-data rounded-xs bg-overlay-4 text-text"
+            left={
+              dirty && !conflict ? (
+                <Button
+                  variant="ghost"
+                  disabled={busy}
+                  onClick={() => restart(base)}
                 >
-                  {tool}
-                  <SdkButton
-                    type="button"
-                    onClick={() => removeTool(tool)}
-                    aria-label={`Remove ${tool}`}
-                    disabled={busy}
-                    className={cx(
-                      'relative inline-flex h-6 w-6 items-center justify-center rounded-xs text-text-muted transition-colors hover:bg-overlay-5 hover:text-text disabled:hover:bg-transparent disabled:hover:text-text-muted',
-                      // Phones: a ::before pad extends the 24px glyph button to a
-                      // 40px tap target without growing the chip's layout.
-                      'max-md:before:absolute max-md:before:-inset-2 max-md:before:content-[""]',
-                      'focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1',
-                      PENDING_INPUT_CLASS,
-                    )}
-                  >
-                    <X className="w-3 h-3" aria-hidden="true" />
-                  </SdkButton>
-                </span>
-              ))}
-              <Input
-                id={toolInputId}
-                type="text"
-                value={newTool}
-                onChange={(e) => setNewTool(e.target.value)}
-                onKeyDown={handleAddTool}
-                disabled={busy}
-                aria-describedby={toolHintId}
-                className={cx(
-                  'flex-1 min-w-[100px] px-1 bg-transparent outline-none text-body text-text placeholder:text-text-faint',
-                  // Phones: fill the field frame's 40px so the input's box is
-                  // the tap target, matching the frame's 6px padding top/bottom.
-                  'max-md:h-10 max-md:-my-1.5',
-                  PENDING_INPUT_CLASS,
-                )}
-                placeholder="Add tool..."
-              />
-            </div>
-            <span id={toolHintId} className="text-caption text-text-faint">
-              Press Enter to add
-            </span>
-          </div>
+                  Reset
+                </Button>
+              ) : null
+            }
+            onCancel={close}
+            onSave={save}
+          />
+        }
+      >
+        <fieldset
+          ref={formRef}
+          aria-busy={saving}
+          disabled={busy}
+          className="flex min-w-0 flex-col gap-8 px-4 py-5"
+          data-testid="cache-keepalive-settings-form"
+        >
+          {conflict ? (
+            <ConflictNotice
+              subject={principal.name}
+              ready={latest !== null}
+              onKeep={keepMine}
+              onDiscard={() => latest && restart(latest)}
+            />
+          ) : null}
+          {failure ? (
+            <SaveFailure title="The settings were not saved">
+              {failure}
+            </SaveFailure>
+          ) : null}
 
           <ToggleSwitch
             role="switch"
-            label="Treat end of turn as ambiguous"
-            labelHelp={
-              <HelpIcon
-                label="Treat end of turn as ambiguous info"
-                text="Marks turns ending without explicit tool calls as ambiguous when classifying idle gaps (config key: treat_end_turn_as_ambiguous)."
-              />
+            className="-my-2.5"
+            label="Keep idle caches alive"
+            description={
+              clashes.includes('enabled')
+                ? CLASH
+                : 'Renews a prompt cache shortly before it expires, so the next message still reads from it.'
             }
-            aria-label="Treat end of turn as ambiguous"
-            checked={treatAmbiguous}
-            onChange={(e) => setTreatAmbiguous(e.target.checked)}
+            aria-label="Cache keepalive enabled"
+            checked={draft.enabled}
+            onChange={(event) => set({ enabled: event.target.checked })}
             disabled={busy}
           />
-          <ToggleSwitch
-            role="switch"
-            label="OpenAI Responses GPT-5.6+ keepalive"
-            description="Renew 30m OpenAI Responses caches (12h retention is tracked only)."
-            aria-label="OpenAI Responses GPT-5.6+ keepalive"
-            checked={openaiResponsesEnabled}
-            onChange={(e) => setOpenaiResponsesEnabled(e.target.checked)}
-            disabled={busy}
-          />
-        </div>
-      </fieldset>
-    </Drawer>
+
+          <Section title="When to renew">
+            <div className="flex flex-col gap-5">
+              <UnitNumberField
+                label="Short caches: renew this long before expiry"
+                hint="Anthropic 5-minute and OpenAI 30-minute caches."
+                units={DURATION_UNITS}
+                {...numberField('lead5m')}
+              />
+              <UnitNumberField
+                label="1-hour caches: renew this long before expiry"
+                hint="Anthropic 1-hour caches. OpenAI 12-hour retention is recorded, never renewed."
+                units={DURATION_UNITS}
+                {...numberField('lead1h')}
+              />
+            </div>
+          </Section>
+
+          <Section title="When to stop">
+            <div className="flex flex-col gap-5">
+              <UnitNumberField
+                label="Most renewals per session"
+                {...numberField('maxRenewals')}
+              />
+              <UnitNumberField
+                label="Longest time to keep a session warm"
+                units={DURATION_UNITS}
+                {...numberField('maxDuration')}
+              />
+            </div>
+          </Section>
+
+          <Section title="OpenAI">
+            <ToggleSwitch
+              role="switch"
+              className="-my-2.5"
+              label="Renew OpenAI Responses caches"
+              description={
+                clashes.includes('openaiResponses')
+                  ? CLASH
+                  : 'GPT-5.6 and later. Renews 30-minute caches; 12-hour retention is only tracked.'
+              }
+              aria-label="OpenAI Responses GPT-5.6+ keepalive"
+              checked={draft.openaiResponses}
+              onChange={(event) =>
+                set({ openaiResponses: event.target.checked })
+              }
+              disabled={busy}
+            />
+          </Section>
+
+          <div className="border-t border-subtle">
+            <InspectorGroup
+              // Reopened when a field in it needs attention.
+              key={
+                (showErrors && draft.snapshotBytes === null) ||
+                clashes.some((key) =>
+                  ['snapshotBytes', 'extraTools', 'treatAmbiguous'].includes(
+                    key,
+                  ),
+                )
+                  ? 'attention'
+                  : 'quiet'
+              }
+              defaultOpen={
+                (showErrors && draft.snapshotBytes === null) ||
+                clashes.length > 0
+              }
+              title="Advanced"
+              summary={[
+                draft.snapshotBytes === null
+                  ? null
+                  : `Requests up to ${inUnits(draft.snapshotBytes, SIZE_UNITS)}`,
+                draft.extraTools.length > 0
+                  ? `${draft.extraTools.length} extra ${draft.extraTools.length === 1 ? 'tool' : 'tools'}`
+                  : null,
+              ]
+                .filter(Boolean)
+                .join(', ')}
+            >
+              <div className="flex flex-col gap-6 pt-2">
+                <UnitNumberField
+                  label="Largest request to keep a copy of"
+                  hint="Renewing needs a copy of the request. Sessions with larger requests are not renewed."
+                  units={SIZE_UNITS}
+                  {...numberField('snapshotBytes')}
+                />
+                <ToolList
+                  tools={draft.extraTools}
+                  onChange={(extraTools) => set({ extraTools })}
+                  disabled={busy}
+                  clash={clashes.includes('extraTools')}
+                />
+                <ToggleSwitch
+                  role="switch"
+                  className="-my-2.5"
+                  label="Treat a finished turn as unclear"
+                  description={
+                    clashes.includes('treatAmbiguous')
+                      ? CLASH
+                      : 'A turn that ends without a tool call no longer counts as waiting for the user. Config key: treat_end_turn_as_ambiguous.'
+                  }
+                  aria-label="Treat end of turn as ambiguous"
+                  checked={draft.treatAmbiguous}
+                  onChange={(event) =>
+                    set({ treatAmbiguous: event.target.checked })
+                  }
+                  disabled={busy}
+                />
+              </div>
+            </InspectorGroup>
+          </div>
+        </fieldset>
+      </Drawer>
+      <DirtyGuardDialog
+        guard={guard}
+        subject={`the keepalive settings of ${principal.name}`}
+      />
+    </>
   );
 }
 
-function formatSecs(secs: number | null): string {
-  if (secs === null || !Number.isFinite(secs) || secs < 0) return '—';
-  if (secs >= 3600 && secs % 3600 === 0) return `${secs / 3600}h`;
-  if (secs >= 60 && secs % 60 === 0) return `${secs / 60}m`;
-  return `${secs}s`;
-}
-
-function formatBytes(bytes: number | null): string {
-  if (bytes === null || !Number.isFinite(bytes) || bytes < 0) return '—';
-  if (bytes >= 1024 * 1024 && bytes % (1024 * 1024) === 0)
-    return `${bytes / (1024 * 1024)} MiB`;
-  if (bytes >= 1024 && bytes % 1024 === 0) return `${bytes / 1024} KiB`;
-  return `${bytes.toLocaleString('en-US')} B`;
-}
-function parseDraftNumber(value: string): number | null {
-  return value.trim() === '' ? null : Number(value);
+/** Tool names as removable chips; Enter, a comma or leaving the field adds. */
+function ToolList({
+  tools,
+  onChange,
+  disabled,
+  clash,
+}: {
+  tools: string[];
+  onChange: (tools: string[]) => void;
+  disabled: boolean;
+  clash: boolean;
+}) {
+  const id = useId();
+  const inputRef = useRef<HTMLInputElement>(null);
+  const [typed, setTyped] = useState('');
+  const add = () => {
+    const name = typed.trim();
+    if (!name) return;
+    if (!tools.includes(name)) onChange([...tools, name]);
+    setTyped('');
+  };
+  const onKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (event.nativeEvent.isComposing) return;
+    if (event.key === 'Enter' || event.key === ',') {
+      event.preventDefault();
+      add();
+    }
+  };
+  // The whole frame is the touch target of the input.
+  const onPointerDown = (event: PointerEvent<HTMLDivElement>) => {
+    if ((event.target as HTMLElement).closest('input, button')) return;
+    event.preventDefault();
+    inputRef.current?.focus();
+  };
+  return (
+    <div className="flex flex-col gap-1.5">
+      <label htmlFor={id} className="text-label text-text-muted">
+        Extra tools that wait for the user
+      </label>
+      <div
+        onPointerDown={onPointerDown}
+        className="flex min-h-8 cursor-text flex-wrap items-center gap-1.5 rounded-sm border border-subtle-strong bg-input-bg px-1.5 py-1 focus-within:outline-2 focus-within:outline-accent focus-within:outline-offset-2 max-lg:min-h-11"
+      >
+        {tools.map((tool) => (
+          <span
+            key={tool}
+            className="inline-flex min-h-6 min-w-0 items-center rounded-xs bg-raise-2 pl-2 font-mono text-data text-text [overflow-wrap:anywhere] max-lg:min-h-8"
+          >
+            {tool}
+            <SdkButton
+              type="button"
+              aria-label={`Remove ${tool}`}
+              disabled={disabled}
+              onClick={() => {
+                onChange(tools.filter((item) => item !== tool));
+                inputRef.current?.focus();
+              }}
+              className="relative inline-flex size-6 shrink-0 items-center justify-center rounded-xs text-text-muted transition-colors hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-1 disabled:control-disabled max-lg:size-8 max-lg:before:absolute max-lg:before:-inset-1.5 max-lg:before:content-['']"
+            >
+              <X className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+            </SdkButton>
+          </span>
+        ))}
+        <Input
+          ref={inputRef}
+          id={id}
+          type="text"
+          autoCapitalize="none"
+          spellCheck={false}
+          value={typed}
+          onChange={(event) => setTyped(event.target.value)}
+          onKeyDown={onKeyDown}
+          onBlur={add}
+          disabled={disabled}
+          aria-describedby={`${id}-hint`}
+          className="min-w-28 flex-1 bg-transparent px-1 text-body text-text outline-none placeholder:text-text-faint max-lg:h-9"
+        />
+      </div>
+      <p id={`${id}-hint`} className="text-body-sm text-text-faint">
+        {clash
+          ? CLASH
+          : 'After these tools the session counts as waiting for a person. Press Enter to add a name.'}
+      </p>
+    </div>
+  );
 }

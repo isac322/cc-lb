@@ -1,0 +1,549 @@
+import { useId, useRef, useState } from 'react';
+import { toast } from 'sonner';
+import {
+  PROVIDER_FAMILIES,
+  PROVIDER_LABELS,
+  providerOf,
+} from '../../../lib/providers';
+import {
+  type Principal,
+  usePrincipalWritePending,
+  useSetAllowedModels,
+  useUpdatePrincipalDefaultLimits,
+  useUpstreams,
+} from '../../../lib/queries';
+import { ImpactDialog } from '../../kit/ImpactDialog';
+import { CheckboxInput } from '../../ui/NativeControls';
+import { ProviderLogo } from '../../ui/ProviderLogo';
+import { Button, Notice, Skeleton } from '../../ui/primitives';
+import { LimitsEditor } from '../LimitsEditor';
+import {
+  AccessForm,
+  type AccessMode,
+  AccessModeChoice,
+  FieldProblem,
+  useAccessDraft,
+} from './AccessForm';
+import {
+  saveErrorText,
+  useRefreshOnConflict,
+  useSetAllowedUpstreams,
+} from './accessMutations';
+import { ModelPicker, useSeenModels } from './ModelPicker';
+import {
+  capSentence,
+  joinWords,
+  modelEntryCovers,
+  plural,
+  sameCaps,
+  sameList,
+} from './model';
+
+export interface AccessEditorProps {
+  principal: Principal;
+  /** Tells the page's unsaved-work guard. */
+  onDirty: (dirty: boolean) => void;
+  /** Leaves the editor; the guard asks first when `dirty`. */
+  onCancel: () => void;
+  onSaved: () => void;
+}
+
+interface Restriction {
+  mode: AccessMode;
+  items: string[];
+}
+
+// Two drafts that would be saved as the same list are the same draft.
+const sameRestriction = (a: Restriction, b: Restriction) =>
+  a.mode === b.mode && (a.mode === 'any' || sameList(a.items, b.items));
+
+const toRestriction = (items: string[]): Restriction => ({
+  mode: items.length > 0 ? 'selected' : 'any',
+  items,
+});
+
+export function ModelsEditor({
+  principal,
+  onDirty,
+  onCancel,
+  onSaved,
+}: AccessEditorProps) {
+  const save = useSetAllowedModels();
+  const refresh = useRefreshOnConflict();
+  const writing = usePrincipalWritePending(principal.id) > 0;
+  const seen = useSeenModels(principal.id);
+  const { draft, setDraft, dirty, conflict, keepMine } = useAccessDraft({
+    current: toRestriction(principal.allowed_models),
+    same: sameRestriction,
+    onDirty,
+  });
+  const [missing, setMissing] = useState(false);
+  const [confirming, setConfirming] = useState(false);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const problemId = useId();
+
+  // Traffic that is served today and that the chosen list would refuse.
+  const allowedNow = (model: string) =>
+    principal.allowed_models.length === 0 ||
+    principal.allowed_models.some((entry) => modelEntryCovers(entry, model));
+  const refused =
+    draft.mode === 'selected' && draft.items.length > 0
+      ? [...seen.own].filter(
+          ([model]) =>
+            allowedNow(model) &&
+            !draft.items.some((entry) => modelEntryCovers(entry, model)),
+        )
+      : [];
+
+  const write = () => {
+    const models = draft.mode === 'any' ? [] : draft.items;
+    save.mutate(
+      {
+        id: principal.id,
+        models,
+        expected_revision: principal.revision,
+      },
+      {
+        onSuccess: () => {
+          toast.success(
+            models.length === 0
+              ? `${principal.name} can use any model`
+              : `${principal.name} can use ${plural(models.length, 'selected model')}`,
+          );
+          onSaved();
+        },
+        onError: refresh,
+      },
+    );
+  };
+  const submit = () => {
+    if (draft.mode === 'selected' && draft.items.length === 0) {
+      setMissing(true);
+      inputRef.current?.focus();
+      return;
+    }
+    if (!dirty) return onCancel();
+    // Dropping the restriction widens access: say so first.
+    if (draft.mode === 'any' && principal.allowed_models.length > 0) {
+      setConfirming(true);
+      return;
+    }
+    write();
+  };
+
+  return (
+    <AccessForm
+      subject="The model list"
+      latest={
+        principal.allowed_models.length === 0
+          ? 'any model'
+          : principal.allowed_models.join(', ')
+      }
+      conflict={conflict}
+      error={save.error && !confirming ? saveErrorText(save.error) : undefined}
+      saving={save.isPending}
+      locked={writing && !save.isPending}
+      onKeepMine={keepMine}
+      onCancel={onCancel}
+      onSubmit={submit}
+    >
+      <AccessModeChoice
+        legend="Models it can use"
+        mode={draft.mode}
+        disabled={save.isPending}
+        onChange={(mode) => {
+          setMissing(false);
+          setDraft({ ...draft, mode });
+        }}
+        options={[
+          {
+            mode: 'any',
+            label: 'Any model',
+            hint: 'including models added later',
+          },
+          {
+            mode: 'selected',
+            label: 'Only selected',
+            hint: 'requests for other models are refused',
+          },
+        ]}
+      />
+      {draft.mode === 'selected' ? (
+        <div className="flex flex-col gap-3 @xl:pl-6.5">
+          <ModelPicker
+            value={draft.items}
+            onChange={(items) => {
+              setMissing(false);
+              setDraft({ ...draft, items });
+            }}
+            seen={seen}
+            disabled={save.isPending}
+            invalid={missing}
+            describedBy={missing ? problemId : undefined}
+            inputRef={inputRef}
+          />
+          {missing ? (
+            <FieldProblem id={problemId}>
+              Select at least one model, or choose Any model.
+            </FieldProblem>
+          ) : null}
+          {refused.length > 0 ? (
+            <Notice tone="warning" title="Models in use would be refused">
+              In the last 7 days {principal.name} also used{' '}
+              {joinWords(
+                refused.map(
+                  ([model, count]) => `${model} (${plural(count, 'request')})`,
+                ),
+              )}
+              .
+            </Notice>
+          ) : null}
+        </div>
+      ) : null}
+      <ImpactDialog
+        open={confirming}
+        tone="neutral"
+        title={`Let ${principal.name} use any model?`}
+        stops={[
+          `The list of ${plural(principal.allowed_models.length, 'model')} is removed.`,
+          'Every model its upstreams offer becomes available, including ones added later.',
+        ]}
+        confirmLabel="Allow any model"
+        pending={save.isPending}
+        error={save.error ? saveErrorText(save.error) : undefined}
+        onCancel={() => {
+          save.reset();
+          setConfirming(false);
+        }}
+        onConfirm={write}
+      />
+    </AccessForm>
+  );
+}
+
+export function UpstreamsEditor({
+  principal,
+  onDirty,
+  onCancel,
+  onSaved,
+}: AccessEditorProps) {
+  const save = useSetAllowedUpstreams();
+  const refresh = useRefreshOnConflict();
+  const writing = usePrincipalWritePending(principal.id) > 0;
+  const inventory = useUpstreams();
+  const { draft, setDraft, dirty, conflict, keepMine } = useAccessDraft({
+    current: toRestriction(principal.allowed_upstreams),
+    same: sameRestriction,
+    onDirty,
+  });
+  const [missing, setMissing] = useState(false);
+  const [confirming, setConfirming] = useState(false);
+  const problemId = useId();
+  const upstreams = [...(inventory.data?.upstreams ?? [])].sort(
+    (a, b) =>
+      PROVIDER_FAMILIES.indexOf(providerOf(a.kind)) -
+        PROVIDER_FAMILIES.indexOf(providerOf(b.kind)) ||
+      a.name.localeCompare(b.name, undefined, { numeric: true }),
+  );
+  // Removed upstreams stay listed until they are unticked.
+  const [gone] = useState(principal.allowed_upstreams);
+  const unknown =
+    inventory.data === undefined
+      ? []
+      : gone.filter((id) => !upstreams.some((upstream) => upstream.id === id));
+  const allOff =
+    draft.mode === 'selected' &&
+    draft.items.length > 0 &&
+    inventory.data !== undefined &&
+    !upstreams.some(
+      (upstream) =>
+        upstream.enabled !== false && draft.items.includes(upstream.id),
+    );
+
+  const write = () => {
+    const items = draft.mode === 'any' ? [] : draft.items;
+    save.mutate(
+      {
+        id: principal.id,
+        upstreams: items,
+        expected_revision: principal.revision,
+      },
+      {
+        onSuccess: () => {
+          toast.success(
+            items.length === 0
+              ? `${principal.name} runs on all upstreams`
+              : `${principal.name} runs on ${plural(items.length, 'selected upstream')}`,
+          );
+          onSaved();
+        },
+        onError: refresh,
+      },
+    );
+  };
+  const submit = () => {
+    if (draft.mode === 'selected' && draft.items.length === 0) {
+      setMissing(true);
+      return;
+    }
+    if (!dirty) return onCancel();
+    if (draft.mode === 'any' && principal.allowed_upstreams.length > 0) {
+      setConfirming(true);
+      return;
+    }
+    write();
+  };
+  const toggle = (id: string) => {
+    setMissing(false);
+    setDraft({
+      ...draft,
+      items: draft.items.includes(id)
+        ? draft.items.filter((item) => item !== id)
+        : [...draft.items, id],
+    });
+  };
+
+  return (
+    <AccessForm
+      subject="The upstream list"
+      latest={
+        principal.allowed_upstreams.length === 0
+          ? 'all upstreams'
+          : principal.allowed_upstreams
+              .map(
+                (id) =>
+                  upstreams.find((upstream) => upstream.id === id)?.name ?? id,
+              )
+              .join(', ')
+      }
+      conflict={conflict}
+      error={save.error && !confirming ? saveErrorText(save.error) : undefined}
+      saving={save.isPending}
+      locked={writing && !save.isPending}
+      onKeepMine={keepMine}
+      onCancel={onCancel}
+      onSubmit={submit}
+    >
+      <AccessModeChoice
+        legend="Upstreams it runs on"
+        mode={draft.mode}
+        disabled={save.isPending}
+        onChange={(mode) => {
+          setMissing(false);
+          setDraft({ ...draft, mode });
+        }}
+        options={[
+          {
+            mode: 'any',
+            label: 'All upstreams',
+            hint: 'including upstreams added later',
+          },
+          {
+            mode: 'selected',
+            label: 'Only selected',
+            hint: 'requests never reach the others',
+          },
+        ]}
+      />
+      {draft.mode === 'selected' ? (
+        <div className="flex flex-col gap-3 @xl:pl-6.5">
+          {inventory.data === undefined ? (
+            inventory.isPending ? (
+              <div aria-busy="true" className="flex flex-col gap-3 py-2">
+                <Skeleton className="h-4 w-56" />
+                <Skeleton className="h-4 w-48" />
+                <Skeleton className="h-4 w-52" />
+              </div>
+            ) : (
+              <Notice
+                tone="danger"
+                title="Upstreams could not be loaded"
+                action={
+                  <Button onClick={() => void inventory.refetch()}>
+                    Retry
+                  </Button>
+                }
+              />
+            )
+          ) : (
+            <fieldset
+              disabled={save.isPending}
+              aria-describedby={missing ? problemId : undefined}
+              className="grid min-w-0 grid-cols-1 gap-x-6 @2xl:grid-cols-2"
+            >
+              <legend className="sr-only">Upstreams it may use</legend>
+              {upstreams.map((upstream) => {
+                const provider = providerOf(upstream.kind);
+                return (
+                  <label
+                    key={upstream.id}
+                    className="flex min-h-11 cursor-pointer items-center gap-2.5 py-1 lg:min-h-8"
+                  >
+                    <CheckboxInput
+                      className="size-4 shrink-0 cursor-pointer accent-accent"
+                      checked={draft.items.includes(upstream.id)}
+                      onChange={() => toggle(upstream.id)}
+                    />
+                    <span className="flex text-text-muted">
+                      <ProviderLogo
+                        provider={provider}
+                        title={PROVIDER_LABELS[provider]}
+                      />
+                    </span>
+                    <span className="min-w-0 text-body text-text wrap-anywhere">
+                      {upstream.name}
+                      {upstream.enabled === false ? (
+                        <span className="text-text-faint"> Off</span>
+                      ) : null}
+                    </span>
+                  </label>
+                );
+              })}
+              {unknown.map((id) => (
+                <label
+                  key={id}
+                  className="flex min-h-11 cursor-pointer items-center gap-2.5 py-1 lg:min-h-8"
+                >
+                  <CheckboxInput
+                    className="size-4 shrink-0 cursor-pointer accent-accent"
+                    checked={draft.items.includes(id)}
+                    onChange={() => toggle(id)}
+                  />
+                  <span className="min-w-0 text-body text-text-muted wrap-anywhere">
+                    Removed upstream{' '}
+                    <span className="font-mono text-data">{id}</span>
+                  </span>
+                </label>
+              ))}
+            </fieldset>
+          )}
+          {missing ? (
+            <FieldProblem id={problemId}>
+              Select at least one upstream, or choose All upstreams.
+            </FieldProblem>
+          ) : null}
+          {allOff ? (
+            <Notice tone="warning">
+              Every selected upstream is off or removed, so its requests would
+              fail.
+            </Notice>
+          ) : null}
+        </div>
+      ) : null}
+      <ImpactDialog
+        open={confirming}
+        tone="neutral"
+        title={`Let ${principal.name} run on all upstreams?`}
+        stops={[
+          `The list of ${plural(principal.allowed_upstreams.length, 'upstream')} is removed.`,
+          'Its requests may use the quota of every upstream, including ones added later.',
+        ]}
+        confirmLabel="Allow all upstreams"
+        pending={save.isPending}
+        error={save.error ? saveErrorText(save.error) : undefined}
+        onCancel={() => {
+          save.reset();
+          setConfirming(false);
+        }}
+        onConfirm={write}
+      />
+    </AccessForm>
+  );
+}
+
+export function CapsEditor({
+  principal,
+  onDirty,
+  onCancel,
+  onSaved,
+}: AccessEditorProps) {
+  const save = useUpdatePrincipalDefaultLimits();
+  const refresh = useRefreshOnConflict();
+  const writing = usePrincipalWritePending(principal.id) > 0;
+  const { draft, setDraft, dirty, conflict, keepMine } = useAccessDraft({
+    current: principal.default_limits,
+    same: sameCaps,
+    onDirty,
+  });
+  const [confirming, setConfirming] = useState(false);
+  const blocking = draft.some((cap) => cap.cap_micros === 0);
+
+  const write = () =>
+    save.mutate(
+      {
+        id: principal.id,
+        default_limits: draft,
+        expected_revision: principal.revision,
+      },
+      {
+        onSuccess: () => {
+          toast.success(
+            draft.length === 0
+              ? `${principal.name} has no caps`
+              : `${principal.name} has ${plural(draft.length, 'cap')}`,
+          );
+          onSaved();
+        },
+        onError: refresh,
+      },
+    );
+  const submit = () => {
+    if (!dirty) return onCancel();
+    if (draft.length === 0 && principal.default_limits.length > 0) {
+      setConfirming(true);
+      return;
+    }
+    write();
+  };
+
+  return (
+    <AccessForm
+      subject="The list of caps"
+      latest={
+        principal.default_limits.length === 0
+          ? 'no caps'
+          : principal.default_limits.map(capSentence).join('; ')
+      }
+      conflict={conflict}
+      error={save.error && !confirming ? saveErrorText(save.error) : undefined}
+      saving={save.isPending}
+      locked={writing && !save.isPending}
+      onKeepMine={keepMine}
+      onCancel={onCancel}
+      onSubmit={submit}
+    >
+      <p className="pt-1 text-body text-text-muted">
+        {draft.length === 0
+          ? 'No caps. This principal can send as much as its upstreams allow.'
+          : 'Each proxy key is counted on its own. Requests above a cap are refused with 429.'}
+      </p>
+      <LimitsEditor
+        value={draft}
+        onChange={setDraft}
+        disabled={save.isPending}
+      />
+      {blocking ? (
+        <Notice tone="warning">
+          A cap of 0 refuses every request it applies to.
+        </Notice>
+      ) : null}
+      <ImpactDialog
+        open={confirming}
+        tone="neutral"
+        title={`Remove all caps from ${principal.name}?`}
+        stops={[
+          `No longer applied: ${principal.default_limits.map(capSentence).join('; ')}.`,
+          'It can then send as much as its upstreams allow.',
+        ]}
+        confirmLabel="Remove all caps"
+        pending={save.isPending}
+        error={save.error ? saveErrorText(save.error) : undefined}
+        onCancel={() => {
+          save.reset();
+          setConfirming(false);
+        }}
+        onConfirm={write}
+      />
+    </AccessForm>
+  );
+}

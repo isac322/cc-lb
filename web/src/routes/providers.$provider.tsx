@@ -1,8 +1,7 @@
 import { createFileRoute, Navigate } from '@tanstack/react-router';
-import { defaultDesign } from '../designs/registry';
+import OverviewPage from '../designs/default/OverviewPage';
 import { usePreviewInstallation } from '../lib/previewControls';
-import { PROVIDER_FAMILIES, type ProviderFamily } from '../lib/providers';
-import { ProviderOverviewPage } from '../overview';
+import { PROVIDER_FAMILIES } from '../lib/providers';
 import { OverviewLoading } from '../overview/OverviewLoading';
 
 export const Route = createFileRoute('/providers/$provider')({
@@ -11,17 +10,13 @@ export const Route = createFileRoute('/providers/$provider')({
 
 function ProviderRoute() {
   const installation = usePreviewInstallation();
-  const { provider: rawProvider } = Route.useParams();
-  const provider = PROVIDER_FAMILIES.find(
-    (candidate): candidate is ProviderFamily => candidate === rawProvider,
-  );
+  const { provider: requested } = Route.useParams();
+  const provider = PROVIDER_FAMILIES.find((family) => family === requested);
   if (installation.mode === 'unknown') {
-    if (!installation.stale) return <OverviewLoading />;
-    const DefaultOverviewPage = defaultDesign.OverviewPage;
-    return <DefaultOverviewPage />;
+    return installation.stale ? <OverviewPage /> : <OverviewLoading />;
   }
   if (provider === undefined || !installation.providers.includes(provider)) {
     return <Navigate to="/" />;
   }
-  return <ProviderOverviewPage provider={provider} providerHeading />;
+  return <OverviewPage key={provider} provider={provider} />;
 }
