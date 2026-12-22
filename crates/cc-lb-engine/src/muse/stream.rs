@@ -11,6 +11,7 @@ use uuid::Uuid;
 use super::settlement::{self, Completion, LimitHold, Settlement, Settler};
 use super::subscription::{USAGE_EVENT, UsagePublisher};
 use crate::downstream_stream_drop_guard::DownstreamStreamDropGuard;
+use crate::lifecycle::sse_event_completes_response;
 use crate::provider_capability::{ProviderCapability, UsageShape};
 use crate::sse_frame::ParsedSseFrame;
 use crate::terminal_observer::LifecycleContext;
@@ -108,15 +109,14 @@ impl StreamAccounting {
             UsageShape::MuseResponses,
         )
         .usage;
-        if !usage.has_billable_usage()
-            && settler == Settler::Creation
-            && matches!(
-                response.get("status").and_then(serde_json::Value::as_str),
-                Some("failed" | "cancelled")
-            )
+        let failure = usage_parser::detect_mid_stream_error(event, signer);
+        // The creating key pays by the rule for any other stream: a response
+        // that failed or was cancelled is refunded, whatever usage it reports.
+        let charged = failure.is_none() && sse_event_completes_response(self.capability, event);
+        if settler == Settler::Creation
+            && !charged
             && let Some(limit) = self.limit.as_ref()
         {
-            // The job ended without billable work.
             limit.keep_estimate(false);
         }
         if usage.has_billable_usage()
@@ -124,10 +124,11 @@ impl StreamAccounting {
             && let Some(observer) = observer.take()
         {
             if let Some(limit) = self.limit.take() {
-                if let Some(creation) = self.creation.as_ref() {
-                    limit.charge_measured(creation.model.as_deref(), &usage);
-                } else {
-                    limit.refund();
+                match self.creation.as_ref() {
+                    Some(creation) if charged => {
+                        limit.charge_measured(creation.model.as_deref(), &usage);
+                    }
+                    _ => limit.refund(),
                 }
             }
             settlement::spawn_finish(
@@ -141,13 +142,11 @@ impl StreamAccounting {
                     settler,
                 },
                 Completion {
-                    failure: usage_parser::detect_mid_stream_error(event, signer).map(|error| {
-                        StreamError {
-                            error_type: error.error_type.unwrap_or_default(),
-                            error_message: error.error_message.unwrap_or_default(),
-                            upstream_error_code: error.upstream_error_code,
-                            ..Default::default()
-                        }
+                    failure: failure.map(|error| StreamError {
+                        error_type: error.error_type.unwrap_or_default(),
+                        error_message: error.error_message.unwrap_or_default(),
+                        upstream_error_code: error.upstream_error_code,
+                        ..Default::default()
                     }),
                     ..progress()
                 },

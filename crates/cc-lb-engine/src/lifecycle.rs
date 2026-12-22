@@ -9856,21 +9856,23 @@ impl Lifecycle {
             });
         let created_muse_job = response_body_json
             .as_ref()
-            .filter(|_| status.is_success() && finished_muse_creation.is_none())
+            .filter(|_| status.is_success())
             .and_then(|body| {
                 crate::muse::settlement::created_job(response_affinity_context.capability, body)
             })
             .map(|(kind, id)| {
                 crate::muse::settlement::job_key(response_affinity_context.upstream_id, kind, id)
             });
-        if let Some(finished) = finished_muse_creation {
-            usage = finished;
-        }
         if created_muse_job.is_some() {
             usage = UsageCounts::default();
-            // Nothing else charges the creating key if nobody reads the job.
             if let Some(limit) = muse_limit.as_ref() {
-                limit.keep_estimate(true);
+                if let Some(finished) = finished_muse_creation.as_ref() {
+                    limit.charge_measured(Some(&event_ctx.canonical_model_id), finished);
+                } else {
+                    // Nothing else charges the creating key if nobody reads
+                    // the job.
+                    limit.keep_estimate(true);
+                }
             }
         }
         let muse_settlement =
@@ -9900,7 +9902,21 @@ impl Lifecycle {
                         settler: crate::muse::settlement::Settler::Poll,
                     })
             } else {
-                None
+                // Later reads find the job settled instead of waiting for it.
+                finished_muse_creation
+                    .zip(created_muse_job.clone())
+                    .zip(self.async_job_settlement_store.clone())
+                    .map(
+                        |((usage, key), store)| crate::muse::settlement::Settlement {
+                            store,
+                            key,
+                            settled_at_unix_secs: i64::try_from(unix_secs(self.clock.now()))
+                                .unwrap_or(i64::MAX),
+                            usage,
+                            parse: None,
+                            settler: crate::muse::settlement::Settler::Creation,
+                        },
+                    )
             };
         if response_affinity_context.precomputed_usage.is_none()
             && let Some(sent) = response_affinity_context

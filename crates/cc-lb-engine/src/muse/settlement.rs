@@ -67,6 +67,7 @@ pub(crate) fn created_job(
 }
 
 /// The usage of a video that was already finished when its creation answered.
+/// The creating request settles the job itself.
 /// Background responses report theirs like any other response.
 pub(crate) fn finished_creation_usage(
     capability: ProviderCapability,
@@ -229,7 +230,8 @@ impl LimitHold {
             .reconcile_by_id(&self.id, usage.input_tokens, usage.output_tokens, cost);
     }
 
-    /// The creating key already paid; reading a job is free.
+    /// Ends the reservation unpaid. A reader owes nothing, because the creating
+    /// key pays for the job.
     pub(crate) fn refund(&self) {
         self.engine.refund_by_id(&self.id);
     }

@@ -1768,6 +1768,61 @@ async fn a_creation_stream_that_loses_the_claim_is_charged_what_it_measured() {
 }
 
 #[tokio::test]
+async fn background_and_ordinary_streams_charge_the_same_endings() {
+    use http_body_util::BodyExt;
+
+    // The cap fits one creation, so another fits only after a refund.
+    for (ending, next) in [
+        ("completed", StatusCode::TOO_MANY_REQUESTS),
+        ("incomplete", StatusCode::TOO_MANY_REQUESTS),
+        ("failed", StatusCode::OK),
+        ("cancelled", StatusCode::OK),
+    ] {
+        for background in [false, true] {
+            let response = |status: &str, usage: Value| {
+                json!({
+                    "id": "resp_1", "object": "response", "status": status,
+                    "background": background, "usage": usage
+                })
+            };
+            let usage = json!({"input_tokens": 10, "output_tokens": 40});
+            let mut limited = Limited::new(LimitKind::OutputTokens, 100);
+            limited.fixture.meta.script(
+                "meta-1.test",
+                [
+                    event_stream(&[
+                        json!({
+                            "type": "response.created",
+                            "response": response("in_progress", Value::Null)
+                        }),
+                        json!({
+                            "type": format!("response.{ending}"),
+                            "response": response(ending, usage)
+                        }),
+                    ]),
+                    reply(200, response("completed", Value::Null)),
+                ],
+            );
+            let mut create = json!({
+                "model": "muse-spark-1.3", "input": "hi", "stream": true,
+                "background": background, "max_output_tokens": 100
+            });
+            let mut events = limited.fixture.bus.bus.subscribe_lifecycle();
+            let body = limited
+                .open(Method::POST, "/v1/responses", create.clone())
+                .await;
+            body.collect().await.expect("stream ends");
+            observed_usage(&mut events, &mut Vec::new()).await;
+            limited.settle().await;
+
+            create["stream"] = json!(false);
+            let status = limited.send(Method::POST, "/v1/responses", create).await;
+            assert_eq!(status, next, "{ending}, background: {background}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_video_that_ended_at_creation_is_refunded_or_charged_at_once() {
     let mut limited = Limited::new(LimitKind::CostUsd, 320_000);
     let ended = |status: &str, seconds: u64| {
@@ -1785,6 +1840,7 @@ async fn a_video_that_ended_at_creation_is_refunded_or_charged_at_once() {
             ended("failed", 0),
             ended("cancelled", 0),
             ended("completed", 4),
+            ended("completed", 4),
         ],
     );
     let create = json!({"model": "muse-video-2.0", "prompt": "a", "duration": 4});
@@ -1798,7 +1854,20 @@ async fn a_video_that_ended_at_creation_is_refunded_or_charged_at_once() {
     }
     let status = limited.send(Method::POST, "/v1/videos", create).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-    assert!(limited.fixture.ledger.open.lock().unwrap().is_empty());
+
+    // The creation settled the job, so a read ends at once and adds no cost.
+    let mut events = limited.fixture.bus.bus.subscribe_lifecycle();
+    let read = limited
+        .open(Method::GET, "/v1/videos/video_1", Value::Null)
+        .await;
+    drop(read);
+    let usage = tokio::time::timeout(
+        Duration::from_secs(5),
+        observed_usage(&mut events, &mut Vec::new()),
+    )
+    .await
+    .expect("the read does not wait for a creation record");
+    assert!(!usage);
 }
 
 #[tokio::test]

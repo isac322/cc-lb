@@ -321,7 +321,8 @@ that created the job, even when a later request carries it.
 - The creating key's limits keep the admission estimate, whether or not anyone
   polls. A poll records usage without charging the polling key's limits. If the
   creating request itself reports the final usage, that usage replaces the
-  estimate, even when a poll logged the cost first.
+  estimate, even when a poll logged the cost first. If it reports that the job
+  failed or was cancelled, the estimate is refunded.
 - `UsagePruneJob` deletes job records 37 days after creation, settled or not and
   regardless of request-log retention. A poll after that records no cost.
 - Losing the create record, or stopping cc-lb after the claim and before the
