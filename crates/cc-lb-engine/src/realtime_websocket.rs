@@ -544,6 +544,7 @@ impl RealtimeWebSocketObservation {
 
     /// Records a local rejection that happens before provider selection.
     pub fn finish_rejected(self, error: &crate::responses_websocket::WebSocketError) {
+        self.record_setup_end();
         if let Some(observer) = &self.observer {
             observer.terminate_failure(InternalFailure {
                 status: StatusCode::from_u16(error.status).unwrap_or(StatusCode::BAD_GATEWAY),

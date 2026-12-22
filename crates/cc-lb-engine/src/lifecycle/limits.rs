@@ -1,7 +1,5 @@
 use std::borrow::Cow;
 
-use cc_lb_control::api_keys::limit_engine::JobInput;
-
 use super::cache::{gemini_generation_config, request_service_tier};
 use super::*;
 
@@ -127,7 +125,8 @@ pub(super) struct LimitRequest {
     pub(super) xai_image_resolution: Option<String>,
     pub(super) xai_image_size: Option<String>,
     pub(super) xai_unbounded_server_side_tools: bool,
-    /// Set for a Muse background Response, whose estimate is its charge.
+    /// Set for a Muse background Response, whose estimate is its charge. The
+    /// body view fills it in, because the bound depends on the body size.
     pub(super) muse_background: Option<JobInput>,
     /// A Muse background Response that the request does not bound. Its creation
     /// is charged by estimate alone, so none is possible.
@@ -237,17 +236,13 @@ impl LimitRequest {
         let muse_media = capability.and_then(|capability| {
             crate::muse::admission::MediaAdmission::from_request(capability, model.as_ref(), value)
         });
-        let muse_background = value
-            .filter(|_| capability == Some(ProviderCapability::MuseResponses))
-            .and_then(crate::muse::admission::background_input);
         let muse_unbounded_background = capability == Some(ProviderCapability::MuseResponses)
             && value.is_some_and(crate::muse::admission::is_unbounded_background);
         let xai_unbounded_server_side_tools = capability.is_some_and(|cap| {
             crate::xai::request::requests_unbounded_server_side_tools(cap, value)
         });
-        let can_cross_cache_cliff = (breakpoints.is_empty()
-            && value.is_some_and(request_can_cross_cache_cliff))
-            || muse_background.is_some_and(|input| input != JobInput::Body);
+        let can_cross_cache_cliff =
+            breakpoints.is_empty() && value.is_some_and(request_can_cross_cache_cliff);
         let body_bounded_cache_hint = breakpoints.is_empty()
             && !can_cross_cache_cliff
             && value.is_some_and(request_has_body_bounded_cache_hint);
@@ -283,7 +278,7 @@ impl LimitRequest {
                 .as_ref()
                 .and_then(|facts| facts.size.clone()),
             xai_unbounded_server_side_tools,
-            muse_background,
+            muse_background: None,
             muse_unbounded_background,
             muse_media,
         }

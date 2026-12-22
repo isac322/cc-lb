@@ -3578,9 +3578,14 @@ async fn muse_sockets_reject_invalid_first_frames_natively() {
             assert!(listener.accept().now_or_never().is_none());
             tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
-                    if let LifecycleEvent::RequestTerminated { client_status, .. } =
-                        events.recv().await.unwrap()
+                    if let LifecycleEvent::RequestTerminated {
+                        client_status,
+                        request_body_read_ms,
+                        proxy_setup_ms,
+                        ..
+                    } = events.recv().await.unwrap()
                     {
+                        assert!(request_body_read_ms.is_some() && proxy_setup_ms.is_some());
                         break assert_eq!(client_status, 400);
                     }
                 }
@@ -3677,7 +3682,14 @@ async fn muse_sockets_record_media_usage_on_the_request_event() {
                         observed.push(usage.media_usage.expect("media usage is reported"));
                     }
                     LifecycleEvent::StreamCompleted { result, .. } => completed = result.is_ok(),
-                    LifecycleEvent::RequestTerminated { .. } => break,
+                    LifecycleEvent::RequestTerminated {
+                        request_body_read_ms,
+                        request_body_bytes,
+                        ..
+                    } => {
+                        assert!(request_body_read_ms.is_some() && request_body_bytes.is_some());
+                        break;
+                    }
                     _ => {}
                 }
             }

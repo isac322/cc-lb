@@ -140,7 +140,7 @@ pub(super) async fn muse_websocket_handler(
         Err(rejection) if upgrade_requested => return rejection.into_response(),
         other => other.ok(),
     };
-    let observation = state.lifecycle.begin_realtime_websocket(&auth, &path);
+    let mut observation = state.lifecycle.begin_realtime_websocket(&auth, &path);
     let (Some(websocket), Some(kind)) = (websocket, kind_for_path(&path)) else {
         return observation.reject_unsupported_operation(cc_lb_domain::Provider::Muse, &path);
     };
@@ -168,12 +168,16 @@ pub(super) async fn muse_websocket_handler(
                 let handshake = tokio::select! {
                     biased;
                     _ = state.drain_controller.wait_for_draining() => {
+                        observation.record_setup_frame_wait(None);
                         observation.finish_draining();
                         close_with_error(&mut downstream, kind, session_id, &draining()).await;
                         return;
                     }
                     result = read_handshake(&auth, &mut downstream, handshake_timeout(kind)) => result,
                 };
+                observation.record_setup_frame_wait(
+                    handshake.as_ref().ok().map(|handshake| handshake.frame().len()),
+                );
                 let handshake = match handshake {
                     Ok(handshake) => handshake,
                     Err(HandshakeFailure::ClientClosed) => {

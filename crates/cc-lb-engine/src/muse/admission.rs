@@ -5,6 +5,7 @@ use cc_lb_lifecycle::MediaUsage;
 use serde_json::Value;
 
 use crate::provider_capability::ProviderCapability;
+use crate::provider_image_tokens::muse_image_tokens;
 
 /// Longest clip a generation request can produce.
 const MAX_OUTPUT_VIDEO_SECONDS: u64 = 30;
@@ -123,28 +124,32 @@ impl MediaAdmission {
     }
 }
 
+/// Prompt formatting that Meta adds to every request and counts as input.
+/// Its media-understanding guide reports about 110 tokens for a short request.
+const PROMPT_OVERHEAD_TOKENS: u64 = 110;
+
 /// The input a background Response is admitted for. `None` for other requests.
 ///
-/// The creating key is charged by this estimate alone, so input that Meta adds
-/// to the body counts as a full context window.
-pub(crate) fn background_input(body: &Value) -> Option<JobInput> {
+/// The creating key is charged by this alone, so it is an upper bound and never
+/// below `estimate`, the ordinary body estimate.
+pub(crate) fn background_input(body: &Value, body_len: usize, estimate: i64) -> Option<JobInput> {
     const WINDOW: u64 = cc_lb_pricing::OPAQUE_CACHE_WORST_CASE_INPUT_TOKENS;
     if body.get("background").and_then(Value::as_bool) != Some(true) {
         return None;
     }
-    let windows = if uses_hosted_tools(body) {
+    let tokens = if uses_hosted_tools(body) {
         // The model reads its whole context again after each call.
         body.get("max_tool_calls")
             .and_then(Value::as_u64)
-            .and_then(|calls| calls.checked_add(1))
-    } else if has_unsized_input(body) {
-        Some(1)
+            .and_then(|calls| calls.checked_add(1)?.checked_mul(WINDOW))
     } else {
-        return Some(JobInput::Body);
+        Some(inline_input_bound(body, body_len).map_or(WINDOW, |bound| {
+            bound.max(estimate.unsigned_abs()).min(WINDOW)
+        }))
     };
     Some(
-        windows
-            .and_then(|windows| i64::try_from(windows.checked_mul(WINDOW)?).ok())
+        tokens
+            .and_then(|tokens| i64::try_from(tokens).ok())
             .map_or(JobInput::Unbounded, JobInput::AtMost),
     )
 }
@@ -183,49 +188,70 @@ fn runs_on_client(tool: &Value) -> bool {
     }
 }
 
-/// Whether Meta adds input whose size the body does not show: stored history
-/// and items, or a file, audio clip or video named by ID or URL.
-fn has_unsized_input(body: &Value) -> bool {
+/// Most input tokens of a body that shows all of its input, or `None` when it
+/// does not: stored history or items, and files, audio or video in any form.
+///
+/// Text takes at most one token per byte. An image has its own ceiling, which
+/// replaces the bytes of its URL or inline data.
+fn inline_input_bound(body: &Value, body_len: usize) -> Option<u64> {
     let present = |name: &str| body.get(name).is_some_and(|value| !value.is_null());
-    present("previous_response_id")
-        || present("conversation")
-        || present("prompt")
-        || body
-            .get("input")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .any(|item| {
-                let counts_output_images = matches!(
-                    item.get("type").and_then(Value::as_str),
-                    Some("function_call_output" | "custom_tool_call_output")
-                );
-                super::references::is_item_reference(item)
-                    || has_unsized_part(item.get("content"), true)
-                    || has_unsized_part(item.get("output"), counts_output_images)
-            })
+    if present("previous_response_id") || present("conversation") || present("prompt") {
+        return None;
+    }
+    let mut text_bytes = body_len;
+    let mut image_tokens = 0_u64;
+    let items = body.get("input").and_then(Value::as_array);
+    for item in items.into_iter().flatten() {
+        if !shows_its_input(item) {
+            return None;
+        }
+        for field in ["content", "output"] {
+            let parts = match item.get(field) {
+                Some(Value::Array(parts)) => parts.as_slice(),
+                Some(part @ Value::Object(_)) => std::slice::from_ref(part),
+                _ => continue,
+            };
+            for part in parts {
+                match part.get("type").and_then(Value::as_str) {
+                    Some(
+                        "input_text" | "output_text" | "refusal" | "reasoning_text"
+                        | "summary_text",
+                    ) => {}
+                    Some("input_image" | "computer_screenshot") => {
+                        let url = part.get("image_url").and_then(Value::as_str);
+                        text_bytes = text_bytes.saturating_sub(url.map_or(0, str::len));
+                        image_tokens = image_tokens.saturating_add(muse_image_tokens());
+                    }
+                    _ => return None,
+                }
+            }
+        }
+    }
+    Some(
+        (text_bytes as u64)
+            .saturating_add(image_tokens)
+            .saturating_add(PROMPT_OVERHEAD_TOKENS),
+    )
 }
 
-/// `counts_images` tells whether the input estimate already charges each image
-/// its documented ceiling, however it is supplied.
-fn has_unsized_part(parts: Option<&Value>, counts_images: bool) -> bool {
-    let is_unsized = |part: &Value| {
-        if counts_images && part.get("type").and_then(Value::as_str) == Some("input_image") {
-            return false;
-        }
-        part.get("file_id").is_some_and(|id| !id.is_null())
-            || ["file_url", "audio_url", "video_url", "image_url"]
-                .iter()
-                .filter_map(|name| part.get(*name)?.as_str())
-                .any(|url| {
-                    !url.get(..5)
-                        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
-                })
-    };
-    match parts {
-        Some(Value::Array(parts)) => parts.iter().any(is_unsized),
-        Some(part @ Value::Object(_)) => is_unsized(part),
-        _ => false,
+/// Whether `item` holds everything the model reads from it. Meta may add to
+/// any other item, such as a replayed search without its results.
+fn shows_its_input(item: &Value) -> bool {
+    match item.get("type").and_then(Value::as_str) {
+        None => !super::references::is_item_reference(item),
+        Some(
+            "message"
+            | "function_call"
+            | "function_call_output"
+            | "custom_tool_call"
+            | "custom_tool_call_output"
+            | "computer_call"
+            | "computer_call_output"
+            | "tool_search_call"
+            | "tool_search_output",
+        ) => true,
+        Some("reasoning") => item.get("encrypted_content").is_some_and(Value::is_string),
+        Some(_) => false,
     }
 }
 
@@ -251,42 +277,64 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn background_input_that_the_body_does_not_size_counts_as_a_full_window() {
+    fn background_input_is_an_upper_bound() {
         const WINDOW: JobInput = JobInput::AtMost(1_048_576);
+        const LEN: usize = 10_000;
+        const TEXT: JobInput = JobInput::AtMost(10_110);
+        const IMAGE: JobInput = JobInput::AtMost(10_110 + 73_800);
         let content = |part: Value| json!({"input": [{"role": "user", "content": [part]}]});
         for (extra, input) in [
-            (json!({"input": "hi"}), JobInput::Body),
-            (json!({"previous_response_id": null}), JobInput::Body),
+            (json!({"input": "hi"}), TEXT),
+            (content(json!({"type": "input_text", "text": "hi"})), TEXT),
+            (json!({"previous_response_id": null}), TEXT),
             (json!({"previous_response_id": "resp_1"}), WINDOW),
             (json!({"conversation": {"id": "conv_1"}}), WINDOW),
             (
                 json!({"input": [{"type": "item_reference", "id": "msg_1"}]}),
                 WINDOW,
             ),
+            (json!({"input": [{"id": "msg_1"}]}), WINDOW),
+            (
+                json!({"input": [{"type": "web_search_call", "id": "ws_1"}]}),
+                WINDOW,
+            ),
+            (
+                json!({"input": [{"type": "reasoning", "id": "rs_1", "summary": []}]}),
+                WINDOW,
+            ),
+            (
+                json!({"input": [{"type": "reasoning", "encrypted_content": "e"}]}),
+                TEXT,
+            ),
             (
                 content(json!({"type": "input_file", "file_id": "file-1"})),
                 WINDOW,
             ),
             (
-                content(json!({"type": "input_video", "video_url": "https://example.com/a"})),
+                content(json!({"type": "input_file", "file_data": "AA"})),
                 WINDOW,
             ),
             (
                 content(json!({"type": "input_video", "video_url": "data:video/mp4;base64,AA"})),
-                JobInput::Body,
+                WINDOW,
             ),
-            // The estimate already charges every image its ceiling.
+            (content(json!({"type": "input_audio"})), WINDOW),
             (
                 content(json!({"type": "input_image", "file_id": "file-1"})),
-                JobInput::Body,
+                IMAGE,
+            ),
+            // The ceiling replaces the bytes of the inline image.
+            (
+                content(json!({"type": "input_image", "image_url": "x".repeat(1_000)})),
+                JobInput::AtMost(9_110 + 73_800),
             ),
             (
                 json!({"input": [{"type": "computer_call_output", "output": {
                     "type": "computer_screenshot", "file_id": "file-1"
                 }}]}),
-                WINDOW,
+                IMAGE,
             ),
-            (json!({"tools": [{"type": "function"}]}), JobInput::Body),
+            (json!({"tools": [{"type": "function"}]}), TEXT),
             (
                 json!({"tools": [{"type": "web_search"}]}),
                 JobInput::Unbounded,
@@ -301,11 +349,11 @@ mod tests {
             ),
             (
                 json!({"tools": [{"type": "tool_search", "execution": "client"}]}),
-                JobInput::Body,
+                TEXT,
             ),
             (
                 json!({"tools": [{"type": "namespace", "tools": [{"type": "function"}]}]}),
-                JobInput::Body,
+                TEXT,
             ),
             (
                 json!({"tools": [{"type": "namespace", "tools": [{"type": "web_search"}]}]}),
@@ -324,9 +372,13 @@ mod tests {
             body.as_object_mut()
                 .unwrap()
                 .extend(extra.as_object().unwrap().clone());
-            assert_eq!(background_input(&body), Some(input), "{body}");
+            assert_eq!(background_input(&body, LEN, 4_000), Some(input), "{body}");
             body["background"] = json!(false);
-            assert_eq!(background_input(&body), None, "{body}");
+            assert_eq!(background_input(&body, LEN, 4_000), None, "{body}");
+        }
+        let body = json!({"background": true, "input": "hi"});
+        for (len, input) in [(40, JobInput::AtMost(4_000)), (2_000_000, WINDOW)] {
+            assert_eq!(background_input(&body, len, 4_000), Some(input));
         }
     }
 

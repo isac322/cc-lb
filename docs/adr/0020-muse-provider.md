@@ -170,7 +170,8 @@ An unpolled video or background Response has no recorded cost. Limits still coun
 A video estimate uses the requested duration, or 30 seconds without one. A background Response is charged by its estimate alone, so cc-lb rejects one that its key's limits cannot bound:
 
 - Under a total-token, output-token or cost limit it needs `max_output_tokens`.
-- Stored history, stored items, and files, audio or video named by ID or URL count as a full context window of 1,048,576 input tokens, because the request body does not show their size. A key whose token or cost limit is smaller than that cannot create such a job.
+- Input that the body shows in full is charged at an upper bound: one token per byte of the body, 73,800 tokens per image in place of its bytes, and the 110 tokens of formatting that Meta adds to a request. The bound never exceeds the context window of 1,048,576 tokens.
+- Stored history, stored items, replayed items whose content Meta may add to, and files, audio or video in any form, inline included, count as that full window, because their bytes do not bound their tokens. A key whose token or cost limit is smaller than that cannot create such a job.
 - Tools that Meta runs, such as `web_search`, are rejected under a cost limit. Under an input-token or total-token limit they need `max_tool_calls`, and each allowed call adds another context window. `tool_search` counts as such a tool unless it sets `"execution": "client"`, as does any tool type cc-lb does not know. A `namespace` is judged by the tools in it.
 
 Keys without token or cost limits are not affected, and foreground requests keep their existing estimates because their measured usage replaces them.

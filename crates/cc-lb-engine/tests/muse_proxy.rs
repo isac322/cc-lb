@@ -1719,6 +1719,64 @@ async fn background_input_held_by_meta_is_charged_as_a_full_window() {
     }
 }
 
+/// Most input tokens of a text-only background body: one per byte, plus the
+/// formatting Meta adds to every request.
+fn byte_bound(body: &Value) -> i64 {
+    i64::try_from(body.to_string().len()).unwrap() + 110
+}
+
+#[tokio::test]
+async fn inline_background_input_is_charged_at_an_upper_bound() {
+    let parts = vec![json!({"type": "input_text", "text": "a"}); 20_000];
+    let file = json!({"type": "input_file", "filename": "a.pdf", "file_data": "JVBERi0="});
+    for (name, input, window) in [
+        ("token-dense text", json!("가 ".repeat(5_000)), false),
+        (
+            "more parts than the estimate visits",
+            json!([{"role": "user", "content": parts}]),
+            false,
+        ),
+        (
+            "inline file",
+            json!([{"role": "user", "content": [file]}]),
+            true,
+        ),
+    ] {
+        let create = json!({
+            "model": "muse-spark-1.3", "input": input,
+            "background": true, "max_output_tokens": 100
+        });
+        let input = if window {
+            i64::try_from(CONTEXT_WINDOW).unwrap()
+        } else {
+            byte_bound(&create)
+        };
+        for (kind, charge) in [
+            (LimitKind::InputTokens, input),
+            (LimitKind::TotalTokens, input + 100),
+            (LimitKind::CostUsd, input + 100),
+        ] {
+            for (cap, expected) in [
+                (charge, StatusCode::OK),
+                (charge - 1, StatusCode::TOO_MANY_REQUESTS),
+            ] {
+                let mut limited = Limited::new(kind, cap);
+                limited.fixture.meta.script(
+                    "meta-1.test",
+                    [reply(
+                        200,
+                        json!({"id": "resp_1", "status": "queued", "background": true}),
+                    )],
+                );
+                let status = limited
+                    .send(Method::POST, "/v1/responses", create.clone())
+                    .await;
+                assert_eq!(status, expected, "{name}, {kind:?}, {cap}");
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn hosted_tools_need_a_call_limit_under_a_token_limit() {
     let search = json!([{"type": "tool_search"}]);
@@ -1786,6 +1844,7 @@ async fn background_cost_is_recorded_at_the_worst_case_only_under_a_cost_limit()
         (LimitKind::CostUsd, window + 100),
     ] {
         for extra in [
+            json!({"input": "가".repeat(3_000)}),
             json!({"previous_response_id": "resp_1"}),
             json!({"input": [{"type": "item_reference", "id": "resp_1"}]}),
         ] {
@@ -1824,6 +1883,11 @@ async fn background_cost_is_recorded_at_the_worst_case_only_under_a_cost_limit()
                 .as_object_mut()
                 .unwrap()
                 .extend(extra.as_object().unwrap().clone());
+            let cost = if kind == LimitKind::CostUsd && extra["input"].is_string() {
+                byte_bound(&create) + 100
+            } else {
+                cost
+            };
             let status = limited.send(Method::POST, "/v1/responses", create).await;
             assert_eq!(status, StatusCode::OK, "{kind:?}, {extra}");
             sync.shutdown().await;
@@ -1836,11 +1900,11 @@ async fn background_cost_is_recorded_at_the_worst_case_only_under_a_cost_limit()
                 })
                 .await
                 .expect("query buckets");
-            let costs: Vec<_> = buckets
+            let usage: Vec<_> = buckets
                 .iter()
-                .map(|bucket| bucket.usage.cost_usd_micros)
+                .map(|bucket| (bucket.usage.input_tokens, bucket.usage.cost_usd_micros))
                 .collect();
-            assert_eq!(costs, [cost], "{kind:?}, {extra}");
+            assert_eq!(usage, [(4_000, cost)], "{kind:?}, {extra}");
         }
     }
 }

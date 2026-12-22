@@ -367,9 +367,7 @@ pub enum RejectReason {
 /// billed after its request ends.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum JobInput {
-    /// The request body shows all of it.
-    Body,
-    /// The body does not show its size, but it cannot exceed this many tokens.
+    /// It cannot exceed this many tokens.
     AtMost(i64),
     /// Nothing limits how often the provider's own tools add to it.
     Unbounded,
@@ -898,14 +896,14 @@ impl LimitEngine {
         }
 
         let effective_limits = effective_limits(record, view.default_limits(principal_id));
-        // Only a key that limits input is charged beyond the body estimate.
+        // Only a key that limits input is charged the upper bound.
         let max_input_estimate = match job {
             Some(JobInput::AtMost(max_input))
                 if effective_limits.iter().any(|limit| {
                     matches!(limit.kind, LimitKind::InputTokens | LimitKind::TotalTokens)
                 }) =>
             {
-                max_input.max(max_input_estimate)
+                max_input
             }
             _ => max_input_estimate,
         };

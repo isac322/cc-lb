@@ -326,8 +326,8 @@ that created the job, even when a later request carries it.
   estimate, even when a poll logged the cost first. If it reports that the job
   failed or was cancelled, the estimate is refunded.
 - A background Response that the key's token or cost limits cannot bound is
-  rejected before dispatch. Input that Meta holds counts as a full context
-  window. [ADR 0020](https://github.com/isac322/cc-lb/blob/master/docs/adr/0020-muse-provider.md#consequences) lists the rules.
+  rejected before dispatch. Inline text counts one token per byte; input whose
+  bytes do not bound its tokens counts as a full context window. [ADR 0020](https://github.com/isac322/cc-lb/blob/master/docs/adr/0020-muse-provider.md#consequences) lists the rules.
 - `UsagePruneJob` deletes job records 37 days after creation, settled or not and
   regardless of request-log retention. A poll after that records no cost.
 - Losing the create record, or stopping cc-lb after the claim and before the

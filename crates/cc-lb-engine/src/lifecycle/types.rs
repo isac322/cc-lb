@@ -1810,6 +1810,8 @@ pub(super) fn store_setup_timings(
 pub(super) struct RequestBodyView {
     pub(super) parsed: Result<Arc<Value>, sonic_rs::Error>,
     pub(super) json_parse_ms: f64,
+    /// Serialized size, or zero when the view was not read from an HTTP body.
+    pub(super) body_len: usize,
 }
 
 impl RequestBodyView {
@@ -1820,6 +1822,7 @@ impl RequestBodyView {
         Self {
             parsed: parsed.map(Arc::new),
             json_parse_ms,
+            body_len: body.len(),
         }
     }
 
@@ -1860,13 +1863,23 @@ impl RequestBodyView {
         breakpoints: &[CacheBreakpoint],
         use_image_rates: bool,
     ) -> LimitRequest {
-        LimitRequest::from_value(
+        let mut request = LimitRequest::from_value(
             self.value(),
             fallback_model,
             capability,
             breakpoints,
             use_image_rates,
-        )
+        );
+        if capability == Some(ProviderCapability::MuseResponses) {
+            request.muse_background = self.value().and_then(|body| {
+                crate::muse::admission::background_input(
+                    body,
+                    self.body_len,
+                    request.input_tokens_estimate,
+                )
+            });
+        }
+        request
     }
 }
 

@@ -422,6 +422,7 @@ impl Lifecycle {
             let body_view = RequestBodyView {
                 parsed: Ok(body),
                 json_parse_ms: 0.0,
+                body_len: 0,
             };
             let mut attempted_id = None;
             let mut last_signing_error = None;

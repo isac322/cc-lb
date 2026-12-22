@@ -257,7 +257,7 @@ use cc_lb_clock::{Clock, ClockHandle, unix_millis, unix_secs};
 use cc_lb_control::RequestEventBus;
 use cc_lb_control::api_keys::builtin_authn::{AuthnSuccess, BuiltinAuthError, BuiltinAuthn};
 use cc_lb_control::api_keys::limit_engine::{
-    LimitEngine, RejectReason, Reservation as LimitReservation, has_limit_kind,
+    JobInput, LimitEngine, RejectReason, Reservation as LimitReservation, has_limit_kind,
 };
 use cc_lb_control::api_keys::principal_view::{
     PrincipalSpecCached, PrincipalStatus, PrincipalView, RouterPipelineCache,
@@ -2824,6 +2824,7 @@ impl Lifecycle {
         let body_view = RequestBodyView {
             parsed: Ok(Arc::clone(effective_body)),
             json_parse_ms: 0.0,
+            body_len: 0,
         };
         let capability = if record.kind.provider() == Provider::Xai {
             ProviderCapability::XaiResponses
@@ -2967,6 +2968,7 @@ impl Lifecycle {
         let body_view = RequestBodyView {
             parsed: Ok(Arc::clone(effective_body)),
             json_parse_ms: 0.0,
+            body_len: 0,
         };
         let limit_request = body_view.limit_request(
             &deferred.ctx.canonical_model_id,
@@ -9064,9 +9066,9 @@ impl Lifecycle {
         cost_limited: bool,
     ) -> (i64, Option<String>, i64, Option<i64>) {
         // A background Response keeps this estimate as its recorded cost, so
-        // the worst case is for keys that limit cost.
-        let can_cross_cache_cliff = limit_request.can_cross_cache_cliff
-            && (cost_limited || limit_request.muse_background.is_none());
+        // the upper bound is for keys that limit cost.
+        let can_cross_cache_cliff =
+            limit_request.can_cross_cache_cliff && limit_request.muse_background.is_none();
         let capability = classify_provider_capability(&ctx.method, &ctx.path, ctx.provider_scope);
         let fanout_multiplier = admission_fanout_multiplier(
             upstream_record.kind,
@@ -9076,6 +9078,10 @@ impl Lifecycle {
         let max_input_estimate = limit_request
             .input_tokens_estimate
             .saturating_mul(fanout_multiplier);
+        let priced_input = match limit_request.muse_background {
+            Some(JobInput::AtMost(max_input)) if cost_limited => max_input,
+            _ => max_input_estimate,
+        };
         let local_cache_input = limit_request.local_cache_input.map(|mut input| {
             input.uncached_input_tokens = input
                 .uncached_input_tokens
@@ -9136,7 +9142,7 @@ impl Lifecycle {
                 if local_cache_input.is_none() && limit_request.body_bounded_cache_hint {
                     estimator.estimate_max_body_bounded_cache_for_context(
                         &limit_request.model,
-                        max_input_estimate.max(0) as u64,
+                        priced_input.max(0) as u64,
                         limit_request.max_tokens.unwrap_or(0).max(0) as u64,
                         limit_request.use_image_rates,
                         sent_service_tier.as_deref(),
@@ -9154,7 +9160,7 @@ impl Lifecycle {
                 } else {
                     estimator.estimate_max_with_cache_and_images_for_context(
                         &limit_request.model,
-                        max_input_estimate as u64,
+                        priced_input as u64,
                         limit_request.max_tokens.unwrap_or(0).max(0) as u64,
                         limit_request.estimated_cache_tokens,
                         can_cross_cache_cliff,
