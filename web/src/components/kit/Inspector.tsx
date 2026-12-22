@@ -1,0 +1,227 @@
+import { ChevronRight, X } from 'lucide-react';
+import {
+  type KeyboardEvent,
+  type ReactNode,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from 'react';
+import { cx, Drawer, IconButton } from '../ui/primitives';
+import { useElementWidth } from './useElementWidth';
+
+const PANEL_WIDTH = 400;
+const GAP = 28;
+const INTERACTIVE =
+  'a, button, input, textarea, select, summary, [role=slider], [tabindex="0"]';
+
+/**
+ * Lays out a feed with the inspector of its selected row: beside the feed
+ * while the feed keeps `minMain` pixels, otherwise in a drawer over it.
+ *
+ * Opening moves focus to the title, closing returns it to the opener (or
+ * `returnFocus`). Up and Down on the panel call `onStep` for the next row.
+ */
+export function Inspector({
+  open,
+  onClose,
+  title,
+  meta,
+  content,
+  onStep,
+  returnFocus,
+  minMain = 640,
+  ariaLabel,
+  children,
+  className,
+}: {
+  open: boolean;
+  onClose: () => void;
+  title: ReactNode;
+  /** Faint text beside the title, e.g. the HTTP status. */
+  meta?: ReactNode;
+  content: ReactNode;
+  onStep?: (direction: 1 | -1) => void;
+  /** Where focus goes on close when the opener is gone. */
+  returnFocus?: () => HTMLElement | null | undefined;
+  minMain?: number;
+  /** Names the docked panel, e.g. "Request details". */
+  ariaLabel: string;
+  /** The feed; a function learns whether the panel is docked beside it. */
+  children: ReactNode | ((docked: boolean) => ReactNode);
+  className?: string;
+}) {
+  const [frameRef, width] = useElementWidth<HTMLDivElement>();
+  const titleRef = useRef<HTMLHeadingElement>(null);
+  const opener = useRef<HTMLElement | null>(null);
+  const returnFocusRef = useRef(returnFocus);
+  useLayoutEffect(() => {
+    returnFocusRef.current = returnFocus;
+  });
+  const fits = width >= minMain + GAP + PANEL_WIDTH;
+  const docked = open && fits;
+
+  useEffect(() => {
+    if (!docked) return;
+    const active = document.activeElement;
+    opener.current = active instanceof HTMLElement ? active : null;
+    titleRef.current?.focus({ preventScroll: true });
+    const heading = titleRef.current;
+    return () => {
+      // Leave focus alone when the user has already moved it elsewhere.
+      const panel = heading?.closest('aside');
+      const current = document.activeElement;
+      if (current && current !== document.body && !panel?.contains(current)) {
+        return;
+      }
+      const target =
+        returnFocusRef.current?.() ??
+        (opener.current?.isConnected ? opener.current : null);
+      target?.focus({ preventScroll: true });
+    };
+  }, [docked]);
+
+  const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
+    if (event.defaultPrevented) return;
+    if (event.key === 'Escape' && docked) {
+      event.preventDefault();
+      onClose();
+      return;
+    }
+    if (!onStep || (event.key !== 'ArrowUp' && event.key !== 'ArrowDown')) {
+      return;
+    }
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) {
+      return;
+    }
+    const target = event.target as HTMLElement;
+    if (target !== event.currentTarget && target.closest(INTERACTIVE)) return;
+    event.preventDefault();
+    onStep(event.key === 'ArrowDown' ? 1 : -1);
+  };
+
+  return (
+    <div ref={frameRef} className={cx('min-w-0', className)}>
+      <div
+        className={cx(docked && 'grid items-start')}
+        style={
+          docked
+            ? {
+                gridTemplateColumns: `minmax(0,1fr) ${PANEL_WIDTH}px`,
+                columnGap: GAP,
+              }
+            : undefined
+        }
+      >
+        <div className="min-w-0">
+          {typeof children === 'function' ? children(docked) : children}
+        </div>
+        {docked ? (
+          // biome-ignore lint/a11y/noNoninteractiveElementInteractions: keyboard shortcuts of the panel; every action also has a button.
+          <aside
+            aria-label={ariaLabel}
+            onKeyDown={onKeyDown}
+            className="sticky top-4 max-h-[calc(100dvh-7rem)] surface-raise overflow-y-auto rounded-md px-5 py-4"
+          >
+            <header className="flex items-start justify-between gap-3">
+              <div className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-0.5 pt-1">
+                <h2
+                  ref={titleRef}
+                  tabIndex={-1}
+                  className="rounded-sm text-title-section text-text [overflow-wrap:anywhere] focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                >
+                  {title}
+                </h2>
+                {meta != null ? (
+                  <span className="text-body text-text-faint">{meta}</span>
+                ) : null}
+              </div>
+              <IconButton
+                label={`Close ${ariaLabel.toLowerCase()}`}
+                className="-mr-2"
+                onClick={onClose}
+              >
+                <X aria-hidden="true" strokeWidth={1.75} />
+              </IconButton>
+            </header>
+            <div className="mt-2">{content}</div>
+          </aside>
+        ) : null}
+      </div>
+      <Drawer
+        open={open && width > 0 && !fits}
+        onOpenChange={(next) => {
+          if (!next) onClose();
+        }}
+        width="md"
+        title={
+          <span className="flex flex-wrap items-baseline gap-x-3 [overflow-wrap:anywhere]">
+            {title}
+            {meta != null ? (
+              <span className="text-body font-normal text-text-faint">
+                {meta}
+              </span>
+            ) : null}
+          </span>
+        }
+        finalFocus={
+          returnFocus ? () => returnFocusRef.current?.() ?? true : undefined
+        }
+      >
+        {/* biome-ignore lint/a11y/noStaticElementInteractions: keyboard shortcuts of the panel; every action also has a button. */}
+        <div onKeyDown={onKeyDown} className="px-4 py-4">
+          {content}
+        </div>
+      </Drawer>
+    </div>
+  );
+}
+
+/** A collapsible part of an inspector; the closed line shows its value. */
+export function InspectorGroup({
+  title,
+  summary,
+  children,
+  defaultOpen = false,
+}: {
+  title: string;
+  /** One line with the current value, shown while closed. */
+  summary?: ReactNode;
+  children: ReactNode;
+  defaultOpen?: boolean;
+}) {
+  const [open, setOpen] = useState(defaultOpen);
+  const id = useId();
+  return (
+    <section className="border-b border-subtle">
+      <h3 className="m-0">
+        <button
+          type="button"
+          aria-expanded={open}
+          aria-controls={open ? id : undefined}
+          onClick={() => setOpen((shown) => !shown)}
+          className="flex min-h-11 w-full items-center gap-3 rounded-sm py-2.5 text-left text-body text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2"
+        >
+          <span className="shrink-0 font-medium">{title}</span>
+          <span className="min-w-0 flex-1 text-right text-text-faint [overflow-wrap:anywhere]">
+            {open ? null : summary}
+          </span>
+          <ChevronRight
+            aria-hidden="true"
+            strokeWidth={1.75}
+            className={cx(
+              'size-4 shrink-0 text-text-muted transition-transform motion-reduce:transition-none',
+              open && 'rotate-90',
+            )}
+          />
+        </button>
+      </h3>
+      {open ? (
+        <div id={id} className="pb-4">
+          {children}
+        </div>
+      ) : null}
+    </section>
+  );
+}

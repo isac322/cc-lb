@@ -20,7 +20,7 @@ export type SelectOption = {
 };
 
 const ITEM_CLASS =
-  'flex items-center gap-2 px-2 min-h-8 max-md:min-h-10 py-1.5 text-body text-text rounded-sm cursor-pointer outline-none select-none data-[highlighted]:bg-overlay-5 data-[disabled]:cursor-not-allowed data-[disabled]:text-text-disabled data-[disabled]:data-[highlighted]:bg-transparent';
+  'flex items-center gap-2 px-2 min-h-8 max-lg:min-h-11 py-1.5 text-body text-text rounded-sm cursor-pointer outline-none select-none data-[highlighted]:bg-overlay-5 data-[disabled]:cursor-not-allowed data-[disabled]:text-text-disabled data-[disabled]:data-[highlighted]:bg-transparent';
 
 function labelText(label: ReactNode): string {
   if (typeof label === 'string' || typeof label === 'number')

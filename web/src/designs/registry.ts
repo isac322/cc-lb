@@ -1,14 +1,13 @@
 import { useRouterState } from '@tanstack/react-router';
-import { CircleDot, Plug } from 'lucide-react';
-import { NAV_GROUPS } from '../components/layout/navItems';
+import { NAV_GROUPS, NAV_ITEMS } from '../components/layout/navItems';
 import { usePreviewInstallation } from '../lib/previewControls';
 import {
-  type Installation,
+  PROVIDER_FAMILIES,
   PROVIDER_LABELS,
   type ProviderFamily,
 } from '../lib/providers';
 import defaultDesign from './default';
-import type { Design, NavGroup, NavItem } from './types';
+import type { Design, NavItem } from './types';
 
 export { defaultDesign };
 
@@ -17,98 +16,34 @@ export function useDesign(): Design {
   return defaultDesign;
 }
 
-function providerItems(providers: readonly ProviderFamily[]): NavItem[] {
-  return providers.map((provider) => ({
-    id: `provider:${provider}`,
-    path: '/providers/$provider',
-    params: { provider },
-    provider,
-    label: PROVIDER_LABELS[provider],
-    Icon: CircleDot,
-  }));
-}
+const PROVIDER_PREFIX = '/providers/';
 
-function providerNavigation(installation: Installation): readonly NavGroup[] {
-  const base = NAV_GROUPS.map((group) => ({
-    ...group,
-    items: group.items.map((item) => ({
-      ...item,
-      mobile: ['/', '/upstreams', '/principals', '/logs'].includes(item.path),
-      mobileOrder: ['/', '/upstreams', '/principals', '/logs'].indexOf(
-        item.path,
-      ),
-    })),
-  }));
-  const monitor = base[0];
-  const overview = monitor?.items.find((item) => item.path === '/');
-  if (!monitor || !overview) return base;
-  const providers = providerItems(installation.providers);
-
-  // Provider destinations live under Overview on both desktop and mobile.
-  return base.map((group) =>
-    group === monitor
-      ? {
-          ...group,
-          items: group.items.map((item) =>
-            item === overview ? { ...overview, children: providers } : item,
-          ),
-        }
-      : group,
+/** Provider scopes are views of Overview, not places of their own. */
+export function navItemFor(pathname: string): NavItem | undefined {
+  if (pathname.startsWith(PROVIDER_PREFIX)) return NAV_ITEMS[0];
+  return NAV_ITEMS.find(
+    ({ path }) =>
+      pathname === path || (path !== '/' && pathname.startsWith(`${path}/`)),
   );
 }
 
-type NavigationSurface = 'desktop' | 'mobile';
-
-function matchesItem(item: NavItem, pathname: string, search: object): boolean {
-  const target =
-    item.path === '/providers/$provider'
-      ? `/providers/${item.params?.provider ?? ''}`
-      : item.path;
-  const pathMatches =
-    target === '/'
-      ? pathname === '/'
-      : pathname === target || pathname.startsWith(`${target}/`);
-  if (!pathMatches) return false;
-  return Object.entries(item.search ?? {}).every(
-    ([key, value]) => (search as Record<string, unknown>)[key] === value,
-  );
-}
-
-/** One navigation model drives desktop, phone tabs, page labels and titles. */
-export function useDesignNavigation(surface: NavigationSurface = 'desktop') {
+/** One navigation model drives the rail, the bar, the phone bar and titles. */
+export function useDesignNavigation() {
   const installation = usePreviewInstallation();
-  const location = useRouterState({ select: (state) => state.location });
-  const baseGroups =
-    installation.mode === 'multi'
-      ? providerNavigation(installation)
-      : defaultDesign.navItems(installation);
-  const groups: readonly NavGroup[] = [
-    {
-      label: 'Use',
-      items: [
-        {
-          path: '/connect',
-          label: 'Connect',
-          Icon: Plug,
-        },
-      ],
-    },
-    ...baseGroups,
-  ];
-  const items = groups.flatMap((group) => [
-    ...group.items,
-    ...group.items.flatMap((item) => item.children ?? []),
-  ]);
-  const matched = items.find((item) =>
-    matchesItem(item, location.pathname, location.search),
+  const pathname = useRouterState({
+    select: (state) => state.location.pathname,
+  });
+  const scope = PROVIDER_FAMILIES.find(
+    (provider) => pathname === `${PROVIDER_PREFIX}${provider}`,
   );
-  const overview = items.find((item) => item.path === '/');
-  const current =
-    surface === 'mobile' &&
-    installation.mode === 'multi' &&
-    location.pathname.startsWith('/providers/') &&
-    overview !== undefined
-      ? overview
-      : matched;
-  return { groups, items, current };
+  /** Provider scopes offered on Overview; one provider needs no scopes. */
+  const scopes: readonly ProviderFamily[] =
+    installation.mode === 'multi' ? installation.providers : [];
+  return {
+    groups: NAV_GROUPS,
+    items: NAV_ITEMS,
+    current: navItemFor(pathname),
+    scopes,
+    scopeLabel: scope ? PROVIDER_LABELS[scope] : undefined,
+  };
 }

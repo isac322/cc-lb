@@ -1,34 +1,273 @@
-import type {
-  HTMLAttributes,
-  ReactNode,
-  TdHTMLAttributes,
-  ThHTMLAttributes,
+import {
+  type HTMLAttributes,
+  type KeyboardEvent,
+  type MouseEvent,
+  type ReactNode,
+  type TdHTMLAttributes,
+  type ThHTMLAttributes,
+  useLayoutEffect,
+  useRef,
 } from 'react';
 import { cx } from './primitives';
 
+// ─── Keyboard: one Tab stop per table ────────────────────────────────────────
+const CONTROL_SELECTOR =
+  'a[href], button, summary, input[type="checkbox"], [tabindex]';
+// These keep their own Tab stop or own arrow keys.
+const EXCLUDED_SELECTOR =
+  'input:not([type="checkbox"]), select, textarea, [contenteditable="true"], [role="radio"], [role="tab"]';
+
+interface TableStops {
+  row: HTMLTableRowElement;
+  /** The row itself when it opens something, then its controls in order. */
+  stops: HTMLElement[];
+}
+
+function isShown(element: HTMLElement): boolean {
+  return element.checkVisibility?.({ visibilityProperty: true }) ?? true;
+}
+
 /**
- * Table primitives. One header style everywhere: 12px/500 sans, sentence
- * case, `text-faint`, 36px, opaque sticky panel with a 1px line. Body is
- * 14px sans; mono only for ID / model / path / hash columns. Numbers
- * right-align with tabular figures.
- *
- * Tables inside a card drop the card's body padding; the first and last
- * cells keep a 16px inset so the header aligns with the card title. On
- * phones the gutters between columns tighten from 24 to 16px so the text
- * columns keep their width.
+ * Makes a table one Tab stop. Up/Down move between rows, Left/Right through
+ * the controls of a row, Home/End to the first and last row. The header row
+ * takes part when it holds sort buttons. A table without rows or controls to
+ * reach gets no stop at all. If the focused row is removed, focus moves to the
+ * row that took its place.
+ */
+function useTableKeyboard() {
+  const ref = useRef<HTMLTableElement>(null);
+  useLayoutEffect(() => {
+    const table = ref.current;
+    if (!table) return;
+    // Elements whose tabindex this hook owns. A -1 set by anyone else means
+    // "not reachable" and stays untouched.
+    const managed = new WeakSet<HTMLElement>();
+    let current: HTMLElement | null = null;
+    let focused: { element: HTMLElement; rowIndex: number } | null = null;
+
+    const collect = (): TableStops[] => {
+      const rows: TableStops[] = [];
+      for (const row of table.rows) {
+        if (row.getAttribute('aria-hidden') === 'true') continue;
+        const stops = [
+          row,
+          ...row.querySelectorAll<HTMLElement>(CONTROL_SELECTOR),
+        ].filter(
+          (element) =>
+            (element !== row || element.hasAttribute('tabindex')) &&
+            element.closest('table') === table &&
+            !element.matches(EXCLUDED_SELECTOR) &&
+            !element.matches(':disabled') &&
+            (element.getAttribute('tabindex') !== '-1' || managed.has(element)),
+        );
+        if (stops.length > 0) rows.push({ row, stops });
+      }
+      return rows;
+    };
+
+    const sync = () => {
+      const rows = collect();
+      const stops = rows.flatMap((entry) => entry.stops);
+      if (!current || !stops.includes(current) || !isShown(current)) {
+        const body = rows.filter((entry) => !entry.row.closest('thead'));
+        const selected = body.find((entry) =>
+          entry.row.matches(
+            '[data-selected="true"], [aria-current="true"], [aria-selected="true"]',
+          ),
+        );
+        const preferred = selected ? [selected, ...body, ...rows] : [...body, ...rows];
+        current =
+          preferred
+            .flatMap((entry) => entry.stops)
+            .find((element) => isShown(element)) ?? null;
+      }
+      for (const element of stops) {
+        managed.add(element);
+        const index = element === current ? '0' : '-1';
+        if (element.getAttribute('tabindex') !== index) {
+          element.setAttribute('tabindex', index);
+        }
+      }
+      return rows;
+    };
+
+    const moveTo = (element: HTMLElement | undefined) => {
+      if (!element) return;
+      current = element;
+      sync();
+      element.focus();
+    };
+
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (
+        event.defaultPrevented ||
+        event.altKey ||
+        event.ctrlKey ||
+        event.metaKey ||
+        event.shiftKey ||
+        !(event.target instanceof HTMLElement) ||
+        event.target.matches(EXCLUDED_SELECTOR)
+      ) {
+        return;
+      }
+      const { target, key } = event;
+      const rows = collect();
+      const at = rows.findIndex((entry) => entry.stops.includes(target));
+      const here = rows[at];
+      if (!here) return;
+      const shown = (entry: TableStops | undefined) =>
+        entry?.stops.filter(isShown) ?? [];
+      const reach = (from: number, step: 1 | -1) => {
+        for (let i = from; i >= 0 && i < rows.length; i += step) {
+          const stops = shown(rows[i]);
+          if (stops.length === 0) continue;
+          // A row that opens something is its own stop; otherwise stay on the
+          // same control, column by column.
+          return stops[0] === rows[i]?.row
+            ? stops[0]
+            : (stops[shown(here).indexOf(target)] ?? stops.at(-1));
+        }
+        return undefined;
+      };
+      let next: HTMLElement | undefined;
+      switch (key) {
+        case 'ArrowDown':
+          next = reach(at + 1, 1);
+          break;
+        case 'ArrowUp':
+          next = reach(at - 1, -1);
+          break;
+        case 'ArrowRight':
+          next = shown(here)[shown(here).indexOf(target) + 1];
+          break;
+        case 'ArrowLeft': {
+          const index = shown(here).indexOf(target);
+          next = index > 0 ? shown(here)[index - 1] : undefined;
+          break;
+        }
+        case 'Home': {
+          const first = rows.findIndex((entry) => !entry.row.closest('thead'));
+          next = reach(Math.max(first, 0), 1);
+          break;
+        }
+        case 'End':
+          next = reach(rows.length - 1, -1);
+          break;
+        default:
+          return;
+      }
+      event.preventDefault();
+      moveTo(next);
+    };
+
+    const onFocusIn = (event: FocusEvent) => {
+      const target = event.target;
+      if (!(target instanceof HTMLElement)) return;
+      const row = target.closest('tr');
+      focused = { element: target, rowIndex: row ? row.rowIndex : 0 };
+      if (managed.has(target) && target !== current) {
+        current = target;
+        sync();
+      }
+    };
+    // Removing a focused element may fire focusout too, so only forget it
+    // when it is still there afterwards.
+    const onFocusOut = (event: FocusEvent) => {
+      queueMicrotask(() => {
+        if (
+          focused &&
+          focused.element === event.target &&
+          focused.element.isConnected
+        ) {
+          focused = null;
+        }
+      });
+    };
+
+    const observer = new MutationObserver(() => {
+      const rows = sync();
+      if (!focused || focused.element.isConnected) return;
+      const { rowIndex } = focused;
+      focused = null;
+      const active = document.activeElement;
+      if (active && active !== document.body) return;
+      const body = rows.filter((entry) => !entry.row.closest('thead'));
+      const nearest =
+        body.find((entry) => entry.row.rowIndex >= rowIndex) ?? body.at(-1);
+      moveTo(nearest?.stops.find(isShown));
+    });
+
+    sync();
+    observer.observe(table, {
+      subtree: true,
+      childList: true,
+      attributes: true,
+      attributeFilter: ['tabindex', 'disabled', 'href'],
+    });
+    table.addEventListener('keydown', onKeyDown);
+    table.addEventListener('focusin', onFocusIn);
+    table.addEventListener('focusout', onFocusOut);
+    return () => {
+      observer.disconnect();
+      table.removeEventListener('keydown', onKeyDown);
+      table.removeEventListener('focusin', onFocusIn);
+      table.removeEventListener('focusout', onFocusOut);
+    };
+  }, []);
+  return ref;
+}
+
+// ─── Parts ───────────────────────────────────────────────────────────────────
+/**
+ * Tables sit on the sheet: the first column starts on the section title's left
+ * edge and the last ends on its right edge, rows are separated by one hairline
+ * and the header is 12px/500 `text-faint`. Numbers right-align with tabular
+ * figures; mono is only for strings people copy. The whole table is one Tab
+ * stop (`useTableKeyboard`).
  */
 export function Table({
   className,
   ...rest
 }: HTMLAttributes<HTMLTableElement>) {
+  const ref = useTableKeyboard();
   return (
     <table
+      ref={ref}
       className={cx(
-        'relative w-full border-collapse text-body text-text max-md:[&_th]:px-2 [&_th:first-child]:pl-4 [&_th:last-child]:pr-4 [&_td:first-child]:pl-4 [&_td:last-child]:pr-4',
+        'relative w-full border-collapse text-body text-text max-md:[&_th]:px-2 [&_th:first-child]:pl-0 [&_th:last-child]:pr-0 [&_td:first-child]:pl-0 [&_td:last-child]:pr-0',
         className,
       )}
       {...rest}
     />
+  );
+}
+
+/**
+ * A matrix that cannot reflow scrolls inside this named, focusable region, so
+ * the page itself never scrolls sideways. Its 12px side gutters leave room for
+ * the brackets of a selected row, which stand outside the first column.
+ */
+export function TableScroll({
+  label,
+  className,
+  children,
+}: {
+  label: string;
+  className?: string;
+  children: ReactNode;
+}) {
+  return (
+    <section
+      aria-label={label}
+      // biome-ignore lint/a11y/noNoninteractiveTabindex: a scroll region must be reachable by keyboard.
+      tabIndex={0}
+      className={cx(
+        '-mx-3 min-w-0 overflow-x-auto rounded-xs px-3 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2',
+        className,
+      )}
+    >
+      {children}
+    </section>
   );
 }
 
@@ -64,31 +303,69 @@ export function TableHeadCell({
   );
 }
 
+const ROW_CONTROL_SELECTOR =
+  'a, button, input, select, textarea, summary, label, [role="button"], [role="switch"]';
+
 /**
- * 40px row (32px with `dense`), 1px `border-row` divider, hover fill, and
- * when selected the neutral selection fill (no edge rule).
+ * 48px row (40px with `dense`) over one hairline. The selected row is a place:
+ * it sits between quiet gate brackets. Pass `onOpen` for a row that opens
+ * something: a click anywhere outside its controls and Enter both open it.
  */
 export function TableRow({
   className,
   selected = false,
   dense = false,
   interactive = false,
+  onOpen,
+  onClick,
+  onKeyDown,
   ...rest
 }: HTMLAttributes<HTMLTableRowElement> & {
   selected?: boolean;
   dense?: boolean;
   /** Adds the pointer cursor and hover fill for clickable rows. */
   interactive?: boolean;
+  onOpen?: () => void;
 }) {
+  const open = onOpen
+    ? {
+        tabIndex: 0,
+        onClick: (event: MouseEvent<HTMLTableRowElement>) => {
+          onClick?.(event);
+          if (event.defaultPrevented) return;
+          const control =
+            event.target instanceof Element
+              ? event.target.closest(ROW_CONTROL_SELECTOR)
+              : null;
+          // React also bubbles clicks from popups a row control portals out.
+          const inside =
+            event.target instanceof Node &&
+            event.currentTarget.contains(event.target);
+          if (inside && !control) onOpen();
+        },
+        onKeyDown: (event: KeyboardEvent<HTMLTableRowElement>) => {
+          onKeyDown?.(event);
+          if (event.defaultPrevented || event.target !== event.currentTarget) {
+            return;
+          }
+          if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault();
+            onOpen();
+          }
+        },
+      }
+    : { onClick, onKeyDown };
   return (
     <tr
       className={cx(
-        'border-b border-row last:border-b-0 transition-colors',
-        dense ? 'h-8' : 'h-10',
-        interactive && 'cursor-pointer hover:bg-hover-bg',
-        selected && 'bg-selected hover:bg-selected',
+        'gate-quiet border-b border-row transition-colors focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2',
+        dense ? 'h-10' : 'h-12',
+        (interactive || onOpen) && 'cursor-pointer hover:bg-hover-bg',
         className,
       )}
+      data-selected={selected || undefined}
+      aria-current={selected ? 'true' : undefined}
+      {...open}
       {...rest}
     />
   );
@@ -102,7 +379,7 @@ export function TableCell({
 }: TdHTMLAttributes<HTMLTableCellElement> & {
   /** Right-aligned tabular figures. Put units in `text-muted` at the same size. */
   numeric?: boolean;
-  /** Machine strings only: IDs, model IDs, paths, hashes (12px mono). */
+  /** Machine strings only: IDs, paths, hashes (12px mono). */
   mono?: boolean;
 }) {
   return (
@@ -138,10 +415,7 @@ export function TableEmptyRow({
 }) {
   return (
     <tr>
-      <td
-        colSpan={colSpan}
-        className="px-4 py-8 text-center text-body-sm text-text-muted"
-      >
+      <td colSpan={colSpan} className="py-6 text-body text-text-muted">
         {children}
       </td>
     </tr>

@@ -9,6 +9,7 @@ import { StrictMode, useEffect, useRef } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Toaster } from 'sonner';
 
+import { NOTIFICATIONS_HOTKEY } from './components/layout/shortcuts';
 import { initLocale, initTimezone } from './lib/locale';
 import { queryClient } from './lib/queryClient';
 import { initTheme, useTheme } from './lib/theme';
@@ -59,10 +60,11 @@ function App() {
         <Toaster
           theme={effective}
           position="bottom-right"
+          hotkey={NOTIFICATIONS_HOTKEY}
           closeButton
           richColors={false}
           duration={4000}
-          // Clear the phone/tablet tab bar (`--shell-bottom` is 0 from `lg`).
+          // Clear the phone bar (`--shell-bottom` is 0 from `lg`).
           offset={{ bottom: 'calc(var(--shell-bottom) + 24px)', right: 24 }}
           mobileOffset={{ bottom: 'calc(var(--shell-bottom) + 16px)' }}
         />

@@ -1,0 +1,109 @@
+import { Check } from 'lucide-react';
+import { cx } from '../ui/primitives';
+
+export interface StepListItem {
+  id: string;
+  label: string;
+  /** Short result of a finished step, e.g. the chosen provider. */
+  summary?: string;
+  disabled?: boolean;
+}
+
+/**
+ * Numbered progress of a wizard. Finished steps are buttons when `onSelect`
+ * is given. Narrow containers show the current step's name only.
+ */
+export function StepList({
+  steps,
+  current,
+  onSelect,
+  ariaLabel = 'Progress',
+  className,
+}: {
+  steps: readonly StepListItem[];
+  current: string;
+  onSelect?: (id: string) => void;
+  ariaLabel?: string;
+  className?: string;
+}) {
+  const currentIndex = steps.findIndex((step) => step.id === current);
+  return (
+    <nav aria-label={ariaLabel} className={cx('@container', className)}>
+      <ol className="flex items-center gap-2 @lg:gap-3">
+        {steps.map((step, index) => {
+          const done = index < currentIndex;
+          const active = index === currentIndex;
+          const canSelect = done && onSelect != null && !step.disabled;
+          const content = (
+            <>
+              <span
+                aria-hidden="true"
+                className={cx(
+                  'inline-flex size-6 shrink-0 items-center justify-center rounded-full text-caption font-medium tabular-nums',
+                  active
+                    ? 'bg-text text-bg'
+                    : done
+                      ? 'bg-raise-2 text-text'
+                      : 'border border-subtle-strong text-text-faint',
+                )}
+              >
+                {done ? (
+                  <Check className="size-3.5" strokeWidth={2} />
+                ) : (
+                  index + 1
+                )}
+              </span>
+              <span
+                className={cx(
+                  'min-w-0 text-left text-body',
+                  active
+                    ? 'font-medium text-text'
+                    : 'text-text-muted @max-lg:sr-only',
+                )}
+              >
+                <span className="sr-only">{`Step ${index + 1} of ${steps.length}: `}</span>
+                {step.label}
+                {done ? <span className="sr-only">, done</span> : null}
+                {done && step.summary ? (
+                  <span className="block text-caption text-text-faint">
+                    {step.summary}
+                  </span>
+                ) : null}
+              </span>
+            </>
+          );
+          return (
+            <li
+              key={step.id}
+              aria-current={active ? 'step' : undefined}
+              className={cx(
+                'flex min-w-0 items-center gap-2 @lg:gap-3',
+                active && '@max-lg:flex-1',
+              )}
+            >
+              {index > 0 ? (
+                <span
+                  aria-hidden="true"
+                  className="h-px w-3 shrink-0 bg-border-strong @lg:w-6"
+                />
+              ) : null}
+              {canSelect ? (
+                <button
+                  type="button"
+                  className="flex min-h-11 min-w-0 items-center gap-2 rounded-sm hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 @max-lg:min-w-11 @max-lg:justify-center lg:min-h-8"
+                  onClick={() => onSelect(step.id)}
+                >
+                  {content}
+                </button>
+              ) : (
+                <span className="flex min-h-11 min-w-0 items-center gap-2 lg:min-h-8">
+                  {content}
+                </span>
+              )}
+            </li>
+          );
+        })}
+      </ol>
+    </nav>
+  );
+}

@@ -1,6 +1,5 @@
 import type { LucideIcon } from 'lucide-react';
 import type { FC, ReactNode } from 'react';
-import type { Installation, ProviderFamily } from '../lib/providers';
 
 export type { Installation, ProviderFamily } from '../lib/providers';
 
@@ -15,34 +14,28 @@ export interface NavItem {
     | '/access'
     | '/settings'
     | '/audit'
-    | '/connect'
-    | '/providers/$provider';
+    | '/connect';
   label: string;
   Icon: LucideIcon;
-  search?: { provider?: 'all' | ProviderFamily };
-  params?: { provider: ProviderFamily };
-  /** Provider identity for logo-bearing navigation items. */
-  provider?: ProviderFamily;
-  /** Child provider destinations used by sidebar variant A. */
-  children?: readonly NavItem[];
-  /** True puts this destination in the mobile bar; others remain in More. */
-  mobile?: boolean;
-  /** Optional phone-specific order; otherwise use navigation-tree order. */
-  mobileOrder?: number;
-  /** Stable key when multiple destinations share a pathname. */
-  id?: string;
+  /** One plain sentence fragment shown beside the page in search. */
+  description: string;
+  /** Other words people look for this page by. */
+  keywords: readonly string[];
+  /** `range: undefined` drops the retained time range on this link. */
+  search?: { range: undefined };
 }
 
 export interface NavGroup {
-  label: string;
+  id: 'daily' | 'clients' | 'admin';
+  /** Null for the daily pages, which stand without a heading. */
+  label: string | null;
   items: readonly NavItem[];
 }
 
-/** Shared design hooks used by administration pages and the shell. */
+/** Shared design hooks used by administration pages. */
 export interface Design {
   id: 'default';
   label: string;
-  navItems: (installation: Installation) => readonly NavGroup[];
   OverviewPage: FC;
   PrincipalsActivity?: FC<{ principalId: string; logsAction?: ReactNode }>;
 }

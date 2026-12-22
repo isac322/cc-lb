@@ -39,10 +39,10 @@ export function HelpIcon({
         className={cx(
           // Compact (24px-tall) avoids covering adjacent legend rows ~26px apart;
           // comfortable gives full 44x44 touch targets in roomy detail sections.
-          "relative inline-flex h-4 w-4 shrink-0 cursor-help items-center justify-center rounded-sm transition-colors after:absolute after:-inset-1.5 after:content-[''] hover:bg-overlay-5 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1",
+          "relative inline-flex h-4 w-4 shrink-0 cursor-help items-center justify-center rounded-xs transition-colors after:absolute after:-inset-1.5 after:content-[''] focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2",
           touchTarget === 'comfortable'
-            ? 'max-md:h-11 max-md:w-11 max-md:-my-3.5'
-            : 'max-md:h-6 max-md:w-7 max-md:-my-1',
+            ? 'max-lg:h-11 max-lg:w-11 max-lg:-my-3.5'
+            : 'max-lg:h-6 max-lg:w-7 max-lg:-my-1',
           tone === 'warn'
             ? 'text-warn-text'
             : 'text-text-faint hover:text-text',

@@ -20,16 +20,19 @@ import {
   DialogDescription,
   DialogTitle,
 } from '@ui-sdk/react/dialog';
-import { defaultFilter } from 'cmdk';
 import {
-  AlertTriangle,
-  ArrowUpDown,
-  CornerDownLeft,
+  CircleAlert,
+  KeyRound,
+  LayoutDashboard,
   type LucideIcon,
+  Monitor,
+  Moon,
   Plug,
   Plus,
+  Search,
   Server,
   Settings,
+  Sun,
   Users,
   X,
 } from 'lucide-react';
@@ -37,23 +40,159 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
   useEffect,
+  useMemo,
   useState,
 } from 'react';
 import { useDesignNavigation } from '../designs/registry';
 import { useOrdinaryPermission } from '../lib/authSession';
-import { usePrincipals, useUpstreams } from '../lib/queries';
+import { useUpstreamStates } from '../lib/hooks/useUpstreamStates';
+import { logsLink } from '../lib/links';
+import { PROVIDER_LABELS, providerOf } from '../lib/providers';
+import {
+  type Principal,
+  useConfigEditor,
+  usePrincipals,
+  useUpstreams,
+} from '../lib/queries';
+import { type Theme, useTheme } from '../lib/theme';
+import { PAGE_TITLE_SELECTOR } from './layout/pageTitle';
+import { ProviderLogo } from './ui/ProviderLogo';
+import { cx } from './ui/primitives';
 import { UpstreamPlanCaption } from './upstreams/UpstreamPlanCaption';
 
-type PaletteItem = CommandDataItem & {
-  Icon?: LucideIcon;
-  content?: ReactNode;
-  path?: string;
+interface PaletteTarget {
+  to: string;
+  params?: Record<string, unknown>;
   search?: Record<string, unknown>;
+  hash?: string;
+}
+
+type PaletteItem = CommandDataItem & {
+  value: string;
+  label: string;
+  icon?: ReactNode;
+  /** One plain line on what the entry is or does. */
+  description?: ReactNode;
+  /** Other words that find the entry. */
+  synonyms?: readonly string[];
+  /** Made from the query itself, so it always matches. */
+  fromQuery?: boolean;
+} & (
+    | { target: PaletteTarget }
+    | { run: () => void }
+    /** Continues in the search field instead of closing. */
+    | { prefill: string }
+    | { disabled: true }
+  );
+
+const PRINCIPAL_KIND: Record<Principal['kind'], string> = {
+  human: 'Person',
+  machine: 'Service',
+  admin: 'Admin client',
 };
 
-// Keep the original search scores; the SDK orders items and groups by them.
-const rankCommand: ListFilter = (item, query) =>
-  defaultFilter(item.label, query);
+const THEMES: readonly { theme: Theme; label: string; Icon: LucideIcon }[] = [
+  { theme: 'dark', label: 'Night theme', Icon: Moon },
+  { theme: 'light', label: 'Day theme', Icon: Sun },
+  { theme: 'system', label: 'System theme', Icon: Monitor },
+];
+
+/** Request and session IDs as cc-lb and the coding tools write them. */
+const ID_PATTERN =
+  /^(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f]{24,64}|(?:req|msg|sess?|session|resp|thread)[_-][\w-]{6,})$/i;
+
+function glyph(Icon: LucideIcon) {
+  return (
+    <Icon
+      className="size-4 shrink-0 text-text-faint"
+      strokeWidth={1.75}
+      aria-hidden="true"
+    />
+  );
+}
+
+/**
+ * Every typed word must appear, in any order: best at the start of a word of
+ * the label, then inside it, then in a synonym. 0 drops the entry.
+ */
+function matchScore(item: PaletteItem, query: string): number {
+  if (item.fromQuery) return 3;
+  const label = item.label.toLowerCase();
+  const synonyms = (item.synonyms ?? []).join(' ').toLowerCase();
+  let total = 0;
+  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+  for (const word of words) {
+    const starts = (text: string) =>
+      text.startsWith(word) || text.includes(` ${word}`);
+    const score = starts(label)
+      ? 1
+      : label.includes(word)
+        ? 0.7
+        : starts(synonyms)
+          ? 0.5
+          : synonyms.includes(word)
+            ? 0.3
+            : 0;
+    if (score === 0) return 0;
+    total += score;
+  }
+  if (words.length === 0) return 1;
+  return (
+    total / words.length +
+    (label === query.toLowerCase()
+      ? 1
+      : label.startsWith(query.toLowerCase())
+        ? 0.5
+        : 0)
+  );
+}
+
+/**
+ * Settings fields as entries. The schema model is large and only Settings
+ * needs it otherwise, so it loads with the first search.
+ */
+function useSettingsItems(searching: boolean): PaletteItem[] {
+  const editor = useConfigEditor();
+  const [model, setModel] =
+    useState<typeof import('../lib/configEditorModel')>();
+  useEffect(() => {
+    if (!searching || model) return;
+    let current = true;
+    void import('../lib/configEditorModel').then((loaded) => {
+      if (current) setModel(loaded);
+    });
+    return () => {
+      current = false;
+    };
+  }, [searching, model]);
+  return useMemo(() => {
+    if (!searching || !model || !editor.data) return [];
+    const { leaves, sections } = model.buildConfigEditorModel(editor.data);
+    const sectionLabels = new Map<string | null, string>(
+      sections.map(({ id, label }) => [id, label]),
+    );
+    return leaves
+      .filter((leaf) => leaf.active)
+      .map((leaf) => {
+        const title = leaf.schema.title;
+        const section = sectionLabels.get(leaf.sectionId);
+        return {
+          value: `setting:${leaf.pathString}`,
+          label:
+            typeof title === 'string' && title
+              ? title
+              : model.configKeyLabel(String(leaf.path.at(-1) ?? '')),
+          description: section ? `Setting, ${section}` : 'Setting',
+          synonyms: ['settings', leaf.pathString, section ?? ''],
+          icon: glyph(Settings),
+          target: {
+            to: '/settings',
+            search: { category: leaf.categoryId, field: leaf.pathString },
+          },
+        };
+      });
+  }, [searching, model, editor.data]);
+}
 
 export interface CommandPaletteProps {
   open: boolean;
@@ -61,13 +200,8 @@ export interface CommandPaletteProps {
 }
 
 export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
-  const can = useOrdinaryPermission();
-  const mayReadAccount = can('upstreams:read') && can('upstreams:read_account');
-  const navigate = useNavigate();
-  const upstreams = useUpstreams();
-  const principals = usePrincipals();
-  const { items: navItems } = useDesignNavigation('desktop');
-  const [command] = useState(createCommandController);
+  // Leaving for a page puts focus on its title instead of the old trigger.
+  const [leaving, setLeaving] = useState(false);
 
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
@@ -80,89 +214,268 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
     return () => window.removeEventListener('keydown', handler);
   }, [open, onOpenChange]);
 
+  useEffect(() => {
+    if (open) setLeaving(false);
+  }, [open]);
+
+  return (
+    <Dialog onOpenChange={onOpenChange} open={open}>
+      <DialogBackdrop className="fixed inset-0 z-50 bg-modal-backdrop" />
+      {/* Phones: a full-screen sheet (input on top, results to the bottom
+          edge) so the keyboard never hides the list under a floating card.
+          From `md`: a centred panel near the top. */}
+      <DialogContent
+        initialFocus={'[data-slot="command-input"]'}
+        finalFocus={leaving ? PAGE_TITLE_SELECTOR : 'trigger'}
+        className="fixed inset-x-0 top-0 z-50 h-dvh outline-none md:inset-x-auto md:left-1/2 md:top-[8vh] md:h-auto md:w-[calc(100%-2rem)] md:max-w-2xl md:-translate-x-1/2"
+      >
+        <DialogTitle className="sr-only">Command palette</DialogTitle>
+        <DialogDescription className="sr-only">
+          Search pages, upstreams, principals and settings, or run an action
+        </DialogDescription>
+        <PaletteBody
+          onClose={(left) => {
+            setLeaving(left);
+            onOpenChange(false);
+          }}
+        />
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
+  const can = useOrdinaryPermission();
+  const mayReadAccount = can('upstreams:read') && can('upstreams:read_account');
+  const navigate = useNavigate();
+  const upstreams = useUpstreams();
+  const { byId, needsAction } = useUpstreamStates();
+  const principals = usePrincipals();
+  const { items: pages, scopes } = useDesignNavigation();
+  const { theme, setTheme } = useTheme();
+  const [command] = useState(createCommandController);
+  const [query, setQuery] = useState('');
+  const text = query.trim();
+  const searching = text.length > 1;
+  const settingsItems = useSettingsItems(searching);
+
   const byValue = new Map<string, PaletteItem>();
   const group = (label: string, items: PaletteItem[]): CommandDataGroup => {
     for (const item of items) byValue.set(item.value, item);
     return { type: 'group', label, items };
   };
 
-  const items = [
-    group(
-      'Pages',
-      navItems.map(({ path, params, label, Icon, id, search }) => {
-        const target =
-          path === '/providers/$provider'
-            ? `/providers/${params?.provider ?? 'anthropic'}`
-            : path;
-        return {
-          value: `page:${id ?? `${target}:${label}`}`,
-          label: `Go to ${label}`,
-          // Keep the original text-node boundary for glyph positioning.
-          content: <>Go to {label}</>,
-          Icon,
-          path: target,
-          search,
-        };
-      }),
-    ),
-    group('Actions', [
+  const upstreamList = upstreams.data?.upstreams ?? [];
+  const principalList = principals.data?.principals ?? [];
+
+  const lookups: PaletteItem[] = ID_PATTERN.test(text)
+    ? [
+        {
+          value: `lookup:request:${text}`,
+          label: `Open request ${text}`,
+          description: 'If this is a request ID',
+          icon: glyph(Search),
+          fromQuery: true,
+          target: logsLink({ request: text }),
+        },
+        {
+          value: `lookup:session:${text}`,
+          label: `Show session ${text}`,
+          description: 'If this is a session ID',
+          icon: glyph(Search),
+          fromQuery: true,
+          target: logsLink({ session: text }),
+        },
+      ]
+    : [];
+
+  const fixes: PaletteItem[] = needsAction.flatMap(({ upstream, faults }) => {
+    const fault = faults.find(({ action }) => action !== null);
+    if (!fault?.action) return [];
+    const { kind, label, to, search } = fault.action;
+    return [
       {
-        value: 'action:connect',
-        label: 'Connect local client',
-        Icon: Plug,
-        path: '/connect',
+        value: `fix:${upstream.id}`,
+        label: `${kind === 'open' ? 'Fix' : label} ${upstream.name}`,
+        description: fault.cause,
+        synonyms: ['needs action', 'fix', 'sign in', 'repair', 'reauthorize'],
+        icon: glyph(CircleAlert),
+        target: { to, search },
       },
-      {
-        value: 'action:errors',
-        label: 'Filter error logs',
-        Icon: AlertTriangle,
-        path: '/logs',
-        search: { status: 'errors' },
-      },
-      {
-        value: 'action:proxy-url',
-        label: 'Configure public proxy URL',
-        Icon: Settings,
-        path: '/settings',
+    ];
+  });
+
+  const actions: PaletteItem[] = [
+    ...(can('upstreams:create')
+      ? [
+          {
+            value: 'action:create-upstream',
+            label: 'Add upstream',
+            description: 'Connect a provider account or API key',
+            synonyms: ['create new account subscription connect provider'],
+            icon: glyph(Plus),
+            target: { to: '/upstreams', search: { action: 'new' } },
+          },
+        ]
+      : []),
+    ...(can('principals:create')
+      ? [
+          {
+            value: 'action:create-principal',
+            label: 'Add principal',
+            description: 'Let a person or service send requests',
+            synonyms: ['create new user client team member service'],
+            icon: glyph(Plus),
+            target: { to: '/principals', search: { action: 'new' } },
+          },
+        ]
+      : []),
+    ...(can('principal_keys:issue') && principalList.length > 0
+      ? [
+          {
+            value: 'action:issue-key',
+            label: 'Issue key for…',
+            description: 'Pick the principal that gets a proxy key',
+            synonyms: ['create new token api credential'],
+            icon: glyph(KeyRound),
+            prefill: 'Issue key for ',
+          },
+        ]
+      : []),
+    {
+      value: 'action:errors',
+      label: 'Show failed requests',
+      description: 'Logs with errors only',
+      synonyms: ['filter error logs 4xx 5xx failures problems'],
+      icon: glyph(CircleAlert),
+      target: logsLink({ status: 'errors' }),
+    },
+    ...(upstreamList.length + principalList.length > 0
+      ? [
+          {
+            value: 'action:errors-for',
+            label: 'Errors for…',
+            description: 'Pick an upstream or principal',
+            synonyms: ['filter failed requests logs'],
+            icon: glyph(CircleAlert),
+            prefill: 'Errors for ',
+          },
+        ]
+      : []),
+    {
+      value: 'action:connect',
+      label: 'Connect this machine',
+      description: 'Copy the setup for a coding tool or SDK',
+      synonyms: ['local client setup install claude code codex gemini'],
+      icon: glyph(Plug),
+      target: { to: '/connect' },
+    },
+    {
+      value: 'action:proxy-url',
+      label: 'Set the public proxy address',
+      description: 'The address clients send requests to',
+      synonyms: ['configure proxy url origin hostname network'],
+      icon: glyph(Settings),
+      target: {
+        to: '/settings',
         search: { category: 'network', field: 'listener.public_proxy_url' },
       },
-      {
-        value: 'action:workload-identities',
-        label: 'Workload identities (WIF)',
-        Icon: Settings,
-        path: '/settings#workload-identities',
-      },
-      ...(can('upstreams:create')
-        ? [
-            {
-              value: 'action:create-upstream',
-              label: 'Create upstream',
-              Icon: Plus,
-              path: '/upstreams?action=new',
-            },
-          ]
-        : []),
-      ...(can('principals:create')
-        ? [
-            {
-              value: 'action:create-principal',
-              label: 'Create principal',
-              Icon: Plus,
-              path: '/principals?action=new',
-            },
-          ]
-        : []),
-      ...(can('plugins:upload')
-        ? [
-            {
-              value: 'action:upload-plugin',
-              label: 'Open plugin upload',
-              Icon: Plus,
-              path: '/plugins?action=upload',
-            },
-          ]
-        : []),
-    ]),
+    },
+    {
+      value: 'action:workload-identities',
+      label: 'Workload identities',
+      description: 'Sign in to providers without a stored key',
+      synonyms: ['wif provider credentials federation settings'],
+      icon: glyph(Settings),
+      target: { to: '/settings', hash: 'workload-identities' },
+    },
+    ...(can('plugins:upload')
+      ? [
+          {
+            value: 'action:upload-plugin',
+            label: 'Upload plugin',
+            description: 'Add a .wasm file to the library',
+            synonyms: ['open install add wasm'],
+            icon: glyph(Plus),
+            target: { to: '/plugins', search: { action: 'upload' } },
+          },
+        ]
+      : []),
+    ...THEMES.map(({ theme: id, label, Icon }) => ({
+      value: `theme:${id}`,
+      label,
+      description: id === theme ? 'In use now' : 'Change how this browser looks',
+      synonyms: ['dark light mode appearance display colour color'],
+      icon: glyph(Icon),
+      run: () => setTheme(id),
+    })),
+  ];
+
+  // One action per object would bury the short list, so these join a search.
+  const objectActions: PaletteItem[] = searching
+    ? [
+        ...(can('principal_keys:issue')
+          ? principalList.map((principal) => ({
+              value: `issue-key:${principal.id}`,
+              label: `Issue key for ${principal.name}`,
+              description: 'New proxy key',
+              synonyms: ['create token api credential'],
+              icon: glyph(KeyRound),
+              target: {
+                to: '/principals',
+                search: {
+                  selectedId: principal.id,
+                  view: 'keys',
+                  dialog: 'issue-key',
+                },
+              },
+            }))
+          : []),
+        ...upstreamList.map((upstream) => ({
+          value: `errors:upstream:${upstream.id}`,
+          label: `Errors for ${upstream.name}`,
+          description: 'Failed requests sent through this upstream',
+          synonyms: ['failed requests logs'],
+          icon: glyph(CircleAlert),
+          target: logsLink({ upstream: upstream.id, status: 'errors' }),
+        })),
+        ...principalList.map((principal) => ({
+          value: `errors:principal:${principal.id}`,
+          label: `Errors for ${principal.name}`,
+          description: 'Failed requests from this principal',
+          synonyms: ['failed requests logs'],
+          icon: glyph(CircleAlert),
+          target: logsLink({ principal: principal.id, status: 'errors' }),
+        })),
+      ]
+    : [];
+
+  const items = [
+    group('From what you typed', lookups),
+    group('Needs action', fixes),
+    group(
+      'Pages',
+      pages.map(({ path, label, Icon, description, keywords, search }) => ({
+        value: `page:${path}`,
+        label,
+        description,
+        synonyms: ['go to open', ...keywords],
+        icon: glyph(Icon),
+        target: { to: path, search },
+      })),
+    ),
+    group(
+      'Overview of one provider',
+      scopes.map((provider) => ({
+        value: `page:/providers/${provider}`,
+        label: PROVIDER_LABELS[provider],
+        description: `Overview with ${PROVIDER_LABELS[provider]} only`,
+        synonyms: ['go to open overview provider scope pool'],
+        icon: <ProviderLogo provider={provider} size={16} />,
+        target: { to: '/providers/$provider', params: { provider } },
+      })),
+    ),
+    group('Actions', actions),
     group(
       'Upstreams',
       upstreams.isLoading
@@ -170,34 +483,43 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
             {
               value: 'upstream:loading',
               label: 'Loading upstreams…',
+              icon: glyph(Server),
               disabled: true,
             },
           ]
-        : (upstreams.data?.upstreams ?? []).map((upstream) => ({
-            value: `upstream:${upstream.id}`,
-            label: [
-              `upstream-${upstream.name}`,
-              upstream.credential_mode === 'wif' ? 'wif' : null,
-              upstream.wif_config?.identity_id,
-              upstream.vertex?.project_id,
-            ]
-              .filter(Boolean)
-              .join(' '),
-            Icon: Server,
-            path: `/upstreams?selectedId=${upstream.id}`,
-            content: (
-              <>
-                <span className="min-w-0 truncate">{upstream.name}</span>
-                <span className="ml-auto shrink-0 text-caption text-text-faint">
+        : upstreamList.map((upstream) => {
+            const provider = providerOf(upstream.kind);
+            const fault = byId.get(upstream.id)?.faults[0];
+            return {
+              value: `upstream:${upstream.id}`,
+              label: upstream.name,
+              description: fault ? (
+                fault.cause
+              ) : (
+                <>
                   <UpstreamPlanCaption
+                    upstream={upstream}
                     mayReadAccount={mayReadAccount}
                     showCredentialIcon={false}
-                    upstream={upstream}
                   />
-                </span>
-              </>
-            ),
-          })),
+                  {upstream.enabled ? null : ', off'}
+                </>
+              ),
+              synonyms: [
+                'upstream',
+                PROVIDER_LABELS[provider],
+                upstream.credential_mode === 'wif' ? 'wif' : '',
+                upstream.wif_config?.identity_id ?? '',
+                upstream.vertex?.project_id ?? '',
+                upstream.id,
+              ],
+              icon: <ProviderLogo provider={provider} size={16} />,
+              target: {
+                to: '/upstreams',
+                search: { selectedId: upstream.id },
+              },
+            };
+          }),
     ),
     group(
       'Principals',
@@ -206,31 +528,43 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
             {
               value: 'principal:loading',
               label: 'Loading principals…',
+              icon: glyph(Users),
               disabled: true,
             },
           ]
-        : (principals.data?.principals ?? []).map((principal) => ({
+        : principalList.map((principal) => ({
             value: `principal:${principal.id}`,
-            label: `principal-${principal.name}`.trim(),
-            Icon: Users,
-            path: `/principals?selectedId=${principal.id}`,
-            content: (
-              <>
-                <span className="min-w-0 truncate">{principal.name}</span>
-                <span className="ml-auto shrink-0 font-mono text-data text-text-faint">
-                  {principal.kind}
-                </span>
-              </>
-            ),
+            label: principal.name,
+            description: `${PRINCIPAL_KIND[principal.kind]}${principal.enabled ? '' : ', off'}`,
+            synonyms: ['principal', principal.id],
+            icon: glyph(Users),
+            target: {
+              to: '/principals',
+              search: { selectedId: principal.id },
+            },
           })),
     ),
-  ];
+    group('Keys and errors', objectActions),
+    group('Settings', settingsItems),
+  ].filter(({ items: entries }) => entries.length > 0);
+
+  const filter: ListFilter = (option, search) => {
+    const item = byValue.get(option.value);
+    return item ? matchScore(item, search.trim()) : 0;
+  };
 
   const run = (value: string) => {
     const item = byValue.get(value);
-    if (!item?.path) return;
-    onOpenChange(false);
-    void navigate({ to: item.path as never, search: item.search as never });
+    if (!item) return;
+    if ('prefill' in item) {
+      setQuery(item.prefill);
+    } else if ('run' in item) {
+      item.run();
+      onClose(false);
+    } else if ('target' in item) {
+      onClose(true);
+      void navigate(item.target as never);
+    }
   };
 
   const onKeyDownCapture = (event: ReactKeyboardEvent<HTMLDivElement>) => {
@@ -238,10 +572,9 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
     // Escape closes the palette immediately, even with a nonempty query.
     if (event.key === 'Escape') {
       event.preventDefault();
-      onOpenChange(false);
+      onClose(false);
       return;
     }
-
     const edge = event.key === 'Home' ? 0 : event.key === 'End' ? -1 : null;
     const groupStep =
       event.altKey && !event.metaKey
@@ -259,8 +592,7 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
           : 0
       : 0;
     if (edge === null && !groupStep && !vimStep) return;
-
-    // Normal arrows and Enter belong to the SDK. Keep cmdk's extra shortcuts.
+    // Normal arrows and Enter belong to the SDK. Keep the extra shortcuts.
     event.preventDefault();
     const options = Array.from(
       event.currentTarget.querySelectorAll<HTMLElement>(
@@ -304,98 +636,88 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
   };
 
   return (
-    <Dialog onOpenChange={onOpenChange} open={open}>
-      <DialogBackdrop className="fixed inset-0 z-50 bg-modal-backdrop" />
-      {/* Phones: a full-screen sheet (input on top, results to the bottom
-          edge) so the keyboard never hides the list under a floating card.
-          From `md`: a centred 36rem panel near the top. */}
-      <DialogContent
-        initialFocus={'[data-slot="command-input"]'}
-        className="fixed inset-x-0 top-0 z-50 h-dvh outline-none md:inset-x-auto md:top-[5vh] md:left-1/2 md:h-auto md:w-[calc(100%-2rem)] md:max-w-xl md:-translate-x-1/2"
-      >
-        <DialogTitle className="sr-only">Command palette</DialogTitle>
-        <DialogDescription className="sr-only">
-          Search resources or run commands
-        </DialogDescription>
-        <Command
-          controller={command}
-          items={items}
-          filter={rankCommand}
-          loop={false}
-          onAction={run}
-          onKeyDownCapture={onKeyDownCapture}
-          className="glass-strong grid h-full grid-rows-[auto_minmax(0,1fr)_auto] overflow-hidden max-md:rounded-none max-md:border-0 md:h-auto md:max-h-[min(700px,80vh)] md:rounded-md"
+    <Command
+      controller={command}
+      items={items}
+      filter={filter}
+      query={query}
+      onQueryChange={setQuery}
+      loop={false}
+      onAction={run}
+      onKeyDownCapture={onKeyDownCapture}
+      className="surface-overlay grid h-full grid-rows-[auto_minmax(0,1fr)_auto] overflow-hidden md:h-auto md:max-h-[min(44rem,84vh)] md:rounded-[10px]"
+    >
+      <div className="flex h-14 items-center gap-3 border-b border-subtle pl-4 pr-2">
+        <Search
+          className="size-4 shrink-0 text-text-faint"
+          strokeWidth={1.75}
+          aria-hidden="true"
+        />
+        <CommandInput
+          aria-label="Command palette"
+          autoCorrect="off"
+          placeholder="Search, run an action or paste a request ID"
+          className="flex-1 self-stretch bg-transparent text-body text-text outline-none placeholder:text-text-faint max-lg:text-base"
+        />
+        <DialogClose
+          aria-label="Close"
+          className="inline-flex size-11 shrink-0 items-center justify-center rounded-md text-text-muted transition-colors hover:bg-overlay-5 hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2 lg:size-8"
         >
-          <div className="flex items-center gap-2 px-4 h-12 border-b border-subtle">
-            <CommandInput
-              aria-label="Command palette"
-              autoCorrect="off"
-              placeholder="Search resources or run commands…"
-              className="flex-1 self-stretch bg-transparent text-body text-text placeholder:text-text-faint outline-none"
-            />
-            <kbd className="hidden md:inline font-sans text-caption text-text-faint border border-subtle px-1.5 rounded-sm">
-              Esc
-            </kbd>
-            <DialogClose
-              aria-label="Close"
-              className="-mr-2 md:mr-0 inline-flex shrink-0 items-center justify-center rounded-sm text-text-muted transition-colors h-11 w-11 md:h-8 md:w-8 hover:bg-overlay-5 hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1"
-            >
-              <X className="w-4 h-4" aria-hidden="true" />
-            </DialogClose>
-          </div>
-          <div data-command-results="" style={{ paddingBottom: '0.5rem' }}>
-            <CommandEmpty>No matches found.</CommandEmpty>
-            <CommandList aria-label="Suggestions">
-              {({ items: ranked }) =>
-                ranked.map((entry) =>
-                  typeof entry !== 'string' &&
-                  'type' in entry &&
-                  entry.type === 'group' ? (
-                    <CommandGroup key={entry.label}>
-                      <CommandGroupLabel>{entry.label}</CommandGroupLabel>
-                      {entry.items.map((option) => {
-                        const value =
-                          typeof option === 'string' ? option : option.value;
-                        const item = byValue.get(value);
-                        if (!item) return null;
-                        const { Icon, content, disabled, label } = item;
-                        return (
-                          <CommandItem
-                            key={value}
-                            value={value}
-                            data-value={value}
-                            label={label}
-                            disabled={disabled}
-                          >
-                            {Icon ? (
-                              <Icon
-                                className="w-4 h-4 text-text-faint"
-                                aria-hidden="true"
-                              />
-                            ) : null}
-                            {content ?? label}
-                          </CommandItem>
-                        );
-                      })}
-                    </CommandGroup>
-                  ) : null,
-                )
-              }
-            </CommandList>
-          </div>
-          <div className="hidden md:flex items-center justify-between px-4 h-9 border-t border-subtle text-caption text-text-faint">
-            <div className="flex items-center gap-3">
-              <span className="inline-flex items-center gap-1">
-                <ArrowUpDown className="size-3" aria-hidden="true" /> Navigate
-              </span>
-              <span className="inline-flex items-center gap-1">
-                <CornerDownLeft className="size-3" aria-hidden="true" /> Select
-              </span>
-            </div>
-            <span>Esc to close</span>
-          </div>
-        </Command>
-      </DialogContent>
-    </Dialog>
+          <X className="size-4" strokeWidth={1.75} aria-hidden="true" />
+        </DialogClose>
+      </div>
+      <div data-command-results="">
+        <CommandEmpty>No matches found.</CommandEmpty>
+        <CommandList aria-label="Suggestions">
+          {({ items: ranked }) =>
+            ranked.map((entry) =>
+              typeof entry !== 'string' &&
+              'type' in entry &&
+              entry.type === 'group' ? (
+                <CommandGroup key={entry.label}>
+                  <CommandGroupLabel>{entry.label}</CommandGroupLabel>
+                  {entry.items.map((option) => {
+                    const item = byValue.get(
+                      typeof option === 'string' ? option : option.value,
+                    );
+                    return item ? (
+                      <PaletteRow key={item.value} item={item} />
+                    ) : null;
+                  })}
+                </CommandGroup>
+              ) : null,
+            )
+          }
+        </CommandList>
+      </div>
+      <div className="hidden h-9 items-center gap-4 border-t border-subtle px-4 text-caption text-text-faint md:flex">
+        <span>↑ ↓ Navigate</span>
+        <span>Enter Select</span>
+        <span className="ml-auto">Esc to close</span>
+      </div>
+    </Command>
+  );
+}
+
+function PaletteRow({ item }: { item: PaletteItem }) {
+  return (
+    <CommandItem
+      value={item.value}
+      data-value={item.value}
+      label={item.label}
+      disabled={item.disabled}
+    >
+      {item.icon}
+      <span className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-3">
+        <span className={cx('wrap-anywhere', !item.disabled && 'font-medium')}>
+          {item.label}
+        </span>
+        {item.description ? (
+          <span className="wrap-anywhere text-body-sm text-text-faint">
+            {item.description}
+          </span>
+        ) : null}
+      </span>
+    </CommandItem>
   );
 }

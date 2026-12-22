@@ -1,48 +1,36 @@
-// Linear quota usage: the fill is what has been USED of a window, matching
-// the utilization Claude reports. Its color is the pace-relative severity
-// from `quotaSeverity`: how far usage runs ahead of the even-pace mark (a
-// window without pace reads neutral). The only mark on the track is that
-// same optional even-pace tick.
-// Static: nothing animates, so reduced motion needs no special case.
+// Quota usage from raw percentages, drawn as a `Lane`. The tone is the
+// pace-relative severity from `quotaSeverity`; views that have a full verdict
+// (`limitVerdict`) render `Lane` directly.
 import {
   formatQuotaPercent,
   QUOTA_SEVERITY_TEXT_CLASS,
+  type QuotaSeverity,
   quotaSeverity,
 } from '../../lib/quotaSeverity';
+import { Lane, LaneKey, type LaneTone } from './Lane';
 import { cx } from './primitives';
 
 export interface UsageMeterProps {
-  /** Window utilization 0-100; `null`/`undefined` renders an empty track. */
+  /** Window utilization 0–100; `null`/`undefined` renders an empty lane. */
   usedPct: number | null | undefined;
   /**
-   * Even pace 0-100 (`quotaPacePct`): the share of the window elapsed. Draws
-   * a thin ink tick across the track; `null`/`undefined` draws none.
+   * Even pace 0–100 (`quotaPacePct`): the share of the window elapsed.
+   * `null`/`undefined` draws no line.
    */
   pacePct?: number | null;
-  /** `sm`: 4px bar for dense lists. `md`: 6px bar with `N% used` above it. */
+  /** `md` prints `N% used` above the lane. */
   size?: 'sm' | 'md';
   /** Accessible name of the meter, e.g. the window ("7d"). */
   label?: string;
   className?: string;
 }
 
-const FILL_CLASS = {
-  none: 'bg-text-faint',
-  ok: 'bg-text-muted',
-  warn: 'bg-warn',
-  danger: 'bg-danger',
-} as const;
-
-// A 2px ink tick, 2px taller than the track on each side, centred on its
-// position. Ink (not a severity or window color) so it reads on any fill.
-const PACE_TICK_CLASS =
-  'pointer-events-none absolute -inset-y-0.5 w-0.5 -translate-x-1/2 bg-text';
-
-function clampPct(pct: number | null | undefined): number | null {
-  return pct == null || !Number.isFinite(pct)
-    ? null
-    : Math.min(100, Math.max(0, pct));
-}
+const LANE_TONE: Record<QuotaSeverity, LaneTone> = {
+  none: 'neutral',
+  ok: 'neutral',
+  warn: 'warn',
+  danger: 'bad',
+};
 
 export function UsageMeter({
   usedPct,
@@ -51,27 +39,24 @@ export function UsageMeter({
   label = 'Usage',
   className,
 }: UsageMeterProps) {
-  const used = clampPct(usedPct);
-  const pace = clampPct(pacePct);
-  const severity = quotaSeverity(used, pace);
+  const used =
+    usedPct == null || !Number.isFinite(usedPct)
+      ? null
+      : Math.min(100, Math.max(0, usedPct));
+  const severity = quotaSeverity(used, pacePct);
+  const hasPace = pacePct != null && Number.isFinite(pacePct);
   const valueText = [
     used === null ? 'No reading' : `${formatQuotaPercent(used)} used`,
-    pace === null ? null : `even pace ${formatQuotaPercent(pace)}`,
+    hasPace ? `even pace ${formatQuotaPercent(pacePct)}` : null,
   ]
     .filter(Boolean)
     .join(', ');
+
   return (
-    <div
-      aria-label={label}
-      aria-valuemax={100}
-      aria-valuemin={0}
-      aria-valuenow={used ?? undefined}
-      aria-valuetext={valueText}
-      className={cx('flex min-w-0 flex-col gap-1.5', className)}
-      role="meter"
-    >
+    <div className={cx('flex min-w-0 flex-col gap-1.5', className)}>
       {size === 'md' ? (
         <span
+          aria-hidden="true"
           className={cx(
             'text-title-card tabular-nums',
             QUOTA_SEVERITY_TEXT_CLASS[severity],
@@ -80,48 +65,19 @@ export function UsageMeter({
           {used === null ? '—' : `${formatQuotaPercent(used)} used`}
         </span>
       ) : null}
-      <span
-        className={cx(
-          'relative block w-full bg-progress-track',
-          size === 'md' ? 'h-1.5' : 'h-1',
-        )}
-      >
-        {used !== null && used > 0 ? (
-          <span
-            className={cx('absolute inset-y-0 left-0', FILL_CLASS[severity])}
-            style={{ width: `${Math.max(used, 1)}%` }}
-          />
-        ) : null}
-        {pace !== null ? (
-          <span
-            aria-hidden="true"
-            className={PACE_TICK_CLASS}
-            data-pace-pct={pace}
-            data-slot="pace-marker"
-            style={{ left: `${pace}%` }}
-          />
-        ) : null}
-      </span>
+      <Lane
+        label={label}
+        pacePct={pacePct}
+        size={size}
+        tone={LANE_TONE[severity]}
+        usedPct={used}
+        valueText={valueText}
+      />
     </div>
   );
 }
 
-/**
- * The once-per-section key for the pace tick: a small tick glyph and
- * "even pace", with the rule in its `title`.
- */
+/** The lane legend under its established test id. */
 export function PaceLegend({ className }: { className?: string }) {
-  return (
-    <span
-      className={cx(
-        'inline-flex items-center gap-1.5 text-caption text-text-muted',
-        className,
-      )}
-      data-testid="pace-legend"
-      title="Even pace: where usage would be if spread evenly over the window (time elapsed since the window started)"
-    >
-      <span aria-hidden="true" className="inline-block h-3 w-0.5 bg-text" />
-      even pace
-    </span>
-  );
+  return <LaneKey className={className} data-testid="pace-legend" />;
 }

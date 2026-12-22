@@ -31,16 +31,11 @@ import {
   notifyViewAsRoleChanged,
   setViewAsRoleId,
 } from '../lib/viewAsRole';
-import { BrandMark } from './layout/Sidebar';
+import { BrandMark } from './layout/BrandMark';
+import { ADMIN_TOKEN_DOCS } from './layout/glossary';
 import { Button, cx, INPUT_CLASS, Spinner } from './ui/primitives';
 
-/**
- * The signed-out panel: a flat card from `sm`; phones drop the frame and its
- * padding so the copy and the token field use the full width.
- */
-const GATE_PANEL_CLASS = 'rounded-md sm:glass sm:p-6';
-
-/** Phones: the one action spans the panel width. */
+/** Phones: the one action spans the column. */
 const GATE_ACTION_CLASS = 'max-sm:w-full';
 
 type SessionState =
@@ -52,6 +47,31 @@ type SessionState =
   /** The server knows this person, but an access administrator disabled them. */
   | { status: 'disabled' }
   | { status: 'error' };
+
+/** Signed-out states that only an action elsewhere can change. */
+const GATE_COPY: Record<
+  'disabled' | 'error' | 'external_required',
+  { title: string; message: string; action: string }
+> = {
+  disabled: {
+    title: 'Admin access disabled',
+    message:
+      'An administrator turned off your access to this console. Ask them to turn it on, then check again.',
+    action: 'Check again',
+  },
+  error: {
+    title: 'Unable to verify admin session',
+    message:
+      'The admin server gave no usable answer. Check that cc-lb is running and that you can reach it, then try again.',
+    action: 'Retry',
+  },
+  external_required: {
+    title: 'External authentication required',
+    message:
+      'This console uses your company sign-in. Sign in with your identity provider, then try again.',
+    action: 'Retry',
+  },
+};
 
 function oauthCacheScope({
   authority,
@@ -294,83 +314,30 @@ export function AuthRequiredGate({ children }: { children: ReactNode }) {
 
   if (sessionState.status === 'loading') {
     return (
-      <AuthGateFrame>
-        <div
-          aria-label="Checking admin session"
-          className={cx(
-            GATE_PANEL_CLASS,
-            'flex items-center gap-3 text-body text-text-muted',
-          )}
+      <GateFrame>
+        <p
+          className="mt-6 flex items-center gap-3 text-body text-text-muted"
           role="status"
         >
           <Spinner />
-          Checking admin session…
-        </div>
-      </AuthGateFrame>
+          Checking your session…
+        </p>
+      </GateFrame>
     );
   }
 
-  if (sessionState.status === 'disabled') {
+  if (sessionState.status !== 'required') {
+    const { title, message, action } = GATE_COPY[sessionState.status];
     return (
-      <AuthGateFrame>
-        <div className={GATE_PANEL_CLASS}>
-          <h1 className="text-title-section text-text">
-            Admin access disabled
-          </h1>
-          <p className="mt-1.5 text-body text-text-muted">
-            An access administrator disabled admin access for this account. Ask
-            them to enable it, then reload this page.
-          </p>
-        </div>
-      </AuthGateFrame>
-    );
-  }
-
-  if (sessionState.status === 'error') {
-    return (
-      <AuthGateFrame>
-        <div className={GATE_PANEL_CLASS}>
-          <h1 className="text-title-section text-text">
-            Unable to verify admin session
-          </h1>
-          <p className="mt-1.5 text-body text-text-muted">
-            Check the admin service connection, then try again.
-          </p>
-          <div className="mt-5 flex justify-end">
-            <Button
-              variant="primary"
-              className={GATE_ACTION_CLASS}
-              onClick={() => void loadSession(true)}
-            >
-              Retry
-            </Button>
-          </div>
-        </div>
-      </AuthGateFrame>
-    );
-  }
-
-  if (sessionState.status === 'external_required') {
-    return (
-      <AuthGateFrame>
-        <div className={GATE_PANEL_CLASS}>
-          <h1 className="text-title-section text-text">
-            External authentication required
-          </h1>
-          <p className="mt-1.5 text-body text-text-muted">
-            Sign in with the configured identity provider, then try again.
-          </p>
-          <div className="mt-5 flex justify-end">
-            <Button
-              variant="primary"
-              className={GATE_ACTION_CLASS}
-              onClick={() => void loadSession(true)}
-            >
-              Retry
-            </Button>
-          </div>
-        </div>
-      </AuthGateFrame>
+      <GateFrame title={title} message={message}>
+        <Button
+          variant="primary"
+          className={GATE_ACTION_CLASS}
+          onClick={() => void loadSession(true)}
+        >
+          {action}
+        </Button>
+      </GateFrame>
     );
   }
 
@@ -410,80 +377,100 @@ export function AuthRequiredGate({ children }: { children: ReactNode }) {
 
   const rejected = sessionState.storedTokenRejected;
   return (
-    <AuthGateFrame>
-      <div className={GATE_PANEL_CLASS}>
-        <h1 className="text-title-section text-text">
-          {rejected ? 'Saved admin token was rejected' : 'Admin token required'}
-        </h1>
-        <p className="mt-1.5 text-body text-text-muted">
-          {rejected
-            ? 'The admin token saved in this browser no longer works. It may have been rotated. Paste the current admin Bearer token to continue.'
-            : 'Paste the admin Bearer token to continue.'}
-        </p>
-        <form
-          className="mt-5 flex flex-col gap-5"
-          noValidate
-          onSubmit={handleSubmit}
+    <GateFrame
+      title={
+        rejected ? 'Saved admin token was rejected' : 'Admin token required'
+      }
+      message={
+        rejected
+          ? 'The token saved in this browser no longer works. It may have been rotated, so paste the current one.'
+          : 'Paste the admin token set when cc-lb was deployed.'
+      }
+    >
+      <form
+        className="flex flex-col gap-5"
+        noValidate
+        onSubmit={handleSubmit}
+      >
+        <Field
+          className="flex flex-col gap-1.5"
+          invalid={tokenError ? true : undefined}
+          name="token"
         >
-          <Field
-            className="flex flex-col gap-1.5"
-            invalid={tokenError ? true : undefined}
-            name="token"
+          <FieldLabel className="text-label text-text-muted">
+            Bearer token
+          </FieldLabel>
+          <Input
+            autoComplete="current-password"
+            autoFocus
+            className={cx(INPUT_CLASS, 'font-mono max-lg:h-11')}
+            onChange={(event) => {
+              setValue(event.target.value);
+              setTokenError(undefined);
+            }}
+            ref={tokenInputRef}
+            spellCheck={false}
+            type="password"
+            value={value}
+          />
+          {tokenError && (
+            <FieldError className="text-body-sm text-danger-text" match>
+              {tokenError}
+            </FieldError>
+          )}
+        </Field>
+        <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
+          <Button
+            disabled={submitting || !value.trim()}
+            loading={submitting}
+            className={GATE_ACTION_CLASS}
+            type="submit"
+            variant="primary"
           >
-            <FieldLabel className="text-label text-text-muted">
-              Bearer token
-            </FieldLabel>
-            <Input
-              autoComplete="current-password"
-              autoFocus
-              className={cx(INPUT_CLASS, 'font-mono max-sm:h-11')}
-              onChange={(event) => {
-                setValue(event.target.value);
-                setTokenError(undefined);
-              }}
-              placeholder="paste token"
-              ref={tokenInputRef}
-              spellCheck={false}
-              type="password"
-              value={value}
-            />
-            {tokenError && (
-              <FieldError className="text-caption text-danger-text" match>
-                {tokenError}
-              </FieldError>
-            )}
-          </Field>
-          <div className="flex justify-end">
-            <Button
-              disabled={submitting || !value.trim()}
-              loading={submitting}
-              className={GATE_ACTION_CLASS}
-              type="submit"
-              variant="primary"
-            >
-              Sign in
-            </Button>
-          </div>
-        </form>
-      </div>
-    </AuthGateFrame>
+            Sign in
+          </Button>
+          <a
+            href={ADMIN_TOKEN_DOCS}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex min-h-11 items-center rounded-xs text-body text-accent-text underline underline-offset-2 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 lg:min-h-8"
+          >
+            Where do I find it?
+            <span className="sr-only"> (opens in a new tab)</span>
+          </a>
+        </div>
+      </form>
+    </GateFrame>
   );
 }
 
-/**
- * Signed-out frame: the brand mark and name on the ground, then one flat
- * panel. The page's single primary action lives inside the panel.
- */
-function AuthGateFrame({ children }: { children: ReactNode }) {
+/** Signed-out screen: the gate mark, one sentence and one action, no box. */
+function GateFrame({
+  title,
+  message,
+  children,
+}: {
+  title?: string;
+  message?: string;
+  children: ReactNode;
+}) {
   return (
-    <div className="min-h-dvh w-full flex items-center justify-center bg-bg text-text px-4 py-8">
+    <main className="flex min-h-dvh w-full items-center justify-center bg-bg px-6 py-10 text-text">
       <div className="w-full max-w-sm">
-        <div className="mb-6 flex items-center justify-center gap-2.5">
-          <BrandMark size={28} />
+        <div className="flex items-center gap-3">
+          <BrandMark size={32} />
           <span className="text-title-section text-text">cc-lb admin</span>
         </div>
+        {title ? (
+          <h1 className="mt-8 text-balance text-title-page text-text">
+            {title}
+          </h1>
+        ) : null}
+        {message ? (
+          <p className="mb-6 mt-2 text-body text-text-muted">{message}</p>
+        ) : null}
         {children}
       </div>
-    </div>
+    </main>
   );
 }

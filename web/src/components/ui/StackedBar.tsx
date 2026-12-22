@@ -53,7 +53,8 @@ export function StackedBar({
       aria-label={ariaLabel}
       aria-hidden={ariaLabel ? undefined : true}
       className={cx(
-        'flex w-full gap-px overflow-hidden rounded-xs bg-progress-track',
+        // Segments are data: they keep their colours in forced-colors mode.
+        'flex w-full gap-px overflow-hidden rounded-xs bg-progress-track forced-color-adjust-none',
         HEIGHTS[size],
         className,
       )}

@@ -1,0 +1,130 @@
+/* Shell chrome. `useShellMetrics` publishes the measured bar heights as
+   `--shell-role`, `--shell-top`, `--shell-bottom` and `--shell-chrome` on
+   <html>, so sticky page elements, consoles, toasts and focus scrolling all
+   clear the same bars. */
+:root {
+  /* The ground showing around the sheet. */
+  --shell-inset: 0px;
+}
+@media (min-width: 64rem) {
+  :root {
+    --shell-inset: 0.5rem;
+  }
+}
+html {
+  scroll-padding-top: var(--shell-top);
+  scroll-padding-bottom: calc(var(--shell-bottom) + 0.5rem);
+}
+
+/* Short screens (a phone on its side, 200 % zoom): both bars scroll away
+   with the page instead of covering it. */
+@media (max-height: 499.98px) {
+  .shell-sticky {
+    position: static;
+  }
+}
+
+/* Phone bar: fixed under the content; in the flow below the top bar when the
+   screen is short. Large text wraps it to a second row instead of clipping. */
+.shell-tabs {
+  position: fixed;
+  inset: auto 0 0;
+  z-index: 30;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(3.875rem, 1fr));
+  border-top: 1px solid var(--color-border);
+  padding: 4px 4px calc(4px + env(safe-area-inset-bottom, 0px));
+}
+@media (max-height: 499.98px) {
+  .shell-tabs {
+    position: static;
+    border-top: 0;
+    border-bottom: 1px solid var(--color-border);
+    padding-bottom: 4px;
+  }
+}
+
+/* Names appear when the rail opens; the width itself snaps, because animating
+   it would reflow the whole page on every frame. */
+.shell-label {
+  transition: opacity 150ms ease-out;
+}
+@starting-style {
+  .shell-label {
+    opacity: 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .shell-label {
+    transition: none;
+  }
+}
+
+/* Glossary terms: the browser's own disclosure, one open at a time. */
+.shell-term > summary {
+  list-style: none;
+}
+.shell-term > summary::-webkit-details-marker {
+  display: none;
+}
+.shell-term > summary svg {
+  transition: rotate 150ms ease-out;
+}
+.shell-term[open] > summary svg {
+  rotate: 90deg;
+}
+
+/* Search and actions */
+[data-slot="command-input"] {
+  width: 100%;
+  background: transparent;
+  outline: none;
+}
+[data-command-results] {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 4px 8px 8px;
+  scroll-padding-block: 32px 8px;
+}
+[data-slot="command-group-label"] {
+  padding: 14px 10px 6px;
+  color: var(--color-text-faint);
+  font-size: 0.75rem;
+  font-weight: 500;
+  line-height: 1rem;
+}
+[data-slot="command-item"] {
+  display: flex;
+  min-height: 36px;
+  cursor: pointer;
+  align-items: center;
+  gap: 10px;
+  border-radius: 6px;
+  padding: 6px 10px;
+  color: var(--color-text);
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+}
+[data-slot="command-item"][data-highlighted] {
+  background: var(--color-raise-2);
+}
+@media (forced-colors: active) {
+  [data-slot="command-item"][data-highlighted] {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+}
+[data-slot="command-item"][data-disabled] {
+  color: var(--color-text-faint);
+  cursor: default;
+}
+@media (max-width: 63.98rem) {
+  [data-slot="command-item"] {
+    min-height: 48px;
+  }
+}
+[data-slot="command-empty"][data-empty] {
+  padding: 20px 18px;
+  color: var(--color-text-muted);
+  font-size: 0.875rem;
+}

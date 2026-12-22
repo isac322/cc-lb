@@ -1,6 +1,13 @@
 import { Link } from '@tanstack/react-router';
 import { ArrowUpRight } from 'lucide-react';
-import type { ReactNode } from 'react';
+import {
+  createContext,
+  type ReactNode,
+  type RefCallback,
+  useCallback,
+  useMemo,
+  useState,
+} from 'react';
 import { cx, PageHeader } from './primitives';
 import {
   TAB_TRAILING_LINK_CLASS,
@@ -28,10 +35,19 @@ export interface FrameTabsConfig<T extends string> {
   trailingLink?: FrameTrailingLink;
 }
 
+/** Content measure: 1240px, 860px for reading and forms, or the whole sheet. */
+export type FrameWidth = 'wide' | 'reading' | 'full';
+
 type DocumentFrameBaseProps = {
+  /** Names the page in the shell's h1; nothing repeats it in the page. */
   title: ReactNode;
+  /** One line under the top bar that says what the page is for. */
+  subtitle?: ReactNode;
+  /** Same as `subtitle`. */
   description?: ReactNode;
+  /** Beside the tabs when there are tabs, else beside the subtitle. */
   actions?: ReactNode;
+  width?: FrameWidth;
   children: ReactNode;
   'data-testid'?: string;
 };
@@ -40,18 +56,17 @@ export type DocumentFrameProps<T extends string = string> =
   DocumentFrameBaseProps &
     (
       | {
-          /** Page-level tab bar rendered at the canonical top baseline (FR4/T1). */
+          /** Page-level places, first in the page. */
           tabs: FrameTabsConfig<T>;
           /**
            * Locks the desktop (`lg+`) frame to `h-shell` (with `min-h-[36rem]`
-           * short-window safety) so inner panes scroll independently while
-           * keeping the exact same top inset and tab bar baseline (S1/T4).
+           * short-window safety) so inner panes scroll independently.
            */
           fit?: boolean;
           back?: never;
         }
       | {
-          /** Back-navigation control rendered above a sub-route detail title (H3). */
+          /** Back-navigation control on its own row above the subtitle. */
           back: ReactNode;
           tabs?: never;
           fit?: never;
@@ -63,127 +78,123 @@ export type DocumentFrameProps<T extends string = string> =
         }
     );
 
+// The measures include the sheet padding (16 / 24 / 28px), which every frame
+// owns so that the page's left edge is the top bar's title edge.
+const FRAME_PADDING = 'px-4 md:px-6 lg:px-7';
+const FRAME_WIDTH: Record<FrameWidth, string> = {
+  wide: 'max-w-[81rem]',
+  reading: 'max-w-[57.25rem]',
+  full: 'max-w-none',
+};
+
 /**
- * Closed page frame for document and tabbed-workspace routes
- * (`/`, `/providers/$provider`, `/connect`, `/settings`, `/plugins`, `/federation`).
- *
- * Owns page width (`90rem`), horizontal gutters (`16/32/40px`), top inset
- * (`20/32/40px`), bottom inset, and the 32px tab-bar/header-to-body rhythm
- * (Invariants FR1–FR4, H1–H3, T1–T5, L1–L2, S1).
+ * Closed page frame for document and tabbed routes. The shell owns the title,
+ * so the page starts with its subtitle, tabs or first section. Sections are
+ * 40px apart.
  */
 export function DocumentFrame<T extends string = string>(
   props: DocumentFrameProps<T>,
 ) {
   const {
     title,
-    description,
+    subtitle = props.description,
     actions,
+    width = 'wide',
     children,
+    tabs,
+    back,
     'data-testid': testId,
   } = props;
-
-  if (props.tabs) {
-    const { tabs } = props;
-    const isViewportFit = Boolean(props.fit);
-    const trailingNode = tabs.trailingLink ? (
-      <Link
-        to={tabs.trailingLink.to as never}
-        search={tabs.trailingLink.search as never}
-        className={TAB_TRAILING_LINK_CLASS}
-      >
-        {tabs.trailingLink.mobileLabel ? (
-          <>
-            <span className="max-sm:hidden">{tabs.trailingLink.label}</span>
-            <span className="sm:hidden">{tabs.trailingLink.mobileLabel}</span>
-          </>
-        ) : (
-          <span>{tabs.trailingLink.label}</span>
-        )}
-        <ArrowUpRight className="size-3.5" aria-hidden="true" />
-      </Link>
+  const fit = Boolean(props.fit);
+  const link = tabs?.trailingLink;
+  const trailing =
+    link || (tabs && actions) ? (
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+        {link ? (
+          <Link
+            to={link.to as never}
+            search={link.search as never}
+            className={TAB_TRAILING_LINK_CLASS}
+          >
+            {link.mobileLabel ? (
+              <>
+                <span className="max-sm:hidden">{link.label}</span>
+                <span className="sm:hidden">{link.mobileLabel}</span>
+              </>
+            ) : (
+              <span>{link.label}</span>
+            )}
+            <ArrowUpRight className="size-4" aria-hidden="true" />
+          </Link>
+        ) : null}
+        {actions}
+      </div>
     ) : undefined;
-
-    return (
-      <div
-        data-frame="document"
-        data-scroll-policy={isViewportFit ? 'panes-from-lg' : 'page'}
-        data-testid={testId}
-        className={cx(
-          'flex flex-col w-full max-w-[90rem] mx-auto px-4 pt-5 md:px-8 md:pt-8 lg:px-10 lg:pt-10',
-          isViewportFit
-            ? 'pb-10 lg:h-shell lg:min-h-[36rem] lg:overflow-hidden lg:pb-6'
-            : 'pb-10 lg:pb-16',
-        )}
-      >
-        <PageHeader title={title} description={description} actions={actions} />
-        <div className="shrink-0 mb-8" data-slot="page-tabs">
-          <Tabs
-            ariaLabel={tabs.ariaLabel}
-            idPrefix={tabs.idPrefix}
-            value={tabs.value}
-            onChange={tabs.onChange}
-            items={tabs.items}
-            trailing={trailingNode}
-          />
-        </div>
-        <div
-          {...tabPanelProps(tabs.idPrefix, tabs.value)}
-          className={cx(
-            'min-w-0',
-            isViewportFit && 'flex flex-col lg:flex-1 lg:min-h-0',
-          )}
-        >
-          {children}
-        </div>
-      </div>
-    );
-  }
-
-  if (props.back) {
-    return (
-      <div
-        data-frame="document"
-        data-scroll-policy="page"
-        data-testid={testId}
-        className="w-full max-w-[90rem] mx-auto px-4 pt-5 pb-10 md:px-8 md:pt-8 lg:px-10 lg:pt-10 lg:pb-16"
-      >
-        <div className="space-y-1 [&_header]:mb-0">
-          {props.back}
-          <PageHeader
-            title={title}
-            description={description}
-            actions={actions}
-          />
-        </div>
-        <div className="mt-8 space-y-12 lg:space-y-16">{children}</div>
-      </div>
-    );
-  }
 
   return (
     <div
       data-frame="document"
-      data-scroll-policy="page"
+      data-scroll-policy={fit ? 'panes-from-lg' : 'page'}
       data-testid={testId}
-      className="w-full max-w-[90rem] mx-auto px-4 pt-5 pb-10 md:px-8 md:pt-8 lg:px-10 lg:pt-10 lg:pb-16 space-y-12 lg:space-y-16"
+      className={cx(
+        'flex w-full flex-col gap-5 pt-4 md:pt-6 lg:pt-7',
+        FRAME_PADDING,
+        FRAME_WIDTH[width],
+        fit
+          ? 'pb-10 lg:h-shell lg:min-h-[36rem] lg:overflow-hidden lg:pb-6'
+          : 'pb-10 lg:pb-14',
+      )}
     >
-      <PageHeader title={title} description={description} actions={actions} />
-      {children}
+      {back}
+      <PageHeader
+        title={title}
+        description={subtitle}
+        actions={tabs ? undefined : actions}
+      />
+      {tabs ? (
+        <>
+          <div className="shrink-0" data-slot="page-tabs">
+            <Tabs
+              ariaLabel={tabs.ariaLabel}
+              idPrefix={tabs.idPrefix}
+              value={tabs.value}
+              onChange={tabs.onChange}
+              items={tabs.items}
+              trailing={trailing}
+              rule={false}
+            />
+          </div>
+          <div
+            {...tabPanelProps(tabs.idPrefix, tabs.value)}
+            className={cx(
+              'min-w-0 rounded-xs',
+              fit ? 'flex flex-col lg:min-h-0 lg:flex-1' : 'space-y-10',
+            )}
+          >
+            {children}
+          </div>
+        </>
+      ) : (
+        <div className="min-w-0 space-y-10">{children}</div>
+      )}
     </div>
   );
 }
 
 /**
- * Closed page frame for full-viewport data-stream consoles (`/logs`, `/audit`).
- * Owns the `90rem` measure, `16/32/40px` gutters, compact `16/24px` top inset,
- * `12px` toolbar gap, and `md:h-shell` viewport height lock (FR1–FR4, S1).
+ * Closed page frame for full-viewport streams (`/logs`, `/audit`): the whole
+ * sheet, 12px between toolbar and feed, locked to `h-shell` from `md`.
  */
 export function ConsoleFrame({
   title,
+  subtitle,
+  actions,
   children,
   'data-testid': testId,
 }: {
   title: string;
+  subtitle?: ReactNode;
+  actions?: ReactNode;
   children: ReactNode;
   'data-testid'?: string;
 }) {
@@ -192,34 +203,98 @@ export function ConsoleFrame({
       data-frame="console"
       data-scroll-policy="panes-from-md"
       data-testid={testId}
-      className="flex flex-col gap-3 md:h-shell min-h-0 w-full max-w-[90rem] mx-auto px-4 md:px-8 lg:px-10 pt-4 md:pt-6 pb-4"
+      className={cx(
+        'flex min-h-0 w-full flex-col gap-3 pt-4 pb-4 md:h-shell md:pt-5',
+        FRAME_PADDING,
+      )}
     >
-      <PageHeader title={title} />
+      <PageHeader title={title} description={subtitle} actions={actions} />
       {children}
     </div>
   );
 }
 
+// ─── List + detail ───────────────────────────────────────────────────────────
+/** The list keeps 348px and sits beside the detail only if that keeps 560px. */
+const SPLIT_MIN_WIDTH = 348 + 560;
+
+export interface SplitLayout {
+  /** Passed on to `SplitFrame`, which measures itself with it. */
+  frameRef: RefCallback<HTMLElement>;
+  /** True: list and detail side by side. False: one at a time. */
+  sideBySide: boolean;
+}
+
 /**
- * Closed page frame for edge-to-edge Master-Detail split routes (`/upstreams`,
- * `/principals`). Delegates horizontal gutters to `EntityList` and `DetailPane`
- * (FR1–FR4, S1).
+ * Whether list and detail fit side by side, measured on the space the frame
+ * really has (a collapsed rail counts). Use `sideBySide` for decisions such as
+ * opening the first row on arrival, and pass the result to `SplitFrame`.
+ */
+export function useSplitLayout(): SplitLayout {
+  const [sideBySide, setSideBySide] = useState(
+    () =>
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(min-width: 72rem)').matches,
+  );
+  const frameRef = useCallback((frame: HTMLElement | null) => {
+    if (!frame || typeof ResizeObserver === 'undefined') return;
+    const measure = () => {
+      // No width yet means no layout (hidden or not attached): keep the guess.
+      if (frame.clientWidth > 0) {
+        setSideBySide(frame.clientWidth >= SPLIT_MIN_WIDTH);
+      }
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(frame);
+    return () => observer.disconnect();
+  }, []);
+  return useMemo(() => ({ frameRef, sideBySide }), [frameRef, sideBySide]);
+}
+
+/**
+ * How the surrounding `SplitFrame` arranges its panes; `null` where the page
+ * arranges them itself.
+ */
+export const SplitPaneContext = createContext<{
+  sideBySide: boolean;
+  detailOpen: boolean;
+} | null>(null);
+
+/**
+ * Closed page frame for list + detail routes, edge to edge; `EntityList` and
+ * `DetailPane` own their padding. With `layout` (from `useSplitLayout`) the
+ * panes show side by side when they fit, otherwise the list, or the detail
+ * with its back link once `detailOpen`.
  */
 export function SplitFrame({
+  layout,
+  detailOpen = false,
   children,
   'data-testid': testId,
 }: {
+  layout?: SplitLayout;
+  detailOpen?: boolean;
   children: ReactNode;
   'data-testid'?: string;
 }) {
+  const sideBySide = layout?.sideBySide;
+  const panes = useMemo(
+    () => (sideBySide === undefined ? null : { sideBySide, detailOpen }),
+    [sideBySide, detailOpen],
+  );
   return (
     <div
+      ref={layout?.frameRef}
       data-frame="split"
       data-scroll-policy="panes-always"
       data-testid={testId}
-      className="h-shell min-h-0 flex w-full max-w-[90rem] mx-auto"
+      className="flex h-shell min-h-0 w-full"
     >
-      {children}
+      <SplitPaneContext.Provider value={panes}>
+        {children}
+      </SplitPaneContext.Provider>
     </div>
   );
 }

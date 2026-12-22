@@ -8,6 +8,7 @@ import { useState } from 'react';
 import { AuthRequiredGate } from '../components/AuthRequiredGate';
 import { CommandPalette } from '../components/CommandPalette';
 import { AppShell } from '../components/layout/AppShell';
+import { UpstreamStatesProvider } from '../lib/hooks/useUpstreamStates';
 import {
   PreviewControls,
   PreviewProvider,
@@ -37,10 +38,12 @@ function RootLayout() {
   return (
     <AuthRequiredGate>
       <PreviewProvider>
-        <AppShell onCommandPalette={() => setPaletteOpen(true)}>
-          <Outlet />
-        </AppShell>
-        <CommandPalette open={paletteOpen} onOpenChange={setPaletteOpen} />
+        <UpstreamStatesProvider>
+          <AppShell onCommandPalette={() => setPaletteOpen(true)}>
+            <Outlet />
+          </AppShell>
+          <CommandPalette open={paletteOpen} onOpenChange={setPaletteOpen} />
+        </UpstreamStatesProvider>
         <PreviewControls />
       </PreviewProvider>
     </AuthRequiredGate>
