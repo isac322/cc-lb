@@ -30,6 +30,7 @@ enum HandshakeFailure {
 
 /// Reads the first data frame. Control frames do not extend the deadline.
 async fn read_first_frame<S>(
+    _auth: &cc_lb_engine::Authenticated,
     downstream: &mut S,
     timeout: Duration,
 ) -> Result<Message, HandshakeFailure>
@@ -177,7 +178,7 @@ pub(super) async fn muse_websocket_handler(
                         close_with_error(&mut downstream, kind, session_id, &draining()).await;
                         return;
                     }
-                    result = read_first_frame(&mut downstream, handshake_timeout(kind)) => result,
+                    result = read_first_frame(&auth, &mut downstream, handshake_timeout(kind)) => result,
                 };
                 // Measured before parsing: what the client sent, not what is left of it.
                 observation.record_setup_frame_wait(first.as_ref().ok().map(|frame| match frame {
@@ -333,7 +334,7 @@ mod tests {
             let auth = &auth;
             async move {
                 let mut stream = futures_util::stream::iter(frames.into_iter().map(Ok));
-                read_first_frame(&mut stream, Duration::from_secs(10))
+                read_first_frame(auth, &mut stream, Duration::from_secs(10))
                     .await
                     .and_then(|frame| parse_handshake(auth, &frame))
             }
@@ -364,6 +365,7 @@ mod tests {
 
     #[tokio::test]
     async fn late_handshake_is_rejected_at_the_provider_deadline() {
+        let auth = authenticated().await;
         tokio::time::pause();
         for (kind, seconds) in [
             (RealtimeWebSocketKind::MuseAsr, 10),
@@ -373,7 +375,7 @@ mod tests {
             let mut idle = futures_util::stream::iter([Ok(Message::Ping(Bytes::new()))])
                 .chain(futures_util::stream::pending());
             let Err(HandshakeFailure::Rejected(error)) =
-                read_first_frame(&mut idle, handshake_timeout(kind)).await
+                read_first_frame(&auth, &mut idle, handshake_timeout(kind)).await
             else {
                 panic!("a silent client must time out");
             };
