@@ -46,12 +46,14 @@ export function NeedsActionTray({
       </div>
       <ul className="surface-raise rounded-md">
         {states.map(({ upstream, faults }, index) => {
-          const action = faults.find((fault) => fault.action)?.action;
+          const fault = faults.find(({ action }) => action);
+          const action = fault?.action;
           return (
             <li
               key={upstream.id}
               className={cx(
-                'grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-3 px-4 py-3',
+                'grid grid-cols-[auto_minmax(0,1fr)] items-center gap-x-3 px-4 py-3',
+                '@min-[16rem]:grid-cols-[auto_minmax(0,1fr)_auto]',
                 '@2xl:min-h-14 @2xl:grid-cols-[auto_minmax(8rem,13rem)_minmax(0,1fr)_auto] @2xl:py-2',
                 index > 0 && 'border-t border-subtle',
               )}
@@ -64,13 +66,14 @@ export function NeedsActionTray({
               >
                 {upstream.name}
               </Link>
-              <p className="col-span-2 col-start-2 row-start-2 text-body text-text-muted @2xl:col-span-1 @2xl:col-start-3 @2xl:row-start-1">
+              <p className="col-start-2 row-start-2 text-body text-text-muted @min-[16rem]:col-end-4 @2xl:col-start-3 @2xl:row-start-1">
                 {faults
                   .map(
                     ({ cause, effect }) =>
                       `${cause}.${effect ? ` ${effect}.` : ''}`,
                   )
                   .join(' ')}
+                {fault?.ask ? ` ${fault.ask}.` : null}
               </p>
               {action ? (
                 <Link
@@ -79,9 +82,12 @@ export function NeedsActionTray({
                   aria-label={`${action.label}: ${upstream.name}`}
                   className={cx(
                     buttonClassName(
-                      primary && index === 0 ? 'primary' : 'secondary',
+                      primary && index === 0 && !fault?.ask
+                        ? 'primary'
+                        : 'secondary',
                     ),
-                    'col-start-3 row-start-1 no-underline @2xl:col-start-4',
+                    'col-start-2 row-start-3 mt-2 justify-self-start no-underline',
+                    '@min-[16rem]:col-start-3 @min-[16rem]:row-start-1 @min-[16rem]:mt-0 @min-[16rem]:justify-self-end @2xl:col-start-4',
                   )}
                 >
                   {action.label}

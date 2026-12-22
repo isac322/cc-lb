@@ -297,6 +297,12 @@ export function AccessPerson({
               <p className="mt-1 text-body-sm text-text-faint">
                 Turn sign-in on to give roles.
               </p>
+            ) : !session.can(RBAC.rolesRead) ? (
+              <p className="mt-1 text-body-sm text-text-faint">
+                {editable
+                  ? 'You need permission to see roles before you can change them.'
+                  : 'You need permission to see role names and what they allow.'}
+              </p>
             ) : null}
           </>
         )}

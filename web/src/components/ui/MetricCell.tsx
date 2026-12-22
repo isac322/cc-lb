@@ -67,7 +67,7 @@ export function MetricCell({
       className={cx('p-0 text-right whitespace-nowrap', className)}
       onClick={(event) => event.stopPropagation()}
     >
-      <Hint label={popover} openOnFocus={false}>
+      <Hint label={popover} side="bottom" openOnFocus={false}>
         <button
           type="button"
           aria-label={label}

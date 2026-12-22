@@ -90,6 +90,8 @@ function ConsoleAccess({ session }: { session: AdminSession }) {
     settingsQuery.data.etag >= session.settings_etag
       ? settingsQuery.data
       : undefined;
+  // Role names are part of the people list and the policy sentence.
+  const rolesPending = readRoles && rolesQuery.isPending;
   const starred = useMemo(
     () =>
       new Set(
@@ -134,7 +136,7 @@ function ConsoleAccess({ session }: { session: AdminSession }) {
     <div className="flex flex-col gap-6">
       <AccessPolicy
         session={session}
-        settings={settings}
+        settings={rolesPending ? undefined : settings}
         settingsState={
           !readBindings ? null : settingsQuery.isError ? (
             <ReadError
@@ -187,7 +189,16 @@ function ConsoleAccess({ session }: { session: AdminSession }) {
             query={actorQuery}
             loading={<RowsLoading label="Loading people" />}
           >
-            {actors && actors.length > 0 ? (
+            {rolesQuery.isError && !roleData && readRoles ? (
+              <ReadError
+                what="roles"
+                error={rolesQuery.error}
+                retry={rolesQuery.refetch}
+              />
+            ) : null}
+            {rolesPending ? (
+              <RowsLoading label="Loading people" />
+            ) : actors && actors.length > 0 ? (
               <AccessPeople
                 actors={actors}
                 roles={roles}

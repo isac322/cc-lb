@@ -13,7 +13,11 @@ import {
   REFRESH_EXPIRING_SOON_SECS,
 } from '../../../lib/oauthReconnect';
 import { providerPlanLabel } from '../../../lib/providerPlan';
-import { providerOf } from '../../../lib/providers';
+import {
+  isMissingCredentialError,
+  PROVIDER_LABELS,
+  providerOf,
+} from '../../../lib/providers';
 import {
   type Upstream,
   useTriggerSubscriptionMetadataRefresh,
@@ -105,82 +109,148 @@ function SkeletonRows({ count }: { count: number }) {
   ));
 }
 
+interface Fact {
+  tone: Tone;
+  value: ReactNode;
+  note?: string;
+}
+
+/** Whether the sign-in lasts, never at odds with the notice above the tabs. */
+function renewalFact(
+  entry: UpstreamOAuthStatusResponse,
+  nudge: OAuthReconnectNudge | null,
+  applyError: string | null,
+): Fact | null {
+  if (nudge?.tone === 'danger') {
+    return { tone: 'bad', value: 'Stopped, sign in again' };
+  }
+  if (entry.mode === 'long_lived_365d') {
+    return {
+      tone: 'neutral',
+      value: 'One-year token, no renewal',
+      note: 'sign in again once a year',
+    };
+  }
+  if (entry.mode !== 'refreshing') return null;
+  if (nudge?.reason === 'refresh_token_missing') {
+    return { tone: 'warn', value: 'Cannot renew itself' };
+  }
+  if (applyError && !nudge) {
+    return { tone: 'warn', value: 'Failing, cc-lb keeps trying' };
+  }
+  return {
+    tone: 'neutral',
+    value: 'Renews itself',
+    note:
+      nudge?.reason === 'refresh_token_expiring'
+        ? 'only until the refresh token expires'
+        : 'sign in again about every 30 days',
+  };
+}
+
+function accessFact(
+  { expires_at_unix_secs: ends }: UpstreamOAuthStatusResponse,
+  nudge: OAuthReconnectNudge | null,
+  provider: string,
+  nowUnixSecs: number,
+): Fact {
+  if (nudge?.reason === 'credentials_unreadable') {
+    return { tone: 'bad', value: 'Cannot be read' };
+  }
+  if (nudge?.reason === 'long_lived_rejected') {
+    return { tone: 'bad', value: `Rejected by ${provider}` };
+  }
+  if (ends == null) return { tone: 'neutral', value: 'No expiry reported' };
+  const ended = ends <= nowUnixSecs;
+  return {
+    tone: ended && nudge?.tone === 'danger' ? 'bad' : 'neutral',
+    value: (
+      <>
+        {ended ? 'Expired' : 'Expires'} {at(ends)}
+      </>
+    ),
+  };
+}
+
+function refreshFact(
+  entry: UpstreamOAuthStatusResponse,
+  nudge: OAuthReconnectNudge | null,
+  provider: string,
+  nowUnixSecs: number,
+): Fact {
+  if (nudge?.reason === 'credentials_unreadable') {
+    return { tone: 'bad', value: 'Cannot be read' };
+  }
+  if (nudge?.reason === 'renewal_rejected') {
+    return { tone: 'bad', value: `Rejected by ${provider}` };
+  }
+  if (!entry.can_refresh) {
+    return {
+      tone: 'neutral',
+      value: entry.refresh_token_present ? 'Saved, not used' : 'Not saved',
+    };
+  }
+  if (!entry.refresh_token_present) return { tone: 'warn', value: 'Missing' };
+  const ends = entry.refresh_token_expires_at_unix_secs;
+  if (nudge?.reason === 'refresh_token_expired') {
+    // The provider can end a token before the date it gave.
+    return {
+      tone: 'bad',
+      value:
+        ends != null && ends <= nowUnixSecs ? (
+          <>Expired {at(ends)}</>
+        ) : (
+          'Expired'
+        ),
+    };
+  }
+  if (ends == null) return { tone: 'neutral', value: 'Saved' };
+  return {
+    tone:
+      ends <= nowUnixSecs
+        ? 'bad'
+        : ends - nowUnixSecs < REFRESH_EXPIRING_SOON_SECS
+          ? 'warn'
+          : 'neutral',
+    value: (
+      <span data-testid="oauth-refresh-token-expiry">
+        {ends <= nowUnixSecs ? 'Expired' : 'Expires'} {at(ends)}
+      </span>
+    ),
+  };
+}
+
 function TokenRows({
   entry,
+  nudge,
+  applyError,
+  provider,
   nowUnixSecs,
 }: {
   entry: UpstreamOAuthStatusResponse;
+  nudge: OAuthReconnectNudge | null;
+  applyError: string | null;
+  provider: string;
   nowUnixSecs: number;
 }) {
-  const { mode, expires_at_unix_secs: accessEnds } = entry;
-  const refreshEnds = entry.can_refresh
-    ? entry.refresh_token_expires_at_unix_secs
-    : null;
-  const refreshTone: Tone =
-    refreshEnds == null
-      ? 'neutral'
-      : refreshEnds <= nowUnixSecs
-        ? 'bad'
-        : refreshEnds - nowUnixSecs < REFRESH_EXPIRING_SOON_SECS
-          ? 'warn'
-          : 'neutral';
+  const access = accessFact(entry, nudge, provider, nowUnixSecs);
+  const renewal = renewalFact(entry, nudge, applyError);
+  const refresh = refreshFact(entry, nudge, provider, nowUnixSecs);
+  const colored = ({ tone, value }: Fact) => (
+    <span className={TONE_CLASS[tone]}>{value}</span>
+  );
   return (
     <>
-      <ValueRow
-        label="Access token"
-        value={
-          accessEnds == null ? (
-            'No expiry reported'
-          ) : (
-            <>
-              {accessEnds <= nowUnixSecs ? 'Expired' : 'Expires'}{' '}
-              {at(accessEnds)}
-            </>
-          )
-        }
-      />
-      {mode === 'long_lived_365d' || mode === 'refreshing' ? (
+      <ValueRow label="Access token" value={colored(access)} />
+      {renewal ? (
         <ValueRow
           data-testid="oauth-credential-mode"
           label="Renewal"
-          value={
-            mode === 'refreshing'
-              ? 'Renews itself'
-              : 'One-year token, no renewal'
-          }
-          note={
-            mode === 'refreshing'
-              ? 'sign in again about every 30 days'
-              : 'sign in again once a year'
-          }
+          value={colored(renewal)}
+          note={renewal.note}
         />
       ) : null}
-      <ValueRow
-        label="Refresh token"
-        value={
-          entry.can_refresh ? (
-            entry.refresh_token_present ? (
-              refreshEnds == null ? (
-                'Saved'
-              ) : (
-                <span
-                  data-testid="oauth-refresh-token-expiry"
-                  className={TONE_CLASS[refreshTone]}
-                >
-                  {refreshEnds <= nowUnixSecs ? 'Expired' : 'Expires'}{' '}
-                  {at(refreshEnds)}
-                </span>
-              )
-            ) : (
-              <span className={TONE_CLASS.warn}>Missing</span>
-            )
-          ) : entry.refresh_token_present ? (
-            'Saved, not used'
-          ) : (
-            'Not saved'
-          )
-        }
-      />
+      <ValueRow label="Refresh token" value={colored(refresh)} />
     </>
   );
 }
@@ -218,22 +288,17 @@ export function OAuthConnection({
       title="Connection"
       data-testid="provider-oauth-connection"
       action={
-        pending ? (
+        // A notice above the tabs then holds the one button that fixes it.
+        !mayReconnect ||
+        nudge ||
+        isMissingCredentialError(
+          upstream.status.last_apply_error,
+        ) ? undefined : pending ? (
           <Skeleton className="h-8 w-28" />
         ) : (
-          <Button
-            iconLeft={<KeyRound />}
-            disabled={!mayReconnect}
-            title={
-              mayReconnect
-                ? undefined
-                : 'Your role cannot change upstream credentials'
-            }
-            onClick={onConnect}
-          >
-            {connected || nudge?.actionLabel === 'Reconnect'
-              ? 'Reconnect'
-              : 'Connect'}
+          <Button iconLeft={<KeyRound />} onClick={onConnect}>
+            {/* An unread status must not pass for a missing sign-in. */}
+            {entry && !connected ? 'Connect' : 'Reconnect'}
           </Button>
         )
       }
@@ -273,7 +338,13 @@ export function OAuthConnection({
               }
             />
             {connected ? (
-              <TokenRows entry={entry} nowUnixSecs={nowUnixSecs} />
+              <TokenRows
+                entry={entry}
+                nudge={nudge}
+                applyError={upstream.status.last_apply_error}
+                provider={PROVIDER_LABELS[providerOf(upstream.kind)]}
+                nowUnixSecs={nowUnixSecs}
+              />
             ) : null}
           </>
         )}

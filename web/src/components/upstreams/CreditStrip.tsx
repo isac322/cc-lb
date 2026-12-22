@@ -13,10 +13,11 @@ import {
   pricingQualifier,
 } from '../../lib/pricingCompleteness';
 import type { ProviderFamily } from '../../lib/providers';
-import { cx, Skeleton } from '../ui/primitives';
+import { Button, cx, Notice, Skeleton } from '../ui/primitives';
 import { RelativeTime } from '../ui/RelativeTime';
 import { CONSOLE_BILLING_URL } from './connect/apiKeyCopy';
 import { ConsoleLink } from './connect/parts';
+import { NoticeDetails } from './page/NoticeDetails';
 
 /** `Nov 1`: month boundaries are UTC, so the day is read in UTC. */
 export function utcDay(unixSecs: number): string {
@@ -279,6 +280,7 @@ export function CreditStrip({
   provenance,
   isLoading,
   loadError = null,
+  onRetry,
   wifRecovery,
   vertexBillingHref,
   balanceAction,
@@ -293,6 +295,7 @@ export function CreditStrip({
    * refreshed. The section's one announced refresh surface.
    */
   loadError?: string | null;
+  onRetry: () => void;
   wifRecovery?: WifBillingRecovery;
   vertexBillingHref?: string;
   /** Beside the balance, e.g. "Track credit grant". */
@@ -330,13 +333,15 @@ export function CreditStrip({
                 ? null
                 : !reported
                   ? 'cc-lb traffic only'
-                  : provenance?.attribution === 'workspace'
-                    ? 'whole workspace'
-                    : provenance?.attribution === 'service_account'
-                      ? 'whole service account'
-                      : provenance?.project_id
-                        ? 'whole project'
-                        : null
+                  : provider === 'openai'
+                    ? 'whole project'
+                    : provenance?.attribution === 'workspace'
+                      ? 'whole workspace'
+                      : provenance?.attribution === 'service_account'
+                        ? 'whole service account'
+                        : provenance?.project_id
+                          ? 'whole project'
+                          : null
           }
         />
         <Figure
@@ -431,11 +436,24 @@ export function CreditStrip({
         </p>
       ) : null}
       {!loading && loadError ? (
-        <p role="alert" className="text-body-sm text-danger-text">
-          {month === undefined
-            ? `Could not load this month: ${loadError}`
-            : `Could not refresh usage: ${loadError}. These are the last figures that loaded.`}
-        </p>
+        <Notice
+          tone={month === undefined ? 'danger' : 'warning'}
+          title={
+            month === undefined
+              ? 'This month could not be loaded'
+              : 'Usage could not be refreshed'
+          }
+          action={
+            <Button aria-label="Retry this month" onClick={onRetry}>
+              Retry
+            </Button>
+          }
+        >
+          {month === undefined ? null : (
+            <p>These are the last figures that loaded.</p>
+          )}
+          <NoticeDetails code={loadError} />
+        </Notice>
       ) : null}
     </div>
   );

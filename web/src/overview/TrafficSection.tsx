@@ -11,6 +11,7 @@ import {
   useRef,
   useState,
 } from 'react';
+import { HELP_BESIDE_LINK } from '../components/kit/HistoryStrips';
 import { useElementWidth } from '../components/kit/useElementWidth';
 import { HelpIcon } from '../components/ui/HelpIcon';
 import { PermissionState } from '../components/ui/PermissionState';
@@ -706,7 +707,7 @@ export function TrafficSection({
                         {metric.label}
                       </Link>
                       {metric.help ? (
-                        <span className="relative z-1 inline-flex">
+                        <span className={cx('relative z-1', HELP_BESIDE_LINK)}>
                           <HelpIcon
                             label={`Help: ${metric.label}`}
                             text={metric.help}

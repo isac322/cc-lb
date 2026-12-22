@@ -59,23 +59,33 @@ export function OAuthReconnectNotice({
   details,
 }: {
   nudge: OAuthReconnectNudge;
-  onReconnect: () => void;
+  /** Left out for roles that cannot sign in for this upstream. */
+  onReconnect: (() => void) | undefined;
   pending?: boolean;
   /** The server's raw code for the problem. */
   details?: string | null;
 }) {
   const { title, body } = WORDS[nudge.reason];
+  const urgent = nudge.tone === 'danger';
   return (
     <Notice
-      tone={nudge.tone === 'danger' ? 'danger' : 'warning'}
+      tone={urgent ? 'danger' : 'warning'}
       title={title}
       action={
-        <Button loading={pending} onClick={onReconnect}>
-          {nudge.actionLabel}
-        </Button>
+        onReconnect ? (
+          <Button
+            variant={urgent ? 'primary' : undefined}
+            loading={pending}
+            onClick={onReconnect}
+          >
+            {nudge.actionLabel}
+          </Button>
+        ) : undefined
       }
     >
-      {body}
+      {onReconnect
+        ? body
+        : `Ask someone who can edit upstreams to ${nudge.actionLabel === 'Connect' ? 'connect an account' : 'reconnect it'}.`}
       {nudge.expiresAt != null ? (
         <>
           {' '}

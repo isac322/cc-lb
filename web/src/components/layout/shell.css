@@ -70,6 +70,7 @@ html {
 }
 [data-shell="bar"]:has([data-frame="document"]) {
   --shell-page: 81rem;
+  --shell-page-padding: 3.5rem;
 }
 [data-shell="bar"]:has([data-width="reading"]) {
   --shell-page: 57.25rem;
@@ -79,6 +80,11 @@ html {
 }
 [data-shell="bar"]:has([data-width="full"]) {
   --shell-page: 100%;
+  --shell-page-padding: 0px;
+}
+/* Lists that fill the sheet are padded 24px, documents 28px. */
+[data-shell="bar"]:has([data-frame="split"]) .shell-title-column {
+  margin-left: -0.25rem;
 }
 [data-shell="bar"] [data-frame="document"] {
   margin-inline: auto;
@@ -92,7 +98,7 @@ html {
 }
 [data-shell="bar"] .shell-title-column {
   margin-inline: auto;
-  max-width: calc(var(--shell-page) - 3.5rem);
+  max-width: calc(var(--shell-page) - var(--shell-page-padding, 0px));
 }
 
 /* Names appear when the rail opens; the width itself snaps, because animating

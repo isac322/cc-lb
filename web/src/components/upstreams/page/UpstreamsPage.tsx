@@ -21,6 +21,7 @@ import {
   useUsage,
 } from '../../../lib/queries';
 import type { UpstreamState } from '../../../lib/upstreamState';
+import { BillingNotice, scopeBilling } from '../../../overview/BillingNotice';
 import { UpstreamsListEmpty } from '../../onboarding/ListEmptyStates';
 import { focusDetailTitle } from '../../ui/DetailPane';
 import {
@@ -201,7 +202,7 @@ export function UpstreamsPage() {
   const comparing = tableOnly || search.compare === true;
 
   const inventory = useUpstreams();
-  const { byId, limitsPending } = useUpstreamStates();
+  const { byId, limitsPending, billing } = useUpstreamStates();
   const states = useMemo(() => [...byId.values()], [byId]);
   const usageQ = useUsage('7d', 'hour', 'upstream', undefined, 'totals');
   const usage = useMemo(
@@ -285,6 +286,9 @@ export function UpstreamsPage() {
 
   // Back from a detail that replaced the table: return to its row.
   const openedFromTable = useRef<string | null>(null);
+  const billingNotice = (
+    <BillingNotice billing={scopeBilling(billing, undefined, byId)} />
+  );
   const showTable = comparing && !selected && !missing;
 
   const denied = isPermissionDenied(inventory.error);
@@ -352,6 +356,7 @@ export function UpstreamsPage() {
         >
           {unavailable}
           {staleNotice}
+          {ready ? billingNotice : null}
           {loading ? (
             <div aria-hidden="true" className="flex flex-col gap-3">
               {Array.from({ length: 6 }, (_, index) => (
@@ -408,6 +413,10 @@ export function UpstreamsPage() {
   const purpose = (
     <div className="flex flex-col gap-3">
       {staleNotice}
+      {/* The pane is too narrow for an action beside the text. */}
+      <div className="empty:hidden *:flex-col! *:items-start!">
+        {billingNotice}
+      </div>
       <div className="flex flex-col gap-1 text-body-sm md:px-3">
         <p className="text-text-muted">{PURPOSE}</p>
         <p className="flex flex-wrap justify-between gap-x-4 text-text-faint tabular-nums">

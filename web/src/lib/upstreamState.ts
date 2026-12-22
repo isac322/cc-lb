@@ -69,6 +69,8 @@ export interface UpstreamFault {
   /** Raw server codes, for a detail line. */
   detail: string | null;
   action: FaultAction | null;
+  /** Whom to ask, when this viewer's role cannot apply the fix. */
+  ask: string | null;
 }
 
 export interface LimitView {
@@ -112,6 +114,8 @@ export interface UpstreamFaultInput {
   billingStop: KeyUsageMonth['billing_stop'] | undefined;
   /** The viewer may replace credentials, so Reconnect opens the dialog. */
   canReconnect: boolean;
+  /** The viewer may run a check of the saved credential. */
+  canCheck: boolean;
   nowUnixSecs: number;
   formatMoment: (unixSecs: number) => string;
 }
@@ -123,6 +127,7 @@ export function upstreamFaults({
   runtime,
   billingStop,
   canReconnect,
+  canCheck,
   nowUnixSecs,
   formatMoment,
 }: UpstreamFaultInput): UpstreamFault[] {
@@ -142,6 +147,16 @@ export function upstreamFaults({
     to: '/upstreams',
     search: { selectedId: upstream.id },
   });
+  const seeOnly = (label: string) => ({ action: open(label), ask: null });
+  // A role that cannot apply the fix is told whom to ask, not sent to a
+  // page without the control.
+  const fix = (allowed: boolean, label: string, task: string) =>
+    allowed
+      ? seeOnly(label)
+      : {
+          action: open('Open upstream'),
+          ask: `Ask someone who can edit upstreams to ${task}`,
+        };
   const faults: UpstreamFault[] = [];
 
   if (nudge) {
@@ -160,6 +175,9 @@ export function upstreamFaults({
             search: { selectedId: upstream.id, action: 'reconnect' },
           }
         : open('Open upstream'),
+      ask: canReconnect
+        ? null
+        : `Ask someone who can edit upstreams to ${nudge.actionLabel === 'Connect' ? 'connect' : 'reconnect'} it`,
     });
   } else if (isMissingCredentialError(applyError)) {
     const noun = upstream.kind.endsWith('_api_key') ? 'key' : 'credential';
@@ -170,7 +188,7 @@ export function upstreamFaults({
       effect: 'Not serving',
       serving: false,
       detail: applyError,
-      action: open(`Add ${noun}`),
+      ...fix(canReconnect, `Add ${noun}`, `add a ${noun}`),
     });
   } else if (applyError === WIF_RECONFIGURATION_REQUIRED) {
     faults.push({
@@ -180,7 +198,7 @@ export function upstreamFaults({
       effect: null,
       serving: null,
       detail: applyError,
-      action: open('Fix sign-in'),
+      ...fix(canReconnect, 'Fix sign-in', 'update its workload identity'),
     });
   } else if (
     error != null &&
@@ -199,7 +217,7 @@ export function upstreamFaults({
             : 'Still serving',
       serving: accessEndsAt == null ? null : !accessEnded,
       detail: error,
-      action: open('Open upstream'),
+      ...seeOnly('Open upstream'),
     });
   } else if (vertexHealth !== 'ok') {
     faults.push({
@@ -212,9 +230,9 @@ export function upstreamFaults({
       effect: null,
       serving: null,
       detail: error,
-      action: open(
-        vertexHealth === 'rejected' ? 'Replace credential' : 'Check again',
-      ),
+      ...(vertexHealth === 'rejected'
+        ? fix(canReconnect, 'Replace credential', 'replace the credential')
+        : fix(canCheck, 'Check again', 'check it again')),
     });
   } else if (applyError != null || runtime?.status === 'error') {
     faults.push({
@@ -224,7 +242,7 @@ export function upstreamFaults({
       effect: null,
       serving: null,
       detail: error,
-      action: open('Open upstream'),
+      ...seeOnly('Open upstream'),
     });
   }
 
@@ -236,7 +254,7 @@ export function upstreamFaults({
       effect: notServingSince(billingStop.observed_at_unix_secs),
       serving: false,
       detail: billingStop.kind,
-      action: open('See remedy'),
+      ...seeOnly('See remedy'),
     });
   }
 
@@ -255,7 +273,7 @@ export function upstreamFaults({
         effect: null,
         serving: null,
         detail: checked.last_error ?? null,
-        action: open('Replace key'),
+        ...fix(canReconnect, 'Replace key', 'replace the key'),
       });
     } else if (
       access?.verified === false &&
@@ -268,7 +286,7 @@ export function upstreamFaults({
         effect: null,
         serving: null,
         detail: access.last_error ?? null,
-        action: open('Check key'),
+        ...fix(canCheck, 'Check key', 'check the key'),
       });
     } else if (access?.verified === false || checked.last_error) {
       faults.push({
@@ -278,7 +296,7 @@ export function upstreamFaults({
         effect: null,
         serving: null,
         detail: checked.last_error ?? null,
-        action: open('Check again'),
+        ...fix(canCheck, 'Check again', 'check it again'),
       });
     }
   }

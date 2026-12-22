@@ -13,8 +13,16 @@ function roleRank(roleId: string): number {
   return roleId === VIEWER ? 0 : roleId === ADMIN ? 1 : 2;
 }
 
+/**
+ * For a role this session cannot read. The end of the ID tells roles apart;
+ * IDs made at the same moment start alike.
+ */
 function fallbackRoleName(roleId: string): string {
-  return roleId === VIEWER ? 'Viewer' : roleId === ADMIN ? 'Admin' : roleId;
+  return roleId === VIEWER
+    ? 'Viewer'
+    : roleId === ADMIN
+      ? 'Admin'
+      : `Custom role\u00a0…${roleId.slice(-6)}`;
 }
 
 export function sortRoles(roles: readonly RbacRole[]): RbacRole[] {

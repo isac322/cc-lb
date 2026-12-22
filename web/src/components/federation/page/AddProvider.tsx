@@ -83,7 +83,7 @@ const SNIPPET_WORDS: Record<
     title: 'Add the provider and its rule',
     description:
       'Creates the identity provider if its address is not known yet, then the rule. It never overwrites another provider.',
-    file: 'Shell (curl and jq)',
+    file: 'Setup script (curl and jq)',
   },
   'toml-seed': {
     title: 'Or declare them in cc-lb.toml',
@@ -95,13 +95,39 @@ const SNIPPET_WORDS: Record<
     title: 'Check that a sign-in works',
     description:
       'Shows the signing keys and exchanges a token from your provider. No token is printed.',
-    file: 'Shell (curl and jq)',
+    file: 'Check (curl and jq)',
   },
   'rotate-key': {
     title: 'Rotate the signing key, only if you mean to',
     description:
       'Not needed for the setup. Tokens already handed out keep working until they expire.',
-    file: 'Shell (curl and jq)',
+    file: 'Rotation (curl and jq)',
+  },
+};
+
+/** What the commands say when they leave the rule for later. */
+const RULE_LATER_WORDS: typeof SNIPPET_WORDS = {
+  'admin-api': {
+    title: 'Add the provider',
+    description:
+      'Creates the identity provider if its address is not known yet. It adds no rule.',
+    file: 'Setup script (curl and jq)',
+  },
+  'toml-seed': {
+    title: 'Or declare it in cc-lb.toml',
+    description:
+      'cc-lb creates it at startup if it is missing. Later changes made in this console win.',
+    file: 'cc-lb.toml',
+  },
+};
+
+/** The check, while the provider or its rule is off or missing. */
+const NOT_LIVE_WORDS: typeof SNIPPET_WORDS = {
+  'verify-exchange': {
+    title: 'Check the signing keys',
+    description:
+      'Shows the keys cc-lb signs with. The token exchange after that is refused until the provider and a rule are on.',
+    file: 'Check (curl and jq)',
   },
 };
 
@@ -771,13 +797,14 @@ export function AddProvider({
                   <div className="flex flex-col gap-8" data-agent-secret="">
                     {buildAdminManualSnippets(setupInput).map(
                       ({ id, title, subtitle, code }) => {
-                        const words = SNIPPET_WORDS[id];
+                        const words =
+                          (ruleLater ? RULE_LATER_WORDS[id] : undefined) ??
+                          (startsLive ? undefined : NOT_LIVE_WORDS[id]) ??
+                          SNIPPET_WORDS[id];
                         return (
                           <Section key={id} title={words?.title ?? title}>
                             <p className="-mt-2 max-w-[65ch] text-body-sm text-text-muted">
-                              {id === 'verify-exchange' && !startsLive
-                                ? 'Shows the signing keys. The exchange is refused until the provider and a rule are on.'
-                                : (words?.description ?? subtitle)}
+                              {words?.description ?? subtitle}
                             </p>
                             <CodeBlock
                               label={words?.file ?? 'Shell'}

@@ -1,17 +1,6 @@
-import {
-  type UpstreamStates,
-  useUpstreamStates,
-} from '../../lib/hooks/useUpstreamStates';
+import { useUpstreamStates } from '../../lib/hooks/useUpstreamStates';
+import { billingGap, scopeBilling } from '../../overview/BillingNotice';
 import { cx } from '../ui/primitives';
-
-/** Billing stops that are not known, so a low count is not read as healthy. */
-function billingNote({ pending, failed, denied }: UpstreamStates['billing']) {
-  const unknown = failed.length + denied.length;
-  if (unknown > 0) {
-    return `, billing of ${unknown} ${unknown === 1 ? 'upstream' : 'upstreams'} could not be checked`;
-  }
-  return pending.length > 0 ? ', billing is still being checked' : '';
-}
 
 /**
  * How many upstreams need an administrator. No number when the answer is
@@ -19,9 +8,17 @@ function billingNote({ pending, failed, denied }: UpstreamStates['billing']) {
  * through a failed poll, with a note for assistive tech.
  */
 export function NeedsActionBadge({ compact = false }: { compact?: boolean }) {
-  const { needsAction, isPending, isError, billing } = useUpstreamStates();
+  const { needsAction, isPending, isError, billing, byId } =
+    useUpstreamStates();
   const count = needsAction.length;
-  const note = billingNote(billing);
+  // Billing stops that are not known, so a low count is not read as healthy.
+  const checks = scopeBilling(billing, undefined, byId);
+  const gap = billingGap(checks);
+  const note = gap
+    ? `, ${gap}`
+    : checks.pending.length > 0
+      ? ', billing is still being checked'
+      : '';
   if (count === 0) {
     return note ? <span className="sr-only">{note}</span> : null;
   }

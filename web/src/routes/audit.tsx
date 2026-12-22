@@ -550,6 +550,9 @@ function AuditPage() {
   };
   const exhausted = audit.data && rows.length === 0 && !hasNextPage;
 
+  // An empty result has the button beside its text instead.
+  const offersClear = !isDefault && !exhausted;
+
   let summary: ReactNode = null;
   // An empty result says the same in its own words.
   if (audit.data && rows.length > 0) {
@@ -780,7 +783,10 @@ function AuditPage() {
           <div className="flex min-w-0 flex-wrap items-center">
             <p
               role="status"
-              className={cx('text-body text-text-faint', summary && 'mr-4')}
+              className={cx(
+                'text-body text-text-faint',
+                summary && offersClear && 'mr-4',
+              )}
             >
               {isPending ? (
                 <span className="sr-only">Loading audit entries</span>
@@ -788,8 +794,7 @@ function AuditPage() {
                 summary
               )}
             </p>
-            {/* The empty result offers it itself. */}
-            {isDefault || exhausted ? null : (
+            {offersClear ? (
               <Button
                 variant="ghost"
                 className="-mr-3 max-sm:-ml-3"
@@ -797,7 +802,7 @@ function AuditPage() {
               >
                 Clear all filters
               </Button>
-            )}
+            ) : null}
           </div>
         </div>
       </div>

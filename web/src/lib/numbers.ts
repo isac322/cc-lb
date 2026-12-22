@@ -98,18 +98,21 @@ export function share(fraction: Maybe): string {
   return percent(fraction == null ? null : fraction * 100);
 }
 
+/** A duration never breaks across lines. */
+const JOIN = '\u00a0';
+
 /** `<1 min`, `53 min`, `1h 5m`, `3d 21h`: two largest units, rounded down. */
 export function duration(secs: Maybe): string {
   if (!isAmount(secs)) return NONE;
   const minutes = Math.floor(secs / 60);
-  if (minutes < 1) return '<1 min';
-  if (minutes < 60) return `${minutes} min`;
+  if (minutes < 1) return `<1${JOIN}min`;
+  if (minutes < 60) return `${minutes}${JOIN}min`;
   const hours = Math.floor(minutes / 60);
   if (hours < 24) {
-    return minutes % 60 > 0 ? `${hours}h ${minutes % 60}m` : `${hours}h`;
+    return minutes % 60 > 0 ? `${hours}h${JOIN}${minutes % 60}m` : `${hours}h`;
   }
   const days = Math.floor(hours / 24);
-  return hours % 24 > 0 ? `${days}d ${hours % 24}h` : `${days}d`;
+  return hours % 24 > 0 ? `${days}d${JOIN}${hours % 24}h` : `${days}d`;
 }
 
 /** Age in its largest unit: `just now`, `12 min ago`, `1d ago`. */

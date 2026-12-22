@@ -23,6 +23,8 @@ export interface SettingsContextValue {
    */
   typing: string | null;
   setTyping: (path: string | null) => void;
+  /** The field was left: report its problems, once a press has landed. */
+  leaveField: () => void;
   onChange: (next: JsonObject) => void;
 }
 

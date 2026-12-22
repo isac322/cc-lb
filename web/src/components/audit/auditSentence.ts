@@ -53,6 +53,9 @@ const LIMIT: Record<string, string> = {
 
 const REASON: Record<string, string> = {
   missing_credentials: 'it carried no sign-in',
+  invalid_token: 'its token was not valid',
+  ambiguous_actor: 'it carried more than one identity',
+  not_configured: 'admin sign-in is not set up',
 };
 
 /** `a`, `a and b`, `a, b and c`. */
@@ -116,7 +119,10 @@ export function auditSentence(
   parsed: ParsedAction,
   maps: NameMaps,
 ): SentencePart[] {
-  const actor: SentencePart = { name: auditActorLabel(entry) };
+  // cc-lb turns such a request away; the entry's author is whoever sent it.
+  const actor: SentencePart = {
+    name: parsed.name === 'auth_rejected' ? 'cc-lb' : auditActorLabel(entry),
+  };
   const rest = predicate(entry, parsed, maps);
   if (rest) return [actor, ' ', ...rest];
   const target = auditTargets(entry, parsed, maps)[0];
@@ -469,7 +475,7 @@ function predicate(
   }
 }
 
-function slotsText(slots: readonly string[]): string {
+export function slotsText(slots: readonly string[]): string {
   if (slots.length === 0) return 'plugins';
   return listText(
     slots.map((slot) => (slot === 'router' ? 'router filters' : slot)),

@@ -62,7 +62,10 @@ export interface ConnectPlanStep {
   code?: string;
   /** What the reader would otherwise be surprised by. */
   note?: string;
-  /** Credentials or sign-in settings of the reader that this step takes away. */
+  /**
+   * Credentials or sign-in settings of the reader that this step takes away.
+   * Shown above Copy, so `note` does not repeat it.
+   */
   replaces?: string;
 }
 
@@ -513,11 +516,8 @@ function buildClientSetup(
               text: 'Point Claude Code at this proxy in',
               replaces: isProxyHeader
                 ? 'Replaces any ANTHROPIC_API_KEY in ~/.claude/settings.json with a placeholder.'
-                : 'Removes ANTHROPIC_API_KEY and ANTHROPIC_AUTH_TOKEN from ~/.claude/settings.json and from shell startup files.',
+                : 'Removes ANTHROPIC_API_KEY and ANTHROPIC_AUTH_TOKEN from ~/.claude/settings.json and from shell startup files, because either would override this sign-in.',
               code: '~/.claude/settings.json',
-              note: isProxyHeader
-                ? undefined
-                : 'It also removes ANTHROPIC_API_KEY and ANTHROPIC_AUTH_TOKEN there and in your shell files, because either one would take over.',
             },
             title: '~/.claude/settings.json',
             subtitle: isProxyHeader
@@ -562,12 +562,9 @@ function buildClientSetup(
             plan: {
               text: 'Point Codex CLI at this proxy in',
               replaces: isProxyHeader
-                ? 'Replaces any CC_LB_PROXY_KEY in the shell with a placeholder.'
-                : 'Removes CC_LB_PROXY_KEY from shell startup files and replaces an earlier cc-lb entry in ~/.codex/config.toml.',
+                ? 'Sets CC_LB_PROXY_KEY to a placeholder in the shell that starts Codex, replacing any value there.'
+                : 'Removes CC_LB_PROXY_KEY from shell startup files and replaces an earlier cc-lb entry in ~/.codex/config.toml, because Codex refuses to start with the old and new sign-in combined.',
               code: '~/.codex/config.toml',
-              note: isProxyHeader
-                ? 'It also sets CC_LB_PROXY_KEY to a placeholder in the shell that starts Codex.'
-                : 'It replaces an earlier cc-lb entry and removes any CC_LB_PROXY_KEY export, which Codex would refuse.',
             },
             title: '~/.codex/config.toml',
             subtitle: isProxyHeader
@@ -806,9 +803,7 @@ function buildClientSetup(
               replaces: usePlugin
                 ? 'Removes any Anthropic, OpenAI, Gemini and xAI keys from ~/.config/opencode/opencode.json.'
                 : 'Replaces any Anthropic, OpenAI, Gemini and xAI keys in ~/.config/opencode/opencode.json, and deletes an earlier cc-lb-auth plugin.',
-              note: usePlugin
-                ? 'Needs OpenCode 2.x.'
-                : 'Needs OpenCode 2.x. If an earlier sign-in setup left its cc-lb-auth plugin, that is deleted.',
+              note: 'Needs OpenCode 2.x.',
             },
             title: '~/.config/opencode/opencode.json',
             subtitle: usePlugin

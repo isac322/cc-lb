@@ -82,7 +82,11 @@ export function ApiKeyNotice({
         }
         action={
           onReplace ? (
-            <Button iconLeft={<KeyRound />} onClick={onReplace}>
+            <Button
+              variant="primary"
+              iconLeft={<KeyRound />}
+              onClick={onReplace}
+            >
               Replace key
             </Button>
           ) : undefined
@@ -90,7 +94,9 @@ export function ApiKeyNotice({
       >
         <p className="break-words">
           {withLastError(
-            'Replace it to serve requests through this upstream again.',
+            onReplace
+              ? 'Replace it to serve requests through this upstream again.'
+              : 'Ask someone who can edit upstreams to replace it.',
           )}
         </p>
         {failure}
@@ -105,8 +111,9 @@ export function ApiKeyNotice({
         action={recheckButton}
       >
         <p>
-          Check it to see what it can do at{' '}
-          {providerLabel ? providerLabel : 'your endpoint'}.
+          {onRecheck
+            ? `Check it to see what it can do at ${providerLabel ?? 'your endpoint'}.`
+            : 'Ask someone who can edit upstreams to check it.'}
         </p>
         {failure}
       </Notice>
@@ -119,7 +126,11 @@ export function ApiKeyNotice({
       action={recheckButton}
     >
       <p className="break-words">
-        {withLastError('Check again to confirm that the key works.')}
+        {withLastError(
+          onRecheck
+            ? 'Check again to confirm that the key works.'
+            : 'Ask someone who can edit upstreams to check it again.',
+        )}
       </p>
       {failure}
     </Notice>

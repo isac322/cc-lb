@@ -190,6 +190,15 @@ function withValue(
   ) as JsonObject;
 }
 
+/** The pressed button disappears with its reason; the keyboard stays here. */
+function keepFocus(button: HTMLElement) {
+  const row = button.closest('[data-config-path]');
+  (
+    row?.querySelector<HTMLElement>('[data-row-done]') ??
+    row?.querySelector<HTMLElement>('[data-field-path]')
+  )?.focus();
+}
+
 /** Buttons of an opened row. Enter does what Done does. */
 function RowActions({
   name,
@@ -220,6 +229,7 @@ function RowActions({
           variant="ghost"
           className="!text-text"
           aria-label={`Done with ${name}`}
+          data-row-done=""
           onClick={onDone ?? (() => setOpen(path, false))}
         >
           Done
@@ -229,7 +239,10 @@ function RowActions({
         <Button
           variant="ghost"
           aria-label={`Undo change to ${name}`}
-          onClick={onReset}
+          onClick={(event) => {
+            onReset();
+            keepFocus(event.currentTarget);
+          }}
         >
           Undo change
         </Button>
@@ -240,7 +253,10 @@ function RowActions({
           aria-label={
             hasDefault ? `Use default for ${name}` : `Remove ${name} from file`
           }
-          onClick={onUnset}
+          onClick={(event) => {
+            onUnset();
+            keepFocus(event.currentTarget);
+          }}
         >
           {hasDefault ? 'Use default' : 'Remove from file'}
         </Button>
@@ -311,19 +327,12 @@ function EditorFrame({
   onDone?: () => void;
   children: ReactNode;
 }) {
-  const { form, value, setOpen, setTyping, onChange } = useSettings();
+  const { form, value, setOpen, setTyping, leaveField, onChange } =
+    useSettings();
   const [opened] = useState(() => getConfigValue(value, path));
   return (
     <div
-      onBlur={(event) => {
-        const row = event.currentTarget.closest('[data-config-path]');
-        // Moving on inside the row keeps the layout still under the pointer.
-        if (
-          !(event.relatedTarget instanceof Node) ||
-          !row?.contains(event.relatedTarget)
-        )
-          setTyping(null);
-      }}
+      onBlur={leaveField}
       onKeyDown={(event) => {
         if (
           form ||

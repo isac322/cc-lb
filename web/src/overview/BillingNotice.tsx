@@ -29,6 +29,16 @@ export function scopeBilling(
   };
 }
 
+/** Which billing answers are missing for good; the badge says the same. */
+export function billingGap({ failed, denied }: BillingChecks): string | null {
+  if (failed.length > 0) {
+    return `Billing status of ${countOf(failed)} could not be checked`;
+  }
+  return denied.length > 0
+    ? `Billing status of ${countOf(denied)} is not shown`
+    : null;
+}
+
 /** What is not known yet about billing; undefined once every check answered. */
 export function billingDoubt({
   pending,
@@ -60,7 +70,7 @@ export function BillingNotice({ billing }: { billing: BillingChecks }) {
     return (
       <Notice
         tone="warning"
-        title={`Billing status of ${countOf(failed)} could not be checked`}
+        title={billingGap(billing)}
         action={<Button onClick={retry}>Retry</Button>}
       >
         {`${failed.map(({ name }) => name).join(', ')} may have stopped serving.`}
@@ -69,7 +79,7 @@ export function BillingNotice({ billing }: { billing: BillingChecks }) {
   }
   if (denied.length > 0) {
     return (
-      <Notice title={`Billing status of ${countOf(denied)} is not shown`}>
+      <Notice title={billingGap(billing)}>
         Your role cannot read usage, so a billing stop would not appear here.
       </Notice>
     );

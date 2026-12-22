@@ -461,7 +461,7 @@ function InlineFilterBar({
       </span>
       <div
         hidden={!open}
-        className="glass-strong absolute inset-x-0 top-full z-40 mt-1.5 max-h-80 max-w-[34rem] overflow-y-auto rounded-md p-1"
+        className="glass-strong absolute inset-x-0 top-full z-40 mt-1.5 max-w-[34rem] rounded-md p-1"
         // Keep focus in the input: the list is driven by aria-activedescendant.
         onMouseDown={(event) => event.preventDefault()}
       >
@@ -470,6 +470,9 @@ function InlineFilterBar({
           id={listId}
           role="listbox"
           aria-label={field ? `${field.label} values` : 'Filters'}
+          // The list itself scrolls: arrow keys in the input bring each option
+          // into view, so it needs no Tab stop of its own.
+          className="max-h-[min(19rem,45dvh)] overflow-y-auto"
         >
           {open
             ? suggestions.map((suggestion, index) => {

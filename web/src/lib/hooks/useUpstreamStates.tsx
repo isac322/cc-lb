@@ -185,6 +185,7 @@ const UpstreamStatesContext = createContext<UpstreamStates | null>(null);
 export function UpstreamStatesProvider({ children }: { children: ReactNode }) {
   const can = useOrdinaryPermission();
   const canReconnect = can('upstream_credentials:update');
+  const canCheck = can('upstreams:probe_stored');
   const { momentLabel } = useNumbers();
   const scope = useEffectiveProviders();
   const inventory = useUpstreams();
@@ -270,6 +271,7 @@ export function UpstreamStatesProvider({ children }: { children: ReactNode }) {
             runtime: runtimeById.get(upstream.id),
             billingStop: stops.get(upstream.id),
             canReconnect,
+            canCheck,
             nowUnixSecs,
             formatMoment,
           }),
@@ -315,6 +317,7 @@ export function UpstreamStatesProvider({ children }: { children: ReactNode }) {
     billing,
     history,
     canReconnect,
+    canCheck,
     momentLabel,
     browserNow,
     hasSubscription,

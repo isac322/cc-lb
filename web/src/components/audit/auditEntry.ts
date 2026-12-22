@@ -115,11 +115,24 @@ const WORD: Record<string, string> = {
   wif: 'WIF',
 };
 
+// Names whose words do not read as an event.
+const TITLE: Record<string, string> = {
+  default_principal_plugin_chain_update: 'Defaults for new principals changed',
+  upstream_limit_reset_claim: 'Limit reset used',
+  upstream_oauth_complete: 'Upstream sign-in finished',
+  upstream_oauth_start: 'Upstream sign-in started',
+  upstream_preflight: 'API key tested',
+  upstream_recheck: 'API key checked again',
+  upstream_warmup_fire_now: 'Warm-up request sent',
+};
+
 /**
  * Sentence-case label for an action name: `plugin_chain_update` becomes
  * "Plugin chain updated". The raw name stays visible as the machine ID.
  */
 export function humanizeAuditAction(name: string): string {
+  const title = TITLE[name];
+  if (title) return title;
   const words = name.split('_').filter(Boolean);
   if (words.length === 0) return name;
   const last = words[words.length - 1] ?? '';
@@ -422,7 +435,9 @@ export function auditActorLabel(entry: AuditEntryLike): string {
   if (entry.actor_kind === 'system' || entry.actor?.startsWith('system:')) {
     return 'cc-lb';
   }
-  return entry.actor || 'Someone unknown';
+  return entry.actor && entry.actor !== 'unknown'
+    ? entry.actor
+    : 'Someone unknown';
 }
 
 const ACTOR_KIND: Record<string, string> = {

@@ -215,6 +215,9 @@ function OneLine({
   );
 }
 
+/** Characters of a result that fit one line of the two-line rows. */
+const ONE_LINE_RESULT = 18;
+
 function ResultText({
   result,
   stacked,
@@ -222,30 +225,39 @@ function ResultText({
   result: RequestResult;
   stacked: boolean;
 }) {
-  return (
+  // A label that needs two lines takes the code along on its second.
+  const inline = !stacked || result.label.length > ONE_LINE_RESULT;
+  const text = (
+    <span className={TONE_CLASS[result.tone]}>
+      {result.kind === 'progress' ? (
+        <Spinner className="mr-1.5 inline-block size-3 align-[-1px] motion-reduce:animate-none" />
+      ) : null}
+      {result.label}
+    </span>
+  );
+  const code = result.code ? (
     <span
       className={cx(
-        stacked ? 'block' : 'flex flex-wrap items-baseline gap-x-2',
+        'whitespace-nowrap text-caption tabular-nums text-text-faint',
+        !inline && 'block',
       )}
     >
-      <OneLine cap={stacked ? 'max-w-32' : 'max-w-48'}>
-        <span className={TONE_CLASS[result.tone]}>
-          {result.kind === 'progress' ? (
-            <Spinner className="mr-1.5 inline-block size-3 align-[-1px] motion-reduce:animate-none" />
-          ) : null}
-          {result.label}
-        </span>
+      {result.code}
+    </span>
+  ) : null;
+  if (stacked) {
+    return (
+      <OneLine cap="max-w-36">
+        {text}
+        {inline ? ' ' : null}
+        {code}
       </OneLine>
-      {result.code ? (
-        <span
-          className={cx(
-            'text-caption tabular-nums text-text-faint',
-            stacked && 'block leading-3.5!',
-          )}
-        >
-          {result.code}
-        </span>
-      ) : null}
+    );
+  }
+  return (
+    <span className="flex flex-wrap items-baseline gap-x-2">
+      <OneLine cap="max-w-48">{text}</OneLine>
+      {code}
     </span>
   );
 }

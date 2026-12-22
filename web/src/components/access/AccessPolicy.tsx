@@ -68,7 +68,10 @@ function describeDefault(
   const role = roles.find(({ id }) => id === settings.default_role_id);
   const risk = role ? analyzeDefaultRoleRisk(role, starred) : null;
   return {
-    text: `New people get the ${name} role.`,
+    text:
+      role || roles.length > 0
+        ? `New people get the ${name} role.`
+        : `New people get this role: ${name}.`,
     ...(risk?.accessManagement.length
       ? {
           risk: 'It lets every new person manage console access.',
@@ -231,7 +234,9 @@ function PolicyDialog({
   const roleReason = !session.can(RBAC.bindingsWrite)
     ? 'You need permission to change who has which role.'
     : roles.length === 0
-      ? 'You need permission to see roles.'
+      ? session.can(RBAC.rolesRead)
+        ? 'Roles could not be loaded, so this cannot be changed now.'
+        : 'You need permission to see roles.'
       : !currentRoleId && options.every((option) => option.disabled)
         ? 'You can only give roles whose permissions you have yourself.'
         : null;

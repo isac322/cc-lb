@@ -47,16 +47,30 @@ export function useSaveBarRoom() {
   return { ref, height, compact };
 }
 
+const ROW = '[data-config-path]';
+
+/** The control last used in an opened row. Leaving it brings up its error. */
+let lastField: Element | null = null;
+
+/** Listens to `focusin`. */
+export function rememberField({ target }: FocusEvent) {
+  if (target instanceof Element && target.closest('[data-editing]'))
+    lastField = target;
+}
+
 /** Scrolls the row being edited, with its error and help, fully into view. */
 export function keepEditedRowInView() {
-  const focused = document.activeElement;
-  const row = focused?.closest<HTMLElement>('[data-config-path]');
-  if (!focused || !row?.querySelector('[data-editing]')) return;
+  const active = document.activeElement;
+  const focused = lastField;
+  const row = focused?.closest<HTMLElement>(ROW);
+  if (!focused?.isConnected || !row?.querySelector('[data-editing]')) return;
   const style = getComputedStyle(document.documentElement);
   const top = (Number.parseFloat(style.scrollPaddingTop) || 0) + GAP;
   const bottom =
     window.innerHeight - (Number.parseFloat(style.scrollPaddingBottom) || 0);
   const field = focused.getBoundingClientRect();
+  // Someone who left the row and scrolled on is not pulled back to it.
+  if (focused !== active && (field.bottom < top || field.top > bottom)) return;
   const message = row
     .querySelector('[role="status"]:not(:empty)')
     ?.getBoundingClientRect();

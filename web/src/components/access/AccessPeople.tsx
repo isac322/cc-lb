@@ -32,7 +32,6 @@ import {
   roleNames,
   sortPeople,
   sortRoleIds,
-  sortRoles,
 } from './people';
 
 /** Filter values that are not a role ID. */
@@ -90,6 +89,18 @@ export function AccessPeople({
   const writing = useAccessWriting();
   const nameOf = useMemo(() => roleNames(roles), [roles]);
   const people = useMemo(() => sortPeople(actors), [actors]);
+  // Held roles too: they can be filtered by even when roles cannot be read.
+  const roleIds = useMemo(
+    () =>
+      sortRoleIds(
+        new Set([
+          ...roles.map((role) => role.id),
+          ...actors.flatMap(heldRoleIds),
+        ]),
+        nameOf,
+      ),
+    [roles, actors, nameOf],
+  );
   const shown = people.filter((record) => matches(record, view));
   const open = view.person
     ? actors.find(({ actor }) => actor.id === view.person)
@@ -168,10 +179,7 @@ export function AccessPeople({
               value={view.role ?? ''}
               onChange={(role) => onView({ role: role || undefined })}
               options={[
-                ...sortRoles(roles).map(({ id }) => ({
-                  value: id,
-                  label: nameOf(id),
-                })),
+                ...roleIds.map((id) => ({ value: id, label: nameOf(id) })),
                 { value: NO_ROLE, label: 'No role' },
                 { value: SIGN_IN_OFF, label: 'Sign-in off' },
               ]}
@@ -219,6 +227,7 @@ export function AccessPeople({
                     isSelf={record.actor.id === session.actor_id}
                     selected={record.actor.id === view.person}
                     editable={editable}
+                    rolesKnown={roles.length > 0}
                     disabled={writing}
                     onOpen={() => onView({ person: record.actor.id })}
                     onStatus={() => setStatusId(record.actor.id)}
@@ -263,6 +272,7 @@ function PersonRow({
   isSelf,
   selected,
   editable,
+  rolesKnown,
   disabled,
   onOpen,
   onStatus,
@@ -272,6 +282,8 @@ function PersonRow({
   isSelf: boolean;
   selected: boolean;
   editable: boolean;
+  /** False when this session cannot read roles, so it cannot pick any. */
+  rolesKnown: boolean;
   disabled: boolean;
   onOpen: () => void;
   onStatus: () => void;
@@ -279,7 +291,7 @@ function PersonRow({
   const { actor } = record;
   const name = personName(actor);
   const signsIn = canSignIn(record);
-  const editsRoles = editable && signsIn;
+  const editsRoles = editable && rolesKnown && signsIn;
   const kind = isSelf ? 'You' : actor.kind === 'service' ? 'Service' : null;
   return (
     <TableRow

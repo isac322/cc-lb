@@ -1,10 +1,11 @@
 import { Link, type LinkProps } from '@tanstack/react-router';
 import type { ReactNode } from 'react';
-import { type AuditEntry, eventTime } from '../../lib/api';
+import { type AuditEntry, eventTime, REMEDIATION_CODES } from '../../lib/api';
 import { useNumbers } from '../../lib/numbers';
 import { CodeBlock, CopyField } from '../kit/CopyField';
 import { InspectorGroup } from '../kit/Inspector';
 import { Button, cx } from '../ui/primitives';
+import { apiKeyRemediationMessage } from '../upstreams/connect/apiKeyCopy';
 import { AuditSentence } from './AuditSentence';
 import {
   AUDIT_CATEGORY_LABEL,
@@ -18,7 +19,12 @@ import {
   type ParsedAction,
   readableValue,
 } from './auditEntry';
-import { auditOutcome, auditSentence, fieldLabel } from './auditSentence';
+import {
+  auditOutcome,
+  auditSentence,
+  fieldLabel,
+  slotsText,
+} from './auditSentence';
 
 /** One loaded entry with everything the page derives from it once. */
 export interface AuditRow {
@@ -122,11 +128,34 @@ function detailLabel(key: string): string {
   return words.charAt(0).toUpperCase() + words.slice(1);
 }
 
+/** What a saved key's check found, as it stood when the entry was made. */
+function keyCheckText(code: string): string {
+  if (code === 'usage_never_checked') {
+    return 'The key was saved without a check.';
+  }
+  const known = REMEDIATION_CODES.find((item) => item === code);
+  return apiKeyRemediationMessage(known) ?? code.replaceAll('_', ' ');
+}
+
+/** Values worth reading; every other one waits under Technical details. */
+const PLAIN_KEYS = new Set([
+  'expires',
+  'expires_at_unix_secs',
+  'fields',
+  'fields_changed',
+  'key_hint',
+  'plaintext_exposed',
+  'remediation',
+  'size',
+  'slots',
+]);
+
 interface Detail {
   key: string;
   label: string;
   text: string;
   mono: boolean;
+  technical: boolean;
 }
 
 /** The recorded values that the sentence and the fields above do not hold. */
@@ -141,6 +170,8 @@ function useRecordedDetails(row: AuditRow | null, maps: NameMaps): Detail[] {
   }
   if (values.has('fields_changed')) values.delete('fields');
   const details: Detail[] = [];
+  const push = (detail: Omit<Detail, 'technical'>) =>
+    details.push({ ...detail, technical: !PLAIN_KEYS.has(detail.key) });
   for (const [key, value] of values) {
     if (value == null || value === '' || value === 'none') continue;
     if (Array.isArray(value) && value.length === 0) continue;
@@ -151,7 +182,7 @@ function useRecordedDetails(row: AuditRow | null, maps: NameMaps): Detail[] {
     const label = detailLabel(key);
     if (key === 'plaintext_exposed') {
       if (value === true) {
-        details.push({
+        push({
           key,
           label: 'Secret',
           text: 'Shown once to the issuer',
@@ -160,32 +191,54 @@ function useRecordedDetails(row: AuditRow | null, maps: NameMaps): Detail[] {
       }
     } else if (key === 'fields' || key === 'fields_changed') {
       const names = Array.isArray(value) ? value : String(value).split(',');
-      details.push({
+      push({
         key,
         label,
         text: names.map((name) => fieldLabel(String(name))).join(', '),
         mono: false,
       });
+    } else if (key === 'remediation') {
+      const codes = Array.isArray(value) ? value : String(value).split(',');
+      push({
+        key,
+        label: 'Key check',
+        text: codes.map((code) => keyCheckText(String(code))).join(' '),
+        mono: false,
+      });
+    } else if (key === 'slots') {
+      push({
+        key,
+        label,
+        text: slotsText(String(value).split(',')),
+        mono: false,
+      });
+    } else if (key === 'key_hint') {
+      push({
+        key,
+        label,
+        text: String(value).replace(/^.*\.\.\./, ''),
+        mono: true,
+      });
     } else if (/^expires$|_unix_secs$/.test(key) && Number(value) > 0) {
-      details.push({
+      push({
         key,
         label,
         text: momentLabel(Number(value)),
         mono: false,
       });
     } else if (key === 'size' && Number(value) > 0) {
-      details.push({
+      push({
         key,
         label,
         text: bytesHuman(Number(value)),
         mono: false,
       });
     } else if (typeof value === 'boolean') {
-      details.push({ key, label, text: value ? 'Yes' : 'No', mono: false });
+      push({ key, label, text: value ? 'Yes' : 'No', mono: false });
     } else if (typeof value === 'object') {
       const plain =
         Array.isArray(value) && value.every((item) => typeof item === 'string');
-      details.push({
+      push({
         key,
         label,
         text: plain
@@ -195,7 +248,7 @@ function useRecordedDetails(row: AuditRow | null, maps: NameMaps): Detail[] {
       });
     } else {
       const text = readableValue(String(value), maps);
-      details.push({
+      push({
         key,
         label,
         text,
@@ -275,7 +328,9 @@ export function AuditInspectorContent({
   onFilterActor?: () => void;
 }) {
   const { clockTime, dayLabel, ago } = useNumbers();
-  const details = useRecordedDetails(row, maps);
+  const recorded = useRecordedDetails(row, maps);
+  const details = recorded.filter((item) => !item.technical);
+  const technical = recorded.filter((item) => item.technical);
   const { entry, parsed, targets } = row;
   const seconds = rowSeconds(row);
   const outcome = auditOutcome(entry);
@@ -436,6 +491,17 @@ export function AuditInspectorContent({
         ) : null}
         <InspectorGroup title="Technical details" summary={parsed.name}>
           <div className="flex flex-col gap-3">
+            {technical.length > 0 ? (
+              <dl>
+                {technical.map((item) => (
+                  <Row key={item.key} label={item.label}>
+                    <span className={cx(item.mono && 'font-mono text-data')}>
+                      {item.text}
+                    </span>
+                  </Row>
+                ))}
+              </dl>
+            ) : null}
             <CopyField label="Action" value={parsed.name || 'Not recorded'} />
             <CopyField label="Admin route" value={entry.route || 'None'} />
             <CopyField label="Entry ID" value={entry.request_id} />

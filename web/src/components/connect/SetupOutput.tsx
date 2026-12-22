@@ -149,14 +149,14 @@ export function SetupOutput({
       {replaces.length > 0 ? (
         <div
           id={replacesId}
-          className="-mb-2 flex max-w-[75ch] items-start gap-2 text-body text-text"
+          className="-mb-2 flex max-w-[85ch] items-start gap-2 text-body text-text"
         >
           <TriangleAlert
             aria-hidden="true"
             strokeWidth={1.75}
             className="mt-0.5 size-4 shrink-0 text-warn-text"
           />
-          <p className="min-w-0">{replaces.join(' ')}</p>
+          <p className="min-w-0 text-balance">{replaces.join(' ')}</p>
         </div>
       ) : null}
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">

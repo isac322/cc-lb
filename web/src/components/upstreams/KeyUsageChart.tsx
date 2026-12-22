@@ -24,7 +24,13 @@ import { RangeControl } from '../kit/RangeControl';
 import { useElementWidth } from '../kit/useElementWidth';
 import { CHART_AXIS, CHART_CURSOR, CHART_GRID } from '../ui/charts';
 import { DetailSection } from '../ui/DetailPane';
-import { cx, SegmentedControl, Skeleton } from '../ui/primitives';
+import {
+  Button,
+  cx,
+  Notice,
+  SegmentedControl,
+  Skeleton,
+} from '../ui/primitives';
 import {
   EmptyValue,
   Table,
@@ -58,6 +64,9 @@ const FAMILY_HUE: readonly [family: string, window: string][] = [
   ['fable', '7d_fable'],
 ];
 const HUES = ['7d', '5h', '7d_fable', '7d_sonnet', '7d_opus', 'xai_monthly'];
+
+/** Half the width of an axis character, rounded up. */
+const HALF_CHAR_PX = 3.5;
 
 function seriesColors(models: readonly string[]): string[] {
   const hues = new Map<string, string>();
@@ -100,6 +109,8 @@ interface Model {
 export function KeyUsageChart({
   data,
   loading,
+  failed,
+  onRetry,
   estimated,
   range,
   onRangeChange,
@@ -108,6 +119,9 @@ export function KeyUsageChart({
 }: {
   data: DashboardUsageResponse | undefined;
   loading: boolean;
+  /** No figures arrived, which is not the same as no usage. */
+  failed: boolean;
+  onRetry: () => void;
   /** Figures come from cc-lb's own traffic, so some may have no price. */
   estimated: boolean;
   range: TimePreset;
@@ -244,6 +258,16 @@ export function KeyUsageChart({
     >
       {loading ? (
         <Skeleton className="h-56 w-full" />
+      ) : failed ? (
+        <Notice
+          tone="danger"
+          title="Usage could not be loaded"
+          action={
+            <Button aria-label="Retry usage by model" onClick={onRetry}>
+              Retry
+            </Button>
+          }
+        />
       ) : rows.length === 0 ? (
         <p className="py-6 text-body text-text-muted">
           No usage in the {PERIOD[range]}.
@@ -263,9 +287,24 @@ export function KeyUsageChart({
                   dataKey="at"
                   type="number"
                   domain={['dataMin', 'dataMax']}
-                  tickFormatter={(at: number) =>
-                    step >= 86_400 ? dayLabel(at) : clockTime(at)
-                  }
+                  tick={({ x, y, payload }) => {
+                    const at = Number(payload.value);
+                    const text = step >= 86_400 ? dayLabel(at) : clockTime(at);
+                    // A label that would leave the plot ends at its edge.
+                    const clipped =
+                      Number(x) + text.length * HALF_CHAR_PX > frameWidth;
+                    return (
+                      <text
+                        x={clipped ? frameWidth : x}
+                        y={y}
+                        dy="0.71em"
+                        textAnchor={clipped ? 'end' : 'middle'}
+                        {...CHART_AXIS.tick}
+                      >
+                        {text}
+                      </text>
+                    );
+                  }}
                   ticks={ticks}
                   interval={0}
                 />

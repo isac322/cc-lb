@@ -33,7 +33,7 @@ function PageTitle({ title }: { title: string }) {
       id={PAGE_TITLE_ID}
       tabIndex={-1}
       className={cx(
-        'wrap-break-word min-w-0 rounded-xs text-title-page text-text',
+        'wrap-break-word min-w-0 flex-[1_1_min-content] rounded-xs text-title-page text-text',
         FOCUS,
       )}
     >
@@ -86,11 +86,15 @@ function Tools({
           aria-label="Open command palette"
           onClick={onCommandPalette}
           className={cx(
-            'inline-flex size-11 items-center justify-center rounded-md text-text-muted transition-colors hover:bg-raise hover:text-text',
+            'inline-flex size-[44px] items-center justify-center rounded-md text-text-muted transition-colors hover:bg-raise hover:text-text',
             FOCUS,
           )}
         >
-          <Search className="size-5" strokeWidth={1.75} aria-hidden="true" />
+          <Search
+            className="size-[min(1.25rem,24px)]"
+            strokeWidth={1.75}
+            aria-hidden="true"
+          />
         </SdkButton>
       ) : (
         <>

@@ -8,29 +8,38 @@ import type { ProviderFamily } from './providers';
 export interface LimitName {
   /** "Weekly limit, Fable only": rows, sentences and accessible names. */
   full: string;
-  /** "7d Fable": table headers under a labelled group only. */
+  /** Where the full name would wrap; give the cell the full name as title. */
   short: string;
 }
 
+/** The word joiners keep a line from breaking inside "GPT-OSS". */
+const THIRD_PARTY = 'Claude and GPT\u2060-\u2060OSS';
+
 const LIMIT_NAMES: Record<SubscriptionQuotaWindow, LimitName> = {
-  '5h': { full: '5-hour limit', short: '5h' },
-  '7d': { full: 'Weekly limit', short: '7d' },
-  '7d_fable': { full: 'Weekly limit, Fable only', short: '7d Fable' },
-  '7d_sonnet': { full: 'Weekly limit, Sonnet only', short: '7d Sonnet' },
-  '7d_opus': { full: 'Weekly limit, Opus only', short: '7d Opus' },
-  gemini_5h: { full: '5-hour limit, Gemini', short: 'Gemini 5h' },
-  gemini_7d: { full: 'Weekly limit, Gemini', short: 'Gemini 7d' },
+  '5h': { full: '5-hour limit', short: '5-hour limit' },
+  '7d': { full: 'Weekly limit', short: 'Weekly limit' },
+  '7d_fable': {
+    full: 'Weekly limit, Fable only',
+    short: 'Weekly limit, Fable',
+  },
+  '7d_sonnet': {
+    full: 'Weekly limit, Sonnet only',
+    short: 'Weekly limit, Sonnet',
+  },
+  '7d_opus': { full: 'Weekly limit, Opus only', short: 'Weekly limit, Opus' },
+  gemini_5h: { full: '5-hour limit, Gemini', short: '5-hour limit, Gemini' },
+  gemini_7d: { full: 'Weekly limit, Gemini', short: 'Weekly limit, Gemini' },
   third_party_5h: {
-    full: '5-hour limit, Claude and GPT-OSS',
-    short: 'Claude 5h',
+    full: `5-hour limit, ${THIRD_PARTY}`,
+    short: '5-hour limit, Claude',
   },
   third_party_7d: {
-    full: 'Weekly limit, Claude and GPT-OSS',
-    short: 'Claude 7d',
+    full: `Weekly limit, ${THIRD_PARTY}`,
+    short: 'Weekly limit, Claude',
   },
-  xai_weekly: { full: 'Weekly limit', short: '7d' },
-  xai_monthly: { full: 'Monthly limit', short: '1mo' },
-  overage: { full: 'Extra usage', short: 'Extra' },
+  xai_weekly: { full: 'Weekly limit', short: 'Weekly limit' },
+  xai_monthly: { full: 'Monthly limit', short: 'Monthly limit' },
+  overage: { full: 'Extra usage', short: 'Extra usage' },
   unified: { full: 'Credits', short: 'Credits' },
 };
 
@@ -65,7 +74,7 @@ export function periodUnknownLimitName(
   const subject =
     meter.model_id ??
     meter.bucket_id ??
-    (meter.group === 'gemini' ? 'Gemini' : 'Claude and GPT-OSS');
+    (meter.group === 'gemini' ? 'Gemini' : THIRD_PARTY);
   return { full: `Limit for ${subject}`, short: subject };
 }
 

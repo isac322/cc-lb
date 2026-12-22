@@ -70,7 +70,7 @@ export function AccountMenu({
       <PopoverTrigger
         aria-label={`${shared ? 'Shared token. ' : ''}Signed in as ${identity}`}
         className={cx(
-          'group inline-flex h-11 min-w-11 shrink-0 items-center justify-center gap-2 rounded-md text-body-sm text-text-muted transition-colors hover:text-text lg:h-8 lg:min-w-8',
+          'group inline-flex h-[44px] min-w-[44px] shrink-0 items-center justify-center gap-2 rounded-md text-body-sm text-text-muted transition-colors hover:text-text lg:h-8 lg:min-w-8',
           'focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2',
         )}
       >
@@ -79,7 +79,7 @@ export function AccountMenu({
             Shared token
           </span>
         ) : null}
-        <span className="grid size-7 place-items-center rounded-full bg-raise-2 text-caption font-semibold text-text group-data-[open]:outline-2 group-data-[open]:outline-border-strong">
+        <span className="grid size-[min(1.75rem,36px)] place-items-center rounded-full bg-raise-2 text-caption font-semibold text-text group-data-[open]:outline-2 group-data-[open]:outline-border-strong">
           {shared ? (
             <KeyRound
               className="size-3.5"

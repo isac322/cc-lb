@@ -29,6 +29,7 @@ import {
   type JsonObject,
   objectProperties,
 } from './schema';
+import { keepEditedRowInView } from './scrollRoom';
 import {
   ADMIN_PROVIDERS_PATH,
   formatSetting,
@@ -82,7 +83,7 @@ function LabelledField({
 export function AdminProviders() {
   const { data, value, issues, canEdit, form, isOpen, setOpen, onChange } =
     useSettings();
-  const { typing, setTyping } = useSettings();
+  const { typing, setTyping, leaveField } = useSettings();
   const { effective: locale } = useLocale();
   const errorId = useId();
   const listSchema = schemaAtPath(data.schema, ADMIN_PROVIDERS_PATH);
@@ -202,12 +203,15 @@ export function AdminProviders() {
                 key={index}
                 data-config-path={path}
                 onBlur={(event) => {
-                  // Popups of the fields live outside this element.
-                  if (
-                    event.relatedTarget instanceof Node &&
-                    !event.currentTarget.contains(event.relatedTarget)
-                  )
-                    setTyping(null);
+                  const next = event.relatedTarget;
+                  // The form is left by going elsewhere, not by opening one of
+                  // its lists or by switching to another window.
+                  const stays =
+                    next === null
+                      ? !document.hasFocus()
+                      : event.currentTarget.contains(next) ||
+                        next.closest('[data-testid="select-popup"]') !== null;
+                  if (!stays) leaveField();
                 }}
               >
                 <ValueRow
@@ -392,11 +396,10 @@ export function AdminProviders() {
               const path = rowPath(providers.length);
               setOpen(path, true);
               setTyping(path);
-              requestAnimationFrame(() =>
-                document
-                  .querySelector<HTMLElement>(`[data-field-path="${path}.id"]`)
-                  ?.focus(),
-              );
+              requestAnimationFrame(() => {
+                focusField(`${path}.id`);
+                keepEditedRowInView();
+              });
               write([
                 ...providers,
                 { [first?.property ?? 'kind']: first?.kind ?? 'static_token' },

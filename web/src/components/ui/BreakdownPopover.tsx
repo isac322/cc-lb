@@ -1,4 +1,3 @@
-import { splitNum } from '../../lib/format';
 import { cx } from './primitives';
 
 interface PopoverRow {
@@ -136,9 +135,4 @@ export function BreakdownPopover({
       ) : null}
     </div>
   );
-}
-
-export function fmtTokens(v: number): string {
-  const { value, unit } = splitNum(v);
-  return value + unit;
 }

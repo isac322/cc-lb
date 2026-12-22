@@ -74,6 +74,10 @@ function aggregate(buckets: readonly UsageBucket[]) {
 const LINK_CLASS =
   'rounded-xs underline-offset-4 decoration-text-faint hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2';
 
+/** On touch the link itself is 44px tall; the margins give the space back. */
+const ROW_LINK_CLASS =
+  'inline-flex items-center self-start align-middle max-lg:-my-3 max-lg:min-h-11';
+
 function Figure({
   label,
   value,
@@ -339,7 +343,8 @@ export function PrincipalsActivity({ principalId }: { principalId: string }) {
                     {...link({ provider })}
                     className={cx(
                       LINK_CLASS,
-                      'touch-target inline-flex items-center gap-2.5 self-start align-middle font-medium',
+                      ROW_LINK_CLASS,
+                      'gap-2.5 font-medium',
                     )}
                   >
                     <span aria-hidden="true" className="flex text-text-muted">
@@ -357,7 +362,7 @@ export function PrincipalsActivity({ principalId }: { principalId: string }) {
                   {totals.errors > 0 ? (
                     <Link
                       {...link({ provider, status: 'errors' })}
-                      className={cx(LINK_CLASS, 'touch-target self-start')}
+                      className={cx(LINK_CLASS, ROW_LINK_CLASS, 'gap-1')}
                     >
                       {numbers.exact(totals.errors)}{' '}
                       <span

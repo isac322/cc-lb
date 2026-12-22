@@ -52,6 +52,7 @@ export function useUpstreamNotices({
   onRecheck,
   rechecking,
   recheckError,
+  ask,
 }: {
   upstream: Upstream;
   nudge: OAuthReconnectNudge | null;
@@ -65,12 +66,14 @@ export function useUpstreamNotices({
   wifRecovery: WifBillingRecovery | undefined;
   /** Set while the provider refuses usage reports it used to send. */
   reportsStopped: KeyUsageProvenance | undefined;
-  onConnect: () => void;
-  /** Left out for roles that cannot change credentials. */
+  /** Both are left out for roles that cannot change credentials. */
+  onConnect: (() => void) | undefined;
   onReplace: (() => void) | undefined;
   onRecheck: (() => void) | undefined;
   rechecking: boolean;
   recheckError: string | null;
+  /** Whom to ask, when this role cannot apply the fix. */
+  ask: string | null;
 }) {
   const mayReadAccount = useOrdinaryPermission()('upstreams:read_account');
   const { dayLabel } = useNumbers();
@@ -132,8 +135,10 @@ export function useUpstreamNotices({
       ) : null}
       {subscription && !nudge && !credentialMissing && applyError ? (
         <Notice tone="warning" title="Sign-in renewal is failing">
-          The latest renewal did not go through. cc-lb keeps trying; reconnect
-          if it does not recover.
+          The latest renewal did not go through. cc-lb keeps trying.{' '}
+          {onConnect
+            ? 'Reconnect if it does not recover.'
+            : 'If it does not recover, ask someone who can edit upstreams to reconnect it.'}
           <NoticeDetails code={applyError} />
         </Notice>
       ) : null}
@@ -143,17 +148,28 @@ export function useUpstreamNotices({
           title={`No ${credentialNoun} saved`}
           action={
             subscription ? (
-              <Button iconLeft={<KeyRound />} onClick={onConnect}>
-                Connect
-              </Button>
+              onConnect ? (
+                <Button
+                  variant="primary"
+                  iconLeft={<KeyRound />}
+                  onClick={onConnect}
+                >
+                  Connect
+                </Button>
+              ) : undefined
             ) : onReplace ? (
-              <Button iconLeft={<KeyRound />} onClick={onReplace}>
+              <Button
+                variant="primary"
+                iconLeft={<KeyRound />}
+                onClick={onReplace}
+              >
                 {wif ? 'Set up workload identity' : `Add ${credentialNoun}`}
               </Button>
             ) : undefined
           }
         >
           This upstream starts serving requests once it has one.
+          {onReplace ? null : ' Ask someone who can edit upstreams to add it.'}
         </Notice>
       ) : null}
       {keyNotice && !credentialMissing ? (
@@ -180,13 +196,19 @@ export function useUpstreamNotices({
           title="Google rejected this credential"
           action={
             onReplace ? (
-              <Button iconLeft={<KeyRound />} onClick={onReplace}>
+              <Button
+                variant="primary"
+                iconLeft={<KeyRound />}
+                onClick={onReplace}
+              >
                 Replace credential
               </Button>
             ) : undefined
           }
         >
-          Replace it to serve requests through this upstream again.
+          {onReplace
+            ? 'Replace it to serve requests through this upstream again.'
+            : 'Ask someone who can edit upstreams to replace it.'}
         </Notice>
       ) : null}
       {health === 'warning' ? (
@@ -195,7 +217,10 @@ export function useUpstreamNotices({
           title="The last credential check failed"
           action={recheckButton}
         >
-          <p>The credential could not be used for the latest request.</p>
+          <p>
+            The credential could not be used for the latest request.
+            {onRecheck || !ask ? null : ` ${ask}.`}
+          </p>
           <NoticeDetails code={applyError} />
           {recheckFailure}
         </Notice>
@@ -223,6 +248,7 @@ export function useUpstreamNotices({
             {applyError === WIF_RECONFIGURATION_REQUIRED
               ? 'The provider refused the token exchange. Check the identity and its rule, then try again.'
               : 'cc-lb could not load this upstream with its current settings. Check them in Setup.'}
+            {onReplace || !ask ? null : ` ${ask}.`}
           </p>
           <NoticeDetails code={applyError} />
           {recheckFailure}

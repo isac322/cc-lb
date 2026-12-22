@@ -60,6 +60,7 @@ type Props = {
    * marked "Not refreshed"; the strip carries the one announced message.
    */
   monthError?: string | null;
+  onRetry: () => void;
   /**
    * Setup shows its Usage data row (the key is usable: verified and not
    * rejected), so "Get reported usage" has somewhere to point.
@@ -201,6 +202,7 @@ export function ApiUsageCard({
   month,
   monthLoading = false,
   monthError = null,
+  onRetry,
   usageModeShown = false,
   vertexBillingHref,
   wifBillingRecovery,
@@ -510,6 +512,7 @@ export function ApiUsageCard({
           provenance={provenance}
           isLoading={monthLoading}
           loadError={monthError}
+          onRetry={onRetry}
           wifRecovery={wifBillingRecovery}
           vertexBillingHref={vertexBillingHref}
           balanceAction={
@@ -588,6 +591,8 @@ export function ApiUsageCard({
       <KeyUsageChart
         data={data}
         loading={data === undefined && isLoading}
+        failed={data === undefined && monthError !== null}
+        onRetry={onRetry}
         estimated={provenance?.source === 'estimated'}
         range={range}
         onRangeChange={onRangeChange}

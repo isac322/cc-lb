@@ -179,6 +179,7 @@ function LimitCells({
   trailing?: ReactNode;
 }) {
   const limitName = limit?.name.full ?? 'No subscription limit';
+  const shortName = limit?.name.short ?? limitName;
   if (layout === 'phone') {
     return (
       <>
@@ -239,20 +240,30 @@ function LimitCells({
         {lead ? (
           <UpstreamName state={lead}>
             {layout === 'medium' ? (
-              <span className="block text-caption text-text-faint">
-                {limitName}
+              <span
+                className="block text-caption text-text-faint"
+                title={limitName}
+              >
+                {shortName}
               </span>
             ) : null}
           </UpstreamName>
         ) : layout === 'medium' ? (
-          <span className="block pl-6.5 text-body text-text-muted">
-            {limitName}
+          <span
+            className="block pl-6.5 text-body text-text-muted"
+            title={limitName}
+          >
+            {shortName}
           </span>
         ) : null}
       </div>
       {layout === 'wide' ? (
-        <div role="gridcell" className="min-w-0 text-body text-text-muted">
-          {limitName}
+        <div
+          role="gridcell"
+          className="min-w-0 text-body text-text-muted"
+          title={limitName}
+        >
+          {shortName}
         </div>
       ) : null}
       <div role="gridcell" className="min-w-0">
@@ -768,10 +779,9 @@ export function limitsSentence(states: readonly UpstreamState[]): string {
     unknown > 0 ? [unknown, 'without a forecast'] : null,
   ].filter((part) => part !== null);
   if (!first) {
-    return on.length === 1
-      ? 'Projected to last to reset'
-      : `${total}, all projected to last to reset`;
+    return `${total}, ${on.length === 1 ? '' : 'all '}projected to last to reset`;
   }
+  if (on.length === 1) return `${total}, ${first[1]}`;
   return [
     `${first[0]} of ${total} ${first[1]}`,
     ...rest.map((part) => part.join(' ')),

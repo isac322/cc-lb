@@ -48,7 +48,11 @@ import { SettingsContext, type SettingsContextValue } from './SettingsContext';
 import { SettingsNav } from './SettingsNav';
 import { SettingsSearch } from './SettingsSearch';
 import type { JsonObject } from './schema';
-import { keepEditedRowInView, useSaveBarRoom } from './scrollRoom';
+import {
+  keepEditedRowInView,
+  rememberField,
+  useSaveBarRoom,
+} from './scrollRoom';
 import {
   ADMIN_PROVIDERS_PATH,
   buildGroups,
@@ -226,6 +230,42 @@ export function SettingsPage({
       typingTimer.current = window.setTimeout(() => setTypingPath(null), 700);
   }, []);
   useEffect(() => () => window.clearTimeout(typingTimer.current), []);
+  const pressing = useRef(false);
+  useEffect(() => {
+    const press = () => {
+      pressing.current = true;
+    };
+    const release = () => {
+      pressing.current = false;
+    };
+    window.addEventListener('pointerdown', press, true);
+    window.addEventListener('pointerup', release, true);
+    window.addEventListener('pointercancel', release, true);
+    document.addEventListener('focusin', rememberField);
+    return () => {
+      window.removeEventListener('pointerdown', press, true);
+      window.removeEventListener('pointerup', release, true);
+      window.removeEventListener('pointercancel', release, true);
+      document.removeEventListener('focusin', rememberField);
+    };
+  }, []);
+  const leaveField = useCallback(() => {
+    if (!pressing.current) {
+      setTyping(null);
+      return;
+    }
+    // An error moves what is below it. It waits for the click that is under
+    // way, or the button would slip from under the pointer.
+    const settled = new AbortController();
+    const settle = () => {
+      settled.abort();
+      window.setTimeout(() => setTyping(null));
+    };
+    window.addEventListener('pointerup', settle, { signal: settled.signal });
+    window.addEventListener('pointercancel', settle, {
+      signal: settled.signal,
+    });
+  }, [setTyping]);
   const shownErrors = issues.filter(
     (issue) =>
       issue.severity === 'error' &&
@@ -280,6 +320,7 @@ export function SettingsPage({
             setOpen,
             typing,
             setTyping,
+            leaveField,
             onChange: (next: JsonObject) => editSettings(next),
           }
         : null,
@@ -292,6 +333,7 @@ export function SettingsPage({
       reported,
       setOpen,
       setTyping,
+      leaveField,
       typing,
     ],
   );

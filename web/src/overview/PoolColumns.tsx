@@ -144,7 +144,7 @@ function NeedsActionLine({
               </Link>
               {fault ? (
                 <span className="block text-body-sm text-text-muted">
-                  {`${fault.cause}.${fault.effect ? ` ${fault.effect}.` : ''}`}
+                  {`${fault.cause}.${fault.effect ? ` ${fault.effect}.` : ''}${fault.ask ? ` ${fault.ask}.` : ''}`}
                 </span>
               ) : null}
               {action ? (

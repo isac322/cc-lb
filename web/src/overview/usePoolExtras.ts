@@ -61,25 +61,30 @@ export function usePoolExtras(
   pooled: readonly ProviderFamily[],
 ) {
   const rangeSecs = TIME_PRESET_SECONDS[range];
+  // A disabled query still returns what another scope cached, so each answer
+  // counts only while its provider is on the page.
+  const withOpenai = pooled.includes('openai');
+  const withAnthropic = pooled.includes('anthropic');
   const openai = useSubscriptionQuotaPoolHistory({
     provider: 'openai',
     windows: LIMIT_WINDOWS.openai.join(','),
     rangeSecs,
     projection: 'overview',
-    enabled: pooled.includes('openai'),
+    enabled: withOpenai,
   });
   const anthropic = useSubscriptionQuotaPoolHistory({
     provider: 'anthropic',
     windows: POOL_QUOTA_WINDOWS.join(','),
     rangeSecs,
     projection: 'overview',
-    enabled: pooled.includes('anthropic'),
+    enabled: withAnthropic,
   });
-  const history = openai.data?.credits;
+  const history = withOpenai ? openai.data?.credits : undefined;
+  const plans = withAnthropic ? anthropic.data : undefined;
   const credits = useMemo(() => poolCredits(history), [history]);
   return {
     credits,
-    unknownPlans: missingCapacityUpstreams(anthropic.data?.windows),
-    planWeighted: anthropic.data?.weighting !== 'equal',
+    unknownPlans: missingCapacityUpstreams(plans?.windows),
+    planWeighted: plans?.weighting !== 'equal',
   };
 }

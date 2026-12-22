@@ -31,6 +31,13 @@ export interface CreditHistoryStrip {
   note?: ReactNode;
 }
 
+/**
+ * Holds a help icon that follows a pressable label: below `lg` its 44px target
+ * grows away from the label instead of over it.
+ */
+export const HELP_BESIDE_LINK =
+  'inline-flex max-lg:[&>button]:after:-right-5 max-lg:[&>button]:after:left-0';
+
 interface Strip {
   id: string;
   label: string;
@@ -463,10 +470,12 @@ export function HistoryStrips({
                         </span>
                       )}
                       {strip.note != null ? (
-                        <HelpIcon
-                          label={`About ${strip.label}`}
-                          text={strip.note}
-                        />
+                        <span className={HELP_BESIDE_LINK}>
+                          <HelpIcon
+                            label={`About ${strip.label}`}
+                            text={strip.note}
+                          />
+                        </span>
                       ) : null}
                     </span>
                     <span

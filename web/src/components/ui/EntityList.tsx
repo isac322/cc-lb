@@ -308,7 +308,8 @@ export function EntityToolbar<T extends string>({
       <div
         className={cx(
           'flex flex-wrap items-center gap-2',
-          wide && 'w-full max-w-[26rem]',
+          // Shrinks before the action beside it wraps.
+          wide && 'max-w-[26rem] min-w-[min(100%,14rem)] flex-1',
         )}
       >
         <EntitySearch noun={`${entity}s`} value={query} onChange={onSearch} />

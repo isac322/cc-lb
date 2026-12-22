@@ -96,6 +96,12 @@ type ConnectChange = 'replace' | 'to-wif' | 'from-wif';
 function useStatusParts(state: UpstreamState): StatusPart[] {
   const openedAt = fiveHourWindowStart(state);
   const { data } = useTopPrincipals(state.upstream.id, openedAt);
+  const { billing } = useUpstreamStates();
+  const billingUnknown: StatusPart[] = billing.failed.some(
+    ({ id }) => id === state.upstream.id,
+  )
+    ? [{ text: 'Billing status could not be checked.', tone: 'warn' }]
+    : [];
   // The notice explains a fault; this line only says what it does to traffic.
   if (!state.off && state.faults.length > 0) {
     const fault =
@@ -107,10 +113,12 @@ function useStatusParts(state: UpstreamState): StatusPart[] {
         text: `${fault?.effect ?? 'It is not known whether requests still get through'}.`,
         tone: fault?.severity,
       },
+      ...(fault?.serving === false ? [] : billingUnknown),
     ];
   }
   const parts = upstreamStatusParts(state);
-  if (state.off || !data) return parts;
+  if (state.off) return parts;
+  if (!data) return [...parts, ...billingUnknown];
   const count = `${data.length} ${data.length === 1 ? 'principal' : 'principals'}`;
   return [
     {
@@ -124,6 +132,7 @@ function useStatusParts(state: UpstreamState): StatusPart[] {
             : `Serving ${count} in this 5-hour window.`,
     },
     ...parts,
+    ...billingUnknown,
   ];
 }
 
@@ -451,6 +460,7 @@ export function DetailView({
 
   const notices = useUpstreamNotices({
     upstream,
+    ask: state.faults.find((fault) => fault.ask)?.ask ?? null,
     nudge,
     applyError,
     credentialMissing: isMissingCredentialError(applyError),
@@ -464,7 +474,7 @@ export function DetailView({
     vertexBillingHref,
     wifRecovery,
     reportsStopped: provenance?.stopped ? provenance : undefined,
-    onConnect,
+    onConnect: canReplace ? onConnect : undefined,
     onReplace: canReplace ? replace : undefined,
     onRecheck: recheckKey,
     rechecking: recheck.isPending,
@@ -493,6 +503,7 @@ export function DetailView({
           month={usageQ.data?.month}
           monthLoading={usageQ.data === undefined && usageQ.isPending}
           monthError={usageQ.error ? errorMessage(usageQ.error) : null}
+          onRetry={() => void usageQ.refetch()}
           usageModeShown={
             !isWif &&
             !isVertexCredential &&

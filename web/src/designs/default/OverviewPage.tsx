@@ -198,7 +198,9 @@ export default function OverviewPage({
           </div>
           {inventory.isError ? (
             isPermissionDenied(inventory.error) ? (
-              <PermissionState />
+              <Section title="Limits">
+                <PermissionState headingLevel={3} />
+              </Section>
             ) : (
               <Notice
                 tone="danger"
