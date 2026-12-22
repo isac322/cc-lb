@@ -760,6 +760,12 @@ impl LifecycleContext {
         }
     }
 
+    /// Record everything measured for the current attempt, replacing any
+    /// earlier attempt. The terminal event then describes one whole attempt.
+    pub(crate) fn replace_attempt_timings(&self, timings: AttemptStageTimings) {
+        self.lock_state().attempt_timings = timings;
+    }
+
     /// Record connection timings measured for the current dispatch attempt.
     /// `Some` values merge without clobbering; `None` leaves the existing
     /// observation untouched so a partially measured failure cannot erase a
@@ -2561,6 +2567,33 @@ mod tests {
         assert_eq!(state.attempt_timings.sign_ms, Some(5));
         assert_eq!(state.registration_ms, 10);
         assert_eq!(state.attempt_timings.upstream_ttfb_ms, Some(280));
+    }
+
+    #[test]
+    fn an_attempt_does_not_inherit_the_connection_of_an_earlier_one() {
+        let bus = Arc::new(InMemoryBus::new());
+        let clock: ClockHandle = Arc::new(SystemClock);
+        let observer = LifecycleContext::new(
+            "req_attempts".to_owned(),
+            bus as Arc<dyn RequestEventBus>,
+            &clock,
+        );
+        observer.replace_attempt_timings(AttemptStageTimings {
+            dns_ms: Some(5),
+            connect_ms: Some(40),
+            connection_reused: Some(false),
+            ..Default::default()
+        });
+        let reused = AttemptStageTimings {
+            upstream_ttfb_ms: Some(20),
+            connection_reused: Some(true),
+            ..Default::default()
+        };
+        observer.replace_attempt_timings(reused);
+        let state = observer.lock_state();
+        assert_eq!(state.attempt_timings.dns_ms, None);
+        assert_eq!(state.attempt_timings.connect_ms, None);
+        assert_eq!(state.attempt_timings.upstream_ttfb_ms, Some(20));
     }
 
     #[test]

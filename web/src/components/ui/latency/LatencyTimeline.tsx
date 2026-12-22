@@ -84,7 +84,7 @@ const STAGE_DESCRIPTIONS: Record<string, string> = {
   limit_reserve:
     'Reserve tokens / requests against the principal budget before dispatching upstream.',
   setup_overhead:
-    'Legacy fallback: proxy_setup_ms minus auth + route + limit reserve.',
+    'Legacy fallback: proxy_setup_ms minus route + limit reserve.',
   json_parse_ms: 'Parse the request body with sonic_rs::from_slice.',
   cache_tokenizer_queue_ms:
     'Wait for a prompt-cache analysis executor semaphore permit.',
@@ -101,7 +101,9 @@ const STAGE_DESCRIPTIONS: Record<string, string> = {
   prepare_signer_ms:
     'Build upstream credentials, including lookup, decrypt, and lazy OAuth refresh.',
   other_setup:
-    'Remaining proxy setup time after auth, route, limit reserve, and measured setup stages.',
+    'Remaining proxy setup time after route, limit reserve, and measured setup stages. For a WebSocket turn, it includes waiting for its turn or connection and the checks before sending.',
+  retry_overhead:
+    'Earlier attempts, from the first dispatch until the reported attempt started. Its cc-lb, network, and upstream portions cannot be separated.',
   shape:
     'Run the shape plugin: adapt the request dialect and shape the outbound body for the selected upstream.',
   sign: 'Sign the outbound request (OAuth refresh if the credential needs one).',
@@ -362,6 +364,7 @@ export function buildStageDetails(e: RequestEventWithPhase): StageDetail[] {
         deriveSetupOverhead(e),
       );
     }
+    push('retry_overhead', 'Retry overhead', 'wait', e.retry_overhead_ms);
     push('shape', 'Shape', 'internal_pre', e.shape_ms);
     push('sign', 'Sign', 'internal_pre', e.sign_ms);
     push('bulkhead_wait', 'Bulkhead wait', 'wait', e.bulkhead_wait_ms);
@@ -480,6 +483,7 @@ export function buildSseMarkers(e: RequestEventWithPhase): SseMarker[] {
       (e.route_ms ?? 0) +
       (e.limit_reserve_ms ?? 0) +
       deriveSetupOverhead(e) +
+      (e.retry_overhead_ms ?? 0) +
       (e.shape_ms ?? 0) +
       (e.sign_ms ?? 0) +
       (e.upstream_ttfb_ms ?? 0);

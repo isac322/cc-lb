@@ -1717,6 +1717,18 @@ pub(crate) struct AttemptTimings {
 }
 
 impl AttemptTimings {
+    pub(super) fn stages(&self) -> cc_lb_lifecycle::AttemptStageTimings {
+        cc_lb_lifecycle::AttemptStageTimings {
+            shape_ms: self.shape_ms,
+            sign_ms: self.sign_ms,
+            upstream_ttfb_ms: self.upstream_ttfb_ms,
+            bulkhead_wait_ms: self.bulkhead_wait_ms,
+            dns_ms: self.dns_ms,
+            connect_ms: self.connect_ms,
+            connection_reused: self.connection_reused,
+        }
+    }
+
     pub(super) fn reset_attempt_stages(&mut self) {
         // Replaced, not rewound: a body of the failed attempt that is still
         // being drained keeps writing to its own interval.

@@ -90,6 +90,22 @@ describe('computeStageGroups', () => {
     expect(r.upstream).toBe(300);
   });
 
+  it('counts retry overhead as accounted time', () => {
+    const r = computeStageGroups(
+      ev({
+        duration_ms: 731,
+        request_body_read_ms: 16,
+        auth_ms: 5,
+        proxy_setup_ms: 0,
+        sign_ms: 56,
+        upstream_ttfb_ms: 120,
+        retry_overhead_ms: 531,
+      }),
+    );
+    expect(r.wait).toBe(531);
+    expect(r.unaccounted).toBe(3);
+  });
+
   it('computes unaccounted as duration minus sum', () => {
     const r = computeStageGroups(ev({ auth_ms: 100, duration_ms: 500 }));
     expect(r.unaccounted).toBe(400);

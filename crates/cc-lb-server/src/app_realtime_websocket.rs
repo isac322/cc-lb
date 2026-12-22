@@ -554,7 +554,7 @@ pub(super) async fn gemini_live_websocket_handler(
                 );
         }
     };
-    let observation = state.lifecycle.begin_realtime_websocket(&auth, &path);
+    let mut observation = state.lifecycle.begin_realtime_websocket(&auth, &path);
     if uri.path()
         != "/gemini/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
     {
@@ -613,12 +613,14 @@ pub(super) async fn gemini_live_websocket_handler(
                 let first = tokio::select! {
                     first = first => first,
                     _ = state.drain_controller.wait_for_draining() => {
+                        observation.record_setup_frame_wait(None);
                         observation.finish_draining();
                         let _ = downstream.send(Message::Close(None)).now_or_never();
                         return;
                     }
                 };
                 let Some(first) = first else {
+                    observation.record_setup_frame_wait(None);
                     // Authentication and lifecycle admission have already
                     // completed, but no provider setup was received. Record this
                     // as a client cancellation rather than a successful upgrade.
@@ -631,6 +633,7 @@ pub(super) async fn gemini_live_websocket_handler(
                     UpstreamMessage::Binary(frame) => frame.clone(),
                     _ => unreachable!("first message is a data frame"),
                 };
+                observation.record_setup_frame_wait(Some(setup.len()));
                 let drain_observation = observation.clone();
                 let prepare_result = tokio::select! {
                     biased;
