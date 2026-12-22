@@ -4261,8 +4261,13 @@ async fn start_device(
         .send()
         .await
         .and_then(reqwest::Response::error_for_status)
+        .inspect_err(|error| tracing::warn!(?error, "device authorization request failed"))
         .ok()?;
-    let granted: DeviceAuthorization = response.json().await.ok()?;
+    let granted: DeviceAuthorization = response
+        .json()
+        .await
+        .inspect_err(|error| tracing::warn!(?error, "device authorization response was not usable"))
+        .ok()?;
     if granted.device_code.is_empty() || granted.user_code.is_empty() || granted.expires_in == 0 {
         return None;
     }
