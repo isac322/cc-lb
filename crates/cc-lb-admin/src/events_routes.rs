@@ -317,7 +317,7 @@ pub async fn handle_events_stream(
                                 stream_state
                                     .mark_finalized_out_of_scope(&update.event, update.cursor);
                                 if let Some(sse) =
-                                    stream_state.remove_partial_event(final_event_id(&update.event), update.cursor, true)
+                                    stream_state.remove_partial_event(final_event_id(&update.event), update.cursor.max(stream_state.last_finalized_cursor), true)
                                 {
                                     yield Ok::<Event, Infallible>(sse);
                                 }
@@ -406,7 +406,13 @@ impl StreamEmitState {
             .get(event_id)
             .is_none_or(|emitted| *emitted < update.cursor);
         let sse = if should_emit {
-            self.final_message_event(&update.event, update.cursor, update.cursor)
+            // The tail can start behind this stream's cursor. Those rows still finalize
+            // partials from other replicas, but must not move the resume ID backward.
+            self.final_message_event(
+                &update.event,
+                update.cursor,
+                update.cursor.max(self.last_finalized_cursor),
+            )
         } else if update.cursor > self.last_finalized_cursor {
             Some(cursor_event(update.cursor))
         } else {
@@ -893,6 +899,34 @@ mod tests {
             ..Default::default()
         });
         assert!(state.bus_event(&late_partial).is_none());
+    }
+
+    #[test]
+    fn tail_final_behind_the_start_cursor_closes_its_partial_without_rewinding() {
+        let mut state = StreamEmitState::new(100, false);
+        let partial = RequestEventUpdate::Partial(RequestEventPartial {
+            event_id: "evt-remote".to_owned(),
+            request_id: "req-remote".to_owned(),
+            ..Default::default()
+        });
+        assert!(state.bus_event(&partial).is_some());
+
+        let sse = state
+            .storage_tail_event(&StorageTailUpdate {
+                cursor: 90,
+                event: RequestEvent {
+                    ts: 1_800_000_000,
+                    request_id: "req-remote".to_owned(),
+                    event_id: Some("evt-remote".to_owned()),
+                    ..Default::default()
+                },
+            })
+            .expect("the final must close the emitted partial");
+        let debug = format!("{sse:?}");
+        assert!(debug.contains("evt-remote"), "{debug}");
+        assert!(debug.contains("id: 100"), "{debug}");
+        assert_eq!(state.last_finalized_cursor, 100);
+        assert!(state.bus_event(&partial).is_none());
     }
 
     #[test]

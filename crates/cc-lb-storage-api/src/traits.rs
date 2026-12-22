@@ -264,6 +264,21 @@ pub trait UsageRollupStore: Send + Sync {
         Ok(rows)
     }
 
+    /// Optional read that sums the rows selected by the filtered read into one row
+    /// per `grouping` value. `None` uses that raw read instead.
+    /// Dimensions other than `grouping` are blank (`Upstream` rows carry their first
+    /// bucket start), and cost components are reported as unrecorded.
+    async fn query_collapsed_usage_rollups(
+        &self,
+        _resolution: UsageRollupResolution,
+        _window: (u64, u64),
+        _upstream_ids: Option<&[uuid::Uuid]>,
+        _principal_id: Option<&str>,
+        _grouping: crate::UsageRollupGrouping,
+    ) -> StorageResult<Option<Vec<UsageRollup>>> {
+        Ok(None)
+    }
+
     /// Optional optimized projection of the same rows selected by the filtered read.
     /// `None` uses that raw read instead. `Some(vec![])` means no rows matched.
     /// Results are not ranked; costs must still be sanitized against virtual cost.
