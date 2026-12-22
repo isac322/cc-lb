@@ -70,8 +70,9 @@ impl RequestContext {
     }
 
     /// Projects the request data available to routing filters and routers.
-    pub fn routing_context(&self) -> RoutingContext {
+    pub fn routing_context(&self, now_unix_millis: u64) -> RoutingContext {
         RoutingContext {
+            now_unix_millis,
             request_id: self.request_id.clone(),
             thread_id: self.thread_id.clone(),
             requested_service_tier: self.requested_service_tier.clone(),

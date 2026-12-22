@@ -49,6 +49,18 @@ impl std::fmt::Display for FilterError {
 
 impl std::error::Error for FilterError {}
 
+/// A survivor of every hard filter, eligible for a soft terminal preference.
+pub struct PreferenceContext<'a> {
+    /// Candidate including any available cache estimate.
+    pub candidate: &'a UpstreamCandidate,
+    /// Configured tie-breaker.
+    pub strategy: &'a cc_lb_domain::TerminalStrategy,
+    /// A session key was present even if its remembered upstream is unavailable.
+    pub has_session_key: bool,
+    /// Most recent placement of the shared template, if known.
+    pub placed_at_ms: Option<u64>,
+}
+
 /// Filter plugin boundary for upstream candidate filtering and decision-making.
 pub trait FilterPlugin: Send + Sync {
     /// Filters upstream candidates based on request and principal.
@@ -58,6 +70,12 @@ pub trait FilterPlugin: Send + Sync {
         principal: &Principal,
         candidates: &[UpstreamCandidate],
     ) -> Result<FilterOutput, FilterError>;
+
+    /// Rank a healthy survivor. The first plugin with any ranks wins.
+    /// Higher pairs win lexicographically. Equal ranks use the terminal strategy.
+    fn preference_rank(&self, _ctx: &PreferenceContext<'_>) -> Option<(u32, u64)> {
+        None
+    }
 
     /// Returns the stable plugin identifier.
     fn plugin_id(&self) -> Uuid;

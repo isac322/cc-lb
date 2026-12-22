@@ -101,6 +101,7 @@ fn run_filter_dispatches_archived_service_tier() {
 fn request_v4_xai() -> FilterRequestV4 {
     FilterRequestV4 {
         request_id: Box::from("req-pdk-v4-xai"),
+        now_unix_millis: 1_700_000_000_123,
         thread_id: None,
         service_tier: Some(Box::from("priority")),
         canonical_model_id: Box::from("grok-4"),
@@ -131,9 +132,10 @@ fn request_v4_xai() -> FilterRequestV4 {
 }
 
 #[test]
-fn run_filter_v4_dispatches_owned_xai_pricing_provider() {
+fn run_filter_v4_dispatches_owned_host_time_and_xai_pricing_provider() {
     let (ptr, len) = copy_to_guest(&request_v4_xai());
     let packed = cc_lb_pdk_wasmtime::__private::run_filter_v4(ptr, len, |request| {
+        assert_eq!(request.now_unix_millis, 1_700_000_000_123);
         assert_eq!(
             request.native_pricing.provider,
             NativeCachePricingProviderV4::Xai
@@ -147,9 +149,10 @@ fn run_filter_v4_dispatches_owned_xai_pricing_provider() {
 }
 
 #[test]
-fn run_filter_v4_dispatches_archived_xai_pricing_provider() {
+fn run_filter_v4_dispatches_archived_host_time_and_xai_pricing_provider() {
     let (ptr, len) = copy_to_guest(&request_v4_xai());
     let packed = cc_lb_pdk_wasmtime::__private::run_filter_v4_view(ptr, len, |request| {
+        assert_eq!(request.now_unix_millis.to_native(), 1_700_000_000_123);
         assert!(matches!(
             request.native_pricing.provider,
             ArchivedNativeCachePricingProviderV4::Xai

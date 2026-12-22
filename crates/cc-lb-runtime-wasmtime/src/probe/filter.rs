@@ -132,6 +132,7 @@ fn sample_filter_request_v3(provider: ProviderFamily) -> FilterRequestV3 {
 pub(crate) fn sample_filter_request_v4(provider: ProviderFamily) -> FilterRequestV4 {
     FilterRequestV4 {
         request_id: Box::from("probe-req-1"),
+        now_unix_millis: 1_700_000_000_123,
         thread_id: None,
         service_tier: Some(Box::from("priority")),
         canonical_model_id: Box::from(sample_model(provider)),

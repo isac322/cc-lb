@@ -4,7 +4,7 @@ use cc_lb_plugin_wire::v2::{
     ArchivedFilterResponse, CachePricingSummary, FilterResponse, Principal,
 };
 use cc_lb_plugin_wire::v3::{FilterRequest, NativeCachePricing, NativeCachePricingProvider};
-use cc_lb_plugin_wire::{HookKind, WireVersion};
+use cc_lb_plugin_wire::{HookKind, ProviderFamily, WireVersion};
 use cc_lb_runtime_wasmtime::{
     RuntimeSlotKey, RuntimeSlotRole, WasmPluginWireDispatch, WasmtimeRuntime, admit_wasm,
 };
@@ -34,8 +34,8 @@ fn filter_plugin_admits_and_receives_service_tier() {
     )
     .expect("filter admission and probe");
     assert_eq!(
-        inspection.hook_versions.get(&HookKind::Filter),
-        Some(&WireVersion::V3)
+        inspection.hook_version_for(HookKind::Filter, ProviderFamily::Anthropic),
+        Some(WireVersion::V3)
     );
 
     let slot_key = RuntimeSlotKey::global("filter-service-tier", RuntimeSlotRole::Filter);

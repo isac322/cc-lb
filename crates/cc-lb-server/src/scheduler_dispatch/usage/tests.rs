@@ -382,8 +382,9 @@ fn codex_usage_and_header_credit_observations_drive_routing_and_keep_poll_restri
     let (sink, _receiver) = SubscriptionQuotaSink::new();
     let upstream_id = Uuid::from_u128(1);
     let key_id = Uuid::from_u128(2);
-    let context = RoutingContext {
+    let context_at = |now_unix_millis| RoutingContext {
         request_id: "codex-credit-routing".to_owned(),
+        now_unix_millis,
         thread_id: None,
         requested_service_tier: None,
         downstream_headers: http::HeaderMap::new(),
@@ -418,7 +419,7 @@ fn codex_usage_and_header_credit_observations_drive_routing_and_keep_poll_restri
             ),
         ))
         .filter(
-            &context,
+            &context_at(now),
             &principal,
             &[
                 candidate(

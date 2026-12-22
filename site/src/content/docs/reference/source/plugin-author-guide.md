@@ -64,10 +64,10 @@ cc-lb-pdk-wasmtime = "0.3"
 > (`wire = 3` or `4`), Shape V2/V3 (`wire = 2` or `3`), and V2 transform hooks.
 > Shape V3 support and matching `WireSchema` fingerprints require a `cc-lb`
 > server built from `master` commit `708dfdf2` or later (or an upcoming server
-> release including it); Filter V4 (`wire = 4`) requires an upcoming server
-> build or release including Filter V4 support (after `708dfdf2`). On other
-> development builds, verify supported hook versions and fingerprints before
-> deploying. If you target `cc-lb-v2.2.1`, follow the
+> release including it). Filter V4 (`wire = 4`) requires a server build with
+> the `now_unix_millis` layout. Rebuild any V4 plugin compiled before that field
+> was added; the host rejects its older fingerprint. If you target
+> `cc-lb-v2.2.1`, follow the
 > [cc-lb-v2.2.1 plugin author guide](https://github.com/isac322/cc-lb/blob/cc-lb-v2.2.1/docs/plugin-author-guide.md)
 > (Filter/Shape Wire V1 and `cc_lb.plugin.v1`).
 
@@ -210,9 +210,9 @@ The generated exports are `cc_lb_shape_anthropic` and `cc_lb_shape_openai`;
 metadata keys use the matching hook/provider form, such as `shape_anthropic`
 and `shape_openai`. Filter handlers support both `wire = 3` (`v3::FilterRequest` with
 native cache pricing context and `v2::FilterResponse`, where xAI maps to
-`v3::NativeCachePricingProvider::Unknown`) and `wire = 4` (`v4::FilterRequest`, adding
-`v4::NativeCachePricingProvider::Xai`). Shape handlers support
-both `wire = 2` (`v2::ShapeRequest` → `v2::ShapeResponse`) and `wire = 3`
+`v3::NativeCachePricingProvider::Unknown`) and `wire = 4` (`v4::FilterRequest`,
+adding `v4::NativeCachePricingProvider::Xai` and `now_unix_millis`). Shape
+handlers support both `wire = 2` (`v2::ShapeRequest` → `v2::ShapeResponse`) and `wire = 3`
 (`v3::ShapeRequest` → `v3::ShapeResponse::{Passthrough, Shaped { url, method, headers, body: Option<Box<[u8]>>, response_transform }}`
 with `v3::ResponseTransformDirective::{Default, Bypass}`, letting plugins avoid
 copying unchanged request bodies or bypass response/SSE hooks per request).
@@ -292,6 +292,12 @@ cc-lb supports two plugin slot kinds. A wasm artifact may implement one or more 
 | `shape` | `cc_lb_{shape,transform_response,transform_sse_event,transform_realtime_frame}_{anthropic,openai,gemini}`<br>`cc_lb_shape_envelope_gemini` | `v2::ShapeRequest` or `v3::ShapeRequest`<br>`v2::TransformResponseRequest`<br>`v2::TransformSseEventRequest`<br>`v2::TransformRealtimeFrameRequest`<br>`v2::ShapeEnvelopeGeminiRequest` | `v2::ShapeResponse` or `v3::ShapeResponse`<br>`v2::TransformResponseResult`<br>`v2::TransformSseEventResult`<br>`v2::TransformRealtimeFrameResult`<br>`v2::ShapeEnvelopeGeminiResponse` | Provider-specific request, response, streaming, and frame processing (`wire = 3` adds `Passthrough` and `ResponseTransformDirective::Bypass`). |
 
 Use `provider = "xai"` (`ProviderFamily::Xai`) for xAI shape hooks: `cc_lb_shape_xai`, `cc_lb_transform_response_xai`, `cc_lb_transform_sse_event_xai`, and `cc_lb_transform_realtime_frame_xai`. The family uses the same per-hook wire versions (`wire = 2` or `wire = 3` for `shape`; `wire = 2` for response/SSE/frame hooks). xAI Responses WebSocket turns run `cc_lb_shape_xai` and `cc_lb_transform_sse_event_xai` using the same contract as OpenAI Responses WebSockets, while `cc_lb_transform_realtime_frame_xai` is reserved for future xAI Realtime support.
+
+V4 filters receive `now_unix_millis: u64`, the host's time in milliseconds
+since the Unix epoch. All filters in one routing decision use the same
+timestamp. The host takes a fresh timestamp for failover routing. Use this
+field for deadline and freshness checks; client headers, query parameters,
+and bodies do not set it. V3 does not carry a decision timestamp.
 
 Before encoding V3/V4 filter (`v3::FilterRequest` / `v4::FilterRequest`) and V2/V3 shape (`v2::ShapeRequest` / `v3::ShapeRequest`)
 requests, the host removes:

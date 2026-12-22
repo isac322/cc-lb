@@ -10,8 +10,14 @@ import { e2eState } from './harness';
 
 const PROVIDERS = ['anthropic', 'openai', 'gemini', 'xai'] as const;
 type Provider = (typeof PROVIDERS)[number];
+const GEMINI_NON_QUOTA_KINDS = [
+  'gemini_api_key',
+  'vertex_api_key',
+  'vertex_credential',
+] as const;
 const WIDTHS = [390, 768, 1440] as const;
 const SWITCH_NAME = 'Prefer subscription upstreams';
+const GEMINI_SWITCH_NAME = 'Prefer Gemini cache reuse';
 const PREFERENCE_SWITCH = { component: 'switch', label: SWITCH_NAME };
 const PRINCIPAL_WIDE_COPY =
   "Provider scope only changes which controls are shown. Changing this setting affects this principal's router chain across all providers.";
@@ -69,16 +75,22 @@ interface Scenario {
 // or require fake-anthropic. Cleanup is restricted to the records created here.
 async function withScenario(
   request: APIRequestContext,
-  provider: Provider,
+  kind: `${Provider}_oauth` | (typeof GEMINI_NON_QUOTA_KINDS)[number],
   run: (scenario: Scenario) => Promise<void>,
 ): Promise<void> {
-  const tag = `subscription-preference-${provider}-${randomUUID()}`;
+  const tag = `subscription-preference-${kind}-${randomUUID()}`;
   // Visibility depends on the allowed upstream kind, not its connection
   // status. Create only the spec so no provider credentials can be used.
   const upstream = await createJson<Upstream>(request, '/upstreams', {
     name: tag,
-    kind: `${provider}_oauth`,
+    kind,
     warmup_enabled: false,
+    ...(kind === 'vertex_api_key' && { express: true }),
+    ...(kind === 'vertex_credential' && {
+      project_id: 'project-12345',
+      location: 'us-central1',
+      vertex_credential_type: 'authorized_user',
+    }),
   });
   let createdPrincipalId: string | undefined;
   try {
@@ -155,6 +167,7 @@ async function openPrincipal(
   page: Page,
   principalId: string,
   provider: Provider,
+  switchName = SWITCH_NAME,
 ): Promise<void> {
   await page.addInitScript((token) => {
     localStorage.setItem('cc-lb-admin-token', token);
@@ -168,9 +181,9 @@ async function openPrincipal(
   await expect(
     page.getByRole('tab', { name: 'Basic', exact: true }),
   ).toHaveAttribute('aria-selected', 'true');
-  const control = page.getByRole('switch', { name: SWITCH_NAME, exact: true });
+  const control = page.getByRole('switch', { name: switchName, exact: true });
   await expect(control).toBeVisible();
-  await expect(control).toHaveAccessibleName(SWITCH_NAME);
+  await expect(control).toHaveAccessibleName(switchName);
   await expect(control).toBeEnabled();
   await expect(
     page.getByText(PRINCIPAL_WIDE_COPY, { exact: true }),
@@ -206,11 +219,12 @@ async function expectPersisted(
   page: Page,
   scenario: Scenario,
   enabled: boolean,
+  switchName = SWITCH_NAME,
 ): Promise<void> {
   await expect(
-    page.getByRole('switch', { name: SWITCH_NAME, exact: true }),
+    page.getByRole('switch', { name: switchName, exact: true }),
   ).toBeChecked({ checked: enabled });
-  await expect.poll(() => uiSdkFor(page).read(PREFERENCE_SWITCH)).toEqual([
+  await expect.poll(() => uiSdkFor(page).read({ ...PREFERENCE_SWITCH, label: switchName })).toEqual([
     expect.objectContaining({ checked: enabled }),
   ]);
   const entries = await scenario.chain();
@@ -254,7 +268,7 @@ for (const provider of PROVIDERS) {
       request,
     }, testInfo) => {
       await page.setViewportSize({ width, height: 1000 });
-      await withScenario(request, provider, async (scenario) => {
+      await withScenario(request, `${provider}_oauth`, async (scenario) => {
         await openPrincipal(page, scenario.principal.id, provider);
         const control = page.getByRole('switch', {
           name: SWITCH_NAME,
@@ -295,11 +309,72 @@ for (const provider of PROVIDERS) {
   }
 }
 
+for (const kind of GEMINI_NON_QUOTA_KINDS) {
+  for (const width of WIDTHS) {
+    test(`${kind} alone exposes the cache-aware router filter at ${width}px`, async ({
+      page,
+      request,
+    }, testInfo) => {
+      await page.setViewportSize({ width, height: 1000 });
+      await withScenario(request, kind, async (scenario) => {
+        await openPrincipal(
+          page,
+          scenario.principal.id,
+          'gemini',
+          GEMINI_SWITCH_NAME,
+        );
+        const control = page.getByRole('switch', { name: GEMINI_SWITCH_NAME });
+        await expectPersisted(page, scenario, false, GEMINI_SWITCH_NAME);
+        await control.scrollIntoViewIfNeeded();
+        await page.screenshot({
+          path: testInfo.outputPath(`gemini-router-filter-off-${width}.png`),
+        });
+        await control.press('Space');
+        await expectPersisted(page, scenario, true, GEMINI_SWITCH_NAME);
+        await page.reload();
+        await page.getByTestId('open-policy-drawer').click();
+        await expectPersisted(page, scenario, true, GEMINI_SWITCH_NAME);
+        await control.press('Space');
+        await expectPersisted(page, scenario, false, GEMINI_SWITCH_NAME);
+        await undoFor(page, 'Gemini cache preference turned off').click();
+        await expectPersisted(page, scenario, true, GEMINI_SWITCH_NAME);
+        await expectNoHorizontalOverflow(page);
+
+        const info = page.getByRole('button', {
+          name: `${GEMINI_SWITCH_NAME} info`,
+        });
+        await info.click();
+        const tooltip = page.getByRole('tooltip');
+        await expect(tooltip).toContainText('reuse a matching prompt prefix');
+        await expect(tooltip).toContainText('uses the terminal strategy');
+        await expect(tooltip).toContainText('stays bound to its owner');
+        await expectNoHorizontalOverflow(page);
+        const drawerOverflow = await page
+          .getByTestId('principal-policy-drawer')
+          .evaluate((drawer) => drawer.scrollWidth - drawer.clientWidth);
+        expect(
+          drawerOverflow,
+          'policy drawer has no horizontal overflow',
+        ).toBeLessThanOrEqual(1);
+        const { left, right } = await tooltip.evaluate((element) => {
+          const bounds = element.getBoundingClientRect();
+          return { left: bounds.left, right: bounds.right };
+        });
+        expect(left, 'help starts within the viewport').toBeGreaterThanOrEqual(0);
+        expect(right, 'help ends within the viewport').toBeLessThanOrEqual(width);
+        await page.screenshot({
+          path: testInfo.outputPath(`gemini-router-filter-help-${width}.png`),
+        });
+      });
+    });
+  }
+}
+
 test('a pending DELETE keeps the real chain checked and disables the switch until it completes', async ({
   page,
   request,
 }, testInfo) => {
-  await withScenario(request, 'openai', async (scenario) => {
+  await withScenario(request, 'openai_oauth', async (scenario) => {
     const original = await seedEnabled(request, scenario);
     await openPrincipal(page, scenario.principal.id, 'openai');
     await expectPersisted(page, scenario, true);
@@ -367,7 +442,7 @@ for (const failure of [
     page,
     request,
   }, testInfo) => {
-    await withScenario(request, 'gemini', async (scenario) => {
+    await withScenario(request, 'gemini_oauth', async (scenario) => {
       const original = await seedEnabled(request, scenario);
       await openPrincipal(page, scenario.principal.id, 'gemini');
       await expectPersisted(page, scenario, true);

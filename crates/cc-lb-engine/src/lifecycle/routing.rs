@@ -124,11 +124,12 @@ pub(crate) fn resolved_candidate_urgency(
 
 pub(super) fn execute_filter_pipeline(
     filters: &[Arc<dyn FilterPlugin>],
+    now_unix_millis: u64,
     ctx: &RequestContext,
     principal: &Principal,
     candidates: Vec<UpstreamCandidate>,
 ) -> FilterPipelineResult {
-    let routing_context = ctx.routing_context();
+    let routing_context = ctx.routing_context(now_unix_millis);
     let mut current = candidates;
     let mut stages = Vec::with_capacity(filters.len());
     let mut internal_errors = Vec::new();
@@ -1022,12 +1023,14 @@ impl<'v, 'a> FailoverRouter<'v, 'a> {
                 soft_prefer_fallback.get_or_insert(pre_narrow);
             }
         }
-        let mut pipeline_result = execute_filter_pipeline(filters, ctx, self.principal, candidates);
+        let mut pipeline_result =
+            execute_filter_pipeline(filters, now_ms, ctx, self.principal, candidates);
         if pipeline_result.failure.is_none()
             && pipeline_result.candidates.is_empty()
             && let Some(full_pool) = soft_prefer_fallback
         {
-            pipeline_result = execute_filter_pipeline(filters, ctx, self.principal, full_pool);
+            pipeline_result =
+                execute_filter_pipeline(filters, now_ms, ctx, self.principal, full_pool);
         }
         if let Some(o) = self.observer {
             for error in pipeline_result.internal_errors.drain(..) {
@@ -1035,6 +1038,7 @@ impl<'v, 'a> FailoverRouter<'v, 'a> {
             }
         }
         let terminal_decision = lifecycle.select_http_terminal(
+            filters,
             self.router_pipeline.terminal.clone(),
             &mut pipeline_result.candidates,
             &gemini_matches,

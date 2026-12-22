@@ -171,6 +171,7 @@ mod tests {
         );
         RoutingContext {
             request_id: "req-123".to_owned(),
+            now_unix_millis: 1_700_000_000_123,
             thread_id: None,
             requested_service_tier: None,
             downstream_headers: headers,

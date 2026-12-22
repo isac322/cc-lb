@@ -5,6 +5,8 @@ use http::{HeaderMap, Method};
 /// Request data available to routing filters and routers.
 #[derive(Clone, Debug)]
 pub struct RoutingContext {
+    /// Trusted host time sampled for this routing decision, refreshed on retry.
+    pub now_unix_millis: u64,
     /// Stable request identifier used for routing and wire-backed filters.
     pub request_id: String,
     /// Conversation identifier used by session-aware routing filters.

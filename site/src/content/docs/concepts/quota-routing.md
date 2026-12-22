@@ -8,6 +8,8 @@ The subscription preference filter chooses from eligible upstreams with a determ
 
 ## Cost-first selection
 
+For Gemini generation, the built-in subscription preference filter also ranks surviving API keys by expected cache reuse. Without that filter, session continuity and the configured terminal strategy still apply.
+
 When candidate costs are known, cc-lb retains candidates within the configured near-cost band of the cheapest candidate. Candidates without a cost are excluded while any known cost exists. When every cost is unknown, the routing decision keeps the full eligible set.
 
 This keeps a warm, lower-cost candidate in contention without turning cost into a cache-hit guarantee.
