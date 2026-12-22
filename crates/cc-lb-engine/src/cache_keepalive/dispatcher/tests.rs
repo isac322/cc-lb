@@ -16,9 +16,9 @@ use cc_lb_storage_api::PromptCacheObservationRecord;
 
 mod codex;
 
-// Schema-7 identity independently derived from the three-block golden body below.
+// Schema-8 identity independently derived from the three-block golden body below.
 const KEEPALIVE_IDENTITY_KEY: &str =
-    "ad0895504dc4a8fbdd0bc438ac5addb8796dc10cf9af62b1d843b536a2510f1d";
+    "d8209dd15aec27ed4ca511b2fa9242aba5f15e44aa62e4bf7f6b03eb061f608a";
 
 fn accounting_guard() -> ResponseAccountingGuard {
     AttemptIntent::observe_only()

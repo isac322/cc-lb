@@ -62,8 +62,8 @@ enum SaltScope {
 impl SaltScope {
     fn domain_tag(self) -> &'static [u8] {
         match self {
-            Self::System => b"cc-lb-cache-v7:salt-system",
-            Self::Messages => b"cc-lb-cache-v7:salt-message",
+            Self::System => b"cc-lb-cache-v8:salt-system",
+            Self::Messages => b"cc-lb-cache-v8:salt-message",
         }
     }
 }
@@ -101,7 +101,7 @@ pub struct PromptCacheSimulatorKey([u8; 32]);
 impl PromptCacheSimulatorKey {
     pub fn seed(canonical_model: &str) -> Self {
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"cc-lb-cache-v7:seed");
+        hasher.update(b"cc-lb-cache-v8:seed");
         hasher.update(canonical_model.as_bytes());
         Self(*hasher.finalize().as_bytes())
     }
@@ -293,7 +293,7 @@ impl Serialize for DigestBlockSerializer<'_, '_> {
         let mut map = serializer.serialize_map(Some(3))?;
         map.serialize_entry("path", &DigestPathSerializer(self.0))?;
         map.serialize_entry("source", source_name(self.0.source))?;
-        map.serialize_entry("value", &DigestValueSerializer(&self.0.value))?;
+        map.serialize_entry("value", &DigestValueSerializer(self.0))?;
         map.end()
     }
 }
@@ -313,19 +313,19 @@ impl Serialize for DigestPathSerializer<'_, '_> {
     }
 }
 
-struct DigestValueSerializer<'a, 'value>(&'a CacheBlockValueRef<'value>);
+struct DigestValueSerializer<'a, 'value>(&'a CacheBlockRef<'value>);
 
 impl Serialize for DigestValueSerializer<'_, '_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self.0 {
+        match self.0.value {
             CacheBlockValueRef::Json(Value::Object(value)) => {
-                let entry_count = value
-                    .len()
-                    .saturating_sub(usize::from(value.contains_key("cache_control")));
-                let mut map = serializer.serialize_map(Some(entry_count))?;
+                let is_tool = self.0.source == V3PromptCacheBlockSource::Tools;
+                let mut map = serializer.serialize_map(None)?;
                 for (key, value) in value {
-                    if key != "cache_control" {
-                        map.serialize_entry(key, value)?;
+                    match (key.as_str(), value) {
+                        ("cache_control", _) => continue,
+                        ("defer_loading", Value::Bool(false)) if is_tool => continue,
+                        _ => map.serialize_entry(key, value)?,
                     }
                 }
                 map.end()
@@ -501,7 +501,7 @@ fn extend_prefix(
     block_digest: [u8; 32],
 ) -> PromptCacheSimulatorKey {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"cc-lb-cache-v7:prefix");
+    hasher.update(b"cc-lb-cache-v8:prefix");
     hasher.update(&previous.0);
     hasher.update(&block_digest);
     PromptCacheSimulatorKey(*hasher.finalize().as_bytes())
@@ -843,10 +843,13 @@ fn flatten_tools<'a>(value: Option<&'a Value>, blocks: &mut Vec<CacheBlockRef<'a
     let Some(Value::Array(tools)) = value else {
         return;
     };
-    for (index, tool) in tools.iter().enumerate() {
-        if !tool.is_object() {
-            continue;
-        }
+    for (index, tool) in tools
+        .iter()
+        .filter(|tool| {
+            matches!(tool, Value::Object(map) if map.get("defer_loading") != Some(&Value::Bool(true)))
+        })
+        .enumerate()
+    {
         blocks.push(CacheBlockRef {
             source: V3PromptCacheBlockSource::Tools,
             path: format!("tools[{index}]"),
@@ -980,7 +983,7 @@ fn block_digest(block: &CacheBlockRef<'_>, scratch: &mut SerializationScratch) -
     BLOCK_DIGEST_CALLS.with(|calls| calls.set(calls.get() + 1));
     let bytes = scratch.serialize(&DigestBlockSerializer(block));
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"cc-lb-cache-v7:block");
+    hasher.update(b"cc-lb-cache-v8:block");
     hasher.update(bytes);
     let digest = *hasher.finalize().as_bytes();
     scratch.clear_for_reuse();
@@ -2186,6 +2189,93 @@ mod tests {
                 .iter()
                 .any(|prefix| prefix.content_block_index == 0)
         );
+    }
+
+    #[test]
+    fn deferred_tools_do_not_participate_in_prefix_or_shift_eager_tools() {
+        let eager_a = json!({"type":"tool_search_tool_bm25_20251119","name":"tool_search"});
+        let eager_b = json!({"name":"Read","input_schema":{"type":"object"},"cache_control":{"type":"ephemeral","ttl":"1h"}});
+        let deferred_a = json!({"name":"mcp__a","input_schema":{"type":"object"},"defer_loading":true,"cache_control":{"type":"ephemeral"}});
+        let deferred_b =
+            json!({"name":"mcp__b","input_schema":{"type":"object"},"defer_loading":true});
+        let request = |tools: Vec<Value>| {
+            json!({
+                "model": "claude-sonnet-4-5",
+                "tools": tools,
+                "system": [{"type":"text","text":"sys","cache_control":{"type":"ephemeral"}}],
+                "messages": [{"role":"user","content":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral"}}]}]
+            })
+        };
+        let model = canonical_model_id(Provider::Anthropic, "claude-sonnet-4-5");
+        let base = request(vec![eager_a.clone(), eager_b.clone()]);
+        let interleaved = request(vec![
+            deferred_a,
+            eager_a.clone(),
+            deferred_b.clone(),
+            eager_b,
+        ]);
+
+        let base_official = analyze_v3_prompt_cache(&base, model);
+        let interleaved_official = analyze_v3_prompt_cache(&interleaved, model);
+        assert_eq!(
+            interleaved_official
+                .blocks
+                .iter()
+                .map(|block| block.path.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "tools[0]",
+                "tools[1]",
+                "system[0]",
+                "messages[0].content[0]"
+            ],
+        );
+        assert_eq!(interleaved_official.blocks, base_official.blocks);
+        assert_eq!(interleaved_official.breakpoints, base_official.breakpoints);
+        assert_eq!(
+            super::analyze_v3_prompt_cache_literal(&interleaved, model).breakpoints,
+            super::analyze_v3_prompt_cache_literal(&base, model).breakpoints,
+        );
+
+        // Automatic caching skips trailing deferred tools and lands on the last eager tool.
+        let auto = json!({
+            "model": "claude-sonnet-4-5",
+            "cache_control": {"type": "ephemeral"},
+            "tools": [eager_a, deferred_b]
+        });
+        let auto_analysis = analyze_v3_prompt_cache(&auto, model);
+        assert_eq!(auto_analysis.breakpoints.len(), 1);
+        assert_eq!(auto_analysis.breakpoints[0].path, "tools[0]");
+    }
+
+    #[test]
+    fn explicit_defer_loading_false_matches_omitted_on_tools_only() {
+        let model = canonical_model_id(Provider::Anthropic, "claude-sonnet-4-5");
+        let tool_req = |tool: Value| {
+            json!({
+                "model": "claude-sonnet-4-5",
+                "tools": [tool],
+                "messages": [{"role":"user","content":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral"}}]}]
+            })
+        };
+        let omitted = tool_req(
+            json!({"name":"Read","input_schema":{"type":"object"},"cache_control":{"type":"ephemeral"}}),
+        );
+        let explicit = tool_req(
+            json!({"name":"Read","input_schema":{"type":"object"},"defer_loading":false,"cache_control":{"type":"ephemeral"}}),
+        );
+        let keys = |req: &Value| {
+            analyze_v3_prompt_cache(req, model)
+                .breakpoints
+                .into_iter()
+                .map(|bp| bp.prefix_key)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(keys(&omitted), keys(&explicit));
+
+        let msg_omitted = json!({"model":"claude-sonnet-4-5","messages":[{"role":"user","content":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral"}}]}]});
+        let msg_explicit = json!({"model":"claude-sonnet-4-5","messages":[{"role":"user","content":[{"type":"text","text":"hi","defer_loading":false,"cache_control":{"type":"ephemeral"}}]}]});
+        assert_ne!(keys(&msg_omitted), keys(&msg_explicit));
     }
 
     #[test]

@@ -90,7 +90,7 @@ fn breakpoint_prefix_key(request: &Value, source: V3PromptCacheBlockSource) -> S
 }
 
 #[test]
-fn v7_blake3_prefix_key_golden() {
+fn v8_blake3_prefix_key_golden() {
     let request = json!({
         "model": CANONICAL_MODEL,
         "system": [
@@ -104,17 +104,17 @@ fn v7_blake3_prefix_key_golden() {
         &request,
         canonical_model_id(Provider::Anthropic, CANONICAL_MODEL),
     );
-    let breakpoint = analysis.breakpoints.first().expect("v7 breakpoint");
+    let breakpoint = analysis.breakpoints.first().expect("v8 breakpoint");
 
     assert_eq!(breakpoint.block_index, 1);
     assert_eq!(
         breakpoint.prefix_key,
-        "c773ad819b11ddb62ec79be6923acc029a9884a439465a839ca088d2ff49000b"
+        "badd49de43df44b009e5e33309ebc130e71805dd0aa90b72d3057b7fa1b3bd8d"
     );
 }
 
 #[test]
-fn v7_tools_scope_salt_golden() {
+fn v8_tools_scope_salt_golden() {
     let request = salt_scope_request();
     let baseline = breakpoint_prefix_key(&request, V3PromptCacheBlockSource::Tools);
     let fully_salted = breakpoint_prefix_key(
@@ -124,7 +124,7 @@ fn v7_tools_scope_salt_golden() {
 
     assert_eq!(
         fully_salted,
-        "53ea7761699368083cda4ca1c24d91073b5cb21e6035eb11745efdf9b781033e"
+        "86ee80b9f36962dc07d2db95e4632c63294930d5f33dac80251c92860c5a8be6"
     );
     assert_eq!(fully_salted, baseline);
     for (name, variant) in invalidator_variants(&request) {
@@ -137,7 +137,7 @@ fn v7_tools_scope_salt_golden() {
 }
 
 #[test]
-fn v7_system_scope_salt_golden() {
+fn v8_system_scope_salt_golden() {
     let request = salt_scope_request();
     let baseline = breakpoint_prefix_key(&request, V3PromptCacheBlockSource::System);
     let fully_salted = breakpoint_prefix_key(
@@ -147,7 +147,7 @@ fn v7_system_scope_salt_golden() {
 
     assert_eq!(
         fully_salted,
-        "9efef2883b869f40de5bf952486b8b1a0cdb3492adebe1c91a060bac029d122e"
+        "862f6f3ebacc1c89d43bcaeffe529d8001b55255722e32dd5121655634e0b0f8"
     );
     assert_ne!(fully_salted, baseline);
     for (name, variant) in invalidator_variants(&request) {
@@ -167,7 +167,7 @@ fn v7_system_scope_salt_golden() {
 }
 
 #[test]
-fn v7_messages_scope_salt_golden() {
+fn v8_messages_scope_salt_golden() {
     let request = salt_scope_request();
     let baseline = breakpoint_prefix_key(&request, V3PromptCacheBlockSource::Message);
     let fully_salted = breakpoint_prefix_key(
@@ -177,7 +177,7 @@ fn v7_messages_scope_salt_golden() {
 
     assert_eq!(
         fully_salted,
-        "656e42ca32be5cf2f80e8ff5a4de561ae52386c89f06709b1c1d4e792b4abe02"
+        "7b877fe25eaa960800679579845647ff6d08a7bfd9faca2214b8e32723cf147f"
     );
     assert_ne!(fully_salted, baseline);
     for (name, variant) in invalidator_variants(&request) {

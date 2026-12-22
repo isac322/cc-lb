@@ -4,7 +4,7 @@
 - Written: 2026-09-07
 - Scope: `cc-lb-engine` proxy hot path and admin-web latency timeline
 - Related ADRs: ADR 0007, ADR 0008
-- Runtime update (2026-12-08): cache identity now uses schema 7; see the schema-6 and schema-7 amendments in [ADR 0008](adr/0008-lazy-prompt-cache-analysis-and-indexed-matching.md). The schema-5 invariants below describe the earlier performance-only change, not a promise to freeze later cache semantics.
+- Runtime update (2026-12-22): cache identity now uses schema 8; see the schema-6 through schema-8 amendments in [ADR 0008](adr/0008-lazy-prompt-cache-analysis-and-indexed-matching.md). The schema-5 invariants below describe the earlier performance-only change, not a promise to freeze later cache semantics.
 
 ## 1. Purpose
 
