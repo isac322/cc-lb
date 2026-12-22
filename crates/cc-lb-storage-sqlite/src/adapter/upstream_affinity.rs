@@ -224,6 +224,31 @@ impl UpstreamAffinityStore for SqliteStorage {
         result
     }
 
+    async fn unbind_upstream_affinities(&self, keys: &[UpstreamAffinityKey]) -> StorageResult<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let start = Instant::now();
+        let result = async {
+            record_affinity_batch_keys("upstream_affinity_unbind", keys.len());
+            let mut tx = self.begin_immediate().await?;
+            for chunk in keys.chunks(RESOLVE_KEYS_PER_QUERY) {
+                let mut query =
+                    QueryBuilder::<Sqlite>::new("DELETE FROM upstream_affinity_v1 WHERE ");
+                push_key_predicates(&mut query, chunk);
+                query
+                    .build()
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_sqlx_error)?;
+            }
+            tx.commit().await.map_err(map_sqlx_error)
+        }
+        .await;
+        record_storage_operation("upstream_affinity_unbind", start, &result);
+        result
+    }
+
     async fn purge_expired_upstream_affinities(
         &self,
         now_unix_secs: u64,
@@ -288,6 +313,24 @@ impl UpstreamAffinityStore for SqliteStorage {
         .await;
         record_storage_operation("upstream_affinity_purge", start, &result);
         result
+    }
+}
+
+fn push_key_predicates(query: &mut QueryBuilder<Sqlite>, keys: &[UpstreamAffinityKey]) {
+    for (index, key) in keys.iter().enumerate() {
+        if index > 0 {
+            query.push(" OR ");
+        }
+        query
+            .push("(principal_id = ")
+            .push_bind(&key.principal_id)
+            .push(" AND provider = ")
+            .push_bind(&key.provider)
+            .push(" AND kind = ")
+            .push_bind(key.kind.as_str())
+            .push(" AND value_sha256 = ")
+            .push_bind(key.value_sha256.as_slice())
+            .push(")");
     }
 }
 

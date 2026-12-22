@@ -268,6 +268,28 @@ fn main() {
             descriptor: "FilterRequestRef{body:&[u8],cache_pricing:CachePricingSummaryRef,candidates:&[UpstreamCandidateRef],canonical_model_id:&str,headers:&[HeaderRef],method:&str,native_pricing:NativeCachePricingRef{provider:NativeCachePricingProvider[Unknown,Anthropic,OpenAi,Gemini,Xai],rates:&[NativeCachePricingRateRef],version:u8},path:&str,principal:PrincipalRef,query:Option<OptionalStrRef>,request_id:&str,service_tier:Option<OptionalStrRef>,thread_id:Option<OptionalStrRef>}",
         },
     ];
+    let v5_entries = [
+        SchemaEntry {
+            impl_generics: "",
+            ty: "v5::NativeCachePricing",
+            descriptor: "NativeCachePricing{provider:NativeCachePricingProvider[Unknown,Anthropic,OpenAi,Gemini,Xai,Muse],rates:Box<[NativeCachePricingRate]>,version:u8}",
+        },
+        SchemaEntry {
+            impl_generics: "<'a>",
+            ty: "v5::NativeCachePricingRef<'a>",
+            descriptor: "NativeCachePricingRef{provider:NativeCachePricingProvider[Unknown,Anthropic,OpenAi,Gemini,Xai,Muse],rates:&[NativeCachePricingRateRef],version:u8}",
+        },
+        SchemaEntry {
+            impl_generics: "",
+            ty: "v5::FilterRequest",
+            descriptor: "FilterRequest{body:Box<[u8]>,cache_pricing:CachePricingSummary,candidates:Box<[UpstreamCandidate]>,canonical_model_id:Box<str>,headers:Box<[Header]>,method:Box<str>,native_pricing:NativeCachePricing{provider:NativeCachePricingProvider[Unknown,Anthropic,OpenAi,Gemini,Xai,Muse],rates:Box<[NativeCachePricingRate]>,version:u8},path:Box<str>,principal:Principal,query:Option<Box<str>>,request_id:Box<str>,service_tier:Option<Box<str>>,thread_id:Option<Box<str>>}",
+        },
+        SchemaEntry {
+            impl_generics: "<'a>",
+            ty: "v5::FilterRequestRef<'a>",
+            descriptor: "FilterRequestRef{body:&[u8],cache_pricing:CachePricingSummaryRef,candidates:&[UpstreamCandidateRef],canonical_model_id:&str,headers:&[HeaderRef],method:&str,native_pricing:NativeCachePricingRef{provider:NativeCachePricingProvider[Unknown,Anthropic,OpenAi,Gemini,Xai,Muse],rates:&[NativeCachePricingRateRef],version:u8},path:&str,principal:PrincipalRef,query:Option<OptionalStrRef>,request_id:&str,service_tier:Option<OptionalStrRef>,thread_id:Option<OptionalStrRef>}",
+        },
+    ];
 
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR set by Cargo"));
     write_if_changed(
@@ -281,6 +303,10 @@ fn main() {
     write_if_changed(
         &out_dir.join("wire_schema_v4_impls.rs"),
         render_schema_impls(&v4_entries).as_bytes(),
+    );
+    write_if_changed(
+        &out_dir.join("wire_schema_v5_impls.rs"),
+        render_schema_impls(&v5_entries).as_bytes(),
     );
 }
 

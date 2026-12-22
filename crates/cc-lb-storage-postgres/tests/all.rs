@@ -22,6 +22,8 @@ mod drop_redundant_indexes;
 mod hook_metadata_mode_backfill;
 #[path = "migration_versions.rs"]
 mod migration_versions;
+#[path = "muse_provider_migration.rs"]
+mod muse_provider_migration;
 #[path = "oauth_pkce.rs"]
 mod oauth_pkce;
 #[path = "online_unrouted_index.rs"]

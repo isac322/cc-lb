@@ -51,6 +51,8 @@ async fn request_event_harness_migration_preserves_legacy_rows() -> Result<()> {
         .execute(&mut *connection)
         .await?;
         migrator.run_direct(Some(194), &mut *connection, false).await?;
+        // The reader selects every current column, so finish the upgrade first.
+        migrator.run_direct(None, &mut *connection, false).await?;
         drop(connection);
 
         let storage = PostgresStorage::new(pool, Arc::new(cc_lb_clock::SystemClock));
@@ -466,6 +468,7 @@ async fn assert_materialized_schema(pool: &PgPool) -> Result<()> {
         ("list_event_key", "text", "NO", true),
         ("list_status", "integer", "YES", false),
         ("event_kind", "text", "YES", false),
+        ("ingress_provider", "text", "YES", false),
     ];
     for (name, expected_type, expected_nullable, expects_default) in expected_columns {
         let Some((data_type, nullable, default)) = columns.get(name) else {

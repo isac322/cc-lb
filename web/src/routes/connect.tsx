@@ -79,6 +79,7 @@ export const Route = createFileRoute('/connect')({
       search.tool === 'claude' ||
       search.tool === 'codex' ||
       search.tool === 'gemini' ||
+      search.tool === 'muse' ||
       search.tool === 'omp' ||
       search.tool === 'opencode' ||
       search.tool === 'sdk'
@@ -92,6 +93,7 @@ const CLIENT_OPTIONS: readonly { value: ConnectClientId; label: string }[] = [
   { value: 'claude', label: 'Claude Code' },
   { value: 'codex', label: 'Codex CLI' },
   { value: 'gemini', label: 'Gemini CLI' },
+  { value: 'muse', label: 'Muse Code' },
   { value: 'omp', label: 'oh-my-pi' },
   { value: 'opencode', label: 'OpenCode' },
   { value: 'sdk', label: 'SDK / curl' },
@@ -467,7 +469,7 @@ function ConnectPage() {
         <div className="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
           <Field
             label="Authentication method"
-            labelHelp="Both federated JWTs and static proxy keys work across Anthropic, OpenAI, Gemini, and xAI."
+            labelHelp="Both federated JWTs and static proxy keys work across Anthropic, OpenAI, Gemini, xAI, and Muse."
           >
             <SegmentedControl
               ariaLabel="Authentication method"
@@ -947,7 +949,7 @@ function ConnectPage() {
         titleAddon={
           <HelpIcon
             label="Provider path prefix rule"
-            text="Always include the provider path prefix; unprefixed /v1/models and unprefixed xAI requests return 404 operation_not_supported."
+            text="Always include the provider path prefix. Without it, /v1/responses goes to OpenAI and /v1/messages goes to Anthropic, even for an xAI or Muse model. Unprefixed /v1/models returns 404 operation_not_supported."
           />
         }
       >

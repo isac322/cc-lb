@@ -7,7 +7,7 @@
 //! author actually re-types every time is header construction and a
 //! synthetic principal.
 
-use cc_lb_plugin_wire::{schema::ProviderFamily, v2, v3, v4};
+use cc_lb_plugin_wire::{schema::ProviderFamily, v2, v3, v4, v5};
 
 /// Build a `v2::Header` from `(name, value)`. Value can be `&str`, `&[u8]`,
 /// `String`, or anything that dereferences to bytes.
@@ -186,6 +186,11 @@ fn response_values(provider: ProviderFamily) -> (&'static str, &'static str, &'s
             "grok-4",
             br#"{"id":"resp_probe","output":[]}"#,
         ),
+        ProviderFamily::Muse => (
+            "/v1/responses",
+            "muse-spark-1.3",
+            br#"{"id":"resp_probe","output":[]}"#,
+        ),
     }
 }
 
@@ -217,6 +222,12 @@ fn sse_values(
             "response.created",
             br#"{"type":"response.created","response":{"id":"resp_probe","output":[]}}"#,
         ),
+        ProviderFamily::Muse => (
+            "/v1/responses",
+            "muse-spark-1.3",
+            "response.created",
+            br#"{"type":"response.created","response":{"id":"resp_probe","output":[]}}"#,
+        ),
     }
 }
 
@@ -243,6 +254,11 @@ pub fn sample_filter_request_v3(provider: ProviderFamily) -> v3::FilterRequest {
             "grok-4",
             br#"{"model":"grok-4","input":"probe"}"#.as_slice(),
         ),
+        ProviderFamily::Muse => (
+            "/v1/responses",
+            "muse-spark-1.3",
+            br#"{"model":"muse-spark-1.3","input":"probe"}"#.as_slice(),
+        ),
     };
     v3::FilterRequest {
         request_id: Box::from("conformance-req-1"),
@@ -256,9 +272,11 @@ pub fn sample_filter_request_v3(provider: ProviderFamily) -> v3::FilterRequest {
                 ProviderFamily::Anthropic => v3::NativeCachePricingProvider::Anthropic,
                 ProviderFamily::Openai => v3::NativeCachePricingProvider::OpenAi,
                 ProviderFamily::Gemini => v3::NativeCachePricingProvider::Gemini,
-                ProviderFamily::Xai => v3::NativeCachePricingProvider::Unknown,
+                ProviderFamily::Xai | ProviderFamily::Muse => {
+                    v3::NativeCachePricingProvider::Unknown
+                }
             },
-            rates: if provider == ProviderFamily::Xai {
+            rates: if matches!(provider, ProviderFamily::Xai | ProviderFamily::Muse) {
                 Box::new([])
             } else {
                 Box::new([
@@ -337,6 +355,7 @@ pub fn sample_filter_request_v4(provider: ProviderFamily) -> v4::FilterRequest {
                 ProviderFamily::Openai => v4::NativeCachePricingProvider::OpenAi,
                 ProviderFamily::Gemini => v4::NativeCachePricingProvider::Gemini,
                 ProviderFamily::Xai => v4::NativeCachePricingProvider::Xai,
+                ProviderFamily::Muse => v4::NativeCachePricingProvider::Unknown,
             },
             rates: if provider == ProviderFamily::Xai {
                 Box::new([
@@ -367,6 +386,53 @@ pub fn sample_filter_request_v4(provider: ProviderFamily) -> v4::FilterRequest {
     }
 }
 
+/// V5 filter fixture with provider-native pricing including `NativeCachePricingProvider::Muse`.
+pub fn sample_filter_request_v5(provider: ProviderFamily) -> v5::FilterRequest {
+    let v4_req = sample_filter_request_v4(provider);
+    v5::FilterRequest {
+        request_id: v4_req.request_id,
+        thread_id: v4_req.thread_id,
+        service_tier: v4_req.service_tier,
+        canonical_model_id: v4_req.canonical_model_id,
+        cache_pricing: v4_req.cache_pricing,
+        native_pricing: v5::NativeCachePricing {
+            version: 1,
+            provider: match provider {
+                ProviderFamily::Anthropic => v5::NativeCachePricingProvider::Anthropic,
+                ProviderFamily::Openai => v5::NativeCachePricingProvider::OpenAi,
+                ProviderFamily::Gemini => v5::NativeCachePricingProvider::Gemini,
+                ProviderFamily::Xai => v5::NativeCachePricingProvider::Xai,
+                ProviderFamily::Muse => v5::NativeCachePricingProvider::Muse,
+            },
+            rates: if provider == ProviderFamily::Muse {
+                Box::new([
+                    v5::NativeCachePricingRate {
+                        component: v5::NativeCachePricingComponent::OrdinaryInput,
+                        lifetime: None,
+                        status: v5::NativeCachePricingStatus::Known,
+                        micros_per_million: Some(2_000_000),
+                    },
+                    v5::NativeCachePricingRate {
+                        component: v5::NativeCachePricingComponent::CachedInputRead,
+                        lifetime: None,
+                        status: v5::NativeCachePricingStatus::Known,
+                        micros_per_million: Some(500_000),
+                    },
+                ])
+            } else {
+                v4_req.native_pricing.rates
+            },
+        },
+        method: v4_req.method,
+        path: v4_req.path,
+        query: v4_req.query,
+        headers: v4_req.headers,
+        body: v4_req.body,
+        principal: v4_req.principal,
+        candidates: v4_req.candidates,
+    }
+}
+
 pub fn sample_shape_request_v2(provider: ProviderFamily) -> v2::ShapeRequest {
     let (path, _model, body) = match provider {
         ProviderFamily::Anthropic => (
@@ -388,6 +454,11 @@ pub fn sample_shape_request_v2(provider: ProviderFamily) -> v2::ShapeRequest {
             "/v1/responses",
             "grok-4",
             br#"{"model":"grok-4","input":"probe"}"#.as_slice(),
+        ),
+        ProviderFamily::Muse => (
+            "/v1/responses",
+            "muse-spark-1.3",
+            br#"{"model":"muse-spark-1.3","input":"probe"}"#.as_slice(),
         ),
     };
     v2::ShapeRequest {
@@ -446,6 +517,11 @@ pub fn sample_transform_realtime_frame_request_v2(
             br#"{"serverContent":{"turnComplete":true}}"#.as_slice(),
         ),
         ProviderFamily::Xai => ("/v1/realtime", "grok-4", br#"{"type":"probe"}"#.as_slice()),
+        ProviderFamily::Muse => (
+            "/v1/voice/realtime",
+            "muse-realtime-voice",
+            br#"{"type":"probe"}"#.as_slice(),
+        ),
     };
     v2::TransformRealtimeFrameRequest {
         request_id: Box::from("conformance-req-1"),
@@ -550,7 +626,9 @@ fn v2_upstream_for(provider: ProviderFamily) -> v2::Upstream {
     let base_url = Some(Box::from("https://example.test"));
     match provider {
         ProviderFamily::Anthropic => v2::Upstream::AnthropicDirect { base_url },
-        ProviderFamily::Openai | ProviderFamily::Xai => v2::Upstream::OpenaiDirect { base_url },
+        ProviderFamily::Openai | ProviderFamily::Xai | ProviderFamily::Muse => {
+            v2::Upstream::OpenaiDirect { base_url }
+        }
         ProviderFamily::Gemini => v2::Upstream::GeminiDirect { base_url },
     }
 }
@@ -563,6 +641,7 @@ fn v2_candidate_kind(provider: ProviderFamily) -> &'static str {
         ProviderFamily::Openai => "openai_api_key",
         ProviderFamily::Gemini => "gemini_api_key",
         ProviderFamily::Xai => "xai_api_key",
+        ProviderFamily::Muse => "muse_api_key",
     }
 }
 

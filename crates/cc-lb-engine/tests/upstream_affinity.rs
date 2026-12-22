@@ -2042,7 +2042,9 @@ async fn provider_affinity_store_failures_use_native_503() -> Result<(), Box<dyn
                 assert!(body["error"].get("param").is_some());
                 assert!(body["error"].get("code").is_some());
             }
-            cc_lb_domain::Provider::Xai => unreachable!("fixture excludes xAI"),
+            cc_lb_domain::Provider::Xai | cc_lb_domain::Provider::Muse => {
+                unreachable!("fixture excludes xAI and Muse")
+            }
             cc_lb_domain::Provider::Gemini => {
                 assert!(body.get("type").is_none());
                 assert_eq!(body["error"]["code"], 503);
@@ -2061,6 +2063,7 @@ async fn provider_affinity_store_failures_use_native_503() -> Result<(), Box<dyn
                     cc_lb_domain::Provider::Openai => "openai".to_owned(),
                     cc_lb_domain::Provider::Gemini => "gemini".to_owned(),
                     cc_lb_domain::Provider::Xai => "xai".to_owned(),
+                    cc_lb_domain::Provider::Muse => "muse".to_owned(),
                 },
                 kind,
                 value_sha256: Sha256::digest(raw_key.as_bytes()).into(),

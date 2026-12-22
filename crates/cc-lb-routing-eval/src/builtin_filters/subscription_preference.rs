@@ -97,6 +97,8 @@ const WINDOW_THIRD_PARTY_FIVE_HOUR: &str = "third_party_5h";
 const WINDOW_THIRD_PARTY_SEVEN_DAY: &str = "third_party_7d";
 const WINDOW_XAI_WEEKLY: &str = "xai_weekly";
 const WINDOW_XAI_MONTHLY: &str = "xai_monthly";
+const WINDOW_MUSE_FIVE_HOUR: &str = "muse_5h";
+const WINDOW_MUSE_WEEKLY: &str = "muse_7d";
 pub(crate) const WINDOW_OVERAGE: &str = "overage";
 pub(crate) const WINDOW_UNIFIED: &str = "unified";
 pub(crate) const FABLE_MODEL: &str = "claude-fable-5";
@@ -385,6 +387,9 @@ fn evaluate(
         }
     } else if let [only] = candidates
         && only.kind != UpstreamKind::XaiOauth
+        // An exhausted Muse subscription serves no new generation before its
+        // reset. Resource reads and deletes still reach the account that owns them.
+        && (only.kind != UpstreamKind::MuseOauth || ctx.method != http::Method::POST)
     {
         // A set already reduced to one upstream (e.g. by hard upstream affinity) has no other
         // account to prefer; dropping it would only turn a pinned request into a local failure.
@@ -413,6 +418,7 @@ const GEMINI_BASE_WINDOWS: [&str; 2] = [WINDOW_GEMINI_FIVE_HOUR, WINDOW_GEMINI_S
 const THIRD_PARTY_BASE_WINDOWS: [&str; 2] =
     [WINDOW_THIRD_PARTY_FIVE_HOUR, WINDOW_THIRD_PARTY_SEVEN_DAY];
 const XAI_BASE_WINDOWS: [&str; 2] = [WINDOW_XAI_WEEKLY, WINDOW_XAI_MONTHLY];
+const MUSE_BASE_WINDOWS: [&str; 2] = [WINDOW_MUSE_FIVE_HOUR, WINDOW_MUSE_WEEKLY];
 
 #[deny(clippy::wildcard_enum_match_arm)]
 fn subscription_base_windows(kind: UpstreamKind, canonical_model: &str) -> &'static [&'static str] {
@@ -427,6 +433,7 @@ fn subscription_base_windows(kind: UpstreamKind, canonical_model: &str) -> &'sta
             &THIRD_PARTY_BASE_WINDOWS
         }
         UpstreamKind::XaiOauth => &XAI_BASE_WINDOWS,
+        UpstreamKind::MuseOauth => &MUSE_BASE_WINDOWS,
         // Unidentified Gemini models and API-key kinds have no routable quota windows.
         UpstreamKind::GeminiOauth
         | UpstreamKind::AnthropicApiKey
@@ -434,7 +441,8 @@ fn subscription_base_windows(kind: UpstreamKind, canonical_model: &str) -> &'sta
         | UpstreamKind::GeminiApiKey
         | UpstreamKind::VertexApiKey
         | UpstreamKind::VertexCredential
-        | UpstreamKind::XaiApiKey => &[],
+        | UpstreamKind::XaiApiKey
+        | UpstreamKind::MuseApiKey => &[],
     }
 }
 
@@ -612,14 +620,18 @@ fn assess_candidate<'a>(
                     warning_positive_count += 1;
                 }
                 match window {
-                    WINDOW_FIVE_HOUR | WINDOW_GEMINI_FIVE_HOUR | WINDOW_THIRD_PARTY_FIVE_HOUR => {
+                    WINDOW_FIVE_HOUR
+                    | WINDOW_GEMINI_FIVE_HOUR
+                    | WINDOW_THIRD_PARTY_FIVE_HOUR
+                    | WINDOW_MUSE_FIVE_HOUR => {
                         five_hour_pressure = base_window_pressure(snapshot, now_secs);
                     }
                     WINDOW_SEVEN_DAY
                     | WINDOW_GEMINI_SEVEN_DAY
                     | WINDOW_THIRD_PARTY_SEVEN_DAY
                     | WINDOW_XAI_WEEKLY
-                    | WINDOW_XAI_MONTHLY => {
+                    | WINDOW_XAI_MONTHLY
+                    | WINDOW_MUSE_WEEKLY => {
                         let pressure = base_window_pressure(snapshot, now_secs);
                         shared_weekly_pressure = if shared_weekly_pressure == 0.0 {
                             pressure
@@ -743,6 +755,8 @@ fn five_hour_pressure_can_forfeit_weekly_quota(
         (WINDOW_GEMINI_FIVE_HOUR, WINDOW_GEMINI_SEVEN_DAY)
     } else if base_windows.contains(&WINDOW_THIRD_PARTY_FIVE_HOUR) {
         (WINDOW_THIRD_PARTY_FIVE_HOUR, WINDOW_THIRD_PARTY_SEVEN_DAY)
+    } else if base_windows.contains(&WINDOW_MUSE_FIVE_HOUR) {
+        (WINDOW_MUSE_FIVE_HOUR, WINDOW_MUSE_WEEKLY)
     } else {
         (WINDOW_FIVE_HOUR, WINDOW_SEVEN_DAY)
     };
@@ -802,20 +816,22 @@ fn pressure_from_ratios(
 
 fn base_window_pressure_config(window: &str) -> Option<BaseWindowPressureConfig> {
     match window {
-        WINDOW_FIVE_HOUR | WINDOW_GEMINI_FIVE_HOUR | WINDOW_THIRD_PARTY_FIVE_HOUR => {
-            Some(BaseWindowPressureConfig {
-                window_len_secs: FIVE_HOUR_WINDOW_LEN_SECS,
-                gamma: FIVE_HOUR_GAMMA,
-                target_floor: FIVE_HOUR_TARGET_FLOOR,
-            })
-        }
+        WINDOW_FIVE_HOUR
+        | WINDOW_GEMINI_FIVE_HOUR
+        | WINDOW_THIRD_PARTY_FIVE_HOUR
+        | WINDOW_MUSE_FIVE_HOUR => Some(BaseWindowPressureConfig {
+            window_len_secs: FIVE_HOUR_WINDOW_LEN_SECS,
+            gamma: FIVE_HOUR_GAMMA,
+            target_floor: FIVE_HOUR_TARGET_FLOOR,
+        }),
         WINDOW_SEVEN_DAY
         | WINDOW_GEMINI_SEVEN_DAY
         | WINDOW_THIRD_PARTY_SEVEN_DAY
         | WINDOW_SEVEN_DAY_FABLE
         | WINDOW_SEVEN_DAY_SONNET
         | WINDOW_SEVEN_DAY_OPUS
-        | WINDOW_XAI_WEEKLY => Some(BaseWindowPressureConfig {
+        | WINDOW_XAI_WEEKLY
+        | WINDOW_MUSE_WEEKLY => Some(BaseWindowPressureConfig {
             window_len_secs: SEVEN_DAY_WINDOW_LEN_SECS,
             gamma: SEVEN_DAY_GAMMA,
             target_floor: SEVEN_DAY_TARGET_FLOOR,
@@ -880,6 +896,16 @@ fn classify_base_snapshot(
         } else {
             BaseSignal::SoftDemoted
         };
+    }
+    // Meta restores the whole allowance at the reset, before the next poll sees it.
+    if kind == UpstreamKind::MuseOauth
+        && snap.state == SubscriptionQuotaDataState::Fresh
+        && snap.disabled_reason.is_none()
+        && snap
+            .resets_at_unix_secs
+            .is_some_and(|reset| reset <= now_secs)
+    {
+        return BaseSignal::Unknown;
     }
     match snap.state {
         SubscriptionQuotaDataState::Absent | SubscriptionQuotaDataState::Unobserved => {

@@ -460,7 +460,7 @@ async fn realtime_and_live_reject_authentication_before_upgrade_or_connect() {
                 assert!(body["error"]["code"].is_u64());
                 assert!(body["error"]["status"].is_string());
             }
-            cc_lb_domain::Provider::Anthropic | cc_lb_domain::Provider::Xai => unreachable!("fixture covers both routes"),
+            cc_lb_domain::Provider::Anthropic | cc_lb_domain::Provider::Xai | cc_lb_domain::Provider::Muse => unreachable!("fixture covers both routes"),
         }
         assert!(
             listener.accept().now_or_never().is_none(),
@@ -611,6 +611,7 @@ async fn gemini_live_rejects_unsupported_operation_before_upgrade() {
     assert_eq!(row.status, 404);
     assert_eq!(row.error_code.as_deref(), Some("operation_not_supported"));
     assert_eq!(row.event_kind, Some(RequestEventKind::Other));
+    assert_eq!(row.ingress_provider, Some(cc_lb_domain::Provider::Gemini));
     assert!(row.upstream_id.is_none());
     let body = response.body().as_ref().expect("error body");
     let body: serde_json::Value = serde_json::from_slice(body).expect("JSON error body");
@@ -1413,11 +1414,21 @@ async fn native_websocket_observed_state(
     } else {
         UpstreamKind::OpenaiApiKey
     };
+    observed_websocket_state(upstream, Arc::new(RealtimeKeySignerFactory), bus, concurrent_limit)
+        .await
+}
+
+async fn observed_websocket_state(
+    upstream: UpstreamRecord,
+    signer_factory: Arc<dyn ApiKeyAwareSignerFactory>,
+    bus: Arc<cc_lb_control::InMemoryBus>,
+    concurrent_limit: Option<i64>,
+) -> ProxyState {
     let mut state = websocket_test_state(
         vec![upstream],
         TerminalStrategy::FirstPick,
         DrainController::new(),
-        Arc::new(RealtimeKeySignerFactory),
+        signer_factory,
         Arc::new(FixtureKeyStore),
         vec!["*".to_owned()],
     )
@@ -3332,4 +3343,497 @@ async fn realtime_websocket_handshake_401_refreshes_once_and_second_401_notifies
     assert_eq!(on_retry_fail.load(Ordering::SeqCst), 1);
     proxy_task_fail.abort();
     srv_fail.abort();
+}
+
+const MUSE_ASR: &str = "/muse/v1/asr/realtime";
+const MUSE_VOICE: &str = "/muse/v1/voice/realtime";
+/// Key that `LiveTestSignerFactory` signs with.
+const MUSE_UPSTREAM_KEY: &str = "vertex-test-token";
+const MUSE_CLIENT_KEY: &str = "LLM_1_test";
+
+fn muse_upstream(address: SocketAddr, kind: UpstreamKind) -> UpstreamRecord {
+    let mut upstream = websocket_upstream(
+        1,
+        "muse-provider",
+        Url::parse(&format!("http://{address}/")).unwrap(),
+    );
+    upstream.kind = kind;
+    upstream
+}
+
+async fn muse_state(
+    upstream: UpstreamRecord,
+    bus: Arc<cc_lb_control::InMemoryBus>,
+    concurrent_limit: Option<i64>,
+) -> ProxyState {
+    observed_websocket_state(
+        upstream,
+        Arc::new(LiveTestSignerFactory {
+            fail_name: None,
+            attempts: Arc::default(),
+            name: None,
+        }),
+        bus,
+        concurrent_limit,
+    )
+    .await
+}
+
+fn muse_handshake(path: &str) -> UpstreamMessage {
+    let body = if path == MUSE_ASR {
+        serde_json::json!({
+            "authorization": {"accessToken": format!("Bearer {MUSE_CLIENT_KEY}")},
+            "audioEncoding": "PCM_24KHZ",
+            "model": "muse-voice-transcribe-1.0",
+        })
+    } else {
+        serde_json::json!({
+            "authorization": {"access_token": MUSE_CLIENT_KEY},
+            "model": "muse-realtime-voice-1.0",
+            "session": {"delegation": {"type": "RESPONSES"}},
+        })
+    };
+    UpstreamMessage::Text(body.to_string().into())
+}
+
+fn muse_close(code: u16, reason: &'static str) -> UpstreamMessage {
+    UpstreamMessage::Close(Some(tokio_tungstenite::tungstenite::protocol::CloseFrame {
+        code: code.into(),
+        reason: reason.into(),
+    }))
+}
+
+async fn next_frame<S>(socket: &mut S) -> UpstreamMessage
+where
+    S: futures_util::Stream<
+            Item = Result<UpstreamMessage, tokio_tungstenite::tungstenite::Error>,
+        > + Unpin,
+{
+    tokio::time::timeout(Duration::from_secs(5), socket.next())
+        .await
+        .expect("frame arrives")
+        .expect("socket is open")
+        .expect("frame is valid")
+}
+
+fn assert_close(message: UpstreamMessage, code: u16, reason: &str) {
+    let UpstreamMessage::Close(Some(close)) = message else {
+        panic!("close frame expected, got {message:?}");
+    };
+    assert_eq!(u16::from(close.code), code);
+    assert_eq!(close.reason.as_str(), reason);
+}
+
+async fn muse_http_rejection(request: http::Request<()>) -> (StatusCode, serde_json::Value) {
+    let error = tokio::time::timeout(Duration::from_secs(5), connect_async(request))
+        .await
+        .expect("rejection arrives")
+        .expect_err("request must not upgrade");
+    let tokio_tungstenite::tungstenite::Error::Http(response) = error else {
+        panic!("HTTP rejection expected, got {error:?}");
+    };
+    let body = serde_json::from_slice(response.body().as_ref().expect("error body"))
+        .expect("error body is JSON");
+    (response.status(), body)
+}
+
+#[tokio::test]
+async fn muse_sockets_reject_before_upgrade_without_contacting_the_provider() {
+    for path in [MUSE_ASR, MUSE_VOICE] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        for (kind, authenticated, status, code) in [
+            (UpstreamKind::MuseApiKey, false, 401, None),
+            (
+                UpstreamKind::MuseOauth,
+                true,
+                403,
+                Some("muse_subscription_requires_muse_code"),
+            ),
+            (
+                UpstreamKind::OpenaiApiKey,
+                true,
+                503,
+                Some("route_no_upstream_after_filter"),
+            ),
+        ] {
+            let bus = Arc::new(cc_lb_control::InMemoryBus::new());
+            let state = muse_state(muse_upstream(address, kind), bus, None).await;
+            let (proxy, task) = spawn_proxy_router(proxy_router(state, 30)).await;
+            let mut request = realtime_request(proxy, path);
+            if !authenticated {
+                request.headers_mut().remove("x-api-key");
+            }
+            let (actual, body) = muse_http_rejection(request).await;
+            assert_eq!(actual.as_u16(), status, "{path}: {body}");
+            assert!(body["error"]["message"].is_string(), "{path}: {body}");
+            if let Some(code) = code {
+                assert_eq!(body["error"]["code"], code, "{path}");
+            }
+            task.abort();
+        }
+        assert!(listener.accept().now_or_never().is_none());
+    }
+}
+
+#[tokio::test]
+async fn muse_sockets_replace_the_handshake_credential_and_relay_native_frames() {
+    for path in [MUSE_ASR, MUSE_VOICE] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (handshake_tx, handshake_rx) = tokio::sync::oneshot::channel();
+        let provider = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_hdr_async(
+                stream,
+                HandshakeCapture {
+                    sender: Some(handshake_tx),
+                },
+            )
+            .await
+            .unwrap();
+            let first = next_frame(&mut socket).await;
+            for _ in 0..2 {
+                let frame = next_frame(&mut socket).await;
+                socket.send(frame).await.unwrap();
+            }
+            socket
+                .send(muse_close(1013, "rate limited"))
+                .await
+                .unwrap();
+            first
+        });
+        let bus = Arc::new(cc_lb_control::InMemoryBus::new());
+        let state = muse_state(muse_upstream(address, UpstreamKind::MuseApiKey), bus, None).await;
+        let (proxy, task) = spawn_proxy_router(proxy_router(state, 30)).await;
+        let mut request = realtime_request(proxy, &format!("{path}?sessionId=stream-1"));
+        for (name, value) in [("user-agent", "caller/1"), ("cookie", "session=caller")] {
+            request
+                .headers_mut()
+                .insert(name, HeaderValue::from_static(value));
+        }
+        let (mut client, _) = connect_async(request).await.expect("client upgrades");
+        client.send(muse_handshake(path)).await.unwrap();
+        for frame in [
+            UpstreamMessage::Binary(Bytes::from_static(&[0, 1, 255])),
+            UpstreamMessage::Text(r#"{"type":"endStream"}"#.into()),
+        ] {
+            client.send(frame.clone()).await.unwrap();
+            assert_eq!(next_frame(&mut client).await, frame);
+        }
+        assert_close(next_frame(&mut client).await, 1013, "rate limited");
+
+        let (target, headers) = handshake_rx.await.unwrap();
+        assert_eq!(
+            target,
+            format!(
+                "{}?sessionId=stream-1",
+                path.strip_prefix("/muse").unwrap()
+            )
+        );
+        for name in ["authorization", "x-api-key", "cookie", "traceparent"] {
+            assert!(!headers.contains_key(name), "{path} must not send {name}");
+        }
+        assert_eq!(headers["user-agent"], "caller/1");
+
+        let first = provider.await.unwrap();
+        let first: serde_json::Value = serde_json::from_str(first.to_text().unwrap()).unwrap();
+        let expected = if path == MUSE_ASR {
+            serde_json::json!({"accessToken": format!("Bearer {MUSE_UPSTREAM_KEY}")})
+        } else {
+            serde_json::json!({"access_token": MUSE_UPSTREAM_KEY})
+        };
+        assert_eq!(first["authorization"], expected);
+        assert!(first["model"].is_string());
+        assert!(!first.to_string().contains(MUSE_CLIENT_KEY));
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn muse_sockets_reject_invalid_first_frames_natively() {
+    for path in [MUSE_ASR, MUSE_VOICE] {
+        for first in [
+            UpstreamMessage::Text("not json".into()),
+            UpstreamMessage::Binary(Bytes::from_static(b"\0audio")),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let bus = Arc::new(cc_lb_control::InMemoryBus::new());
+            let mut events = bus.subscribe_lifecycle();
+            let state =
+                muse_state(muse_upstream(address, UpstreamKind::MuseApiKey), bus, None).await;
+            let (proxy, task) = spawn_proxy_router(proxy_router(state, 30)).await;
+            let (mut client, _) = connect_async(realtime_request(proxy, path)).await.unwrap();
+            client.send(first).await.unwrap();
+            // Audio already in flight must not reset the connection before the close.
+            let _ = client
+                .send(UpstreamMessage::Binary(Bytes::from_static(&[0; 4096])))
+                .await;
+            let error: serde_json::Value =
+                serde_json::from_str(next_frame(&mut client).await.to_text().unwrap()).unwrap();
+            assert_eq!(error["type"], "error");
+            assert_close(next_frame(&mut client).await, 1008, "invalid_handshake");
+            assert!(listener.accept().now_or_never().is_none());
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let LifecycleEvent::RequestTerminated { client_status, .. } =
+                        events.recv().await.unwrap()
+                    {
+                        break assert_eq!(client_status, 400);
+                    }
+                }
+            })
+            .await
+            .expect("the rejected session terminates its request event");
+            task.abort();
+        }
+    }
+}
+
+#[tokio::test]
+async fn muse_second_authorization_closes_without_reaching_the_provider() {
+    for path in [MUSE_ASR, MUSE_VOICE] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let provider = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = accept_async(stream).await.unwrap();
+            next_frame(&mut socket).await;
+            while let Some(Ok(message)) = socket.next().await {
+                assert!(message.is_close(), "unexpected provider frame: {message:?}");
+            }
+        });
+        let bus = Arc::new(cc_lb_control::InMemoryBus::new());
+        let state = muse_state(muse_upstream(address, UpstreamKind::MuseApiKey), bus, None).await;
+        let (proxy, task) = spawn_proxy_router(proxy_router(state, 30)).await;
+        let (mut client, _) = connect_async(realtime_request(proxy, path)).await.unwrap();
+        for _ in 0..2 {
+            client.send(muse_handshake(path)).await.unwrap();
+        }
+        assert!(next_frame(&mut client).await.is_text());
+        assert_close(
+            next_frame(&mut client).await,
+            1008,
+            "authorization_not_allowed",
+        );
+        provider.await.unwrap();
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn muse_sockets_record_media_usage_on_the_request_event() {
+    for (path, frames) in [
+        (
+            MUSE_ASR,
+            vec![
+                r#"{"sessionId":"stream-1"}"#,
+                r#"{"type":"transcript","transcript":"hi","final":true,"audioProcessedMs":1500}"#,
+                r#"{"type":"audioProgress","audioProcessedMs":2900}"#,
+            ],
+        ),
+        (
+            MUSE_VOICE,
+            vec![
+                r#"{"event_id":"1","type":"session.created","message":{"type":"session.created"}}"#,
+                r#"{"event_id":"2","type":"conversation.delegation.created","message":{}}"#,
+            ],
+        ),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let provider_frames = frames.clone();
+        let provider = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = accept_async(stream).await.unwrap();
+            next_frame(&mut socket).await;
+            for frame in provider_frames {
+                socket
+                    .send(UpstreamMessage::Text(frame.into()))
+                    .await
+                    .unwrap();
+            }
+            socket.send(muse_close(1000, "done")).await.unwrap();
+        });
+        let bus = Arc::new(cc_lb_control::InMemoryBus::new());
+        let mut events = bus.subscribe_lifecycle();
+        let state = muse_state(muse_upstream(address, UpstreamKind::MuseApiKey), bus, None).await;
+        let (proxy, task) = spawn_proxy_router(proxy_router(state, 30)).await;
+        let (mut client, _) = connect_async(realtime_request(proxy, path)).await.unwrap();
+        client.send(muse_handshake(path)).await.unwrap();
+        for frame in frames {
+            assert_eq!(next_frame(&mut client).await.to_text().unwrap(), frame);
+        }
+        assert_close(next_frame(&mut client).await, 1000, "done");
+
+        let mut observed = Vec::new();
+        let mut completed = false;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match events.recv().await.unwrap() {
+                    LifecycleEvent::UsageObserved { usage, .. } => {
+                        observed.push(usage.media_usage.expect("media usage is reported"));
+                    }
+                    LifecycleEvent::StreamCompleted { result, .. } => completed = result.is_ok(),
+                    LifecycleEvent::RequestTerminated { .. } => break,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("the session terminates its request event");
+        assert!(completed, "a normal provider close completes the stream");
+        assert_eq!(observed.len(), 1, "settled units are published once");
+        let media = &observed[0];
+        if path == MUSE_ASR {
+            assert_eq!(media.audio_seconds, Some(2));
+            assert_eq!(media.session_seconds, None);
+        } else {
+            assert_eq!(media.audio_seconds, None);
+            assert!(media.session_seconds.is_some());
+            assert_eq!(media.delegated, Some(true));
+        }
+        provider.await.unwrap();
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn muse_concurrent_limit_rejects_the_second_session_with_1013() {
+    for path in [MUSE_ASR, MUSE_VOICE] {
+        let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let address = listener.local_addr().unwrap();
+        let provider_listener = listener.clone();
+        let provider = tokio::spawn(async move {
+            let (stream, _) = provider_listener.accept().await.unwrap();
+            let mut socket = accept_async(stream).await.unwrap();
+            next_frame(&mut socket).await;
+            socket
+                .send(UpstreamMessage::Text(r#"{"sessionId":"s"}"#.into()))
+                .await
+                .unwrap();
+            while let Some(Ok(_)) = socket.next().await {}
+        });
+        let bus = Arc::new(cc_lb_control::InMemoryBus::new());
+        let state = muse_state(
+            muse_upstream(address, UpstreamKind::MuseApiKey),
+            bus,
+            Some(1),
+        )
+        .await;
+        let (proxy, task) = spawn_proxy_router(proxy_router(state, 30)).await;
+        let (mut first, _) = connect_async(realtime_request(proxy, path)).await.unwrap();
+        first.send(muse_handshake(path)).await.unwrap();
+        assert!(next_frame(&mut first).await.is_text());
+
+        let (mut second, _) = connect_async(realtime_request(proxy, path)).await.unwrap();
+        second.send(muse_handshake(path)).await.unwrap();
+        let error = next_frame(&mut second).await;
+        assert!(error.to_text().unwrap().contains("rate_limit_error"));
+        assert_close(next_frame(&mut second).await, 1013, "limit_rejected");
+        assert!(listener.accept().now_or_never().is_none());
+
+        first.close(None).await.unwrap();
+        provider.await.unwrap();
+        task.abort();
+    }
+}
+
+struct SetupRecordingDialect {
+    native: Arc<dyn cc_lb_upstream::UpstreamDialect>,
+    setups: Arc<Mutex<Vec<Bytes>>>,
+}
+
+impl cc_lb_upstream::UpstreamDialect for SetupRecordingDialect {
+    fn shape(
+        &self,
+        context: &cc_lb_upstream::DialectShapeContext,
+        upstream: &cc_lb_domain::Upstream,
+        principal: &cc_lb_domain::Principal,
+        builder: &mut cc_lb_upstream::ShapedRequestBuilder,
+    ) -> Result<ShapedRequest, cc_lb_upstream::DialectError> {
+        self.native.shape(context, upstream, principal, builder)
+    }
+
+    fn realtime_frame_transform_hook(
+        &self,
+    ) -> Option<&dyn cc_lb_upstream::RealtimeFrameTransformHook> {
+        Some(self)
+    }
+}
+
+impl cc_lb_upstream::RealtimeFrameTransformHook for SetupRecordingDialect {
+    fn transform_realtime_frame(
+        &self,
+        request: cc_lb_upstream::TransformRealtimeFrameRequest,
+    ) -> Result<
+        cc_lb_upstream::TransformRealtimeFrameResult,
+        cc_lb_upstream::ResponseTransformError,
+    > {
+        if request.direction == cc_lb_upstream::RealtimeFrameDirection::Setup {
+            self.setups.lock().unwrap().push(request.payload);
+        }
+        Ok(cc_lb_upstream::TransformRealtimeFrameResult::Unchanged)
+    }
+}
+
+#[tokio::test]
+async fn muse_frame_plugins_never_see_a_credential() {
+    for path in [MUSE_ASR, MUSE_VOICE] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let provider = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = accept_async(stream).await.unwrap();
+            let first = next_frame(&mut socket).await;
+            socket.send(muse_close(1000, "done")).await.unwrap();
+            first
+        });
+        let upstream = muse_upstream(address, UpstreamKind::MuseApiKey);
+        let setups = Arc::new(Mutex::new(Vec::new()));
+        let dialect: Arc<dyn cc_lb_upstream::UpstreamDialect> = Arc::new(SetupRecordingDialect {
+            native: cc_lb_engine::lifecycle::native_route_dialect(&upstream),
+            setups: setups.clone(),
+        });
+        let bus = Arc::new(cc_lb_control::InMemoryBus::new());
+        let state = muse_state(upstream, bus, None).await;
+        let view = state.dynamic_view.load();
+        let principal_view = Arc::new(PrincipalView::for_tests(
+            TEST_PRINCIPAL,
+            true,
+            vec!["*".to_owned()],
+            Vec::new(),
+            HashMap::from([(
+                TEST_PRINCIPAL.to_owned(),
+                (
+                    Some(Arc::new(RouterPipelineCache {
+                        user_filters: Vec::new(),
+                        terminal: TerminalStrategy::FirstPick,
+                        instantiation_error: None,
+                        provider_filters: None,
+                    })),
+                    DialectCache::PerUpstream(HashMap::from([(Uuid::from_u128(1), dialect)])),
+                ),
+            )]),
+        ));
+        state.dynamic_view.store(
+            cc_lb_control::DynamicViewBuilder::from_view(&view)
+                .principal_view(principal_view)
+                .build(),
+        );
+        let (proxy, task) = spawn_proxy_router(proxy_router(state, 30)).await;
+        let (mut client, _) = connect_async(realtime_request(proxy, path)).await.unwrap();
+        client.send(muse_handshake(path)).await.unwrap();
+        assert_close(next_frame(&mut client).await, 1000, "done");
+
+        let first = provider.await.unwrap();
+        assert!(first.to_text().unwrap().contains(MUSE_UPSTREAM_KEY));
+        let setups = setups.lock().unwrap();
+        assert_eq!(setups.len(), 1);
+        let seen: serde_json::Value = serde_json::from_slice(&setups[0]).unwrap();
+        assert!(seen["model"].is_string());
+        assert!(seen.get("authorization").is_none());
+        task.abort();
+    }
 }

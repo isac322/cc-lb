@@ -20,6 +20,8 @@ impl ProviderId {
     pub const VERTEX: Self = Self::from_static("vertex");
     /// xAI Grok provider identifier.
     pub const XAI: Self = Self::from_static("xai");
+    /// Muse (Meta Model API) provider identifier.
+    pub const MUSE: Self = Self::from_static("muse");
 
     /// Constructs a [`ProviderId`] from a static string slice.
     pub const fn from_static(id: &'static str) -> Self {
@@ -68,6 +70,7 @@ impl From<Provider> for ProviderId {
             Provider::Openai => Self::OPENAI,
             Provider::Gemini => Self::GEMINI,
             Provider::Xai => Self::XAI,
+            Provider::Muse => Self::MUSE,
         }
     }
 }
@@ -98,6 +101,10 @@ impl AuthKindId {
     pub const XAI_API_KEY: Self = Self::from_static("xai_api_key");
     /// xAI OAuth subscription authentication kind.
     pub const XAI_OAUTH: Self = Self::from_static("xai_oauth");
+    /// Muse (Meta Model API) API-key authentication kind.
+    pub const MUSE_API_KEY: Self = Self::from_static("muse_api_key");
+    /// Muse Code OAuth subscription authentication kind.
+    pub const MUSE_OAUTH: Self = Self::from_static("muse_oauth");
 
     /// Constructs an [`AuthKindId`] from a static string slice.
     pub const fn from_static(id: &'static str) -> Self {
@@ -152,6 +159,8 @@ impl From<UpstreamKind> for AuthKindId {
             UpstreamKind::VertexCredential => Self::VERTEX_CREDENTIAL,
             UpstreamKind::XaiApiKey => Self::XAI_API_KEY,
             UpstreamKind::XaiOauth => Self::XAI_OAUTH,
+            UpstreamKind::MuseApiKey => Self::MUSE_API_KEY,
+            UpstreamKind::MuseOauth => Self::MUSE_OAUTH,
         }
     }
 }

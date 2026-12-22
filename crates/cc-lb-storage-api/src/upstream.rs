@@ -166,7 +166,8 @@ pub fn credential_failure_is_terminal_for_mode(
         UpstreamKind::AnthropicOauth
         | UpstreamKind::OpenaiOauth
         | UpstreamKind::GeminiOauth
-        | UpstreamKind::XaiOauth => cc_lb_oauth_protocol::refresh_requires_reconnect(reason),
+        | UpstreamKind::XaiOauth
+        | UpstreamKind::MuseOauth => cc_lb_oauth_protocol::refresh_requires_reconnect(reason),
         _ => false,
     }
 }

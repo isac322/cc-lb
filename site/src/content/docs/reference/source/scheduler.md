@@ -110,8 +110,8 @@ Cache keepalive-specific operator notes:
 - `cclb_scheduler_lazy_refresh_timeout_total` (Counter): Tracks timed-out lazy OAuth refresh waits.
   - Cardinality: 1
 - `cclb_scheduler_prune_rows_removed_total` (Counter): Tracks pruned rows.
-  - Labels: `table` (request_events, audit_log, upstream_affinity, upstream_api_usage)
-  - Cardinality: 4
+  - Labels: `table` (request_events, audit_log, upstream_affinity, upstream_api_usage, api_key_usage_buckets, async_job_settlements)
+  - Cardinality: 6
 - `cclb_scheduler_price_catalog_status_total` (Counter): Tracks price catalog refresh outcomes.
   - Labels: `status` (applied, noop)
   - Cardinality: 2

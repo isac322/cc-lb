@@ -240,6 +240,42 @@ impl UpstreamAffinityStore for PostgresStorage {
         result
     }
 
+    async fn unbind_upstream_affinities(&self, keys: &[UpstreamAffinityKey]) -> StorageResult<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let start = Instant::now();
+        let result = async {
+            record_affinity_batch_keys("upstream_affinity_unbind", keys.len());
+            let principal_ids: Vec<&str> =
+                keys.iter().map(|key| key.principal_id.as_str()).collect();
+            let providers: Vec<&str> = keys.iter().map(|key| key.provider.as_str()).collect();
+            let kinds: Vec<&str> = keys.iter().map(|key| key.kind.as_str()).collect();
+            let value_sha256s: Vec<&[u8]> =
+                keys.iter().map(|key| key.value_sha256.as_slice()).collect();
+            sqlx::query(
+                "DELETE FROM upstream_affinity_v1 AS target \
+                 USING UNNEST($1::text[], $2::text[], $3::text[], $4::bytea[]) \
+                     AS input(principal_id, provider, kind, value_sha256) \
+                 WHERE target.principal_id = input.principal_id \
+                   AND target.provider = input.provider \
+                   AND target.kind = input.kind \
+                   AND target.value_sha256 = input.value_sha256",
+            )
+            .bind(&principal_ids)
+            .bind(&providers)
+            .bind(&kinds)
+            .bind(&value_sha256s)
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx_error)?;
+            Ok(())
+        }
+        .await;
+        record_storage_operation("upstream_affinity_unbind", start, &result);
+        result
+    }
+
     async fn purge_expired_upstream_affinities(
         &self,
         now_unix_secs: u64,

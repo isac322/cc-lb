@@ -137,7 +137,9 @@ export function ApiKeyAccessSection({
         ? 'Gemini on Vertex AI'
         : upstream.kind === 'xai_api_key'
           ? 'xAI (Grok)'
-          : 'Gemini';
+          : upstream.kind === 'muse_api_key'
+            ? 'Muse (Meta)'
+            : 'Gemini';
   const recheck = useRecheckApiKey();
   const [ownEditing, setOwnEditing] = useState(false);
   const editing = canChangeWorkspace && (workspaceEditing ?? ownEditing);
@@ -166,6 +168,8 @@ export function ApiKeyAccessSection({
   const status =
     access.inference === 'denied' ? (
       <StatusBadge tone="danger" label="Key rejected" />
+    ) : access.inference === 'subscription_only' ? (
+      <StatusBadge tone="warn" label="Muse Code only" />
     ) : access.verified && access.inference === 'ok' ? (
       <StatusBadge tone="ok" label="Key accepted" />
     ) : (
@@ -359,7 +363,14 @@ export function ApiKeyAccessSection({
             editing={editingEndpoint}
             onEditingChange={setEndpointEditing}
           />
-          {upstream.kind === 'xai_api_key' ? null : !anthropic ? (
+          {access.inference === 'subscription_only' ? (
+            <DetailRow label="Accepted clients">
+              Muse Code only. Meta rejects this subscription key from other
+              clients.
+            </DetailRow>
+          ) : null}
+          {upstream.kind === 'xai_api_key' ||
+          upstream.kind === 'muse_api_key' ? null : !anthropic ? (
             <ProviderAccessRows
               access={access}
               provider={

@@ -1191,6 +1191,78 @@ describe('/upstreams provider account metadata', () => {
     expect(screen.queryByRole('button', { name: /reset limits/i })).toBeNull();
   });
 
+  test('shows a Muse Code sign-in as healthy without a reported lifetime', () => {
+    const muse = {
+      ...upstream,
+      kind: 'muse_oauth' as const,
+      warmup_enabled: false,
+    };
+    mockOAuthCredential(muse, 'none', {
+      mode: null,
+      can_refresh: false,
+      refresh_token_present: false,
+      expires_at_unix_secs: null,
+      refresh_token_expires_at_unix_secs: null,
+    });
+    renderRoute();
+    const connection = screen
+      .getByTestId('provider-oauth-connection')
+      .closest('section') as HTMLElement;
+    expect(within(connection).getByText('Connected')).toBeDefined();
+    expect(
+      within(connection).getByRole('button', { name: 'Reconnect' }),
+    ).toBeDefined();
+    expect(screen.queryByText('Reconnect required')).toBeNull();
+    expect(
+      screen.getByRole('button', { name: 'Muse Code subscription routing' }),
+    ).toBeDefined();
+    expect(screen.queryByRole('button', { name: /reset limits/i })).toBeNull();
+  });
+
+  test('separates an inactive Muse plan from exhaustion and a rejected credential', () => {
+    const muse = {
+      ...upstream,
+      kind: 'muse_oauth' as const,
+      warmup_enabled: false,
+    };
+    const showQuota = (
+      utilization: number | null,
+      disabled_reason: string | null,
+    ) => {
+      mockOAuthCredential(muse, 'none');
+      vi.mocked(queries.useSubscriptionQuotaLatest).mockReturnValue(
+        queryResult({
+          now_unix_secs: NOW_UNIX_SECS,
+          max_staleness_secs: 300,
+          upstreams: [
+            {
+              upstream_id: muse.id,
+              upstream_name: muse.name,
+              windows: (['muse_5h', 'muse_7d'] as const).map((window) => ({
+                ...quotaSnapshot('5h', 0),
+                window,
+                utilization,
+                resets_at_unix_secs: null,
+                disabled_reason,
+              })),
+            },
+          ],
+        }),
+      );
+      renderRoute();
+    };
+
+    showQuota(null, 'subscription_inactive');
+    expect(
+      screen.getByText(/Meta reports no active Muse Code plan/),
+    ).toBeDefined();
+    expect(screen.queryByText('Reconnect required')).toBeNull();
+    cleanup();
+
+    showQuota(1, null);
+    expect(screen.queryByText('Plan inactive')).toBeNull();
+  });
+
   test('shows only reported Grok windows per row and gives the peak its pace color', () => {
     const weekly = {
       ...upstream,

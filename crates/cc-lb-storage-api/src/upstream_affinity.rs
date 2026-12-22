@@ -16,10 +16,15 @@ pub enum UpstreamAffinityKind {
     OpenaiRealtimeCall,
     GeminiCachedContent,
     XaiVideoRequest,
+    MuseFileId,
+    MuseContainerId,
+    MuseVideoId,
+    #[serde(rename = "muse_3d_job_id")]
+    Muse3dJobId,
 }
 
 impl UpstreamAffinityKind {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 12] = [
         Self::AnthropicWebSearchEncryptedContent,
         Self::AnthropicFileId,
         Self::AnthropicContainerId,
@@ -28,6 +33,10 @@ impl UpstreamAffinityKind {
         Self::OpenaiRealtimeCall,
         Self::GeminiCachedContent,
         Self::XaiVideoRequest,
+        Self::MuseFileId,
+        Self::MuseContainerId,
+        Self::MuseVideoId,
+        Self::Muse3dJobId,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -40,6 +49,10 @@ impl UpstreamAffinityKind {
             Self::OpenaiRealtimeCall => "openai_realtime_call",
             Self::GeminiCachedContent => "gemini_cached_content",
             Self::XaiVideoRequest => "xai_video_request",
+            Self::MuseFileId => "muse_file_id",
+            Self::MuseContainerId => "muse_container_id",
+            Self::MuseVideoId => "muse_video_id",
+            Self::Muse3dJobId => "muse_3d_job_id",
         }
     }
 
@@ -100,6 +113,13 @@ pub trait UpstreamAffinityStore: Send + Sync + 'static {
         ttl_secs: u64,
     ) -> StorageResult<()>;
 
+    /// Drops the bindings of resources the provider reports as deleted or
+    /// missing. Unknown keys are success. Stores without durable state may keep
+    /// the default, which leaves the bindings to expire.
+    async fn unbind_upstream_affinities(&self, _keys: &[UpstreamAffinityKey]) -> StorageResult<()> {
+        Ok(())
+    }
+
     async fn purge_expired_upstream_affinities(
         &self,
         now_unix_secs: u64,
@@ -117,6 +137,7 @@ mod tests {
         for kind in UpstreamAffinityKind::ALL {
             let s = kind.as_str();
             assert_eq!(UpstreamAffinityKind::from_storage_str(s), Some(kind));
+            assert_eq!(serde_json::to_value(kind).expect("kind serializes"), s);
         }
         assert_eq!(
             UpstreamAffinityKind::XaiVideoRequest.as_str(),

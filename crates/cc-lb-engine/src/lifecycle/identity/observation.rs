@@ -27,7 +27,9 @@ fn api_session(
         | OpenaiResponsesCompact
         | OpenaiResponsesInputTokens
         | XaiResponses
-        | XaiResponsesCompact => body
+        | XaiResponsesCompact
+        | MuseResponses
+        | MuseResponsesInputTokens => body
             .and_then(crate::responses_wire::conversation_id)
             .and_then(id)
             .or_else(|| {

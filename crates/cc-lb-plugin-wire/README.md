@@ -11,8 +11,8 @@ the common PDK path.
 
 ## What This Crate Provides
 
-- Hook wire types under `cc_lb_plugin_wire::v2` (shape, response, streaming, frame, Gemini envelope, and filter response types), `v3` (`FilterRequest` with native cache pricing context, plus `ShapeRequest`, `ShapeResponse`, and `ResponseTransformDirective` supporting `Passthrough` and response-transform `Bypass`; when OpenAI OAuth Chat `n > 1` fan-out merges multiple successful attempts into one `ChatCompletions` response (buffered JSON or streamed SSE), `Bypass` applies only when every merged attempt returns `Bypass`, while single-attempt errors retain that failing attempt's directive), and `v4` (`FilterRequest` adding `NativeCachePricingProvider::Xai`).
-- `WireVersion::V2`, `V3`, and `V4`.
+- Hook wire types under `cc_lb_plugin_wire::v2` (shape, response, streaming, frame, Gemini envelope, and filter response types), `v3` (`FilterRequest` with native cache pricing context, plus `ShapeRequest`, `ShapeResponse`, and `ResponseTransformDirective` supporting `Passthrough` and response-transform `Bypass`; when OpenAI OAuth Chat `n > 1` fan-out merges multiple successful attempts into one `ChatCompletions` response (buffered JSON or streamed SSE), `Bypass` applies only when every merged attempt returns `Bypass`, while single-attempt errors retain that failing attempt's directive), `v4` (`FilterRequest` adding `NativeCachePricingProvider::Xai`), and `v5` (`FilterRequest` adding `NativeCachePricingProvider::Muse`).
+- `WireVersion::V2`, `V3`, `V4`, and `V5`.
 - `HookKind` for request, response, streaming, realtime frame, and Gemini envelope hooks.
 - `WireSchema`, the layout fingerprint of every hook wire type.
 - `PluginMetadata` and `HookMetadata` behind the `std` feature.
@@ -25,26 +25,26 @@ hook; `schema::host_supported_versions` defines the host admission matrix:
 
 | Hook | Host-supported wire versions |
 | --- | --- |
-| `filter` | `v3`, `v4` |
+| `filter` | `v3`, `v4`, `v5` |
 | `shape` | `v2`, `v3` |
 | `transform_response` | `v2` |
 | `transform_sse_event` | `v2` |
 | `transform_realtime_frame` | `v2` |
 | `shape_envelope_gemini` | `v2` |
 
-All hooks require provider-qualified metadata in `cc_lb.plugin.v2` (`filter` uses `wire = 3` or `wire = 4`; `shape` uses `wire = 2` or `wire = 3`; buffered-response, SSE, Realtime/Live frame, and `shape_envelope_gemini` hooks use `wire = 2`). `shape_envelope_gemini` is Gemini-only and requires a declared Gemini `shape` hook.
+All hooks require provider-qualified metadata in `cc_lb.plugin.v2` (`filter` uses `wire = 3`, `wire = 4`, or `wire = 5`; `shape` uses `wire = 2` or `wire = 3`; buffered-response, SSE, Realtime/Live frame, and `shape_envelope_gemini` hooks use `wire = 2`). `shape_envelope_gemini` is Gemini-only and requires a declared Gemini `shape` hook.
 
 `HookKind` names the supported plugin hooks, which map via `ProviderFamily` to provider-qualified exports:
 
-- `Filter` -> `cc_lb_filter_{anthropic,openai,gemini,xai}`
-- `Shape` -> `cc_lb_shape_{anthropic,openai,gemini,xai}`
-- `TransformResponse` -> `cc_lb_transform_response_{anthropic,openai,gemini,xai}`
-- `TransformSseEvent` -> `cc_lb_transform_sse_event_{anthropic,openai,gemini,xai}`
-- `TransformRealtimeFrame` -> `cc_lb_transform_realtime_frame_{anthropic,openai,gemini,xai}`
+- `Filter` -> `cc_lb_filter_{anthropic,openai,gemini,xai,muse}`
+- `Shape` -> `cc_lb_shape_{anthropic,openai,gemini,xai,muse}`
+- `TransformResponse` -> `cc_lb_transform_response_{anthropic,openai,gemini,xai,muse}`
+- `TransformSseEvent` -> `cc_lb_transform_sse_event_{anthropic,openai,gemini,xai,muse}`
+- `TransformRealtimeFrame` -> `cc_lb_transform_realtime_frame_{anthropic,openai,gemini,xai,muse}`
 - `ShapeEnvelopeGemini` -> `cc_lb_shape_envelope_gemini`
 
 `ProviderFamily` names the supported provider selectors:
-`anthropic`, `openai`, `gemini`, and `xai`. `HookKind::qualified_export_name` maps a
+`anthropic`, `openai`, `gemini`, `xai`, and `muse`. `HookKind::qualified_export_name` maps a
 hook and provider to exports such as `cc_lb_shape_openai`.
 `HookKind::parse_entrypoint` parses qualified metadata keys such as
 `shape_openai` and the Gemini-only `shape_envelope_gemini`; unqualified keys
@@ -52,6 +52,11 @@ such as `filter` or `shape` are rejected.
 
 For xAI, V2 uses `Upstream::OpenaiDirect` for the compatible HTTP shape;
 `UpstreamIdentity::provider` is `xai`. Wire versions and fingerprints are unchanged.
+
+For Muse, V2 and V3 shape requests also use `Upstream::OpenaiDirect`, and
+`UpstreamIdentity::provider` is `muse`. Filter V3 and V4 report Muse native
+pricing as `NativeCachePricingProvider::Unknown`; V5 reports it as `Muse`.
+Earlier wire versions and fingerprints are unchanged.
 
 `WireSchema` exposes a canonical descriptor and BLAKE3 fingerprint for a hook
 wire type. This crate's build script generates the impl for every wire type

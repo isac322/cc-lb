@@ -69,6 +69,11 @@ where
                 SubscriptionQuotaWindow::GeminiFiveHour,
                 SubscriptionQuotaSource::Api,
             ),
+            (
+                UpstreamKind::MuseOauth,
+                SubscriptionQuotaWindow::MuseFiveHour,
+                SubscriptionQuotaSource::Api,
+            ),
         ] {
             let result = oauth_import_case(storage.as_ref(), kind, window, source).await;
             if let Err(error) = result {

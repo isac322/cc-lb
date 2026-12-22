@@ -121,6 +121,24 @@ pub enum RequestKind {
     XaiTts,
     XaiModels,
     XaiImageModels,
+    MuseMessages,
+    MuseCountTokens,
+    MuseResponses,
+    MuseResponsesInputTokens,
+    MuseStoredResponse,
+    MuseChatCompletions,
+    MuseImages,
+    MuseVideos,
+    MuseVideoResource,
+    MuseFiles,
+    MuseContainers,
+    MuseModels,
+    MuseStatus,
+    MuseTranscribe,
+    MuseClientModels,
+    MuseClientTools,
+    Muse3dGeneration,
+    Muse3dJob,
 }
 
 impl RequestKind {
@@ -162,7 +180,14 @@ impl RequestKind {
             return false;
         }
         match kind {
-            K::AnthropicApiKey | K::GeminiApiKey | K::XaiApiKey | K::XaiOauth => true,
+            K::AnthropicApiKey
+            | K::GeminiApiKey
+            | K::XaiApiKey
+            | K::XaiOauth
+            | K::MuseApiKey
+            // The client restriction depends on headers and is applied to the
+            // candidate list, not here.
+            | K::MuseOauth => true,
             K::OpenaiApiKey => self != Self::OpenaiCodexAuxiliary,
             K::AnthropicOauth => matches!(self, Self::AnthropicMessages | Self::AnthropicModels),
             K::OpenaiOauth => matches!(
@@ -227,6 +252,24 @@ impl RequestKind {
             Self::XaiTts => ProviderCapability::XaiTts,
             Self::XaiModels => ProviderCapability::XaiModels,
             Self::XaiImageModels => ProviderCapability::XaiImageModels,
+            Self::MuseMessages => ProviderCapability::MuseMessages,
+            Self::MuseCountTokens => ProviderCapability::MuseCountTokens,
+            Self::MuseResponses => ProviderCapability::MuseResponses,
+            Self::MuseResponsesInputTokens => ProviderCapability::MuseResponsesInputTokens,
+            Self::MuseStoredResponse => ProviderCapability::MuseStoredResponse,
+            Self::MuseChatCompletions => ProviderCapability::MuseChatCompletions,
+            Self::MuseImages => ProviderCapability::MuseImages,
+            Self::MuseVideos => ProviderCapability::MuseVideos,
+            Self::MuseVideoResource => ProviderCapability::MuseVideoResource,
+            Self::MuseFiles => ProviderCapability::MuseFiles,
+            Self::MuseContainers => ProviderCapability::MuseContainers,
+            Self::MuseModels => ProviderCapability::MuseModels,
+            Self::MuseStatus => ProviderCapability::MuseStatus,
+            Self::MuseTranscribe => ProviderCapability::MuseTranscribe,
+            Self::MuseClientModels => ProviderCapability::MuseClientModels,
+            Self::MuseClientTools => ProviderCapability::MuseClientTools,
+            Self::Muse3dGeneration => ProviderCapability::Muse3dGeneration,
+            Self::Muse3dJob => ProviderCapability::Muse3dJob,
         }
     }
 
@@ -277,6 +320,24 @@ impl From<ProviderCapability> for RequestKind {
             ProviderCapability::XaiTts => Self::XaiTts,
             ProviderCapability::XaiModels => Self::XaiModels,
             ProviderCapability::XaiImageModels => Self::XaiImageModels,
+            ProviderCapability::MuseMessages => Self::MuseMessages,
+            ProviderCapability::MuseCountTokens => Self::MuseCountTokens,
+            ProviderCapability::MuseResponses => Self::MuseResponses,
+            ProviderCapability::MuseResponsesInputTokens => Self::MuseResponsesInputTokens,
+            ProviderCapability::MuseStoredResponse => Self::MuseStoredResponse,
+            ProviderCapability::MuseChatCompletions => Self::MuseChatCompletions,
+            ProviderCapability::MuseImages => Self::MuseImages,
+            ProviderCapability::MuseVideos => Self::MuseVideos,
+            ProviderCapability::MuseVideoResource => Self::MuseVideoResource,
+            ProviderCapability::MuseFiles => Self::MuseFiles,
+            ProviderCapability::MuseContainers => Self::MuseContainers,
+            ProviderCapability::MuseModels => Self::MuseModels,
+            ProviderCapability::MuseStatus => Self::MuseStatus,
+            ProviderCapability::MuseTranscribe => Self::MuseTranscribe,
+            ProviderCapability::MuseClientModels => Self::MuseClientModels,
+            ProviderCapability::MuseClientTools => Self::MuseClientTools,
+            ProviderCapability::Muse3dGeneration => Self::Muse3dGeneration,
+            ProviderCapability::Muse3dJob => Self::Muse3dJob,
         }
     }
 }
@@ -865,6 +926,12 @@ pub trait LimitCostEstimator: Send + Sync {
         let _ = (model, image_count, quality, resolution, size);
         None
     }
+
+    /// Prices the largest quantity a Muse media request can be billed for.
+    fn estimate_muse_media(&self, model: &str, usage: &cc_lb_lifecycle::MediaUsage) -> Option<i64> {
+        let _ = (model, usage);
+        None
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -943,6 +1010,8 @@ pub(super) struct ResponseAffinityContext {
     pub(super) session_hint_keys: Vec<String>,
     pub(super) counts_for_health_recovery: bool,
     pub(super) codex_catalog_eligible_oauth_ids: Vec<Uuid>,
+    /// Parse facts of a poll that may settle an earlier Muse job.
+    pub(super) settlement_parse: Option<cc_lb_lifecycle::ParseInfo>,
 }
 
 pub(super) async fn bind_upstream_affinity_keys(
@@ -962,6 +1031,9 @@ pub(super) async fn bind_upstream_affinity_keys(
     // Anthropic containers and stored Responses objects can outlive the
     // fallback affinity TTL. Fallback-only keys (including reasoning) cannot.
     const PROVIDER_STATE_RETENTION_SECS: u64 = 30 * 86_400;
+    /// 9999-12-31T23:59:59Z. A missing expiry means the fallback TTL, so
+    /// resources that last until deletion carry this one instead.
+    const NO_EXPIRY_UNIX_SECS: u64 = 253_402_300_799;
     let durable_expiry =
         now_unix_secs.saturating_add(context.ttl_secs.max(PROVIDER_STATE_RETENTION_SECS));
     let mut seen = HashSet::with_capacity(keys.len());
@@ -983,6 +1055,19 @@ pub(super) async fn bind_upstream_affinity_keys(
                         Some(durable_expiry)
                     }
                     UpstreamAffinityKind::GeminiCachedContent => cached_content_expiry,
+                    // Meta keeps a video for 30 days after it finishes; the
+                    // extra day covers the render.
+                    UpstreamAffinityKind::MuseVideoId => {
+                        Some(now_unix_secs.saturating_add(31 * 86_400))
+                    }
+                    // A container cannot outlive 12 hours, however often it is used.
+                    UpstreamAffinityKind::MuseContainerId => {
+                        Some(now_unix_secs.saturating_add(12 * 3_600))
+                    }
+                    UpstreamAffinityKind::MuseFileId => {
+                        Some(cached_content_expiry.unwrap_or(NO_EXPIRY_UNIX_SECS))
+                    }
+                    UpstreamAffinityKind::Muse3dJobId => Some(NO_EXPIRY_UNIX_SECS),
                     _ => None,
                 },
             });
@@ -1079,6 +1164,9 @@ pub(super) fn raw_passthrough_request(
         Upstream::XaiDirect { base_url } => base_url
             .clone()
             .unwrap_or_else(|| default_base_url(StorageUpstreamKind::XaiApiKey)),
+        Upstream::MuseDirect { base_url } => base_url
+            .clone()
+            .unwrap_or_else(|| default_base_url(StorageUpstreamKind::MuseApiKey)),
     });
     let shape_context = ctx.dialect_shape_context();
     shape_request(
@@ -1231,6 +1319,8 @@ pub(super) fn usage_counts_to_pricing_slice(u: &UsageCounts) -> cc_lb_lifecycle:
         num_sources_used: u.num_sources_used,
         server_side_tool_usage: u.server_side_tool_usage.clone(),
         prefer_provider_cost_when_zero_token: u.prefer_provider_cost_when_zero_token,
+        media_usage: u.media_usage.clone(),
+        input_history_unreported: u.input_history_unreported,
     }
 }
 
@@ -1309,6 +1399,7 @@ pub(super) fn aggregate_fanout_usage_counts(calls: &[UsageCounts]) -> Option<Usa
                     .or_insert(*count);
             }
         }
+        combined.input_history_unreported |= call.input_history_unreported;
         combined.prefer_provider_cost_when_zero_token |= call.prefer_provider_cost_when_zero_token;
         combined.cache_creation_evidence = merge_fanout_evidence(
             combined.cache_creation_evidence,
@@ -1388,6 +1479,7 @@ pub fn is_multipart_operation(path: &str) -> bool {
             | "/v1/audio/translations"
             | "/v1/images/edits"
             | "/v1/images/variations"
+            | "/v1/asr/transcribe"
     )
 }
 
@@ -1498,8 +1590,9 @@ pub(super) fn unsupported_operation_response(
             "operation is not supported by the consistency-safe proxy boundary",
         );
     };
-    crate::error_format::provider_scope_error_response(
+    crate::error_format::provider_route_error_response(
         provider,
+        path,
         StatusCode::NOT_FOUND,
         "operation_not_supported",
         &format!("{method} {path} is not supported by cc-lb yet"),
@@ -1524,8 +1617,11 @@ pub(super) fn header_snapshot_from(
 ) -> HeaderSnapshot {
     let mut anthropic_headers = std::collections::BTreeMap::new();
     let mut provider_headers = std::collections::BTreeMap::new();
-    let is_xai = upstream_kind.provider() == cc_lb_domain::Provider::Xai;
-    let uses_standard_headers = is_xai
+    let is_xai_or_muse = matches!(
+        upstream_kind.provider(),
+        cc_lb_domain::Provider::Xai | cc_lb_domain::Provider::Muse
+    );
+    let uses_standard_headers = is_xai_or_muse
         || matches!(
             upstream_kind,
             StorageUpstreamKind::OpenaiApiKey | StorageUpstreamKind::OpenaiOauth
@@ -1539,7 +1635,7 @@ pub(super) fn header_snapshot_from(
     );
     for (name, value) in headers.iter() {
         let name_lc = name.as_str();
-        let is_codex = !is_xai && name_lc.starts_with("x-codex-");
+        let is_codex = !is_xai_or_muse && name_lc.starts_with("x-codex-");
         if is_codex {
             let next = value.to_str().ok();
             match provider_headers.entry(name_lc.to_owned()) {
@@ -1848,6 +1944,8 @@ pub(crate) fn to_usage_snapshot(u: &UsageCounts) -> cc_lb_lifecycle::UsageSnapsh
         num_sources_used: u.num_sources_used,
         server_side_tool_usage: u.server_side_tool_usage.clone(),
         prefer_provider_cost_when_zero_token: u.prefer_provider_cost_when_zero_token,
+        media_usage: u.media_usage.clone(),
+        input_history_unreported: u.input_history_unreported,
     }
 }
 

@@ -38,7 +38,7 @@ If an exchange audit records ambiguity, use the candidate IDs to find the overla
 
 When an issuer configures `proxy_header` and traffic passes through the trusted IAP/WARP edge:
 
-- **Clients need no `cc-lb-auth` binary**: Set explicit provider base URLs (`/anthropic`, `/openai/backend-api/codex`, `/gemini`, `/xai/v1`) and a non-managed placeholder API key such as `"warp"`.
+- **Clients need no `cc-lb-auth` binary**: Set explicit provider base URLs (`/anthropic`, `/openai/backend-api/codex`, `/gemini`, `/xai/v1`, `/muse/v1`) and a non-managed placeholder API key such as `"warp"`.
 - **Upstream protection**: `cc-lb` automatically strips configured `proxy_header` values before forwarding requests upstream.
 
 ## Client setup (`cc-lb-auth`)

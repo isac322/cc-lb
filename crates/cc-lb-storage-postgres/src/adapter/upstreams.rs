@@ -881,8 +881,8 @@ async fn update_split(
         .execute(&mut *tx)
         .await
         .map_err(map_sqlx_error)?;
-        // An explicit bundle import may change the account, so OpenAI and
-        // Gemini current readings no longer describe this credential.
+        // An explicit bundle import may change the account, so OpenAI, Gemini
+        // and Muse current readings no longer describe this credential.
         reset_current_oauth_quota_in_tx(&mut tx, id).await?;
         changed = true;
     }
@@ -1943,6 +1943,8 @@ fn parse_kind(value: String) -> StorageResult<UpstreamKind> {
         "vertex_credential" => Ok(UpstreamKind::VertexCredential),
         "xai_api_key" => Ok(UpstreamKind::XaiApiKey),
         "xai_oauth" => Ok(UpstreamKind::XaiOauth),
+        "muse_api_key" => Ok(UpstreamKind::MuseApiKey),
+        "muse_oauth" => Ok(UpstreamKind::MuseOauth),
         other => Err(StorageError::Corrupted {
             message: format!("invalid upstream kind {other}"),
         }),

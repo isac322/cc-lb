@@ -464,6 +464,27 @@ describe('UpstreamUsageTable', () => {
     expect(row.textContent).toContain(label);
     expect(row.textContent).not.toContain('No subscription quota');
   });
+  it('shows both Muse Code windows with compact labels', () => {
+    const providerData = data([
+      ['muse', 'muse_oauth', true, 'active', null, null],
+    ]);
+    providerData.rows[0]!.windows = [
+      snap('muse_5h', 0.14),
+      snap('muse_7d', 0.32),
+    ];
+    render(<UpstreamUsageTable data={providerData} />);
+    const row = screen.getByTestId('upstream-usage-row');
+    const cells = [...row.querySelectorAll('[data-window]')];
+    expect(cells.map((cell) => cell.getAttribute('data-window'))).toEqual([
+      'muse_5h',
+      'muse_7d',
+    ]);
+    expect(cells[0]?.textContent).toContain('14%used');
+    expect(cells[0]?.textContent).toContain('5h');
+    expect(cells[1]?.textContent).toContain('32%used');
+    expect(cells[1]?.textContent).toContain('7d');
+  });
+
   it('omits an OpenAI window with no reported utilization', () => {
     const providerData = data([
       ['pro', 'openai_oauth', true, 'active', 0.0, 0.18],

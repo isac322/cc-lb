@@ -42,8 +42,14 @@ fn shape_module_with_modes(hooks: &[&str], metadata_version: u8, noop_hooks: &[&
         headers: Box::new([]),
         body: Box::from(&b"qualified"[..]),
     };
-    let response_only = matches!(hooks, ["transform_response_openai"]);
-    let sse_only = matches!(hooks, ["transform_sse_event_gemini"]);
+    let response_only = matches!(
+        hooks,
+        ["transform_response_openai"] | ["transform_response_muse"]
+    );
+    let sse_only = matches!(
+        hooks,
+        ["transform_sse_event_gemini"] | ["transform_sse_event_muse"]
+    );
     let frame_only = hooks
         .iter()
         .all(|hook| hook.starts_with("transform_realtime_frame_"));
@@ -176,6 +182,70 @@ fn anthropic_shape_is_anthropic_only() {
     assert!(dispatch.for_provider(ProviderFamily::Openai).is_none());
     assert!(dispatch.for_provider(ProviderFamily::Gemini).is_none());
     assert!(dispatch.for_provider(ProviderFamily::Xai).is_none());
+    assert!(dispatch.for_provider(ProviderFamily::Muse).is_none());
+}
+
+#[test]
+fn muse_exports_are_admitted_and_isolated_for_every_provider_qualified_hook() {
+    for hook in [
+        "shape_muse",
+        "transform_response_muse",
+        "transform_sse_event_muse",
+        "transform_realtime_frame_muse",
+    ] {
+        let dispatch = dispatch(&shape_module(&[hook], 2));
+        for other in [
+            ProviderFamily::Anthropic,
+            ProviderFamily::Openai,
+            ProviderFamily::Gemini,
+            ProviderFamily::Xai,
+        ] {
+            assert!(dispatch.for_provider(other).is_none(), "{hook} {other:?}");
+        }
+        let muse = dispatch
+            .for_provider(ProviderFamily::Muse)
+            .unwrap_or_else(|| panic!("{hook} must be selected"));
+        assert_eq!(muse.shape_wire_version().is_some(), hook == "shape_muse");
+        assert_eq!(
+            muse.has_response_transform(),
+            hook == "transform_response_muse"
+        );
+        assert_eq!(
+            muse.has_sse_event_transform(),
+            hook == "transform_sse_event_muse"
+        );
+        assert_eq!(
+            muse.has_realtime_frame_transform(),
+            hook == "transform_realtime_frame_muse"
+        );
+        match hook {
+            "shape_muse" => {
+                let output = muse
+                    .call_shape_scoped(&[], <[u8]>::to_vec)
+                    .expect("qualified Muse shape called");
+                let response = rkyv::from_bytes::<ShapeResponse, RkyvError>(&output)
+                    .expect("decode Muse shape response");
+                assert_eq!(response.body.as_ref(), b"qualified");
+            }
+            "transform_response_muse" => {
+                muse.call_transform_response(&[])
+                    .expect("qualified Muse response export called");
+            }
+            "transform_sse_event_muse" => {
+                muse.call_transform_sse_event(&[])
+                    .expect("qualified Muse SSE export called");
+            }
+            "transform_realtime_frame_muse" => assert!(matches!(
+                decode_frame_result(
+                    muse.call_transform_realtime_frame(&[])
+                        .expect("qualified Muse frame export called")
+                        .as_slice()
+                ),
+                TransformRealtimeFrameResult::Unchanged
+            )),
+            other => unreachable!("unlisted hook {other}"),
+        }
+    }
 }
 
 #[test]

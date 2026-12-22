@@ -9,6 +9,7 @@ use crate::{
     RequestEventProjections, RequestEventStreamFilters, RuntimeChangeNotifier, StorageError,
     StorageResult, StoredApiKeyRecord, UsageRollup, UsageRollupResolution, UsageRollupRun,
     anthropic_compatibility_kv::AnthropicCompatibilityKvStore,
+    async_job_settlement::AsyncJobSettlementStore,
     cache_keepalive_sessions::{CacheKeepaliveSessionReadStore, CacheKeepaliveSessionStore},
     oauth_pkce::OAuthPkceStore,
     organization_metadata::OrganizationMetadataStore,
@@ -572,6 +573,7 @@ pub trait Storage:
     + crate::upstream::WifRecheckStore
     + crate::upstream_api_key::UpstreamApiKeyStore
     + UpstreamAffinityStore
+    + AsyncJobSettlementStore
     + UpstreamHealthStateStore
     + RequestEventStore
     + CacheKeepaliveProjectionStore
@@ -611,6 +613,7 @@ impl<T> Storage for T where
         + crate::upstream::WifRecheckStore
         + crate::upstream_api_key::UpstreamApiKeyStore
         + UpstreamAffinityStore
+        + AsyncJobSettlementStore
         + UpstreamHealthStateStore
         + RequestEventStore
         + CacheKeepaliveProjectionStore

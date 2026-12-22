@@ -80,6 +80,7 @@ pub async fn handle_recent_events(
         };
     params.provider_upstream_ids = scope.upstream_ids;
     params.provider_unrouted_event_kinds = scope.unrouted_event_kinds;
+    params.ingress_providers = scope.ingress_providers;
     match build_recent_events_payload(storage.as_ref(), &params).await {
         Ok(payload) => Json(payload).into_response(),
         Err(EventsError::Storage(error)) => {
@@ -121,6 +122,7 @@ pub async fn handle_events_histogram(
         };
     params.filters.provider_upstream_ids = scope.upstream_ids;
     params.filters.provider_unrouted_event_kinds = scope.unrouted_event_kinds;
+    params.filters.ingress_providers = scope.ingress_providers;
     match build_histogram_payload(storage.as_ref(), &params).await {
         Ok(payload) => Json(payload).into_response(),
         Err(EventsError::Storage(error)) => {
@@ -158,6 +160,7 @@ pub async fn handle_events_delta(
         };
     query.filters.provider_upstream_ids = scope.upstream_ids;
     query.filters.provider_unrouted_event_kinds = scope.unrouted_event_kinds;
+    query.filters.ingress_providers = scope.ingress_providers;
     match build_delta_events_payload(storage.as_ref(), &query).await {
         Ok(payload) => Json(payload).into_response(),
         Err(EventsError::Storage(error)) => {
@@ -199,6 +202,7 @@ pub async fn handle_events_stream(
         };
     filters.provider_upstream_ids = scope.upstream_ids;
     filters.provider_unrouted_event_kinds = scope.unrouted_event_kinds;
+    filters.ingress_providers = scope.ingress_providers;
 
     record_sse_reconnect();
 
@@ -760,6 +764,41 @@ mod tests {
                 expected,
                 "{query}"
             );
+        }
+    }
+
+    #[test]
+    fn provider_scoped_tail_follows_the_recorded_ingress_provider() {
+        use cc_lb_storage_api::Provider;
+
+        let anthropic = StreamFilters {
+            provider_upstream_ids: Some(Vec::new()),
+            provider_unrouted_event_kinds: Some(vec![RequestEventKind::Messages]),
+            ingress_providers: vec![Provider::Anthropic],
+            ..Default::default()
+        };
+        let muse = StreamFilters {
+            provider_upstream_ids: Some(Vec::new()),
+            provider_unrouted_event_kinds: Some(Vec::new()),
+            ingress_providers: vec![Provider::Muse],
+            ..Default::default()
+        };
+        for (ingress_provider, on_anthropic, on_muse) in [
+            (Some(Provider::Anthropic), true, false),
+            (Some(Provider::Muse), false, true),
+            (None, true, false),
+        ] {
+            let update = RequestEventUpdate::final_(
+                RequestEvent {
+                    event_kind: Some(RequestEventKind::Messages),
+                    ingress_provider,
+                    status: 403,
+                    ..Default::default()
+                },
+                1,
+            );
+            assert_eq!(apply_filters_to_update(&update, &anthropic), on_anthropic);
+            assert_eq!(apply_filters_to_update(&update, &muse), on_muse);
         }
     }
 

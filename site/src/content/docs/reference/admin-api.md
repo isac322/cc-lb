@@ -54,6 +54,12 @@ the `cache_keepalive` object or `null` to
 
 Create an `xai_api_key` upstream, then install the key through the API-key writer. The default endpoint is `https://api.x.ai/`. Create `xai_oauth` through the Grok device sign-in flow below or [import a token bundle](/docs/reference/source/runtime-management/#cliapi-oauth-bundle-import). OAuth defaults to `https://cli-chat-proxy.grok.com/` and accepts a per-upstream `base_url` override. Filter upstreams by `providers=xai`. Neither kind supports warm-up. See the [xAI endpoint reference](/docs/reference/source/runtime-management/#xai-endpoint-reference) for host and credential behavior.
 
+### Muse upstream kinds
+
+Create a `muse_api_key` upstream, then install a pay-as-you-go Meta Model API key through the API-key writer. It can serve any client. Create `muse_oauth` through the Muse device sign-in flow below or [import a credential](/docs/reference/source/runtime-management/#cliapi-oauth-bundle-import). It serves only Muse Code.
+
+Both kinds default to `https://api.meta.ai/`. Filter upstreams by `providers=muse`. Neither supports warm-up, limit resets, or workload identity federation. See the [Muse endpoint reference](/docs/reference/source/runtime-management/#muse-endpoint-reference).
+
 ### Upstream Vertex fields
 
 Use these fields on `POST /admin/v1/upstreams` to create a Vertex upstream:
@@ -99,15 +105,20 @@ Every mutating request should use the current ETag or revision when the endpoint
 
 ## OAuth flow
 
-For non-interactive OpenAI, Gemini, or xAI OAuth setup, create the upstream
+For non-interactive OpenAI, Gemini, xAI, or Muse OAuth setup, create the upstream
 without credentials and install the bundle via
 `PUT /admin/v1/upstreams/{id}/oauth-credential` with `If-Match`. The request
 body contains `oauth_tokens` and, for Gemini, can also include `project_id`.
 See the [import reference](/docs/reference/source/runtime-management/#cliapi-oauth-bundle-import).
 
-OAuth draft start accepts `provider` values `anthropic`, `openai`, `gemini`, or `xai`. Omitting `provider` keeps Anthropic compatibility. OpenAI defaults to `device_code`; OpenAI and Gemini also support `browser`. Paste-code providers return `flow: "paste_code"` and an `authorize_url`. OpenAI browser start returns `flow: "paste_code"`, `provider: "openai"`, `authorize_url`, and `state_token`; Gemini browser start returns `flow: "browser"`, `provider: "gemini"`, `authorize_url`, and `state_token`.
+OAuth draft start accepts `provider` values `anthropic`, `openai`, `gemini`, `xai`, or `muse`. Omitting `provider` keeps Anthropic compatibility. OpenAI defaults to `device_code`; OpenAI and Gemini also support `browser`. Paste-code providers return `flow: "paste_code"` and an `authorize_url`. OpenAI browser start returns `flow: "paste_code"`, `provider: "openai"`, `authorize_url`, and `state_token`; Gemini browser start returns `flow: "browser"`, `provider: "gemini"`, `authorize_url`, and `state_token`.
 
 For xAI, `POST /admin/v1/oauth/draft/start` accepts `{"provider":"xai","flow":"device_code"}`. xAI supports device code only; it does not support browser callbacks. The response includes `flow: "device_code"`, `state_token`, `verification_url`, `user_code`, `poll_interval_secs`, and `expires_at_unix_secs`. Open the verification URL, enter the user code if prompted, and poll the draft completion endpoint with `state_token` until authorized.
+
+Muse uses the same device-code steps with `{"provider":"muse","flow":"device_code"}` and has no browser callback. After approval, cc-lb exchanges the OAuth token for a Muse Code key and stores both encrypted. Meta reports no expiry, so the status shows none. Reconnect with the same Meta account email; a different account returns `409 account_mismatch`.
+
+> [!IMPORTANT]
+> A Muse Code subscription is [for use with Muse Code only](https://dev.meta.ai/docs/muse-code/subscriptions#about). cc-lb forwards Muse Code's identity headers and never creates them. Other clients need a pay-as-you-go key in a `muse_api_key` upstream.
 
 Complete accepts `{ "state_token", "code" }` for paste flows. For OpenAI browser flow, `code` may be the full `http://localhost:1455/auth/callback?...` address copied from the browser or a bare authorization code. For Gemini browser flow, `code` may be the full `http://localhost:51121/oauth-callback?...` address or a bare authorization code. A callback URL with a different `state` returns `400 { "error": "state_mismatch" }`. OpenAI device completion may return `202` with `{ "status": "pending", "poll_interval_secs" }` until the account is authorized, then returns the credential metadata used by `from-oauth-draft`.
 

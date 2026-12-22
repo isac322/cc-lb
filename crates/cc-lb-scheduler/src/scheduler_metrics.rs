@@ -165,6 +165,7 @@ pub fn touch_scheduler_metric_handles() {
     ::metrics::counter!(PROMPT_CACHE_PURGE_ROWS_REMOVED_TOTAL).increment(0);
     ::metrics::counter!(METADATA_REFRESH_STATUS_TOTAL, "status" => "unknown").increment(0);
     ::metrics::counter!(PRUNE_ROWS_REMOVED_TOTAL, "table" => "upstream_api_usage").increment(0);
+    ::metrics::counter!(PRUNE_ROWS_REMOVED_TOTAL, "table" => "async_job_settlements").increment(0);
     for outcome in API_KEY_USAGE_POLL_OUTCOMES {
         for provider in API_KEY_USAGE_POLL_PROVIDERS {
             for kind in API_KEY_USAGE_POLL_KINDS {

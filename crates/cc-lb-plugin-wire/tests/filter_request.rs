@@ -1,4 +1,4 @@
-use cc_lb_plugin_wire::{WireSchema, v2, v3, v4};
+use cc_lb_plugin_wire::{WireSchema, v2, v3, v4, v5};
 use rkyv::rancor::Error;
 
 const V3_FILTER_DESCRIPTOR: &str = "FilterRequest{body:Box<[u8]>,cache_pricing:CachePricingSummary,candidates:Box<[UpstreamCandidate]>,canonical_model_id:Box<str>,headers:Box<[Header]>,method:Box<str>,native_pricing:NativeCachePricing,path:Box<str>,principal:Principal,query:Option<Box<str>>,request_id:Box<str>,service_tier:Option<Box<str>>,thread_id:Option<Box<str>}";
@@ -319,6 +319,173 @@ fn v4_filter_round_trips_xai_native_pricing_context() {
         owned.native_pricing.rates[1].micros_per_million,
         Some(500_000)
     );
+}
+
+#[test]
+fn published_wire_fingerprints_are_pinned() {
+    let pins: [(&str, [u8; 32], [u8; 32]); 11] = [
+        (
+            "v2::ShapeRequest",
+            <v2::ShapeRequest as WireSchema>::FINGERPRINT,
+            [
+                225, 241, 216, 235, 169, 190, 156, 114, 137, 40, 88, 241, 181, 4, 159, 122, 171,
+                159, 175, 45, 138, 61, 90, 174, 86, 81, 186, 112, 95, 81, 191, 9,
+            ],
+        ),
+        (
+            "v2::TransformResponseRequest",
+            <v2::TransformResponseRequest as WireSchema>::FINGERPRINT,
+            [
+                35, 16, 166, 200, 197, 165, 235, 130, 26, 131, 13, 248, 233, 171, 134, 247, 210,
+                54, 8, 70, 208, 72, 201, 105, 172, 98, 134, 2, 255, 246, 221, 90,
+            ],
+        ),
+        (
+            "v2::TransformSseEventRequest",
+            <v2::TransformSseEventRequest as WireSchema>::FINGERPRINT,
+            [
+                96, 25, 53, 87, 191, 144, 163, 176, 36, 247, 224, 115, 186, 69, 216, 159, 138, 99,
+                207, 10, 187, 39, 148, 73, 198, 7, 67, 37, 38, 130, 198, 131,
+            ],
+        ),
+        (
+            "v2::TransformRealtimeFrameRequest",
+            <v2::TransformRealtimeFrameRequest as WireSchema>::FINGERPRINT,
+            [
+                229, 253, 174, 215, 187, 102, 90, 55, 196, 35, 215, 249, 206, 164, 243, 103, 86,
+                47, 46, 131, 98, 65, 191, 37, 26, 189, 20, 117, 224, 45, 127, 5,
+            ],
+        ),
+        (
+            "v2::ShapeEnvelopeGeminiRequest",
+            <v2::ShapeEnvelopeGeminiRequest as WireSchema>::FINGERPRINT,
+            [
+                253, 192, 131, 2, 255, 118, 49, 214, 125, 3, 178, 185, 162, 118, 201, 59, 177, 200,
+                176, 220, 239, 237, 119, 252, 167, 59, 185, 144, 136, 27, 239, 64,
+            ],
+        ),
+        (
+            "v3::FilterRequest",
+            <v3::FilterRequest as WireSchema>::FINGERPRINT,
+            V3_FILTER_FINGERPRINT,
+        ),
+        (
+            "v3::ShapeContract",
+            <v3::ShapeContract as WireSchema>::FINGERPRINT,
+            [
+                89, 142, 128, 70, 116, 153, 187, 10, 29, 62, 92, 233, 127, 136, 196, 96, 239, 189,
+                124, 66, 85, 224, 144, 116, 24, 25, 47, 220, 167, 47, 29, 127,
+            ],
+        ),
+        (
+            "v4::FilterRequest",
+            <v4::FilterRequest as WireSchema>::FINGERPRINT,
+            [
+                181, 200, 162, 31, 88, 76, 19, 250, 85, 49, 10, 51, 112, 86, 252, 209, 54, 145, 4,
+                118, 84, 209, 10, 40, 182, 17, 188, 95, 182, 115, 12, 111,
+            ],
+        ),
+        (
+            "v4::FilterRequestRef",
+            <v4::FilterRequestRef<'_> as WireSchema>::FINGERPRINT,
+            [
+                237, 175, 31, 56, 110, 183, 53, 25, 38, 133, 154, 160, 35, 181, 71, 180, 105, 252,
+                214, 213, 137, 44, 251, 152, 26, 158, 140, 137, 203, 163, 200, 246,
+            ],
+        ),
+        (
+            "v5::FilterRequest",
+            <v5::FilterRequest as WireSchema>::FINGERPRINT,
+            [
+                187, 100, 156, 83, 72, 213, 249, 254, 242, 53, 68, 141, 80, 10, 162, 139, 121, 192,
+                253, 15, 166, 215, 40, 109, 112, 48, 255, 125, 230, 104, 70, 53,
+            ],
+        ),
+        (
+            "v5::FilterRequestRef",
+            <v5::FilterRequestRef<'_> as WireSchema>::FINGERPRINT,
+            [
+                150, 127, 236, 75, 189, 69, 160, 104, 166, 24, 80, 246, 23, 76, 87, 144, 118, 30,
+                80, 204, 208, 51, 149, 78, 47, 123, 240, 77, 152, 93, 103, 77,
+            ],
+        ),
+    ];
+    for (name, actual, expected) in pins {
+        assert_eq!(actual, expected, "{name} fingerprint changed");
+    }
+}
+
+#[test]
+fn v5_is_filter_only_and_inlines_muse_without_touching_v4() {
+    for hook in cc_lb_plugin_wire::HookKind::ALL {
+        assert_eq!(
+            cc_lb_plugin_wire::schema::host_supports(*hook, cc_lb_plugin_wire::WireVersion::V5),
+            *hook == cc_lb_plugin_wire::HookKind::Filter,
+            "{hook}"
+        );
+    }
+    let provider_enum_desc = "NativeCachePricingProvider[Unknown,Anthropic,OpenAi,Gemini,Xai,Muse]";
+    assert!(<v5::NativeCachePricing as WireSchema>::DESCRIPTOR.contains(provider_enum_desc));
+    assert!(<v5::NativeCachePricingRef<'_> as WireSchema>::DESCRIPTOR.contains(provider_enum_desc));
+    assert!(<v5::FilterRequest as WireSchema>::DESCRIPTOR.contains(provider_enum_desc));
+    assert!(<v5::FilterRequestRef<'_> as WireSchema>::DESCRIPTOR.contains(provider_enum_desc));
+    assert!(!<v4::FilterRequest as WireSchema>::DESCRIPTOR.contains("Muse"));
+}
+
+#[test]
+fn v5_filter_borrowed_request_uses_owned_archived_layout() {
+    let rate_refs = [v5::NativeCachePricingRateRef {
+        component: v5::NativeCachePricingComponent::CachedInputRead,
+        lifetime: None,
+        status: v5::NativeCachePricingStatus::Known,
+        micros_per_million: Some(500_000),
+    }];
+    let request = v5::FilterRequestRef {
+        request_id: "v5-filter-request",
+        thread_id: None,
+        service_tier: Some(v5::OptionalStrRef { value: "default" }),
+        canonical_model_id: "muse-spark-1.3",
+        cache_pricing: v5::CachePricingSummaryRef {
+            status: "known",
+            input_micros_per_million: Some(2_000_000),
+            cache_creation_5m_micros_per_million: None,
+            cache_creation_1h_micros_per_million: None,
+            cache_read_micros_per_million: Some(500_000),
+        },
+        native_pricing: v5::NativeCachePricingRef {
+            version: 1,
+            provider: v5::NativeCachePricingProvider::Muse,
+            rates: &rate_refs,
+        },
+        method: "POST",
+        path: "/v1/responses",
+        query: None,
+        headers: &[],
+        body: b"{}",
+        principal: v5::PrincipalRef {
+            id: "tenant-muse",
+            kind: "api_key",
+            claims: &[],
+        },
+        candidates: &[],
+    };
+    let bytes = rkyv::to_bytes::<Error>(&request).expect("encode v5 ref");
+    let owned = rkyv::from_bytes::<v5::FilterRequest, Error>(&bytes).expect("decode v5 ref");
+    assert_eq!(owned.canonical_model_id.as_ref(), "muse-spark-1.3");
+    assert_eq!(owned.principal.id.as_ref(), "tenant-muse");
+    assert_eq!(
+        owned.native_pricing.provider,
+        v5::NativeCachePricingProvider::Muse
+    );
+    assert_eq!(
+        owned.native_pricing.rates[0].micros_per_million,
+        Some(500_000)
+    );
+
+    let owned_bytes = rkyv::to_bytes::<Error>(&owned).expect("encode owned v5");
+    let round_tripped =
+        rkyv::from_bytes::<v5::FilterRequest, Error>(&owned_bytes).expect("decode owned v5");
+    assert_eq!(round_tripped.native_pricing, owned.native_pricing);
 }
 
 #[test]

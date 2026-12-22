@@ -2,8 +2,8 @@
 //!
 //! `#[cc_lb_plugin(...)]` emits guest ABI exports, schema-fingerprint custom
 //! sections, and V2 provider-qualified metadata.
-//! `#[handler(...)]` requires `provider = "anthropic"|"openai"|"gemini"|"xai"`
-//! alongside `wire = 2|3` and validates per-entrypoint metadata consumed by the plugin macro.
+//! `#[handler(...)]` requires `provider = "anthropic"|"openai"|"gemini"|"xai"|"muse"`
+//! alongside `wire = 2|3|4|5` and validates per-entrypoint metadata consumed by the plugin macro.
 #![forbid(unsafe_code)]
 
 extern crate proc_macro;

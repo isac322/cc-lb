@@ -674,6 +674,7 @@ const SECRET_PATTERNS: readonly RegExp[] = [
   /(?:^|[^A-Za-z0-9_-])github_pat_[0-9A-Za-z_]{16,}/,
   /(?:^|[^A-Za-z0-9_-])(?:AKIA|ASIA)[0-9A-Z]{16}(?:[^A-Za-z0-9_-]|$)/,
   /(?:^|[^A-Za-z0-9_-])xai-[0-9A-Za-z_-]{12,}/,
+  /(?:^|[^A-Za-z0-9_-])LLM[_|][0-9A-Za-z_|-]{12,}/,
   /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
   /(?:^|[^A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}/,
 ];

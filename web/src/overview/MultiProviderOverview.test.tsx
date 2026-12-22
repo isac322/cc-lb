@@ -413,6 +413,15 @@ describe('MultiProviderOverview layout & usage surface', () => {
     ).toBeNull();
   });
 
+  it('shows the Muse request-usage column but no pool card without a subscription', () => {
+    overviewMocks.providers = ['anthropic', 'muse'];
+    render(page());
+    expect(
+      screen.getByRole('columnheader', { name: 'Muse (Meta)' }),
+    ).toBeDefined();
+    expect(screen.queryByTestId('provider-pool-muse')).toBeNull();
+  });
+
   it('shows the xAI request-usage column when the provider is installed', () => {
     overviewMocks.providers = ['anthropic', 'openai', 'gemini', 'xai'];
     render(page());

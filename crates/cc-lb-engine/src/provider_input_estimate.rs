@@ -7,13 +7,15 @@ use crate::lifecycle::{
 };
 use crate::provider_capability::ProviderCapability;
 use crate::provider_image_tokens::{
-    dimensions_base64, gemini_image_tokens, openai_image_tokens, xai_image_tokens,
+    dimensions_base64, gemini_image_tokens, muse_image_tokens, openai_image_tokens,
+    xai_image_tokens,
 };
 
 #[derive(Clone, Copy)]
 enum Contract {
     Openai,
     Xai,
+    Muse,
     Gemini,
 }
 
@@ -59,6 +61,26 @@ pub(crate) fn estimate_provider_input(
         ProviderCapability::XaiResponses | ProviderCapability::XaiResponsesCompact => {
             (Contract::Xai, true, false, false)
         }
+        ProviderCapability::MuseResponses | ProviderCapability::MuseResponsesInputTokens => {
+            (Contract::Muse, true, false, false)
+        }
+        ProviderCapability::MuseChatCompletions => (Contract::Muse, false, true, false),
+        // Anthropic-shaped bodies keep the generic estimate, as for Anthropic.
+        ProviderCapability::MuseMessages | ProviderCapability::MuseCountTokens => return None,
+        // Not token-priced, or no model input at all.
+        ProviderCapability::MuseStoredResponse
+        | ProviderCapability::MuseImages
+        | ProviderCapability::MuseVideos
+        | ProviderCapability::MuseVideoResource
+        | ProviderCapability::MuseFiles
+        | ProviderCapability::MuseContainers
+        | ProviderCapability::MuseModels
+        | ProviderCapability::MuseStatus
+        | ProviderCapability::MuseTranscribe
+        | ProviderCapability::MuseClientModels
+        | ProviderCapability::MuseClientTools
+        | ProviderCapability::Muse3dGeneration
+        | ProviderCapability::Muse3dJob => return None,
         ProviderCapability::OpenaiChatCompletions => (Contract::Openai, false, true, false),
         ProviderCapability::XaiChatCompletions => (Contract::Xai, false, true, false),
         ProviderCapability::GeminiOpenaiChatCompletions => (Contract::Gemini, false, true, false),
@@ -171,6 +193,7 @@ impl Estimator<'_> {
         let tokens = match self.contract {
             Contract::Openai => openai_image_tokens(self.model, detail, dimensions),
             Contract::Xai => xai_image_tokens(),
+            Contract::Muse => muse_image_tokens(),
             Contract::Gemini => gemini_image_tokens(self.model, detail, dimensions),
         };
         self.images = self.images.saturating_add(tokens);
@@ -225,7 +248,7 @@ impl Estimator<'_> {
                         (None, data_url_dimensions(url))
                     };
                     let detail = match self.contract {
-                        Contract::Openai | Contract::Xai => detail,
+                        Contract::Openai | Contract::Xai | Contract::Muse => detail,
                         // OpenAI detail is not Gemini's media-resolution control.
                         Contract::Gemini => part_resolution(value).or(self.resolution),
                     };
@@ -555,6 +578,33 @@ mod tests {
         assert!(
             many_estimate >= 4 * 73_800,
             "multi-image xAI admission must stay conservative: {many_estimate}"
+        );
+    }
+
+    #[test]
+    fn muse_images_use_the_ceiling_and_messages_keep_the_generic_estimate() {
+        let reference = "f".repeat(40_000);
+        let responses = json!({"input": [{"role": "user", "content": [
+            {"type": "input_image", "file_id": reference, "detail": "low"}
+        ]}]});
+        let chat = json!({"messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": reference}}
+        ]}]});
+        for (body, capability) in [
+            (&responses, ProviderCapability::MuseResponses),
+            (&responses, ProviderCapability::MuseResponsesInputTokens),
+            (&chat, ProviderCapability::MuseChatCompletions),
+        ] {
+            let tokens = estimate(body, "muse-spark-1.3", capability);
+            assert!((73_800..73_900).contains(&tokens), "{tokens}");
+        }
+        assert_eq!(
+            estimate_provider_input(
+                &chat,
+                "muse-spark-1.3",
+                Some(ProviderCapability::MuseMessages)
+            ),
+            None
         );
     }
 }

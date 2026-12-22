@@ -58,6 +58,10 @@ pub enum PricingContext {
     /// with unqualified `xai/<model>` lookup, strict missing-cache-read handling,
     /// and provider-reported `cost_in_usd_ticks` fallback on catalog miss.
     Xai,
+    /// Meta Muse upstream (`muse_api_key` or `muse_oauth`): token rates come only
+    /// from `meta/<model>` catalog entries, with strict missing-cache-read
+    /// handling. Units other than tokens use the documented unit prices.
+    Muse,
     /// OpenAI OAuth / ChatGPT subscription upstream (`openai_oauth`).
     OpenaiSubscription {
         /// Whether this turn drew from included plan quota or overage credits.
@@ -84,11 +88,15 @@ impl PricingContext {
             cc_lb_storage_api::UpstreamKind::OpenaiOauth => Self::OpenaiSubscription { funding },
             cc_lb_storage_api::UpstreamKind::XaiApiKey
             | cc_lb_storage_api::UpstreamKind::XaiOauth => Self::Xai,
+            cc_lb_storage_api::UpstreamKind::MuseApiKey
+            | cc_lb_storage_api::UpstreamKind::MuseOauth => Self::Muse,
             cc_lb_storage_api::UpstreamKind::GeminiApiKey
             | cc_lb_storage_api::UpstreamKind::GeminiOauth => Self::Gemini,
             cc_lb_storage_api::UpstreamKind::VertexApiKey
             | cc_lb_storage_api::UpstreamKind::VertexCredential => Self::Vertex,
-            _ => Self::Api,
+            cc_lb_storage_api::UpstreamKind::AnthropicApiKey
+            | cc_lb_storage_api::UpstreamKind::AnthropicOauth
+            | cc_lb_storage_api::UpstreamKind::OpenaiApiKey => Self::Api,
         }
     }
 
@@ -102,6 +110,12 @@ impl PricingContext {
                     || kind.eq_ignore_ascii_case("xai_oauth") =>
             {
                 Self::Xai
+            }
+            Some(kind)
+                if kind.eq_ignore_ascii_case("muse_api_key")
+                    || kind.eq_ignore_ascii_case("muse_oauth") =>
+            {
+                Self::Muse
             }
             Some(kind)
                 if kind.eq_ignore_ascii_case("gemini_api_key")
@@ -269,9 +283,10 @@ pub(crate) const fn exempt_from_long_context_surcharge(context: PricingContext) 
 
 /// Returns whether the billing context applies the separate API cache-write
 /// surcharges (`1.25x` 30m / `2.5x` 12h). OpenAI subscription billing has no
-/// separate cache-write charge (`1x` effective input rate).
+/// separate cache-write charge (`1x` effective input rate), and Muse caches
+/// prefixes automatically without charging for the write.
 pub(crate) const fn has_separate_cache_write_surcharge(context: PricingContext) -> bool {
-    !context.is_openai_subscription()
+    !context.is_openai_subscription() && !matches!(context, PricingContext::Muse)
 }
 
 pub(crate) fn scale_price(price: UsdPerMillion, num: u64, den: u64) -> UsdPerMillion {
@@ -381,6 +396,19 @@ mod tests {
             assert_eq!(
                 PricingContext::from_upstream_kind_label(Some(kind.as_str()), None),
                 PricingContext::Xai
+            );
+        }
+        for kind in [
+            cc_lb_storage_api::UpstreamKind::MuseApiKey,
+            cc_lb_storage_api::UpstreamKind::MuseOauth,
+        ] {
+            assert_eq!(
+                PricingContext::from_upstream_kind(kind, None),
+                PricingContext::Muse
+            );
+            assert_eq!(
+                PricingContext::from_upstream_kind_label(Some(kind.as_str()), None),
+                PricingContext::Muse
             );
         }
         assert!(PricingContext::openai_subscription(None).uses_included_usage_multipliers());

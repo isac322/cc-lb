@@ -505,6 +505,7 @@ async fn stale_terminal_provider_response_cannot_poison_reconnected_credential()
         oauth_profile: Default::default(),
         scopes: vec!["messages".to_owned()],
         never_refresh: false,
+        muse: None,
     };
     let encrypted =
         EncryptedOAuthTokens::encrypt(fixture.aead.as_ref(), &bundle, upstream.id.as_bytes())
@@ -891,6 +892,7 @@ async fn create_usage_poll_upstream(
             oauth_profile: profile,
             scopes: vec!["messages".to_owned()],
             never_refresh: false,
+            muse: None,
         },
         created.id.as_bytes(),
     )
@@ -1330,6 +1332,7 @@ async fn poll_usage_post_refresh_generation_guard_ignores_concurrent_reconnect()
                             oauth_profile: profile,
                             scopes: vec!["messages".to_owned()],
                             never_refresh: false,
+                            muse: None,
                         },
                         upstream_id.as_bytes(),
                     )
@@ -1557,6 +1560,7 @@ async fn obsolete_oauth_refresh_job_skips_after_fallback_rotates_token_and_prese
             project_id: None,
             scopes: vec!["messages".to_owned()],
             never_refresh: false,
+            muse: None,
         },
         upstream.id.as_bytes(),
     )
@@ -1659,6 +1663,7 @@ async fn scheduled_oauth_refresh_rejects_stale_lease_after_generation_advances()
             project_id: None,
             scopes: vec!["messages".to_owned()],
             never_refresh: false,
+            muse: None,
         },
         upstream.id.as_bytes(),
     )
@@ -1720,6 +1725,7 @@ async fn legacy_untagged_oauth_refresh_job_retires_and_reconciles_after_fallback
             project_id: None,
             scopes: vec!["messages".to_owned()],
             never_refresh: false,
+            muse: None,
         },
         upstream.id.as_bytes(),
     )
@@ -1819,6 +1825,7 @@ async fn superseded_oauth_refresh_job_repairs_missing_metadata_and_successor_wit
             project_id: None,
             scopes: vec!["messages".to_owned()],
             never_refresh: false,
+            muse: None,
         },
         upstream.id.as_bytes(),
     )
@@ -2593,6 +2600,7 @@ async fn scheduled_antigravity_missing_config_releases_refresh_lease_immediately
             oauth_profile: GeminiOAuthProfile::Antigravity,
             scopes: Vec::new(),
             never_refresh: false,
+            muse: None,
         },
         created.id.as_bytes(),
     )

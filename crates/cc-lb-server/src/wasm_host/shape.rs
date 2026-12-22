@@ -263,6 +263,9 @@ impl UpstreamDialect for WasmtimeUpstreamDialect {
             Some(WireVersion::V4) => Err(DialectError::UnsupportedRequest {
                 reason: "V4 is supported only for filter hooks".to_owned(),
             }),
+            Some(WireVersion::V5) => Err(DialectError::UnsupportedRequest {
+                reason: "V5 is supported only for filter hooks".to_owned(),
+            }),
             None => {
                 if let Some(native) = &self.native_request {
                     return native.shape(context, upstream, principal, builder);
@@ -326,6 +329,7 @@ impl GeminiEnvelopeHook for WasmtimeGeminiEnvelopeHook {
                 cc_lb_domain::Provider::Openai => "openai",
                 cc_lb_domain::Provider::Gemini => "gemini",
                 cc_lb_domain::Provider::Xai => "xai",
+                cc_lb_domain::Provider::Muse => "muse",
             },
             credential_kind: self.identity.credential_kind.as_str(),
             upstream_id: self.identity.upstream_id.as_str(),
@@ -438,6 +442,11 @@ impl ResponseTransformHook for WasmtimeResponseTransformHook {
                     "V4 is supported only for filter hooks".to_owned(),
                 ));
             }
+            Some(WireVersion::V5) => {
+                return Err(response_runtime_error(
+                    "V5 is supported only for filter hooks".to_owned(),
+                ));
+            }
             None => {
                 return Err(response_runtime_error(
                     "shape plugin is missing transform_response metadata".to_owned(),
@@ -488,6 +497,11 @@ impl SseEventTransformHook for WasmtimeSseEventTransformHook {
             Some(WireVersion::V4) => {
                 return Err(response_runtime_error(
                     "V4 is supported only for filter hooks".to_owned(),
+                ));
+            }
+            Some(WireVersion::V5) => {
+                return Err(response_runtime_error(
+                    "V5 is supported only for filter hooks".to_owned(),
                 ));
             }
             None => {
@@ -584,13 +598,13 @@ fn with_wire_shape_request<R>(
                 .as_deref()
                 .map(|value| v2::OptionalStrRef { value }),
         },
-        Upstream::OpenaiDirect { .. } | Upstream::XaiDirect { .. } => {
-            v2::UpstreamRef::OpenaiDirect {
-                base_url: base_url_str
-                    .as_deref()
-                    .map(|value| v2::OptionalStrRef { value }),
-            }
-        }
+        Upstream::OpenaiDirect { .. }
+        | Upstream::XaiDirect { .. }
+        | Upstream::MuseDirect { .. } => v2::UpstreamRef::OpenaiDirect {
+            base_url: base_url_str
+                .as_deref()
+                .map(|value| v2::OptionalStrRef { value }),
+        },
         Upstream::GeminiDirect { .. } => v2::UpstreamRef::GeminiDirect {
             base_url: base_url_str
                 .as_deref()
@@ -602,11 +616,13 @@ fn with_wire_shape_request<R>(
         cc_lb_domain::Provider::Openai => "openai",
         cc_lb_domain::Provider::Gemini => "gemini",
         cc_lb_domain::Provider::Xai => "xai",
+        cc_lb_domain::Provider::Muse => "muse",
     };
-    let identity_base_url = if matches!(upstream, Upstream::XaiDirect { .. }) {
-        base_url_str.as_deref()
-    } else {
-        identity.base_url.as_deref()
+    let identity_base_url = match upstream {
+        Upstream::XaiDirect { .. } | Upstream::MuseDirect { .. } => base_url_str.as_deref(),
+        Upstream::AnthropicDirect { .. }
+        | Upstream::OpenaiDirect { .. }
+        | Upstream::GeminiDirect { .. } => identity.base_url.as_deref(),
     };
     let identity_ref = v2::UpstreamIdentityRef {
         provider,
@@ -672,6 +688,10 @@ fn with_wire_shape_request<R>(
             std::io::ErrorKind::InvalidInput,
             "V4 is supported only for filter hooks",
         ))),
+        WireVersion::V5 => Err(RkyvError::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "V5 is supported only for filter hooks",
+        ))),
     }
 }
 
@@ -688,12 +708,14 @@ fn upstream_base_url(upstream: &Upstream) -> Option<url::Url> {
         Upstream::OpenaiDirect { .. } => "https://api.openai.com",
         Upstream::GeminiDirect { .. } => "https://generativelanguage.googleapis.com",
         Upstream::XaiDirect { .. } => "https://api.x.ai",
+        Upstream::MuseDirect { .. } => "https://api.meta.ai",
     };
     match upstream {
         Upstream::AnthropicDirect { base_url }
         | Upstream::OpenaiDirect { base_url }
         | Upstream::GeminiDirect { base_url }
-        | Upstream::XaiDirect { base_url } => Some(
+        | Upstream::XaiDirect { base_url }
+        | Upstream::MuseDirect { base_url } => Some(
             base_url
                 .clone()
                 .unwrap_or_else(|| canonical_base_url(default)),
@@ -927,6 +949,7 @@ fn v2_identity_ref(identity: &UpstreamIdentity) -> v2::UpstreamIdentityRef<'_> {
             cc_lb_domain::Provider::Openai => "openai",
             cc_lb_domain::Provider::Gemini => "gemini",
             cc_lb_domain::Provider::Xai => "xai",
+            cc_lb_domain::Provider::Muse => "muse",
         },
         credential_kind: identity.credential_kind.as_str(),
         upstream_id: identity.upstream_id.as_str(),
@@ -949,9 +972,9 @@ fn v2_identity_ref(identity: &UpstreamIdentity) -> v2::UpstreamIdentityRef<'_> {
 fn v2_upstream_ref(upstream: &Upstream) -> v2::UpstreamRef<'_> {
     match upstream {
         Upstream::AnthropicDirect { .. } => v2::UpstreamRef::AnthropicDirect { base_url: None },
-        Upstream::OpenaiDirect { .. } | Upstream::XaiDirect { .. } => {
-            v2::UpstreamRef::OpenaiDirect { base_url: None }
-        }
+        Upstream::OpenaiDirect { .. }
+        | Upstream::XaiDirect { .. }
+        | Upstream::MuseDirect { .. } => v2::UpstreamRef::OpenaiDirect { base_url: None },
         Upstream::GeminiDirect { .. } => v2::UpstreamRef::GeminiDirect { base_url: None },
     }
 }
@@ -1759,6 +1782,93 @@ mod tests {
             openai_passthrough.response_transform_directive(),
             ResponseTransformDirective::Bypass
         );
+    }
+
+    #[test]
+    fn muse_shape_wire_uses_openai_upstream_with_muse_identity_on_v2_and_v3_only() {
+        let context = DialectShapeContext {
+            request_id: "req-muse".to_owned(),
+            downstream_headers: HeaderMap::new(),
+            method: Method::POST,
+            path: "/v1/responses".to_owned(),
+            query: None,
+            body_bytes: Bytes::from_static(b"{}"),
+        };
+        let identity = UpstreamIdentity {
+            provider: Provider::Muse,
+            credential_kind: "muse_oauth".to_owned(),
+            upstream_id: "upstream-muse".to_owned(),
+            name: "muse-oauth".to_owned(),
+            base_url: None,
+            gemini_oauth_profile: None,
+            code_assist_project_id: None,
+        };
+        let upstream = Upstream::MuseDirect { base_url: None };
+        let principal = principal();
+        let assert_wire = |upstream: &v2::Upstream, identity: &v2::UpstreamIdentity| {
+            match upstream {
+                v2::Upstream::OpenaiDirect { base_url } => {
+                    assert_eq!(base_url.as_deref(), Some("https://api.meta.ai/"));
+                }
+                other => panic!("unexpected upstream variant: {other:?}"),
+            }
+            assert_eq!(identity.provider.as_ref(), "muse");
+            assert_eq!(identity.credential_kind.as_ref(), "muse_oauth");
+            assert_eq!(identity.base_url.as_deref(), Some("https://api.meta.ai/"));
+        };
+        with_wire_shape_request(
+            &context,
+            &upstream,
+            &principal,
+            &[],
+            &identity,
+            false,
+            WireVersion::V2,
+            |bytes| {
+                let request = rkyv::from_bytes::<v2::ShapeRequest, RkyvError>(bytes)
+                    .expect("decode V2 Muse shape");
+                assert_wire(&request.upstream, &request.upstream_identity);
+            },
+        )
+        .expect("encode V2 Muse shape");
+        with_wire_shape_request(
+            &context,
+            &upstream,
+            &principal,
+            &[],
+            &identity,
+            false,
+            WireVersion::V3,
+            |bytes| {
+                let request = rkyv::from_bytes::<v3::ShapeRequest, RkyvError>(bytes)
+                    .expect("decode V3 Muse shape");
+                assert_wire(&request.upstream, &request.upstream_identity);
+            },
+        )
+        .expect("encode V3 Muse shape");
+        for version in [WireVersion::V4, WireVersion::V5] {
+            assert!(
+                with_wire_shape_request(
+                    &context,
+                    &upstream,
+                    &principal,
+                    &[],
+                    &identity,
+                    false,
+                    version,
+                    |_| (),
+                )
+                .is_err(),
+                "{version} shape must be rejected"
+            );
+        }
+
+        let response_identity = v2_identity_ref(&identity);
+        assert_eq!(response_identity.provider, "muse");
+        assert!(matches!(
+            v2_upstream_ref(&upstream),
+            v2::UpstreamRef::OpenaiDirect { base_url: None }
+        ));
     }
 
     #[test]

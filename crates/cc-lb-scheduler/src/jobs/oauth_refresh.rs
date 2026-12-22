@@ -222,6 +222,8 @@ where
     }
 }
 
+/// `MuseOauth` is absent on purpose: Meta offers no refresh grant, and its key
+/// is renewed by the key exchange instead.
 fn is_refreshable(upstream: &UpstreamRecord) -> bool {
     matches!(
         upstream.kind,

@@ -8,6 +8,8 @@ Warm-up supports Anthropic OAuth, OpenAI ChatGPT OAuth, and Gemini OAuth with ei
 
 Neither `xai_api_key` nor `xai_oauth` is warmed. Grok subscriptions report billing-period quotas (`xai_weekly` / `xai_monthly`, with `xai_monthly` untimed) rather than rolling activity-triggered windows, so `xai_oauth` is excluded from scheduled warm-up unless rolling windows are verified.
 
+Neither `muse_api_key` nor `muse_oauth` is warmed. A Muse Code subscription is for the Muse Code client only, so cc-lb does not create inference requests with it. cc-lb also does not start billable warm-up requests on a Muse API key.
+
 ### Lanes
 
 Each quota group an upstream can warm is a lane. Every supported upstream has a `primary` lane. Gemini OAuth upstreams also have a `third_party` lane for the Claude and GPT-OSS models, because that group resets on its own clock.
@@ -243,6 +245,7 @@ The warm-up system has the following limitations:
 
 - No API-key upstream support.
 - No `xai_oauth` scheduled warm-up: Grok subscriptions use billing-period quotas (`xai_weekly`/`xai_monthly`) rather than verified rolling windows.
+- No Muse warm-up: subscriptions accept only Muse Code traffic, and API-key warm-up is unsupported.
 - No per-account deduplication: multiple upstream rows backing the same provider account warm independently.
 - No automatic SKU rotation.
 - No direct custom-payload setting; request customization uses the provider's shape plugin.

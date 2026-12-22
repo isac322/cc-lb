@@ -39,6 +39,8 @@ async fn request_event_harness_migration_preserves_legacy_rows()
     migrator
         .run_direct(Some(149), &mut connection, false)
         .await?;
+    // The reader selects every current column, so finish the upgrade first.
+    migrator.run_direct(None, &mut connection, false).await?;
     connection.close().await?;
 
     let storage =

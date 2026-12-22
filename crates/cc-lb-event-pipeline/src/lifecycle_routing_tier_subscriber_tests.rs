@@ -104,6 +104,7 @@ fn terminated(event_id: &str) -> LifecycleEvent {
         request_body_read_ms: None,
         request_body_bytes: None,
         finalize_ms: None,
+        ingress_provider: None,
         event_kind: None,
         funding_attempt: None,
         funding_ambiguous: false,

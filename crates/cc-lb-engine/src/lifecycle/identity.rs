@@ -152,6 +152,8 @@ pub(super) fn request_session_identity_for_capability(
             shared_session_headers,
             shared_body_session_fallbacks,
         ),
+        Some(Provider::Muse) => crate::muse::session::root_session(headers)
+            .or_else(|| request_session_identity(headers, metadata, value)),
         Some(Provider::Gemini) => shared_session_headers(headers)
             .or_else(|| {
                 header_identity(headers, "x-client-session-id")

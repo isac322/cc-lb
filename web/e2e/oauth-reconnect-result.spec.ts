@@ -2,7 +2,7 @@ import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
 import { expect, test, type Locator, type Page, uiSdkFor } from './ui-sdk';
 import { catalogWithoutWif } from './upstreamCatalog';
 
-type Provider = 'anthropic' | 'openai' | 'gemini';
+type Provider = 'anthropic' | 'openai' | 'gemini' | 'muse';
 type Scenario = 'same' | 'different' | 'mismatch' | 'unknown' | 'lifetime';
 
 type CurrentCase = {
@@ -26,7 +26,9 @@ function upstream(provider: Provider) {
         ? 'https://api.anthropic.com'
         : provider === 'openai'
           ? 'https://api.openai.com'
-          : 'https://generativelanguage.googleapis.com',
+          : provider === 'muse'
+            ? 'https://api.meta.ai'
+            : 'https://generativelanguage.googleapis.com',
     warmup_enabled: false,
     warmup_dialect_plugin: null,
     status: {
@@ -181,6 +183,21 @@ async function installFixtures(page: Page, current: CurrentCase) {
     }
     if (pathname === '/admin/v1/subscription-quotas/series')
       return json(200, { since_unix_secs: 0, until_unix_secs: 0, bucket_secs: 60, source: 'merged', series: [] });
+    if (current.provider === 'muse' && method === 'POST') {
+      if (pathname === `/admin/v1/upstreams/${UPSTREAM_ID}/oauth/start`)
+        return json(200, {
+          authorize_url: null,
+          verification_url: 'https://auth.meta.com/oauth/device/',
+          user_code: 'ABCD-EFGH',
+          poll_interval_secs: 1,
+          state_token: 'qa-state-token',
+          provider: 'muse',
+          flow: 'device_code',
+          expires_at_unix_secs: Math.floor(Date.now() / 1000) + 600,
+        });
+      if (pathname === `/admin/v1/upstreams/${UPSTREAM_ID}/oauth/complete`)
+        return json(202, { status: 'pending', poll_interval_secs: 1 });
+    }
     if (pathname === `/admin/v1/upstreams/${UPSTREAM_ID}/oauth/start` && method === 'POST')
       return json(200, {
         authorize_url: 'https://provider.example/oauth/authorize?state=qa-state',
@@ -321,7 +338,7 @@ test('OAuth reconnect results stay readable at supported widths', async ({ page 
   }
 });
 
-test('OAuth upstream cards open reconnect directly for Anthropic, OpenAI, and Gemini', async ({
+test('OAuth upstream cards open reconnect directly for Anthropic, OpenAI, Gemini, and Muse', async ({
   page,
 }) => {
   const current: CurrentCase = {
@@ -333,7 +350,7 @@ test('OAuth upstream cards open reconnect directly for Anthropic, OpenAI, and Ge
 
   for (const width of [390, 1440] as const) {
     await page.setViewportSize({ width, height: 900 });
-    for (const provider of ['anthropic', 'openai', 'gemini'] as const) {
+    for (const provider of ['anthropic', 'openai', 'gemini', 'muse'] as const) {
       current.provider = provider;
       current.completed = false;
       await page.goto(`/upstreams?selectedId=${UPSTREAM_ID}`);

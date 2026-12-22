@@ -30,6 +30,28 @@ impl Lifecycle {
         }
     }
 
+    /// Rejects a Muse upgrade that no upstream could serve. The handshake frame
+    /// names the model, so model and routing filters still run after it.
+    pub fn muse_websocket_upgrade_rejection(
+        &self,
+        auth: &crate::Authenticated,
+        headers: &HeaderMap,
+    ) -> Option<WebSocketError> {
+        let view = self.dynamic_view.load();
+        let mut candidates = build_candidates(
+            &view,
+            auth.principal_id(),
+            RequestKind::MuseTranscribe,
+            &[],
+            &HashMap::new(),
+            &*self.clock,
+        );
+        if candidates.is_empty() {
+            return Some(crate::muse_websocket::no_eligible_upstream());
+        }
+        crate::muse_websocket::retain_permitted_candidates(&mut candidates, headers).err()
+    }
+
     /// Route, reserve and sign exactly one provider API-key connection.
     pub async fn prepare_realtime_websocket(
         &self,
@@ -63,7 +85,16 @@ impl Lifecycle {
         } else {
             (None, (None, None))
         };
-        let model = gemini_model.as_deref().or(model);
+        let muse_setup = match kind {
+            RealtimeWebSocketKind::MuseAsr | RealtimeWebSocketKind::MuseVoice => {
+                crate::muse_websocket::parse_setup(auth, &setup)
+            }
+            RealtimeWebSocketKind::Openai | RealtimeWebSocketKind::Gemini => Default::default(),
+        };
+        let model = gemini_model
+            .as_deref()
+            .or(muse_setup.model.as_deref())
+            .or(model);
         let call_id = path
             .strip_prefix("/v1/live/")
             .map(str::trim)
@@ -96,8 +127,13 @@ impl Lifecycle {
         let identity = request_identity_metadata(
             &sanitized_headers,
             None,
-            matches!(kind, RealtimeWebSocketKind::Gemini)
-                .then_some(ProviderCapability::GeminiGenerateContent),
+            match kind {
+                RealtimeWebSocketKind::Openai => None,
+                RealtimeWebSocketKind::Gemini => Some(ProviderCapability::GeminiGenerateContent),
+                RealtimeWebSocketKind::MuseAsr | RealtimeWebSocketKind::MuseVoice => {
+                    Some(ProviderCapability::MuseTranscribe)
+                }
+            },
         );
         let thread_id = identity.thread_id.clone();
         let observed_session_id = identity.observed_session_id.clone();
@@ -105,7 +141,9 @@ impl Lifecycle {
         let session_id_source = identity.session_id_source.clone();
         let request_kind = Some(
             match kind {
-                RealtimeWebSocketKind::Openai => "realtime",
+                RealtimeWebSocketKind::Openai
+                | RealtimeWebSocketKind::MuseAsr
+                | RealtimeWebSocketKind::MuseVoice => "realtime",
                 RealtimeWebSocketKind::Gemini => "live",
             }
             .to_owned(),
@@ -259,6 +297,9 @@ impl Lifecycle {
             let routing_request_kind = match kind {
                 RealtimeWebSocketKind::Openai => RequestKind::OpenaiResponses,
                 RealtimeWebSocketKind::Gemini => RequestKind::GeminiGenerateContent,
+                RealtimeWebSocketKind::MuseAsr | RealtimeWebSocketKind::MuseVoice => {
+                    RequestKind::MuseTranscribe
+                }
             };
             let mut candidates = build_candidates(
                 &view,
@@ -302,6 +343,17 @@ impl Lifecycle {
                                 .find(|record| record.id == candidate.upstream_id)
                                 .is_some_and(live_eligible)
                         });
+                    }
+                    RealtimeWebSocketKind::MuseAsr | RealtimeWebSocketKind::MuseVoice => {
+                        crate::muse_websocket::retain_permitted_candidates(
+                            &mut candidates,
+                            &sanitized_headers,
+                        )?;
+                        crate::muse::retain_quota_available(
+                            &mut candidates,
+                            &ctx.canonical_model_id,
+                            unix_now_ms(&*self.clock),
+                        );
                     }
                 }
             }
@@ -534,6 +586,14 @@ impl Lifecycle {
                     shaped,
                 );
             };
+            let mut signed_headers = signed.headers().clone();
+            strip_hop_by_hop(&mut signed_headers);
+            let muse_credential = match kind {
+                RealtimeWebSocketKind::MuseAsr | RealtimeWebSocketKind::MuseVoice => Some(
+                    crate::muse_websocket::MuseFrameCredential::take_from(&mut signed_headers)?,
+                ),
+                RealtimeWebSocketKind::Openai | RealtimeWebSocketKind::Gemini => None,
+            };
             let oauth_token_generation = signed.oauth_token_generation();
             if let Some(observer) = observer.as_ref() {
                 let info = route_info_for_routed(&routed, model);
@@ -559,11 +619,19 @@ impl Lifecycle {
                     None,
                     || {
                         let use_image_rates = realtime_use_image_rates(kind);
-                        let capability = classify_provider_capability(
-                            &ctx.method,
-                            &ctx.path,
-                            ctx.provider_scope,
-                        );
+                        let capability = match kind {
+                            RealtimeWebSocketKind::Openai | RealtimeWebSocketKind::Gemini => {
+                                classify_provider_capability(
+                                    &ctx.method,
+                                    &ctx.path,
+                                    ctx.provider_scope,
+                                )
+                            }
+                            // Both Muse sockets bill media time, never tokens.
+                            RealtimeWebSocketKind::MuseAsr | RealtimeWebSocketKind::MuseVoice => {
+                                Some(ProviderCapability::MuseTranscribe)
+                            }
+                        };
                         body_view.limit_request(
                             &ctx.canonical_model_id,
                             capability,
@@ -619,8 +687,6 @@ impl Lifecycle {
                     },
                 });
             }
-            let mut signed_headers = signed.headers().clone();
-            strip_hop_by_hop(&mut signed_headers);
             // The provider joins a sideband only when its `OpenAI-Alpha` matches
             // the live call, and subscription calls are created with the
             // quicksilver protocol. Public clients never send it; Codex does,
@@ -634,6 +700,9 @@ impl Lifecycle {
                     .or_insert(http::HeaderValue::from_static(value));
             }
             Ok(RealtimeWebSocketSession {
+                kind,
+                muse_credential,
+                muse_server_delegation: muse_setup.server_delegation,
                 upstream_kind: record.kind,
                 credential_revision: record.revision,
                 candidate: WebSocketCandidate {
@@ -646,6 +715,7 @@ impl Lifecycle {
                             | StorageUpstreamKind::AnthropicApiKey
                             | StorageUpstreamKind::GeminiApiKey
                             | StorageUpstreamKind::VertexApiKey
+                            | StorageUpstreamKind::MuseApiKey
                     ),
                 },
                 url,
@@ -771,6 +841,8 @@ mod tests {
     fn realtime_admission_uses_image_rates_only_for_openai() {
         assert!(realtime_use_image_rates(RealtimeWebSocketKind::Openai));
         assert!(!realtime_use_image_rates(RealtimeWebSocketKind::Gemini));
+        assert!(!realtime_use_image_rates(RealtimeWebSocketKind::MuseAsr));
+        assert!(!realtime_use_image_rates(RealtimeWebSocketKind::MuseVoice));
     }
 
     #[test]

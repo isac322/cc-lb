@@ -189,6 +189,15 @@ pub(super) fn xai_image_tokens() -> u64 {
     UNKNOWN_OPENAI_TOKENS
 }
 
+/// Estimates Muse vision admission tokens conservatively.
+///
+/// Meta documents only that the cost grows with resolution (about 1,300-1,500
+/// tokens at 1280 px) and that images may be resized. Without a published
+/// formula, keep the same ceiling as other undocumented providers.
+pub(super) fn muse_image_tokens() -> u64 {
+    UNKNOWN_OPENAI_TOKENS
+}
+
 fn patch_tokens(
     policy: PatchPolicy,
     detail: Option<&Value>,

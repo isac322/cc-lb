@@ -1,5 +1,6 @@
 pub mod anthropic_compatibility_kv;
 pub mod api_key_usage;
+pub mod async_job_settlement;
 pub mod audit;
 pub mod cache_keepalive;
 pub mod cache_keepalive_sessions;
@@ -38,6 +39,7 @@ pub mod warmup_attempts;
 
 pub use anthropic_compatibility_kv::*;
 pub use api_key_usage::*;
+pub use async_job_settlement::*;
 pub use audit::*;
 pub use cache_keepalive::{CacheKeepaliveConfig, CacheTtl, ClassifierConfig};
 pub use cache_keepalive_sessions::*;
@@ -82,7 +84,7 @@ pub use warmup_attempts::*;
 
 pub use cc_lb_domain::PrincipalKindLite;
 pub use cc_lb_request_log::{
-    FinalRequestEventUpdate, HarnessIdentity, RequestCacheBreakpoint, RequestCacheBreakpointSource,
-    RequestEvent, RequestEventKind, RequestEventPartial, RequestEventPhase, RequestEventUpdate,
-    RequestFunding, RequestProtocol,
+    FinalRequestEventUpdate, HarnessIdentity, MediaUsage, RequestCacheBreakpoint,
+    RequestCacheBreakpointSource, RequestEvent, RequestEventKind, RequestEventPartial,
+    RequestEventPhase, RequestEventUpdate, RequestFunding, RequestProtocol,
 };

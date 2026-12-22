@@ -1175,6 +1175,7 @@ scenario!(
             (UpstreamKind::AnthropicOauth, "anthropic"),
             (UpstreamKind::OpenaiOauth, "openai"),
             (UpstreamKind::GeminiOauth, "gemini"),
+            (UpstreamKind::MuseOauth, "muse"),
         ] {
             for (index, terminal_reason) in [
                 (0, "status_400"),
@@ -1254,6 +1255,7 @@ scenario!(
             (UpstreamKind::AnthropicOauth, "anthropic"),
             (UpstreamKind::OpenaiOauth, "openai"),
             (UpstreamKind::GeminiOauth, "gemini"),
+            (UpstreamKind::MuseOauth, "muse"),
         ] {
             let record =
                 create_named_kind(store.as_ref(), &format!("upstream-{kind_name}-stale"), kind)
@@ -2238,6 +2240,7 @@ fn token_bundle(access_token: &str, refresh_token: &str) -> OAuthTokenBundle {
         refresh_token_expires_at_unix_secs: None,
         scopes: vec!["org:profile".to_owned()],
         never_refresh: false,
+        muse: None,
     }
 }
 

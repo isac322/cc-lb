@@ -1,6 +1,6 @@
 # Federated Proxy Authentication (OIDC / WIF)
 
-`cc-lb` supports short-lived proxy authentication via RFC 7523 (`POST /v1/oauth/token` and `POST /anthropic/v1/oauth/token`, `grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`). Clients exchange an external Identity Provider (IdP) JWT or OIDC ID token for a short-lived Ed25519-signed `cc-lb` bearer token (or authenticate transparently via an admin-configured `proxy_header`) instead of storing long-lived static API keys, and the resulting identity works across all proxied provider route families (`/v1/*`, `/anthropic/*`, `/openai/*`, `/gemini/*`, and `/xai/*` HTTP + WebSocket).
+`cc-lb` supports short-lived proxy authentication via RFC 7523 (`POST /v1/oauth/token` and `POST /anthropic/v1/oauth/token`, `grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`). Clients exchange an external Identity Provider (IdP) JWT or OIDC ID token for a short-lived Ed25519-signed `cc-lb` bearer token (or authenticate transparently via an admin-configured `proxy_header`) instead of storing long-lived static API keys, and the resulting identity works across all proxied provider route families (`/v1/*`, `/anthropic/*`, `/openai/*`, `/gemini/*`, `/xai/*`, and `/muse/*` HTTP + WebSocket, plus Muse Code's root `/muse-code/*` routes).
 
 For architecture and security invariants, see [ADR 0016](./adr/0016-federated-proxy-authentication-and-minimal-auth-cli.md).
 
@@ -603,9 +603,30 @@ Then add a global plugin at `~/.config/opencode/plugins/cc-lb-auth/index.ts` who
 
 None of the official SDKs runs a shell command by itself, but each takes a callback that runs before every request. Wire `cc-lb-auth token` into it instead of reading a token once at startup: `api_key=<callable>` (OpenAI Python) or `apiKey: async () => ...` (OpenAI and Anthropic TypeScript), `credentials=` returning `AccessToken(token=..., expires_at=0)` (Anthropic Python), and a request hook that sets `x-goog-api-key` (Google Gen AI: `httpx_client` event hook in Python, `httpOptions.fetch` in TypeScript, with API version `v1beta`). Admin Web `/connect` → **SDK** generates both languages.
 
+### Muse Code (`settings.json`)
+
+Muse Code reads `settings.json` from `$XDG_CONFIG_HOME/muse/`, which defaults to `~/.config/muse/`. It runs `bearer_command` itself, repeats it every `bearer_refresh_secs` seconds, and runs it again after an HTTP `401`. The command runs without a shell, so use `sh -c` to expand `$HOME`. Set `bearer_refresh_secs` below the federation rule's `token_ttl_secs`.
+
+```json
+{
+  "schema_version": 1,
+  "provider": "meta",
+  "endpoint_transport": {
+    "base_url": "https://proxy.example.com/muse/v1",
+    "auth": "command",
+    "bearer_command": ["sh", "-c", "cc-lb-auth token --config \"$HOME/.config/cc-lb-auth/config.toml\" --profile 'default'"],
+    "bearer_refresh_secs": 300
+  }
+}
+```
+
+Muse Code also calls `/muse-code/*` at the origin root. If a reverse proxy in front of cc-lb filters paths, allow both `/muse/*` and `/muse-code/*`.
+
+A federated token identifies the caller to cc-lb. It does not make another client eligible for a Muse Code subscription. Clients other than Muse Code need a `muse_api_key` upstream with a pay-as-you-go key.
+
 ### xAI (`/xai/*`) and `curl`
 
-Pass the short-lived token in `Authorization: Bearer $(cc-lb-auth token --config "$HOME/.config/cc-lb-auth/config.toml" --profile 'default')` (or configure `proxy_header` mode with a placeholder key). The same credential or `proxy_header` authenticates Anthropic (`/anthropic/v1/*` / `/v1/*`), OpenAI (`/openai/v1/*`), Gemini (`/gemini/v1beta/*`), and xAI (`/xai/v1/responses` HTTP+WS, `/xai/v1/chat/completions`, `/xai/v1/models`). Note that overriding oh-my-pi's built-in `xai-oauth` provider against `https://proxy.example.com/xai/v1` also requires `auth: "apiKey"` and `api: "openai-responses"`.
+Pass the short-lived token in `Authorization: Bearer $(cc-lb-auth token --config "$HOME/.config/cc-lb-auth/config.toml" --profile 'default')` (or configure `proxy_header` mode with a placeholder key). The same credential or `proxy_header` authenticates Anthropic (`/anthropic/v1/*` / `/v1/*`), OpenAI (`/openai/v1/*`), Gemini (`/gemini/v1beta/*`), xAI (`/xai/v1/responses` HTTP+WS, `/xai/v1/chat/completions`, `/xai/v1/models`), and Muse (`/muse/v1/*`). Note that overriding oh-my-pi's built-in `xai-oauth` provider against `https://proxy.example.com/xai/v1` also requires `auth: "apiKey"` and `api: "openai-responses"`.
 
 ```bash
 tok="$(cc-lb-auth token --config "$HOME/.config/cc-lb-auth/config.toml" --profile 'default')" && \

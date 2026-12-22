@@ -851,11 +851,12 @@ mod tests {
         }
     }
 
-    const FAMILIES: [ProviderFamily; 4] = [
+    const FAMILIES: [ProviderFamily; 5] = [
         ProviderFamily::Anthropic,
         ProviderFamily::Openai,
         ProviderFamily::Gemini,
         ProviderFamily::Xai,
+        ProviderFamily::Muse,
     ];
 
     fn provider_filter(ids: &[Uuid]) -> UsageFilter {
@@ -1020,6 +1021,7 @@ mod tests {
             ProviderFamily::Anthropic,
             ProviderFamily::Gemini,
             ProviderFamily::Xai,
+            ProviderFamily::Muse,
         ] {
             assert_eq!(
                 body["providers"][family.as_str()]["data"]["observed"],

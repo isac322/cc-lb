@@ -109,6 +109,8 @@ struct Partial {
     num_server_side_tools_used: Option<u64>,
     num_sources_used: Option<u64>,
     server_side_tool_usage: Option<std::collections::BTreeMap<String, u64>>,
+    media_usage: Option<cc_lb_request_log::MediaUsage>,
+    input_history_unreported: bool,
     prefer_provider_cost_when_zero_token: bool,
     usage_seen: bool,
 }
@@ -361,6 +363,8 @@ fn merge(partial: &mut Partial, event: LifecycleEvent) {
             if let Some(tool_usage) = usage.server_side_tool_usage.filter(|map| !map.is_empty()) {
                 partial.server_side_tool_usage = Some(tool_usage);
             }
+            partial.media_usage = usage.media_usage.or(partial.media_usage.take());
+            partial.input_history_unreported |= usage.input_history_unreported;
             partial.prefer_provider_cost_when_zero_token =
                 usage.prefer_provider_cost_when_zero_token;
             partial.usage_seen = true;
@@ -397,6 +401,8 @@ fn merge(partial: &mut Partial, event: LifecycleEvent) {
                     {
                         partial.server_side_tool_usage = Some(tool_usage);
                     }
+                    partial.media_usage = success.usage.media_usage.or(partial.media_usage.take());
+                    partial.input_history_unreported |= success.usage.input_history_unreported;
                     partial.prefer_provider_cost_when_zero_token =
                         success.usage.prefer_provider_cost_when_zero_token;
                     partial.usage_seen = true;
@@ -453,6 +459,8 @@ fn compute_cost(partial: &Partial) -> Option<CostBreakdown> {
         num_server_side_tools_used: partial.num_server_side_tools_used,
         num_sources_used: partial.num_sources_used,
         server_side_tool_usage: tool_usage.clone(),
+        media_usage: partial.media_usage.clone(),
+        input_history_unreported: partial.input_history_unreported,
         prefer_provider_cost_when_zero_token: partial.prefer_provider_cost_when_zero_token,
         ..cc_lb_lifecycle::UsageSnapshot::default()
     };
@@ -804,6 +812,7 @@ mod tests {
                 setup_timings: Default::default(),
                 io_timings: Default::default(),
                 upstream_body_ms: None,
+                ingress_provider: None,
                 event_kind: None,
                 funding_attempt: None,
                 funding_ambiguous: false,
@@ -860,6 +869,7 @@ mod tests {
             setup_timings: Default::default(),
             io_timings: Default::default(),
             upstream_body_ms: None,
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,
@@ -955,6 +965,7 @@ mod tests {
             setup_timings: Default::default(),
             io_timings: Default::default(),
             upstream_body_ms: None,
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,
@@ -1079,6 +1090,7 @@ mod tests {
                             setup_timings: Default::default(),
                             io_timings: Default::default(),
                             upstream_body_ms: None,
+                            ingress_provider: None,
                             event_kind: None,
                             funding_attempt: None,
                             funding_ambiguous: false,
@@ -1374,6 +1386,44 @@ mod tests {
         }
 
         catalog.install_snapshot((*prior).clone());
+    }
+
+    #[test]
+    fn muse_media_usage_survives_later_usage_without_media() {
+        let event_id: EventId = "muse-image".to_owned();
+        let mut partial = Partial {
+            model: Some("muse-image-2.0".to_owned()),
+            upstream_kind: Some("muse_api_key".to_owned()),
+            ..Partial::default()
+        };
+        assert_eq!(compute_cost(&partial), None);
+        merge(
+            &mut partial,
+            LifecycleEvent::UsageObserved {
+                event_id: event_id.clone(),
+                source: cc_lb_lifecycle::UsageSource::MessageDelta,
+                usage: cc_lb_lifecycle::UsageSnapshot {
+                    media_usage: Some(cc_lb_request_log::MediaUsage {
+                        images: Some(2),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            },
+        );
+        merge(
+            &mut partial,
+            LifecycleEvent::StreamCompleted {
+                event_id,
+                result: Ok(cc_lb_lifecycle::StreamSuccess {
+                    usage_present: true,
+                    ..Default::default()
+                }),
+            },
+        );
+        let cost = compute_cost(&partial).expect("observed usage is priced");
+        assert_eq!(cost.total_micros, Some(20_000));
+        assert_eq!(cost.cost_source.as_deref(), Some("catalog"));
     }
 
     #[test]

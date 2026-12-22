@@ -9,6 +9,7 @@ use sqlx::PgPool;
 
 pub mod anthropic_compatibility_kv;
 pub mod api_key_usage;
+pub mod async_job_settlement;
 pub mod audit;
 mod cache_keepalive_session_read_row;
 pub mod cache_keepalive_session_reads;

@@ -104,6 +104,7 @@ async fn renewal_survives_full_channels() {
         stream: false,
         source_kind: None,
         source_ref_id: None,
+        ingress_provider: None,
         event_kind: None,
         protocol: None,
     });
@@ -231,6 +232,7 @@ async fn renewal_row_yields_one_diagnostics_line_with_the_finalizer_seq() {
         stream: false,
         source_kind: Some("renewal".to_owned()),
         source_ref_id: Some(completion.source_ref_id.clone()),
+        ingress_provider: None,
         event_kind: Some(RequestEventKind::Renewal),
         protocol: None,
     })
@@ -254,6 +256,7 @@ async fn renewal_row_yields_one_diagnostics_line_with_the_finalizer_seq() {
         setup_timings: Default::default(),
         io_timings: Default::default(),
         upstream_body_ms: None,
+        ingress_provider: None,
         event_kind: Some(RequestEventKind::Renewal),
         funding_attempt: None,
         funding_ambiguous: false,

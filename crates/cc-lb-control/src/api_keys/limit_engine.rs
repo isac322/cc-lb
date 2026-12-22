@@ -1480,9 +1480,9 @@ impl LimitEngine {
                     headers.push((format!("{prefix}-limit"), limit.cap_micros.to_string()));
                     headers.push((format!("{prefix}-reset"), unix_to_iso8601(reset_sec)));
                 }
-                Provider::Openai | Provider::Gemini | Provider::Xai => {
+                Provider::Openai | Provider::Gemini | Provider::Xai | Provider::Muse => {
                     let prefix = match provider {
-                        Provider::Openai | Provider::Xai => "x-ratelimit",
+                        Provider::Openai | Provider::Xai | Provider::Muse => "x-ratelimit",
                         Provider::Gemini => "x-cc-lb-ratelimit",
                         Provider::Anthropic => unreachable!(),
                     };
@@ -2726,6 +2726,15 @@ mod tests {
                 .iter()
                 .all(|(name, _)| name.starts_with("x-ratelimit-") && name.ends_with("-requests"))
         );
+        // Meta documents the same `x-ratelimit-*` names as OpenAI.
+        let names = |headers: &[(String, String)]| {
+            headers
+                .iter()
+                .map(|(name, _)| name.clone())
+                .collect::<Vec<_>>()
+        };
+        let muse = engine.headers_for_provider(Provider::Muse, "key-a", "principal-a");
+        assert_eq!(names(&muse), names(&openai));
         let gemini = engine.headers_for_provider(Provider::Gemini, "key-a", "principal-a");
         assert_eq!(gemini.len(), 3);
         assert!(gemini.iter().all(|(name, _)| {

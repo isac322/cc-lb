@@ -13,7 +13,7 @@ pub(crate) fn expand(args: PluginArgs, mut module: ItemMod) -> TokenStream2 {
     if handlers.is_empty() {
         return Error::new_spanned(
             &module.ident,
-            "#[plugin] module must contain at least one #[handler(<kind>, provider = \"...\", wire = 2|3|4, description = \"...\", usage = \"...\")] function",
+            "#[plugin] module must contain at least one #[handler(<kind>, provider = \"...\", wire = 2|3|4|5, description = \"...\", usage = \"...\")] function",
         )
         .to_compile_error();
     }
@@ -322,6 +322,8 @@ mod tests {
             fn gemini() {}
             #[handler(filter, provider = "xai", wire = 3, description = "xAI", usage = "Test")]
             fn xai() {}
+            #[handler(filter, provider = "muse", wire = 3, description = "Muse", usage = "Test")]
+            fn muse() {}
         });
         let handlers = collect_handlers(&module).expect("handlers collected");
         assert!(reject_duplicates(&handlers).is_ok());
@@ -335,7 +337,26 @@ mod tests {
         assert!(expanded.contains("fn cc_lb_filter_openai "));
         assert!(expanded.contains("fn cc_lb_filter_gemini "));
         assert!(expanded.contains("fn cc_lb_filter_xai "));
+        assert!(expanded.contains("fn cc_lb_filter_muse "));
         assert!(expanded.contains("\"cc_lb.plugin.v2\""));
+    }
+
+    #[test]
+    fn filter_v5_emits_v5_schema_section_and_dispatch() {
+        let module = module(quote! {
+            #[handler(filter, provider = "muse", wire = 5, description = "Muse V5", usage = "Test")]
+            fn muse_filter(req: ::cc_lb_plugin_wire::v5::FilterRequest) -> ::cc_lb_plugin_wire::v2::FilterResponse { req.into() }
+        });
+        let handlers = collect_handlers(&module).expect("handlers collected");
+        let metadata = plugin_metadata_json(&plugin_args(), &handlers);
+        assert!(metadata.contains(r#""filter_muse":{"wire_version":5"#));
+
+        let expanded = expand(plugin_args(), module).to_string();
+        assert!(!expanded.contains("compile_error"));
+        assert!(expanded.contains("CC_LB_SCHEMA_HASH_FILTER_V5"));
+        assert!(expanded.contains("cc_lb.schema.filter.v5"));
+        assert!(expanded.contains("run_filter_v5"));
+        assert!(expanded.contains("fn cc_lb_filter_muse "));
     }
 
     #[test]

@@ -8,7 +8,7 @@ import type {
 import { type APIRequestContext, expect, type Page, test, uiSdkFor } from '../ui-sdk';
 import { e2eState } from './harness';
 
-const PROVIDERS = ['anthropic', 'openai', 'gemini', 'xai'] as const;
+const PROVIDERS = ['anthropic', 'openai', 'gemini', 'xai', 'muse'] as const;
 type Provider = (typeof PROVIDERS)[number];
 const WIDTHS = [390, 768, 1440] as const;
 const SWITCH_NAME = 'Prefer subscription upstreams';

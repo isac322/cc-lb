@@ -50,6 +50,7 @@ const STOP_LABEL: Record<KeyBillingStopKind, string> = {
   gemini_billing_disabled: 'Billing disabled',
   xai_spending_limit: 'Spend limit reached',
   xai_zero_rpm: 'Account not funded (0 RPM)',
+  muse_billing_error: 'Billing issue',
 };
 
 type StopGuidance = {
@@ -64,6 +65,8 @@ const GEMINI_API_ERRORS_URL =
   'https://ai.google.dev/gemini-api/docs/api-errors';
 const OPENAI_LIMITS_URL =
   'https://platform.openai.com/settings/organization/limits';
+
+export const MUSE_BILLING_URL = 'https://dev.meta.ai/billing';
 
 export type WifBillingRecovery = 'eligible' | 'disabled' | 'auth_blocked';
 
@@ -198,6 +201,13 @@ function stopGuidance(
         action:
           'Add credits or verify team billing in the xAI Console (0 RPM limit).',
       };
+    case 'muse_billing_error':
+      return {
+        action:
+          'Fix billing in the Meta Model API dashboard to resume requests.',
+        href: MUSE_BILLING_URL,
+        linkLabel: 'Meta billing',
+      };
     default:
       return {
         action:
@@ -207,7 +217,9 @@ function stopGuidance(
               ? 'Review Gemini billing settings to resume requests.'
               : provider === 'xai'
                 ? 'Review xAI billing settings to resume requests.'
-                : 'Review the provider billing settings to resume requests.',
+                : provider === 'muse'
+                  ? 'Review Meta Model API billing to resume requests.'
+                  : 'Review the provider billing settings to resume requests.',
       };
   }
 }
@@ -358,6 +370,8 @@ export function CreditStrip({
       <ConsoleLink href={vertexBillingHref}>Billing</ConsoleLink>
     ) : provider === 'gemini' ? (
       <ConsoleLink href={GEMINI_BILLING_URL}>Billing</ConsoleLink>
+    ) : provider === 'muse' ? (
+      <ConsoleLink href={MUSE_BILLING_URL}>Billing</ConsoleLink>
     ) : null;
   const stop = month?.billing_stop ?? null;
   const stopKind = stop?.kind;
@@ -425,9 +439,7 @@ export function CreditStrip({
         />
         <Cell
           label={
-            provider === 'xai' || provider === 'openai' || provider === 'gemini'
-              ? 'Cost at list price'
-              : 'Credits used'
+            provider === 'anthropic' ? 'Credits used' : 'Cost at list price'
           }
           className={RULED_CELL_CLASS}
           value={
@@ -443,7 +455,7 @@ export function CreditStrip({
             loading
               ? skeletonSub
               : month
-                ? provider === 'xai'
+                ? provider === 'xai' || provider === 'muse'
                   ? (qualifier ?? null)
                   : (qualifier ?? 'At list price')
                 : null

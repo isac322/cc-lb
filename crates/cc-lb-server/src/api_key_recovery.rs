@@ -1,5 +1,6 @@
 //! Persist attempt-level API key rejections independently of final request logs.
 //! Probes never borrow client traffic and never compete with the stop writer.
+mod half_open;
 mod probe;
 mod wif_recheck;
 
@@ -11,8 +12,9 @@ use cc_lb_control::anthropic_api_key::AnthropicOrgApi;
 use cc_lb_control::api_key_stops::ApiKeyStops;
 use cc_lb_domain::CredentialMode;
 use cc_lb_storage_api::{
-    ApiKeyProbeOutcome, ApiKeyStop, ChangeChannel, ChangeEvent, Storage, StorageResult,
-    UpstreamHealthStateStore, UpstreamStore,
+    ApiKeyAccessWrite, ApiKeyCapabilities, ApiKeyInference, ApiKeyProbeOutcome, ApiKeyStop,
+    ChangeChannel, ChangeEvent, Storage, StorageError, StorageResult, UpstreamHealthStateStore,
+    UpstreamKind, UpstreamStore,
 };
 use tokio::sync::broadcast;
 use tokio::time::MissedTickBehavior;
@@ -31,6 +33,63 @@ async fn flush(stops: &ApiKeyStops, storage: &dyn UpstreamHealthStateStore) {
             }
         }
     }
+}
+
+/// Stores the access fact learned from client traffic. A changed spec makes
+/// the observation void, so a conflict is final.
+async fn flush_subscription_only(stops: &ApiKeyStops, storage: &dyn Storage) {
+    for (upstream_id, revision) in stops.pending_subscription_only() {
+        match store_subscription_only(storage, upstream_id, revision).await {
+            Ok(()) | Err(StorageError::Conflict { .. }) => {
+                stops.acknowledge_subscription_only(upstream_id, revision);
+            }
+            Err(error) => {
+                tracing::warn!(%error, %upstream_id, "could not persist API key client restriction")
+            }
+        }
+    }
+}
+
+async fn store_subscription_only(
+    storage: &dyn Storage,
+    upstream_id: Uuid,
+    revision: u64,
+) -> StorageResult<()> {
+    let Some(details) = storage.get_api_key_details(upstream_id).await? else {
+        return Ok(());
+    };
+    if details.capabilities.inference == ApiKeyInference::SubscriptionOnly {
+        return Ok(());
+    }
+    let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or_default();
+    storage
+        .write_api_key_access(
+            upstream_id,
+            revision,
+            &ApiKeyAccessWrite {
+                verified: true,
+                key_class: details.key_class,
+                key_hint: details.key_hint,
+                api_key_id: details.api_key_id,
+                needs_workspace: details.needs_workspace,
+                capabilities: ApiKeyCapabilities {
+                    inference: ApiKeyInference::SubscriptionOnly,
+                    ..details.capabilities
+                },
+                remediation: Vec::new(),
+                usage_report_state: details.usage_report_state,
+                provider: details.provider,
+                project_id: details.project_id,
+                project_source: details.project_source,
+                provider_report_state: details.provider_report_state,
+                provider_report_status_metadata: details.provider_report_status_metadata,
+                wif_principal: details.wif_principal,
+                last_error: None,
+                checked_at_unix_secs: Some(now),
+                last_attempt_at_unix_secs: now,
+            },
+        )
+        .await
 }
 
 pub(crate) async fn synchronize(
@@ -67,6 +126,7 @@ pub(crate) async fn synchronize(
             }
         }
         flush(&stops, storage.as_ref()).await;
+        flush_subscription_only(&stops, storage.as_ref()).await;
         if let Err(error) = stops.reload().await {
             tracing::warn!(%error, "could not refresh API key exclusions");
         }
@@ -108,6 +168,9 @@ async fn probe_due_key(
             .await?;
         return Ok(true);
     };
+    if record.kind == UpstreamKind::MuseApiKey {
+        return half_open::check(storage, api, aead, &record, &stop, token).await;
+    }
     let result = if record.credential_mode == CredentialMode::Wif {
         probe::check_wif(api, credential_runtime, &record, &stop.model).await
     } else {
@@ -206,8 +269,7 @@ async fn run_billing_checks(
 mod tests {
     use super::*;
     use cc_lb_storage_api::{
-        ApiKeyStopReason, MetaStore, UpstreamCreate, UpstreamKind, UpstreamUpdate,
-        UpstreamWifCreate,
+        ApiKeyStopReason, MetaStore, UpstreamCreate, UpstreamUpdate, UpstreamWifCreate,
     };
     use fake_anthropic::{AppConfig, MessageScript, ScriptedMessageResponse};
     use http::StatusCode;

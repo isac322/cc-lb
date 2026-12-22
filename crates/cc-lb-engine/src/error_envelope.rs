@@ -31,6 +31,10 @@ pub(crate) fn is_overload_error_identifier(value: &str) -> bool {
             | "overloaded_error"
             | "unavailable"
             | "turn_rate_limit_exceeded"
+            // Muse
+            | "service_overloaded"
+            | "backend_unavailable"
+            | "server_shutting_down"
     )
 }
 

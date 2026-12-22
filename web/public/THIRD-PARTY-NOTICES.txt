@@ -18,7 +18,7 @@ https://aside.com/hero-illustration/new-tab-favicon.svg
 Senpi (OmO launcher mark)
 https://omo.dev/brand/omo-mark.svg
 
-Provider marks for Gemini and xAI in src/components/ui/ProviderLogo.tsx come from
+Provider marks for Gemini, xAI and Muse in src/components/ui/ProviderLogo.tsx come from
 Lobe Icons (https://github.com/lobehub/lobe-icons).
 
 MIT License

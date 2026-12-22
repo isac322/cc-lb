@@ -26,6 +26,7 @@ fn bundle(kind: UpstreamKind) -> OAuthTokenBundle {
         oauth_profile: GeminiOAuthProfile::Antigravity,
         scopes: Vec::new(),
         never_refresh: true,
+        muse: None,
     }
 }
 

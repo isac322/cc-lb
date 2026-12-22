@@ -667,6 +667,7 @@ dependencies = [
  "cc-lb-oidc",
  "cc-lb-plugin-wire",
  "cc-lb-pricing",
+ "cc-lb-provider-muse",
  "cc-lb-provider-spi",
  "cc-lb-provider-xai",
  "cc-lb-providers",
@@ -844,6 +845,7 @@ dependencies = [
  "cc-lb-lifecycle",
  "cc-lb-oauth-protocol",
  "cc-lb-oidc",
+ "cc-lb-provider-muse",
  "cc-lb-provider-xai",
  "cc-lb-quota",
  "cc-lb-request-log",
@@ -941,6 +943,7 @@ dependencies = [
  "cc-lb-observability",
  "cc-lb-oidc",
  "cc-lb-pricing",
+ "cc-lb-provider-muse",
  "cc-lb-provider-spi",
  "cc-lb-provider-xai",
  "cc-lb-providers",
@@ -1242,6 +1245,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "cc-lb-provider-muse"
+version = "2.2.1"
+dependencies = [
+ "bytes",
+ "cc-lb-domain",
+ "cc-lb-provider-spi",
+ "cc-lb-workspace-hack",
+ "http",
+ "serde_json",
+]
+
+[[package]]
 name = "cc-lb-provider-openai"
 version = "2.2.1"
 dependencies = [
@@ -1298,6 +1313,7 @@ dependencies = [
  "cc-lb-domain",
  "cc-lb-provider-anthropic",
  "cc-lb-provider-gemini",
+ "cc-lb-provider-muse",
  "cc-lb-provider-openai",
  "cc-lb-provider-spi",
  "cc-lb-provider-vertex",

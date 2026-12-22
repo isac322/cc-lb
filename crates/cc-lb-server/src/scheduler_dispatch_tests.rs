@@ -309,6 +309,7 @@ async fn lazy_refresh_waits_across_rescheduled_pending_retry_until_generation_ad
             project_id: None,
             scopes: vec!["messages".to_owned()],
             never_refresh: false,
+            muse: None,
         },
         upstream.id.as_bytes(),
     )
@@ -556,6 +557,7 @@ async fn scheduled_oauth_refresh_retries_after_retained_503_lease_expiry_without
             project_id: None,
             scopes: vec!["messages".to_owned()],
             never_refresh: false,
+            muse: None,
         },
         upstream.id.as_bytes(),
     )
@@ -915,6 +917,7 @@ async fn scheduled_oauth_refresh_defers_non_conflict_commit_storage_error_past_r
             project_id: None,
             scopes: vec!["messages".to_owned()],
             never_refresh: false,
+            muse: None,
         },
         upstream.id.as_bytes(),
     )
@@ -3371,6 +3374,7 @@ fn saturate_lifecycle_bus(fixture: &Fixture) -> Vec<tokio::sync::mpsc::Receiver<
         stream: false,
         source_kind: None,
         source_ref_id: None,
+        ingress_provider: None,
         event_kind: None,
         protocol: None,
     });
@@ -6978,6 +6982,7 @@ async fn openai_oauth_renewal_exempts_272k_surcharge_while_api_key_applies_thres
                 oauth_profile: GeminiOAuthProfile::default(),
                 scopes: Vec::new(),
                 never_refresh: false,
+                muse: None,
             };
             let encrypted = EncryptedOAuthTokens::encrypt(
                 &fixture.aead,

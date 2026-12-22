@@ -2,9 +2,9 @@ use std::{collections::BTreeMap, future::Future, sync::Arc};
 
 use anyhow::Result;
 use cc_lb_storage_api::{
-    HarnessIdentity, RequestEvent, RequestEventHistogramQuery, RequestEventKind,
-    RequestEventListItem, RequestEventListQuery, RequestEventStore, RequestEventStreamFilters,
-    StatusClass,
+    HarnessIdentity, MediaUsage, Provider, RequestEvent, RequestEventHistogramQuery,
+    RequestEventKind, RequestEventListItem, RequestEventListQuery, RequestEventStore,
+    RequestEventStreamFilters, StatusClass,
 };
 use uuid::Uuid;
 
@@ -558,6 +558,138 @@ pub async fn request_event_list_model_filter_matches_case_insensitive_prefix<
             );
         }
 
+        Ok(())
+    })
+    .await
+}
+
+/// Unrouted rows follow their recorded ingress provider. Rows without one fall
+/// back to their endpoint kind.
+pub async fn request_event_unrouted_rows_follow_ingress_provider<B: ConformanceBackend>(
+    backend: Arc<B>,
+) -> Result<()> {
+    with_fixture(backend, |storage| async move {
+        const TS: u64 = 1_800_000_000;
+        let upstream_id = Uuid::from_u128(1);
+        for (index, (event_id, upstream, provider, kind)) in [
+            (
+                "anthropic",
+                None,
+                Some(Provider::Anthropic),
+                RequestEventKind::Messages,
+            ),
+            (
+                "muse",
+                None,
+                Some(Provider::Muse),
+                RequestEventKind::Messages,
+            ),
+            // The provider decides even for a kind it does not normally serve.
+            (
+                "muse-embeddings",
+                None,
+                Some(Provider::Muse),
+                RequestEventKind::Embeddings,
+            ),
+            ("older", None, None, RequestEventKind::Messages),
+            // A selected upstream outranks the ingress provider.
+            (
+                "routed",
+                Some(upstream_id),
+                Some(Provider::Muse),
+                RequestEventKind::Messages,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let ts = TS - index as u64;
+            storage
+                .append_request_event(&RequestEvent {
+                    ts,
+                    ts_ms: Some(ts * 1_000),
+                    request_id: format!("request-{event_id}"),
+                    event_id: Some(event_id.to_owned()),
+                    principal_id: Some("owner".to_owned()),
+                    upstream_id: upstream,
+                    ingress_provider: provider,
+                    event_kind: Some(kind),
+                    status: 403,
+                    ..Default::default()
+                })
+                .await?;
+        }
+        let hi = storage.current_request_event_cursor().await?;
+
+        let messages = vec![RequestEventKind::Messages];
+        // More upstreams than the ordered merge supports use another statement.
+        let many_ids: Vec<Uuid> = (100..140).map(Uuid::from_u128).collect();
+        for (providers, legacy_kinds, ids, expected) in [
+            (
+                vec![Provider::Anthropic],
+                messages.clone(),
+                Vec::new(),
+                vec!["anthropic", "older"],
+            ),
+            (
+                vec![Provider::Muse],
+                Vec::new(),
+                Vec::new(),
+                vec!["muse", "muse-embeddings"],
+            ),
+            (
+                vec![Provider::Muse],
+                Vec::new(),
+                vec![upstream_id],
+                vec!["muse", "muse-embeddings", "routed"],
+            ),
+            (
+                vec![Provider::Anthropic, Provider::Muse],
+                messages,
+                many_ids,
+                vec!["anthropic", "muse", "muse-embeddings", "older"],
+            ),
+        ] {
+            for principal_id in [None, Some("owner".to_owned())] {
+                let filters = RequestEventStreamFilters {
+                    principal_id,
+                    provider_upstream_ids: Some(ids.clone()),
+                    provider_unrouted_event_kinds: Some(legacy_kinds.clone()),
+                    ingress_providers: providers.clone(),
+                    ..Default::default()
+                };
+                let page = storage
+                    .list_request_events(&list_query(filters.clone(), None, 10, None, None))
+                    .await?;
+                assert_event_ids(&page, &expected);
+                assert_list_matches_details(storage.as_ref(), &page).await?;
+
+                let streamed = storage
+                    .query_request_events_between_cursors(0, hi, 10, &filters)
+                    .await?;
+                let streamed_ids: Vec<_> = streamed
+                    .iter()
+                    .map(|(_, event)| event.event_id.as_deref().unwrap_or_default())
+                    .collect();
+                assert_eq!(streamed_ids, expected, "cursor: {filters:?}");
+
+                let buckets = storage
+                    .request_event_histogram(&RequestEventHistogramQuery {
+                        since_unix_secs: TS - 60,
+                        until_unix_secs: TS,
+                        bucket_ms: 61_000,
+                        bucket_count: 1,
+                        filters: filters.clone(),
+                        source_kind: None,
+                    })
+                    .await?;
+                assert_eq!(
+                    buckets[0].total_count,
+                    expected.len() as u64,
+                    "histogram: {filters:?}"
+                );
+            }
+        }
         Ok(())
     })
     .await
@@ -1299,6 +1431,11 @@ fn request_event(
         cost_cache_write_12h_micros: Some(38),
         cost_source: Some("provider_total".to_owned()),
         server_side_tool_usage: Some(BTreeMap::from([("web_search".to_owned(), 2)])),
+        media_usage: Some(MediaUsage {
+            images: Some(0),
+            output_video_seconds: Some(5.5),
+            ..Default::default()
+        }),
         ..Default::default()
     }
 }
@@ -1380,6 +1517,7 @@ fn list_projection(event: &RequestEvent) -> RequestEventListItem {
         event_id: event.event_id.clone(),
         source_kind: event.source_kind.clone(),
         event_kind: event.event_kind,
+        ingress_provider: event.ingress_provider,
         protocol: event.protocol,
         principal_id: event.principal_id.clone(),
         upstream_id: event.upstream_id,
@@ -1461,6 +1599,7 @@ fn list_projection(event: &RequestEvent) -> RequestEventListItem {
         cost_cache_write_12h_micros: event.cost_cache_write_12h_micros,
         cost_source: event.cost_source.clone(),
         server_side_tool_usage: event.server_side_tool_usage.clone(),
+        media_usage: event.media_usage.clone(),
     }
 }
 

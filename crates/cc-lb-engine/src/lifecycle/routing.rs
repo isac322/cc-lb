@@ -373,6 +373,9 @@ pub(super) fn upstream_for_record(record: &UpstreamRecord) -> Result<Upstream, S
         StorageUpstreamKind::XaiApiKey | StorageUpstreamKind::XaiOauth => {
             Ok(Upstream::XaiDirect { base_url })
         }
+        StorageUpstreamKind::MuseApiKey | StorageUpstreamKind::MuseOauth => {
+            Ok(Upstream::MuseDirect { base_url })
+        }
         StorageUpstreamKind::VertexApiKey | StorageUpstreamKind::VertexCredential => {
             let Some(config) = record.vertex.as_ref() else {
                 return Err("Vertex upstream is missing its configuration".to_owned());
@@ -417,6 +420,8 @@ pub(crate) fn upstream_kind_for_candidate(kind: StorageUpstreamKind) -> Candidat
         StorageUpstreamKind::VertexCredential => CandidateUpstreamKind::VertexCredential,
         StorageUpstreamKind::XaiApiKey => CandidateUpstreamKind::XaiApiKey,
         StorageUpstreamKind::XaiOauth => CandidateUpstreamKind::XaiOauth,
+        StorageUpstreamKind::MuseApiKey => CandidateUpstreamKind::MuseApiKey,
+        StorageUpstreamKind::MuseOauth => CandidateUpstreamKind::MuseOauth,
     }
 }
 
@@ -537,7 +542,9 @@ pub(super) fn route_for_record(
     let raw_passthrough_base_url = record.base_url.clone().or_else(|| {
         matches!(
             record.kind,
-            StorageUpstreamKind::GeminiOauth | StorageUpstreamKind::XaiOauth
+            StorageUpstreamKind::GeminiOauth
+                | StorageUpstreamKind::XaiOauth
+                | StorageUpstreamKind::MuseOauth
         )
         .then(|| default_base_url(record.kind))
     });
@@ -927,6 +934,14 @@ impl<'v, 'a> FailoverRouter<'v, 'a> {
                 self.view.xai_replay_teams.get(&candidate.upstream_id) == Some(&team)
                     && crate::xai::request::is_grok_subscription(candidate)
             });
+        }
+        if self.request_kind.provider() == cc_lb_domain::Provider::Muse {
+            crate::muse::retain_client_eligible(&mut candidates, &ctx.downstream_headers);
+            crate::muse::retain_quota_available(
+                &mut candidates,
+                &ctx.canonical_model_id,
+                unix_now_ms(&*lifecycle.clock),
+            );
         }
         if self.xai_require_api_host {
             candidates.retain(crate::xai::request::xai_candidate_api_host_eligible);

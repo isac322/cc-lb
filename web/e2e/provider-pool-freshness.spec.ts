@@ -3,11 +3,12 @@ import { TIME_PRESET_SECONDS, type TimePreset } from '../src/lib/timePresets';
 import { installFixtures, NOW } from './codexCreditsFixture';
 import { expect, type Locator, type Page, test, uiSdkFor } from './ui-sdk';
 
-const providers = ['anthropic', 'openai', 'gemini'] as const;
+const providers = ['anthropic', 'openai', 'gemini', 'muse'] as const;
 const windows = {
   anthropic: ['5h', '7d', '7d_fable'],
   openai: ['5h', '7d'],
   gemini: ['gemini_5h', 'gemini_7d', 'third_party_5h', 'third_party_7d'],
+  muse: ['muse_5h', 'muse_7d'],
 };
 
 type TailState = 'fresh-tail' | 'numeric-stale' | 'gap-extended';
