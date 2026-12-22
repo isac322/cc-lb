@@ -1,5 +1,6 @@
 import { ChevronRight, X } from 'lucide-react';
 import {
+  Component,
   type KeyboardEvent,
   type ReactNode,
   useEffect,
@@ -15,6 +16,96 @@ const PANEL_WIDTH = 400;
 const GAP = 28;
 const INTERACTIVE =
   'a, button, input, textarea, select, summary, [role=slider], [tabindex="0"]';
+
+const HOLD_MS = 500;
+
+interface KeptPlace {
+  element: Element;
+  top: number;
+}
+
+/**
+ * Keeps the reader's place when the panel docks or leaves: the feed gets
+ * another width, its rows another height, and the row they acted on would
+ * otherwise slide away. A class, because only `getSnapshotBeforeUpdate` can
+ * read the old layout.
+ */
+class KeepPlace extends Component<{
+  docked: boolean;
+  /** The row of the open item. */
+  row: () => HTMLElement | null | undefined;
+  main: () => HTMLElement | null;
+}> {
+  private stop: (() => void) | null = null;
+
+  getSnapshotBeforeUpdate(previous: { docked: boolean }): KeptPlace | null {
+    if (previous.docked === this.props.docked) return null;
+    const main = this.props.main();
+    if (!main) return null;
+    let element: Element | null | undefined = this.props.row();
+    const rect = element?.getBoundingClientRect();
+    if (!rect || rect.bottom <= 0 || rect.top >= window.innerHeight) {
+      // Scrolled away from it since: keep what is on screen instead.
+      element = document
+        .elementFromPoint?.(
+          main.getBoundingClientRect().left + 40,
+          window.innerHeight / 2,
+        )
+        ?.closest('tr, li');
+    }
+    if (!element || !main.contains(element)) return null;
+    return { element, top: element.getBoundingClientRect().top };
+  }
+
+  componentDidUpdate(
+    _props: unknown,
+    _state: unknown,
+    place: KeptPlace | null,
+  ) {
+    if (!place) return;
+    this.stop?.();
+    const main = this.props.main();
+    if (!main) return;
+    const { element, top } = place;
+    const restore = () => {
+      if (!element.isConnected) return;
+      const moved = element.getBoundingClientRect().top - top;
+      if (Math.abs(moved) >= 1) {
+        window.scrollBy({ top: moved, behavior: 'instant' });
+      }
+    };
+    restore();
+    if (typeof ResizeObserver === 'undefined') return;
+    // Rows measure their new width and settle over the next frames.
+    const observer = new ResizeObserver(restore);
+    observer.observe(main);
+    const userInput = ['wheel', 'touchmove', 'keydown', 'pointerdown'] as const;
+    const stop = () => {
+      observer.disconnect();
+      clearTimeout(timer);
+      for (const type of userInput) window.removeEventListener(type, onInput);
+      this.stop = null;
+    };
+    const started = performance.now();
+    // The key press that closed the panel still has to reach the window.
+    const onInput = (event: Event) => {
+      if (event.timeStamp > started) stop();
+    };
+    const timer = setTimeout(stop, HOLD_MS);
+    for (const type of userInput) {
+      window.addEventListener(type, onInput, { passive: true });
+    }
+    this.stop = stop;
+  }
+
+  componentWillUnmount() {
+    this.stop?.();
+  }
+
+  render() {
+    return null;
+  }
+}
 
 /**
  * Lays out a feed with the inspector of its selected row: beside the feed
@@ -53,6 +144,7 @@ export function Inspector({
   className?: string;
 }) {
   const [frameRef, width] = useElementWidth<HTMLDivElement>();
+  const mainRef = useRef<HTMLDivElement>(null);
   const titleRef = useRef<HTMLHeadingElement>(null);
   const opener = useRef<HTMLElement | null>(null);
   const returnFocusRef = useRef(returnFocus);
@@ -103,6 +195,19 @@ export function Inspector({
 
   return (
     <div ref={frameRef} className={cx('min-w-0', className)}>
+      <KeepPlace
+        docked={docked}
+        main={() => mainRef.current}
+        row={() => {
+          const row = returnFocus?.();
+          if (row) return row;
+          const active = document.activeElement;
+          return active instanceof HTMLElement &&
+            mainRef.current?.contains(active)
+            ? active
+            : null;
+        }}
+      />
       <div
         className={cx(docked && 'grid items-start')}
         style={
@@ -114,7 +219,7 @@ export function Inspector({
             : undefined
         }
       >
-        <div className="min-w-0">
+        <div ref={mainRef} className="min-w-0">
           {typeof children === 'function' ? children(docked) : children}
         </div>
         {docked ? (
@@ -148,30 +253,33 @@ export function Inspector({
           </aside>
         ) : null}
       </div>
-      <Drawer
-        open={open && width > 0 && !fits}
-        onOpenChange={(next) => {
-          if (!next) onClose();
-        }}
-        width="md"
-        title={
-          <span className="flex flex-wrap items-baseline gap-x-3 [overflow-wrap:anywhere]">
-            {title}
-            {meta != null ? (
-              <span className="text-body font-normal text-text-faint">
-                {meta}
-              </span>
-            ) : null}
-          </span>
-        }
-        finalFocus={
-          returnFocus ? () => returnFocusRef.current?.() ?? true : undefined
-        }
-      >
-        <div onKeyDown={onKeyDown} className="px-4 py-4">
-          {content}
-        </div>
-      </Drawer>
+      {/* The drawer renders elsewhere in the page, but its key presses still
+          reach this wrapper, also from its title, where focus starts. */}
+      {/* biome-ignore lint/a11y/noStaticElementInteractions: keyboard shortcuts of the panel; every action also has a button. */}
+      <div className="contents" onKeyDown={onKeyDown}>
+        <Drawer
+          open={open && width > 0 && !fits}
+          onOpenChange={(next) => {
+            if (!next) onClose();
+          }}
+          width="md"
+          title={
+            <span className="flex flex-wrap items-baseline gap-x-3 [overflow-wrap:anywhere]">
+              {title}
+              {meta != null ? (
+                <span className="text-body font-normal text-text-faint">
+                  {meta}
+                </span>
+              ) : null}
+            </span>
+          }
+          finalFocus={
+            returnFocus ? () => returnFocusRef.current?.() ?? true : undefined
+          }
+        >
+          <div className="px-4 py-4">{content}</div>
+        </Drawer>
+      </div>
     </div>
   );
 }
@@ -201,9 +309,16 @@ export function InspectorGroup({
           onClick={() => setOpen((shown) => !shown)}
           className="flex min-h-11 w-full items-center gap-3 rounded-sm py-2.5 text-left text-body text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2"
         >
-          <span className="shrink-0 font-medium">{title}</span>
-          <span className="min-w-0 flex-1 text-right text-text-faint [overflow-wrap:anywhere]">
-            {open ? null : summary}
+          {/* Large text moves the summary under the title. */}
+          <span className="flex min-w-0 flex-1 flex-wrap gap-x-3">
+            <span className="min-w-0 font-medium [overflow-wrap:anywhere]">
+              {title}
+            </span>
+            {open || summary == null ? null : (
+              <span className="min-w-0 flex-1 basis-32 text-right text-text-faint [overflow-wrap:anywhere]">
+                {summary}
+              </span>
+            )}
           </span>
           <ChevronRight
             aria-hidden="true"

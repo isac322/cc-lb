@@ -7,15 +7,16 @@ import type {
 } from '../../lib/oauthReconnect';
 import { Button, Notice } from '../ui/primitives';
 import { RelativeTime } from '../ui/RelativeTime';
+import { NoticeDetails } from './page/NoticeDetails';
 
 const WORDS: Record<OAuthReconnectReason, { title: string; body: string }> = {
   credentials_unreadable: {
     title: 'The saved sign-in cannot be read',
-    body: 'Not serving. Sign in again to replace it.',
+    body: 'Sign in again to replace it.',
   },
   not_connected: {
     title: 'No account connected',
-    body: 'Not serving. Connect an account so requests can use this upstream.',
+    body: 'Connect an account so requests can use this upstream.',
   },
   long_lived_rejected: {
     title: 'The provider rejected the saved sign-in',
@@ -39,11 +40,11 @@ const WORDS: Record<OAuthReconnectReason, { title: string; body: string }> = {
   },
   long_lived_expiring: {
     title: 'The sign-in expires soon',
-    body: 'Still serving. Sign in again before then to avoid a gap.',
+    body: 'Sign in again before then to avoid a gap.',
   },
   refresh_token_expiring: {
     title: 'The sign-in expires soon',
-    body: 'Still serving. Sign in again before then to avoid a gap.',
+    body: 'Sign in again before then to avoid a gap.',
   },
   refresh_token_missing: {
     title: 'This sign-in cannot renew itself',
@@ -55,10 +56,13 @@ export function OAuthReconnectNotice({
   nudge,
   onReconnect,
   pending,
+  details,
 }: {
   nudge: OAuthReconnectNudge;
   onReconnect: () => void;
   pending?: boolean;
+  /** The server's raw code for the problem. */
+  details?: string | null;
 }) {
   const { title, body } = WORDS[nudge.reason];
   return (
@@ -78,6 +82,7 @@ export function OAuthReconnectNotice({
           Expiry: <RelativeTime ts={nudge.expiresAt * 1000} />.
         </>
       ) : null}
+      <NoticeDetails code={details} />
     </Notice>
   );
 }

@@ -328,7 +328,7 @@ export function UpstreamLinksSection({
                 key={`${link.direction}:${link.peer_id}:${link.relation}`}
                 className="grid min-h-12 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-0.5 border-b border-subtle py-1.5 text-body @xl:grid-cols-[minmax(0,15rem)_minmax(0,1fr)_auto]"
               >
-                <span className="text-text-muted max-@xl:col-start-1 @xl:text-text">
+                <span className="text-text-muted @max-xl:col-start-1 @xl:text-text">
                   {peerModeLabel(link)}
                 </span>
                 <SdkButton
@@ -337,7 +337,7 @@ export function UpstreamLinksSection({
                   onClick={() => {
                     onSelectUpstream(link.peer_id);
                   }}
-                  className="inline-flex min-w-0 items-center gap-2 justify-self-start rounded-xs text-left hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 max-lg:min-h-11 max-@xl:col-start-1"
+                  className="inline-flex min-w-0 items-center gap-2 justify-self-start rounded-xs text-left hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 max-lg:min-h-11 @max-xl:col-start-1"
                 >
                   <span className="flex shrink-0 text-text-muted">
                     <ProviderLogo
@@ -355,7 +355,7 @@ export function UpstreamLinksSection({
                 {canUpdate ? (
                   <Button
                     variant="ghost"
-                    className="-mr-3 max-@xl:col-start-2 max-@xl:row-span-2 max-@xl:row-start-1"
+                    className="-mr-3 @max-xl:col-start-2 @max-xl:row-span-2 @max-xl:row-start-1"
                     iconLeft={<Unlink />}
                     aria-label={`Unlink ${link.peer_name}`}
                     disabled={busy}

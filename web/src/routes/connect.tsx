@@ -111,7 +111,7 @@ function ConnectPage() {
       }
     >
       {workbench ? (
-        <div className="@container">
+        <div className="@container [overflow-wrap:break-word]">
           <div className="grid grid-cols-1 gap-10 @4xl:grid-cols-[21rem_minmax(0,1fr)] @4xl:gap-12">
             <div className="flex min-w-0 flex-col gap-7">
               <ToolPicker
@@ -129,7 +129,7 @@ function ConnectPage() {
           </div>
         </div>
       ) : (
-        <>
+        <div className="space-y-10 [overflow-wrap:break-word]">
           <div className="flex flex-col gap-6">
             <ToolPicker value={setup.client} onChange={setup.selectClient} />
             {signIn}
@@ -137,7 +137,7 @@ function ConnectPage() {
             {output}
           </div>
           {reference}
-        </>
+        </div>
       )}
     </DocumentFrame>
   );

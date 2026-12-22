@@ -15,6 +15,7 @@ import {
   classifyConfigLeaf,
   configSettingName,
 } from '../../lib/configEditorModel';
+import { useLocale } from '../../lib/locale';
 import { usePreviewVariant } from '../../lib/previewVariants';
 import { useConfigEditor, useConfigHistory } from '../../lib/queries';
 import { useElementWidth } from '../kit/useElementWidth';
@@ -47,6 +48,7 @@ import { SettingsContext, type SettingsContextValue } from './SettingsContext';
 import { SettingsNav } from './SettingsNav';
 import { SettingsSearch } from './SettingsSearch';
 import type { JsonObject } from './schema';
+import { keepEditedRowInView, useSaveBarRoom } from './scrollRoom';
 import {
   ADMIN_PROVIDERS_PATH,
   buildGroups,
@@ -59,6 +61,7 @@ import {
   missingProviderFields,
   OTHER_PLACES,
   type PlaceId,
+  pathContains,
   reportIssues,
   reportIsValid,
   rowForPath,
@@ -119,6 +122,7 @@ export function SettingsPage({
 }) {
   const canEdit = useOrdinaryPermission()('config:update');
   const form = usePreviewVariant('settings') === 'form';
+  const { effective: locale } = useLocale();
   const editor = useConfigEditor();
   const history = useConfigHistory();
   const data = editor.data;
@@ -145,7 +149,9 @@ export function SettingsPage({
   const place = requested ?? 'network';
   const [frameRef, frameWidth] = useElementWidth<HTMLDivElement>();
   // The width at which `@2xl` puts the list beside the settings.
-  const besideList = frameWidth >= 672;
+  const besideList =
+    frameWidth >=
+    42 * Number.parseFloat(getComputedStyle(document.documentElement).fontSize);
   const placeLabel =
     [...CONFIG_PLACES, ...OTHER_PLACES].find((entry) => entry.id === place)
       ?.label ?? '';
@@ -188,6 +194,7 @@ export function SettingsPage({
         leaf.pathString,
         scalarInfo(data.schema, leaf.schema),
         leaf.editorValue,
+        locale,
       );
       return message
         ? [{ path: leaf.pathString, message, severity: 'error', code: 'local' }]
@@ -206,11 +213,24 @@ export function SettingsPage({
         )
       : [];
     return [...local, ...missing, ...reported];
-  }, [changes, data, model, reported]);
+  }, [changes, data, locale, model, reported]);
   const hasLocalErrors = issues.some((issue) => issue.code === 'local');
-  const errorCount = issues.filter(
-    (issue) => issue.severity === 'error',
-  ).length;
+  // Announcing a problem waits until the value is typed; saving does not.
+  const [typing, setTypingPath] = useState<string | null>(null);
+  const typingTimer = useRef<number | undefined>(undefined);
+  const setTyping = useCallback((path: string | null) => {
+    window.clearTimeout(typingTimer.current);
+    setTypingPath(path);
+    // A new sign-in provider is a small form: only leaving it finishes it.
+    if (path !== null && !path.startsWith(ADMIN_PROVIDERS_PATH))
+      typingTimer.current = window.setTimeout(() => setTypingPath(null), 700);
+  }, []);
+  useEffect(() => () => window.clearTimeout(typingTimer.current), []);
+  const shownErrors = issues.filter(
+    (issue) =>
+      issue.severity === 'error' &&
+      !(typing !== null && pathContains(typing, issue.path)),
+  );
   const pendingRestart = useMemo(
     () => (data && model ? countAwaitingRestart(data, model) : null),
     [data, model],
@@ -219,11 +239,12 @@ export function SettingsPage({
   useEffect(() => {
     if (!draft) return;
     updateSettingsMarker({
-      unsaved: changes.length,
+      // Someone else's draft is not this person's unsaved work.
+      unsaved: canEdit ? changes.length : 0,
       onlyInThisTab: edited && changes.length > 0,
       pendingRestart,
     });
-  }, [changes.length, draft, edited, pendingRestart]);
+  }, [canEdit, changes.length, draft, edited, pendingRestart]);
 
   // ── Rows ──
   const [openRows, setOpenRows] = useState<ReadonlySet<string>>(new Set());
@@ -257,11 +278,30 @@ export function SettingsPage({
             form,
             isOpen: (path) => openRows.has(path),
             setOpen,
+            typing,
+            setTyping,
             onChange: (next: JsonObject) => editSettings(next),
           }
         : null,
-    [canEdit, data, draft, form, openRows, reported, setOpen],
+    [
+      canEdit,
+      data,
+      draft,
+      form,
+      openRows,
+      reported,
+      setOpen,
+      setTyping,
+      typing,
+    ],
   );
+
+  // The bar appears, grows or an error is added below the field: the row being
+  // edited stays readable in full.
+  const bar = useSaveBarRoom();
+  const errorPaths = shownErrors.map((issue) => issue.path).join();
+  // biome-ignore lint/correctness/useExhaustiveDependencies: each of them moves the row or the bar.
+  useLayoutEffect(keepEditedRowInView, [bar.height, openRows, errorPaths]);
 
   // ── Jump to a setting ──
   const [target, setTarget] = useState<string | null>(search.field ?? null);
@@ -269,6 +309,7 @@ export function SettingsPage({
     if (search.field) setTarget(search.field);
   }, [search.field]);
   const prepared = useRef<string | null>(null);
+  const [, requestReveal] = useState(0);
   useLayoutEffect(() => {
     if (!target || groups.length === 0) return;
     if (classifyConfigLeaf(target).categoryId !== place) return;
@@ -285,6 +326,8 @@ export function SettingsPage({
         setOpenGroups((current) => ({ ...current, [group.id]: true }));
       const provider = /^admin\.auth\.providers\[\d+\]/.exec(target)?.[0];
       setOpen(provider ?? row.path, true);
+      // The row may be open already; focus it on the next render either way.
+      requestReveal((count) => count + 1);
       return;
     }
     prepared.current = null;
@@ -323,12 +366,12 @@ export function SettingsPage({
     data && draft && save.stage === null && isBehind(draft, data),
   );
   const denied = isPermissionDenied(editor.error);
-  const errorPlaces = issues
-    .filter((issue) => issue.severity === 'error' && issue.path)
+  const errorPlaces = shownErrors
+    .filter((issue) => issue.path)
     .map((issue) => classifyConfigLeaf(issue.path).categoryId);
 
   const notices =
-    isConfigPlace(place) && !denied ? (
+    (isConfigPlace(place) || place === 'history') && !denied ? (
       <div
         className="flex flex-col gap-3 pb-6 empty:hidden"
         data-testid="config-status-zone"
@@ -348,7 +391,9 @@ export function SettingsPage({
             . Until then cc-lb runs with the settings it started with.
           </Notice>
         ) : null}
-        {history.isError && !isPermissionDenied(history.error) ? (
+        {place !== 'history' &&
+        history.isError &&
+        !isPermissionDenied(history.error) ? (
           <Notice
             tone="warning"
             title="cc-lb may need a restart"
@@ -459,6 +504,7 @@ export function SettingsPage({
           data={data}
           draft={draft}
           changeCount={changes.length}
+          validation={validation}
           save={save}
           configError={editor.error}
         />
@@ -529,12 +575,7 @@ export function SettingsPage({
           }
         />
         <div
-          className={cx(
-            'min-w-0 @2xl:block',
-            // Fields scrolled into view by the keyboard stay clear of the bar.
-            '[&_:is(input,button,a)]:scroll-mb-24',
-            requested === null && 'hidden',
-          )}
+          className={cx('min-w-0 @2xl:block', requested === null && 'hidden')}
         >
           <Link
             to="/settings"
@@ -556,7 +597,15 @@ export function SettingsPage({
         <SaveBar
           save={save}
           count={changes.length}
-          errorCount={errorCount}
+          ref={bar.ref}
+          compact={bar.compact}
+          errorCount={shownErrors.length}
+          onShowError={() => {
+            const first = shownErrors.find((issue) => issue.path);
+            if (first) reveal(first.path);
+            // A problem of the whole file is explained in the review.
+            else save.review(true);
+          }}
           hasLocalErrors={hasLocalErrors}
           writable={writable}
           behind={behind}

@@ -5,6 +5,8 @@ import { type ReactNode, useId, useState } from 'react';
 import type { ConfigValidationIssue } from '../../lib/api';
 import {
   ANTIGRAVITY_CLIENT_SECRET_PATH,
+  type ConfigEditorLeafKind,
+  classifyConfigLeaf,
   configKeyLabel,
   configSettingName,
   configSettingText,
@@ -46,7 +48,7 @@ import {
 } from './settingRows';
 
 export const INLINE_LINK_CLASS =
-  'rounded-xs text-accent-text underline underline-offset-2 hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2';
+  'relative rounded-xs text-accent-text underline underline-offset-2 hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 touch-target';
 
 /** Facts for people who edit the file by hand, below the editor. */
 function Facts({
@@ -115,6 +117,64 @@ function toMessages(issues: readonly ConfigValidationIssue[]) {
   }));
 }
 
+/** A closed row's value, its qualifier, and its problems on their own line. */
+export function RowValue({
+  faint = false,
+  note,
+  messages,
+  children,
+}: {
+  faint?: boolean;
+  note?: ReactNode;
+  messages: readonly { text: string; error: boolean }[];
+  children: ReactNode;
+}) {
+  return (
+    <>
+      <span className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
+        <span className={cx('min-w-0', faint && 'font-normal text-text-faint')}>
+          {children}
+        </span>
+        {note ? (
+          <span className="text-body-sm font-normal text-text-faint">
+            {note}
+          </span>
+        ) : null}
+      </span>
+      {messages.length > 0 ? (
+        <span className="block pt-0.5 font-normal">
+          <IssueText messages={messages} />
+        </span>
+      ) : null}
+    </>
+  );
+}
+
+/** Puts the keyboard on the field of a config path. */
+export function focusField(path: string) {
+  [...document.querySelectorAll<HTMLElement>('[data-field-path]')]
+    .find((field) => field.dataset.fieldPath === path)
+    ?.focus();
+}
+
+/** What a hand-written value has to look like. */
+function formatHint(path: string, kind: ConfigEditorLeafKind): string | null {
+  switch (classifyConfigLeaf(path, kind).presentation) {
+    case 'address':
+      return 'host:port, for example 0.0.0.0:8080 or [::]:8080';
+    case 'env':
+      return 'Name of an environment variable. Its value is never stored or shown here.';
+    case 'path':
+      return 'Path on the cc-lb host';
+    case 'url':
+      return path.startsWith('storage.')
+        ? 'PostgreSQL connection URL, postgres://user:password@host/database'
+        : 'Full URL, starting with https:// or http://';
+    default:
+      return null;
+  }
+}
+
 /** The draft with one value set, or left out again when it adds nothing. */
 function withValue(
   draft: JsonObject,
@@ -137,6 +197,7 @@ function RowActions({
   changed,
   isSet,
   hasDefault,
+  onDone,
   onReset,
   onUnset,
 }: {
@@ -145,6 +206,8 @@ function RowActions({
   changed: boolean;
   isSet: boolean;
   hasDefault: boolean;
+  /** Closes the row; given when something may keep it open. */
+  onDone?: () => void;
   onReset: () => void;
   onUnset?: () => void;
 }) {
@@ -157,7 +220,7 @@ function RowActions({
           variant="ghost"
           className="!text-text"
           aria-label={`Done with ${name}`}
-          onClick={() => setOpen(path, false)}
+          onClick={onDone ?? (() => setOpen(path, false))}
         >
           Done
         </Button>
@@ -241,18 +304,26 @@ function RowDetails({ name, children }: { name: string; children: ReactNode }) {
  */
 function EditorFrame({
   path,
-  onLeave,
+  onDone,
   children,
 }: {
   path: string;
-  onLeave?: () => void;
+  onDone?: () => void;
   children: ReactNode;
 }) {
-  const { form, value, setOpen, onChange } = useSettings();
+  const { form, value, setOpen, setTyping, onChange } = useSettings();
   const [opened] = useState(() => getConfigValue(value, path));
   return (
     <div
-      onBlur={onLeave}
+      onBlur={(event) => {
+        const row = event.currentTarget.closest('[data-config-path]');
+        // Moving on inside the row keeps the layout still under the pointer.
+        if (
+          !(event.relatedTarget instanceof Node) ||
+          !row?.contains(event.relatedTarget)
+        )
+          setTyping(null);
+      }}
       onKeyDown={(event) => {
         if (
           form ||
@@ -263,8 +334,8 @@ function EditorFrame({
           return;
         if (event.key === 'Enter' && event.target.type !== 'checkbox') {
           event.preventDefault();
-          onLeave?.();
-          setOpen(path, false);
+          if (onDone) onDone();
+          else setOpen(path, false);
         }
         if (event.key === 'Escape') {
           event.preventDefault();
@@ -274,6 +345,7 @@ function EditorFrame({
               : setConfigValue(value, path, opened)) as JsonObject,
           );
           if (isSecretPath(path)) replaceSecret(path, null);
+          setTyping(null);
           setOpen(path, false);
         }
       }}
@@ -324,12 +396,12 @@ function detailFacts(
   path: string,
   reading: SettingReading,
   locale: string,
-  range?: string,
+  format: { label: string; value: string } | null,
 ) {
   const facts: { label: string; value: ReactNode }[] = [
     { label: 'Config key', value: <ConfigKey path={path} /> },
   ];
-  if (range) facts.push({ label: 'Allowed', value: range });
+  if (format) facts.push(format);
   if (reading.fallback !== undefined && !reading.isDefault)
     facts.push({
       label: 'Default',
@@ -358,6 +430,7 @@ function detailFacts(
 function ScalarRow({ row }: { row: Extract<SettingRow, { kind: 'value' }> }) {
   const settings = useSettings();
   const { data, value, canEdit, form, isOpen, setOpen, onChange } = settings;
+  const { typing, setTyping } = settings;
   const { effective: locale } = useLocale();
   const errorId = useId();
   const { path, leaf } = row;
@@ -370,11 +443,11 @@ function ScalarRow({ row }: { row: Extract<SettingRow, { kind: 'value' }> }) {
     info.description,
     leaf.kind,
   );
-  const risk = settingRisk(path);
-  // An unfinished value is not an error yet; leaving the field decides.
-  const [typing, setTyping] = useState(false);
-  const local =
-    reading.changed && !typing ? localError(path, info, reading.draft) : null;
+  const risk = settingRisk(path, reading.draft);
+  const problem = reading.changed
+    ? localError(path, info, reading.draft, locale)
+    : null;
+  const local = typing === path ? null : problem;
   const messages = [
     ...(local ? [{ text: local, error: true }] : []),
     ...toMessages(leaf.issues),
@@ -388,8 +461,13 @@ function ScalarRow({ row }: { row: Extract<SettingRow, { kind: 'value' }> }) {
       : 'unknown key'
     : valueNote(path, reading, locale);
   const write = (next: unknown) => {
-    if (typeof next === 'string' || info.type === 'number') setTyping(true);
+    if (typeof next === 'string' || info.type === 'number') setTyping(path);
     onChange(withValue(value, path, reading, next));
+  };
+  const done = () => {
+    setTyping(null);
+    if (problem) focusField(path);
+    else setOpen(path, false);
   };
   const range =
     info.type === 'number' &&
@@ -400,7 +478,17 @@ function ScalarRow({ row }: { row: Extract<SettingRow, { kind: 'value' }> }) {
           ? `${formatSetting(path, info.minimum, locale)} or more`
           : `Up to ${formatSetting(path, info.maximum, locale)}`
       : undefined;
-  const facts = detailFacts(path, reading, locale, range);
+  const format = formatHint(path, leaf.kind);
+  const facts = detailFacts(
+    path,
+    reading,
+    locale,
+    range
+      ? { label: 'Allowed', value: range }
+      : format
+        ? { label: 'Format', value: format }
+        : null,
+  );
   if (guidance.lower) facts.push({ label: 'Lower', value: guidance.lower });
   if (guidance.higher) facts.push({ label: 'Higher', value: guidance.higher });
   if (guidance.enabled)
@@ -422,26 +510,21 @@ function ScalarRow({ row }: { row: Extract<SettingRow, { kind: 'value' }> }) {
     <ValueRow
       label={name}
       value={
-        <span
-          className={cx(shown === undefined && 'font-normal text-text-faint')}
-        >
+        <RowValue faint={shown === undefined} note={note} messages={messages}>
           {formatSetting(path, shown, locale)}
-        </span>
+        </RowValue>
       }
-      note={
-        <>
-          {note}
-          {!editing && messages.length > 0 ? (
-            <IssueText messages={messages} />
-          ) : null}
-        </>
-      }
+      // An error takes the place right under the field; the note follows it.
+      note={editing && messages.length === 0 ? note : null}
       help={
         <>
           {editing ? (
             <div role="status" className="pb-1 empty:hidden">
               <IssueText id={errorId} messages={messages} />
             </div>
+          ) : null}
+          {editing && messages.length > 0 && note ? (
+            <p className="pb-1 text-caption text-text-faint">{note}</p>
           ) : null}
           {text?.help ?? guidance.description}
         </>
@@ -450,7 +533,7 @@ function ScalarRow({ row }: { row: Extract<SettingRow, { kind: 'value' }> }) {
       onEdit={editable ? () => setOpen(path, true) : undefined}
       editor={
         editing ? (
-          <EditorFrame path={path} onLeave={() => setTyping(false)}>
+          <EditorFrame path={path} onDone={done}>
             <ScalarEditor
               label={name}
               path={path}
@@ -479,8 +562,15 @@ function ScalarRow({ row }: { row: Extract<SettingRow, { kind: 'value' }> }) {
                 changed={reading.changed}
                 isSet={!reading.isDefault}
                 hasDefault={reading.fallback !== undefined}
-                onReset={() => write(cloneJson(reading.file))}
-                onUnset={() => write(undefined)}
+                onDone={done}
+                onReset={() => {
+                  write(cloneJson(reading.file));
+                  setTyping(null);
+                }}
+                onUnset={() => {
+                  write(undefined);
+                  setTyping(null);
+                }}
               />
             ) : null}
           </RowFooter>
@@ -508,6 +598,7 @@ function SecretRow({ path }: { path: SecretPath }) {
   const { text } = configSettingText(path);
   const reading = readSetting(data, value, path);
   const replacement = replacements[path];
+  const format = formatHint(path, 'string');
   const word = path === ANTIGRAVITY_CLIENT_SECRET_PATH ? 'secret' : 'URL';
   const stored = reading.draft !== undefined;
   const messages = toMessages(issues.filter((issue) => issue.path === path));
@@ -527,22 +618,15 @@ function SecretRow({ path }: { path: SecretPath }) {
     <ValueRow
       label={name}
       value={
-        <span
-          className={cx(
-            !stored && replacement === null && 'font-normal text-text-faint',
-          )}
-          data-agent-secret=""
+        <RowValue
+          faint={!stored && replacement === null}
+          note={removed && replacement === null ? 'removed, was stored' : null}
+          messages={messages}
         >
-          {state}
-        </span>
+          <span data-agent-secret="">{state}</span>
+        </RowValue>
       }
-      note={
-        <>
-          {editing ? state : null}
-          {removed && replacement === null ? 'removed, was stored' : null}
-          {editing ? null : <IssueText messages={messages} />}
-        </>
-      }
+      note={editing ? state : null}
       help={text?.help ?? guidance.description}
       editLabel={`Edit ${name}`}
       onEdit={canEdit ? () => setOpen(path, true) : undefined}
@@ -580,6 +664,7 @@ function SecretRow({ path }: { path: SecretPath }) {
               <Facts
                 rows={[
                   { label: 'Config key', value: <ConfigKey path={path} /> },
+                  ...(format ? [{ label: 'Format', value: format }] : []),
                 ]}
               />
             </RowDetails>
@@ -639,13 +724,12 @@ function BlockRow({ path }: { path: string }) {
   return (
     <ValueRow
       label={name}
-      value={on || (reading.override && reading.running) ? 'On' : 'Off'}
-      note={
-        <>
-          {note}
-          {editing ? null : <IssueText messages={messages} />}
-        </>
+      value={
+        <RowValue note={note} messages={messages}>
+          {on || (reading.override && reading.running) ? 'On' : 'Off'}
+        </RowValue>
       }
+      note={editing ? note : null}
       help={text?.help}
       editLabel={`Edit ${name}`}
       onEdit={canEdit ? () => setOpen(path, true) : undefined}
@@ -753,17 +837,18 @@ function ChoiceRow({ row }: { row: Extract<SettingRow, { kind: 'choice' }> }) {
   return (
     <ValueRow
       label={name}
-      value={formatSetting(
-        path,
-        reading.override && !reading.changed ? reading.running : reading.shown,
-        locale,
-      )}
-      note={
-        <>
-          {valueNote(path, reading, locale)}
-          {editing ? null : <IssueText messages={messages} />}
-        </>
+      value={
+        <RowValue note={valueNote(path, reading, locale)} messages={messages}>
+          {formatSetting(
+            path,
+            reading.override && !reading.changed
+              ? reading.running
+              : reading.shown,
+            locale,
+          )}
+        </RowValue>
       }
+      note={editing ? valueNote(path, reading, locale) : null}
       help={text?.help}
       editLabel={`Edit ${name}`}
       onEdit={canEdit ? () => setOpen(path, true) : undefined}
@@ -792,7 +877,7 @@ function ChoiceRow({ row }: { row: Extract<SettingRow, { kind: 'choice' }> }) {
           <OverrideHelp reading={reading} />
           <RowFooter>
             <RowDetails name={name}>
-              <Facts rows={detailFacts(path, reading, locale)} />
+              <Facts rows={detailFacts(path, reading, locale, null)} />
             </RowDetails>
             {canEdit ? (
               <RowActions
@@ -832,6 +917,7 @@ const JOB_FIELD_LABELS: Record<string, string> = {
 function JobRow({ row }: { row: Extract<SettingRow, { kind: 'job' }> }) {
   const { data, value, issues, canEdit, form, isOpen, setOpen, onChange } =
     useSettings();
+  const { typing, setTyping } = useSettings();
   const { effective: locale } = useLocale();
   const errorId = useId();
   const { path } = row;
@@ -850,7 +936,10 @@ function JobRow({ row }: { row: Extract<SettingRow, { kind: 'job' }> }) {
         resolveConfigSchema(data.schema, schema),
       );
       const fieldReading = readSetting(data, value, fieldPath);
-      return { field, path: fieldPath, info, reading: fieldReading };
+      const error = fieldReading.changed
+        ? localError(fieldPath, info, fieldReading.draft, locale)
+        : null;
+      return { field, path: fieldPath, info, reading: fieldReading, error };
     })
     .sort(
       (left, right) =>
@@ -859,20 +948,15 @@ function JobRow({ row }: { row: Extract<SettingRow, { kind: 'job' }> }) {
     );
   const reported = issues.filter((issue) => pathContains(path, issue.path));
   const messages = [
-    ...fields.flatMap(
-      ({ path: fieldPath, info, reading: fieldReading, field }) => {
-        const error = fieldReading.changed
-          ? localError(fieldPath, info, fieldReading.draft)
-          : null;
-        return error
-          ? [
-              {
-                text: `${JOB_FIELD_LABELS[field] ?? configKeyLabel(field)}: ${error}`,
-                error: true,
-              },
-            ]
-          : [];
-      },
+    ...fields.flatMap(({ field, path: fieldPath, error }) =>
+      error && typing !== fieldPath
+        ? [
+            {
+              text: `${JOB_FIELD_LABELS[field] ?? configKeyLabel(field)}: ${error}`,
+              error: true,
+            },
+          ]
+        : [],
     ),
     ...toMessages(reported),
   ];
@@ -897,11 +981,11 @@ function JobRow({ row }: { row: Extract<SettingRow, { kind: 'job' }> }) {
     : reading.changed
       ? before === summary
         ? 'timing changed'
-        : `was ${before}`
+        : `was ${before.replace(/^Every/, 'every')}`
       : fields.some((entry) => entry.reading.awaitingRestart)
         ? running === summary
           ? 'timing applies after a restart'
-          : `running ${running} until restart`
+          : `running ${running.replace(/^Every/, 'every')} until restart`
         : reading.isDefault
           ? 'default'
           : null;
@@ -909,20 +993,22 @@ function JobRow({ row }: { row: Extract<SettingRow, { kind: 'job' }> }) {
   const note = [unknown ? 'unknown key' : null, timing]
     .filter((part) => part !== null)
     .join(', ');
+  const done = () => {
+    setTyping(null);
+    const broken = fields.find((entry) => entry.error !== null);
+    if (broken) focusField(broken.path);
+    else setOpen(path, false);
+  };
   const editing = canEdit && (form || isOpen(path));
   return (
     <ValueRow
       label={name}
       value={
-        <span className={cx(summary === 'Off' && 'text-text-muted')}>
-          {summary}
-        </span>
-      }
-      note={
-        <>
-          {note}
-          {editing ? null : <IssueText messages={messages} />}
-        </>
+        <RowValue note={note} messages={messages}>
+          <span className={cx(summary === 'Off' && 'text-text-muted')}>
+            {summary}
+          </span>
+        </RowValue>
       }
       help={
         text?.help ??
@@ -933,8 +1019,8 @@ function JobRow({ row }: { row: Extract<SettingRow, { kind: 'job' }> }) {
       onEdit={canEdit ? () => setOpen(path, true) : undefined}
       editor={
         editing ? (
-          <EditorFrame path={path}>
-            <div className="grid max-w-md grid-cols-1 gap-x-4 gap-y-2 @md:grid-cols-[8.5rem_minmax(0,1fr)] @md:items-center">
+          <EditorFrame path={path} onDone={done}>
+            <div className="grid max-w-md grid-cols-1 gap-x-3 gap-y-2 @md:grid-cols-[7.75rem_minmax(0,1fr)] @md:items-center">
               {fields.map((entry) => {
                 const label =
                   JOB_FIELD_LABELS[entry.field] ?? configKeyLabel(entry.field);
@@ -947,25 +1033,22 @@ function JobRow({ row }: { row: Extract<SettingRow, { kind: 'job' }> }) {
                       info={entry.info}
                       value={entry.reading.draft}
                       fallback={entry.reading.fallback}
-                      invalid={
-                        entry.reading.changed &&
-                        localError(
-                          entry.path,
-                          entry.info,
-                          entry.reading.draft,
-                        ) !== null
-                      }
+                      invalid={entry.error !== null && typing !== entry.path}
                       describedBy={messages.length > 0 ? errorId : undefined}
-                      onChange={(next) =>
+                      onChange={(next) => {
+                        if (entry.info.type === 'number') setTyping(entry.path);
                         onChange(
                           withValue(value, entry.path, entry.reading, next),
-                        )
-                      }
+                        );
+                      }}
                     />
                   </div>
                 );
               })}
             </div>
+            {note ? (
+              <p className="mt-2 text-caption text-text-faint">{note}</p>
+            ) : null}
             <div role="status" className="mt-1">
               <IssueText id={errorId} messages={messages} />
             </div>
@@ -1013,6 +1096,7 @@ function JobRow({ row }: { row: Extract<SettingRow, { kind: 'job' }> }) {
                 changed={reading.changed}
                 isSet={!reading.isDefault}
                 hasDefault={reading.fallback !== undefined}
+                onDone={done}
                 onReset={() =>
                   onChange(
                     (reading.file === undefined
@@ -1049,25 +1133,20 @@ function ListRow({ path }: { path: string }) {
     : isJsonObject(items)
       ? Object.keys(items).length
       : 0;
+  const note = valueNote(path, reading, locale);
   return (
     <ValueRow
       label={name}
       value={
-        <span className={cx(count === 0 && 'font-normal text-text-faint')}>
+        <RowValue
+          faint={count === 0}
+          note={note === 'default' ? null : note}
+          messages={toMessages(
+            issues.filter((issue) => pathContains(path, issue.path)),
+          )}
+        >
           {count === 0 ? 'None' : count}
-        </span>
-      }
-      note={
-        <>
-          {valueNote(path, reading, locale) === 'default'
-            ? null
-            : valueNote(path, reading, locale)}
-          <IssueText
-            messages={toMessages(
-              issues.filter((issue) => pathContains(path, issue.path)),
-            )}
-          />
-        </>
+        </RowValue>
       }
       help={text?.help}
       editLabel={`Edit ${name}`}

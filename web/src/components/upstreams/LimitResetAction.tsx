@@ -31,6 +31,7 @@ import {
   presentCoupon,
   presentCouponEffects,
 } from '../../lib/couponPresentation';
+import { useUpstreamStates } from '../../lib/hooks/useUpstreamStates';
 import {
   claimErrorReason,
   clearPendingLimitResetOp,
@@ -48,7 +49,11 @@ import { ImpactDialog } from '../kit/ImpactDialog';
 import { Button, cx, Drawer, Notice, Skeleton } from '../ui/primitives';
 import { RelativeTime } from '../ui/RelativeTime';
 import { Select } from '../ui/Select';
-import { CouponEffects, couponRowName } from './CouponEffects';
+import {
+  CouponEffects,
+  couponRowName,
+  withPageReadings,
+} from './CouponEffects';
 import { useCouponNudge } from './CouponNudge';
 import { ANCHOR_CLASS } from './connect/parts';
 import { ResetHistoryPanel } from './ResetHistoryPanel';
@@ -372,12 +377,16 @@ export function LimitResetAction({
   const selectedPresentation = selected
     ? presentCoupon(selected, quotaWindows, observationOptions)
     : null;
+  const { byId } = useUpstreamStates();
   const selectedEffects = selected
-    ? presentCouponEffects(selected, quotaWindows, {
-        ...observationOptions,
-        provider,
-        weeklyResetsAt: ember?.weekly_resets_at,
-      })
+    ? withPageReadings(
+        presentCouponEffects(selected, quotaWindows, {
+          ...observationOptions,
+          provider,
+          weeklyResetsAt: ember?.weekly_resets_at,
+        }),
+        byId.get(upstream.id)?.limits,
+      )
     : null;
   const selectedBlocking = selected
     ? blockingReason(selected, ember?.cooldown_until ?? null, nowMs)
@@ -622,7 +631,7 @@ export function LimitResetAction({
       ? canClaim
         ? `Use a limit reset, ${buttonCount} left`
         : `Limit resets, ${buttonCount} left`
-      : 'Reset history';
+      : 'Past limit resets';
   // Expiry is said beside the button whenever a usable grant is at risk of
   // expiring unused (inside 24h or on/before the next natural reset).
   const expiryLabel =
@@ -644,7 +653,7 @@ export function LimitResetAction({
         setSurface('history');
       }}
     >
-      Reset history
+      Past limit resets
     </Button>
   );
   // "5-hour limit" reads mid-sentence; "Weekly limit" needs a small letter.
@@ -668,17 +677,14 @@ export function LimitResetAction({
               : undefined;
 
   const confirmClaim = () => {
-    if (!selected || !data || !selectedUsable || queryError) return;
+    if (!selected || !selectedEffects || !data || !selectedUsable || queryError)
+      return;
     runClaim(
       { grant_id: selected.id, request_id: newUuid() },
       {
         grant: structuredClone(selected),
         presentation: presentCoupon(selected, quotaWindows, observationOptions),
-        effects: presentCouponEffects(selected, quotaWindows, {
-          ...observationOptions,
-          provider,
-          weeklyResetsAt: ember?.weekly_resets_at,
-        }),
+        effects: selectedEffects,
         advice: selectedAdvice ? { ...selectedAdvice } : null,
         grants: structuredClone(selectableGrants),
         activeCount: ownedCount ?? 0,
@@ -719,7 +725,7 @@ export function LimitResetAction({
         onOpenChange={(open) => {
           if (!open) closeDialog();
         }}
-        title="Reset history"
+        title="Past limit resets"
         description={upstream.name}
         width="md"
         footer={
@@ -792,7 +798,7 @@ export function LimitResetAction({
               </Button>
             }
           >
-            See the reset history, or compare the limits with the time of the
+            See past limit resets, or compare the limits with the time of the
             request. A different number of resets left does not prove it.
           </Notice>
           <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 text-body-sm">
@@ -1063,10 +1069,7 @@ export function LimitResetAction({
                   href={surfaceUrl}
                   target="_blank"
                   rel="noreferrer"
-                  className={cx(
-                    ANCHOR_CLASS,
-                    'mt-3 text-body-sm max-lg:min-h-11',
-                  )}
+                  className={cx(ANCHOR_CLASS, 'mt-3 text-body-sm')}
                 >
                   Manage on {providerSurface}
                   <ExternalLink className="size-3.5" aria-hidden="true" />

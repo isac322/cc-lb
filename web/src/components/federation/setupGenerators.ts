@@ -44,14 +44,19 @@ export interface AdminSetupInput {
   /** Overrides the key address derived from the preset. */
   jwksUri?: string;
   inlineJwks?: string;
-  /** A rule filled in by the operator. Its claims are used exactly as given. */
+  /** Whether the new provider starts switched on. Default true. */
+  issuerEnabled?: boolean;
+  /**
+   * A rule filled in by the operator; its claims are used exactly as given.
+   * Null leaves the rule for later, undefined writes an example rule.
+   */
   rule?: {
     name: string;
     tokenTtlSecs: number;
     targetPrincipalId?: string;
     jitTemplate?: FederationJitTemplate;
     enabled: boolean;
-  };
+  } | null;
 }
 
 export interface ManualSnippet {
@@ -960,7 +965,7 @@ function resolveAdminSetup(
       ? { fallback_subject_claim: fallbackSubjectClaim }
       : {}),
     audiences,
-    enabled: true,
+    enabled: input.issuerEnabled ?? true,
   };
 
   const { claims: parsedMatchClaims } = parseAndValidateMatchClaims(
@@ -1051,6 +1056,21 @@ export function buildAdminSetupPrompt(input: AdminSetupInput): string {
     proxyHeader,
     fallbackSubjectClaim,
   } = resolveAdminSetup(input, '<issuer-id-from-step-2>');
+  const withRule = input.rule !== null;
+  const live = issuerPayload.enabled && withRule && mappingPayload.enabled;
+  const ruleStep = withRule
+    ? [
+        `3. Verify step 2 produced a non-empty \`issuer_id\`, then create the mapping rule via \`POST ${adminUrl}/admin/v1/federation/rules\` (or update an existing rule on that exact issuer with \`PATCH ${adminUrl}/admin/v1/federation/rules/{id}\` and revision${fallbackSubjectClaim ? '; fallback-subject tokens require `mapping_mode: "explicit_principal"` with `match_claims.sub_exact` and `match_claims.allow_fallback_subject: true`' : ''}).${issuerPayload.enabled ? '' : ' If the issuer already existed and is enabled, STOP and ask the operator first: the rule would take effect immediately.'}`,
+        '```json',
+        JSON.stringify(mappingPayload, null, 2),
+        '```',
+      ]
+    : [
+        '3. Do not create a mapping rule. The operator adds it later, and nobody can sign in through this issuer until then.',
+      ];
+  const confirmStep = live
+    ? `4. Confirm \`GET ${adminUrl}/admin/v1/federation/issuers\` and \`/rules\` show \`enabled: true\`, verify signing keys via \`GET ${adminUrl}/admin/v1/federation/signing-keys\` (first key mints on first \`POST ${proxyUrl}/v1/oauth/token\` exchange unless explicitly rotated with \`POST /admin/v1/federation/signing-keys/rotate\`), and hand off the \`User onboarding\` configuration without printing raw tokens.`
+    : `4. Confirm \`GET ${adminUrl}/admin/v1/federation/issuers\` shows the issuer with \`enabled: ${issuerPayload.enabled}\`${withRule ? ` and \`/rules\` shows the rule with \`enabled: ${mappingPayload.enabled}\`` : ' and `/rules` has no new rule for it'}. Do not enable anything and do not test a token exchange against \`${proxyUrl}/v1/oauth/token\`: sign-in is refused until the operator finishes the setup.`;
 
   return [
     'Configure proxy federation on cc-lb via the Admin REST API, then verify and prepare client onboarding.',
@@ -1070,11 +1090,8 @@ export function buildAdminSetupPrompt(input: AdminSetupInput): string {
     '```json',
     JSON.stringify(issuerPayload, null, 2),
     '```',
-    `3. Verify step 2 produced a non-empty \`issuer_id\`, then create the mapping rule via \`POST ${adminUrl}/admin/v1/federation/rules\` (or update an existing rule on that exact issuer with \`PATCH ${adminUrl}/admin/v1/federation/rules/{id}\` and revision${fallbackSubjectClaim ? '; fallback-subject tokens require `mapping_mode: "explicit_principal"` with `match_claims.sub_exact` and `match_claims.allow_fallback_subject: true`' : ''}):`,
-    '```json',
-    JSON.stringify(mappingPayload, null, 2),
-    '```',
-    `4. Confirm \`GET ${adminUrl}/admin/v1/federation/issuers\` and \`/rules\` show \`enabled: true\`, verify signing keys via \`GET ${adminUrl}/admin/v1/federation/signing-keys\` (first key mints on first \`POST ${proxyUrl}/v1/oauth/token\` exchange unless explicitly rotated with \`POST /admin/v1/federation/signing-keys/rotate\`), and hand off the \`User onboarding\` configuration without printing raw tokens.`,
+    ...ruleStep,
+    confirmStep,
   ].join('\n');
 }
 
@@ -1475,8 +1492,28 @@ export function buildAdminManualSnippets(
     fallbackSubjectClaim,
   } = resolveAdminSetup(input, '$ISSUER_ID');
 
+  const withRule = input.rule !== null;
   const issuerEndpoint = `${adminUrl}/admin/v1/federation/issuers`;
   const rulesEndpoint = `${adminUrl}/admin/v1/federation/rules`;
+
+  const ruleCurl = [
+    // Asked for a provider that is off, but this address is already live.
+    ...(issuerPayload.enabled
+      ? []
+      : [
+          'if printf \'%s\\n\' "$existing_json" | jq -e --arg id "$ISSUER_ID" \'any(.issuers[]?; .id == $id and .enabled)\' >/dev/null && [ "${ALLOW_LIVE_RULE:-0}" != "1" ]; then',
+          '  echo "Issuer $ISSUER_ID already exists and is on, so a rule would take effect now; set ALLOW_LIVE_RULE=1 to continue." >&2',
+          '  exit 1',
+          'fi',
+        ]),
+    '',
+    '# Create the mapping rule bound to verified $ISSUER_ID:',
+    `rule_body="$(jq -nc --arg issuer_id "$ISSUER_ID" --argjson tpl ${shellSingleQuote(JSON.stringify(rulePayloadForShell))} '$tpl + {issuer_id: $issuer_id}')"`,
+    `curl -fsS --globoff -X POST ${shellSingleQuote(rulesEndpoint)} \\`,
+    '  -H "Authorization: Bearer $CC_LB_ADMIN_TOKEN" \\',
+    '  -H "content-type: application/json" \\',
+    '  -d "$rule_body"',
+  ];
 
   const issuerCurl = [
     'set -euo pipefail',
@@ -1539,19 +1576,27 @@ export function buildAdminManualSnippets(
       : []),
     'fi',
     'if [ -z "$ISSUER_ID" ]; then',
-    '  echo "Failed to resolve ISSUER_ID; aborting before creating mapping rule." >&2',
+    `  echo "Failed to resolve ISSUER_ID${withRule ? '; aborting before creating mapping rule' : ''}." >&2`,
     '  exit 1',
     'fi',
-    '',
-    '# Create the mapping rule bound to verified $ISSUER_ID:',
-    `rule_body="$(jq -nc --arg issuer_id "$ISSUER_ID" --argjson tpl ${shellSingleQuote(JSON.stringify(rulePayloadForShell))} '$tpl + {issuer_id: $issuer_id}')"`,
-    `curl -fsS --globoff -X POST ${shellSingleQuote(rulesEndpoint)} \\`,
-    '  -H "Authorization: Bearer $CC_LB_ADMIN_TOKEN" \\',
-    '  -H "content-type: application/json" \\',
-    '  -d "$rule_body"',
+    ...(withRule ? ruleCurl : []),
   ].join('\n');
 
   const tomlRuleTarget = buildTomlRuleTarget(input, jitTemplate);
+
+  const tomlRule = [
+    '',
+    '[[federation.rules]]',
+    `issuer_id = ${tomlQuote(issuerPayload.name)}`,
+    `name = ${tomlQuote(rulePayloadForShell.name)}`,
+    `mapping_mode = ${tomlQuote(input.mappingMode)}`,
+    `token_ttl_secs = ${rulePayloadForShell.token_ttl_secs}`,
+    `enabled = ${rulePayloadForShell.enabled}`,
+    ...(input.mappingMode === 'explicit_principal' ? tomlRuleTarget : []),
+    '',
+    ...buildTomlMatchClaimsLines(rulePayloadForShell.match_claims),
+    ...(input.mappingMode === 'jit_human' ? ['', ...tomlRuleTarget] : []),
+  ];
 
   const tomlSeed = [
     '[federation]',
@@ -1571,18 +1616,8 @@ export function buildAdminManualSnippets(
       ? [`fallback_subject_claim = ${tomlQuote(fallbackSubjectClaim)}`]
       : []),
     `audiences = [${issuerPayload.audiences.map((a) => tomlQuote(a)).join(', ')}]`,
-    'enabled = true',
-    '',
-    '[[federation.rules]]',
-    `issuer_id = ${tomlQuote(issuerPayload.name)}`,
-    `name = ${tomlQuote(rulePayloadForShell.name)}`,
-    `mapping_mode = ${tomlQuote(input.mappingMode)}`,
-    `token_ttl_secs = ${rulePayloadForShell.token_ttl_secs}`,
-    `enabled = ${rulePayloadForShell.enabled}`,
-    ...(input.mappingMode === 'explicit_principal' ? tomlRuleTarget : []),
-    '',
-    ...buildTomlMatchClaimsLines(rulePayloadForShell.match_claims),
-    ...(input.mappingMode === 'jit_human' ? ['', ...tomlRuleTarget] : []),
+    `enabled = ${issuerPayload.enabled}`,
+    ...(withRule ? tomlRule : []),
   ].join('\n');
 
   const rotateEndpoint = `${adminUrl}/admin/v1/federation/signing-keys/rotate`;

@@ -576,14 +576,22 @@ export function localError(
   path: string,
   info: ScalarInfo,
   value: unknown,
+  locale: string,
 ): string | null {
   if (isSecretPath(path)) return null;
-  if (info.type === 'number')
+  if (info.type === 'number') {
+    const { minimum, maximum } = info;
+    // Bounds are named in the units the value is typed in.
+    if (typeof value === 'number') {
+      if (minimum !== undefined && value < minimum)
+        return `Enter ${formatSetting(path, minimum, locale)} or more.`;
+      if (maximum !== undefined && value > maximum)
+        return `Enter ${formatSetting(path, maximum, locale)} or less.`;
+    }
     return checkConfigScalar(value, {
       kind: info.integer ? 'integer' : 'number',
-      minimum: info.minimum,
-      maximum: info.maximum,
     });
+  }
   if (info.type !== 'text') return null;
   return checkConfigScalar(
     value,
@@ -665,6 +673,16 @@ export function naturalUnit(
   );
 }
 
+/** One amount in the largest unit that needs no rounding. */
+function formatAmount(
+  value: number,
+  units: readonly UnitOption[],
+  locale: string,
+): string {
+  const unit = naturalUnit(value, units);
+  return `${new Intl.NumberFormat(locale, { maximumFractionDigits: 20 }).format(value / (unit?.factor ?? 1))} ${unit?.label ?? ''}`;
+}
+
 function formatDuration(seconds: number, locale: string): string {
   if (seconds === 0) return '0 seconds';
   const parts: string[] = [];
@@ -692,17 +710,21 @@ export function formatSetting(
     return (text?.inverted ? !value : value) ? 'On' : 'Off';
   if (typeof value === 'number') {
     const { unit } = classifyConfigLeaf(path, 'integer');
+    if (value === 0 && text?.zero?.label) return text.zero.label;
+    // Not a valid value; it reads the way it was typed.
+    if (unit && value < 0)
+      return formatAmount(value, UNIT_OPTIONS[unit], locale);
     if (unit === 'secs') return formatDuration(value, locale);
     if (unit === 'days') return formatDuration(value * 86_400, locale);
     if (unit === 'ms')
       return value < 1_000
         ? `${value} ms`
         : formatDuration(value / 1_000, locale);
-    if (unit === 'bytes') {
-      const natural = naturalUnit(value, UNIT_OPTIONS.bytes);
-      return `${exact(value / (natural?.factor ?? 1), { locale })} ${natural?.label ?? 'bytes'}`;
-    }
-    return exact(value, { locale });
+    if (unit === 'bytes')
+      return formatAmount(value, UNIT_OPTIONS.bytes, locale);
+    return value < 0
+      ? new Intl.NumberFormat(locale).format(value)
+      : exact(value, { locale });
   }
   if (typeof value === 'string') {
     if (value === '') return 'Empty';
@@ -801,9 +823,12 @@ export function readSetting(
 }
 
 /** Why changing this setting needs a second look; null for most. */
-export function settingRisk(path: string): string | null {
+export function settingRisk(path: string, value?: unknown): string | null {
+  const { text } = configSettingText(path);
   return (
-    configSettingText(path).text?.risk ?? classifyConfigLeaf(path).dangerImpact
+    (value === 0 ? text?.zero?.risk : undefined) ??
+    text?.risk ??
+    classifyConfigLeaf(path).dangerImpact
   );
 }
 
@@ -885,7 +910,7 @@ export function listChanges(
         secret:
           isSecretPath(path) ||
           Boolean(overrideForPath(data.overrides, path)?.sensitive),
-        risk: settingRisk(path),
+        risk: settingRisk(path, getConfigValue(value, path)),
       };
     })
     .sort(

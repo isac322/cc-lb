@@ -66,15 +66,43 @@ export function matchesEveryone(claims: FederationMatchClaims): boolean {
   );
 }
 
-function Value({ children, code }: { children: string; code?: boolean }) {
+/** Moves to the next line whole and breaks only when wider than the line. */
+const WHOLE_CLASS = 'inline-block max-w-full [overflow-wrap:anywhere]';
+
+/** The arrow stays on the line of what follows it. */
+function Arrow() {
   return (
-    <span
-      className={cx(
-        '[overflow-wrap:anywhere]',
-        code ? 'font-mono text-[0.8125rem]' : 'font-medium',
-      )}
-    >
-      {middleTruncate(children, 40, 16)}
+    <>
+      <span className="sr-only"> becomes </span>
+      <ArrowRight
+        aria-hidden="true"
+        strokeWidth={1.75}
+        className="mr-2 ml-1 -mt-0.5 inline size-3.5 text-text-faint"
+      />
+    </>
+  );
+}
+
+function Value({
+  children,
+  code,
+  before,
+  after,
+}: {
+  children: string;
+  code?: boolean;
+  /** Kept on the value's line. */
+  before?: ReactNode;
+  /** Punctuation that must stay on the value's line. */
+  after?: string;
+}) {
+  return (
+    <span className={WHOLE_CLASS}>
+      {before}
+      <span className={code ? 'font-mono text-[0.8125rem]' : 'font-medium'}>
+        {middleTruncate(children, 40, 16)}
+      </span>
+      {after}
     </span>
   );
 }
@@ -82,8 +110,8 @@ function Value({ children, code }: { children: string; code?: boolean }) {
 function either(values: readonly string[]): ReactNode {
   return values.map((value, index) => (
     <Fragment key={value}>
-      {index === 0 ? '' : index === values.length - 1 ? ' or ' : ', '}
-      <Value>{value}</Value>
+      {index === 0 ? '' : index === values.length - 1 ? ' or ' : ' '}
+      <Value after={index < values.length - 2 ? ',' : undefined}>{value}</Value>
     </Fragment>
   ));
 }
@@ -170,48 +198,63 @@ export function RuleSentence({
   const source = template?.name_source;
   return (
     <p className={cx('max-w-[75ch] text-body text-text', className)}>
-      <WhoWords claims={claims} />
-      <ArrowRight
-        aria-hidden="true"
-        strokeWidth={1.75}
-        className="mx-2 -mt-0.5 inline size-3.5 text-text-faint"
-      />
-      <span className="sr-only"> becomes </span>
+      <WhoWords claims={claims} />{' '}
       {mode === 'jit_human' ? (
         <>
-          own principal
+          <span className={WHOLE_CLASS}>
+            <Arrow />
+            own principal,
+          </span>
           {template?.name_prefix ? (
             <>
-              , prefix <Value>{template.name_prefix}</Value>
+              {' '}
+              prefix <Value after=",">{template.name_prefix}</Value>
             </>
           ) : null}
           {source && source !== 'email'
-            ? `, named by ${NAME_SOURCE_WORDS[source]}`
+            ? ` named by ${NAME_SOURCE_WORDS[source]},`
             : null}
         </>
       ) : !targetId ? (
-        'shared principal …'
+        <span className={WHOLE_CLASS}>
+          <Arrow />
+          shared principal …,
+        </span>
       ) : targetName ? (
         linkTarget ? (
-          <Link
-            to="/principals"
-            search={{ selectedId: targetId } as never}
-            className="rounded-xs font-medium text-accent-text [overflow-wrap:anywhere] hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
-          >
-            {targetName}
-          </Link>
+          <span className={WHOLE_CLASS}>
+            <Arrow />
+            <Link
+              to="/principals"
+              search={{ selectedId: targetId } as never}
+              className={cx(
+                'touch-target rounded-xs font-medium text-accent-text hover:underline',
+                'focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2',
+              )}
+            >
+              {targetName}
+            </Link>
+            ,
+          </span>
         ) : (
-          <Value>{targetName}</Value>
+          <Value before={<Arrow />} after=",">
+            {targetName}
+          </Value>
         )
       ) : (
         <>
-          <Value code>{targetId}</Value>
+          <Value
+            code
+            before={<Arrow />}
+            after={targetMissing ? undefined : ','}
+          >
+            {targetId}
+          </Value>
           {targetMissing ? (
-            <span className="text-danger-text"> (deleted principal)</span>
+            <span className="text-danger-text"> (deleted principal),</span>
           ) : null}
         </>
-      )}
-      {', '}
+      )}{' '}
       <span className="whitespace-nowrap">{durationWords(ttlSecs)}</span>
     </p>
   );

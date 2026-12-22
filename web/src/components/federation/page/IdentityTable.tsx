@@ -5,7 +5,7 @@ import type { FederationExternalIdentity } from '../../../lib/api';
 import { middleTruncate } from '../../../lib/federationRuleSummary';
 import { useCopyButton } from '../../../lib/useCopyButton';
 import { OverflowMenu } from '../../kit/OverflowMenu';
-import { Button } from '../../ui/primitives';
+import { Button, cx } from '../../ui/primitives';
 import { RelativeTime } from '../../ui/RelativeTime';
 import {
   Table,
@@ -14,6 +14,8 @@ import {
   TableHeadCell,
   TableRow,
 } from '../../ui/Table';
+
+import { Breakable } from './parts';
 
 const FIRST_ROWS = 25;
 
@@ -78,7 +80,13 @@ export function IdentityTable({
                   <Link
                     to="/principals"
                     search={{ selectedId: identity.principal_id } as never}
-                    className="rounded-xs font-medium text-text [overflow-wrap:anywhere] hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                    className={cx(
+                      'touch-target rounded-xs font-medium text-text [overflow-wrap:anywhere] hover:underline',
+                      'focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2',
+                      // A normal name never breaks at a hyphen; the subject
+                      // column gives way instead.
+                      name.length <= 40 && '@2xl:whitespace-nowrap',
+                    )}
                   >
                     {name}
                   </Link>
@@ -104,14 +112,16 @@ export function IdentityTable({
                     </span>
                   ) : null}
                   <span className="font-mono text-data">
-                    {middleTruncate(identity.subject, 40, 16)}
+                    <Breakable
+                      text={middleTruncate(identity.subject, 40, 16)}
+                    />
                   </span>
                 </TableCell>
                 {extraText ? (
                   <TableCell
                     className={`${CELL_CLASS} text-text-muted [overflow-wrap:anywhere] @max-2xl:col-span-2 @max-2xl:row-start-4 @max-2xl:text-body-sm`}
                   >
-                    {extraText}
+                    <Breakable text={extraText} />
                   </TableCell>
                 ) : extra ? (
                   <TableCell className={CELL_CLASS} />

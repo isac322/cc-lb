@@ -14,6 +14,7 @@ import {
   type Upstream,
 } from '../../lib/api';
 import { useOrdinaryPermission } from '../../lib/authSession';
+import { isMissingCredentialError } from '../../lib/providers';
 import {
   useRecheckApiKey,
   useUpdateUpstream,
@@ -130,8 +131,11 @@ export function ApiKeyAccessSection({
     anthropic && (notice === 'never_checked' || notice === 'check_failed');
   const recheckNow = () => recheck.mutate(upstream.id);
 
-  const status =
-    access.inference === 'denied'
+  // No key is saved at all: there is nothing to replace or check.
+  const missing = isMissingCredentialError(upstream.status.last_apply_error);
+  const status = missing
+    ? { className: 'text-danger-text', label: 'None saved' }
+    : access.inference === 'denied'
       ? { className: 'text-danger-text', label: `Rejected by ${vendor}` }
       : access.verified && access.inference === 'ok'
         ? { className: undefined, label: `Accepted by ${vendor}` }
@@ -142,7 +146,7 @@ export function ApiKeyAccessSection({
   const textAction = (label: string, onClick: () => void) => (
     <SdkButton
       type="button"
-      className={cx(ANCHOR_CLASS, 'rounded-xs max-lg:min-h-11')}
+      className={cx(ANCHOR_CLASS, 'rounded-xs')}
       onClick={onClick}
     >
       {label}
@@ -203,7 +207,7 @@ export function ApiKeyAccessSection({
   const workspaceNotice =
     anthropic && keyUsable && orgScoped && ws.mode === 'required' && !editing;
   const shortId = ws.id ? shortWorkspaceId(ws.id) : null;
-  const showRecheck = !noticeOwnsRecheck && canRecheck;
+  const showRecheck = !missing && !noticeOwnsRecheck && canRecheck;
   const showReplace =
     (canReplace || canEditVertexTarget) &&
     !(anthropic && notice === 'rejected');
@@ -237,7 +241,11 @@ export function ApiKeyAccessSection({
               iconLeft={canReplace ? <KeyRound /> : undefined}
               onClick={onReplace}
             >
-              {canReplace ? 'Replace key' : 'Edit project and location'}
+              {!canReplace
+                ? 'Edit project and location'
+                : missing
+                  ? 'Add key'
+                  : 'Replace key'}
             </Button>
           ) : null}
         </>
@@ -277,17 +285,19 @@ export function ApiKeyAccessSection({
             </span>
           }
           note={
-            <>
-              {kindLabel ? `${kindLabel}, ` : null}
-              {checkedAt === null ? (
-                'never checked'
-              ) : (
-                <>
-                  {access.verified ? 'checked ' : 'last tried '}
-                  <RelativeTime ts={checkedAt * 1000} />
-                </>
-              )}
-            </>
+            missing ? undefined : (
+              <>
+                {kindLabel ? `${kindLabel}, ` : null}
+                {checkedAt === null ? (
+                  'never checked'
+                ) : (
+                  <>
+                    {access.verified ? 'checked ' : 'last tried '}
+                    <RelativeTime ts={checkedAt * 1000} />
+                  </>
+                )}
+              </>
+            )
           }
         />
         <EndpointRow
@@ -296,7 +306,9 @@ export function ApiKeyAccessSection({
           editing={editingEndpoint}
           onEditingChange={setEndpointEditing}
         />
-        {upstream.kind === 'xai_api_key' ? null : !anthropic ? (
+        {/* Without a key only a Vertex target has anything to say. */}
+        {upstream.kind === 'xai_api_key' ||
+        (missing && !vertex) ? null : !anthropic ? (
           <ProviderAccessRows
             access={access}
             provider={
@@ -463,7 +475,7 @@ function ProviderAccessRows({
               {actionable && onOpenOpenaiReporting ? (
                 <SdkButton
                   type="button"
-                  className={cx(ANCHOR_CLASS, 'rounded-xs max-lg:min-h-11')}
+                  className={cx(ANCHOR_CLASS, 'rounded-xs')}
                   onClick={onOpenOpenaiReporting}
                 >
                   Get reported usage

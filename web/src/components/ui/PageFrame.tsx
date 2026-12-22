@@ -109,7 +109,7 @@ export function DocumentFrame<T extends string = string>(
   const link = tabs?.trailingLink;
   const trailing =
     link || (tabs && actions) ? (
-      <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+      <div className="flex max-w-full flex-wrap items-center gap-x-4 gap-y-2">
         {link ? (
           <Link
             to={link.to as never}
@@ -134,6 +134,7 @@ export function DocumentFrame<T extends string = string>(
   return (
     <div
       data-frame="document"
+      data-width={width}
       data-scroll-policy={fit ? 'panes-from-lg' : 'page'}
       data-testid={testId}
       className={cx(

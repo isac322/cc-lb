@@ -1,6 +1,6 @@
 import './shell.css';
 
-import { useRouterState } from '@tanstack/react-router';
+import { useNavigate, useRouterState } from '@tanstack/react-router';
 import {
   type ReactNode,
   useCallback,
@@ -9,12 +9,16 @@ import {
   useState,
 } from 'react';
 import { navItemFor, useDesignNavigation } from '../../designs/registry';
-import { useAuthSessionContext } from '../../lib/authSession';
+import {
+  type AdminSession,
+  useAuthSessionContext,
+} from '../../lib/authSession';
 import { useUpstreamStates } from '../../lib/hooks/useUpstreamStates';
 import { usePreviewVariant } from '../../lib/previewVariants';
 import { cx } from '../ui/primitives';
 import { useConnection } from './connection';
 import { NavRail } from './NavRail';
+import { NAV_ITEMS } from './navItems';
 import { PhoneBar } from './PhoneBar';
 import { PAGE_TITLE_ID } from './pageTitle';
 import { RolePreviewBar } from './RolePreviewBar';
@@ -84,6 +88,26 @@ function useFocusTitleOnPageChange() {
   }, [page]);
 }
 
+/**
+ * A role preview starts on the first page the role can open. It is chosen on
+ * Console access, which most roles cannot. A reload during a preview stays put.
+ */
+function useOpenPageOfPreviewedRole(session: AdminSession | null) {
+  const navigate = useNavigate();
+  const role = session?.view_as?.role_id;
+  const previous = useRef(role);
+  useEffect(() => {
+    if (previous.current === role) return;
+    previous.current = role;
+    if (role === undefined || session === null) return;
+    const page = NAV_ITEMS.find(
+      ({ permissions }) =>
+        permissions.length === 0 || permissions.some(session.can),
+    );
+    if (page) void navigate({ to: page.path, search: page.search });
+  }, [role, session, navigate]);
+}
+
 export function AppShell({
   children,
   onCommandPalette,
@@ -99,7 +123,9 @@ export function AppShell({
   const { current, scopeLabel } = useDesignNavigation();
   const registered = useRegisteredShellTitle();
   const { version } = useConnection();
-  const previewing = useAuthSessionContext()?.view_as != null;
+  const session = useAuthSessionContext();
+  const previewing = session?.view_as != null;
+  useOpenPageOfPreviewedRole(session);
   // A provider scope is Overview seen through one provider: the page keeps
   // its title and the tab names the scope.
   const title = scopeLabel
@@ -117,7 +143,7 @@ export function AppShell({
     { short, layoutKey: `${layout}:${previewing}` },
   );
   return (
-    <div className="min-h-dvh bg-ground text-text">
+    <div data-shell={layout} className="min-h-dvh bg-ground text-text">
       <a
         href={`#${MAIN_ID}`}
         onClick={(event) => {

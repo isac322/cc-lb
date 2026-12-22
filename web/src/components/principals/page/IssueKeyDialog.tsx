@@ -1,5 +1,5 @@
 import { Input } from '@ui-sdk/react/input';
-import { ArrowUpRight } from 'lucide-react';
+import { ArrowUpRight, TriangleAlert } from 'lucide-react';
 import { useId, useRef, useState } from 'react';
 import { resolveDefaultProxyOrigin } from '../../../lib/proxyOrigin';
 import { useIssueKey, useStatus } from '../../../lib/queries';
@@ -10,7 +10,9 @@ import {
 } from '../../connect/clients';
 import {
   buildConnectAgentPrompt,
+  buildConnectPlan,
   type ConnectClientId,
+  type ConnectGeneratorInput,
 } from '../../connect/connectGenerators';
 import { CodeBlock, CopyField } from '../../kit/CopyField';
 import { useDirtyGuard } from '../../kit/DirtyGuard';
@@ -34,13 +36,13 @@ function saveCommand(key: string): string {
   return `umask 077 && mkdir -p "$HOME/.config/cc-lb" && printf '%s' '${key}' > "$HOME/.config/cc-lb/proxy-key"`;
 }
 
-function setupText(
+function setupInput(
   client: ConnectClientId,
   target: Target,
   proxyOrigin: string,
   serverVersion: string | undefined,
-): string {
-  return buildConnectAgentPrompt({
+): ConnectGeneratorInput {
+  return {
     authKind: 'static',
     client,
     proxyOrigin,
@@ -57,7 +59,7 @@ function setupText(
       oidcClientId: '',
       assertionFilePath: '',
     },
-  });
+  };
 }
 
 /** What to do with the new key: finish here, or give it to someone else. */
@@ -75,12 +77,28 @@ function KeyHandoff({
   const [client, setClient] = useState<ConnectClientId>(initialTool);
   const toolLabelId = useId();
   const tool = connectClient(client).label;
-  const prompt = setupText(
+  const input = setupInput(
     client,
     target,
     resolveDefaultProxyOrigin(status.data?.public_proxy_url),
     status.data?.version,
   );
+  const prompt = buildConnectAgentPrompt(input);
+  // What the setup takes away is said before the text that does it.
+  const replaces = buildConnectPlan(input).flatMap(
+    (step) => step.replaces ?? [],
+  );
+  const warning =
+    replaces.length > 0 ? (
+      <p className="flex items-start gap-2 text-body text-text">
+        <TriangleAlert
+          aria-hidden="true"
+          strokeWidth={1.75}
+          className="mt-0.5 size-4 shrink-0 text-warn-text"
+        />
+        <span className="min-w-0 wrap-anywhere">{replaces.join(' ')}</span>
+      </p>
+    ) : null;
 
   return (
     <div className="flex flex-col gap-6">
@@ -97,11 +115,11 @@ function KeyHandoff({
             { value: 'other', label: 'Hand over' },
           ]}
         />
-        <div className="flex items-center gap-2">
+        <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
           <span id={toolLabelId} className="text-body text-text-muted">
             Tool
           </span>
-          <div className="w-40">
+          <div className="w-40 min-w-0 max-w-full">
             <Select
               aria-labelledby={toolLabelId}
               value={client}
@@ -137,6 +155,7 @@ function KeyHandoff({
                 ? '2. Give this to a coding agent in your project. It uses the saved key.'
                 : `2. Paste this into ${tool}. It sets itself up with the saved key.`}
             </p>
+            {warning}
             <CodeBlock
               label={`Setup for ${tool}`}
               code={prompt}
@@ -156,6 +175,7 @@ function KeyHandoff({
               2. Send this setup text any way you like. It contains no secret
               and explains how to save the key.
             </p>
+            {warning}
             <CodeBlock
               label={`Setup text for ${tool}`}
               code={prompt}

@@ -29,7 +29,7 @@ export interface AuditRow {
 }
 
 const LINK_CLASS =
-  'rounded-xs font-medium text-text underline decoration-subtle-strong underline-offset-4 hover:decoration-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2';
+  'touch-target inline-block max-w-full rounded-xs font-medium text-text underline decoration-subtle-strong underline-offset-4 hover:decoration-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2';
 
 /** Entries shown per side of "Same object". */
 const HISTORY_SHOWN = 3;
@@ -332,7 +332,7 @@ export function AuditInspectorContent({
         </Row>
         {targets.length > 0 ? (
           <Row label="Affects">
-            <ul className="flex flex-col gap-1">
+            <ul className="flex flex-col gap-1 max-lg:gap-6">
               {targets.map((target) => (
                 <li key={`${target.kind}:${target.id ?? target.name}`}>
                   <TargetLink target={target} maps={maps} />

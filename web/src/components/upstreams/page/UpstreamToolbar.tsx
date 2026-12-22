@@ -4,6 +4,7 @@ import {
   PROVIDER_LABELS,
   type UpstreamAuthFilter,
 } from '../../../lib/providers';
+import { NEAR_LIMIT_LABEL } from '../../../lib/upstreamState';
 import { EntityFilter, EntityToolbar } from '../../ui/EntityList';
 import type { FacetCounts } from './listModel';
 import type {
@@ -18,7 +19,7 @@ import type {
 const STATUS_LABEL: Record<StatusFilter, string> = {
   all: 'Any status',
   attention: 'Needs action',
-  near_limit: 'Near limit',
+  near_limit: NEAR_LIMIT_LABEL,
   disabled: 'Turned off',
 };
 const AUTH_LABEL: Record<UpstreamAuthFilter, string> = {
@@ -42,6 +43,7 @@ export function UpstreamToolbar({
   sort,
   counts,
   action,
+  wide = false,
   onChange,
 }: {
   query: string;
@@ -49,6 +51,8 @@ export function UpstreamToolbar({
   sort: UpstreamSort;
   counts: FacetCounts;
   action: ReactNode;
+  /** One row across a full-width page. */
+  wide?: boolean;
   onChange: (patch: Partial<UpstreamSearch>) => void;
 }) {
   const { status, auth, provider } = facets;
@@ -65,6 +69,7 @@ export function UpstreamToolbar({
   return (
     <EntityToolbar<UpstreamSort>
       entity="upstream"
+      wide={wide}
       query={query}
       onSearch={(q) => onChange({ q })}
       action={action}

@@ -1,12 +1,14 @@
 import { Link } from '@tanstack/react-router';
-import { ArrowRight, CircleAlert, Clock } from 'lucide-react';
+import { ArrowRight } from 'lucide-react';
 import { type ReactNode, useMemo } from 'react';
+import { FaultIcon } from '../components/kit/FaultIcon';
 import { linePath } from '../components/kit/historyGeometry';
 import { TONE_TEXT } from '../components/kit/StatusSentence';
 import { useElementWidth } from '../components/kit/useElementWidth';
 import { ProviderLogo } from '../components/ui/ProviderLogo';
 import { cx, SECTION_LINK_CLASS, Skeleton } from '../components/ui/primitives';
 import type { PoolHistory } from '../lib/hooks/useLimitHistory';
+import type { BillingChecks } from '../lib/hooks/useUpstreamStates';
 import { logsLink } from '../lib/links';
 import { percent, useNumbers } from '../lib/numbers';
 import { isIndeterminatePricing } from '../lib/pricingCompleteness';
@@ -19,6 +21,7 @@ import {
   needsAction,
   type UpstreamState,
 } from '../lib/upstreamState';
+import { billingDoubt, scopeBilling } from './BillingNotice';
 import { PoolCreditCell, PoolLimits } from './PoolLimits';
 import { sumTraffic } from './trafficModel';
 import { RANGE_WORDS, stepFor } from './useOverviewRange';
@@ -26,7 +29,7 @@ import type { PoolCredits } from './usePoolExtras';
 
 const TREND_HEIGHT = 40;
 const NAME_LINK =
-  'rounded-sm font-medium text-text [overflow-wrap:anywhere] hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2';
+  'touch-target rounded-sm font-medium text-text wrap-break-word hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2';
 
 function PoolTrend({ pool, range }: { pool: PoolHistory; range: TimePreset }) {
   const [ref, width] = useElementWidth<HTMLDivElement>();
@@ -111,28 +114,26 @@ function ClosestUpstream({ states }: { states: readonly UpstreamState[] }) {
   );
 }
 
-function NeedsActionLine({ states }: { states: readonly UpstreamState[] }) {
+function NeedsActionLine({
+  states,
+  billing,
+}: {
+  states: readonly UpstreamState[];
+  billing: BillingChecks;
+}) {
+  const doubt = billingDoubt(billing);
   const broken = states.filter(needsAction).sort(compareByFault);
   if (broken.length === 0) {
-    return <span className="text-text-muted">Nothing</span>;
+    return <span className="text-text-muted">{doubt ?? 'Nothing'}</span>;
   }
   return (
     <ul className="flex flex-col gap-2">
       {broken.map(({ upstream, faults }) => {
-        const bad = faults.some(({ severity }) => severity === 'bad');
-        const Icon = bad ? CircleAlert : Clock;
         const action = faults.find((fault) => fault.action)?.action;
         const [fault] = faults;
         return (
           <li key={upstream.id} className="flex items-start gap-2">
-            <Icon
-              aria-hidden="true"
-              strokeWidth={1.75}
-              className={cx(
-                'mt-0.5 size-4 shrink-0',
-                bad ? 'text-danger-text' : 'text-warn-text',
-              )}
-            />
+            <FaultIcon faults={faults} className="mt-0.5" />
             <div className="min-w-0">
               <Link
                 to="/upstreams"
@@ -160,6 +161,7 @@ function NeedsActionLine({ states }: { states: readonly UpstreamState[] }) {
           </li>
         );
       })}
+      {doubt ? <li className="text-body-sm text-text-muted">{doubt}</li> : null}
     </ul>
   );
 }
@@ -175,6 +177,7 @@ export function PoolColumns({
   states,
   range,
   credits,
+  billing,
   help,
 }: {
   providers: readonly ProviderFamily[];
@@ -182,10 +185,12 @@ export function PoolColumns({
   states: readonly UpstreamState[];
   range: TimePreset;
   credits: PoolCredits | null;
+  billing: BillingChecks;
   help: ReactNode;
 }) {
   const numbers = useNumbers();
-  const [ref, width] = useElementWidth<HTMLElement>();
+  const [ref, frameWidth, scale] = useElementWidth<HTMLElement>();
+  const width = frameWidth / scale;
   const usage = useUsage(
     range,
     stepFor(range),
@@ -195,6 +200,10 @@ export function PoolColumns({
     {
       providers,
     },
+  );
+  const byId = useMemo(
+    () => new Map(states.map((state) => [state.upstream.id, state])),
+    [states],
   );
   const costs = useMemo(
     () =>
@@ -228,7 +237,7 @@ export function PoolColumns({
               key={provider}
               data-provider={provider}
               className={cx(
-                'row-span-6 grid min-w-0 grid-rows-subgrid gap-y-5',
+                'row-span-6 grid min-w-0 grid-cols-[minmax(0,1fr)] grid-rows-subgrid gap-y-5',
                 column > 0 && 'border-l border-subtle pl-6',
                 column < perRow - 1 && 'pr-6',
               )}
@@ -237,7 +246,7 @@ export function PoolColumns({
                 <Link
                   to="/providers/$provider"
                   params={{ provider }}
-                  className="inline-flex items-center gap-2 rounded-sm text-text hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                  className="touch-target inline-flex items-center gap-2 rounded-sm text-text hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
                 >
                   <span
                     aria-hidden="true"
@@ -288,7 +297,10 @@ export function PoolColumns({
                 <ClosestUpstream states={own} />
               </Fact>
               <Fact label="Needs action">
-                <NeedsActionLine states={own} />
+                <NeedsActionLine
+                  states={own}
+                  billing={scopeBilling(billing, provider, byId)}
+                />
               </Fact>
               {pool && !pool.isPending ? (
                 <PoolTrend pool={pool} range={range} />

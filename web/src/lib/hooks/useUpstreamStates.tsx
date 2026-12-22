@@ -1,4 +1,4 @@
-import { useQueries } from '@tanstack/react-query';
+import { useQueries, useQueryClient } from '@tanstack/react-query';
 import {
   createContext,
   type ReactNode,
@@ -53,6 +53,16 @@ export interface UpstreamStates {
   limitsPending: boolean;
   limitsError: boolean;
   limitsDenied: boolean;
+  billing: BillingChecks;
+}
+
+/** Upstreams whose billing may have stopped without the console knowing. */
+export interface BillingChecks {
+  pending: readonly Upstream[];
+  failed: readonly Upstream[];
+  denied: readonly Upstream[];
+  /** Asks again for every failed one. */
+  retry: () => void;
 }
 
 const LATEST_WINDOWS = QUOTA_WINDOW_ORDER.join(',');
@@ -74,57 +84,96 @@ const RECENT_WEEKLY = {
   bucketSecs: 1_800,
 } as const;
 
+type BillingStop = NonNullable<
+  UpstreamKeyUsageResponse['month']
+>['billing_stop'];
+type BillingAnswer = 'known' | 'pending' | 'failed' | 'denied';
+
+function billingKey(upstream: Upstream) {
+  return qk.upstreamKeyUsage(
+    upstream.id,
+    '24h',
+    'hour',
+    upstream.credential_mode === 'wif' ? upstream.spec_revision : undefined,
+  );
+}
+
+function combineBilling(
+  results: readonly {
+    data: BillingStop | undefined;
+    error: Error | null;
+    isError: boolean;
+    errorUpdateCount: number;
+  }[],
+): { stop: BillingStop | undefined; answer: BillingAnswer }[] {
+  return results.map(({ data, error, isError, errorUpdateCount }) => ({
+    stop: data ?? undefined,
+    answer: isPermissionDenied(error)
+      ? 'denied'
+      : // A failed first read turns pending again on every later attempt.
+        isError || (data === undefined && errorUpdateCount > 0)
+        ? 'failed'
+        : data === undefined
+          ? 'pending'
+          : 'known',
+  }));
+}
+
 /**
  * An operator must act on a billing stop, but only each upstream's own usage
  * reports it. Same cache entries as the detail pane's 24-hour usage.
  */
-function useBillingStops(upstreams: readonly Upstream[] | undefined) {
+function useBilling(upstreams: readonly Upstream[] | undefined) {
   const allowed = useOrdinaryPermission()('usage:read');
-  return useQueries({
-    queries: (upstreams ?? [])
-      .filter(
-        (upstream) => upstream.enabled && !isOAuthUpstreamKind(upstream.kind),
-      )
-      .map((upstream) => ({
-        queryKey: qk.upstreamKeyUsage(
-          upstream.id,
-          '24h',
-          'hour',
-          upstream.credential_mode === 'wif'
-            ? upstream.spec_revision
-            : undefined,
+  const client = useQueryClient();
+  const billed = useMemo(
+    () =>
+      (upstreams ?? []).filter(
+        ({ enabled, kind }) => enabled && !isOAuthUpstreamKind(kind),
+      ),
+    [upstreams],
+  );
+  const answers = useQueries({
+    queries: billed.map((upstream) => ({
+      queryKey: billingKey(upstream),
+      enabled: allowed,
+      meta: { inlineError: true },
+      staleTime: BILLING_POLL_MS,
+      refetchInterval: (query: { state: { error: Error | null } }) =>
+        isPermissionDenied(query.state.error) ? false : BILLING_POLL_MS,
+      queryFn: ({ signal }: { signal: AbortSignal }) =>
+        getJson<UpstreamKeyUsageResponse>(
+          `/admin/v1/upstreams/${upstream.id}/usage?range=24h&step=hour`,
+          { signal },
         ),
-        enabled: allowed,
-        meta: { inlineError: true },
-        staleTime: BILLING_POLL_MS,
-        refetchInterval: (query: { state: { error: Error | null } }) =>
-          isPermissionDenied(query.state.error) ? false : BILLING_POLL_MS,
-        queryFn: ({ signal }: { signal: AbortSignal }) =>
-          getJson<UpstreamKeyUsageResponse>(
-            `/admin/v1/upstreams/${upstream.id}/usage?range=24h&step=hour`,
-            { signal },
-          ),
-        select: (usage: UpstreamKeyUsageResponse) => ({
-          id: upstream.id,
-          stop: usage.month?.billing_stop ?? null,
-        }),
-      })),
-    combine: combineBillingStops,
+      select: (usage: UpstreamKeyUsageResponse) =>
+        usage.month?.billing_stop ?? null,
+    })),
+    combine: combineBilling,
   });
-}
-
-type BillingStop = NonNullable<
-  UpstreamKeyUsageResponse['month']
->['billing_stop'];
-
-function combineBillingStops(
-  results: { data: { id: string; stop: BillingStop } | undefined }[],
-): Record<string, BillingStop> {
-  const stops: Record<string, BillingStop> = {};
-  for (const { data } of results) {
-    if (data?.stop) stops[data.id] = data.stop;
-  }
-  return stops;
+  return useMemo(() => {
+    const stops = new Map<string, BillingStop>();
+    const unknown: Record<Exclude<BillingAnswer, 'known'>, Upstream[]> = {
+      pending: [],
+      failed: [],
+      denied: [],
+    };
+    billed.forEach((upstream, index) => {
+      const { stop, answer } = answers[index] ?? { answer: 'pending' };
+      if (stop) stops.set(upstream.id, stop);
+      const known = allowed ? answer : 'denied';
+      if (known !== 'known') unknown[known].push(upstream);
+    });
+    const checks: BillingChecks = {
+      ...unknown,
+      retry: () => {
+        for (const upstream of unknown.failed) {
+          void client.refetchQueries({ queryKey: billingKey(upstream) });
+        }
+      },
+    };
+    return { stops, checks };
+  }, [billed, answers, allowed, client]);
 }
 
 const UpstreamStatesContext = createContext<UpstreamStates | null>(null);
@@ -169,7 +218,7 @@ export function UpstreamStatesProvider({ children }: { children: ReactNode }) {
   });
   const status = useStatus();
   const { nudges } = useOAuthReconnectNudges(upstreams, inventory.error);
-  const billingStops = useBillingStops(upstreams);
+  const { stops, checks: billing } = useBilling(upstreams);
 
   const [browserNow, setBrowserNow] = useState(() => Date.now());
   useEffect(() => {
@@ -219,7 +268,7 @@ export function UpstreamStatesProvider({ children }: { children: ReactNode }) {
             upstream,
             nudge: nudges.get(upstream.id) ?? null,
             runtime: runtimeById.get(upstream.id),
-            billingStop: billingStops[upstream.id],
+            billingStop: stops.get(upstream.id),
             canReconnect,
             nowUnixSecs,
             formatMoment,
@@ -235,6 +284,7 @@ export function UpstreamStatesProvider({ children }: { children: ReactNode }) {
                 formatMoment,
               })
             : [],
+          reading?.windows,
         ),
       );
     }
@@ -249,6 +299,7 @@ export function UpstreamStatesProvider({ children }: { children: ReactNode }) {
       limitsPending: hasSubscription && latest.isPending,
       limitsError: latest.isError && !limitsDenied,
       limitsDenied,
+      billing,
     };
   }, [
     upstreams,
@@ -260,7 +311,8 @@ export function UpstreamStatesProvider({ children }: { children: ReactNode }) {
     latest.isPending,
     status.data,
     nudges,
-    billingStops,
+    stops,
+    billing,
     history,
     canReconnect,
     momentLabel,

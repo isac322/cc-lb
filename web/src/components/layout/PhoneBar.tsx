@@ -20,7 +20,7 @@ import { PAGE_TITLE_SELECTOR } from './pageTitle';
 import { SettingsBadge } from './SettingsBadge';
 
 const TAB =
-  'gate relative flex min-h-12 min-w-0 flex-col items-center justify-center gap-1 rounded-sm py-1 text-caption font-medium transition-colors hover:text-text ' +
+  'gate relative flex min-h-[48px] min-w-0 flex-col items-center justify-center gap-[4px] rounded-sm py-[4px] font-medium transition-colors hover:text-text ' +
   'focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2';
 
 const SHEET_ROW =
@@ -58,7 +58,7 @@ export function PhoneBar({ ref }: { ref: Ref<HTMLElement> }) {
                 className={cx(TAB, isCurrent ? 'text-text' : 'text-text-muted')}
               >
                 <Icon
-                  className="size-5"
+                  className="shell-tab-icon"
                   strokeWidth={1.75}
                   aria-hidden="true"
                 />
@@ -80,7 +80,7 @@ export function PhoneBar({ ref }: { ref: Ref<HTMLElement> }) {
           className={cx(TAB, inMore ? 'text-text' : 'text-text-muted')}
         >
           <MoreHorizontal
-            className="size-5"
+            className="shell-tab-icon"
             strokeWidth={1.75}
             aria-hidden="true"
           />

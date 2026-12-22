@@ -34,7 +34,7 @@ export const COMPAT_GROUPS = [
   { id: 'request', title: 'Request options' },
   { id: 'cache', title: 'Prompt caching' },
   { id: 'tools', title: 'Tools' },
-  { id: 'endpoints', title: 'Chat Completions, compact and audio' },
+  { id: 'endpoints', title: 'Chat, compact and audio' },
 ] as const;
 
 export interface CompatField {

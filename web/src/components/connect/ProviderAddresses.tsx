@@ -104,29 +104,31 @@ export function ProviderAddresses({
       title="Provider addresses"
       subtitle="For a tool that is not listed above"
       action={
-        <Button
-          variant="ghost"
-          className="sm:-mr-3 max-sm:-ml-3"
-          aria-expanded={showNotes}
-          aria-controls={
-            showNotes
-              ? rows.map((row) => `${notesId}-${row.id}`).join(' ')
-              : undefined
-          }
-          onClick={() => setShowNotes((value) => !value)}
-          iconRight={
-            <ChevronDown
-              aria-hidden="true"
-              strokeWidth={1.75}
-              className={cx(
-                'transition-transform motion-reduce:transition-none',
-                showNotes && 'rotate-180',
-              )}
-            />
-          }
-        >
-          Technical notes
-        </Button>
+        // The wrapper carries the outdent, so the label keeps its full width.
+        <div className="sm:-mr-3 max-sm:-ml-3">
+          <Button
+            variant="ghost"
+            aria-expanded={showNotes}
+            aria-controls={
+              showNotes
+                ? rows.map((row) => `${notesId}-${row.id}`).join(' ')
+                : undefined
+            }
+            onClick={() => setShowNotes((value) => !value)}
+            iconRight={
+              <ChevronDown
+                aria-hidden="true"
+                strokeWidth={1.75}
+                className={cx(
+                  'transition-transform motion-reduce:transition-none',
+                  showNotes && 'rotate-180',
+                )}
+              />
+            }
+          >
+            Technical notes
+          </Button>
+        </div>
       }
     >
       <ul

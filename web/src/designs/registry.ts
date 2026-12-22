@@ -21,10 +21,8 @@ const PROVIDER_PREFIX = '/providers/';
 /** Provider scopes are views of Overview, not places of their own. */
 export function navItemFor(pathname: string): NavItem | undefined {
   if (pathname.startsWith(PROVIDER_PREFIX)) return NAV_ITEMS[0];
-  return NAV_ITEMS.find(
-    ({ path }) =>
-      pathname === path || (path !== '/' && pathname.startsWith(`${path}/`)),
-  );
+  const page = pathname.replace(/(?<=.)\/$/, '');
+  return NAV_ITEMS.find(({ path }) => path === page);
 }
 
 /** One navigation model drives the rail, the bar, the phone bar and titles. */

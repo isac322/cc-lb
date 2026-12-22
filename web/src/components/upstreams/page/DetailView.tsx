@@ -96,8 +96,21 @@ type ConnectChange = 'replace' | 'to-wif' | 'from-wif';
 function useStatusParts(state: UpstreamState): StatusPart[] {
   const openedAt = fiveHourWindowStart(state);
   const { data } = useTopPrincipals(state.upstream.id, openedAt);
+  // The notice explains a fault; this line only says what it does to traffic.
+  if (!state.off && state.faults.length > 0) {
+    const fault =
+      state.faults.find(({ serving }) => serving === false) ??
+      state.faults.find(({ serving }) => serving === null) ??
+      state.faults[0];
+    return [
+      {
+        text: `${fault?.effect ?? 'It is not known whether requests still get through'}.`,
+        tone: fault?.severity,
+      },
+    ];
+  }
   const parts = upstreamStatusParts(state);
-  if (state.off || state.faults.length > 0 || !data) return parts;
+  if (state.off || !data) return parts;
   const count = `${data.length} ${data.length === 1 ? 'principal' : 'principals'}`;
   return [
     {
@@ -193,6 +206,7 @@ export function DetailView({
   onSelectUpstream,
   onCreateAndLinkWif,
   onCreateAndLinkApiKey,
+  onDeleting,
 }: {
   upstream: Upstream;
   onBack: () => void;
@@ -201,6 +215,8 @@ export function DetailView({
   onSelectUpstream?: (id: string) => void;
   onCreateAndLinkWif?: (source: Upstream) => void;
   onCreateAndLinkApiKey?: (source: Upstream) => void;
+  /** Told while a delete runs, and with false when it failed. */
+  onDeleting?: (deleting: boolean) => void;
 }) {
   const can = useOrdinaryPermission();
   const canEdit = can('upstreams:update');
@@ -630,7 +646,7 @@ export function DetailView({
           credentialNoticeShown={nudge !== null}
         />
       ) : null}
-      <TechnicalDetails upstream={upstream} applyError={applyError} />
+      <TechnicalDetails state={state} applyError={applyError} />
     </>
   );
 
@@ -738,24 +754,29 @@ export function DetailView({
         />
       ) : null}
       <UpstreamImpactDialog
-        upstream={upstream}
+        state={state}
         action={risky}
         pending={toggle.isPending || remove.isPending}
         error={risky === 'delete' ? remove.error : toggle.error}
         onCancel={() => setRisky(null)}
         onTurnOff={() => setEnabled(false, () => setRisky(null))}
-        onDelete={() =>
-          remove.mutate(
-            { id: upstream.id, spec_revision: upstream.spec_revision },
-            {
-              onSuccess: () => {
-                setRisky(null);
+        onDelete={() => {
+          onDeleting?.(true);
+          // The list drops this upstream, and this view with it, before the
+          // mutation settles; per-call callbacks would then never run.
+          remove
+            .mutateAsync({
+              id: upstream.id,
+              spec_revision: upstream.spec_revision,
+            })
+            .then(
+              () => {
                 toast.success(`${upstream.name} deleted`);
                 onBack();
               },
-            },
-          )
-        }
+              () => onDeleting?.(false),
+            );
+        }}
       />
     </>
   );

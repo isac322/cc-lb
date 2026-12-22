@@ -32,8 +32,7 @@ export function LogsPagination({
     <nav
       aria-label="Log pagination"
       aria-busy={loading || showNextPending}
-      // Phones get 40px buttons (Button's touch height), so the bar grows too.
-      className="h-12 max-md:h-14 shrink-0 flex items-center justify-between gap-4"
+      className="flex min-h-12 shrink-0 flex-wrap items-center justify-between gap-x-4 gap-y-2 py-2"
     >
       <div
         aria-live="polite"
@@ -51,7 +50,7 @@ export function LogsPagination({
           </span>
         )}
       </div>
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         <Button
           variant="secondary"
           onClick={onPrev}

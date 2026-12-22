@@ -1,5 +1,6 @@
 // "Add identity provider": choose a provider, fill in the details, then finish
 // here or hand the same details to an agent or a shell.
+import { Link } from '@tanstack/react-router';
 import { Input } from '@ui-sdk/react/input';
 import { Check, ChevronLeft, ChevronRight, Copy } from 'lucide-react';
 import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
@@ -24,8 +25,10 @@ import {
   Field,
   INPUT_CLASS,
   Notice,
+  SECTION_LINK_CLASS,
   Section,
   SegmentedControl,
+  ToggleSwitch,
 } from '../../ui/primitives';
 import {
   type AdminIdpPreset,
@@ -131,7 +134,7 @@ function ProviderStep({
   onChoose: (guide: PresetGuide) => void;
 }) {
   return (
-    <Section title="Which sign-in do you use?" subtitle={existing}>
+    <Section title={'Which sign\u2011in do you use?'} subtitle={existing}>
       <ul className="-mx-3 flex flex-col">
         {PRESET_GUIDES.map((guide) => (
           <li
@@ -219,6 +222,7 @@ export function AddProvider({
   const [start, setStart] = useState(() => presetDrafts('custom_oidc'));
   const [issuer, setIssuer] = useState<IssuerDraft>(start.issuer);
   const [rule, setRule] = useState<RuleDraft>(start.rule);
+  const [ruleLater, setRuleLater] = useState(false);
   const [created, setCreated] = useState<FederationIssuer | null>(null);
   /** Blank required fields count as errors once the user came back to fill them. */
   const [strict, setStrict] = useState(false);
@@ -248,7 +252,11 @@ export function AddProvider({
   const guard = useDirtyGuard({
     dirty:
       !handedOver &&
-      !(sameValue(issuer, start.issuer) && sameValue(rule, start.rule)),
+      !(
+        sameValue(issuer, start.issuer) &&
+        sameValue(rule, start.rule) &&
+        !ruleLater
+      ),
     searchKeys: GUARDED_SEARCH,
   });
 
@@ -296,18 +304,24 @@ export function AddProvider({
   const allRuleErrors = ruleErrors(rule, { audiences });
   const mistyped =
     Object.values(typedIssuerErrors).some(Boolean) ||
-    hasRuleErrors(typedRuleErrors);
+    (!ruleLater && hasRuleErrors(typedRuleErrors));
+  const missingRule = ruleLater
+    ? []
+    : [
+        ...(rule.conditions.some(
+          (row) =>
+            conditionIsBlank(row) ||
+            (row.field === 'exact_claim' && !row.value.trim()),
+        )
+          ? ['who signs in']
+          : []),
+        ...(allRuleErrors.target ? ['the shared principal'] : []),
+      ];
   const missing = [
     ...(allIssuerErrors.name ? ['a name'] : []),
     ...(issuer.issuerUrl.trim() ? [] : ['the issuer URL']),
     ...(audiences.length > 0 ? [] : ['an accepted audience']),
-    ...(rule.conditions.some(conditionIsBlank) ||
-    rule.conditions.some(
-      ({ field, value }) => field === 'exact_claim' && !value.trim(),
-    )
-      ? ['who signs in']
-      : []),
-    ...(allRuleErrors.target ? ['the shared principal'] : []),
+    ...missingRule,
   ];
 
   const showMistakes = () => {
@@ -349,22 +363,26 @@ export function AddProvider({
       setError(errorText(cause, 'Could not add the identity provider.'));
       return;
     }
-    try {
-      await createRule.mutateAsync(createRuleBody(rule, target.id));
-    } catch (cause) {
-      setError(
-        `${target.name} was added, but its rule was not, so nobody can sign in yet. ${errorText(cause, 'The rule could not be saved.')}`,
-      );
-      return;
+    if (!ruleLater) {
+      try {
+        await createRule.mutateAsync(createRuleBody(rule, target.id));
+      } catch (cause) {
+        setError(
+          `${target.name} was added, but its rule was not, so nobody can sign in yet. ${errorText(cause, 'The rule could not be saved.')}`,
+        );
+        return;
+      }
     }
-    toast.success(`Added ${target.name}`);
+    toast.success(
+      `Added ${target.name}${target.enabled ? '' : ', turned off'}${ruleLater ? ', without a rule' : ''}`,
+    );
     guard.release();
     onLeave(target.id);
   };
 
   const urlErrors = {
     admin: validateEndpointInput(adminUrl, 'Admin URL'),
-    proxy: validateEndpointInput(proxyUrl, 'Proxy URL', {
+    proxy: validateEndpointInput(proxyUrl, 'Public proxy URL', {
       allowClusterHttp: true,
     }),
   };
@@ -381,16 +399,58 @@ export function AddProvider({
       issuerName: issuer.name,
       jwksUri: issuer.jwksUri,
       inlineJwks: issuer.inlineJwks,
+      issuerEnabled: issuer.enabled,
       ...claimInput(rule),
-      rule: {
-        name: rule.name.trim() || suggestedRuleName(rule),
-        tokenTtlSecs: ttlSecs(rule),
-        targetPrincipalId: rule.targetPrincipalId || undefined,
-        jitTemplate: rule.mode === 'jit_human' ? templateOf(rule) : undefined,
-        enabled: rule.enabled,
-      },
+      rule: ruleLater
+        ? null
+        : {
+            name: rule.name.trim() || suggestedRuleName(rule),
+            tokenTtlSecs: ttlSecs(rule),
+            targetPrincipalId: rule.targetPrincipalId || undefined,
+            jitTemplate:
+              rule.mode === 'jit_human' ? templateOf(rule) : undefined,
+            enabled: rule.enabled,
+          },
     }),
-    [adminUrl, proxyUrl, presetId, issuer, rule],
+    [adminUrl, proxyUrl, presetId, issuer, rule, ruleLater],
+  );
+  const ruleIsOff = !ruleLater && !rule.enabled;
+  const startsLive = issuer.enabled && !ruleLater && !ruleIsOff;
+  const turnOn = created ? null : (
+    <ToggleSwitch
+      label="Turn on now"
+      description={
+        !issuer.enabled
+          ? 'It is added turned off, so you can review it first. Sign-ins are refused until you turn it on.'
+          : ruleLater
+            ? 'It is on, but nobody can sign in until it has a rule.'
+            : ruleIsOff
+              ? 'It is on, but nobody can sign in until you turn its rule on.'
+              : 'Everyone who matches the rule can sign in right away.'
+      }
+      disabled={pending}
+      checked={issuer.enabled}
+      onChange={(event) =>
+        setIssuer({ ...issuer, enabled: event.target.checked })
+      }
+    />
+  );
+  const addRuleNow = () => {
+    setRuleLater(false);
+    setStep('details');
+  };
+  const connectNext = (
+    <p className="text-body text-text-muted">
+      {startsLive ? 'Next, people' : 'Once sign-in works, people'} set up their
+      tools with it.{' '}
+      <Link
+        to="/connect"
+        search={{ auth: 'federation' } as never}
+        className={SECTION_LINK_CLASS}
+      >
+        Set up a client in Connect
+      </Link>
+    </p>
   );
   const canGenerate = !urlErrors.admin && !urlErrors.proxy;
 
@@ -410,7 +470,7 @@ export function AddProvider({
         />
       </Field>
       <Field
-        label="Proxy URL"
+        label="Public proxy URL"
         hint="Where clients send requests. It can differ from the admin URL."
         error={urlErrors.proxy ?? undefined}
       >
@@ -440,7 +500,7 @@ export function AddProvider({
       back={
         <Button
           variant="ghost"
-          className="-ml-3 self-start"
+          className="-ml-3 max-w-none self-start !whitespace-nowrap"
           iconLeft={<ChevronLeft strokeWidth={1.75} />}
           onClick={() => onLeave(created?.id)}
         >
@@ -522,24 +582,45 @@ export function AddProvider({
                 }
               />
             </Section>
-            <Section title="First rule" subtitle="you can add more later">
-              <div className="flex flex-col gap-8">
-                <div
-                  className="surface-raise rounded-md px-4 py-3"
-                  aria-live="polite"
-                >
-                  <RulePreview draft={rule} data={data} />
-                </div>
-                <RuleFields
-                  draft={rule}
-                  onChange={(patch) => setRule({ ...rule, ...patch })}
-                  errors={strict ? allRuleErrors : typedRuleErrors}
-                  shown={ruleShown}
-                  issuerName={issuer.name.trim() || 'this provider'}
-                  principals={data.principalsQuery.data?.principals ?? null}
+            <Section
+              title="First rule"
+              subtitle={ruleLater ? undefined : 'you can add more later'}
+              action={
+                <Button
                   disabled={pending}
-                />
-              </div>
+                  onClick={() => setRuleLater(!ruleLater)}
+                >
+                  {ruleLater ? 'Add a rule now' : 'Add the rule later'}
+                </Button>
+              }
+            >
+              {ruleLater ? (
+                <p className="max-w-[65ch] text-body text-text-muted">
+                  {created?.name ??
+                    (issuer.name.trim() || 'The identity provider')}{' '}
+                  is added without a rule. Nobody can sign in through it until
+                  you add one on its page.
+                </p>
+              ) : (
+                <div className="flex flex-col gap-8">
+                  <div
+                    className="surface-raise rounded-md px-4 py-3"
+                    aria-live="polite"
+                  >
+                    <RulePreview draft={rule} data={data} />
+                  </div>
+                  <RuleFields
+                    draft={rule}
+                    onChange={(patch) => setRule({ ...rule, ...patch })}
+                    errors={strict ? allRuleErrors : typedRuleErrors}
+                    shown={ruleShown}
+                    issuerName={issuer.name.trim() || 'this provider'}
+                    principals={data.principalsQuery.data?.principals ?? null}
+                    disabled={pending}
+                    showEnabled
+                  />
+                </div>
+              )}
             </Section>
             <div className="flex flex-wrap gap-2 border-t border-subtle pt-5">
               <Button variant="primary" onClick={toFinish}>
@@ -589,10 +670,36 @@ export function AddProvider({
                       <span className="text-text-faint">Not filled in</span>
                     )}
                   </DetailRow>
-                  <DetailRow label="First rule">
-                    <RulePreview draft={rule} data={data} />
+                  <DetailRow
+                    label="First rule"
+                    action={
+                      <Button
+                        variant="ghost"
+                        className="-my-1.5 max-w-none shrink-0 @lg:-mr-3 @max-lg:-ml-3"
+                        disabled={pending}
+                        onClick={() =>
+                          ruleLater ? addRuleNow() : setRuleLater(true)
+                        }
+                      >
+                        {ruleLater ? 'Add a rule now' : 'Add the rule later'}
+                      </Button>
+                    }
+                  >
+                    {ruleLater ? (
+                      'Later. Nobody can sign in until it has one.'
+                    ) : (
+                      <>
+                        <RulePreview draft={rule} data={data} />
+                        {ruleIsOff ? (
+                          <p className="mt-1 text-body-sm text-text-muted">
+                            Added turned off
+                          </p>
+                        ) : null}
+                      </>
+                    )}
                   </DetailRow>
                 </DetailRows>
+                {turnOn}
                 {error ? (
                   <Notice tone="danger" title="Not finished">
                     {error}
@@ -617,9 +724,11 @@ export function AddProvider({
                     disabled={!canCreate || missing.length > 0}
                     onClick={() => void create()}
                   >
-                    {created
-                      ? 'Try adding the rule again'
-                      : `Add ${issuer.name.trim() || 'identity provider'}`}
+                    {!created
+                      ? `Add ${issuer.name.trim() || 'identity provider'}`
+                      : ruleLater
+                        ? 'Finish without a rule'
+                        : 'Try adding the rule again'}
                   </Button>
                   <Button
                     variant="ghost"
@@ -629,6 +738,7 @@ export function AddProvider({
                     Back
                   </Button>
                 </div>
+                {connectNext}
               </>
             ) : (
               <>
@@ -638,6 +748,7 @@ export function AddProvider({
                     : 'The same setup as commands for the admin API, or as cc-lb.toml. They read the admin token from CC_LB_ADMIN_TOKEN.'}
                 </p>
                 {addresses}
+                {turnOn}
                 {askNote}
                 {!canGenerate ? null : ending === 'agent' ? (
                   <div className="flex flex-col gap-4">
@@ -664,7 +775,9 @@ export function AddProvider({
                         return (
                           <Section key={id} title={words?.title ?? title}>
                             <p className="-mt-2 max-w-[65ch] text-body-sm text-text-muted">
-                              {words?.description ?? subtitle}
+                              {id === 'verify-exchange' && !startsLive
+                                ? 'Shows the signing keys. The exchange is refused until the provider and a rule are on.'
+                                : (words?.description ?? subtitle)}
                             </p>
                             <CodeBlock
                               label={words?.file ?? 'Shell'}
@@ -686,6 +799,7 @@ export function AddProvider({
                     Back
                   </Button>
                 </div>
+                {connectNext}
               </>
             )}
           </div>

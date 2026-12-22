@@ -178,8 +178,14 @@ export function requestResult(
 /** Whether the provider, rather than cc-lb or the client, ended the request. */
 export function isProviderFailure(event: RequestEventWithPhase): boolean {
   return (
+    event._phase === 'final' && !isCancelled(event) && hasProviderError(event)
+  );
+}
+
+/** Whether the provider reported an error, however the request ended. */
+export function hasProviderError(event: RequestEventWithPhase): boolean {
+  return (
     event._phase === 'final' &&
-    !isCancelled(event) &&
     Boolean(
       event.upstream_error_type ||
         event.upstream_error_code ||

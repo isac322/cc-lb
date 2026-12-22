@@ -4,7 +4,7 @@ import {
   poolQuotaWindowsPresent,
 } from '../../routes/-overviewPoolQuota';
 import type { PoolHistoryCurrent } from '../api';
-import { LIMIT_WINDOWS, limitName } from '../limitNames';
+import { LIMIT_WINDOWS, limitName, type ReadingSource } from '../limitNames';
 import type { LimitHistoryPoint } from '../limitVerdict';
 import {
   capabilitiesOf,
@@ -26,6 +26,10 @@ export interface HistorySeries {
   points: LimitHistoryPoint[];
   /** Known resets inside the range, unix seconds. */
   resets: number[];
+  /** The live reading the rest of the page shows for this limit. */
+  now?: { usedPct: number; at: number };
+  /** Where the live reading came from. */
+  source?: ReadingSource;
   /** Coverage or freshness, in words. */
   note?: string;
 }
@@ -99,6 +103,10 @@ export function useUpstreamHistory(
         name: limitName(provider, window).full,
         points: visible,
         resets: resets.filter((reset) => reset >= start && reset <= end),
+        ...(limit?.usedPct != null && limit.observedAt != null
+          ? { now: { usedPct: limit.usedPct, at: limit.observedAt } }
+          : {}),
+        ...(limit?.source ? { source: limit.source } : {}),
         ...(cut == null ? {} : { note: limit?.verdict.title ?? '' }),
       });
     }
@@ -208,6 +216,14 @@ function useProviderPool(
         name,
         points,
         resets: [],
+        ...(live?.utilization_percent != null
+          ? {
+              now: {
+                usedPct: live.utilization_percent,
+                at: live.snapshot_at_unix_secs,
+              },
+            }
+          : {}),
         ...(note ? { note } : {}),
       });
     }

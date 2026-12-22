@@ -206,7 +206,8 @@ function EntitySearch({
   onChange: (value: string) => void;
 }) {
   return (
-    <label className="relative block min-w-0 flex-1">
+    // Its own row once less than 9rem would be left beside the action.
+    <label className="relative block min-w-[min(100%,9rem)] flex-1">
       <span className="sr-only">Search {noun}</span>
       <Search
         aria-hidden="true"
@@ -282,6 +283,7 @@ export function EntityToolbar<T extends string>({
   onClear,
   sort,
   action,
+  wide = false,
   children,
 }: {
   entity: 'principal' | 'upstream';
@@ -292,21 +294,33 @@ export function EntityToolbar<T extends string>({
   sort: Choices<T> & { label: string };
   /** The primary action, beside the search. */
   action?: ReactNode;
+  /** One wrapping row for a full-width page instead of the list's two. */
+  wide?: boolean;
   children: ReactNode;
 }) {
   const upstream = entity === 'upstream';
   const summary = activeLabels.join(' · ');
   return (
     <div
-      className="flex flex-col gap-2"
+      className={cx('flex gap-2', wide ? 'flex-wrap items-center' : 'flex-col')}
       data-testid={`${entity}-sidebar-toolbar`}
     >
-      <div className="flex items-center gap-2">
+      <div
+        className={cx(
+          'flex flex-wrap items-center gap-2',
+          wide && 'w-full max-w-[26rem]',
+        )}
+      >
         <EntitySearch noun={`${entity}s`} value={query} onChange={onSearch} />
-        {action}
+        {wide ? null : action}
       </div>
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex min-w-0 items-center gap-1.5">
+      <div
+        className={cx(
+          'flex flex-wrap items-center gap-x-2',
+          !wide && 'justify-between',
+        )}
+      >
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
           <Popover>
             <PopoverTrigger
               type="button"
@@ -323,7 +337,7 @@ export function EntityToolbar<T extends string>({
               align="start"
               sideOffset={6}
               data-testid={`${entity}-filter-popover`}
-              className="glass-strong z-50 w-64 rounded-md p-2.5 outline-none"
+              className="glass-strong z-50 max-h-(--available-height) w-64 max-w-[calc(100vw-2rem)] overflow-y-auto rounded-md p-2.5 outline-none"
             >
               <div className="space-y-2.5">{children}</div>
             </PopoverContent>
@@ -332,8 +346,12 @@ export function EntityToolbar<T extends string>({
             <span
               data-testid={`${entity}-active-filter-pill`}
               className={cx(
-                'inline-flex h-6 items-center gap-1 rounded-sm bg-raise pl-2 pr-1 text-caption text-text',
-                upstream ? 'max-w-[11rem]' : 'max-w-[9.5rem]',
+                'inline-flex min-h-6 items-center gap-1 rounded-sm bg-raise pl-2 pr-1 text-caption text-text',
+                wide
+                  ? 'max-w-full'
+                  : upstream
+                    ? 'max-w-[11rem]'
+                    : 'max-w-[9.5rem]',
               )}
               title={summary}
             >
@@ -342,7 +360,7 @@ export function EntityToolbar<T extends string>({
                 type="button"
                 aria-label="Clear active filters"
                 onClick={() => void onClear()}
-                className="relative inline-flex size-4 shrink-0 items-center justify-center rounded-xs text-text-faint after:absolute after:-inset-1 after:content-[''] hover:text-text"
+                className="touch-target inline-flex size-6 shrink-0 items-center justify-center rounded-xs text-text-faint hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-0"
               >
                 <X className="size-3" aria-hidden="true" />
               </SdkButton>
@@ -365,7 +383,7 @@ export function EntityToolbar<T extends string>({
             sideOffset={6}
             data-testid={`${entity}-sort-popover`}
             className={cx(
-              'glass-strong z-50 rounded-md p-1.5 outline-none',
+              'glass-strong z-50 max-w-[calc(100vw-2rem)] rounded-md p-1.5 outline-none',
               upstream ? 'w-48' : 'w-44',
             )}
           >
@@ -373,6 +391,7 @@ export function EntityToolbar<T extends string>({
           </PopoverContent>
         </Popover>
       </div>
+      {wide ? action : null}
     </div>
   );
 }
@@ -389,7 +408,7 @@ function Toolbar<F extends string, S extends string>({
   const { view, filterOptions, sortOptions, onViewChange } = toolbar;
   return (
     <div className="flex flex-col gap-2">
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         <EntitySearch
           noun={noun}
           value={view.q}
@@ -506,15 +525,22 @@ export function EntityList<T, F extends string, S extends string>({
   const actionInToolbar = countLine === undefined;
   const clear = toolbar.onClear;
   const query = toolbar.view.q.trim();
+  // Beside the detail the toolbar stays put and the rows scroll, unless a short
+  // window leaves the rows under 10rem. Alone, the whole list scrolls, so a
+  // tall toolbar (phone, large text) never covers the rows.
+  const alone = panes !== null && !panes.sideBySide;
   const paneClass = panes
-    ? panes.sideBySide
-      ? 'w-[348px] shrink-0 border-r border-subtle'
-      : cx('w-full', panes.detailOpen && 'hidden')
+    ? alone
+      ? cx('w-full', panes.detailOpen && 'hidden')
+      : 'w-[348px] shrink-0 border-r border-subtle'
     : undefined;
 
   if (unavailable) {
     return (
-      <aside className="flex w-full min-w-0 flex-col px-4 pt-4 md:px-6 lg:px-7">
+      <aside
+        aria-label={`${title} list`}
+        className="flex w-full min-w-0 flex-col px-4 pt-4 md:px-6 lg:px-7"
+      >
         <PageHeader title={title} />
         {unavailable}
       </aside>
@@ -615,7 +641,14 @@ export function EntityList<T, F extends string, S extends string>({
   };
 
   return (
-    <aside className={cx('flex min-h-0 flex-col', paneClass, className)}>
+    <aside
+      aria-label={`${title} list`}
+      className={cx(
+        'flex min-h-0 flex-col overflow-y-auto',
+        paneClass,
+        className,
+      )}
+    >
       <div className="flex shrink-0 flex-col gap-2 px-4 pt-4 pb-2 md:px-3">
         <PageHeader
           title={title}
@@ -661,7 +694,12 @@ export function EntityList<T, F extends string, S extends string>({
           </Button>
         </div>
       ) : null}
-      <div className="min-h-0 flex-1 overflow-y-auto px-1 pb-8 md:px-3">
+      <div
+        className={cx(
+          'px-1 pb-8 md:px-3',
+          !alone && 'min-h-40 flex-1 overflow-y-auto',
+        )}
+      >
         {loading ? (
           <div className="flex flex-col pt-2">
             {Array.from({ length: 6 }).map((_, i) => (

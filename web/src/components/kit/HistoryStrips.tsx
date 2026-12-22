@@ -8,7 +8,9 @@ import {
   useState,
 } from 'react';
 import type { HistorySeries } from '../../lib/hooks/useLimitHistory';
+import { type ReadingSource, sourceWords } from '../../lib/limitNames';
 import { useLocale, useTimezone } from '../../lib/locale';
+import { percent } from '../../lib/numbers';
 import { HelpIcon } from '../ui/HelpIcon';
 import { cx, Skeleton } from '../ui/primitives';
 import {
@@ -120,6 +122,12 @@ function limitStrip(series: HistorySeries): Strip {
     minLabel: '0%',
     note: series.note,
     ...readings(points, (point) => formatReading(point.value ?? 0)),
+    // At rest it states the live reading, like every other place on the page.
+    ...(series.now
+      ? {
+          latest: { text: percent(series.now.usedPct), at: series.now.at },
+        }
+      : {}),
   };
 }
 
@@ -233,6 +241,25 @@ function StripPlot({
   );
 }
 
+/** "Latest readings from the usage API", or limit by limit when they differ. */
+function sourceSentence(series: readonly HistorySeries[]): string | null {
+  const known = series.flatMap(({ name, source }) =>
+    source ? [{ name, source }] : [],
+  );
+  const [first] = known;
+  if (!first) return null;
+  const bySource = new Map<ReadingSource, string[]>();
+  for (const { name, source } of known) {
+    bySource.set(source, [...(bySource.get(source) ?? []), name]);
+  }
+  if (bySource.size === 1 && known.length === series.length) {
+    return `Latest readings ${sourceWords(first.source)}`;
+  }
+  return [...bySource]
+    .map(([source, names]) => `${names.join('; ')} ${sourceWords(source)}`)
+    .join('. ');
+}
+
 /**
  * One thin line per limit on aligned 0 to 100 % strips with a common time
  * axis. Blank stretches have no reading; ticks under a strip are known
@@ -256,7 +283,7 @@ export function HistoryStrips({
   emptyText?: ReactNode;
   className?: string;
 }) {
-  const [frameRef, frameWidth] = useElementWidth<HTMLDivElement>();
+  const [frameRef, frameWidth, scale] = useElementWidth<HTMLDivElement>();
   const [cursor, setCursor] = useState<number | null>(null);
   const [solo, setSolo] = useState<string | null>(null);
   const figureRef = useRef<HTMLElement>(null);
@@ -273,8 +300,9 @@ export function HistoryStrips({
   );
   const soloStrip = strips.find((strip) => strip.id === solo);
   const shown = soloStrip ? [soloStrip] : strips;
-  const wide = frameWidth >= 560;
-  const plotLeft = (wide ? LABEL_WIDTH : 0) + AXIS_WIDTH;
+  const wide = frameWidth / scale >= 560;
+  const axisWidth = AXIS_WIDTH * scale;
+  const plotLeft = (wide ? LABEL_WIDTH : 0) + axisWidth;
   const plotWidth = Math.max(0, frameWidth - plotLeft);
   const height = soloStrip ? SOLO_HEIGHT : STRIP_HEIGHT;
   const span = Math.max(1, end - start);
@@ -298,7 +326,7 @@ export function HistoryStrips({
       timeTicks(
         start,
         end,
-        Math.max(2, Math.floor(plotWidth / 72)),
+        Math.max(2, Math.floor(plotWidth / (72 * scale))),
         formats.timeZone,
       ),
     [start, end, plotWidth, formats],
@@ -380,6 +408,9 @@ export function HistoryStrips({
   const resets = shown.some((strip) =>
     strip.resets.some((reset) => reset >= start && reset <= end),
   );
+  const sources = sourceSentence(
+    series.filter(({ window }) => !soloStrip || window === soloStrip.id),
+  );
   const atX = at === null ? 0 : ((at - start) / span) * plotWidth;
 
   return (
@@ -421,7 +452,7 @@ export function HistoryStrips({
                               ? 'Show all limits'
                               : 'Show only this limit'
                           }
-                          className="relative rounded-sm text-left text-body-sm text-text-muted after:absolute after:-inset-x-1 after:-inset-y-3 hover:text-text hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 lg:after:-inset-y-1"
+                          className="touch-target rounded-sm text-left text-body-sm text-text-muted hover:text-text hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 lg:min-h-6"
                           onClick={() => setSolo(isolated ? null : strip.id)}
                         >
                           {strip.label}
@@ -462,7 +493,7 @@ export function HistoryStrips({
                     <div
                       aria-hidden="true"
                       className="flex shrink-0 flex-col justify-between pr-2 text-right text-caption leading-none text-text-faint tabular-nums"
-                      style={{ width: AXIS_WIDTH, height }}
+                      style={{ width: axisWidth, height }}
                     >
                       <span>{strip.maxLabel}</span>
                       <span>{strip.minLabel}</span>
@@ -505,16 +536,16 @@ export function HistoryStrips({
           >
             {ticks.map((tick) => {
               const left = ((tick - start) / span) * plotWidth;
-              if (at !== null && Math.abs(left - atX) < 96) return null;
+              if (at !== null && Math.abs(left - atX) < 96 * scale) return null;
               return (
                 <span
                   key={tick}
                   aria-hidden="true"
                   className={cx(
                     'absolute top-1 whitespace-nowrap',
-                    left < 24
+                    left < 24 * scale
                       ? undefined
-                      : left > plotWidth - 24
+                      : left > plotWidth - 24 * scale
                         ? '-translate-x-full'
                         : '-translate-x-1/2',
                   )}
@@ -537,7 +568,7 @@ export function HistoryStrips({
               </span>
             ) : null}
           </div>
-          {gaps || resets || soloStrip ? (
+          {gaps || resets || soloStrip || sources ? (
             <figcaption
               className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-caption text-text-faint"
               style={{ marginLeft: wide ? plotLeft : 0 }}
@@ -548,9 +579,10 @@ export function HistoryStrips({
                     aria-hidden="true"
                     className="h-1.5 w-px bg-text-faint"
                   />
-                  Limit reset
+                  Limit reset, a new window starts
                 </span>
               ) : null}
+              {sources ? <span>{sources}</span> : null}
               {gaps ? <span>Blank where there was no reading</span> : null}
               {soloStrip ? (
                 <button

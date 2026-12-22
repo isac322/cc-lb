@@ -23,6 +23,7 @@ import { useOrdinaryPermission } from '../../../lib/authSession';
 import { useUpstreamStates } from '../../../lib/hooks/useUpstreamStates';
 import {
   isDefaultProviderEndpoint,
+  isMissingCredentialError,
   PROVIDER_FAMILIES,
   PROVIDER_LABELS,
   type ProviderFamily,
@@ -228,20 +229,25 @@ function LegacyReplaceKeyDialogBody({
     onDone: onClose,
   });
   const guard = useDirtyGuard({ dirty: apiKey.dirty });
+  const missing = isMissingCredentialError(upstream.status.last_apply_error);
   return (
     <>
       <WizardDialog
         title={
           fromWif
             ? `Switch ${upstream.name} to an API key`
-            : `Replace key for ${upstream.name}`
+            : missing
+              ? `Add key for ${upstream.name}`
+              : `Replace key for ${upstream.name}`
         }
         description={
           fromWif
             ? 'Workload identity keeps working until you save. Saving removes its settings and stores the key.'
             : apiKeyUsable(upstream.api_key_access ?? null)
               ? 'The current key keeps working until you save.'
-              : 'Requests use the new key once you save.'
+              : missing
+                ? 'This upstream is not serving now. It takes requests once you save a key.'
+                : 'Requests use the new key once you save.'
         }
         steps={apiKey.rail}
         activeIndex={apiKey.activeIndex}
@@ -275,6 +281,7 @@ function VertexReplaceDialogBody({
     onDone: onClose,
   });
   const guard = useDirtyGuard({ dirty: vertex.dirty });
+  const missing = isMissingCredentialError(upstream.status.last_apply_error);
   return (
     <>
       <WizardDialog
@@ -284,8 +291,8 @@ function VertexReplaceDialogBody({
             : canEditTarget
               ? `Edit connection for ${upstream.name}`
               : upstream.kind === 'vertex_credential'
-                ? `${upstream.api_key_access ? 'Replace' : 'Install'} credential for ${upstream.name}`
-                : `Replace key for ${upstream.name}`
+                ? `${upstream.api_key_access ? 'Replace' : 'Add'} credential for ${upstream.name}`
+                : `${missing ? 'Add' : 'Replace'} key for ${upstream.name}`
         }
         description={
           fromWif
@@ -294,8 +301,10 @@ function VertexReplaceDialogBody({
               ? undefined
               : upstream.kind === 'vertex_credential' &&
                   !upstream.api_key_access
-                ? 'Requests use this credential once it is installed.'
-                : 'The current connection keeps working until you save.'
+                ? 'Requests use this credential once you save it.'
+                : missing
+                  ? 'This upstream is not serving now. It takes requests once you save a key.'
+                  : 'The current connection keeps working until you save.'
         }
         steps={vertex.rail}
         activeIndex={vertex.activeIndex}
@@ -844,7 +853,8 @@ function ConnectDialogBody({
             ) : provider === 'gemini' ? (
               <>
                 <p className="max-w-[65ch] text-body text-text-muted">
-                  Sign in with your Google account to connect Antigravity.
+                  Sign in with the Google account that has the AI Pro or Ultra
+                  plan. Google asks you to approve Antigravity.
                 </p>
                 <BrowserSignInPanel
                   session={session}

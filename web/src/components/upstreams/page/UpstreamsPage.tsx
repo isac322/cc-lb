@@ -248,26 +248,44 @@ export function UpstreamsPage() {
   const select = (selectedId: string | undefined) => patch({ selectedId });
   const connect = useConnectFlow(select);
 
-  const selected = search.selectedId ? byId.get(search.selectedId) : undefined;
+  const { selectedId } = search;
+  const selected = selectedId ? byId.get(selectedId) : undefined;
+  // A link to an upstream that is gone says so; it never opens another one.
+  // The one being deleted here is no such link.
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const missing =
+    selectedId !== undefined &&
+    !selected &&
+    selectedId !== deletingId &&
+    inventory.data !== undefined;
+  const leave = (id: string) =>
+    void navigate({
+      resetScroll: false,
+      search: (previous) =>
+        previous.selectedId === id
+          ? { ...previous, selectedId: undefined }
+          : previous,
+    });
   // Beside the list the detail is never blank. Groups follow readings, so
   // wait for them; an earlier pick would then sort away from the top.
   const autoSelect = !comparing && measured.sideBySide;
   const firstId = result.visible[0]?.upstream.id;
   useEffect(() => {
     if (!autoSelect || inventory.isLoading || limitsPending) return;
-    if (!selected && firstId) patch({ selectedId: firstId }, true);
+    if (!selected && !missing && firstId) patch({ selectedId: firstId }, true);
   }, [
     autoSelect,
     inventory.isLoading,
     limitsPending,
     selected,
+    missing,
     firstId,
     patch,
   ]);
 
   // Back from a detail that replaced the table: return to its row.
   const openedFromTable = useRef<string | null>(null);
-  const showTable = comparing && !selected;
+  const showTable = comparing && !selected && !missing;
 
   const denied = isPermissionDenied(inventory.error);
   const failed = inventory.isError && !denied;
@@ -293,16 +311,21 @@ export function UpstreamsPage() {
         Add upstream
       </Button>
     ) : null;
-  const toolbar = (action: ReactNode) => (
+  const toolbar = (action: ReactNode, wide = false) => (
     <UpstreamToolbar
       query={query}
       facets={facets}
       sort={sort}
       counts={counts}
       action={action}
+      wide={wide}
       onChange={change}
     />
   );
+  const total = [
+    `${states.length} ${states.length === 1 ? 'upstream' : 'upstreams'}`,
+    ...(counts.off > 0 ? [`${counts.off} off`] : []),
+  ].join(', ');
   const empty = (
     <UpstreamsListEmpty
       onCreate={connect.mayCreate ? connect.create : undefined}
@@ -339,7 +362,12 @@ export function UpstreamsPage() {
           {ready && states.length === 0 ? empty : null}
           {ready && states.length > 0 ? (
             <div className="flex flex-col gap-8">
-              <div className="w-full max-w-[34rem]">{toolbar(addButton)}</div>
+              <div className="flex flex-col gap-3">
+                {toolbar(addButton, true)}
+                <p className="text-body-sm text-text-faint tabular-nums">
+                  {total}
+                </p>
+              </div>
               {result.visible.length === 0 ? (
                 <div className="flex flex-col items-start gap-3">
                   <p className="text-body text-text-muted">
@@ -380,21 +408,24 @@ export function UpstreamsPage() {
   const purpose = (
     <div className="flex flex-col gap-3">
       {staleNotice}
-      <p className="text-body-sm text-text-muted md:px-3">
-        {PURPOSE}{' '}
-        <button
-          type="button"
-          className="rounded-xs font-medium text-accent-text hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 max-lg:-my-3 max-lg:py-3"
-          onClick={() => patch({ compare: true, selectedId: undefined })}
-        >
-          Compare limits
-        </button>
-      </p>
+      <div className="flex flex-col gap-1 text-body-sm md:px-3">
+        <p className="text-text-muted">{PURPOSE}</p>
+        <p className="flex flex-wrap justify-between gap-x-4 text-text-faint tabular-nums">
+          {total}
+          <button
+            type="button"
+            className="touch-target rounded-xs font-medium text-accent-text hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+            onClick={() => patch({ compare: true, selectedId: undefined })}
+          >
+            Compare limits
+          </button>
+        </p>
+      </div>
       {toolbar(addButton)}
     </div>
   );
   return (
-    <SplitFrame layout={layout} detailOpen={!!selected}>
+    <SplitFrame layout={layout} detailOpen={!!selected || missing}>
       {comparing ? null : (
         <EntityList<UpstreamState, 'all', UpstreamSort>
           title="Upstreams"
@@ -428,7 +459,7 @@ export function UpstreamsPage() {
           skeletonTestId="upstream-list-loading-row"
         />
       )}
-      {unavailable || (!layout.sideBySide && !selected) ? null : (
+      {unavailable || (!layout.sideBySide && !selected && !missing) ? null : (
         <div
           key={selected?.upstream.id ?? 'none'}
           className="flex min-h-0 min-w-0 flex-1 flex-col"
@@ -437,7 +468,10 @@ export function UpstreamsPage() {
           {selected ? (
             <DetailView
               upstream={selected.upstream}
-              onBack={() => select(undefined)}
+              onBack={() => leave(selected.upstream.id)}
+              onDeleting={(deleting) =>
+                setDeletingId(deleting ? selected.upstream.id : null)
+              }
               onSelectUpstream={select}
               onConnect={() => connect.reconnect(selected.upstream)}
               onCreateAndLinkWif={(source) =>
@@ -447,6 +481,21 @@ export function UpstreamsPage() {
                 connect.createLinked(source, 'api_key')
               }
             />
+          ) : missing ? (
+            <div className="px-4 pt-6 md:px-6 lg:px-7">
+              <EmptyState
+                headingLevel={2}
+                title="This upstream no longer exists"
+                description="It was deleted, or the link is wrong. Nothing is selected."
+                action={
+                  <Button onClick={() => leave(selectedId)}>
+                    {layout.sideBySide
+                      ? 'Open the first upstream'
+                      : 'All upstreams'}
+                  </Button>
+                }
+              />
+            </div>
           ) : inventory.isLoading || firstId ? (
             <DetailViewSkeleton />
           ) : states.length > 0 ? (

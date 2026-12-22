@@ -31,6 +31,7 @@ import {
 import {
   defaultEndpointFor,
   isDefaultProviderEndpoint,
+  isMissingCredentialError,
   PROVIDER_LABELS,
   type ProviderFamily,
   providerOf,
@@ -254,6 +255,9 @@ export function useApiKeyConnect({
   const saving = createUpstream.isPending || installKey.isPending;
   const busy = preflight.isPending || saving;
   const isReplace = replace !== null;
+  const replacesNothing = isMissingCredentialError(
+    replace?.status.last_apply_error,
+  );
   /** The key itself is wrong; a fresh key (the Guide) is the fix. */
   const keyRejected =
     !requestError && problem !== null && GUIDE_PROBLEMS.includes(problem);
@@ -749,7 +753,9 @@ export function useApiKeyConnect({
         <StepHeading
           title={
             isReplace
-              ? 'Paste the new key'
+              ? replacesNothing
+                ? 'Paste the key'
+                : 'Paste the new key'
               : `Paste your ${PROVIDER_LABELS[provider]} key`
           }
           subtitle={`cc-lb checks it at ${baseUrl || defaultEndpoint} before anything is saved.`}

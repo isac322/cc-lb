@@ -1,5 +1,5 @@
 import { ChevronDown, ChevronUp, ListFilter } from 'lucide-react';
-import { type ReactNode, useRef } from 'react';
+import { type ReactNode, useEffect, useRef } from 'react';
 import {
   type ApiKeyProvider,
   eventTime,
@@ -49,6 +49,7 @@ import {
 import type { OnRequestFilter, RequestFilterField } from './RequestEventsTable';
 import {
   eventIdentity,
+  hasProviderError,
   isProviderFailure,
   promptTokens,
   providerForEvent,
@@ -113,6 +114,21 @@ export function RequestEventInspector({
   alwaysDrawer = false,
   children,
 }: RequestEventInspectorProps) {
+  // Stepping moves the selection from here, so the list follows it.
+  const steppedRef = useRef(false);
+  const shownId = event ? eventIdentity(event) : null;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: runs once the stepped-to request is the shown one.
+  useEffect(() => {
+    if (!steppedRef.current) return;
+    steppedRef.current = false;
+    returnFocus?.()?.scrollIntoView({ block: 'nearest' });
+  }, [shownId]);
+  const step =
+    onStep &&
+    ((direction: 1 | -1) => {
+      steppedRef.current = true;
+      onStep(direction);
+    });
   const provider = event
     ? providerForEvent(event, providerByUpstream, providerScope)
     : null;
@@ -132,7 +148,7 @@ export function RequestEventInspector({
         )
       }
       meta={result?.code}
-      onStep={onStep}
+      onStep={step}
       returnFocus={returnFocus}
       minMain={alwaysDrawer ? Number.POSITIVE_INFINITY : undefined}
       content={
@@ -142,7 +158,7 @@ export function RequestEventInspector({
             result={result}
             provider={provider}
             principalName={principalName}
-            onStep={onStep}
+            onStep={step}
             canStep={canStep}
             onFilter={onFilter}
             onAnchorRange={onAnchorRange}
@@ -484,7 +500,6 @@ function RequestDetail({
             : [`response body ${n.bytesHuman(event.body_bytes)}`]),
         ]
       : [];
-  const providerFailed = isProviderFailure(event);
   const errorCode = event._phase === 'final' ? event.error_code : null;
 
   return (
@@ -694,7 +709,7 @@ function RequestDetail({
         </FactList>
       </div>
 
-      {providerFailed && event._phase === 'final' ? (
+      {event._phase === 'final' && hasProviderError(event) ? (
         <InspectorGroup
           title={`What ${provider ? who : 'the upstream'} said`}
           summary={event.upstream_error_type ?? event.upstream_error_code}

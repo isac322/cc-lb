@@ -74,6 +74,8 @@ export interface ConnectSetup {
   /** The last usable address. */
   shownOrigin: string;
   defaultOrigin: string;
+  /** Where `defaultOrigin` comes from; `unread` when the server's setting is unknown. */
+  defaultOriginSource: 'server' | 'unset' | 'unread';
   setOrigin: (origin: string) => void;
   /** Leaving the field: an empty one returns to the server's address. */
   commitOrigin: () => void;
@@ -118,7 +120,7 @@ function preferredIssuer(
 }
 
 function federationOriginError(raw: string): string | null {
-  const error = validateEndpointInput(raw, 'Proxy address', {
+  const error = validateEndpointInput(raw, 'Public proxy URL', {
     allowClusterHttp: true,
   });
   return error?.includes('loopback')
@@ -218,7 +220,7 @@ export function useConnectSetup({
   const errors: ConnectFieldErrors = {
     origin:
       authKind === 'static'
-        ? validateStaticProxyOrigin(origin, 'Proxy address')
+        ? validateStaticProxyOrigin(origin, 'Public proxy URL')
         : federationOriginError(origin),
     profile: usesHelper ? validateProfileName(profileName) : null,
     configPath: usesHelper ? validateConfigPath(configPath) : null,
@@ -351,9 +353,14 @@ export function useConnectSetup({
     origin,
     shownOrigin,
     defaultOrigin,
+    defaultOriginSource: status.data?.public_proxy_url?.trim()
+      ? 'server'
+      : status.data
+        ? 'unset'
+        : 'unread',
     setOrigin(next: string) {
       setTypedOrigin(next);
-      if (validateStaticProxyOrigin(next, 'Proxy address') === null) {
+      if (validateStaticProxyOrigin(next, 'Public proxy URL') === null) {
         setLastValidOrigin(next.trim());
       }
     },

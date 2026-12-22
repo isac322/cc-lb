@@ -1,24 +1,32 @@
 import { Link } from '@tanstack/react-router';
-import { CircleAlert, Clock } from 'lucide-react';
 import { useId } from 'react';
 import type { UpstreamState } from '../../lib/upstreamState';
 import { buttonClassName, cx } from '../ui/primitives';
+import { FaultIcon } from './FaultIcon';
 
 /**
  * One row per upstream that needs an operator: name, what is wrong with its
- * effect, and the fix. Renders nothing when there is nothing to do.
+ * effect, and the fix. Raw codes stay in the upstream's technical details.
+ * Renders nothing when there is nothing to do.
  */
 export function NeedsActionTray({
   states,
   primary = true,
+  id,
+  note,
   className,
 }: {
   states: readonly UpstreamState[];
   /** Give the first fix the view's one primary button. */
   primary?: boolean;
+  /** Lets a link on the page jump to the heading. */
+  id?: string;
+  /** What the list may be missing, beside its count. */
+  note?: string | undefined;
   className?: string;
 }) {
-  const headingId = useId();
+  const ownId = useId();
+  const headingId = id ?? ownId;
   if (states.length === 0) return null;
   return (
     <section
@@ -26,57 +34,44 @@ export function NeedsActionTray({
       className={cx('@container', className)}
       data-testid="needs-action"
     >
-      <h2 id={headingId} className="sr-only">
-        {`Needs action, ${states.length}`}
-      </h2>
+      <div className="mb-3 flex flex-wrap items-baseline gap-x-3 gap-y-1">
+        <h2
+          id={headingId}
+          tabIndex={-1}
+          className="scroll-mt-[calc(var(--shell-top)+1rem)] text-title-section text-text outline-none"
+        >
+          {`Needs action, ${states.length}`}
+        </h2>
+        {note ? <p className="text-body text-text-muted">{note}</p> : null}
+      </div>
       <ul className="surface-raise rounded-md">
-        {states.map((state, index) => {
-          const { upstream, faults } = state;
-          const bad = faults.some((fault) => fault.severity === 'bad');
-          const Icon = bad ? CircleAlert : Clock;
+        {states.map(({ upstream, faults }, index) => {
           const action = faults.find((fault) => fault.action)?.action;
-          const detail = [
-            ...new Set(faults.flatMap((fault) => fault.detail ?? [])),
-          ].join(', ');
           return (
             <li
               key={upstream.id}
               className={cx(
-                'grid grid-cols-[1rem_minmax(0,1fr)] items-start gap-x-3 gap-y-1 px-4 py-3',
-                '@2xl:min-h-14 @2xl:grid-cols-[1rem_minmax(8rem,13rem)_minmax(0,1fr)_auto] @2xl:items-center',
+                'grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-3 px-4 py-3',
+                '@2xl:min-h-14 @2xl:grid-cols-[auto_minmax(8rem,13rem)_minmax(0,1fr)_auto] @2xl:py-2',
                 index > 0 && 'border-t border-subtle',
               )}
             >
-              <Icon
-                aria-hidden="true"
-                strokeWidth={1.75}
-                className={cx(
-                  'mt-0.5 size-4 @2xl:mt-0',
-                  bad ? 'text-danger-text' : 'text-warn-text',
-                )}
-              />
+              <FaultIcon faults={faults} />
               <Link
                 to="/upstreams"
                 search={{ selectedId: upstream.id }}
-                className="min-w-0 justify-self-start rounded-sm text-body font-medium text-text no-underline [overflow-wrap:anywhere] hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                className="touch-target min-w-0 justify-self-start rounded-sm text-body font-medium text-text no-underline wrap-break-word hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
               >
                 {upstream.name}
               </Link>
-              <div className="col-start-2 min-w-0 @2xl:col-start-3">
-                <p className="text-body text-text-muted">
-                  {faults
-                    .map(
-                      (fault) =>
-                        `${fault.cause}.${fault.effect ? ` ${fault.effect}.` : ''}`,
-                    )
-                    .join(' ')}
-                </p>
-                {detail ? (
-                  <p className="mt-0.5 font-mono text-caption text-text-faint [overflow-wrap:anywhere]">
-                    {detail}
-                  </p>
-                ) : null}
-              </div>
+              <p className="col-span-2 col-start-2 row-start-2 text-body text-text-muted @2xl:col-span-1 @2xl:col-start-3 @2xl:row-start-1">
+                {faults
+                  .map(
+                    ({ cause, effect }) =>
+                      `${cause}.${effect ? ` ${effect}.` : ''}`,
+                  )
+                  .join(' ')}
+              </p>
               {action ? (
                 <Link
                   to={action.to}
@@ -86,7 +81,7 @@ export function NeedsActionTray({
                     buttonClassName(
                       primary && index === 0 ? 'primary' : 'secondary',
                     ),
-                    'col-start-2 mt-1.5 justify-self-start no-underline @2xl:col-start-4 @2xl:mt-0 @2xl:justify-self-end',
+                    'col-start-3 row-start-1 no-underline @2xl:col-start-4',
                   )}
                 >
                   {action.label}

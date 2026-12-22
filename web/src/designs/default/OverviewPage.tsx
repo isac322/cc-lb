@@ -35,8 +35,14 @@ import {
 import { useSummary, useUpstreams } from '../../lib/queries';
 import { TIME_PRESET_OPTIONS } from '../../lib/timePresets';
 import type { UpstreamState } from '../../lib/upstreamState';
+import {
+  BillingNotice,
+  billingDoubt,
+  scopeBilling,
+} from '../../overview/BillingNotice';
 import { LatestRequests } from '../../overview/LatestRequests';
 import { LimitsSection } from '../../overview/LimitsSection';
+import { NEEDS_ACTION_ID, OpeningLine } from '../../overview/OpeningLine';
 import { PoolColumns } from '../../overview/PoolColumns';
 import { PoolCreditCell, PoolLimits } from '../../overview/PoolLimits';
 import { PoolWeightingHelp } from '../../overview/PoolWeightingHelp';
@@ -130,7 +136,7 @@ export default function OverviewPage({
 }) {
   const installation = usePreviewInstallation();
   const inventory = useUpstreams();
-  const { byId, needsAction: broken } = useUpstreamStates();
+  const { byId, needsAction: broken, billing } = useUpstreamStates();
   const { range, setRange } = useOverviewRange();
   const variant = usePreviewVariant('overview');
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -148,6 +154,7 @@ export default function OverviewPage({
   const inScope = (state: UpstreamState) =>
     scope === undefined || state.provider === scope;
   const states = [...byId.values()].filter(inScope);
+  const billingHere = scopeBilling(billing, scope, byId);
   const { pools } = usePoolHistory(range, scope ? [scope] : undefined);
   const { credits, unknownPlans, planWeighted } = usePoolExtras(
     range,
@@ -178,11 +185,10 @@ export default function OverviewPage({
     <DocumentFrame title="Overview" data-testid="overview">
       {empty ? null : (
         <div className="flex min-w-0 flex-col gap-6">
-          <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2 max-sm:justify-start max-sm:gap-x-1 max-sm:gap-y-1">
+          <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2">
             <ScopeTabs providers={installation.providers} scope={provider} />
             <RangeControl
               ariaLabel="Time range"
-              className="max-sm:ml-auto"
               presets={TIME_PRESET_OPTIONS}
               value={range}
               onChange={(next) => {
@@ -209,7 +215,21 @@ export default function OverviewPage({
               </Notice>
             )
           ) : null}
-          {columns ? null : <NeedsActionTray states={broken.filter(inScope)} />}
+          <BillingNotice billing={billingHere} />
+          {columns ? null : (
+            <>
+              <OpeningLine states={states} />
+              <NeedsActionTray
+                id={NEEDS_ACTION_ID}
+                states={broken.filter(inScope)}
+                note={
+                  billingHere.pending.length > 0
+                    ? billingDoubt(billingHere)
+                    : undefined
+                }
+              />
+            </>
+          )}
           {poolsDenied || scope ? null : columns ? (
             <PoolColumns
               providers={installation.providers}
@@ -217,6 +237,7 @@ export default function OverviewPage({
               states={states}
               range={range}
               credits={credits}
+              billing={billing}
               help={help}
             />
           ) : (
@@ -266,6 +287,7 @@ export default function OverviewPage({
               states={states}
               scope={scope}
               range={range}
+              billing={billingHere}
             />
           ) : null}
           {scopedPool && !poolsDenied ? (

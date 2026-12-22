@@ -226,19 +226,26 @@ function Figure({
   value,
   sub,
   title,
+  className,
 }: {
   label: string;
   value: ReactNode;
   sub: ReactNode;
   title?: string;
+  className?: string;
 }) {
   return (
-    <div className="flex min-w-0 flex-col gap-0.5" data-cell={label}>
+    <div
+      className={cx('flex min-w-0 flex-col gap-0.5', className)}
+      data-cell={label}
+    >
       <dt className="text-body-sm text-text-muted">{label}</dt>
       <dd className="text-figure text-text tabular-nums" title={title}>
         {value}
       </dd>
-      <dd className="text-body-sm text-text-faint">{sub}</dd>
+      {sub === null ? null : (
+        <dd className="text-body-sm text-text-faint">{sub}</dd>
+      )}
     </div>
   );
 }
@@ -325,7 +332,11 @@ export function CreditStrip({
                   ? 'cc-lb traffic only'
                   : provenance?.attribution === 'workspace'
                     ? 'whole workspace'
-                    : null
+                    : provenance?.attribution === 'service_account'
+                      ? 'whole service account'
+                      : provenance?.project_id
+                        ? 'whole project'
+                        : null
           }
         />
         <Figure
@@ -339,55 +350,54 @@ export function CreditStrip({
           }
           sub={loading ? sub : month ? (qualifier ?? 'at list price') : null}
         />
-        <div className="col-span-2 @lg:col-span-1">
-          <Figure
-            label={stop ? 'Billing' : 'Balance'}
-            value={
-              loading ? (
-                value
-              ) : stop ? (
-                <span
-                  className={cx(
-                    'text-title-section',
-                    wifRecovery && loadError
-                      ? 'text-warn-text'
-                      : 'text-danger-text',
-                  )}
-                >
-                  {wifRecovery && loadError ? 'Last known: ' : ''}
-                  {billingStopLabel(stop.kind)}
-                </span>
-              ) : (
-                <span className="text-body text-text-muted">
-                  {provider === 'xai'
-                    ? 'xAI does not report it'
-                    : 'Not in the provider API'}
-                </span>
-              )
-            }
-            sub={
-              loading ? (
-                sub
-              ) : (
-                <span className="flex flex-wrap items-center gap-x-4 gap-y-1">
-                  {stop ? (
-                    <span>
-                      seen{' '}
-                      <RelativeTime
-                        compact
-                        ts={stop.observed_at_unix_secs * 1000}
-                      />
-                    </span>
-                  ) : null}
-                  {billingHref ? (
-                    <ConsoleLink href={billingHref}>Billing</ConsoleLink>
-                  ) : null}
-                  {stop ? null : balanceAction}
-                </span>
-              )
-            }
-          />
-        </div>
+        <Figure
+          className="col-span-2 @lg:col-span-1"
+          label={stop ? 'Billing' : 'Balance'}
+          value={
+            loading ? (
+              value
+            ) : stop ? (
+              <span
+                className={cx(
+                  'text-title-section',
+                  wifRecovery && loadError
+                    ? 'text-warn-text'
+                    : 'text-danger-text',
+                )}
+              >
+                {/* The notice above the tabs says why and what to do. */}
+                {wifRecovery && loadError ? 'Last known: stopped' : 'Stopped'}
+              </span>
+            ) : (
+              <span className="text-body text-text-muted">
+                {provider === 'xai'
+                  ? 'xAI does not report it'
+                  : 'Not in the provider API'}
+              </span>
+            )
+          }
+          sub={
+            loading ? (
+              sub
+            ) : (
+              <span className="flex flex-wrap items-center gap-x-4 gap-y-1">
+                {stop ? (
+                  <span>
+                    seen{' '}
+                    <RelativeTime
+                      compact
+                      ts={stop.observed_at_unix_secs * 1000}
+                    />
+                  </span>
+                ) : null}
+                {billingHref ? (
+                  <ConsoleLink href={billingHref}>Billing</ConsoleLink>
+                ) : null}
+                {stop ? null : balanceAction}
+              </span>
+            )
+          }
+        />
       </dl>
       {stop && wifRecovery ? (
         <p className="flex flex-wrap gap-x-4 gap-y-1 text-body-sm text-text-muted">

@@ -176,10 +176,9 @@ function RuleRow({
             ) : null}
           </p>
         </div>
-        <div className="-my-1.5 flex shrink-0 items-center gap-1 lg:my-0">
+        <div className="-my-1.5 flex max-w-full flex-wrap items-center gap-1 lg:my-0">
           <ToggleSwitch
             variant="compact"
-            role="switch"
             aria-label={`Rule ${rule.name}`}
             checked={rule.enabled}
             disabled={!canEdit}

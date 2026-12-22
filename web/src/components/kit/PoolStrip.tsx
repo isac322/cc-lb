@@ -2,6 +2,7 @@ import { Link } from '@tanstack/react-router';
 import { ChevronDown } from 'lucide-react';
 import { type ReactNode, useId, useMemo } from 'react';
 import type { PoolHistory } from '../../lib/hooks/useLimitHistory';
+import { percent } from '../../lib/numbers';
 import { PROVIDER_LABELS, type ProviderFamily } from '../../lib/providers';
 import { ProviderLogo } from '../ui/ProviderLogo';
 import { Button, cx, Skeleton } from '../ui/primitives';
@@ -66,10 +67,11 @@ function PoolSummary({ pool }: { pool: PoolHistory }) {
         <span aria-hidden="true" className="inline-flex text-text-muted">
           <ProviderLogo provider={pool.provider} size={14} />
         </span>
+        {/* The link covers the whole cell. */}
         <Link
           to="/providers/$provider"
           params={{ provider: pool.provider }}
-          className="min-w-0 flex-1 rounded-sm text-text no-underline hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+          className="min-w-0 flex-1 rounded-sm text-text no-underline after:absolute after:inset-0 hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
         >
           {`${PROVIDER_LABELS[pool.provider]} pool`}
         </Link>
@@ -77,7 +79,7 @@ function PoolSummary({ pool }: { pool: PoolHistory }) {
           <Skeleton className="h-4 w-8" />
         ) : used === null ? null : (
           <span className="text-text tabular-nums">
-            {`${Math.round(used)}%`}
+            {percent(used)}
             <span className="sr-only"> used</span>
           </span>
         )}
@@ -128,8 +130,9 @@ export function PoolStrip({
   className?: string;
 }) {
   const historyId = useId();
-  const [frameRef, width] = useElementWidth<HTMLElement>();
+  const [frameRef, frameWidth, scale] = useElementWidth<HTMLElement>();
   if (pools.length === 0) return null;
+  const width = frameWidth / scale;
   const perRow =
     width === 0 || width >= pools.length * 200
       ? pools.length
@@ -154,7 +157,7 @@ export function PoolStrip({
               key={pool.provider}
               data-provider={pool.provider}
               className={cx(
-                'min-w-0',
+                'relative min-w-0',
                 column > 0 && 'border-l border-subtle pl-5',
                 column < perRow - 1 && 'pr-5',
               )}
@@ -178,7 +181,7 @@ export function PoolStrip({
           {onExpandedChange ? (
             <Button
               variant="ghost"
-              className="-mr-3"
+              className="-mr-3 max-w-none! whitespace-nowrap!"
               aria-expanded={expanded}
               aria-controls={expanded ? historyId : undefined}
               onClick={() => onExpandedChange(!expanded)}

@@ -1,6 +1,6 @@
 import { useQueryClient } from '@tanstack/react-query';
 import { getRouteApi, Link } from '@tanstack/react-router';
-import { ArrowUpRight, KeyRound } from 'lucide-react';
+import { ArrowUpRight, Ban, Copy, KeyRound } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { isPermissionDenied, type KeyListResponse } from '../../../lib/api';
@@ -13,7 +13,9 @@ import {
   useRevokeKey,
   useStatus,
 } from '../../../lib/queries';
+import { useCopyButton } from '../../../lib/useCopyButton';
 import { ImpactDialog } from '../../kit/ImpactDialog';
+import { OverflowMenu } from '../../kit/OverflowMenu';
 import { DetailSection } from '../../ui/DetailPane';
 import { CheckboxInput } from '../../ui/NativeControls';
 import { PermissionState } from '../../ui/PermissionState';
@@ -78,6 +80,7 @@ export function ProxyKeysSection({
   const canIssue = can('principal_keys:issue');
   const canRevoke = can('principal_keys:revoke');
   const numbers = useNumbers();
+  const { copy } = useCopyButton();
   const navigate = route.useNavigate();
   const status = useStatus();
   const keysOff = status.data?.proxy_keys_disabled === true;
@@ -144,7 +147,15 @@ export function ProxyKeysSection({
             )}
           </TableCell>
         ) : null}
-        <TableCell className="@max-2xl:order-1 @max-2xl:min-w-0 @max-2xl:flex-1 @max-2xl:basis-3/4 @max-2xl:p-0!">
+        <TableCell
+          className={cx(
+            '@max-2xl:order-1 @max-2xl:min-w-0 @max-2xl:flex-1 @max-2xl:p-0!',
+            // Leaves room for the menu, never for a fact, on the first line.
+            showSelect
+              ? '@max-2xl:basis-3/4'
+              : '@max-2xl:basis-[calc(100%-6.5rem)]',
+          )}
+        >
           <div className="flex flex-wrap items-baseline gap-x-2">
             <span className={cx('wrap-anywhere', !gone && 'font-medium')}>
               {key.label || (
@@ -162,10 +173,6 @@ export function ProxyKeysSection({
                 'last 4 unknown'
               )}
             </span>
-          </div>
-          <div className="mt-0.5 font-mono text-data text-text-faint wrap-anywhere">
-            <span className="sr-only">Key ID </span>
-            {key.key_id}
           </div>
         </TableCell>
         <TableCell
@@ -203,16 +210,35 @@ export function ProxyKeysSection({
             )}
           </TableCell>
         ) : null}
-        <TableCell className="w-20 py-1 text-right @max-2xl:order-2 @max-2xl:w-auto @max-2xl:p-0!">
-          {gone || !canRevoke || showSelect ? null : (
-            <Button
-              variant="ghost"
-              className="lg:-mr-3"
-              aria-label={`Revoke ${keyName(key)}`}
-              onClick={() => setRevoking([key])}
-            >
-              Revoke
-            </Button>
+        <TableCell className="w-12 py-1 text-right @max-2xl:order-2 @max-2xl:w-auto @max-2xl:p-0!">
+          {showSelect ? null : (
+            <OverflowMenu
+              label={`More actions for ${keyName(key)}`}
+              className="bg-transparent! lg:-mr-2"
+              items={[
+                {
+                  id: 'copy',
+                  label: 'Copy key ID',
+                  icon: <Copy aria-hidden="true" />,
+                  description: key.key_id,
+                  onSelect: () => void copy(key.key_id, 'Key ID'),
+                },
+                ...(gone
+                  ? []
+                  : [
+                      {
+                        id: 'revoke',
+                        label: 'Revoke',
+                        icon: <Ban aria-hidden="true" />,
+                        tone: 'danger' as const,
+                        disabledReason: canRevoke
+                          ? undefined
+                          : 'Your role cannot revoke keys.',
+                        onSelect: () => setRevoking([key]),
+                      },
+                    ]),
+              ]}
+            />
           )}
         </TableCell>
       </TableRow>

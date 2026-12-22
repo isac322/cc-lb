@@ -49,9 +49,10 @@ export function Fact({
   children: ReactNode;
 }) {
   return (
-    <div className="grid grid-cols-[7.5rem_minmax(0,1fr)] gap-x-3 text-body">
-      <dt className="text-text-faint">{label}</dt>
-      <dd className="m-0 min-w-0 text-text [overflow-wrap:anywhere]">
+    // The value moves under its label when large text leaves it no room.
+    <div className="flex flex-wrap gap-x-3 text-body">
+      <dt className="w-30 max-w-full text-text-faint">{label}</dt>
+      <dd className="m-0 min-w-0 flex-1 basis-36 text-text [overflow-wrap:anywhere]">
         {children}
       </dd>
     </div>
@@ -63,11 +64,13 @@ function CopyFact({
   label,
   value,
   sessionKey,
+  note,
 }: {
   label: string;
   value: string;
   /** Marks a session with its colour; the key decides which one. */
   sessionKey?: string;
+  note?: string;
 }) {
   const { copy } = useCopyButton();
   return (
@@ -82,6 +85,9 @@ function CopyFact({
             />
           ) : null}
           <span className="font-mono text-data">{value}</span>
+          {note ? (
+            <span className="block text-caption text-text-faint">{note}</span>
+          ) : null}
         </span>
         <IconButton
           label={`Copy ${label}`}
@@ -257,20 +263,19 @@ export function IdentifierFacts({
         </Fact>
       ) : null}
       {[...sessions].map(([id, [first, ...others]]) => (
-        <div key={id}>
-          <CopyFact
-            label={first}
-            value={id}
-            sessionKey={
-              id === identity?.session_id && logicalKey ? logicalKey : id
-            }
-          />
-          {others.length > 0 ? (
-            <p className="m-0 pl-[8.25rem] text-caption text-text-faint">
-              Also {others.map((label) => label.toLowerCase()).join(', ')}
-            </p>
-          ) : null}
-        </div>
+        <CopyFact
+          key={id}
+          label={first}
+          value={id}
+          sessionKey={
+            id === identity?.session_id && logicalKey ? logicalKey : id
+          }
+          note={
+            others.length > 0
+              ? `Also ${others.map((label) => label.toLowerCase()).join(', ')}`
+              : undefined
+          }
+        />
       ))}
       {event.session_id_source ? (
         <Fact label="Session source">{event.session_id_source}</Fact>

@@ -507,7 +507,7 @@ export function WifDetailSection({
               onLinkUsageReports ? (
                 <SdkButton
                   type="button"
-                  className={cx(ANCHOR_CLASS, 'rounded-xs max-lg:min-h-11')}
+                  className={cx(ANCHOR_CLASS, 'rounded-xs')}
                   onClick={onLinkUsageReports}
                 >
                   Finish report setup
@@ -537,7 +537,7 @@ export function WifDetailSection({
               scopeEditing ? undefined : onOpenOpenaiReporting ? (
                 <SdkButton
                   type="button"
-                  className={cx(ANCHOR_CLASS, 'rounded-xs max-lg:min-h-11')}
+                  className={cx(ANCHOR_CLASS, 'rounded-xs')}
                   onClick={onOpenOpenaiReporting}
                 >
                   Set the reporting key

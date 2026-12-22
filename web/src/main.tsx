@@ -9,6 +9,7 @@ import { StrictMode, useEffect, useRef } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Toaster } from 'sonner';
 
+import { PageError } from './components/layout/RouteStates';
 import { NOTIFICATIONS_HOTKEY } from './components/layout/shortcuts';
 import { initLocale, initTimezone } from './lib/locale';
 import { queryClient } from './lib/queryClient';
@@ -25,6 +26,7 @@ const router = createRouter({
   defaultPreload: 'intent',
   defaultPreloadStaleTime: 0,
   scrollRestoration: true,
+  defaultErrorComponent: PageError,
 });
 
 declare module '@tanstack/react-router' {

@@ -1,5 +1,5 @@
 import { ChevronDown, ChevronUp, Plus, Trash2 } from 'lucide-react';
-import { type ReactNode, useId, useState } from 'react';
+import { type ReactNode, useId } from 'react';
 import {
   configKeyLabel,
   configSettingText,
@@ -9,11 +9,18 @@ import {
   setConfigValue,
   unsetConfigValue,
 } from '../../lib/configEditorModel';
+import { useLocale } from '../../lib/locale';
 import { ValueRow } from '../kit/ValueRow';
 import { Button, Notice } from '../ui/primitives';
 import { Select } from '../ui/Select';
 import { ScalarEditor } from './editors';
-import { ConfigKey, IssueText, Risk } from './SettingRowView';
+import {
+  ConfigKey,
+  focusField,
+  IssueText,
+  Risk,
+  RowValue,
+} from './SettingRowView';
 import { useSettings } from './SettingsContext';
 import {
   cloneJson,
@@ -75,6 +82,8 @@ function LabelledField({
 export function AdminProviders() {
   const { data, value, issues, canEdit, form, isOpen, setOpen, onChange } =
     useSettings();
+  const { typing, setTyping } = useSettings();
+  const { effective: locale } = useLocale();
   const errorId = useId();
   const listSchema = schemaAtPath(data.schema, ADMIN_PROVIDERS_PATH);
   const variants =
@@ -95,8 +104,6 @@ export function AdminProviders() {
     filed ?? [],
   );
   const missing = changed ? missingProviderFields(data.schema, value) : [];
-  // Nobody wants to be told what is missing while still typing it.
-  const [typingIn, setTypingIn] = useState<number | null>(null);
   const override = overrideForPath(data.overrides, ADMIN_PROVIDERS_PATH);
   const { text } = configSettingText(ADMIN_PROVIDERS_PATH);
   const write = (next: readonly JsonObject[]) =>
@@ -168,7 +175,7 @@ export function AdminProviders() {
                     .description,
                   error: missing.includes(fieldPath)
                     ? 'Enter a value.'
-                    : localError(fieldPath, info, current),
+                    : localError(fieldPath, info, current, locale),
                 };
               })
               .sort(
@@ -178,7 +185,7 @@ export function AdminProviders() {
               );
             const messages = [
               ...fields.flatMap((field) =>
-                changed && field.error && typingIn !== index
+                changed && field.error && typing !== path
                   ? [{ text: `${field.label}: ${field.error}`, error: true }]
                   : [],
               ),
@@ -194,31 +201,31 @@ export function AdminProviders() {
               <div
                 key={index}
                 data-config-path={path}
-                onFocus={() => setTypingIn(index)}
                 onBlur={(event) => {
                   // Popups of the fields live outside this element.
                   if (
                     event.relatedTarget instanceof Node &&
                     !event.currentTarget.contains(event.relatedTarget)
                   )
-                    setTypingIn(null);
+                    setTyping(null);
                 }}
               >
                 <ValueRow
                   label={name}
-                  value={providerSummary(provider)}
-                  note={
-                    editing ? null : (
-                      <>
-                        {isSameJson(
+                  value={
+                    <RowValue
+                      messages={messages}
+                      note={
+                        isSameJson(
                           provider,
                           Array.isArray(filed) ? filed[index] : undefined,
                         )
                           ? null
-                          : 'changed'}
-                        <IssueText messages={messages} />
-                      </>
-                    )
+                          : 'changed'
+                      }
+                    >
+                      {providerSummary(provider)}
+                    </RowValue>
                   }
                   editLabel={`Edit sign-in provider ${name}`}
                   onEdit={canEdit ? () => setOpen(path, true) : undefined}
@@ -269,14 +276,15 @@ export function AdminProviders() {
                               invalid={
                                 changed &&
                                 field.error !== null &&
-                                typingIn !== index
+                                typing !== path
                               }
                               describedBy={
                                 messages.length > 0
                                   ? `${errorId}-${index}`
                                   : undefined
                               }
-                              onChange={(next) =>
+                              onChange={(next) => {
+                                setTyping(path);
                                 onChange(
                                   (next === undefined
                                     ? unsetConfigValue(value, field.path)
@@ -285,8 +293,8 @@ export function AdminProviders() {
                                         field.path,
                                         next,
                                       )) as JsonObject,
-                                )
-                              }
+                                );
+                              }}
                             />
                           </LabelledField>
                         ))}
@@ -315,7 +323,14 @@ export function AdminProviders() {
                               variant="ghost"
                               className="!text-text"
                               aria-label={`Done with ${name}`}
-                              onClick={() => setOpen(path, false)}
+                              onClick={() => {
+                                setTyping(null);
+                                const broken = changed
+                                  ? fields.find((field) => field.error)
+                                  : undefined;
+                                if (broken) focusField(broken.path);
+                                else setOpen(path, false);
+                              }}
                             >
                               Done
                             </Button>
@@ -376,6 +391,7 @@ export function AdminProviders() {
               const first = variants[0];
               const path = rowPath(providers.length);
               setOpen(path, true);
+              setTyping(path);
               requestAnimationFrame(() =>
                 document
                   .querySelector<HTMLElement>(`[data-field-path="${path}.id"]`)

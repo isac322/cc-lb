@@ -143,12 +143,13 @@ export function ChainStep({
 
   return (
     <Stop marker={position}>
-      <div className="grid grid-cols-[minmax(0,1fr)_auto] gap-x-3 @xl:gap-x-6">
-        <div className="flex min-w-0 flex-wrap items-baseline gap-x-2">
+      {/* The controls drop under the name when large text leaves it no room. */}
+      <div className="flex flex-wrap justify-between gap-x-3 @xl:gap-x-6">
+        <div className="flex min-w-0 flex-1 basis-28 flex-wrap items-baseline gap-x-2">
           {onOpen && plugin ? (
             <button
               type="button"
-              className="relative rounded-xs text-left text-body font-medium text-text underline decoration-subtle-strong underline-offset-4 wrap-anywhere after:absolute after:-inset-y-3 after:inset-x-0 hover:decoration-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 lg:after:-inset-y-1"
+              className="touch-target rounded-xs text-left text-body font-medium text-text underline decoration-subtle-strong underline-offset-4 wrap-anywhere hover:decoration-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
               onClick={onOpen}
             >
               {name}
@@ -197,10 +198,10 @@ export function ChainStep({
             )}
           </IconButton>
         </div>
-        <p className="col-span-2 mt-0.5 max-w-[65ch] text-body text-text-muted @xl:col-span-1">
-          {pluginSummary(plugin)}
-        </p>
       </div>
+      <p className="mt-0.5 max-w-[65ch] text-body text-text-muted">
+        {pluginSummary(plugin)}
+      </p>
       <span role="status" className="sr-only">
         {announcement}
       </span>

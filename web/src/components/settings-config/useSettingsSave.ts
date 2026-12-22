@@ -179,6 +179,16 @@ export function useSettingsSave(data: ConfigEditorResponse | undefined) {
       toast.success('TOML downloaded');
     });
 
+  /** For roles that may export but not validate: the draft as it stands. */
+  const downloadStored = () =>
+    run(async (enter) => {
+      const state = currentDraft();
+      if (!state) return;
+      enter('download');
+      await downloadConfigDraft(state.revision);
+      toast.success('TOML downloaded');
+    });
+
   return {
     stage,
     problem,
@@ -214,6 +224,7 @@ export function useSettingsSave(data: ConfigEditorResponse | undefined) {
         if (reportIsValid(report)) toast.success('The settings are valid');
       }),
     download: () => void download(),
+    downloadStored: () => void downloadStored(),
     write: (acknowledged: boolean, count: number) =>
       void run(async (enter) => {
         const state = currentDraft();

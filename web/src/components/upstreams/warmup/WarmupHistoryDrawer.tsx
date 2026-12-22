@@ -586,11 +586,11 @@ function FactList({
   mono?: boolean;
 }) {
   return (
-    <dl className="divide-y divide-border-row border-y border-border-row">
+    <dl className="@container divide-y divide-border-row border-y border-border-row">
       {facts.map((fact) => (
         <div
           key={fact.label}
-          className="grid grid-cols-[8.5rem_minmax(0,1fr)] gap-x-4 py-2"
+          className="grid gap-x-4 py-2 @xs:grid-cols-[8.5rem_minmax(0,1fr)]"
         >
           <dt className="text-body-sm text-text-muted">{fact.label}</dt>
           <dd

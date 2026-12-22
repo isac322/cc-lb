@@ -162,7 +162,7 @@ function AttemptNote({
         type="button"
         aria-label={openLabel}
         onClick={onOpen}
-        className={cx(ANCHOR_CLASS, 'rounded-xs max-lg:min-h-11')}
+        className={cx(ANCHOR_CLASS, 'rounded-xs')}
       >
         See run
       </SdkButton>

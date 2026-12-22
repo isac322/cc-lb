@@ -5,6 +5,7 @@ import {
   type ReactNode,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -271,6 +272,31 @@ function AuditPage() {
   const maps = useNameMaps();
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  const toolbarRef = useRef<HTMLDivElement>(null);
+  // The open row and where it stood before the inspector docked or undocked.
+  const anchor = useRef<{ key: string; top: number } | null>(null);
+
+  const rowElement = (key: string) =>
+    listRef.current?.querySelector(`[data-entry="${CSS.escape(key)}"]`);
+  // Docking narrows the list, so sentences above the row wrap differently.
+  // Keep the row under the pointer.
+  const select = (key: string | null) => {
+    const kept = key ?? selectedKey;
+    const element = kept ? rowElement(kept) : null;
+    anchor.current =
+      kept && element && (key === null || selectedKey === null)
+        ? { key: kept, top: element.getBoundingClientRect().top }
+        : null;
+    setSelectedKey(key);
+  };
+  // biome-ignore lint/correctness/useExhaustiveDependencies: runs once the new layout is in place.
+  useLayoutEffect(() => {
+    const kept = anchor.current;
+    anchor.current = null;
+    const element = kept ? rowElement(kept.key) : null;
+    if (!kept || !element || !listRef.current) return;
+    listRef.current.scrollTop += element.getBoundingClientRect().top - kept.top;
+  }, [selectedKey]);
   const sentinelRef = useRef<HTMLDivElement>(null);
 
   const type = search.type ?? 'write';
@@ -411,7 +437,7 @@ function AuditPage() {
       value,
       label:
         targetOptions.find((option) => option.value === value)?.label ??
-        target.id,
+        `${AUDIT_TARGET_NOUN[target.kind as AuditTarget['kind']] ?? target.kind} ${target.id.slice(0, 8)}`,
     });
   }
 
@@ -497,9 +523,7 @@ function AuditPage() {
     const next = rows[at + direction];
     if (!next) return;
     setSelectedKey(next.key);
-    listRef.current
-      ?.querySelector(`[data-entry="${CSS.escape(next.key)}"]`)
-      ?.scrollIntoView({ block: 'nearest' });
+    rowElement(next.key)?.scrollIntoView({ block: 'nearest' });
   };
 
   const [singular, plural] = NOUN[type];
@@ -514,6 +538,17 @@ function AuditPage() {
   const searched = hasNextPage
     ? `Searched ${exact(loaded.length)} ${noun(loaded.length)}${oldestSeconds === null ? '' : ` back to ${momentLabel(oldestSeconds)}`}.`
     : `Searched all ${exact(loaded.length)} ${noun(loaded.length)}${range === 'all' ? '' : ' in this range'}.`;
+
+  const clearAll = () => {
+    setSelectedKey(null);
+    // The root keeps `range` across pages unless it is named here.
+    void navigate({ search: { range: undefined } });
+    // The pressed button goes away with the filters.
+    toolbarRef.current
+      ?.querySelector<HTMLElement>('input[role="combobox"], button')
+      ?.focus();
+  };
+  const exhausted = audit.data && rows.length === 0 && !hasNextPage;
 
   let summary: ReactNode = null;
   // An empty result says the same in its own words.
@@ -572,7 +607,7 @@ function AuditPage() {
               ) : null}
               <Button
                 variant={type !== 'all' ? 'ghost' : 'secondary'}
-                onClick={() => void navigate({ search: {} })}
+                onClick={clearAll}
               >
                 Clear all filters
               </Button>
@@ -622,8 +657,10 @@ function AuditPage() {
                   <TableRow
                     key={row.key}
                     data-entry={row.key}
+                    // Clear of the sticky day while stepping through rows.
+                    className="scroll-mt-12"
                     selected={row.key === selectedKey}
-                    onOpen={() => setSelectedKey(row.key)}
+                    onOpen={() => select(row.key)}
                   >
                     <TableCell className="py-3 align-top tabular-nums text-text-muted">
                       {clockTime(rowSeconds(row))}
@@ -699,7 +736,7 @@ function AuditPage() {
 
   return (
     <ConsoleFrame title="Audit">
-      <div className="flex shrink-0 flex-col gap-3">
+      <div ref={toolbarRef} className="flex shrink-0 flex-col gap-3">
         <FilterBar
           fields={fields}
           value={filters}
@@ -740,13 +777,28 @@ function AuditPage() {
             onChange={setType}
             options={TYPE_OPTIONS}
           />
-          <p role="status" className="text-body text-text-faint">
-            {isPending ? (
-              <span className="sr-only">Loading audit entries</span>
-            ) : (
-              summary
+          <div className="flex min-w-0 flex-wrap items-center">
+            <p
+              role="status"
+              className={cx('text-body text-text-faint', summary && 'mr-4')}
+            >
+              {isPending ? (
+                <span className="sr-only">Loading audit entries</span>
+              ) : (
+                summary
+              )}
+            </p>
+            {/* The empty result offers it itself. */}
+            {isDefault || exhausted ? null : (
+              <Button
+                variant="ghost"
+                className="-mr-3 max-sm:-ml-3"
+                onClick={clearAll}
+              >
+                Clear all filters
+              </Button>
             )}
-          </p>
+          </div>
         </div>
       </div>
       {/* 12px side gutters leave room for the brackets of the open row. The
@@ -757,7 +809,7 @@ function AuditPage() {
       >
         <Inspector
           open={selected !== null}
-          onClose={() => setSelectedKey(null)}
+          onClose={() => select(null)}
           onStep={step}
           ariaLabel="Audit entry"
           title={

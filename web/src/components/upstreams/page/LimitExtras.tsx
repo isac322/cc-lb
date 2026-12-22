@@ -44,6 +44,13 @@ export function useLimitExtras(states: readonly UpstreamState[]) {
           {resets} limit {resets === 1 ? 'reset' : 'resets'} left
         </span>
       ) : null,
+      ...(state.upstream.links ?? [])
+        .filter((link) => link.direction === 'outgoing')
+        .map((link) => (
+          <span key={link.peer_id} className="block wrap-anywhere">
+            Credits for {link.peer_name}
+          </span>
+        )),
     ].filter((line) => line !== null);
     return lines.length > 0 ? lines : null;
   };

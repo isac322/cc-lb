@@ -191,7 +191,7 @@ export function BrowserSignInPanel({
   onOpened?: () => void;
 }) {
   return (
-    <div className="flex flex-col gap-3">
+    <div className="flex flex-col items-start gap-3">
       <SignInLink
         session={session}
         label={
@@ -208,6 +208,15 @@ export function BrowserSignInPanel({
         Copy the full address from that tab&apos;s address bar and paste it in
         the next step.
       </p>
+      {onOpened ? (
+        <SdkButton
+          type="button"
+          onClick={onOpened}
+          className={QUIET_LINK_CLASS}
+        >
+          I already have the address
+        </SdkButton>
+      ) : null}
     </div>
   );
 }
@@ -733,7 +742,7 @@ export const QUIET_LINK_CLASS =
   'w-fit rounded-xs text-left text-body-sm text-text-muted underline underline-offset-2 hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 disabled:control-disabled max-lg:min-h-11';
 /** Inline action inside notice or caption copy (link or button). */
 export const ANCHOR_CLASS =
-  'inline-flex w-fit items-center gap-1 text-accent-text underline underline-offset-2 hover:text-text';
+  'inline-flex w-fit items-center gap-1 text-accent-text underline underline-offset-2 hover:text-text touch-target';
 
 /** A provider console page (Anthropic Console, Google Cloud), opened beside cc-lb. */
 export function ConsoleLink({
@@ -1053,7 +1062,7 @@ export function UnavailableWifChoice({ icon }: { icon: ReactNode }) {
         hash="workload-identities"
         className={cx(
           ANCHOR_CLASS,
-          'text-body-sm max-lg:min-h-11 max-sm:ml-7.5 max-sm:basis-full',
+          'text-body-sm max-sm:basis-full max-sm:pl-8',
         )}
       >
         Open workload identities

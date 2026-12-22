@@ -318,7 +318,7 @@ export function ApiUsageCard({
   const reportAction = showOpenaiOrgCta ? (
     <Button
       variant="ghost"
-      className="-mr-3"
+      className="relative @xl:-mr-3 @max-xl:-left-3"
       data-testid="openai-get-reported-usage-btn"
       disabled={!canUpdateOpenaiOrgKey}
       title={
@@ -338,7 +338,7 @@ export function ApiUsageCard({
     effectiveProvider !== 'gemini' ? (
     <Button
       variant="ghost"
-      className="-mr-3"
+      className="relative @xl:-mr-3 @max-xl:-left-3"
       aria-expanded={anthropicFixOpen || undefined}
       onClick={handleGetReportedUsage}
     >
@@ -560,7 +560,7 @@ export function ApiUsageCard({
             mayEditBudget && !editing ? (
               <Button
                 variant="ghost"
-                className="-mr-3"
+                className="relative @xl:-mr-3 @max-xl:-left-3"
                 aria-label="Edit credit grant"
                 data-testid="edit-credit-budget-btn"
                 onClick={() => setBudgetOpen(true)}

@@ -11,8 +11,8 @@ export interface StepListItem {
 
 /**
  * Numbered progress of a wizard. Finished steps are buttons when `onSelect`
- * is given. Narrow containers show only the current step's name, on its own
- * line, so any number of steps keeps full touch targets.
+ * is given. Narrow containers write "Step 2 of 4, Method" above the numbers,
+ * so any number of steps keeps full touch targets.
  */
 export function StepList({
   steps,
@@ -30,7 +30,16 @@ export function StepList({
   const currentIndex = steps.findIndex((step) => step.id === current);
   return (
     <nav aria-label={ariaLabel} className={cx('@container', className)}>
-      <ol className="flex items-center gap-1 @xs:gap-2 @lg:gap-3">
+      <p
+        aria-hidden="true"
+        className="mb-1 text-body text-text-muted @lg:hidden"
+      >
+        {`Step ${currentIndex + 1} of ${steps.length}, `}
+        <span className="font-medium text-text">
+          {steps[currentIndex]?.label}
+        </span>
+      </p>
+      <ol className="flex flex-wrap items-center gap-1 @xs:gap-2 @lg:gap-3">
         {steps.map((step, index) => {
           const done = index < currentIndex;
           const active = index === currentIndex;
@@ -92,7 +101,7 @@ export function StepList({
                   {content}
                 </button>
               ) : (
-                <span className="flex min-h-11 min-w-0 items-center gap-2 lg:min-h-8">
+                <span className="flex min-h-11 min-w-0 items-center gap-2 @max-lg:min-w-8 @max-lg:justify-center lg:min-h-8">
                   {content}
                 </span>
               )}
@@ -100,12 +109,6 @@ export function StepList({
           );
         })}
       </ol>
-      <p
-        aria-hidden="true"
-        className="mt-1 text-body font-medium text-text @lg:hidden"
-      >
-        {steps[currentIndex]?.label}
-      </p>
     </nav>
   );
 }

@@ -1,9 +1,10 @@
 import { Link } from '@tanstack/react-router';
 import { Download } from 'lucide-react';
-import { useRef, useState } from 'react';
+import { useId, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import {
   type ConfigEditorResponse,
+  type ConfigValidationReport,
   downloadJson,
   isPermissionDenied,
 } from '../../lib/api';
@@ -23,17 +24,21 @@ import {
 import type { SettingsDraft } from './draftStore';
 import { PlaceGroup, PlaceHeading } from './PlaceHeading';
 import { ConfigKey, INLINE_LINK_CLASS } from './SettingRowView';
+import { reportIssues, reportIsValid } from './settingRows';
 import type { SettingsSave } from './useSettingsSave';
 
 function ConfigFile({
   data,
   draft,
   changeCount,
+  validation,
   save,
 }: {
   data: ConfigEditorResponse;
   draft: SettingsDraft;
   changeCount: number;
+  /** Result of the check of exactly this draft, if it was checked. */
+  validation: ConfigValidationReport | null;
   save: SettingsSave;
 }) {
   const can = useOrdinaryPermission();
@@ -42,25 +47,41 @@ function ConfigFile({
   const { file } = data;
   const readOnly = file.mode === 'read_only';
   const busy = save.stage !== null;
+  const reasonId = useId();
+  // The server hands out only a draft it has stored and checked.
+  const blocked =
+    canEdit || !canExport
+      ? null
+      : data.draft === null
+        ? 'There is no saved draft to download. An administrator has to save and validate one first.'
+        : validation?.file.valid
+          ? null
+          : 'An administrator has to validate this draft first.';
+  const checkErrors = reportIssues(validation).filter(
+    (issue) => issue.severity === 'error',
+  ).length;
   return (
     <PlaceGroup
       title="Config file"
       action={
-        canEdit ? (
-          <div className="flex flex-wrap gap-2">
-            <Button
-              disabled={busy}
-              loading={save.stage === 'check'}
-              onClick={save.checkOnly}
-            >
-              Validate
-            </Button>
-            {canExport ? (
+        canEdit || canExport ? (
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            {canEdit ? (
               <Button
                 disabled={busy}
+                loading={save.stage === 'check'}
+                onClick={save.checkOnly}
+              >
+                Validate
+              </Button>
+            ) : null}
+            {canExport ? (
+              <Button
+                disabled={busy || blocked !== null}
                 loading={save.stage === 'download'}
+                aria-describedby={blocked ? reasonId : undefined}
                 iconLeft={<Download aria-hidden="true" strokeWidth={1.75} />}
-                onClick={save.download}
+                onClick={canEdit ? save.download : save.downloadStored}
               >
                 Download TOML
               </Button>
@@ -69,6 +90,20 @@ function ConfigFile({
         ) : null
       }
     >
+      {blocked ? (
+        <p id={reasonId} className="pb-3 text-body-sm text-text-muted">
+          {blocked}
+        </p>
+      ) : null}
+      {save.problem && changeCount === 0 && !canEdit ? (
+        <Notice
+          tone="danger"
+          className="mb-3"
+          title="The TOML could not be downloaded"
+        >
+          {save.problem.message}
+        </Notice>
+      ) : null}
       <div className="border-t border-subtle">
         <ValueRow
           label="Path"
@@ -108,6 +143,15 @@ function ConfigFile({
           note={
             <span className="tabular-nums">
               revision {draft.revision}
+              {validation ? (
+                reportIsValid(validation) ? (
+                  <span className="text-text-muted">, checked, valid</span>
+                ) : (
+                  <span className="text-danger-text">
+                    {`, checked, ${checkErrors} ${checkErrors === 1 ? 'error' : 'errors'}`}
+                  </span>
+                )
+              ) : null}
               {draft.savedAtUnixSecs ? (
                 <>
                   , saved{' '}
@@ -240,12 +284,15 @@ export function HistoryBackup({
   data,
   draft,
   changeCount,
+  validation,
   save,
   configError,
 }: {
   data: ConfigEditorResponse | undefined;
   draft: SettingsDraft | null;
   changeCount: number;
+  /** Result of the check of exactly this draft, if it was checked. */
+  validation: ConfigValidationReport | null;
   save: SettingsSave;
   configError: unknown;
 }) {
@@ -261,6 +308,7 @@ export function HistoryBackup({
           data={data}
           draft={draft}
           changeCount={changeCount}
+          validation={validation}
           save={save}
         />
       ) : isPermissionDenied(configError) ? (

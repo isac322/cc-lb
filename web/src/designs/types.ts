@@ -21,6 +21,8 @@ export interface NavItem {
   description: string;
   /** Other words people look for this page by. */
   keywords: readonly string[];
+  /** Reading any one of these fills the page; none means everyone can use it. */
+  permissions: readonly string[];
   /** `range: undefined` drops the retained time range on this link. */
   search?: { range: undefined };
 }

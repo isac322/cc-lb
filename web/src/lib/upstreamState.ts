@@ -16,6 +16,7 @@ import {
   type LimitName,
   limitName,
   periodUnknownLimitName,
+  type ReadingSource,
 } from './limitNames';
 import {
   closestLimit,
@@ -63,6 +64,8 @@ export interface UpstreamFault {
   cause: string;
   /** What it does to traffic; null when the API does not prove it. */
   effect: string | null;
+  /** Whether requests still go through; null when the API does not prove it. */
+  serving: boolean | null;
   /** Raw server codes, for a detail line. */
   detail: string | null;
   action: FaultAction | null;
@@ -77,6 +80,7 @@ export interface LimitView {
   resetsAt: number | null;
   /** Unix seconds. */
   observedAt: number | null;
+  source: ReadingSource | null;
   verdict: LimitVerdict;
 }
 
@@ -88,6 +92,8 @@ export interface UpstreamState {
   /** In canonical window order; empty for API-key upstreams. */
   limits: LimitView[];
   closest: LimitView | null;
+  /** The readings `limits` was made from, for dialogs that need the raw form. */
+  windows: readonly QuotaSnapshot[];
   /** The operator turned it off. */
   off: boolean;
 }
@@ -139,10 +145,12 @@ export function upstreamFaults({
   const faults: UpstreamFault[] = [];
 
   if (nudge) {
+    const words = signInWords(nudge);
     faults.push({
       code: nudge.reason,
-      severity: nudge.tone === 'danger' ? 'bad' : 'warn',
-      ...signInWords(nudge),
+      severity:
+        words.serving === false || nudge.tone === 'danger' ? 'bad' : 'warn',
+      ...words,
       detail: error,
       action: canReconnect
         ? {
@@ -154,13 +162,15 @@ export function upstreamFaults({
         : open('Open upstream'),
     });
   } else if (isMissingCredentialError(applyError)) {
+    const noun = upstream.kind.endsWith('_api_key') ? 'key' : 'credential';
     faults.push({
       code: 'credential_missing',
-      severity: 'warn',
-      cause: 'No credential saved',
+      severity: 'bad',
+      cause: `No ${noun} saved`,
       effect: 'Not serving',
+      serving: false,
       detail: applyError,
-      action: open('Add credential'),
+      action: open(`Add ${noun}`),
     });
   } else if (applyError === WIF_RECONFIGURATION_REQUIRED) {
     faults.push({
@@ -168,6 +178,7 @@ export function upstreamFaults({
       severity: 'bad',
       cause: 'Workload identity needs new settings',
       effect: null,
+      serving: null,
       detail: applyError,
       action: open('Fix sign-in'),
     });
@@ -186,6 +197,7 @@ export function upstreamFaults({
           : accessEnded
             ? notServingSince(accessEndsAt)
             : 'Still serving',
+      serving: accessEndsAt == null ? null : !accessEnded,
       detail: error,
       action: open('Open upstream'),
     });
@@ -198,6 +210,7 @@ export function upstreamFaults({
           ? 'Google rejected this credential'
           : 'The last credential check failed',
       effect: null,
+      serving: null,
       detail: error,
       action: open(
         vertexHealth === 'rejected' ? 'Replace credential' : 'Check again',
@@ -209,6 +222,7 @@ export function upstreamFaults({
       severity: 'bad',
       cause: 'The last change could not be applied',
       effect: null,
+      serving: null,
       detail: error,
       action: open('Open upstream'),
     });
@@ -220,6 +234,7 @@ export function upstreamFaults({
       severity: 'bad',
       cause: `Billing stopped by ${vendor}`,
       effect: notServingSince(billingStop.observed_at_unix_secs),
+      serving: false,
       detail: billingStop.kind,
       action: open('See remedy'),
     });
@@ -238,6 +253,7 @@ export function upstreamFaults({
         severity: 'bad',
         cause: `${vendor} rejected this key`,
         effect: null,
+        serving: null,
         detail: checked.last_error ?? null,
         action: open('Replace key'),
       });
@@ -250,6 +266,7 @@ export function upstreamFaults({
         severity: 'warn',
         cause: 'This key was never checked',
         effect: null,
+        serving: null,
         detail: access.last_error ?? null,
         action: open('Check key'),
       });
@@ -259,19 +276,18 @@ export function upstreamFaults({
         severity: 'warn',
         cause: 'The last credential check failed',
         effect: null,
+        serving: null,
         detail: checked.last_error ?? null,
         action: open('Check again'),
       });
     }
   }
 
-  return faults.sort(
-    (a, b) => Number(b.severity === 'bad') - Number(a.severity === 'bad'),
-  );
+  return faults.sort((a, b) => faultRank(a) - faultRank(b));
 
   function signInWords(
     from: OAuthReconnectNudge,
-  ): Pick<UpstreamFault, 'cause' | 'effect'> {
+  ): Pick<UpstreamFault, 'cause' | 'effect' | 'serving'> {
     // The access token's own expiry is the proof: past it nothing can be sent.
     const effect =
       accessEndsAt == null
@@ -279,28 +295,33 @@ export function upstreamFaults({
         : accessEnded
           ? notServingSince(accessEndsAt)
           : `Current access ends ${formatMoment(accessEndsAt)}`;
+    const serving = accessEndsAt == null ? null : !accessEnded;
+    const refused = from.reason === 'long_lived_rejected' && !accessEnded;
     switch (from.reason) {
       case 'credentials_unreadable':
         return {
           cause: 'The saved sign-in cannot be read',
           effect: 'Not serving',
+          serving: false,
         };
       case 'not_connected':
-        return { cause: 'No account connected', effect: 'Not serving' };
+        return {
+          cause: 'No account connected',
+          effect: 'Not serving',
+          serving: false,
+        };
       case 'renewal_rejected':
       case 'long_lived_rejected':
         return {
           cause: `${vendor} rejected the saved sign-in`,
           // A rejected year-long token may already be refused before it expires.
-          effect:
-            from.reason === 'long_lived_rejected' && !accessEnded
-              ? null
-              : effect,
+          effect: refused ? null : effect,
+          serving: refused ? null : serving,
         };
       case 'refresh_token_expired':
       case 'long_lived_expired':
       case 'access_token_expired':
-        return { cause: 'The sign-in expired', effect };
+        return { cause: 'The sign-in expired', effect, serving };
       case 'refresh_token_expiring':
       case 'long_lived_expiring':
         return {
@@ -309,9 +330,10 @@ export function upstreamFaults({
               ? 'The sign-in expires soon'
               : `Sign-in expires in ${duration(from.expiresAt - nowUnixSecs)}`,
           effect: accessEnded ? null : 'Still serving',
+          serving: accessEnded ? null : true,
         };
       case 'refresh_token_missing':
-        return { cause: 'This sign-in cannot renew itself', effect };
+        return { cause: 'This sign-in cannot renew itself', effect, serving };
     }
   }
 }
@@ -355,6 +377,10 @@ export function upstreamLimits({
         window: snap.window,
         name: limitName(provider, snap.window),
         usedPct,
+        source:
+          snap.source === 'header' || snap.source === 'api'
+            ? snap.source
+            : null,
         resetsAt: snap.resets_at_unix_secs,
         observedAt,
         verdict: limitVerdict(
@@ -376,6 +402,7 @@ export function upstreamLimits({
     limits.push({
       window: `period_unknown:${index}`,
       name: periodUnknownLimitName(meter),
+      source: meter.source,
       usedPct,
       resetsAt: meter.reset_time_unix_secs,
       observedAt,
@@ -398,6 +425,7 @@ export function upstreamState(
   upstream: Upstream,
   faults: UpstreamFault[],
   limits: LimitView[],
+  windows: readonly QuotaSnapshot[] = [],
 ): UpstreamState {
   return {
     upstream,
@@ -405,6 +433,7 @@ export function upstreamState(
     faults,
     limits,
     closest: closestLimit(limits),
+    windows,
     off: !upstream.enabled,
   };
 }
@@ -412,6 +441,24 @@ export function upstreamState(
 export function needsAction(state: UpstreamState): boolean {
   return state.faults.length > 0;
 }
+
+/** Whether requests go through: false once proven not to, null when unknown. */
+export function isServing({ off, faults }: UpstreamState): boolean | null {
+  if (off || faults.some(({ serving }) => serving === false)) return false;
+  return faults.some(
+    ({ severity, serving }) => severity === 'bad' && serving === null,
+  )
+    ? null
+    : true;
+}
+
+/** Only a deadline that has not passed gets the clock. */
+export function isDeadline({ code }: UpstreamFault): boolean {
+  return code === 'refresh_token_expiring' || code === 'long_lived_expiring';
+}
+
+/** What `isNearLimit` is called in groups, filters and sentences. */
+export const NEAR_LIMIT_LABEL = 'Full or filling early';
 
 /** Any limit counts, not only the closest; colour never decides membership. */
 export function isNearLimit(state: UpstreamState): boolean {
@@ -437,9 +484,15 @@ export function compareByClosestLimit(
   );
 }
 
-/** Confirmed failures before warnings. */
+/** Stopped traffic, then other failures, then warnings. */
+function faultRank({ serving, severity }: UpstreamFault): number {
+  if (serving === false) return 0;
+  return severity === 'bad' ? 1 : 2;
+}
+
+/** Upstreams that do not serve first, warnings last. */
 export function compareByFault(a: UpstreamState, b: UpstreamState): number {
-  const rank = (state: UpstreamState) =>
-    state.faults[0]?.severity === 'bad' ? 0 : state.faults.length > 0 ? 1 : 2;
+  const rank = ({ faults: [worst] }: UpstreamState) =>
+    worst ? faultRank(worst) : 3;
   return rank(a) - rank(b) || compareNames(a, b);
 }

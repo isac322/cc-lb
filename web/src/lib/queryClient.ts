@@ -6,6 +6,7 @@ import {
 } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import { ApiError, isPermissionDenied } from './api';
+import { reportReadFailure, reportReadSuccess } from './readFailures';
 
 function isSilencedError(error: unknown): boolean {
   // 401 is handled by AuthRequiredGate via the cclb:auth-required event;
@@ -49,8 +50,9 @@ export const queryClient = new QueryClient({
       // Queries that render their own error surface (a `role="alert"` next to
       // the data) opt out, so a failure is announced exactly once.
       if (query.meta?.inlineError === true) return;
-      toast.error(messageOf(error));
+      reportReadFailure(error, query);
     },
+    onSuccess: (_data, query) => reportReadSuccess(query),
   }),
   mutationCache: new MutationCache({
     onError: (error, _vars, _ctx, mutation) => {

@@ -3476,6 +3476,8 @@ export interface ConfigSettingText {
   inverted?: true;
   /** Replaces a risk text that is worded for the raw key. */
   risk?: string;
+  /** Zero means something else than a very small value. */
+  zero?: { label?: string; risk?: string };
   /** Words for enum values. */
   options?: Readonly<Record<string, string>>;
 }
@@ -3518,20 +3520,23 @@ const CONFIG_SETTING_TEXT: readonly (readonly [
   [
     'listener.proxy_addr',
     {
-      name: 'Proxy address',
-      help: 'Where the proxy listens for client requests.',
+      name: 'Proxy listens on',
+      help: 'The address and port on this host where the proxy takes requests. Clients use the public proxy URL instead.',
     },
   ],
   [
     'listener.admin_addr',
     {
-      name: 'Admin address',
-      help: 'Where this console and its API listen.',
+      name: 'Admin listens on',
+      help: 'The address and port on this host where this console and its API answer.',
     },
   ],
   [
     'listener.metrics_addr',
-    { name: 'Metrics address', help: 'Where Prometheus reads metrics.' },
+    {
+      name: 'Metrics listens on',
+      help: 'Where Prometheus reads metrics.',
+    },
   ],
   [
     'listener.tls',
@@ -3556,6 +3561,7 @@ const CONFIG_SETTING_TEXT: readonly (readonly [
     {
       name: 'Largest message request',
       help: 'Bigger requests are refused before they reach an upstream.',
+      zero: { risk: '0 refuses every request that has a body.' },
     },
   ],
   [
@@ -3563,6 +3569,7 @@ const CONFIG_SETTING_TEXT: readonly (readonly [
     {
       name: 'Largest file upload',
       help: 'Total size of the files one request may carry.',
+      zero: { risk: '0 refuses every file upload.' },
     },
   ],
   [
@@ -3579,7 +3586,13 @@ const CONFIG_SETTING_TEXT: readonly (readonly [
       help: 'How long cc-lb waits for a connection to a provider.',
     },
   ],
-  ['timeouts.upstream_total_secs', { name: 'Upstream total timeout' }],
+  [
+    'timeouts.upstream_total_secs',
+    {
+      name: 'Upstream total timeout',
+      zero: { risk: '0 counts as 1 second and cuts off most requests.' },
+    },
+  ],
   ['timeouts.drain_secs', { name: 'Wait for requests at shutdown' }],
 
   [
@@ -3613,7 +3626,14 @@ const CONFIG_SETTING_TEXT: readonly (readonly [
     { name: 'Check connections before use' },
   ],
   ['aead.key_env', { name: 'Encryption key variable' }],
-  ['request_event_retention_days', { name: 'Keep request history for' }],
+  [
+    'request_event_retention_days',
+    {
+      name: 'Keep request history for',
+      help: 'Older request history is deleted by a background job. 0 keeps it forever, so the database keeps growing.',
+      zero: { label: 'Forever' },
+    },
+  ],
   [
     'event_bus.storage_tail_poll_interval_ms',
     { name: 'Check for missed events every' },
@@ -3771,6 +3791,7 @@ const CONFIG_SETTING_TEXT: readonly (readonly [
     {
       name: 'Requests per upstream at the same time',
       help: 'The most HTTP requests in progress on one upstream. WebSocket connections are counted separately with the same number.',
+      zero: { risk: '0 lets no request through to any upstream.' },
     },
   ],
   [

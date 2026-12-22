@@ -92,7 +92,7 @@ export function ResetHistoryPanel({
       {isPermissionDenied(historyQ.error) ? (
         <PermissionState headingLevel={3} />
       ) : historyQ.isPending && !data ? (
-        <div role="status" aria-label="Loading the reset history">
+        <div role="status" aria-label="Loading past limit resets">
           {[0, 1, 2].map((row) => (
             <div key={row} className="flex flex-col gap-2 py-3">
               <Skeleton className="h-4 w-40" />
@@ -103,7 +103,7 @@ export function ResetHistoryPanel({
       ) : historyQ.isError ? (
         <Notice
           tone="danger"
-          title="Could not load the reset history"
+          title="Could not load past limit resets"
           action={
             <Button
               loading={historyQ.isFetching}

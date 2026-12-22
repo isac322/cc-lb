@@ -1,3 +1,5 @@
+import { Button as SdkButton } from '@ui-sdk/react/button';
+import type { Ref } from 'react';
 import { toast } from 'sonner';
 import { useOrdinaryPermission } from '../../lib/authSession';
 import { OverflowMenu, type OverflowMenuItem } from '../kit/OverflowMenu';
@@ -31,6 +33,9 @@ export function SaveBar({
   behind,
   storedOnServer,
   onDiscarded,
+  onShowError,
+  compact,
+  ref,
 }: {
   save: SettingsSave;
   count: number;
@@ -41,6 +46,11 @@ export function SaveBar({
   behind: boolean;
   storedOnServer: boolean;
   onDiscarded: () => void;
+  /** Goes to the first error that belongs to a setting. */
+  onShowError?: () => void;
+  /** Very large text: one action, the rest in the menu. */
+  compact: boolean;
+  ref?: Ref<HTMLElement>;
 }) {
   const can = useOrdinaryPermission();
   const canEdit = can('config:update');
@@ -56,6 +66,10 @@ export function SaveBar({
   const exportReason = canExport
     ? waitReason
     : 'You need permission to export the config';
+  const discard = () => {
+    save.discard(count, !behind);
+    onDiscarded();
+  };
   const items: OverflowMenuItem[] = [
     {
       id: 'draft',
@@ -91,6 +105,16 @@ export function SaveBar({
           .catch(() => toast.error('The draft could not be copied'));
       },
     },
+    ...(compact && count > 0 && !busy
+      ? [
+          {
+            id: 'discard',
+            label: 'Discard changes',
+            tone: 'danger' as const,
+            onSelect: discard,
+          },
+        ]
+      : []),
   ];
   const status = stage
     ? STAGE_TEXT[stage]
@@ -107,27 +131,41 @@ export function SaveBar({
               : 'not saved yet';
   return (
     <section
+      ref={ref}
       aria-label="Unsaved settings"
       data-testid="settings-save-bar"
       className="shell-sticky sticky bottom-[calc(var(--shell-bottom,0px)+var(--shell-inset,0px))] z-20 mt-7 bg-bg pb-3 @2xl:ml-[13.875rem] @2xl:max-w-[47.5rem] @4xl:ml-[14.625rem]"
     >
       <div className="surface-overlay flex flex-col gap-x-4 gap-y-2 rounded-md px-4 py-3 @xl:flex-row @xl:items-center">
-        <div role="status" className="min-w-0 flex-1 text-body text-text-muted">
-          {count > 0 ? (
-            <span className="mr-3 font-medium text-text tabular-nums">
-              {count} {count === 1 ? 'change' : 'changes'}
-            </span>
-          ) : null}
-          {status ? <span>{status}</span> : null}
-          {problem && !stage ? (
-            <span className="text-danger-text">
-              {FAILED_TEXT[problem.stage]} {problem.message}
-            </span>
-          ) : null}
+        <div className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-3 text-body text-text-muted">
+          <div role="status" className="min-w-0">
+            {count > 0 ? (
+              <span className="mr-3 font-medium text-text tabular-nums">
+                {count} {count === 1 ? 'change' : 'changes'}
+              </span>
+            ) : null}
+            {status ? (
+              <span className={compact && !stage ? 'sr-only' : undefined}>
+                {status}
+              </span>
+            ) : null}
+            {problem && !stage ? (
+              <span className="text-danger-text">
+                {FAILED_TEXT[problem.stage]} {problem.message}
+              </span>
+            ) : null}
+          </div>
           {errorCount > 0 && !stage && !problem ? (
-            <span className="ml-3 text-danger-text">
+            <SdkButton
+              type="button"
+              className="relative rounded-xs font-medium text-danger-text underline underline-offset-2 hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 touch-target"
+              onClick={onShowError}
+            >
               {errorCount} {errorCount === 1 ? 'error' : 'errors'}
-            </span>
+              <span className="sr-only">
+                {errorCount === 1 ? ', show it' : ', show the first'}
+              </span>
+            </SdkButton>
           ) : null}
         </div>
         {canEdit ? (
@@ -135,25 +173,24 @@ export function SaveBar({
             <OverflowMenu label="More ways to save" items={items} />
             {count > 0 ? (
               <>
-                <Button
-                  variant="ghost"
-                  disabled={busy}
-                  onClick={() => {
-                    save.discard(count, !behind);
-                    onDiscarded();
-                  }}
-                >
-                  Discard
-                </Button>
+                {compact ? null : (
+                  <Button variant="ghost" disabled={busy} onClick={discard}>
+                    Discard
+                  </Button>
+                )}
                 <Button
                   variant="primary"
-                  className="@max-xl:flex-1"
+                  className="h-auto min-h-8 min-w-0 whitespace-normal py-1 @max-xl:flex-1"
                   loading={stage === 'draft' || stage === 'check'}
                   disabled={blocked || (!writable && !canExport)}
                   title={!writable && !canExport ? exportReason : undefined}
                   onClick={review}
                 >
-                  {writable ? 'Review and save' : 'Review and download'}
+                  {compact
+                    ? 'Review'
+                    : writable
+                      ? 'Review and save'
+                      : 'Review and download'}
                 </Button>
               </>
             ) : problem?.stage === 'discard' ? (

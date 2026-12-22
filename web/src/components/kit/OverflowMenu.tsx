@@ -52,7 +52,7 @@ export function OverflowMenu({
         sideOffset={6}
         collisionPadding={8}
         container={typeof document === 'undefined' ? undefined : document.body}
-        className="glass-strong z-50 max-h-[var(--available-height)] min-w-52 max-w-[min(20rem,calc(100vw-1rem))] overflow-y-auto rounded-md p-1 outline-none"
+        className="glass-strong z-50 max-h-[var(--available-height)] min-w-[min(13rem,calc(100vw-1rem))] max-w-[min(20rem,calc(100vw-1rem))] overflow-y-auto rounded-md p-1 outline-none"
       >
         {items.map((item) => {
           const disabled = item.disabledReason != null;
@@ -83,7 +83,7 @@ export function OverflowMenu({
               <span className="min-w-0">
                 <span className="block">{item.label}</span>
                 {detail ? (
-                  <span className="mt-0.5 block text-caption text-text-faint">
+                  <span className="mt-0.5 block text-caption text-text-faint wrap-anywhere">
                     {detail}
                   </span>
                 ) : null}

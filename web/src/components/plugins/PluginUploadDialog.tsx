@@ -165,7 +165,7 @@ export function PluginUploadDialog({
           <>
             <p className="text-body text-text">
               {uses > 0
-                ? `It is used in ${uses} ${uses === 1 ? 'place' : 'places'}. New requests there run the new file as soon as you replace it.`
+                ? `It is in use ${uses === 1 ? 'once' : `${uses} times`}. New requests run the new file as soon as you replace it.`
                 : 'A plugin with this name is already in the library. Nothing uses it yet.'}
             </p>
             <dl className="border-t border-row text-body">

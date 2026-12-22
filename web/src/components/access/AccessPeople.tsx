@@ -187,14 +187,14 @@ export function AccessPeople({
         {view.person && !open ? (
           <Notice
             className="mt-4"
-            title="The linked person is not in this list"
+            title="This person no longer exists"
             action={
               <Button onClick={() => onView({ person: undefined })}>
                 Show everyone
               </Button>
             }
           >
-            The link may be old or come from another cc-lb server.
+            The link is old or comes from another cc-lb server.
           </Notice>
         ) : null}
 
@@ -279,6 +279,7 @@ function PersonRow({
   const { actor } = record;
   const name = personName(actor);
   const signsIn = canSignIn(record);
+  const editsRoles = editable && signsIn;
   const kind = isSelf ? 'You' : actor.kind === 'service' ? 'Service' : null;
   return (
     <TableRow
@@ -314,25 +315,37 @@ function PersonRow({
         ) : null}
       </TableCell>
       <TableCell className="@max-xl:block @max-xl:p-0">
-        {roleLabels.length > 0 ? (
-          <span className="flex flex-wrap gap-x-1">
-            {roleLabels.map((label, index) => (
-              // A name moves to the next line whole; it never breaks in a word.
-              <span
-                key={label}
-                className={cx(
-                  'max-w-full wrap-break-word',
-                  signsIn ? 'text-text' : 'text-text-muted',
-                )}
-              >
-                {label}
-                {index < roleLabels.length - 1 ? ',' : null}
-              </span>
-            ))}
-          </span>
-        ) : (
-          <span className="text-text-faint">No role</span>
-        )}
+        <div className="flex flex-wrap items-center justify-between gap-x-3 @xl:flex-nowrap">
+          {roleLabels.length > 0 ? (
+            <span className="flex min-w-0 flex-wrap gap-x-1">
+              {roleLabels.map((label, index) => (
+                // A name moves to the next line whole; it never breaks in a word.
+                <span
+                  key={label}
+                  className={cx(
+                    'max-w-full wrap-break-word',
+                    signsIn ? 'text-text' : 'text-text-muted',
+                  )}
+                >
+                  {label}
+                  {index < roleLabels.length - 1 ? ',' : null}
+                </span>
+              ))}
+            </span>
+          ) : (
+            <span className="text-text-faint">No role</span>
+          )}
+          <Button
+            variant="ghost"
+            className="shrink-0 !text-accent-text @max-xl:-mr-3"
+            aria-label={
+              editsRoles ? `Edit roles of ${name}` : `Details of ${name}`
+            }
+            onClick={onOpen}
+          >
+            {editsRoles ? 'Edit roles' : 'Details'}
+          </Button>
+        </div>
       </TableCell>
       <TableCell className="@max-xl:flex @max-xl:min-h-6 @max-xl:items-center @max-xl:justify-between @max-xl:p-0">
         <span

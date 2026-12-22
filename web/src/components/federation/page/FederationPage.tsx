@@ -9,13 +9,7 @@ import { DetailHeaderSkeleton, DetailPane } from '../../ui/DetailPane';
 import { EntityList, type EntityListRowContent } from '../../ui/EntityList';
 import { DocumentFrame, SplitFrame, useSplitLayout } from '../../ui/PageFrame';
 import { PermissionState } from '../../ui/PermissionState';
-import {
-  Button,
-  cx,
-  EmptyState,
-  INPUT_SM_CLASS,
-  Notice,
-} from '../../ui/primitives';
+import { Button, cx, INPUT_SM_CLASS, Notice } from '../../ui/primitives';
 import { AddProvider } from './AddProvider';
 import { IssuerDrawer, RuleDrawer } from './EditorDrawers';
 import { errorText } from './errors';
@@ -167,7 +161,13 @@ export function FederationPage({
   const fallbackId = layout.sideBySide
     ? (providers[0]?.id ?? (issuers ? NO_PROVIDER : undefined))
     : undefined;
-  const selectedId = search.selectedId ?? fallbackId;
+  // The "none" row disappears with the first provider; its address then means
+  // the plain page.
+  const requestedId =
+    search.selectedId === NO_PROVIDER && issuers?.length
+      ? undefined
+      : search.selectedId;
+  const selectedId = requestedId ?? fallbackId;
   const selected = issuers?.find(({ id }) => id === selectedId);
   const select = (id: string | undefined) => onSearch({ selectedId: id });
   const back = () => select(undefined);
@@ -309,13 +309,20 @@ export function FederationPage({
         />
       );
     }
-    if (issuers.length > 0) {
+    if (selectedId !== undefined && selectedId !== NO_PROVIDER) {
       return (
-        <PlainPane id={selectedId ?? ''} title="Not found" onBack={back}>
-          <EmptyState
-            title="This identity provider no longer exists"
-            description="It may have been deleted. Choose another one from the list."
-          />
+        <PlainPane
+          id={selectedId}
+          title="This identity provider no longer exists"
+          onBack={back}
+        >
+          <div className="flex max-w-[65ch] flex-col items-start gap-5 text-body text-text-muted">
+            <p>
+              It was deleted, or the link is wrong. People it signed in keep
+              their principals.
+            </p>
+            <Button onClick={back}>Show identity providers</Button>
+          </div>
         </PlainPane>
       );
     }
@@ -359,7 +366,7 @@ export function FederationPage({
     <>
       <SplitFrame
         layout={layout}
-        detailOpen={search.selectedId !== undefined}
+        detailOpen={requestedId !== undefined}
         data-testid="federation-split"
       >
         <EntityList<Entry, 'all', 'all'>
@@ -381,8 +388,8 @@ export function FederationPage({
               <p className="px-3 text-body-sm text-text-muted max-md:px-0">
                 Company and workload sign-in, without proxy keys
               </p>
-              <div className="flex items-center gap-2">
-                <label className="relative block min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <label className="relative block min-w-[min(100%,8rem)] flex-1">
                   <span className="sr-only">Find an identity provider</span>
                   <Search
                     aria-hidden="true"
@@ -423,7 +430,7 @@ export function FederationPage({
           empty={null}
           skeletonTestId="federation-row-skeleton"
         />
-        {layout.sideBySide || search.selectedId !== undefined ? detail() : null}
+        {layout.sideBySide || requestedId !== undefined ? detail() : null}
       </SplitFrame>
       {editor && editing && editor.request.kind === 'issuer' ? (
         <IssuerDrawer

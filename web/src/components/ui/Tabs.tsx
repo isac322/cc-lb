@@ -14,7 +14,7 @@ export const TAB_TRAILING_LINK_CLASS =
   'inline-flex h-11 lg:h-8 items-center gap-1 whitespace-nowrap rounded-sm text-body font-medium text-accent-text hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2';
 /** One tab, or one entry of a section index: a place between quiet brackets. */
 export const TAB_CLASS =
-  'gate-quiet group/tab inline-flex h-11 shrink-0 items-center gap-2 whitespace-nowrap rounded-xs px-3.5 text-body font-medium text-text-muted transition-colors hover:bg-hover-bg hover:text-text focus-visible:z-10 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 disabled:control-disabled lg:h-8';
+  'gate-quiet group/tab inline-flex min-h-11 max-w-full shrink-0 items-center gap-2 rounded-xs px-3.5 py-1 text-left text-body font-medium text-text-muted transition-colors hover:bg-hover-bg hover:text-text focus-visible:z-10 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 disabled:control-disabled lg:min-h-8';
 
 export interface TabItem<T extends string> {
   value: T;
@@ -251,7 +251,7 @@ export function Tabs<T extends string>({
       aria-label={Bar === 'nav' ? ariaLabel : undefined}
       className={cx(
         hasTrailing &&
-          'flex flex-wrap items-center justify-between gap-x-4 gap-y-2',
+          'flex flex-wrap items-center justify-between gap-x-4 gap-y-3 lg:gap-y-2',
         rule && 'border-b border-subtle pb-2.5',
         className,
       )}
@@ -262,7 +262,7 @@ export function Tabs<T extends string>({
           <div className="min-w-0">
             {isTabs ? list : <nav aria-label={ariaLabel}>{list}</nav>}
           </div>
-          <div className="shrink-0">{trailing}</div>
+          <div className="max-w-full shrink-0">{trailing}</div>
         </>
       ) : (
         list

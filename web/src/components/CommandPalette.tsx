@@ -21,6 +21,7 @@ import {
   DialogTitle,
 } from '@ui-sdk/react/dialog';
 import {
+  ChartNoAxesColumn,
   CircleAlert,
   KeyRound,
   type LucideIcon,
@@ -28,6 +29,7 @@ import {
   Moon,
   Plug,
   Plus,
+  RotateCcw,
   Search,
   Server,
   Settings,
@@ -44,6 +46,11 @@ import {
 } from 'react';
 import { useDesignNavigation } from '../designs/registry';
 import { useOrdinaryPermission } from '../lib/authSession';
+import {
+  couponInventoryForUpstream,
+  useCouponInventory,
+} from '../lib/couponInventory';
+import { useCouponNow } from '../lib/couponNudge';
 import { useUpstreamStates } from '../lib/hooks/useUpstreamStates';
 import { logsLink } from '../lib/links';
 import { PROVIDER_LABELS, providerOf } from '../lib/providers';
@@ -74,6 +81,8 @@ type PaletteItem = CommandDataItem & {
   description?: ReactNode;
   /** Other words that find the entry. */
   synonyms?: readonly string[];
+  /** Listed below every other kind of match. */
+  minor?: boolean;
   /** Made from the query itself, so it always matches. */
   fromQuery?: boolean;
 } & (
@@ -110,12 +119,15 @@ function glyph(Icon: LucideIcon) {
   );
 }
 
+/** Lifts pages, objects and actions above any `minor` entry. */
+const MAJOR = 2;
+
 /**
  * Every typed word must appear, in any order: best at the start of a word of
  * the label, then inside it, then in a synonym. 0 drops the entry.
  */
 function matchScore(item: PaletteItem, query: string): number {
-  if (item.fromQuery) return 3;
+  if (item.fromQuery) return MAJOR + 3;
   const label = item.label.toLowerCase();
   const synonyms = (item.synonyms ?? []).join(' ').toLowerCase();
   let total = 0;
@@ -137,6 +149,7 @@ function matchScore(item: PaletteItem, query: string): number {
   }
   if (words.length === 0) return 1;
   return (
+    (item.minor ? 0 : MAJOR) +
     total / words.length +
     (label === query.toLowerCase()
       ? 1
@@ -170,22 +183,39 @@ function useSettingsItems(searching: boolean): PaletteItem[] {
     const sectionLabels = new Map<string | null, string>(
       sections.map(({ id, label }) => [id, label]),
     );
-    return leaves
-      .filter((leaf) => leaf.active)
-      .map((leaf) => {
-        const section = sectionLabels.get(leaf.sectionId);
-        return {
-          value: `setting:${leaf.pathString}`,
-          label: model.configSettingName(leaf.pathString),
-          description: section ? `Setting, ${section}` : 'Setting',
-          synonyms: ['settings', leaf.pathString, section ?? ''],
-          icon: glyph(Settings),
-          target: {
-            to: '/settings',
-            search: { category: leaf.categoryId, field: leaf.pathString },
-          },
-        };
+    // Settings shows a list such as the federation rules as one row, so its
+    // many fields are one entry that any of their names finds.
+    const entries = new Map<
+      string,
+      PaletteItem & { synonyms: string[]; target: PaletteTarget }
+    >();
+    for (const leaf of leaves) {
+      if (!leaf.active) continue;
+      const label = model.configSettingName(leaf.pathString);
+      const section = sectionLabels.get(leaf.sectionId) ?? '';
+      const words = [
+        leaf.pathString,
+        model.configKeyLabel(String(leaf.path.at(-1) ?? '')),
+      ];
+      const known = entries.get(`${section}/${label}`);
+      if (known) {
+        known.synonyms.push(...words);
+        continue;
+      }
+      entries.set(`${section}/${label}`, {
+        value: `setting:${leaf.pathString}`,
+        label,
+        description: section ? `Setting, ${section}` : 'Setting',
+        synonyms: ['settings', section, ...words],
+        minor: true,
+        icon: glyph(Settings),
+        target: {
+          to: '/settings',
+          search: { category: leaf.categoryId, field: leaf.pathString },
+        },
       });
+    }
+    return [...entries.values()];
   }, [searching, model, editor.data]);
 }
 
@@ -254,6 +284,10 @@ function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
   const searching = text.length > 1;
   const settingsItems = useSettingsItems(searching);
 
+  const mayReset = mayReadAccount && can('upstreams:claim_limit_reset');
+  const resetFleet = useCouponInventory(mayReset);
+  const now = useCouponNow();
+
   const byValue = new Map<string, PaletteItem>();
   const group = (label: string, items: PaletteItem[]): CommandDataGroup => {
     for (const item of items) byValue.set(item.value, item);
@@ -262,6 +296,18 @@ function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
 
   const upstreamList = upstreams.data?.upstreams ?? [];
   const principalList = principals.data?.principals ?? [];
+
+  const resets = mayReset
+    ? upstreamList.flatMap((upstream) => {
+        const left =
+          couponInventoryForUpstream({
+            upstream,
+            fleet: resetFleet.data,
+            nowMs: now,
+          }).total ?? 0;
+        return left > 0 ? [{ upstream, left }] : [];
+      })
+    : [];
 
   const lookups: PaletteItem[] = ID_PATTERN.test(text)
     ? [
@@ -357,6 +403,30 @@ function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
           },
         ]
       : []),
+    ...(can('upstreams:read')
+      ? [
+          {
+            value: 'action:compare-limits',
+            label: 'Compare limits',
+            description: 'Every limit of every upstream side by side',
+            synonyms: ['all quota usage table remaining left'],
+            icon: glyph(ChartNoAxesColumn),
+            target: { to: '/upstreams', search: { compare: true } },
+          },
+        ]
+      : []),
+    ...(resets.length > 0
+      ? [
+          {
+            value: 'action:limit-reset',
+            label: 'Use a limit reset on…',
+            description: 'Pick an upstream that has resets left',
+            synonyms: ['coupon quota refill clear'],
+            icon: glyph(RotateCcw),
+            prefill: 'Use a limit reset on ',
+          },
+        ]
+      : []),
     {
       value: 'action:connect',
       label: 'Connect this machine',
@@ -367,9 +437,9 @@ function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
     },
     {
       value: 'action:proxy-url',
-      label: 'Set the public proxy address',
+      label: 'Set the public proxy URL',
       description: 'The address clients send requests to',
-      synonyms: ['configure proxy url origin hostname network'],
+      synonyms: ['configure proxy address origin hostname network'],
       icon: glyph(Settings),
       target: {
         to: '/settings',
@@ -410,6 +480,17 @@ function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
   // One action per object would bury the short list, so these join a search.
   const objectActions: PaletteItem[] = searching
     ? [
+        ...resets.map(({ upstream, left }) => ({
+          value: `limit-reset:${upstream.id}`,
+          label: `Use a limit reset on ${upstream.name}`,
+          description: `${left} left. You confirm it on the upstream.`,
+          synonyms: ['coupon quota refill clear'],
+          icon: glyph(RotateCcw),
+          target: {
+            to: '/upstreams',
+            search: { selectedId: upstream.id, view: 'usage' },
+          },
+        })),
         ...(can('principal_keys:issue')
           ? principalList.map((principal) => ({
               value: `issue-key:${principal.id}`,
@@ -540,7 +621,7 @@ function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
             },
           })),
     ),
-    group('Keys and errors', objectActions),
+    group('For one upstream or principal', objectActions),
     group('Settings', settingsItems),
   ].filter(({ items: entries }) => entries.length > 0);
 
@@ -652,7 +733,7 @@ function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
         <CommandInput
           aria-label="Command palette"
           autoCorrect="off"
-          placeholder="Search, run an action or paste a request ID"
+          placeholder="Search or paste a request ID"
           className="flex-1 self-stretch bg-transparent text-body text-text outline-none placeholder:text-text-faint max-lg:text-base"
         />
         <DialogClose
@@ -662,7 +743,8 @@ function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
           <X className="size-4" strokeWidth={1.75} aria-hidden="true" />
         </DialogClose>
       </div>
-      <div data-command-results="">
+      {/* Focusable, so the keyboard can also scroll it. */}
+      <section aria-label="Results" data-command-results="" tabIndex={0}>
         <CommandEmpty>No matches found.</CommandEmpty>
         <CommandList aria-label="Suggestions">
           {({ items: ranked }) =>
@@ -685,7 +767,7 @@ function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
             )
           }
         </CommandList>
-      </div>
+      </section>
       <div className="hidden h-9 items-center gap-4 border-t border-subtle px-4 text-caption text-text-faint md:flex">
         <span>↑ ↓ Navigate</span>
         <span>Enter Select</span>
@@ -704,7 +786,7 @@ function PaletteRow({ item }: { item: PaletteItem }) {
       disabled={item.disabled}
     >
       {item.icon}
-      <span className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-3">
+      <span className="flex min-w-0 flex-1 flex-col md:flex-row md:flex-wrap md:items-baseline md:gap-x-3">
         <span className={cx('wrap-anywhere', !item.disabled && 'font-medium')}>
           {item.label}
         </span>

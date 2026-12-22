@@ -5,6 +5,7 @@ import {
   PopoverTrigger,
 } from '@ui-sdk/react/popover';
 import { ArrowUpRight, ChevronRight, HelpCircle } from 'lucide-react';
+import { usePreviewVariant } from '../../lib/previewVariants';
 import { cx } from '../ui/primitives';
 import { DOCS_LINKS, GLOSSARY } from './glossary';
 import { SHORTCUTS } from './shortcuts';
@@ -23,6 +24,7 @@ function Heading({ children }: { children: string }) {
 
 /** Docs, the console's vocabulary and its keys: shared by the menu and More. */
 export function HelpContent({ shortcuts }: { shortcuts: boolean }) {
+  const navigation = usePreviewVariant('nav');
   return (
     <>
       <ul>
@@ -65,7 +67,7 @@ export function HelpContent({ shortcuts }: { shortcuts: boolean }) {
                   href={href}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="whitespace-nowrap rounded-xs text-accent-text underline underline-offset-2 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                  className="touch-target whitespace-nowrap rounded-xs text-accent-text underline underline-offset-2 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
                 >
                   Read more
                   <span className="sr-only">
@@ -82,7 +84,9 @@ export function HelpContent({ shortcuts }: { shortcuts: boolean }) {
         <>
           <Heading>Keyboard</Heading>
           <dl className="px-2.5 pb-1.5">
-            {SHORTCUTS.map(({ keys, does }) => (
+            {SHORTCUTS.filter(
+              ({ railOnly }) => !railOnly || navigation === 'rail',
+            ).map(({ keys, does }) => (
               <div
                 key={keys}
                 className="flex items-baseline gap-3 py-1 text-body-sm"

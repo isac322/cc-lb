@@ -23,6 +23,7 @@ export const NAV_GROUPS: readonly NavGroup[] = [
     items: [
       {
         path: '/',
+        permissions: ['usage:read', 'quotas:read', 'upstreams:read'],
         label: 'Overview',
         Icon: LayoutDashboard,
         description: 'Limits, traffic, cost and what needs action',
@@ -30,6 +31,7 @@ export const NAV_GROUPS: readonly NavGroup[] = [
       },
       {
         path: '/upstreams',
+        permissions: ['upstreams:read'],
         label: 'Upstreams',
         Icon: Server,
         description: 'Provider accounts and API keys requests go through',
@@ -37,6 +39,7 @@ export const NAV_GROUPS: readonly NavGroup[] = [
       },
       {
         path: '/principals',
+        permissions: ['principals:read'],
         label: 'Principals',
         Icon: Users,
         description: 'People and services that send requests',
@@ -44,12 +47,13 @@ export const NAV_GROUPS: readonly NavGroup[] = [
       },
       {
         path: '/logs',
+        permissions: ['request_events:list'],
         label: 'Logs',
         Icon: ScrollText,
         description: 'Every request, with its result, time and cost',
         keywords: ['requests', 'events', 'errors', 'traffic', 'live tail'],
-        // Contextual links to Logs keep the shared range; this one opens the
-        // page at its own default.
+        // Contextual links to Logs and Audit keep the shared range; these open
+        // the page at its own default.
         search: { range: undefined },
       },
     ],
@@ -60,6 +64,7 @@ export const NAV_GROUPS: readonly NavGroup[] = [
     items: [
       {
         path: '/connect',
+        permissions: [],
         label: 'Connect',
         Icon: Plug,
         description: 'Point a coding tool or SDK at cc-lb',
@@ -67,6 +72,7 @@ export const NAV_GROUPS: readonly NavGroup[] = [
       },
       {
         path: '/federation',
+        permissions: ['federation_issuers:read'],
         label: 'Federation',
         Icon: KeyRound,
         description: 'Company and workload sign-in, without proxy keys',
@@ -80,6 +86,7 @@ export const NAV_GROUPS: readonly NavGroup[] = [
     items: [
       {
         path: '/plugins',
+        permissions: ['plugins:read'],
         label: 'Plugins',
         Icon: Blocks,
         description: 'Add-ons that choose an upstream or change a request',
@@ -87,13 +94,16 @@ export const NAV_GROUPS: readonly NavGroup[] = [
       },
       {
         path: '/audit',
+        permissions: ['audit_logs:read'],
         label: 'Audit',
         Icon: FileClock,
         description: 'Who changed what in this console',
         keywords: ['history', 'changes', 'activity'],
+        search: { range: undefined },
       },
       {
         path: '/access',
+        permissions: ['admin_role_bindings:read', 'admin_roles:read'],
         label: 'Console access',
         Icon: ShieldUser,
         description: 'Who can open and change this console',
@@ -101,6 +111,7 @@ export const NAV_GROUPS: readonly NavGroup[] = [
       },
       {
         path: '/settings',
+        permissions: ['config:read'],
         label: 'Settings',
         Icon: Settings,
         description: 'Server configuration and display preferences',

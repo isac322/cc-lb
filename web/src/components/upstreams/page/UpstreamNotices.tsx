@@ -28,6 +28,7 @@ import {
 import { isAnthropicBaseUrl, usageFixLine } from '../connect/apiKeyCopy';
 import { ConsoleLink } from '../connect/parts';
 import { OAuthReconnectNotice } from '../OAuthReconnectNotice';
+import { NoticeDetails } from './NoticeDetails';
 
 /**
  * What is wrong with one upstream, each with its fix. One notice per problem:
@@ -123,20 +124,22 @@ export function useUpstreamNotices({
   return (
     <>
       {nudge ? (
-        <OAuthReconnectNotice nudge={nudge} onReconnect={onConnect} />
+        <OAuthReconnectNotice
+          nudge={nudge}
+          details={applyError}
+          onReconnect={onConnect}
+        />
       ) : null}
       {subscription && !nudge && !credentialMissing && applyError ? (
         <Notice tone="warning" title="Sign-in renewal is failing">
           The latest renewal did not go through. cc-lb keeps trying; reconnect
           if it does not recover.
-          <span className="mt-0.5 block font-mono text-data text-text-faint wrap-anywhere">
-            {applyError}
-          </span>
+          <NoticeDetails code={applyError} />
         </Notice>
       ) : null}
       {credentialMissing && !nudge ? (
         <Notice
-          tone="warning"
+          tone="danger"
           title={`No ${credentialNoun} saved`}
           action={
             subscription ? (
@@ -193,9 +196,7 @@ export function useUpstreamNotices({
           action={recheckButton}
         >
           <p>The credential could not be used for the latest request.</p>
-          <p className="mt-0.5 font-mono text-data text-text-faint wrap-anywhere">
-            {applyError}
-          </p>
+          <NoticeDetails code={applyError} />
           {recheckFailure}
         </Notice>
       ) : null}
@@ -218,11 +219,12 @@ export function useUpstreamNotices({
             ) : undefined
           }
         >
-          <p className="wrap-anywhere">
+          <p>
             {applyError === WIF_RECONFIGURATION_REQUIRED
               ? 'The provider refused the token exchange. Check the identity and its rule, then try again.'
-              : applyError}
+              : 'cc-lb could not load this upstream with its current settings. Check them in Setup.'}
           </p>
+          <NoticeDetails code={applyError} />
           {recheckFailure}
         </Notice>
       ) : null}
@@ -245,6 +247,7 @@ export function useUpstreamNotices({
           }
         >
           {remedy.action}
+          <NoticeDetails code={billingStop.kind} />
         </Notice>
       ) : null}
       {reportsStopped ? (

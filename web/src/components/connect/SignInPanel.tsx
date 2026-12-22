@@ -284,7 +284,10 @@ function SignInFields({ setup }: { setup: ConnectSetup }) {
   const federated = setup.authKind === 'federation';
   return (
     <div className="@container flex flex-col gap-5">
-      <Field label="Sign-in method">
+      <Field
+        label="Sign-in method"
+        hint="Both work for Anthropic, OpenAI, Gemini and xAI."
+      >
         <SegmentedControl
           ariaLabel="Authentication method"
           className="self-start"
@@ -333,7 +336,7 @@ function SignInFields({ setup }: { setup: ConnectSetup }) {
       <div className="flex flex-col items-start gap-1">
         <div className="w-full">
           <TextField
-            label="Proxy address"
+            label="Public proxy URL"
             type="url"
             hint="Where the tool sends requests. This only changes the text on this page."
             value={setup.origin}
@@ -343,6 +346,25 @@ function SignInFields({ setup }: { setup: ConnectSetup }) {
             onCommit={setup.commitOrigin}
           />
         </div>
+        <p className="w-full text-caption text-text-faint [overflow-wrap:anywhere]">
+          {setup.defaultOriginSource === 'server'
+            ? 'The default comes from '
+            : setup.defaultOriginSource === 'unset'
+              ? 'The default is this page’s own address, because none is set in '
+              : 'The default is this page’s own address, because the server’s own value could not be read from '}
+          <Link
+            to="/settings"
+            search={{
+              category: 'network',
+              field: 'listener.public_proxy_url',
+              q: undefined,
+            }}
+            className="touch-target rounded-xs text-accent-text underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+          >
+            Settings
+          </Link>
+          {' (listener.public_proxy_url or CC_LB_LISTENER__PUBLIC_PROXY_URL).'}
+        </p>
         {setup.origin !== setup.defaultOrigin ? (
           <Button
             variant="ghost"
@@ -430,7 +452,7 @@ export function SignInPanel({
           className="-mr-3"
           aria-expanded={open}
           aria-controls={open ? formId : undefined}
-          aria-label={open ? 'Done' : 'Change sign-in and address'}
+          aria-label={open ? 'Done' : 'Change sign-in and public proxy URL'}
           onClick={() => {
             // A wrong value keeps the form open and gets the focus instead.
             if (open && setup.gate === 'invalid') {

@@ -153,7 +153,7 @@ function ConditionRow({
       <div className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-2 @sm:grid-cols-[10.5rem_minmax(0,1fr)_auto]">
         <Select
           aria-label={first ? 'Condition' : 'And condition'}
-          className="w-full"
+          className="col-span-2 w-full @sm:col-span-1"
           value={row.field}
           disabled={disabled}
           options={CONDITION_FIELDS.map((field) => ({
@@ -171,7 +171,7 @@ function ConditionRow({
             onChange({ ...fresh, id: row.id, value: row.value });
           }}
         />
-        <div className="col-span-2 row-start-2 flex min-w-0 flex-col gap-1.5 @sm:col-span-1 @sm:row-start-auto">
+        <div className="flex min-w-0 flex-col gap-1.5">
           <div className="flex min-w-0 gap-2">
             {row.field === 'exact_claim' ? (
               <Input
@@ -639,7 +639,7 @@ export function RuleFields({
           className="flex flex-col gap-1.5"
         >
           <span className="text-label text-text-muted">Token lasts</span>
-          <div className="grid grid-cols-[6rem_8rem] gap-2">
+          <div className="grid grid-cols-[minmax(0,6rem)_minmax(0,8rem)] gap-2">
             <Input
               id="fed-rule-ttl"
               type="number"

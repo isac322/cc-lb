@@ -50,7 +50,7 @@ export function PlainPane({
           {panes?.sideBySide ? null : (
             <Button
               variant="ghost"
-              className="-mt-2 mb-1 -ml-3"
+              className="-mt-2 mb-1 -ml-3 max-w-none !whitespace-nowrap"
               iconLeft={<ChevronLeft strokeWidth={1.75} />}
               onClick={onBack}
             >
@@ -270,7 +270,7 @@ export function SigningKeysDetail({
                         {key.status === 'verify_only' ? (
                           <Button
                             variant="danger"
-                            className="-mr-3"
+                            className="-mr-3 max-w-none"
                             aria-label={`Retire key ${key.kid}`}
                             disabled={!canRetire}
                             onClick={() => onRisk({ kind: 'retire', key })}

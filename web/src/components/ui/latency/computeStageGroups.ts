@@ -427,6 +427,18 @@ export function latencyResponsibilityDescription(
   key: LatencyResponsibilityKey,
   attribution: LatencyAttribution,
 ): string {
+  if (
+    key === 'unattributed' &&
+    attribution.responsibilities.some(
+      (group) => group.label === RESPONSE_BODY_LABEL,
+    )
+  ) {
+    const retry =
+      attribution.retryOverheadMs > 0
+        ? ' It also holds the time of earlier attempts.'
+        : '';
+    return `From the first byte of the response to the last. The event times this as a whole, so it does not say how much was the provider, the network or the client.${retry}`;
+  }
   const details = [LATENCY_RESPONSIBILITY_META[key].description];
   if (key !== 'unattributed') return details[0];
   if (attribution.retryOverheadMs > 0) {

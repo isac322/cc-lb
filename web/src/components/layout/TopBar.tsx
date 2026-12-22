@@ -99,7 +99,7 @@ function Tools({
             aria-haspopup="dialog"
             onClick={onCommandPalette}
             className={cx(
-              'flex h-8 items-center gap-2 rounded-md bg-raise px-2.5 text-body text-text-faint transition-colors hover:bg-raise-2 hover:text-text-muted',
+              'shell-search flex h-8 items-center gap-2 rounded-md bg-raise px-2.5 text-body text-text-faint transition-colors hover:bg-raise-2 hover:text-text-muted',
               layout === 'rail' ? 'w-80' : 'min-w-0 max-w-80 flex-1',
               FOCUS,
             )}
@@ -205,6 +205,7 @@ function BarMenu({
             render={
               <Link
                 to={item.path}
+                search={item.search}
                 aria-current={item === current ? 'page' : undefined}
               />
             }
@@ -286,7 +287,9 @@ export function TitleRow({
       ref={ref}
       className="mx-[var(--shell-inset)] flex min-h-13 items-center rounded-t-[10px] border-b border-subtle bg-bg px-7 py-1"
     >
-      <PageTitle title={title} />
+      <div className="shell-title-column flex min-w-0 flex-1">
+        <PageTitle title={title} />
+      </div>
     </div>
   );
 }

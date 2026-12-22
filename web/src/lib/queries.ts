@@ -2168,6 +2168,8 @@ export interface UploadWasmResponse {
 export function useUploadWasm() {
   const qc = useQueryClient();
   return useMutation({
+    // The upload dialog shows its own error.
+    meta: { inlineError: true },
     mutationFn: async ({
       file,
       confirmReplacement,
@@ -2231,12 +2233,16 @@ export function usePluginReferences(id: string | null) {
       ),
     enabled: !!id,
     gcTime: 0,
+    // Every reader shows the failure beside the list.
+    meta: { inlineError: true },
   });
 }
 
 export function useDeletePlugin() {
   const qc = useQueryClient();
   return useMutation({
+    // The delete dialog shows its own error.
+    meta: { inlineError: true },
     onMutate: async (vars) => {
       await qc.cancelQueries({
         queryKey: qk.pluginReferences(vars.id),
@@ -2310,6 +2316,8 @@ export function usePatchPlugin() {
 export function useGcPlugins() {
   const qc = useQueryClient();
   return useMutation({
+    // The clean-up dialog shows its own error.
+    meta: { inlineError: true },
     mutationFn: () =>
       postJson<{ removed: string[]; count: number }, Record<string, never>>(
         '/admin/v1/plugins/wasm/gc',

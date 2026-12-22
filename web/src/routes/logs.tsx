@@ -107,6 +107,12 @@ const unixSecondsSearchParam = z.preprocess((value) => {
     : undefined;
 }, z.number().optional());
 
+/** The router reads `session=123` as a number. Anything unusable is no filter. */
+const textSearchParam = z
+  .union([z.string().min(1), z.number().transform(String)])
+  .optional()
+  .catch(undefined);
+
 const ALL_EVENT_KINDS = 'all';
 type EffectiveEventKind =
   RequestEventKind | typeof ALL_EVENT_KINDS | 'generation';
@@ -130,16 +136,21 @@ function effectiveEventKind(
 
 export const logsSearchSchema = z
   .object({
-    principal_id: z.string().optional(),
-    upstream_id: z.string().optional(),
-    session: z.string().optional(),
-    harness: z.string().min(1).optional().catch(undefined),
-    thread_id: z.string().min(1).optional().catch(undefined),
+    principal_id: textSearchParam,
+    // The API refuses anything but a UUID here, which would leave no list.
+    upstream_id: z
+      .string()
+      .regex(/^[\da-f]{8}(-[\da-f]{4}){3}-[\da-f]{12}$/i)
+      .optional()
+      .catch(undefined),
+    session: textSearchParam,
+    harness: textSearchParam,
+    thread_id: textSearchParam,
     harness_session_id: z.undefined().catch(undefined).optional(),
     request_kind: z.undefined().catch(undefined).optional(),
     missing_identity: z.undefined().catch(undefined).optional(),
-    model: z.string().optional(),
-    status: z.enum(LOG_STATUS_FILTER_VALUES).optional(),
+    model: textSearchParam,
+    status: z.enum(LOG_STATUS_FILTER_VALUES).optional().catch(undefined),
     // Absent/invalid kind means all generation endpoints, across providers.
     // `all` explicitly includes non-generation categories too.
     event_kind: z
@@ -156,7 +167,7 @@ export const logsSearchSchema = z
     since_unix_secs: unixSecondsSearchParam,
     until_unix_secs: unixSecondsSearchParam,
     /** The open request, by event or request ID, whatever the filters show. */
-    request: z.string().min(1).optional().catch(undefined),
+    request: textSearchParam,
   })
   .transform((filters) => {
     // Normalize links from the previous raw-thread picker. The router
@@ -284,6 +295,9 @@ function parseId(text: string): FilterOption | null {
     ? { value: text, label: text }
     : null;
 }
+
+const byLabel = (left: FilterOption, right: FilterOption) =>
+  left.label.localeCompare(right.label, undefined, { numeric: true });
 
 const HARNESS_OPTIONS: readonly FilterOption[] = Object.entries(
   HARNESS_LABELS,
@@ -531,17 +545,21 @@ function LogsPage() {
         options: Array.from(principalNameMap, ([value, label]) => ({
           value,
           label,
-        })),
+        })).sort(byLabel),
       },
       {
         id: 'upstream_id',
         label: 'Upstream',
         description: 'Which upstream served it',
-        options: (upstreams.data?.upstreams ?? []).map((upstream) => ({
-          value: upstream.id,
-          label: upstream.name,
-          icon: <ProviderLogo provider={providerOf(upstream.kind)} size={14} />,
-        })),
+        options: (upstreams.data?.upstreams ?? [])
+          .map((upstream) => ({
+            value: upstream.id,
+            label: upstream.name,
+            icon: (
+              <ProviderLogo provider={providerOf(upstream.kind)} size={14} />
+            ),
+          }))
+          .sort(byLabel),
       },
       ...(installation.providers.length > 1
         ? [
@@ -869,6 +887,7 @@ function LogsPage() {
                   {...tableProps}
                   events={slowest}
                   loading={feed.loading}
+                  byDay={false}
                 />
               </SlowestRows>
             ) : (

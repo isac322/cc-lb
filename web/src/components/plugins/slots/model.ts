@@ -1,4 +1,8 @@
-import type { ChainSlot, PluginEntry } from '../../../lib/queries';
+import type {
+  ChainSlot,
+  PluginEntry,
+  PluginReference,
+} from '../../../lib/queries';
 
 /** What each kind of plugin does, in the order a request meets them. */
 export const SLOTS: {
@@ -45,6 +49,35 @@ export function pluginSummary(plugin: Summarised | undefined): string {
     plugin.label;
   if (!text) return 'No description was supplied with this plugin.';
   return /[.!?]$/.test(text) ? text : `${text}.`;
+}
+
+/**
+ * Who uses a plugin: "15 principals and the defaults". A principal that runs
+ * it in two places counts once.
+ */
+export function usesSummary(references: readonly PluginReference[]): string {
+  const principals = new Set<string | undefined>();
+  const upstreams = new Set<string | undefined>();
+  let defaults = false;
+  for (const reference of references) {
+    if (reference.kind === 'plugin_chain') {
+      principals.add(reference.principal_id);
+    } else if (reference.kind === 'upstream_warmup_dialect') {
+      upstreams.add(reference.upstream_id);
+    } else {
+      defaults = true;
+    }
+  }
+  const count = (size: number, noun: string) =>
+    size > 0 ? [`${size} ${noun}${size === 1 ? '' : 's'}`] : [];
+  const parts = [
+    ...count(principals.size, 'principal'),
+    ...(defaults ? ['the defaults'] : []),
+    ...count(upstreams.size, 'upstream'),
+  ];
+  return parts.length > 1
+    ? `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}`
+    : (parts[0] ?? 'nothing');
 }
 
 export function supportsSlot(plugin: PluginEntry, slot: ChainSlot): boolean {

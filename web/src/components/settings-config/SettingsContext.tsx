@@ -17,6 +17,12 @@ export interface SettingsContextValue {
   form: boolean;
   isOpen: (path: string) => boolean;
   setOpen: (path: string, open: boolean) => void;
+  /**
+   * The value being typed right now. It is unfinished, so its problems are not
+   * reported until typing pauses, the row is left or Done is pressed.
+   */
+  typing: string | null;
+  setTyping: (path: string | null) => void;
   onChange: (next: JsonObject) => void;
 }
 

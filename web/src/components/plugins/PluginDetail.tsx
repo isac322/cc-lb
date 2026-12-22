@@ -34,9 +34,15 @@ import {
   Section,
   Skeleton,
 } from '../ui/primitives';
-import { usePluginDeletePermission, usesText } from './PluginCatalog';
+import { usePluginDeletePermission } from './PluginCatalog';
 import { PluginDeleteDialog } from './PluginDeleteDialog';
-import { pluginSummary, SLOTS, slotName, supportsSlot } from './slots/model';
+import {
+  pluginSummary,
+  SLOTS,
+  slotName,
+  supportsSlot,
+  usesSummary,
+} from './slots/model';
 
 /** The uses shown before "Show all". */
 const USES_SHOWN = 8;
@@ -120,7 +126,7 @@ function WhatItDoes({ plugin }: { plugin: PluginEntry }) {
 
 function ReferenceRow({ reference }: { reference: PluginReference }) {
   const link =
-    'relative min-w-0 rounded-xs font-medium text-text underline decoration-subtle-strong underline-offset-4 wrap-anywhere after:absolute after:inset-x-0 after:-inset-y-3 hover:decoration-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2';
+    'touch-target min-w-0 rounded-xs font-medium text-text underline decoration-subtle-strong underline-offset-4 wrap-anywhere hover:decoration-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2';
   const [name, detail] =
     reference.kind === 'plugin_chain'
       ? [
@@ -163,6 +169,10 @@ function ReferenceRow({ reference }: { reference: PluginReference }) {
       <span className="text-text-muted">{detail}</span>
     </li>
   );
+}
+
+function capitalised(text: string): string {
+  return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
 function WhereUsed({
@@ -246,14 +256,11 @@ function WhereUsed({
       </>
     );
   }
-  const principals = all?.filter((ref) => ref.kind === 'plugin_chain').length;
   return (
     <Section
       title="Where it is used"
       subtitle={
-        principals
-          ? `${principals} ${principals === 1 ? 'principal' : 'principals'}${all && all.length > principals ? `, ${all.length - principals} other` : ''}`
-          : undefined
+        all && all.length > 0 ? capitalised(usesSummary(all)) : undefined
       }
     >
       {body}
@@ -540,8 +547,8 @@ export function PluginDetail({
   return (
     <>
       <header>
-        <div className="flex items-start justify-between gap-4">
-          <div className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-1">
+        <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2">
+          <div className="flex min-w-0 flex-1 basis-56 flex-wrap items-baseline gap-x-3 gap-y-1">
             <h2
               ref={titleRef}
               tabIndex={-1}
@@ -597,9 +604,11 @@ export function PluginDetail({
         <p className="mt-1.5 max-w-[75ch] text-body text-pretty text-text-muted">
           {pluginSummary(plugin)}{' '}
           <span className="text-text">
-            {plugin.refcount > 0
-              ? `Used in ${usesText(plugin.refcount)}.`
-              : 'Not used anywhere.'}
+            {plugin.refcount === 0
+              ? 'Not used anywhere.'
+              : refs.data
+                ? `Used by ${usesSummary(refs.data.references)}.`
+                : null}
           </span>
         </p>
       </header>

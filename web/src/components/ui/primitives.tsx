@@ -119,6 +119,8 @@ export function buttonClassName(
     'inline-flex items-center justify-center rounded-sm border font-medium whitespace-nowrap transition-colors select-none [&_svg]:shrink-0',
     // Below `lg` every button is a 44px touch target.
     'max-lg:min-h-11 max-lg:min-w-11',
+    // A label wraps only when it is wider than its container (large text).
+    'max-w-full shrink-0 max-sm:h-auto max-sm:py-1.5 max-sm:whitespace-normal',
     // A loading button keeps its look (spinner, busy cursor); only a
     // button that is unavailable takes the shared disabled look.
     'disabled:not-aria-busy:control-disabled aria-busy:cursor-progress',
@@ -493,6 +495,55 @@ function useOpeningFocus() {
   return { titleRef, initialFocus };
 }
 
+/**
+ * The scrolling body of a dialog or drawer. While its content overflows it is
+ * a named Tab stop, so text without any control can be scrolled by keyboard.
+ */
+function ScrollBody({
+  ref,
+  className,
+  ...rest
+}: HTMLAttributes<HTMLDivElement> & {
+  ref?: RefObject<HTMLDivElement | null>;
+}) {
+  const ownRef = useRef<HTMLDivElement>(null);
+  const bodyRef = ref ?? ownRef;
+  const [overflows, setOverflows] = useState(false);
+  useLayoutEffect(() => {
+    const body = bodyRef.current;
+    if (!body || typeof ResizeObserver === 'undefined') return;
+    const measure = () =>
+      setOverflows(body.scrollHeight > body.clientHeight + 1);
+    const sizes = new ResizeObserver(measure);
+    const observe = () => {
+      sizes.disconnect();
+      sizes.observe(body);
+      for (const child of body.children) sizes.observe(child);
+      measure();
+    };
+    const content = new MutationObserver(observe);
+    content.observe(body, { childList: true });
+    observe();
+    return () => {
+      sizes.disconnect();
+      content.disconnect();
+    };
+  }, [bodyRef]);
+  return (
+    <div
+      ref={bodyRef}
+      {...rest}
+      {...(overflows
+        ? { role: 'region', 'aria-label': 'Dialog content', tabIndex: 0 }
+        : undefined)}
+      className={cx(
+        'min-h-0 overflow-y-auto focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2',
+        className,
+      )}
+    />
+  );
+}
+
 const MODAL_AUTO_SIZE_CLASS = {
   sm: 'max-w-[25rem]',
   md: 'max-w-[32rem]',
@@ -582,9 +633,10 @@ export function Modal({
         >
           <div
             data-slot="dialog-header"
-            className="flex items-start justify-between gap-3 px-5 pt-4 pb-3"
+            className="flex items-start justify-between gap-3 px-5 pt-2 pb-2 lg:pt-4 lg:pb-3"
           >
-            <div className="min-w-0 lg:pt-1">
+            {/* The insets centre the title's first line on the close button. */}
+            <div className="min-w-0 pt-2.5 pb-1 lg:pt-1 lg:pb-0">
               <DialogTitle
                 ref={titleRef}
                 tabIndex={-1}
@@ -607,17 +659,23 @@ export function Modal({
               <X className="w-4 h-4" />
             </DialogClose>
           </div>
-          <div
-            ref={bodyRef}
-            data-slot="dialog-body"
-            className={
-              layout === 'wizard'
-                ? 'min-h-0 flex flex-col md:flex-row overflow-hidden border-t border-subtle'
-                : 'min-h-0 overflow-y-auto px-5 pt-1 pb-5'
-            }
-          >
-            {children}
-          </div>
+          {layout === 'wizard' ? (
+            <div
+              ref={bodyRef}
+              data-slot="dialog-body"
+              className="min-h-0 flex flex-col md:flex-row overflow-hidden border-t border-subtle"
+            >
+              {children}
+            </div>
+          ) : (
+            <ScrollBody
+              ref={bodyRef}
+              data-slot="dialog-body"
+              className="px-5 pt-1 pb-5"
+            >
+              {children}
+            </ScrollBody>
+          )}
           {footer ? (
             <div data-slot="dialog-footer" className={MODAL_FOOTER_CLASS}>
               {footer}
@@ -707,17 +765,14 @@ export function ConfirmDialog({
               {title}
             </DialogTitle>
           </div>
-          <div
-            data-slot="dialog-body"
-            className="min-h-0 px-5 pt-2 pb-5 overflow-y-auto"
-          >
+          <ScrollBody data-slot="dialog-body" className="px-5 pt-2 pb-5">
             {description ? (
               <DialogDescription className="text-body text-text-muted">
                 {description}
               </DialogDescription>
             ) : null}
             {children ? <div className="mt-3">{children}</div> : null}
-          </div>
+          </ScrollBody>
           <div data-slot="dialog-footer" className={MODAL_FOOTER_CLASS}>
             {footerStart ? (
               <div className="max-md:w-full md:mr-auto">{footerStart}</div>
@@ -966,7 +1021,7 @@ export function Section({
               </div>
             ) : null}
           </div>
-          {action ? <div className="flex-shrink-0">{action}</div> : null}
+          {action ? <div className="max-w-full shrink-0">{action}</div> : null}
         </header>
       ) : null}
       {children}
@@ -1001,6 +1056,13 @@ export function Spinner({ className }: { className?: string }) {
 }
 
 // ─── Field (label + control container) ───────────────────────────────────────
+/**
+ * A 14px help glyph in a 24px box that takes 16px of the line; below `lg` it
+ * answers to 44px.
+ */
+export const HELP_BUTTON_CLASS =
+  'touch-target relative -m-1 inline-flex size-6 shrink-0 cursor-help items-center justify-center rounded-xs transition-colors focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-0';
+
 function FieldLabelHelp({
   label,
   text,
@@ -1022,7 +1084,7 @@ function FieldLabelHelp({
         type="button"
         aria-label={label}
         data-slot="help-hint"
-        className="relative inline-flex h-4 w-4 shrink-0 cursor-help items-center justify-center rounded-xs text-text-faint transition-colors after:absolute after:-inset-1.5 after:content-[''] max-lg:after:-inset-3.5 hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+        className={cx(HELP_BUTTON_CLASS, 'text-text-faint hover:text-text')}
       >
         <HelpCircle aria-hidden="true" className="h-3.5 w-3.5" />
       </button>
@@ -1205,6 +1267,7 @@ export function ToggleSwitch({
       ref: inputRef,
       render: ({ ref }, state) => (
         <input
+          role="switch"
           {...rest}
           id={inputId}
           ref={ref}
@@ -1352,8 +1415,8 @@ export interface SegmentedOption<T extends string | number> {
 
 /** 32px (md) / 28px (sm) segments; 44px below `lg` for touch. */
 const SEGMENT_SIZES = {
-  sm: 'h-11 min-w-11 lg:h-7 lg:min-w-0 px-2.5 text-[0.8125rem]',
-  md: 'h-11 min-w-11 lg:h-8 lg:min-w-0 px-3 text-sm',
+  sm: 'min-h-11 min-w-11 lg:min-h-7 lg:min-w-0 px-2.5 text-[0.8125rem]',
+  md: 'min-h-11 min-w-11 lg:min-h-8 lg:min-w-0 px-3 text-sm',
 } as const;
 
 /**
@@ -1417,7 +1480,7 @@ export function SegmentedControl<T extends string | number>({
           key={option.value}
           value={String(option.value)}
           className={cx(
-            'segment inline-flex items-center justify-center whitespace-nowrap rounded-xs font-medium transition-colors',
+            'segment inline-flex max-w-full shrink-0 items-center justify-center whitespace-nowrap rounded-xs font-medium transition-colors max-sm:whitespace-normal',
             'focus-visible:z-10 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2',
             SEGMENT_SIZES[size],
             option.value === value
@@ -1482,8 +1545,8 @@ export function Drawer({
           DRAWER_WIDTHS[width],
         )}
       >
-        <div className="flex items-start justify-between gap-3 px-4 py-3 border-b border-subtle">
-          <div className="min-w-0 lg:pt-1">
+        <div className="flex items-start justify-between gap-3 px-4 py-1.5 border-b border-subtle lg:py-3">
+          <div className="min-w-0 pt-2.5 pb-1.5 lg:pt-1 lg:pb-0">
             <DialogTitle
               ref={titleRef}
               tabIndex={-1}
@@ -1501,14 +1564,11 @@ export function Drawer({
             <X className="w-4 h-4" aria-hidden="true" />
           </DialogClose>
         </div>
-        <div
-          className={cx(
-            'flex-1 min-h-0',
-            bodyScroll ? 'overflow-y-auto' : 'overflow-hidden',
-          )}
-        >
-          {children}
-        </div>
+        {bodyScroll ? (
+          <ScrollBody className="flex-1">{children}</ScrollBody>
+        ) : (
+          <div className="min-h-0 flex-1 overflow-hidden">{children}</div>
+        )}
         {footer ? (
           <div className="px-4 py-3 border-t border-subtle flex flex-wrap items-center justify-end gap-2">
             {footer}
@@ -1603,7 +1663,7 @@ export function Notice({
           ) : null}
         </div>
       </div>
-      {action ? <div className="shrink-0">{action}</div> : null}
+      {action ? <div className="max-w-full shrink-0">{action}</div> : null}
     </div>
   );
 }

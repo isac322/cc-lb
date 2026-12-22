@@ -2,6 +2,7 @@ import { Link, useLocation } from '@tanstack/react-router';
 import { ArrowUpRight } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { useOrdinaryPermission } from '../../../lib/authSession';
+import { useUpstreamStates } from '../../../lib/hooks/useUpstreamStates';
 import { usePreviewVariant } from '../../../lib/previewVariants';
 import { type Principal, useUpstreams } from '../../../lib/queries';
 import {
@@ -23,6 +24,7 @@ import { RoutingDrawer } from '../routing/RoutingDrawer';
 import { useRoutingSummary } from '../routing/useRoutingSummary';
 import { CapsEditor, ModelsEditor, UpstreamsEditor } from './AccessEditors';
 import { capSentence } from './model';
+import { NameList, upstreamCondition } from './NameList';
 
 type Editing = 'models' | 'upstreams' | 'caps' | null;
 
@@ -54,6 +56,7 @@ export function PolicyTab({
   const canRoute = canEdit || can('plugin_chains:update');
   const paged = usePreviewVariant('detail') === 'page';
   const inventory = useUpstreams();
+  const { byId: states } = useUpstreamStates();
   const routing = useRoutingSummary(principal.id);
   const hash = useLocation({ select: (location) => location.hash }).replace(
     /^#/,
@@ -91,14 +94,15 @@ export function PolicyTab({
     onSaved: () => setEditing(null),
   };
 
-  const names = principal.allowed_upstreams.map((id) => {
+  const upstreams = principal.allowed_upstreams.map((id) => {
     const upstream = inventory.data?.upstreams.find((item) => item.id === id);
-    if (upstream) {
-      return upstream.enabled === false
-        ? `${upstream.name} (off)`
-        : upstream.name;
-    }
-    return inventory.data === undefined ? id : `removed upstream ${id}`;
+    return {
+      key: id,
+      name:
+        upstream?.name ??
+        (inventory.data === undefined ? id : `Removed upstream ${id}`),
+      condition: upstreamCondition(states.get(id)),
+    };
   });
   const routingValue = (value: string) =>
     routing.state === 'ready' ? (
@@ -127,9 +131,16 @@ export function PolicyTab({
           <ValueRow
             label="Can use"
             value={
-              principal.allowed_models.length === 0
-                ? 'Any model'
-                : principal.allowed_models.join(', ')
+              principal.allowed_models.length === 0 ? (
+                'Any model'
+              ) : (
+                <NameList
+                  items={principal.allowed_models.map((name) => ({
+                    key: name,
+                    name,
+                  }))}
+                />
+              )
             }
             editLabel="Edit the models it can use"
             onEdit={edit('models')}
@@ -139,7 +150,13 @@ export function PolicyTab({
           />
           <ValueRow
             label="Runs on"
-            value={names.length === 0 ? 'All upstreams' : names.join(', ')}
+            value={
+              upstreams.length === 0 ? (
+                'All upstreams'
+              ) : (
+                <NameList items={upstreams} />
+              )
+            }
             editLabel="Edit the upstreams it runs on"
             onEdit={edit('upstreams')}
             editor={

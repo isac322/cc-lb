@@ -76,7 +76,17 @@ const PROVIDER_INK: Record<ProviderFamily, string> = {
 };
 
 const ROW_LINK =
-  'rounded-sm font-medium text-text [overflow-wrap:anywhere] hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2';
+  'touch-target rounded-sm font-medium text-text wrap-anywhere hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2';
+
+/** Lets a name that must wrap do so after its separators, not inside a word. */
+function breakable(name: string): ReactNode {
+  return name.split(/(?<=[._@-])/).map((part, index) => (
+    <Fragment key={index}>
+      {index > 0 ? <wbr /> : null}
+      {part}
+    </Fragment>
+  ));
+}
 
 /** The figures of one principal, one provider, or their sum. */
 interface Figures extends PricingCounts {
@@ -458,7 +468,7 @@ function SortHeader({
         type="button"
         onClick={onSort}
         className={cx(
-          'inline-flex min-h-11 items-center gap-1 whitespace-nowrap rounded-sm hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 lg:min-h-8',
+          'inline-flex min-h-11 min-w-11 items-center justify-end gap-1 whitespace-nowrap rounded-sm hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 lg:min-h-8',
           active && 'text-text',
         )}
       >
@@ -494,7 +504,8 @@ export function PrincipalUsage({
   const [query, setQuery] = useState('');
   const [openId, setOpenId] = useState<string | null>(null);
   const detailId = useId();
-  const [frameRef, width] = useElementWidth<HTMLDivElement>();
+  const [frameRef, frameWidth, scale] = useElementWidth<HTMLDivElement>();
+  const width = frameWidth / scale;
   const wide = width === 0 || width >= 640;
   const legendInHeader = width === 0 || width >= 900;
   const split = providers.length > 1 && metric !== 'hit';
@@ -580,10 +591,9 @@ export function PrincipalUsage({
         isIndeterminatePricing(figures.pricing_completeness) ||
         figures.pricing_completeness === 'partial',
     );
+  const metricName = METRICS.find(({ value }) => value === metric)?.label;
   const metricLabel =
-    metric === 'cost'
-      ? 'API-equivalent cost'
-      : (METRICS.find(({ value }) => value === metric)?.label ?? '');
+    metric === 'cost' ? 'API-equivalent cost' : (metricName ?? '');
   const shareLabel = partialCost ? 'Share of known cost' : 'Share';
   const sortBy = (next: SortColumn) => {
     if (next === column) setDescending(!descending);
@@ -806,7 +816,7 @@ export function PrincipalUsage({
                   descending={descending}
                   onSort={() => setDescending(!descending)}
                 >
-                  {metricLabel}
+                  {wide ? metricLabel : metricName}
                 </SortHeader>
                 {wide && metric !== 'hit' ? (
                   <TableHeadCell
@@ -816,7 +826,7 @@ export function PrincipalUsage({
                     {shareLabel}
                   </TableHeadCell>
                 ) : null}
-                <TableHeadCell className="w-12">
+                <TableHeadCell className="w-[44px]">
                   <span className="sr-only">Details</span>
                 </TableHeadCell>
               </tr>
@@ -850,7 +860,7 @@ export function PrincipalUsage({
                             search={{ selectedId: row.usage.id }}
                             className={ROW_LINK}
                           >
-                            {row.usage.name}
+                            {wide ? row.usage.name : breakable(row.usage.name)}
                           </Link>
                           {wide ? null : <div className="mt-2">{bar}</div>}
                         </TableCell>
@@ -877,7 +887,7 @@ export function PrincipalUsage({
                             }
                             aria-label={`Exact figures of ${row.usage.name}`}
                             onClick={toggle}
-                            className="inline-flex size-11 items-center justify-center rounded-sm text-text-muted hover:bg-overlay-5 hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 lg:size-8"
+                            className="inline-flex size-[44px] items-center justify-center rounded-sm text-text-muted hover:bg-overlay-5 hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 lg:size-8"
                           >
                             <ChevronDown
                               aria-hidden="true"

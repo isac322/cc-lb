@@ -1,4 +1,4 @@
-import { Check, Copy } from 'lucide-react';
+import { Check, Copy, TriangleAlert } from 'lucide-react';
 import { useId, useMemo, useState } from 'react';
 import { useCopyButton } from '../../lib/useCopyButton';
 import { isLoopbackHostname } from '../federation/setupGenerators';
@@ -105,10 +105,14 @@ export function SetupOutput({
   const [textOpen, setTextOpen] = useState(false);
   const [exampleId, setExampleId] = useState('');
   const panelId = useId();
+  const replacesId = useId();
   const textId = useId();
 
   const prompt = useMemo(() => buildConnectAgentPrompt(input), [input]);
   const plan = useMemo(() => buildConnectPlan(input), [input]);
+  const replaces = plan
+    .map((step) => step.replaces)
+    .filter((line) => line !== undefined);
   const examples = useMemo(
     () => (sdk ? buildConnectExamples(input) : []),
     [sdk, input],
@@ -142,9 +146,23 @@ export function SetupOutput({
 
   return (
     <div className="flex flex-col gap-5">
+      {replaces.length > 0 ? (
+        <div
+          id={replacesId}
+          className="-mb-2 flex max-w-[75ch] items-start gap-2 text-body text-text"
+        >
+          <TriangleAlert
+            aria-hidden="true"
+            strokeWidth={1.75}
+            className="mt-0.5 size-4 shrink-0 text-warn-text"
+          />
+          <p className="min-w-0">{replaces.join(' ')}</p>
+        </div>
+      ) : null}
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
         <Button
           variant="primary"
+          aria-describedby={replaces.length > 0 ? replacesId : undefined}
           className="h-auto! min-h-10 whitespace-normal! px-4.5 py-2 max-sm:w-full"
           iconLeft={
             justCopied ? (
@@ -193,8 +211,8 @@ export function SetupOutput({
           {hostIsThisMachine(input.proxyOrigin) ? (
             <span className="text-warn-text">
               {' '}
-              {input.proxyOrigin} only works on this machine. Change the address
-              to one they can reach.
+              {input.proxyOrigin} only works on this machine. Change the public
+              proxy URL to one they can reach.
             </span>
           ) : null}
         </p>

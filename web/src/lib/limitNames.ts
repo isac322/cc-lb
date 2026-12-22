@@ -20,8 +20,14 @@ const LIMIT_NAMES: Record<SubscriptionQuotaWindow, LimitName> = {
   '7d_opus': { full: 'Weekly limit, Opus only', short: '7d Opus' },
   gemini_5h: { full: '5-hour limit, Gemini', short: 'Gemini 5h' },
   gemini_7d: { full: 'Weekly limit, Gemini', short: 'Gemini 7d' },
-  third_party_5h: { full: '5-hour limit, Claude', short: 'Claude 5h' },
-  third_party_7d: { full: 'Weekly limit, Claude', short: 'Claude 7d' },
+  third_party_5h: {
+    full: '5-hour limit, Claude and GPT-OSS',
+    short: 'Claude 5h',
+  },
+  third_party_7d: {
+    full: 'Weekly limit, Claude and GPT-OSS',
+    short: 'Claude 7d',
+  },
   xai_weekly: { full: 'Weekly limit', short: '7d' },
   xai_monthly: { full: 'Monthly limit', short: '1mo' },
   overage: { full: 'Extra usage', short: 'Extra' },
@@ -59,6 +65,13 @@ export function periodUnknownLimitName(
   const subject =
     meter.model_id ??
     meter.bucket_id ??
-    (meter.group === 'gemini' ? 'Gemini' : 'Claude');
+    (meter.group === 'gemini' ? 'Gemini' : 'Claude and GPT-OSS');
   return { full: `Limit for ${subject}`, short: subject };
+}
+
+export type ReadingSource = 'header' | 'api';
+
+/** Where a reading came from: "from response headers". */
+export function sourceWords(source: ReadingSource): string {
+  return source === 'header' ? 'from response headers' : 'from the usage API';
 }

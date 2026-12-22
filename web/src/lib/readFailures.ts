@@ -1,0 +1,199 @@
+import type { Query } from '@tanstack/react-query';
+import { toast } from 'sonner';
+import { ApiError } from './api';
+
+/**
+ * Where a section of the page itself says that the read failed: everywhere it
+ * is used, or on the addresses (path and search) that match.
+ */
+type Inline = 'everywhere' | RegExp | readonly RegExp[];
+
+const OVERVIEW = /^\/(?:$|\?|providers\/)/;
+const OVERVIEW_OR_UPSTREAMS = /^\/(?:$|\?|providers\/|upstreams)/;
+/** The usage tab is the default, so it is every address without another view. */
+const UPSTREAM_USAGE = /^\/upstreams(?!.*[?&]view=(?:requests|setup))/;
+const PRINCIPAL_USAGE = /^\/principals(?!.*[?&]view=(?:keys|policy))/;
+const PRINCIPAL_KEYS = /^\/principals.*[?&]view=keys/;
+const PRINCIPAL_POLICY = /^\/principals.*[?&]view=policy/;
+
+interface Read {
+  /** Start of the query key; the longest match wins. */
+  key: readonly string[];
+  what: string;
+  inline?: Inline;
+  /** Servers without the feature answer 400 or 404, which is no failure. */
+  optional?: boolean;
+}
+
+/**
+ * What each read is called. A query can also name itself with `meta.what`, and
+ * one whose every consumer shows the failure sets `meta.inlineError`.
+ */
+const READS: readonly Read[] = [
+  // The top bar says "Server offline".
+  { key: ['health'], what: 'server health', inline: 'everywhere' },
+  { key: ['status'], what: 'upstream status' },
+  { key: ['summary'], what: 'traffic totals', inline: OVERVIEW },
+  {
+    key: ['usage'],
+    what: 'usage',
+    inline: [OVERVIEW, UPSTREAM_USAGE, PRINCIPAL_USAGE],
+  },
+  {
+    key: ['principal-totals-by-provider'],
+    what: 'usage by principal',
+    inline: OVERVIEW,
+  },
+  {
+    key: ['upstreams'],
+    what: 'upstreams',
+    inline: [OVERVIEW_OR_UPSTREAMS, PRINCIPAL_USAGE],
+  },
+  { key: ['principals'], what: 'principals', inline: /^\/principals/ },
+  { key: ['principal-keys'], what: 'proxy keys', inline: PRINCIPAL_KEYS },
+  {
+    key: ['router-terminal'],
+    what: 'the routing policy',
+    inline: PRINCIPAL_POLICY,
+  },
+  {
+    key: ['plugin-chain'],
+    what: 'the routing policy',
+    inline: PRINCIPAL_POLICY,
+  },
+  { key: ['plugins'], what: 'plugins', inline: /^\/plugins/ },
+  {
+    key: ['default-plugin-chain'],
+    what: 'the default plugin steps',
+    inline: /^\/plugins.*[?&]tab=defaults/,
+  },
+  { key: ['plugin-references'], what: 'where plugins are used' },
+  {
+    key: ['events'],
+    what: 'requests',
+    inline: [OVERVIEW_OR_UPSTREAMS, /^\/logs/],
+  },
+  {
+    key: ['events', 'histogram'],
+    what: 'the request chart',
+    inline: /^\/logs/,
+  },
+  {
+    key: ['upstream-oauth-status'],
+    what: 'the sign-in status',
+    inline: /^\/upstreams.*[?&]view=setup/,
+  },
+  { key: ['config'], what: 'settings', inline: /^\/settings/ },
+  {
+    key: ['subscription-quota', 'latest'],
+    what: 'limit readings',
+    inline: [OVERVIEW, UPSTREAM_USAGE],
+  },
+  {
+    key: ['subscription-quota', 'series'],
+    what: 'limit history',
+    inline: UPSTREAM_USAGE,
+  },
+  {
+    key: ['subscription-quota', 'pool-history'],
+    what: 'pool history',
+    inline: OVERVIEW,
+  },
+  { key: ['subscription-quota', 'credit-history'], what: 'credit history' },
+  { key: ['limit-resets'], what: 'limit resets', optional: true },
+  { key: ['cache-keepalive'], what: 'keepalive results', inline: 'everywhere' },
+  { key: ['warmup'], what: 'warm-up results', inline: 'everywhere' },
+  {
+    key: ['federation'],
+    what: 'federation',
+    inline: [/^\/federation/, PRINCIPAL_KEYS],
+  },
+];
+
+type AnyQuery = Query<unknown, unknown, unknown>;
+
+function readOf(query: AnyQuery): Read | undefined {
+  let best: Read | undefined;
+  for (const read of READS) {
+    if (
+      read.key.every((part, index) => query.queryKey[index] === part) &&
+      read.key.length > (best?.key.length ?? 0)
+    ) {
+      best = read;
+    }
+  }
+  return best;
+}
+
+function nameOf(query: AnyQuery, read: Read | undefined): string {
+  const named = query.meta?.what;
+  return typeof named === 'string'
+    ? named
+    : (read?.what ?? 'part of this page');
+}
+
+function shownInPage({ inline }: Read): boolean {
+  if (inline === undefined) return false;
+  if (inline === 'everywhere') return true;
+  const address = window.location.pathname + window.location.search;
+  return [inline].flat().some((pattern) => pattern.test(address));
+}
+
+const TOAST_ID = 'read-failures';
+/** Reads that failed and have not worked since. Each is told once. */
+const failed = new Map<string, Set<AnyQuery>>();
+
+function list(names: readonly string[]): string {
+  if (names.length > 3) {
+    return `${names.slice(0, 2).join(', ')} and ${names.length - 2} more`;
+  }
+  return names.length > 1
+    ? `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`
+    : (names[0] ?? '');
+}
+
+function retry() {
+  const queries = [...failed.values()].flatMap((set) => [...set]);
+  // Told again if it still fails.
+  failed.clear();
+  for (const query of queries) void query.fetch().catch(() => undefined);
+}
+
+/**
+ * One notification for reads that fail out of sight, naming what is missing
+ * or old. Polls repeat every few seconds, so a read that keeps failing is not
+ * announced again until it has worked in between.
+ */
+export function reportReadFailure(error: unknown, query: AnyQuery) {
+  const read = readOf(query);
+  if (read) {
+    if (shownInPage(read)) return;
+    if (
+      read.optional &&
+      error instanceof ApiError &&
+      (error.status === 400 || error.status === 404)
+    ) {
+      return;
+    }
+  }
+  const what = nameOf(query, read);
+  const known = failed.get(what);
+  if (known) {
+    known.add(query);
+    return;
+  }
+  failed.set(what, new Set([query]));
+  toast.error(`Could not refresh ${list([...failed.keys()])}`, {
+    id: TOAST_ID,
+    description: 'What you see may be old or incomplete.',
+    duration: 10_000,
+    action: { label: 'Retry', onClick: retry },
+  });
+}
+
+/** Withdraws the notification once everything it named has loaded. */
+export function reportReadSuccess(query: AnyQuery) {
+  if (failed.size === 0) return;
+  failed.delete(nameOf(query, readOf(query)));
+  if (failed.size === 0) toast.dismiss(TOAST_ID);
+}

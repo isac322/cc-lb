@@ -62,6 +62,10 @@ function CleanUpDialog({
   onClose: () => void;
 }) {
   const gc = useGcPlugins();
+  const close = () => {
+    gc.reset();
+    onClose();
+  };
   return (
     <ImpactDialog
       open={open}
@@ -73,12 +77,13 @@ function CleanUpDialog({
       lost={['The deleted files. To get one back, upload it again.']}
       confirmLabel="Clean up old uploads"
       pending={gc.isPending}
-      onCancel={onClose}
+      error={gc.error?.message}
+      onCancel={close}
       onConfirm={() => {
         if (gc.isPending) return;
         gc.mutate(undefined, {
           onSuccess: ({ count }) => {
-            onClose();
+            close();
             toast.success(
               count === 0
                 ? 'There were no old uploads to delete'
@@ -164,8 +169,8 @@ export function PluginsPage() {
         ) : registry.data ? (
           <EmptyState
             headingLevel={2}
-            title="This plugin is not in the library"
-            description="It may have been deleted, or the link is out of date."
+            title="This plugin no longer exists"
+            description="It was deleted, or the link is wrong."
             action={
               <Button onClick={() => select(undefined)}>
                 Show all plugins
@@ -208,7 +213,7 @@ export function PluginsPage() {
       subtitle="Small add-ons that choose an upstream or change a request."
       actions={
         activeTab === 'library' && (canUpload || canClean) ? (
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2 max-sm:mt-2">
             {/* An empty library offers the upload itself. */}
             {canUpload && registry.data?.entries.length !== 0 ? (
               <Button variant="primary" onClick={() => setUploadOpen(true)}>

@@ -22,7 +22,7 @@ export function SettingsBadge({
               warn ? 'text-warn-text' : 'text-text-muted',
             )
           : form === 'corner'
-            ? 'absolute left-[calc(50%+0.5625rem)] top-1.5'
+            ? 'shell-corner pt-0.5'
             : undefined
       }
     >

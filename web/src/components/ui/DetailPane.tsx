@@ -175,9 +175,12 @@ export function DetailHeader({
           <ChevronLeft className="size-4" strokeWidth={1.75} /> {backLabel}
         </SdkButton>
       )}
-      <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2">
-        <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
-          <div className="flex min-w-0 items-center gap-2.5">
+      {/* The controls stay beside the name; the name wraps first. They move
+          under it only when not even 8rem are left (large text). Phones set
+          the name one step smaller so most names keep to one line. */}
+      <div className="flex flex-wrap items-start gap-x-3 gap-y-2 @max-md:[--text-title-page--line-height:1.5rem] @max-md:[--text-title-page:1.125rem] @2xl:gap-x-6">
+        <div className="flex min-w-0 flex-1 basis-32 flex-wrap items-center gap-x-3">
+          <div className="flex min-h-11 min-w-0 items-center gap-2.5 lg:min-h-8">
             {logo ? (
               <span className="flex shrink-0 items-center text-text-muted">
                 {logo}
@@ -199,7 +202,7 @@ export function DetailHeader({
           {badge}
           {status}
         </div>
-        <div className="flex shrink-0 items-center gap-2">
+        <div className="flex min-h-11 shrink-0 items-center gap-2 lg:min-h-8">
           {pendingLabel ? (
             <span
               role="status"
@@ -208,7 +211,7 @@ export function DetailHeader({
               className="inline-flex items-center gap-1.5 text-body-sm text-text-muted"
             >
               <Spinner className="size-3 text-text-muted" />
-              {pendingLabel}
+              <span className="@max-2xl:sr-only">{pendingLabel}</span>
             </span>
           ) : null}
           {enabled !== undefined ? (

@@ -25,7 +25,7 @@ import {
 import { errorText } from './errors';
 import type { EditorRequest } from './FederationPage';
 import { IdentityTable } from './IdentityTable';
-import { CopyValue } from './parts';
+import { Breakable, CopyValue } from './parts';
 import type { RiskyAction } from './RiskDialogs';
 import { RuleList } from './RuleList';
 import { countOf } from './ruleWords';
@@ -138,7 +138,11 @@ export function IssuerDetail({
           onBack={onBack}
           title={issuer.name}
           titleId="federation-detail-title"
-          kind={host}
+          kind={
+            <span className="[overflow-wrap:anywhere]">
+              <Breakable text={host} />
+            </span>
+          }
           id={issuer.id}
           idLabel="Identity provider ID"
           enabled={issuer.enabled}

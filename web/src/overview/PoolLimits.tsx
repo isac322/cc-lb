@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import { Children, type ReactNode } from 'react';
 import { Lane } from '../components/ui/Lane';
 import { cx } from '../components/ui/primitives';
 import type { PoolHistory, PoolLimit } from '../lib/hooks/useLimitHistory';
@@ -101,6 +101,12 @@ function PoolLimitCell({
   );
 }
 
+const COLUMNS: Record<number, string> = {
+  2: '@md:grid-cols-2',
+  3: '@2xl:grid-cols-3',
+  4: '@md:grid-cols-2 @4xl:grid-cols-4',
+};
+
 /** Where each limit of one provider's pool stands now. */
 export function PoolLimits({
   pool,
@@ -115,12 +121,14 @@ export function PoolLimits({
   /** Extra cells, e.g. the credit balance. */
   children?: ReactNode;
 }) {
-  return (
+  // Four limits are two families of two: never three beside a lone fourth.
+  const cells = Math.min(4, pool.current.length + Children.count(children));
+  const list = (
     <ul
       className={cx(
         'grid content-start gap-y-4',
-        !stacked &&
-          'grid-cols-[repeat(auto-fit,minmax(min(100%,13rem),1fr))] gap-x-8',
+        !stacked && 'gap-x-8',
+        !stacked && COLUMNS[cells],
       )}
     >
       {pool.current.map((limit) => (
@@ -134,6 +142,7 @@ export function PoolLimits({
       {children}
     </ul>
   );
+  return stacked ? list : <div className="@container">{list}</div>;
 }
 
 /** The credit balance as one more cell of `PoolLimits`; it is not a limit. */

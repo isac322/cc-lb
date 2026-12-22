@@ -11,6 +11,7 @@ import {
 } from '../../../lib/creditHistory';
 import { useUpstreamHistory } from '../../../lib/hooks/useLimitHistory';
 import { useUpstreamStates } from '../../../lib/hooks/useUpstreamStates';
+import { sourceWords } from '../../../lib/limitNames';
 import { ago } from '../../../lib/numbers';
 import { capabilitiesOf } from '../../../lib/providers';
 import {
@@ -66,6 +67,12 @@ function LimitsSection({
         : Math.min(oldest ?? limit.observedAt, limit.observedAt),
     null,
   );
+  const sources = new Set(
+    limits
+      .filter((limit) => limit.usedPct !== null)
+      .map((limit) => limit.source),
+  );
+  const [source] = sources;
   const empty = selectQuotaDetailState({
     latestWindows: reading?.windows,
     cards: [],
@@ -84,7 +91,15 @@ function LimitsSection({
         ) : undefined
       }
       description={
-        readAt === null ? undefined : `read ${ago(Date.now() / 1000 - readAt)}`
+        readAt === null
+          ? undefined
+          : [
+              `read ${ago(Date.now() / 1000 - readAt)}`,
+              // Mixed sources are listed one by one in Technical details.
+              sources.size === 1 && source ? sourceWords(source) : null,
+            ]
+              .filter(Boolean)
+              .join(' ')
       }
       action={
         <>

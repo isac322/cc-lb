@@ -85,7 +85,7 @@ function NumberEditor({
     onChange(read(text, scale));
   };
   return (
-    <div className="flex items-center gap-2">
+    <div className="flex flex-wrap items-center gap-2">
       <Input
         type="text"
         inputMode="decimal"
@@ -94,13 +94,13 @@ function NumberEditor({
         aria-label={label}
         aria-invalid={invalid || undefined}
         aria-describedby={describedBy}
-        className={cx(INPUT_CLASS, '!w-32 min-w-20 tabular-nums')}
+        className={cx(INPUT_CLASS, '!w-32 max-w-full min-w-20 tabular-nums')}
         value={active.text}
         onChange={(event) => apply(event.currentTarget.value, active.unit)}
       />
       {units.length > 1 ? (
         <Select
-          className="!w-36 min-w-0"
+          className="!w-32 max-w-full min-w-0"
           aria-label={`${label}, unit`}
           value={active.unit.value}
           options={units.map((option) => ({

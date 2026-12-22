@@ -161,7 +161,9 @@ export function KeyUsageChart({
     const last = sorted.at(-1)?.at;
     // Anthropic reports usage without a model as "".
     const labels = series.map(({ key }) => key || 'Other');
-    const colors = seriesColors(labels);
+    // One series needs no hue to tell it apart.
+    const colors =
+      series.length === 1 ? ['var(--color-text-muted)'] : seriesColors(labels);
     const list = series.map(({ buckets }, index): Model => {
       const pricing = sumBucketPricing(buckets);
       return {

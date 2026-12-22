@@ -12,7 +12,7 @@ import { fiveHourWindowStart, useTopPrincipals } from './useTopPrincipals';
 
 const SHOWN = 5;
 const LINK_CLASS =
-  'rounded-xs hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2';
+  'touch-target rounded-xs hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2';
 
 /** Who sends the requests this upstream serves, as shares of all of them. */
 export function TopPrincipals({ state }: { state: UpstreamState }) {
@@ -81,7 +81,7 @@ export function TopPrincipals({ state }: { state: UpstreamState }) {
                     <Link
                       to="/principals"
                       search={{ selectedId: id }}
-                      className={`${LINK_CLASS} min-w-0 justify-self-start text-text wrap-anywhere max-lg:py-2`}
+                      className={`${LINK_CLASS} min-w-0 justify-self-start text-text wrap-anywhere`}
                     >
                       {name}
                     </Link>
@@ -90,7 +90,7 @@ export function TopPrincipals({ state }: { state: UpstreamState }) {
                   )}
                   <span
                     aria-hidden="true"
-                    className="h-2 max-@lg:order-last max-@lg:col-span-full"
+                    className="h-2 @max-lg:order-last @max-lg:col-span-full"
                   >
                     <span
                       className="block h-full min-w-px bg-text-muted"
@@ -104,7 +104,7 @@ export function TopPrincipals({ state }: { state: UpstreamState }) {
                       range: openedAt === null ? '7d' : '6h',
                     })}
                     aria-label={`${exact(requests)} requests from ${name}, open in Logs`}
-                    className={`${LINK_CLASS} text-right text-text-muted tabular-nums max-lg:py-2`}
+                    className={`${LINK_CLASS} text-right text-text-muted tabular-nums`}
                   >
                     {exact(requests)} {requests === 1 ? 'request' : 'requests'}
                   </Link>

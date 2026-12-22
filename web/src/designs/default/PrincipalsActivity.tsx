@@ -92,7 +92,7 @@ function Figure({
   'data-testid'?: string;
 }) {
   return (
-    <div className="flex min-w-0 flex-col gap-1">
+    <div className="relative flex min-w-0 flex-col gap-1">
       <dt className="text-caption text-text-faint">{label}</dt>
       <dd className="min-w-0">
         <Link
@@ -101,7 +101,8 @@ function Figure({
           data-testid={testId}
           className={cx(
             LINK_CLASS,
-            'inline-block min-h-8 text-figure tabular-nums',
+            // The whole figure is the target, label and caption included.
+            'inline-block min-h-8 text-figure tabular-nums after:absolute after:inset-0',
             tone === 'warn' ? 'text-warn-text' : 'text-text',
           )}
         >
@@ -338,7 +339,7 @@ export function PrincipalsActivity({ principalId }: { principalId: string }) {
                     {...link({ provider })}
                     className={cx(
                       LINK_CLASS,
-                      'inline-flex items-center gap-2.5 self-start align-middle font-medium',
+                      'touch-target inline-flex items-center gap-2.5 self-start align-middle font-medium',
                     )}
                   >
                     <span aria-hidden="true" className="flex text-text-muted">
@@ -356,7 +357,7 @@ export function PrincipalsActivity({ principalId }: { principalId: string }) {
                   {totals.errors > 0 ? (
                     <Link
                       {...link({ provider, status: 'errors' })}
-                      className={cx(LINK_CLASS, 'self-start')}
+                      className={cx(LINK_CLASS, 'touch-target self-start')}
                     >
                       {numbers.exact(totals.errors)}{' '}
                       <span
@@ -366,7 +367,7 @@ export function PrincipalsActivity({ principalId }: { principalId: string }) {
                             : 'text-text-faint'
                         }
                       >
-                        {numbers.share(errorRate(totals))}
+                        ({numbers.share(errorRate(totals))})
                       </span>
                     </Link>
                   ) : (

@@ -37,20 +37,45 @@ function resetNote(row: CouponEffectRow): ReactNode {
   return 'New reset time known after use';
 }
 
-/** The page's own view of the same limit, when it is the same reading. */
-function sameReading(
+function pageLimit(
   row: CouponEffectRow,
   limits: readonly LimitView[] | undefined,
 ): LimitView | undefined {
   const window = row.window === '7d_overage_included' ? '7d_fable' : row.window;
-  const used = row.current.percentUsed;
   return limits?.find(
     (limit) =>
       limit.window === window &&
       limit.usedPct != null &&
-      used != null &&
-      Math.abs(limit.usedPct - used) < 1,
+      limit.verdict.kind !== 'stale',
   );
+}
+
+/**
+ * The reset offer carries its own figures, read at another moment. While the
+ * page has a current reading of the same limit, use that one, so one limit
+ * never shows two percentages and the advice matches what is on screen.
+ */
+export function withPageReadings(
+  effects: Effects,
+  limits: readonly LimitView[] | undefined,
+): Effects {
+  return {
+    ...effects,
+    rows: effects.rows.map((row) => {
+      const usedPct = pageLimit(row, limits)?.usedPct;
+      return usedPct == null
+        ? row
+        : {
+            ...row,
+            current: {
+              ...row.current,
+              percentUsed: usedPct,
+              state: 'fresh',
+              source: 'quota',
+            },
+          };
+    }),
+  };
 }
 
 function LaneCell({
@@ -145,8 +170,8 @@ export function CouponEffects({
       <ul className="divide-y divide-border-row">
         {changed.map((row) => {
           const name = nameOf(row);
+          const same = pageLimit(row, limits);
           const used = row.current.percentUsed;
-          const same = sameReading(row, limits);
           const after =
             row.effect === 'reset'
               ? { usedPct: 0, words: '0% used' }

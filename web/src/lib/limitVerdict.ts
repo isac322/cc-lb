@@ -129,7 +129,11 @@ export function limitVerdict(
     ...rest,
   });
 
-  if (state === 'absent') return say('not_reported', 'Not reported');
+  if (state === 'absent') {
+    return say('not_reported', 'Not reported', {
+      caption: 'Not estimated from the other limits',
+    });
+  }
   if (
     state === 'unobserved' ||
     usedPct == null ||
@@ -148,7 +152,9 @@ export function limitVerdict(
     durationSecs != null &&
     (startedAt == null || startedAt > observedAt)
   ) {
-    return say('not_started', 'Not started');
+    return say('not_started', 'Not started', {
+      caption: 'Opens with the first request or a warm-up',
+    });
   }
   if (resetsAt != null && resetsAt <= nowUnixSecs) {
     return say('waiting', 'Waiting for a new reading');

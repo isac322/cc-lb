@@ -1,5 +1,6 @@
 import { useId, useRef, useState } from 'react';
 import { toast } from 'sonner';
+import { useUpstreamStates } from '../../../lib/hooks/useUpstreamStates';
 import {
   PROVIDER_FAMILIES,
   PROVIDER_LABELS,
@@ -7,11 +8,13 @@ import {
 } from '../../../lib/providers';
 import {
   type Principal,
+  type Upstream,
   usePrincipalWritePending,
   useSetAllowedModels,
   useUpdatePrincipalDefaultLimits,
   useUpstreams,
 } from '../../../lib/queries';
+import { isServing } from '../../../lib/upstreamState';
 import { ImpactDialog } from '../../kit/ImpactDialog';
 import { CheckboxInput } from '../../ui/NativeControls';
 import { ProviderLogo } from '../../ui/ProviderLogo';
@@ -38,6 +41,7 @@ import {
   sameCaps,
   sameList,
 } from './model';
+import { upstreamCondition } from './NameList';
 
 export interface AccessEditorProps {
   principal: Principal;
@@ -251,13 +255,17 @@ export function UpstreamsEditor({
     inventory.data === undefined
       ? []
       : gone.filter((id) => !upstreams.some((upstream) => upstream.id === id));
-  const allOff =
+  const { byId: states } = useUpstreamStates();
+  const serves = (upstream: Upstream) => {
+    const state = states.get(upstream.id);
+    return upstream.enabled !== false && !(state && isServing(state) === false);
+  };
+  const noneServes =
     draft.mode === 'selected' &&
     draft.items.length > 0 &&
     inventory.data !== undefined &&
     !upstreams.some(
-      (upstream) =>
-        upstream.enabled !== false && draft.items.includes(upstream.id),
+      (upstream) => draft.items.includes(upstream.id) && serves(upstream),
     );
 
   const write = () => {
@@ -287,7 +295,10 @@ export function UpstreamsEditor({
       return;
     }
     if (!dirty) return onCancel();
-    if (draft.mode === 'any' && principal.allowed_upstreams.length > 0) {
+    if (
+      noneServes ||
+      (draft.mode === 'any' && principal.allowed_upstreams.length > 0)
+    ) {
       setConfirming(true);
       return;
     }
@@ -390,11 +401,11 @@ export function UpstreamsEditor({
                         title={PROVIDER_LABELS[provider]}
                       />
                     </span>
-                    <span className="min-w-0 text-body text-text wrap-anywhere">
-                      {upstream.name}
-                      {upstream.enabled === false ? (
-                        <span className="text-text-faint"> Off</span>
-                      ) : null}
+                    <span className="flex min-w-0 flex-wrap items-baseline gap-x-2 text-body text-text">
+                      <span className="min-w-0 wrap-anywhere">
+                        {upstream.name}
+                      </span>
+                      {upstreamCondition(states.get(upstream.id))}
                     </span>
                   </label>
                 );
@@ -422,23 +433,43 @@ export function UpstreamsEditor({
               Select at least one upstream, or choose All upstreams.
             </FieldProblem>
           ) : null}
-          {allOff ? (
-            <Notice tone="warning">
-              Every selected upstream is off or removed, so its requests would
-              fail.
+          {noneServes ? (
+            <Notice tone="warning" title="None of these can serve now">
+              Requests from {principal.name} fail until one of them serves
+              again. Select an upstream that is serving to avoid that.
             </Notice>
           ) : null}
         </div>
       ) : null}
       <ImpactDialog
         open={confirming}
-        tone="neutral"
-        title={`Let ${principal.name} run on all upstreams?`}
-        stops={[
-          `The list of ${plural(principal.allowed_upstreams.length, 'upstream')} is removed.`,
-          'Its requests may use the quota of every upstream, including ones added later.',
-        ]}
-        confirmLabel="Allow all upstreams"
+        tone={noneServes ? 'danger' : 'neutral'}
+        title={
+          noneServes
+            ? `Leave ${principal.name} without a serving upstream?`
+            : `Let ${principal.name} run on all upstreams?`
+        }
+        stops={
+          noneServes
+            ? [
+                'Its requests fail as soon as this is saved.',
+                `${joinWords(
+                  upstreams
+                    .filter((upstream) => draft.items.includes(upstream.id))
+                    .map((upstream) => upstream.name)
+                    .concat(
+                      unknown
+                        .filter((id) => draft.items.includes(id))
+                        .map(() => 'a removed upstream'),
+                    ),
+                )} ${draft.items.length === 1 ? 'does' : 'do'} not serve now.`,
+              ]
+            : [
+                `The list of ${plural(principal.allowed_upstreams.length, 'upstream')} is removed.`,
+                'Its requests may use the quota of every upstream, including ones added later.',
+              ]
+        }
+        confirmLabel={noneServes ? 'Save anyway' : 'Allow all upstreams'}
         pending={save.isPending}
         error={save.error ? saveErrorText(save.error) : undefined}
         onCancel={() => {

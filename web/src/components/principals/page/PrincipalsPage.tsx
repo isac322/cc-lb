@@ -13,7 +13,7 @@ import {
 } from '../../ui/EntityList';
 import { SplitFrame, useSplitLayout } from '../../ui/PageFrame';
 import { PermissionState } from '../../ui/PermissionState';
-import { Button, Notice, Skeleton } from '../../ui/primitives';
+import { Button, EmptyState, Notice, Skeleton } from '../../ui/primitives';
 import { EmptyValue } from '../../ui/Table';
 import { countOpenaiOauthCompatOverrides } from '../openai-oauth-compat/fields';
 import { CreatePrincipalDialog } from './CreatePrincipalDialog';
@@ -181,14 +181,17 @@ export function PrincipalsPage() {
   // Side by side, the detail is never blank: open the first listed row.
   const firstId = result.visible[0]?.id;
   const { sideBySide } = layout;
+  // A link to a deleted principal must not open another one.
+  const gone =
+    selectedId !== undefined && !selected && principals.data !== undefined;
   useEffect(() => {
-    if (principals.isLoading || selected || !firstId || !sideBySide) return;
+    if (principals.isLoading || selectedId || !firstId || !sideBySide) return;
     void navigate({
       search: (previous) => ({ ...previous, selectedId: firstId }),
       replace: true,
       resetScroll: false,
     });
-  }, [principals.isLoading, selected, firstId, sideBySide, navigate]);
+  }, [principals.isLoading, selectedId, firstId, sideBySide, navigate]);
 
   const denied = isPermissionDenied(principals.error);
   const failed = principals.isError && !denied;
@@ -207,7 +210,7 @@ export function PrincipalsPage() {
     ) : undefined;
 
   return (
-    <SplitFrame layout={layout} detailOpen={selected !== null}>
+    <SplitFrame layout={layout} detailOpen={selected !== null || gone}>
       <EntityList<Principal, 'all', PrincipalSort>
         title="Principals"
         noun="principals"
@@ -282,7 +285,7 @@ export function PrincipalsPage() {
         unavailable={denied ? <PermissionState /> : undefined}
         skeletonTestId="principal-list-skeleton"
       />
-      {denied || (!selected && !sideBySide) ? null : (
+      {denied || (!selected && !gone && !sideBySide) ? null : (
         <div
           className="flex min-h-0 min-w-0 flex-1 flex-col"
           data-testid="principal-detail-pane"
@@ -301,6 +304,19 @@ export function PrincipalsPage() {
               range={range}
               onBack={() => select(undefined)}
             />
+          ) : gone ? (
+            <div className="px-4 pt-4 md:px-6 md:pt-6 lg:px-7">
+              <EmptyState
+                headingLevel={2}
+                title="This principal no longer exists"
+                description="It was deleted, or the link is wrong. Nothing is selected."
+                action={
+                  <Button onClick={() => select(undefined)}>
+                    {sideBySide ? 'Open the first principal' : 'All principals'}
+                  </Button>
+                }
+              />
+            </div>
           ) : principals.isLoading || firstId ? (
             <PrincipalDetailSkeleton />
           ) : failed ? null : (

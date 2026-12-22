@@ -51,21 +51,8 @@ function costBreakdown(e: RequestEventWithPhase): CostBreakdownT {
   return { components, residualCacheWrite, available, total, hasComponents };
 }
 
-/**
- * Request cost over a bar of what it paid for, in the token bar's categories
- * and order (`USAGE_CATEGORIES`). Cost no category accounts for is left as
- * bare track. The figure is right-aligned on the column's edge, so every
- * row's cost ends where the header does.
- */
-export function CostCell({
-  event,
-  isPartial,
-  className,
-}: {
-  event: RequestEventWithPhase;
-  isPartial?: boolean;
-  className?: string;
-}) {
+/** The recorded cost by category, in the token bar's order. */
+export function costSegments(event: RequestEventWithPhase) {
   const c = costBreakdown(event);
   const segments = costCategorySegments(c.components)
     .filter((segment) => segment.key !== 'unattributed' && segment.value > 0)
@@ -89,7 +76,26 @@ export function CostCell({
       segments.push(writeSegment);
     }
   }
+  return segments;
+}
 
+/**
+ * Request cost over a bar of what it paid for, in the token bar's categories
+ * and order (`USAGE_CATEGORIES`). Cost no category accounts for is left as
+ * bare track. The figure is right-aligned on the column's edge, so every
+ * row's cost ends where the header does.
+ */
+export function CostCell({
+  event,
+  isPartial,
+  className,
+}: {
+  event: RequestEventWithPhase;
+  isPartial?: boolean;
+  className?: string;
+}) {
+  const c = costBreakdown(event);
+  const segments = costSegments(event);
   if (!isPartial && event.cost_usd_micros == null && !c.hasComponents) {
     return <EmptyMetricCell className={className} />;
   }

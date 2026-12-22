@@ -14,6 +14,7 @@ import {
   compareNames,
   isNearLimit,
   type LimitView,
+  NEAR_LIMIT_LABEL,
   needsAction,
   type UpstreamState,
 } from '../../../lib/upstreamState';
@@ -94,7 +95,7 @@ export function groupLabels(
       case 'action':
         return `Needs action, ${counts.get(group)}`;
       case 'near':
-        return `Near limit, ${counts.get(group)}`;
+        return `${NEAR_LIMIT_LABEL}, ${counts.get(group)}`;
       case 'off':
         return `Turned off, ${counts.get(group)}`;
       default:

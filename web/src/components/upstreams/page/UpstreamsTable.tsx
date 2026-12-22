@@ -32,6 +32,10 @@ import type { Usage7d } from './usage7d';
 const NAME_WIDTH = 200;
 const COLUMN_WIDTH = 150;
 
+/** Columns need more room when the reader enlarges the text. */
+const textScale = () =>
+  Number.parseFloat(getComputedStyle(document.documentElement).fontSize) / 16;
+
 interface Sorting {
   column: string;
   descending: boolean;
@@ -62,7 +66,11 @@ function SortHead({
     >
       <button
         type="button"
-        className="group inline-flex min-h-11 items-center gap-1 rounded-sm text-left hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 lg:min-h-6"
+        className={cx(
+          'group inline-flex min-h-11 items-center gap-1 rounded-sm text-left hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 lg:min-h-6',
+          // The arrow goes first so the words end where the figures end.
+          numeric && 'flex-row-reverse',
+        )}
         onClick={() =>
           onSort({
             column,
@@ -134,12 +142,14 @@ function NameCell({
           {state.upstream.name}
         </span>
         <span className="block text-body-sm text-text-faint wrap-anywhere">
-          {state.faults.length > 0 ? (
-            <FaultText state={state} />
-          ) : (
-            `${planOrKind(state, mayReadAccount)}${state.off ? ', off' : ''}`
-          )}
+          {planOrKind(state, mayReadAccount)}
+          {state.off ? ', off' : ''}
         </span>
+        {state.faults.length > 0 ? (
+          <span className="block text-body-sm wrap-anywhere">
+            <FaultText state={state} />
+          </span>
+        ) : null}
       </span>
     </span>
   );
@@ -187,6 +197,11 @@ function LimitCell({ limit }: { limit: LimitView }) {
       )}
     </span>
   );
+}
+
+/** The subscriptions whose credits pay for an API upstream. */
+function payers({ upstream }: UpstreamState) {
+  return (upstream.links ?? []).filter((link) => link.direction === 'incoming');
 }
 
 /** Limits as columns, in the order of the upstream that has most of them. */
@@ -382,6 +397,7 @@ function KeyTable({
   onOpen: (id: string) => void;
 }) {
   const { cost, compact, exact } = useNumbers();
+  const hasPayers = states.some((state) => payers(state).length > 0);
   const [sorting, setSorting] = useState<Sorting | null>(null);
   const spent = (id: string) =>
     usage === undefined
@@ -404,6 +420,13 @@ function KeyTable({
               <SortHead column="name" sorting={sorting} onSort={setSorting}>
                 Upstream
               </SortHead>
+              {hasPayers ? (
+                <TableHeadCell className="align-bottom">
+                  <span className="inline-flex min-h-11 items-center lg:min-h-6">
+                    Credits from
+                  </span>
+                </TableHeadCell>
+              ) : null}
               <SortHead
                 numeric
                 column="tokens"
@@ -431,13 +454,36 @@ function KeyTable({
                   data-upstream-row={state.upstream.id}
                   onOpen={() => onOpen(state.upstream.id)}
                 >
-                  <TableCell>
+                  <TableCell className="py-3 align-top">
                     <NameCell state={state} mayReadAccount={mayReadAccount} />
                   </TableCell>
-                  <TableCell numeric title={used ? exact(used.tokens) : ''}>
+                  {hasPayers ? (
+                    <TableCell className="py-3 align-top">
+                      {payers(state).length > 0 ? (
+                        payers(state).map((link) => (
+                          <button
+                            key={link.peer_id}
+                            type="button"
+                            aria-label={`Credits from ${link.peer_name}, open it`}
+                            className="touch-target block rounded-xs text-left text-accent-text wrap-anywhere hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                            onClick={() => onOpen(link.peer_id)}
+                          >
+                            {link.peer_name}
+                          </button>
+                        ))
+                      ) : (
+                        <EmptyValue label="No linked subscription" />
+                      )}
+                    </TableCell>
+                  ) : null}
+                  <TableCell
+                    numeric
+                    className="py-3 align-top"
+                    title={used ? exact(used.tokens) : undefined}
+                  >
                     {used ? compact(used.tokens) : <EmptyValue />}
                   </TableCell>
-                  <TableCell numeric>
+                  <TableCell numeric className="py-3 align-top">
                     {used ? cost(used.cost_usd_micros) : <EmptyValue />}
                   </TableCell>
                 </TableRow>
@@ -456,12 +502,19 @@ function KeyTable({
                 mayReadAccount={mayReadAccount}
                 onOpen={onOpen}
               >
-                {used ? (
-                  <span className="block pl-6.5 text-text-muted tabular-nums">
-                    {cost(used.cost_usd_micros)}, {compact(used.tokens)} tokens
-                    in 7 days
-                  </span>
-                ) : null}
+                <span className="flex flex-col gap-0.5 pl-6.5 text-text-muted tabular-nums">
+                  {used ? (
+                    <span>
+                      {cost(used.cost_usd_micros)}, {compact(used.tokens)}{' '}
+                      tokens in 7 days
+                    </span>
+                  ) : null}
+                  {payers(state).map((link) => (
+                    <span key={link.peer_id} className="wrap-anywhere">
+                      Credits from {link.peer_name}
+                    </span>
+                  ))}
+                </span>
               </StackedRow>
             );
           })}
@@ -489,7 +542,8 @@ export function UpstreamsTable({
   returnTo: string | null;
   onOpen: (id: string) => void;
 }) {
-  const [frameRef, width] = useElementWidth<HTMLDivElement>();
+  const [frameRef, frameWidth] = useElementWidth<HTMLDivElement>();
+  const width = frameWidth / textScale();
   const measured = width > 0;
   const pendingFocus = useRef(returnTo);
   useEffect(() => {

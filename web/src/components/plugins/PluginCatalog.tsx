@@ -2,7 +2,11 @@ import { Copy, Trash2 } from 'lucide-react';
 import { useState } from 'react';
 import { isPermissionDenied } from '../../lib/api';
 import { useOrdinaryPermission } from '../../lib/authSession';
-import { type PluginEntry, usePluginRegistry } from '../../lib/queries';
+import {
+  type PluginEntry,
+  usePluginReferences,
+  usePluginRegistry,
+} from '../../lib/queries';
 import { useCopyButton } from '../../lib/useCopyButton';
 import { OverflowMenu, type OverflowMenuItem } from '../kit/OverflowMenu';
 import { PermissionState } from '../ui/PermissionState';
@@ -21,16 +25,22 @@ import {
   TableRow,
 } from '../ui/Table';
 import { PluginDeleteDialog } from './PluginDeleteDialog';
-import { pluginSummary, SLOTS, supportsSlot } from './slots/model';
+import { pluginSummary, SLOTS, supportsSlot, usesSummary } from './slots/model';
 
 const GROUP_CONTEXT = {
   router: 'Router filters: they narrow or reorder the candidates.',
   shape: 'Shapes: they edit what is sent and what comes back.',
 };
 
-export function usesText(count: number): string {
-  if (count === 0) return 'Not used';
-  return `${count} ${count === 1 ? 'place' : 'places'}`;
+/** Who uses a plugin, or only how many uses when the list cannot be read. */
+function UsedBy({ plugin }: { plugin: PluginEntry }) {
+  const refs = usePluginReferences(plugin.refcount > 0 ? plugin.id : null);
+  if (plugin.refcount === 0) {
+    return <span className="text-text-faint">Nothing</span>;
+  }
+  if (refs.data) return usesSummary(refs.data.references);
+  if (refs.isLoading) return <Skeleton as="span" className="block h-4 w-24" />;
+  return `${plugin.refcount} ${plugin.refcount === 1 ? 'use' : 'uses'}`;
 }
 
 /** Whether this session may delete the plugin, and why not when it cannot. */
@@ -65,13 +75,13 @@ function PluginTable({
     <Table aria-label={label} className="table-fixed">
       <colgroup>
         <col />
-        <col className="w-[6.5rem] max-sm:w-0" />
+        <col className="w-[15rem] max-lg:w-[11rem] max-sm:w-0" />
         <col className="w-14 lg:w-11" />
       </colgroup>
       <TableHead sticky={false}>
         <tr>
           <TableHeadCell>Plugin</TableHeadCell>
-          <TableHeadCell className="max-sm:hidden">Used in</TableHeadCell>
+          <TableHeadCell className="max-sm:hidden">Used by</TableHeadCell>
           <TableHeadCell>
             <span className="sr-only">Actions</span>
           </TableHeadCell>
@@ -95,10 +105,6 @@ function PluginTable({
                     tone: 'danger' as const,
                     icon: <Trash2 aria-hidden="true" />,
                     disabledReason: permission.reason,
-                    description:
-                      plugin.refcount > 0
-                        ? `Used in ${usesText(plugin.refcount)}`
-                        : undefined,
                     onSelect: () => onDelete(plugin),
                   },
                 ]
@@ -126,19 +132,11 @@ function PluginTable({
                   {pluginSummary(plugin)}
                 </div>
                 <div className="mt-1 text-body-sm text-text-faint sm:hidden">
-                  {plugin.refcount > 0
-                    ? `Used in ${usesText(plugin.refcount)}`
-                    : 'Not used'}
+                  Used by <UsedBy plugin={plugin} />
                 </div>
               </TableCell>
-              <TableCell
-                className={
-                  plugin.refcount > 0
-                    ? 'whitespace-nowrap max-sm:hidden'
-                    : 'whitespace-nowrap text-text-faint max-sm:hidden'
-                }
-              >
-                {usesText(plugin.refcount)}
+              <TableCell className="max-sm:hidden">
+                <UsedBy plugin={plugin} />
               </TableCell>
               <TableCell className="text-right">
                 <OverflowMenu
@@ -236,8 +234,19 @@ export function PluginCatalog({
     },
   ].filter((group) => group.plugins.length > 0);
 
+  const unused = entries.filter((plugin) => plugin.refcount === 0).length;
+
   return (
     <>
+      {entries.length > 0 ? (
+        <p
+          data-testid="plugin-count-slot"
+          className="mb-4 text-body tabular-nums text-text-faint"
+        >
+          {entries.length} available,{' '}
+          {unused === 0 ? 'all in use' : `${unused} unused`}
+        </p>
+      ) : null}
       {registry.isError ? (
         <Notice
           tone="warning"

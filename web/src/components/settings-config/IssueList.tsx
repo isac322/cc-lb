@@ -1,6 +1,7 @@
 import { Button as SdkButton } from '@ui-sdk/react/button';
 import { CircleAlert, TriangleAlert } from 'lucide-react';
 import { configSettingName } from '../../lib/configEditorModel';
+import { INLINE_LINK_CLASS } from './SettingRowView';
 
 export interface ListedIssue {
   path: string;
@@ -25,7 +26,7 @@ export function IssueList({
         return (
           <li
             key={`${issue.path}\u0000${issue.code}\u0000${issue.message}`}
-            className="flex items-start gap-2.5 text-body"
+            className="flex items-start gap-2.5 text-body max-lg:min-h-9 max-lg:py-2"
           >
             <Icon
               aria-hidden="true"
@@ -38,7 +39,7 @@ export function IssueList({
                 <>
                   <SdkButton
                     type="button"
-                    className="rounded-xs text-left font-medium text-accent-text underline underline-offset-2 hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                    className={`${INLINE_LINK_CLASS} text-left font-medium`}
                     onClick={() => onOpen(issue.path)}
                   >
                     {configSettingName(issue.path)}

@@ -26,7 +26,10 @@ import {
   useUpstreamCouponInventory,
 } from '../lib/couponInventory';
 import { formatCreditInteger } from '../lib/creditHistory';
-import { useUpstreamStates } from '../lib/hooks/useUpstreamStates';
+import {
+  type BillingChecks,
+  useUpstreamStates,
+} from '../lib/hooks/useUpstreamStates';
 import { logsLink } from '../lib/links';
 import { useNumbers } from '../lib/numbers';
 import {
@@ -39,13 +42,11 @@ import {
   type ProviderFamily,
   upstreamKindLabel,
 } from '../lib/providers';
-import {
-  useCreditHistory,
-  useSubscriptionQuotaLatest,
-  useUsage,
-} from '../lib/queries';
+import { useCreditHistory, useUsage } from '../lib/queries';
 import { TIME_PRESET_SECONDS, type TimePreset } from '../lib/timePresets';
 import { needsAction, type UpstreamState } from '../lib/upstreamState';
+import { clearWords } from './BillingNotice';
+import { LIMITS_ID } from './OpeningLine';
 import { RANGE_WORDS, stepFor } from './useOverviewRange';
 
 /** "Use a limit reset, 2 left": opens the shared reset dialog. */
@@ -63,12 +64,6 @@ function LimitResetButton({
   const onOpenChange = useCallback((open: boolean) => {
     isOpen.current = open;
   }, []);
-  const readings = useSubscriptionQuotaLatest({
-    upstreamIds: upstream.id,
-    source: 'merged',
-    enabled: instance > 0,
-    refetchInterval: 5_000,
-  });
   const left = inventory?.total ?? null;
   const groups = inventory?.groups
     .map((group) => `${group.label}: ${group.resets}`)
@@ -76,7 +71,7 @@ function LimitResetButton({
   const label =
     left !== null && left > 0
       ? `Use a limit reset, ${left} left`
-      : 'Reset history';
+      : 'Past limit resets';
   return (
     <>
       <button
@@ -98,7 +93,7 @@ function LimitResetButton({
         <UpstreamCouponAction
           key={instance}
           upstream={upstream}
-          windows={readings.data?.upstreams[0]?.windows ?? []}
+          windows={state.windows}
           initialOwnedCount={left}
           returnFocus={trigger.current}
           onOpenChange={onOpenChange}
@@ -240,7 +235,7 @@ function KeyUpstreams({
                       to="/upstreams"
                       search={{ selectedId: state.upstream.id }}
                       className={cx(
-                        'rounded-sm font-medium [overflow-wrap:anywhere] hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2',
+                        'touch-target rounded-sm font-medium wrap-break-word hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2',
                         state.off ? 'text-text-faint' : 'text-text',
                       )}
                     >
@@ -262,7 +257,7 @@ function KeyUpstreams({
                     <Link
                       {...logsLink({ upstream: state.upstream.id, range })}
                       aria-label={`${numbers.exact(row.requests)} requests of ${state.upstream.name}, open in Logs`}
-                      className="rounded-sm hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                      className="touch-target rounded-sm hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
                     >
                       {numbers.compact(row.requests)}
                     </Link>
@@ -309,10 +304,13 @@ export function LimitsSection({
   states,
   scope,
   range,
+  billing,
 }: {
   states: readonly UpstreamState[];
   scope: ProviderFamily | undefined;
   range: TimePreset;
+  /** The billing checks of this scope. */
+  billing: BillingChecks;
 }) {
   const { limitsPending, limitsError, limitsDenied } = useUpstreamStates();
   const [mode, setMode] = useState<LimitsMode>(scope ? 'all' : 'closest');
@@ -434,7 +432,8 @@ export function LimitsSection({
         mode={mode}
         onModeChange={setMode}
         extras={extras}
-        lead={states.some(needsAction) ? undefined : 'No upstream needs action'}
+        id={LIMITS_ID}
+        lead={states.some(needsAction) ? undefined : clearWords(billing)}
       >
         {keyLine}
       </LimitsTable>

@@ -1,3 +1,4 @@
+import { useNavigate } from '@tanstack/react-router';
 import { Eye } from 'lucide-react';
 import { type Ref, useState } from 'react';
 import { useAuthSessionContext } from '../../lib/authSession';
@@ -7,6 +8,7 @@ import { PAGE_TITLE_ID } from './pageTitle';
 /** Full-width reminder while the console shows what another role would see. */
 export function RolePreviewBar({ ref }: { ref: Ref<HTMLDivElement> }) {
   const session = useAuthSessionContext();
+  const navigate = useNavigate();
   const [exiting, setExiting] = useState(false);
   if (!session?.view_as) return null;
   const { role_name, role_kind } = session.view_as;
@@ -15,7 +17,8 @@ export function RolePreviewBar({ ref }: { ref: Ref<HTMLDivElement> }) {
     setExiting(true);
     try {
       await session.setViewAsRole(null);
-      // The button leaves with the bar.
+      // Back where the preview is started from. The button leaves with the bar.
+      await navigate({ to: '/access', search: { tab: 'roles' } });
       document.getElementById(PAGE_TITLE_ID)?.focus({ preventScroll: true });
     } finally {
       setExiting(false);

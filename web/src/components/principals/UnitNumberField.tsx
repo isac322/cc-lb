@@ -29,15 +29,16 @@ function largestUnit(value: number, units: readonly Unit[]): Unit {
   );
 }
 
+/** "minute" for one of them, "minutes" otherwise; `MB` never changes. */
+function unitLabel({ label }: Unit, amount: number): string {
+  return amount === 1 && label.endsWith('s') ? label.slice(0, -1) : label;
+}
+
 /** `4 hours`, `10 seconds`, `1 minute`: the value in its largest whole unit. */
 export function inUnits(value: number, units: readonly Unit[]): string {
   const unit = largestUnit(value, units);
   const amount = value / unit.size;
-  const label =
-    amount === 1 && unit.label.endsWith('s')
-      ? unit.label.slice(0, -1)
-      : unit.label;
-  return `${amount} ${label}`;
+  return `${amount} ${unitLabel(unit, amount)}`;
 }
 
 /**
@@ -100,7 +101,7 @@ export function UnitNumberField({
       <label htmlFor={id} className="text-label text-text-muted">
         {label}
       </label>
-      <div className="flex min-w-0 gap-2">
+      <div className="flex min-w-0 flex-wrap gap-2">
         <Input
           id={id}
           type="number"
@@ -115,7 +116,7 @@ export function UnitNumberField({
           onBlur={() => {
             if (emptyValue !== null || max !== undefined) setTyped(null);
           }}
-          className={cx(INPUT_CLASS, 'min-w-0 flex-1 tabular-nums')}
+          className={cx(INPUT_CLASS, 'min-w-0 flex-1 basis-24 tabular-nums')}
         />
         {units ? (
           <div className="w-28 shrink-0">
@@ -124,7 +125,7 @@ export function UnitNumberField({
               value={String(shown.size)}
               options={units.map((unit) => ({
                 value: String(unit.size),
-                label: unit.label,
+                label: unitLabel(unit, Number(shown.text)),
               }))}
               disabled={disabled}
               onChange={(size) => change(shown.text, Number(size))}

@@ -48,6 +48,8 @@ export function formatLimitCap(limit: PrincipalDefaultLimit): string {
 
 const MAX_LIMIT_WINDOW_SECS = 604_800;
 const WINDOW_UNITS = [...DURATION_UNITS, { label: 'days', size: 86_400 }];
+/** The largest number of requests at once the server accepts. */
+const MAX_CONCURRENT = 4_294_967_295;
 const CAP_MICROS_PER_DOLLAR = 1_000_000;
 const NUMBER_LOCALE = new Intl.NumberFormat().resolvedOptions().locale;
 
@@ -188,6 +190,21 @@ export function LimitsEditor({
     );
     onChange(next);
   };
+  // The number on screen stays: 60 requests becomes $60, not $0.00006.
+  const changeKind = (idx: number, kind: LimitKind) => {
+    const row = value[idx];
+    const scale = (of: LimitKind) =>
+      of === 'cost_usd' ? CAP_MICROS_PER_DOLLAR : 1;
+    updateRow(idx, {
+      kind,
+      cap_micros: Math.min(
+        kind === 'concurrent' ? MAX_CONCURRENT : Number.MAX_SAFE_INTEGER,
+        Math.floor((row.cap_micros / scale(row.kind)) * scale(kind)),
+      ),
+      // Requests at once have no period; the server takes any and ignores it.
+      window_secs: row.window_secs || 60,
+    });
+  };
   const removeRow = (idx: number) => {
     onChange(value.filter((_, i) => i !== idx));
   };
@@ -199,54 +216,60 @@ export function LimitsEditor({
     <div className="@container space-y-3">
       {value.map((row, idx) => {
         const isCost = row.kind === 'cost_usd';
+        const isConcurrent = row.kind === 'concurrent';
         return (
           <fieldset
             key={idx}
             aria-label={`Cap ${idx + 1}`}
-            className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-end gap-3 border-b border-subtle pb-4 @xl:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,1.4fr)_auto] @xl:pb-3"
+            className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-end gap-3 border-b border-subtle pb-4 @lg:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)_13.5rem_auto] @lg:pb-3"
           >
-            <Field label="Limits">
-              <Select
-                className="w-full"
-                disabled={disabled}
-                value={row.kind}
-                options={LIMIT_KIND_OPTIONS}
-                onChange={(next) => updateRow(idx, { kind: next as LimitKind })}
-              />
-            </Field>
-            <IconButton
-              label={`Remove the ${LIMIT_KIND_LABEL[row.kind].toLowerCase()} cap`}
-              className="@xl:order-last"
-              disabled={disabled}
-              onClick={() => removeRow(idx)}
-            >
-              <Trash2 aria-hidden="true" strokeWidth={1.75} />
-            </IconButton>
-            <div className="col-span-2 min-w-0 @xl:col-span-1">
+            <div className="col-span-2 min-w-0 @lg:col-span-1">
+              <Field label="Limits">
+                <Select
+                  className="w-full"
+                  disabled={disabled}
+                  value={row.kind}
+                  options={LIMIT_KIND_OPTIONS}
+                  onChange={(next) => changeKind(idx, next as LimitKind)}
+                />
+              </Field>
+            </div>
+            <div className="min-w-0">
               <Field label={isCost ? 'At most (USD)' : 'At most'}>
                 <LimitNumberInput
-                  key={isCost ? 'cost' : 'count'}
+                  key={row.kind}
                   disabled={disabled}
                   isCost={isCost}
+                  max={isConcurrent ? MAX_CONCURRENT : undefined}
                   value={row.cap_micros}
                   onChange={(cap_micros) => updateRow(idx, { cap_micros })}
                 />
               </Field>
             </div>
-            <div className="col-span-2 min-w-0 @xl:col-span-1">
-              <UnitNumberField
-                label="Every (up to 7 days)"
-                units={WINDOW_UNITS}
-                disabled={disabled}
-                min={1}
-                max={MAX_LIMIT_WINDOW_SECS}
-                emptyValue={1}
-                value={row.window_secs}
-                onChange={(window_secs) =>
-                  updateRow(idx, { window_secs: window_secs ?? 1 })
-                }
-              />
-            </div>
+            <IconButton
+              label={`Remove the ${LIMIT_KIND_LABEL[row.kind].toLowerCase()} cap`}
+              className="@lg:order-last @lg:col-start-4"
+              disabled={disabled}
+              onClick={() => removeRow(idx)}
+            >
+              <Trash2 aria-hidden="true" strokeWidth={1.75} />
+            </IconButton>
+            {isConcurrent ? null : (
+              <div className="col-span-2 min-w-0 @lg:col-span-1">
+                <UnitNumberField
+                  label="Every (up to 7 days)"
+                  units={WINDOW_UNITS}
+                  disabled={disabled}
+                  min={1}
+                  max={MAX_LIMIT_WINDOW_SECS}
+                  emptyValue={1}
+                  value={row.window_secs}
+                  onChange={(window_secs) =>
+                    updateRow(idx, { window_secs: window_secs ?? 1 })
+                  }
+                />
+              </div>
+            )}
           </fieldset>
         );
       })}

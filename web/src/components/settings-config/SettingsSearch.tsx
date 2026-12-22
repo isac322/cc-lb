@@ -203,7 +203,8 @@ export function SettingsSearch({
         data-testid="config-search"
         className={cx(
           INPUT_SM_CLASS,
-          'pl-8 pr-9 max-lg:pr-11 [&::-webkit-search-cancel-button]:appearance-none',
+          'pl-8 [&::-webkit-search-cancel-button]:appearance-none',
+          hasQuery ? 'pr-9 max-lg:pr-11' : 'pr-2',
         )}
         placeholder="Search settings"
         value={searchText}
@@ -293,6 +294,11 @@ export function SettingsSearch({
                   <span className="block text-caption text-text-faint">
                     {result.breadcrumb}
                   </span>
+                  {result.path ? (
+                    <span className="block font-mono text-[0.75rem] leading-4 text-text-faint">
+                      {result.path}
+                    </span>
+                  ) : null}
                 </span>
               </ConfigSearchOption>
             ))

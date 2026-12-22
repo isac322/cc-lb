@@ -52,7 +52,7 @@ function AccessPage() {
           <Link
             to="/principals"
             search={{ action: 'new' }}
-            className="text-accent-text underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+            className="touch-target text-accent-text underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
           >
             add a principal
           </Link>

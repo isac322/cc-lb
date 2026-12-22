@@ -1,4 +1,5 @@
 import { useMemo } from 'react';
+import { useUpstreamStates } from '../../../lib/hooks/useUpstreamStates';
 import {
   capabilitiesOf,
   PROVIDER_LABELS,
@@ -10,10 +11,11 @@ import {
   type Upstream,
   usePrincipals,
   useRecentEventsPage,
-  useUpstreams,
 } from '../../../lib/queries';
+import { isServing, type UpstreamState } from '../../../lib/upstreamState';
 import { ImpactDialog } from '../../kit/ImpactDialog';
 import { RelativeTime } from '../../ui/RelativeTime';
+import { type ServingImpact, servingImpact } from './servingImpact';
 
 export type RiskyAction = 'turn-off' | 'delete';
 
@@ -60,9 +62,83 @@ function credentialLost(upstream: Upstream): string {
   }
 }
 
+const are = (names: readonly string[]) => (names.length === 1 ? 'is' : 'are');
+
+/** Where the provider's requests go once this upstream takes none. */
+function poolSentences(impact: ServingImpact, label: string): string[] {
+  const names = (states: readonly UpstreamState[]) =>
+    states.map((state) => state.upstream.name);
+  const serving = names(impact.serving);
+  const unproven = names(impact.unproven);
+  const notServing = names(impact.notServing);
+  const full = names(
+    impact.serving.filter((state) =>
+      state.limits.some((limit) => limit.verdict.kind === 'full'),
+    ),
+  );
+  const sentences: string[] = [];
+  if (serving.length > 0) {
+    sentences.push(
+      `New requests go to ${serving.length} other ${label} ${serving.length === 1 ? 'upstream that is' : 'upstreams that are'} serving: ${nameList(serving)}.`,
+    );
+  } else if (unproven.length > 0) {
+    sentences.push(
+      `No other ${label} upstream is known to serve. Requests for ${label} models may fail.`,
+    );
+  } else {
+    sentences.push(
+      impact.otherProviderServes
+        ? `No other ${label} upstream is serving. Requests for ${label} models will fail until one is.`
+        : 'No other upstream is serving. Every request will fail until one is.',
+    );
+  }
+  if (full.length > 0) {
+    sentences.push(
+      `${nameList(full)} ${full.length === 1 ? 'has' : 'have'} a full limit and may refuse requests.`,
+    );
+  }
+  if (unproven.length > 0) {
+    sentences.push(
+      `${nameList(unproven)} ${are(unproven)} on, but it is not certain that requests get through.`,
+    );
+  }
+  if (notServing.length > 0) {
+    sentences.push(
+      `${nameList(notServing)} ${are(notServing)} on but not serving.`,
+    );
+  }
+  return sentences;
+}
+
+function principalSentences(
+  impact: ServingImpact,
+  label: string,
+  servedUntilNow: boolean,
+): string[] {
+  const stranded = impact.strandedPrincipals.map(({ name }) => name);
+  const losing = impact.losingProvider.map(({ name }) => name);
+  const count = (names: readonly string[]) =>
+    `${names.length} ${names.length === 1 ? 'principal' : 'principals'}`;
+  if (stranded.length + losing.length === 0) {
+    return ['No principal depends on this upstream alone.'];
+  }
+  return [
+    ...(stranded.length > 0
+      ? [
+          `${count(stranded)} may use no other upstream that serves and ${servedUntilNow ? 'will get' : `${stranded.length === 1 ? 'gets' : 'get'}`} errors: ${nameList(stranded)}.`,
+        ]
+      : []),
+    ...(losing.length > 0
+      ? [
+          `${count(losing)} may use no other ${label} upstream that serves, so ${losing.length === 1 ? 'its' : 'their'} requests for ${label} models ${servedUntilNow ? 'will fail' : 'fail'}: ${nameList(losing)}.`,
+        ]
+      : []),
+  ];
+}
+
 /** Asks before an upstream stops serving, for now or for good. */
 export function UpstreamImpactDialog({
-  upstream,
+  state,
   action,
   pending,
   error,
@@ -70,7 +146,7 @@ export function UpstreamImpactDialog({
   onDelete,
   onCancel,
 }: {
-  upstream: Upstream;
+  state: UpstreamState;
   action: RiskyAction | null;
   pending: boolean;
   error: Error | null;
@@ -78,55 +154,49 @@ export function UpstreamImpactDialog({
   onDelete: () => void;
   onCancel: () => void;
 }) {
+  const { upstream } = state;
   const provider = providerOf(upstream.kind);
-  const inventory = useUpstreams();
+  const { byId, billing } = useUpstreamStates();
   const principals = usePrincipals(action !== null);
-  const others = useMemo(() => {
-    const on = (inventory.data?.upstreams ?? []).filter(
-      (other) => other.enabled && other.id !== upstream.id,
-    );
-    return {
-      total: on.length,
-      provider: on.filter((other) => providerOf(other.kind) === provider)
-        .length,
-    };
-  }, [inventory.data, provider, upstream.id]);
-  const bound = useMemo(
+  const impact = useMemo(
     () =>
-      (principals.data?.principals ?? []).filter(
-        (principal) =>
-          principal.allowed_upstreams.length === 1 &&
-          principal.allowed_upstreams[0] === upstream.id,
+      servingImpact(
+        upstream.id,
+        byId,
+        principals.data?.principals ?? [],
+        new Set(
+          [billing.pending, billing.failed, billing.denied].flatMap((list) =>
+            list.map(({ id }) => id),
+          ),
+        ),
       ),
-    [principals.data, upstream.id],
+    [upstream.id, byId, billing, principals.data],
   );
 
   const label = PROVIDER_LABELS[provider];
   const deleting = action === 'delete';
   const links = upstream.links ?? [];
-  const pool =
-    others.total === 0
-      ? 'No other upstream is turned on. Every request fails until one is.'
-      : others.provider === 0
-        ? `No other ${label} upstream is turned on, so requests for ${label} models fail.`
-        : `New requests go to the ${others.provider} other ${label} ${others.provider === 1 ? 'upstream that is' : 'upstreams that are'} turned on.`;
+  const serves = isServing(state) !== false;
   const stops = [
-    ...(upstream.enabled
-      ? [
-          <span key="pool" data-testid="upstream-disable-pool-impact">
-            {pool}
-          </span>,
-        ]
-      : ['It is turned off already, so no traffic stops.']),
+    ...(!upstream.enabled
+      ? ['It is turned off already, so no traffic stops.']
+      : !serves
+        ? ['It is not serving now, so no traffic stops.']
+        : poolSentences(impact, label).map((sentence, index) => (
+            <span
+              key={sentence}
+              data-testid={
+                index === 0 ? 'upstream-disable-pool-impact' : undefined
+              }
+            >
+              {sentence}
+            </span>
+          ))),
     ...(principals.isPending
       ? ['Checking which principals depend on it.']
       : principals.isError
-        ? ['Principals could not be checked for a restriction to it.']
-        : bound.length > 0
-          ? [
-              `${bound.length} ${bound.length === 1 ? 'principal may' : 'principals may'} use only this upstream and will get errors: ${nameList(bound.map((principal) => principal.name))}.`,
-            ]
-          : ['No principal is limited to only this upstream.']),
+        ? ['Which principals depend on it could not be checked.']
+        : principalSentences(impact, label, serves)),
     ...(upstream.enabled &&
     capabilitiesOf(upstream.kind).warmup &&
     upstream.warmup_enabled

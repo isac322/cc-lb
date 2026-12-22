@@ -165,7 +165,8 @@
      the OS. Measured contrast (WCAG): text, muted, faint, link, warn, danger
      and success are ≥ 4.5:1 on ground, sheet, raise, raise-2, the selected
      fill and their own /12 tint; control borders are ≥ 3:1 on the sheet and
-     on raise. `text-disabled` is deliberately below that. */
+     on raise. `text-disabled` is ≥ 4.5:1 on the sheet; the dashed line and the
+     missing fill mark a disabled control, not illegible ink. */
   :root,
   :root[data-theme="dark"] {
     color-scheme: dark;
@@ -200,7 +201,7 @@
     --color-text-muted: #c0c1c3;
     --color-text-faint: #a3a4a6;
     /* Disabled controls: dim ink and a dashed line (`control-disabled`). */
-    --color-text-disabled: #6b6d70;
+    --color-text-disabled: #8b8d90;
     --color-border-disabled: #4a4c4e;
     /* The primary button, the even-pace line and focus. `accent-ink` is text
        on a solid accent fill; `accent-text` is the link colour. */
@@ -291,7 +292,7 @@
     --color-text: #18191c;
     --color-text-muted: #484a4e;
     --color-text-faint: #595b5e;
-    --color-text-disabled: #8a8c90;
+    --color-text-disabled: #6a6c70;
     --color-border-disabled: #afb1b4;
     --color-accent: #1f2c3d;
     --color-accent-hover: #142030;
@@ -372,7 +373,7 @@
       --color-text: #18191c;
       --color-text-muted: #484a4e;
       --color-text-faint: #595b5e;
-      --color-text-disabled: #8a8c90;
+      --color-text-disabled: #6a6c70;
       --color-border-disabled: #afb1b4;
       --color-accent: #1f2c3d;
       --color-accent-hover: #142030;
@@ -518,6 +519,18 @@
 @utility well {
   background-color: var(--color-overlay-3);
   border-radius: var(--radius-sm);
+}
+/* Below `lg` a small link or icon keeps its look but answers to a 44px square
+   around its centre. Not for elements that are already positioned otherwise. */
+@utility touch-target {
+  @media (width < 64rem) {
+    position: relative;
+    &::after {
+      content: "";
+      position: absolute;
+      inset: min(0px, 50% - 1.375rem);
+    }
+  }
 }
 /* Disabled control: `text-disabled` ink on no fill with a dashed
    `border-disabled` line (only where the control draws a border), and no hover

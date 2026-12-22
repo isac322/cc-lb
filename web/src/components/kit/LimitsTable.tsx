@@ -1,7 +1,11 @@
 import { Link, useNavigate } from '@tanstack/react-router';
 import { ChevronDown } from 'lucide-react';
 import { type ReactNode, useMemo, useState } from 'react';
-import { VERDICT_COLUMN_LABEL, VERDICT_HELP } from '../../lib/limitVerdict';
+import {
+  VERDICT_COLUMN_LABEL,
+  VERDICT_HELP,
+  type VerdictKind,
+} from '../../lib/limitVerdict';
 import { duration, percent } from '../../lib/numbers';
 import {
   PROVIDER_FAMILIES,
@@ -12,6 +16,7 @@ import {
   compareByClosestLimit,
   isNearLimit,
   type LimitView,
+  NEAR_LIMIT_LABEL,
   type UpstreamState,
 } from '../../lib/upstreamState';
 import { HelpIcon } from '../ui/HelpIcon';
@@ -30,19 +35,19 @@ export type LimitExtras = (state: UpstreamState) => ReactNode;
 type Layout = 'wide' | 'medium' | 'phone';
 
 const FOLD_AFTER = 8;
-const NAME_COLUMN = 190;
+const NAME_COLUMN = 216;
 const LIMIT_COLUMN = 168;
 
 const ROW_GRID: Record<Layout, string> = {
-  wide: 'grid grid-cols-[minmax(9rem,25fr)_minmax(8rem,17fr)_minmax(8rem,31fr)_3rem_minmax(11rem,28fr)_4.5rem_2rem] items-center gap-x-5',
+  wide: 'grid grid-cols-[minmax(12rem,25fr)_minmax(8rem,17fr)_minmax(8rem,31fr)_3rem_minmax(11rem,28fr)_4.5rem_2rem] items-center gap-x-5',
   medium:
-    'grid grid-cols-[minmax(9rem,1fr)_minmax(6rem,1fr)_3rem_minmax(9rem,1fr)_4rem_2rem] items-center gap-x-4',
+    'grid grid-cols-[minmax(12rem,1.3fr)_minmax(5rem,1fr)_3rem_minmax(9rem,1fr)_4rem_2rem] items-center gap-x-4',
   phone: 'grid grid-cols-[minmax(0,1fr)_auto_2.75rem] items-center gap-x-2',
 };
 
 function layoutFor(width: number): Layout {
   if (width === 0 || width >= 900) return 'wide';
-  return width >= 640 ? 'medium' : 'phone';
+  return width >= 660 ? 'medium' : 'phone';
 }
 
 const nowSecs = () => Date.now() / 1000;
@@ -440,7 +445,10 @@ function AllLimitsRow({
     <Link
       to="/upstreams"
       search={{ selectedId: upstream.id }}
-      className={cx('block rounded-sm no-underline hover:underline', ROW_FOCUS)}
+      className={cx(
+        'touch-target block rounded-sm no-underline hover:underline',
+        ROW_FOCUS,
+      )}
     >
       <UpstreamName state={state} />
     </Link>
@@ -516,7 +524,14 @@ function AllLimitsRow({
                 </div>
               </>
             ) : (
-              <span className="text-body text-text-faint">Not reported</span>
+              <>
+                <span className="block text-body text-text-faint">
+                  Not reported
+                </span>
+                <span className="mt-1 block text-caption text-text-faint">
+                  Not estimated from the other limits
+                </span>
+              </>
             )}
           </div>
         );
@@ -732,32 +747,35 @@ function ClosestLimitGrid({
   );
 }
 
-/** "2 of 8 upstreams projected to fill early, 1 without a forecast". */
+const NO_FORECAST: readonly VerdictKind[] = [
+  'no_reading',
+  'stale',
+  'waiting',
+  'no_forecast',
+];
+
+/** "3 of 8 upstreams full or filling early, 2 without a forecast". */
 export function limitsSentence(states: readonly UpstreamState[]): string {
   const on = states.filter((state) => !state.off);
   const total = `${on.length} ${on.length === 1 ? 'upstream' : 'upstreams'}`;
-  const count = (test: (limit: LimitView) => boolean) =>
-    on.filter((state) => state.limits.some(test)).length;
-  const full = count((limit) => limit.verdict.kind === 'full');
-  const early = count((limit) => limit.verdict.kind === 'projected');
-  const fast = count((limit) => limit.verdict.kind === 'filling_fast');
+  const near = on.filter(isNearLimit).length;
   const unknown = on.filter(
-    (state) =>
-      state.closest === null ||
-      ['no_reading', 'stale', 'waiting', 'no_forecast'].includes(
-        state.closest.verdict.kind,
-      ),
+    ({ closest }) =>
+      closest === null || NO_FORECAST.includes(closest.verdict.kind),
   ).length;
-  const parts = [
-    full > 0 ? `${full} full` : null,
-    early > 0 ? `${early} projected to fill early` : null,
-    fast > 0 ? `${fast} filling fast` : null,
-    unknown > 0 ? `${unknown} without a forecast` : null,
+  const [first, ...rest] = [
+    near > 0 ? [near, NEAR_LIMIT_LABEL.toLowerCase()] : null,
+    unknown > 0 ? [unknown, 'without a forecast'] : null,
   ].filter((part) => part !== null);
-  if (parts.length === 0) return `${total}, all projected to last to reset`;
-  const [first = '', ...rest] = parts;
-  const [number, ...words] = first.split(' ');
-  return [`${number} of ${total} ${words.join(' ')}`, ...rest].join(', ');
+  if (!first) {
+    return on.length === 1
+      ? 'Projected to last to reset'
+      : `${total}, all projected to last to reset`;
+  }
+  return [
+    `${first[0]} of ${total} ${first[1]}`,
+    ...rest.map((part) => part.join(' ')),
+  ].join(', ');
 }
 
 /**
@@ -773,6 +791,7 @@ export function LimitsTable({
   title = 'Limits',
   children,
   className,
+  id,
 }: {
   states: readonly UpstreamState[];
   mode: LimitsMode;
@@ -781,11 +800,14 @@ export function LimitsTable({
   /** Opens the context sentence, e.g. "No upstream needs action". */
   lead?: string;
   title?: string;
+  /** Lets a link on the page jump to the title. */
+  id?: string;
   /** Below the rows: the API-key summary line. */
   children?: ReactNode;
   className?: string;
 }) {
-  const [frameRef, width] = useElementWidth<HTMLDivElement>();
+  const [frameRef, frameWidth, scale] = useElementWidth<HTMLDivElement>();
+  const width = frameWidth / scale;
   const sorted = useMemo(
     () => [...states].sort(compareByClosestLimit),
     [states],
@@ -802,7 +824,19 @@ export function LimitsTable({
     );
   return (
     <Section
-      title={title}
+      title={
+        id ? (
+          <span
+            id={id}
+            tabIndex={-1}
+            className="scroll-mt-[calc(var(--shell-top)+1rem)] outline-none"
+          >
+            {title}
+          </span>
+        ) : (
+          title
+        )
+      }
       subtitle={sentence}
       className={className}
       action={
@@ -861,7 +895,8 @@ export function LimitList({
   /** E.g. "Limits of claude-max-platform". */
   label: string;
 }) {
-  const [frameRef, width] = useElementWidth<HTMLUListElement>();
+  const [frameRef, frameWidth, scale] = useElementWidth<HTMLUListElement>();
+  const width = frameWidth / scale;
   const now = nowSecs();
   const phone = width > 0 && width < 560;
   return (

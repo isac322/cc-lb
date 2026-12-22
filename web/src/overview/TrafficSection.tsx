@@ -453,7 +453,7 @@ function useStatusCount(
 }
 
 const SUB_LINK =
-  'rounded-sm hover:text-text hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2';
+  'inline-flex items-center rounded-sm max-lg:min-h-11 max-lg:min-w-11 hover:text-text hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2';
 
 function summarySums(totals: SummaryTotals) {
   return {
@@ -483,7 +483,8 @@ export function TrafficSection({
   const numbers = useNumbers();
   const [open, setOpen] = useState(false);
   const tableId = useId();
-  const [frameRef, frameWidth] = useElementWidth<HTMLDivElement>();
+  const [frameRef, pixelWidth, scale] = useElementWidth<HTMLDivElement>();
+  const frameWidth = pixelWidth / scale;
   const summary = useSummary(range, scope ? { providers: [scope] } : {});
   const { data } = summary;
   const totals = data?.totals;
@@ -545,17 +546,18 @@ export function TrafficSection({
         <>
           {`${numbers.compact(totals.error_count)} failed`}
           {clientErrors != null && serverErrors != null ? (
-            <span className="block">
-              {'In Logs: '}
+            <span className="flex flex-wrap items-center gap-x-1 max-lg:gap-x-4">
+              <span className="max-lg:sr-only">In Logs:</span>
               <Link
                 {...logsLink({ provider: scope, range, status: '4xx' })}
+                aria-label={`${numbers.compact(clientErrors)} 4xx responses, open in Logs`}
                 className={SUB_LINK}
               >
                 {`${numbers.compact(clientErrors)} 4xx`}
               </Link>
-              {', '}
               <Link
                 {...logsLink({ provider: scope, range, status: '5xx' })}
+                aria-label={`${numbers.compact(serverErrors)} 5xx responses, open in Logs`}
                 className={SUB_LINK}
               >
                 {`${numbers.compact(serverErrors)} 5xx`}
@@ -615,7 +617,9 @@ export function TrafficSection({
       ? 'one-row'
       : frameWidth >= 520
         ? 'three-two'
-        : 'pairs';
+        : frameWidth >= 240
+          ? 'pairs'
+          : 'stack';
   const spoken = (point: TrafficPoint) =>
     `${numbers.momentLabel(point.at)}: ${metrics
       .map(({ label, value, format }) => {
@@ -657,17 +661,21 @@ export function TrafficSection({
                 ? 'grid-cols-5'
                 : layout === 'three-two'
                   ? 'grid-cols-6'
-                  : 'grid-cols-2',
+                  : layout === 'pairs'
+                    ? 'grid-cols-2'
+                    : 'grid-cols-1',
             )}
           >
             {metrics.map((metric, index) => {
               const last = index === metrics.length - 1;
               const startsRow =
                 index === 0 ||
+                layout === 'stack' ||
                 (layout === 'three-two' && index === 3) ||
                 (layout === 'pairs' && index % 2 === 0);
               const endsRow =
                 last ||
+                layout === 'stack' ||
                 (layout === 'three-two' && index === 2) ||
                 (layout === 'pairs' && index % 2 === 1);
               return (
@@ -683,27 +691,30 @@ export function TrafficSection({
                       (index < 3 ? 'col-span-2' : 'col-span-3'),
                   )}
                 >
-                  <div className="flex items-center gap-1.5">
-                    <Link
-                      {...logsLink({
-                        provider: scope,
-                        range,
-                        status: metric.status,
-                      })}
-                      aria-label={`${metric.label}, open in Logs`}
-                      className="min-w-0 rounded-sm text-body text-text-muted hover:text-text hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
-                    >
-                      {metric.label}
-                    </Link>
-                    {metric.help ? (
-                      <HelpIcon
-                        label={`Help: ${metric.label}`}
-                        text={metric.help}
-                      />
-                    ) : null}
-                  </div>
-                  {data ? (
-                    <>
+                  {/* The link covers the name and the figure under it. */}
+                  <div className="relative">
+                    <div className="flex items-center gap-1.5">
+                      <Link
+                        {...logsLink({
+                          provider: scope,
+                          range,
+                          status: metric.status,
+                        })}
+                        aria-label={`${metric.label}, open in Logs`}
+                        className="min-w-0 rounded-sm text-body text-text-muted after:absolute after:inset-0 hover:text-text hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                      >
+                        {metric.label}
+                      </Link>
+                      {metric.help ? (
+                        <span className="relative z-1 inline-flex">
+                          <HelpIcon
+                            label={`Help: ${metric.label}`}
+                            text={metric.help}
+                          />
+                        </span>
+                      ) : null}
+                    </div>
+                    {data ? (
                       <p
                         className="mt-1 text-figure text-text tabular-nums"
                         title={
@@ -714,6 +725,10 @@ export function TrafficSection({
                       >
                         {metric.figure}
                       </p>
+                    ) : null}
+                  </div>
+                  {data ? (
+                    <>
                       <div className="mt-0.5 min-h-8 text-caption text-text-faint tabular-nums">
                         {metric.sub}
                       </div>
@@ -753,7 +768,7 @@ export function TrafficSection({
               }
               onKeyDown={cursor.onKeyDown}
               onBlur={() => cursor.setAt(null)}
-              className="mt-2 flex min-h-6 items-center justify-between gap-4 rounded-sm text-caption text-text-faint tabular-nums focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+              className="mt-2 flex min-h-11 items-center lg:min-h-6 justify-between gap-4 rounded-sm text-caption text-text-faint tabular-nums focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
             >
               <span>
                 {cursor.active ? (
@@ -797,7 +812,7 @@ export function TrafficSection({
                 range={range}
                 providers={providers}
                 requests={data.totals.request_count}
-                narrow={layout === 'pairs'}
+                narrow={layout === 'pairs' || layout === 'stack'}
               />
             </div>
           ) : null}
