@@ -32,6 +32,8 @@ pub type ReservationId = String;
 type RollingKey = (String, LimitKind, u64);
 const API_KEY_USAGE_WRITER_LEASE_SECS: u64 = 30;
 const API_KEY_USAGE_FLUSH_INTERVAL: Duration = Duration::from_secs(1);
+/// How often an idle writer renews its lease; pending usage still flushes every tick.
+const API_KEY_USAGE_LEASE_RENEW_INTERVAL_SECS: u64 = API_KEY_USAGE_WRITER_LEASE_SECS / 3;
 const API_KEY_USAGE_REFRESH_BATCH_SIZE: usize = 250;
 const API_KEY_USAGE_COLD_ALLOWANCE_DIVISOR: i64 = 10;
 const API_KEY_USAGE_OUTAGE_CEILING_SECS: u64 = 300;
@@ -490,6 +492,7 @@ impl LimitEngine {
             let mut interval = tokio::time::interval(API_KEY_USAGE_FLUSH_INTERVAL);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut last_hold_refresh_sec: Option<u64> = None;
+            let mut last_flush_sec = Some(now_sec);
             loop {
                 tokio::select! {
                     _ = task_cancel.cancelled() => {
@@ -504,8 +507,14 @@ impl LimitEngine {
                     }
                     _ = interval.tick() => {
                         let now_sec = unix_secs(engine.inner.clock.now());
-                        if let Err(error) = flush_durable_api_key_usage(&engine, &state, now_sec).await {
-                            tracing::warn!(%error, "durable API-key usage flush failed; continuing with local counters");
+                        if durable_flush_due(&state, last_flush_sec, now_sec) {
+                            match flush_durable_api_key_usage(&engine, &state, now_sec).await {
+                                Ok(()) => last_flush_sec = Some(now_sec),
+                                Err(error) => {
+                                    last_flush_sec = None;
+                                    tracing::warn!(%error, "durable API-key usage flush failed; continuing with local counters");
+                                }
+                            }
                         }
                         if let Err(error) = refresh_remote_api_key_usage(&engine, &state, now_sec).await {
                             tracing::warn!(%error, "durable API-key usage refresh failed; freezing last remote snapshot");
@@ -3942,9 +3951,20 @@ mod tests {
             .read()
             .clone()
             .expect("engine B durable state");
+        assert!(
+            durable_flush_due(&state_a, Some(now_sec), now_sec),
+            "pending usage flushes on the next tick",
+        );
         flush_durable_api_key_usage(&engine_a, &state_a, now_sec)
             .await
             .expect("flush engine A");
+        let renew_at = now_sec + API_KEY_USAGE_LEASE_RENEW_INTERVAL_SECS;
+        assert!(!durable_flush_due(&state_a, Some(now_sec), renew_at - 1));
+        assert!(durable_flush_due(&state_a, Some(now_sec), renew_at));
+        assert!(
+            durable_flush_due(&state_a, Some(now_sec), now_sec - 1),
+            "a clock step back renews immediately",
+        );
         flush_durable_api_key_usage(&engine_b, &state_b, now_sec)
             .await
             .expect("flush engine B");
