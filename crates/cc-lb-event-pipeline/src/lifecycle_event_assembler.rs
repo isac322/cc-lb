@@ -1208,14 +1208,26 @@ async fn force_flush_terminations(
     }
 }
 
-/// Fills only what `UpstreamResponseStarted` did not already record.
+/// A terminal event with a TTFB describes one whole attempt, so it replaces the
+/// recorded one. A retry can end before its response starts, and mixing it with
+/// the previous attempt would count that attempt twice. Without a TTFB, the
+/// terminal values only fill gaps.
 fn apply_terminal_attempt_timings(
     partial: &mut Partial,
     timings: &cc_lb_lifecycle::AttemptStageTimings,
 ) {
+    if timings.upstream_ttfb_ms.is_some() {
+        partial.shape_ms = timings.shape_ms;
+        partial.sign_ms = timings.sign_ms;
+        partial.upstream_ttfb_ms = timings.upstream_ttfb_ms;
+        partial.bulkhead_wait_ms = timings.bulkhead_wait_ms;
+        partial.dns_ms = timings.dns_ms;
+        partial.connect_ms = timings.connect_ms;
+        partial.connection_reused = timings.connection_reused;
+        return;
+    }
     partial.shape_ms = partial.shape_ms.or(timings.shape_ms);
     partial.sign_ms = partial.sign_ms.or(timings.sign_ms);
-    partial.upstream_ttfb_ms = partial.upstream_ttfb_ms.or(timings.upstream_ttfb_ms);
     partial.bulkhead_wait_ms = partial.bulkhead_wait_ms.or(timings.bulkhead_wait_ms);
     partial.dns_ms = partial.dns_ms.or(timings.dns_ms);
     partial.connect_ms = partial.connect_ms.or(timings.connect_ms);
@@ -1371,8 +1383,6 @@ async fn handle_event(
         partial.proxy_setup_ms = partial.proxy_setup_ms.or(*proxy_setup_ms);
         apply_setup_timings(&mut partial, setup_timings);
         partial.upstream_body_ms = partial.upstream_body_ms.or(*upstream_body_ms);
-        // Terminal-carried connection timings fill gaps only: a successful
-        // `UpstreamResponseStarted` already recorded the authoritative values.
         apply_terminal_attempt_timings(&mut partial, attempt_timings);
         merge_io_timings(&mut partial.io_timings, *io_timings);
         partial.internal_errors = internal_errors.clone();
@@ -2337,6 +2347,24 @@ mod tests {
 
     fn noop_metrics() -> Arc<dyn EngineMetricsHook> {
         Arc::new(NoopMetricsHook)
+    }
+
+    #[test]
+    fn terminal_attempt_timings_replace_those_of_an_earlier_attempt() {
+        let mut partial = Partial {
+            upstream_ttfb_ms: Some(900),
+            sign_ms: Some(3),
+            ..Partial::default()
+        };
+        apply_terminal_attempt_timings(
+            &mut partial,
+            &cc_lb_lifecycle::AttemptStageTimings {
+                upstream_ttfb_ms: Some(40),
+                ..Default::default()
+            },
+        );
+        assert_eq!(partial.upstream_ttfb_ms, Some(40));
+        assert_eq!(partial.sign_ms, None);
     }
 
     #[test]
@@ -7861,10 +7889,12 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn terminal_upstream_ttfb_fills_gap_without_overwriting_started_value() {
-        for (started_ttfb, terminal_ttfb, expected_ttfb) in
-            [(None, Some(116), Some(116)), (Some(42), Some(99), Some(42))]
-        {
+    async fn terminal_upstream_ttfb_describes_the_reported_attempt() {
+        for (started_ttfb, terminal_ttfb, expected_ttfb) in [
+            (None, Some(116), Some(116)),
+            (Some(42), Some(99), Some(99)),
+            (Some(42), None, Some(42)),
+        ] {
             let store = CapturingStore::default();
             let metrics = noop_metrics();
             let event_id = eid(&format!("ttfb-{started_ttfb:?}-{terminal_ttfb:?}"));

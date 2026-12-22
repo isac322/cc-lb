@@ -11235,11 +11235,7 @@ impl Lifecycle {
             } else {
                 cc_lb_request_log::RequestProtocol::Http
             };
-            o.set_attempt_timings(
-                attempt_timings.shape_ms,
-                attempt_timings.sign_ms,
-                attempt_timings.upstream_ttfb_ms,
-            );
+            o.replace_attempt_timings(attempt_timings.stages());
             o.emit_lifecycle(cc_lb_lifecycle::LifecycleEvent::UpstreamResponseStarted {
                 event_id: o.event_id().to_owned(),
                 status: response.status().as_u16(),
@@ -11272,16 +11268,7 @@ impl Lifecycle {
         let (mut response, failure) = failure.into_response_and_failure(capability);
         self.attach_limit_headers(&mut response, active_limit, provider);
         if let Some(o) = observer {
-            o.set_attempt_timings(
-                attempt_timings.shape_ms,
-                attempt_timings.sign_ms,
-                attempt_timings.upstream_ttfb_ms,
-            );
-            o.set_attempt_connection_timings(
-                attempt_timings.dns_ms,
-                attempt_timings.connect_ms,
-                attempt_timings.connection_reused,
-            );
+            o.replace_attempt_timings(attempt_timings.stages());
             o.terminate_failure(failure);
         }
         response

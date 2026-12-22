@@ -58,6 +58,14 @@ The request path records setup stages in this order:
 
 Authentication is not a setup stage. It finishes before cc-lb reads the request body, and `auth_ms` is its own parent stage. For a WebSocket turn, `duration_ms` starts with the authentication of the frame that opened the turn.
 
+WebSocket connections use the same parent stages:
+
+- For an OpenAI or xAI Responses turn, `proxy_setup_ms` runs until the turn is sent. It includes waiting for an earlier turn or a shared connection, the authentication check before sending, and preparing the frame. It excludes shape, sign, and the connection stages.
+- Replacing a failed attempt, including a failed connection, starts a new attempt. The time from the first attempt until the reported one is `retry_overhead_ms`.
+- A Gemini Live connection waits for the client's setup frame before it can be routed. That wait is `request_body_read_ms`, and all of it is `request_body_wait_ms`.
+- If a turn or connection ends before a provider frame arrives, `upstream_ttfb_ms` holds the wait so far and there is no response-body parent. For a connection still being made, this also covers preparing its credentials.
+- A realtime or Live connection does not split its relay time into wait and process, because either side can pace it. That time stays in the response-body parent.
+
 The terminal lifecycle context merges completed I/O snapshots field by field: a missing value in a later ingress, response, cancellation, or retry snapshot does not erase an earlier observation. Normal completion and terminal error/cancellation paths publish the values available at termination.
 
 ## Setup residual and parent chronology

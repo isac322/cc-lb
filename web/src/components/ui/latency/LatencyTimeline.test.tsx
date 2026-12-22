@@ -29,6 +29,30 @@ function ev(overrides: Partial<RequestEvent>): RequestEventWithPhase {
 }
 
 describe('buildStageDetails', () => {
+  it('places retry overhead before the reported attempt', () => {
+    const event = ev({
+      duration_ms: 1000,
+      auth_ms: 5,
+      proxy_setup_ms: 15,
+      route_ms: 15,
+      retry_overhead_ms: 500,
+      shape_ms: 10,
+      sign_ms: 20,
+      upstream_ttfb_ms: 100,
+      stream_total_ms: 350,
+      stream_message_start_ms: 7,
+    });
+    const keys = buildStageDetails(event).map((stage) => stage.key);
+    expect(keys.indexOf('retry_overhead')).toBeGreaterThan(
+      keys.indexOf('route'),
+    );
+    expect(keys.indexOf('retry_overhead')).toBeLessThan(keys.indexOf('shape'));
+    expect(
+      buildSseMarkers(event).find((marker) => marker.key === 'message_start')
+        ?.absMs,
+    ).toBe(657);
+  });
+
   it('indexes stages within a group and gives each a distinct shade', () => {
     const stages = buildStageDetails(
       ev({
