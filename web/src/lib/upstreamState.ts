@@ -24,6 +24,7 @@ import {
   type LimitReadingHistory,
   type LimitVerdict,
   limitVerdict,
+  soonerLimit,
 } from './limitVerdict';
 import { duration } from './numbers';
 import type {
@@ -217,7 +218,10 @@ export function upstreamFaults({
             : 'Still serving',
       serving: accessEndsAt == null ? null : !accessEnded,
       detail: error,
-      ...seeOnly('Open upstream'),
+      action: open('Open upstream'),
+      ask: canReconnect
+        ? null
+        : 'Ask someone who can edit upstreams to reconnect it if this continues',
     });
   } else if (vertexHealth !== 'ok') {
     faults.push({
@@ -454,6 +458,14 @@ export function upstreamState(
     windows,
     off: !upstream.enabled,
   };
+}
+
+/** "5-hour limit full in 2h 46m", when that is before the closest limit. */
+export function soonerWords({ limits, closest }: UpstreamState): string | null {
+  const sooner = soonerLimit(limits, closest);
+  if (!sooner?.verdict.fullWords) return null;
+  const { short } = sooner.name;
+  return `${short}${short.includes(',') ? ',' : ''} ${sooner.verdict.fullWords}`;
 }
 
 export function needsAction(state: UpstreamState): boolean {

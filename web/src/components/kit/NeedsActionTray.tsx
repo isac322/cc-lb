@@ -14,6 +14,7 @@ export function NeedsActionTray({
   primary = true,
   id,
   note,
+  counting = false,
   className,
 }: {
   states: readonly UpstreamState[];
@@ -23,6 +24,8 @@ export function NeedsActionTray({
   id?: string;
   /** What the list may be missing, beside its count. */
   note?: string | undefined;
+  /** More may follow, so the heading holds its count back. */
+  counting?: boolean;
   className?: string;
 }) {
   const ownId = useId();
@@ -40,7 +43,7 @@ export function NeedsActionTray({
           tabIndex={-1}
           className="scroll-mt-[calc(var(--shell-top)+1rem)] text-title-section text-text outline-none"
         >
-          {`Needs action, ${states.length}`}
+          {counting ? 'Needs action' : `Needs action, ${states.length}`}
         </h2>
         {note ? <p className="text-body text-text-muted">{note}</p> : null}
       </div>

@@ -22,6 +22,7 @@ import {
   type RequestProtocol,
   resolveRequestProtocol,
 } from '../../../lib/format';
+import { share } from '../../../lib/numbers';
 import type { RequestEventWithPhase } from '../../../lib/RequestEventTypes';
 import { cx, Skeleton } from '../primitives';
 import {
@@ -813,7 +814,7 @@ function ResponsibilityOverview({
                 <div className="text-text-muted tabular-nums">
                   {group.observed ? fmtMs(group.valueMs) : 'Not recorded'}
                   {group.observed
-                    ? ` · ${pct(group.valueMs, attribution.totalMs)}%`
+                    ? ` · ${pct(group.valueMs, attribution.totalMs)}`
                     : ''}
                 </div>
                 <div className="text-text-faint leading-snug">
@@ -832,7 +833,7 @@ function ResponsibilityOverview({
                   : ''
               }, ${group.observed ? fmtMs(group.valueMs) : 'not recorded'}, ${
                 group.observed
-                  ? `${pct(group.valueMs, attribution.totalMs)}% of total`
+                  ? `${pct(group.valueMs, attribution.totalMs)} of total`
                   : 'no timing recorded'
               }`}
               className="flex min-w-0 items-center gap-2 rounded-sm px-1.5 py-1 max-md:min-h-10 text-left text-caption transition-colors hover:bg-overlay-2 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent"
@@ -861,9 +862,7 @@ function ResponsibilityOverview({
                 {group.observed ? fmtMs(group.valueMs) : '—'}
               </span>
               <span className="w-8 shrink-0 text-right tabular-nums text-text-faint">
-                {group.observed
-                  ? `${pct(group.valueMs, attribution.totalMs)}%`
-                  : '—'}
+                {group.observed ? pct(group.valueMs, attribution.totalMs) : '—'}
               </span>
             </button>
           </InfoPopover>
@@ -954,7 +953,7 @@ function StageInfo({
                       isActive ? 'text-text-muted' : 'text-text-faint',
                     )}
                   >
-                    {pct(s.ms, total)}%
+                    {pct(s.ms, total)}
                   </span>
                 </div>
               );
@@ -974,7 +973,7 @@ function StageInfo({
           <div className="flex items-center gap-2 tabular-nums text-text-muted">
             <span>{formatStageMs(stage)}</span>
             <span className="text-text-faint">·</span>
-            <span>{pct(stage.ms, total)}% of timeline</span>
+            <span>{pct(stage.ms, total)} of timeline</span>
           </div>
         </div>
       )}
@@ -1003,7 +1002,7 @@ function UnaccountedInfo({ ms, total }: { ms: number; total: number }) {
       <div className="flex items-center gap-2 tabular-nums text-text-muted">
         <span>{fmtMs(ms)}</span>
         <span className="text-text-faint">·</span>
-        <span>{pct(ms, total)}% of request</span>
+        <span>{pct(ms, total)} of request</span>
       </div>
       <div className="text-text-faint">
         Residual = duration_ms − Σ(known stages). Elevated values point at
@@ -1151,7 +1150,7 @@ function UnaccountedRow({
           Unaccounted
         </span>
         <span className="text-text-muted tabular-nums">
-          {fmtMs(ms)} · {pct(ms, total)}%
+          {fmtMs(ms)} · {pct(ms, total)}
         </span>
       </div>
       <div className="relative h-3 w-full overflow-hidden rounded-xs bg-progress-track">
@@ -1746,7 +1745,7 @@ function DetailRow({
         {setupTiming ? fmtSetupMs(ms) : fmtMs(ms)}
       </span>
       <span className="tabular-nums shrink-0 w-8 text-right text-text-faint">
-        {pct(ms, total)}%
+        {pct(ms, total)}
       </span>
     </Trigger>
   );
@@ -1765,7 +1764,7 @@ function DetailRow({
           <div className="flex items-center gap-2 tabular-nums text-text-muted">
             <span>{setupTiming ? fmtSetupMs(ms) : fmtMs(ms)}</span>
             <span className="text-text-faint">·</span>
-            <span>{pct(ms, total)}% of timeline</span>
+            <span>{pct(ms, total)} of timeline</span>
           </div>
           {detail ? (
             <div className="text-text-muted leading-snug">{detail}</div>
@@ -1783,9 +1782,9 @@ function DetailRow({
 // Utils
 // -----------------------------------------------------------------------------
 
-function pct(v: number, total: number): number {
-  if (total <= 0) return 0;
-  return Math.round((v / total) * 100);
+/** Whole percent of the total; a positive part never reads as 0%. */
+function pct(v: number, total: number): string {
+  return share(total > 0 ? Math.max(0, v) / total : 0);
 }
 
 function clampPct(v: number): number {
@@ -1966,7 +1965,7 @@ export function LatencyTimeline({
                         {groupLabel}
                       </span>
                       <span className="text-text-muted tabular-nums">
-                        {fmtMs(groupTotal)} · {pct(groupTotal, total)}%
+                        {fmtMs(groupTotal)} · {pct(groupTotal, total)}
                       </span>
                     </div>
                     <div className="relative h-3 w-full overflow-hidden rounded-xs bg-progress-track">

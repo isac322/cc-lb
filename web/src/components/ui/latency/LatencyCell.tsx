@@ -5,7 +5,7 @@ import {
   fmtSetupMs,
   resolveRequestProtocol,
 } from '../../../lib/format';
-import { useNumbers } from '../../../lib/numbers';
+import { share, useNumbers } from '../../../lib/numbers';
 import type { RequestEventWithPhase } from '../../../lib/RequestEventTypes';
 import { MetricCell } from '../MetricCell';
 import { cx } from '../primitives';
@@ -20,9 +20,9 @@ import {
   latencyResponsibilityDescription,
 } from './computeStageGroups';
 
-function pctOf(value: number | null | undefined, denom: number): number {
-  if (denom <= 0 || value == null || value <= 0) return 0;
-  return Math.round((value / denom) * 100);
+/** Whole percent of the duration; a positive part never reads as 0%. */
+function pctOf(value: number | null | undefined, denom: number): string {
+  return share(denom > 0 && value != null ? Math.max(0, value) / denom : 0);
 }
 
 interface SectionItem {
@@ -89,7 +89,7 @@ function Section({
           {fmtMs(total)}
         </span>
         <span className="tabular-nums text-text-faint w-9 text-right">
-          {pctOf(total, duration)}%
+          {pctOf(total, duration)}
         </span>
       </div>
       {visibleItems.length > 0 && (
@@ -114,7 +114,7 @@ function Section({
                 {item.setupTiming ? fmtSetupMs(item.value) : fmtMs(item.value)}
               </span>
               <span className="tabular-nums text-text-faint w-9 text-right">
-                {pctOf(item.value, duration)}%
+                {pctOf(item.value, duration)}
               </span>
             </div>
           ))}

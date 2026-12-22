@@ -10,6 +10,7 @@ import type {
   FederationMatchClaims,
 } from '../../../lib/api';
 import { middleTruncate } from '../../../lib/federationRuleSummary';
+import { ago } from '../../../lib/numbers';
 import {
   formatLimitCap,
   formatWindowSecs,
@@ -19,6 +20,11 @@ import { cx } from '../../ui/primitives';
 
 export function countOf(count: number, one: string, many = `${one}s`): string {
   return `${count.toLocaleString()} ${count === 1 ? one : many}`;
+}
+
+/** How long ago a sign-in was. A server clock slightly ahead reads "just now". */
+export function signInAgo(unixSecs: number, nowUnixSecs: number): string {
+  return ago(Math.max(0, nowUnixSecs - unixSecs));
 }
 
 /** `1 hour`, `15 minutes`, `90 seconds`. */

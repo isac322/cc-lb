@@ -668,7 +668,7 @@ function AuditPage() {
                     <TableCell className="py-3 align-top tabular-nums text-text-muted">
                       {clockTime(rowSeconds(row))}
                     </TableCell>
-                    <TableCell className="py-3 align-top text-text-muted">
+                    <TableCell className="py-3 align-top text-text-muted wrap-anywhere">
                       <AuditSentence
                         parts={auditSentence(entry, parsed, maps)}
                       />

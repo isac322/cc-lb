@@ -1,5 +1,6 @@
 import { useRouterState } from '@tanstack/react-router';
 import { NAV_GROUPS, NAV_ITEMS } from '../components/layout/navItems';
+import { useOrdinaryPermission } from '../lib/authSession';
 import { usePreviewInstallation } from '../lib/previewControls';
 import {
   PROVIDER_FAMILIES,
@@ -23,6 +24,12 @@ export function navItemFor(pathname: string): NavItem | undefined {
   if (pathname.startsWith(PROVIDER_PREFIX)) return NAV_ITEMS[0];
   const page = pathname.replace(/(?<=.)\/$/, '');
   return NAV_ITEMS.find(({ path }) => path === page);
+}
+
+/** Whether the signed-in or previewed role can read anything on a page. */
+export function useCanOpen(): (item: NavItem) => boolean {
+  const can = useOrdinaryPermission();
+  return ({ permissions }) => permissions.length === 0 || permissions.some(can);
 }
 
 /** One navigation model drives the rail, the bar, the phone bar and titles. */

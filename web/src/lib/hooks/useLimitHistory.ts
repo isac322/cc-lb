@@ -4,7 +4,12 @@ import {
   poolQuotaWindowsPresent,
 } from '../../routes/-overviewPoolQuota';
 import type { PoolHistoryCurrent } from '../api';
-import { LIMIT_WINDOWS, limitName, type ReadingSource } from '../limitNames';
+import {
+  LIMIT_WINDOWS,
+  type LimitName,
+  limitName,
+  type ReadingSource,
+} from '../limitNames';
 import type { LimitHistoryPoint } from '../limitVerdict';
 import {
   capabilitiesOf,
@@ -15,13 +20,14 @@ import {
   useSubscriptionQuotaPoolHistory,
   useSubscriptionQuotaSeries,
 } from '../queries';
+import { QUOTA_PACE_WARN_GAP } from '../quotaSeverity';
 import { TIME_PRESET_SECONDS, type TimePreset } from '../timePresets';
 import { limitSeries } from './limitSeries';
 import { useUpstreamStates } from './useUpstreamStates';
 
 export interface HistorySeries {
   window: string;
-  name: string;
+  name: LimitName;
   /** In time order; a null value breaks the line. */
   points: LimitHistoryPoint[];
   /** Known resets inside the range, unix seconds. */
@@ -100,7 +106,7 @@ export function useUpstreamHistory(
       if (!hasReading(visible)) continue;
       series.push({
         window,
-        name: limitName(provider, window).full,
+        name: limitName(provider, window),
         points: visible,
         resets: resets.filter((reset) => reset >= start && reset <= end),
         ...(limit?.usedPct != null && limit.observedAt != null
@@ -124,7 +130,7 @@ export function useUpstreamHistory(
 
 export interface PoolLimit {
   window: string;
-  name: string;
+  name: LimitName;
   usedPct: number | null;
   /** Even pace (0-100) weighted over the pool's own windows. */
   pacePct: number | null;
@@ -134,7 +140,7 @@ export interface PoolLimit {
 
 export interface PoolHistory extends HistoryData {
   provider: ProviderFamily;
-  /** The pool window under the most pressure. */
+  /** The limit that speaks for the pool. */
   limiting: PoolLimit | null;
   /** Every pool window now, in reading order. */
   current: PoolLimit[];
@@ -156,13 +162,32 @@ function coverageNote(current: PoolHistoryCurrent | null | undefined) {
   return notes.length > 0 ? notes.join(', ') : undefined;
 }
 
-function pressure(limit: PoolLimit): number {
-  if (limit.usedPct == null) return Number.NEGATIVE_INFINITY;
-  if (limit.usedPct >= 100) return Number.POSITIVE_INFINITY;
-  // Without a pace a pool figure cannot be compared; it follows those with one.
-  return limit.pacePct == null
-    ? limit.usedPct - 1_000
-    : limit.usedPct - limit.pacePct;
+/** How far past even pace, where the page starts to call it that. */
+function pressure({ usedPct, pacePct }: PoolLimit): number {
+  if (usedPct == null) return 0;
+  if (usedPct >= 100) return Number.POSITIVE_INFINITY;
+  const gap = pacePct == null ? 0 : Math.round(usedPct - pacePct);
+  return gap >= QUOTA_PACE_WARN_GAP ? gap : 0;
+}
+
+/**
+ * The limit that speaks for a pool: the furthest above even pace, else simply
+ * the fullest, so that calm pools are compared by one measure.
+ */
+export function limitingPoolLimit(
+  limits: readonly PoolLimit[],
+): PoolLimit | null {
+  let worst: PoolLimit | null = null;
+  for (const limit of limits) {
+    if (limit.usedPct == null) continue;
+    const lead =
+      worst === null
+        ? 1
+        : pressure(limit) - pressure(worst) ||
+          limit.usedPct - (worst.usedPct ?? 0);
+    if (lead > 0) worst = limit;
+  }
+  return worst;
 }
 
 function useProviderPool(
@@ -192,7 +217,7 @@ function useProviderPool(
       const live = data?.windows.find(
         (entry) => entry.window === window,
       )?.current;
-      const name = limitName(provider, window).full;
+      const name = limitName(provider, window);
       current.push({
         window,
         name,
@@ -227,19 +252,12 @@ function useProviderPool(
         ...(note ? { note } : {}),
       });
     }
-    const limiting = current.reduce<PoolLimit | null>(
-      (worst, limit) =>
-        limit.usedPct != null && (!worst || pressure(limit) > pressure(worst))
-          ? limit
-          : worst,
-      null,
-    );
     return {
       provider,
       start,
       end,
       series,
-      limiting,
+      limiting: limitingPoolLimit(current),
       current,
       weighting: data?.weighting ?? null,
       isPending: enabled && data === undefined && !isError,

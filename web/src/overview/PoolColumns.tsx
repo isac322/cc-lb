@@ -3,6 +3,7 @@ import { ArrowRight } from 'lucide-react';
 import { type ReactNode, useMemo } from 'react';
 import { FaultIcon } from '../components/kit/FaultIcon';
 import { linePath } from '../components/kit/historyGeometry';
+import { LimitNameText } from '../components/kit/LimitNameText';
 import { TONE_TEXT } from '../components/kit/StatusSentence';
 import { useElementWidth } from '../components/kit/useElementWidth';
 import { ProviderLogo } from '../components/ui/ProviderLogo';
@@ -19,6 +20,7 @@ import {
   compareByClosestLimit,
   compareByFault,
   needsAction,
+  soonerWords,
   type UpstreamState,
 } from '../lib/upstreamState';
 import { billingDoubt, scopeBilling } from './BillingNotice';
@@ -72,9 +74,16 @@ function PoolTrend({ pool, range }: { pool: PoolHistory; range: TimePreset }) {
         </svg>
       </div>
       <p className="mt-1.5 text-caption text-text-faint">
-        {path === '' && points === undefined
-          ? `No readings in the ${RANGE_WORDS[range]}`
-          : `${limiting?.name}, 0 to 100%, ${RANGE_WORDS[range]}`}
+        {path === '' && points === undefined ? (
+          `No readings in the ${RANGE_WORDS[range]}`
+        ) : limiting ? (
+          <>
+            <LimitNameText name={limiting.name} />
+            {`, 0 to 100%, ${RANGE_WORDS[range]}`}
+          </>
+        ) : (
+          'No reading'
+        )}
       </p>
     </div>
   );
@@ -95,6 +104,7 @@ function ClosestUpstream({ states }: { states: readonly UpstreamState[] }) {
     .sort(compareByClosestLimit)[0];
   if (!state?.closest) return <span className="text-text-muted">None</span>;
   const { name, usedPct, verdict } = state.closest;
+  const sooner = soonerWords(state);
   return (
     <>
       <Link
@@ -105,11 +115,15 @@ function ClosestUpstream({ states }: { states: readonly UpstreamState[] }) {
         {state.upstream.name}
       </Link>
       <span className="block text-body-sm text-text-muted">
-        {`${name.full}${usedPct === null ? '' : `, ${percent(usedPct)} used`}`}
+        <LimitNameText name={name} />
+        {usedPct === null ? null : `, ${percent(usedPct)} used`}
       </span>
       <span className={cx('block text-body-sm', TONE_TEXT[verdict.tone])}>
         {verdict.title}
       </span>
+      {sooner ? (
+        <span className="block text-caption text-text-faint">{sooner}</span>
+      ) : null}
     </>
   );
 }

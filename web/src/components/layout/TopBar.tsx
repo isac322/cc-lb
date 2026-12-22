@@ -9,14 +9,14 @@ import {
 } from '@ui-sdk/react/menu';
 import { ChevronDown, Search } from 'lucide-react';
 import type { Ref } from 'react';
-import { useDesignNavigation } from '../../designs/registry';
+import { useCanOpen, useDesignNavigation } from '../../designs/registry';
 import type { NavGroup, NavItem } from '../../designs/types';
 import { cx } from '../ui/primitives';
 import { AccountMenu } from './AccountMenu';
 import { BrandMark } from './BrandMark';
 import { CONNECTION_COPY, useConnection } from './connection';
 import { HelpMenu } from './HelpMenu';
-import { NeedsActionBadge } from './NeedsActionBadge';
+import { NavMark } from './NavMark';
 import { PAGE_TITLE_ID } from './pageTitle';
 import { SettingsBadge } from './SettingsBadge';
 import { modShortcut } from './shortcuts';
@@ -151,7 +151,15 @@ const BAR_ITEM = cx(
   FOCUS,
 );
 
-function BarLink({ item, isCurrent }: { item: NavItem; isCurrent: boolean }) {
+function BarLink({
+  item,
+  isCurrent,
+  locked,
+}: {
+  item: NavItem;
+  isCurrent: boolean;
+  locked: boolean;
+}) {
   return (
     <Link
       to={item.path}
@@ -163,7 +171,7 @@ function BarLink({ item, isCurrent }: { item: NavItem; isCurrent: boolean }) {
       )}
     >
       {item.label}
-      {item.path === '/upstreams' ? <NeedsActionBadge /> : null}
+      <NavMark item={item} locked={locked} />
     </Link>
   );
 }
@@ -175,6 +183,7 @@ function BarMenu({
   group: NavGroup;
   current: NavItem | undefined;
 }) {
+  const canOpen = useCanOpen();
   const here = current !== undefined && group.items.includes(current);
   return (
     <Menu>
@@ -219,9 +228,9 @@ function BarMenu({
               <item.Icon className="size-4" strokeWidth={1.75} />
             </MenuItemIcon>
             <span className="min-w-0 flex-1">
-              <span className="flex items-baseline gap-3">
+              <span className="flex items-center gap-3">
                 <span className="font-medium">{item.label}</span>
-                {item.path === '/settings' ? <SettingsBadge /> : null}
+                <NavMark item={item} locked={!canOpen(item)} />
               </span>
               <span className="block text-body-sm text-text-faint">
                 {item.description}
@@ -243,6 +252,7 @@ export function NavBar({
   ref: Ref<HTMLDivElement>;
 }) {
   const { groups, current } = useDesignNavigation();
+  const canOpen = useCanOpen();
   return (
     <div
       ref={ref}
@@ -261,7 +271,11 @@ export function NavBar({
               group.label === null ? (
                 group.items.map((item) => (
                   <li key={item.path}>
-                    <BarLink item={item} isCurrent={item === current} />
+                    <BarLink
+                      item={item}
+                      isCurrent={item === current}
+                      locked={!canOpen(item)}
+                    />
                   </li>
                 ))
               ) : (

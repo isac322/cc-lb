@@ -155,6 +155,8 @@ export default function OverviewPage({
     scope === undefined || state.provider === scope;
   const states = [...byId.values()].filter(inScope);
   const billingHere = scopeBilling(billing, scope, byId);
+  // A count that grows as billing answers arrive would be wrong twice.
+  const counting = billingHere.pending.length > 0;
   const { pools } = usePoolHistory(range, scope ? [scope] : undefined);
   const { credits, unknownPlans, planWeighted } = usePoolExtras(
     range,
@@ -220,15 +222,12 @@ export default function OverviewPage({
           <BillingNotice billing={billingHere} />
           {columns ? null : (
             <>
-              <OpeningLine states={states} />
+              <OpeningLine states={states} counting={counting} />
               <NeedsActionTray
                 id={NEEDS_ACTION_ID}
                 states={broken.filter(inScope)}
-                note={
-                  billingHere.pending.length > 0
-                    ? billingDoubt(billingHere)
-                    : undefined
-                }
+                counting={counting}
+                note={counting ? billingDoubt(billingHere) : undefined}
               />
             </>
           )}

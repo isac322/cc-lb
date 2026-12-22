@@ -40,7 +40,14 @@ function urgency(states: readonly UpstreamState[]): string {
  * What waits further down a phone page, in one line: the action list alone can
  * fill the first screen and hide a limit that runs out in minutes.
  */
-export function OpeningLine({ states }: { states: readonly UpstreamState[] }) {
+export function OpeningLine({
+  states,
+  counting,
+}: {
+  states: readonly UpstreamState[];
+  /** Billing answers are still due, so the action count is not final. */
+  counting: boolean;
+}) {
   const broken = states.filter(needsAction).length;
   const near = states.filter(isNearLimit);
   if (broken === 0 && near.length === 0) return null;
@@ -55,7 +62,9 @@ export function OpeningLine({ states }: { states: readonly UpstreamState[] }) {
             jump(NEEDS_ACTION_ID);
           }}
         >
-          {`${broken} ${broken === 1 ? 'needs' : 'need'} action`}
+          {counting
+            ? 'Some need action'
+            : `${broken} ${broken === 1 ? 'needs' : 'need'} action`}
         </a>
       ) : null}
       {broken > 0 && near.length > 0 ? ', ' : null}

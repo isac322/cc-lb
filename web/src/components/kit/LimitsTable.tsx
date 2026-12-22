@@ -1,6 +1,7 @@
 import { Link, useNavigate } from '@tanstack/react-router';
 import { ChevronDown } from 'lucide-react';
 import { type ReactNode, useMemo, useState } from 'react';
+import type { LimitName } from '../../lib/limitNames';
 import {
   VERDICT_COLUMN_LABEL,
   VERDICT_HELP,
@@ -17,12 +18,14 @@ import {
   isNearLimit,
   type LimitView,
   NEAR_LIMIT_LABEL,
+  soonerWords,
   type UpstreamState,
 } from '../../lib/upstreamState';
 import { HelpIcon } from '../ui/HelpIcon';
 import { Lane, LaneKey } from '../ui/Lane';
 import { ProviderLogo } from '../ui/ProviderLogo';
 import { Button, cx, Section, SegmentedControl } from '../ui/primitives';
+import { LimitNameText } from './LimitNameText';
 import { TONE_TEXT } from './StatusSentence';
 import { useElementWidth } from './useElementWidth';
 import { useRowNavigation } from './useRowNavigation';
@@ -102,7 +105,14 @@ function UsedFigure({ limit }: { limit: LimitView }) {
   );
 }
 
-function VerdictText({ limit }: { limit: LimitView }) {
+function VerdictText({
+  limit,
+  sooner = null,
+}: {
+  limit: LimitView;
+  /** Another limit that fills before this one, in words. */
+  sooner?: string | null;
+}) {
   const { verdict } = limit;
   return (
     <>
@@ -115,6 +125,9 @@ function VerdictText({ limit }: { limit: LimitView }) {
         <span className="block text-caption text-text-faint">
           {verdict.caption}
         </span>
+      ) : null}
+      {sooner ? (
+        <span className="block text-caption text-text-faint">{sooner}</span>
       ) : null}
     </>
   );
@@ -178,8 +191,12 @@ function LimitCells({
   lead?: UpstreamState;
   trailing?: ReactNode;
 }) {
-  const limitName = limit?.name.full ?? 'No subscription limit';
-  const shortName = limit?.name.short ?? limitName;
+  const limitName = limit ? (
+    <LimitNameText name={limit.name} />
+  ) : (
+    'No subscription limit'
+  );
+  const sooner = lead ? soonerWords(lead) : null;
   if (layout === 'phone') {
     return (
       <>
@@ -206,7 +223,8 @@ function LimitCells({
           className="col-span-full flex flex-wrap items-baseline justify-between gap-x-4 gap-y-0.5 text-body-sm text-text-muted"
         >
           <span>
-            {lead ? `${limitName}${limit ? ', ' : ''}` : null}
+            {lead ? limitName : null}
+            {lead && limit ? ', ' : null}
             {limit ? (
               <span
                 className={cx('font-medium', TONE_TEXT[limit.verdict.tone])}
@@ -230,6 +248,11 @@ function LimitCells({
               {limit.verdict.caption}
             </span>
           ) : null}
+          {sooner ? (
+            <span className="basis-full text-caption text-text-faint">
+              {sooner}
+            </span>
+          ) : null}
         </div>
       </>
     );
@@ -240,30 +263,20 @@ function LimitCells({
         {lead ? (
           <UpstreamName state={lead}>
             {layout === 'medium' ? (
-              <span
-                className="block text-caption text-text-faint"
-                title={limitName}
-              >
-                {shortName}
+              <span className="block text-caption text-text-faint">
+                {limitName}
               </span>
             ) : null}
           </UpstreamName>
         ) : layout === 'medium' ? (
-          <span
-            className="block pl-6.5 text-body text-text-muted"
-            title={limitName}
-          >
-            {shortName}
+          <span className="block pl-6.5 text-body text-text-muted">
+            {limitName}
           </span>
         ) : null}
       </div>
       {layout === 'wide' ? (
-        <div
-          role="gridcell"
-          className="min-w-0 text-body text-text-muted"
-          title={limitName}
-        >
-          {shortName}
+        <div role="gridcell" className="min-w-0 text-body text-text-muted">
+          {limitName}
         </div>
       ) : null}
       <div role="gridcell" className="min-w-0">
@@ -273,7 +286,7 @@ function LimitCells({
         {limit ? <UsedFigure limit={limit} /> : null}
       </div>
       <div role="gridcell" className="min-w-0">
-        {limit ? <VerdictText limit={limit} /> : null}
+        {limit ? <VerdictText limit={limit} sooner={sooner} /> : null}
       </div>
       <div
         role="gridcell"
@@ -314,7 +327,7 @@ export function LimitRow({
   extras?: LimitExtras;
   layout?: Layout;
   /** Limit names in column order for `columns="all"`; null stacks them. */
-  limitColumns?: readonly string[] | null;
+  limitColumns?: readonly LimitName[] | null;
 }) {
   const now = nowSecs();
   const { upstream, limits, closest } = state;
@@ -446,7 +459,7 @@ function AllLimitsRow({
   now,
 }: {
   state: UpstreamState;
-  limitColumns: readonly string[] | null;
+  limitColumns: readonly LimitName[] | null;
   extras?: LimitExtras;
   now: number;
 }) {
@@ -517,9 +530,9 @@ function AllLimitsRow({
         {name}
       </div>
       {limitColumns.map((column) => {
-        const limit = limits.find((entry) => entry.name.full === column);
+        const limit = limits.find((entry) => entry.name.full === column.full);
         return (
-          <div key={column} role="gridcell" className="min-w-0">
+          <div key={column.full} role="gridcell" className="min-w-0">
             {limit ? (
               <>
                 <div className="flex h-5 items-center gap-2.5">
@@ -576,20 +589,20 @@ function LimitFacts({ limit, now }: { limit: LimitView; now: number }) {
 const lowerFirst = (text: string) =>
   text.charAt(0).toLowerCase() + text.slice(1);
 
-function allLimitsTemplate(columns: readonly string[], extras: boolean) {
+function allLimitsTemplate(columns: readonly LimitName[], extras: boolean) {
   return `minmax(${NAME_COLUMN - 40}px, 1.1fr) repeat(${columns.length}, minmax(0, 1fr))${extras ? ' minmax(0, .8fr)' : ''}`;
 }
 
 /** Limit names of a provider's upstreams in the order the API lists them. */
-function limitColumnsOf(states: readonly UpstreamState[]): string[] {
-  const names = new Set<string>();
+function limitColumnsOf(states: readonly UpstreamState[]): LimitName[] {
+  const names = new Map<string, LimitName>();
   // The upstream with most limits sets the order.
   for (const state of [...states].sort(
     (a, b) => b.limits.length - a.limits.length,
   )) {
-    for (const limit of state.limits) names.add(limit.name.full);
+    for (const limit of state.limits) names.set(limit.name.full, limit.name);
   }
-  return [...names];
+  return [...names.values()];
 }
 
 function AllLimitsGrid({
@@ -635,8 +648,12 @@ function AllLimitsGrid({
           >
             <span role="columnheader">Upstream</span>
             {columns.map((column) => (
-              <span key={column} role="columnheader">
-                {column}
+              <span
+                key={column.full}
+                role="columnheader"
+                className="@container min-w-0"
+              >
+                <LimitNameText name={column} fit="column" />
               </span>
             ))}
             {extras ? (
@@ -868,7 +885,7 @@ export function LimitsTable({
     >
       <div ref={frameRef} className="flex min-w-0 flex-col">
         {states.length > 0 && width > 0 && width < 640 ? (
-          <LaneKey className="mb-1" />
+          <LaneKey className="mb-1 flex-wrap" />
         ) : null}
         {states.length === 0 ? (
           <p className="py-3 text-body text-text-muted">

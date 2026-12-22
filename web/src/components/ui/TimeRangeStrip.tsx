@@ -399,11 +399,27 @@ export function TimeRangeStrip({
     a: Number.NEGATIVE_INFINITY,
     b: Number.POSITIVE_INFINITY,
   });
+  // Names both days unless they are the same, and "now" for a long view that
+  // runs up to it.
+  const spanLabel = ({ a, b }: TimeSpan): string => {
+    const [from, to] = [a, b].map((ms) => ({
+      day: n.dayLabel(ms / 1000, nowSecs),
+      clock: n.clockTime(ms / 1000),
+    }));
+    if (from.day === to.day) {
+      return from.day === 'Today'
+        ? `${from.clock} to ${to.clock}`
+        : `${from.day}, ${from.clock} to ${to.clock}`;
+    }
+    return `${from.day}, ${from.clock} to ${
+      b >= nowSecs * 1000 - bucketMs ? 'now' : `${to.day}, ${to.clock}`
+    }`;
+  };
   const caption = draft
-    ? `${moment(draft.a)} to ${moment(draft.b)}, about ${counts(sumBuckets(buckets, bucketMs, draft), n)}`
+    ? `${spanLabel(draft)}, about ${counts(sumBuckets(buckets, bucketMs, draft), n)}`
     : cursorBucket
       ? `${moment(cursorBucket.startMs)}, ${counts(cursorBucket, n)}`
-      : `${moment(view.a)} to ${moment(view.b)}, ${bucketName(bucketMs)}${max > 0 ? `, highest ${n.exact(max)}` : ''}`;
+      : `${spanLabel(view)}, ${bucketName(bucketMs)}${max > 0 ? `, highest ${n.exact(max)}` : ''}`;
 
   const tickMs =
     TICK_LADDER_MS.find((ms) => (ms / span) * width >= 88) ??

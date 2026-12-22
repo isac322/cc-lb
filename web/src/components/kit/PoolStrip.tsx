@@ -12,6 +12,7 @@ import {
   HistoryStripsSkeleton,
 } from './HistoryStrips';
 import { linePath } from './historyGeometry';
+import { LimitNameText } from './LimitNameText';
 import { useElementWidth } from './useElementWidth';
 
 const TREND_HEIGHT = 34;
@@ -86,15 +87,17 @@ function PoolSummary({ pool }: { pool: PoolHistory }) {
       </div>
       <PoolTrend pool={pool} />
       <p className="mt-1.5 text-caption text-text-faint">
-        {pool.isPending
-          ? 'Loading'
-          : pool.isError
-            ? 'Usage could not be loaded'
-            : limiting
-              ? used === null
-                ? `${limiting.name}, no reading`
-                : limiting.name
-              : 'No subscription limit'}
+        {pool.isPending ? (
+          'Loading'
+        ) : pool.isError ? (
+          'Usage could not be loaded'
+        ) : limiting ? (
+          <LimitNameText name={limiting.name} />
+        ) : pool.current.length > 0 ? (
+          'No reading'
+        ) : (
+          'No subscription limit'
+        )}
       </p>
     </>
   );

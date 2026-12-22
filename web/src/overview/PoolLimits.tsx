@@ -1,4 +1,5 @@
 import { Children, type ReactNode } from 'react';
+import { LimitNameText } from '../components/kit/LimitNameText';
 import { Lane } from '../components/ui/Lane';
 import { cx } from '../components/ui/primitives';
 import type { PoolHistory, PoolLimit } from '../lib/hooks/useLimitHistory';
@@ -48,9 +49,11 @@ function PoolLimitCell({
       ? 'No pool reset reported'
       : `First reset in ${duration(Math.max(0, limit.nextResetAt - Date.now() / 1000))}`;
   return (
-    <li className="min-w-0" data-window={limit.window}>
+    <li className="@container min-w-0" data-window={limit.window}>
       <div className="flex items-baseline justify-between gap-3">
-        <span className="min-w-0 text-body text-text-muted">{limit.name}</span>
+        <span className="min-w-0 text-body text-text-muted">
+          <LimitNameText name={limit.name} fit="cell" />
+        </span>
         <span
           className={cx(
             'text-body font-medium tabular-nums',
@@ -67,7 +70,7 @@ function PoolLimitCell({
       {limit.usedPct == null ? null : (
         <Lane
           className="mt-1.5"
-          label={`Pool, ${limit.name}`}
+          label={`Pool, ${limit.name.full}`}
           usedPct={limit.usedPct}
           pacePct={limit.pacePct}
           tone={warn ? 'warn' : 'neutral'}

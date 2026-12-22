@@ -92,14 +92,18 @@ const READS: readonly Read[] = [
   {
     key: ['subscription-quota', 'series'],
     what: 'limit history',
-    inline: UPSTREAM_USAGE,
+    inline: [OVERVIEW, UPSTREAM_USAGE],
   },
   {
     key: ['subscription-quota', 'pool-history'],
     what: 'pool history',
     inline: OVERVIEW,
   },
-  { key: ['subscription-quota', 'credit-history'], what: 'credit history' },
+  {
+    key: ['subscription-quota', 'credit-history'],
+    what: 'credit history',
+    inline: OVERVIEW,
+  },
   { key: ['limit-resets'], what: 'limit resets', optional: true },
   { key: ['cache-keepalive'], what: 'keepalive results', inline: 'everywhere' },
   { key: ['warmup'], what: 'warm-up results', inline: 'everywhere' },

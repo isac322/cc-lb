@@ -330,6 +330,7 @@ export function UnmatchedDetail({
       ) : (
         <IdentityTable
           identities={data.unmatched}
+          nowUnixSecs={data.nowUnixSecs}
           principalNames={data.principalNames}
           extra={{ label: 'Address', render: ({ authority }) => authority }}
           canUnlink={canUnlink}

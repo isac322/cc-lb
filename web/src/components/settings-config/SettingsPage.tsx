@@ -20,7 +20,7 @@ import { usePreviewVariant } from '../../lib/previewVariants';
 import { useConfigEditor, useConfigHistory } from '../../lib/queries';
 import { useElementWidth } from '../kit/useElementWidth';
 import { PermissionState } from '../ui/PermissionState';
-import { Button, cx, Notice } from '../ui/primitives';
+import { Button, cx, Notice, SECTION_LINK_CLASS } from '../ui/primitives';
 import { RelativeTime } from '../ui/RelativeTime';
 import {
   ConfigPlace,
@@ -40,7 +40,6 @@ import {
 import { HistoryBackup } from './HistoryBackup';
 import { IssueList, type ListedIssue } from './IssueList';
 import { updateSettingsMarker, useRestartPending } from './marker';
-import { PlaceHeading } from './PlaceHeading';
 import { ProviderCredentials } from './ProviderCredentials';
 import { ReviewDialog } from './ReviewDialog';
 import { SaveBar } from './SaveBar';
@@ -124,7 +123,8 @@ export function SettingsPage({
   hash: string;
   onNavigate: (next: SettingsSearchParams) => void;
 }) {
-  const canEdit = useOrdinaryPermission()('config:update');
+  const can = useOrdinaryPermission();
+  const canEdit = can('config:update');
   const form = usePreviewVariant('settings') === 'form';
   const { effective: locale } = useLocale();
   const editor = useConfigEditor();
@@ -139,6 +139,15 @@ export function SettingsPage({
   useEffect(() => {
     if (data) adoptServerVersion(data);
   }, [data, missing]);
+
+  // Without the server settings most of the page is gone, and so is its section
+  // list; the few places left are links under the reason.
+  const denied = !can('config:read') || isPermissionDenied(editor.error);
+  const stillOpen = OTHER_PLACES.filter(({ id }) => {
+    if (id === 'credentials')
+      return can('upstreams:read') || can('openai_org_credential:read');
+    return id === 'display' || can('resources:export');
+  });
 
   // ── Place ──
   const requested: PlaceId | null = isPlace(search.category)
@@ -390,9 +399,11 @@ export function SettingsPage({
   useEffect(() => {
     if (shownPlace.current === requested) return;
     shownPlace.current = requested;
-    if (search.field || !requested) return;
-    if (!besideList) document.getElementById('settings-place-title')?.focus();
-  }, [besideList, requested, search.field]);
+    if (search.field || (besideList && !denied)) return;
+    document
+      .getElementById(requested ? 'settings-place-title' : 'page-title')
+      ?.focus();
+  }, [besideList, denied, requested, search.field]);
   useEffect(() => {
     if (hash !== 'workload-identities' || place !== 'credentials') return;
     document
@@ -407,7 +418,6 @@ export function SettingsPage({
   const behind = Boolean(
     data && draft && save.stage === null && isBehind(draft, data),
   );
-  const denied = isPermissionDenied(editor.error);
   const errorPlaces = shownErrors
     .filter((issue) => issue.path)
     .map((issue) => classifyConfigLeaf(issue.path).categoryId);
@@ -554,11 +564,23 @@ export function SettingsPage({
     if (denied)
       return (
         <>
-          <PlaceHeading
-            title={placeLabel}
-            description="Read at startup. Changes apply after cc-lb restarts."
-          />
-          <PermissionState headingLevel={3} />
+          <PermissionState />
+          <nav aria-label="Settings you can open">
+            <p className="text-body text-text-muted">You can still open:</p>
+            <ul className="mt-1 flex flex-col items-start gap-x-5 sm:flex-row">
+              {stillOpen.map(({ id, label }) => (
+                <li key={id}>
+                  <Link
+                    to="/settings"
+                    search={{ category: id }}
+                    className={cx(SECTION_LINK_CLASS, 'min-h-6')}
+                  >
+                    {label}
+                  </Link>
+                </li>
+              ))}
+            </ul>
+          </nav>
         </>
       );
     if (!data && editor.isError)
@@ -595,42 +617,59 @@ export function SettingsPage({
   const writable = data?.file.mode !== 'read_only';
   return (
     <div ref={frameRef} className="@container" data-testid="settings">
-      <div className="grid grid-cols-1 gap-x-8 @2xl:grid-cols-[11.875rem_minmax(0,47.5rem)] @4xl:gap-x-11">
-        <SettingsNav
-          current={requested ?? (besideList ? place : null)}
-          chosen={requested !== null}
-          changes={changes}
-          errorPlaces={errorPlaces}
-          search={
-            <SettingsSearch
-              initialText={search.q ?? ''}
-              search={searchFor}
-              onActivate={(result, query) => {
-                if (result.path) setTarget(result.path);
-                onNavigate({
-                  category: result.place,
-                  field: result.path,
-                  q: query || undefined,
-                });
-              }}
-            />
-          }
-        />
+      <div
+        className={cx(
+          'grid grid-cols-1',
+          denied
+            ? 'max-w-[47.5rem]'
+            : 'gap-x-8 @2xl:grid-cols-[11.875rem_minmax(0,47.5rem)] @4xl:gap-x-11',
+        )}
+      >
+        {denied ? null : (
+          <SettingsNav
+            current={requested ?? (besideList ? place : null)}
+            chosen={requested !== null}
+            changes={changes}
+            errorPlaces={errorPlaces}
+            search={
+              <SettingsSearch
+                initialText={search.q ?? ''}
+                search={searchFor}
+                onActivate={(result, query) => {
+                  if (result.path) setTarget(result.path);
+                  onNavigate({
+                    category: result.place,
+                    field: result.path,
+                    q: query || undefined,
+                  });
+                }}
+              />
+            }
+          />
+        )}
         <div
-          className={cx('min-w-0 @2xl:block', requested === null && 'hidden')}
+          className={cx(
+            'min-w-0 @2xl:block',
+            requested === null && !denied && 'hidden',
+          )}
         >
-          <Link
-            to="/settings"
-            search={{}}
-            className="-ml-1 mb-2 inline-flex min-h-11 items-center gap-1.5 rounded-sm px-1 text-body text-text-muted hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 @2xl:hidden"
-          >
-            <ArrowLeft
-              aria-hidden="true"
-              strokeWidth={1.75}
-              className="size-4"
-            />
-            All settings
-          </Link>
+          {denied && (requested === null || isConfigPlace(place)) ? null : (
+            <Link
+              to="/settings"
+              search={{}}
+              className={cx(
+                '-ml-1 mb-2 inline-flex min-h-11 items-center gap-1.5 rounded-sm px-1 text-body text-text-muted hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2',
+                !denied && '@2xl:hidden',
+              )}
+            >
+              <ArrowLeft
+                aria-hidden="true"
+                strokeWidth={1.75}
+                className="size-4"
+              />
+              All settings
+            </Link>
+          )}
           {notices}
           {content()}
         </div>

@@ -507,6 +507,8 @@ export function PrincipalUsage({
   const [frameRef, frameWidth, scale] = useElementWidth<HTMLDivElement>();
   const width = frameWidth / scale;
   const wide = width === 0 || width >= 640;
+  // Enlarged text on a small phone: one column, figures under the name.
+  const tight = width > 0 && width < 150;
   const legendInHeader = width === 0 || width >= 900;
   const split = providers.length > 1 && metric !== 'hit';
 
@@ -798,9 +800,11 @@ export function PrincipalUsage({
           <Table className={wide ? 'table-fixed' : undefined}>
             <TableHead sticky={false}>
               <tr>
-                <TableHeadCell className={wide ? 'w-[26%]' : undefined}>
-                  Principal
-                </TableHeadCell>
+                {tight ? null : (
+                  <TableHeadCell className={wide ? 'w-[26%]' : undefined}>
+                    Principal
+                  </TableHeadCell>
+                )}
                 {wide ? (
                   <TableHeadCell>
                     {split && legendInHeader ? (
@@ -848,6 +852,16 @@ export function PrincipalUsage({
                       providers={providers}
                     />
                   );
+                  const figure = (
+                    <>
+                      <Figure figures={row.figures} metric={metric} />
+                      {!wide && share(row) !== null ? (
+                        <span className="block text-caption font-normal text-text-faint">
+                          {numbers.share(share(row))}
+                        </span>
+                      ) : null}
+                    </>
+                  );
                   return (
                     <Fragment key={row.usage.id}>
                       <TableRow
@@ -863,16 +877,16 @@ export function PrincipalUsage({
                             {wide ? row.usage.name : breakable(row.usage.name)}
                           </Link>
                           {wide ? null : <div className="mt-2">{bar}</div>}
-                        </TableCell>
-                        {wide ? <TableCell>{bar}</TableCell> : null}
-                        <TableCell numeric className="font-medium">
-                          <Figure figures={row.figures} metric={metric} />
-                          {!wide && share(row) !== null ? (
-                            <span className="block text-caption font-normal text-text-faint">
-                              {numbers.share(share(row))}
-                            </span>
+                          {tight ? (
+                            <div className="mt-1 tabular-nums">{figure}</div>
                           ) : null}
                         </TableCell>
+                        {wide ? <TableCell>{bar}</TableCell> : null}
+                        {tight ? null : (
+                          <TableCell numeric className="font-medium">
+                            {figure}
+                          </TableCell>
+                        )}
                         {wide && metric !== 'hit' ? (
                           <TableCell numeric className="text-text-muted">
                             {numbers.share(share(row))}
@@ -923,11 +937,20 @@ export function PrincipalUsage({
             {needle ? null : (
               <tfoot>
                 <tr className="h-12 font-medium">
-                  <TableCell>Total</TableCell>
-                  {wide ? <td /> : null}
-                  <TableCell numeric>
-                    <Figure figures={total} metric={metric} />
+                  <TableCell>
+                    Total
+                    {tight ? (
+                      <div>
+                        <Figure figures={total} metric={metric} />
+                      </div>
+                    ) : null}
                   </TableCell>
+                  {wide ? <td /> : null}
+                  {tight ? null : (
+                    <TableCell numeric>
+                      <Figure figures={total} metric={metric} />
+                    </TableCell>
+                  )}
                   {wide && metric !== 'hit' ? (
                     <TableCell numeric className="font-normal text-text-muted">
                       100%

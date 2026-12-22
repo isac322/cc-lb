@@ -3,10 +3,11 @@ import { Copy, Unlink, User } from 'lucide-react';
 import { useState } from 'react';
 import type { FederationExternalIdentity } from '../../../lib/api';
 import { middleTruncate } from '../../../lib/federationRuleSummary';
+import { formatAbsolute } from '../../../lib/locale';
+import { useNumbers } from '../../../lib/numbers';
 import { useCopyButton } from '../../../lib/useCopyButton';
 import { OverflowMenu } from '../../kit/OverflowMenu';
-import { Button, cx } from '../../ui/primitives';
-import { RelativeTime } from '../../ui/RelativeTime';
+import { Button, cx, Hint } from '../../ui/primitives';
 import {
   Table,
   TableCell,
@@ -14,8 +15,8 @@ import {
   TableHeadCell,
   TableRow,
 } from '../../ui/Table';
-
 import { Breakable } from './parts';
+import { signInAgo } from './ruleWords';
 
 const FIRST_ROWS = 25;
 
@@ -30,12 +31,15 @@ const CELL_CLASS = '@max-2xl:!p-0';
  */
 export function IdentityTable({
   identities,
+  nowUnixSecs,
   principalNames,
   extra,
   canUnlink,
   onUnlink,
 }: {
   identities: readonly FederationExternalIdentity[];
+  /** The page's clock, shared with the summary above the table. */
+  nowUnixSecs: number;
   principalNames: ReadonlyMap<string, string>;
   extra?: {
     label: string;
@@ -46,6 +50,7 @@ export function IdentityTable({
 }) {
   const [all, setAll] = useState(false);
   const { copy } = useCopyButton();
+  const { context } = useNumbers();
   const rows = all ? identities : identities.slice(0, FIRST_ROWS);
   // With one more column, email and subject share theirs so neither breaks.
   const anyEmail = identities.some(({ email_snapshot }) => email_snapshot);
@@ -130,10 +135,17 @@ export function IdentityTable({
                   numeric
                   className={`${CELL_CLASS} text-text-muted @max-2xl:col-start-2 @max-2xl:row-start-1 @max-2xl:text-body-sm`}
                 >
-                  <RelativeTime
-                    ts={identity.last_seen_unix_secs * 1000}
-                    compact
-                  />
+                  <Hint
+                    label={formatAbsolute(
+                      new Date(identity.last_seen_unix_secs * 1000),
+                      context.locale,
+                      context.timeZone,
+                    )}
+                  >
+                    <span className="cursor-help">
+                      {signInAgo(identity.last_seen_unix_secs, nowUnixSecs)}
+                    </span>
+                  </Hint>
                 </TableCell>
                 <TableCell
                   className={`${CELL_CLASS} w-11 text-right @max-2xl:col-start-3 @max-2xl:row-span-4 @max-2xl:row-start-1 @max-2xl:self-start`}

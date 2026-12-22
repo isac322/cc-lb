@@ -9,12 +9,12 @@ import {
 } from '@ui-sdk/react/dialog';
 import { ChevronRight, HelpCircle, MoreHorizontal, X } from 'lucide-react';
 import { type Ref, useState } from 'react';
-import { useDesignNavigation } from '../../designs/registry';
+import { useCanOpen, useDesignNavigation } from '../../designs/registry';
 import { PreviewControls } from '../../lib/previewControls';
 import { cx } from '../ui/primitives';
 import { useConnection } from './connection';
 import { HelpContent } from './HelpMenu';
-import { NeedsActionBadge } from './NeedsActionBadge';
+import { NavMark } from './NavMark';
 import { StarOnGitHub, VersionLine } from './ProjectLinks';
 import { PAGE_TITLE_SELECTOR } from './pageTitle';
 import { SettingsBadge } from './SettingsBadge';
@@ -34,6 +34,7 @@ const SHEET_ROW =
  */
 export function PhoneBar({ ref }: { ref: Ref<HTMLElement> }) {
   const { groups, current } = useDesignNavigation();
+  const canOpen = useCanOpen();
   const { version } = useConnection();
   const [open, setOpen] = useState(false);
   const [leaving, setLeaving] = useState(false);
@@ -63,7 +64,7 @@ export function PhoneBar({ ref }: { ref: Ref<HTMLElement> }) {
                   aria-hidden="true"
                 />
                 <span>{label}</span>
-                {path === '/upstreams' ? <NeedsActionBadge compact /> : null}
+                <NavMark item={item} locked={!canOpen(item)} corner />
               </Link>
             );
           }),
@@ -130,7 +131,7 @@ export function PhoneBar({ ref }: { ref: Ref<HTMLElement> }) {
                           aria-hidden="true"
                         />
                         {item.label}
-                        {item.path === '/settings' ? <SettingsBadge /> : null}
+                        <NavMark item={item} locked={!canOpen(item)} />
                       </Link>
                     </li>
                   ))}

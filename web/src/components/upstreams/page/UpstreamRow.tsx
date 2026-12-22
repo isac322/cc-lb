@@ -1,3 +1,5 @@
+import type { LimitName } from '../../../lib/limitNames';
+import { soonerLimit } from '../../../lib/limitVerdict';
 import { percent } from '../../../lib/numbers';
 import { isOAuthUpstreamKind } from '../../../lib/providers';
 import type { LimitView, UpstreamState } from '../../../lib/upstreamState';
@@ -18,6 +20,19 @@ export function FaultText({ state }: { state: UpstreamState }) {
         .map(({ cause, effect }) => (effect ? `${cause}. ${effect}` : cause))
         .join('. ')}
     </span>
+  );
+}
+
+/** The short name on screen, the full one in the tooltip and read aloud. */
+function ShortLimitName({ name }: { name: LimitName }) {
+  if (name.short === name.full) return name.full;
+  return (
+    <>
+      <span aria-hidden="true" title={name.full}>
+        {name.short}
+      </span>
+      <span className="sr-only">{name.full}</span>
+    </>
   );
 }
 
@@ -78,6 +93,8 @@ export function upstreamRow(
   }
   if (!limit) return { ...base, caption: 'Subscription, no limit reading' };
   const { verdict } = limit;
+  const sooner =
+    limit === state.closest ? soonerLimit(state.limits, limit) : null;
   return {
     ...base,
     trailing:
@@ -89,12 +106,22 @@ export function upstreamRow(
       ),
     caption: (
       <>
-        {limit.name.full},{' '}
+        <ShortLimitName name={limit.name} />,{' '}
         <span
-          className={cx(verdict.tone !== 'neutral' && TONE_TEXT[verdict.tone])}
+          className={cx(
+            // Moves to the next line whole.
+            'inline-block',
+            verdict.tone !== 'neutral' && TONE_TEXT[verdict.tone],
+          )}
         >
           {lowerFirst(verdict.title)}
         </span>
+        {sooner ? (
+          <span className="block">
+            <ShortLimitName name={sooner.name} />{' '}
+            <span className="inline-block">{sooner.verdict.fullWords}</span>
+          </span>
+        ) : null}
       </>
     ),
   };

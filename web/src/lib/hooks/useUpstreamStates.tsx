@@ -53,6 +53,8 @@ export interface UpstreamStates {
   limitsPending: boolean;
   limitsError: boolean;
   limitsDenied: boolean;
+  /** Without recent readings a forecast knows only the average pace. */
+  recentError: boolean;
   billing: BillingChecks;
 }
 
@@ -241,6 +243,10 @@ export function UpstreamStatesProvider({ children }: { children: ReactNode }) {
     return byKey;
   }, [recentShort.data, recentWeekly.data]);
 
+  const recentError =
+    (recentShort.isError && !isPermissionDenied(recentShort.error)) ||
+    (recentWeekly.isError && !isPermissionDenied(recentWeekly.error));
+
   const value = useMemo<UpstreamStates>(() => {
     const readings = latest.data;
     // Compare readings with the server's clock, advanced by our own.
@@ -301,6 +307,7 @@ export function UpstreamStatesProvider({ children }: { children: ReactNode }) {
       limitsPending: hasSubscription && latest.isPending,
       limitsError: latest.isError && !limitsDenied,
       limitsDenied,
+      recentError,
       billing,
     };
   }, [
@@ -316,6 +323,7 @@ export function UpstreamStatesProvider({ children }: { children: ReactNode }) {
     stops,
     billing,
     history,
+    recentError,
     canReconnect,
     canCheck,
     momentLabel,

@@ -21,7 +21,11 @@ import {
   useUsage,
 } from '../../../lib/queries';
 import type { UpstreamState } from '../../../lib/upstreamState';
-import { BillingNotice, scopeBilling } from '../../../overview/BillingNotice';
+import {
+  BillingNotice,
+  billingGap,
+  scopeBilling,
+} from '../../../overview/BillingNotice';
 import { UpstreamsListEmpty } from '../../onboarding/ListEmptyStates';
 import { focusDetailTitle } from '../../ui/DetailPane';
 import {
@@ -50,6 +54,7 @@ import {
   UPSTREAM_COMPARE,
   upstreamSearchText,
 } from './listModel';
+import { NoticeDetails } from './NoticeDetails';
 import {
   facetsOf,
   type UpstreamSearch,
@@ -60,6 +65,7 @@ import { upstreamRow } from './UpstreamRow';
 import { UpstreamsTable } from './UpstreamsTable';
 import { UpstreamToolbar } from './UpstreamToolbar';
 import { usage7dByUpstream } from './usage7d';
+import { useRetryUsage } from './useRetryUsage';
 
 const PURPOSE =
   'The provider accounts and API keys that requests are sent through.';
@@ -286,9 +292,11 @@ export function UpstreamsPage() {
 
   // Back from a detail that replaced the table: return to its row.
   const openedFromTable = useRef<string | null>(null);
-  const billingNotice = (
-    <BillingNotice billing={scopeBilling(billing, undefined, byId)} />
-  );
+  const retryUsage = useRetryUsage();
+  const billingChecks = {
+    ...scopeBilling(billing, undefined, byId),
+    retry: retryUsage,
+  };
   const showTable = comparing && !selected && !missing;
 
   const denied = isPermissionDenied(inventory.error);
@@ -356,7 +364,7 @@ export function UpstreamsPage() {
         >
           {unavailable}
           {staleNotice}
-          {ready ? billingNotice : null}
+          {ready ? <BillingNotice billing={billingChecks} /> : null}
           {loading ? (
             <div aria-hidden="true" className="flex flex-col gap-3">
               {Array.from({ length: 6 }, (_, index) => (
@@ -415,7 +423,19 @@ export function UpstreamsPage() {
       {staleNotice}
       {/* The pane is too narrow for an action beside the text. */}
       <div className="empty:hidden *:flex-col! *:items-start!">
-        {billingNotice}
+        {billingChecks.failed.length > 0 ? (
+          <Notice
+            tone="warning"
+            title={billingGap(billingChecks)}
+            action={<Button onClick={retryUsage}>Retry</Button>}
+          >
+            <NoticeDetails>
+              {`${billingChecks.failed.map(({ name }) => name).join(', ')} may have stopped serving.`}
+            </NoticeDetails>
+          </Notice>
+        ) : (
+          <BillingNotice billing={billingChecks} />
+        )}
       </div>
       <div className="flex flex-col gap-1 text-body-sm md:px-3">
         <p className="text-text-muted">{PURPOSE}</p>

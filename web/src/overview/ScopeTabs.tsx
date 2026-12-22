@@ -27,7 +27,7 @@ export function ScopeTabs({
     return (
       <Select
         aria-label="Provider scope"
-        className="min-w-0 flex-1 basis-40"
+        className="min-w-0 flex-1 basis-[min(10rem,100%)]"
         value={scope ?? 'all'}
         options={[
           { value: 'all', label: 'All providers' },

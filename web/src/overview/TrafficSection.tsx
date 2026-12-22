@@ -31,7 +31,11 @@ import {
   TableRow,
   TableScroll,
 } from '../components/ui/Table';
-import { isPermissionDenied, type SummaryTotals } from '../lib/api';
+import {
+  type EventsHistogramRange,
+  isPermissionDenied,
+  type SummaryTotals,
+} from '../lib/api';
 import { cacheHitRatio, sumTokens } from '../lib/format';
 import { logsLink } from '../lib/links';
 import type { LogStatusFilter } from '../lib/logRows';
@@ -47,6 +51,7 @@ import type { TimePreset } from '../lib/timePresets';
 import { ProviderBlocks } from './ProviderBlocks';
 import {
   COST_HELP,
+  histogramSpan,
   sumTraffic,
   type TrafficPoint,
   type TrafficTotals,
@@ -416,34 +421,13 @@ function TrafficTable({
   );
 }
 
-const HISTOGRAM_BUCKET_MS: Record<TimePreset, number> = {
-  '1h': 60_000,
-  '6h': 300_000,
-  '24h': 3_600_000,
-  '7d': 3_600_000,
-};
-
 function useStatusCount(
   statusClass: '4xx' | '5xx',
-  window: { start: number; end: number } | null,
-  range: TimePreset,
+  span: EventsHistogramRange | null,
   scope: ProviderFamily | undefined,
 ): number | null {
   const filters = useMemo(() => ({ status_class: statusClass }), [statusClass]);
   const providers = useMemo(() => (scope ? [scope] : undefined), [scope]);
-  const start = window?.start;
-  const end = window?.end;
-  const span = useMemo(
-    () =>
-      start === undefined || end === undefined
-        ? null
-        : {
-            sinceSecs: start,
-            untilSecs: end,
-            bucketMs: HISTOGRAM_BUCKET_MS[range],
-          },
-    [start, end, range],
-  );
   const { data } = useEventsHistogram(filters, span, {
     poll: false,
     ...(providers ? { providers } : {}),
@@ -497,15 +481,9 @@ export function TrafficSection({
   const start = points[0]?.at ?? 0;
   const end = points.at(-1)?.at ?? 1;
   const cursor = useCursor(points, start, end);
-  const window = useMemo(
-    () =>
-      data
-        ? { start: data.window_start_unix_secs, end: data.window_end_unix_secs }
-        : null,
-    [data],
-  );
-  const clientErrors = useStatusCount('4xx', window, range, scope);
-  const serverErrors = useStatusCount('5xx', window, range, scope);
+  const span = useMemo(() => histogramSpan(data, range), [data, range]);
+  const clientErrors = useStatusCount('4xx', span, scope);
+  const serverErrors = useStatusCount('5xx', span, scope);
 
   if (isPermissionDenied(summary.error)) {
     return (

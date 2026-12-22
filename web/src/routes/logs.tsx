@@ -355,6 +355,12 @@ function downloadJson(rows: readonly RequestEventWithPhase[]) {
   URL.revokeObjectURL(url);
 }
 
+/**
+ * With large text on a phone the controls take several lines. The range and
+ * Live then go below Filters, which leaves the small menu button beside it.
+ */
+const NARROW_LAST = '@max-[20rem]:order-1';
+
 function LogsPage() {
   const canTail = useOrdinaryPermission()('request_events:get');
   const filters = Route.useSearch();
@@ -765,104 +771,108 @@ function LogsPage() {
         outsideFilter={outsideFilter}
       >
         <div className="flex min-w-0 flex-col gap-3">
-          <FilterBar
-            fields={fields}
-            value={values}
-            onChange={setValues}
-            placeholder="Filter, or paste a request or session ID"
-            ariaLabel="Filter requests"
-            trailing={
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  aria-pressed={errorsOnly}
-                  onClick={() =>
-                    setValues([
-                      ...values.filter((entry) => entry.field !== 'status'),
-                      ...(errorsOnly
-                        ? []
-                        : [
-                            {
-                              field: 'status',
-                              value: 'errors',
-                              label: STATUS_LABELS.errors,
-                            },
-                          ]),
-                    ])
-                  }
-                  className={cx(
-                    buttonClassName('ghost'),
-                    'max-sm:hidden',
-                    errorsOnly && 'bg-raise-2 text-text',
-                  )}
-                >
-                  <TriangleAlert aria-hidden="true" strokeWidth={1.75} />
-                  Errors only
-                </button>
-                <RangeControl<LogsPreset>
-                  value={preset ?? { since: since || undefined, until }}
-                  onChange={(next) => setRange(next)}
-                  presets={RANGE_PRESETS}
-                  allowCustom
-                />
-                <LiveButton
-                  feed={feed}
-                  blockedReason={
-                    !canTail
-                      ? 'Your role can read past requests but not follow new ones.'
-                      : until != null
-                        ? 'The time range has a fixed end. Choose one that runs to now to follow new requests.'
-                        : null
-                  }
-                  onToggle={() => setWantsTail((wanted) => !wanted)}
-                />
-                <OverflowMenu
-                  label="More actions for logs"
-                  items={[
-                    {
-                      id: 'refresh',
-                      label: 'Refresh',
-                      icon: <RefreshCw />,
-                      onSelect: refresh,
-                    },
-                    {
-                      id: 'export',
-                      label: `Export ${loadedCount} loaded ${loadedCount === 1 ? 'row' : 'rows'}`,
-                      icon: <Download />,
-                      description: 'As JSON, with the current filters',
-                      disabledReason:
-                        loadedCount === 0 ? 'Nothing is loaded.' : undefined,
-                      onSelect: () => downloadJson(feed.filteredRows),
-                    },
-                    {
-                      id: 'slowest',
-                      label: slowestFirst ? 'Newest first' : 'Slowest first',
-                      icon: <Gauge />,
-                      description: slowestFirst
-                        ? undefined
-                        : 'Orders the rows loaded so far',
-                      onSelect: () => setSlowestFirst((slow) => !slow),
-                    },
-                    {
-                      id: 'quiet',
-                      label: 'Quiet rows',
-                      icon: density === 'quiet' ? <Check /> : <Rows3 />,
-                      description: 'Plain figures and one duration bar',
-                      onSelect: () => setDensity('quiet'),
-                    },
-                    {
-                      id: 'detailed',
-                      label: 'Detailed rows',
-                      icon: density === 'detailed' ? <Check /> : <Rows3 />,
-                      description:
-                        'What each duration, token and cost is made of',
-                      onSelect: () => setDensity('detailed'),
-                    },
-                  ]}
-                />
-              </div>
-            }
-          />
+          <div className="max-sm:@container">
+            <FilterBar
+              fields={fields}
+              value={values}
+              onChange={setValues}
+              placeholder="Filter, or paste a request or session ID"
+              ariaLabel="Filter requests"
+              trailing={
+                // On phones each control wraps on its own.
+                <div className="flex flex-wrap items-center gap-2 max-sm:contents">
+                  <button
+                    type="button"
+                    aria-pressed={errorsOnly}
+                    onClick={() =>
+                      setValues([
+                        ...values.filter((entry) => entry.field !== 'status'),
+                        ...(errorsOnly
+                          ? []
+                          : [
+                              {
+                                field: 'status',
+                                value: 'errors',
+                                label: STATUS_LABELS.errors,
+                              },
+                            ]),
+                      ])
+                    }
+                    className={cx(
+                      buttonClassName('ghost'),
+                      'max-sm:hidden',
+                      errorsOnly && 'bg-raise-2 text-text',
+                    )}
+                  >
+                    <TriangleAlert aria-hidden="true" strokeWidth={1.75} />
+                    Errors only
+                  </button>
+                  <RangeControl<LogsPreset>
+                    value={preset ?? { since: since || undefined, until }}
+                    onChange={(next) => setRange(next)}
+                    presets={RANGE_PRESETS}
+                    allowCustom
+                    className={NARROW_LAST}
+                  />
+                  <LiveButton
+                    feed={feed}
+                    blockedReason={
+                      !canTail
+                        ? 'Your role can read past requests but not follow new ones.'
+                        : until != null
+                          ? 'The time range has a fixed end. Choose one that runs to now to follow new requests.'
+                          : null
+                    }
+                    onToggle={() => setWantsTail((wanted) => !wanted)}
+                  />
+                  <OverflowMenu
+                    label="More actions for logs"
+                    items={[
+                      {
+                        id: 'refresh',
+                        label: 'Refresh',
+                        icon: <RefreshCw />,
+                        onSelect: refresh,
+                      },
+                      {
+                        id: 'export',
+                        label: `Export ${loadedCount} loaded ${loadedCount === 1 ? 'row' : 'rows'}`,
+                        icon: <Download />,
+                        description: 'As JSON, with the current filters',
+                        disabledReason:
+                          loadedCount === 0 ? 'Nothing is loaded.' : undefined,
+                        onSelect: () => downloadJson(feed.filteredRows),
+                      },
+                      {
+                        id: 'slowest',
+                        label: slowestFirst ? 'Newest first' : 'Slowest first',
+                        icon: <Gauge />,
+                        description: slowestFirst
+                          ? undefined
+                          : 'Orders the rows loaded so far',
+                        onSelect: () => setSlowestFirst((slow) => !slow),
+                      },
+                      {
+                        id: 'quiet',
+                        label: 'Quiet rows',
+                        icon: density === 'quiet' ? <Check /> : <Rows3 />,
+                        description: 'Plain figures and one duration bar',
+                        onSelect: () => setDensity('quiet'),
+                      },
+                      {
+                        id: 'detailed',
+                        label: 'Detailed rows',
+                        icon: density === 'detailed' ? <Check /> : <Rows3 />,
+                        description:
+                          'What each duration, token and cost is made of',
+                        onSelect: () => setDensity('detailed'),
+                      },
+                    ]}
+                  />
+                </div>
+              }
+            />
+          </div>
           <LogsTimeStrip
             filters={feed.historyFilters}
             status={filters.status}
@@ -930,6 +940,7 @@ function LiveButton({
         onClick={blockedReason == null ? onToggle : undefined}
         className={cx(
           buttonClassName('secondary'),
+          NARROW_LAST,
           blockedReason != null && 'cursor-not-allowed text-text-faint!',
           troubled && 'text-warn-text!',
         )}

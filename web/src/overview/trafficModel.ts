@@ -1,4 +1,8 @@
-import type { DashboardSummaryResponse, UsageBucket } from '../lib/api';
+import type {
+  DashboardSummaryResponse,
+  EventsHistogramRange,
+  UsageBucket,
+} from '../lib/api';
 import { cacheHitRatio, sumTokens } from '../lib/format';
 import {
   isIndeterminatePricing,
@@ -6,6 +10,8 @@ import {
   pricingQualifier,
   sumBucketPricing,
 } from '../lib/pricingCompleteness';
+import { chooseBucketMs } from '../lib/timeBuckets';
+import type { TimePreset } from '../lib/timePresets';
 
 export const COST_HELP =
   'What this use would cost at API list prices. Subscriptions are not billed this way.';
@@ -123,4 +129,22 @@ export function trafficPoints(
         costNote: pricingQualifier(pricing),
       };
     });
+}
+
+/**
+ * The span to count log entries over: the window the totals describe, never
+ * the previous range's window while the new totals are still on their way.
+ */
+export function histogramSpan(
+  summary: DashboardSummaryResponse | undefined,
+  range: TimePreset,
+): EventsHistogramRange | null {
+  if (!summary || summary.range !== range) return null;
+  const { window_start_unix_secs: sinceSecs, window_end_unix_secs: untilSecs } =
+    summary;
+  return {
+    sinceSecs,
+    untilSecs,
+    bucketMs: chooseBucketMs((untilSecs - sinceSecs + 1) * 1000),
+  };
 }

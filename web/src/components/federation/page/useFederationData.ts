@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type {
   FederationExternalIdentity,
   FederationRule,
@@ -16,6 +16,8 @@ import {
 /** The server returns the latest identities, at most this many. */
 const IDENTITY_PAGE = 200;
 
+const CLOCK_MS = 15_000;
+
 /** Everything the page reads, with identities filed under their provider. */
 export function useFederationData() {
   const issuersQuery = useFederationIssuers();
@@ -24,6 +26,15 @@ export function useFederationData() {
   const keysQuery = useFederationSigningKeys();
   const principalsQuery = usePrincipals();
   const principalNames = usePrincipalNameMap();
+
+  // One clock for every "ago" on the page, so two mentions of the same sign-in
+  // always read the same. New data moves it on at once.
+  const [tick, setTick] = useState(Date.now);
+  useEffect(() => {
+    const timer = setInterval(() => setTick(Date.now()), CLOCK_MS);
+    return () => clearInterval(timer);
+  }, []);
+  const nowUnixSecs = Math.max(tick, identitiesQuery.dataUpdatedAt ?? 0) / 1000;
 
   const issuers = issuersQuery.data?.issuers;
   const rules = rulesQuery.data?.rules;
@@ -86,6 +97,7 @@ export function useFederationData() {
     identitiesByIssuer: filed?.byIssuer ?? null,
     unmatched: filed?.unmatched ?? [],
     identitiesCapped: (identities?.length ?? 0) >= IDENTITY_PAGE,
+    nowUnixSecs,
     refetch,
   };
 }

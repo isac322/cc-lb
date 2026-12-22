@@ -8,7 +8,11 @@ import {
   useState,
 } from 'react';
 import type { HistorySeries } from '../../lib/hooks/useLimitHistory';
-import { type ReadingSource, sourceWords } from '../../lib/limitNames';
+import {
+  type LimitName,
+  type ReadingSource,
+  sourceWords,
+} from '../../lib/limitNames';
 import { useLocale, useTimezone } from '../../lib/locale';
 import { percent } from '../../lib/numbers';
 import { HelpIcon } from '../ui/HelpIcon';
@@ -21,6 +25,7 @@ import {
   pointAt,
   timeTicks,
 } from './historyGeometry';
+import { LimitNameText } from './LimitNameText';
 import { useElementWidth } from './useElementWidth';
 
 export interface CreditHistoryStrip {
@@ -36,11 +41,13 @@ export interface CreditHistoryStrip {
  * grows away from the label instead of over it.
  */
 export const HELP_BESIDE_LINK =
-  'inline-flex max-lg:[&>button]:after:-right-5 max-lg:[&>button]:after:left-0';
+  'inline-flex max-lg:[&>button]:after:-right-[20px] max-lg:[&>button]:after:left-0';
 
 interface Strip {
   id: string;
+  /** The full name, for sentences and accessible names. */
   label: string;
+  name: LimitName;
   points: readonly PlotPoint[];
   resets: readonly number[];
   max: number;
@@ -121,7 +128,8 @@ function limitStrip(series: HistorySeries): Strip {
   }));
   return {
     id: series.window,
-    label: series.name,
+    label: series.name.full,
+    name: series.name,
     points,
     resets: series.resets,
     max: 100,
@@ -145,6 +153,7 @@ function creditStrip(credits: CreditHistoryStrip): Strip {
   return {
     id: 'credits',
     label: credits.label,
+    name: { full: credits.label, short: credits.label },
     points: credits.points,
     resets: [],
     max,
@@ -251,7 +260,7 @@ function StripPlot({
 /** "Latest readings from the usage API", or limit by limit when they differ. */
 function sourceSentence(series: readonly HistorySeries[]): string | null {
   const known = series.flatMap(({ name, source }) =>
-    source ? [{ name, source }] : [],
+    source ? [{ name: name.full, source }] : [],
   );
   const [first] = known;
   if (!first) return null;
@@ -462,11 +471,11 @@ export function HistoryStrips({
                           className="touch-target rounded-sm text-left text-body-sm text-text-muted hover:text-text hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 lg:min-h-6"
                           onClick={() => setSolo(isolated ? null : strip.id)}
                         >
-                          {strip.label}
+                          <LimitNameText name={strip.name} />
                         </button>
                       ) : (
                         <span className="text-body-sm text-text-muted">
-                          {strip.label}
+                          <LimitNameText name={strip.name} />
                         </span>
                       )}
                       {strip.note != null ? (

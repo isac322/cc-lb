@@ -8,12 +8,15 @@ import {
   useRef,
   useState,
 } from 'react';
-import { navItemFor, useDesignNavigation } from '../../designs/registry';
+import {
+  navItemFor,
+  useCanOpen,
+  useDesignNavigation,
+} from '../../designs/registry';
 import {
   type AdminSession,
   useAuthSessionContext,
 } from '../../lib/authSession';
-import { useUpstreamStates } from '../../lib/hooks/useUpstreamStates';
 import { usePreviewVariant } from '../../lib/previewVariants';
 import { cx } from '../ui/primitives';
 import { useConnection } from './connection';
@@ -25,6 +28,7 @@ import { RolePreviewBar } from './RolePreviewBar';
 import { useRegisteredShellTitle } from './shellTitle';
 import { NavBar, type ShellLayout, TitleBar, TitleRow } from './TopBar';
 import { DESKTOP_QUERY, SHORT_QUERY, useMediaQuery } from './useMediaQuery';
+import { useNeedsActionCount } from './useNeedsActionCount';
 import { useShellMetrics } from './useShellMetrics';
 
 const SIDEBAR_KEY = 'cclb.sidebar.collapsed';
@@ -59,7 +63,7 @@ function useRailCollapsed() {
  * background tab still says that something needs an administrator.
  */
 function useDocumentTitle(title: string, object: string | null | undefined) {
-  const attention = useUpstreamStates().needsAction.length;
+  const attention = useNeedsActionCount().count ?? 0;
   useEffect(() => {
     const parts = [object, title, 'cc-lb'].filter(
       (part, index, all) => part && all.indexOf(part) === index,
@@ -94,18 +98,16 @@ function useFocusTitleOnPageChange() {
  */
 function useOpenPageOfPreviewedRole(session: AdminSession | null) {
   const navigate = useNavigate();
+  const canOpen = useCanOpen();
   const role = session?.view_as?.role_id;
   const previous = useRef(role);
   useEffect(() => {
     if (previous.current === role) return;
     previous.current = role;
-    if (role === undefined || session === null) return;
-    const page = NAV_ITEMS.find(
-      ({ permissions }) =>
-        permissions.length === 0 || permissions.some(session.can),
-    );
+    if (role === undefined) return;
+    const page = NAV_ITEMS.find(canOpen);
     if (page) void navigate({ to: page.path, search: page.search });
-  }, [role, session, navigate]);
+  }, [role, canOpen, navigate]);
 }
 
 export function AppShell({

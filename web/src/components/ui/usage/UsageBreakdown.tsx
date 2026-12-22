@@ -1,4 +1,5 @@
 import { fmtN, formatCostMicros } from '../../../lib/format';
+import { share } from '../../../lib/numbers';
 import type { RequestEventWithPhase } from '../../../lib/RequestEventTypes';
 import { StackedBar } from '../StackedBar';
 import { USAGE_CATEGORIES, type UsageCategoryKey } from './sliceColors';
@@ -57,7 +58,7 @@ function UsageBreakdown({
                 {row.formatted}
               </td>
               <td className="w-10 py-0.5 text-right text-text-faint">
-                {Math.round((row.value / sum) * 100)}%
+                {share(row.value / sum)}
               </td>
             </tr>
           ))}

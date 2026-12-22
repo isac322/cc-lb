@@ -5,6 +5,7 @@ import {
   type LimitReadingHistory,
   limitVerdict,
   rankLimits,
+  soonerLimit,
 } from './limitVerdict';
 
 const NOW = 1_800_000_000;
@@ -104,8 +105,8 @@ describe('limitVerdict precedence', () => {
     // 60 % after 2.5 h: full in 1h 40m, 50 min before reset.
     expect(verdict(reading(60, 2.5 * H))).toMatchObject({
       kind: 'projected',
-      title: 'Full in 1h 40m',
-      caption: '50 min before it resets',
+      title: 'Full in 1h\u00a040m',
+      caption: '50\u00a0min before it resets',
       tone: 'warn',
       pacePct: 50,
       nearLimit: true,
@@ -148,7 +149,7 @@ describe('recent rate', () => {
 
   it('decides when it is faster than the average', () => {
     expect(verdict(input, { points, resets: [] })).toMatchObject({
-      title: 'Full in 1h 30m',
+      title: 'Full in 1h\u00a030m',
       caption: '1h before it resets, at the recent rate',
       tone: 'warn',
     });
@@ -183,7 +184,7 @@ describe('recent rate', () => {
     const flat = points.map((point) => ({ ...point, usedPct: 60 }));
     expect(
       verdict(reading(60, 2.5 * H), { points: flat, resets: [] }).title,
-    ).toBe('Full in 1h 40m');
+    ).toBe('Full in 1h\u00a040m');
   });
 });
 
@@ -213,4 +214,67 @@ it('ranks full, projected by time, incomplete, then pace pressure', () => {
   ]);
   expect(closestLimit(limits)?.id).toBe('full');
   expect(closestLimit([])).toBeNull();
+});
+
+describe('which limit speaks for an upstream', () => {
+  const WEEK = 7 * 24 * H;
+  const limit = (id: string, input: LimitReading) => ({
+    id,
+    usedPct: input.usedPct,
+    verdict: verdict(input),
+  });
+  const weekly = (usedPct: number, elapsed: number) =>
+    reading(usedPct, elapsed, {
+      resetsAt: NOW - elapsed + WEEK,
+      durationSecs: WEEK,
+    });
+  const calm5h = limit('calm 5h', reading(25, 1.1 * H));
+  const red5h = limit('red 5h', reading(80, H));
+  const redWeekly = limit('red weekly', weekly(92, 0.68 * WEEK));
+  const amberWeekly = limit('amber weekly', weekly(73, 0.6 * WEEK));
+
+  it('uses the tones these cases are about', () => {
+    expect(
+      [calm5h, red5h, redWeekly, amberWeekly].map(({ verdict: v }) => [
+        v.kind,
+        v.tone,
+      ]),
+    ).toEqual([
+      ['projected', 'neutral'],
+      ['projected', 'bad'],
+      ['projected', 'bad'],
+      ['projected', 'warn'],
+    ]);
+  });
+
+  it('puts the worst tone before the earliest time and names the sooner one', () => {
+    const limits = [calm5h, amberWeekly, redWeekly];
+    expect(rankLimits(limits).map(({ id }) => id)).toEqual([
+      'red weekly',
+      'amber weekly',
+      'calm 5h',
+    ]);
+    const sooner = soonerLimit(limits, closestLimit(limits));
+    expect(sooner?.id).toBe('calm 5h');
+    expect(sooner?.verdict.fullWords).toBe('full in 3h\u00a018m');
+  });
+
+  it('orders one tone by time and then has nothing sooner to name', () => {
+    const limits = [redWeekly, red5h];
+    expect(closestLimit(limits)?.id).toBe('red 5h');
+    expect(soonerLimit(limits, closestLimit(limits))).toBeNull();
+    expect(closestLimit([amberWeekly, red5h])?.id).toBe('red 5h');
+  });
+
+  it('names nothing beside a full limit or one that is not projected', () => {
+    const full = limit('full', reading(100, 4 * H));
+    expect(closestLimit([red5h, full])?.id).toBe('full');
+    expect(soonerLimit([red5h, full], full)).toBeNull();
+    const lasts = limit('lasts', reading(10, 4 * H));
+    const stale = limit('stale', reading(99, H, { state: 'stale' }));
+    expect(
+      soonerLimit([lasts, stale], closestLimit([lasts, stale])),
+    ).toBeNull();
+    expect(soonerLimit([lasts], null)).toBeNull();
+  });
 });

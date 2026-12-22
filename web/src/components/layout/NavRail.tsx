@@ -1,23 +1,24 @@
 import { Link } from '@tanstack/react-router';
 import { PanelLeft } from 'lucide-react';
 import { useId } from 'react';
-import { useDesignNavigation } from '../../designs/registry';
+import { useCanOpen, useDesignNavigation } from '../../designs/registry';
 import type { NavItem } from '../../designs/types';
 import { cx, Hint, IconButton } from '../ui/primitives';
 import { BrandMark } from './BrandMark';
-import { NeedsActionBadge } from './NeedsActionBadge';
+import { NavMark } from './NavMark';
 import { StarOnGitHub, VersionLine } from './ProjectLinks';
-import { SettingsBadge } from './SettingsBadge';
 import { modShortcut } from './shortcuts';
 
 function RailLink({
   item,
   collapsed,
   isCurrent,
+  locked,
 }: {
   item: NavItem;
   collapsed: boolean;
   isCurrent: boolean;
+  locked: boolean;
 }) {
   const { path, label, Icon, search } = item;
   const link = (
@@ -36,16 +37,17 @@ function RailLink({
       <span className={collapsed ? 'sr-only' : 'shell-label truncate'}>
         {label}
       </span>
-      {path === '/upstreams' ? <NeedsActionBadge compact={collapsed} /> : null}
-      {path === '/settings' ? (
-        <SettingsBadge form={collapsed ? 'corner' : 'words'} />
-      ) : null}
+      <NavMark item={item} locked={locked} corner={collapsed} />
     </Link>
   );
   return (
     <li>
       {collapsed ? (
-        <Hint label={label} side="right" stopClickPropagation={false}>
+        <Hint
+          label={locked ? `${label}, this role cannot open it` : label}
+          side="right"
+          stopClickPropagation={false}
+        >
           {link}
         </Hint>
       ) : (
@@ -66,6 +68,7 @@ export function NavRail({
   version: string | null;
 }) {
   const { groups, current } = useDesignNavigation();
+  const canOpen = useCanOpen();
   const headingId = useId();
   return (
     <aside
@@ -143,6 +146,7 @@ export function NavRail({
                   item={item}
                   collapsed={collapsed}
                   isCurrent={item === current}
+                  locked={!canOpen(item)}
                 />
               ))}
             </ul>

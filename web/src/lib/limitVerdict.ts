@@ -28,6 +28,8 @@ export interface LimitVerdict {
   pacePct: number | null;
   /** Estimated moment of 100 %, only for `projected`. */
   fullAtUnixSecs: number | null;
+  /** That moment inside a sentence, e.g. "full in 2h 46m". */
+  fullWords: string | null;
   /** Full, projected full before reset, or filling fast. */
   nearLimit: boolean;
 }
@@ -125,6 +127,7 @@ export function limitVerdict(
     caption: '',
     pacePct: null,
     fullAtUnixSecs: null,
+    fullWords: null,
     nearLimit: false,
     ...rest,
   });
@@ -224,25 +227,23 @@ export function limitVerdict(
 
   if (fullAt < resetsAt) {
     const passed = fullAt <= nowUnixSecs;
-    return say(
-      'projected',
-      passed ? lastRead : `Full in ${duration(fullAt - nowUnixSecs)}`,
-      {
-        caption: passed
-          ? 'Estimated to be full by now'
-          : `${duration(resetsAt - fullAt)} before it resets${recentDecides ? ', at the recent rate' : ''}`,
-        tone:
-          usedPct >= BAD_USED_PCT ||
-          fullAt - observedAt < (resetsAt - observedAt) / 4
-            ? 'bad'
-            : recentDecides || gap >= QUOTA_PACE_WARN_GAP
-              ? 'warn'
-              : 'neutral',
-        pacePct,
-        fullAtUnixSecs: fullAt,
-        nearLimit: true,
-      },
-    );
+    const left = duration(fullAt - nowUnixSecs);
+    return say('projected', passed ? lastRead : `Full in ${left}`, {
+      caption: passed
+        ? 'Estimated to be full by now'
+        : `${duration(resetsAt - fullAt)} before it resets${recentDecides ? ', at the recent rate' : ''}`,
+      tone:
+        usedPct >= BAD_USED_PCT ||
+        fullAt - observedAt < (resetsAt - observedAt) / 4
+          ? 'bad'
+          : recentDecides || gap >= QUOTA_PACE_WARN_GAP
+            ? 'warn'
+            : 'neutral',
+      pacePct,
+      fullAtUnixSecs: fullAt,
+      fullWords: passed ? 'estimated to be full by now' : `full in ${left}`,
+      nearLimit: true,
+    });
   }
 
   return say('lasts', 'Lasts to reset', {
@@ -276,7 +277,13 @@ const RANK: Record<VerdictKind, number> = {
   not_reported: 5,
 };
 
-/** Closest to its limit first; null (no limit at all) last. */
+const TONE_RANK: Record<VerdictTone, number> = { bad: 0, warn: 1, neutral: 2 };
+
+/**
+ * The limit that matters most first; null (no limit at all) last. A limit that
+ * fills early ranks by what that costs before when it happens: a calm 5-hour
+ * window must not hide a weekly one that stops the upstream for days.
+ */
 export function compareLimits(
   a: RankableLimit | null,
   b: RankableLimit | null,
@@ -287,6 +294,8 @@ export function compareLimits(
   const usedA = a.usedPct ?? -1;
   const usedB = b.usedPct ?? -1;
   if (RANK[a.verdict.kind] === 1) {
+    const tone = TONE_RANK[a.verdict.tone] - TONE_RANK[b.verdict.tone];
+    if (tone !== 0) return tone;
     const fullA = a.verdict.fullAtUnixSecs ?? Number.MAX_VALUE;
     const fullB = b.verdict.fullAtUnixSecs ?? Number.MAX_VALUE;
     if (fullA !== fullB) return fullA - fullB;
@@ -306,4 +315,22 @@ export function closestLimit<T extends RankableLimit>(
   limits: readonly T[],
 ): T | null {
   return rankLimits(limits)[0] ?? null;
+}
+
+/** The limit that fills first, when that is before the one shown. */
+export function soonerLimit<T extends RankableLimit>(
+  limits: readonly T[],
+  shown: T | null,
+): T | null {
+  if (!shown || RANK[shown.verdict.kind] !== 1) return null;
+  let first = shown;
+  for (const limit of limits) {
+    if (
+      (limit.verdict.fullAtUnixSecs ?? Infinity) <
+      (first.verdict.fullAtUnixSecs ?? Infinity)
+    ) {
+      first = limit;
+    }
+  }
+  return first === shown ? null : first;
 }

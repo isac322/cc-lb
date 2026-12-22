@@ -24,6 +24,7 @@ import {
   ChartNoAxesColumn,
   CircleAlert,
   KeyRound,
+  Lock,
   type LucideIcon,
   Monitor,
   Moon,
@@ -44,7 +45,7 @@ import {
   useMemo,
   useState,
 } from 'react';
-import { useDesignNavigation } from '../designs/registry';
+import { useCanOpen, useDesignNavigation } from '../designs/registry';
 import { useOrdinaryPermission } from '../lib/authSession';
 import {
   couponInventoryForUpstream,
@@ -277,6 +278,7 @@ function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
   const { byId, needsAction } = useUpstreamStates();
   const principals = usePrincipals();
   const { items: pages, scopes } = useDesignNavigation();
+  const canOpen = useCanOpen();
   const { theme, setTheme } = useTheme();
   const [command] = useState(createCommandController);
   const [query, setQuery] = useState('');
@@ -287,6 +289,9 @@ function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
   const mayReset = mayReadAccount && can('upstreams:claim_limit_reset');
   const resetFleet = useCouponInventory(mayReset);
   const now = useCouponNow();
+
+  const mayReadLogs = can('request_events:list');
+  const mayReadSettings = can('config:read');
 
   const byValue = new Map<string, PaletteItem>();
   const group = (label: string, items: PaletteItem[]): CommandDataGroup => {
@@ -337,7 +342,7 @@ function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
     return [
       {
         value: `fix:${upstream.id}`,
-        label: `${kind === 'open' ? 'Fix' : label} ${upstream.name}`,
+        label: `${label === 'Open upstream' ? 'Open' : kind === 'open' ? 'Fix' : label} ${upstream.name}`,
         description: fault.cause,
         synonyms: ['needs action', 'fix', 'sign in', 'repair', 'reauthorize'],
         icon: glyph(CircleAlert),
@@ -383,15 +388,19 @@ function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
           },
         ]
       : []),
-    {
-      value: 'action:errors',
-      label: 'Show failed requests',
-      description: 'Logs with errors only',
-      synonyms: ['filter error logs 4xx 5xx failures problems'],
-      icon: glyph(CircleAlert),
-      target: logsLink({ status: 'errors' }),
-    },
-    ...(upstreamList.length + principalList.length > 0
+    ...(mayReadLogs
+      ? [
+          {
+            value: 'action:errors',
+            label: 'Show failed requests',
+            description: 'Logs with errors only',
+            synonyms: ['filter error logs 4xx 5xx failures problems'],
+            icon: glyph(CircleAlert),
+            target: logsLink({ status: 'errors' }),
+          },
+        ]
+      : []),
+    ...(mayReadLogs && upstreamList.length + principalList.length > 0
       ? [
           {
             value: 'action:errors-for',
@@ -435,25 +444,36 @@ function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
       icon: glyph(Plug),
       target: { to: '/connect' },
     },
-    {
-      value: 'action:proxy-url',
-      label: 'Set the public proxy URL',
-      description: 'The address clients send requests to',
-      synonyms: ['configure proxy address origin hostname network'],
-      icon: glyph(Settings),
-      target: {
-        to: '/settings',
-        search: { category: 'network', field: 'listener.public_proxy_url' },
-      },
-    },
-    {
-      value: 'action:workload-identities',
-      label: 'Workload identities',
-      description: 'Sign in to providers without a stored key',
-      synonyms: ['wif provider credentials federation settings'],
-      icon: glyph(Settings),
-      target: { to: '/settings', hash: 'workload-identities' },
-    },
+    ...(mayReadSettings
+      ? [
+          {
+            value: 'action:proxy-url',
+            label: 'Set the public proxy URL',
+            description: 'The address clients send requests to',
+            synonyms: ['configure proxy address origin hostname network'],
+            icon: glyph(Settings),
+            target: {
+              to: '/settings',
+              search: {
+                category: 'network',
+                field: 'listener.public_proxy_url',
+              },
+            },
+          },
+        ]
+      : []),
+    ...(mayReadSettings
+      ? [
+          {
+            value: 'action:workload-identities',
+            label: 'Workload identities',
+            description: 'Sign in to providers without a stored key',
+            synonyms: ['wif provider credentials federation settings'],
+            icon: glyph(Settings),
+            target: { to: '/settings', hash: 'workload-identities' },
+          },
+        ]
+      : []),
     ...(can('plugins:upload')
       ? [
           {
@@ -508,7 +528,7 @@ function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
               },
             }))
           : []),
-        ...upstreamList.map((upstream) => ({
+        ...(mayReadLogs ? upstreamList : []).map((upstream) => ({
           value: `errors:upstream:${upstream.id}`,
           label: `Errors for ${upstream.name}`,
           description: 'Failed requests sent through this upstream',
@@ -516,7 +536,7 @@ function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
           icon: glyph(CircleAlert),
           target: logsLink({ upstream: upstream.id, status: 'errors' }),
         })),
-        ...principalList.map((principal) => ({
+        ...(mayReadLogs ? principalList : []).map((principal) => ({
           value: `errors:principal:${principal.id}`,
           label: `Errors for ${principal.name}`,
           description: 'Failed requests from this principal',
@@ -532,14 +552,18 @@ function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
     group('Needs action', fixes),
     group(
       'Pages',
-      pages.map(({ path, label, Icon, description, keywords, search }) => ({
-        value: `page:${path}`,
-        label,
-        description,
-        synonyms: ['go to open', ...keywords],
-        icon: glyph(Icon),
-        target: { to: path, search },
-      })),
+      pages.map((page) => {
+        const { path, label, Icon, description, keywords, search } = page;
+        const locked = !canOpen(page);
+        return {
+          value: `page:${path}`,
+          label,
+          description: locked ? 'This role cannot open it' : description,
+          synonyms: ['go to open', ...keywords],
+          icon: glyph(locked ? Lock : Icon),
+          target: { to: path, search },
+        };
+      }),
     ),
     group(
       'Overview of one provider',

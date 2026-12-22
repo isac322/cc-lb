@@ -86,6 +86,7 @@ import {
   UpstreamImpactDialog,
 } from './UpstreamImpactDialogs';
 import { useUpstreamNotices } from './UpstreamNotices';
+import { useRetryUsage } from './useRetryUsage';
 import { fiveHourWindowStart, useTopPrincipals } from './useTopPrincipals';
 import { VertexConnection } from './VertexConnection';
 
@@ -97,11 +98,12 @@ function useStatusParts(state: UpstreamState): StatusPart[] {
   const openedAt = fiveHourWindowStart(state);
   const { data } = useTopPrincipals(state.upstream.id, openedAt);
   const { billing } = useUpstreamStates();
-  const billingUnknown: StatusPart[] = billing.failed.some(
-    ({ id }) => id === state.upstream.id,
-  )
+  const isThis = ({ id }: Upstream) => id === state.upstream.id;
+  const billingUnknown: StatusPart[] = billing.failed.some(isThis)
     ? [{ text: 'Billing status could not be checked.', tone: 'warn' }]
-    : [];
+    : billing.denied.some(isThis)
+      ? [{ text: 'Billing status is not shown.' }]
+      : [];
   // The notice explains a fault; this line only says what it does to traffic.
   if (!state.off && state.faults.length > 0) {
     const fault =
@@ -326,6 +328,7 @@ export function DetailView({
     isWif ? upstream.spec_revision : undefined,
   );
   const access = apiKeyAccessOf(upstream);
+  const retryUsage = useRetryUsage();
   const provenance =
     (access || isWif) && usageQ.data
       ? keyUsageProvenance(usageQ.data, access)
@@ -503,7 +506,7 @@ export function DetailView({
           month={usageQ.data?.month}
           monthLoading={usageQ.data === undefined && usageQ.isPending}
           monthError={usageQ.error ? errorMessage(usageQ.error) : null}
-          onRetry={() => void usageQ.refetch()}
+          onRetry={retryUsage}
           usageModeShown={
             !isWif &&
             !isVertexCredential &&

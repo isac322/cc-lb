@@ -3,7 +3,7 @@ import { Copy, History, Link2, Pencil, Plus, Trash2 } from 'lucide-react';
 import { type FederationIssuer, isPermissionDenied } from '../../../lib/api';
 import { shortIssuerHost } from '../../../lib/federationRuleSummary';
 import { auditLink } from '../../../lib/links';
-import { ago, useNumbers } from '../../../lib/numbers';
+import { useNumbers } from '../../../lib/numbers';
 import { useCopyButton } from '../../../lib/useCopyButton';
 import { OverflowMenu } from '../../kit/OverflowMenu';
 import { type StatusPart, StatusSentence } from '../../kit/StatusSentence';
@@ -28,7 +28,7 @@ import { IdentityTable } from './IdentityTable';
 import { Breakable, CopyValue } from './parts';
 import type { RiskyAction } from './RiskDialogs';
 import { RuleList } from './RuleList';
-import { countOf } from './ruleWords';
+import { countOf, signInAgo } from './ruleWords';
 import type { FederationData } from './useFederationData';
 
 export function SectionSkeleton({ label }: { label: string }) {
@@ -80,7 +80,7 @@ function statusOf(
           ? data.identitiesCapped
             ? 'No sign-in among the 200 latest identities.'
             : 'Nobody has signed in yet.'
-          : `${data.identitiesCapped ? 'At least ' : ''}${countOf(count, 'identity', 'identities')} signed in, the last ${ago(Date.now() / 1000 - last)}.`,
+          : `${data.identitiesCapped ? 'At least ' : ''}${countOf(count, 'identity', 'identities')} signed in, the last ${signInAgo(last, data.nowUnixSecs)}.`,
     });
   }
   if (!canEdit)
@@ -302,6 +302,7 @@ export function IssuerDetail({
           <IdentityTable
             key={issuer.id}
             identities={identities}
+            nowUnixSecs={data.nowUnixSecs}
             principalNames={data.principalNames}
             extra={
               rules.length > 1

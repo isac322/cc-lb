@@ -19,7 +19,7 @@ import {
   TableRow,
 } from '../components/ui/Table';
 import { UpstreamCouponAction } from '../components/upstreams/UpstreamCouponAction';
-import type { UsageBucket } from '../lib/api';
+import { isPermissionDenied, type UsageBucket } from '../lib/api';
 import { useOrdinaryPermission } from '../lib/authSession';
 import {
   type CouponInventory,
@@ -312,7 +312,8 @@ export function LimitsSection({
   /** The billing checks of this scope. */
   billing: BillingChecks;
 }) {
-  const { limitsPending, limitsError, limitsDenied } = useUpstreamStates();
+  const { limitsPending, limitsError, limitsDenied, recentError } =
+    useUpstreamStates();
   const [mode, setMode] = useState<LimitsMode>(scope ? 'all' : 'closest');
   const can = useOrdinaryPermission();
   const queryClient = useQueryClient();
@@ -416,6 +417,12 @@ export function LimitsSection({
       </Section>
     );
   }
+  const creditsFailed = credits.isError && !isPermissionDenied(credits.error);
+  const missing = recentError
+    ? `Recent use ${creditsFailed ? 'and credit balances ' : ''}could not be loaded`
+    : creditsFailed
+      ? 'Credit balances could not be loaded'
+      : null;
   return (
     <div className="flex flex-col gap-4">
       {limitsError ? (
@@ -425,6 +432,12 @@ export function LimitsSection({
           action={retry}
         >
           The table shows the last readings that arrived.
+        </Notice>
+      ) : missing ? (
+        <Notice tone="warning" title={missing} action={retry}>
+          {recentError
+            ? 'Until then, estimates follow the average pace only.'
+            : null}
         </Notice>
       ) : null}
       <LimitsTable

@@ -163,7 +163,7 @@ export function ChainStep({
             <span className="text-body-sm text-text-faint">Built-in</span>
           ) : null}
         </div>
-        <div className="-my-3 flex shrink-0 items-start justify-end lg:-my-1.5">
+        <div className="-my-3 flex min-w-0 flex-wrap items-start lg:-my-1.5">
           {position > 1 ? (
             <IconButton
               ref={upRef}

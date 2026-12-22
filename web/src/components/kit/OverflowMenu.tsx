@@ -7,7 +7,7 @@ import {
   MenuTrigger,
 } from '@ui-sdk/react/menu';
 import { Ellipsis } from 'lucide-react';
-import type { ReactNode } from 'react';
+import { type ReactNode, useCallback, useState } from 'react';
 import { cx } from '../ui/primitives';
 
 export type OverflowMenuItem = {
@@ -23,6 +23,8 @@ export type OverflowMenuItem = {
   | { to: LinkProps; onSelect?: undefined }
 );
 
+const HOME_SELECTOR = 'main, dialog, [role="dialog"], [role="alertdialog"]';
+
 /** The "more actions" menu of an object. `label` names the object. */
 export function OverflowMenu({
   label,
@@ -34,10 +36,16 @@ export function OverflowMenu({
   items: readonly OverflowMenuItem[];
   className?: string;
 }) {
+  // The menu opens inside the landmark or dialog of its button.
+  const [home, setHome] = useState<HTMLElement | null>(null);
+  const findHome = useCallback((trigger: HTMLElement | null) => {
+    if (trigger) setHome(trigger.closest<HTMLElement>(HOME_SELECTOR));
+  }, []);
   if (items.length === 0) return null;
   return (
     <Menu>
       <MenuTrigger
+        ref={findHome}
         aria-label={label}
         className={cx(
           'inline-flex size-11 shrink-0 items-center justify-center rounded-md bg-raise text-text-muted transition-colors hover:bg-raise-2 hover:text-text data-[open]:bg-raise-2 data-[open]:text-text lg:size-8',
@@ -51,7 +59,9 @@ export function OverflowMenu({
         align="end"
         sideOffset={6}
         collisionPadding={8}
-        container={typeof document === 'undefined' ? undefined : document.body}
+        container={
+          home ?? (typeof document === 'undefined' ? undefined : document.body)
+        }
         className="glass-strong z-50 max-h-[var(--available-height)] min-w-[min(13rem,calc(100vw-1rem))] max-w-[min(20rem,calc(100vw-1rem))] overflow-y-auto rounded-md p-1 outline-none"
       >
         {items.map((item) => {

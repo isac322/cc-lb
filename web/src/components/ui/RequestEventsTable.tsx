@@ -693,46 +693,58 @@ const RequestEventRow = memo(function RequestEventRow({
   );
 });
 
-const LEGEND: readonly {
-  label: string;
-  items: readonly { label: string; color: string }[];
-}[] = [
+const TOOK_LEGEND = [
+  ...(['downstream', 'cc-lb', 'upstream-net', 'upstream-wait'] as const).map(
+    (key) => LATENCY_RESPONSIBILITY_META[key],
+  ),
   {
-    label: 'Took',
-    items: [
-      ...(
-        ['downstream', 'cc-lb', 'upstream-net', 'upstream-wait'] as const
-      ).map((key) => LATENCY_RESPONSIBILITY_META[key]),
-      {
-        ...LATENCY_RESPONSIBILITY_META.unattributed,
-        label: 'Response body or not measured',
-      },
-    ],
-  },
-  {
-    label: 'Tokens and cost',
-    // The 5-minute, 30-minute, 1-hour and 12-hour writes share two hues.
-    items: [
-      USAGE_CATEGORIES[0],
-      { ...USAGE_CATEGORIES[1], label: 'Cache write, short' },
-      { ...USAGE_CATEGORIES[2], label: 'Cache write, long' },
-      ...USAGE_CATEGORIES.slice(-2),
-    ],
+    ...LATENCY_RESPONSIBILITY_META.unattributed,
+    label: 'Response body or not measured',
   },
 ];
+const ALWAYS_IN_LEGEND = new Set(['Cache read', 'Input', 'Output']);
 
-/** What the segment colours of the detailed density stand for. */
-function DetailedLegend({ tokensOnly }: { tokensOnly: boolean }) {
+/**
+ * What the segment colours of the detailed density stand for. Kinds of cache
+ * write share two hues, so it lists the ones these rows have, under the names
+ * their breakdowns use.
+ */
+function DetailedLegend({
+  events,
+  tokensOnly,
+}: {
+  events: readonly RequestEventWithPhase[];
+  tokensOnly: boolean;
+}) {
+  const usage = useMemo(() => {
+    const items = new Map<string, { label: string; color: string }>(
+      USAGE_CATEGORIES.map((category) => [category.label, category]),
+    );
+    const present = new Set(ALWAYS_IN_LEGEND);
+    for (const event of events) {
+      for (const segment of tokenSegments(event)) {
+        if (segment.value <= 0) continue;
+        items.set(segment.label, segment);
+        present.add(segment.label);
+      }
+    }
+    return [...items.values()].filter((item) => present.has(item.label));
+  }, [events]);
+  const groups = [
+    ...(tokensOnly ? [] : [{ label: 'Took', items: TOOK_LEGEND }]),
+    {
+      label: tokensOnly ? 'Token and cost mix' : 'Tokens and cost',
+      items: usage,
+    },
+  ];
   return (
     <div className="mb-2 flex flex-wrap gap-x-8 gap-y-1.5 text-caption text-text-muted">
-      {(tokensOnly ? LEGEND.slice(1) : LEGEND).map((group) => (
+      {groups.map((group) => (
         <dl
           key={group.label}
           className="m-0 flex flex-wrap items-center gap-x-3 gap-y-1"
         >
-          <dt className="text-text-faint">
-            {tokensOnly ? 'Token and cost mix' : group.label}
-          </dt>
+          <dt className="text-text-faint">{group.label}</dt>
           {group.items.map((item) => (
             <dd key={item.label} className="m-0 flex items-center gap-1.5">
               <span
@@ -860,7 +872,7 @@ export const RequestEventsTable = memo(function RequestEventsTable({
   const table = (
     <div ref={setRoot} className="min-w-0">
       {density === 'detailed' ? (
-        <DetailedLegend tokensOnly={layout === 'card'} />
+        <DetailedLegend events={events} tokensOnly={layout === 'card'} />
       ) : null}
       <Table
         aria-label="Requests"

@@ -7,7 +7,6 @@ import type {
   FederationRule,
   FederationSigningKey,
 } from '../../../lib/api';
-import { ago } from '../../../lib/numbers';
 import {
   useDeleteFederationIssuer,
   useDeleteFederationRule,
@@ -21,7 +20,12 @@ import { ImpactDialog } from '../../kit/ImpactDialog';
 import { undoToast } from '../../kit/undoToast';
 import { MAX_TTL_SECS } from './drafts';
 import { classifySaveError, errorText } from './errors';
-import { countOf, durationWords, matchesEveryone } from './ruleWords';
+import {
+  countOf,
+  durationWords,
+  matchesEveryone,
+  signInAgo,
+} from './ruleWords';
 import type { FederationData } from './useFederationData';
 
 export type RiskyAction =
@@ -49,6 +53,7 @@ interface Impact {
 function usageSentence(
   identities: readonly FederationExternalIdentity[] | null,
   capped: boolean,
+  nowUnixSecs: number,
 ): string {
   if (!identities) return 'Who signed in this way could not be loaded.';
   if (identities.length === 0) {
@@ -59,7 +64,7 @@ function usageSentence(
   const last = Math.max(...identities.map((item) => item.last_seen_unix_secs));
   const count = identities.length.toLocaleString();
   const noun = identities.length === 1 && !capped ? 'identity' : 'identities';
-  return `${capped ? 'At least ' : ''}${count} linked ${noun} signed in through it, the last ${ago(Date.now() / 1000 - last)}.`;
+  return `${capped ? 'At least ' : ''}${count} linked ${noun} signed in through it, the last ${signInAgo(last, nowUnixSecs)}.`;
 }
 
 export function RiskDialogs({
@@ -148,7 +153,11 @@ export function RiskDialogs({
         const linked = data.identitiesByIssuer
           ? (data.identitiesByIssuer.get(issuer.id) ?? [])
           : null;
-        const used = usageSentence(linked, data.identitiesCapped);
+        const used = usageSentence(
+          linked,
+          data.identitiesCapped,
+          data.nowUnixSecs,
+        );
         const longest = Math.max(0, ...own.map((rule) => rule.token_ttl_secs));
         const tokens = tokensNote(longest || MAX_TTL_SECS);
         if (request.kind === 'delete-issuer') {
@@ -226,7 +235,11 @@ export function RiskDialogs({
           data.identitiesQuery.data?.identities.filter(
             ({ rule_id }) => rule_id === rule.id,
           ) ?? null;
-        const used = usageSentence(linked, data.identitiesCapped);
+        const used = usageSentence(
+          linked,
+          data.identitiesCapped,
+          data.nowUnixSecs,
+        );
         const stops = [
           `People and workloads that match only this rule can no longer sign in. ${used}`,
           tokensNote(rule.token_ttl_secs),
@@ -294,7 +307,7 @@ export function RiskDialogs({
         return {
           title: `Unlink ${who}?`,
           stops: [
-            `cc-lb forgets that this identity is ${name}. It last signed in ${ago(Date.now() / 1000 - identity.last_seen_unix_secs)}.`,
+            `cc-lb forgets that this identity is ${name}. It last signed in ${signInAgo(identity.last_seen_unix_secs, data.nowUnixSecs)}.`,
             `If it signs in again and a rule matches, it may get a new principal instead of ${name}.`,
             `The principal ${name} stays, with its keys and usage.`,
             tokensNote(MAX_TTL_SECS),

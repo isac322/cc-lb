@@ -1,6 +1,6 @@
 import { Fragment, type ReactNode } from 'react';
 import type { VerdictTone } from '../../lib/limitVerdict';
-import type { UpstreamState } from '../../lib/upstreamState';
+import { soonerWords, type UpstreamState } from '../../lib/upstreamState';
 import { cx } from '../ui/primitives';
 
 export const TONE_TEXT: Record<VerdictTone, string> = {
@@ -58,10 +58,12 @@ export function upstreamStatusParts(state: UpstreamState): StatusPart[] {
   if (!state.closest) return [];
   const { name, verdict } = state.closest;
   const caption = verdict.caption ? `, ${lowerFirst(verdict.caption)}` : '';
+  const sooner = soonerWords(state);
   return [
     {
       text: `${name.full}: ${lowerFirst(verdict.title)}${caption}.`,
       tone: verdict.tone,
     },
+    ...(sooner ? [{ text: `${sooner}.` }] : []),
   ];
 }
