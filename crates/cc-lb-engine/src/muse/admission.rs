@@ -1,5 +1,6 @@
 //! Upper bounds for Muse operations billed per media unit instead of per token.
 
+use cc_lb_control::api_keys::limit_engine::JobAdmission;
 use cc_lb_lifecycle::MediaUsage;
 use serde_json::Value;
 
@@ -122,7 +123,33 @@ impl MediaAdmission {
     }
 }
 
-/// Whether a background Response can cost more than its body shows.
+/// How a background Response is admitted. `None` for any other request.
+///
+/// The creating key is charged by this estimate alone, so input that Meta adds
+/// to the body counts as a full context window.
+pub(crate) fn background_admission(body: &Value) -> Option<JobAdmission> {
+    if body.get("background").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let window =
+        i64::try_from(cc_lb_pricing::OPAQUE_CACHE_WORST_CASE_INPUT_TOKENS).unwrap_or(i64::MAX);
+    let max_input = if uses_hosted_tools(body) {
+        // The model reads its whole context again after each call. Without a
+        // call limit there is no bound, and no token limit can fit the job.
+        Some(
+            body.get("max_tool_calls")
+                .and_then(Value::as_i64)
+                .map_or(i64::MAX, |calls| {
+                    calls.max(0).saturating_add(1).saturating_mul(window)
+                }),
+        )
+    } else {
+        has_unsized_input(body).then_some(window)
+    };
+    Some(JobAdmission { max_input })
+}
+
+/// Whether a background Response can cost more than any estimate.
 ///
 /// Tools that Meta runs feed their results back to the model and can add their
 /// own fees, as often as the model decides.
@@ -132,17 +159,66 @@ pub(crate) fn is_unbounded_background(body: &Value) -> bool {
             .get("max_output_tokens")
             .and_then(Value::as_u64)
             .is_none()
-            || body
-                .get("tools")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .any(|tool| {
-                    !matches!(
-                        tool.get("type").and_then(Value::as_str),
-                        Some("function" | "custom" | "computer" | "tool_search")
-                    )
-                }))
+            || uses_hosted_tools(body))
+}
+
+fn uses_hosted_tools(body: &Value) -> bool {
+    body.get("tools")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|tool| {
+            !matches!(
+                tool.get("type").and_then(Value::as_str),
+                Some("function" | "custom" | "computer" | "tool_search")
+            )
+        })
+}
+
+/// Whether Meta adds input whose size the body does not show: stored history
+/// and items, or a file, audio clip or video named by ID or URL.
+fn has_unsized_input(body: &Value) -> bool {
+    let present = |name: &str| body.get(name).is_some_and(|value| !value.is_null());
+    present("previous_response_id")
+        || present("conversation")
+        || present("prompt")
+        || body
+            .get("input")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .any(|item| {
+                let counts_output_images = matches!(
+                    item.get("type").and_then(Value::as_str),
+                    Some("function_call_output" | "custom_tool_call_output")
+                );
+                super::references::is_item_reference(item)
+                    || has_unsized_part(item.get("content"), true)
+                    || has_unsized_part(item.get("output"), counts_output_images)
+            })
+}
+
+/// `counts_images` tells whether the input estimate already charges each image
+/// its documented ceiling, however it is supplied.
+fn has_unsized_part(parts: Option<&Value>, counts_images: bool) -> bool {
+    let is_unsized = |part: &Value| {
+        if counts_images && part.get("type").and_then(Value::as_str) == Some("input_image") {
+            return false;
+        }
+        part.get("file_id").is_some_and(|id| !id.is_null())
+            || ["file_url", "audio_url", "video_url", "image_url"]
+                .iter()
+                .filter_map(|name| part.get(*name)?.as_str())
+                .any(|url| {
+                    !url.get(..5)
+                        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
+                })
+    };
+    match parts {
+        Some(Value::Array(parts)) => parts.iter().any(is_unsized),
+        Some(part @ Value::Object(_)) => is_unsized(part),
+        _ => false,
+    }
 }
 
 fn has_items(body: &Value, name: &str) -> bool {
@@ -165,6 +241,63 @@ fn contains_input_video(body: Option<&Value>) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn background_input_that_the_body_does_not_size_counts_as_a_full_window() {
+        const WINDOW: i64 = 1_048_576;
+        let content = |part: Value| json!({"input": [{"role": "user", "content": [part]}]});
+        for (extra, max_input) in [
+            (json!({"input": "hi"}), None),
+            (json!({"previous_response_id": null}), None),
+            (json!({"previous_response_id": "resp_1"}), Some(WINDOW)),
+            (json!({"conversation": {"id": "conv_1"}}), Some(WINDOW)),
+            (
+                json!({"input": [{"type": "item_reference", "id": "msg_1"}]}),
+                Some(WINDOW),
+            ),
+            (
+                content(json!({"type": "input_file", "file_id": "file-1"})),
+                Some(WINDOW),
+            ),
+            (
+                content(json!({"type": "input_video", "video_url": "https://example.com/a"})),
+                Some(WINDOW),
+            ),
+            (
+                content(json!({"type": "input_video", "video_url": "data:video/mp4;base64,AA"})),
+                None,
+            ),
+            // The estimate already charges every image its ceiling.
+            (
+                content(json!({"type": "input_image", "file_id": "file-1"})),
+                None,
+            ),
+            (
+                json!({"input": [{"type": "computer_call_output", "output": {
+                    "type": "computer_screenshot", "file_id": "file-1"
+                }}]}),
+                Some(WINDOW),
+            ),
+            (json!({"tools": [{"type": "function"}]}), None),
+            (json!({"tools": [{"type": "web_search"}]}), Some(i64::MAX)),
+            (
+                json!({"tools": [{"type": "web_search"}], "max_tool_calls": 2}),
+                Some(3 * WINDOW),
+            ),
+        ] {
+            let mut body = json!({"model": "muse-spark-1.3", "background": true});
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            assert_eq!(
+                background_admission(&body),
+                Some(JobAdmission { max_input }),
+                "{body}"
+            );
+            body["background"] = json!(false);
+            assert_eq!(background_admission(&body), None, "{body}");
+        }
+    }
 
     #[test]
     fn background_estimate_needs_an_output_cap_and_client_run_tools() {

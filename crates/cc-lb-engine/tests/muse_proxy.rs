@@ -1397,6 +1397,9 @@ async fn background_and_video_usage_is_recorded_by_one_poll() {
     assert!(!observed_usage(&mut events, &mut Vec::new()).await);
 }
 
+/// Input charged when a background body does not show how much Meta adds.
+const CONTEXT_WINDOW: u64 = 1_048_576;
+
 /// Prices videos with the published rate and tokens at one micro-dollar.
 struct MuseEstimator;
 
@@ -1427,9 +1430,14 @@ impl cc_lb_engine::LimitCostEstimator for MuseEstimator {
         max_input: u64,
         max_output: u64,
         _estimated_cache_tokens: u64,
-        _can_cross_cache_cliff: bool,
+        can_cross_cache_cliff: bool,
         service_tier: Option<&str>,
     ) -> Option<i64> {
+        let max_input = if can_cross_cache_cliff {
+            max_input.max(CONTEXT_WINDOW)
+        } else {
+            max_input
+        };
         self.estimate_max(model, max_input, max_output, service_tier)
     }
 
@@ -1585,6 +1593,129 @@ async fn unpolled_jobs_count_against_the_creating_key() {
         let fourth = limited.send(Method::POST, path, create).await;
         assert_eq!(fourth, StatusCode::TOO_MANY_REQUESTS, "{path}");
         assert_eq!(limited.fixture.meta.hosts().len(), 5, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn background_responses_without_an_output_cap_need_a_key_without_token_limits() {
+    let uncapped = json!({"model": "muse-spark-1.3", "input": "hi", "background": true});
+    let foreground = json!({"model": "muse-spark-1.3", "input": "hi"});
+    let queued = || {
+        reply(
+            200,
+            json!({"id": "resp_1", "status": "queued", "background": true}),
+        )
+    };
+
+    // 4,000 input tokens, the smallest estimate, and 100 output tokens fit once.
+    let mut limited = Limited::new(LimitKind::TotalTokens, 5_000);
+    let (status, body) = limited
+        .fixture
+        .send(Method::POST, "/v1/responses", uncapped.clone())
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["type"], "invalid_request_error", "{body}");
+    assert!(limited.fixture.meta.hosts().is_empty());
+    limited.settle().await;
+    limited.fixture.meta.script(
+        "meta-1.test",
+        [
+            reply(200, json!({"id": "resp_0", "status": "completed"})),
+            queued(),
+        ],
+    );
+    let status = limited
+        .send(Method::POST, "/v1/responses", foreground)
+        .await;
+    assert_eq!(status, StatusCode::OK, "foreground requests need no cap");
+    let mut capped = uncapped.clone();
+    capped["max_output_tokens"] = json!(100);
+    for expected in [StatusCode::OK, StatusCode::TOO_MANY_REQUESTS] {
+        let status = limited
+            .send(Method::POST, "/v1/responses", capped.clone())
+            .await;
+        assert_eq!(status, expected);
+    }
+
+    // Neither a request count nor an absent limit can undercount tokens.
+    let mut counted = Limited::new(LimitKind::Requests, 2);
+    let mut continued = uncapped.clone();
+    continued["previous_response_id"] = json!("resp_1");
+    counted.fixture.ownership.seed(
+        PRINCIPAL,
+        UpstreamAffinityKind::OpenaiResponseId,
+        "resp_1",
+        FIRST,
+    );
+    counted
+        .fixture
+        .meta
+        .script("meta-1.test", [queued(), queued()]);
+    for body in [uncapped.clone(), continued] {
+        let status = counted.send(Method::POST, "/v1/responses", body).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let unlimited = fixture(&[API]);
+    unlimited.meta.script("meta-1.test", [queued()]);
+    let (status, _) = unlimited
+        .send(Method::POST, "/v1/responses", uncapped)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn background_input_held_by_meta_is_charged_as_a_full_window() {
+    let window = i64::try_from(CONTEXT_WINDOW).unwrap();
+    for (name, extra) in [
+        ("history", json!({"previous_response_id": "resp_1"})),
+        (
+            "item",
+            json!({"input": [{"type": "item_reference", "id": "resp_1"}]}),
+        ),
+        (
+            "file",
+            json!({"input": [{"role": "user", "content": [
+                {"type": "input_file", "file_id": "file-1"}
+            ]}]}),
+        ),
+    ] {
+        // One such creation fits, with too little left for a plain one.
+        for kind in [
+            LimitKind::InputTokens,
+            LimitKind::TotalTokens,
+            LimitKind::CostUsd,
+        ] {
+            let mut limited = Limited::new(kind, window + 1_000);
+            for (kind, id) in [
+                (UpstreamAffinityKind::OpenaiResponseId, "resp_1"),
+                (UpstreamAffinityKind::MuseFileId, "file-1"),
+            ] {
+                limited.fixture.ownership.seed(PRINCIPAL, kind, id, FIRST);
+            }
+            limited.fixture.meta.script(
+                "meta-1.test",
+                [reply(
+                    200,
+                    json!({"id": "resp_2", "status": "queued", "background": true}),
+                )],
+            );
+            let plain = json!({
+                "model": "muse-spark-1.3", "input": "hi",
+                "background": true, "max_output_tokens": 100
+            });
+            let mut create = plain.clone();
+            create
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            for (body, expected) in [
+                (create, StatusCode::OK),
+                (plain, StatusCode::TOO_MANY_REQUESTS),
+            ] {
+                let status = limited.send(Method::POST, "/v1/responses", body).await;
+                assert_eq!(status, expected, "{name}, {kind:?}");
+            }
+        }
     }
 }
 

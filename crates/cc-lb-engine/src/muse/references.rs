@@ -169,7 +169,7 @@ pub(crate) fn message_block_container<E>(
 
 /// `type` is optional on both a message and an item reference. Only a complete
 /// message is safe to treat as one: Meta may resolve anything else by its ID.
-fn is_item_reference(item: &Value) -> bool {
+pub(crate) fn is_item_reference(item: &Value) -> bool {
     match item.get("type") {
         None | Some(Value::Null) => {
             !item.get("role").is_some_and(Value::is_string)

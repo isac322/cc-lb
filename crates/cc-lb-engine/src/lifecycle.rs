@@ -9262,9 +9262,23 @@ impl Lifecycle {
 
         // The HTTP caller supplies the same view snapshot used for the check.
         // The limit subject and effective model must also match.
-        let result = if verified_admission_model == Some(limit_request.model.as_str())
-            && subject.principal_id == principal.id
-        {
+        let model_verified = verified_admission_model == Some(limit_request.model.as_str())
+            && subject.principal_id == principal.id;
+        let result = if let Some(job) = limit_request.muse_background {
+            limit_engine
+                .reserve_async_for_job(
+                    view,
+                    &subject.record,
+                    &subject.principal_id,
+                    &limit_request.model,
+                    model_verified,
+                    limit_request.max_tokens,
+                    max_input_estimate,
+                    cost_estimate,
+                    job,
+                )
+                .await
+        } else if model_verified {
             limit_engine
                 .reserve_async_with_verified_model(
                     view,

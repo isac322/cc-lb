@@ -167,4 +167,10 @@ A Muse Code release that changes its `x-client-id` or `user-agent` prefix makes 
 
 An unpolled video or background Response has no recorded cost. Limits still count it: the creating key keeps the estimate made at admission, and a later read adds nothing to the reader's limits. The estimate is not corrected when the job finishes, except when the creating request itself delivers the final usage. A creation that Meta rejects is refunded. So is one whose own response reports that the job failed or was cancelled, even with usage: every HTTP provider in cc-lb refunds a response that ends that way. The request log still shows the reported usage.
 
-A video estimate uses the requested duration, or 30 seconds without one. A background Response under a cost limit needs `max_output_tokens` and may not use tools that Meta runs, such as `web_search`; otherwise cc-lb rejects it because it cannot bound the cost. The estimate covers only input in the request body, not history behind `previous_response_id`.
+A video estimate uses the requested duration, or 30 seconds without one. A background Response is charged by its estimate alone, so cc-lb rejects one that its key's limits cannot bound:
+
+- Under a total-token, output-token or cost limit it needs `max_output_tokens`.
+- Stored history, stored items, and files, audio or video named by ID or URL count as a full context window of 1,048,576 input tokens, because the request body does not show their size. A key whose token or cost limit is smaller than that cannot create such a job.
+- Tools that Meta runs, such as `web_search`, are rejected under a cost limit. Under an input-token or total-token limit they need `max_tool_calls`, and each allowed call adds another context window.
+
+Keys without token or cost limits are not affected, and foreground requests keep their existing estimates because their measured usage replaces them.
