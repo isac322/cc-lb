@@ -485,6 +485,7 @@ export function useOAuthConnectSession(
           (errorCode === 'missing_existing_identity' ||
             errorCode === 'missing_account_identity' ||
             errorCode === 'account_mismatch' ||
+            errorCode === 'origin_changed' ||
             errorCode === 'invalid_state');
         if (
           terminalDeviceError ||

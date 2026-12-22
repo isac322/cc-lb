@@ -294,7 +294,8 @@ struct CompleteResponse {
     /// `None` when the provider reports no token lifetime.
     expires_at_unix_secs: Option<u64>,
     access_token_fingerprint: String,
-    mode: OAuthTokenMode,
+    /// `None` for Muse, like the status endpoint.
+    mode: Option<OAuthTokenMode>,
     long_lived_fallback: bool,
     fallback_reason: Option<LongLivedFallbackReason>,
     granted_expires_in_secs: Option<u64>,
@@ -306,7 +307,8 @@ struct DraftCompleteResponse {
     suggested_name: String,
     subscription_metadata: Option<UpstreamSubscriptionMetadataRecord>,
     organization_metadata: Option<OrganizationMetadataRecord>,
-    mode: OAuthTokenMode,
+    /// `None` for Muse, like the status endpoint.
+    mode: Option<OAuthTokenMode>,
     long_lived_fallback: bool,
     fallback_reason: Option<LongLivedFallbackReason>,
     granted_expires_in_secs: Option<u64>,
@@ -1490,7 +1492,7 @@ async fn complete_oauth_draft_at(
                     suggested_name,
                     subscription_metadata: Some(records.subscription_metadata_record),
                     organization_metadata: records.organization_metadata_record,
-                    mode,
+                    mode: (provider != OAuthProvider::Muse).then_some(mode),
                     long_lived_fallback,
                     fallback_reason,
                     granted_expires_in_secs,
@@ -2085,7 +2087,7 @@ async fn complete_oauth(
             upstream_id: updated.id,
             expires_at_unix_secs: Some(bundle.expires_at_unix_secs),
             access_token_fingerprint,
-            mode,
+            mode: Some(mode),
             long_lived_fallback,
             fallback_reason,
             granted_expires_in_secs,
@@ -3533,6 +3535,7 @@ fn provider_flow_error(
             "Reconnect with the same Meta account as the saved upstream."
         }
         "account_mismatch" => "Reconnect with the same xAI account as the saved upstream.",
+        "origin_changed" => cc_lb_control::muse_key_exchange::MUSE_ORIGIN_CHANGED,
         "credential_rejected" => "Meta rejected this login. Sign in to Muse Code again.",
         "muse_exchange_failed" => "Meta did not answer the key exchange. Try again.",
         "muse_key_unavailable" => {
@@ -3833,7 +3836,15 @@ async fn complete_provider_oauth(
             provider,
             old_bundle.account_id.as_deref(),
             &account_identity,
-        ) {
+        )
+        .and_then(|account| {
+            muse::ensure_key_origin(
+                muse_exchange.as_deref(),
+                old_bundle.muse.as_ref(),
+                current.base_url.as_ref(),
+            )?;
+            Ok(account)
+        }) {
             Ok(account) => account.to_owned(),
             Err(response) => {
                 if provider.uses_leased_device_flow()
@@ -3984,7 +3995,7 @@ async fn complete_provider_oauth(
             upstream_id: updated.id,
             expires_at_unix_secs: old_bundle.known_expires_at_unix_secs(),
             access_token_fingerprint,
-            mode: OAuthTokenMode::Refreshing,
+            mode: (provider != OAuthProvider::Muse).then_some(OAuthTokenMode::Refreshing),
             long_lived_fallback: false,
             fallback_reason: None,
             granted_expires_in_secs: None,

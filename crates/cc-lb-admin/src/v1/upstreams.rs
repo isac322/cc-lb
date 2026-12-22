@@ -2996,10 +2996,8 @@ async fn update_upstream(
                     body.workspace_id.clone().map(Some)
                 };
                 PreparedApiKeyUpdate {
-                    new_key: None,
                     workspace_id,
-                    check: None,
-                    reset_poll_state: false,
+                    ..PreparedApiKeyUpdate::default()
                 }
             } else if body.workspace_id.is_some()
                 || body.clear_workspace_id
@@ -3334,9 +3332,9 @@ async fn install_upstream_api_key(
             };
             PreparedApiKeyUpdate {
                 new_key: Some(key),
-                workspace_id: None,
                 check: Some(check),
                 reset_poll_state: true,
+                ..PreparedApiKeyUpdate::default()
             }
         }
         UpstreamKind::AnthropicApiKey
@@ -3384,6 +3382,7 @@ async fn install_upstream_api_key(
             api_key_ciphertext,
             workspace_id: api_key.workspace_id,
             reset_api_key_poll_state: api_key.reset_poll_state,
+            same_account: api_key.same_account,
             ..UpstreamUpdate::default()
         },
         fields_changed,
@@ -3621,16 +3620,23 @@ async fn install_muse_credential(
             detail: "Muse OAuth does not accept project_id".to_owned(),
         });
     }
-    let import = match super::oauth::prepare_muse_import(&state, &current, &oauth_tokens).await {
-        Ok(import) => import,
-        Err(response) => return Ok(response),
-    };
+    let destination = base_url
+        .as_ref()
+        .map_or(current.base_url.as_ref(), Option::as_ref);
+    let import =
+        match super::oauth::prepare_muse_import(&state, &current, destination, &oauth_tokens).await
+        {
+            Ok(import) => import,
+            Err(response) => return Ok(response),
+        };
     drop(oauth_tokens);
     if let Some(target) = base_url.as_ref() {
         probe_oauth_destination(&state, current.kind, target.as_ref(), &import.bundle).await?;
     }
     let tokens = encrypt_oauth_tokens(&state, current.id, &import.bundle)?;
     let expires_at = import.bundle.expires_at_unix_secs;
+    // `prepare_muse_import` rejects any other account than the stored one.
+    let same_account = current.oauth_credentials.is_some();
     let (updated, response) = write_upstream_record(
         state.clone(),
         identity,
@@ -3638,6 +3644,7 @@ async fn install_muse_credential(
         UpstreamUpdate {
             base_url,
             oauth_tokens: Some(tokens),
+            same_account,
             ..UpstreamUpdate::default()
         },
         vec!["oauth_tokens"],

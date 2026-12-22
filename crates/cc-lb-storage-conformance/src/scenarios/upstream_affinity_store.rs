@@ -1,9 +1,11 @@
 use std::sync::Arc;
 
 use anyhow::{Result, ensure};
+use cc_lb_aead::EncryptedOAuthTokens;
 use cc_lb_storage_api::{
-    UpstreamAffinityBinding, UpstreamAffinityKey, UpstreamAffinityKind, UpstreamAffinityStore,
-    UpstreamCreate, UpstreamKind, UpstreamStore,
+    OAuthTokensCreate, StorageError, UpstreamAffinityBinding, UpstreamAffinityKey,
+    UpstreamAffinityKind, UpstreamAffinityStore, UpstreamCreate, UpstreamKind, UpstreamRecord,
+    UpstreamStore, UpstreamUpdate,
 };
 use uuid::Uuid;
 
@@ -24,7 +26,7 @@ where
             .create(UpstreamCreate {
                 id: Uuid::new_v4(),
                 name: "affinity-kinds".to_owned(),
-                // Gemini cached content is the only kind that checks its owner.
+                // Gemini cached content and Muse resources check their owner.
                 kind: UpstreamKind::GeminiApiKey,
                 base_url: None,
                 api_key_ciphertext: Some(vec![1]),
@@ -89,6 +91,140 @@ where
                 .iter()
                 .all(|binding| !removed.contains(&binding.key))
         );
+        Ok(())
+    })
+    .await
+}
+
+/// A Muse binding is valid only for the account that created the resource.
+pub async fn muse_bindings_follow_the_account<B>(backend: Arc<B>) -> Result<()>
+where
+    B: ConformanceBackend,
+{
+    with_conformance_fixture(backend, |storage| async move {
+        let store = storage.as_ref();
+        let tokens = |byte| OAuthTokensCreate {
+            tokens: EncryptedOAuthTokens::from_ciphertext(vec![byte; 8]),
+            never_refresh: true,
+        };
+        let create = |kind: UpstreamKind| UpstreamCreate {
+            id: Uuid::new_v4(),
+            name: kind.as_str().to_owned(),
+            kind,
+            base_url: None,
+            api_key_ciphertext: (kind == UpstreamKind::MuseApiKey).then(|| vec![1]),
+            oauth_tokens: (kind == UpstreamKind::MuseOauth).then(|| tokens(1)),
+            warmup_enabled: false,
+            warmup_dialect_plugin: None,
+            workspace_id: None,
+            vertex: None,
+            vertex_credential_type: None,
+            vertex_quota_project_id: None,
+            api_key_access: None,
+        };
+        let binding = |upstream: &UpstreamRecord, owner_epoch, value| UpstreamAffinityBinding {
+            key: UpstreamAffinityKey {
+                principal_id: upstream.id.to_string(),
+                provider: "muse".to_owned(),
+                // Muse shares this kind with OpenAI, which has no owner check.
+                kind: UpstreamAffinityKind::OpenaiResponseId,
+                value_sha256: [value; 32],
+            },
+            upstream_id: upstream.id,
+            owner_epoch,
+            observed_at_unix_secs: NOW,
+            expires_at_unix_secs: None,
+        };
+        let destination = || UpstreamUpdate {
+            base_url: Some(Some("https://gateway.example.test/".parse().unwrap())),
+            ..UpstreamUpdate::default()
+        };
+
+        let key = store.create(create(UpstreamKind::MuseApiKey)).await?;
+        let oauth = store.create(create(UpstreamKind::MuseOauth)).await?;
+        for (start, kept, ended) in [
+            (
+                key,
+                vec![
+                    UpstreamUpdate {
+                        name: Some("renamed-key".to_owned()),
+                        ..UpstreamUpdate::default()
+                    },
+                    UpstreamUpdate {
+                        api_key_ciphertext: Some(vec![2]),
+                        same_account: true,
+                        ..UpstreamUpdate::default()
+                    },
+                ],
+                vec![
+                    UpstreamUpdate {
+                        api_key_ciphertext: Some(vec![3]),
+                        ..UpstreamUpdate::default()
+                    },
+                    destination(),
+                ],
+            ),
+            (
+                oauth,
+                vec![UpstreamUpdate {
+                    oauth_tokens: Some(tokens(2)),
+                    same_account: true,
+                    ..UpstreamUpdate::default()
+                }],
+                vec![
+                    UpstreamUpdate {
+                        oauth_tokens: Some(tokens(3)),
+                        ..UpstreamUpdate::default()
+                    },
+                    destination(),
+                ],
+            ),
+        ] {
+            let bound = binding(&start, start.owner_epoch, 1);
+            store
+                .bind_upstream_affinities(std::slice::from_ref(&bound), NOW, TTL_SECS)
+                .await?;
+            let resolves = async |binding: &UpstreamAffinityBinding| {
+                store
+                    .resolve_upstream_affinities(std::slice::from_ref(&binding.key), NOW, TTL_SECS)
+                    .await
+                    .map(|found| found.len() == 1)
+            };
+            let mut current = start;
+            for update in kept {
+                current = store.update(current.id, current.revision, update).await?;
+                ensure!(resolves(&bound).await?, "an edit dropped a valid binding");
+            }
+            if current.kind == UpstreamKind::MuseOauth {
+                store
+                    .store_oauth_tokens(current.id, current.revision, tokens(4).tokens, true)
+                    .await?;
+                current = store
+                    .complete_refresh(current.id, Uuid::new_v4(), tokens(5).tokens)
+                    .await?;
+                ensure!(
+                    resolves(&bound).await?,
+                    "reconnect or renewal dropped a valid binding"
+                );
+            }
+            for (value, update) in (2..).zip(ended) {
+                let before = binding(&current, current.owner_epoch, value);
+                store
+                    .bind_upstream_affinities(std::slice::from_ref(&before), NOW, TTL_SECS)
+                    .await?;
+                current = store.update(current.id, current.revision, update).await?;
+                ensure!(!resolves(&before).await?, "the old account still owns it");
+                // A response that was in flight during the change arrives late.
+                let late = binding(&current, before.owner_epoch, value + 10);
+                ensure!(
+                    matches!(
+                        store.bind_upstream_affinities(&[late], NOW, TTL_SECS).await,
+                        Err(StorageError::Conflict { .. })
+                    ),
+                    "a late response was bound to the new account"
+                );
+            }
+        }
         Ok(())
     })
     .await

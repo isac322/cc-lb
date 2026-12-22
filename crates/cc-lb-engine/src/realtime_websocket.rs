@@ -575,6 +575,7 @@ pub struct RealtimeWebSocketSession {
     pub(crate) kind: RealtimeWebSocketKind,
     /// Set only for Muse, whose key travels in the first frame.
     pub(crate) muse_credential: Option<crate::muse_websocket::MuseFrameCredential>,
+    /// Set when the Muse handshake is authorized, before the relay starts.
     pub(crate) muse_server_delegation: bool,
     pub(crate) upstream_kind: cc_lb_storage_api::upstream::UpstreamKind,
     /// Revision of the upstream record this session was signed from.
@@ -610,10 +611,17 @@ impl RealtimeWebSocketSession {
     pub fn has_frame_transform(&self) -> bool {
         self.dialect.realtime_frame_transform_hook().is_some()
     }
-    /// Adds the upstream key to a sanitized Muse handshake. The result goes
-    /// straight to the provider and must not reach plugins or logs.
-    pub fn authorize_muse_handshake(&self, frame: &[u8]) -> Option<String> {
-        self.muse_credential.as_ref()?.authorize(self.kind, frame)
+    /// Adds the upstream key to `frame`, the Muse handshake after plugins. The
+    /// result goes straight to the provider and must not reach plugins or logs.
+    pub fn authorize_muse_handshake(
+        &mut self,
+        handshake: crate::muse_websocket::MuseHandshake,
+        frame: &[u8],
+    ) -> Option<String> {
+        self.muse_server_delegation = handshake.server_delegation();
+        self.muse_credential
+            .as_ref()?
+            .authorize(self.kind, handshake, frame)
     }
 
     pub fn vertex_config(&self) -> Option<&cc_lb_domain::VertexUpstreamConfig> {

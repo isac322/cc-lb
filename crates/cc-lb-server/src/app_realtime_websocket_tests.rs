@@ -3380,7 +3380,7 @@ async fn muse_state(
 }
 
 fn muse_handshake(path: &str) -> UpstreamMessage {
-    let body = if path == MUSE_ASR {
+    let mut body = if path == MUSE_ASR {
         serde_json::json!({
             "authorization": {"accessToken": format!("Bearer {MUSE_CLIENT_KEY}")},
             "audioEncoding": "PCM_24KHZ",
@@ -3393,6 +3393,7 @@ fn muse_handshake(path: &str) -> UpstreamMessage {
             "session": {"delegation": {"type": "RESPONSES"}},
         })
     };
+    body["message"] = serde_json::json!({"authorization": {"access_token": MUSE_CLIENT_KEY}});
     UpstreamMessage::Text(body.to_string().into())
 }
 
@@ -3832,6 +3833,7 @@ async fn muse_frame_plugins_never_see_a_credential() {
         let setups = setups.lock().unwrap();
         assert_eq!(setups.len(), 1);
         let seen: serde_json::Value = serde_json::from_slice(&setups[0]).unwrap();
+        assert!(!seen.to_string().contains(MUSE_CLIENT_KEY));
         assert!(seen["model"].is_string());
         assert!(seen.get("authorization").is_none());
         task.abort();

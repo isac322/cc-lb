@@ -17,6 +17,7 @@ pub(crate) use self::identity::{
 };
 mod limits;
 mod model_support;
+mod muse_list;
 pub(crate) mod routing;
 mod streaming;
 #[cfg(test)]
@@ -59,7 +60,7 @@ use self::routing::{
 };
 pub use self::routing::{native_route_dialect, observe_rate_limits};
 use self::streaming::{
-    ANTHROPIC_PROVIDER_STATE_MARKER_PROBE_BYTES, ErrorBodyClass,
+    ANTHROPIC_PROVIDER_STATE_MARKER_PROBE_BYTES, ErrorBodyClass, MUSE_LIST_TOO_LONG_MESSAGE,
     MUSE_SINGLE_OWNER_AMBIGUOUS_MESSAGE, SINGLE_OWNER_AMBIGUOUS_MESSAGE,
     SSE_BUFFER_MAX_RETAINED_CAPACITY_BYTES, SSE_BUFFER_SMALL_EVENT_CAPACITY_FRACTION,
     SseDownstreamBoundaryTracker, UPSTREAM_AFFINITY_KEY_LIMIT_MESSAGE,
@@ -91,12 +92,12 @@ use self::types::{
     FanoutAttemptResponse, LimitRejectionErr, LimitRejectionInfo, MultiOwnerAffinityMatch,
     RawPassthroughDialect, RequestAffinityFailure, RequestAffinityOutcome,
     RequestAffinityResolution, RequestBodyView, ResponseAffinityContext, ResponseBodyFuture,
-    aggregate_fanout_usage_counts, apply_prompt_cache_timings, bind_upstream_affinity_keys,
-    body_cap_for_path, canonical_model_for_capability, db_principal_kind_as_str, duration_to_ms,
-    gemini_model_from_path, header_snapshot_from, header_to_string, lifecycle_request_model,
-    merge_fanout_directives, multipart_request_model, multipart_xai_image_body_value,
-    next_request_id, principal_kind_lite, push_buffered_data, raw_passthrough_request,
-    record_shape_internal_error, reduce_fanout, resolve_fanout_call_usage,
+    StreamItemWrites, aggregate_fanout_usage_counts, apply_prompt_cache_timings,
+    bind_upstream_affinity_keys, body_cap_for_path, canonical_model_for_capability,
+    db_principal_kind_as_str, duration_to_ms, gemini_model_from_path, header_snapshot_from,
+    header_to_string, lifecycle_request_model, merge_fanout_directives, multipart_request_model,
+    multipart_xai_image_body_value, next_request_id, principal_kind_lite, push_buffered_data,
+    raw_passthrough_request, record_shape_internal_error, reduce_fanout, resolve_fanout_call_usage,
     response_start_unix_secs, responses_usage_value_to_counts, rewrite_json_request_body_headers,
     signer_error_kind, store_setup_timings, system_time_to_unix_millis, unix_now_ms,
     unsupported_operation_response,
@@ -4884,7 +4885,7 @@ impl Lifecycle {
             &extracted.keys,
             unix_secs(self.clock.now()),
             None,
-            extracted.stored_response_id,
+            extracted.stored_response_id.as_slice(),
         )
         .await
         .map_err(|_| {
@@ -4990,7 +4991,10 @@ impl Lifecycle {
                 mime.eq_ignore_ascii_case("application/sdp")
                     || mime.eq_ignore_ascii_case("multipart/form-data")
             });
-        let non_json_body = multipart || realtime_call_envelope;
+        // Reading a job takes no request body. One sent anyway must not choose
+        // the model or the streaming mode the job is settled with.
+        let job_retrieval = request_capability.is_some_and(crate::muse::settlement::defers_usage);
+        let non_json_body = multipart || realtime_call_envelope || job_retrieval;
         let empty_body = Bytes::new();
         let mut body_view = RequestBodyView::new(if non_json_body {
             &empty_body
@@ -7210,13 +7214,28 @@ impl Lifecycle {
                 emit_route_completed(observer.as_ref(), &routed, request_model.as_deref());
             }
 
-            routed_owner_epoch = if affinity_owner_epoch_required {
+            routed_owner_epoch = if affinity_owner_epoch_required || muse_operation.is_some() {
                 enum EpochLookupFailure {
                     Storage,
                     StaleSnapshot,
                     Conflict,
                 }
                 let lookup = match self.upstream_affinity_store.as_ref() {
+                    // The credential comes from the same snapshot as this epoch.
+                    // Storage compares it when a new ID is bound, so Muse needs
+                    // no read here. Resolved owners are current in storage; a
+                    // different epoch means this snapshot is behind.
+                    _ if muse_operation.is_some() => {
+                        let epoch = routed.record.owner_epoch;
+                        if request_affinity
+                            .as_ref()
+                            .is_none_or(|affinity| affinity.owner_epoch == epoch)
+                        {
+                            Ok(epoch)
+                        } else {
+                            Err(EpochLookupFailure::StaleSnapshot)
+                        }
+                    }
                     None => Err(EpochLookupFailure::Storage),
                     Some(store) => match store
                         .read_upstream_owner_epoch(routed.route.upstream_id, routed.record.revision)
@@ -8899,6 +8918,7 @@ impl Lifecycle {
                     | ProviderCapability::XaiResponses
                     | ProviderCapability::XaiResponsesCompact
                     | ProviderCapability::MuseResponses
+                    | ProviderCapability::MuseStoredResponse
             ) && routed.record.kind != StorageUpstreamKind::OpenaiOauth
                 && body_view
                     .value()
@@ -8912,6 +8932,17 @@ impl Lifecycle {
             codex_catalog_eligible_oauth_ids,
             settlement_parse,
         };
+        let muse_list =
+            crate::muse::listing::listed_kind(request_capability, &ctx.method, &ctx.path).map(
+                |_| muse_list::MuseListRequest {
+                    auth,
+                    ctx: &ctx,
+                    principal: &principal,
+                    routed: &routed,
+                    signer: Arc::clone(&signer),
+                    cache_metadata: &cache_metadata,
+                },
+            );
         response = self
             .finish_success_response(
                 response,
@@ -8966,6 +8997,7 @@ impl Lifecycle {
                 attempt_probe_guard,
                 attempt_rl_epoch,
                 overload_already_recorded,
+                muse_list.as_ref(),
             )
             .await;
         Ok(response)
@@ -9295,6 +9327,7 @@ impl Lifecycle {
         mut probe_guard: Option<crate::upstream_health::ProbeGuard>,
         attempt_rl_epoch: u64,
         overload_already_recorded: bool,
+        muse_list: Option<&muse_list::MuseListRequest<'_>>,
     ) -> Response<Body> {
         let mut compat_compact_pending = false;
         let compat_tier_policy = if response_affinity_context
@@ -10023,47 +10056,55 @@ impl Lifecycle {
                 response_affinity_context.store.as_ref(),
             ) {
                 (Some(page), Some(store)) => {
-                    crate::muse::listing::owned_page(
+                    Box::pin(self.owned_muse_page(
                         store.as_ref(),
                         crate::muse::listing::Owner {
                             principal_id: &response_affinity_context.principal_id,
                             upstream_id: response_affinity_context.upstream_id,
+                            owner_epoch: response_affinity_context.owner_epoch,
                             now_unix_secs: unix_secs(self.clock.now()),
                             ttl_secs: response_affinity_context.ttl_secs,
                         },
                         kind,
                         page,
-                    )
+                        muse_list,
+                    ))
                     .await
                 }
-                _ => None,
-            };
-            muse_list_unresolved = page.is_none();
-            if let Some(page) = page {
-                // The transform hook must not see the account-wide page either.
-                semantic_body = Some(page.clone());
-                downstream_body = page;
-                parts.headers.remove(http::header::ETAG);
-                parts.headers = sanitize_downstream_response_headers(
-                    std::mem::take(&mut parts.headers),
-                    downstream_body.len(),
-                    None,
-                );
-            } else {
-                semantic_body = None;
-                parts.status = StatusCode::SERVICE_UNAVAILABLE;
-                parts.headers.clear();
-                parts.headers.insert(
-                    CONTENT_TYPE,
-                    HeaderValue::from_static("application/json; charset=utf-8"),
-                );
-                downstream_body = provider_error_body(
-                    response_affinity_context.capability,
-                    parts.status,
-                    "api_error",
+                _ => Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
                     UPSTREAM_AFFINITY_UNAVAILABLE_MESSAGE,
-                    None,
-                );
+                )),
+            };
+            muse_list_unresolved = page.is_err();
+            match page {
+                Ok(page) => {
+                    // The transform hook must not see the account-wide page either.
+                    semantic_body = Some(page.clone());
+                    downstream_body = page;
+                    parts.headers.remove(http::header::ETAG);
+                    parts.headers = sanitize_downstream_response_headers(
+                        std::mem::take(&mut parts.headers),
+                        downstream_body.len(),
+                        None,
+                    );
+                }
+                Err((status, message)) => {
+                    semantic_body = None;
+                    parts.status = status;
+                    parts.headers.clear();
+                    parts.headers.insert(
+                        CONTENT_TYPE,
+                        HeaderValue::from_static("application/json; charset=utf-8"),
+                    );
+                    downstream_body = provider_error_body(
+                        response_affinity_context.capability,
+                        parts.status,
+                        "api_error",
+                        message,
+                        None,
+                    );
+                }
             }
         }
         if !body_collect_failed {
@@ -10346,7 +10387,7 @@ impl Lifecycle {
             } else {
                 None
             };
-            let mut stored_response_id = None;
+            let mut stored_ids = Vec::new();
             let extraction_failed = if let Some(response_json) = response_body_json.as_ref() {
                 match extract_response_affinity_keys(
                     response_affinity_context.capability,
@@ -10354,8 +10395,13 @@ impl Lifecycle {
                     &response_affinity_context.principal_id,
                 ) {
                     Ok(response_keys) => {
-                        stored_response_id = response_keys.stored_response_id;
+                        stored_ids.extend(response_keys.stored_response_id);
                         affinity_keys.extend(response_keys.keys);
+                        if response_affinity_context.response_storage_allowed {
+                            stored_ids
+                                .extend(response_keys.item_keys.iter().map(|key| key.value_sha256));
+                            affinity_keys.extend(response_keys.item_keys);
+                        }
                         response_affinity_context.capability
                             == ProviderCapability::GeminiCachedContentsCreate
                             && response_expiry.is_none()
@@ -10372,7 +10418,7 @@ impl Lifecycle {
                     &affinity_keys,
                     now_unix_secs,
                     response_expiry,
-                    stored_response_id,
+                    &stored_ids,
                 )
                 .await
                 .is_err()
@@ -12008,6 +12054,7 @@ impl Lifecycle {
             let mut stream_affinity_error: Option<cc_lb_lifecycle::StreamError> = None;
             let mut sse_affinity = SseAffinityExtractor::default();
             let mut bound_response_affinity_keys = HashSet::new();
+            let mut stream_item_writes = StreamItemWrites::default();
             let mut pending_request_affinity_keys =
                 response_affinity_context.pending_request_keys.clone();
             let mut stream_upstream_error_frame_emitted = false;
@@ -12713,9 +12760,18 @@ impl Lifecycle {
                                 } else {
                                     None
                                 };
-                                if let Some((response_keys, bind_pending_request)) =
+                                if let Some((mut response_keys, bind_pending_request)) =
                                     affinity_binding
                                 {
+                                    let stored_ids = stream_item_writes
+                                        .observe(
+                                            &response_affinity_context,
+                                            &parsed_event,
+                                            &mut response_keys,
+                                            &mut bound_response_affinity_keys,
+                                            unix_secs(affinity_clock.now()),
+                                        )
+                                        .await;
                                     let mut affinity_keys = response_keys
                                         .keys
                                         .iter()
@@ -12734,7 +12790,7 @@ impl Lifecycle {
                                         &affinity_keys,
                                         unix_secs(affinity_clock.now()),
                                         None,
-                                        response_keys.stored_response_id,
+                                        &stored_ids,
                                     )
                                     .await
                                     .is_err()
@@ -13795,7 +13851,16 @@ impl Lifecycle {
                             } else {
                                 None
                             };
-                            if let Some((response_keys, bind_pending_request)) = affinity_binding {
+                            if let Some((mut response_keys, bind_pending_request)) = affinity_binding {
+                                let stored_ids = stream_item_writes
+                                    .observe(
+                                        &response_affinity_context,
+                                        &parsed_event,
+                                        &mut response_keys,
+                                        &mut bound_response_affinity_keys,
+                                        unix_secs(affinity_clock.now()),
+                                    )
+                                    .await;
                                 let mut affinity_keys = response_keys
                                     .keys
                                     .iter()
@@ -13814,7 +13879,7 @@ impl Lifecycle {
                                     &affinity_keys,
                                     unix_secs(affinity_clock.now()),
                                     None,
-                                    response_keys.stored_response_id,
+                                    &stored_ids,
                                 )
                                 .await
                                 .is_err()
@@ -14612,7 +14677,7 @@ impl Lifecycle {
                     &pending_request_affinity_keys,
                     unix_secs(affinity_clock.now()),
                     None,
-                    None,
+                    &[],
                 )
                 .await
                 .is_err()

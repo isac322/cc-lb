@@ -15,8 +15,9 @@ use cc_lb_engine::{
 use cc_lb_lifecycle::LifecycleEvent;
 use cc_lb_storage_api::upstream::{UpstreamKind, UpstreamRecord};
 use cc_lb_storage_api::{
-    AsyncJobKey, AsyncJobRecord, AsyncJobSettlement, AsyncJobSettlementStore, StorageResult,
-    UpstreamAffinityBinding, UpstreamAffinityKey, UpstreamAffinityKind, UpstreamAffinityStore,
+    AsyncJobKey, AsyncJobRecord, AsyncJobSettlement, AsyncJobSettlementStore, StorageError,
+    StorageResult, UpstreamAffinityBinding, UpstreamAffinityKey, UpstreamAffinityKind,
+    UpstreamAffinityStore,
 };
 use cc_lb_upstream::{
     RetryDecision, ShapedRequest, SignedRequest, Signer, SignerError, SignerFactory,
@@ -55,6 +56,7 @@ fn reply(status: u16, body: Value) -> Reply {
 struct Call {
     host: String,
     path: String,
+    query: Option<String>,
     headers: HeaderMap,
     body: Bytes,
 }
@@ -92,6 +94,7 @@ impl UpstreamDispatch for FakeMeta {
         self.calls.lock().unwrap().push(Call {
             host: host.clone(),
             path: request.url().path().to_owned(),
+            query: request.url().query().map(ToOwned::to_owned),
             headers: request.headers().clone(),
             body: request.body().clone(),
         });
@@ -102,13 +105,27 @@ impl UpstreamDispatch for FakeMeta {
             .get_mut(&host)
             .and_then(VecDeque::pop_front)
             .unwrap_or_else(|| panic!("unscripted dispatch to {host}"));
+        // Meta flushes each event on its own.
+        let body = if reply.content_type == "text/event-stream" {
+            let events: Vec<_> = String::from_utf8_lossy(&reply.body)
+                .split_inclusive("\n\n")
+                .map(|event| Ok::<_, std::convert::Infallible>(Bytes::from(event.to_owned())))
+                .collect();
+            Body::from_stream(async_stream::stream! {
+                for event in events {
+                    yield event;
+                }
+            })
+        } else {
+            Body::from(reply.body)
+        };
         let mut builder = Response::builder()
             .status(reply.status)
             .header(http::header::CONTENT_TYPE, reply.content_type);
         for (name, value) in reply.headers {
             builder = builder.header(name, value);
         }
-        Ok(builder.body(Body::from(reply.body)).unwrap())
+        Ok(builder.body(body).unwrap())
     }
 }
 
@@ -145,7 +162,14 @@ impl SignerFactory for StubSignerFactory {
 }
 
 #[derive(Default)]
-struct Ownership(Mutex<HashMap<UpstreamAffinityKey, UpstreamAffinityBinding>>);
+struct Ownership(
+    Mutex<HashMap<UpstreamAffinityKey, UpstreamAffinityBinding>>,
+    /// Outcomes of the next writes that contain `HELD_ITEM`. Each write waits
+    /// for its own.
+    Mutex<VecDeque<tokio::sync::oneshot::Receiver<bool>>>,
+);
+
+const HELD_ITEM: &str = "msg_held";
 
 impl Ownership {
     fn seed(&self, principal: &str, kind: UpstreamAffinityKind, id: &str, upstream_id: Uuid) {
@@ -201,6 +225,17 @@ impl UpstreamAffinityStore for Ownership {
         _now_unix_secs: u64,
         _ttl_secs: u64,
     ) -> StorageResult<()> {
+        let held = key(PRINCIPAL, UpstreamAffinityKind::OpenaiResponseId, HELD_ITEM);
+        if bindings.iter().any(|binding| binding.key == held) {
+            let outcome = self.1.lock().unwrap().pop_front();
+            if let Some(outcome) = outcome
+                && !outcome.await.expect("test decides the write")
+            {
+                return Err(StorageError::Conflict {
+                    message: "scripted".to_owned(),
+                });
+            }
+        }
         let mut stored = self.0.lock().unwrap();
         for binding in bindings {
             stored.insert(binding.key.clone(), binding.clone());
@@ -278,6 +313,10 @@ struct Fixture {
 }
 
 fn fixture(kinds: &[UpstreamKind]) -> Fixture {
+    fixture_at_epoch(kinds, 0)
+}
+
+fn fixture_at_epoch(kinds: &[UpstreamKind], owner_epoch: u64) -> Fixture {
     let records = kinds
         .iter()
         .enumerate()
@@ -291,6 +330,7 @@ fn fixture(kinds: &[UpstreamKind]) -> Fixture {
                 base_url: Some(Url::parse(&format!("https://meta-{number}.test/")).unwrap()),
                 enabled: true,
                 revision: 1,
+                owner_epoch,
                 ..UpstreamRecord::default()
             }
         })
@@ -804,6 +844,283 @@ async fn lists_show_only_owned_resources_of_one_account() {
     assert!(ambiguous.meta.hosts().is_empty());
 }
 
+fn file_page(ids: &[&str], has_more: bool) -> Reply {
+    let data: Vec<Value> = ids.iter().map(|id| json!({"id": id})).collect();
+    reply(
+        200,
+        json!({
+            "object": "list",
+            "data": data,
+            "first_id": ids.first(),
+            "last_id": ids.last(),
+            "has_more": has_more
+        }),
+    )
+}
+
+#[tokio::test]
+async fn lists_skip_pages_that_hold_only_foreign_resources() {
+    let fixture = fixture(&[API]);
+    for id in ["file-mine-1", "file-mine-2"] {
+        fixture
+            .ownership
+            .seed(PRINCIPAL, UpstreamAffinityKind::MuseFileId, id, FIRST);
+    }
+    fixture.meta.script(
+        "meta-1.test",
+        [
+            file_page(&["file-a"], true),
+            file_page(&["file-b", "file-mine-1", "file-c", "file-mine-2"], false),
+        ],
+    );
+    let (status, body) = fixture
+        .send(
+            Method::GET,
+            "/v1/files?limit=1&purpose=user_data",
+            Value::Null,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body,
+        json!({
+            "object": "list",
+            "data": [{"id": "file-mine-1"}],
+            "first_id": "file-mine-1",
+            "last_id": "file-mine-1",
+            "has_more": true
+        })
+    );
+    assert_eq!(
+        fixture.meta.calls.lock().unwrap()[1].query.as_deref(),
+        Some("purpose=user_data&limit=10000&after=file-a")
+    );
+
+    // The end of the account's list ends the search.
+    fixture.meta.script(
+        "meta-1.test",
+        [file_page(&["file-a"], true), file_page(&["file-b"], false)],
+    );
+    let (_, body) = fixture.send(Method::GET, "/v1/files", Value::Null).await;
+    assert_eq!(
+        (&body["data"], &body["has_more"]),
+        (&json!([]), &json!(false))
+    );
+
+    // An endless foreign run stops at the bound and names no foreign ID.
+    let before = fixture.meta.hosts().len();
+    fixture.meta.script(
+        "meta-1.test",
+        std::iter::repeat_with(|| file_page(&["file-a"], true)).take(11),
+    );
+    let (status, body) = fixture.send(Method::GET, "/v1/files", Value::Null).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(!body.to_string().contains("file-a"), "{body}");
+    assert_eq!(fixture.meta.hosts().len() - before, 11);
+}
+
+#[tokio::test]
+async fn output_items_can_be_referenced_only_by_their_creator() {
+    let reference = |id: &str| {
+        json!({
+            "model": "muse-spark-1.3",
+            "input": [{"type": "item_reference", "id": id}]
+        })
+    };
+    let item = json!({"type": "message", "id": "msg_1", "role": "assistant", "content": []});
+    let response = json!({
+        "id": "resp_1", "object": "response", "status": "completed", "output": [item]
+    });
+    let mut stream = reply(200, Value::Null);
+    stream.content_type = "text/event-stream";
+    stream.body = Bytes::from(
+        [
+            json!({"type": "response.output_item.added", "output_index": 0, "item": item}),
+            json!({"type": "response.completed", "response": response}),
+        ]
+        .iter()
+        .map(|event| format!("data: {event}\n\n"))
+        .collect::<String>(),
+    );
+    for (streaming, answer) in [(false, reply(200, response)), (true, stream)] {
+        let fixture = fixture(&[API, API]);
+        fixture.ownership.seed(
+            PRINCIPAL,
+            UpstreamAffinityKind::MuseFileId,
+            "file-2",
+            SECOND,
+        );
+        fixture.ownership.seed(
+            "someone-else",
+            UpstreamAffinityKind::OpenaiResponseId,
+            "msg_x",
+            SECOND,
+        );
+        fixture
+            .meta
+            .script("meta-2.test", [answer, reply(200, json!({"id": "resp_2"}))]);
+        let create = json!({
+            "model": "muse-spark-1.3",
+            "stream": streaming,
+            "input": [{"role": "user", "content": [
+                {"type": "input_file", "file_id": "file-2"}
+            ]}]
+        });
+        let (status, _) = fixture.send(Method::POST, "/v1/responses", create).await;
+        assert_eq!(status, StatusCode::OK);
+        let binding = fixture
+            .ownership
+            .get(UpstreamAffinityKind::OpenaiResponseId, "msg_1")
+            .expect("output item is owned");
+        assert!(binding.expires_at_unix_secs >= Some(NOW + 30 * 86_400));
+
+        for path in ["/v1/responses", "/v1/responses/input_tokens"] {
+            let (status, body) = fixture.send(Method::POST, path, reference("msg_x")).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{path}: {body}");
+        }
+        let (status, _) = fixture
+            .send(Method::POST, "/v1/responses", reference("msg_1"))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(fixture.meta.hosts(), ["meta-2.test"; 2]);
+    }
+}
+
+#[tokio::test]
+async fn streamed_items_are_owned_when_the_last_event_arrives() {
+    use http_body_util::BodyExt;
+
+    let item = json!({"type": "message", "id": HELD_ITEM, "role": "assistant", "content": []});
+    // Outcomes of the early write and, if that fails, of the final one.
+    for (last_event, outcomes, owned) in [
+        ("response.completed", &[true][..], true),
+        ("response.completed", &[false, true], true),
+        ("response.completed", &[false, false], false),
+        ("response.failed", &[false, true], true),
+    ] {
+        let case = format!("{last_event} {outcomes:?}");
+        let fixture = fixture(&[API]);
+        let mut decisions = Vec::new();
+        for _ in outcomes {
+            let (decide, outcome) = tokio::sync::oneshot::channel();
+            decisions.push(decide);
+            fixture.ownership.1.lock().unwrap().push_back(outcome);
+        }
+        let mut stream = reply(200, Value::Null);
+        stream.content_type = "text/event-stream";
+        // The last event does not repeat the item, so only the early write knows it.
+        stream.body = Bytes::from(format!(
+            "data: {}\n\ndata: {}\n\n",
+            json!({"type": "response.output_item.added", "output_index": 0, "item": item}),
+            json!({"type": last_event, "response": {
+                "id": "resp_1", "object": "response", "output": [],
+                "status": last_event.trim_start_matches("response.")
+            }}),
+        ));
+        fixture
+            .meta
+            .script("meta-1.test", [stream, reply(200, json!({"id": "resp_2"}))]);
+
+        let create = json!({"model": "muse-spark-1.3", "stream": true, "input": "hi"});
+        let mut request = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/responses")
+            .header("x-api-key", managed_api_key())
+            .body(Bytes::from(create.to_string()))
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(ProviderScope(Provider::Muse));
+        let auth = fixture
+            .lifecycle
+            .authenticate(request.headers())
+            .await
+            .expect("fixture key authenticates");
+        let response = fixture
+            .lifecycle
+            .handle(request, &auth)
+            .await
+            .expect("lifecycle answers");
+        let mut body = response.into_body();
+        // The announcement is relayed while its write is still held.
+        let first = body
+            .frame()
+            .await
+            .expect("announcement arrives")
+            .expect("body stays readable")
+            .into_data()
+            .expect("data frame");
+        assert!(
+            String::from_utf8_lossy(&first).contains(HELD_ITEM),
+            "{case}"
+        );
+        {
+            let mut next = std::pin::pin!(body.frame());
+            for _ in 0..100 {
+                let polled =
+                    std::future::poll_fn(|cx| std::task::Poll::Ready(next.as_mut().poll(cx))).await;
+                assert!(
+                    polled.is_pending(),
+                    "{case}: the last event overtook the item write"
+                );
+                tokio::task::yield_now().await;
+            }
+        }
+        for (decide, outcome) in decisions.into_iter().zip(outcomes) {
+            decide.send(*outcome).expect("write is waiting");
+        }
+        let rest = body.collect().await.expect("body ends").to_bytes();
+        let rest = String::from_utf8_lossy(&rest);
+        assert_eq!(rest.contains(last_event), owned, "{case}: {rest}");
+        assert!(fixture.ownership.1.lock().unwrap().is_empty(), "{case}");
+
+        let (status, _) = fixture
+            .send(
+                Method::POST,
+                "/v1/responses",
+                json!({
+                    "model": "muse-spark-1.3",
+                    "input": [{"type": "item_reference", "id": HELD_ITEM}]
+                }),
+            )
+            .await;
+        let expected = if owned {
+            StatusCode::OK
+        } else {
+            StatusCode::CONFLICT
+        };
+        assert_eq!(status, expected, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn ownership_from_before_an_account_change_is_ignored() {
+    let fixture = fixture_at_epoch(&[API], 1);
+    let kind = UpstreamAffinityKind::MuseFileId;
+    // The fixture seeds epoch 0, as recorded for the previous account.
+    fixture.ownership.seed(PRINCIPAL, kind, "file-old", FIRST);
+    let (status, _) = fixture
+        .send(Method::GET, "/v1/files/file-old", Value::Null)
+        .await;
+    assert_ne!(status, StatusCode::OK);
+    assert!(fixture.meta.hosts().is_empty());
+
+    fixture.meta.script(
+        "meta-1.test",
+        [
+            reply(200, json!({"id": "file-new", "object": "file"})),
+            file_page(&["file-old", "file-new"], false),
+        ],
+    );
+    fixture
+        .send(Method::POST, "/v1/files", json!({"purpose": "user_data"}))
+        .await;
+    let binding = fixture.ownership.get(kind, "file-new").expect("owned");
+    assert_eq!(binding.owner_epoch, 1);
+    let (_, body) = fixture.send(Method::GET, "/v1/files", Value::Null).await;
+    assert_eq!(body["data"], json!([{"id": "file-new"}]));
+}
+
 #[tokio::test]
 async fn failover_happens_only_before_meta_processed_the_request() {
     let ok = || reply(200, json!({"id": "resp_ok", "status": "completed"}));
@@ -1071,6 +1388,65 @@ async fn background_and_video_usage_is_recorded_by_one_poll() {
         .send(Method::GET, "/v1/responses/resp_bg", Value::Null)
         .await;
     assert!(!observed_usage(&mut events, &mut Vec::new()).await);
+}
+
+#[tokio::test]
+async fn a_retrieval_body_cannot_change_settlement() {
+    for (path, create_path, model, created, done) in [
+        (
+            "/v1/responses/resp_bg",
+            "/v1/responses",
+            "muse-spark-1.3",
+            json!({"id": "resp_bg", "status": "queued", "background": true}),
+            json!({
+                "id": "resp_bg", "object": "response", "status": "completed", "background": true,
+                "usage": {"input_tokens": 10, "output_tokens": 5}
+            }),
+        ),
+        (
+            "/v1/videos/video_1",
+            "/v1/videos",
+            "muse-video-2.0",
+            json!({"id": "video_1", "status": "queued"}),
+            json!({
+                "id": "video_1", "object": "video", "status": "completed",
+                "usage": {"output_video_seconds": 4, "input_video_seconds": 0}
+            }),
+        ),
+    ] {
+        let fixture = fixture(&[API]);
+        fixture
+            .meta
+            .script("meta-1.test", [reply(200, created), reply(200, done)]);
+        let mut events = fixture.bus.bus.subscribe_lifecycle();
+        let create = json!({"model": model, "input": "hi", "prompt": "a", "background": true});
+        fixture.send(Method::POST, create_path, create).await;
+        fixture.ledger.created.notified().await;
+        assert!(!observed_usage(&mut events, &mut Vec::new()).await);
+
+        let body = json!({"stream": true, "model": "cheap"});
+        let (status, _) = fixture.send(Method::GET, path, body).await;
+        assert_eq!(status, StatusCode::OK);
+        // Pricing keeps the first model a request reports, so none may precede
+        // the recorded one.
+        let mut models = Vec::new();
+        let mut streamed = false;
+        loop {
+            match events.recv().await.expect("event bus stays open") {
+                LifecycleEvent::RequestStarted { stream, .. } => streamed |= stream,
+                LifecycleEvent::ParseCompleted {
+                    result: Ok(parse), ..
+                } => models.extend(parse.model),
+                LifecycleEvent::RouteCompleted {
+                    result: Ok(route), ..
+                } => models.extend(route.model),
+                LifecycleEvent::RequestTerminated { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(models, [model], "{path}");
+        assert!(!streamed, "{path}");
+    }
 }
 
 #[tokio::test]

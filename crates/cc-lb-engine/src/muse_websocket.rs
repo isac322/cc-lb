@@ -1,7 +1,7 @@
 //! First-frame credential contract shared by the two Muse realtime sockets.
 //!
 //! Meta reads the credential from the first JSON text frame, not from HTTP
-//! headers. The client's `authorization` object is dropped before plugins and
+//! headers. Every client `authorization` object is dropped before plugins and
 //! observability see the frame, and the upstream credential is added back
 //! immediately before the provider write.
 use crate::Authenticated;
@@ -24,6 +24,7 @@ pub const VOICE_REALTIME_PATH: &str = "/v1/voice/realtime";
 pub const POLICY_VIOLATION_CLOSE_CODE: u16 = 1008;
 
 const AUTHORIZATION_FIELD: &str = "authorization";
+const MESSAGE_FIELD: &str = "message";
 
 /// Upstream key written into the first provider frame.
 pub(crate) struct MuseFrameCredential(String);
@@ -56,16 +57,28 @@ impl MuseFrameCredential {
         })
     }
 
-    /// Returns the provider handshake, or `None` when `frame` is not a JSON object.
-    pub(crate) fn authorize(&self, kind: RealtimeWebSocketKind, frame: &[u8]) -> Option<String> {
-        let mut handshake = parse_object(frame)?;
+    /// Returns the provider handshake for the `frame` that plugins produced from
+    /// `handshake`, or `None` when that frame is not a JSON object.
+    pub(crate) fn authorize(
+        &self,
+        kind: RealtimeWebSocketKind,
+        handshake: MuseHandshake,
+        frame: &[u8],
+    ) -> Option<String> {
+        let mut object = if frame == handshake.frame {
+            handshake.object
+        } else {
+            let mut object = parse_object(frame)?;
+            remove_authorization(&mut object);
+            object
+        };
         let authorization = match kind {
             RealtimeWebSocketKind::MuseAsr => json!({"accessToken": format!("Bearer {}", self.0)}),
             RealtimeWebSocketKind::MuseVoice => json!({"access_token": self.0}),
             RealtimeWebSocketKind::Openai | RealtimeWebSocketKind::Gemini => return None,
         };
-        handshake.insert(AUTHORIZATION_FIELD.to_owned(), authorization);
-        serde_json::to_string(&handshake).ok()
+        object.insert(AUTHORIZATION_FIELD.to_owned(), authorization);
+        serde_json::to_string(&object).ok()
     }
 }
 
@@ -95,44 +108,59 @@ fn parse_object(frame: &[u8]) -> Option<Map<String, Value>> {
     }
 }
 
-/// Drops the client's whole `authorization` object from the handshake frame.
-pub fn sanitize_handshake(_auth: &Authenticated, frame: &[u8]) -> Result<Bytes, WebSocketError> {
-    let invalid = || {
+/// Drops the credential objects that [`frame_has_authorization`] detects.
+fn remove_authorization(object: &mut Map<String, Value>) {
+    object.remove(AUTHORIZATION_FIELD);
+    if let Some(Value::Object(message)) = object.get_mut(MESSAGE_FIELD) {
+        message.remove(AUTHORIZATION_FIELD);
+    }
+}
+
+/// First client frame without any client credential.
+pub struct MuseHandshake {
+    object: Map<String, Value>,
+    /// `object` as serialized for plugins and observability.
+    frame: Bytes,
+}
+
+impl MuseHandshake {
+    fn parse(frame: &[u8]) -> Option<Self> {
+        let mut object = parse_object(frame)?;
+        remove_authorization(&mut object);
+        let frame = serde_json::to_vec(&object).ok()?.into();
+        Some(Self { object, frame })
+    }
+
+    pub fn frame(&self) -> &Bytes {
+        &self.frame
+    }
+
+    pub fn model(&self) -> Option<&str> {
+        self.object.get("model").and_then(Value::as_str)
+    }
+
+    /// Whether Meta runs a separately billed Muse model for this session.
+    pub(crate) fn server_delegation(&self) -> bool {
+        self.object
+            .get("session")
+            .and_then(|session| session.pointer("/delegation/type"))
+            .and_then(Value::as_str)
+            == Some("RESPONSES")
+    }
+}
+
+/// Reads the handshake frame and drops the client's credentials from it.
+pub fn sanitize_handshake(
+    _auth: &Authenticated,
+    frame: &[u8],
+) -> Result<MuseHandshake, WebSocketError> {
+    MuseHandshake::parse(frame).ok_or_else(|| {
         WebSocketError::new(
             400,
             "invalid_handshake",
             "the first frame must be a JSON object text frame",
         )
-    };
-    let mut handshake = parse_object(frame).ok_or_else(invalid)?;
-    handshake.remove(AUTHORIZATION_FIELD);
-    serde_json::to_vec(&handshake)
-        .map(Bytes::from)
-        .map_err(|_| invalid())
-}
-
-/// Admission facts read from a sanitized handshake.
-#[derive(Debug, Default, Eq, PartialEq)]
-pub(crate) struct MuseSetup {
-    pub(crate) model: Option<String>,
-    /// Meta runs a separately billed Muse model for this session.
-    pub(crate) server_delegation: bool,
-}
-
-pub(crate) fn parse_setup(_auth: &Authenticated, frame: &[u8]) -> MuseSetup {
-    let Ok(value) = sonic_rs::from_slice::<Value>(frame) else {
-        return MuseSetup::default();
-    };
-    MuseSetup {
-        model: value
-            .get("model")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        server_delegation: value
-            .pointer("/session/delegation/type")
-            .and_then(Value::as_str)
-            == Some("RESPONSES"),
-    }
+    })
 }
 
 /// Whether a client text frame after the handshake carries a credential object.
@@ -144,7 +172,7 @@ pub fn frame_has_authorization(frame: &[u8]) -> bool {
         && parse_object(frame).is_some_and(|event| {
             event.contains_key(AUTHORIZATION_FIELD)
                 || event
-                    .get("message")
+                    .get(MESSAGE_FIELD)
                     .is_some_and(|message| message.get(AUTHORIZATION_FIELD).is_some())
         })
 }
@@ -283,20 +311,73 @@ mod tests {
             assert_eq!(headers["user-agent"], "client/1");
             assert!(!format!("{credential:?}").contains(KEY));
 
-            // A plugin cannot choose the credential.
-            let frame = credential
-                .authorize(
-                    kind,
-                    br#"{"authorization":{"other":"x"},"model":"m","n":1.5}"#,
+            let handshake = || {
+                MuseHandshake::parse(
+                    br#"{"authorization":{"other":"caller"},"model":"m","n":1.5,
+                        "message":{"authorization":{"access_token":"caller"},"type":"x"}}"#,
                 )
-                .unwrap();
-            assert_eq!(
-                serde_json::from_str::<Value>(&frame).unwrap(),
-                json!({"authorization": expected, "model": "m", "n": 1.5})
-            );
-            assert!(credential.authorize(kind, b"[]").is_none());
+                .unwrap()
+            };
+            let unchanged = handshake().frame().clone();
+            // A plugin cannot choose the credential.
+            let replaced: &[u8] = br#"{"authorization":{"other":"x"},"model":"plugin",
+                "message":{"authorization":{"access_token":"x"},"type":"x"}}"#;
+            for (frame, provider) in [
+                (
+                    &unchanged[..],
+                    json!({"authorization": expected, "model": "m", "n": 1.5,
+                        "message": {"type": "x"}}),
+                ),
+                (
+                    replaced,
+                    json!({"authorization": expected, "model": "plugin",
+                        "message": {"type": "x"}}),
+                ),
+            ] {
+                let authorized = credential.authorize(kind, handshake(), frame).unwrap();
+                assert_eq!(
+                    serde_json::from_str::<Value>(&authorized).unwrap(),
+                    provider
+                );
+            }
+            assert!(credential.authorize(kind, handshake(), b"[]").is_none());
         }
         assert!(MuseFrameCredential::take_from(&mut HeaderMap::new()).is_err());
+    }
+
+    #[test]
+    fn handshake_exposes_admission_facts_without_client_credentials() {
+        for (frame, sanitized, model, delegation) in [
+            (
+                r#"{"authorization":{"accessToken":"x"},"model":"m",
+                    "session":{"delegation":{"type":"RESPONSES"}}}"#,
+                json!({"model": "m", "session": {"delegation": {"type": "RESPONSES"}}}),
+                Some("m"),
+                true,
+            ),
+            (
+                r#"{"message":{"\u0061uthorization":{"access_token":"x"},"type":"x"},
+                    "session":{"delegation":{"type":"CLIENT"}}}"#,
+                json!({"message": {"type": "x"}, "session": {"delegation": {"type": "CLIENT"}}}),
+                None,
+                false,
+            ),
+            (
+                r#"{"message":"authorization"}"#,
+                json!({"message": "authorization"}),
+                None,
+                false,
+            ),
+        ] {
+            let handshake = MuseHandshake::parse(frame.as_bytes()).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(handshake.frame()).unwrap(),
+                sanitized
+            );
+            assert!(!frame_has_authorization(handshake.frame()));
+            assert_eq!(handshake.model(), model);
+            assert_eq!(handshake.server_delegation(), delegation);
+        }
     }
 
     #[test]

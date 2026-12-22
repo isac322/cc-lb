@@ -3122,6 +3122,7 @@ async fn issue_1002_sse_relay_expires_from_dispatch_not_message_start()
             None,
             0,
             false,
+            None,
         )
         .await;
     assert_eq!(response.into_body().collect().await?.to_bytes(), BUFFERED);

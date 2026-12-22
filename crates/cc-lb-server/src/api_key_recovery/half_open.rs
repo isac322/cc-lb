@@ -5,6 +5,7 @@
 //! the count of earlier lifts is kept here to continue the backoff.
 
 use cc_lb_aead::AeadService;
+use cc_lb_clock::{Clock, unix_secs};
 use cc_lb_control::anthropic_api_key::AnthropicOrgApi;
 use cc_lb_control::api_key_stop::muse_half_open_meta_key;
 use cc_lb_storage_api::{
@@ -35,8 +36,11 @@ pub(super) async fn check(
     record: &UpstreamRecord,
     stop: &ApiKeyStop,
     token: Uuid,
+    clock: &dyn Clock,
 ) -> StorageResult<bool> {
-    let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or_default();
+    // The wait for a scheduled recheck is part of the episode, so its age is
+    // measured when the new stop was recorded, not now.
+    let recorded_at = storage.api_key_stop_recorded_at(stop).await?;
     let key = muse_half_open_meta_key(record.id);
     let lifts = storage
         .get_meta_value(&key)
@@ -44,7 +48,8 @@ pub(super) async fn check(
         .and_then(|raw| serde_json::from_str::<Lifts>(&raw).ok())
         .filter(|lifts| {
             lifts.billing_identity_revision == record.billing_identity_revision
-                && now.saturating_sub(lifts.last_unix_secs) <= EPISODE_SECS
+                && recorded_at
+                    .is_some_and(|at| at.saturating_sub(lifts.last_unix_secs) <= EPISODE_SECS)
         })
         .map_or(0, |lifts| lifts.count);
     if lifts > 0 && stop.failures == 0 {
@@ -60,7 +65,7 @@ pub(super) async fn check(
         let lifts = Lifts {
             billing_identity_revision: record.billing_identity_revision,
             count: lifts.saturating_add(1),
-            last_unix_secs: now,
+            last_unix_secs: unix_secs(clock.now()),
         };
         let raw = serde_json::to_string(&lifts).map_err(|error| StorageError::Fatal {
             message: format!("cannot encode billing recovery state: {error}"),
@@ -139,7 +144,7 @@ mod tests {
         .unwrap();
         let runtime = CredentialRuntime::new(Arc::new(db.clone()));
         let stops = ApiKeyStops::default();
-        let check = || probe_due_key(&db, &api, &aead, &runtime);
+        let check = || probe_due_key(&db, &api, &aead, &runtime, &*clock);
         let reject = || {
             stops.record(
                 &key,
@@ -175,6 +180,37 @@ mod tests {
                 .all(|call| call == "GET /v1/models")
         );
         assert_eq!(calls.lock().unwrap().len(), 2);
+
+        // Waiting for a recheck must not age the episode out: the third lift
+        // comes up to two hours after its stop, the fourth up to six.
+        for (lifts, wait) in [(3, 7_200), (4, 21_600)] {
+            stops.refresh(Vec::new());
+            clock.advance_secs(3_000);
+            reject().await;
+            clock.advance_secs(300);
+            assert!(check().await.unwrap());
+            clock.advance_secs(wait);
+            assert!(check().await.unwrap());
+            assert!(db.list_api_key_stops().await.unwrap().is_empty());
+            assert_eq!(calls.lock().unwrap().len(), lifts);
+        }
+        stops.refresh(Vec::new());
+        reject().await;
+        clock.advance_secs(300);
+        assert!(check().await.unwrap());
+        clock.advance_secs(7_200);
+        assert!(!check().await.unwrap(), "the longest wait still applies");
+        clock.advance_secs(14_400);
+        assert!(check().await.unwrap());
+        assert_eq!(calls.lock().unwrap().len(), 5);
+
+        // A stop recorded later than that is a new problem.
+        stops.refresh(Vec::new());
+        clock.advance_secs(EPISODE_SECS + 1);
+        reject().await;
+        clock.advance_secs(300);
+        assert!(check().await.unwrap());
+        assert_eq!(calls.lock().unwrap().len(), 6, "checked without a wait");
         server.abort();
     }
 

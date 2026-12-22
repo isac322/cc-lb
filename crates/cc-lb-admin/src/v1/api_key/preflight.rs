@@ -2262,6 +2262,8 @@ pub(crate) struct PreparedApiKeyUpdate {
     pub(crate) check: Option<KeyCheck>,
     /// Key, workspace, project, or host changed: the usage-poll state restarts.
     pub(crate) reset_poll_state: bool,
+    /// `new_key` is the stored Muse key again, so the account cannot differ.
+    pub(crate) same_account: bool,
 }
 
 /// What a PUT asks of an API-key upstream's key, workspace, and host.
@@ -2406,11 +2408,16 @@ pub(crate) async fn prepare_api_key_update(
     }
     let workspace_id =
         (check.workspace_id != current.workspace_id).then(|| check.workspace_id.clone());
+    let same_account = current.kind == UpstreamKind::MuseApiKey
+        && new_key.as_ref().is_some_and(|key| {
+            stored_api_key(state, current).is_ok_and(|stored| stored.as_str() == key.as_str())
+        });
     Ok(PreparedApiKeyUpdate {
         new_key,
         workspace_id,
         check: Some(check),
         reset_poll_state: true,
+        same_account,
     })
 }
 

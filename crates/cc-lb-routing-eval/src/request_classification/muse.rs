@@ -118,6 +118,39 @@ mod tests {
     }
 
     #[test]
+    fn only_headers_can_contradict_muse_code() {
+        let classify = |body: &serde_json::Value, headers: &HeaderMap| {
+            classify_and_observe_harness(
+                Some(body),
+                Some("root"),
+                None,
+                false,
+                None,
+                false,
+                None,
+                headers,
+            )
+        };
+        let mut headers = headers(&[
+            ("x-client-id", "tbh:exec"),
+            ("user-agent", MUSE_AGENT),
+            ("x-tbh-agent-role", "main"),
+        ]);
+        let plain = json!({"input": "hi"});
+        let expected = classify(&plain, &headers);
+        assert_eq!(expected.1.harness, Some("muse_code"));
+        for body in [
+            json!({"input": "hi", "client_metadata": {"originator": "codex_cli_rs"}}),
+            json!({"input": "hi", "tags": ["product=hermes-agent"]}),
+        ] {
+            assert_eq!(classify(&body, &headers), expected, "{body}");
+        }
+
+        headers.insert("originator", HeaderValue::from_static("codex_cli_rs"));
+        assert_eq!(classify(&plain, &headers).1.detection, "ambiguous");
+    }
+
+    #[test]
     fn muse_headers_do_not_change_other_clients() {
         let body = json!({"system": "You are omp's trusted coding assistant."});
         for identity in [

@@ -326,6 +326,9 @@ pub(crate) struct ResponseAffinityKeys {
     /// Digest of the root response ID, not encrypted reasoning or compaction.
     /// The request's effective `store` policy must also allow storage.
     pub(crate) stored_response_id: Option<[u8; 32]>,
+    /// Muse output items. A later request can name one through an
+    /// `item_reference` for as long as its response is stored.
+    pub(crate) item_keys: Vec<UpstreamAffinityKey>,
 }
 
 /// Extracts the provider-owned state a buffered successful response creates.
@@ -527,13 +530,17 @@ pub(crate) fn extract_response_affinity_keys_from_sse_event(
                     collector.muse_stored_response(response)?;
                 }
             }
-            if event_type == "response.output_item.done"
-                && let Some(item) = value.get("item")
+            // Announced items are recorded early, so ownership is settled by the
+            // time the client can reference them.
+            if matches!(
+                event_type,
+                "response.output_item.added" | "response.output_item.done"
+            ) && let Some(item) = value.get("item")
             {
-                collector.openai_reasoning_tree(Some(item))?;
-                crate::muse::references::response_item_containers(item, &mut |kind, id| {
-                    collector.push(kind, id)
-                })?;
+                if event_type == "response.output_item.done" {
+                    collector.openai_reasoning_tree(Some(item))?;
+                }
+                collector.muse_output_item(item)?;
             }
         }
         (ProviderCapability::MuseMessages, Some("message_start")) => {
@@ -567,6 +574,7 @@ struct KeyCollector<'a> {
     keys: Vec<UpstreamAffinityKey>,
     response_scope: OpenaiResponseReferenceScope,
     stored_response_id: Option<[u8; 32]>,
+    item_keys: Vec<UpstreamAffinityKey>,
 }
 
 fn extract_gemini_cached_content(
@@ -594,6 +602,7 @@ impl<'a> KeyCollector<'a> {
             keys: Vec::new(),
             response_scope: OpenaiResponseReferenceScope::Durable,
             stored_response_id: None,
+            item_keys: Vec::new(),
         }
     }
 
@@ -601,6 +610,7 @@ impl<'a> KeyCollector<'a> {
         ResponseAffinityKeys {
             keys: self.keys,
             stored_response_id: self.stored_response_id,
+            item_keys: self.item_keys,
         }
     }
 
@@ -678,7 +688,7 @@ impl<'a> KeyCollector<'a> {
 
     fn muse_response(&mut self, response: &Value) -> Result<(), UpstreamAffinityExtractionError> {
         self.openai_response(response)?;
-        self.muse_output_containers(response)
+        self.muse_output(response)
     }
 
     /// The caller already owns a stored response, so only the state its output
@@ -688,7 +698,7 @@ impl<'a> KeyCollector<'a> {
         response: &Value,
     ) -> Result<(), UpstreamAffinityExtractionError> {
         self.openai_reasoning_tree(response.get("output"))?;
-        self.muse_output_containers(response)
+        self.muse_output(response)
     }
 
     fn muse_message(&mut self, message: &Value) -> Result<(), UpstreamAffinityExtractionError> {
@@ -709,19 +719,33 @@ impl<'a> KeyCollector<'a> {
         Ok(())
     }
 
-    fn muse_output_containers(
-        &mut self,
-        response: &Value,
-    ) -> Result<(), UpstreamAffinityExtractionError> {
+    fn muse_output(&mut self, response: &Value) -> Result<(), UpstreamAffinityExtractionError> {
         for item in response
             .get("output")
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
         {
-            crate::muse::references::response_item_containers(item, &mut |kind, id| {
-                self.push(kind, id)
-            })?;
+            self.muse_output_item(item)?;
+        }
+        Ok(())
+    }
+
+    fn muse_output_item(&mut self, item: &Value) -> Result<(), UpstreamAffinityExtractionError> {
+        crate::muse::references::response_item_containers(item, &mut |kind, id| {
+            self.push(kind, id)
+        })?;
+        let kind = UpstreamAffinityKind::OpenaiResponseId;
+        if let Some(id) = reference_id(item.get("id")) {
+            let value_sha256 = Sha256::digest(id.as_bytes()).into();
+            if self.seen.insert((kind, value_sha256)) {
+                self.item_keys.push(UpstreamAffinityKey {
+                    principal_id: self.principal_id.to_owned(),
+                    provider: self.provider.to_owned(),
+                    kind,
+                    value_sha256,
+                });
+            }
         }
         Ok(())
     }

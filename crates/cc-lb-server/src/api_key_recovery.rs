@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cc_lb_aead::AeadService;
+use cc_lb_clock::{Clock, ClockHandle};
 use cc_lb_control::anthropic_api_key::AnthropicOrgApi;
 use cc_lb_control::api_key_stops::ApiKeyStops;
 use cc_lb_domain::CredentialMode;
@@ -149,6 +150,7 @@ async fn probe_due_key(
     api: &AnthropicOrgApi,
     aead: &AeadService,
     credential_runtime: &CredentialRuntime,
+    clock: &dyn Clock,
 ) -> StorageResult<bool> {
     let token = Uuid::new_v4();
     let Some(stop) = storage.claim_api_key_probe(token).await? else {
@@ -169,7 +171,7 @@ async fn probe_due_key(
         return Ok(true);
     };
     if record.kind == UpstreamKind::MuseApiKey {
-        return half_open::check(storage, api, aead, &record, &stop, token).await;
+        return half_open::check(storage, api, aead, &record, &stop, token, clock).await;
     }
     let result = if record.credential_mode == CredentialMode::Wif {
         probe::check_wif(api, credential_runtime, &record, &stop.model).await
@@ -215,6 +217,7 @@ pub(crate) async fn run(
     api: AnthropicOrgApi,
     aead: Arc<AeadService>,
     credential_runtime: Arc<CredentialRuntime>,
+    clock: ClockHandle,
     cancel: CancellationToken,
 ) {
     tokio::join!(
@@ -224,6 +227,7 @@ pub(crate) async fn run(
             &api,
             &aead,
             &credential_runtime,
+            &*clock,
             &cancel
         ),
         wif_recheck::run(storage.as_ref(), &credential_runtime, &cancel),
@@ -236,6 +240,7 @@ async fn run_billing_checks(
     api: &AnthropicOrgApi,
     aead: &AeadService,
     credential_runtime: &CredentialRuntime,
+    clock: &dyn Clock,
     cancel: &CancellationToken,
 ) {
     let mut ticks = tokio::time::interval(Duration::from_secs(30));
@@ -253,7 +258,7 @@ async fn run_billing_checks(
             if cancel.is_cancelled() {
                 return;
             }
-            match probe_due_key(storage, api, aead, credential_runtime).await {
+            match probe_due_key(storage, api, aead, credential_runtime, clock).await {
                 Ok(true) => (),
                 Ok(false) => break,
                 Err(error) => {
@@ -439,7 +444,7 @@ mod tests {
         .unwrap();
         let stops = ApiKeyStops::default();
         let runtime = CredentialRuntime::new(Arc::new(db.clone()));
-        let check = || probe_due_key(&db, &api, &aead, &runtime);
+        let check = || probe_due_key(&db, &api, &aead, &runtime, &*clock);
         assert!(!check().await.unwrap());
         stops.record(
             &key,

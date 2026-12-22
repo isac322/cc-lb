@@ -617,6 +617,7 @@ async fn update_split(
         || update.openai_reporting_scope.is_some()
         || api_key_changed
         || oauth_changed;
+    let same_account = update.same_account;
     let oauth_generation_changed = update.oauth_token_generation.is_some();
     let api_key_ciphertext = update.api_key_ciphertext.take();
     let oauth_tokens = update.oauth_tokens.take();
@@ -684,9 +685,11 @@ async fn update_split(
         .execute(&mut *tx)
         .await
         .map_err(map_sqlx_error)?;
-        // An explicit bundle import may change the account, so OpenAI, Gemini
-        // and Muse current readings no longer describe this credential.
-        reset_current_oauth_quota_in_tx(&mut tx, id).await?;
+        if !same_account {
+            // An explicit bundle import may change the account, so OpenAI, Gemini
+            // and Muse current readings no longer describe this credential.
+            reset_current_oauth_quota_in_tx(&mut tx, id).await?;
+        }
     }
     if let Some(generation) = oauth_token_generation {
         update_split_oauth_token_generation_in_tx(&mut tx, id, generation).await?;
@@ -713,8 +716,7 @@ async fn update_split(
     } else {
         false
     };
-    let identity_changed = api_key_changed
-        || oauth_changed
+    let identity_changed = ((api_key_changed || oauth_changed) && !same_account)
         || oauth_generation_changed
         || access_identity_changed
         || scope_changed;
@@ -1248,7 +1250,7 @@ async fn update_split_oauth_token(
     if reset_quota {
         reset_current_oauth_quota_in_tx(&mut tx, id).await?;
     }
-    bump_split_owner_epoch_in_tx(&mut tx, id).await?;
+    touch_split_spec_in_tx(&mut tx, id).await?;
     let record = require_split_in_tx(&mut tx, id).await?;
     tx.commit().await.map_err(map_sqlx_error)?;
     Ok(record)
@@ -1376,7 +1378,7 @@ async fn commit_split_refresh_in_tx(
     .execute(&mut **tx)
     .await
     .map_err(map_sqlx_error)?;
-    bump_split_owner_epoch_in_tx(tx, id).await?;
+    touch_split_spec_in_tx(tx, id).await?;
     clear_split_apply_error_in_tx(tx, id).await?;
     require_split_in_tx(tx, id).await
 }
@@ -1512,13 +1514,29 @@ async fn clear_split_apply_error_in_tx(
     Ok(())
 }
 
+/// Reconnect and renewal keep the account, so its bound resources stay valid
+/// and only the update time moves.
+async fn touch_split_spec_in_tx(
+    tx: &mut Transaction<'static, Sqlite>,
+    id: Uuid,
+) -> StorageResult<()> {
+    sqlx::query(
+        "UPDATE upstream_spec_v1 SET updated_at = unixepoch() WHERE id = ? AND deleted_at IS NULL",
+    )
+    .bind(id.to_string())
+    .execute(&mut **tx)
+    .await
+    .map_err(map_sqlx_error)?;
+    Ok(())
+}
+
 async fn bump_split_owner_epoch_in_tx(
     tx: &mut Transaction<'static, Sqlite>,
     id: Uuid,
 ) -> StorageResult<()> {
     let row = sqlx::query(
         "UPDATE upstream_spec_v1
-           SET owner_epoch = owner_epoch + CASE WHEN kind IN ('gemini_api_key','vertex_api_key','vertex_credential') THEN 1 ELSE 0 END,
+           SET owner_epoch = owner_epoch + CASE WHEN kind IN ('gemini_api_key','vertex_api_key','vertex_credential','muse_api_key','muse_oauth') THEN 1 ELSE 0 END,
                updated_at = unixepoch()
          WHERE id = ? AND deleted_at IS NULL
          RETURNING id",

@@ -23,6 +23,13 @@ pub enum UpstreamAffinityKind {
     Muse3dJobId,
 }
 
+impl UpstreamAffinityKey {
+    /// Whether the binding is valid only at the owner epoch it was created in.
+    pub fn is_owner_epoch_fenced(&self) -> bool {
+        self.kind == UpstreamAffinityKind::GeminiCachedContent || self.provider == "muse"
+    }
+}
+
 impl UpstreamAffinityKind {
     pub const ALL: [Self; 12] = [
         Self::AnthropicWebSearchEncryptedContent,

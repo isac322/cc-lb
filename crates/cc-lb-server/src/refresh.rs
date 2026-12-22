@@ -2385,6 +2385,8 @@ pub enum RefreshError {
     NotRefreshable,
     #[error("oauth provider returned a credential for a different account")]
     AccountMismatch,
+    #[error("{}", cc_lb_control::muse_key_exchange::MUSE_ORIGIN_CHANGED)]
+    OriginChanged,
 }
 
 pub(crate) fn oauth_refresh_http_status_proves_no_rotation(status: StatusCode) -> bool {
@@ -2823,6 +2825,7 @@ fn reason_for(error: &RefreshError) -> String {
         // variant does, and a catch-all would silently swallow future ones.
         RefreshError::NotRefreshable => "not_refreshable".to_owned(),
         RefreshError::AccountMismatch => "account_mismatch".to_owned(),
+        RefreshError::OriginChanged => "origin_changed".to_owned(),
     }
 }
 

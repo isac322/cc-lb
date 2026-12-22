@@ -384,7 +384,7 @@ impl Fixture {
         TEST_ENDPOINTS
             .scope(
                 self.endpoints.clone(),
-                prepare_muse_import(&self.state, current, &tokens),
+                prepare_muse_import(&self.state, current, current.base_url.as_ref(), &tokens),
             )
             .await
     }
@@ -447,6 +447,7 @@ async fn draft_waits_backs_off_and_then_creates_an_upstream_with_the_minted_key(
     let (status, body) = fixture.poll_draft().await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["provider"], "muse");
+    assert_eq!(body["mode"], Value::Null);
     assert_eq!(body["account_email"], "Alice@Example.com");
     assert_eq!(body["plan_name"], "Muse Code Power Usage");
     let form: HashMap<String, String> = {
@@ -490,6 +491,7 @@ async fn draft_waits_backs_off_and_then_creates_an_upstream_with_the_minted_key(
     assert_eq!(status["status"], "active");
     assert_eq!(status["expires_at_unix_secs"], Value::Null);
     assert_eq!(status["can_refresh"], false);
+    assert_eq!(status["mode"], Value::Null);
     assert_eq!(status["account_email"], "Alice@Example.com");
     assert_eq!(status["plan_name"], "Muse Code Power Usage");
 }
@@ -586,7 +588,9 @@ async fn reconnect_replaces_the_login_only_for_the_same_account() {
     let (status, body) = fixture.reconnect(current.clone()).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["expires_at_unix_secs"], Value::Null);
+    assert_eq!(body.get("mode"), Some(&Value::Null));
     let (record, bundle) = fixture.bundle(current.id).await;
+    assert_eq!(record.owner_epoch, current.owner_epoch);
     assert!(record.oauth_never_refresh);
     assert_eq!(
         record.oauth_token_generation,
@@ -611,6 +615,89 @@ async fn reconnect_replaces_the_login_only_for_the_same_account() {
         fixture.bundle(current.id).await.0.oauth_token_generation,
         record.oauth_token_generation
     );
+}
+
+/// The same account, but Meta now issues its key for another origin.
+fn moved_exchange() -> Value {
+    let mut reply = exchange(Some("alice@example.com"));
+    reply["base_url"] = json!("https://eu.meta.ai/v1");
+    reply
+}
+
+impl Fixture {
+    async fn route_to(&self, current: &UpstreamRecord, destination: &str) -> UpstreamRecord {
+        UpstreamStore::update(
+            self.storage.as_ref(),
+            current.id,
+            current.revision,
+            cc_lb_storage_api::UpstreamUpdate {
+                base_url: Some(Some(destination.parse().unwrap())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn reconnect_rejects_a_moved_origin_unless_the_operator_routes_there() {
+    let fixture = fixture().await;
+    let current = fixture.upstream(Some("alice@example.com")).await;
+    let reconnect = async |current: UpstreamRecord| {
+        fixture.meta.token.lock().unwrap().push_back(granted());
+        fixture
+            .meta
+            .key
+            .lock()
+            .unwrap()
+            .push_back((200, moved_exchange()));
+        fixture.reconnect(current).await
+    };
+    let (status, body) = reconnect(current.clone()).await;
+    assert_eq!(
+        (status, &body["error"]),
+        (StatusCode::CONFLICT, &json!("origin_changed"))
+    );
+    assert_eq!(
+        fixture.bundle(current.id).await.1.inference_secret(),
+        "LLM_0_test"
+    );
+    assert!(fixture.loaded().await.is_none(), "the login is over");
+
+    let current = fixture.route_to(&current, "https://eu.meta.ai/").await;
+    let (status, body) = reconnect(current.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(fixture.bundle(current.id).await.1.inference_secret(), KEY);
+}
+
+#[tokio::test]
+async fn import_rejects_a_moved_origin_unless_the_operator_routes_there() {
+    let fixture = fixture().await;
+    let mut current = fixture.upstream(Some("alice@example.com")).await;
+    let import = async |current: &UpstreamRecord| {
+        fixture
+            .meta
+            .key
+            .lock()
+            .unwrap()
+            .push_back((200, moved_exchange()));
+        fixture
+            .import(current, json!({"access_token": OAUTH_TOKEN}))
+            .await
+    };
+    let Err(response) = import(&current).await else {
+        panic!("a key for another origin was accepted");
+    };
+    let (status, body) = read(response).await;
+    assert_eq!(
+        (status, &body["error"]),
+        (StatusCode::CONFLICT, &json!("origin_changed"))
+    );
+    for destination in ["https://eu.meta.ai/", "https://gateway.example.com/muse/"] {
+        current = fixture.route_to(&current, destination).await;
+        assert!(import(&current).await.is_ok(), "{destination}");
+    }
 }
 
 #[tokio::test]
@@ -660,7 +747,6 @@ impl crate::DynamicViewRebinder for NewerLogin {
 #[tokio::test]
 async fn import_publishes_its_readings_only_for_the_credential_it_committed() {
     use cc_lb_storage_api::{UpstreamSubscriptionMetadataStore, UpstreamSubscriptionQuotaStore};
-    use tower::ServiceExt;
 
     for superseded in [false, true] {
         let mut fixture = fixture().await;
@@ -678,31 +764,13 @@ async fn import_publishes_its_readings_only_for_the_credential_it_committed() {
             .lock()
             .unwrap()
             .push_back((200, exchange(Some("alice@example.com"))));
-        let request = axum::http::Request::builder()
-            .method("PUT")
-            .uri(format!(
-                "/admin/v1/upstreams/{}/oauth-credential",
-                current.id
-            ))
-            .header("content-type", "application/json")
-            .header("if-match", format!("W/\"{}\"", current.revision))
-            .extension(admin())
-            .body(axum::body::Body::from(
-                json!({"oauth_tokens": {"access_token": OAUTH_TOKEN}}).to_string(),
-            ))
-            .unwrap();
-        let response = TEST_ENDPOINTS
-            .scope(
-                fixture.endpoints.clone(),
-                crate::v1::upstreams::router()
-                    .into_router()
-                    .with_state(fixture.state.clone())
-                    .oneshot(request),
+        fixture
+            .put(
+                &current,
+                "oauth-credential",
+                json!({"oauth_tokens": {"access_token": OAUTH_TOKEN}}),
             )
-            .await
-            .unwrap();
-        let (status, body) = read(response).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
+            .await;
 
         let (record, _) = fixture.bundle(current.id).await;
         assert_eq!(
@@ -722,6 +790,118 @@ async fn import_publishes_its_readings_only_for_the_credential_it_committed() {
             .unwrap();
         assert_eq!(metadata.is_none(), superseded);
     }
+}
+
+impl Fixture {
+    async fn put(&self, current: &UpstreamRecord, path: &str, body: Value) -> UpstreamRecord {
+        use tower::ServiceExt;
+
+        let request = axum::http::Request::builder()
+            .method("PUT")
+            .uri(format!("/admin/v1/upstreams/{}/{path}", current.id))
+            .header("content-type", "application/json")
+            .header("if-match", format!("W/\"{}\"", current.revision))
+            .extension(admin())
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        let response = TEST_ENDPOINTS
+            .scope(
+                self.endpoints.clone(),
+                crate::v1::upstreams::router()
+                    .into_router()
+                    .with_state(self.state.clone())
+                    .oneshot(request),
+            )
+            .await
+            .unwrap();
+        let (status, body) = read(response).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        self.storage.get_by_id(current.id).await.unwrap().unwrap()
+    }
+}
+
+#[tokio::test]
+async fn import_for_the_same_account_keeps_an_exhausted_window_it_does_not_report() {
+    use cc_lb_storage_api::{SubscriptionQuotaWindow, UpstreamSubscriptionQuotaStore};
+
+    let fixture = fixture().await;
+    let current = fixture.upstream(Some("alice@example.com")).await;
+    let mut login: MuseKeyExchange =
+        serde_json::from_value(exchange(Some("alice@example.com"))).unwrap();
+    login.subs_usage = Some(json!({
+        "window": {"used_percent": 100, "window_duration_mins": 300, "resets_at": 9_999},
+        "weekly": {"used_percent": 34, "resets_at": 99_999}
+    }));
+    publish_exchange(&fixture.state, fixture.storage.as_ref(), &current, &login).await;
+
+    fixture.clock.advance_secs(1);
+    let mut reply = exchange(Some("alice@example.com"));
+    reply["subs_usage"] = json!({
+        "window": {"used_percent": -1, "resets_at": 9_999},
+        "weekly": {"used_percent": 50, "resets_at": 99_999}
+    });
+    fixture.meta.key.lock().unwrap().push_back((200, reply));
+    let updated = fixture
+        .put(
+            &current,
+            "oauth-credential",
+            json!({"oauth_tokens": {"access_token": OAUTH_TOKEN}}),
+        )
+        .await;
+    assert_eq!(updated.owner_epoch, current.owner_epoch);
+    let mut readings: Vec<_> = fixture
+        .storage
+        .list_latest_subscription_quota_for_upstreams(&[current.id])
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|sample| (sample.window.as_str(), sample.utilization))
+        .collect();
+    readings.sort_by_key(|(window, _)| *window);
+    assert_eq!(
+        readings,
+        [
+            (SubscriptionQuotaWindow::MuseFiveHour.as_str(), Some(1.0)),
+            (SubscriptionQuotaWindow::MuseWeekly.as_str(), Some(0.5)),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn only_a_different_api_key_ends_resource_ownership() {
+    let fixture = fixture().await;
+    let id = Uuid::new_v4();
+    let created = UpstreamStore::create(
+        fixture.storage.as_ref(),
+        UpstreamCreate {
+            id,
+            name: "muse-key".to_owned(),
+            kind: UpstreamKind::MuseApiKey,
+            base_url: None,
+            api_key_ciphertext: Some(
+                fixture
+                    .state
+                    .aead
+                    .encrypt(b"LLM_1_first", id.as_bytes())
+                    .unwrap(),
+            ),
+            oauth_tokens: None,
+            warmup_enabled: false,
+            warmup_dialect_plugin: None,
+            workspace_id: None,
+            vertex: None,
+            vertex_credential_type: None,
+            vertex_quota_project_id: None,
+            api_key_access: None,
+        },
+    )
+    .await
+    .unwrap();
+    let body = |key| json!({"api_key_value": key, "skip_preflight": true});
+    let same = fixture.put(&created, "api-key", body("LLM_1_first")).await;
+    assert_eq!(same.owner_epoch, created.owner_epoch);
+    let other = fixture.put(&same, "api-key", body("LLM_1_second")).await;
+    assert_eq!(other.owner_epoch, created.owner_epoch + 1);
 }
 
 #[tokio::test]

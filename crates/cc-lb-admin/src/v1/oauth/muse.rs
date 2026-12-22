@@ -8,7 +8,9 @@ use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use cc_lb_aead::{MuseMintedKey, OAuthTokenBundle};
-use cc_lb_control::muse_key_exchange::{MuseExchangeError, exchange_muse_key};
+use cc_lb_control::muse_key_exchange::{
+    MuseExchangeError, exchange_muse_key, muse_key_origin_moved,
+};
 use cc_lb_control::muse_subscription::{metadata_record, muse_quota_fence, quota_samples};
 use cc_lb_oauth_protocol::{
     MUSE_DEVICE_AUTHORIZATION_URL, MUSE_DEVICE_GRANT, MUSE_DEVICE_TOKEN_URL, MUSE_KEY_EXCHANGE_URL,
@@ -17,6 +19,7 @@ use cc_lb_oauth_protocol::{
 };
 use cc_lb_storage_api::{OAuthCredentials, Storage, UpstreamRecord};
 use serde_json::json;
+use url::Url;
 
 use super::{
     DevicePollError, DeviceState, InFlightPkce, METADATA_REFRESH_TIMEOUT, OAuthProvider,
@@ -236,6 +239,26 @@ fn exchange_error_response(error: MuseExchangeError) -> Response {
     provider_flow_error(OAuthProvider::Muse, code, status)
 }
 
+/// Refuses a key that Meta moved away from the upstream's destination.
+#[allow(clippy::result_large_err)]
+pub(super) fn ensure_key_origin(
+    exchange: Option<&MuseKeyExchange>,
+    stored: Option<&MuseMintedKey>,
+    base_url: Option<&Url>,
+) -> Result<(), Response> {
+    if exchange
+        .and_then(MuseKeyExchange::api_origin)
+        .is_some_and(|issued| muse_key_origin_moved(stored, base_url, &issued))
+    {
+        return Err(provider_flow_error(
+            OAuthProvider::Muse,
+            "origin_changed",
+            StatusCode::CONFLICT,
+        ));
+    }
+    Ok(())
+}
+
 fn missing_account_identity() -> Response {
     provider_flow_error(
         OAuthProvider::Muse,
@@ -288,11 +311,13 @@ pub(in crate::v1) struct MuseImport {
 }
 
 /// Validates an imported Muse Code login by exchanging it, and checks that it
-/// belongs to the account already stored on this upstream.
+/// belongs to the account already stored on this upstream. `base_url` is the
+/// destination the upstream will have once the import is committed.
 #[allow(clippy::result_large_err)]
 pub(in crate::v1) async fn prepare_muse_import(
     state: &AdminState,
     current: &UpstreamRecord,
+    base_url: Option<&Url>,
     tokens: &serde_json::Value,
 ) -> Result<MuseImport, Response> {
     let grant = parse_muse_import(tokens).map_err(|error| {
@@ -327,13 +352,18 @@ pub(in crate::v1) async fn prepare_muse_import(
         .await
         .map_err(exchange_error_response)?;
     let account_id = exchange.account_id().ok_or_else(missing_account_identity)?;
-    if let Some(saved) = saved {
+    if let Some(saved) = &saved {
         reconnect_account_id(
             OAuthProvider::Muse,
             saved.account_id.as_deref(),
             &identity(&exchange),
         )?;
     }
+    ensure_key_origin(
+        Some(&exchange),
+        saved.as_ref().and_then(|saved| saved.muse.as_ref()),
+        base_url,
+    )?;
     let key = minted_key(&exchange, cc_lb_clock::unix_secs(state.clock.now()))
         .ok_or_else(|| exchange_error_response(MuseExchangeError::UntrustedOrigin))?;
     Ok(MuseImport {

@@ -85,16 +85,7 @@ impl Lifecycle {
         } else {
             (None, (None, None))
         };
-        let muse_setup = match kind {
-            RealtimeWebSocketKind::MuseAsr | RealtimeWebSocketKind::MuseVoice => {
-                crate::muse_websocket::parse_setup(auth, &setup)
-            }
-            RealtimeWebSocketKind::Openai | RealtimeWebSocketKind::Gemini => Default::default(),
-        };
-        let model = gemini_model
-            .as_deref()
-            .or(muse_setup.model.as_deref())
-            .or(model);
+        let model = gemini_model.as_deref().or(model);
         let call_id = path
             .strip_prefix("/v1/live/")
             .map(str::trim)
@@ -702,7 +693,7 @@ impl Lifecycle {
             Ok(RealtimeWebSocketSession {
                 kind,
                 muse_credential,
-                muse_server_delegation: muse_setup.server_delegation,
+                muse_server_delegation: false,
                 upstream_kind: record.kind,
                 credential_revision: record.revision,
                 candidate: WebSocketCandidate {

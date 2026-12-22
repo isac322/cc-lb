@@ -803,6 +803,8 @@ async fn update_split(
     // same transaction so another writer with the old revision conflicts.
     // Interactive OAuth completion and refresh use separate write paths.
     let credential_changed = update.api_key_ciphertext.is_some();
+    let oauth_changed = update.oauth_tokens.is_some();
+    let same_account = update.same_account;
     let has_spec_update = update.name.is_some()
         || update.base_url.is_some()
         || update.enabled.is_some()
@@ -814,7 +816,7 @@ async fn update_split(
         || update.vertex_quota_project_id.is_some()
         || update.openai_reporting_scope.is_some()
         || credential_changed
-        || update.oauth_tokens.is_some();
+        || oauth_changed;
     let api_key_ciphertext = update.api_key_ciphertext.take();
     let oauth_tokens = update.oauth_tokens.take();
     let oauth_token_generation = update.oauth_token_generation.take();
@@ -881,9 +883,11 @@ async fn update_split(
         .execute(&mut *tx)
         .await
         .map_err(map_sqlx_error)?;
-        // An explicit bundle import may change the account, so OpenAI, Gemini
-        // and Muse current readings no longer describe this credential.
-        reset_current_oauth_quota_in_tx(&mut tx, id).await?;
+        if !same_account {
+            // An explicit bundle import may change the account, so OpenAI, Gemini
+            // and Muse current readings no longer describe this credential.
+            reset_current_oauth_quota_in_tx(&mut tx, id).await?;
+        }
         changed = true;
     }
     if let Some(generation) = oauth_token_generation {
@@ -913,7 +917,11 @@ async fn update_split(
     } else {
         false
     };
-    if base_url_changed || credential_changed || project_changed || scope_changed {
+    if base_url_changed
+        || ((credential_changed || oauth_changed) && !same_account)
+        || project_changed
+        || scope_changed
+    {
         bump_split_owner_epoch_in_tx(&mut tx, id).await?;
     }
     if changed {
@@ -1442,7 +1450,7 @@ async fn bump_split_owner_epoch_in_tx(
 ) -> StorageResult<()> {
     let row = sqlx::query(
         "UPDATE upstream_spec_v1
-           SET owner_epoch = owner_epoch + CASE WHEN kind IN ('gemini_api_key','vertex_api_key','vertex_credential') THEN 1 ELSE 0 END, updated_at = NOW()
+           SET owner_epoch = owner_epoch + CASE WHEN kind IN ('gemini_api_key','vertex_api_key','vertex_credential','muse_api_key','muse_oauth') THEN 1 ELSE 0 END, updated_at = NOW()
          WHERE id = $1 AND deleted_at IS NULL
          RETURNING id",
     )

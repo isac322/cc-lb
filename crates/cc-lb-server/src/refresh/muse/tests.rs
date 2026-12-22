@@ -236,6 +236,52 @@ async fn an_exchange_for_another_account_is_rejected_for_the_same_and_a_new_key(
 }
 
 #[tokio::test]
+async fn a_moved_api_origin_is_rejected_unless_the_operator_routes_there() {
+    use cc_lb_storage_api::UpstreamUpdate;
+
+    let moved = |key| {
+        let mut body = exchange_body(key);
+        body["base_url"] = json!("https://eu.meta.ai/v1");
+        body
+    };
+    for key in [FIRST_KEY, SECOND_KEY] {
+        let fixture = Fixture::new(StatusCode::OK, moved(key), false).await;
+        let Err(error) = fixture.renew().await else {
+            panic!("a key for another origin was accepted");
+        };
+        assert!(matches!(error, RefreshError::OriginChanged));
+        assert!(!error.to_string().contains(key));
+        let (record, stored) = fixture.stored().await;
+        assert_eq!(
+            record.oauth_token_generation,
+            fixture.upstream.oauth_token_generation
+        );
+        assert_eq!(stored.inference_secret(), FIRST_KEY);
+    }
+
+    // The operator moved the destination, or routes through a gateway.
+    for destination in ["https://eu.meta.ai/", "https://gateway.example.com/muse/"] {
+        let fixture = Fixture::new(StatusCode::OK, moved(SECOND_KEY), false).await;
+        UpstreamStore::update(
+            fixture.storage.as_ref(),
+            fixture.upstream.id,
+            fixture.upstream.revision,
+            UpstreamUpdate {
+                base_url: Some(Some(destination.parse().expect("url"))),
+                ..UpstreamUpdate::default()
+            },
+        )
+        .await
+        .expect("move destination");
+        assert!(matches!(
+            fixture.renew().await,
+            Ok(MuseRenewal::Exchanged { .. })
+        ));
+        assert_eq!(fixture.stored().await.1.inference_secret(), SECOND_KEY);
+    }
+}
+
+#[tokio::test]
 async fn a_rejected_oauth_token_requires_reconnecting_but_other_failures_do_not() {
     for status in [
         StatusCode::TOO_MANY_REQUESTS,

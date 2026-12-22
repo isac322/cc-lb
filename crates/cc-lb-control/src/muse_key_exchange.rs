@@ -2,9 +2,12 @@
 
 use std::{sync::LazyLock, time::Duration};
 
-use cc_lb_oauth_protocol::{MUSE_KEY_EXCHANGE_API_VERSION, MuseKeyExchange};
+use cc_lb_aead::MuseMintedKey;
+use cc_lb_oauth_protocol::{MUSE_KEY_EXCHANGE_API_VERSION, MuseKeyExchange, muse_api_origin};
+use cc_lb_provider_muse::DEFAULT_MUSE_BASE_URL;
 use reqwest::StatusCode;
 use thiserror::Error;
+use url::Url;
 
 const MAX_BODY_BYTES: usize = 64 * 1024;
 /// cc-lb identifies itself here; it never presents itself as Muse Code.
@@ -30,6 +33,28 @@ pub enum MuseExchangeError {
     InvalidBody,
     #[error("Muse key exchange returned an untrusted API origin")]
     UntrustedOrigin,
+}
+
+/// Reason and advice for a key refused by [`muse_key_origin_moved`].
+pub const MUSE_ORIGIN_CHANGED: &str = "Meta issued the key for a different API origin; set the upstream base URL to that origin, then retry";
+
+/// Whether a key issued for `issued` would be sent to the origin Meta moved it
+/// away from. Only an operator changes an existing destination, so such a key
+/// must not be stored. A destination that already differs from the stored key's
+/// origin (Meta's default when no key is stored) is the operator's choice.
+pub fn muse_key_origin_moved(
+    stored: Option<&MuseMintedKey>,
+    base_url: Option<&Url>,
+    issued: &Url,
+) -> bool {
+    let default = Url::parse(DEFAULT_MUSE_BASE_URL)
+        .expect("static URL is valid")
+        .origin();
+    let destination = base_url.map_or_else(|| default.clone(), Url::origin);
+    let followed = stored
+        .and_then(|key| muse_api_origin(&key.api_origin))
+        .map_or(default, |origin| origin.origin());
+    destination == followed && issued.origin() != destination
 }
 
 /// Exchanges an OAuth access token for the account's API key, plan, and usage.

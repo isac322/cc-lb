@@ -37,6 +37,9 @@ pub(crate) fn visit_request<E>(
             )?;
             id(body.get("conversation"), Kind::OpenaiConversationId, visit)?;
             for item in items(body.get("input")) {
+                if is_item_reference(item) {
+                    id(item.get("id"), Kind::OpenaiResponseId, visit)?;
+                }
                 parts_file_ids(item.get("content"), visit)?;
                 // A screenshot is one part; a function result may be many.
                 match item.get("output") {
@@ -164,6 +167,18 @@ pub(crate) fn message_block_container<E>(
     )
 }
 
+/// `type` is optional on both a message and an item reference. Only a complete
+/// message is safe to treat as one: Meta may resolve anything else by its ID.
+fn is_item_reference(item: &Value) -> bool {
+    match item.get("type") {
+        None | Some(Value::Null) => {
+            !item.get("role").is_some_and(Value::is_string)
+                || item.get("content").is_none_or(Value::is_null)
+        }
+        Some(item_type) => item_type.as_str() == Some("item_reference"),
+    }
+}
+
 fn items(value: Option<&Value>) -> impl Iterator<Item = &Value> {
     value.and_then(Value::as_array).into_iter().flatten()
 }
@@ -276,6 +291,27 @@ mod tests {
             assert_eq!(
                 collect(capability, body.clone(), Reference::History),
                 [(Kind::MuseContainerId, "cntr_old".to_owned())]
+            );
+        }
+    }
+
+    #[test]
+    fn item_references_are_told_apart_from_replayed_items() {
+        let body = json!({"input": [
+            {"type": "item_reference", "id": "msg_1"},
+            {"id": "msg_2"},
+            {"type": null, "id": "msg_3", "role": null, "content": null},
+            {"id": "msg_replayed", "role": "assistant", "content": "hi"},
+            {"type": "message", "id": "msg_typed", "role": "assistant", "content": []},
+            {"type": "function_call", "id": "fc_1", "call_id": "call_1", "arguments": "{}"}
+        ]});
+        for capability in [
+            ProviderCapability::MuseResponses,
+            ProviderCapability::MuseResponsesInputTokens,
+        ] {
+            assert_eq!(
+                collect(capability, body.clone(), Reference::Required),
+                ["msg_1", "msg_2", "msg_3"].map(|id| (Kind::OpenaiResponseId, id.to_owned()))
             );
         }
     }

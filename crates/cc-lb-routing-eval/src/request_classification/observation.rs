@@ -313,7 +313,10 @@ impl<'a> Evidence<'a> {
 
 fn explicit_products<'a>(view: Option<&RequestView<'_>>, headers: &'a HeaderMap) -> Evidence<'a> {
     let mut evidence = Evidence::default();
-    if muse::is_muse_code_client(headers) {
+    let is_muse = muse::is_muse_code_client(headers);
+    // Only another header can contradict the Muse Code headers.
+    let view = view.filter(|_| !is_muse);
+    if is_muse {
         let version = headers
             .get(http::header::USER_AGENT)
             .and_then(|value| value.to_str().ok())

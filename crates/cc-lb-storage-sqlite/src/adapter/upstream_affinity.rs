@@ -65,7 +65,7 @@ impl UpstreamAffinityStore for SqliteStorage {
                     "SELECT affinity.principal_id, affinity.provider, affinity.kind, affinity.value_sha256, affinity.upstream_id, affinity.owner_epoch, affinity.observed_at_unix_secs, affinity.expires_at_unix_secs \
                      FROM upstream_affinity_v1 affinity \
                      JOIN upstream_spec_v1 spec ON spec.id = affinity.upstream_id \
-                     WHERE (affinity.kind <> 'gemini_cached_content' \
+                     WHERE ((affinity.kind <> 'gemini_cached_content' AND affinity.provider <> 'muse') \
                             OR (spec.deleted_at IS NULL AND affinity.owner_epoch = spec.owner_epoch)) \
                        AND CASE WHEN affinity.expires_at_unix_secs IS NULL THEN (",
                 );
@@ -133,7 +133,7 @@ impl UpstreamAffinityStore for SqliteStorage {
             let mut checked_owner_epochs = HashSet::new();
             for chunk in bindings.chunks(BINDINGS_PER_QUERY) {
                 for binding in chunk {
-                    if !matches!(binding.key.kind, UpstreamAffinityKind::GeminiCachedContent)
+                    if !binding.key.is_owner_epoch_fenced()
                         || !checked_owner_epochs
                             .insert((binding.upstream_id, binding.owner_epoch))
                     {
@@ -148,7 +148,7 @@ impl UpstreamAffinityStore for SqliteStorage {
                     .await
                     .map_err(map_sqlx_error)?;
                     let current_epoch = current
-                        .filter(|(_, kind)| matches!(kind.as_str(), "gemini_api_key" | "vertex_api_key" | "vertex_credential"))
+                        .filter(|(_, kind)| matches!(kind.as_str(), "gemini_api_key" | "vertex_api_key" | "vertex_credential" | "muse_api_key" | "muse_oauth"))
                         .map(|(epoch, _)| epoch);
                     if current_epoch != Some(binding.owner_epoch) {
                         tx.rollback().await.map_err(map_sqlx_error)?;

@@ -2585,6 +2585,7 @@ fn reconcile_existing_subscription_signer_state(
         guard.forced_refresh_generation = None;
         guard.oauth_token_generation = record.oauth_token_generation;
         guard.spec_revision = record.revision;
+        guard.owner_epoch = record.owner_epoch;
         guard.base_url = record.base_url.clone();
         guard.oauth_profile = tokens.oauth_profile;
         guard.project_id = tokens.project_id.clone();
@@ -2619,6 +2620,7 @@ fn reconcile_existing_subscription_signer_state(
             )?;
         }
         guard.spec_revision = record.revision;
+        guard.owner_epoch = record.owner_epoch;
         guard.base_url = record.base_url.clone();
     }
     Ok(())
@@ -2645,6 +2647,7 @@ fn insert_or_reconcile_subscription_signer_state(
                 expires_at_unix_secs: tokens.expires_at_unix_secs,
                 forced_refresh_generation: None,
                 oauth_token_generation: record.oauth_token_generation,
+                owner_epoch: record.owner_epoch,
                 spec_revision: record.revision,
                 base_url: record.base_url.clone(),
                 oauth_profile: tokens.oauth_profile,
@@ -3165,6 +3168,7 @@ pub(crate) struct SubscriptionSignerState {
     forced_refresh_generation: Option<u64>,
     oauth_token_generation: u64,
     spec_revision: u64,
+    owner_epoch: u64,
     base_url: Option<url::Url>,
     oauth_profile: cc_lb_aead::GeminiOAuthProfile,
     project_id: Option<String>,
@@ -3271,7 +3275,54 @@ impl RefreshingSubscriptionSigner {
                 reason: "oauth credentials could not be decrypted".to_owned(),
             })?;
         let tokens = signing_tokens(record.kind, tokens)?;
+        self.ensure_muse_target(record.owner_epoch, record.base_url.as_ref())?;
         Ok((record, tokens))
+    }
+
+    /// The request URL and the resources it names were fixed from
+    /// `self.record`. A Muse key stored for another destination or account must
+    /// not be sent there, so only a renewal of the same login is adopted.
+    fn ensure_muse_target(
+        &self,
+        owner_epoch: u64,
+        base_url: Option<&url::Url>,
+    ) -> Result<(), SignerError> {
+        if self.record.kind == UpstreamKind::MuseOauth
+            && (owner_epoch != self.record.owner_epoch || base_url != self.record.base_url.as_ref())
+        {
+            return Err(SignerError::SigningFailed {
+                reason: "upstream destination or account changed during the request".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Builds a signer from the credential this request was routed with.
+    fn snapshot_signer(&self) -> Result<(Arc<dyn Signer>, secrecy::SecretString), SignerError> {
+        let tokens = self
+            .record
+            .oauth_credentials
+            .as_ref()
+            .ok_or_else(|| SignerError::MissingCredentials {
+                reason: "subscription oauth upstream has no stored credential".to_owned(),
+            })?
+            .decrypt(&self.aead, self.record.id.as_bytes())
+            .map_err(|_| SignerError::SigningFailed {
+                reason: "oauth credentials could not be decrypted".to_owned(),
+            })?;
+        let tokens = signing_tokens(self.record.kind, tokens)?;
+        let signer = build_subscription_signer_with_policy(
+            &self.record,
+            &tokens,
+            self.clock.clone(),
+            Some(&self.gemini_config),
+            Some(&self.antigravity_config),
+            true,
+        )?;
+        Ok((
+            signer,
+            secrecy::SecretString::new(tokens.access_token.into_boxed_str()),
+        ))
     }
 
     fn update_state(
@@ -3363,6 +3414,7 @@ impl RefreshingSubscriptionSigner {
             )?;
             state.signer = rebuilt.clone();
             state.spec_revision = record.revision;
+            state.owner_epoch = record.owner_epoch;
             state.base_url = record.base_url.clone();
             return Ok((rebuilt, state.oauth_token_generation));
         }
@@ -3384,6 +3436,7 @@ impl RefreshingSubscriptionSigner {
         state.forced_refresh_generation = forced_refresh_generation;
         state.oauth_token_generation = oauth_token_generation;
         state.spec_revision = record.revision;
+        state.owner_epoch = record.owner_epoch;
         state.base_url = record.base_url.clone();
         state.oauth_profile = tokens.oauth_profile;
         state.project_id = tokens.project_id.clone();
@@ -3572,10 +3625,19 @@ impl Signer for RefreshingSubscriptionSigner {
         // attached generation names the exact credential that signs.
         let (signer, attempted) = {
             let state = self.state.read();
-            (
-                Arc::clone(&state.signer),
-                (state.access_token.clone(), state.oauth_token_generation),
-            )
+            if self
+                .ensure_muse_target(state.owner_epoch, state.base_url.as_ref())
+                .is_ok()
+            {
+                (
+                    Arc::clone(&state.signer),
+                    (state.access_token.clone(), state.oauth_token_generation),
+                )
+            } else {
+                drop(state);
+                let (signer, token) = self.snapshot_signer()?;
+                (signer, (token, self.record.oauth_token_generation))
+            }
         };
         let signed_generation = signed_generation_for(self.record.kind, attempted.1);
         *self.attempted_access_token.write() = attempted;
@@ -3618,7 +3680,13 @@ impl Signer for RefreshingSubscriptionSigner {
             .await;
             return RetryDecision::Fail;
         }
-        match self.refresh(true).await {
+        let refreshed = self.refresh(true).await.and_then(|refreshed| {
+            // Another view may have moved the shared signer after the load.
+            let state = self.state.read();
+            self.ensure_muse_target(state.owner_epoch, state.base_url.as_ref())?;
+            Ok(refreshed)
+        });
+        match refreshed {
             Ok((signer, oauth_token_generation, signed_generation)) => RetryDecision::Refresh {
                 new_signer: Arc::new(PersistedRefreshedSubscriptionSigner {
                     signer,
@@ -7884,6 +7952,100 @@ mod tests {
             let scrubbed = signer.scrub_secrets("LLM_1_test LLM_2_test").into_owned();
             assert!(!scrubbed.contains("LLM_1_test"));
             assert_eq!(scrubbed.contains("LLM_2_test"), next_key.is_none());
+        }
+    }
+
+    /// A request keeps the URL it was routed to, so a key stored for another
+    /// destination or account must never reach it.
+    #[tokio::test]
+    async fn muse_401_does_not_adopt_a_key_of_another_destination_or_account() {
+        enum Change {
+            Destination,
+            Account,
+            SameAccount,
+        }
+        for change in [Change::Destination, Change::Account, Change::SameAccount] {
+            let (_dir, storage, id, handle, factory) = muse_signer(None, false, None).await;
+            let build = async |factory: &DbCompositeSignerFactory| {
+                factory
+                    .build(&Upstream::MuseDirect { base_url: None })
+                    .await
+                    .expect("Muse signer")
+            };
+            let signer = build(&factory).await;
+            cc_lb_upstream::sign_request(signer.as_ref(), shaped_request())
+                .await
+                .expect("first attempt");
+            let unsent = build(&factory).await;
+
+            let current = UpstreamStore::get_by_id(storage.as_ref(), id)
+                .await
+                .expect("load")
+                .expect("upstream");
+            let tokens = cc_lb_aead::EncryptedOAuthTokens::encrypt(
+                &handle.aead,
+                &muse_bundle("LLM_2_test"),
+                id.as_bytes(),
+            )
+            .expect("encrypt");
+            let destination: Option<url::Url> = matches!(change, Change::Destination)
+                .then(|| "https://eu.meta.ai/".parse().expect("url"));
+            let updated = UpstreamStore::update(
+                storage.as_ref(),
+                id,
+                current.revision,
+                cc_lb_storage_api::UpstreamUpdate {
+                    base_url: destination.clone().map(Some),
+                    oauth_tokens: Some(cc_lb_storage_api::OAuthTokensCreate {
+                        tokens,
+                        never_refresh: true,
+                    }),
+                    same_account: !matches!(change, Change::Account),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("operator change");
+
+            let decision = signer.on_unauthorized(&muse_rejection()).await;
+            if matches!(change, Change::SameAccount) {
+                let RetryDecision::Refresh { new_signer } = decision else {
+                    panic!("a newer key of the same login is adopted");
+                };
+                let retry = cc_lb_upstream::sign_request(new_signer.as_ref(), shaped_request())
+                    .await
+                    .expect("retry");
+                assert_eq!(
+                    retry.headers()[http::header::AUTHORIZATION],
+                    "Bearer LLM_2_test"
+                );
+                continue;
+            }
+            assert!(matches!(decision, RetryDecision::Fail));
+            assert_eq!(handle.calls.load(Ordering::SeqCst), 0);
+            assert_eq!(muse_apply_error(&storage, id).await, None);
+
+            // A newer view shares its signer state with requests of the old one.
+            factory
+                .insert_or_reconcile_subscription_signer_state(
+                    &updated,
+                    &oauth_bundle("LLM_2_test", ""),
+                    Arc::new(
+                        cc_lb_signers::ProviderKeySigner::new(
+                            cc_lb_signers::ProviderKeyKind::Muse,
+                            "LLM_2_test",
+                        )
+                        .expect("signer"),
+                    ),
+                )
+                .expect("newer view");
+            let first = cc_lb_upstream::sign_request(unsent.as_ref(), shaped_request())
+                .await
+                .expect("signed with the routed credential");
+            assert_eq!(
+                first.headers()[http::header::AUTHORIZATION],
+                "Bearer LLM_1_test"
+            );
         }
     }
 

@@ -973,7 +973,7 @@ pub(super) async fn bind_upstream_affinity_keys(
     keys: &[UpstreamAffinityKey],
     now_unix_secs: u64,
     cached_content_expiry: Option<u64>,
-    stored_response_id: Option<[u8; 32]>,
+    stored_ids: &[[u8; 32]],
 ) -> Result<(), ()> {
     if keys.is_empty() {
         return Ok(());
@@ -981,7 +981,96 @@ pub(super) async fn bind_upstream_affinity_keys(
     let Some(store) = context.store.as_ref() else {
         return Err(());
     };
-    let owner_epoch = context.owner_epoch.ok_or(())?;
+    let bindings = upstream_affinity_bindings(
+        context,
+        context.owner_epoch.ok_or(())?,
+        keys,
+        now_unix_secs,
+        cached_content_expiry,
+        stored_ids,
+    );
+    store
+        .bind_upstream_affinities(&bindings, now_unix_secs, context.ttl_secs)
+        .await
+        .map_err(|_| ())
+}
+
+/// Early ownership writes for the output items a stream announces.
+///
+/// They do not hold back the events that name the items. The response's last
+/// event waits for them, so a client that continues at once owns every item.
+#[derive(Default)]
+pub(super) struct StreamItemWrites {
+    in_flight: Vec<(Vec<UpstreamAffinityKey>, tokio::task::JoinHandle<bool>)>,
+}
+
+impl StreamItemWrites {
+    /// Takes the event's item keys. The last event moves every item that is
+    /// still unbound into `response_keys.keys`, to be written with the response
+    /// ID. Returns the digests that live as long as the stored response.
+    pub(super) async fn observe(
+        &mut self,
+        context: &ResponseAffinityContext,
+        event: &crate::sse_frame::ParsedSseFrame,
+        response_keys: &mut ResponseAffinityKeys,
+        bound: &mut HashSet<UpstreamAffinityKey>,
+        now_unix_secs: u64,
+    ) -> Vec<[u8; 32]> {
+        let mut stored_ids = Vec::from_iter(response_keys.stored_response_id);
+        let mut items = std::mem::take(&mut response_keys.item_keys);
+        // Items of a response that is not stored cannot be referenced later.
+        if !context.response_storage_allowed {
+            return stored_ids;
+        }
+        let ends_response = matches!(
+            event.event_type(),
+            Some(
+                "response.completed"
+                    | "response.incomplete"
+                    | "response.failed"
+                    | "response.cancelled"
+            )
+        );
+        if ends_response {
+            for (keys, write) in self.in_flight.drain(..) {
+                if write.await.unwrap_or(false) {
+                    bound.extend(keys);
+                } else {
+                    items.extend(keys);
+                }
+            }
+            items.retain(|key| !bound.contains(key));
+            stored_ids.extend(items.iter().map(|key| key.value_sha256));
+            response_keys.keys.append(&mut items);
+            return stored_ids;
+        }
+        items.retain(|key| {
+            !bound.contains(key) && !self.in_flight.iter().any(|(keys, _)| keys.contains(key))
+        });
+        if !items.is_empty() {
+            let context = context.clone();
+            let keys = items.clone();
+            let write = tokio::spawn(async move {
+                let ids: Vec<_> = keys.iter().map(|key| key.value_sha256).collect();
+                bind_upstream_affinity_keys(&context, &keys, now_unix_secs, None, &ids)
+                    .await
+                    .is_ok()
+            });
+            self.in_flight.push((items, write));
+        }
+        stored_ids
+    }
+}
+
+/// `stored_ids` are the digests of objects that live as long as a stored response.
+fn upstream_affinity_bindings(
+    context: &ResponseAffinityContext,
+    owner_epoch: u64,
+    keys: &[UpstreamAffinityKey],
+    now_unix_secs: u64,
+    cached_content_expiry: Option<u64>,
+    stored_ids: &[[u8; 32]],
+) -> Vec<UpstreamAffinityBinding> {
     // Anthropic containers and stored Responses objects can outlive the
     // fallback affinity TTL. Fallback-only keys (including reasoning) cannot.
     const PROVIDER_STATE_RETENTION_SECS: u64 = 30 * 86_400;
@@ -1004,7 +1093,7 @@ pub(super) async fn bind_upstream_affinity_keys(
                     | UpstreamAffinityKind::OpenaiConversationId => Some(durable_expiry),
                     UpstreamAffinityKind::OpenaiResponseId
                         if context.response_storage_allowed
-                            && stored_response_id == Some(key.value_sha256) =>
+                            && stored_ids.contains(&key.value_sha256) =>
                     {
                         Some(durable_expiry)
                     }
@@ -1027,10 +1116,7 @@ pub(super) async fn bind_upstream_affinity_keys(
             });
         }
     }
-    store
-        .bind_upstream_affinities(&bindings, now_unix_secs, context.ttl_secs)
-        .await
-        .map_err(|_| ())
+    bindings
 }
 
 #[async_trait]

@@ -348,6 +348,9 @@ pub struct UpstreamUpdate {
     pub enabled: Option<bool>,
     pub api_key_ciphertext: Option<Vec<u8>>,
     pub oauth_tokens: Option<OAuthTokensCreate>,
+    /// The caller verified that the replacement credential belongs to the
+    /// stored account, so quota readings and bound resources stay valid.
+    pub same_account: bool,
     pub oauth_token_generation: Option<u64>,
     pub warmup_enabled: Option<bool>,
     pub warmup_dialect_plugin: Option<UpstreamWarmupDialectPlugin>,

@@ -286,6 +286,10 @@ pub trait UpstreamHealthStateStore: Send + Sync {
     /// Zero means that no cutoff has been set.
     async fn wif_billing_history_since(&self, id: Uuid) -> StorageResult<u64>;
 
+    /// UNIX second of storage time when this stop generation was recorded.
+    /// `None` once the stop is gone. Rescheduling a probe does not change it.
+    async fn api_key_stop_recorded_at(&self, stop: &ApiKeyStop) -> StorageResult<Option<u64>>;
+
     /// Atomically leases one due billing stop of an enabled, live upstream to `token` for
     /// [`API_KEY_STOP_PROBE_LEASE_SECS`] of storage time. Skips terminal WIF credentials.
     async fn claim_api_key_probe(&self, token: Uuid) -> StorageResult<Option<ApiKeyStop>>;

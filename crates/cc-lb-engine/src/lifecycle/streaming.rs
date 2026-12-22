@@ -97,6 +97,8 @@ pub(super) const XAI_NO_HOST_ELIGIBLE_OWNER_MESSAGE: &str = "xAI external resour
 pub(super) const XAI_STORE_NO_HOST_ELIGIBLE_MESSAGE: &str = "xAI store: true requests require an api.x.ai upstream; cli-chat-proxy.grok.com does not support stored responses";
 pub(super) const XAI_DEFERRED_IMAGE_UNSUPPORTED_MESSAGE: &str =
     "deferred xAI image generation is not supported; use synchronous image generation";
+pub(super) const MUSE_LIST_TOO_LONG_MESSAGE: &str = "too many entries of other API keys precede \
+     yours in this Muse list; try the opposite `order` or read a resource by its ID";
 pub(super) const MUSE_SINGLE_OWNER_AMBIGUOUS_MESSAGE: &str = "this Muse list belongs to one account, but \
      more than one Muse upstream is eligible; restrict the API key to one";
 pub(super) const UPSTREAM_SSE_INSPECTION_FAILED_MESSAGE: &str =

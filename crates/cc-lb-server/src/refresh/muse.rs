@@ -9,7 +9,9 @@ use std::sync::Arc;
 use cc_lb_aead::{AeadService, EncryptedOAuthTokens, MuseMintedKey};
 use cc_lb_clock::{ClockHandle, unix_secs};
 use cc_lb_control::AuditPayload;
-use cc_lb_control::muse_key_exchange::{MuseExchangeError, exchange_muse_key};
+use cc_lb_control::muse_key_exchange::{
+    MuseExchangeError, exchange_muse_key, muse_key_origin_moved,
+};
 use cc_lb_oauth_protocol::{MuseKeyExchange, muse_account_id, refresh_requires_reconnect};
 use cc_lb_signer_anthropic_oauth::LazyRefreshError;
 use cc_lb_storage_api::{
@@ -170,8 +172,17 @@ impl MuseKeyRenewer {
         }
         let api_origin = exchange
             .api_origin()
-            .ok_or_else(|| RefreshError::Http(MuseExchangeError::UntrustedOrigin.to_string()))?
-            .to_string();
+            .ok_or_else(|| RefreshError::Http(MuseExchangeError::UntrustedOrigin.to_string()))?;
+        if muse_key_origin_moved(
+            bundle.muse.as_ref(),
+            upstream.base_url.as_ref(),
+            &api_origin,
+        ) {
+            increment_metric(&upstream.name, "failure");
+            tracing::warn!(%upstream_id, %api_origin, "Muse key exchange returned a different API origin");
+            return Err(RefreshError::OriginChanged);
+        }
+        let api_origin = api_origin.to_string();
         increment_metric(&upstream.name, "success");
         if bundle
             .muse

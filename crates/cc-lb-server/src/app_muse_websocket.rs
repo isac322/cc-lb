@@ -9,7 +9,7 @@ use super::*;
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::response::IntoResponse;
 use cc_lb_engine::muse_websocket::{
-    close_code, error_frame, handshake_timeout, http_error_response, kind_for_path,
+    MuseHandshake, close_code, error_frame, handshake_timeout, http_error_response, kind_for_path,
     sanitize_handshake,
 };
 use cc_lb_engine::realtime_websocket::RealtimeWebSocketDiagnostics;
@@ -33,7 +33,7 @@ async fn read_handshake<S>(
     auth: &cc_lb_engine::Authenticated,
     downstream: &mut S,
     timeout: Duration,
-) -> Result<Bytes, HandshakeFailure>
+) -> Result<MuseHandshake, HandshakeFailure>
 where
     S: futures_util::Stream<Item = Result<Message, axum::Error>> + Unpin,
 {
@@ -202,10 +202,10 @@ pub(super) async fn muse_websocket_handler(
                         RealtimeWebSocketTarget {
                             path: &path,
                             query: uri.query(),
-                            model: None,
+                            model: handshake.model(),
                             codex_backend: false,
                         },
-                        handshake.clone(),
+                        handshake.frame().clone(),
                     ) => result,
                 };
                 let mut session = match prepared {
@@ -238,18 +238,19 @@ pub(super) async fn muse_websocket_handler(
 
                 // Plugins see the handshake without any credential. The upstream
                 // key is added only to the frame written to the provider.
-                let handshake = tokio_tungstenite::tungstenite::Utf8Bytes::try_from(handshake)
-                    .map_err(|_| ())
-                    .and_then(|text| {
-                        transform_realtime_message(
-                            &session,
-                            cc_lb_upstream::RealtimeFrameDirection::Setup,
-                            UpstreamMessage::Text(text),
-                        )
-                    });
-                let authorized = match &handshake {
+                let transformed =
+                    tokio_tungstenite::tungstenite::Utf8Bytes::try_from(handshake.frame().clone())
+                        .map_err(|_| ())
+                        .and_then(|text| {
+                            transform_realtime_message(
+                                &session,
+                                cc_lb_upstream::RealtimeFrameDirection::Setup,
+                                UpstreamMessage::Text(text),
+                            )
+                        });
+                let authorized = match &transformed {
                     Ok(Some(UpstreamMessage::Text(frame))) => {
-                        session.authorize_muse_handshake(frame.as_bytes())
+                        session.authorize_muse_handshake(handshake, frame.as_bytes())
                     }
                     Ok(_) | Err(()) => None,
                 };
@@ -330,7 +331,7 @@ mod tests {
         ])
         .await
         .expect("control frames do not consume the handshake");
-        assert_eq!(frame, r#"{"model":"m"}"#);
+        assert_eq!(frame.frame(), r#"{"model":"m"}"#);
 
         for first in [
             Message::Binary(Bytes::from_static(br#"{"model":"m"}"#)),

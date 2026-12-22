@@ -1104,3 +1104,11 @@ fn upstream_affinity_unbind_exact_resource_sqlite() {
         upstream_affinity_store::unbind_removes_only_the_exact_resource,
     );
 }
+
+#[test]
+fn upstream_affinity_muse_follows_account_sqlite() {
+    run_sqlite_scenario(
+        "upstream_affinity_muse_follows_account",
+        upstream_affinity_store::muse_bindings_follow_the_account,
+    );
+}
