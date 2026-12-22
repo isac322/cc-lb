@@ -10,9 +10,22 @@ use parking_lot::RwLock;
 // contended set is a miss: inference must never wait for the notification task.
 const SETS: usize = 4096;
 const WAYS: usize = 4;
-const READ_MS: u64 = 300_000;
+// Google documents a maximum 24-hour lifetime, not a guaranteed TTL.
+const READ_MS: u64 = 24 * 60 * 60_000;
 const PLACEMENT_MS: u64 = 60_000;
-type Set = [Option<Arc<GeminiCacheHint>>; WAYS];
+// A log-uniform mixture avoids picking a single deployment's half-life.
+// Candidate half-lives double from one minute through the provider horizon.
+const SCALES: usize = 12;
+const INITIAL: [f64; SCALES] = [1.0 / SCALES as f64; SCALES];
+#[derive(Debug)]
+struct Entry {
+    hint: Arc<GeminiCacheHint>,
+    // Watermark for ordering; repeated weak inputs do not reset the clock.
+    received: u64,
+    // Preserve the previous start when a same-timestamp miss beats a hit.
+    weak_start: u64,
+}
+type Set = [Option<Entry>; WAYS];
 
 #[derive(Debug)]
 pub struct GeminiIndex {
@@ -34,6 +47,7 @@ struct Calibration {
     scope: String,
     // Fractional successes and trials by previous read / unknown / zero.
     samples: [(f64, u32); 3],
+    retention: [f64; SCALES],
 }
 
 fn evidence_class(previous: Option<u64>) -> usize {
@@ -61,9 +75,7 @@ impl GeminiIndex {
         }
     }
 
-    /// Expected fraction of a reusable input. Start with a uniform prior,
-    /// counting a previous hit or explicit miss as one additional observation.
-    /// The age discount reaches zero at the local hint's hard expiry.
+    /// Expected fraction of a reusable input at selection time.
     pub fn expected_fraction(&self, hint: &GeminiCacheHint, now_ms: u64) -> f64 {
         let slot = self.hash.hash_one(&hint.scope) as usize % self.calibration.len();
         let (reads, trials) = self.calibration[slot]
@@ -100,6 +112,7 @@ impl GeminiIndex {
             *guard = Some(Calibration {
                 scope: scope.to_owned(),
                 samples: Default::default(),
+                retention: INITIAL,
             });
         }
         if let Some(c) = guard.as_mut() {
@@ -134,6 +147,7 @@ impl GeminiIndex {
             .try_read()?
             .iter()
             .flatten()
+            .map(|entry| &entry.hint)
             .find(|hit| {
                 hit.scope == scope
                     && hit.prefix == prefix
@@ -159,10 +173,13 @@ impl GeminiIndex {
             return;
         };
         let mut oldest = 0;
+        let received = hint.observed_at_ms;
+        let mut weak_start = received;
+        let mut hint = hint;
         for (i, entry) in set.iter().enumerate() {
-            if let Some(current) = entry
-                && current.scope == hint.scope
-                && current.prefix == hint.prefix
+            if let Some(entry) = entry
+                && entry.hint.scope == hint.scope
+                && entry.hint.prefix == hint.prefix
             {
                 if order(current) >= order(&hint) {
                     return;
@@ -182,9 +199,8 @@ impl GeminiIndex {
 
 // Identical milliseconds are possible across replicas. Resolve ties in the
 // same order everywhere, preferring an explicit miss over conflicting evidence.
-fn order(hint: &GeminiCacheHint) -> (u64, bool, Option<u64>, u64, uuid::Uuid) {
+fn order(hint: &GeminiCacheHint) -> (bool, Option<u64>, u64, uuid::Uuid) {
     (
-        hint.observed_at_ms,
         hint.read_tokens == Some(0),
         hint.read_tokens,
         hint.prompt_tokens,
@@ -215,7 +231,7 @@ mod tests {
         let get = |now| index.get(&hit.scope, &hit.prefix, now);
         index.insert(hit.clone(), 5000);
         assert_eq!(get(304999).unwrap().read_tokens, Some(6500));
-        assert!(get(305000).is_none());
+        assert_eq!(get(305000).unwrap().read_tokens, Some(6500));
         let mut miss = sample(5001, Some(0));
         miss.upstream_id = Uuid::from_u128(2);
         index.insert(miss, 5001);
@@ -223,7 +239,8 @@ mod tests {
         index.insert(sample(5001, Some(7000)), 5001);
         assert!(get(5002).is_none());
         index.insert(sample(5002, None), 5002);
-        assert!(get(65001).is_some());
+        assert!(get(65000).is_some());
+        assert!(get(65001).is_none());
         index.insert(sample(5002, None), 65002);
         assert!(get(65002).is_none());
         index.insert(sample(u64::MAX, Some(1)), 65002);

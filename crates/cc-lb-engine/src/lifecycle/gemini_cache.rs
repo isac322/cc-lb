@@ -113,6 +113,7 @@ pub(super) fn observe(
 pub(super) struct Prediction {
     previous: Option<u64>,
     capacity: u64,
+    age_ms: u64,
 }
 
 #[derive(Default)]
@@ -155,12 +156,20 @@ fn predicted_read(model: &str, hint: &GeminiCacheHint, added_bytes: u64) -> u64 
     }
 }
 
+// A confidence-weighted read still wins against zero even if it is one
+// token. Gradually release that preference after the immediate turn. Keep
+// the same draw for all peers so matching extra prefixes cannot amplify it.
+fn prefer_by_age(age_ms: u64, retention: f64, draw: impl FnOnce() -> f64) -> bool {
+    age_ms < 60_000 || draw() < retention
+}
+
 pub(super) fn lookup(
     view: &DynamicView,
     principal: &str,
     model: &str,
     keys: &[GeminiPrefix],
     now_ms: u64,
+    request_id: &str,
 ) -> Matches {
     let mut result = Matches::default();
     let Some(last) = keys.last() else {
@@ -193,6 +202,7 @@ pub(super) fn lookup(
         // For the same model and rate, maximizing expected reads maximizes
         // savings. The price-aware filter consumes this same weighted count.
         let mut best = None;
+        let mut feedback = None;
         let mut max_read = 0;
         for key in keys.iter().rev() {
             let Some(hint) = index.completed_input(&scope, &key.hash, now_ms) else {
@@ -209,7 +219,7 @@ pub(super) fn lookup(
             if capacity <= max_read {
                 continue;
             }
-            let fraction = index.expected_fraction(&hint, now_ms);
+            let (fraction, retention) = index.estimate(&hint, now_ms);
             let expected = (capacity as f64 * fraction).round() as u64;
             if expected > max_read {
                 max_read = expected;
