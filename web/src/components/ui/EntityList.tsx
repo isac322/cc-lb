@@ -689,6 +689,7 @@ export function EntityList<T, F extends string, S extends string>({
             {groups.map((group, index) => {
               const list = (
                 <ul
+                  key={index}
                   aria-label={
                     group.label === undefined
                       ? title
