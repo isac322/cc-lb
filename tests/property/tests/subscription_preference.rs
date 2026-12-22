@@ -298,6 +298,7 @@ fn winner_bytes(
 
 fn make_context(request_id: &str, model: &str) -> RoutingContext {
     RoutingContext {
+        now_unix_millis: T0_SECS * 1_000,
         request_id: request_id.to_owned(),
         thread_id: None,
         requested_service_tier: None,
