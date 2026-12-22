@@ -21,8 +21,12 @@ use http::{HeaderMap, StatusCode};
 use serde_json::Value;
 use std::error::Error as StdError;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use url::Url;
+
+fn duration_to_ms(duration: Duration) -> u64 {
+    duration.as_millis().min(u128::from(u64::MAX)) as u64
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RealtimeWebSocketKind {
@@ -433,9 +437,36 @@ pub struct RealtimeWebSocketObservation {
     pub(crate) observer: Option<LifecycleContext>,
     pub(crate) completion_observer: Arc<CompletionObserver>,
     pub(crate) request_id: String,
+    pub(crate) authenticated_at: Instant,
+    /// Time spent waiting for the client's setup frame, when it sends one.
+    pub(crate) setup_frame_wait_ms: Option<u64>,
 }
 
 impl RealtimeWebSocketObservation {
+    /// The wait for the client's setup frame ended, with its size if it
+    /// arrived. The frame is this connection's request body.
+    pub fn record_setup_frame_wait(&mut self, frame_bytes: Option<usize>) {
+        let waited = self.authenticated_at.elapsed();
+        let waited_ms = duration_to_ms(waited);
+        self.setup_frame_wait_ms = Some(waited_ms);
+        if let Some(observer) = &self.observer {
+            observer.set_request_body_timing(waited_ms, frame_bytes.map(|bytes| bytes as u64));
+            observer.set_io_timings(cc_lb_lifecycle::RequestIoTimings {
+                request_body_wait_ms: Some(waited.as_secs_f64() * 1_000.0),
+                ..Default::default()
+            });
+        }
+    }
+
+    /// Setup time so far, for a connection that ends before it is dispatched.
+    pub(crate) fn record_setup_end(&self) {
+        if let Some(observer) = &self.observer {
+            let setup_ms = duration_to_ms(self.authenticated_at.elapsed())
+                .saturating_sub(self.setup_frame_wait_ms.unwrap_or(0));
+            observer.set_termination_timings(Some(setup_ms), None, None);
+        }
+    }
+
     pub fn reject_unsupported_operation(
         self,
         provider: Provider,
@@ -488,6 +519,7 @@ impl RealtimeWebSocketObservation {
     }
 
     pub fn finish_draining_with_status(self, status: StatusCode) {
+        self.record_setup_end();
         if let Some(observer) = &self.observer {
             observer.set_failure(InternalFailure {
                 status,
@@ -506,6 +538,7 @@ impl RealtimeWebSocketObservation {
     /// sending the provider setup frame. This is a cancellation, not a
     /// successful WebSocket upgrade.
     pub fn finish_client_closed(self) {
+        self.record_setup_end();
         if let Some(observer) = &self.observer {
             observer.set_client_closed(StatusCode::SWITCHING_PROTOCOLS);
             observer.finish();
@@ -554,6 +587,10 @@ pub struct RealtimeWebSocketSession {
     /// (or its single re-sign); `openai_oauth` only.
     pub(crate) oauth_token_generation: Option<u64>,
     pub(crate) connection_timings: RealtimeConnectionTimings,
+    /// Start of the current handshake attempt.
+    pub(crate) attempt_started: Instant,
+    /// The rejected handshake and credential refresh before this attempt.
+    pub(crate) retry_overhead: Option<Duration>,
     pub(crate) connected_at: Option<Instant>,
     pub(crate) first_frame_observed: bool,
     pub(crate) resign: Option<RealtimeResignContext>,
@@ -616,7 +653,15 @@ impl RealtimeWebSocketSession {
                     "could not sign provider WebSocket request",
                 )
             })?;
-        self.sign_ms = Some(sign_started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
+        let rejected_sign = Duration::from_millis(self.sign_ms.unwrap_or(0));
+        let signed_at = Instant::now();
+        let resign = signed_at.saturating_duration_since(sign_started);
+        self.sign_ms = Some(duration_to_ms(resign));
+        self.retry_overhead = Some(
+            (sign_started.saturating_duration_since(self.attempt_started))
+                .saturating_add(rejected_sign),
+        );
+        self.attempt_started = signed_at;
         self.oauth_token_generation = signed.oauth_token_generation();
         let mut signed_headers = signed.headers().clone();
         crate::strip_hop_by_hop(&mut signed_headers);
@@ -879,11 +924,16 @@ impl RealtimeWebSocketSession {
             latency.record_on_span(&self.stream_span);
             let finalize_started = Instant::now();
             observer.set_setup_timings(self.setup_timings);
-            observer.set_termination_timings(
-                self.proxy_setup_ms,
-                Some(latency.stream_total_ms),
-                latency.stream_first_output_ms,
-            );
+            if self.first_frame_observed {
+                observer.set_termination_timings(
+                    self.proxy_setup_ms,
+                    Some(latency.stream_total_ms),
+                    latency.stream_first_output_ms,
+                );
+                self.record_retry_overhead(observer);
+            } else {
+                self.record_open_attempt();
+            }
             observer.emit_lifecycle(LifecycleEvent::StreamCompleted {
                 event_id: observer.event_id().to_owned(),
                 result: if complete {
@@ -1021,9 +1071,32 @@ impl RealtimeWebSocketSession {
         }
     }
 
+    /// Publish the timings of a connection that ends before any provider frame:
+    /// the wait since this attempt started is its partial first-frame wait.
+    fn record_open_attempt(&self) {
+        let Some(observer) = &self.observer else {
+            return;
+        };
+        let waited_ms = duration_to_ms(self.attempt_started.elapsed());
+        observer.set_attempt_timings(None, self.sign_ms, Some(waited_ms));
+        observer.set_setup_timings(self.setup_timings);
+        observer.set_termination_timings(self.proxy_setup_ms, None, None);
+        self.record_retry_overhead(observer);
+    }
+
+    fn record_retry_overhead(&self, observer: &LifecycleContext) {
+        if let Some(overhead) = self.retry_overhead {
+            observer.set_io_timings(cc_lb_lifecycle::RequestIoTimings {
+                retry_overhead_ms: Some(overhead.as_secs_f64() * 1_000.0),
+                ..Default::default()
+            });
+        }
+    }
+
     /// Finish a failed provider handshake without treating HTTP errors as a
     /// successful relay response.
     pub fn finish_handshake(mut self, status: StatusCode) {
+        self.record_open_attempt();
         if let Some(observer) = &self.observer {
             if let Some(reservation) = self.reservation.take() {
                 reservation.handoff_after_response();
@@ -1042,6 +1115,7 @@ impl RealtimeWebSocketSession {
     /// Finalize a pending Realtime upgrade canceled by graceful drain before
     /// relaying began.
     pub fn finish_draining(mut self, status: StatusCode) {
+        self.record_open_attempt();
         if let Some(observer) = &self.observer {
             if let Some(reservation) = self.reservation.take() {
                 reservation.handoff_after_response();
@@ -1314,6 +1388,8 @@ mod tests {
     use bytes::Bytes;
     use http::StatusCode;
     use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn realtime_diagnostics_redact_bound_and_classify_real_io() {
@@ -1364,7 +1440,6 @@ mod tests {
         use cc_lb_control::RequestEventBus;
         use cc_lb_control::event_bus::InMemoryBus;
         use cc_lb_lifecycle::LifecycleEvent;
-        use std::sync::Arc;
 
         for kind in [RealtimeWebSocketKind::Openai, RealtimeWebSocketKind::Gemini] {
             let bus = Arc::new(InMemoryBus::new());
@@ -1472,7 +1547,6 @@ mod tests {
             ));
         }
     }
-    use std::sync::Arc;
 
     struct UnusedRealtimeDialect;
 
@@ -1581,6 +1655,8 @@ mod tests {
                     sign_ms: None,
                     oauth_token_generation: None,
                     connection_timings: Default::default(),
+                    attempt_started: Instant::now(),
+                    retry_overhead: None,
                     connected_at: None,
                     first_frame_observed: false,
                     resign: None,
@@ -2034,8 +2110,6 @@ mod tests {
 
     #[test]
     fn realtime_stream_metrics_separates_first_frame_wait_from_relay_duration() {
-        use std::time::Duration;
-
         let idle = RealtimeStreamMetrics::new();
         assert_eq!(idle.first_frame_at(), None);
         let idle_latency = idle.latency_at(
@@ -2076,8 +2150,6 @@ mod tests {
         use cc_lb_control::RequestEventBus;
         use cc_lb_control::event_bus::InMemoryBus;
         use cc_lb_lifecycle::LifecycleEvent;
-        use std::sync::Arc;
-        use std::time::Duration;
 
         let bus = Arc::new(InMemoryBus::new());
         let mut events = bus.subscribe_lifecycle();
@@ -2089,41 +2161,7 @@ mod tests {
         );
         observer.mark_authn_reached();
 
-        let mut session = super::RealtimeWebSocketSession {
-            upstream_kind: cc_lb_storage_api::upstream::UpstreamKind::OpenaiApiKey,
-            credential_revision: 1,
-            candidate: crate::responses_websocket::WebSocketCandidate {
-                upstream_id: uuid::Uuid::nil(),
-                upstream_name: "realtime-ttfb".to_owned(),
-                socket_per_lane: false,
-                is_api_key: false,
-            },
-            url: "wss://provider.invalid/realtime".parse().unwrap(),
-            headers: http::HeaderMap::new(),
-            observer: Some(observer),
-            completion_observer: Arc::new(crate::completion_observer::CompletionObserver::new()),
-            stream_span: tracing::Span::none(),
-            reservation: None,
-            limit_engine: None,
-            model: "gpt-realtime".to_owned(),
-            principal: cc_lb_domain::Principal {
-                id: DIRECT_PRINCIPAL.to_owned(),
-                kind: cc_lb_domain::PrincipalKind::InternalKey,
-            },
-            vertex_config: None,
-            upstream: cc_lb_domain::Upstream::OpenaiDirect { base_url: None },
-            path: "/v1/realtime".to_owned(),
-            dialect: Arc::new(UnusedRealtimeDialect),
-            provider_request_id: None,
-            proxy_setup_ms: Some(2),
-            setup_timings: Default::default(),
-            sign_ms: Some(3),
-            oauth_token_generation: None,
-            connection_timings: Default::default(),
-            connected_at: None,
-            first_frame_observed: false,
-            resign: None,
-        };
+        let mut session = timing_session(observer, 0);
 
         session.connected_with_timings(
             &http::HeaderMap::new(),
@@ -2173,6 +2211,135 @@ mod tests {
         }
         assert_eq!(started_ttfb, Some(None));
         assert_eq!(terminated_ttfb, Some(Some(116)));
+    }
+
+    fn timing_session(
+        observer: crate::terminal_observer::LifecycleContext,
+        attempt_age_ms: u64,
+    ) -> super::RealtimeWebSocketSession {
+        super::RealtimeWebSocketSession {
+            upstream_kind: cc_lb_storage_api::upstream::UpstreamKind::OpenaiApiKey,
+            credential_revision: 1,
+            candidate: crate::responses_websocket::WebSocketCandidate {
+                upstream_id: uuid::Uuid::nil(),
+                upstream_name: "realtime-ttfb".to_owned(),
+                socket_per_lane: false,
+                is_api_key: false,
+            },
+            url: "wss://provider.invalid/realtime".parse().unwrap(),
+            headers: http::HeaderMap::new(),
+            observer: Some(observer),
+            completion_observer: Arc::new(crate::completion_observer::CompletionObserver::new()),
+            stream_span: tracing::Span::none(),
+            reservation: None,
+            limit_engine: None,
+            model: "gpt-realtime".to_owned(),
+            principal: cc_lb_domain::Principal {
+                id: DIRECT_PRINCIPAL.to_owned(),
+                kind: cc_lb_domain::PrincipalKind::InternalKey,
+            },
+            vertex_config: None,
+            upstream: cc_lb_domain::Upstream::OpenaiDirect { base_url: None },
+            path: "/v1/realtime".to_owned(),
+            dialect: Arc::new(UnusedRealtimeDialect),
+            provider_request_id: None,
+            proxy_setup_ms: Some(2),
+            setup_timings: Default::default(),
+            sign_ms: Some(3),
+            oauth_token_generation: None,
+            connection_timings: Default::default(),
+            attempt_started: Instant::now()
+                .checked_sub(Duration::from_millis(attempt_age_ms))
+                .expect("attempt age must not underflow"),
+            retry_overhead: None,
+            connected_at: None,
+            first_frame_observed: false,
+            resign: None,
+        }
+    }
+
+    fn terminal_timings(
+        events: &mut tokio::sync::broadcast::Receiver<cc_lb_lifecycle::LifecycleEvent>,
+    ) -> (
+        Option<u64>,
+        cc_lb_lifecycle::AttemptStageTimings,
+        Option<u64>,
+        Option<u64>,
+    ) {
+        while let Ok(event) = events.try_recv() {
+            if let cc_lb_lifecycle::LifecycleEvent::RequestTerminated {
+                proxy_setup_ms,
+                attempt_timings,
+                upstream_body_ms,
+                request_body_read_ms,
+                ..
+            } = event
+            {
+                return (
+                    proxy_setup_ms,
+                    attempt_timings,
+                    upstream_body_ms,
+                    request_body_read_ms,
+                );
+            }
+        }
+        panic!("no terminal event");
+    }
+
+    fn timing_observer() -> (
+        crate::terminal_observer::LifecycleContext,
+        tokio::sync::broadcast::Receiver<cc_lb_lifecycle::LifecycleEvent>,
+    ) {
+        use cc_lb_control::RequestEventBus;
+        let bus = Arc::new(cc_lb_control::event_bus::InMemoryBus::new());
+        let events = bus.subscribe_lifecycle();
+        let clock: cc_lb_clock::ClockHandle = Arc::new(cc_lb_clock::SystemClock);
+        let observer = crate::terminal_observer::LifecycleContext::new(
+            "realtime-stages".to_owned(),
+            bus,
+            &clock,
+        );
+        observer.mark_authn_reached();
+        (observer, events)
+    }
+
+    #[test]
+    fn a_connection_without_a_provider_frame_keeps_its_wait() {
+        let (observer, mut events) = timing_observer();
+        timing_session(observer, 300).finish_handshake(http::StatusCode::BAD_GATEWAY);
+        let (setup, attempt, body, _) = terminal_timings(&mut events);
+        assert_eq!((setup, attempt.sign_ms, body), (Some(2), Some(3), None));
+        assert!(attempt.upstream_ttfb_ms >= Some(300), "{attempt:?}");
+
+        let (observer, mut events) = timing_observer();
+        timing_session(observer, 300).finish(
+            RealtimeUsage::default(),
+            RealtimeStreamMetrics::new(),
+            RealtimeWebSocketTermination::DownstreamCancelled,
+            super::RealtimeWebSocketDiagnostics::default(),
+        );
+        let (setup, attempt, body, _) = terminal_timings(&mut events);
+        assert_eq!((setup, attempt.sign_ms, body), (Some(2), Some(3), None));
+        assert!(attempt.upstream_ttfb_ms >= Some(300), "{attempt:?}");
+    }
+
+    #[test]
+    fn waiting_for_the_setup_frame_is_request_body_time() {
+        let (observer, mut events) = timing_observer();
+        let mut observation = super::RealtimeWebSocketObservation {
+            observer: Some(observer),
+            completion_observer: Arc::new(crate::completion_observer::CompletionObserver::new()),
+            request_id: "realtime-stages".to_owned(),
+            authenticated_at: Instant::now()
+                .checked_sub(Duration::from_millis(300))
+                .expect("300ms sub must not underflow"),
+            setup_frame_wait_ms: None,
+        };
+        observation.record_setup_frame_wait(Some(64));
+        observation.finish_draining();
+        let (setup, _, _, request_body) = terminal_timings(&mut events);
+        assert!(request_body >= Some(300), "{request_body:?}");
+        assert!(setup < Some(300), "{setup:?}");
     }
 
     #[test]

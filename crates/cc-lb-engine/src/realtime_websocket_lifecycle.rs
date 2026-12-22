@@ -28,6 +28,8 @@ impl Lifecycle {
             observer,
             completion_observer: Arc::clone(&self.completion_observer),
             request_id,
+            authenticated_at: Instant::now(),
+            setup_frame_wait_ms: None,
         }
     }
 
@@ -86,6 +88,7 @@ impl Lifecycle {
             observer,
             completion_observer,
             request_id,
+            ..
         } = observation;
         let mut sanitized_headers = headers.clone();
         strip_hop_by_hop(&mut sanitized_headers);
@@ -707,6 +710,8 @@ impl Lifecycle {
                 sign_ms: Some(sign_ms),
                 oauth_token_generation,
                 connection_timings: Default::default(),
+                attempt_started: Instant::now(),
+                retry_overhead: None,
                 connected_at: None,
                 first_frame_observed: false,
                 resign: Some(crate::realtime_websocket::RealtimeResignContext {
@@ -719,6 +724,11 @@ impl Lifecycle {
         }
         .await;
         if let (Err(error), Some(observer)) = (&result, observer.as_ref()) {
+            observer.set_termination_timings(
+                Some(duration_to_ms(setup_started.elapsed())),
+                None,
+                None,
+            );
             observer.terminate_failure(InternalFailure {
                 status: StatusCode::from_u16(error.status).unwrap_or(StatusCode::BAD_GATEWAY),
                 error_code: error.code,

@@ -316,7 +316,6 @@ export function computeLatencyAttribution(
           0,
           totalMs -
             stageGroups.accounted -
-            retryOverheadMs -
             setupTimingOutsideParent -
             requestBodyTimingOutsideParent -
             responseBodyTimingOutsideParent,
@@ -469,7 +468,8 @@ export function computeStageGroups(e: RequestEventWithPhase): StageGroups {
     setupOverhead +
     (e.shape_ms ?? 0) +
     (e.sign_ms ?? 0);
-  const wait = (e.bulkhead_wait_ms ?? 0) + (e.dns_ms ?? 0);
+  const wait =
+    (e.retry_overhead_ms ?? 0) + (e.bulkhead_wait_ms ?? 0) + (e.dns_ms ?? 0);
   const upstreamPostHandshake = Math.max(
     0,
     (e.upstream_ttfb_ms ?? 0) -
