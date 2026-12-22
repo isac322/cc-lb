@@ -1,11 +1,15 @@
 import { Link } from '@tanstack/react-router';
 import { PanelLeft } from 'lucide-react';
 import { useId } from 'react';
-import { useCanOpen, useDesignNavigation } from '../../designs/registry';
+import {
+  type PageAccess,
+  useDesignNavigation,
+  usePageAccess,
+} from '../../designs/registry';
 import type { NavItem } from '../../designs/types';
 import { cx, Hint, IconButton } from '../ui/primitives';
 import { BrandMark } from './BrandMark';
-import { NavMark } from './NavMark';
+import { ACCESS_WORDS, NavMark } from './NavMark';
 import { StarOnGitHub, VersionLine } from './ProjectLinks';
 import { modShortcut } from './shortcuts';
 
@@ -13,12 +17,12 @@ function RailLink({
   item,
   collapsed,
   isCurrent,
-  locked,
+  access,
 }: {
   item: NavItem;
   collapsed: boolean;
   isCurrent: boolean;
-  locked: boolean;
+  access: PageAccess;
 }) {
   const { path, label, Icon, search } = item;
   const link = (
@@ -37,14 +41,16 @@ function RailLink({
       <span className={collapsed ? 'sr-only' : 'shell-label truncate'}>
         {label}
       </span>
-      <NavMark item={item} locked={locked} corner={collapsed} />
+      <NavMark item={item} access={access} corner={collapsed} />
     </Link>
   );
   return (
     <li>
       {collapsed ? (
         <Hint
-          label={locked ? `${label}, this role cannot open it` : label}
+          label={
+            access === 'open' ? label : `${label}, ${ACCESS_WORDS[access]}`
+          }
           side="right"
           stopClickPropagation={false}
         >
@@ -68,7 +74,7 @@ export function NavRail({
   version: string | null;
 }) {
   const { groups, current } = useDesignNavigation();
-  const canOpen = useCanOpen();
+  const accessOf = usePageAccess();
   const headingId = useId();
   return (
     <aside
@@ -146,7 +152,7 @@ export function NavRail({
                   item={item}
                   collapsed={collapsed}
                   isCurrent={item === current}
-                  locked={!canOpen(item)}
+                  access={accessOf(item)}
                 />
               ))}
             </ul>

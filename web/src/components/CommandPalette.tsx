@@ -45,7 +45,7 @@ import {
   useMemo,
   useState,
 } from 'react';
-import { useCanOpen, useDesignNavigation } from '../designs/registry';
+import { useDesignNavigation, usePageAccess } from '../designs/registry';
 import { useOrdinaryPermission } from '../lib/authSession';
 import {
   couponInventoryForUpstream,
@@ -278,7 +278,7 @@ function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
   const { byId, needsAction } = useUpstreamStates();
   const principals = usePrincipals();
   const { items: pages, scopes } = useDesignNavigation();
-  const canOpen = useCanOpen();
+  const accessOf = usePageAccess();
   const { theme, setTheme } = useTheme();
   const [command] = useState(createCommandController);
   const [query, setQuery] = useState('');
@@ -554,13 +554,18 @@ function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
       'Pages',
       pages.map((page) => {
         const { path, label, Icon, description, keywords, search } = page;
-        const locked = !canOpen(page);
+        const access = accessOf(page);
         return {
           value: `page:${path}`,
           label,
-          description: locked ? 'This role cannot open it' : description,
+          description:
+            access === 'open'
+              ? description
+              : access === 'limited'
+                ? 'Limited for this role'
+                : 'This role cannot open it',
           synonyms: ['go to open', ...keywords],
-          icon: glyph(locked ? Lock : Icon),
+          icon: glyph(access === 'locked' ? Lock : Icon),
           target: { to: path, search },
         };
       }),

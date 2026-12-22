@@ -8,6 +8,7 @@ import type { UpstreamState } from '../../../lib/upstreamState';
 import { DetailSection } from '../../ui/DetailPane';
 import { PermissionState } from '../../ui/PermissionState';
 import { Button, Notice, Skeleton } from '../../ui/primitives';
+import { NoticeDetails } from './NoticeDetails';
 import { fiveHourWindowStart, useTopPrincipals } from './useTopPrincipals';
 
 const SHOWN = 5;
@@ -62,7 +63,7 @@ export function TopPrincipals({ state }: { state: UpstreamState }) {
           title="Could not load principals"
           action={<Button onClick={() => void refetch()}>Retry</Button>}
         >
-          {error?.message}
+          <NoticeDetails code={error?.message} />
         </Notice>
       ) : rows.length === 0 ? (
         <p className="py-2 text-body text-text-muted">No requests {period}.</p>

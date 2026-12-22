@@ -14,7 +14,7 @@ import type { RequestEventsFeedState } from '../../lib/useRequestEventsFeed';
 import { LiveTailFailureBanner } from '../LiveTailFailureBanner';
 import { LogsPagination } from './LogsPagination';
 import { PermissionState } from './PermissionState';
-import { Button, Notice, StatusBadge } from './primitives';
+import { Button, cx, Notice, StatusBadge } from './primitives';
 import { RequestEventsTable } from './RequestEventsTable';
 import { eventIdentity } from './requestResult';
 
@@ -233,10 +233,17 @@ export function RequestEventsFeed({
         onFocus={captureOnce}
         onBlur={onBlur}
       >
-        {newCount > 0 ? (
-          <div className="sticky top-[calc(var(--shell-top)+2.25rem)] z-20 flex h-0 justify-center">
+        {/* A line of its own, kept while empty: rows must not move when the
+            count appears. It stays under the pinned header while scrolling. */}
+        <div
+          className={cx(
+            'pointer-events-none sticky top-[calc(var(--shell-top)+2.25rem)] z-20 flex justify-center',
+            tableProps.compact ? 'h-0' : '-mt-2 mb-1 h-8',
+          )}
+        >
+          {newCount > 0 ? (
             <Button
-              className="h-8! -translate-y-1 shadow-overlay max-lg:h-11!"
+              className="touch-target pointer-events-auto h-8! min-h-8! shadow-overlay"
               onClick={() => {
                 capture();
                 // The button goes away with the count; keep focus in the rows.
@@ -249,8 +256,8 @@ export function RequestEventsFeed({
             >
               {newCount === 1 ? '1 new request' : `${newCount} new requests`}
             </Button>
-          </div>
-        ) : null}
+          ) : null}
+        </div>
         {feed.error && !feed.loading && rows.length === 0 ? null : (
           <RequestEventsTable
             {...tableProps}

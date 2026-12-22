@@ -20,7 +20,7 @@ import {
   compareByClosestLimit,
   compareByFault,
   needsAction,
-  soonerWords,
+  secondLimit,
   type UpstreamState,
 } from '../lib/upstreamState';
 import { billingDoubt, scopeBilling } from './BillingNotice';
@@ -104,7 +104,7 @@ function ClosestUpstream({ states }: { states: readonly UpstreamState[] }) {
     .sort(compareByClosestLimit)[0];
   if (!state?.closest) return <span className="text-text-muted">None</span>;
   const { name, usedPct, verdict } = state.closest;
-  const sooner = soonerWords(state);
+  const second = secondLimit(state);
   return (
     <>
       <Link
@@ -121,8 +121,11 @@ function ClosestUpstream({ states }: { states: readonly UpstreamState[] }) {
       <span className={cx('block text-body-sm', TONE_TEXT[verdict.tone])}>
         {verdict.title}
       </span>
-      {sooner ? (
-        <span className="block text-caption text-text-faint">{sooner}</span>
+      {second ? (
+        <span className="block text-caption text-text-faint">
+          <LimitNameText name={second.name} />
+          {second.words}
+        </span>
       ) : null}
     </>
   );

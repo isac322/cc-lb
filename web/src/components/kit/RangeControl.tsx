@@ -94,7 +94,7 @@ export function RangeControl<T extends string>({
       <>
         <Select
           aria-label={ariaLabel}
-          className={cx('min-h-11 !w-auto min-w-24', className)}
+          className={cx('min-h-11 !w-auto min-w-20', className)}
           value={custom ? CUSTOM : value === '' ? '' : (value as T)}
           options={[
             ...presets,

@@ -5,7 +5,7 @@ import {
   type LimitReadingHistory,
   limitVerdict,
   rankLimits,
-  soonerLimit,
+  secondLimit,
 } from './limitVerdict';
 
 const NOW = 1_800_000_000;
@@ -254,27 +254,48 @@ describe('which limit speaks for an upstream', () => {
       'amber weekly',
       'calm 5h',
     ]);
-    const sooner = soonerLimit(limits, closestLimit(limits));
-    expect(sooner?.id).toBe('calm 5h');
-    expect(sooner?.verdict.fullWords).toBe('full in 3h\u00a018m');
+    const second = secondLimit(limits, closestLimit(limits));
+    expect(second?.limit.id).toBe('calm 5h');
+    expect(second?.words).toBe('full in 3h\u00a018m');
   });
 
-  it('orders one tone by time and then has nothing sooner to name', () => {
+  it('orders one tone by time and names the one that stops longer', () => {
     const limits = [redWeekly, red5h];
     expect(closestLimit(limits)?.id).toBe('red 5h');
-    expect(soonerLimit(limits, closestLimit(limits))).toBeNull();
+    expect(secondLimit(limits, red5h)).toEqual({
+      limit: redWeekly,
+      words: 'also full in 9h\u00a056m',
+    });
     expect(closestLimit([amberWeekly, red5h])?.id).toBe('red 5h');
   });
 
-  it('names nothing beside a full limit or one that is not projected', () => {
-    const full = limit('full', reading(100, 4 * H));
-    expect(closestLimit([red5h, full])?.id).toBe('full');
-    expect(soonerLimit([red5h, full], full)).toBeNull();
+  it('shows the full limit that stops longest', () => {
+    const full5h = limit('full 5h', reading(100, 3.5 * H));
+    const fullWeekly = limit('full weekly', weekly(100, 5 * 24 * H));
+    const unknown = limit('unknown', reading(100, H, { resetsAt: null }));
+    const ids = (limits: (typeof full5h)[]) =>
+      rankLimits(limits).map(({ id }) => id);
+    expect(ids([full5h, fullWeekly])).toEqual(['full weekly', 'full 5h']);
+    expect(ids([full5h, fullWeekly, unknown])[0]).toBe('unknown');
+    expect(secondLimit([full5h, fullWeekly], fullWeekly)).toBeNull();
+  });
+
+  it('names a longer stop beside a full limit, and no calm one', () => {
+    const full5h = limit('full 5h', reading(100, 3.5 * H));
+    expect(closestLimit([redWeekly, full5h])?.id).toBe('full 5h');
+    expect(secondLimit([full5h, redWeekly], full5h)).toEqual({
+      limit: redWeekly,
+      words: 'also full in 9h\u00a056m',
+    });
+    const calmWeekly = limit('calm weekly', weekly(20, 0.6 * WEEK));
+    expect(secondLimit([full5h, calmWeekly], full5h)).toBeNull();
+  });
+
+  it('names nothing beside a limit that does not fill', () => {
     const lasts = limit('lasts', reading(10, 4 * H));
     const stale = limit('stale', reading(99, H, { state: 'stale' }));
-    expect(
-      soonerLimit([lasts, stale], closestLimit([lasts, stale])),
-    ).toBeNull();
-    expect(soonerLimit([lasts], null)).toBeNull();
+    const limits = [lasts, stale];
+    expect(secondLimit(limits, closestLimit(limits))).toBeNull();
+    expect(secondLimit([lasts], null)).toBeNull();
   });
 });

@@ -45,6 +45,7 @@ import {
   selectQuotaDetailState,
 } from '../quotaWindowVisibility';
 import { formatMinorUnits } from './money';
+import { NoticeDetails } from './NoticeDetails';
 import { useUpstreamsRange } from './search';
 import { TopPrincipals } from './TopPrincipals';
 import { useQuotaLatest } from './useQuotaLatest';
@@ -379,7 +380,7 @@ function HistorySection({
               }
               action={<Button onClick={history.refetch}>Retry</Button>}
             >
-              {history.error?.message}
+              <NoticeDetails code={history.error?.message} />
             </Notice>
           ) : null}
           {history.isError && history.series.length === 0 ? null : (

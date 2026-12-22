@@ -28,8 +28,10 @@ export interface LimitVerdict {
   pacePct: number | null;
   /** Estimated moment of 100 %, only for `projected`. */
   fullAtUnixSecs: number | null;
-  /** That moment inside a sentence, e.g. "full in 2h 46m". */
+  /** Full or filling, inside a sentence, e.g. "full in 2h 46m". */
   fullWords: string | null;
+  /** How long it stops requests once full; Infinity without a known reset. */
+  blockedSecs: number;
   /** Full, projected full before reset, or filling fast. */
   nearLimit: boolean;
 }
@@ -128,6 +130,7 @@ export function limitVerdict(
     pacePct: null,
     fullAtUnixSecs: null,
     fullWords: null,
+    blockedSecs: 0,
     nearLimit: false,
     ...rest,
   });
@@ -174,12 +177,21 @@ export function limitVerdict(
       : null;
 
   if (usedPct >= 100) {
+    const until =
+      resetsAt == null
+        ? null
+        : (formatMoment?.(resetsAt) ?? momentLabel(resetsAt, nowUnixSecs));
     return say(
       'full',
-      resetsAt == null
-        ? 'Full, reset unknown'
-        : `Full until ${formatMoment?.(resetsAt) ?? momentLabel(resetsAt, nowUnixSecs)}`,
-      { tone: 'bad', pacePct, nearLimit: true },
+      until === null ? 'Full, reset unknown' : `Full until ${until}`,
+      {
+        tone: 'bad',
+        pacePct,
+        nearLimit: true,
+        fullWords:
+          until === null ? 'full, reset unknown' : `full until ${until}`,
+        blockedSecs: resetsAt == null ? Infinity : resetsAt - nowUnixSecs,
+      },
     );
   }
 
@@ -241,6 +253,7 @@ export function limitVerdict(
             : 'neutral',
       pacePct,
       fullAtUnixSecs: fullAt,
+      blockedSecs: resetsAt - Math.max(fullAt, nowUnixSecs),
       fullWords: passed ? 'estimated to be full by now' : `full in ${left}`,
       nearLimit: true,
     });
@@ -293,7 +306,12 @@ export function compareLimits(
   if (rank !== 0) return rank;
   const usedA = a.usedPct ?? -1;
   const usedB = b.usedPct ?? -1;
-  if (RANK[a.verdict.kind] === 1) {
+  if (a.verdict.kind === 'full') {
+    // The longest outage decides when requests go through again.
+    const longA = a.verdict.blockedSecs;
+    const longB = b.verdict.blockedSecs;
+    if (longA !== longB) return longB > longA ? 1 : -1;
+  } else if (RANK[a.verdict.kind] === 1) {
     const tone = TONE_RANK[a.verdict.tone] - TONE_RANK[b.verdict.tone];
     if (tone !== 0) return tone;
     const fullA = a.verdict.fullAtUnixSecs ?? Number.MAX_VALUE;
@@ -318,7 +336,7 @@ export function closestLimit<T extends RankableLimit>(
 }
 
 /** The limit that fills first, when that is before the one shown. */
-export function soonerLimit<T extends RankableLimit>(
+function soonerLimit<T extends RankableLimit>(
   limits: readonly T[],
   shown: T | null,
 ): T | null {
@@ -333,4 +351,27 @@ export function soonerLimit<T extends RankableLimit>(
     }
   }
   return first === shown ? null : first;
+}
+
+/**
+ * The one other limit worth naming beside the one shown, with the words that
+ * follow its name: one that stops requests for longer, else one that fills
+ * sooner.
+ */
+export function secondLimit<T extends RankableLimit>(
+  limits: readonly T[],
+  shown: T | null,
+): { limit: T; words: string } | null {
+  if (!shown) return null;
+  let longest = shown;
+  for (const limit of limits) {
+    if (limit.verdict.blockedSecs > longest.verdict.blockedSecs) {
+      longest = limit;
+    }
+  }
+  if (longest !== shown) {
+    return { limit: longest, words: `also ${longest.verdict.fullWords}` };
+  }
+  const sooner = soonerLimit(limits, shown);
+  return sooner && { limit: sooner, words: sooner.verdict.fullWords ?? '' };
 }

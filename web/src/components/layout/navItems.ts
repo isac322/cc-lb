@@ -112,6 +112,7 @@ export const NAV_GROUPS: readonly NavGroup[] = [
       {
         path: '/settings',
         permissions: ['config:read'],
+        partlyOpen: true,
         label: 'Settings',
         Icon: Settings,
         description: 'Server configuration and display preferences',

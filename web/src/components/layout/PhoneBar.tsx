@@ -9,7 +9,7 @@ import {
 } from '@ui-sdk/react/dialog';
 import { ChevronRight, HelpCircle, MoreHorizontal, X } from 'lucide-react';
 import { type Ref, useState } from 'react';
-import { useCanOpen, useDesignNavigation } from '../../designs/registry';
+import { useDesignNavigation, usePageAccess } from '../../designs/registry';
 import { PreviewControls } from '../../lib/previewControls';
 import { cx } from '../ui/primitives';
 import { useConnection } from './connection';
@@ -34,7 +34,7 @@ const SHEET_ROW =
  */
 export function PhoneBar({ ref }: { ref: Ref<HTMLElement> }) {
   const { groups, current } = useDesignNavigation();
-  const canOpen = useCanOpen();
+  const accessOf = usePageAccess();
   const { version } = useConnection();
   const [open, setOpen] = useState(false);
   const [leaving, setLeaving] = useState(false);
@@ -64,7 +64,7 @@ export function PhoneBar({ ref }: { ref: Ref<HTMLElement> }) {
                   aria-hidden="true"
                 />
                 <span>{label}</span>
-                <NavMark item={item} locked={!canOpen(item)} corner />
+                <NavMark item={item} access={accessOf(item)} corner />
               </Link>
             );
           }),
@@ -131,7 +131,7 @@ export function PhoneBar({ ref }: { ref: Ref<HTMLElement> }) {
                           aria-hidden="true"
                         />
                         {item.label}
-                        <NavMark item={item} locked={!canOpen(item)} />
+                        <NavMark item={item} access={accessOf(item)} />
                       </Link>
                     </li>
                   ))}

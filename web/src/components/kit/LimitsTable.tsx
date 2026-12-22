@@ -18,7 +18,7 @@ import {
   isNearLimit,
   type LimitView,
   NEAR_LIMIT_LABEL,
-  soonerWords,
+  secondLimit,
   type UpstreamState,
 } from '../../lib/upstreamState';
 import { HelpIcon } from '../ui/HelpIcon';
@@ -42,7 +42,7 @@ const NAME_COLUMN = 216;
 const LIMIT_COLUMN = 168;
 
 const ROW_GRID: Record<Layout, string> = {
-  wide: 'grid grid-cols-[minmax(12rem,25fr)_minmax(8rem,17fr)_minmax(8rem,31fr)_3rem_minmax(11rem,28fr)_4.5rem_2rem] items-center gap-x-5',
+  wide: 'grid grid-cols-[minmax(12rem,22fr)_minmax(8rem,15fr)_minmax(8rem,25fr)_3rem_minmax(11rem,38fr)_4.5rem_2rem] items-center gap-x-5',
   medium:
     'grid grid-cols-[minmax(12rem,1.3fr)_minmax(5rem,1fr)_3rem_minmax(9rem,1fr)_4rem_2rem] items-center gap-x-4',
   phone: 'grid grid-cols-[minmax(0,1fr)_auto_2.75rem] items-center gap-x-2',
@@ -105,13 +105,37 @@ function UsedFigure({ limit }: { limit: LimitView }) {
   );
 }
 
-function VerdictText({
-  limit,
-  sooner = null,
+/** What stands under a verdict, then the other limit to know about. */
+function VerdictCaption({
+  limit: { verdict },
+  lead,
 }: {
   limit: LimitView;
-  /** Another limit that fills before this one, in words. */
-  sooner?: string | null;
+  lead?: UpstreamState | undefined;
+}) {
+  const second = lead ? secondLimit(lead) : null;
+  if (!verdict.caption && !second) return null;
+  return (
+    <span className="flex basis-full flex-wrap gap-x-3 text-caption text-text-faint">
+      {verdict.caption ? <span>{verdict.caption}</span> : null}
+      {second ? (
+        <span>
+          {verdict.caption ? <span className="sr-only">. </span> : null}
+          <LimitNameText name={second.name} />
+          {second.words}
+        </span>
+      ) : null}
+    </span>
+  );
+}
+
+function VerdictText({
+  limit,
+  lead,
+}: {
+  limit: LimitView;
+  /** The upstream whose closest limit this is. */
+  lead?: UpstreamState | undefined;
 }) {
   const { verdict } = limit;
   return (
@@ -121,14 +145,7 @@ function VerdictText({
       >
         {verdict.title}
       </span>
-      {verdict.caption ? (
-        <span className="block text-caption text-text-faint">
-          {verdict.caption}
-        </span>
-      ) : null}
-      {sooner ? (
-        <span className="block text-caption text-text-faint">{sooner}</span>
-      ) : null}
+      <VerdictCaption limit={limit} lead={lead} />
     </>
   );
 }
@@ -196,7 +213,6 @@ function LimitCells({
   ) : (
     'No subscription limit'
   );
-  const sooner = lead ? soonerWords(lead) : null;
   if (layout === 'phone') {
     return (
       <>
@@ -243,16 +259,7 @@ function LimitCells({
                 : `Resets in ${resetText(limit, now)}`}
             </span>
           ) : null}
-          {limit?.verdict.caption ? (
-            <span className="basis-full text-caption text-text-faint">
-              {limit.verdict.caption}
-            </span>
-          ) : null}
-          {sooner ? (
-            <span className="basis-full text-caption text-text-faint">
-              {sooner}
-            </span>
-          ) : null}
+          {limit ? <VerdictCaption limit={limit} lead={lead} /> : null}
         </div>
       </>
     );
@@ -286,7 +293,7 @@ function LimitCells({
         {limit ? <UsedFigure limit={limit} /> : null}
       </div>
       <div role="gridcell" className="min-w-0">
-        {limit ? <VerdictText limit={limit} sooner={sooner} /> : null}
+        {limit ? <VerdictText limit={limit} lead={lead} /> : null}
       </div>
       <div
         role="gridcell"

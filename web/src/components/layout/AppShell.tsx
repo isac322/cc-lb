@@ -10,8 +10,8 @@ import {
 } from 'react';
 import {
   navItemFor,
-  useCanOpen,
   useDesignNavigation,
+  usePageAccess,
 } from '../../designs/registry';
 import {
   type AdminSession,
@@ -98,16 +98,16 @@ function useFocusTitleOnPageChange() {
  */
 function useOpenPageOfPreviewedRole(session: AdminSession | null) {
   const navigate = useNavigate();
-  const canOpen = useCanOpen();
+  const accessOf = usePageAccess();
   const role = session?.view_as?.role_id;
   const previous = useRef(role);
   useEffect(() => {
     if (previous.current === role) return;
     previous.current = role;
     if (role === undefined) return;
-    const page = NAV_ITEMS.find(canOpen);
+    const page = NAV_ITEMS.find((item) => accessOf(item) !== 'locked');
     if (page) void navigate({ to: page.path, search: page.search });
-  }, [role, canOpen, navigate]);
+  }, [role, accessOf, navigate]);
 }
 
 export function AppShell({

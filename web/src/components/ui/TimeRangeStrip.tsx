@@ -48,7 +48,8 @@ export interface TimeRangeStripProps {
 }
 
 const PLOT_H = 48;
-const AXIS_H = 20;
+/** Grows with the text size, or large tick labels would be cut off. */
+const AXIS_H = '1.25rem';
 const EDGE_PX = 8;
 /** A drag shorter than this is a click, which clears the selection. */
 const MIN_DRAG_PX = 4;
@@ -544,7 +545,7 @@ export function TimeRangeStrip({
             anchorRef.current = null;
           }}
           className="relative touch-pan-y overflow-hidden rounded-xs focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
-          style={{ height: PLOT_H + AXIS_H }}
+          style={{ height: `calc(${PLOT_H}px + ${AXIS_H})` }}
         >
           <svg
             aria-hidden="true"

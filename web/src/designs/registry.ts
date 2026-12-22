@@ -26,10 +26,17 @@ export function navItemFor(pathname: string): NavItem | undefined {
   return NAV_ITEMS.find(({ path }) => path === page);
 }
 
-/** Whether the signed-in or previewed role can read anything on a page. */
-export function useCanOpen(): (item: NavItem) => boolean {
+export type PageAccess = 'open' | 'limited' | 'locked';
+
+/** What the signed-in or previewed role gets to see of a page. */
+export function usePageAccess(): (item: NavItem) => PageAccess {
   const can = useOrdinaryPermission();
-  return ({ permissions }) => permissions.length === 0 || permissions.some(can);
+  return ({ permissions, partlyOpen }) =>
+    permissions.length === 0 || permissions.some(can)
+      ? 'open'
+      : partlyOpen
+        ? 'limited'
+        : 'locked';
 }
 
 /** One navigation model drives the rail, the bar, the phone bar and titles. */

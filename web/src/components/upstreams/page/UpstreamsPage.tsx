@@ -188,11 +188,7 @@ function LoadError({
           ? 'This is the last list that loaded.'
           : 'Your configuration is unchanged.'}
       </p>
-      {error?.message ? (
-        <p className="mt-0.5 text-caption text-text-faint wrap-anywhere">
-          {error.message}
-        </p>
-      ) : null}
+      <NoticeDetails code={error?.message} />
     </Notice>
   );
 }
@@ -424,14 +420,17 @@ export function UpstreamsPage() {
       {/* The pane is too narrow for an action beside the text. */}
       <div className="empty:hidden *:flex-col! *:items-start!">
         {billingChecks.failed.length > 0 ? (
-          <Notice
-            tone="warning"
-            title={billingGap(billingChecks)}
-            action={<Button onClick={retryUsage}>Retry</Button>}
-          >
-            <NoticeDetails>
-              {`${billingChecks.failed.map(({ name }) => name).join(', ')} may have stopped serving.`}
-            </NoticeDetails>
+          <Notice tone="warning" title={billingGap(billingChecks)}>
+            <div className="flex items-start gap-3">
+              <div className="min-w-0 flex-1">
+                <NoticeDetails>
+                  {`${billingChecks.failed.map(({ name }) => name).join(', ')} may have stopped serving.`}
+                </NoticeDetails>
+              </div>
+              <Button size="sm" className="shrink-0" onClick={retryUsage}>
+                Retry
+              </Button>
+            </div>
           </Notice>
         ) : (
           <BillingNotice billing={billingChecks} />

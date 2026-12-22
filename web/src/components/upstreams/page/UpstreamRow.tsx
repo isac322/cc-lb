@@ -1,8 +1,11 @@
-import type { LimitName } from '../../../lib/limitNames';
-import { soonerLimit } from '../../../lib/limitVerdict';
 import { percent } from '../../../lib/numbers';
 import { isOAuthUpstreamKind } from '../../../lib/providers';
-import type { LimitView, UpstreamState } from '../../../lib/upstreamState';
+import {
+  type LimitView,
+  secondLimit,
+  type UpstreamState,
+} from '../../../lib/upstreamState';
+import { LimitNameText } from '../../kit/LimitNameText';
 import { TONE_TEXT } from '../../kit/StatusSentence';
 import type { EntityListRowContent } from '../../ui/EntityList';
 import { ProviderLogo } from '../../ui/ProviderLogo';
@@ -20,19 +23,6 @@ export function FaultText({ state }: { state: UpstreamState }) {
         .map(({ cause, effect }) => (effect ? `${cause}. ${effect}` : cause))
         .join('. ')}
     </span>
-  );
-}
-
-/** The short name on screen, the full one in the tooltip and read aloud. */
-function ShortLimitName({ name }: { name: LimitName }) {
-  if (name.short === name.full) return name.full;
-  return (
-    <>
-      <span aria-hidden="true" title={name.full}>
-        {name.short}
-      </span>
-      <span className="sr-only">{name.full}</span>
-    </>
   );
 }
 
@@ -93,8 +83,7 @@ export function upstreamRow(
   }
   if (!limit) return { ...base, caption: 'Subscription, no limit reading' };
   const { verdict } = limit;
-  const sooner =
-    limit === state.closest ? soonerLimit(state.limits, limit) : null;
+  const second = limit === state.closest ? secondLimit(state) : null;
   return {
     ...base,
     trailing:
@@ -106,7 +95,7 @@ export function upstreamRow(
       ),
     caption: (
       <>
-        <ShortLimitName name={limit.name} />,{' '}
+        <LimitNameText name={limit.name} />,{' '}
         <span
           className={cx(
             // Moves to the next line whole.
@@ -116,10 +105,10 @@ export function upstreamRow(
         >
           {lowerFirst(verdict.title)}
         </span>
-        {sooner ? (
+        {second ? (
           <span className="block">
-            <ShortLimitName name={sooner.name} />{' '}
-            <span className="inline-block">{sooner.verdict.fullWords}</span>
+            <LimitNameText name={second.name} />
+            {second.words}
           </span>
         ) : null}
       </>

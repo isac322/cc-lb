@@ -9,7 +9,11 @@ import {
 } from '@ui-sdk/react/menu';
 import { ChevronDown, Search } from 'lucide-react';
 import type { Ref } from 'react';
-import { useCanOpen, useDesignNavigation } from '../../designs/registry';
+import {
+  type PageAccess,
+  useDesignNavigation,
+  usePageAccess,
+} from '../../designs/registry';
 import type { NavGroup, NavItem } from '../../designs/types';
 import { cx } from '../ui/primitives';
 import { AccountMenu } from './AccountMenu';
@@ -154,11 +158,11 @@ const BAR_ITEM = cx(
 function BarLink({
   item,
   isCurrent,
-  locked,
+  access,
 }: {
   item: NavItem;
   isCurrent: boolean;
-  locked: boolean;
+  access: PageAccess;
 }) {
   return (
     <Link
@@ -171,7 +175,7 @@ function BarLink({
       )}
     >
       {item.label}
-      <NavMark item={item} locked={locked} />
+      <NavMark item={item} access={access} />
     </Link>
   );
 }
@@ -183,7 +187,7 @@ function BarMenu({
   group: NavGroup;
   current: NavItem | undefined;
 }) {
-  const canOpen = useCanOpen();
+  const accessOf = usePageAccess();
   const here = current !== undefined && group.items.includes(current);
   return (
     <Menu>
@@ -230,7 +234,7 @@ function BarMenu({
             <span className="min-w-0 flex-1">
               <span className="flex items-center gap-3">
                 <span className="font-medium">{item.label}</span>
-                <NavMark item={item} locked={!canOpen(item)} />
+                <NavMark item={item} access={accessOf(item)} />
               </span>
               <span className="block text-body-sm text-text-faint">
                 {item.description}
@@ -252,7 +256,7 @@ export function NavBar({
   ref: Ref<HTMLDivElement>;
 }) {
   const { groups, current } = useDesignNavigation();
-  const canOpen = useCanOpen();
+  const accessOf = usePageAccess();
   return (
     <div
       ref={ref}
@@ -274,7 +278,7 @@ export function NavBar({
                     <BarLink
                       item={item}
                       isCurrent={item === current}
-                      locked={!canOpen(item)}
+                      access={accessOf(item)}
                     />
                   </li>
                 ))

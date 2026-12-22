@@ -107,7 +107,7 @@ export function LaneKey({
   return (
     <span
       className={cx(
-        'inline-flex items-center gap-4 whitespace-nowrap text-caption text-text-faint',
+        'inline-flex flex-wrap items-center gap-x-4 gap-y-1 whitespace-nowrap text-caption text-text-faint',
         className,
       )}
       data-testid={testId}

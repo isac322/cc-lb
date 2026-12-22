@@ -31,6 +31,7 @@ import { Button, cx, IconButton, Notice, Skeleton } from '../../ui/primitives';
 import { RelativeTime } from '../../ui/RelativeTime';
 import { EndpointRow } from '../EndpointRow';
 import { formatMinorUnits } from './money';
+import { NoticeDetails } from './NoticeDetails';
 
 type Tone = 'neutral' | 'warn' | 'bad';
 
@@ -317,7 +318,7 @@ export function OAuthConnection({
               <Button onClick={() => void statusQ.refetch()}>Retry</Button>
             }
           >
-            {statusQ.error?.message}
+            <NoticeDetails code={statusQ.error?.message} />
           </Notice>
         ) : (
           <>
@@ -492,7 +493,7 @@ export function AccountSection({
             <Button onClick={() => void metadataQ.refetch()}>Retry</Button>
           }
         >
-          {metadataQ.error?.message}
+          <NoticeDetails code={metadataQ.error?.message} />
         </Notice>
       ) : shown.length > 0 ? (
         <div>

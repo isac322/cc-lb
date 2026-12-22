@@ -1,24 +1,30 @@
 import { Lock } from 'lucide-react';
+import type { PageAccess } from '../../designs/registry';
 import type { NavItem } from '../../designs/types';
 import { cx } from '../ui/primitives';
 import { NeedsActionBadge } from './NeedsActionBadge';
 import { SettingsBadge } from './SettingsBadge';
 
+export const ACCESS_WORDS: Record<Exclude<PageAccess, 'open'>, string> = {
+  limited: 'limited for this role',
+  locked: 'this role cannot open it',
+};
+
 /**
- * What a navigation item says after its name: that the role cannot open the
- * page, or what waits on it. `corner` puts it on the icon where the name has
+ * What a navigation item says after its name: that the role sees
+ * nothing or only part of the page, or what waits on it. `corner` puts it on the icon where the name has
  * no room beside it.
  */
 export function NavMark({
   item,
-  locked,
+  access,
   corner = false,
 }: {
   item: NavItem;
-  locked: boolean;
+  access: PageAccess;
   corner?: boolean;
 }) {
-  if (locked) {
+  if (access === 'locked') {
     return (
       <span
         className={cx(
@@ -31,8 +37,23 @@ export function NavMark({
           strokeWidth={corner ? 2.25 : 1.75}
           aria-hidden="true"
         />
-        <span className="sr-only">, this role cannot open it</span>
+        <span className="sr-only">, {ACCESS_WORDS.locked}</span>
       </span>
+    );
+  }
+  if (access === 'limited') {
+    return (
+      <>
+        {corner ? null : (
+          <span
+            aria-hidden="true"
+            className="ml-auto text-caption text-text-faint"
+          >
+            Limited
+          </span>
+        )}
+        <span className="sr-only">, {ACCESS_WORDS.limited}</span>
+      </>
     );
   }
   if (item.path === '/upstreams') return <NeedsActionBadge compact={corner} />;
