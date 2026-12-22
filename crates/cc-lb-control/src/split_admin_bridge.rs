@@ -639,101 +639,24 @@ mod tests {
         }
     }
 
-    #[derive(Clone, Copy)]
-    enum DeleteFault {
-        Error,
-        Stall(Duration),
-    }
-
-    struct FaultyDeleteMetaStore {
-        inner: Arc<cc_lb_storage_sqlite::SqliteStorage>,
-        fault: DeleteFault,
-    }
-
-    #[async_trait::async_trait]
-    impl MetaStore for FaultyDeleteMetaStore {
-        async fn initialize(&self) -> StorageResult<()> {
-            self.inner.initialize().await
-        }
-
-        async fn backend_kind(&self) -> StorageResult<cc_lb_storage_api::BackendKind> {
-            self.inner.backend_kind().await
-        }
-
-        async fn get_meta_value(&self, key: &str) -> StorageResult<Option<String>> {
-            self.inner.get_meta_value(key).await
-        }
-
-        async fn put_meta_value(&self, key: &str, value: &str) -> StorageResult<()> {
-            self.inner.put_meta_value(key, value).await
-        }
-
-        async fn compare_and_put_meta_value(
-            &self,
-            key: &str,
-            expected: Option<&str>,
-            value: &str,
-        ) -> StorageResult<bool> {
-            self.inner
-                .compare_and_put_meta_value(key, expected, value)
-                .await
-        }
-
-        async fn delete_meta_value(&self, _key: &str) -> StorageResult<bool> {
-            match self.fault {
-                DeleteFault::Error => Err(StorageError::Fatal {
-                    message: "database is locked".to_owned(),
-                }),
-                DeleteFault::Stall(delay) => {
-                    tokio::time::sleep(delay).await;
-                    Ok(true)
-                }
-            }
-        }
-
-        async fn list_meta_values_by_prefix(
-            &self,
-            prefix: &str,
-            after_key: Option<&str>,
-            limit: usize,
-        ) -> StorageResult<Vec<(String, String)>> {
-            self.inner
-                .list_meta_values_by_prefix(prefix, after_key, limit)
-                .await
-        }
-
-        async fn verify_schema_current(&self) -> StorageResult<()> {
-            self.inner.verify_schema_current().await
-        }
-    }
-
-    #[tokio::test]
+    // The paused clock moves only while every task is idle, so elapsed time is
+    // exactly what the code waited for, however slow the machine is.
+    #[tokio::test(start_paused = true)]
     async fn take_results_return_parsed_outcome_when_delete_fails_or_stalls() {
-        let dir = tempfile::TempDir::new().expect("tempdir");
-        let db_url = format!(
-            "sqlite://{}",
-            dir.path().join("faulty-del.sqlite").display()
-        );
-        let clock: cc_lb_clock::ClockHandle = Arc::new(cc_lb_clock::SystemClock);
-        let storage = Arc::new(
-            cc_lb_storage_sqlite::open_sqlite(&db_url, clock)
-                .await
-                .expect("open sqlite"),
-        );
-        storage.initialize().await.expect("init sqlite");
-
+        let failing = InMemoryMetaStore {
+            fail_deletes: true,
+            ..InMemoryMetaStore::new(Duration::ZERO)
+        };
+        let stalling = InMemoryMetaStore::new(Duration::from_secs(3_600));
         let upstream_id = Uuid::new_v4();
-        for fault in [
-            DeleteFault::Error,
-            DeleteFault::Stall(Duration::from_millis(500)),
+
+        for (store, expected_wait) in [
+            (failing, Duration::ZERO),
+            (stalling, SPLIT_BRIDGE_TAKE_DELETE_TIMEOUT),
         ] {
-            let store = FaultyDeleteMetaStore {
-                inner: Arc::clone(&storage),
-                fault,
-            };
             let manual_nonce = Uuid::new_v4();
             record_manual_warmup_result(
-                storage.as_ref(),
+                &store,
                 upstream_id,
                 WarmupLane::Primary,
                 1_000,
@@ -748,7 +671,7 @@ mod tests {
             .await
             .expect("seed manual warmup");
 
-            let started = std::time::Instant::now();
+            let started = tokio::time::Instant::now();
             let manual =
                 take_manual_warmup_result(&store, upstream_id, WarmupLane::Primary, manual_nonce)
                     .await
@@ -757,15 +680,11 @@ mod tests {
                     .into_settled()
                     .expect("settled");
             assert_eq!(manual.cycle_key, Some(42));
-            assert!(
-                started.elapsed() < Duration::from_millis(250),
-                "stalled delete must be bounded, elapsed={:?}",
-                started.elapsed()
-            );
+            assert_eq!(started.elapsed(), expected_wait);
 
             let usage_nonce = Uuid::new_v4();
             record_oauth_usage_refresh_result(
-                storage.as_ref(),
+                &store,
                 upstream_id,
                 1_000,
                 OAuthUsageRefreshJobResult {
@@ -777,13 +696,13 @@ mod tests {
             .await
             .expect("seed usage refresh");
 
-            let started = std::time::Instant::now();
+            let started = tokio::time::Instant::now();
             let usage = take_oauth_usage_refresh_result(&store, upstream_id, usage_nonce)
                 .await
                 .expect("take usage refresh must succeed despite delete fault")
                 .expect("usage refresh result must still be returned");
             assert_eq!(usage.outcome, LimitResetUsageRefresh::Refreshed);
-            assert!(started.elapsed() < Duration::from_millis(250));
+            assert_eq!(started.elapsed(), expected_wait);
         }
     }
 
@@ -911,6 +830,7 @@ mod tests {
     struct InMemoryMetaStore {
         entries: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
         delete_delay: Duration,
+        fail_deletes: bool,
     }
 
     impl InMemoryMetaStore {
@@ -918,6 +838,7 @@ mod tests {
             Self {
                 entries: std::sync::Mutex::new(std::collections::BTreeMap::new()),
                 delete_delay,
+                fail_deletes: false,
             }
         }
     }
@@ -959,6 +880,11 @@ mod tests {
         }
 
         async fn delete_meta_value(&self, key: &str) -> StorageResult<bool> {
+            if self.fail_deletes {
+                return Err(StorageError::Fatal {
+                    message: "database is locked".to_owned(),
+                });
+            }
             if !self.delete_delay.is_zero() {
                 tokio::time::sleep(self.delete_delay).await;
             }
