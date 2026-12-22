@@ -273,8 +273,8 @@ Cache keepalive-specific operator notes:
   - Cardinality: Variable (low)
 
 - `cclb_scheduler_api_key_usage_poll_total` (Counter): Tracks API-key usage poll outcomes; one per polled upstream per tick.
-  - Labels: `outcome` (success, probed, denied, rate_limited, failed, decrypt_failed, not_applicable, no_subject, conflict, claim_lost, lease_spent, storage_error)
-  - Cardinality: 12
+  - Labels: `outcome`, `provider`, `kind`, `status`
+  - Cardinality: Variable (low); a series appears after its first poll outcome
 
 ## 9. "Local vs Durable" Rule
 

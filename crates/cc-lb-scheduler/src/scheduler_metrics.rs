@@ -17,53 +17,6 @@ pub const PROMPT_CACHE_PURGE_ROWS_REMOVED_TOTAL: &str =
 pub const METADATA_REFRESH_STATUS_TOTAL: &str = "cclb_scheduler_metadata_refresh_status_total";
 pub const API_KEY_USAGE_POLL_TOTAL: &str = "cclb_scheduler_api_key_usage_poll_total";
 
-/// Bounded labels retained by the API-key usage poll metric.
-pub const API_KEY_USAGE_POLL_PROVIDERS: &[&str] = &["anthropic", "openai", "gemini", "unknown"];
-pub const API_KEY_USAGE_POLL_KINDS: &[&str] = &[
-    "anthropic_api_key",
-    "anthropic_oauth",
-    "openai_api_key",
-    "openai_oauth",
-    "gemini_api_key",
-    "gemini_oauth",
-    "unknown",
-];
-pub const API_KEY_USAGE_POLL_STATUSES: &[&str] = &[
-    "success",
-    "probed",
-    "denied",
-    "rate_limited",
-    "failed",
-    "unavailable",
-    "not_configured",
-    "not_applicable",
-    "no_subject",
-    "conflict",
-    "claim_lost",
-    "lease_spent",
-    "storage_error",
-    "unknown",
-];
-
-/// Bounded `outcome` label values of [`API_KEY_USAGE_POLL_TOTAL`], one per
-/// polled upstream per tick.
-pub const API_KEY_USAGE_POLL_OUTCOMES: &[&str] = &[
-    "success",
-    "probed",
-    "denied",
-    "rate_limited",
-    "failed",
-    "decrypt_failed",
-    "not_configured",
-    "unavailable",
-    "not_applicable",
-    "no_subject",
-    "conflict",
-    "claim_lost",
-    "lease_spent",
-    "storage_error",
-];
-
 const JOB_TYPES: &[&str] = &[
     "upstream_warmup",
     "adaptive:oauth_refresh",
@@ -165,22 +118,6 @@ pub fn touch_scheduler_metric_handles() {
     ::metrics::counter!(PROMPT_CACHE_PURGE_ROWS_REMOVED_TOTAL).increment(0);
     ::metrics::counter!(METADATA_REFRESH_STATUS_TOTAL, "status" => "unknown").increment(0);
     ::metrics::counter!(PRUNE_ROWS_REMOVED_TOTAL, "table" => "upstream_api_usage").increment(0);
-    for outcome in API_KEY_USAGE_POLL_OUTCOMES {
-        for provider in API_KEY_USAGE_POLL_PROVIDERS {
-            for kind in API_KEY_USAGE_POLL_KINDS {
-                for status in API_KEY_USAGE_POLL_STATUSES {
-                    ::metrics::counter!(
-                        API_KEY_USAGE_POLL_TOTAL,
-                        "outcome" => *outcome,
-                        "provider" => *provider,
-                        "kind" => *kind,
-                        "status" => *status
-                    )
-                    .increment(0);
-                }
-            }
-        }
-    }
 }
 
 pub fn record_scheduler_job_status(job_type: &'static str, status: &'static str) {
