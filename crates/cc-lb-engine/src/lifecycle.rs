@@ -5675,6 +5675,7 @@ impl Lifecycle {
                     &ctx.canonical_model_id,
                     &cache_metadata.gemini_prefixes,
                     u64::try_from(cc_lb_clock::unix_millis(self.clock.now())).unwrap_or(u64::MAX),
+                    &ctx.request_id,
                 )
             } else {
                 gemini_cache::Matches::default()

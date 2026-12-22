@@ -879,6 +879,7 @@ impl<'v, 'a> FailoverRouter<'v, 'a> {
             &ctx.canonical_model_id,
             self.gemini_prefixes,
             unix_now_ms(&*lifecycle.clock),
+            &ctx.request_id,
         );
         let (mut candidates, mut selected_cache_matches) =
             build_candidates_with_native_cache_for_bundles(
