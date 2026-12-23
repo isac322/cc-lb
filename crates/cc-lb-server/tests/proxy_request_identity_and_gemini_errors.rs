@@ -243,6 +243,9 @@ impl Harness {
             ..Config::default()
         };
         config.runtime.data_dir = Some(directory.path().to_path_buf());
+        // The five-minute API-key usage poll lists models on the mock upstreams.
+        // Crossing its tick adds connections and can take the held response.
+        config.scheduler.recurring_jobs.clear();
         config.aead.key_env = "__CC_LB_TEST_KEY__".to_owned();
         config.admin.auth.providers = vec![AdminAuthProviderConfig::StaticToken {
             id: "fixture".to_owned(),
