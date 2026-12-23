@@ -1124,10 +1124,13 @@ pub(crate) fn merge_usage_value_for_shape_with_policy(
             usage.cache_read_input_tokens = cached_tokens;
         }
     }
-    let (cc_total, cc_5m, cc_1h) = parse_cache_creation_split(reported);
+    let (cc_total, cc_5m, cc_1h) =
+        parse_cache_creation_split(reported, usage.cache_creation_input_tokens_1h);
     if cc_total > 0
-        || reported.get("cache_creation").is_some()
-        || reported.get("cache_creation_input_tokens").is_some()
+        || reported.get("cache_creation").is_some_and(|v| !v.is_null())
+        || reported
+            .get("cache_creation_input_tokens")
+            .is_some_and(|v| !v.is_null())
     {
         usage.cache_creation_input_tokens = cc_total;
         usage.cache_creation_input_tokens_5m = cc_5m;
@@ -1684,14 +1687,23 @@ fn bounded_upstream_error(
     )
 }
 
-/// Parse Anthropic's cache-creation fields, which require a complete
-/// representation when split buckets are used.
-fn parse_cache_creation_split(usage: &Value) -> (u64, u64, u64) {
+/// Parse Anthropic's cache-creation fields into `(total, 5m, 1h)`.
+///
+/// A nested `cache_creation` object is authoritative. Anthropic's streaming
+/// `message_delta` restates the flat cumulative total without that object, so
+/// a flat-only update keeps the 1h tokens already observed on the stream
+/// (`prior_1h`) and defaults only the remainder to 5m.
+fn parse_cache_creation_split(usage: &Value, prior_1h: u64) -> (u64, u64, u64) {
     let flat = usage
         .get("cache_creation_input_tokens")
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    cache_creation_split(flat, usage.get("cache_creation"))
+    let nested = usage.get("cache_creation");
+    if nested.is_some_and(Value::is_object) {
+        return cache_creation_split(flat, nested);
+    }
+    let one_hour = prior_1h.min(flat);
+    (flat, flat - one_hour, one_hour)
 }
 
 /// Unlike the accounting split, inference requires complete numeric evidence.
@@ -2308,6 +2320,77 @@ mod tests {
         assert_eq!(usage.cache_read_input_tokens, 10);
         assert_eq!(usage.thinking_tokens, 12);
         assert_eq!(usage.service_tier.as_deref(), Some("priority"));
+    }
+
+    #[test]
+    fn anthropic_sse_flat_cache_creation_update_keeps_ttl_split() {
+        // message_start and message_delta shapes observed on a production
+        // stream: only message_start carries the nested TTL split.
+        let start_1h = r#"{"type":"message_start","message":{"usage":{"input_tokens":3,"cache_creation_input_tokens":86638,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":86638},"output_tokens":1}}}"#;
+        let start_small = r#"{"type":"message_start","message":{"usage":{"input_tokens":3,"cache_creation_input_tokens":1000,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":1000},"output_tokens":1}}}"#;
+        for (frames, expected) in [
+            (
+                vec![
+                    start_1h,
+                    r#"{"type":"message_delta","usage":{"input_tokens":3,"cache_creation_input_tokens":86638,"cache_read_input_tokens":0,"output_tokens":512,"iterations":[{"type":"message","input_tokens":3,"output_tokens":512,"cache_creation_input_tokens":86638,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_1h_input_tokens":86638,"ephemeral_5m_input_tokens":0}}]}}"#,
+                ],
+                (86638, 0, 86638),
+            ),
+            (
+                vec![
+                    start_1h,
+                    r#"{"type":"message_delta","usage":{"cache_creation_input_tokens":86638,"output_tokens":512}}"#,
+                ],
+                (86638, 0, 86638),
+            ),
+            // A grown flat total keeps the known 1h tokens and books only
+            // the growth as 5m.
+            (
+                vec![
+                    start_small,
+                    r#"{"type":"message_delta","usage":{"cache_creation_input_tokens":1500,"output_tokens":9}}"#,
+                ],
+                (1500, 500, 1000),
+            ),
+            // An explicit nested split on message_delta stays authoritative.
+            (
+                vec![
+                    start_small,
+                    r#"{"type":"message_delta","usage":{"cache_creation_input_tokens":1000,"cache_creation":{"ephemeral_5m_input_tokens":1000,"ephemeral_1h_input_tokens":0}}}"#,
+                ],
+                (1000, 1000, 0),
+            ),
+            // Explicit nulls on a later frame preserve the recorded split.
+            (
+                vec![
+                    start_1h,
+                    r#"{"type":"message_delta","usage":{"cache_creation_input_tokens":null,"cache_creation":null,"output_tokens":42}}"#,
+                ],
+                (86638, 0, 86638),
+            ),
+            // With no split ever reported, the flat total defaults to 5m.
+            (
+                vec![
+                    r#"{"type":"message_start","message":{"usage":{"cache_creation_input_tokens":700}}}"#,
+                    r#"{"type":"message_delta","usage":{"cache_creation_input_tokens":700}}"#,
+                ],
+                (700, 700, 0),
+            ),
+        ] {
+            let mut usage = UsageCounts::default();
+            for frame in &frames {
+                accumulate_raw_sse_usage(&raw_event(frame), &mut usage);
+            }
+            assert_eq!(
+                (
+                    usage.cache_creation_input_tokens,
+                    usage.cache_creation_input_tokens_5m,
+                    usage.cache_creation_input_tokens_1h,
+                ),
+                expected,
+                "{frames:?}"
+            );
+        }
     }
 
     #[test]
@@ -3232,7 +3315,7 @@ mod tests {
             "cache_creation_input_tokens": 5_000,
         });
 
-        assert_eq!(parse_cache_creation_split(&usage), (5_000, 5_000, 0));
+        assert_eq!(parse_cache_creation_split(&usage, 0), (5_000, 5_000, 0));
     }
 
     #[test]
@@ -3245,7 +3328,7 @@ mod tests {
             "cache_creation_input_tokens": 9_999,
         });
 
-        assert_eq!(parse_cache_creation_split(&usage), (1_000, 500, 500));
+        assert_eq!(parse_cache_creation_split(&usage, 0), (1_000, 500, 500));
     }
 
     #[test]

@@ -2167,6 +2167,85 @@ async fn aside_main_worker_and_title_identities_persist() -> Result<(), Box<dyn 
     Ok(())
 }
 
+#[tokio::test]
+async fn streamed_anthropic_cache_write_persists_message_start_ttl_split()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let storage = Arc::new(sqlite_storage(&dir).await?);
+    let mut test_bus =
+        TestLifecycleBus::new().with_assembler(storage.clone() as Arc<dyn StorageTrait>);
+    let mut lifecycle_rx = test_bus.bus.subscribe_lifecycle();
+    let mut update_rx = test_bus.bus.subscribe();
+    let lifecycle = lifecycle_with_parts(
+        TestAuthn::new(TestState::default()),
+        Arc::new(AnthropicCacheWriteStreamDispatch),
+        LifecycleConfig::default(),
+    )
+    .with_event_bus(test_bus.bus_arc());
+
+    let request = messages_request(Bytes::from_static(
+        br#"{"model":"claude-test","stream":true,"messages":[{"role":"user","content":"hello"}]}"#,
+    ));
+    let auth = lifecycle
+        .authenticate(request.headers())
+        .await
+        .expect("streamed request authenticates");
+    let response = lifecycle.handle(request, &auth).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    response.into_body().collect().await?;
+
+    wait_for_terminated(&mut lifecycle_rx, 1).await;
+    test_bus.shutdown().await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if matches!(
+                update_rx.recv().await.expect("request update delivered"),
+                cc_lb_request_log::RequestEventUpdate::Final(_)
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("final request event arrives");
+
+    let events = crate::common::stored_request_events(storage.as_ref()).await?;
+    assert_eq!(events.len(), 1);
+    let event = &events[0];
+    assert_eq!(
+        (
+            event.cache_creation_input_tokens,
+            event.cache_creation_input_tokens_5m,
+            event.cache_creation_input_tokens_1h,
+        ),
+        (Some(1_500), Some(500), Some(1_000))
+    );
+    assert_eq!(event.output_tokens, Some(42));
+
+    Ok(())
+}
+
+/// Replays Anthropic's streamed usage shape: the TTL split arrives only in
+/// `message_start`, and `message_delta` repeats the flat cumulative total.
+struct AnthropicCacheWriteStreamDispatch;
+
+#[async_trait]
+impl UpstreamDispatch for AnthropicCacheWriteStreamDispatch {
+    async fn dispatch(&self, _request: SignedRequest) -> Result<Response<Body>, DispatchError> {
+        let mut response = Response::new(Body::from(Bytes::from_static(
+            b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_cache_ttl\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-test\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":3,\"cache_creation_input_tokens\":1500,\"cache_read_input_tokens\":0,\"cache_creation\":{\"ephemeral_5m_input_tokens\":500,\"ephemeral_1h_input_tokens\":1000},\"output_tokens\":1}}}\n\n\
+event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"input_tokens\":3,\"cache_creation_input_tokens\":1500,\"cache_read_input_tokens\":0,\"output_tokens\":42}}\n\n\
+event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+        )));
+        *response.status_mut() = StatusCode::OK;
+        response.headers_mut().insert(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static("text/event-stream"),
+        );
+        Ok(response)
+    }
+}
+
 #[derive(Clone, Default)]
 struct CapturingDispatch {
     bodies: Arc<Mutex<Vec<Bytes>>>,
