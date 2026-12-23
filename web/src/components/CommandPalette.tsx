@@ -106,7 +106,7 @@ const THEMES: readonly { theme: Theme; label: string; Icon: LucideIcon }[] = [
   { theme: 'system', label: 'System theme', Icon: Monitor },
 ];
 
-/** Request and session IDs as cc-lb and the coding tools write them. */
+/** Request, session and thread IDs as cc-lb and the coding tools write them. */
 const ID_PATTERN =
   /^(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f]{24,64}|(?:req|msg|sess?|session|resp|thread)[_-][\w-]{6,})$/i;
 
@@ -331,6 +331,14 @@ function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
           icon: glyph(Search),
           fromQuery: true,
           target: logsLink({ session: text }),
+        },
+        {
+          value: `lookup:thread:${text}`,
+          label: `Show thread ${text}`,
+          description: 'One subagent, or a client without sessions',
+          icon: glyph(Search),
+          fromQuery: true,
+          target: logsLink({ thread: text }),
         },
       ]
     : [];

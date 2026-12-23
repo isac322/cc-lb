@@ -965,8 +965,9 @@ function LogsPage() {
   );
 }
 
-/** The longest state; its width is kept so the toolbar never shifts. */
-const LONGEST_LIVE_LABEL = 'Paused while you read';
+const HELD_LABEL = 'Paused while you read';
+/** The longest visible state; its width is kept so the toolbar never shifts. */
+const LONGEST_LIVE_LABEL = 'Disconnected';
 
 function LiveButton({
   feed,
@@ -985,7 +986,10 @@ function LiveButton({
     ? liveStatus(feed, held)
     : ({ label: 'Live off', tone: 'neutral' } as const);
   return (
-    <Hint label={blockedReason} openOnActivate>
+    <Hint
+      label={blockedReason ?? (label === HELD_LABEL ? HELD_LABEL : null)}
+      openOnActivate
+    >
       <button
         type="button"
         aria-label="Live updates"
@@ -1010,9 +1014,9 @@ function LiveButton({
             {LONGEST_LIVE_LABEL}
           </span>
           <span role="status" className="col-start-1 row-start-1">
-            {label === LONGEST_LIVE_LABEL ? (
+            {label === HELD_LABEL ? (
               <>
-                Paused<span className="max-sm:sr-only"> while you read</span>
+                Paused<span className="sr-only"> while you read</span>
               </>
             ) : (
               label

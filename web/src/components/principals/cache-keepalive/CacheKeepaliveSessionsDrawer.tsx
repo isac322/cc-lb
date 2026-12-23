@@ -322,11 +322,6 @@ export function CacheKeepaliveSessionsDrawer({
     null,
   );
 
-  useEffect(() => {
-    setSelectedSessionId(null);
-    setCollapsedTriggers({});
-  }, [principal.id]);
-
   // Until a range is chosen here, the drawer opens with the page's.
   useEffect(() => {
     setHorizon(horizonByPrincipal.get(principal.id) ?? range);

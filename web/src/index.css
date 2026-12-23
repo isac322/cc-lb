@@ -268,6 +268,13 @@
     --color-series-latency-cclb: #5d98f4;
     --color-series-latency-net: #6f9436;
     --color-series-latency-wait: #6dd9d6;
+    /* Models in a usage chart; kept apart from every quota window colour. */
+    --color-model-1: light-dark(#d1500f, #f07b3f);
+    --color-model-2: light-dark(#115bcd, #5b76f0);
+    --color-model-3: light-dark(#239382, #7fe8cf);
+    --color-model-4: light-dark(#d265b4, #f3a8fb);
+    --color-model-5: light-dark(#18460c, #2aa866);
+    --color-model-6: light-dark(#a67c00, #ecc63a);
     --chart-fill-opacity: 0.12;
   }
 

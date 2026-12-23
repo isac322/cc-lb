@@ -109,14 +109,14 @@ type Widths = Partial<Record<ColumnKey, number>>;
 const LINE: Widths = {
   time: 4.5,
   principal: 7.75,
-  upstream: 11,
+  upstream: 10.75,
   session: 6,
-  kind: 4.5,
-  model: 9.5,
+  kind: 5.25,
+  model: 9.25,
   result: 6.5,
   tokens: 7,
   cached: 4.5,
-  cost: 4.5,
+  cost: 4.25,
   took: 4,
 };
 const { took: _took, ...LINE_NO_TOOK } = LINE;

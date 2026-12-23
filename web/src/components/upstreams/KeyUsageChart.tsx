@@ -59,12 +59,12 @@ const PERIOD: Record<TimePreset, string> = {
 // and the others take free ones, so a model keeps its colour when the range
 // changes and no two rows share a swatch.
 const MODEL_COLORS = [
-  'light-dark(#d1500f, #f07b3f)',
-  'light-dark(#115bcd, #5b76f0)',
-  'light-dark(#239382, #7fe8cf)',
-  'light-dark(#d265b4, #f3a8fb)',
-  'light-dark(#18460c, #2aa866)',
-  'light-dark(#a67c00, #ecc63a)',
+  'var(--color-model-1)',
+  'var(--color-model-2)',
+  'var(--color-model-3)',
+  'var(--color-model-4)',
+  'var(--color-model-5)',
+  'var(--color-model-6)',
 ] as const;
 const FAMILY_COLOR: readonly [family: string, color: number][] = [
   ['opus', 0],

@@ -231,6 +231,7 @@ export function CacheKeepaliveCard({
         principal={principal}
       />
       <CacheKeepaliveSessionsDrawer
+        key={principal.id}
         open={canRead && sessionsOpen}
         onOpenChange={setSessionsOpen}
         principal={principal}
