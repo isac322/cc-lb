@@ -1,4 +1,4 @@
-import { useQueryClient } from '@tanstack/react-query';
+import { type QueryKey, useQueryClient } from '@tanstack/react-query';
 import {
   useCallback,
   useEffect,
@@ -490,18 +490,29 @@ export function useRequestEventsFeed(
   const requestGenerationRef = useRef(0);
   const loadInFlightRef = useRef(false);
   const paginationRequestIdentityRef = useRef(paginationIdentity);
+  const historyQueryKeyRef = useRef<QueryKey | null>(null);
+  const fetchHistoryPage = useCallback(
+    (pageParam: RecentEventsPageParam) => {
+      const query = recentEventsPageQueryOptions(historyFilters, pageParam);
+      historyQueryKeyRef.current = query.queryKey;
+      return queryClient.fetchQuery(query);
+    },
+    [historyFilters, queryClient],
+  );
+  // `fetchQuery` has no observer, so nothing else aborts an abandoned request.
+  const abandonHistoryRequest = useCallback(() => {
+    requestGenerationRef.current += 1;
+    loadInFlightRef.current = false;
+    const queryKey = historyQueryKeyRef.current;
+    historyQueryKeyRef.current = null;
+    if (queryKey) void queryClient.cancelQueries({ queryKey, exact: true });
+  }, [queryClient]);
   useLayoutEffect(() => {
     if (paginationRequestIdentityRef.current === paginationIdentity) return;
     paginationRequestIdentityRef.current = paginationIdentity;
-    requestGenerationRef.current += 1;
-    loadInFlightRef.current = false;
-  }, [paginationIdentity]);
-  useEffect(
-    () => () => {
-      requestGenerationRef.current += 1;
-    },
-    [],
-  );
+    abandonHistoryRequest();
+  }, [abandonHistoryRequest, paginationIdentity]);
+  useEffect(() => abandonHistoryRequest, [abandonHistoryRequest]);
 
   const paginationIdentityChanged =
     activePaginationIdentity !== paginationIdentity;
@@ -615,14 +626,12 @@ export function useRequestEventsFeed(
     setLoadingNext(true);
     setNextError(null);
     try {
-      const older = await queryClient.fetchQuery(
-        recentEventsPageQueryOptions(historyFilters, {
-          kind: 'cursor',
-          limit,
-          ts_ms: historyTailTs,
-          event_id: historyTailEventId,
-        }),
-      );
+      const older = await fetchHistoryPage({
+        kind: 'cursor',
+        limit,
+        ts_ms: historyTailTs,
+        event_id: historyTailEventId,
+      });
       if (requestGeneration !== requestGenerationRef.current) return;
       setHistoryEvents((current) =>
         mergeHistoryEvents(current, older.events, maxRetained),
@@ -647,14 +656,13 @@ export function useRequestEventsFeed(
     activeHistoryEvents.length,
     canFetchOlder,
     canRevealNextWindow,
-    historyFilters,
     historyTailEventId,
     historyTailTs,
     infinite,
     maxRetained,
     nextRenderLimit,
-    queryClient,
     retainedBeyondWindow,
+    fetchHistoryPage,
   ]);
 
   // ── paged ──────────────────────────────────────────────────────────────
@@ -783,13 +791,11 @@ export function useRequestEventsFeed(
     setLoadingNext(true);
     setNextError(null);
     try {
-      const next = await queryClient.fetchQuery(
-        recentEventsPageQueryOptions(historyFilters, {
-          kind: 'cursor',
-          limit: pageSize,
-          ...cursor,
-        }),
-      );
+      const next = await fetchHistoryPage({
+        kind: 'cursor',
+        limit: pageSize,
+        ...cursor,
+      });
       if (requestGeneration !== requestGenerationRef.current) return;
       const end = historyEndAfter(next, next.limit);
       if (next.events.length === 0) {
@@ -827,13 +833,12 @@ export function useRequestEventsFeed(
     currentCursorKey,
     currentCursorTs,
     exhaustedCursorKeys,
-    historyFilters,
     loadingNext,
     maxRetained,
     mode,
     pageSize,
-    queryClient,
     remainingHistoryEvents,
+    fetchHistoryPage,
   ]);
 
   const previousPage = useCallback(() => {
@@ -865,13 +870,11 @@ export function useRequestEventsFeed(
     setSearchingOlder(true);
     setNextError(null);
     try {
-      const older = await queryClient.fetchQuery(
-        recentEventsPageQueryOptions(historyFilters, {
-          kind: 'cursor',
-          limit,
-          ts_ms: searchedToMs,
-        }),
-      );
+      const older = await fetchHistoryPage({
+        kind: 'cursor',
+        limit,
+        ts_ms: searchedToMs,
+      });
       if (requestGeneration !== requestGenerationRef.current) return;
       setHistoryEvents((current) =>
         mergeHistoryEvents(current, older.events, maxRetained),
@@ -910,11 +913,10 @@ export function useRequestEventsFeed(
   }, [
     activeHistoryEvents.length,
     clampedPage,
-    historyFilters,
     maxRetained,
     pageSize,
-    queryClient,
     searchedToMs,
+    fetchHistoryPage,
   ]);
 
   const loadMore = useCallback(async () => {

@@ -44,7 +44,7 @@ const mocks = vi.hoisted(() => {
     useRecentEventsPage: vi.fn(() => recent),
     recentEventsPageQueryOptions: vi.fn((filters, pageParam) => ({
       queryKey: ['events', filters, pageParam],
-      queryFn: async () => ({
+      queryFn: async (_context: { signal: AbortSignal }) => ({
         events: [],
         observed: true,
         count: 0,
@@ -394,6 +394,36 @@ describe('useRequestEventsFeed', () => {
         { kind: 'cursor', limit: 50, ts_ms: 951, event_id: 'event-951' },
       );
       expect(ids(result.current.pageRows)).toEqual(names(range(950, 10)));
+    });
+
+    it('aborts an older search when the filters change', async () => {
+      mocks.recent.data = page([], 900);
+      const signals: AbortSignal[] = [];
+      mocks.recentEventsPageQueryOptions.mockImplementationOnce(
+        (filters, pageParam) => ({
+          queryKey: ['events', filters, pageParam],
+          queryFn: ({ signal }: { signal: AbortSignal }) => {
+            signals.push(signal);
+            return new Promise<never>(() => {});
+          },
+        }),
+      );
+      const { result, rerender } = renderHook(
+        ({ model }) => useRequestEventsFeed({ filters: { model } }),
+        {
+          initialProps: { model: 'a' },
+          wrapper: makeWrapper(new QueryClient()),
+        },
+      );
+      act(() => {
+        void result.current.searchOlder();
+      });
+      expect(result.current.searchingOlder).toBe(true);
+      expect(signals[0].aborted).toBe(false);
+      await act(async () => rerender({ model: 'b' }));
+      expect(signals[0].aborted).toBe(true);
+      expect(result.current.searchingOlder).toBe(false);
+      expect(result.current.error).toBeNull();
     });
 
     it('does not search by itself while an infinite feed scrolls', async () => {
