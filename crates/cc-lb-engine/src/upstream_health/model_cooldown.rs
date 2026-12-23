@@ -29,7 +29,7 @@ struct Entry {
     confirmed_until_ms: u64,
     /// Guess that holds until the error body is read, with the epoch of its 429.
     fallback: Option<(u64, u64)>,
-    /// Epoch of the first 429 since the cooldown was last cleared.
+    /// Epoch of the first 429 since the cooldown was last cleared or expired.
     started_epoch: u64,
     epoch: u64,
     published_until_ms: u64,
@@ -85,7 +85,7 @@ impl UpstreamAvailability {
 
     /// Replaces the guess recorded at `epoch` with the stated `cooldown`, or confirms
     /// the guess without one. The longest stated deadline wins when responses overlap.
-    /// Does nothing once a success has cleared the cooldown that `epoch` belonged to.
+    /// Does nothing once the cooldown that `epoch` belonged to was cleared or expired.
     pub fn settle_model_fallback(
         &self,
         key: ModelCooldownKey,
@@ -97,7 +97,7 @@ impl UpstreamAvailability {
             let mut entries = self.lock_model_cooldowns();
             let Some(entry) = entries
                 .get_mut(&key)
-                .filter(|entry| epoch >= entry.started_epoch)
+                .filter(|entry| epoch >= entry.started_epoch && entry.until_ms() > now_ms)
             else {
                 return;
             };
@@ -160,6 +160,13 @@ impl UpstreamAvailability {
         let now_ms = self.now_ms();
         let until_ms = now_ms.saturating_add(clamp_ms(cooldown));
         let mut entries = self.lock_model_cooldowns();
+        // An expired cooldown is over, so a late body for it must not reach the new one.
+        if entries
+            .get(&key)
+            .is_some_and(|entry| entry.until_ms() <= now_ms)
+        {
+            entries.remove(&key);
+        }
         if entries.len() >= MAX_MODEL_COOLDOWNS && !entries.contains_key(&key) {
             entries.retain(|_, entry| entry.until_ms() > now_ms);
             if entries.len() >= MAX_MODEL_COOLDOWNS
@@ -337,6 +344,24 @@ mod tests {
         availability.record_model_rate_limit(X, Duration::from_secs(5));
         availability.settle_model_fallback(X, second, Some(Duration::from_secs(90)));
         assert_eq!(availability.model_cooldown_remaining_ms(X), 5_000);
+    }
+
+    #[test]
+    fn a_late_body_cannot_extend_a_cooldown_that_has_expired() {
+        for new_429 in [true, false] {
+            let (clock, availability, _) = fixture();
+            let first = availability.record_model_fallback(X, MINUTE);
+            let second = availability.record_model_fallback(X, MINUTE);
+            availability.settle_model_fallback(X, second, Some(Duration::from_secs(2)));
+            clock.advance_secs(2);
+            availability.record_model_success(X, availability.current_rate_limit_epoch());
+            if new_429 {
+                availability.record_model_rate_limit(X, Duration::from_secs(5));
+            }
+            availability.settle_model_fallback(X, first, Some(Duration::from_secs(90)));
+            let expected = if new_429 { 5_000 } else { 0 };
+            assert_eq!(availability.model_cooldown_remaining_ms(X), expected);
+        }
     }
 
     #[test]
