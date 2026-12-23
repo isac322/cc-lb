@@ -275,6 +275,21 @@ pub enum LiveRejection {
     Exhausted { code: u16, reason: String },
 }
 
+/// `record` narrowed to `location`, which is empty for upstreams without one.
+pub(super) fn record_at<'v>(
+    view: &'v DynamicView,
+    record: &'v UpstreamRecord,
+    location: &str,
+) -> Option<&'v UpstreamRecord> {
+    let records = match view.vertex_location_records(record.id) {
+        [] => std::slice::from_ref(record),
+        records => records,
+    };
+    records
+        .iter()
+        .find(|record| location_of(record).unwrap_or_default() == location)
+}
+
 pub(super) fn live_location<'v>(
     view: &'v DynamicView,
     record: &'v UpstreamRecord,
@@ -286,15 +301,7 @@ pub(super) fn live_location<'v>(
     if records.is_empty() {
         return (record, None);
     }
-    // A resumption handle names a session that lives at one location.
-    let pinned = setup.is_none_or(|setup| {
-        references_cached_content(setup)
-            || ["sessionResumption", "session_resumption"]
-                .iter()
-                .filter_map(|key| setup.get(key)?.get("handle"))
-                .any(|handle| !handle.is_null() && handle.as_str() != Some(""))
-    });
-    if pinned {
+    if setup.is_none_or(references_cached_content) {
         return (&records[0], None);
     }
     let index = choose(

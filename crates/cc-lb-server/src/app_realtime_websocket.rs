@@ -512,23 +512,26 @@ async fn openai_realtime_websocket_for_target(
         .max_frame_size(state.body_caps.messages)
         .on_upgrade(move |mut downstream| {
             async move {
-                let (_guard, _bulkhead) = (guard, bulkhead);
-                if state.drain_controller.is_draining() {
-                    let _ = upstream.send(UpstreamMessage::Close(None)).now_or_never();
-                    let _ = downstream.send(Message::Close(None)).now_or_never();
-                    session.finish_draining(StatusCode::SWITCHING_PROTOCOLS);
-                    return;
+                let end = async {
+                    let (_guard, _bulkhead) = (guard, bulkhead);
+                    if state.drain_controller.is_draining() {
+                        let _ = upstream.send(UpstreamMessage::Close(None)).now_or_never();
+                        session.finish_draining(StatusCode::SWITCHING_PROTOCOLS);
+                        return LiveEnd::default();
+                    }
+                    relay_realtime_websocket(
+                        &auth,
+                        &mut downstream,
+                        upstream,
+                        &state,
+                        session,
+                        RealtimeWebSocketKind::Openai,
+                        RelayStart::default(),
+                    )
+                    .await
                 }
-                relay_realtime_websocket(
-                    &auth,
-                    downstream,
-                    upstream,
-                    &state,
-                    session,
-                    RealtimeWebSocketKind::Openai,
-                    RelayStart::default(),
-                )
                 .await;
+                close_live_downstream(downstream, end).await;
             }
             .with_subscriber(request_dispatch)
         })
@@ -596,6 +599,7 @@ pub(super) async fn gemini_live_websocket_handler(
         .max_frame_size(state.body_caps.messages)
         .on_upgrade(move |mut downstream| {
             async move {
+                let end = async {
                 let _guard = guard;
                 let first = async {
                     loop {
@@ -623,8 +627,7 @@ pub(super) async fn gemini_live_websocket_handler(
                     _ = state.drain_controller.wait_for_draining() => {
                         observation.record_setup_frame_wait(None);
                         observation.finish_draining();
-                        let _ = downstream.send(Message::Close(None)).now_or_never();
-                        return;
+                        return LiveEnd::default();
                     }
                 };
                 let Some(first) = first else {
@@ -633,8 +636,7 @@ pub(super) async fn gemini_live_websocket_handler(
                     // completed, but no provider setup was received. Record this
                     // as a client cancellation rather than a successful upgrade.
                     observation.finish_client_closed();
-                    let _ = downstream.send(Message::Close(None)).now_or_never();
-                    return;
+                    return LiveEnd::default();
                 };
                 let setup = match &first {
                     UpstreamMessage::Text(frame) => Bytes::from(frame.clone()),
@@ -647,8 +649,7 @@ pub(super) async fn gemini_live_websocket_handler(
                     biased;
                     _ = state.drain_controller.wait_for_draining() => {
                         drain_observation.finish_draining();
-                        let _ = downstream.send(Message::Close(None)).now_or_never();
-                        return;
+                        return LiveEnd::default();
                     }
                     result = state.lifecycle.prepare_realtime_websocket(
                         &auth,
@@ -667,22 +668,18 @@ pub(super) async fn gemini_live_websocket_handler(
                 let mut session = match prepare_result {
                     Ok(session) => session,
                     Err(error) => {
-                        let _ = downstream.send(websocket_error_message(&error)).await;
-                        let _ = downstream.send(Message::Close(None)).now_or_never();
-                        return;
+                        return LiveEnd::error(error);
                     }
                 };
                 if state.drain_controller.is_draining() {
-                    let _ = downstream.send(Message::Close(None)).now_or_never();
                     session.finish_draining(StatusCode::SWITCHING_PROTOCOLS);
-                    return;
+                    return LiveEnd::default();
                 }
                 let connect_result = tokio::select! {
                     biased;
                     _ = state.drain_controller.wait_for_draining() => {
-                        let _ = downstream.send(Message::Close(None)).now_or_never();
                         session.finish_draining(StatusCode::SWITCHING_PROTOCOLS);
-                        return;
+                        return LiveEnd::default();
                     }
                     result = connect_realtime_provider_with_retry(&state, &mut session) => result,
                 };
@@ -693,17 +690,14 @@ pub(super) async fn gemini_live_websocket_handler(
                             let status = StatusCode::from_u16(error.status)
                                 .unwrap_or(StatusCode::BAD_GATEWAY);
                             session.finish_handshake(status);
-                            let _ = downstream.send(websocket_error_message(&error)).await;
-                            let _ = downstream.send(Message::Close(None)).now_or_never();
-                            return;
+                        return LiveEnd::error(error);
                         }
                     };
                 session.connected_with_timings(&response_headers, connect_timings);
                 if state.drain_controller.is_draining() {
                     let _ = upstream.send(UpstreamMessage::Close(None)).now_or_never();
-                    let _ = downstream.send(Message::Close(None)).now_or_never();
                     session.finish_draining(StatusCode::SWITCHING_PROTOCOLS);
-                    return;
+                    return LiveEnd::default();
                 }
                 let first = match transform_realtime_message(
                     &session,
@@ -719,8 +713,7 @@ pub(super) async fn gemini_live_websocket_handler(
                             cc_lb_engine::realtime_websocket::RealtimeWebSocketDiagnostics::default(
                             ),
                         );
-                        let _ = downstream.send(Message::Close(None)).now_or_never();
-                        return;
+                        return LiveEnd::default();
                     }
                 };
                 // A move to another location rewrites the client's setup again.
@@ -738,8 +731,7 @@ pub(super) async fn gemini_live_websocket_handler(
                                 RealtimeWebSocketTermination::ProxyRelayError,
                                 cc_lb_engine::realtime_websocket::RealtimeWebSocketDiagnostics::default(),
                             );
-                            let _ = downstream.send(Message::Close(None)).now_or_never();
-                            return;
+                            return LiveEnd::default();
                         }
                     }
                 } else {
@@ -760,20 +752,18 @@ pub(super) async fn gemini_live_websocket_handler(
                         cc_lb_engine::realtime_websocket::RealtimeWebSocketDiagnostics::default()
                             .with_relay_error(&error),
                     );
-                        return;
+                        return LiveEnd::default();
                     }
                     None => {
                         let _ = upstream.send(UpstreamMessage::Close(None)).now_or_never();
-                        let _ = downstream.send(Message::Close(None)).now_or_never();
                         session.finish_draining(StatusCode::SWITCHING_PROTOCOLS);
-                        return;
+                        return LiveEnd::default();
                     }
                 }
                 if state.drain_controller.is_draining() {
                     let _ = upstream.send(UpstreamMessage::Close(None)).now_or_never();
-                    let _ = downstream.send(Message::Close(None)).now_or_never();
                     session.finish_draining(StatusCode::SWITCHING_PROTOCOLS);
-                    return;
+                    return LiveEnd::default();
                 }
                 let mut start = RelayStart::default();
                 if let Some(setup) = setup {
@@ -792,22 +782,24 @@ pub(super) async fn gemini_live_websocket_handler(
                             start = relay_start;
                         }
                         Err(end) => {
-                            end.finish(session, &mut downstream);
-                            return;
+                            return end.finish(session);
                         }
                     }
                 }
                 let _bulkhead = bulkhead;
                 relay_realtime_websocket(
                     &auth,
-                    downstream,
+                    &mut downstream,
                     upstream,
                     &state,
                     session,
                     RealtimeWebSocketKind::Gemini,
                     start,
                 )
+                .await
+                }
                 .await;
+                close_live_downstream(downstream, end).await;
             }
             .instrument(request_span)
             .with_subscriber(request_dispatch)
@@ -831,6 +823,42 @@ struct LiveConnection {
     bulkhead: cc_lb_engine::OwnedBulkheadGuard,
 }
 
+/// What a client still has to learn when its Realtime or Live socket ends.
+#[derive(Default)]
+struct LiveEnd {
+    error: Option<WebSocketError>,
+    close: Option<axum::extract::ws::CloseFrame>,
+}
+
+impl LiveEnd {
+    fn error(error: WebSocketError) -> Self {
+        Self {
+            error: Some(error),
+            close: None,
+        }
+    }
+}
+
+/// Ends a Realtime or Live client connection so that the client can read why.
+///
+/// A client streams media until it sees the close. Dropping the socket with its
+/// frames unread makes the kernel reset the connection, and the reset can
+/// destroy an error or close frame the client has not read. This sends both and
+/// then discards client frames until the client closes, for one second at most.
+/// Call it after releasing the session's permits and in-flight guard.
+async fn close_live_downstream(mut downstream: WebSocket, end: LiveEnd) {
+    let closing = async {
+        if let Some(error) = &end.error {
+            let _ = downstream.send(websocket_error_message(error)).await;
+        }
+        // After a client close this fails, and flushing sends the queued reply.
+        let _ = downstream.send(Message::Close(end.close)).await;
+        let _ = downstream.flush().await;
+        while let Some(Ok(_)) = downstream.next().await {}
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(1), closing).await;
+}
+
 /// Why a Live session ended before its relay started.
 enum LiveSetupEnd {
     Draining,
@@ -852,35 +880,32 @@ impl LiveSetupEnd {
         Self::Closed(termination, Box::new(diagnostics), frame)
     }
 
-    fn finish(self, session: RealtimeWebSocketSession, downstream: &mut WebSocket) {
-        let mut close = None;
+    fn finish(self, session: RealtimeWebSocketSession) -> LiveEnd {
         match self {
-            Self::Draining => session.finish_draining(StatusCode::SWITCHING_PROTOCOLS),
+            Self::Draining => {
+                session.finish_draining(StatusCode::SWITCHING_PROTOCOLS);
+                LiveEnd::default()
+            }
             Self::Refused(error) => {
-                let _ = downstream
-                    .send(websocket_error_message(&error))
-                    .now_or_never();
                 session.finish_setup_failure(&error);
+                LiveEnd::error(error)
             }
             Self::Handshake(error) => {
-                let _ = downstream
-                    .send(websocket_error_message(&error))
-                    .now_or_never();
                 session.finish_handshake(
                     StatusCode::from_u16(error.status).unwrap_or(StatusCode::BAD_GATEWAY),
                 );
+                LiveEnd::error(error)
             }
-            Self::Closed(termination, diagnostics, frame) => {
-                close = frame;
+            Self::Closed(termination, diagnostics, close) => {
                 session.finish(
                     RealtimeUsage::default(),
                     RealtimeStreamMetrics::new(),
                     termination,
                     *diagnostics,
                 );
+                LiveEnd { error: None, close }
             }
         }
-        let _ = downstream.send(Message::Close(close)).now_or_never();
     }
 }
 
@@ -1096,14 +1121,15 @@ async fn watch_client(
 }
 
 async fn relay_realtime_websocket(
-    _auth: &cc_lb_engine::Authenticated,
-    mut downstream: WebSocket,
+    auth: &cc_lb_engine::Authenticated,
+    downstream: &mut WebSocket,
     mut upstream: RealtimeProvider,
     state: &ProxyState,
     mut session: RealtimeWebSocketSession,
     kind: RealtimeWebSocketKind,
     mut start: RelayStart,
-) {
+) -> LiveEnd {
+    let mut end = LiveEnd::default();
     // Usage frames are already marker-filtered, so an unbounded handoff keeps
     // accounting lossless without ever blocking the media relay task.
     let (usage_tx, usage_worker) =
@@ -1288,7 +1314,7 @@ async fn relay_realtime_websocket(
                                 }),
                                 _ => frame.map(upstream_close_frame),
                             };
-                            let _ = downstream.send(Message::Close(frame)).await;
+                            end.close = frame;
                             let _ = upstream.flush().await;
                             return (RealtimeWebSocketTermination::ProviderClosed, diagnostics);
                         }
@@ -1308,6 +1334,31 @@ async fn relay_realtime_websocket(
                         Ok(None) => continue,
                         Err(()) => return (RealtimeWebSocketTermination::ProxyRelayError, diagnostics),
                     };
+                    // A client may resume with a handle as soon as it has it.
+                    let bound = match &message {
+                        UpstreamMessage::Text(frame) => {
+                            state.lifecycle.bind_live_handle(auth, &session, frame.as_bytes()).await
+                        }
+                        UpstreamMessage::Binary(frame) => {
+                            state.lifecycle.bind_live_handle(auth, &session, frame).await
+                        }
+                        _ => Ok(()),
+                    };
+                    if let Err(error) = bound {
+                        const REASON: &str = "session resumption is unavailable";
+                        let code = axum::extract::ws::close_code::ERROR;
+                        end = LiveEnd {
+                            error: Some(error),
+                            close: Some(axum::extract::ws::CloseFrame {
+                                code,
+                                reason: REASON.into(),
+                            }),
+                        };
+                        return (
+                            RealtimeWebSocketTermination::ProxyRelayError,
+                            diagnostics.with_close(code, REASON),
+                        );
+                    }
                     let message = match message {
                         UpstreamMessage::Text(frame) => {
                             Message::Text(Bytes::from(frame).try_into().expect("valid provider text"))
@@ -1333,10 +1384,10 @@ async fn relay_realtime_websocket(
         ),
     };
     let _ = upstream.send(UpstreamMessage::Close(None)).now_or_never();
-    let _ = downstream.send(Message::Close(None)).now_or_never();
     drop(usage_tx);
     let usage = usage_worker.await.unwrap_or_default();
     session.finish(usage, metrics, termination, diagnostics);
+    end
 }
 
 #[cfg(test)]

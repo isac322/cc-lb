@@ -128,7 +128,8 @@ can change the stored credential type. See the [Vertex admin fields](/docs/refer
 Vertex offers different models in different locations. A regional upstream can
 list `fallback_locations` that cc-lb may use when its primary location does not
 serve the requested model. Requests may be processed in any location you list.
-Explicit cached content and resumed Live sessions stay in the primary location.
+Explicit cached content stays in the primary location. A resumed Live session
+returns to the location that issued its handle.
 See [Vertex fallback locations](/docs/reference/source/runtime-management/#vertex-fallback-locations).
 
 ## OAuth upstreams

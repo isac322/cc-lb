@@ -190,6 +190,27 @@ pub(crate) fn realtime_call_affinity_key(
     })
 }
 
+/// Build the affinity key of a Live resumption handle issued at `location`,
+/// which is empty for upstreams without one. The location is part of the
+/// digest, so the key that matches a handle also tells where its session lives.
+pub(crate) fn live_handle_affinity_key(
+    principal_id: &str,
+    location: &str,
+    handle: &str,
+) -> UpstreamAffinityKey {
+    let mut digest = Sha256::new();
+    digest.update(b"gemini-live-handle-v1\0");
+    digest.update((location.len() as u64).to_be_bytes());
+    digest.update(location.as_bytes());
+    digest.update(handle.as_bytes());
+    UpstreamAffinityKey {
+        principal_id: principal_id.to_owned(),
+        provider: GEMINI_PROVIDER.to_owned(),
+        kind: UpstreamAffinityKind::GeminiLiveHandle,
+        value_sha256: digest.finalize().into(),
+    }
+}
+
 /// Build the affinity key a resource path names: the realtime call a hangup
 /// targets, the response a stored-response operation reads, or the video
 /// request a video poll targets. Returns `None` for every other operation or for
