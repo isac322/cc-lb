@@ -1098,6 +1098,9 @@ pub(crate) struct RealtimeResignContext {
 pub struct RealtimeWebSocketSession {
     /// Other Vertex locations this session may use until setup completes.
     pub(crate) locations: Option<crate::lifecycle::LiveLocations>,
+    /// Identity of the upstream that will own this session's resumption
+    /// handles. `None` when the setup did not ask for any.
+    pub(crate) resumption_owner_epoch: Option<u64>,
     /// Handshakes sent to the provider, including refused ones.
     pub(crate) handshakes: u32,
     pub(crate) upstream_kind: cc_lb_storage_api::upstream::UpstreamKind,
@@ -2181,6 +2184,33 @@ pub(crate) fn parse_gemini_setup(_auth: &crate::Authenticated, frame: &[u8]) -> 
         .map(Value::take)
 }
 
+/// The setup's session resumption request, if it makes one.
+pub(crate) fn gemini_resumption_from_setup(setup: &Value) -> Option<&Value> {
+    either_case(setup, "sessionResumption", "session_resumption")
+        .filter(|resumption| !resumption.is_null())
+}
+
+/// The handle a provider frame issues for resuming this session.
+pub(crate) fn gemini_issued_handle(frame: &[u8]) -> Option<String> {
+    if !contains_bytes(frame, b"newHandle") && !contains_bytes(frame, b"new_handle") {
+        return None;
+    }
+    let value = sonic_rs::from_slice::<Value>(frame).ok()?;
+    let update = either_case(
+        &value,
+        "sessionResumptionUpdate",
+        "session_resumption_update",
+    )?;
+    either_case(update, "newHandle", "new_handle")?
+        .as_str()
+        .filter(|handle| !handle.is_empty())
+        .map(str::to_owned)
+}
+
+fn either_case<'a>(value: &'a Value, camel: &str, snake: &str) -> Option<&'a Value> {
+    value.get(camel).or_else(|| value.get(snake))
+}
+
 pub(crate) fn gemini_model_from_setup(setup: &Value) -> Option<&str> {
     setup
         .get("model")
@@ -2973,6 +3003,7 @@ mod tests {
                 let session = super::RealtimeWebSocketSession {
                     locations: None,
                     handshakes: 0,
+                    resumption_owner_epoch: None,
                     upstream_kind: match kind {
                         RealtimeWebSocketKind::Openai => {
                             cc_lb_storage_api::upstream::UpstreamKind::OpenaiApiKey
@@ -3607,6 +3638,7 @@ mod tests {
         super::RealtimeWebSocketSession {
             locations: None,
             handshakes: 0,
+            resumption_owner_epoch: None,
             upstream_kind: cc_lb_storage_api::upstream::UpstreamKind::OpenaiApiKey,
             credential_revision: 1,
             candidate: crate::responses_websocket::WebSocketCandidate {

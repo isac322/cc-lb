@@ -401,7 +401,7 @@ async fn request_event_key_last_used(
 
 /// See the SQLite adapter: the `list_ts_ms` bound in the histogram query is a
 /// widened index hint, never a membership filter.
-const HISTOGRAM_INDEX_HINT_SLACK_MS: u64 = 60_000;
+pub(super) const HISTOGRAM_INDEX_HINT_SLACK_MS: u64 = 60_000;
 
 async fn request_event_histogram(
     storage: &PostgresStorage,

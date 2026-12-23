@@ -391,7 +391,7 @@ async fn canonicalize_gemini_model_identity_migration_preserves_historical_rollu
     .execute(storage.pool())
     .await
     .expect("install harness identity columns for current writer");
-    sqlx::raw_sql(include_str!("../migrations/0160_request_events_audio.sql"))
+    sqlx::raw_sql(include_str!("../migrations/0161_request_events_audio.sql"))
         .execute(storage.pool())
         .await
         .expect("install audio columns for current writer");

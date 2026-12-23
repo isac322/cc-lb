@@ -211,8 +211,8 @@ Shared primitives live in `src/components/ui/`: `primitives.tsx`, `Select.tsx`, 
 
 - **Time UX**: presets `All time`, `1h`, `6h`, `24h`, `7d`, `Custom` + timezone-aware (`useTimezone()`) `YYYY-MM-DD HH:mm` inputs and a date-only UI SDK calendar popover (`Modal` `<1024px`). Range/filter route transitions pass `resetScroll: false` and `keepPreviousData`. Embedded charts/drawers share `cclb.timeRange` (default `7d`); `/logs` owns URL range (default `All time`) and pauses live tail on fixed custom ranges.
 - **List-price completeness**: unavailable pricing stays neutral (`text-faint`/`text-muted`). Forward-only rollup: positive unpriced remainder is `partial` (`+$`, caption `N unpriced` / `Partly priced`) only with ≥1 priced request or positive cost; otherwise `unknown` (`—`, `Price unknown`). Unmetered/zero stays `$0` only when fully classified (`No billable usage`). Plots leave gaps (`null`) on `unpriced`/`unknown` without bridging across priced points; indeterminate principals sort last and hold no share. Drawers decouple `Cost` from `Tokens` (rendering `Cost` whenever `cost_usd_micros != null` or `server_side_tool_usage` has entries), distinguish `No cost` vs `Provider-reported total` (`cost_source === 'provider_total'`) vs `Per-category cost not recorded` (`cost_source == null`), and display `server_side_tool_usage` counts concisely when present.
-- **Bounded history (`useRequestEventsFeed` + `RequestEventsFeed`)**: tail status sits inline in `Section`/`DetailSection` `titleAddon` on Overview/detail panes and in the filter toolbar on `/logs`. `paged` (Logs) shows 50 rows/page with Prev/Next + `aria-live`; `infinite` (Overview/entity feeds) caps retained rows at 500 (revealing 50/scroll, live arrivals evicting oldest; SSE capped at 500 finalized/500 partial/500 tombstones). Both `paged` Next and `infinite` scroll-end trigger cursor fetches; Export exports all filtered retained rows.
-- **Warm-up status tones**: `Healthy` green, `Idle` neutral, `Degraded` warn, `Down` danger across summary, counts, and filters.
+- **Bounded history (`useRequestEventsFeed` + `RequestEventsFeed`)**: tail status sits inline in `Section`/`DetailSection` `titleAddon` on Overview/detail panes and in the `/logs` toolbar. `paged` (Logs): 50 rows/page, Prev/Next + `aria-live`; `infinite` (Overview/entity feeds) retains 500 rows (50/scroll, live arrivals evict oldest; SSE capped at 500 finalized/500 partial/500 tombstones). `paged` Next and `infinite` scroll-end fetch by cursor; Export covers all filtered retained rows.
+- **Warm-up status tones**: `Healthy` green, `Idle` neutral, `Degraded` warn, `Down` danger everywhere.
 
 ## 8. Route Contracts
 
@@ -263,10 +263,11 @@ Shared primitives live in `src/components/ui/`: `primitives.tsx`, `Select.tsx`, 
   - Mapping rule forms use discrete entries for `groups_any` and `audiences_any` (labeled `groups any` and `audiences any`). Audience help explains the issuer allowlist, and the rule summary shows configured audiences without repeating the unrestricted default.
 
 - **`/logs` (`src/routes/logs.tsx`)**:
-  - Hidden `PageHeader`; 32px toolbar, debounced model search, removable chips. `Errors only` suppresses its duplicate chip. `Kind` defaults to generation; `event_kind=all` sends `source_kind=all`.
-  - `Kind: Audio` includes Gemini audio. The drawer shows `Audio use`, `of which audio` (subset, never added), Live `First response` (setup excluded). Missing totals are never `$0`: `—`, `Cost not known yet`, or `+$` `Partly priced`.
+  - Hidden `PageHeader`; 32px toolbar, debounced model search, removable chips (none for `Errors only`). `Kind` defaults to generation; `event_kind=all` sends `source_kind=all`.
+  - `Kind: Audio` includes Gemini audio. Drawer: `Audio use`, `of which audio` (subset, never added), Live `First response` (after setup). Missing totals are never `$0`: `—`, `Cost not known yet`, or `+$` `Partly priced`.
+  - Bounded search: show `Searched back to <time>`, or `No matches since <time>` when empty, with click-only `Search older`.
   - Rows show the original request kind. Session shows the logical ID, then raw thread, then API session. Color logical sessions by principal, harness, and logical ID. The Session filter matches the exact raw thread via `?session=`.
-  - Harness filters history, histogram, and live tail. Show the local mark before each harness name. Keep version, role, observed kind, evidence sources, and copyable IDs in the drawer.
+  - Harness filters history, histogram, and live tail. Show the local mark before each harness name. Version, role, observed kind, evidence, and copyable IDs stay in the drawer.
 
 - **`/audit` (`src/routes/audit.tsx`)**:
   - `sr-only` `PageHeader title="Audit"`, 1-row 32px toolbar with `Custom range` toggle expanding `From`/`To` on row 2, `RelativeTime compact` + `Hint`, no 7th chevron column, keyboard-accessible rows opening `AuditEntryDrawer`. Container-responsive column narrowing and edge-to-edge phone cards.

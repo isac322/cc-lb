@@ -20,7 +20,7 @@ The location also decides where Google processes a request, so cc-lb cannot choo
 
 The list cannot repeat a location or contain the primary. Express has no location, and a custom `base_url` fixes the host, so both reject a non-empty list. Create, update, and every route that can set `base_url` enforce the same rules.
 
-Changing only the list advances `spec_revision` but not `owner_epoch`, because provider-owned state stays in the primary location. Changing the primary still advances `owner_epoch`.
+Changing only the list advances `spec_revision` but not `owner_epoch`, because no existing owner changes identity. Changing the primary still advances `owner_epoch`.
 
 ### Selection
 
@@ -29,9 +29,16 @@ Changing only the list advances `spec_revision` but not `owner_epoch`, because p
 - A location retry does not spend the upstream failover budget. If every allowed location refuses the model, the client receives the error from the first location tried.
 - Signing, the request URL and body, cooldowns, cost estimates, and implicit-cache prediction use the location that serves the attempt.
 
-### State that stays on the primary
+### Provider-owned state
 
-Creating an explicit `cachedContents` resource and every request that references one use only the primary location. A Live session that resumes with a `sessionResumption` handle does too. These requests never move, even if the primary refuses the model.
+Creating an explicit `cachedContents` resource and every request that references one use only the primary location. These requests never move, even if the primary refuses the model.
+
+A Live session can start in any allowed location, and its resumption handles work only there. When a setup asks for session resumption, cc-lb binds each handle in a provider frame to the principal, upstream, owner epoch, and location before it delivers the frame. The binding is an upstream-affinity row that expires after 25 hours. It stores a SHA-256 digest of the location and the handle, not the handle. A resume looks up one digest per allowed location, and the one that matches names the location. This also covers Gemini API-key upstreams, which have no location.
+
+- A bound handle uses its upstream and location only. If the owner is unavailable or its identity changed, the session ends with `409 upstream_affinity_unavailable`.
+- A handle without a binding, such as one issued before the upgrade, follows normal selection and can move when a location refuses the model. A location that refuses the model cannot have issued the handle.
+- If cc-lb cannot store a binding, it ends the session with a `503` error and does not deliver the handle.
+- cc-lb also binds the handle without its location, in the same write. If the issuing location is no longer configured, that binding still shows that cc-lb issued the handle, and the session ends with `409` instead of starting elsewhere.
 
 ### Model lists
 
@@ -41,7 +48,7 @@ Refusals are kept per operation, because a location can serve a model over HTTP 
 
 ## Upgrade and downgrade rule
 
-Upgrade every replica before setting `fallback_locations`. An older replica ignores the list and sends every request to the primary. It can also move the primary to a location that the list already contains. Clear the lists before a downgrade.
+Upgrade every replica before setting `fallback_locations`. An older replica ignores the list and sends every request to the primary. It can also move the primary to a location that the list already contains. Clear the lists before a downgrade. Handles that an older replica delivers have no binding.
 
 ## Rejected alternatives
 
@@ -50,6 +57,7 @@ Upgrade every replica before setting `fallback_locations`. An older replica igno
 | Try well-known locations automatically | Moves processing to a location the operator did not approve. |
 | Trust the publisher model list | It includes models the location refuses, and API keys cannot read it. |
 | Record a location for each cached-content binding | Needs an affinity schema change and is unsafe while replicas run mixed versions. |
+| Pin every resumed Live session to the primary | A session that started in a fallback location could never resume. |
 | Move on `429` or `5xx` | Hides quota and availability problems and changes billing. Upstream failover already covers them. |
 
 ## Consequences

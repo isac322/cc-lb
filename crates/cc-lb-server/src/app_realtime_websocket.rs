@@ -81,6 +81,8 @@ async fn close_live_downstream(
     let _ = tokio::time::timeout(LIVE_CLOSE_WAIT, async {
         // Fails when a close was already passed on; its answer is still due.
         let _ = downstream.send(Message::Close(close)).await;
+        // Sends the reply that reading a client close queued.
+        let _ = downstream.flush().await;
         while let Some(Ok(_)) = downstream.next().await {}
     })
     .await;
@@ -1050,6 +1052,7 @@ const RELAY_WRITE_STALL: Duration = Duration::from_secs(120);
 
 const PROVIDER_LOST: &str = "the provider connection was lost";
 const PROVIDER_STALLED: &str = "the provider stopped reading";
+const RESUMPTION_UNAVAILABLE: &str = "session resumption is unavailable";
 const TRANSFORM_FAILED: &str = "a plugin could not transform the message";
 const SETUP_REWRITE_FAILED: &str = "the setup message could not be prepared for Vertex AI";
 
@@ -1396,7 +1399,7 @@ async fn watch_client(
 }
 
 async fn relay_realtime_websocket(
-    _auth: &cc_lb_engine::Authenticated,
+    auth: &cc_lb_engine::Authenticated,
     downstream: &mut WebSocket,
     upstream: RealtimeProvider,
     state: &ProxyState,
@@ -1419,6 +1422,8 @@ async fn relay_realtime_websocket(
         heartbeat_period,
     );
     activity_heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // A resumption handle on its way to the client, held until it is bound.
+    let mut held_handle = None;
     // Ends with the reason a client is told when no peer sent a close.
     let relay = async {
         let mut diagnostics = RealtimeWebSocketDiagnostics::default();
@@ -1469,6 +1474,28 @@ async fn relay_realtime_websocket(
                             diagnostics,
                             None,
                         );
+                    }
+                }
+                // A client may resume with a handle as soon as it has it.
+                bound = async {
+                    match held_handle.as_mut() {
+                        Some((binding, _)) => binding.await,
+                        None => std::future::pending::<Result<(), WebSocketError>>().await,
+                    }
+                }, if held_handle.is_some() => {
+                    if bound.is_err() {
+                        diagnostics = diagnostics.with_close(
+                            axum::extract::ws::close_code::ERROR,
+                            RESUMPTION_UNAVAILABLE,
+                        );
+                        return (
+                            RealtimeWebSocketTermination::ProxyRelayError,
+                            diagnostics,
+                            Some(RESUMPTION_UNAVAILABLE),
+                        );
+                    }
+                    if let Some((_, message)) = held_handle.take() {
+                        to_client.start(message);
                     }
                 }
                 // The captured provider answer comes first: writing client
@@ -1560,7 +1587,7 @@ async fn relay_realtime_websocket(
                         Some(answer) => answer,
                         None => from_provider.next().await,
                     }
-                }, if !to_client.is_writing() => {
+                }, if held_handle.is_none() && !to_client.is_writing() => {
                     let message = match message {
                         Some(Ok(message @ (UpstreamMessage::Text(_) | UpstreamMessage::Binary(_)))) => {
                             let (frame, may_be_json) = match &message {
@@ -1673,12 +1700,21 @@ async fn relay_realtime_websocket(
                             Some(TRANSFORM_FAILED),
                         ),
                     };
+                    let binding = match &message {
+                        UpstreamMessage::Text(frame) => {
+                            state.lifecycle.bind_live_handle(auth, &session, frame.as_bytes())
+                        }
+                        UpstreamMessage::Binary(frame) => {
+                            state.lifecycle.bind_live_handle(auth, &session, frame)
+                        }
+                        _ => None,
+                    };
                     let message = if from_vertex {
                         developer_usage_message(message)
                     } else {
                         message
                     };
-                    to_client.start(match message {
+                    let message = match message {
                         UpstreamMessage::Text(frame) => Message::Text(
                             Bytes::from(frame).try_into().expect("valid provider text"),
                         ),
@@ -1686,7 +1722,11 @@ async fn relay_realtime_websocket(
                         UpstreamMessage::Ping(frame) => Message::Ping(frame),
                         UpstreamMessage::Pong(frame) => Message::Pong(frame),
                         UpstreamMessage::Close(_) | UpstreamMessage::Frame(_) => continue,
-                    });
+                    };
+                    match binding {
+                        Some(binding) => held_handle = Some((Box::pin(binding), message)),
+                        None => to_client.start(message),
+                    }
                 }
             }
         }

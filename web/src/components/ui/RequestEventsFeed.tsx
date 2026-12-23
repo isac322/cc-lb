@@ -21,6 +21,9 @@ export type RequestEventsFeedTableProps = Omit<
   | 'sentinelRef'
   | 'loadingMore'
   | 'hasMore'
+  | 'searchedToMs'
+  | 'searchingOlder'
+  | 'onSearchOlder'
 >;
 
 export interface RequestEventsFeedProps extends RequestEventsFeedTableProps {
@@ -166,6 +169,9 @@ export function RequestEventsFeed({
           sentinelRef={infinite ? sentinelRef : undefined}
           loadingMore={infinite && loadingNext}
           hasMore={infinite && hasMore}
+          searchedToMs={feed.searchedToMs}
+          searchingOlder={feed.searchingOlder}
+          onSearchOlder={feed.searchOlder}
         />
       </div>
       {showPagination && feed.mode === 'paged' && (
@@ -175,6 +181,7 @@ export function RequestEventsFeed({
           totalRows={feed.totalRows}
           pageSize={feed.pageSize}
           hasMore={feed.hasMore}
+          partial={feed.searchedToMs !== null}
           loadingNext={feed.loadingNext}
           loading={feed.loading}
           onPrev={movePrevious}

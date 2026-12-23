@@ -153,6 +153,11 @@ pub struct RequestEventListQuery {
     pub until_unix_secs: u64,
     pub until_ts_ms: Option<u64>,
     pub until_event_id: Option<String>,
+    /// Inclusive lower bound on `ts_ms`, in addition to `since_unix_secs`.
+    pub since_ts_ms: Option<u64>,
+    /// Ends the query with [`crate::StorageError::TimedOut`] after this long.
+    /// SQLite ignores it.
+    pub time_limit: Option<std::time::Duration>,
     pub limit: usize,
     pub filters: RequestEventStreamFilters,
     /// Source-kind filter for the list view:

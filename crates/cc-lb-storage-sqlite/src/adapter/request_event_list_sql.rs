@@ -13,7 +13,9 @@ use crate::map_sqlx_error;
 
 use super::request_event_list_row::list_row_to_item;
 use super::request_event_row::HarnessIdentityRow;
-use super::request_events::{u64_to_i64, u64_to_i64_upper, usize_to_i64};
+use super::request_events::{
+    HISTOGRAM_INDEX_HINT_SLACK_MS, u64_to_i64, u64_to_i64_upper, usize_to_i64,
+};
 
 const LIST_REQUEST_EVENTS_SQL_HEAD: &str = "\
 SELECT \
@@ -113,6 +115,11 @@ WHERE ";
 
 const LIST_REQUEST_EVENTS_SQL_BOUNDED_TIME: &str = "ts >= ?1 AND ts <= ?2";
 const LIST_REQUEST_EVENTS_SQL_UNBOUNDED_TIME: &str = "+ts >= ?1 AND +ts <= ?2";
+// One window of a longer search. Both ends bound the list-order index; the
+// cursor predicate in the tail has `OR` arms and cannot. `?22` is a widened
+// hint, so `ts` and the cursor still decide membership.
+const LIST_REQUEST_EVENTS_SQL_WINDOW: &str =
+    "+ts >= ?1 AND +ts <= ?2 AND list_ts_ms >= ?21 AND list_ts_ms <= ?22";
 const LIST_REQUEST_EVENTS_SQL_FILTERS: &str = "\
   AND (?3 IS NULL OR principal_id = ?3) \
   AND (?4 IS NULL OR lower(model) LIKE ?4 ESCAPE '\\' OR lower(model) LIKE ?16 ESCAPE '\\') \
@@ -447,6 +454,17 @@ fn bind_list_query<'q>(
         .bind(query.filters.harness_session_id.as_deref())
         .bind(query.filters.request_kind.as_deref())
         .bind(query.filters.missing_identity.as_deref());
+    if let Some(since_ts_ms) = query.since_ts_ms {
+        let newest_ms = query
+            .until_unix_secs
+            .saturating_add(1)
+            .saturating_mul(1_000)
+            .saturating_add(HISTOGRAM_INDEX_HINT_SLACK_MS)
+            .min(query.until_ts_ms.unwrap_or(u64::MAX));
+        statement = statement
+            .bind(u64_to_i64(since_ts_ms, "request event list since_ts_ms")?)
+            .bind(u64_to_i64_upper(newest_ms));
+    }
     for value in provider_filter.json_binds() {
         statement = statement.bind(value?);
     }
@@ -459,16 +477,20 @@ fn list_request_events_sql(
 ) -> &'static str {
     static BOUNDED: [ProviderEventSql; 3] = [const { ProviderEventSql::new() }; 3];
     static UNBOUNDED: [ProviderEventSql; 3] = [const { ProviderEventSql::new() }; 3];
+    static WINDOW: [ProviderEventSql; 3] = [const { ProviderEventSql::new() }; 3];
 
     // With no effective time bound, a ts skip-scan can materialize and sort
     // the whole log instead of reading one ordered page. Bounded windows
     // keep ts indexable so narrow historical/future reads still seek.
     let unbounded = query.since_unix_secs == 0 && query.until_unix_secs >= i64::MAX as u64;
-    let ([all, with_kind, with_audio], time_predicate) = if unbounded {
-        (&UNBOUNDED, LIST_REQUEST_EVENTS_SQL_UNBOUNDED_TIME)
-    } else {
-        (&BOUNDED, LIST_REQUEST_EVENTS_SQL_BOUNDED_TIME)
-    };
+    let ([all, with_kind, with_audio], time_predicate, provider_param) =
+        if query.since_ts_ms.is_some() {
+            (&WINDOW, LIST_REQUEST_EVENTS_SQL_WINDOW, 23)
+        } else if unbounded {
+            (&UNBOUNDED, LIST_REQUEST_EVENTS_SQL_UNBOUNDED_TIME, 21)
+        } else {
+            (&BOUNDED, LIST_REQUEST_EVENTS_SQL_BOUNDED_TIME, 21)
+        };
     let (sql, event_kind_predicate) = match query.filters.event_kinds.as_deref() {
         None => (all, ""),
         Some(kinds) if selects_audio_activity(kinds) => {
@@ -477,7 +499,7 @@ fn list_request_events_sql(
         Some(_) => (with_kind, LIST_REQUEST_EVENTS_EVENT_KIND_FILTER),
     };
     const HARNESS_FILTERS: &str = harness_filter_sql!("17", "18", "19", "20");
-    sql.statement(provider_filter, 21, |provider_predicate| {
+    sql.statement(provider_filter, provider_param, |provider_predicate| {
         format!(
             "{LIST_REQUEST_EVENTS_SQL_HEAD}{time_predicate} \
              {LIST_REQUEST_EVENTS_SQL_FILTERS}{HARNESS_FILTERS}{event_kind_predicate}\
@@ -588,6 +610,7 @@ mod tests {
                 ..Default::default()
             },
             source_kind: source_kind.map(str::to_owned),
+            ..Default::default()
         }
     }
 
@@ -846,6 +869,39 @@ mod tests {
                     .iter()
                     .any(|detail| detail.contains("principal_key_ts_idx")),
                 "{name} must retain the bounded ts plan variant: {details:?}"
+            );
+        }
+
+        for (name, event_kind, until_ts_ms) in [
+            ("window", None, None),
+            ("window-continuation", None, Some(1_900_005_000_000)),
+            ("window-kind", Some(RequestEventKind::Messages), None),
+            ("window-audio", Some(RequestEventKind::Audio), None),
+            (
+                "window-audio-continuation",
+                Some(RequestEventKind::Audio),
+                Some(1_900_005_000_000),
+            ),
+        ] {
+            let mut query = timed_list_query(
+                1_900_000_000,
+                1_900_009_000,
+                None,
+                event_kind,
+                until_ts_ms,
+                None,
+            );
+            query.since_ts_ms = Some(1_900_004_000_000);
+            let details = explain_list(&storage, &query).await;
+            assert!(
+                details
+                    .iter()
+                    .any(|detail| detail.contains("list_ts_ms>? AND list_ts_ms<?")),
+                "{name} must seek both ends of the window: {details:?}"
+            );
+            assert!(
+                details.iter().all(|detail| !detail.contains("TEMP B-TREE")),
+                "{name} must preserve index ordering: {details:?}"
             );
         }
     }
