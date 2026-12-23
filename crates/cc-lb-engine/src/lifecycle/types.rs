@@ -759,6 +759,38 @@ pub trait LimitCostEstimator: Send + Sync {
         )
     }
 
+    /// Prices input whose modalities are known and output that may be audio.
+    /// The default prices every input token alike.
+    fn estimate_max_with_modalities_for_context(
+        &self,
+        model: &str,
+        estimate: cc_lb_pricing::ModalityAdmissionEstimate,
+        service_tier: Option<&str>,
+        pricing_context: cc_lb_pricing::PricingContext,
+    ) -> Option<i64> {
+        let input = estimate.input;
+        let max_input = [
+            input.text,
+            input.audio,
+            input.image,
+            input.video,
+            input.document,
+        ]
+        .into_iter()
+        .flatten()
+        .fold(estimate.unattributed_input_tokens, u64::saturating_add);
+        self.estimate_max_with_cache_and_images_for_context(
+            model,
+            max_input,
+            estimate.max_output_tokens,
+            estimate.estimated_cache_tokens,
+            estimate.can_cross_cache_cliff,
+            estimate.use_image_rates,
+            service_tier,
+            pricing_context,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn estimate_max_with_cache_and_images_for_context(
         &self,
@@ -1210,6 +1242,10 @@ pub(super) fn usage_counts_to_pricing_slice(u: &UsageCounts) -> cc_lb_lifecycle:
         num_sources_used: u.num_sources_used,
         server_side_tool_usage: u.server_side_tool_usage.clone(),
         prefer_provider_cost_when_zero_token: u.prefer_provider_cost_when_zero_token,
+        // Only Gemini Live slices sum several turns and carry these.
+        tool_use_prompt_tokens: None,
+        thinking_tokens: None,
+        pricing_context_tokens: None,
     }
 }
 
@@ -1254,6 +1290,7 @@ pub(super) fn aggregate_fanout_usage_counts(calls: &[UsageCounts]) -> Option<Usa
         combined.thinking_tokens = combined
             .thinking_tokens
             .saturating_add(call.thinking_tokens);
+        usage_parser::add_modality_usage(&mut combined.modalities, call.modalities);
         add_opt_u64(&mut combined.gross_input_tokens, call.gross_input_tokens);
         add_opt_u64(&mut combined.input_image_tokens, call.input_image_tokens);
         add_opt_u64(&mut combined.output_image_tokens, call.output_image_tokens);
@@ -1709,6 +1746,26 @@ impl RequestBodyView {
             capability,
             breakpoints,
             use_image_rates,
+        )
+    }
+
+    /// `limit_request` for a routed upstream, whose provider decides how many
+    /// tokens submitted audio counts for.
+    pub(super) fn limit_request_for_upstream(
+        &self,
+        fallback_model: &str,
+        capability: Option<ProviderCapability>,
+        breakpoints: &[CacheBreakpoint],
+        use_image_rates: bool,
+        upstream: StorageUpstreamKind,
+    ) -> LimitRequest {
+        LimitRequest::for_upstream(
+            self.value(),
+            fallback_model,
+            capability,
+            breakpoints,
+            use_image_rates,
+            Some(upstream),
         )
     }
 }

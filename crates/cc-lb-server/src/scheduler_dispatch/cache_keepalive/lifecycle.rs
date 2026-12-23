@@ -157,6 +157,7 @@ pub(super) fn publish_renewal_lifecycle(
             provider_session_id: None,
             provider_connection_id: None,
             inter_token_avg_ms: None,
+            first_meaningful_output_ms: None,
         }),
     });
     event_bus.publish_lifecycle(LifecycleEvent::RequestTerminated {

@@ -33,6 +33,9 @@ pub struct RequestEventPartial {
     /// Mirrors [`RequestEvent::event_kind`]; absent means unclassified.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event_kind: Option<RequestEventKind>,
+    /// Mirrors [`RequestEvent::audio_activity`]; can appear once usage arrives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_activity: Option<crate::AudioActivity>,
     /// Transport/framing protocol known so far (`http`, `http_sse`,
     /// `http_stream`, or `websocket`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -105,6 +108,15 @@ pub struct RequestEventPartial {
     pub cache_write_input_tokens_30m: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_input_tokens_12h: Option<u64>,
+    /// Audio subsets; see [`RequestEvent::input_audio_tokens`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_audio_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_audio_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_use_prompt_audio_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_audio_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_tokens: Option<u64>,
     pub service_tier: Option<String>,

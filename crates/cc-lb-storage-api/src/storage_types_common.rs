@@ -42,6 +42,7 @@ pub struct RequestEventStreamFilters {
     /// Endpoint classification filter. `Some(kinds)` matches rows whose
     /// effective kind (renewal via `source_kind` precedence, else stored
     /// `event_kind`, else `unclassified` for historical NULLs) is in `kinds`.
+    /// `audio` also matches Gemini rows with an `audio_activity`.
     /// When set, it bypasses the implicit `source_kind <> 'renewal'`
     /// exclusion on list/histogram queries unless `source_kind` is also
     /// explicitly supplied.

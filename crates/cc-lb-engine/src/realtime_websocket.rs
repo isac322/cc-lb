@@ -7,11 +7,16 @@ use crate::terminal_observer::{
     StreamTerminationOutcome, UpstreamErrorCode, classify_stream_error,
     record_websocket_terminal_span,
 };
-use crate::usage_parser::{UsageCounts, merge_usage_value, merge_usage_value_for_shape};
+use crate::usage_parser::{
+    CacheTokenEvidence, UsageCounts, add_modality_usage, gemini_grounding_usage,
+    gemini_message_usage, merge_usage_value_for_shape,
+};
 use bytes::Bytes;
 use cc_lb_control::api_keys::limit_engine::{LimitEngine, Reservation};
 use cc_lb_domain::{InternalError, InternalErrorKind, InternalErrorStage, Provider};
-use cc_lb_lifecycle::{LifecycleEvent, StreamError, StreamSuccess, UsageSnapshot, UsageSource};
+use cc_lb_lifecycle::{
+    LifecycleEvent, StreamError, StreamSuccess, UsagePricingSlice, UsageSnapshot, UsageSource,
+};
 use cc_lb_observability::{RedactionPolicy, truncate_reason};
 use cc_lb_upstream::{
     RealtimeFrameDirection, RealtimeFrameKind, TransformRealtimeFrameRequest,
@@ -19,6 +24,7 @@ use cc_lb_upstream::{
 };
 use http::{HeaderMap, StatusCode};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::error::Error as StdError;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -97,12 +103,6 @@ impl RealtimeWebSocketDiagnostics {
     }
 }
 
-/// Cheap cloneable handle passed to the usage worker, never the relay parser.
-#[derive(Clone)]
-pub struct RealtimeUsageObserver {
-    observer: Option<LifecycleContext>,
-}
-
 fn realtime_stream_complete(
     termination: RealtimeWebSocketTermination,
     usage_complete: bool,
@@ -154,19 +154,6 @@ fn openai_response_done_complete(value: &Value) -> bool {
         value.pointer("/response/status").and_then(Value::as_str),
         None | Some("completed")
     )
-}
-
-fn has_provider_metadata_marker(kind: RealtimeWebSocketKind, frame: &[u8]) -> bool {
-    if !is_json_object_frame(frame) {
-        return false;
-    }
-    match kind {
-        RealtimeWebSocketKind::Openai => contains_bytes(frame, b"session.created"),
-        RealtimeWebSocketKind::Gemini => {
-            contains_bytes(frame, b"setupComplete")
-                || contains_bytes(frame, b"sessionResumptionUpdate")
-        }
-    }
 }
 
 /// Time in which the provider owed the client an answer.
@@ -288,6 +275,7 @@ struct GeminiRealtimeInput {
     activity_end: Option<serde::de::IgnoredAny>,
     #[serde(alias = "audio_stream_end")]
     audio_stream_end: Option<bool>,
+    text: Option<NonEmptyText>,
 }
 
 #[derive(serde::Deserialize)]
@@ -301,6 +289,193 @@ struct GeminiClientContent {
 struct OpenaiClientFrame<'a> {
     #[serde(borrow, rename = "type")]
     kind: Option<std::borrow::Cow<'a, str>>,
+}
+
+/// Whether a string holds anything. Media payloads are never copied.
+#[derive(Clone, Copy)]
+struct NonEmptyText(bool);
+
+impl<'de> serde::Deserialize<'de> for NonEmptyText {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = NonEmptyText;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a string")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<NonEmptyText, E> {
+                Ok(NonEmptyText(!value.is_empty()))
+            }
+        }
+        deserializer.deserialize_str(Visitor)
+    }
+}
+
+/// The fields of a Gemini Live server frame that turn state and accounting use.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GeminiServerFrame {
+    setup_complete: Option<Value>,
+    session_resumption_update: Option<Value>,
+    server_content: Option<GeminiServerContent>,
+    tool_call: Option<serde::de::IgnoredAny>,
+    voice_activity: Option<GeminiVoiceActivity>,
+    usage_metadata: Option<Value>,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GeminiServerContent {
+    model_turn: Option<GeminiModelTurn>,
+    generation_complete: Option<bool>,
+    turn_complete: Option<bool>,
+    interrupted: Option<bool>,
+    waiting_for_input: Option<bool>,
+    interaction_status: Option<String>,
+    input_transcription: Option<GeminiTranscription>,
+    interim_input_transcription: Option<GeminiTranscription>,
+    output_transcription: Option<GeminiTranscription>,
+    grounding_metadata: Option<Value>,
+}
+
+#[derive(serde::Deserialize)]
+struct GeminiModelTurn {
+    parts: Option<Vec<GeminiPart>>,
+}
+
+impl GeminiModelTurn {
+    /// Media or text for the user. Thought summaries are not an answer.
+    fn has_output(&self) -> bool {
+        self.parts.iter().flatten().any(|part| {
+            part.thought != Some(true)
+                && (part.text.is_some_and(|text| text.0)
+                    || part
+                        .inline_data
+                        .as_ref()
+                        .and_then(|media| media.data)
+                        .is_some_and(|data| data.0))
+        })
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GeminiPart {
+    text: Option<NonEmptyText>,
+    inline_data: Option<GeminiInlineData>,
+    thought: Option<bool>,
+}
+
+#[derive(serde::Deserialize)]
+struct GeminiInlineData {
+    data: Option<NonEmptyText>,
+}
+
+#[derive(serde::Deserialize)]
+struct GeminiTranscription {
+    text: Option<NonEmptyText>,
+}
+
+#[derive(serde::Deserialize)]
+struct GeminiVoiceActivity {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+}
+
+impl GeminiServerFrame {
+    fn starts_speech(&self) -> bool {
+        self.voice_activity
+            .as_ref()
+            .is_some_and(|activity| activity.kind.as_deref() == Some("ACTIVITY_START"))
+    }
+}
+
+fn has_transcript(transcription: Option<&GeminiTranscription>) -> bool {
+    transcription
+        .and_then(|transcription| transcription.text)
+        .is_some_and(|text| text.0)
+}
+
+/// What a Gemini Live session still owes its client.
+///
+/// Conversational models end a turn with `turnComplete`. Transcription models
+/// never send it: a committed transcript plus `generationComplete`, in either
+/// order, ends their turn.
+#[derive(Debug, Default)]
+struct LiveActivity {
+    /// Input that the provider has not started to answer.
+    input_pending: bool,
+    /// The open turn produced model output, so only its end completes it.
+    answering: bool,
+    /// The open turn was interrupted, so its end does not answer new input.
+    interrupted: bool,
+    transcript_committed: bool,
+    generation_ended: bool,
+    /// The session behaves like a transcription model.
+    transcribes: bool,
+}
+
+impl LiveActivity {
+    fn close_turn(&mut self) {
+        self.answering = false;
+        self.interrupted = false;
+        self.transcript_committed = false;
+        self.generation_ended = false;
+    }
+
+    /// Returns the new completion state, or `None` when the frame changes
+    /// nothing. An input or output transcript that arrives late, after its
+    /// turn completed, is such a frame.
+    fn observe(&mut self, event: &GeminiServerFrame) -> Option<bool> {
+        let default = GeminiServerContent::default();
+        let content = event.server_content.as_ref().unwrap_or(&default);
+        let mut complete = None;
+        if content.model_turn.is_some() || event.tool_call.is_some() {
+            self.answering = true;
+            self.input_pending = false;
+            self.transcript_committed = false;
+            self.generation_ended = false;
+            complete = Some(false);
+        }
+        let interim = has_transcript(content.interim_input_transcription.as_ref());
+        let interrupted = content.interrupted == Some(true);
+        self.transcribes |= interim;
+        self.interrupted |= interrupted;
+        if interim || interrupted || event.starts_speech() {
+            self.input_pending = true;
+            self.transcript_committed = false;
+            self.generation_ended = false;
+            complete = Some(false);
+        }
+        self.transcript_committed |= has_transcript(content.input_transcription.as_ref());
+        self.generation_ended |= content.generation_complete == Some(true);
+        if !self.answering && self.transcript_committed && self.generation_ended {
+            self.close_turn();
+            self.input_pending = false;
+            self.transcribes = true;
+            complete = Some(true);
+        }
+        // An explicit status outranks `turnComplete`, as in Google's SDKs.
+        let idle = match content.interaction_status.as_deref() {
+            Some("IN_PROGRESS") => Some(false),
+            Some("IDLE") => Some(true),
+            _ => (content.turn_complete == Some(true)).then_some(true),
+        };
+        match idle {
+            Some(true) => {
+                // A turn may end without output, which still answers its input.
+                if !self.answering && !self.interrupted {
+                    self.input_pending = false;
+                }
+                self.close_turn();
+                Some(!self.input_pending)
+            }
+            Some(false) => Some(false),
+            None => complete,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -318,6 +493,13 @@ pub struct RealtimeStreamMetrics {
     /// Completion state for the current provider turn. `None` means that no
     /// turn boundary has been observed on the relay path yet.
     turn_complete: Option<bool>,
+    live: LiveActivity,
+    /// When the first Gemini Live content went to the provider.
+    first_client_content_at: Option<Instant>,
+    /// First model output and first input transcript, measured from the first
+    /// client content.
+    first_model_output_ms: Option<u64>,
+    first_transcript_ms: Option<u64>,
     provider_wait: ProviderWait,
 }
 
@@ -335,6 +517,10 @@ impl RealtimeStreamMetrics {
             provider_session_id: None,
             provider_connection_id: None,
             turn_complete: None,
+            live: LiveActivity::default(),
+            first_client_content_at: None,
+            first_model_output_ms: None,
+            first_transcript_ms: None,
             provider_wait: ProviderWait::default(),
         }
     }
@@ -412,8 +598,24 @@ impl RealtimeStreamMetrics {
                 }
             }
             RealtimeWebSocketKind::Gemini => {
+                let content_markers: [&[u8]; 6] = [
+                    b"realtimeInput",
+                    b"clientContent",
+                    b"toolResponse",
+                    b"realtime_input",
+                    b"client_content",
+                    b"tool_response",
+                ];
+                if self.first_client_content_at.is_none()
+                    && content_markers
+                        .iter()
+                        .any(|marker| contains_bytes(frame, marker))
+                {
+                    self.first_client_content_at = Some(now);
+                }
                 // Each marker matches the camelCase and snake_case spelling.
-                let markers: [&[u8]; 5] = [
+                let markers: [&[u8]; 6] = [
+                    b"\"text\"",
                     b"ctivity",
                     b"treamEnd",
                     b"tream_end",
@@ -429,6 +631,26 @@ impl RealtimeStreamMetrics {
                 let Ok(event) = sonic_rs::from_slice::<GeminiClientFrame>(frame) else {
                     return;
                 };
+                let answers_tool = event
+                    .tool_response
+                    .as_ref()
+                    .is_some_and(GeminiToolResponse::asks_for_an_answer);
+                let sends_input = answers_tool
+                    || event
+                        .client_content
+                        .as_ref()
+                        .is_some_and(|content| content.turn_complete == Some(true))
+                    || event.realtime_input.as_ref().is_some_and(|input| {
+                        input.activity_start.is_some()
+                            || input.activity_end.is_some()
+                            || input.text.is_some_and(|text| text.0)
+                    });
+                if sends_input {
+                    self.live.input_pending = true;
+                    // The call ended the output; the result asks for more.
+                    self.live.answering &= !answers_tool;
+                    self.turn_complete = Some(false);
+                }
                 if let Some(input) = event.realtime_input {
                     // The provider may still be answering the previous input.
                     if input.activity_start.is_some() && self.provider_wait.settled_at.is_some() {
@@ -441,9 +663,7 @@ impl RealtimeStreamMetrics {
                         self.provider_wait.begin(now);
                     }
                 }
-                if event
-                    .tool_response
-                    .is_some_and(|response| response.asks_for_an_answer())
+                if answers_tool
                     || event
                         .client_content
                         .is_some_and(|content| content.turn_complete == Some(true))
@@ -454,140 +674,173 @@ impl RealtimeStreamMetrics {
         }
     }
 
-    /// Observe provider turn boundaries on the relay path, which sees every
-    /// frame. Usage accounting is intentionally marker-filtered and therefore
-    /// cannot observe OpenAI `response.created` frames reliably.
-    pub fn observe_turn_boundary_at(
+    /// Reads a provider frame once for turn state, identifiers and usage.
+    /// Nothing is queued: `usage` keeps cumulative totals.
+    pub fn observe_provider_frame_at(
         &mut self,
         kind: RealtimeWebSocketKind,
         frame: &[u8],
         now: Instant,
+        usage: &mut RealtimeUsage,
     ) {
         if !is_json_object_frame(frame) {
             return;
         }
-        let has_boundary_marker = match kind {
-            RealtimeWebSocketKind::Openai => {
-                contains_bytes(frame, b"response.created")
-                    || contains_bytes(frame, b"response.done")
-                    || contains_bytes(frame, b"speech_stopped")
-                    || contains_bytes(frame, b"timeout_triggered")
-                    || contains_bytes(frame, b"\"error\"")
-            }
-            RealtimeWebSocketKind::Gemini => [
-                "modelTurn",
-                "turnComplete",
-                "generationComplete",
-                "interrupted",
-                "waitingForInput",
-                "toolCall",
-                "voiceActivity",
-            ]
-            .iter()
-            .any(|marker| contains_bytes(frame, marker.as_bytes())),
-        };
-        if !has_boundary_marker {
-            return;
-        }
-        let Ok(value) = sonic_rs::from_slice::<Value>(frame) else {
-            return;
-        };
-        self.observe_provider_wait(kind, &value, now);
-        let complete = match kind {
-            RealtimeWebSocketKind::Openai => match value.get("type").and_then(Value::as_str) {
-                Some("response.created") => Some(false),
-                Some("response.done") => Some(openai_response_done_complete(&value)),
-                _ => None,
-            },
-            RealtimeWebSocketKind::Gemini => {
-                if value
-                    .pointer("/serverContent/turnComplete")
-                    .and_then(Value::as_bool)
-                    == Some(true)
-                {
-                    Some(true)
-                } else if value.pointer("/serverContent/modelTurn").is_some() {
-                    Some(false)
-                } else {
-                    None
-                }
-            }
-        };
-        if let Some(complete) = complete {
-            self.turn_complete = Some(complete);
-        }
-    }
-
-    fn observe_provider_wait(&mut self, kind: RealtimeWebSocketKind, value: &Value, now: Instant) {
-        let wait = &mut self.provider_wait;
         match kind {
-            RealtimeWebSocketKind::Openai => match value.get("type").and_then(Value::as_str) {
-                Some("response.created") => {
-                    wait.requested_responses = wait.requested_responses.saturating_sub(1);
-                    wait.open_responses = wait.open_responses.saturating_add(1);
-                    wait.working(now);
+            RealtimeWebSocketKind::Openai => {
+                // Audio deltas carry none of these and are never parsed.
+                let markers: [&[u8]; 6] = [
+                    b"response.created",
+                    b"response.done",
+                    b"speech_stopped",
+                    b"timeout_triggered",
+                    b"\"error\"",
+                    b"session.created",
+                ];
+                if !markers.iter().any(|marker| contains_bytes(frame, marker)) {
+                    return;
                 }
-                Some("response.done") => {
-                    wait.open_responses = wait.open_responses.saturating_sub(1);
-                    if wait.open_responses == 0 && wait.requested_responses == 0 {
-                        wait.end(now);
+                let Ok(value) = sonic_rs::from_slice::<Value>(frame) else {
+                    return;
+                };
+                self.observe_openai_wait(&value, now);
+                match value.get("type").and_then(Value::as_str) {
+                    Some("response.created") => self.turn_complete = Some(false),
+                    Some("response.done") => {
+                        self.turn_complete = Some(openai_response_done_complete(&value));
+                        usage.observe_openai(&value);
                     }
-                }
-                // Server turn detection usually starts a response next, but a
-                // transcription session never does.
-                Some(
-                    "input_audio_buffer.speech_stopped" | "input_audio_buffer.timeout_triggered",
-                ) if wait.owed_since.is_none() || wait.settled_at.is_some() => {
-                    wait.begin(now);
-                    wait.settle(now);
-                }
-                // Taken as a rejected request. An unrelated error can only end
-                // a queued wait early, never extend one.
-                Some("error") => {
-                    wait.requested_responses = wait.requested_responses.saturating_sub(1);
-                    if wait.open_responses == 0 && wait.requested_responses == 0 {
-                        wait.end(now);
-                    }
-                }
-                _ => {}
-            },
-            RealtimeWebSocketKind::Gemini => {
-                let is_true =
-                    |pointer: &str| value.pointer(pointer).and_then(Value::as_bool) == Some(true);
-                if value.pointer("/serverContent/modelTurn").is_some()
-                    || is_true("/serverContent/generationComplete")
-                    || value.get("toolCall").is_some()
-                {
-                    wait.working(now);
-                }
-                // `toolCall` hands the turn to the client.
-                if [
-                    "/serverContent/generationComplete",
-                    "/serverContent/turnComplete",
-                    "/serverContent/interrupted",
-                    "/serverContent/waitingForInput",
-                ]
-                .into_iter()
-                .any(is_true)
-                    || value.get("toolCall").is_some()
-                {
-                    wait.end(now);
-                }
-                match value.pointer("/voiceActivity/type").and_then(Value::as_str) {
-                    Some("ACTIVITY_START") => {
-                        wait.speech_open = true;
-                        if wait.settled_at.is_some() {
-                            wait.end(now);
-                        }
-                    }
-                    // Silence ends here without any other reply.
-                    Some("ACTIVITY_END") => {
-                        wait.speech_open = false;
-                        wait.settle(now);
+                    Some("session.created") => {
+                        self.record_provider_ids(
+                            value.pointer("/session/id"),
+                            value.pointer("/session/connection_id"),
+                        );
                     }
                     _ => {}
                 }
             }
+            RealtimeWebSocketKind::Gemini => {
+                let Ok(event) = sonic_rs::from_slice::<GeminiServerFrame>(frame) else {
+                    return;
+                };
+                self.observe_gemini_wait(&event, now);
+                self.observe_first_output(&event, now);
+                if let Some(complete) = self.live.observe(&event) {
+                    self.turn_complete = Some(complete);
+                }
+                let setup = |name: &str| event.setup_complete.as_ref()?.get(name);
+                self.record_provider_ids(
+                    setup("sessionId")
+                        .or_else(|| setup("session_id"))
+                        .or_else(|| {
+                            event
+                                .session_resumption_update
+                                .as_ref()?
+                                .get("newSessionId")
+                        }),
+                    setup("connectionId").or_else(|| setup("connection_id")),
+                );
+                usage.observe_gemini(&event);
+            }
+        }
+    }
+
+    fn observe_first_output(&mut self, event: &GeminiServerFrame, now: Instant) {
+        let Some(content) = event.server_content.as_ref() else {
+            return;
+        };
+        let origin = self.first_client_content_at.unwrap_or(self.started);
+        let elapsed_ms = duration_to_ms(now.saturating_duration_since(origin));
+        if content
+            .model_turn
+            .as_ref()
+            .is_some_and(GeminiModelTurn::has_output)
+            || has_transcript(content.output_transcription.as_ref())
+        {
+            self.first_model_output_ms.get_or_insert(elapsed_ms);
+        }
+        if has_transcript(content.interim_input_transcription.as_ref())
+            || has_transcript(content.input_transcription.as_ref())
+        {
+            self.first_transcript_ms.get_or_insert(elapsed_ms);
+        }
+    }
+
+    /// Time from the first client content to the first speech or text of the
+    /// model. The transcript is the output of a transcription model only.
+    fn first_meaningful_output_ms(&self) -> Option<u64> {
+        self.first_model_output_ms
+            .or(self.first_transcript_ms.filter(|_| self.live.transcribes))
+    }
+
+    fn observe_openai_wait(&mut self, value: &Value, now: Instant) {
+        let wait = &mut self.provider_wait;
+        match value.get("type").and_then(Value::as_str) {
+            Some("response.created") => {
+                wait.requested_responses = wait.requested_responses.saturating_sub(1);
+                wait.open_responses = wait.open_responses.saturating_add(1);
+                wait.working(now);
+            }
+            Some("response.done") => {
+                wait.open_responses = wait.open_responses.saturating_sub(1);
+                if wait.open_responses == 0 && wait.requested_responses == 0 {
+                    wait.end(now);
+                }
+            }
+            // Server turn detection usually starts a response next, but a
+            // transcription session never does.
+            Some("input_audio_buffer.speech_stopped" | "input_audio_buffer.timeout_triggered")
+                if wait.owed_since.is_none() || wait.settled_at.is_some() =>
+            {
+                wait.begin(now);
+                wait.settle(now);
+            }
+            // Taken as a rejected request. An unrelated error can only end
+            // a queued wait early, never extend one.
+            Some("error") => {
+                wait.requested_responses = wait.requested_responses.saturating_sub(1);
+                if wait.open_responses == 0 && wait.requested_responses == 0 {
+                    wait.end(now);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn observe_gemini_wait(&mut self, event: &GeminiServerFrame, now: Instant) {
+        let wait = &mut self.provider_wait;
+        let default = GeminiServerContent::default();
+        let content = event.server_content.as_ref().unwrap_or(&default);
+        let generated = content.generation_complete == Some(true);
+        if content.model_turn.is_some() || generated || event.tool_call.is_some() {
+            wait.working(now);
+        }
+        // `toolCall` hands the turn to the client.
+        if generated
+            || content.turn_complete == Some(true)
+            || content.interrupted == Some(true)
+            || content.waiting_for_input == Some(true)
+            || event.tool_call.is_some()
+        {
+            wait.end(now);
+        }
+        match event
+            .voice_activity
+            .as_ref()
+            .and_then(|activity| activity.kind.as_deref())
+        {
+            Some("ACTIVITY_START") => {
+                wait.speech_open = true;
+                if wait.settled_at.is_some() {
+                    wait.end(now);
+                }
+            }
+            // Silence ends here without any other reply.
+            Some("ACTIVITY_END") => {
+                wait.speech_open = false;
+                wait.settle(now);
+            }
+            _ => {}
         }
     }
 
@@ -602,39 +855,14 @@ impl RealtimeStreamMetrics {
         self.turn_complete
     }
 
-    /// Capture bounded provider-native setup/session identifiers without
-    /// retaining arbitrary frame payloads.
-    pub fn observe_provider_metadata(&mut self, kind: RealtimeWebSocketKind, frame: &[u8]) {
-        if !has_provider_metadata_marker(kind, frame) {
-            return;
-        }
-        let Ok(value) = sonic_rs::from_slice::<Value>(frame) else {
-            return;
-        };
+    /// Keep bounded provider-native identifiers. An absent one stays as it was.
+    fn record_provider_ids(&mut self, session: Option<&Value>, connection: Option<&Value>) {
         let bounded = |value: Option<&Value>| {
             let value = value.and_then(Value::as_str)?;
             (!value.is_empty() && value.len() <= 512).then(|| value.to_owned())
         };
-        match kind {
-            RealtimeWebSocketKind::Openai
-                if value.get("type").and_then(Value::as_str) == Some("session.created") =>
-            {
-                self.provider_session_id =
-                    bounded(value.pointer("/session/id")).or(self.provider_session_id.take());
-                self.provider_connection_id = bounded(value.pointer("/session/connection_id"))
-                    .or(self.provider_connection_id.take());
-            }
-            RealtimeWebSocketKind::Gemini => {
-                self.provider_session_id = bounded(value.pointer("/setupComplete/sessionId"))
-                    .or_else(|| bounded(value.pointer("/setupComplete/session_id")))
-                    .or_else(|| bounded(value.pointer("/sessionResumptionUpdate/newSessionId")))
-                    .or(self.provider_session_id.take());
-                self.provider_connection_id = bounded(value.pointer("/setupComplete/connectionId"))
-                    .or_else(|| bounded(value.pointer("/setupComplete/connection_id")))
-                    .or(self.provider_connection_id.take());
-            }
-            _ => {}
-        }
+        self.provider_session_id = bounded(session).or(self.provider_session_id.take());
+        self.provider_connection_id = bounded(connection).or(self.provider_connection_id.take());
     }
 
     pub fn observe_ping(&mut self) {
@@ -703,19 +931,6 @@ impl RealtimeWebSocketKind {
         match self {
             Self::Openai => Provider::Openai,
             Self::Gemini => Provider::Gemini,
-        }
-    }
-
-    /// A cheap marker check avoids parsing audio and other ordinary relay frames.
-    pub fn may_report_usage(self, frame: &[u8]) -> bool {
-        if !is_json_object_frame(frame) {
-            return false;
-        }
-        match self {
-            Self::Openai => contains_bytes(frame, b"response.done"),
-            Self::Gemini => ["usageMetadata", "turnComplete"]
-                .iter()
-                .any(|marker| contains_bytes(frame, marker.as_bytes())),
         }
     }
 }
@@ -841,6 +1056,28 @@ impl RealtimeWebSocketObservation {
             observer.finish();
         }
     }
+
+    /// Finish an authenticated connection that cc-lb ended before it could
+    /// prepare a session. `status` is what the client received: `101` after
+    /// the upgrade.
+    pub fn finish_setup_failure(
+        self,
+        status: StatusCode,
+        error: &crate::responses_websocket::WebSocketError,
+    ) {
+        self.record_setup_end();
+        if let Some(observer) = &self.observer {
+            observer.terminate_failure(InternalFailure {
+                status,
+                error_code: error.code,
+                error: InternalError {
+                    stage: InternalErrorStage::Router,
+                    kind: InternalErrorKind::Unavailable,
+                    message: Some(error.message.clone()),
+                },
+            });
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -877,6 +1114,10 @@ pub struct RealtimeWebSocketSession {
     pub(crate) model: String,
     pub(crate) principal: cc_lb_domain::Principal,
     pub(crate) vertex_config: Option<cc_lb_domain::VertexUpstreamConfig>,
+    /// Whether the current location carries the regional price.
+    pub(crate) vertex_regional_endpoint: bool,
+    /// The model translates continuously and never marks the end of a turn.
+    pub(crate) continuous_output: bool,
     pub(crate) upstream: cc_lb_domain::Upstream,
     pub(crate) path: String,
     pub(crate) dialect: Arc<dyn cc_lb_upstream::UpstreamDialect>,
@@ -1125,9 +1366,36 @@ impl RealtimeWebSocketSession {
         });
     }
 
-    pub fn usage_observer(&self) -> RealtimeUsageObserver {
-        RealtimeUsageObserver {
-            observer: self.observer.clone(),
+    /// Starts the accounting of this connection. Must run inside the runtime.
+    pub fn start_usage(&self) -> RealtimeUsage {
+        RealtimeUsage {
+            tariff: Some((self.model.clone(), self.pricing_context())),
+            publisher: self.observer.clone().map(UsagePublisher::spawn),
+            ..RealtimeUsage::default()
+        }
+    }
+
+    fn pricing_context(&self) -> cc_lb_pricing::PricingContext {
+        cc_lb_pricing::PricingContext::from_upstream_kind(self.upstream_kind, None)
+    }
+
+    /// Gemini Live upgrades its client before it routes and dials, so no HTTP
+    /// status can reach the client any more. OpenAI dials first.
+    fn is_gemini(&self) -> bool {
+        use cc_lb_storage_api::upstream::UpstreamKind;
+        matches!(
+            self.upstream_kind,
+            UpstreamKind::GeminiApiKey
+                | UpstreamKind::VertexApiKey
+                | UpstreamKind::VertexCredential
+        )
+    }
+
+    fn recorded_status(&self, status: StatusCode) -> StatusCode {
+        if self.is_gemini() {
+            StatusCode::SWITCHING_PROTOCOLS
+        } else {
+            status
         }
     }
 
@@ -1137,7 +1405,7 @@ impl RealtimeWebSocketSession {
         }
     }
 
-    /// Called after the usage worker drains; emits one terminal event per connection.
+    /// Called after `RealtimeUsage::settle`; emits one terminal event per connection.
     pub fn finish(
         mut self,
         usage: RealtimeUsage,
@@ -1150,10 +1418,20 @@ impl RealtimeWebSocketSession {
         // completion marker from an earlier turn on the same connection.
         // Completion is scoped to the terminal transport path, rather than
         // allowing sticky usage state to turn a later failure into success.
-        let complete = realtime_stream_complete(
-            termination,
-            metrics.turn_complete().unwrap_or(usage.complete),
-        );
+        let turn_complete = metrics.turn_complete().unwrap_or(false);
+        let idle =
+            turn_complete || (self.continuous_output && metrics.first_model_output_ms.is_some());
+        // Google reports failures through the close code, so an earlier
+        // completed turn does not excuse them. A server going away (1001)
+        // cuts a continuous stream but costs an idle session nothing.
+        let failed_close = self.is_gemini()
+            && termination == RealtimeWebSocketTermination::ProviderClosed
+            && match diagnostics.close.as_ref().map(|(code, _)| *code) {
+                Some(1000) => false,
+                Some(1001) => !turn_complete,
+                _ => true,
+            };
+        let complete = realtime_stream_complete(termination, idle && !failed_close);
         let (outcome, mut cause) = realtime_terminal_outcome(termination, complete);
         if !complete && let Some(error) = &diagnostics.relay_error {
             cause = error.cause;
@@ -1283,6 +1561,7 @@ impl RealtimeWebSocketSession {
                         stream_inter_output_avg_ms: latency.stream_inter_output_avg_ms,
                         provider_session_id: latency.provider_session_id.clone(),
                         provider_connection_id: latency.provider_connection_id.clone(),
+                        first_meaningful_output_ms: metrics.first_meaningful_output_ms(),
                         ..Default::default()
                     })
                 } else {
@@ -1309,6 +1588,7 @@ impl RealtimeWebSocketSession {
                         stream_inter_output_avg_ms: latency.stream_inter_output_avg_ms,
                         provider_session_id: latency.provider_session_id.clone(),
                         provider_connection_id: latency.provider_connection_id.clone(),
+                        first_meaningful_output_ms: metrics.first_meaningful_output_ms(),
                     })
                 },
             });
@@ -1374,26 +1654,19 @@ impl RealtimeWebSocketSession {
             self.reservation.take(),
             usage.counts.as_ref(),
         ) {
-            let cost = cc_lb_pricing::virtual_cost_micros_full_with_context_and_provider_writes_for_context(
+            // The same snapshot, price and token rules as the subscribers.
+            let cost = cc_lb_pricing::compute_usage_snapshot_cost_for_endpoint(
                 &self.model,
-                counts.input_tokens,
-                counts.output_tokens,
-                counts.input_image_tokens.unwrap_or(0),
-                counts.output_image_tokens.unwrap_or(0),
-                counts.cache_creation_input_tokens,
-                counts.cache_creation_input_tokens_5m,
-                counts.cache_creation_input_tokens_1h,
-                counts.cache_read_input_tokens,
-                counts.cache_write_input_tokens,
-                counts.cache_write_input_tokens_30m,
-                counts.cache_write_input_tokens_12h,
-                counts.service_tier.as_deref(),
-                cc_lb_pricing::PricingContext::from_upstream_kind(self.upstream_kind, None),
-            )
-            .unwrap_or_else(cc_lb_pricing::ComputedCostBreakdown::unknown);
+                &usage_snapshot(counts),
+                true,
+                self.pricing_context(),
+                self.vertex_regional_endpoint,
+            );
             engine.reconcile(
                 reservation,
-                counts.input_tokens,
+                counts
+                    .input_tokens
+                    .saturating_add(counts.tool_use_prompt_tokens.unwrap_or(0)),
                 counts.output_tokens,
                 (cost.pricing_status == cc_lb_pricing::PricingStatus::Known)
                     .then_some(cost.total_micros),
@@ -1431,10 +1704,18 @@ impl RealtimeWebSocketSession {
             if let Some(reservation) = self.reservation.take() {
                 reservation.handoff_after_response();
             }
+            let recorded = self.recorded_status(status);
+            if recorded != status {
+                observer.record_internal_error(InternalError {
+                    stage: InternalErrorStage::Relay,
+                    kind: InternalErrorKind::Unavailable,
+                    message: Some(format!("provider handshake failed with HTTP {status}")),
+                });
+            }
             if status.is_client_error() {
-                observer.set_upstream_error(status, UpstreamErrorCode::Upstream4xx);
+                observer.set_upstream_error(recorded, UpstreamErrorCode::Upstream4xx);
             } else if status.is_server_error() {
-                observer.set_upstream_error(status, UpstreamErrorCode::Upstream5xx);
+                observer.set_upstream_error(recorded, UpstreamErrorCode::Upstream5xx);
             } else {
                 observer.set_success_status(status);
             }
@@ -1447,7 +1728,9 @@ impl RealtimeWebSocketSession {
         self.record_open_attempt();
         if let Some(observer) = &self.observer {
             observer.terminate_failure(InternalFailure {
-                status: StatusCode::from_u16(error.status).unwrap_or(StatusCode::BAD_GATEWAY),
+                status: self.recorded_status(
+                    StatusCode::from_u16(error.status).unwrap_or(StatusCode::BAD_GATEWAY),
+                ),
                 error_code: error.code,
                 error: InternalError {
                     stage: InternalErrorStage::Router,
@@ -1480,223 +1763,406 @@ impl RealtimeWebSocketSession {
     }
 }
 
-#[derive(Default)]
-pub struct RealtimeUsage {
-    counts: Option<UsageCounts>,
-    complete: bool,
-    observer: Option<RealtimeUsageObserver>,
-    published: Option<UsageSnapshot>,
+/// Publishes active totals off the relay path. The channel holds only the
+/// latest cumulative value, so a slow reader skips values but loses no tokens.
+struct UsagePublisher {
+    latest: tokio::sync::watch::Sender<Option<Arc<UsageCounts>>>,
+    worker: tokio::task::JoinHandle<()>,
+    observer: LifecycleContext,
 }
 
-impl RealtimeUsage {
-    pub fn with_observer(observer: RealtimeUsageObserver) -> Self {
-        Self {
-            observer: Some(observer),
-            ..Default::default()
-        }
-    }
-
-    /// Run on the bounded usage worker, never on the transport relay task.
-    pub fn observe(&mut self, kind: RealtimeWebSocketKind, frame: &Bytes) {
-        let Ok(value) = sonic_rs::from_slice::<Value>(frame) else {
-            return;
-        };
-        let number =
-            |value: &Value, name: &str| value.get(name).and_then(Value::as_u64).unwrap_or(0);
-        match kind {
-            RealtimeWebSocketKind::Openai => {
-                match value.get("type").and_then(Value::as_str) {
-                    Some("response.created") => {
-                        // A single OpenAI Realtime connection can carry
-                        // multiple response turns. Completion belongs to the
-                        // current turn, not the lifetime of the socket.
-                        self.complete = false;
-                        return;
-                    }
-                    Some("response.done") => {}
-                    _ => return,
-                }
-                self.complete = openai_response_done_complete(&value);
-                let Some(usage) = value
-                    .pointer("/response/usage")
-                    .filter(|value| value.is_object())
-                else {
-                    return;
+impl UsagePublisher {
+    fn spawn(observer: LifecycleContext) -> Self {
+        let (latest, mut updates) = tokio::sync::watch::channel(None::<Arc<UsageCounts>>);
+        let context = observer.clone();
+        let worker = tokio::spawn(async move {
+            let mut published = None;
+            while updates.changed().await.is_ok() {
+                let Some(counts) = updates.borrow_and_update().clone() else {
+                    continue;
                 };
-                let mut normalized = UsageCounts {
-                    present: true,
-                    billable_present: true,
-                    ..Default::default()
-                };
-                merge_usage_value_for_shape(
-                    &mut normalized,
-                    usage,
-                    Some(crate::provider_capability::UsageShape::OpenaiResponses),
-                );
-                let counts = self.counts.get_or_insert_with(UsageCounts::default);
-                counts.present = true;
-                counts.billable_present = true;
-                counts.input_tokens = counts.input_tokens.saturating_add(normalized.input_tokens);
-                counts.output_tokens = counts
-                    .output_tokens
-                    .saturating_add(normalized.output_tokens);
-                counts.cache_read_input_tokens = counts
-                    .cache_read_input_tokens
-                    .saturating_add(normalized.cache_read_input_tokens);
-                if let Some(value) = normalized.cache_write_input_tokens {
-                    counts.cache_write_input_tokens = Some(
-                        counts
-                            .cache_write_input_tokens
-                            .unwrap_or_default()
-                            .saturating_add(value),
-                    );
+                let snapshot = usage_snapshot(&counts);
+                if published.as_ref() == Some(&snapshot) {
+                    continue;
                 }
-                if let Some(value) = normalized.cache_write_input_tokens_30m {
-                    counts.cache_write_input_tokens_30m = Some(
-                        counts
-                            .cache_write_input_tokens_30m
-                            .unwrap_or_default()
-                            .saturating_add(value),
-                    );
-                }
-                if let Some(value) = normalized.cache_write_input_tokens_12h {
-                    counts.cache_write_input_tokens_12h = Some(
-                        counts
-                            .cache_write_input_tokens_12h
-                            .unwrap_or_default()
-                            .saturating_add(value),
-                    );
-                }
-                if let Some(image_tokens) = normalized.input_image_tokens {
-                    counts.input_image_tokens = Some(
-                        counts
-                            .input_image_tokens
-                            .unwrap_or_default()
-                            .saturating_add(image_tokens),
-                    );
-                }
-                if let Some(image_tokens) = normalized.output_image_tokens {
-                    counts.output_image_tokens = Some(
-                        counts
-                            .output_image_tokens
-                            .unwrap_or_default()
-                            .saturating_add(image_tokens),
-                    );
-                }
-            }
-            RealtimeWebSocketKind::Gemini => {
-                if value.pointer("/serverContent/modelTurn").is_some() {
-                    // Live turns can share one session; a new model turn
-                    // invalidates the prior turn's completion marker.
-                    self.complete = false;
-                }
-                if value
-                    .pointer("/serverContent/turnComplete")
-                    .and_then(Value::as_bool)
-                    == Some(true)
-                {
-                    self.complete = true;
-                }
-                let Some(usage) = value.get("usageMetadata").filter(|value| value.is_object())
-                else {
-                    return;
-                };
-                let mut normalized = UsageCounts {
-                    present: true,
-                    billable_present: true,
-                    ..Default::default()
-                };
-                merge_usage_value(&mut normalized, usage);
-                // Live usageMetadata is cumulative for the session, unlike Realtime response.done.
-                normalized.output_tokens = number(usage, "responseTokenCount")
-                    .saturating_add(number(usage, "thoughtsTokenCount"));
-                self.counts = Some(normalized);
-            }
-        }
-        if let Some(observer) = self
-            .observer
-            .as_ref()
-            .and_then(|handle| handle.observer.as_ref())
-            && let Some(counts) = self.counts.as_ref()
-        {
-            let snapshot = self.snapshot();
-            if self.published.as_ref() != Some(&snapshot) {
                 // Active counters are cumulative replacements. Only finish can
                 // declare completeness after the terminal relay path is known.
-                observer.set_usage_counts(counts, false);
-                observer.emit_lifecycle(LifecycleEvent::UsageObserved {
-                    event_id: observer.event_id().to_owned(),
+                context.set_usage_counts(&counts, false);
+                context.emit_lifecycle(LifecycleEvent::UsageObserved {
+                    event_id: context.event_id().to_owned(),
                     usage: snapshot.clone(),
                     source: UsageSource::NonStreamBody,
                 });
-                self.published = Some(snapshot);
+                published = Some(snapshot);
             }
+        });
+        Self {
+            latest,
+            worker,
+            observer,
         }
     }
-    fn snapshot(&self) -> UsageSnapshot {
-        self.counts
+
+    async fn stop(self) {
+        drop(self.latest);
+        if let Err(error) = self.worker.await {
+            tracing::error!(error = %error, "realtime usage publisher failed");
+            self.observer.record_internal_error(InternalError {
+                stage: InternalErrorStage::Relay,
+                kind: InternalErrorKind::Unavailable,
+                message: Some(
+                    "active usage updates stopped early; the final usage is complete".to_owned(),
+                ),
+            });
+        }
+    }
+}
+
+/// Cumulative usage of one connection. Its size does not grow with the session.
+#[derive(Default)]
+pub struct RealtimeUsage {
+    counts: Option<UsageCounts>,
+    /// Model and price list used to group Gemini Live turns by price band.
+    tariff: Option<(String, cc_lb_pricing::PricingContext)>,
+    /// Price band of each entry of `counts.pricing_slices`.
+    slice_bands: Vec<u64>,
+    /// The slice that holds the latest measured turn.
+    current_slice: usize,
+    search: LiveSearch,
+    publisher: Option<UsagePublisher>,
+}
+
+/// Google Search evidence of the current Gemini Live turn.
+#[derive(Default)]
+struct LiveSearch {
+    /// Repeated metadata counts once within a turn, never across turns.
+    turn: UsageCounts,
+    /// What the current turn already added to the totals.
+    counted: BTreeMap<String, u64>,
+    /// The slice that holds `counted`.
+    slice: Option<usize>,
+    turn_ended: bool,
+}
+
+impl LiveSearch {
+    fn turn_tools(&self) -> BTreeMap<String, u64> {
+        let mut tools = self.turn.server_side_tool_usage.clone().unwrap_or_default();
+        if !tools.is_empty() {
+            tools.insert("google_search_grounded_turns".to_owned(), 1);
+        }
+        tools
+    }
+}
+
+/// Replaces what one turn contributed to a running total.
+fn replace_tools(
+    total: &mut Option<BTreeMap<String, u64>>,
+    previous: &BTreeMap<String, u64>,
+    current: &BTreeMap<String, u64>,
+) {
+    let total = total.get_or_insert_default();
+    for (name, count) in current {
+        let sum = total.entry(name.clone()).or_default();
+        *sum = sum.saturating_add(*count);
+    }
+    for (name, count) in previous {
+        if let Some(sum) = total.get_mut(name) {
+            *sum = sum.saturating_sub(*count);
+        }
+    }
+    total.retain(|_, count| *count > 0);
+}
+
+fn add_optional(total: &mut Option<u64>, add: Option<u64>) {
+    if let Some(add) = add {
+        *total = Some(total.unwrap_or_default().saturating_add(add));
+    }
+}
+
+impl RealtimeUsage {
+    /// Waits for the last active update, so that none follows the terminal
+    /// event. A failed publisher is recorded on the request and costs no usage.
+    pub async fn settle(mut self) -> Self {
+        if let Some(publisher) = self.publisher.take() {
+            publisher.stop().await;
+        }
+        self
+    }
+
+    fn publish(&self) {
+        if let (Some(publisher), Some(counts)) = (&self.publisher, &self.counts) {
+            publisher
+                .latest
+                .send_replace(Some(Arc::new(counts.clone())));
+        }
+    }
+
+    /// Every Live report is an increment: one second of a continuous stream, or
+    /// everything billed for one turn. A turn's prompt includes the history.
+    fn observe_gemini(&mut self, event: &GeminiServerFrame) {
+        let content = event.server_content.as_ref();
+        if self.search.turn_ended
+            && (event.tool_call.is_some()
+                || content.is_some_and(|content| content.model_turn.is_some()))
+        {
+            self.search = LiveSearch::default();
+        }
+        let grounding = content.and_then(|content| content.grounding_metadata.as_ref());
+        if let Some(metadata) = grounding {
+            gemini_grounding_usage(std::iter::once(metadata), &mut self.search.turn);
+        }
+        let report = event
+            .usage_metadata
             .as_ref()
-            .map(|counts| UsageSnapshot {
-                modalities: counts.modalities,
-                input_tokens: counts.input_tokens,
-                output_tokens: counts.output_tokens,
-                input_image_tokens: counts.input_image_tokens,
-                output_image_tokens: counts.output_image_tokens,
-                cache_creation_input_tokens: counts.cache_creation_input_tokens,
-                cache_creation_input_tokens_5m: counts.cache_creation_input_tokens_5m,
-                cache_creation_input_tokens_1h: counts.cache_creation_input_tokens_1h,
-                cache_read_input_tokens: counts.cache_read_input_tokens,
-                cache_write_input_tokens: counts.cache_write_input_tokens,
-                cache_write_evidence: match counts.cache_write_evidence {
-                    crate::usage_parser::CacheTokenEvidence::Unreported => None,
-                    crate::usage_parser::CacheTokenEvidence::Zero => {
-                        Some(cc_lb_request_log::RequestCacheEvidence::Zero)
-                    }
-                    crate::usage_parser::CacheTokenEvidence::Positive => {
-                        Some(cc_lb_request_log::RequestCacheEvidence::Positive)
-                    }
-                    crate::usage_parser::CacheTokenEvidence::Invalid => {
-                        Some(cc_lb_request_log::RequestCacheEvidence::Invalid)
-                    }
-                },
-                cache_write_input_tokens_30m: counts.cache_write_input_tokens_30m,
-                cache_write_input_tokens_12h: counts.cache_write_input_tokens_12h,
-                cache_read_evidence: match counts.cache_read_evidence {
-                    crate::usage_parser::CacheTokenEvidence::Unreported => None,
-                    crate::usage_parser::CacheTokenEvidence::Zero => {
-                        Some(cc_lb_request_log::RequestCacheEvidence::Zero)
-                    }
-                    crate::usage_parser::CacheTokenEvidence::Positive => {
-                        Some(cc_lb_request_log::RequestCacheEvidence::Positive)
-                    }
-                    crate::usage_parser::CacheTokenEvidence::Invalid => {
-                        Some(cc_lb_request_log::RequestCacheEvidence::Invalid)
-                    }
-                },
-                cache_creation_evidence: match counts.cache_creation_evidence {
-                    crate::usage_parser::CacheTokenEvidence::Unreported => None,
-                    crate::usage_parser::CacheTokenEvidence::Zero => {
-                        Some(cc_lb_request_log::RequestCacheEvidence::Zero)
-                    }
-                    crate::usage_parser::CacheTokenEvidence::Positive => {
-                        Some(cc_lb_request_log::RequestCacheEvidence::Positive)
-                    }
-                    crate::usage_parser::CacheTokenEvidence::Invalid => {
-                        Some(cc_lb_request_log::RequestCacheEvidence::Invalid)
-                    }
-                },
-                thinking_tokens: counts.thinking_tokens,
-                tool_use_prompt_tokens: counts.tool_use_prompt_tokens,
-                service_tier: counts.service_tier.clone(),
-                iterations: counts.iterations.clone(),
-                pricing_slices: counts.pricing_slices.clone(),
-                provider_cost_usd_ticks: counts.provider_cost_usd_ticks,
-                num_server_side_tools_used: counts.num_server_side_tools_used,
-                num_sources_used: counts.num_sources_used,
-                server_side_tool_usage: counts.server_side_tool_usage.clone(),
-                prefer_provider_cost_when_zero_token: counts.prefer_provider_cost_when_zero_token,
+            .filter(|usage| usage.is_object())
+            .map(gemini_message_usage)
+            .filter(|report| report.present);
+        let changed = report.is_some() || grounding.is_some();
+        if let Some(report) = report {
+            self.add_live_report(report);
+        }
+        if changed {
+            self.count_search();
+            self.publish();
+        }
+        self.search.turn_ended |=
+            content.is_some_and(|content| content.turn_complete == Some(true));
+    }
+
+    fn add_live_report(&mut self, report: UsageCounts) {
+        let context_tokens = report
+            .input_tokens
+            .saturating_add(report.cache_read_input_tokens)
+            .saturating_add(report.tool_use_prompt_tokens.unwrap_or(0));
+        // A long prompt can cost more per token, so turns are summed per band.
+        let band = self.tariff.as_ref().map_or(0, |(model, context)| {
+            cc_lb_pricing::pricing_band_floor(model, *context, context_tokens)
+        });
+        let counts = self.counts.get_or_insert_default();
+        let slices = &mut counts.pricing_slices;
+        self.current_slice = slices
+            .iter()
+            .zip(&self.slice_bands)
+            .position(|(slice, slice_band)| {
+                *slice_band == band && slice.service_tier == report.service_tier
             })
-            .unwrap_or_default()
+            .unwrap_or_else(|| {
+                self.slice_bands.push(band);
+                slices.push(UsagePricingSlice {
+                    service_tier: report.service_tier.clone(),
+                    ..Default::default()
+                });
+                slices.len() - 1
+            });
+        let slice = &mut slices[self.current_slice];
+        slice.input_tokens = slice.input_tokens.saturating_add(report.input_tokens);
+        slice.output_tokens = slice.output_tokens.saturating_add(report.output_tokens);
+        slice.cache_read_input_tokens = slice
+            .cache_read_input_tokens
+            .saturating_add(report.cache_read_input_tokens);
+        add_optional(&mut slice.thinking_tokens, Some(report.thinking_tokens));
+        add_optional(
+            &mut slice.tool_use_prompt_tokens,
+            report.tool_use_prompt_tokens,
+        );
+        add_optional(&mut slice.input_image_tokens, report.input_image_tokens);
+        add_optional(&mut slice.output_image_tokens, report.output_image_tokens);
+        add_modality_usage(&mut slice.modalities, report.modalities);
+        slice.pricing_context_tokens = slice.pricing_context_tokens.max(Some(context_tokens));
+
+        counts.present = true;
+        counts.billable_present = true;
+        counts.input_tokens = counts.input_tokens.saturating_add(report.input_tokens);
+        counts.output_tokens = counts.output_tokens.saturating_add(report.output_tokens);
+        counts.thinking_tokens = counts
+            .thinking_tokens
+            .saturating_add(report.thinking_tokens);
+        counts.cache_read_input_tokens = counts
+            .cache_read_input_tokens
+            .saturating_add(report.cache_read_input_tokens);
+        add_optional(
+            &mut counts.tool_use_prompt_tokens,
+            report.tool_use_prompt_tokens,
+        );
+        add_optional(&mut counts.input_image_tokens, report.input_image_tokens);
+        add_optional(&mut counts.output_image_tokens, report.output_image_tokens);
+        add_modality_usage(&mut counts.modalities, report.modalities);
+        // One invalid report leaves the sum unknown; one hit makes it positive.
+        counts.cache_read_evidence = match (counts.cache_read_evidence, report.cache_read_evidence)
+        {
+            (CacheTokenEvidence::Invalid, _) | (_, CacheTokenEvidence::Invalid) => {
+                CacheTokenEvidence::Invalid
+            }
+            (CacheTokenEvidence::Positive, _) | (_, CacheTokenEvidence::Positive) => {
+                CacheTokenEvidence::Positive
+            }
+            (known, CacheTokenEvidence::Unreported) => known,
+            (_, reported) => reported,
+        };
+        if report.service_tier.is_some() {
+            counts.service_tier = report.service_tier;
+        }
+    }
+
+    /// Search is billed beside tokens. Evidence that precedes the usage of its
+    /// turn waits for it.
+    fn count_search(&mut self) {
+        let Some(counts) = self.counts.as_mut() else {
+            return;
+        };
+        let tools = self.search.turn_tools();
+        if tools == self.search.counted {
+            return;
+        }
+        replace_tools(
+            &mut counts.server_side_tool_usage,
+            &self.search.counted,
+            &tools,
+        );
+        let slice = *self.search.slice.get_or_insert(self.current_slice);
+        replace_tools(
+            &mut counts.pricing_slices[slice].server_side_tool_usage,
+            &self.search.counted,
+            &tools,
+        );
+        self.search.counted = tools;
+    }
+
+    fn observe_openai(&mut self, value: &Value) {
+        let Some(usage) = value
+            .pointer("/response/usage")
+            .filter(|value| value.is_object())
+        else {
+            return;
+        };
+        let mut normalized = UsageCounts {
+            present: true,
+            billable_present: true,
+            ..Default::default()
+        };
+        merge_usage_value_for_shape(
+            &mut normalized,
+            usage,
+            Some(crate::provider_capability::UsageShape::OpenaiResponses),
+        );
+        let counts = self.counts.get_or_insert_with(UsageCounts::default);
+        counts.present = true;
+        counts.billable_present = true;
+        counts.input_tokens = counts.input_tokens.saturating_add(normalized.input_tokens);
+        counts.output_tokens = counts
+            .output_tokens
+            .saturating_add(normalized.output_tokens);
+        counts.cache_read_input_tokens = counts
+            .cache_read_input_tokens
+            .saturating_add(normalized.cache_read_input_tokens);
+        if let Some(value) = normalized.cache_write_input_tokens {
+            counts.cache_write_input_tokens = Some(
+                counts
+                    .cache_write_input_tokens
+                    .unwrap_or_default()
+                    .saturating_add(value),
+            );
+        }
+        if let Some(value) = normalized.cache_write_input_tokens_30m {
+            counts.cache_write_input_tokens_30m = Some(
+                counts
+                    .cache_write_input_tokens_30m
+                    .unwrap_or_default()
+                    .saturating_add(value),
+            );
+        }
+        if let Some(value) = normalized.cache_write_input_tokens_12h {
+            counts.cache_write_input_tokens_12h = Some(
+                counts
+                    .cache_write_input_tokens_12h
+                    .unwrap_or_default()
+                    .saturating_add(value),
+            );
+        }
+        if let Some(image_tokens) = normalized.input_image_tokens {
+            counts.input_image_tokens = Some(
+                counts
+                    .input_image_tokens
+                    .unwrap_or_default()
+                    .saturating_add(image_tokens),
+            );
+        }
+        if let Some(image_tokens) = normalized.output_image_tokens {
+            counts.output_image_tokens = Some(
+                counts
+                    .output_image_tokens
+                    .unwrap_or_default()
+                    .saturating_add(image_tokens),
+            );
+        }
+        self.publish();
+    }
+
+    fn snapshot(&self) -> UsageSnapshot {
+        self.counts.as_ref().map(usage_snapshot).unwrap_or_default()
+    }
+}
+
+fn usage_snapshot(counts: &UsageCounts) -> UsageSnapshot {
+    UsageSnapshot {
+        modalities: counts.modalities,
+        input_tokens: counts.input_tokens,
+        output_tokens: counts.output_tokens,
+        input_image_tokens: counts.input_image_tokens,
+        output_image_tokens: counts.output_image_tokens,
+        cache_creation_input_tokens: counts.cache_creation_input_tokens,
+        cache_creation_input_tokens_5m: counts.cache_creation_input_tokens_5m,
+        cache_creation_input_tokens_1h: counts.cache_creation_input_tokens_1h,
+        cache_read_input_tokens: counts.cache_read_input_tokens,
+        cache_write_input_tokens: counts.cache_write_input_tokens,
+        cache_write_evidence: match counts.cache_write_evidence {
+            crate::usage_parser::CacheTokenEvidence::Unreported => None,
+            crate::usage_parser::CacheTokenEvidence::Zero => {
+                Some(cc_lb_request_log::RequestCacheEvidence::Zero)
+            }
+            crate::usage_parser::CacheTokenEvidence::Positive => {
+                Some(cc_lb_request_log::RequestCacheEvidence::Positive)
+            }
+            crate::usage_parser::CacheTokenEvidence::Invalid => {
+                Some(cc_lb_request_log::RequestCacheEvidence::Invalid)
+            }
+        },
+        cache_write_input_tokens_30m: counts.cache_write_input_tokens_30m,
+        cache_write_input_tokens_12h: counts.cache_write_input_tokens_12h,
+        cache_read_evidence: match counts.cache_read_evidence {
+            crate::usage_parser::CacheTokenEvidence::Unreported => None,
+            crate::usage_parser::CacheTokenEvidence::Zero => {
+                Some(cc_lb_request_log::RequestCacheEvidence::Zero)
+            }
+            crate::usage_parser::CacheTokenEvidence::Positive => {
+                Some(cc_lb_request_log::RequestCacheEvidence::Positive)
+            }
+            crate::usage_parser::CacheTokenEvidence::Invalid => {
+                Some(cc_lb_request_log::RequestCacheEvidence::Invalid)
+            }
+        },
+        cache_creation_evidence: match counts.cache_creation_evidence {
+            crate::usage_parser::CacheTokenEvidence::Unreported => None,
+            crate::usage_parser::CacheTokenEvidence::Zero => {
+                Some(cc_lb_request_log::RequestCacheEvidence::Zero)
+            }
+            crate::usage_parser::CacheTokenEvidence::Positive => {
+                Some(cc_lb_request_log::RequestCacheEvidence::Positive)
+            }
+            crate::usage_parser::CacheTokenEvidence::Invalid => {
+                Some(cc_lb_request_log::RequestCacheEvidence::Invalid)
+            }
+        },
+        thinking_tokens: counts.thinking_tokens,
+        tool_use_prompt_tokens: counts.tool_use_prompt_tokens,
+        service_tier: counts.service_tier.clone(),
+        iterations: counts.iterations.clone(),
+        pricing_slices: counts.pricing_slices.clone(),
+        provider_cost_usd_ticks: counts.provider_cost_usd_ticks,
+        num_server_side_tools_used: counts.num_server_side_tools_used,
+        num_sources_used: counts.num_sources_used,
+        server_side_tool_usage: counts.server_side_tool_usage.clone(),
+        prefer_provider_cost_when_zero_token: counts.prefer_provider_cost_when_zero_token,
     }
 }
 
@@ -1733,6 +2199,7 @@ mod tests {
     };
     use crate::terminal_observer::{StreamTerminationCause, StreamTerminationOutcome};
     use bytes::Bytes;
+    use cc_lb_lifecycle::TerminationReason;
     use http::StatusCode;
     use metrics_util::debugging::{DebugValue, DebuggingRecorder};
     use std::sync::Arc;
@@ -1781,8 +2248,35 @@ mod tests {
         }
     }
 
-    #[test]
-    fn realtime_usage_publishes_changed_cumulative_snapshots_before_finish() {
+    /// One-purpose views of `observe_provider_frame_at`.
+    impl RealtimeStreamMetrics {
+        fn observe_turn_boundary_at(
+            &mut self,
+            kind: RealtimeWebSocketKind,
+            frame: &[u8],
+            now: Instant,
+        ) {
+            self.observe_provider_frame_at(kind, frame, now, &mut RealtimeUsage::default());
+        }
+
+        fn observe_provider_metadata(&mut self, kind: RealtimeWebSocketKind, frame: &[u8]) {
+            self.observe_turn_boundary_at(kind, frame, Instant::now());
+        }
+    }
+
+    impl RealtimeUsage {
+        fn observe(&mut self, kind: RealtimeWebSocketKind, frame: &Bytes) {
+            RealtimeStreamMetrics::new().observe_provider_frame_at(
+                kind,
+                frame,
+                Instant::now(),
+                self,
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn realtime_usage_publishes_changed_cumulative_snapshots_before_finish() {
         use cc_lb_clock::{ClockHandle, SystemClock};
         use cc_lb_control::RequestEventBus;
         use cc_lb_control::event_bus::InMemoryBus;
@@ -1798,9 +2292,10 @@ mod tests {
                 &clock,
             );
             observer.mark_authn_reached();
-            let mut usage = RealtimeUsage::with_observer(super::RealtimeUsageObserver {
-                observer: Some(observer.clone()),
-            });
+            let mut usage = RealtimeUsage {
+                publisher: Some(super::UsagePublisher::spawn(observer.clone())),
+                ..Default::default()
+            };
             let frames = match kind {
                 RealtimeWebSocketKind::Openai => [
                     br#"{"type":"response.done","response":{"usage":{"input_tokens":10,"output_tokens":3}}}"#.as_slice(),
@@ -1811,19 +2306,23 @@ mod tests {
                     br#"{"usageMetadata":{"promptTokenCount":25,"responseTokenCount":5,"thoughtsTokenCount":2,"cachedContentTokenCount":5,"toolUsePromptTokenCount":9}}"#.as_slice(),
                 ],
             };
-            for (index, (frame, expected)) in frames.into_iter().zip([(10, 3), (20, 7)]).enumerate()
-            {
+            // A Live prompt of 25 includes 5 cached tokens.
+            let totals = match kind {
+                RealtimeWebSocketKind::Openai => [(10, 3), (20, 7)],
+                RealtimeWebSocketKind::Gemini => [(10, 3), (30, 10)],
+            };
+            for (index, (frame, expected)) in frames.into_iter().zip(totals).enumerate() {
                 usage.observe(kind, &Bytes::copy_from_slice(frame));
                 let LifecycleEvent::UsageObserved {
                     usage: snapshot, ..
-                } = events.try_recv().expect("active snapshot before close")
+                } = events.recv().await.expect("active snapshot before close")
                 else {
                     panic!("expected only a usage observation");
                 };
                 assert_eq!((snapshot.input_tokens, snapshot.output_tokens), expected);
                 if kind == RealtimeWebSocketKind::Gemini {
                     assert_eq!(snapshot.tool_use_prompt_tokens, Some([0, 9][index]));
-                    assert_eq!(snapshot.thinking_tokens, [1, 2][index]);
+                    assert_eq!(snapshot.thinking_tokens, [1, 3][index]);
                     assert_eq!(snapshot.cache_read_input_tokens, [0, 5][index]);
                     assert_eq!(
                         snapshot.cache_read_evidence,
@@ -1837,62 +2336,559 @@ mod tests {
                 }
                 assert!(events.try_recv().is_err(), "no early terminal observation");
             }
+            usage.observe(kind, &Bytes::from_static(br#"{"ignored":true}"#));
             if kind == RealtimeWebSocketKind::Gemini {
-                usage.observe(kind, &Bytes::copy_from_slice(frames[1]));
-                assert!(
-                    events.try_recv().is_err(),
-                    "unchanged cumulative usage is deduplicated"
+                usage.observe(
+                    kind,
+                    &Bytes::from_static(br#"{"usageMetadata":{"trafficType":"ON_DEMAND"}}"#),
                 );
             }
-            usage.observe(kind, &Bytes::from_static(br#"{"ignored":true}"#));
-            assert!(events.try_recv().is_err(), "ordinary frames are not usage");
-            assert_eq!(
-                (
-                    usage.snapshot().input_tokens,
-                    usage.snapshot().output_tokens
-                ),
-                (20, 7)
-            );
-            if kind == RealtimeWebSocketKind::Gemini {
-                use cc_lb_request_log::RequestCacheEvidence;
-                for (frame, tool_tokens, evidence) in [
-                    (
-                        br#"{"usageMetadata":{"promptTokenCount":20,"responseTokenCount":4}}"#.as_slice(),
-                        None,
-                        None,
-                    ),
-                    (
-                        br#"{"usageMetadata":{"promptTokenCount":20,"responseTokenCount":4,"cachedContentTokenCount":0,"toolUsePromptTokenCount":0}}"#.as_slice(),
-                        Some(0),
-                        Some(RequestCacheEvidence::Zero),
-                    ),
-                    (
-                        br#"{"usageMetadata":{"promptTokenCount":20,"responseTokenCount":4,"cachedContentTokenCount":"invalid"}}"#.as_slice(),
-                        None,
-                        Some(RequestCacheEvidence::Invalid),
-                    ),
-                ] {
-                    usage.observe(kind, &Bytes::copy_from_slice(frame));
-                    let LifecycleEvent::UsageObserved { usage: snapshot, .. } =
-                        events.try_recv().expect("metadata changes remain observable")
-                    else {
-                        panic!("expected active usage metadata");
-                    };
-                    assert_eq!((snapshot.input_tokens, snapshot.output_tokens), (20, 4));
-                    assert_eq!(snapshot.tool_use_prompt_tokens, tool_tokens);
-                    assert_eq!(snapshot.thinking_tokens, 0);
-                    assert_eq!(snapshot.cache_read_input_tokens, 0);
-                    assert_eq!(snapshot.cache_read_evidence, evidence);
-                    usage.observe(kind, &Bytes::copy_from_slice(frame));
-                    assert!(events.try_recv().is_err(), "identical metadata is deduplicated");
-                }
-            }
+            let usage = usage.settle().await;
+            assert!(events.try_recv().is_err(), "these frames report no usage");
+            let snapshot = usage.snapshot();
+            assert_eq!((snapshot.input_tokens, snapshot.output_tokens), totals[1]);
             observer.finish();
             assert!(matches!(
                 events.try_recv(),
                 Ok(LifecycleEvent::RequestTerminated { .. })
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn a_failed_usage_publisher_is_recorded_and_keeps_the_usage() {
+        let (observer, mut events) = timing_observer();
+        let publisher = super::UsagePublisher::spawn(observer.clone());
+        publisher.worker.abort();
+        let mut usage = RealtimeUsage {
+            publisher: Some(publisher),
+            ..Default::default()
+        };
+        usage.observe(
+            G,
+            &Bytes::from_static(
+                br#"{"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":2}}"#,
+            ),
+        );
+        let usage = usage.settle().await;
+        timing_session(observer, 0).finish(
+            usage,
+            RealtimeStreamMetrics::new(),
+            RealtimeWebSocketTermination::Completed,
+            super::RealtimeWebSocketDiagnostics::default(),
+        );
+        let mut measured = None;
+        let mut failures = 0;
+        while let Ok(event) = events.try_recv() {
+            match event {
+                cc_lb_lifecycle::LifecycleEvent::StreamCompleted { result, .. } => {
+                    let success = result.expect("completed");
+                    assert!(success.usage_present);
+                    measured = Some((success.usage.input_tokens, success.usage.output_tokens));
+                }
+                cc_lb_lifecycle::LifecycleEvent::RequestTerminated {
+                    internal_errors, ..
+                } => failures = internal_errors.len(),
+                _ => {}
+            }
+        }
+        assert_eq!(measured, Some((10, 2)));
+        assert_eq!(failures, 1);
+    }
+
+    /// Frames recorded from Vertex, one per line, with the media removed.
+    macro_rules! recorded {
+        ($name:literal) => {
+            include_str!(concat!("../tests/fixtures/gemini_live/", $name, ".jsonl"))
+        };
+    }
+
+    fn replay(frames: &str) -> (RealtimeUsage, RealtimeStreamMetrics) {
+        let mut usage = RealtimeUsage::default();
+        let mut metrics = RealtimeStreamMetrics::new();
+        for frame in frames.lines() {
+            let now = Instant::now();
+            metrics.observe_frame_at(frame.as_bytes(), now);
+            metrics.observe_provider_frame_at(G, frame.as_bytes(), now, &mut usage);
+        }
+        (usage, metrics)
+    }
+
+    #[test]
+    fn recorded_live_sessions_add_up() {
+        use cc_lb_lifecycle::ModalityCounts;
+        let counts = |text, audio| ModalityCounts {
+            text,
+            audio,
+            ..Default::default()
+        };
+        for (name, frames, totals, input, output) in [
+            (
+                "3.5 transcribe",
+                recorded!("transcribe-3.5-2turn"),
+                (298, 28, 0),
+                counts(None, Some(298)),
+                counts(Some(28), None),
+            ),
+            (
+                "transcribe 1",
+                recorded!("transcribe-1-2turn"),
+                (280, 28, 0),
+                counts(None, Some(280)),
+                counts(Some(28), None),
+            ),
+            (
+                "4 translate",
+                recorded!("translate-4"),
+                (150, 150, 0),
+                counts(None, Some(150)),
+                counts(None, Some(150)),
+            ),
+            (
+                "3.8 text",
+                recorded!("live-3.8-text-3turn"),
+                (218, 288, 101),
+                counts(Some(46), Some(172)),
+                counts(Some(14), Some(173)),
+            ),
+            (
+                "3.8 audio",
+                recorded!("live-3.8-audio-2turn"),
+                (431, 209, 79),
+                counts(Some(49), Some(382)),
+                counts(Some(38), Some(92)),
+            ),
+        ] {
+            let usage = replay(frames).0.snapshot();
+            assert_eq!(
+                (
+                    usage.input_tokens,
+                    usage.output_tokens,
+                    usage.thinking_tokens
+                ),
+                totals,
+                "{name}"
+            );
+            let modalities = usage.modalities.expect(name);
+            assert_eq!(
+                (modalities.input, modalities.output),
+                (input, output),
+                "{name}"
+            );
+            let [slice] = usage.pricing_slices.as_slice() else {
+                panic!("{name}: one tier and band need one slice");
+            };
+            assert_eq!(
+                (
+                    slice.input_tokens,
+                    slice.output_tokens,
+                    slice.thinking_tokens
+                ),
+                (totals.0, totals.1, Some(totals.2)),
+                "{name}"
+            );
+            assert_eq!(slice.modalities, usage.modalities, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_live_report_counts_one_output_field_and_keeps_zero() {
+        let mut usage = RealtimeUsage::default();
+        for (frame, expected) in [
+            (
+                r#"{"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":3,"responseTokenCount":3,"thoughtsTokenCount":2}}"#,
+                (10, 5),
+            ),
+            (
+                r#"{"usageMetadata":{"promptTokenCount":1,"responseTokenCount":4}}"#,
+                (11, 9),
+            ),
+            (
+                r#"{"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":0}}"#,
+                (12, 9),
+            ),
+        ] {
+            usage.observe(G, &Bytes::from_static(frame.as_bytes()));
+            let totals = usage.snapshot();
+            assert_eq!((totals.input_tokens, totals.output_tokens), expected);
+        }
+    }
+
+    #[test]
+    fn recorded_transcription_ends_with_a_committed_transcript() {
+        for frames in [
+            recorded!("transcribe-3.5-2turn"),
+            recorded!("transcribe-1-2turn"),
+        ] {
+            assert_eq!(replay(frames).1.turn_complete(), Some(true));
+            // Cut before the second transcript is committed.
+            let cut = frames
+                .rfind(r#"{"serverContent":{"inputTranscription""#)
+                .unwrap();
+            assert_eq!(replay(&frames[..cut]).1.turn_complete(), Some(false));
+        }
+    }
+
+    #[test]
+    fn live_turn_state_follows_input_output_and_status() {
+        const TURN_DONE: &str = r#"{"serverContent":{"turnComplete":true}}"#;
+        const MODEL: &str = r#"{"serverContent":{"modelTurn":{"parts":[{"text":"hi"}]}}}"#;
+        const LATE: &str = r#"{"serverContent":{"inputTranscription":{"text":"hello"}}}"#;
+        const INTERRUPTED: &str = r#"{"serverContent":{"interrupted":true}}"#;
+        const GENERATED: &str = r#"{"serverContent":{"generationComplete":true}}"#;
+        const CLIENT_TURN: &str = r#"{"clientContent":{"turns":[],"turnComplete":true}}"#;
+        const CLIENT_TEXT: &str = r#"{"realtimeInput":{"text":"hi"}}"#;
+        const TOOL_CALL: &str = r#"{"toolCall":{"functionCalls":[]}}"#;
+        const TOOL_RESULT: &str =
+            r#"{"toolResponse":{"functionResponses":[{"name":"f","response":{}}]}}"#;
+        const BUSY: &str =
+            r#"{"serverContent":{"turnComplete":true,"interactionStatus":"IN_PROGRESS"}}"#;
+        const IDLE: &str = r#"{"serverContent":{"turnComplete":true,"interactionStatus":"IDLE"}}"#;
+        for (frames, expected) in [
+            (vec![MODEL, TURN_DONE], Some(true)),
+            (vec![MODEL, GENERATED], Some(false)),
+            (vec![MODEL, BUSY], Some(false)),
+            (vec![MODEL, BUSY, MODEL, IDLE], Some(true)),
+            // A late transcript is not a new turn.
+            (vec![MODEL, TURN_DONE, LATE], Some(true)),
+            // Transcripts and `generationComplete` have no fixed order.
+            (vec![SPEECH, GENERATED, LATE], Some(true)),
+            (vec![MODEL, TURN_DONE, SPEECH], Some(false)),
+            (vec![MODEL, TURN_DONE, SPEECH, SPEECH_END], Some(false)),
+            // The end of an interrupted turn does not answer the new input.
+            (vec![MODEL, SPEECH, INTERRUPTED, TURN_DONE], Some(false)),
+            (
+                vec![MODEL, SPEECH, INTERRUPTED, TURN_DONE, MODEL, TURN_DONE],
+                Some(true),
+            ),
+            (vec![MODEL, TURN_DONE, CLIENT_TURN], Some(false)),
+            (vec![MODEL, TURN_DONE, CLIENT_TEXT], Some(false)),
+            // A model may answer with an empty turn.
+            (vec![CLIENT_TURN, TURN_DONE], Some(true)),
+            (vec![TOOL_CALL], Some(false)),
+            (vec![TOOL_CALL, TOOL_RESULT, TURN_DONE], Some(true)),
+            (vec![SETUP.2, AUDIO], None),
+        ] {
+            let mut metrics = RealtimeStreamMetrics::new();
+            for frame in &frames {
+                let from_client = ["{\"client", "{\"realtime", "{\"toolResponse"]
+                    .iter()
+                    .any(|prefix| frame.starts_with(prefix));
+                if from_client {
+                    metrics.observe_client_frame_at(G, frame.as_bytes(), Instant::now());
+                } else {
+                    metrics.observe_turn_boundary_at(G, frame.as_bytes(), Instant::now());
+                }
+            }
+            assert_eq!(metrics.turn_complete(), expected, "{frames:?}");
+        }
+    }
+
+    fn live_session(
+        observer: crate::terminal_observer::LifecycleContext,
+    ) -> super::RealtimeWebSocketSession {
+        super::RealtimeWebSocketSession {
+            upstream_kind: cc_lb_storage_api::upstream::UpstreamKind::VertexCredential,
+            upstream: cc_lb_domain::Upstream::GeminiDirect { base_url: None },
+            ..timing_session(observer, 0)
+        }
+    }
+
+    /// The recorded result, status and end reason of a finished Live session.
+    fn finish_live(
+        frames: &str,
+        continuous_output: bool,
+        termination: RealtimeWebSocketTermination,
+        close: Option<u16>,
+    ) -> (bool, u16, TerminationReason) {
+        let (observer, mut events) = timing_observer();
+        let (usage, metrics) = replay(frames);
+        let mut diagnostics = super::RealtimeWebSocketDiagnostics::default();
+        if let Some(code) = close {
+            diagnostics = diagnostics.with_close(code, "closed");
+        }
+        let mut session = live_session(observer);
+        session.continuous_output = continuous_output;
+        session.finish(usage, metrics, termination, diagnostics);
+        let mut completed = None;
+        while let Ok(event) = events.try_recv() {
+            match event {
+                cc_lb_lifecycle::LifecycleEvent::StreamCompleted { result, .. } => {
+                    completed = Some(result.is_ok());
+                }
+                cc_lb_lifecycle::LifecycleEvent::RequestTerminated {
+                    client_status,
+                    reason,
+                    ..
+                } => {
+                    return (completed.expect("stream result"), client_status, reason);
+                }
+                _ => {}
+            }
+        }
+        panic!("no terminal event");
+    }
+
+    #[test]
+    fn live_sessions_end_by_state_and_close_code() {
+        use RealtimeWebSocketTermination::{
+            DownstreamCancelled, DownstreamClosed, ProviderClosed, ProxyRelayError,
+        };
+        let transcribe = recorded!("transcribe-3.5-2turn");
+        let translate = recorded!("translate-4");
+        let turns = recorded!("live-3.8-text-3turn");
+        for (frames, continuous) in [(transcribe, false), (translate, true), (turns, false)] {
+            for (termination, close) in [(DownstreamClosed, 1000), (ProviderClosed, 1000)] {
+                assert_eq!(
+                    finish_live(frames, continuous, termination, Some(close)),
+                    (true, 101, TerminationReason::Success)
+                );
+            }
+            assert_eq!(
+                finish_live(frames, continuous, ProviderClosed, Some(1001)).0,
+                !continuous
+            );
+            // An earlier completed turn does not hide a failed close.
+            for close in [Some(1007), Some(1008), Some(1011), None] {
+                let (completed, status, reason) =
+                    finish_live(frames, continuous, ProviderClosed, close);
+                assert_eq!((completed, status), (false, 101), "{close:?}");
+                assert_eq!(
+                    reason,
+                    TerminationReason::ErrorCode(
+                        crate::terminal_observer::error_codes::UPSTREAM_STREAM_ERROR.to_owned()
+                    ),
+                    "{close:?}"
+                );
+            }
+            for termination in [DownstreamCancelled, ProxyRelayError] {
+                assert!(!finish_live(frames, continuous, termination, None).0);
+            }
+        }
+        // A translation session that produced nothing did no work.
+        assert!(!finish_live(SETUP.2, true, DownstreamClosed, Some(1000)).0);
+        // Conversational output without the end of its turn stays unfinished.
+        assert!(!finish_live(translate, false, DownstreamClosed, Some(1000)).0);
+    }
+
+    #[test]
+    fn a_failed_live_handshake_keeps_the_upgrade_status() {
+        let (observer, mut events) = timing_observer();
+        live_session(observer).finish_handshake(StatusCode::SERVICE_UNAVAILABLE);
+        while let Ok(event) = events.try_recv() {
+            if let cc_lb_lifecycle::LifecycleEvent::RequestTerminated {
+                client_status,
+                reason,
+                internal_errors,
+                ..
+            } = event
+            {
+                assert_eq!(client_status, 101);
+                assert_eq!(
+                    reason,
+                    TerminationReason::ErrorCode("upstream_5xx".to_owned())
+                );
+                assert!(
+                    internal_errors[0]
+                        .message
+                        .as_deref()
+                        .is_some_and(|message| message.contains("503"))
+                );
+                return;
+            }
+        }
+        panic!("no terminal event");
+    }
+
+    #[test]
+    fn first_meaningful_output_is_separate_from_the_first_frame() {
+        let measure = |frames: &[(u64, bool, &str)]| {
+            let mut metrics = RealtimeStreamMetrics::new();
+            let started = metrics.started;
+            let at = |ms| started + Duration::from_millis(ms);
+            for (ms, from_client, frame) in frames {
+                if *from_client {
+                    metrics.observe_client_frame_at(G, frame.as_bytes(), at(*ms));
+                } else {
+                    metrics.observe_frame_at(frame.as_bytes(), at(*ms));
+                    metrics.observe_turn_boundary_at(G, frame.as_bytes(), at(*ms));
+                }
+            }
+            (
+                metrics.latency_at(101, at(1_000)).stream_first_output_ms,
+                metrics.first_meaningful_output_ms(),
+            )
+        };
+        let setup = (20, false, SETUP.2);
+        let audio_in = (50, true, AUDIO);
+        let empty = (
+            60,
+            false,
+            r#"{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm","data":""}}]}}}"#,
+        );
+        let thought = (
+            70,
+            false,
+            r#"{"serverContent":{"modelTurn":{"parts":[{"text":"plan","thought":true}]}}}"#,
+        );
+        let heard = (
+            100,
+            false,
+            r#"{"serverContent":{"inputTranscription":{"text":"hi"}}}"#,
+        );
+        let interim = (
+            110,
+            false,
+            r#"{"serverContent":{"interimInputTranscription":{"text":"h"}}}"#,
+        );
+        let speech = (
+            200,
+            false,
+            r#"{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm","data":"AAAA"}}]}}}"#,
+        );
+        assert_eq!(measure(&[setup, audio_in]), (Some(0), None));
+        assert_eq!(
+            measure(&[setup, audio_in, empty, thought, heard, speech]),
+            (Some(0), Some(150))
+        );
+        // The user's own words are not output of a conversational model.
+        assert_eq!(measure(&[setup, audio_in, heard]), (Some(0), None));
+        assert_eq!(measure(&[setup, audio_in, interim]), (Some(0), Some(60)));
+        assert_eq!(measure(&[setup, speech]), (Some(0), Some(200)));
+    }
+
+    #[test]
+    fn live_search_counts_once_per_turn() {
+        let mut usage = RealtimeUsage::default();
+        let mut observe = |frame: &str| {
+            usage.observe(G, &Bytes::copy_from_slice(frame.as_bytes()));
+            usage.snapshot()
+        };
+        let tools = |entries: &[(&str, u64)]| {
+            Some(
+                entries
+                    .iter()
+                    .map(|(name, count)| ((*name).to_owned(), *count))
+                    .collect::<std::collections::BTreeMap<_, _>>(),
+            )
+        };
+        const MODEL: &str = r#"{"serverContent":{"modelTurn":{"parts":[{"text":"hi"}]}}}"#;
+        const USED: &str = r#"{"serverContent":{"turnComplete":true},"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":2}}"#;
+        const QUERIES: &str =
+            r#"{"serverContent":{"groundingMetadata":{"webSearchQueries":["a","b"]}}}"#;
+        const SOURCES: &str =
+            r#"{"serverContent":{"groundingMetadata":{"groundingChunks":[{"web":{"uri":"x"}}]}}}"#;
+
+        observe(MODEL);
+        assert_eq!(observe(QUERIES).server_side_tool_usage, None);
+        observe(QUERIES);
+        let first = observe(USED);
+        assert_eq!(
+            first.server_side_tool_usage,
+            tools(&[("web_search", 2), ("google_search_grounded_turns", 1)])
+        );
+        assert_eq!(
+            observe(QUERIES).server_side_tool_usage,
+            first.server_side_tool_usage,
+            "metadata repeated after the turn is not a new search"
+        );
+        // The same queries in a later turn are billed again.
+        observe(MODEL);
+        observe(USED);
+        assert_eq!(
+            observe(QUERIES).server_side_tool_usage,
+            tools(&[("web_search", 4), ("google_search_grounded_turns", 2)])
+        );
+        observe(MODEL);
+        observe(SOURCES);
+        let last = observe(USED);
+        let expected = tools(&[
+            ("web_search", 4),
+            ("google_search_grounded_turns", 3),
+            ("google_search_grounded_request", 1),
+        ]);
+        assert_eq!(last.server_side_tool_usage, expected);
+        assert_eq!(last.pricing_slices[0].server_side_tool_usage, expected);
+    }
+
+    #[test]
+    fn live_slices_stay_bounded_and_price_each_turn_in_its_band() {
+        use cc_lb_pricing::{
+            CatalogSnapshot, CatalogStatus, PricingContext, PricingStatus, ThresholdBand,
+            ThresholdRate, UsdPerMillion,
+        };
+        let _guard = DIRECT_PRICING_LOCK.blocking_lock();
+        const MODEL: &str = "ws-gemini-banded";
+        let mut catalog = CatalogSnapshot::empty_cost_disabled();
+        catalog.status = CatalogStatus::Ok;
+        catalog.models.insert(
+            MODEL.to_owned(),
+            cc_lb_pricing::Pricing {
+                model: MODEL.to_owned(),
+                input_per_million_usd: UsdPerMillion::from_whole_usd(1),
+                output_per_million_usd: UsdPerMillion::from_whole_usd(10),
+                input_image_per_million_usd: None,
+                output_image_per_million_usd: None,
+                image_price_micros_usd: None,
+                by_tier: Default::default(),
+                native: None,
+            },
+        );
+        let band = |input| ThresholdBand {
+            default: ThresholdRate {
+                input_per_million_usd: Some(UsdPerMillion::from_whole_usd(input)),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        catalog.above_tokens_rates.insert(
+            MODEL.to_owned(),
+            [(200_000, band(2)), (400_000, band(4))].into(),
+        );
+        cc_lb_pricing::global_catalog().install_snapshot(catalog);
+
+        let context = PricingContext::Gemini;
+        let price = |usage: &cc_lb_lifecycle::UsageSnapshot| {
+            let cost = cc_lb_pricing::compute_usage_snapshot_cost_for_endpoint(
+                MODEL, usage, true, context, false,
+            );
+            assert_eq!(cost.pricing_status, PricingStatus::Known);
+            cost.total_micros
+        };
+        let mut usage = RealtimeUsage {
+            tariff: Some((MODEL.to_owned(), context)),
+            ..Default::default()
+        };
+        // One turn below, at and above each threshold, many times over.
+        let turns = [
+            (199_999, 199_999),
+            (200_000, 200_000),
+            (200_001, 400_002),
+            (400_000, 800_000),
+            (400_001, 1_600_004),
+        ];
+        let mut expected = 0;
+        for round in 0..50 {
+            for (prompt, micros) in turns {
+                let frame = format!(
+                    r#"{{"usageMetadata":{{"promptTokenCount":{prompt},"candidatesTokenCount":1}}}}"#
+                );
+                usage.observe(G, &Bytes::from(frame.into_bytes()));
+                expected += micros + 10;
+                assert_eq!(
+                    price(&usage.snapshot()),
+                    expected,
+                    "round {round}, {prompt}"
+                );
+            }
+        }
+        let slices = usage.snapshot().pricing_slices;
+        let mut contexts: Vec<_> = slices
+            .iter()
+            .map(|slice| slice.pricing_context_tokens.unwrap())
+            .collect();
+        contexts.sort_unstable();
+        assert_eq!(contexts, [200_000, 400_000, 400_001]);
     }
 
     struct UnusedRealtimeDialect;
@@ -1933,6 +2929,17 @@ mod tests {
                 let fixture = DirectAccountingFixture::new().await;
                 let reservation = fixture.reserve(model);
                 let reservation_id = reservation.id().to_owned();
+                // Gemini reports tool results beside the prompt, at its price.
+                let tool = match kind {
+                    RealtimeWebSocketKind::Gemini if !zero => 500,
+                    _ => 0,
+                };
+                let expected = if model == known {
+                    expected + 2 * tool
+                } else {
+                    expected
+                };
+                let tool = tool as u64;
                 let frame = match kind {
                     RealtimeWebSocketKind::Openai => serde_json::json!({
                         "type": "response.done",
@@ -1946,7 +2953,8 @@ mod tests {
                         "usageMetadata": {
                             "promptTokenCount": if zero { 0 } else { 21_000 },
                             "responseTokenCount": if zero { 0 } else { 1 },
-                            "cachedContentTokenCount": if zero { 0 } else { 20_000 }
+                            "cachedContentTokenCount": if zero { 0 } else { 20_000 },
+                            "toolUsePromptTokenCount": tool
                         },
                         "serverContent": { "turnComplete": true }
                     }),
@@ -1965,7 +2973,14 @@ mod tests {
                 let session = super::RealtimeWebSocketSession {
                     locations: None,
                     handshakes: 0,
-                    upstream_kind: cc_lb_storage_api::upstream::UpstreamKind::OpenaiApiKey,
+                    upstream_kind: match kind {
+                        RealtimeWebSocketKind::Openai => {
+                            cc_lb_storage_api::upstream::UpstreamKind::OpenaiApiKey
+                        }
+                        RealtimeWebSocketKind::Gemini => {
+                            cc_lb_storage_api::upstream::UpstreamKind::GeminiApiKey
+                        }
+                    },
                     credential_revision: 1,
                     candidate: crate::responses_websocket::WebSocketCandidate {
                         upstream_id: uuid::Uuid::nil(),
@@ -1988,6 +3003,8 @@ mod tests {
                         kind: cc_lb_domain::PrincipalKind::InternalKey,
                     },
                     vertex_config: None,
+                    vertex_regional_endpoint: false,
+                    continuous_output: false,
                     upstream: match kind {
                         RealtimeWebSocketKind::Openai => {
                             cc_lb_domain::Upstream::OpenaiDirect { base_url: None }
@@ -2021,7 +3038,7 @@ mod tests {
                         &reservation_id,
                         model,
                         expected,
-                        if zero { 0 } else { 1_000 },
+                        if zero { 0 } else { 1_000 + tool },
                         if zero { 0 } else { 1 },
                     )
                     .await;
@@ -2040,7 +3057,6 @@ mod tests {
         for _ in 0..2 {
             usage.observe(RealtimeWebSocketKind::Openai, &Bytes::from_static(br#"{"type":"response.done","response":{"usage":{"input_tokens":10,"output_tokens":3,"input_token_details":{"cached_tokens":4}}}}"#));
         }
-        assert!(usage.complete);
         let counts = usage.counts.unwrap();
         assert!(counts.present);
         assert!(counts.billable_present);
@@ -2052,34 +3068,6 @@ mod tests {
             ),
             (12, 6, 8)
         );
-    }
-    #[test]
-    fn realtime_usage_completion_is_reset_for_new_turns() {
-        let mut openai = RealtimeUsage::default();
-        openai.observe(
-            RealtimeWebSocketKind::Openai,
-            &Bytes::from_static(
-                br#"{"type":"response.done","response":{"usage":{"input_tokens":1,"output_tokens":1}}}"#,
-            ),
-        );
-        assert!(openai.complete);
-        openai.observe(
-            RealtimeWebSocketKind::Openai,
-            &Bytes::from_static(br#"{"type":"response.created"}"#),
-        );
-        assert!(!openai.complete);
-
-        let mut gemini = RealtimeUsage::default();
-        gemini.observe(
-            RealtimeWebSocketKind::Gemini,
-            &Bytes::from_static(br#"{"serverContent":{"turnComplete":true}}"#),
-        );
-        assert!(gemini.complete);
-        gemini.observe(
-            RealtimeWebSocketKind::Gemini,
-            &Bytes::from_static(br#"{"serverContent":{"modelTurn":{"parts":[]}}}"#),
-        );
-        assert!(!gemini.complete);
     }
     #[test]
     fn relay_turn_boundaries_reset_completion_before_later_termination() {
@@ -2238,33 +3226,6 @@ mod tests {
                 counts.cache_read_input_tokens
             ),
             (100, 7, 900)
-        );
-    }
-
-    #[test]
-    fn live_usage_uses_latest_cumulative_snapshot() {
-        let mut usage = RealtimeUsage::default();
-        usage.observe(
-            RealtimeWebSocketKind::Gemini,
-            &Bytes::from_static(
-                br#"{"usageMetadata":{"promptTokenCount":10,"responseTokenCount":3}}"#,
-            ),
-        );
-        usage.observe(RealtimeWebSocketKind::Gemini, &Bytes::from_static(br#"{"usageMetadata":{"promptTokenCount":20,"responseTokenCount":7,"thoughtsTokenCount":2}}"#));
-        usage.observe(
-            RealtimeWebSocketKind::Gemini,
-            &Bytes::from_static(br#"{"serverContent":{"turnComplete":true}}"#),
-        );
-        assert!(usage.complete);
-        let counts = usage.counts.unwrap();
-        assert_eq!((counts.input_tokens, counts.output_tokens), (20, 9));
-        assert!(
-            RealtimeWebSocketKind::Gemini
-                .may_report_usage(br#"{"serverContent":{"turnComplete":true}}"#)
-        );
-        assert!(
-            !RealtimeWebSocketKind::Gemini
-                .may_report_usage(br#"{"serverContent":{"audio":"abc"}}"#)
         );
     }
 
@@ -2667,6 +3628,8 @@ mod tests {
                 kind: cc_lb_domain::PrincipalKind::InternalKey,
             },
             vertex_config: None,
+            vertex_regional_endpoint: false,
+            continuous_output: false,
             upstream: cc_lb_domain::Upstream::OpenaiDirect { base_url: None },
             path: "/v1/realtime".to_owned(),
             dialect: Arc::new(UnusedRealtimeDialect),
@@ -2770,8 +3733,8 @@ mod tests {
         assert!(setup < Some(300), "{setup:?}");
     }
 
-    #[test]
-    fn openai_response_done_completion_depends_on_response_status_and_preserves_usage() {
+    #[tokio::test]
+    async fn openai_response_done_completion_depends_on_response_status_and_preserves_usage() {
         use cc_lb_clock::{ClockHandle, SystemClock};
         use cc_lb_control::RequestEventBus;
         use cc_lb_control::event_bus::InMemoryBus;
@@ -2858,8 +3821,7 @@ mod tests {
                 }
             );
 
-            // Usage accounting: first confirm status without usage updates `complete`,
-            // then confirm usage tokens are still recorded when present.
+            // Usage tokens are still recorded when present.
             let bus = Arc::new(InMemoryBus::new());
             let mut events = bus.subscribe_lifecycle();
             let clock: ClockHandle = Arc::new(SystemClock);
@@ -2869,21 +3831,14 @@ mod tests {
                 &clock,
             );
             observer.mark_authn_reached();
-            let mut usage = RealtimeUsage::with_observer(super::RealtimeUsageObserver {
-                observer: Some(observer.clone()),
-            });
-            usage.observe(
-                RealtimeWebSocketKind::Openai,
-                &Bytes::from_static(
-                    br#"{"type":"response.done","response":{"status":"completed"}}"#,
-                ),
-            );
-            assert!(usage.complete);
+            let mut usage = RealtimeUsage {
+                publisher: Some(super::UsagePublisher::spawn(observer)),
+                ..Default::default()
+            };
             usage.observe(
                 RealtimeWebSocketKind::Openai,
                 &Bytes::from(frame_without_usage.into_bytes()),
             );
-            assert_eq!(usage.complete, expected_complete, "status={status_field:?}");
 
             let frame_with_usage = match status_field {
                 Some(status) => format!(
@@ -2897,7 +3852,7 @@ mod tests {
                 RealtimeWebSocketKind::Openai,
                 &Bytes::from(frame_with_usage.into_bytes()),
             );
-            assert_eq!(usage.complete, expected_complete, "status={status_field:?}");
+            let usage = usage.settle().await;
             let counts = usage
                 .counts
                 .as_ref()
@@ -2952,10 +3907,6 @@ mod tests {
             ),
             (RealtimeWebSocketKind::Gemini, b"short".as_slice()),
         ] {
-            assert!(
-                !super::has_provider_metadata_marker(kind, frame),
-                "frame must be skipped by marker check: {frame:?}"
-            );
             let mut metrics = RealtimeStreamMetrics::new();
             metrics.observe_provider_metadata(kind, frame);
             let latency = metrics.latency(StatusCode::SWITCHING_PROTOCOLS.as_u16());
@@ -2978,10 +3929,6 @@ mod tests {
         assert_eq!(latency.provider_connection_id, None);
 
         // Valid OpenAI session.created extracts both IDs and non-metadata frames do not clear them.
-        assert!(super::has_provider_metadata_marker(
-            RealtimeWebSocketKind::Openai,
-            br#"{"type":"session.created","session":{"id":"oa-s1","connection_id":"oa-c1"}}"#,
-        ));
         let mut openai = RealtimeStreamMetrics::new();
         openai.observe_provider_metadata(
             RealtimeWebSocketKind::Openai,
@@ -2996,14 +3943,6 @@ mod tests {
         assert_eq!(latency.provider_connection_id.as_deref(), Some("oa-c1"));
 
         // Valid Gemini setupComplete & sessionResumptionUpdate extract IDs cleanly.
-        assert!(super::has_provider_metadata_marker(
-            RealtimeWebSocketKind::Gemini,
-            br#"{"setupComplete":{"session_id":"gm-s1","connection_id":"gm-c1"}}"#,
-        ));
-        assert!(super::has_provider_metadata_marker(
-            RealtimeWebSocketKind::Gemini,
-            br#"{"sessionResumptionUpdate":{"newSessionId":"gm-s2"}}"#,
-        ));
         let mut gemini = RealtimeStreamMetrics::new();
         gemini.observe_provider_metadata(
             RealtimeWebSocketKind::Gemini,

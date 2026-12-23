@@ -55,6 +55,16 @@ pub struct UsagePricingSlice {
     /// Modality split of the counters, when the provider reports one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modalities: Option<ModalityUsage>,
+    /// Tool results fed back as input, not included in `input_tokens`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_use_prompt_tokens: Option<u64>,
+    /// Thinking tokens, a subset of `output_tokens` outside `modalities.output`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_tokens: Option<u64>,
+    /// Largest gross prompt of one call when the slice sums several calls of
+    /// the same price band. `None` means the slice is a single call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pricing_context_tokens: Option<u64>,
     pub cache_creation_input_tokens: u64,
     pub cache_creation_input_tokens_5m: u64,
     pub cache_creation_input_tokens_1h: u64,
@@ -246,6 +256,10 @@ pub struct StreamSuccess {
     pub provider_connection_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inter_token_avg_ms: Option<u64>,
+    /// Time from the first client content to the first model text, speech or
+    /// transcript. Unlike `first_body_chunk_ms`, control frames do not count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_meaningful_output_ms: Option<u64>,
 }
 
 /// Stream terminated on an error before completion (e.g. mid-stream
@@ -277,6 +291,9 @@ pub struct StreamError {
     pub provider_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_connection_id: Option<String>,
+    /// See [`StreamSuccess::first_meaningful_output_ms`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_meaningful_output_ms: Option<u64>,
 }
 
 #[cfg(test)]

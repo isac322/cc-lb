@@ -446,10 +446,7 @@ async fn qa_loc_live_move_replaces_the_reservation_with_the_regional_estimate() 
             while serving.next().await.is_some() {}
             proxy.assert_move_timings().await;
         } else {
-            let error: Value =
-                serde_json::from_str(next(&mut client).await.to_text().unwrap()).unwrap();
-            assert_eq!(error["status"], 429);
-            assert!(matches!(next(&mut client).await, UpstreamMessage::Close(_)));
+            assert_eq!(local_close(&mut client).await.0, 1011);
             let (attempts, regional) = proxy.finished_events().await;
             assert_eq!(attempts, [1], "the refused move never dialed");
             assert_eq!(regional, [false, true]);
@@ -880,10 +877,318 @@ async fn qa_loc_live_failed_second_handshake_reports_its_status() {
 
     provider.refuse("429 Too Many Requests").await;
 
-    let error: Value = serde_json::from_str(next(&mut client).await.to_text().unwrap()).unwrap();
-    assert_eq!(error["status"], 429);
-    assert!(matches!(next(&mut client).await, UpstreamMessage::Close(_)));
+    assert_eq!(local_close(&mut client).await.0, 1011);
     assert_eq!(proxy.finished_events().await.0, [1, 2]);
     provider.assert_no_pending_connection();
     assert_eq!(proxy.signed_locations(), ["global", "us"]);
+}
+
+#[tokio::test]
+async fn live_vertex_usage_uses_developer_names_and_keeps_every_other_byte() {
+    // The first two frames were measured on Vertex.
+    let cases: &[(&str, &str)] = &[
+        (
+            r#"{"usageMetadata":{"promptTokenCount":25,"candidatesTokenCount":25,"totalTokenCount":50,"promptTokensDetails":[{"modality":"AUDIO","tokenCount":25}],"candidatesTokensDetails":[{"modality":"AUDIO","tokenCount":25}]}}"#,
+            r#"{"usageMetadata":{"promptTokenCount":25,"responseTokenCount":25,"totalTokenCount":50,"promptTokensDetails":[{"modality":"AUDIO","tokenCount":25}],"responseTokensDetails":[{"modality":"AUDIO","tokenCount":25}]}}"#,
+        ),
+        (
+            r#"{"serverContent":{"turnComplete":true},"usageMetadata":{"promptTokenCount":123,"candidatesTokenCount":59,"totalTokenCount":221,"candidatesTokensDetails":[{"modality":"AUDIO","tokenCount":39},{"modality":"TEXT","tokenCount":20}],"thoughtsTokenCount":39}}"#,
+            r#"{"serverContent":{"turnComplete":true},"usageMetadata":{"promptTokenCount":123,"responseTokenCount":59,"totalTokenCount":221,"responseTokensDetails":[{"modality":"AUDIO","tokenCount":39},{"modality":"TEXT","tokenCount":20}],"thoughtsTokenCount":39}}"#,
+        ),
+        // Order, spacing, zero, nesting and quoted names survive.
+        (
+            "{ \"serverContent\" : {\"outputTranscription\":{\"text\":\"\\\"candidatesTokenCount\\\": 1 é\"}},\n \"usageMetadata\" : { \"candidatesTokensDetails\" : [ ] , \"nested\":{\"candidatesTokenCount\":3},\t\"candidatesTokenCount\" : 0 } , \"other\":{\"candidatesTokenCount\":9}}",
+            "{ \"serverContent\" : {\"outputTranscription\":{\"text\":\"\\\"candidatesTokenCount\\\": 1 é\"}},\n \"usageMetadata\" : { \"responseTokensDetails\" : [ ] , \"nested\":{\"candidatesTokenCount\":3},\t\"responseTokenCount\" : 0 } , \"other\":{\"candidatesTokenCount\":9}}",
+        ),
+        // A Developer name that is already there wins; no duplicate key appears.
+        (
+            r#"{"usageMetadata":{"candidatesTokenCount":2,"responseTokenCount":2,"candidatesTokensDetails":[]}}"#,
+            r#"{"usageMetadata":{"candidatesTokenCount":2,"responseTokenCount":2,"responseTokensDetails":[]}}"#,
+        ),
+    ];
+    let unchanged = [
+        r#"{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"AAAA"}}]}}}"#,
+        r#"{"serverContent":{"outputTranscription":{"text":"usageMetadata candidatesTokenCount"}}}"#,
+        r#"{"usageMetadata":{"promptTokenCount":3,"responseTokenCount":1}}"#,
+        r#"{"usageMetadata":{"candidatesTokenCount":"#,
+        r#"[{"usageMetadata":{"candidatesTokenCount":1}}]"#,
+        "candidatesTokenCount",
+    ];
+    let provider = LiveProvider::bind().await;
+    let proxy = LiveProxy::start(upstream(provider.base_url(), &[]), |_| {}).await;
+    let mut client = proxy.connect().await;
+    client.send(setup()).await.unwrap();
+    let (mut socket, _, _) = provider.accept().await;
+
+    let mut frames = Vec::new();
+    for (sent, expected) in cases
+        .iter()
+        .copied()
+        .chain(unchanged.map(|frame| (frame, frame)))
+    {
+        frames.push((
+            UpstreamMessage::Text(sent.into()),
+            UpstreamMessage::Text(expected.into()),
+        ));
+        frames.push((
+            UpstreamMessage::Binary(Bytes::from_static(sent.as_bytes())),
+            UpstreamMessage::Binary(Bytes::from_static(expected.as_bytes())),
+        ));
+    }
+    let invalid = UpstreamMessage::Binary(Bytes::from_static(b"\xffcandidatesTokenCount\0"));
+    frames.push((invalid.clone(), invalid));
+    for (sent, expected) in frames {
+        socket.send(sent).await.unwrap();
+        assert_eq!(next(&mut client).await, expected);
+    }
+}
+
+/// Everything the proxy sends before the closing handshake ends.
+async fn local_close(client: &mut ClientSocket) -> (u16, String) {
+    let close = next_close(client).await;
+    assert!(!close.1.is_empty() && close.1.len() <= 123, "{close:?}");
+    close
+}
+
+#[tokio::test]
+async fn live_local_failures_close_with_documented_codes_before_any_message() {
+    // Both SDKs read the first frame as the setup answer, so it must be the close.
+    for (status, code) in [
+        ("400 Bad Request", 1007),
+        ("403 Forbidden", 1008),
+        ("429 Too Many Requests", 1011),
+        ("503 Service Unavailable", 1011),
+    ] {
+        let provider = LiveProvider::bind().await;
+        let mut proxy = LiveProxy::start(upstream(provider.base_url(), &[]), |_| {}).await;
+        let mut client = proxy.connect().await;
+        client.send(setup()).await.unwrap();
+        provider.refuse(status).await;
+        assert_eq!(local_close(&mut client).await.0, code, "{status}");
+        proxy.finished_events().await;
+    }
+
+    let provider = LiveProvider::bind().await;
+    let proxy = LiveProxy::start(upstream(provider.base_url(), &[]), |_| {}).await;
+    let mut client = proxy.connect().await;
+    client
+        .send(UpstreamMessage::Text(r#"{"setup":{}}"#.into()))
+        .await
+        .unwrap();
+    let (code, reason) = local_close(&mut client).await;
+    assert_eq!(code, 1007);
+    assert!(reason.contains("model"), "{reason}");
+    provider.assert_no_pending_connection();
+}
+
+#[tokio::test]
+async fn live_lost_provider_and_forced_drain_close_with_1011() {
+    for forced_drain in [false, true] {
+        let provider = LiveProvider::bind().await;
+        let mut proxy = LiveProxy::start(upstream(provider.base_url(), &[]), |_| {}).await;
+        let mut client = proxy.connect().await;
+        client.send(setup()).await.unwrap();
+        let (mut socket, _, _) = provider.accept().await;
+        socket.send(setup_complete()).await.unwrap();
+        assert_eq!(next(&mut client).await, setup_complete());
+        // Unread client data must not turn the close into a connection reset.
+        for _ in 0..8 {
+            client
+                .send(UpstreamMessage::Binary(vec![0; 1024].into()))
+                .await
+                .unwrap();
+        }
+        if forced_drain {
+            proxy.drain.trigger();
+            proxy.drain.mark_force_closed();
+        } else {
+            drop(socket);
+        }
+        assert_eq!(local_close(&mut client).await.0, 1011);
+        proxy.finished_events().await;
+    }
+}
+
+#[tokio::test]
+async fn live_setup_wait_is_absolute_and_ends_one_request() {
+    let provider = LiveProvider::bind().await;
+    let mut proxy = LiveProxy::start(upstream(provider.base_url(), &[]), |_| {}).await;
+    let mut client = proxy.connect().await;
+    // Pings keep the socket busy without moving the deadline.
+    for _ in 0..2 {
+        sync(&mut client).await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(16)).await;
+        tokio::time::resume();
+    }
+    assert_eq!(local_close(&mut client).await.0, 1008);
+    proxy.finished_events().await;
+    while client.next().await.is_some_and(|frame| frame.is_ok()) {}
+    assert!(matches!(
+        proxy.events.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
+    provider.assert_no_pending_connection();
+}
+
+#[tokio::test]
+async fn live_connections_without_setup_are_bounded() {
+    let provider = LiveProvider::bind().await;
+    let mut state = websocket_test_state(
+        vec![upstream(provider.base_url(), &[])],
+        TerminalStrategy::FirstPick,
+        DrainController::new(),
+        Arc::new(LocationSigners::default()),
+        Arc::new(FixtureKeyStore),
+        vec!["*".to_owned()],
+    )
+    .await;
+    let bus = Arc::new(cc_lb_control::InMemoryBus::new());
+    let mut events = bus.subscribe_lifecycle();
+    let lifecycle = Arc::try_unwrap(state.lifecycle)
+        .unwrap_or_else(|_| panic!("private fixture lifecycle has one owner"));
+    state.lifecycle = Arc::new(lifecycle.with_event_bus(bus));
+    let pending = crate::app::realtime_websocket::PendingLiveSetups::new(1);
+    let router = crate::app::proxy_router::proxy_router_with_live_setups(state, 30, pending);
+    let (address, task) = spawn_proxy_router(router).await;
+    let request = || {
+        let mut request = websocket_request(address);
+        *request.uri_mut() = format!(
+            "ws://{address}/gemini/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+        )
+        .parse()
+        .unwrap();
+        request
+    };
+
+    let (mut waiting, _) = connect_async(request()).await.unwrap();
+    let error = connect_async(request())
+        .await
+        .expect_err("the second waiting connection is refused");
+    let tokio_tungstenite::tungstenite::Error::Http(response) = error else {
+        panic!("HTTP rejection expected");
+    };
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    let body: Value = serde_json::from_slice(response.body().as_ref().unwrap()).unwrap();
+    assert_eq!(body["error"]["type"], "too_many_pending_setups");
+    let refused = std::iter::from_fn(|| events.try_recv().ok())
+        .filter(|event| {
+            matches!(
+                event,
+                LifecycleEvent::RequestTerminated {
+                    client_status: 429,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(refused, 1);
+
+    // A setup message frees the place while its session stays open.
+    waiting.send(setup()).await.unwrap();
+    let _socket = provider.accept().await;
+    let (mut next_client, _) = connect_async(request()).await.unwrap();
+    // So does leaving without one.
+    next_client.close(None).await.unwrap();
+    while next_client.next().await.is_some_and(|frame| frame.is_ok()) {}
+    connect_async(request()).await.unwrap();
+    task.abort();
+}
+
+/// Floods `writer` while the peer never reads, until no more bytes fit
+/// anywhere. Every frame the peer sends meanwhile must still arrive.
+async fn stall<W, P>(
+    writer: tokio_tungstenite::WebSocketStream<W>,
+    peer: &mut tokio_tungstenite::WebSocketStream<P>,
+) -> (
+    futures_util::stream::SplitStream<tokio_tungstenite::WebSocketStream<W>>,
+    JoinHandle<()>,
+)
+where
+    W: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    P: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let (mut sink, mut stream) = writer.split();
+    let written = Arc::new(AtomicU64::new(0));
+    let progress = Arc::clone(&written);
+    let flood = tokio::spawn(async move {
+        let frame = Bytes::from(vec![0; 256 * 1024]);
+        while sink
+            .send(UpstreamMessage::Binary(frame.clone()))
+            .await
+            .is_ok()
+        {
+            progress.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let (mut rounds, mut last, mut unchanged) = (0_u64, 0, 0);
+    while last == 0 || unchanged < 500 {
+        let frame = UpstreamMessage::Text(rounds.to_string().into());
+        peer.send(frame.clone()).await.unwrap();
+        let received = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("a stalled write must not stop the other direction")
+            .unwrap()
+            .unwrap();
+        assert_eq!(received, frame);
+        rounds += 1;
+        let now = written.load(Ordering::SeqCst);
+        unchanged = if now == last { unchanged + 1 } else { 0 };
+        last = now;
+    }
+    (stream, flood)
+}
+
+#[tokio::test]
+async fn live_stalled_write_keeps_the_other_direction_and_ends_at_the_deadline() {
+    for stalled_provider in [true, false] {
+        let provider = LiveProvider::bind().await;
+        let mut proxy = LiveProxy::start(upstream(provider.base_url(), &[]), |_| {}).await;
+        let mut client = proxy.connect().await;
+        client.send(setup()).await.unwrap();
+        let (mut socket, _, _) = provider.accept().await;
+        socket.send(setup_complete()).await.unwrap();
+        assert_eq!(next(&mut client).await, setup_complete());
+
+        let expire = || async {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(180)).await;
+            tokio::time::resume();
+        };
+        if stalled_provider {
+            let (mut client, flood) = stall(client, &mut socket).await;
+            expire().await;
+            let close = tokio::time::timeout(Duration::from_secs(5), client.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let UpstreamMessage::Close(Some(close)) = close else {
+                panic!("close frame expected, got {close:?}");
+            };
+            assert_eq!(u16::from(close.code), 1011);
+            proxy.finished_events().await;
+            flood.abort();
+        } else {
+            let (_socket, flood) = stall(socket, &mut client).await;
+            expire().await;
+            proxy.finished_events().await;
+            flood.abort();
+        }
+    }
+}
+
+#[tokio::test]
+async fn live_forced_drain_interrupts_a_stalled_write() {
+    let provider = LiveProvider::bind().await;
+    let mut proxy = LiveProxy::start(upstream(provider.base_url(), &[]), |_| {}).await;
+    let mut client = proxy.connect().await;
+    client.send(setup()).await.unwrap();
+    let (mut socket, _, _) = provider.accept().await;
+    let (_client, flood) = stall(client, &mut socket).await;
+    proxy.drain.trigger();
+    proxy.drain.mark_force_closed();
+    proxy.finished_events().await;
+    assert!(!proxy.drain.await_drained(Duration::from_secs(5)).await);
+    flood.abort();
 }

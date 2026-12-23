@@ -1,10 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use cc_lb_clock::Clock;
 use serde_json::{Map, Value};
 use sha2::{Digest as _, Sha256};
 
 use crate::loader::LoaderError;
+use crate::modality::{self, ModalityRates};
 use crate::{
     CatalogSnapshot, CatalogStatus, NativePricingLifetime, NativePricingProvider,
     NativePricingRate, Pricing, ProviderNativePricing, ThresholdBand, ThresholdRate, TierRate,
@@ -13,94 +15,270 @@ use crate::{
 
 type RawTierCosts<'a> = BTreeMap<String, (&'a str, f64)>;
 
-#[derive(Default)]
+/// Charges of a Gemini row that the public catalog snapshot does not carry.
 pub(crate) struct GeminiModelRates {
     pub(crate) regional_endpoint_uplift_ppm: Option<u64>,
     pub(crate) search_micros: Option<u64>,
     pub(crate) search_per_query: bool,
+    pub(crate) modalities: ModalityRates,
 }
 
-#[derive(serde::Deserialize)]
-#[serde(untagged)]
-enum RawGeminiCatalogEntry {
-    Model(RawGeminiModelRates),
-    Other(serde::de::IgnoredAny),
+/// Catalog generation that applies from `effective_at_ms` on.
+#[derive(Clone)]
+pub(crate) struct PricingEpoch {
+    pub(crate) effective_at_ms: u64,
+    pub(crate) catalog: Arc<CatalogSnapshot>,
+    pub(crate) gemini_rates: Arc<HashMap<String, GeminiModelRates>>,
 }
 
-#[derive(serde::Deserialize, Default)]
-#[serde(default)]
-struct RawGeminiModelRates {
-    regional_endpoint_uplift_multiplier: Option<Value>,
-    regional_uplift: Option<Value>,
-    search_context_cost_per_query: Option<Value>,
-    web_search: Option<Value>,
-    web_search_billing_unit: Option<Value>,
-}
+/// Token rate fields; service tiers and context bands add a suffix.
+const RATE_FIELDS: [&str; 11] = [
+    "input_cost_per_token",
+    "input_cost_per_audio_token",
+    "input_cost_per_image_token",
+    "input_cost_per_video_token",
+    "cache_read_input_token_cost",
+    "cache_read_input_audio_token_cost",
+    "cache_read_input_image_token_cost",
+    "output_cost_per_token",
+    "output_cost_per_audio_token",
+    "output_cost_per_image_token",
+    "output_cost_per_video_token",
+];
+const REGIONAL_UPLIFT_FIELD: &str = "regional_endpoint_uplift_multiplier";
+const SEARCH_FIELDS: [&str; 3] = [
+    "search_context_cost_per_query",
+    "web_search",
+    "web_search_billing_unit",
+];
 
-pub(crate) fn parse_gemini_model_rates(
-    snapshot: &CatalogSnapshot,
-) -> HashMap<String, GeminiModelRates> {
-    let Ok(entries) =
-        serde_json::from_slice::<HashMap<String, RawGeminiCatalogEntry>>(&snapshot.raw_json)
-    else {
-        return HashMap::new();
-    };
-    entries
+/// Resolves the Gemini rows of `snapshot` once per installation: rates one
+/// provider's row leaves out, and `scheduled_pricing`, so a price change needs
+/// neither a timer nor a catalog fetch. The first epoch is the one in force at
+/// `now_ms`; later ones follow in time order.
+pub(crate) fn compile_pricing_epochs(
+    mut snapshot: CatalogSnapshot,
+    now_ms: u64,
+) -> Vec<PricingEpoch> {
+    let mut rows = serde_json::from_slice::<HashMap<String, Value>>(&snapshot.raw_json)
+        .unwrap_or_default()
         .into_iter()
-        .filter_map(|(model, entry)| {
-            let RawGeminiCatalogEntry::Model(fields) = entry else {
-                return None;
-            };
-            let pricing = snapshot.models.get(&model)?;
-            let is_gemini = pricing
-                .native
-                .as_ref()
-                .is_some_and(|native| native.provider == NativePricingProvider::Gemini)
-                || model
-                    .rsplit('/')
-                    .next()
-                    .is_some_and(|name| name.starts_with("gemini-"));
-            if !is_gemini {
-                return None;
-            }
-            let regional_endpoint_uplift_ppm = fields
-                .regional_endpoint_uplift_multiplier
-                .or(fields.regional_uplift)
-                .as_ref()
-                .and_then(Value::as_f64)
-                .filter(|rate| *rate >= 1.0)
-                .and_then(to_micros);
-            let search_micros = fields
-                .search_context_cost_per_query
-                .or(fields.web_search)
-                .as_ref()
-                .and_then(|cost| {
-                    cost.as_f64()
-                        .or_else(|| cost.get("search_context_size_medium")?.as_f64())
-                })
-                .and_then(to_micros);
-            let search_per_query = match fields
-                .web_search_billing_unit
-                .as_ref()
-                .and_then(Value::as_str)
-            {
-                Some("per_query") => true,
-                Some(_) => false,
-                // The catalog omits the unit on Gemini 2.x grounded-request rates.
-                None => !model.rsplit('/').next().is_some_and(|name| {
-                    name.starts_with("gemini-2.") || name.starts_with("gemini-1.")
-                }),
-            };
-            (regional_endpoint_uplift_ppm.is_some() || search_micros.is_some()).then_some((
-                model,
-                GeminiModelRates {
-                    regional_endpoint_uplift_ppm,
-                    search_micros,
-                    search_per_query,
-                },
-            ))
+        .filter_map(|(model, row)| match row {
+            Value::Object(row) if is_gemini_row(&model, &row) => Some((model, row)),
+            _ => None,
         })
-        .collect()
+        .collect::<GeminiRows>();
+
+    let mut changes = BTreeMap::<u64, Vec<(String, Map<String, Value>)>>::new();
+    for (model, row) in &rows {
+        let Some(schedule) = row.get("scheduled_pricing").and_then(Value::as_array) else {
+            continue;
+        };
+        for entry in schedule.iter().filter_map(Value::as_object) {
+            let effective_at_ms = entry
+                .get("effective_at")
+                .and_then(Value::as_str)
+                .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+                .and_then(|instant| u64::try_from(instant.timestamp_millis()).ok());
+            let Some(effective_at_ms) = effective_at_ms else {
+                tracing::warn!(%model, "ignoring scheduled price without a valid effective_at");
+                continue;
+            };
+            changes
+                .entry(effective_at_ms)
+                .or_default()
+                .push((model.clone(), entry.clone()));
+        }
+    }
+
+    let upcoming = changes.split_off(&now_ms.saturating_add(1));
+    let mut repriced = BTreeSet::new();
+    for change in changes.into_values() {
+        apply_scheduled_rates(&mut rows, change, &mut repriced);
+    }
+    let gemini_rates = install_gemini_rows(&mut snapshot, &rows, &repriced);
+    let mut epochs = vec![PricingEpoch {
+        effective_at_ms: 0,
+        catalog: Arc::new(snapshot),
+        gemini_rates: Arc::new(gemini_rates),
+    }];
+    for (effective_at_ms, change) in upcoming {
+        let mut catalog = (*epochs[epochs.len() - 1].catalog).clone();
+        repriced.clear();
+        apply_scheduled_rates(&mut rows, change, &mut repriced);
+        let gemini_rates = install_gemini_rows(&mut catalog, &rows, &repriced);
+        epochs.push(PricingEpoch {
+            effective_at_ms,
+            catalog: Arc::new(catalog),
+            gemini_rates: Arc::new(gemini_rates),
+        });
+    }
+    epochs
+}
+
+type GeminiRows = HashMap<String, Map<String, Value>>;
+
+fn is_gemini_row(model: &str, row: &Map<String, Value>) -> bool {
+    native_provider(row) == Some(NativePricingProvider::Gemini)
+        || model
+            .rsplit('/')
+            .next()
+            .is_some_and(|name| name.starts_with("gemini-"))
+}
+
+fn apply_scheduled_rates(
+    rows: &mut GeminiRows,
+    change: Vec<(String, Map<String, Value>)>,
+    repriced: &mut BTreeSet<String>,
+) {
+    for (model, fields) in change {
+        let Some(row) = rows.get_mut(&model) else {
+            continue;
+        };
+        let mut scheduled = row.clone();
+        scheduled.extend(fields);
+        match parse_row(&model, &scheduled) {
+            Ok(_) => {
+                *row = scheduled;
+                repriced.insert(model);
+            }
+            Err(error) => tracing::warn!(%model, %error, "ignoring invalid scheduled price"),
+        }
+    }
+}
+
+/// Writes every row whose rates differ from the catalog's own text into
+/// `catalog` and returns the charges the snapshot does not carry.
+fn install_gemini_rows(
+    catalog: &mut CatalogSnapshot,
+    rows: &GeminiRows,
+    repriced: &BTreeSet<String>,
+) -> HashMap<String, GeminiModelRates> {
+    let mut rates = HashMap::with_capacity(rows.len());
+    for (model, own) in rows {
+        let completed = complete_from_other_provider(model, own, rows);
+        if completed.is_some() || repriced.contains(model) {
+            match parse_row(model, completed.as_ref().unwrap_or(own)) {
+                Ok(Some(parsed)) => parsed.install(catalog, model.clone()),
+                Ok(None) => {}
+                Err(error) => {
+                    // The other row is unusable; keep this row's own rates.
+                    tracing::warn!(%model, %error, "ignoring invalid catalog rates");
+                    rates.insert(model.clone(), GeminiModelRates::parse(model, own));
+                    continue;
+                }
+            }
+        }
+        let row = completed.as_ref().unwrap_or(own);
+        rates.insert(model.clone(), GeminiModelRates::parse(model, row));
+    }
+    rates
+}
+
+/// Adds rates that `own` does not state from the same model's other rows. The
+/// Developer API and Vertex charge the same wherever both state a rate, but
+/// the catalog leaves different fields out. A stated rate is never replaced.
+/// The regional multiplier only ever applies to Vertex requests.
+fn complete_from_other_provider(
+    model: &str,
+    own: &Map<String, Value>,
+    rows: &GeminiRows,
+) -> Option<Map<String, Value>> {
+    let name = model
+        .strip_prefix("vertex_ai/")
+        .or_else(|| model.strip_prefix("gemini/"))
+        .unwrap_or(model);
+    if name.contains('/') {
+        return None;
+    }
+    let developer = |row: &Map<String, Value>| {
+        row.get("litellm_provider").and_then(Value::as_str) == Some("gemini")
+    };
+    let mut others = [
+        name.to_owned(),
+        format!("vertex_ai/{name}"),
+        format!("gemini/{name}"),
+    ]
+    .into_iter()
+    .filter(|key| key != model)
+    .filter_map(|key| rows.get(&key))
+    .collect::<Vec<_>>();
+    // Another row of the same provider comes first.
+    others.sort_by_key(|other| developer(other) != developer(own));
+
+    let mut completed: Option<Map<String, Value>> = None;
+    for other in others {
+        let known = completed.as_ref().unwrap_or(own);
+        let has_search = SEARCH_FIELDS[..2]
+            .iter()
+            .any(|field| known.contains_key(*field));
+        let missing = other
+            .iter()
+            .filter(|(field, value)| {
+                if known.contains_key(*field) {
+                    return false;
+                }
+                if SEARCH_FIELDS.contains(&field.as_str()) {
+                    return !has_search;
+                }
+                if field.as_str() == REGIONAL_UPLIFT_FIELD {
+                    return true;
+                }
+                value.is_number()
+                    && RATE_FIELDS.iter().any(|base| {
+                        field.strip_prefix(base).is_some_and(|suffix| {
+                            let stated = known.get(*base);
+                            // A stated rate holds for any context, and only an
+                            // equal rate makes the other row's tiers comparable.
+                            suffix.is_empty()
+                                || (suffix.starts_with('_')
+                                    && (stated.is_none()
+                                        || (stated == other.get(*base)
+                                            && !suffix.contains("above_"))))
+                        })
+                    })
+            })
+            .map(|(field, value)| (field.clone(), value.clone()))
+            .collect::<Vec<_>>();
+        if !missing.is_empty() {
+            completed.get_or_insert_with(|| own.clone()).extend(missing);
+        }
+    }
+    completed
+}
+
+impl GeminiModelRates {
+    fn parse(model: &str, row: &Map<String, Value>) -> Self {
+        let regional_endpoint_uplift_ppm = row
+            .get(REGIONAL_UPLIFT_FIELD)
+            .or_else(|| row.get("regional_uplift"))
+            .and_then(Value::as_f64)
+            .filter(|rate| *rate >= 1.0)
+            .and_then(to_micros);
+        let search_micros = row
+            .get("search_context_cost_per_query")
+            .or_else(|| row.get("web_search"))
+            .and_then(|cost| {
+                cost.as_f64()
+                    .or_else(|| cost.get("search_context_size_medium")?.as_f64())
+            })
+            .and_then(to_micros);
+        let search_per_query = match row.get("web_search_billing_unit").and_then(Value::as_str) {
+            Some("per_query") => true,
+            Some(_) => false,
+            // The catalog omits the unit on Gemini 2.x grounded-request rates.
+            None => !model
+                .rsplit('/')
+                .next()
+                .is_some_and(|name| name.starts_with("gemini-2.") || name.starts_with("gemini-1.")),
+        };
+        Self {
+            regional_endpoint_uplift_ppm,
+            search_micros,
+            search_per_query,
+            modalities: ModalityRates::parse(model, row),
+        }
+    }
 }
 
 fn to_micros(value: f64) -> Option<u64> {
@@ -122,13 +300,13 @@ pub(crate) fn parse_litellm_json(
 ) -> Result<CatalogSnapshot, LoaderError> {
     let root: HashMap<String, Value> =
         serde_json::from_slice(bytes).map_err(|error| LoaderError::Json(error.to_string()))?;
-    let mut models = HashMap::new();
-    let mut cache_creation_per_million_usd = HashMap::new();
-    let mut cache_read_per_million_usd = HashMap::new();
-    let mut cache_creation_per_million_usd_by_tier = HashMap::new();
-    let mut cache_read_per_million_usd_by_tier = HashMap::new();
-    let mut above_tokens_rates = HashMap::new();
-
+    let mut snapshot = CatalogSnapshot {
+        payload_hash: hex::encode(Sha256::digest(bytes)),
+        fetched_at_ms: unix_millis(clock),
+        raw_json: bytes.to_vec(),
+        status: CatalogStatus::Ok,
+        ..CatalogSnapshot::empty_cost_disabled()
+    };
     for (model, value) in root {
         if model == "sample_spec" {
             continue;
@@ -136,201 +314,249 @@ pub(crate) fn parse_litellm_json(
         let Some(object) = value.as_object() else {
             continue;
         };
-        let image_generation =
-            object.get("mode").and_then(Value::as_str) == Some("image_generation");
-        let native_provider = native_provider(object);
-        let preserve_legacy_cache_fields =
-            native_provider.is_none() || native_provider == Some(NativePricingProvider::Anthropic);
-        let Some((input_field, input_cost)) = preferred_cost(
-            object,
-            "input_cost_per_token",
-            "input_cost_per_image_token",
-            image_generation,
-        ) else {
-            crate::cost::record_missing_price_field(
-                &model,
-                if image_generation {
-                    "input_cost_per_image_token"
-                } else {
-                    "input_cost_per_token"
-                },
-            );
-            continue;
-        };
-        let Some((output_field, output_cost)) = preferred_cost(
-            object,
-            "output_cost_per_token",
-            "output_cost_per_image_token",
-            image_generation,
-        ) else {
-            crate::cost::record_missing_price_field(
-                &model,
-                if image_generation {
-                    "output_cost_per_image_token"
-                } else {
-                    "output_cost_per_token"
-                },
-            );
-            continue;
-        };
-
-        let input_per_million_usd = usd_per_token_to_per_million(&model, input_field, input_cost)?;
-        let output_per_million_usd =
-            usd_per_token_to_per_million(&model, output_field, output_cost)?;
-        let input_image_per_million_usd = if image_generation {
-            parse_optional_cost(&model, object, "input_cost_per_image_token")?
-        } else {
-            None
-        };
-        let output_image_per_million_usd = if image_generation {
-            parse_optional_cost(&model, object, "output_cost_per_image_token")?
-        } else {
-            None
-        };
-
-        if preserve_legacy_cache_fields {
-            if let Some(cache_creation_cost) = object
-                .get("cache_creation_input_token_cost")
-                .and_then(Value::as_f64)
-            {
-                cache_creation_per_million_usd.insert(
-                    model.clone(),
-                    usd_per_token_to_per_million(
-                        &model,
-                        "cache_creation_input_token_cost",
-                        cache_creation_cost,
-                    )?,
-                );
-            }
-
-            if let Some(cache_read_cost) = object
-                .get("cache_read_input_token_cost")
-                .and_then(Value::as_f64)
-            {
-                cache_read_per_million_usd.insert(
-                    model.clone(),
-                    usd_per_token_to_per_million(
-                        &model,
-                        "cache_read_input_token_cost",
-                        cache_read_cost,
-                    )?,
-                );
-            }
+        if let Some(row) = parse_row(&model, object)? {
+            row.install(&mut snapshot, model);
         }
-
-        let input_by_tier = discover_tier_costs(object, "input_cost_per_token");
-        let output_by_tier = discover_tier_costs(object, "output_cost_per_token");
-        let tier_names = input_by_tier
-            .keys()
-            .chain(output_by_tier.keys())
-            .cloned()
-            .collect::<BTreeSet<_>>();
-        let mut by_tier = BTreeMap::new();
-        for tier in tier_names {
-            let tier_input = convert_discovered_cost(
-                &model,
-                lookup_discovered_tier(&input_by_tier, &tier),
-                fallback_for_discovered_tier(&tier, input_per_million_usd),
-            )?;
-            let tier_output = convert_discovered_cost(
-                &model,
-                lookup_discovered_tier(&output_by_tier, &tier),
-                fallback_for_discovered_tier(&tier, output_per_million_usd),
-            )?;
-            by_tier.insert(
-                tier,
-                TierRate {
-                    input_per_million_usd: tier_input,
-                    output_per_million_usd: tier_output,
-                },
-            );
-        }
-
-        if preserve_legacy_cache_fields {
-            insert_cache_tier_costs(
-                &mut cache_creation_per_million_usd_by_tier,
-                &model,
-                discover_tier_costs(object, "cache_creation_input_token_cost"),
-            )?;
-            insert_cache_tier_costs(
-                &mut cache_read_per_million_usd_by_tier,
-                &model,
-                discover_tier_costs(object, "cache_read_input_token_cost"),
-            )?;
-        }
-
-        let mut model_above_tokens_rates = BTreeMap::<u64, ThresholdBand>::new();
-        insert_above_token_costs(
-            &mut model_above_tokens_rates,
-            &model,
-            object,
-            "input_cost_per_token",
-            |rate| &mut rate.input_per_million_usd,
-        )?;
-        insert_above_token_costs(
-            &mut model_above_tokens_rates,
-            &model,
-            object,
-            "output_cost_per_token",
-            |rate| &mut rate.output_per_million_usd,
-        )?;
-        if preserve_legacy_cache_fields {
-            insert_above_token_costs(
-                &mut model_above_tokens_rates,
-                &model,
-                object,
-                "cache_creation_input_token_cost",
-                |rate| &mut rate.cache_creation_per_million_usd,
-            )?;
-            insert_above_token_costs(
-                &mut model_above_tokens_rates,
-                &model,
-                object,
-                "cache_read_input_token_cost",
-                |rate| &mut rate.cache_read_per_million_usd,
-            )?;
-        }
-        if !model_above_tokens_rates.is_empty() {
-            above_tokens_rates.insert(model.clone(), model_above_tokens_rates);
-        }
-
-        let native = parse_native_pricing(&model, object, native_provider, input_per_million_usd)?;
-        models.insert(
-            model.clone(),
-            Pricing {
-                model,
-                input_per_million_usd,
-                output_per_million_usd,
-                input_image_per_million_usd,
-                output_image_per_million_usd,
-                image_price_micros_usd: None,
-                by_tier,
-                native,
-            },
-        );
     }
 
-    if models.is_empty() {
+    if snapshot.models.is_empty() {
         return Err(LoaderError::Validation(
             "litellm catalog contains no models with usable input/output token pricing".to_owned(),
         ));
     }
 
-    Ok(CatalogSnapshot {
-        payload_hash: hex::encode(Sha256::digest(bytes)),
-        fetched_at_ms: cc_lb_clock::unix_millis(clock.now())
-            .try_into()
-            .unwrap_or(u64::MAX),
-        models,
-        raw_json: bytes.to_vec(),
-        cache_creation_per_million_usd,
-        cache_read_per_million_usd,
-        cache_creation_per_million_usd_by_tier,
-        cache_read_per_million_usd_by_tier,
+    Ok(snapshot)
+}
+
+pub(crate) fn unix_millis(clock: &dyn Clock) -> u64 {
+    cc_lb_clock::unix_millis(clock.now())
+        .try_into()
+        .unwrap_or(u64::MAX)
+}
+
+struct ParsedRow {
+    pricing: Pricing,
+    cache_creation: Option<UsdPerMillion>,
+    cache_read: Option<UsdPerMillion>,
+    cache_creation_by_tier: BTreeMap<String, UsdPerMillion>,
+    cache_read_by_tier: BTreeMap<String, UsdPerMillion>,
+    above_tokens_rates: BTreeMap<u64, ThresholdBand>,
+}
+
+impl ParsedRow {
+    /// Stores the row, dropping every rate a previous row of `model` had.
+    fn install(self, snapshot: &mut CatalogSnapshot, model: String) {
+        fn set<V>(map: &mut HashMap<String, V>, model: &str, value: Option<V>) {
+            match value {
+                Some(value) => {
+                    map.insert(model.to_owned(), value);
+                }
+                None => {
+                    map.remove(model);
+                }
+            }
+        }
+        set(
+            &mut snapshot.cache_creation_per_million_usd,
+            &model,
+            self.cache_creation,
+        );
+        set(
+            &mut snapshot.cache_read_per_million_usd,
+            &model,
+            self.cache_read,
+        );
+        set(
+            &mut snapshot.cache_creation_per_million_usd_by_tier,
+            &model,
+            Some(self.cache_creation_by_tier).filter(|rates| !rates.is_empty()),
+        );
+        set(
+            &mut snapshot.cache_read_per_million_usd_by_tier,
+            &model,
+            Some(self.cache_read_by_tier).filter(|rates| !rates.is_empty()),
+        );
+        set(
+            &mut snapshot.above_tokens_rates,
+            &model,
+            Some(self.above_tokens_rates).filter(|bands| !bands.is_empty()),
+        );
+        snapshot.models.insert(model, self.pricing);
+    }
+}
+
+/// Parses one catalog row; `None` means it has no usable token rates.
+fn parse_row(model: &str, object: &Map<String, Value>) -> Result<Option<ParsedRow>, LoaderError> {
+    let image_generation = object.get("mode").and_then(Value::as_str) == Some("image_generation");
+    let native_provider = native_provider(object);
+    let preserve_legacy_cache_fields =
+        native_provider.is_none() || native_provider == Some(NativePricingProvider::Anthropic);
+
+    // Gemini rows may price only audio on a side, or have no output charge at
+    // all. The generic slot then holds the only rate of that side, and
+    // `ModalityRates` records which modality it belongs to.
+    let gemini = native_provider == Some(NativePricingProvider::Gemini);
+    let input_field = if gemini {
+        modality::generic_field(object, "input_cost_per_token", "input_cost_per_audio_token")
+    } else {
+        "input_cost_per_token"
+    };
+    let output_field = if gemini {
+        modality::generic_field(
+            object,
+            "output_cost_per_token",
+            "output_cost_per_audio_token",
+        )
+    } else {
+        "output_cost_per_token"
+    };
+    let Some((input_name, input_cost)) = preferred_cost(
+        object,
+        input_field,
+        "input_cost_per_image_token",
+        image_generation,
+    ) else {
+        crate::cost::record_missing_price_field(
+            model,
+            if image_generation {
+                "input_cost_per_image_token"
+            } else {
+                "input_cost_per_token"
+            },
+        );
+        return Ok(None);
+    };
+    let output = preferred_cost(
+        object,
+        output_field,
+        "output_cost_per_image_token",
+        image_generation,
+    )
+    .or_else(|| {
+        let input_only = gemini && !object.keys().any(|key| key.starts_with("output_cost_"));
+        input_only.then_some((output_field, 0.0))
+    });
+    let Some((output_name, output_cost)) = output else {
+        crate::cost::record_missing_price_field(
+            model,
+            if image_generation {
+                "output_cost_per_image_token"
+            } else {
+                "output_cost_per_token"
+            },
+        );
+        return Ok(None);
+    };
+
+    let input_per_million_usd = usd_per_token_to_per_million(model, input_name, input_cost)?;
+    let output_per_million_usd = usd_per_token_to_per_million(model, output_name, output_cost)?;
+    let input_image_per_million_usd = if image_generation {
+        parse_optional_cost(model, object, "input_cost_per_image_token")?
+    } else {
+        None
+    };
+    let output_image_per_million_usd = if image_generation {
+        parse_optional_cost(model, object, "output_cost_per_image_token")?
+    } else {
+        None
+    };
+
+    let (cache_creation, cache_read) = if preserve_legacy_cache_fields {
+        (
+            parse_optional_cost(model, object, "cache_creation_input_token_cost")?,
+            parse_optional_cost(model, object, "cache_read_input_token_cost")?,
+        )
+    } else {
+        (None, None)
+    };
+
+    let input_by_tier = discover_tier_costs(object, input_field);
+    let output_by_tier = discover_tier_costs(object, output_field);
+    let tier_names = input_by_tier
+        .keys()
+        .chain(output_by_tier.keys())
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    let mut by_tier = BTreeMap::new();
+    for tier in tier_names {
+        let tier_input = convert_discovered_cost(
+            model,
+            lookup_discovered_tier(&input_by_tier, &tier),
+            fallback_for_discovered_tier(&tier, input_per_million_usd),
+        )?;
+        let tier_output = convert_discovered_cost(
+            model,
+            lookup_discovered_tier(&output_by_tier, &tier),
+            fallback_for_discovered_tier(&tier, output_per_million_usd),
+        )?;
+        by_tier.insert(
+            tier,
+            TierRate {
+                input_per_million_usd: tier_input,
+                output_per_million_usd: tier_output,
+            },
+        );
+    }
+
+    let (cache_creation_by_tier, cache_read_by_tier) = if preserve_legacy_cache_fields {
+        (
+            parse_tier_costs(model, object, "cache_creation_input_token_cost")?,
+            parse_tier_costs(model, object, "cache_read_input_token_cost")?,
+        )
+    } else {
+        (BTreeMap::new(), BTreeMap::new())
+    };
+
+    let mut above_tokens_rates = BTreeMap::<u64, ThresholdBand>::new();
+    insert_above_token_costs(
+        &mut above_tokens_rates,
+        model,
+        object,
+        input_field,
+        |rate| &mut rate.input_per_million_usd,
+    )?;
+    insert_above_token_costs(
+        &mut above_tokens_rates,
+        model,
+        object,
+        output_field,
+        |rate| &mut rate.output_per_million_usd,
+    )?;
+    if preserve_legacy_cache_fields {
+        insert_above_token_costs(
+            &mut above_tokens_rates,
+            model,
+            object,
+            "cache_creation_input_token_cost",
+            |rate| &mut rate.cache_creation_per_million_usd,
+        )?;
+        insert_above_token_costs(
+            &mut above_tokens_rates,
+            model,
+            object,
+            "cache_read_input_token_cost",
+            |rate| &mut rate.cache_read_per_million_usd,
+        )?;
+    }
+
+    let native = parse_native_pricing(model, object, native_provider, input_per_million_usd)?;
+    Ok(Some(ParsedRow {
+        pricing: Pricing {
+            model: model.to_owned(),
+            input_per_million_usd,
+            output_per_million_usd,
+            input_image_per_million_usd,
+            output_image_per_million_usd,
+            image_price_micros_usd: None,
+            by_tier,
+            native,
+        },
+        cache_creation,
+        cache_read,
+        cache_creation_by_tier,
+        cache_read_by_tier,
         above_tokens_rates,
-        xai_model_metadata: HashMap::new(),
-        status: CatalogStatus::Ok,
-    })
+    }))
 }
 
 fn preferred_cost(
@@ -350,7 +576,7 @@ fn preferred_cost(
                 .map(|cost| (image_field, cost))
         })
 }
-fn parse_optional_cost(
+pub(crate) fn parse_optional_cost(
     model: &str,
     object: &Map<String, Value>,
     field: &'static str,
@@ -543,23 +769,18 @@ const fn fallback_for_discovered_tier(tier: &str, base: UsdPerMillion) -> UsdPer
     }
 }
 
-fn insert_cache_tier_costs(
-    target: &mut HashMap<String, BTreeMap<String, UsdPerMillion>>,
+pub(crate) fn parse_tier_costs(
     model: &str,
-    discovered: RawTierCosts<'_>,
-) -> Result<(), LoaderError> {
-    if discovered.is_empty() {
-        return Ok(());
-    }
-    let mut rates = BTreeMap::new();
-    for (tier, (field, cost)) in discovered {
-        rates.insert(tier, usd_per_token_to_per_million(model, field, cost)?);
-    }
-    target.insert(model.to_owned(), rates);
-    Ok(())
+    object: &Map<String, Value>,
+    base: &str,
+) -> Result<BTreeMap<String, UsdPerMillion>, LoaderError> {
+    discover_tier_costs(object, base)
+        .into_iter()
+        .map(|(tier, (field, cost))| Ok((tier, usd_per_token_to_per_million(model, field, cost)?)))
+        .collect()
 }
 
-fn insert_above_token_costs<F>(
+pub(crate) fn insert_above_token_costs<F>(
     target: &mut BTreeMap<u64, ThresholdBand>,
     model: &str,
     object: &Map<String, Value>,

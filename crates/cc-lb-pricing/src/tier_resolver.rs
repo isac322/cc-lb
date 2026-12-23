@@ -11,13 +11,16 @@ pub(crate) fn tier_alias(tier: &str) -> Option<&'static str> {
     }
 }
 
-fn lookup_by_tier<'a, V>(map: &'a BTreeMap<String, V>, tier: Option<&str>) -> Option<&'a V> {
+pub(crate) fn lookup_by_tier<'a, V>(
+    map: &'a BTreeMap<String, V>,
+    tier: Option<&str>,
+) -> Option<&'a V> {
     let name = tier?;
     map.get(name)
         .or_else(|| tier_alias(name).and_then(|alias| map.get(alias)))
 }
 
-fn lookup_by_tier_component<'a, V, T>(
+pub(crate) fn lookup_by_tier_component<'a, V, T>(
     map: &'a BTreeMap<String, V>,
     tier: Option<&str>,
     extract: impl Fn(&'a V) -> Option<T>,

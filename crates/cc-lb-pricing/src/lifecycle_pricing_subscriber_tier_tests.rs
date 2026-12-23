@@ -346,12 +346,16 @@ fn compute_usage_slices_cost_uses_single_coherent_snapshot_regardless_of_global_
         MODEL,
         &[default_slice.clone(), priority_slice.clone()],
         crate::PricingContext::Api,
+        None,
+        false,
     );
     let gen1_reversed = crate::compute_usage_slices_cost_in_snapshot(
         &gen1,
         MODEL,
         &[priority_slice.clone(), default_slice.clone()],
         crate::PricingContext::Api,
+        None,
+        false,
     );
     assert_eq!(gen1_forward.total_micros, 3_000_000);
     assert_eq!(gen1_reversed.total_micros, 3_000_000);

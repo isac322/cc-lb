@@ -1181,6 +1181,28 @@ describe('LatencyTimeline', () => {
     expect(screen.queryByText('SSE:')).toBeNull();
   });
 
+  it('does not call the first Gemini Live frame output', () => {
+    render(
+      <LatencyTimeline
+        provider="gemini"
+        event={ev({
+          source_kind: 'proxy',
+          event_kind: 'gemini_generate_content',
+          protocol: 'websocket',
+          status: 101,
+          duration_ms: 1000,
+          upstream_ttfb_ms: 90,
+          stream_first_output_ms: 5,
+          stream_last_chunk_ms: 900,
+          stream_total_ms: 900,
+          body_chunk_count: 6,
+        })}
+      />,
+    );
+    expect(screen.getAllByText('First frame').length).toBeGreaterThan(0);
+    expect(screen.queryByText('First output frame')).toBeNull();
+  });
+
   it('adapts headings for http_stream and hides marker lane for plain http', () => {
     render(
       <LatencyTimeline

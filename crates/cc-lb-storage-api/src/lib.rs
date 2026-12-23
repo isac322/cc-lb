@@ -82,7 +82,7 @@ pub use warmup_attempts::*;
 
 pub use cc_lb_domain::PrincipalKindLite;
 pub use cc_lb_request_log::{
-    FinalRequestEventUpdate, HarnessIdentity, RequestCacheBreakpoint, RequestCacheBreakpointSource,
-    RequestEvent, RequestEventKind, RequestEventPartial, RequestEventPhase, RequestEventUpdate,
-    RequestFunding, RequestProtocol,
+    AudioActivity, FinalRequestEventUpdate, HarnessIdentity, RequestCacheBreakpoint,
+    RequestCacheBreakpointSource, RequestEvent, RequestEventKind, RequestEventPartial,
+    RequestEventPhase, RequestEventUpdate, RequestFunding, RequestProtocol, selects_audio_activity,
 };

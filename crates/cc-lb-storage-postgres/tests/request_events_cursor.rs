@@ -51,6 +51,8 @@ async fn request_event_harness_migration_preserves_legacy_rows() -> Result<()> {
         .execute(&mut *connection)
         .await?;
         migrator.run_direct(Some(194), &mut *connection, false).await?;
+        // The current reader selects columns added after 0194.
+        migrator.run_direct(None, &mut *connection, false).await?;
         drop(connection);
 
         let storage = PostgresStorage::new(pool, Arc::new(cc_lb_clock::SystemClock));
@@ -61,6 +63,8 @@ async fn request_event_harness_migration_preserves_legacy_rows() -> Result<()> {
         assert_eq!(detail.harness_identity, None);
         assert_eq!(detail.thread_id.as_deref(), Some("legacy-thread"));
         assert_eq!(detail.request_kind.as_deref(), Some("legacy-kind"));
+        assert_eq!(detail.audio_activity, None);
+        assert_eq!(detail.input_audio_tokens, None);
         Ok(())
     }
     .await;

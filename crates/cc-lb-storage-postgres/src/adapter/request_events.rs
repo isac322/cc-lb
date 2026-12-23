@@ -11,8 +11,8 @@ use sqlx::{Postgres, QueryBuilder, Row};
 use std::time::Duration;
 
 use super::request_event_list_sql::{
-    self, parse_event_kind, parse_protocol, push_harness_filters, push_provider_event_filter,
-    status_class_range,
+    self, parse_audio_activity, parse_event_kind, parse_protocol, push_event_kind_filter,
+    push_harness_filters, push_provider_event_filter, status_class_range,
 };
 use crate::{
     adapter::{
@@ -213,15 +213,7 @@ impl RequestEventStore for PostgresStorage {
             if event_kinds.is_empty() {
                 return Ok(Vec::new());
             }
-            builder.push(
-                " AND CASE WHEN source_kind = 'renewal' THEN 'renewal' \
-                 ELSE COALESCE(event_kind, 'unclassified') END IN (",
-            );
-            let mut separated = builder.separated(", ");
-            for event_kind in event_kinds {
-                separated.push_bind(event_kind.as_str());
-            }
-            separated.push_unseparated(")");
+            push_event_kind_filter(&mut builder, event_kinds, "");
         }
         builder.push(" ORDER BY seq ASC LIMIT ");
         builder.push_bind(u64_to_i64(
@@ -585,15 +577,7 @@ fn request_event_histogram_query(
         if event_kinds.is_empty() {
             builder.push(" AND FALSE");
         } else {
-            builder.push(
-                " AND CASE WHEN r.source_kind = 'renewal' THEN 'renewal' \
-                 ELSE COALESCE(r.event_kind, 'unclassified') END IN (",
-            );
-            let mut separated = builder.separated(", ");
-            for event_kind in event_kinds {
-                separated.push_bind(event_kind.as_str());
-            }
-            separated.push_unseparated(")");
+            push_event_kind_filter(&mut builder, event_kinds, "r.");
         }
     }
 
@@ -673,9 +657,11 @@ async fn insert_request_event_in_tx(
          INSERT INTO request_events_v1 (tx_id, ts, request_id, source_kind, source_ref_id, event_kind, list_ts_ms, principal_id, key_id, principal_kind, upstream_id, upstream_name, model, list_status, input_tokens, output_tokens, cache_creation_input_tokens, cache_creation_input_tokens_5m, cache_creation_input_tokens_1h, cache_read_input_tokens, thread_id, observed_session_id, request_kind, claude_agent_id, claude_parent_agent_id, parent_session_id, client_app, session_id_source, thinking_budget_tokens, reasoning_effort, token_estimate_source, list_cost_usd_micros, list_cost_input_micros, list_cost_output_micros, list_cost_cache_creation_5m_micros, list_cost_cache_creation_1h_micros, list_cost_cache_read_micros, auth_ms, route_ms, limit_reserve_ms, json_parse_ms, cache_structure_ms, cache_token_key_ms, cache_count_lookup_ms, cache_tokenizer_queue_ms, cache_serialize_ms, cache_tokenize_ms, prepare_signer_ms, bulkhead_wait_ms, dns_ms, connect_ms, connection_reused, request_body_read_ms, request_body_first_chunk_ms, request_body_receive_ms, request_body_wait_ms, request_body_process_ms, request_body_chunk_count, request_body_bytes, duration_ms, proxy_setup_ms, shape_ms, sign_ms, upstream_ttfb_ms, upstream_body_ms, response_body_wait_ms, response_body_process_ms, response_body_downstream_poll_gap_ms, retry_overhead_ms, finalize_ms, body_chunk_count, body_bytes, stream_message_start_ms, stream_content_block_start_ms, stream_first_content_delta_ms, stream_last_content_delta_ms, stream_message_stop_ms, stream_last_chunk_ms, stream_total_ms, sse_event_count, content_delta_count, ping_count, inter_token_avg_ms, error_code, event_id, thinking_tokens, service_tier, upstream_error_type, upstream_error_message, upstream_http_version, upstream_request_id, upstream_content_encoding, upstream_content_length, upstream_body_bytes, upstream_body_end, upstream_body_error_cause, upstream_body_error_io_kind, upstream_body_error_h2_reason, upstream_stream_warning_type, upstream_stream_warning_message, list_event_key, tool_use_prompt_tokens, stream_first_output_ms, stream_inter_output_avg_ms, provider_session_id, provider_connection_id, created_at, cache_write_input_tokens, cache_write_input_tokens_30m, cache_write_input_tokens_12h, list_cost_cache_write_micros, list_cost_cache_write_30m_micros, list_cost_cache_write_12h_micros, thinking_level, upstream_error_code, funding, protocol, cost_source, server_side_tool_usage_json, \
              harness_detection, harness, harness_version, harness_source, harness_session_id, \
              harness_thread_id, harness_parent_thread_id, harness_api_session_id, \
-             harness_session_role, harness_kind, harness_kind_source) \
+             harness_session_role, harness_kind, harness_kind_source, \
+             audio_activity, input_audio_tokens, cache_read_audio_tokens, \
+             tool_use_prompt_audio_tokens, output_audio_tokens, first_meaningful_output_ms) \
          SELECT _xid.tx_id, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51, $52, $53, $54, $55, $56, $57, $58, $59, $60, $61, $62, $63, $64, $65, $66, $67, $68, $69, $70, $71, $72, $73, $74, $75, $76, $77, $78, $79, $80, $81, $82, $83, $84, $85, $86, $87, $88, $89, $90, $91, $92, $93, $94, $95, $96, $97, $98, $99, $100, $101, $102, $103, $104, $105, NOW(), $106, $107, $108, $109, $110, $111, $112, $113, $114, $115, $116, $117, \
-             $118, $119, $120, $121, $122, $123, $124, $125, $126, $127, $128 \
+             $118, $119, $120, $121, $122, $123, $124, $125, $126, $127, $128, $129, $130, $131, $132, $133, $134 \
          FROM _xid \
          ON CONFLICT(event_id) WHERE event_id IS NOT NULL DO NOTHING RETURNING seq",
     )
@@ -807,6 +793,12 @@ async fn insert_request_event_in_tx(
     .bind(identity.and_then(|value| value.session_role.as_deref()))
     .bind(identity.and_then(|value| value.kind.as_deref()))
     .bind(identity.and_then(|value| value.kind_source.as_deref()))
+    .bind(event.audio_activity.map(|value| value.as_str()))
+    .bind(event.input_audio_tokens.map(|value| u64_to_i64(value, "request event input_audio_tokens")).transpose()?)
+    .bind(event.cache_read_audio_tokens.map(|value| u64_to_i64(value, "request event cache_read_audio_tokens")).transpose()?)
+    .bind(event.tool_use_prompt_audio_tokens.map(|value| u64_to_i64(value, "request event tool_use_prompt_audio_tokens")).transpose()?)
+    .bind(event.output_audio_tokens.map(|value| u64_to_i64(value, "request event output_audio_tokens")).transpose()?)
+    .bind(event.first_meaningful_output_ms.map(|value| u64_to_i64(value, "request event first_meaningful_output_ms")).transpose()?)
     .fetch_optional(&mut **tx)
     .await
     .map_err(map_sqlx_error)

@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod audio_activity;
 mod cache;
 mod event_kind;
 mod funding;
@@ -12,6 +13,10 @@ mod request_event;
 mod request_event_update;
 mod storage_tail;
 
+pub use audio_activity::{
+    AudioActivity, AudioEvidence, ParseAudioActivityError, matches_event_kinds,
+    selects_audio_activity,
+};
 pub use cache::{
     RequestCacheBreakpoint, RequestCacheBreakpointSource, RequestCacheEvidence,
     RequestCacheLookbackPrefix, RequestNativeCacheObservation,

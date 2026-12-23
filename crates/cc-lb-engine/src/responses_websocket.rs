@@ -5987,6 +5987,7 @@ impl ResponsesWebSocketGateway {
                             inter_token_avg_ms: latency.inter_token_avg_ms,
                             provider_session_id: latency.provider_session_id.clone(),
                             provider_connection_id: latency.provider_connection_id.clone(),
+                            first_meaningful_output_ms: None,
                         })
                     } else {
                         Err(cc_lb_lifecycle::StreamError {

@@ -713,6 +713,10 @@ impl Lifecycle {
                 model: model.unwrap_or_default().to_owned(),
                 principal: principal.clone(),
                 vertex_config: record.vertex.clone(),
+                vertex_regional_endpoint: routing::is_vertex_regional_endpoint(record),
+                continuous_output: gemini_setup
+                    .as_ref()
+                    .is_some_and(|setup| gemini_translates_continuously(setup, model)),
                 upstream: routed.route.upstream.clone(),
                 path: path.to_owned(),
                 dialect: routed.route.dialect.clone(),
@@ -748,7 +752,13 @@ impl Lifecycle {
                 None,
             );
             observer.terminate_failure(InternalFailure {
-                status: StatusCode::from_u16(error.status).unwrap_or(StatusCode::BAD_GATEWAY),
+                // A Live client is upgraded before its setup names the model.
+                status: match kind {
+                    RealtimeWebSocketKind::Gemini => StatusCode::SWITCHING_PROTOCOLS,
+                    RealtimeWebSocketKind::Openai => {
+                        StatusCode::from_u16(error.status).unwrap_or(StatusCode::BAD_GATEWAY)
+                    }
+                },
                 error_code: error.code,
                 error: InternalError {
                     stage: InternalErrorStage::Router,
@@ -759,6 +769,19 @@ impl Lifecycle {
         }
         result
     }
+}
+
+/// Live translation streams until the connection closes and has no turns.
+fn gemini_translates_continuously(setup: &Value, model: Option<&str>) -> bool {
+    let configured = ["generationConfig", "generation_config"]
+        .iter()
+        .filter_map(|name| setup.get(name))
+        .any(|config| {
+            ["translationConfig", "translation_config"]
+                .iter()
+                .any(|name| config.get(name).is_some_and(Value::is_object))
+        });
+    configured || model.is_some_and(|model| model.contains("live-translate"))
 }
 
 impl Lifecycle {
@@ -893,6 +916,7 @@ impl Lifecycle {
         session.headers = headers;
         session.url = vertex_live_url(record)?;
         session.vertex_config = record.vertex.clone();
+        session.vertex_regional_endpoint = routing::is_vertex_regional_endpoint(record);
         session.upstream = upstream;
         session.resign = Some(crate::realtime_websocket::RealtimeResignContext {
             signer,
@@ -994,6 +1018,33 @@ mod tests {
             "thinkingBudget": -1
         }});
         assert_eq!(gemini_live_thinking_metadata(&setup), (None, None));
+    }
+
+    #[test]
+    fn only_translation_sessions_stream_without_turns() {
+        let plain = serde_json::json!({"generationConfig": {"responseModalities": ["AUDIO"]}});
+        for (setup, model, expected) in [
+            (&plain, "gemini-4-live-translate", true),
+            (&plain, "gemini-3.5-live-translate-preview", true),
+            (&plain, "gemini-3.5-transcribe-live", false),
+            (&plain, "gemini-3.8-live", false),
+            (
+                &serde_json::json!({"generationConfig": {"translationConfig": {"targetLanguageCode": "ko"}}}),
+                "tuned-model",
+                true,
+            ),
+            (
+                &serde_json::json!({"generation_config": {"translation_config": {}}}),
+                "tuned-model",
+                true,
+            ),
+        ] {
+            assert_eq!(
+                gemini_translates_continuously(setup, Some(model)),
+                expected,
+                "{model}"
+            );
+        }
     }
 
     #[test]

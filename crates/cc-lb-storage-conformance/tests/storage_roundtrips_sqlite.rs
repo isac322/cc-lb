@@ -342,6 +342,14 @@ fn request_event_list_model_filter_matches_case_insensitive_prefix_sqlite() {
 }
 
 #[test]
+fn request_event_audio_round_trip_and_filter_sqlite() {
+    run_sqlite_scenario(
+        "request_event_audio_round_trip_and_filter",
+        request_event_list::request_event_audio_round_trip_and_filter,
+    );
+}
+
+#[test]
 fn request_event_kind_sets_filter_before_pagination_sqlite() {
     run_sqlite_scenario(
         "request_event_kind_sets_filter_before_pagination",

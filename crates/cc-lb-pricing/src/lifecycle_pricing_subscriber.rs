@@ -96,6 +96,8 @@ struct Partial {
     output_tokens: u64,
     input_image_tokens: Option<u64>,
     output_image_tokens: Option<u64>,
+    modalities: Option<cc_lb_lifecycle::ModalityUsage>,
+    thinking_tokens: u64,
     cache_creation_input_tokens: u64,
     cache_creation_5m: u64,
     cache_creation_1h: u64,
@@ -345,6 +347,8 @@ fn merge(partial: &mut Partial, event: LifecycleEvent) {
             partial.output_tokens = usage.output_tokens;
             partial.input_image_tokens = usage.input_image_tokens;
             partial.output_image_tokens = usage.output_image_tokens;
+            partial.modalities = usage.modalities;
+            partial.thinking_tokens = usage.thinking_tokens;
             partial.cache_creation_input_tokens = usage.cache_creation_input_tokens;
             partial.cache_creation_5m = usage.cache_creation_input_tokens_5m;
             partial.cache_creation_1h = usage.cache_creation_input_tokens_1h;
@@ -377,6 +381,8 @@ fn merge(partial: &mut Partial, event: LifecycleEvent) {
                     partial.output_tokens = success.usage.output_tokens;
                     partial.input_image_tokens = success.usage.input_image_tokens;
                     partial.output_image_tokens = success.usage.output_image_tokens;
+                    partial.modalities = success.usage.modalities;
+                    partial.thinking_tokens = success.usage.thinking_tokens;
                     partial.cache_creation_input_tokens = success.usage.cache_creation_input_tokens;
                     partial.cache_creation_5m = success.usage.cache_creation_input_tokens_5m;
                     partial.cache_creation_1h = success.usage.cache_creation_input_tokens_1h;
@@ -439,6 +445,8 @@ fn compute_cost(partial: &Partial) -> Option<CostBreakdown> {
         output_tokens: partial.output_tokens,
         input_image_tokens: partial.input_image_tokens,
         output_image_tokens: partial.output_image_tokens,
+        modalities: partial.modalities,
+        thinking_tokens: partial.thinking_tokens,
         cache_creation_input_tokens: partial.cache_creation_input_tokens,
         cache_creation_input_tokens_5m: partial.cache_creation_5m,
         cache_creation_input_tokens_1h: partial.cache_creation_1h,
@@ -1254,6 +1262,65 @@ mod tests {
         );
 
         crate::global_catalog().install_snapshot((*prev).clone());
+    }
+
+    #[test]
+    fn observed_and_completed_usage_keep_the_audio_split() {
+        let _guard = GLOBAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let catalog = crate::global_catalog();
+        let prior = catalog.base_snapshot();
+        catalog.install_snapshot(
+            parse_litellm_json(
+                br#"{"vertex_ai/gemini-live-test":{"litellm_provider":"vertex_ai","mode":"realtime",
+                    "input_cost_per_token":0.000001,"input_cost_per_audio_token":0.000003,
+                    "output_cost_per_token":0.000004,"output_cost_per_audio_token":0.000012}}"#,
+                &TestClock::new_at_secs(1_700_000_000),
+            )
+            .expect("catalog fixture"),
+        );
+        let audio = |tokens| cc_lb_lifecycle::ModalityCounts {
+            audio: Some(tokens),
+            ..cc_lb_lifecycle::ModalityCounts::default()
+        };
+        let usage = UsageSnapshot {
+            input_tokens: 1_000,
+            output_tokens: 1_500,
+            thinking_tokens: 500,
+            modalities: Some(cc_lb_lifecycle::ModalityUsage {
+                input: audio(1_000),
+                output: audio(1_000),
+                ..cc_lb_lifecycle::ModalityUsage::default()
+            }),
+            ..UsageSnapshot::default()
+        };
+        let costs = [
+            LifecycleEvent::UsageObserved {
+                event_id: eid("gemini-audio"),
+                source: UsageSource::NonStreamBody,
+                usage: usage.clone(),
+            },
+            LifecycleEvent::StreamCompleted {
+                event_id: eid("gemini-audio"),
+                result: Ok(StreamSuccess {
+                    usage_present: true,
+                    usage,
+                    ..StreamSuccess::default()
+                }),
+            },
+        ]
+        .map(|event| {
+            let mut partial = Partial {
+                model: Some("gemini-live-test".to_owned()),
+                upstream_kind: Some("vertex_credential".to_owned()),
+                ..Partial::default()
+            };
+            merge(&mut partial, event);
+            compute_cost(&partial).and_then(|cost| cost.total_micros)
+        });
+        catalog.install_snapshot((*prior).clone());
+        assert_eq!(costs, [Some(3_000 + 12_000 + 2_000); 2]);
     }
 
     #[test]

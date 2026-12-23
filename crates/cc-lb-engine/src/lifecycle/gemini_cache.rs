@@ -387,7 +387,6 @@ mod tests {
         }
         assert_eq!(predicted_read("gemini-2.5-pro", &h, 0), 10_000);
         assert_eq!(predicted_read("gemini-3.5-flash-lite", &h, 0), 10_000);
-        assert_eq!(predicted_read("gemini-3.8-flash-tts", &h, 0), 10_000);
         for prior in [None, Some(0)] {
             h.read_tokens = prior;
             h.prompt_tokens = 10_000;

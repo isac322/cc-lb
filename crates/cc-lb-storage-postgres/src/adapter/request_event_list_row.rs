@@ -4,7 +4,9 @@ use cc_lb_storage_api::{RequestEventListItem, StorageError, StorageResult};
 
 use crate::adapter::i64_to_u64;
 
-use super::request_event_list_sql::{ListRow, parse_event_kind, parse_protocol};
+use super::request_event_list_sql::{
+    ListRow, parse_audio_activity, parse_event_kind, parse_protocol,
+};
 
 pub(super) fn list_row_to_item(row: ListRow) -> StorageResult<RequestEventListItem> {
     Ok(RequestEventListItem {
@@ -177,6 +179,31 @@ pub(super) fn list_row_to_item(row: ListRow) -> StorageResult<RequestEventListIt
         cache_read_input_tokens: row
             .cache_read_input_tokens
             .map(|value| i64_to_u64(value, "request event list cache_read_input_tokens"))
+            .transpose()?,
+        audio_activity: row
+            .audio_activity
+            .as_deref()
+            .map(parse_audio_activity)
+            .transpose()?,
+        input_audio_tokens: row
+            .input_audio_tokens
+            .map(|value| i64_to_u64(value, "request event list input_audio_tokens"))
+            .transpose()?,
+        cache_read_audio_tokens: row
+            .cache_read_audio_tokens
+            .map(|value| i64_to_u64(value, "request event list cache_read_audio_tokens"))
+            .transpose()?,
+        tool_use_prompt_audio_tokens: row
+            .tool_use_prompt_audio_tokens
+            .map(|value| i64_to_u64(value, "request event list tool_use_prompt_audio_tokens"))
+            .transpose()?,
+        output_audio_tokens: row
+            .output_audio_tokens
+            .map(|value| i64_to_u64(value, "request event list output_audio_tokens"))
+            .transpose()?,
+        first_meaningful_output_ms: row
+            .first_meaningful_output_ms
+            .map(|value| i64_to_u64(value, "request event list first_meaningful_output_ms"))
             .transpose()?,
         tool_use_prompt_tokens: row
             .tool_use_prompt_tokens

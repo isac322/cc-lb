@@ -602,6 +602,19 @@ export const RequestEventKindSchema = z.enum([
 ]);
 export type RequestEventKind = z.infer<typeof RequestEventKindSchema>;
 
+/**
+ * What a Gemini request used audio for, beside its endpoint `event_kind`.
+ * Mirrors `cc_lb_request_log::AudioActivity`; absent when no audio was seen.
+ */
+export const AudioActivitySchema = z.enum([
+  'live',
+  'transcription',
+  'translation',
+  'speech_synthesis',
+  'understanding',
+]);
+export type AudioActivity = z.infer<typeof AudioActivitySchema>;
+
 export const RequestProtocolSchema = z.enum([
   'http',
   'http_sse',
@@ -639,6 +652,7 @@ export const RequestEventPartialSchema = z.looseObject({
   stream: z.boolean().nullable().optional(),
   source_kind: z.string().nullable().optional(),
   event_kind: RequestEventKindSchema.nullable().optional(),
+  audio_activity: AudioActivitySchema.nullable().optional(),
   protocol: RequestProtocolSchema.nullable().optional(),
   principal_id: z.string().nullable().optional(),
   principal_kind: z.string().nullable().optional(),
@@ -667,6 +681,10 @@ export const RequestEventPartialSchema = z.looseObject({
   cache_write_input_tokens: z.number().nullable().optional(),
   cache_write_input_tokens_30m: z.number().nullable().optional(),
   cache_write_input_tokens_12h: z.number().nullable().optional(),
+  input_audio_tokens: z.number().nullable().optional(),
+  cache_read_audio_tokens: z.number().nullable().optional(),
+  tool_use_prompt_audio_tokens: z.number().nullable().optional(),
+  output_audio_tokens: z.number().nullable().optional(),
   thinking_tokens: z.number().nullable().optional(),
   thinking_budget_tokens: z.number().nullable().optional(),
   thinking_level: z.string().nullable().optional(),
@@ -790,6 +808,7 @@ export interface RequestEvent {
   provider?: string | null;
   source_kind?: string;
   event_kind?: RequestEventKind | null;
+  audio_activity?: AudioActivity | null;
   protocol?: RequestProtocol | null;
   status: number;
   upstream_error_type?: string;
@@ -808,6 +827,11 @@ export interface RequestEvent {
   cache_write_input_tokens?: number | null;
   cache_write_input_tokens_30m?: number | null;
   cache_write_input_tokens_12h?: number | null;
+  /** Audio subsets of the counters above. Absent means unreported, not zero. */
+  input_audio_tokens?: number | null;
+  cache_read_audio_tokens?: number | null;
+  tool_use_prompt_audio_tokens?: number | null;
+  output_audio_tokens?: number | null;
   tool_use_prompt_tokens?: number | null;
   cache_read_input_tokens?: number;
   native_cache?: RequestNativeCacheObservation | null;
@@ -864,6 +888,8 @@ export interface RequestEvent {
   stream_last_content_delta_ms?: number;
   stream_message_stop_ms?: number;
   stream_first_output_ms?: number | null;
+  /** First client content to first model text, speech or transcript (Live). */
+  first_meaningful_output_ms?: number | null;
   stream_last_chunk_ms?: number;
   stream_total_ms?: number;
   sse_event_count?: number;

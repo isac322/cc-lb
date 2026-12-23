@@ -290,6 +290,12 @@ const CORE_METRIC_DEFINITIONS: &[MetricDefinition] = &[
         labels: &["principal", "upstream", "model", "direction"],
     },
     MetricDefinition {
+        name: "cc_lb_audio_tokens_total",
+        kind: MetricKind::Counter,
+        description: "Audio tokens observed from upstream responses, a subset of the token totals, by principal, upstream, model, and direction (input/cache_read/tool_input/output).",
+        labels: &["principal", "upstream", "model", "direction"],
+    },
+    MetricDefinition {
         name: "cc_lb_virtual_cost_usd_total",
         kind: MetricKind::Counter,
         description: "Virtual cost in micro-USD attributed to proxied responses by principal, upstream, and model.",
@@ -644,6 +650,11 @@ pub fn register_metrics() {
         "cc_lb_tokens_total",
         Unit::Count,
         "Tokens observed from upstream responses by principal, upstream, model, and direction (input/output)."
+    );
+    metrics::describe_counter!(
+        "cc_lb_audio_tokens_total",
+        Unit::Count,
+        "Audio tokens observed from upstream responses, a subset of the token totals, by principal, upstream, model, and direction (input/cache_read/tool_input/output)."
     );
     metrics::describe_counter!(
         "cc_lb_virtual_cost_usd_total",

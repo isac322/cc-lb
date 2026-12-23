@@ -2,7 +2,7 @@ use std::{collections::BTreeMap, future::Future, sync::Arc};
 
 use anyhow::Result;
 use cc_lb_storage_api::{
-    HarnessIdentity, RequestEvent, RequestEventHistogramQuery, RequestEventKind,
+    AudioActivity, HarnessIdentity, RequestEvent, RequestEventHistogramQuery, RequestEventKind,
     RequestEventListItem, RequestEventListQuery, RequestEventStore, RequestEventStreamFilters,
     StatusClass,
 };
@@ -558,6 +558,137 @@ pub async fn request_event_list_model_filter_matches_case_insensitive_prefix<
             );
         }
 
+        Ok(())
+    })
+    .await
+}
+
+/// Audio counters keep "not reported" apart from a reported zero, and the
+/// `audio` filter finds Gemini audio rows in every read path.
+pub async fn request_event_audio_round_trip_and_filter<B: ConformanceBackend>(
+    backend: Arc<B>,
+) -> Result<()> {
+    with_fixture(Arc::clone(&backend), |storage| async move {
+        let gemini = RequestEvent {
+            event_kind: Some(RequestEventKind::GeminiGenerateContent),
+            ..cursor_event(0)
+        };
+        let events = [
+            RequestEvent {
+                audio_activity: Some(AudioActivity::Live),
+                input_tokens: Some(110),
+                input_audio_tokens: Some(107),
+                cache_read_audio_tokens: Some(0),
+                output_audio_tokens: Some(209),
+                first_meaningful_output_ms: Some(0),
+                ..gemini.clone()
+            },
+            RequestEvent {
+                input_audio_tokens: Some(0),
+                tool_use_prompt_audio_tokens: Some(0),
+                ..gemini.clone()
+            },
+            RequestEvent {
+                event_kind: Some(RequestEventKind::Audio),
+                ..gemini.clone()
+            },
+            RequestEvent {
+                event_kind: Some(RequestEventKind::ChatCompletions),
+                audio_activity: Some(AudioActivity::Understanding),
+                upstream_id: None,
+                tool_use_prompt_audio_tokens: Some(5),
+                ..gemini.clone()
+            },
+            RequestEvent {
+                source_kind: Some("renewal".to_owned()),
+                audio_activity: Some(AudioActivity::Live),
+                ..gemini.clone()
+            },
+        ];
+        let mut rows = Vec::new();
+        for (index, event) in events.into_iter().enumerate() {
+            let event = RequestEvent {
+                event_id: Some(format!("audio-event-{index}")),
+                ts: 2_000_000 - index as u64,
+                ts_ms: Some((2_000_000 - index as u64) * 1_000),
+                ..event
+            };
+            let cursor = storage.append_request_event(&event).await?;
+            let id = event.event_id.clone().expect("audio event ID");
+            let stored = storage
+                .get_request_event(&id)
+                .await?
+                .expect("stored audio event");
+            assert_eq!(list_projection(&stored), list_projection(&event), "{id}");
+            rows.push((cursor, id));
+        }
+        let hi = rows.last().expect("audio high fence").0;
+        backend
+            .wait_for_events_visible_for_rollup(storage.as_ref())
+            .await?;
+
+        use RequestEventKind::{Audio, ChatCompletions, GeminiGenerateContent, Messages};
+        let unrouted_gemini = RequestEventStreamFilters {
+            provider_upstream_ids: Some(Vec::new()),
+            provider_unrouted_event_kinds: Some(vec![GeminiGenerateContent, ChatCompletions]),
+            ..Default::default()
+        };
+        for (name, kinds, scope, expected) in [
+            ("audio", vec![Audio], None, vec![0, 2, 3]),
+            ("audio in a set", vec![Messages, Audio], None, vec![0, 2, 3]),
+            ("other kinds stay exact", vec![Messages], None, vec![]),
+            (
+                "every carrier kind",
+                vec![Audio, GeminiGenerateContent, ChatCompletions],
+                None,
+                vec![0, 1, 2, 3],
+            ),
+            (
+                "unrouted Gemini audio",
+                vec![Audio],
+                Some(unrouted_gemini),
+                vec![3],
+            ),
+        ] {
+            let filters = RequestEventStreamFilters {
+                event_kinds: Some(kinds),
+                ..scope.unwrap_or_default()
+            };
+            let listed = storage
+                .list_request_events(&list_query(filters.clone(), None, 500, None, None))
+                .await?;
+            assert_list_matches_details(storage.as_ref(), &listed).await?;
+            let listed = listed
+                .iter()
+                .map(|row| row.event_id.as_deref().expect("listed audio event ID"))
+                .collect::<Vec<_>>();
+            let ids = expected
+                .iter()
+                .map(|&index: &usize| rows[index].1.as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(listed, ids, "{name}: list");
+
+            let buckets = storage
+                .request_event_histogram(&RequestEventHistogramQuery {
+                    since_unix_secs: 1_998_000,
+                    until_unix_secs: 2_000_000,
+                    bucket_ms: 2_001_000,
+                    bucket_count: 1,
+                    filters: filters.clone(),
+                    source_kind: None,
+                })
+                .await?;
+            assert_eq!(
+                buckets[0].total_count,
+                expected.len() as u64,
+                "{name}: histogram"
+            );
+
+            let backfill = storage
+                .query_request_events_between_cursors(0, hi, 500, &filters)
+                .await?;
+            assert_cursor_rows(&backfill, &rows, &expected, name);
+        }
         Ok(())
     })
     .await
@@ -1380,6 +1511,12 @@ fn list_projection(event: &RequestEvent) -> RequestEventListItem {
         event_id: event.event_id.clone(),
         source_kind: event.source_kind.clone(),
         event_kind: event.event_kind,
+        audio_activity: event.audio_activity,
+        input_audio_tokens: event.input_audio_tokens,
+        cache_read_audio_tokens: event.cache_read_audio_tokens,
+        tool_use_prompt_audio_tokens: event.tool_use_prompt_audio_tokens,
+        output_audio_tokens: event.output_audio_tokens,
+        first_meaningful_output_ms: event.first_meaningful_output_ms,
         protocol: event.protocol,
         principal_id: event.principal_id.clone(),
         upstream_id: event.upstream_id,

@@ -293,6 +293,23 @@ impl cc_lb_engine::LimitCostEstimator for PricingLimitCostEstimator {
             .map(|cost| cost.try_into().unwrap_or(i64::MAX))
     }
 
+    fn estimate_max_with_modalities_for_context(
+        &self,
+        model: &str,
+        estimate: cc_lb_pricing::ModalityAdmissionEstimate,
+        service_tier: Option<&str>,
+        pricing_context: cc_lb_pricing::PricingContext,
+    ) -> Option<i64> {
+        self.catalog
+            .estimate_max_with_modalities_for_context(
+                model,
+                estimate,
+                service_tier,
+                pricing_context,
+            )
+            .map(|cost| cost.try_into().unwrap_or(i64::MAX))
+    }
+
     fn with_vertex_regional_uplift(&self, model: &str, cost_micros: i64) -> i64 {
         cc_lb_pricing::with_vertex_regional_uplift(model, cost_micros)
     }

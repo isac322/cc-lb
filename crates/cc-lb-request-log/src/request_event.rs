@@ -74,6 +74,9 @@ pub struct RequestEvent {
     /// [`RequestEventKind::effective`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event_kind: Option<RequestEventKind>,
+    /// What a Gemini request used audio for; absent when no audio was observed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_activity: Option<crate::AudioActivity>,
     /// Transport/framing protocol observed for this request (`http`, `http_sse`,
     /// `http_stream`, or `websocket`). `None` on historical rows persisted before
     /// the column existed.
@@ -109,6 +112,19 @@ pub struct RequestEvent {
     pub cache_write_input_tokens_30m: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_input_tokens_12h: Option<u64>,
+    /// Audio subset of `input_tokens`. Like the other audio counters it never
+    /// adds to a total; absent means unreported, zero means a reported zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_audio_tokens: Option<u64>,
+    /// Audio subset of `cache_read_input_tokens`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_audio_tokens: Option<u64>,
+    /// Audio subset of `tool_use_prompt_tokens`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_use_prompt_audio_tokens: Option<u64>,
+    /// Audio subset of `output_tokens`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_audio_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -252,6 +268,10 @@ pub struct RequestEvent {
     pub stream_message_stop_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream_first_output_ms: Option<u64>,
+    /// Time from the first client content to the first model text, speech or
+    /// transcript of a Live session. `stream_first_output_ms` counts any frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_meaningful_output_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream_last_chunk_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
