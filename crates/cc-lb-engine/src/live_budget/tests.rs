@@ -25,6 +25,8 @@ const PRICED: &str = "gemini-live-budget-turn";
 const PER_QUERY: &str = "gemini-live-budget-query";
 /// 3.5 micro-USD per token and no price for cached input or searches.
 const FRACTION: &str = "gemini-live-budget-fraction";
+/// Prices searches and audio, but no images.
+const NO_IMAGES: &str = "gemini-live-budget-no-images";
 const SEARCH: i64 = 14_000;
 
 type PriceGuard = tokio::sync::MutexGuard<'static, ()>;
@@ -48,6 +50,12 @@ fn install_prices() -> PriceGuard {
         "input_cost_per_token": 3.5e-6,
         "output_cost_per_token": 3.5e-6,
     });
+    rows[format!("gemini/{NO_IMAGES}")] = json!({
+        "litellm_provider": "gemini",
+        "input_cost_per_audio_token": 2e-6,
+        "output_cost_per_audio_token": 8e-6,
+        "search_context_cost_per_query": {"search_context_size_medium": 0.014},
+    });
     rows["gemini/gemini-3.5-transcribe-live"] = json!({
         "litellm_provider": "gemini",
         "input_cost_per_token": 3.5e-6,
@@ -57,16 +65,20 @@ fn install_prices() -> PriceGuard {
     let mut snapshot = CatalogSnapshot::empty_cost_disabled();
     snapshot.status = CatalogStatus::Ok;
     for (name, row) in rows.as_object().unwrap() {
-        let price = |field: &str| {
-            UsdPerMillion::from_micros_usd((row[field].as_f64().unwrap() * 1e12).round() as u64)
+        let price = |side: &str| {
+            let rate = [format!("{side}_token"), format!("{side}_audio_token")]
+                .iter()
+                .find_map(|field| row[field].as_f64())
+                .expect("a rate");
+            UsdPerMillion::from_micros_usd((rate * 1e12).round() as u64)
         };
         snapshot.models.insert(
             name.clone(),
             Pricing {
                 native: None,
                 model: name.clone(),
-                input_per_million_usd: price("input_cost_per_token"),
-                output_per_million_usd: price("output_cost_per_token"),
+                input_per_million_usd: price("input_cost_per"),
+                output_per_million_usd: price("output_cost_per"),
                 input_image_per_million_usd: None,
                 output_image_per_million_usd: None,
                 image_price_micros_usd: None,
@@ -686,34 +698,6 @@ fn turns_in_separate_windows_do_not_add_up() {
         key.clock.advance_secs(gap);
         assert_eq!(live.send(say(10)), fits, "{gap} seconds later");
     }
-}
-
-// QA 12, 13
-#[tokio::test(start_paused = true)]
-async fn a_touched_quiet_session_survives_and_an_orphan_does_not() {
-    use cc_lb_control::api_keys::limit_engine::spawn_reservation_ttl_sweeper_with_max_ttl;
-    use cc_lb_lifecycle::{DEFAULT_LIFECYCLE_IDLE_TTL, DEFAULT_LIFECYCLE_MAX_TTL};
-
-    let key = Key::new(&[(LimitKind::InputTokens, PLENTY)]);
-    let sweeper = spawn_reservation_ttl_sweeper_with_max_ttl(
-        key.engine.clone(),
-        DEFAULT_LIFECYCLE_IDLE_TTL,
-        DEFAULT_LIFECYCLE_MAX_TTL,
-        Duration::from_secs(30),
-    );
-    let mut quiet = key.open();
-    let mut orphan = key.open();
-    // The sweeper's first tick must be registered before time moves.
-    tokio::task::yield_now().await;
-    for _ in 0..61 {
-        tokio::time::advance(Duration::from_secs(60)).await;
-        quiet.usage.touch_limits();
-        tokio::task::yield_now().await;
-    }
-    quiet.sent(say(1));
-    assert!(!orphan.send(say(1)));
-    assert_eq!(orphan.ended(), Some(LimitEnd::Gone));
-    sweeper.shutdown().await;
 }
 
 fn translator(key: &Key) -> Live {
@@ -1418,4 +1402,51 @@ fn control_and_unreadable_frames_are_not_judged() {
     let now = live.now();
     assert!(live.usage.approve(now));
     assert!(!live.send(say(1)));
+}
+
+#[test]
+fn removing_the_tools_of_an_idle_session_releases_its_search() {
+    let _prices = install_prices();
+    let tools = |tools: Value| json!({"contextUpdate": {"tools": {"tools": tools}}});
+    let key = Key::new(&[(LimitKind::CostUsd, SEARCH + 100)]);
+    let mut live = key.open();
+    live.sent(tools(search_tools()));
+    assert_eq!(live.held_searches(), 1);
+    live.sent(tools(json!([])));
+    assert_eq!(live.held_searches(), 0);
+    assert!(
+        key.reserve(0, 0, SEARCH).is_ok(),
+        "another request may use the search"
+    );
+}
+
+#[test]
+fn a_silent_microphone_keeps_one_search_hold() {
+    let _prices = install_prices();
+    let key = Key::roomy();
+    let mut live = searching(&key, PRICED);
+    live.sent(audio(100));
+    let held = live.usage.budget_mut().held;
+    assert_eq!(live.held_searches(), 1);
+    // A renewed hold would have a later lease.
+    key.clock.advance_secs(1);
+    live.receive(json!({"serverContent": {}}));
+    live.sent(audio(100));
+    assert_eq!(live.usage.budget_mut().held, held);
+}
+
+#[test]
+fn a_priced_search_is_recorded_beside_a_report_without_a_price() {
+    let _prices = install_prices();
+    let key = Key::roomy();
+    let mut live = searching(&key, NO_IMAGES);
+    let mut frame = report(30, 7);
+    frame["usageMetadata"]["promptTokensDetails"] =
+        json!([{"modality": "IMAGE", "tokenCount": 30}]);
+    frame["serverContent"]["groundingMetadata"] = json!({"webSearchQueries": ["a"]});
+    live.receive(frame);
+    assert_eq!(live.ended(), UNPRICED);
+    drop(live);
+    assert_eq!(key.tokens(), (30, 7));
+    assert_eq!(key.total(LimitKind::CostUsd), SEARCH);
 }

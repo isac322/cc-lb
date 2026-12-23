@@ -3,12 +3,14 @@
 use std::collections::HashMap;
 use std::future::Future as _;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use cc_lb_clock::TestClock;
 use cc_lb_control::api_keys::concurrent_guard::KeyConcurrencyManager;
-use cc_lb_control::api_keys::limit_engine::{LimitEngine, Reservation};
+use cc_lb_control::api_keys::limit_engine::{
+    LimitEngine, Reservation, spawn_reservation_ttl_sweeper_with_max_ttl,
+};
 use cc_lb_control::api_keys::principal_view::{DialectCache, PrincipalView};
 use cc_lb_control::{DynamicViewBuilder, DynamicViewHolder, InMemoryBus, RequestEventBus as _};
 use cc_lb_domain::{VertexTarget, VertexUpstreamConfig};
@@ -379,6 +381,99 @@ async fn a_session_that_reaches_its_limit_is_recorded_once() {
             assert_eq!(terminal, None);
         }
     }
+}
+
+#[tokio::test]
+async fn a_limit_rejection_is_recorded_however_the_connection_ends() {
+    for termination in [
+        RealtimeWebSocketTermination::DownstreamCancelled,
+        RealtimeWebSocketTermination::ProxyRelayError,
+        RealtimeWebSocketTermination::ProviderClosed,
+    ] {
+        let proxy = Proxy::new(vec![limit(LimitKind::OutputTokens, 100)]).await;
+        let mut events = proxy.bus.subscribe_lifecycle();
+        let mut session = proxy.open().await;
+        let mut usage = session.start_usage();
+        let mut metrics = RealtimeStreamMetrics::new();
+        assert!(proxy.send(&mut usage, text("hello")));
+        let answer =
+            json!({"serverContent": {"modelTurn": {"parts": [{"text": "word".repeat(101)}]}}});
+        receive(&mut metrics, &mut usage, answer);
+        assert!(usage.take_limit_rejection().is_some());
+        let usage = usage.settle().await;
+        session.finish(
+            usage,
+            metrics,
+            termination,
+            RealtimeWebSocketDiagnostics::default(),
+        );
+        let rejected = std::iter::from_fn(|| events.try_recv().ok())
+            .filter(|event| {
+                matches!(
+                    event,
+                    LifecycleEvent::LimitDecision {
+                        decision: LimitDecisionKind::Rejected { .. },
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(rejected, 1, "{termination:?}");
+    }
+}
+
+// QA 12, 13
+/// The sweeper frees what a crashed request left behind. A running session
+/// settles by itself, however short the configured idle time is.
+#[tokio::test(start_paused = true)]
+async fn the_sweeper_never_takes_the_reservation_of_a_running_session() {
+    let limits = vec![Limit {
+        window_secs: 86_400,
+        ..limit(LimitKind::OutputTokens, 1_000)
+    }];
+    let proxy = Proxy::new(limits).await;
+    let second = Duration::from_secs(1);
+    let sweeper = spawn_reservation_ttl_sweeper_with_max_ttl(
+        Arc::clone(&proxy.engine),
+        second,
+        second,
+        second,
+    );
+    let sweep = async || {
+        // Longer than the whole relay heartbeat.
+        for _ in 0..90 {
+            tokio::time::advance(second).await;
+            tokio::task::yield_now().await;
+        }
+    };
+    let orphan = proxy.reserve(1).expect("orphan opens");
+    let mut session = proxy.open().await;
+    // The provider is slow to answer the setup.
+    sweep().await;
+    assert!(!orphan.is_active());
+    let mut usage = session.start_usage();
+    let answer = json!({"serverContent": {"modelTurn": {"parts": [{"text": "word".repeat(30)}]}}});
+    for _ in 0..2 {
+        assert!(proxy.send(&mut usage, text("hello")));
+        receive(
+            &mut RealtimeStreamMetrics::new(),
+            &mut usage,
+            answer.clone(),
+        );
+        sweep().await;
+    }
+    assert!(usage.take_limit_rejection().is_none());
+    assert!(proxy.send(&mut usage, text("hello")));
+    drop((usage, session));
+    assert_eq!(proxy.output_left(1_000), 940, "the work stays charged");
+
+    // A failed handshake hands its reservation over, so the sweeper guards it.
+    let session = proxy.open().await;
+    session.finish_handshake(http::StatusCode::BAD_GATEWAY);
+    assert_eq!(proxy.output_left(1_000), 939);
+    sweep().await;
+    assert_eq!(proxy.output_left(1_000), 940);
+    sweeper.shutdown().await;
 }
 
 // QA 22, 23

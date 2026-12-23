@@ -13,6 +13,7 @@ type Field = [&'static str; 2];
 
 const CACHED_CONTENT: Field = ["cachedContent", "cached_content"];
 const CLIENT_CONTENT: Field = ["clientContent", "client_content"];
+const CONTEXT_UPDATE: Field = ["contextUpdate", "context_update"];
 const FILE_DATA: Field = ["fileData", "file_data"];
 const FILE_URI: Field = ["fileUri", "file_uri"];
 const FUNCTION_RESPONSE: Field = ["functionResponse", "function_response"];
@@ -154,16 +155,31 @@ impl KeyCollector<'_> {
     }
 }
 
-/// The files that a Live client frame after the setup names. Frames without a
-/// file field are not parsed.
+/// Whether a frame can hold a file field, judged without parsing it.
+///
+/// Only a `\u` escape can hide a letter or underscore of a key. Audio frames
+/// have none: base64 needs at most `\/`, and encoders that escape `+` or `=`
+/// as `\u002b` or `\u003d` do not spell a letter.
+fn may_name_file(frame: &[u8]) -> bool {
+    const ESCAPE: &[u8] = b"\\u00";
+    FILE_DATA
+        .iter()
+        .any(|name| contains_bytes(frame, name.as_bytes()))
+        || memchr::memmem::find_iter(frame, ESCAPE).any(|start| {
+            matches!(
+                &frame[start + ESCAPE.len()..],
+                [b'4'..=b'7', b'0'..=b'9' | b'a'..=b'f' | b'A'..=b'F', ..]
+            )
+        })
+}
+
+/// The files that a Live client frame after the setup names. Frames that
+/// cannot hold a file field are not parsed.
 pub(crate) fn live_frame_file_keys(
     frame: &[u8],
     principal_id: &str,
 ) -> Result<Vec<UpstreamAffinityKey>, UpstreamAffinityExtractionError> {
-    if !FILE_DATA
-        .iter()
-        .any(|name| contains_bytes(frame, name.as_bytes()))
-    {
+    if !may_name_file(frame) {
         return Ok(Vec::new());
     }
     // The provider answers a malformed frame.
@@ -175,6 +191,11 @@ pub(crate) fn live_frame_file_keys(
         for turn in repeated(content, "turns") {
             collector.gemini_content(turn)?;
         }
+    }
+    let instructions =
+        fields(&frame, CONTEXT_UPDATE).flat_map(|update| fields(update, SYSTEM_INSTRUCTION));
+    for instruction in instructions {
+        collector.gemini_content(instruction)?;
     }
     let responses = fields(&frame, TOOL_RESPONSE)
         .flat_map(|tool| fields(tool, FUNCTION_RESPONSES))
@@ -324,6 +345,29 @@ mod tests {
             "https://www.youtube.com/watch?v=files/abc",
         ] {
             assert_eq!(file_name(uri), None, "{uri}");
+        }
+    }
+
+    #[test]
+    fn only_frames_that_can_hold_a_file_field_are_parsed() {
+        for frame in [
+            r#"{"realtimeInput":{"audio":{"data":"AA\/BB+uu00\/\/=="}}}"#,
+            r#"{"realtimeInput":{"audio":{"data":"AA\u002bBB\u003d\u003D"}}}"#,
+            r#"{"realtimeInput":{"text":"\uc548\ub155 \"hi\"\n"}}"#,
+            r#"{"realtimeInput":{"text":"\u00"#,
+            r#"{"realtimeInput":{"text":"\u004"#,
+        ] {
+            assert!(!may_name_file(frame.as_bytes()), "{frame}");
+        }
+        for frame in [
+            r#"{"fileData":{}}"#,
+            r#"{"file_data":{}}"#,
+            r#"{"file\u0044ata":{}}"#,
+            r#"{"\u0066\u0069\u006C\u0065Data":{}}"#,
+            r#"{"file\u005fdata":{}}"#,
+            r#"{"file\u005Fdata":{}}"#,
+        ] {
+            assert!(may_name_file(frame.as_bytes()), "{frame}");
         }
     }
 

@@ -118,10 +118,10 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
-- Token and cost limits now apply during a Gemini Live session, not only when it starts. When a limit is used up, cc-lb delivers the provider message that reached it, then closes with `1011` and the reason. Idle sessions stay open. A `maxOutputTokens` above the key's output limit closes the session with `1007`. Keys without token or cost limits are not affected.
+- Token and cost limits now apply during a Gemini Live session, not only when it starts. When a limit is used up, cc-lb closes the session with `1011` and the reason, after delivering the provider message that reached it. Idle sessions stay open until the client sends more content. A `maxOutputTokens` above the key's output limit closes the session with `1007`. Keys without token or cost limits are not affected.
 - Cost limits now reserve the price of one Google Search for Gemini requests and Live sessions that enable a search tool. If the price catalog has no search price for the model, only the tokens are reserved.
 - Gemini requests that name a cached content, file or custom voice with a known owner stay on that upstream, and return `409` when the named resources belong to different upstreams. Files and voices cc-lb does not know are routed as before.
-- Requests and Live sessions that stay active for more than an hour keep their limit reservation and usage tracking for up to 70 minutes instead of 60.
+- Requests that stay active for more than an hour keep their limit reservation and usage tracking for up to 70 minutes instead of 60. A Gemini Live session with token or cost limits keeps its reservation until it ends, whatever the idle timeout.
 - Gemini Live reports cc-lb's own failures after the upgrade as a WebSocket close with Google's documented code (`1007`, `1008` or `1011`) and a short reason, instead of a JSON error message. Google's SDKs did not treat that message as a failure. The request log records these with status `101` and their error code.
 - Gemini Live connections must send their setup message within 30 seconds. A principal can have at most 256 connections waiting for setup; further ones receive `429`.
 - Gemini speech, transcription, translation and Live models no longer receive predicted cache savings, and `cachedContents` creation for them returns `404 operation_not_supported`.

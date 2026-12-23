@@ -283,7 +283,25 @@ impl Reservation {
     /// handle would race the subscriber and full-refund. The TTL sweeper is
     /// the safety net when neither the subscriber nor `forget` ever runs.
     pub fn forget(mut self) {
+        self.set_owned(false);
         self.forgotten = true;
+    }
+
+    /// Exempt this reservation from the TTL sweeper while the handle lives.
+    ///
+    /// For a holder that settles whenever it ends, such as a session, which may
+    /// be quiet for longer than any idle TTL. Handing the reservation off ends
+    /// the exemption.
+    pub fn keep_while_held(&self) {
+        self.set_owned(true);
+    }
+
+    fn set_owned(&self, owned: bool) {
+        if let Some(engine) = self.engine.upgrade()
+            && let Some(record) = engine.reservations.lock().get_mut(&self.id)
+        {
+            record.owned = owned;
+        }
     }
 
     /// Release only this reservation's concurrent-request guards while keeping
@@ -307,6 +325,7 @@ impl Reservation {
     /// response's concurrent guards before another turn can be admitted.
     pub fn handoff_after_response(mut self) {
         self.release_concurrent_guards();
+        self.set_owned(false);
         self.forgotten = true;
     }
 }
@@ -333,6 +352,8 @@ struct ReservationRecord {
     opened_at_unix_secs: u64,
     created_at: Instant,
     last_activity_at: Instant,
+    /// A live handle settles this record. See [`Reservation::keep_while_held`].
+    owned: bool,
 }
 
 /// A concurrent-request slot held by a [`ReservationRecord`]: either the
@@ -1221,6 +1242,7 @@ impl LimitEngine {
                     opened_at_unix_secs: now_sec,
                     created_at: now,
                     last_activity_at: now,
+                    owned: false,
                 },
             );
         }
@@ -3034,8 +3056,9 @@ fn sweep_expired(engine: &LimitEngine, idle_ttl: Duration, max_ttl: Duration) {
         let expired_ids: Vec<ReservationId> = map
             .iter()
             .filter(|(_, r)| {
-                now.saturating_duration_since(r.last_activity_at) >= idle_ttl
-                    || now.saturating_duration_since(r.created_at) >= effective_max_ttl
+                !r.owned
+                    && (now.saturating_duration_since(r.last_activity_at) >= idle_ttl
+                        || now.saturating_duration_since(r.created_at) >= effective_max_ttl)
             })
             .map(|(k, _)| k.clone())
             .collect();
@@ -5102,6 +5125,7 @@ mod tests {
                 keep_estimate: false,
                 created_at: mono_now,
                 last_activity_at: mono_now,
+                owned: false,
             },
         );
         assert_eq!(

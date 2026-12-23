@@ -1235,8 +1235,10 @@ impl Lifecycle {
         let store = self.upstream_affinity_store.clone();
         let now_unix_secs = unix_secs(self.clock.now());
         let ttl_secs = self.config.upstream_affinity_ttl.as_secs();
-        let upstream_id = session.candidate.upstream_id;
-        let session_epoch = session.resumption_owner_epoch;
+        let connected = GeminiOwner {
+            upstream_id: session.candidate.upstream_id,
+            owner_epoch: session.owner_epoch,
+        };
         Some(async move {
             let keys = keys.map_err(|_| {
                 WebSocketError::new(
@@ -1248,11 +1250,7 @@ impl Lifecycle {
             let owner = gemini_owner(store.as_deref(), &keys, now_unix_secs, ttl_secs)
                 .await
                 .map_err(|failure| failure.websocket_error())?;
-            let owned_elsewhere = owner.is_some_and(|owner| {
-                owner.upstream_id != upstream_id
-                    || session_epoch.is_some_and(|epoch| epoch != owner.owner_epoch)
-            });
-            if owned_elsewhere {
+            if owner.is_some_and(|owner| owner != connected) {
                 return Err(WebSocketError::new(
                     409,
                     error_codes::UPSTREAM_AFFINITY_UNAVAILABLE,

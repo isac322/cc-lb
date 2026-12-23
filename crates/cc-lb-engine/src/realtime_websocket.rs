@@ -1442,6 +1442,8 @@ pub struct RealtimeWebSocketSession {
     /// Identity of the upstream that will own this session's resumption
     /// handles. `None` when the setup did not ask for any.
     pub(crate) resumption_owner_epoch: Option<u64>,
+    /// Identity epoch of the credential that opened this connection.
+    pub(crate) owner_epoch: u64,
     /// Handshakes sent to the provider, including refused ones.
     pub(crate) handshakes: u32,
     pub(crate) kind: RealtimeWebSocketKind,
@@ -1802,7 +1804,6 @@ impl RealtimeWebSocketSession {
         let limit = usage
             .budget
             .as_ref()
-            .filter(|_| termination == RealtimeWebSocketTermination::LimitReached)
             .and_then(|budget| Some((budget.end()?, budget.plan())))
             .map(|(end, plan)| crate::Lifecycle::live_limit_rejection(end, plan));
         // A budget settles before the terminal events, and only once. A session
@@ -1900,6 +1901,13 @@ impl RealtimeWebSocketSession {
             self.record_first_provider_frame_at(first_frame_at);
         }
         if let Some(observer) = &self.observer {
+            // The connection may end otherwise before the client learns of it.
+            if let Some((_, decision)) = &limit {
+                observer.emit_lifecycle(LifecycleEvent::LimitDecision {
+                    event_id: observer.event_id().to_owned(),
+                    decision: decision.clone(),
+                });
+            }
             if let Some(counts) = usage.totals.counts.as_ref() {
                 observer.set_usage_counts(counts, complete);
                 observer.emit_lifecycle(LifecycleEvent::UsageObserved {
@@ -2044,13 +2052,7 @@ impl RealtimeWebSocketSession {
                         error: InternalError {
                             stage: InternalErrorStage::Relay,
                             kind: InternalErrorKind::Unavailable,
-                            message: limit.map(|(error, decision)| {
-                                observer.emit_lifecycle(LifecycleEvent::LimitDecision {
-                                    event_id: observer.event_id().to_owned(),
-                                    decision,
-                                });
-                                error.message
-                            }),
+                            message: limit.map(|(error, _)| error.message),
                         },
                     });
                 }
@@ -2430,13 +2432,6 @@ impl RealtimeUsage {
         budget
             .end()
             .map(|end| crate::Lifecycle::live_limit_rejection(end, budget.plan()).0)
-    }
-
-    /// Keeps the reservation of a quiet connection.
-    pub fn touch_limits(&self) {
-        if let Some(budget) = &self.budget {
-            budget.touch();
-        }
     }
 
     // Muse reports media progress too often to publish each step, so `finish`
@@ -3984,6 +3979,7 @@ mod tests {
                     locations: None,
                     handshakes: 0,
                     resumption_owner_epoch: None,
+                    owner_epoch: 0,
                     kind,
                     muse_credential: None,
                     muse_server_delegation: false,
@@ -4631,6 +4627,7 @@ mod tests {
             locations: None,
             handshakes: 0,
             resumption_owner_epoch: None,
+            owner_epoch: 0,
             kind: RealtimeWebSocketKind::Openai,
             muse_credential: None,
             muse_server_delegation: false,

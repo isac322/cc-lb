@@ -491,16 +491,15 @@ impl Turns {
         self.late_search = true;
     }
 
+    /// Whether the current turn may still search, once it is requested.
+    fn may_search(&self) -> bool {
+        self.search && !self.searched && !(self.open && self.ended)
+    }
+
     /// Search units of turns that may still search. A turn whose search is
     /// recorded, or that ended, needs none.
     fn searches(&self, sending: Option<&LiveClientFrame>) -> u64 {
-        let current = self.search
-            && !self.searched
-            && if self.open {
-                !self.ended
-            } else {
-                sending.is_some()
-            };
+        let current = self.may_search() && (self.open || sending.is_some());
         let updates = sending.is_some_and(|frame| frame.system.is_some() || frame.tools.is_some());
         let next = self.next_search && self.open && (self.next_open || updates);
         u64::from(current) + u64::from(next)
@@ -765,6 +764,7 @@ impl LiveBudget {
         if frame.search_closed {
             self.charged.close_search();
         }
+        let mut unpriced = false;
         let mut search = 0;
         let mut searched = false;
         if self.plan.limits_cost()
@@ -779,6 +779,7 @@ impl LiveBudget {
         });
         if let Some(report) = frame.report {
             let cost = self.charged.report(report, &self.plan);
+            unpriced = self.plan.limits_cost() && cost.is_none();
             measured = Some(SessionAmounts {
                 input_tokens: clamp(
                     report
@@ -786,12 +787,18 @@ impl LiveBudget {
                         .saturating_add(report.tool_use_prompt_tokens.unwrap_or(0)),
                 ),
                 output_tokens: clamp(report.output_tokens),
-                cost_micros: cost.map(|cost| cost.saturating_add(search)),
+                cost_micros: cost
+                    .map(|cost| cost.saturating_add(search))
+                    .or((search > 0).then_some(search)),
             });
         }
         self.used |= measured.is_some();
         self.turns.observe(frame, searched, &self.plan);
+        let running = self.end.is_none();
         self.check(false, measured, now);
+        if running && unpriced && self.end != Some(LimitEnd::Gone) {
+            self.end = Some(LimitEnd::Rejected(RejectReason::CostUnavailable));
+        }
     }
 
     /// Records `measured` and holds the unreported work, with the staged frame
@@ -811,11 +818,13 @@ impl LiveBudget {
             },
             floor: sending,
         };
+        // An idle session keeps the unit that its next input needs, so that a
+        // silent microphone does not renew the hold for each frame.
+        let searches = needed.searches.max(u64::from(projected.may_search()));
+        let held = self.held.filter(|(held, _)| held.searches <= searches);
         if measured.is_none()
-            && (needed == Need::default()
-                || self
-                    .held
-                    .is_some_and(|(held, lease_end)| held.covers(&needed) && now < lease_end))
+            && ((needed == Need::default() && held.is_some() == self.held.is_some())
+                || held.is_some_and(|(held, lease_end)| held.covers(&needed) && now < lease_end))
         {
             return;
         }
@@ -859,22 +868,9 @@ impl LiveBudget {
                 .then_some(LimitEnd::Rejected(reason)),
             SessionAdvance::Gone => Some(LimitEnd::Gone),
         };
-        let unpriced =
-            plan.limits_cost() && measured.is_some_and(|usage| usage.cost_micros.is_none());
-        let end = if unpriced && end != Some(LimitEnd::Gone) {
-            Some(LimitEnd::Rejected(RejectReason::CostUnavailable))
-        } else {
-            end
-        };
         if self.end.is_none() {
             self.end = end;
         }
-    }
-
-    pub(crate) fn touch(&self) {
-        self.plan
-            .engine
-            .touch_reservation_by_id(self.reservation.id());
     }
 }
 

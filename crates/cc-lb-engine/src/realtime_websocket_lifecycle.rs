@@ -826,6 +826,11 @@ impl Lifecycle {
                         continuous_output,
                     )
                 });
+            if budget_plan.is_some()
+                && let Some(reservation) = &reservation
+            {
+                reservation.keep_while_held();
+            }
             // Only a frame transform can change the setup afterwards.
             let readmission = (kind == RealtimeWebSocketKind::Gemini
                 && routed
@@ -849,6 +854,7 @@ impl Lifecycle {
                 muse_credential,
                 muse_server_delegation: false,
                 upstream_kind: record.kind,
+                owner_epoch: record.owner_epoch,
                 credential_revision: record.revision,
                 candidate: WebSocketCandidate {
                     upstream_id: id,
@@ -1517,6 +1523,11 @@ impl Lifecycle {
                 })?;
             admission.regional_price = regional_price;
             session.reservation = limit.as_mut().and_then(|limit| limit.reservation.take());
+            if session.budget_plan.is_some()
+                && let Some(reservation) = &session.reservation
+            {
+                reservation.keep_while_held();
+            }
             if let (Some(observer), Some(reservation)) =
                 (session.observer.as_ref(), session.reservation.as_ref())
             {

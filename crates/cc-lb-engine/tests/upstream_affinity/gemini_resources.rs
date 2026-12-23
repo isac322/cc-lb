@@ -307,8 +307,15 @@ async fn requests_without_references_never_read_the_affinity_store() {
     }
 }
 
-#[tokio::test]
-async fn live_frames_name_only_files_of_the_session_upstream() {
+struct Live {
+    lifecycle: Lifecycle,
+    store: Arc<MemoryAffinityStore>,
+    auth: cc_lb_engine::Authenticated,
+    session: cc_lb_engine::realtime_websocket::RealtimeWebSocketSession,
+}
+
+/// A session on `FIRST` that does not ask for resumption.
+async fn live() -> Live {
     let store = owned(&[
         (UpstreamAffinityKind::GeminiFileId, "files/own", FIRST),
         (UpstreamAffinityKind::GeminiFileId, "files/other", SECOND),
@@ -344,49 +351,107 @@ async fn live_frames_name_only_files_of_the_session_upstream() {
         )
         .await
         .expect("Live session is prepared");
+    Live {
+        lifecycle,
+        store,
+        auth,
+        session,
+    }
+}
 
-    let turn = |uri: &str| json!({"clientContent": {"turns": [file_part(uri)]}});
+impl Live {
+    /// `None` when the frame names no file, or the status that refuses it.
+    async fn check(&self, frame: &str) -> Option<Result<(), u16>> {
+        let lookup =
+            self.lifecycle
+                .resolve_live_frame_owner(&self.auth, &self.session, frame.as_bytes())?;
+        Some(lookup.await.map_err(|error| error.status))
+    }
+}
+
+fn turn(uri: &str) -> Value {
+    json!({"clientContent": {"turns": [file_part(uri)]}})
+}
+
+#[tokio::test]
+async fn live_frames_name_only_files_of_the_session_upstream() {
+    let live = live().await;
     for frame in [
         json!({"realtimeInput": {"audio": {"data": "AA=="}}}),
         json!({"clientContent": {"turns": [{"parts": [{"text": "fileData files/other"}]}]}}),
         turn("gs://bucket/other"),
     ] {
-        assert!(
-            lifecycle
-                .resolve_live_frame_owner(&auth, &session, frame.to_string().as_bytes())
-                .is_none(),
-            "{frame}"
-        );
+        assert_eq!(live.check(&frame.to_string()).await, None, "{frame}");
     }
     for (frame, expected) in [
-        (turn("files/own"), None),
-        (turn("files/unknown"), None),
-        (turn("files/other"), Some(409)),
+        (turn("files/own"), Ok(())),
+        (turn("files/unknown"), Ok(())),
+        (turn("files/other"), Err(409)),
         (
             json!({"client_content": {"turns": [
                 {"parts": [{"file_data": {"file_uri": "files/other"}}]},
             ]}}),
-            Some(409),
+            Err(409),
         ),
         (
             json!({"toolResponse": {"functionResponses": [file_part("files/other")]}}),
-            Some(409),
+            Err(409),
         ),
         (
             json!({"clientContent": {"turns": [file_part("files/own"), file_part("files/other")]}}),
-            Some(409),
+            Err(409),
         ),
     ] {
-        let lookup = lifecycle
-            .resolve_live_frame_owner(&auth, &session, frame.to_string().as_bytes())
-            .expect("the frame names a file");
-        let status = lookup.await.err().map(|error| error.status);
-        assert_eq!(status, expected, "{frame}");
+        assert_eq!(
+            live.check(&frame.to_string()).await,
+            Some(expected),
+            "{frame}"
+        );
     }
 
-    *store.resolve_failure.lock().unwrap() = Some("outage".to_owned());
-    let lookup = lifecycle
-        .resolve_live_frame_owner(&auth, &session, turn("files/own").to_string().as_bytes())
-        .expect("the frame names a file");
-    assert_eq!(lookup.await.expect_err("outage").status, 503);
+    *live.store.resolve_failure.lock().unwrap() = Some("outage".to_owned());
+    assert_eq!(
+        live.check(&turn("files/own").to_string()).await,
+        Some(Err(503))
+    );
+}
+
+#[tokio::test]
+async fn escaped_live_keys_still_name_files() {
+    let live = live().await;
+    for key in [r"file\u0044ata", r"\u0066ile_data", r"file\u005Fdata"] {
+        let frame = turn("files/other").to_string().replace("fileData", key);
+        assert_eq!(live.check(&frame).await, Some(Err(409)), "{frame}");
+    }
+}
+
+#[tokio::test]
+async fn live_context_updates_name_files() {
+    let live = live().await;
+    for (update, instruction) in [
+        ("contextUpdate", "systemInstruction"),
+        ("context_update", "system_instruction"),
+    ] {
+        let frame = json!({ update: { instruction: file_part("files/other") } });
+        assert_eq!(
+            live.check(&frame.to_string()).await,
+            Some(Err(409)),
+            "{frame}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_live_socket_keeps_the_identity_it_connected_with() {
+    let live = live().await;
+    live.store.set_owner_epoch(FIRST, 1);
+    live.store.insert_binding(UpstreamAffinityBinding {
+        key: key(UpstreamAffinityKind::GeminiFileId, "files/new-identity"),
+        upstream_id: FIRST,
+        owner_epoch: 1,
+        observed_at_unix_secs: TEST_NOW_UNIX_SECS,
+        expires_at_unix_secs: None,
+    });
+    let frame = turn("files/new-identity").to_string();
+    assert_eq!(live.check(&frame).await, Some(Err(409)));
 }

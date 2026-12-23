@@ -1558,7 +1558,6 @@ pub(super) async fn relay_realtime_websocket(
             // one message and only its own direction.
             tokio::select! {
                 _ = activity_heartbeat.tick() => {
-                    usage.touch_limits();
                     if metrics.heartbeat_due() {
                         session.emit_request_activity();
                     }
