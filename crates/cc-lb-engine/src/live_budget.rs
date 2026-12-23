@@ -314,6 +314,11 @@ struct Turns {
     /// Realtime input that arrived after the turn opened.
     next: Tokens,
     output: Tokens,
+    /// Audio that a transcription received outside speech. The provider bills it
+    /// only together with later speech.
+    silence: u64,
+    /// The speech that `silence` waits behind has been reported.
+    speech_reported: bool,
     /// Turns that ended without a report.
     unreported: Tokens,
     /// Generation of the current turn was requested or has started.
@@ -362,6 +367,22 @@ impl Turns {
         } else {
             Speech::Current
         };
+        let silence = std::mem::take(&mut self.silence);
+        self.current.input[AUDIO] = self.current.input[AUDIO].saturating_add(silence);
+        self.speech_reported = false;
+    }
+
+    fn end_speech(&mut self) {
+        self.speech = Speech::None;
+        if self.speech_reported {
+            self.set_audio_aside();
+        }
+    }
+
+    /// Audio left after the report of a finished utterance was silence.
+    fn set_audio_aside(&mut self) {
+        let audio = std::mem::take(&mut self.current.input[AUDIO]);
+        self.silence = self.silence.saturating_add(audio);
     }
 
     fn request_turn(&mut self) {
@@ -380,7 +401,10 @@ impl Turns {
         let spoken = self.speech != Speech::None || plan.coverage == TurnCoverage::AllInput;
         let mut media = plan.increment(frame.realtime);
         if !spoken {
-            media.input[AUDIO] = 0;
+            let silence = std::mem::take(&mut media.input[AUDIO]);
+            if plan.continuous {
+                self.silence = self.silence.saturating_add(silence);
+            }
             if plan.coverage != TurnCoverage::AllVideo {
                 media.input[IMAGE] = 0;
             }
@@ -440,7 +464,7 @@ impl Turns {
             }
         }
         if frame.activity_end {
-            self.speech = Speech::None;
+            self.end_speech();
         }
         self
     }
@@ -482,7 +506,17 @@ impl Turns {
 
     fn report(&mut self, reported: &Reported, plan: &LiveBudgetPlan) {
         if plan.continuous {
-            self.current = self.current.without_input(reported);
+            // The report covers exposed input before the silence.
+            let mut left = self.current;
+            left.input[AUDIO] = left.input[AUDIO].saturating_add(self.silence);
+            left = left.without_input(reported);
+            self.silence = self.silence.min(left.input[AUDIO]);
+            left.input[AUDIO] -= self.silence;
+            self.current = left;
+            self.speech_reported = plan.coverage != TurnCoverage::AllInput;
+            if self.speech_reported && self.speech == Speech::None {
+                self.set_audio_aside();
+            }
             self.searched = false;
         } else {
             self.unreported = Tokens::default();
@@ -550,7 +584,7 @@ impl Turns {
     fn observe_speech(&mut self, speech: Option<bool>) {
         match speech {
             Some(true) => self.start_speech(),
-            Some(false) => self.speech = Speech::None,
+            Some(false) => self.end_speech(),
             None => {}
         }
     }

@@ -579,28 +579,23 @@ fn recorded_text_and_speech_sessions_settle_to_their_reports() {
 #[test]
 fn a_recorded_translation_ignores_audio_played_after_the_last_report() {
     let _prices = install_prices();
-    for coverage in [TurnCoverage::Activity, TurnCoverage::AllInput] {
-        let key = Key::roomy();
-        let mut live = key.open_with(|plan| {
-            plan.continuous = true;
-            plan.coverage = coverage;
-        });
-        let frames = recorded!("translate-4");
-        let last = frames
-            .iter()
-            .rposition(|frame| frame.get("usageMetadata").is_some())
-            .unwrap();
-        assert!(frames.len() - last > 24, "audio follows the last report");
-        for frame in frames {
-            if frame.get("usageMetadata").is_some() {
-                let mut sent = 0;
-                stream_audio(&mut live, &mut sent, 1_000);
-            }
-            live.receive(frame);
-            assert_eq!(live.exposed().1, 0);
+    let key = Key::roomy();
+    let mut live = translator(&key);
+    let frames = recorded!("translate-4");
+    let last = frames
+        .iter()
+        .rposition(|frame| frame.get("usageMetadata").is_some())
+        .unwrap();
+    assert!(frames.len() - last > 24, "audio follows the last report");
+    for frame in frames {
+        if frame.get("usageMetadata").is_some() {
+            let mut sent = 0;
+            stream_audio(&mut live, &mut sent, 1_000);
         }
-        close_and_compare(&key, live, (150, 150), None, "translation");
+        live.receive(frame);
+        assert_eq!(live.exposed().1, 0);
     }
+    close_and_compare(&key, live, (150, 150), None, "translation");
 }
 
 // QA 4
@@ -741,7 +736,7 @@ fn a_cut_continuous_session_keeps_the_unreported_seconds() {
 #[test]
 fn a_transcription_never_carries_history() {
     let key = Key::new(&[(LimitKind::InputTokens, PLENTY)]);
-    let mut live = key.open_with(|plan| plan.continuous = true);
+    let mut live = transcriber(&key);
     for _ in 0..2 {
         live.receive(speech_starts());
         live.sent(audio(1_000));
@@ -751,6 +746,98 @@ fn a_transcription_never_carries_history() {
     }
     live.sent(audio(400));
     assert_eq!(live.exposed(), (10, 0), "it belongs to the next report");
+}
+
+fn transcriber(key: &Key) -> Live {
+    key.open_with(|plan| plan.continuous = true)
+}
+
+/// Measured on Vertex with gemini-3.5-transcribe-live: 15 s of silence bring no
+/// report. Speech after them is reported at 16.7 s, and then billed from the
+/// first second.
+#[test]
+fn a_transcription_counts_the_silence_before_speech_once_speech_starts() {
+    let key = Key::new(&[
+        (LimitKind::InputTokens, PLENTY),
+        (LimitKind::OutputTokens, PLENTY),
+    ]);
+    for by_client in [false, true] {
+        let mut live = transcriber(&key);
+        let mut sent = 0;
+        stream_audio(&mut live, &mut sent, 16_700);
+        assert_eq!(live.exposed(), (0, 0), "silence may never be billed");
+        if by_client {
+            live.sent(activity("activityStart"));
+        } else {
+            live.receive(speech_starts());
+        }
+        assert_eq!(live.exposed(), (418, 0), "by client: {by_client}");
+    }
+
+    let mut live = transcriber(&key);
+    let mut sent = 0;
+    stream_audio(&mut live, &mut sent, 16_700);
+    live.receive(speech_starts());
+    stream_audio(&mut live, &mut sent, 20_040);
+    assert_eq!(live.exposed(), (501, 0));
+    let before = key.total(LimitKind::OutputTokens);
+    live.receive(usage(501, 14));
+    assert_eq!(live.exposed(), (0, 0));
+    drop(live);
+    // The two sessions above were cut after 418 tokens each.
+    assert_eq!(key.tokens(), (2 * 418 + 501, 14));
+    assert!(before > 0, "the open session held headroom");
+}
+
+#[test]
+fn a_silent_transcription_stays_open_and_costs_nothing() {
+    let key = Key::new(&[(LimitKind::InputTokens, 100)]);
+    let mut live = transcriber(&key);
+    let mut sent = 0;
+    stream_audio(&mut live, &mut sent, 600_000);
+    assert_eq!((live.exposed(), live.ended()), ((0, 0), None));
+    drop(live);
+    assert_eq!(key.total(LimitKind::InputTokens), 0);
+}
+
+#[test]
+fn speech_that_makes_too_much_silence_billable_ends_a_transcription() {
+    let key = Key::new(&[(LimitKind::InputTokens, 400)]);
+    let mut live = transcriber(&key);
+    let mut sent = 0;
+    stream_audio(&mut live, &mut sent, 16_700);
+    live.receive(speech_starts());
+    assert!(live.ended().is_some());
+
+    let key = Key::new(&[(LimitKind::InputTokens, 400)]);
+    let mut live = transcriber(&key);
+    let mut sent = 0;
+    stream_audio(&mut live, &mut sent, 16_700);
+    assert!(!live.send(activity("activityStart")));
+}
+
+/// The end of speech is reported late, so some silence was sent as speech.
+#[test]
+fn silence_after_a_reported_utterance_waits_for_the_next_one() {
+    let key = Key::new(&[(LimitKind::InputTokens, PLENTY)]);
+    for report_first in [true, false] {
+        let mut live = transcriber(&key);
+        live.receive(speech_starts());
+        live.sent(audio(3_600));
+        assert_eq!(live.exposed(), (90, 0));
+        if report_first {
+            live.receive(usage(50, 5));
+            live.receive(speech_ends());
+        } else {
+            live.receive(speech_ends());
+            assert_eq!(live.exposed(), (90, 0), "not reported yet");
+            live.receive(usage(50, 5));
+        }
+        assert_eq!(live.exposed(), (0, 0), "report first: {report_first}");
+        live.sent(audio(400));
+        live.receive(speech_starts());
+        assert_eq!(live.exposed(), (40 + 10, 0));
+    }
 }
 
 // QA 16

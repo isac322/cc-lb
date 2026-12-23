@@ -118,7 +118,7 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
-- Token and cost limits now apply during a Gemini Live session, not only when it starts. When a limit is used up, cc-lb closes the session with `1011` and the reason, after delivering the provider message that reached it. Idle sessions stay open until the client sends more content. A `maxOutputTokens` above the key's output limit closes the session with `1007`. Keys without token or cost limits are not affected.
+- Token and cost limits now apply during a Gemini Live session, not only when it starts. When a limit is used up, cc-lb closes the session with `1011` and the reason, after delivering the provider message that reached it. Silence does not close a session, except for live translation, which Google bills for every second of audio. A `maxOutputTokens` above the key's output limit closes the session with `1007`. Keys without token or cost limits are not affected.
 - Cost limits now reserve the price of one Google Search for Gemini requests and Live sessions that enable a search tool. If the price catalog has no search price for the model, only the tokens are reserved.
 - Gemini requests that name a cached content, file or custom voice with a known owner stay on that upstream, and return `409` when the named resources belong to different upstreams. Files and voices cc-lb does not know are routed as before.
 - Requests that stay active for more than an hour keep their limit reservation and usage tracking for up to 70 minutes instead of 60. A Gemini Live session with token or cost limits keeps its reservation until it ends, whatever the idle timeout.

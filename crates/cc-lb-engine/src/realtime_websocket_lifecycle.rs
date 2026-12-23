@@ -1113,6 +1113,8 @@ impl Lifecycle {
                 .modality_estimate
                 .is_some_and(|estimate| estimate.output_may_be_audio),
             coverage: match coverage {
+                // Translation bills every second, and signals no speech.
+                _ if continuous_output => TurnCoverage::AllInput,
                 Some("TURN_INCLUDES_ALL_INPUT") => TurnCoverage::AllInput,
                 Some("TURN_INCLUDES_AUDIO_ACTIVITY_AND_ALL_VIDEO") => TurnCoverage::AllVideo,
                 _ => TurnCoverage::Activity,

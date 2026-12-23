@@ -5,6 +5,7 @@ use std::future::Future as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
 use bytes::Bytes;
 use cc_lb_clock::TestClock;
 use cc_lb_control::api_keys::concurrent_guard::KeyConcurrencyManager;
@@ -219,6 +220,14 @@ impl Proxy {
     }
 
     fn reserve(&self, output: i64) -> Option<Reservation> {
+        self.reserve_tokens(0, output)
+    }
+
+    fn reserve_input(&self, input: i64) -> Option<Reservation> {
+        self.reserve_tokens(input, 0)
+    }
+
+    fn reserve_tokens(&self, input: i64, output: i64) -> Option<Reservation> {
         self.engine
             .reserve(
                 &self.view,
@@ -226,7 +235,7 @@ impl Proxy {
                 PRINCIPAL,
                 "gemini-live",
                 Some(output),
-                0,
+                input,
                 Some(0),
             )
             .ok()
@@ -474,6 +483,66 @@ async fn the_sweeper_never_takes_the_reservation_of_a_running_session() {
     sweep().await;
     assert_eq!(proxy.output_left(1_000), 940);
     sweeper.shutdown().await;
+}
+
+/// Measured on Vertex with gemini-4-live-translate: silence brings no speech
+/// signal, and one report of 25 input and 25 output tokens per second.
+#[tokio::test]
+async fn a_live_translation_counts_every_second_as_it_is_sent() {
+    // The setup itself reserves 4,000 input tokens.
+    const CAP: i64 = 4_000;
+    let second = || {
+        let pcm = base64::engine::general_purpose::STANDARD.encode([0_u8; 32_000]);
+        json!({"realtimeInput": {"audio": {"mimeType": "audio/pcm;rate=16000", "data": pcm}}})
+    };
+    let billed = json!({"usageMetadata": {"promptTokenCount": 25, "responseTokenCount": 25}});
+    for (name, extra) in [
+        ("models/gemini-4-live-translate", json!({})),
+        (
+            "models/gemini-4-live",
+            json!({"translationConfig": {"targetLanguageCode": "ko"}}),
+        ),
+    ] {
+        for (reports, seconds) in [(0, 15), (14, 15), (15, 15)] {
+            let proxy = Proxy::with(
+                vec![limit(LimitKind::InputTokens, CAP)],
+                vec![vertex_record(1, "project-a", "global", &[])],
+                DialectCache::Inherit,
+                true,
+            )
+            .await;
+            let setup = json!({"setup": {"model": name, "generationConfig": extra.clone()}});
+            let mut session = proxy.prepare(DEVELOPER, setup).await.expect("opens");
+            let mut usage = session.start_usage();
+            let mut metrics = RealtimeStreamMetrics::new();
+            for sent in 0..seconds {
+                assert!(proxy.send(&mut usage, second()));
+                if sent < reports {
+                    receive(&mut metrics, &mut usage, billed.clone());
+                }
+            }
+            drop((usage, session));
+            let left = (0..=CAP)
+                .rev()
+                .find(|input| proxy.reserve_input(*input).is_some());
+            assert_eq!(left, Some(CAP - 25 * seconds), "{name}, {reports} reports");
+        }
+    }
+
+    let proxy = Proxy::with(
+        vec![limit(LimitKind::InputTokens, CAP)],
+        vec![vertex_record(1, "project-a", "global", &[])],
+        DialectCache::Inherit,
+        true,
+    )
+    .await;
+    let setup = json!({"setup": {"model": "models/gemini-4-live-translate"}});
+    let mut session = proxy.prepare(DEVELOPER, setup).await.expect("opens");
+    let mut usage = session.start_usage();
+    let sent = (0..1_000)
+        .take_while(|_| proxy.send(&mut usage, second()))
+        .count();
+    assert_eq!(sent, 160, "160 seconds of 25 tokens fill the limit");
 }
 
 // QA 22, 23
