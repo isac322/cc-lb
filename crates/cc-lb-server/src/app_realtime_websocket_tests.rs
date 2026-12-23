@@ -3384,22 +3384,65 @@ impl io::Write for LogBuffer {
     }
 }
 
-#[tokio::test(flavor = "current_thread")]
+#[tokio::test]
 async fn live_query_key_authenticates_and_stays_inside_the_proxy() {
+    run_live_key_sessions().await;
+}
+
+#[tokio::test]
+async fn live_query_key_never_reaches_logs() {
     use tracing_subscriber::layer::{Layer as _, SubscriberExt as _};
+
+    // Tracing caches callsite interest process-wide. With a scoped subscriber,
+    // another test thread can register a callsite as disabled first.
+    const CHILD: &str = "CC_LB_LIVE_KEY_LOG_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let (_, module) = module_path!().split_once("::").expect("module in a crate");
+        let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                &format!("{module}::live_query_key_never_reaches_logs"),
+            ])
+            .env(CHILD, "1")
+            .output()
+            .expect("spawn the log capture child");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "log capture child failed: {}\n{stdout}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
 
     let logs = LogBuffer::default();
     let writer = logs.clone();
     let subscriber = tracing_subscriber::registry().with(
         tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .with_span_events(tracing_subscriber::fmt::format::FmtSpan::FULL)
             .with_writer(move || writer.clone())
             .with_filter(
                 tracing_subscriber::filter::Targets::new()
                     .with_target("cc_lb", tracing::Level::TRACE),
             ),
     );
-    let _guard = tracing::subscriber::set_default(subscriber);
+    tracing::subscriber::set_global_default(subscriber).expect("install the child subscriber");
+    run_live_key_sessions().await;
 
+    let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    assert!(logs.contains("cc_lb"), "the capture saw proxy logs");
+    assert!(
+        logs.contains("request_started"),
+        "the capture saw the Live handshake"
+    );
+    assert!(!logs.contains(TEST_KEY.plaintext.as_str()) && !logs.contains("aux-secret"));
+}
+
+/// Live sessions that authenticate with each way of sending the key. Checks
+/// what the provider and the lifecycle events receive.
+async fn run_live_key_sessions() {
     let key = TEST_KEY.plaintext.as_str();
     let cases = [
         // The JavaScript SDK.
@@ -3483,9 +3526,6 @@ async fn live_query_key_authenticates_and_stays_inside_the_proxy() {
         provider.await.unwrap();
         task.abort();
     }
-    let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
-    assert!(logs.contains("cc_lb"), "the capture saw proxy logs");
-    assert!(!logs.contains(key) && !logs.contains("aux-secret"));
 }
 
 #[tokio::test]

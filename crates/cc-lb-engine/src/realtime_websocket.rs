@@ -407,6 +407,9 @@ fn has_transcript(transcription: Option<&GeminiTranscription>) -> bool {
 struct LiveActivity {
     /// Input that the provider has not started to answer.
     input_pending: bool,
+    /// The client explicitly asked for that answer. Detected speech does not
+    /// count: a speaker may stop a continuous translation at any time.
+    client_asked: bool,
     /// The open turn produced model output, so only its end completes it.
     answering: bool,
     /// The open turn was interrupted, so its end does not answer new input.
@@ -656,6 +659,11 @@ impl RealtimeStreamMetrics {
                     });
                 if sends_input {
                     self.live.input_pending = true;
+                    self.live.client_asked |= answers_tool
+                        || event.client_content.is_some()
+                        || event.realtime_input.as_ref().is_some_and(|input| {
+                            input.activity_start.is_some() || input.text.is_some_and(|text| text.0)
+                        });
                     // The call ended the output; the result asks for more.
                     self.live.answering &= !answers_tool;
                     self.turn_complete = Some(false);
@@ -734,9 +742,12 @@ impl RealtimeStreamMetrics {
                 };
                 self.observe_gemini_wait(&event, now);
                 self.observe_first_output(&event, now);
+                // The frame that ends a turn also clears its pending input.
+                let input_was_pending = self.live.input_pending;
                 if let Some(complete) = self.live.observe(&event) {
                     self.turn_complete = Some(complete);
                 }
+                self.live.client_asked &= self.live.input_pending;
                 let setup = |name: &str| event.setup_complete.as_ref()?.get(name);
                 self.record_provider_ids(
                     setup("sessionId")
@@ -750,7 +761,7 @@ impl RealtimeStreamMetrics {
                     setup("connectionId").or_else(|| setup("connection_id")),
                 );
                 usage.first_meaningful_output_ms = self.first_meaningful_output_ms();
-                usage.observe_gemini(&event, self.live.input_pending);
+                usage.observe_gemini(&event, input_was_pending || self.live.input_pending);
             }
         }
     }
@@ -1435,6 +1446,7 @@ impl RealtimeWebSocketSession {
         let idle = turn_complete
             || (self.continuous_output
                 && metrics.first_model_output_ms.is_some()
+                && !metrics.live.client_asked
                 && !metrics.live.cut_off
                 && !metrics.live.in_progress);
         // Google reports failures through the close code, so an earlier
@@ -1885,7 +1897,7 @@ struct LiveSearch {
     turn: UsageCounts,
     /// What the current turn already added to the totals.
     counted: BTreeMap<String, u64>,
-    /// The slice that holds `counted`.
+    /// The slice of the turn's own usage report, which also holds `counted`.
     slice: Option<usize>,
     /// The turn searched too often to tell new queries from repeated ones.
     overflowed: bool,
@@ -1946,6 +1958,7 @@ impl RealtimeUsage {
     /// Waits for the last active update, so that none follows the terminal
     /// event. A failed publisher is recorded on the request and costs no usage.
     pub async fn settle(mut self) -> Self {
+        self.close_search();
         if let Some(publisher) = self.publisher.take() {
             publisher.stop().await;
         }
@@ -1973,7 +1986,7 @@ impl RealtimeUsage {
                 || event.tool_call.is_some()
                 || content.is_some_and(|content| content.model_turn.is_some()))
         {
-            self.search = LiveSearch::default();
+            self.close_search();
         }
         let grounding = content.and_then(|content| content.grounding_metadata.as_ref());
         if let Some(metadata) = grounding {
@@ -1988,6 +2001,7 @@ impl RealtimeUsage {
         let changed = report.is_some() || grounding.is_some();
         if let Some(report) = report {
             self.add_live_report(report);
+            self.search.slice.get_or_insert(self.current_slice);
         }
         if changed {
             self.count_search();
@@ -2006,23 +2020,9 @@ impl RealtimeUsage {
         let band = self.tariff.as_ref().map_or(0, |(model, context)| {
             cc_lb_pricing::pricing_band_floor(model, *context, context_tokens)
         });
+        self.current_slice = self.slice_for(band, report.service_tier.as_deref());
         let counts = self.counts.get_or_insert_default();
-        let slices = &mut counts.pricing_slices;
-        self.current_slice = slices
-            .iter()
-            .zip(&self.slice_bands)
-            .position(|(slice, slice_band)| {
-                *slice_band == band && slice.service_tier == report.service_tier
-            })
-            .unwrap_or_else(|| {
-                self.slice_bands.push(band);
-                slices.push(UsagePricingSlice {
-                    service_tier: report.service_tier.clone(),
-                    ..Default::default()
-                });
-                slices.len() - 1
-            });
-        let slice = &mut slices[self.current_slice];
+        let slice = &mut counts.pricing_slices[self.current_slice];
         slice.input_tokens = slice.input_tokens.saturating_add(report.input_tokens);
         slice.output_tokens = slice.output_tokens.saturating_add(report.output_tokens);
         slice.cache_read_input_tokens = slice
@@ -2072,10 +2072,42 @@ impl RealtimeUsage {
         }
     }
 
+    /// Finds or adds the slice of one price band and service tier.
+    fn slice_for(&mut self, band: u64, service_tier: Option<&str>) -> usize {
+        let slices = &mut self.counts.get_or_insert_default().pricing_slices;
+        slices
+            .iter()
+            .zip(&self.slice_bands)
+            .position(|(slice, slice_band)| {
+                *slice_band == band && slice.service_tier.as_deref() == service_tier
+            })
+            .unwrap_or_else(|| {
+                self.slice_bands.push(band);
+                slices.push(UsagePricingSlice {
+                    service_tier: service_tier.map(str::to_owned),
+                    ..Default::default()
+                });
+                slices.len() - 1
+            })
+    }
+
+    /// Ends the search evidence of a turn. A turn that never reported its
+    /// usage keeps its searches in the lowest band, beside no tokens.
+    fn close_search(&mut self) {
+        if self.search.slice.is_none() && !self.search.turn_tools().is_empty() {
+            self.search.slice = Some(self.slice_for(0, None));
+            let counts = self.counts.get_or_insert_default();
+            counts.present = true;
+            counts.billable_present = true;
+            self.count_search();
+        }
+        self.search = LiveSearch::default();
+    }
+
     /// Search is billed beside tokens. Evidence that precedes the usage of its
     /// turn waits for it.
     fn count_search(&mut self) {
-        let Some(counts) = self.counts.as_mut() else {
+        let (Some(counts), Some(slice)) = (self.counts.as_mut(), self.search.slice) else {
             return;
         };
         let tools = self.search.turn_tools();
@@ -2087,7 +2119,6 @@ impl RealtimeUsage {
             &self.search.counted,
             &tools,
         );
-        let slice = *self.search.slice.get_or_insert(self.current_slice);
         replace_tools(
             &mut counts.pricing_slices[slice].server_side_tool_usage,
             &self.search.counted,
@@ -2783,6 +2814,49 @@ mod tests {
                 "{tail:?}"
             );
         }
+        // So does a request that the client made and nothing answered.
+        const TEXT: &str = r#"{"realtimeInput":{"text":"hi"}}"#;
+        const START: &str = r#"{"realtimeInput":{"activityStart":{}}}"#;
+        const END: &str = r#"{"realtimeInput":{"activityEnd":{}}}"#;
+        for (tail, expected) in [
+            (vec![(true, TEXT)], false),
+            (vec![(true, START)], false),
+            (vec![(true, START), (true, END)], false),
+            (vec![(true, TEXT), (false, OUTPUT)], true),
+            // The normal end of a manually marked speech.
+            (vec![(true, START), (false, OUTPUT), (true, END)], true),
+            // Streamed audio and detected speech need no answer.
+            (vec![(true, AUDIO)], true),
+            (vec![(false, SPEECH)], true),
+        ] {
+            let (observer, mut events) = timing_observer();
+            let (mut usage, mut metrics) = replay(translate);
+            for (from_client, frame) in &tail {
+                let now = Instant::now();
+                if *from_client {
+                    metrics.observe_client_frame_at(G, frame.as_bytes(), now);
+                } else {
+                    metrics.observe_provider_frame_at(G, frame.as_bytes(), now, &mut usage);
+                }
+            }
+            let mut session = live_session(observer);
+            session.continuous_output = true;
+            session.finish(
+                usage,
+                metrics,
+                DownstreamClosed,
+                super::RealtimeWebSocketDiagnostics::default().with_close(1000, "closed"),
+            );
+            let completed = std::iter::from_fn(|| events.try_recv().ok())
+                .find_map(|event| match event {
+                    cc_lb_lifecycle::LifecycleEvent::StreamCompleted { result, .. } => {
+                        Some(result.is_ok())
+                    }
+                    _ => None,
+                })
+                .expect("stream result");
+            assert_eq!(completed, expected, "{tail:?}");
+        }
         // A translation session that produced nothing did no work.
         assert!(!finish_live(SETUP.2, true, DownstreamClosed, Some(1000)).0);
         // Conversational output without the end of its turn stays unfinished.
@@ -2871,6 +2945,52 @@ mod tests {
 
         // Without new input, repeated metadata still describes the ended turn.
         assert_eq!(searched(replay(&frames(SPEECH_END)).0), (2, 1));
+    }
+
+    #[tokio::test]
+    async fn live_search_joins_the_slice_of_its_own_turn() {
+        // The tiers put the two turns into two slices.
+        const FIRST: &str = r#"{"serverContent":{"modelTurn":{"parts":[{"text":"hi"}]},"turnComplete":true},"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":2,"serviceTier":"standard"}}"#;
+        const SECOND: &str = r#"{"serverContent":{"modelTurn":{"parts":[{"text":"hi"}]},"turnComplete":true},"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":2,"serviceTier":"priority"}}"#;
+        const QUERIES: &str =
+            r#"{"serverContent":{"groundingMetadata":{"webSearchQueries":["a","b"]}}}"#;
+        // Grounding, the end of the turn and its usage in one frame.
+        const ALL: &str = r#"{"serverContent":{"groundingMetadata":{"webSearchQueries":["a","b"]},"turnComplete":true},"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":2,"serviceTier":"priority"}}"#;
+        let slices = |usage: &RealtimeUsage| {
+            let snapshot = usage.snapshot();
+            let searches: Vec<_> = snapshot
+                .pricing_slices
+                .iter()
+                .map(|slice| {
+                    let tools = slice.server_side_tool_usage.as_ref();
+                    (
+                        slice.input_tokens,
+                        tools.map_or(0, |tools| tools["web_search"]),
+                    )
+                })
+                .collect();
+            let total = snapshot
+                .server_side_tool_usage
+                .map_or(0, |tools| tools["web_search"]);
+            (total, searches)
+        };
+        let run = |frames: &[&str]| replay(&frames.join("\n")).0;
+
+        let waiting = run(&[QUERIES, FIRST, SPEECH, QUERIES]);
+        assert_eq!(slices(&waiting), (2, vec![(10, 2)]));
+        let own = run(&[QUERIES, FIRST, SPEECH, QUERIES, SECOND]);
+        assert_eq!(slices(&own), (4, vec![(10, 2), (10, 2)]));
+        let combined = run(&[QUERIES, FIRST, SPEECH, ALL]);
+        assert_eq!(slices(&combined), (4, vec![(10, 2), (10, 2)]));
+
+        // The session, or the turn, ended without a usage report.
+        let ended = waiting.settle().await;
+        assert_eq!(slices(&ended), (4, vec![(10, 2), (0, 2)]));
+        let turn_done = r#"{"serverContent":{"turnComplete":true}}"#;
+        let skipped = run(&[QUERIES, FIRST, SPEECH, QUERIES, turn_done, SPEECH, SECOND]);
+        assert_eq!(slices(&skipped), (4, vec![(10, 2), (0, 2), (10, 0)]));
+        let only_search = run(&[QUERIES]).settle().await;
+        assert_eq!(slices(&only_search), (2, vec![(0, 2)]));
     }
 
     #[test]

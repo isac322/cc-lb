@@ -1287,16 +1287,15 @@ pub(crate) fn merge_usage_value_for_shape_with_policy(
 /// Whether a usage object measures its request. Gemini attaches
 /// `usageMetadata` holding only `trafficType` to every streamed chunk; that is
 /// not a measured zero. Neither is a zero for one part of the request: only
-/// input and output, or input and the total, prove that nothing was used.
+/// input and output, or input and the total, prove that nothing was used. A
+/// positive total beside zero parts leaves tokens unexplained.
 fn is_measured_usage(reported: &Value, shape: Option<UsageShape>) -> bool {
     const INPUT: [&str; 3] = ["promptTokenCount", "prompt_tokens", "input_tokens"];
-    const OUTPUT: [&str; 6] = [
+    const OUTPUT: [&str; 4] = [
         "candidatesTokenCount",
         "responseTokenCount",
         "completion_tokens",
         "output_tokens",
-        "totalTokenCount",
-        "total_tokens",
     ];
     const PARTS: [&str; 3] = [
         "thoughtsTokenCount",
@@ -1311,13 +1310,17 @@ fn is_measured_usage(reported: &Value, shape: Option<UsageShape>) -> bool {
     };
     let counted = INPUT
         .iter()
-        .chain(&OUTPUT[..4])
+        .chain(&OUTPUT)
         .chain(&PARTS)
         .filter_map(count)
         .any(|tokens| tokens > 0);
+    let total = count(&"totalTokenCount").or_else(|| count(&"total_tokens"));
     counted
         || (INPUT.iter().any(|name| count(name).is_some())
-            && (embeds || OUTPUT.iter().any(|name| count(name).is_some())))
+            && match total {
+                Some(total) => total == 0,
+                None => embeds || OUTPUT.iter().any(|name| count(name).is_some()),
+            })
 }
 
 /// Normalize the `usageMetadata` of one Gemini message on its own.
@@ -5774,6 +5777,8 @@ mod tests {
             serde_json::json!({"cachedContentTokenCount": 0}),
             serde_json::json!({"candidatesTokenCount": 0, "thoughtsTokenCount": 0}),
             serde_json::json!({"totalTokenCount": 0}),
+            serde_json::json!({"promptTokenCount": 0, "totalTokenCount": 9}),
+            serde_json::json!({"promptTokenCount": 0, "candidatesTokenCount": 0, "totalTokenCount": 9}),
         ] {
             for shape in [UsageShape::GeminiGenerateContent, UsageShape::GeminiEmbed] {
                 let usage = usage_from_value_for_shape(

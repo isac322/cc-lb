@@ -727,8 +727,10 @@ fn publish_usage_partial(
     partial: &mut Partial,
     now: Instant,
     now_ms: u64,
+    first_response: bool,
 ) {
-    if partial.usage_partial_due_at(now) {
+    // The first response time appears once; no later report would repeat it soon.
+    if first_response || partial.usage_partial_due_at(now) {
         if bus.is_some() {
             partial.record_usage_partial_emit_at(now);
         }
@@ -1491,11 +1493,14 @@ async fn handle_event(
             .entry(event_id.clone())
             .or_insert_with(|| Partial::new(now, event_id.clone()));
         partial.touch(now);
+        let had_first_response = partial.first_meaningful_output_ms.is_some();
         merge(partial, event);
 
         if let Some(trigger) = trigger {
             if trigger == PartialTrigger::UsageObserved {
-                publish_usage_partial(bus, partial, now, now_ms);
+                let first_response =
+                    !had_first_response && partial.first_meaningful_output_ms.is_some();
+                publish_usage_partial(bus, partial, now, now_ms, first_response);
             } else {
                 publish_partial(bus, partial, trigger, now_ms);
             }
@@ -3817,6 +3822,53 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].source_kind.as_deref(), Some("proxy"));
         assert_eq!(rows[0].source_ref_id.as_deref(), Some("ingress-123"));
+    }
+
+    #[tokio::test]
+    async fn the_first_response_time_is_published_once_despite_the_throttle() {
+        use cc_lb_control::event_bus::InMemoryBus;
+
+        let bus = InMemoryBus::new();
+        let mut updates = bus.subscribe();
+        let event_id = eid("live-first-response-throttle");
+        let mut partials = HashMap::from([(event_id.clone(), Partial::orphan(event_id.clone()))]);
+        let store = CapturingStore::default();
+        let metrics = noop_metrics();
+        let mut writer = RowWriter::default();
+        for (input_tokens, first_meaningful_output_ms) in
+            [(1, None), (2, Some(640)), (3, Some(640))]
+        {
+            // Keep the throttle closed however slowly the test runs.
+            partials
+                .get_mut(&event_id)
+                .expect("active partial")
+                .record_usage_partial_emit_at(Instant::now() + Duration::from_secs(3_600));
+            handle_event(
+                &store,
+                Some(&bus),
+                metrics.as_ref(),
+                &mut writer,
+                &mut partials,
+                8,
+                LifecycleEvent::UsageObserved {
+                    event_id: event_id.clone(),
+                    usage: UsageSnapshot {
+                        input_tokens,
+                        first_meaningful_output_ms,
+                        ..Default::default()
+                    },
+                    source: UsageSource::NonStreamBody,
+                },
+            )
+            .await;
+        }
+        let mut published = Vec::new();
+        while let Ok(update) = updates.try_recv() {
+            if let RequestEventUpdate::Partial(partial) = update {
+                published.push((partial.input_tokens, partial.first_meaningful_output_ms));
+            }
+        }
+        assert_eq!(published, [(Some(2), Some(640))]);
     }
 
     #[test]
