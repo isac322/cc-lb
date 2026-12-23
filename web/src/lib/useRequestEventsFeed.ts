@@ -756,14 +756,15 @@ export function useRequestEventsFeed(
       ts_ms: currentCursorTs,
       event_id: currentCursorEventId,
     };
+    // Leaving this page abandons its search, wherever the next rows come from.
+    abandonHistoryRequest();
+    setSearchingOlder(false);
     const nextPageIndex = clampedPage + 1;
     const cached = activeSnapshots[clampedPage];
     if (
       cached?.cursor.ts_ms === currentCursorTs &&
       cached.cursor.event_id === currentCursorEventId
     ) {
-      abandonHistoryRequest();
-      setSearchingOlder(false);
       setPage(nextPageIndex);
       return;
     }
@@ -783,9 +784,7 @@ export function useRequestEventsFeed(
       return;
     }
     if (exhaustedCursorKeys.has(currentCursorKey)) return;
-    abandonHistoryRequest();
     const requestGeneration = requestGenerationRef.current;
-    setSearchingOlder(false);
     setLoadingNext(true);
     setNextError(null);
     try {
