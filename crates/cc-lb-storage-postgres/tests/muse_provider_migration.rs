@@ -1,7 +1,9 @@
 use anyhow::Result;
+use cc_lb_storage_api::UpstreamAffinityKind;
 use sqlx::{AssertSqlSafe, PgConnection};
 
 const PRE_MUSE_VERSION: i64 = 205;
+const PRE_GEMINI_RESOURCE_VERSION: i64 = 209;
 
 /// Every upstream kind that existed before the Muse migration, with nondefault
 /// revisions, a federated record, and rows in each table whose checks change.
@@ -197,6 +199,70 @@ async fn muse_upgrade_preserves_rows_and_widens_checks() -> Result<()> {
                 "{invalid}"
             );
         }
+        Ok(())
+    }
+    .await;
+    isolated.drop().await?;
+    result
+}
+
+/// Bindings of every kind the previous schema knew survive the upgrade.
+#[tokio::test]
+async fn gemini_resource_upgrade_keeps_every_affinity_kind() -> Result<()> {
+    let Some(url) = std::env::var("CI_POSTGRES_URL")
+        .ok()
+        .or_else(|| std::env::var("PG_URL").ok())
+    else {
+        eprintln!("skip: CI_POSTGRES_URL or PG_URL not set");
+        return Ok(());
+    };
+    let isolated = crate::pg_test_support::IsolatedPg::create_empty(&url).await?;
+    let result: Result<()> = async {
+        let pool = isolated.pool(1).await?;
+        let mut conn = pool.acquire().await?;
+        let migrator = sqlx::migrate!("./migrations");
+        migrator
+            .run_direct(Some(PRE_GEMINI_RESOURCE_VERSION), &mut *conn, false)
+            .await?;
+        sqlx::raw_sql(PRE_MUSE_ROWS).execute(&mut *conn).await?;
+        let insert = "INSERT INTO upstream_affinity_v1 (principal_id, provider, kind, value_sha256, upstream_id, owner_epoch, observed_at_unix_secs, expires_at_unix_secs) \
+                      SELECT 'upgrade', 'any', $1, sha256('v'), id, 4, 5, $2 FROM upstream_spec_v1 WHERE name = 'v-cred'";
+        let new_kinds = ["gemini_file_id", "gemini_voice"];
+        for (index, kind) in UpstreamAffinityKind::ALL.into_iter().enumerate() {
+            let result = sqlx::query(insert)
+                .bind(kind.as_str())
+                .bind((index % 2 == 0).then_some(900_i64))
+                .execute(&mut *conn)
+                .await;
+            assert_eq!(
+                result.is_err(),
+                new_kinds.contains(&kind.as_str()),
+                "{kind:?}"
+            );
+        }
+        let before = dump(&mut conn, "upstream_affinity_v1").await?;
+        assert_eq!(before.len(), UpstreamAffinityKind::ALL.len() - 2 + 1);
+
+        migrator.run_direct(None, &mut *conn, false).await?;
+
+        assert_eq!(dump(&mut conn, "upstream_affinity_v1").await?, before);
+        for kind in new_kinds {
+            sqlx::query(insert)
+                .bind(kind)
+                .bind(None::<i64>)
+                .execute(&mut *conn)
+                .await?;
+        }
+        // Rows from before the upgrade stay writable.
+        sqlx::query("UPDATE upstream_affinity_v1 SET observed_at_unix_secs = 6")
+            .execute(&mut *conn)
+            .await?;
+        let unknown = sqlx::query(insert)
+            .bind("gemini_unknown")
+            .bind(None::<i64>)
+            .execute(&mut *conn)
+            .await;
+        assert!(unknown.is_err());
         Ok(())
     }
     .await;

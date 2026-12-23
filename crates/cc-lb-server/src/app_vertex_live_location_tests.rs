@@ -2,6 +2,12 @@ use super::*;
 use std::sync::atomic::AtomicBool;
 
 const MODEL: &str = "gemini-transcribe-live-1";
+const DEVELOPER_PATH: &str =
+    "/gemini/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
+const VERTEX_PATH: &str =
+    "/gemini/ws/google.cloud.aiplatform.v1.LlmBidiService/BidiGenerateContent";
+const VERTEX_BETA_PATH: &str =
+    "/gemini/ws/google.cloud.aiplatform.v1beta1.LlmBidiService/BidiGenerateContent";
 
 /// Records the location of every signed handshake.
 #[derive(Clone, Default)]
@@ -90,16 +96,22 @@ impl LiveProvider {
         (socket, location, setup)
     }
 
-    async fn accept_with_headers(&self) -> (ProviderSocket, String, UpstreamMessage, HeaderMap) {
+    /// Accepts one connection without reading its setup.
+    async fn accept_socket(&self) -> (ProviderSocket, HeaderMap) {
         let mut headers = HeaderMap::new();
         #[allow(clippy::result_large_err)]
         let capture = |request: &ServerHandshakeRequest, response: ServerHandshakeResponse| {
             headers.clone_from(request.headers());
             Ok::<_, ServerHandshakeErrorResponse>(response)
         };
-        let mut socket = tokio_tungstenite::accept_hdr_async(self.tls_stream().await, capture)
+        let socket = tokio_tungstenite::accept_hdr_async(self.tls_stream().await, capture)
             .await
             .unwrap();
+        (socket, headers)
+    }
+
+    async fn accept_with_headers(&self) -> (ProviderSocket, String, UpstreamMessage, HeaderMap) {
+        let (mut socket, headers) = self.accept_socket().await;
         let setup = next(&mut socket).await;
         let value: Value = serde_json::from_slice(&setup.clone().into_data()).unwrap();
         let model = value["setup"]["model"].as_str().unwrap();
@@ -262,14 +274,17 @@ impl LiveProxy {
     }
 
     async fn connect(&self) -> ClientSocket {
+        self.connect_at(DEVELOPER_PATH).await
+    }
+
+    async fn connect_at(&self, path: &str) -> ClientSocket {
+        connect_async(self.request(path)).await.unwrap().0
+    }
+
+    fn request(&self, path: &str) -> http::Request<()> {
         let mut request = websocket_request(self.address);
-        *request.uri_mut() = format!(
-            "ws://{}/gemini/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
-            self.address
-        )
-        .parse()
-        .unwrap();
-        connect_async(request).await.unwrap().0
+        *request.uri_mut() = format!("ws://{}{path}", self.address).parse().unwrap();
+        request
     }
 
     fn signed_locations(&self) -> Vec<String> {
@@ -393,6 +408,27 @@ impl cc_lb_engine::LimitCostEstimator for RegionalEstimator {
     }
 }
 
+/// Gives the fixture principal one limit over an hour.
+fn set_limit(state: &mut ProxyState, kind: cc_lb_storage_api::principal::LimitKind, cap: i64) {
+    let limit = cc_lb_storage_api::principal::Limit {
+        kind,
+        window_secs: 3600,
+        cap_micros: cap,
+    };
+    let view = state.dynamic_view.load();
+    state.dynamic_view.store(
+        cc_lb_control::DynamicViewBuilder::from_view(&view)
+            .principal_view(Arc::new(PrincipalView::for_tests(
+                TEST_PRINCIPAL,
+                true,
+                vec!["*".to_owned()],
+                vec![limit],
+                HashMap::new(),
+            )))
+            .build(),
+    );
+}
+
 #[tokio::test]
 async fn qa_loc_live_move_replaces_the_reservation_with_the_regional_estimate() {
     for (cap, admitted) in [(110, true), (105, false)] {
@@ -413,24 +449,7 @@ async fn qa_loc_live_move_replaces_the_reservation_with_the_regional_estimate() 
                 .with_limit_cost_estimator(Arc::new(RegionalEstimator))
             },
             |state| {
-                let view = state.dynamic_view.load();
-                let limits = vec![cc_lb_storage_api::principal::Limit {
-                    kind: cc_lb_storage_api::principal::LimitKind::CostUsd,
-                    window_secs: 3600,
-                    cap_micros: cap,
-                }];
-                let principal_view = PrincipalView::for_tests(
-                    TEST_PRINCIPAL,
-                    true,
-                    vec!["*".to_owned()],
-                    limits,
-                    HashMap::new(),
-                );
-                state.dynamic_view.store(
-                    cc_lb_control::DynamicViewBuilder::from_view(&view)
-                        .principal_view(Arc::new(principal_view))
-                        .build(),
-                );
+                set_limit(state, cc_lb_storage_api::principal::LimitKind::CostUsd, cap);
             },
         )
         .await;
@@ -440,7 +459,10 @@ async fn qa_loc_live_move_replaces_the_reservation_with_the_regional_estimate() 
         client.send(turn.clone()).await.unwrap();
         let (mut socket, _, _) = provider.accept().await;
         work(STAGE_WORK);
-        socket.send(close(1008, &rejection("global"))).await.unwrap();
+        socket
+            .send(close(1008, &rejection("global")))
+            .await
+            .unwrap();
         if admitted {
             // Both estimates together would exceed the cap.
             let (mut serving, location, _) = provider.accept().await;
@@ -557,7 +579,10 @@ async fn qa_loc_wif_credential_serves_the_model_from_a_fallback_location() {
             while socket.next().await.is_some() {}
         }
     }
-    assert_eq!(proxy.finished_events().await, (vec![1, 2], vec![false, true]));
+    assert_eq!(
+        proxy.finished_events().await,
+        (vec![1, 2], vec![false, true])
+    );
     assert_eq!(exchange.0.load(Ordering::SeqCst), 1, "one shared token");
 }
 
@@ -613,7 +638,10 @@ async fn qa_loc_live_every_physical_handshake_is_one_attempt() {
             provider.refuse("401 Unauthorized").await;
         }
         let (mut socket, _, _) = provider.accept().await;
-        socket.send(close(1008, &rejection("global"))).await.unwrap();
+        socket
+            .send(close(1008, &rejection("global")))
+            .await
+            .unwrap();
         if refused[1] {
             provider.refuse("401 Unauthorized").await;
         }
@@ -664,7 +692,10 @@ async fn qa_loc_live_rejected_model_moves_once_and_replays_early_frames_in_order
         let (mut rejected, location, _) = provider.accept().await;
         assert_eq!(location, "global");
         sync(&mut client).await;
-        rejected.send(close(1008, &rejection("global"))).await.unwrap();
+        rejected
+            .send(close(1008, &rejection("global")))
+            .await
+            .unwrap();
 
         let (mut serving, location, sent_setup) = provider.accept().await;
         assert_eq!(location, "us");
@@ -711,7 +742,11 @@ async fn qa_loc_live_other_closes_never_move_the_session() {
     let other_model = "Publisher model `projects/project-123/locations/global/publishers/google/models/other` was not found";
     for (complete, code, reason) in [
         (true, 1008, rejection("global")),
-        (false, 1008, "Request contains an invalid argument.".to_owned()),
+        (
+            false,
+            1008,
+            "Request contains an invalid argument.".to_owned(),
+        ),
         (false, 1008, other_model.to_owned()),
         (false, 1011, rejection("global")),
     ] {
@@ -745,7 +780,10 @@ async fn qa_loc_live_returns_the_first_rejection_when_no_location_serves_the_mod
     for expected in ["global", "us", "eu"] {
         let (mut socket, location, _) = provider.accept().await;
         assert_eq!(location, expected);
-        socket.send(close(1008, &rejection(expected))).await.unwrap();
+        socket
+            .send(close(1008, &rejection(expected)))
+            .await
+            .unwrap();
     }
     assert_eq!(next_close(&mut client).await, (1008, rejection("global")));
     assert_eq!(proxy.finished_events().await.0, [1, 2, 3]);
@@ -755,7 +793,10 @@ async fn qa_loc_live_returns_the_first_rejection_when_no_location_serves_the_mod
     client.send(setup()).await.unwrap();
     let (mut socket, location, _) = provider.accept().await;
     assert_eq!(location, "global");
-    socket.send(close(1008, &rejection("global"))).await.unwrap();
+    socket
+        .send(close(1008, &rejection("global")))
+        .await
+        .unwrap();
     assert_eq!(next_close(&mut client).await, (1008, rejection("global")));
     provider.assert_no_pending_connection();
 }
@@ -768,14 +809,18 @@ struct OwnerStore {
     calls: AtomicU64,
     /// A bind waits while a test holds this.
     binding: tokio::sync::Mutex<()>,
+    /// A lookup waits while a test holds this.
+    lookup: tokio::sync::Mutex<()>,
 }
 
 impl OwnerStore {
     async fn new() -> Arc<Self> {
-        let inner =
-            cc_lb_storage_sqlite::open_sqlite("sqlite::memory:", Arc::new(cc_lb_clock::SystemClock))
-                .await
-                .unwrap();
+        let inner = cc_lb_storage_sqlite::open_sqlite(
+            "sqlite::memory:",
+            Arc::new(cc_lb_clock::SystemClock),
+        )
+        .await
+        .unwrap();
         inner.initialize().await.unwrap();
         Arc::new(Self {
             inner,
@@ -783,6 +828,7 @@ impl OwnerStore {
             fail_lookups: AtomicBool::new(false),
             calls: AtomicU64::new(0),
             binding: tokio::sync::Mutex::new(()),
+            lookup: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -854,6 +900,7 @@ impl cc_lb_storage_api::UpstreamAffinityStore for OwnerStore {
         ttl_secs: u64,
     ) -> StorageResult<Vec<cc_lb_storage_api::UpstreamAffinityBinding>> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        let _lookup = self.lookup.lock().await;
         if self.fail_lookups.load(Ordering::SeqCst) {
             return Err(storage_down());
         }
@@ -941,7 +988,10 @@ async fn qa_loc_live_handle_resumes_at_the_location_that_issued_it() {
         .await
         .unwrap();
     let (mut socket, _, _) = provider.accept().await;
-    socket.send(close(1008, &rejection("global"))).await.unwrap();
+    socket
+        .send(close(1008, &rejection("global")))
+        .await
+        .unwrap();
     let (mut serving, location, _) = provider.accept().await;
     assert_eq!(location, "us");
     issue_handles(
@@ -1090,7 +1140,10 @@ async fn qa_loc_live_handle_binding_belongs_to_its_principal_and_owner_identity(
         .await
         .unwrap();
     let (mut socket, _, _) = provider.accept().await;
-    socket.send(close(1008, &rejection("global"))).await.unwrap();
+    socket
+        .send(close(1008, &rejection("global")))
+        .await
+        .unwrap();
     let (mut serving, _, _) = provider.accept().await;
     issue_handles(&mut client, &mut serving, &[handle_update("handle-1")]).await;
 
@@ -1159,7 +1212,10 @@ async fn qa_loc_live_handle_of_a_removed_location_is_refused() {
         .await
         .unwrap();
     let (mut socket, _, _) = provider.accept().await;
-    socket.send(close(1008, &rejection("global"))).await.unwrap();
+    socket
+        .send(close(1008, &rejection("global")))
+        .await
+        .unwrap();
     let (mut serving, _, _) = provider.accept().await;
     issue_handles(&mut client, &mut serving, &[handle_update("handle-1")]).await;
 
@@ -1199,7 +1255,10 @@ async fn qa_loc_live_unknown_handle_moves_past_a_location_that_refuses_the_model
             .unwrap();
         let (mut socket, location, _) = provider.accept().await;
         assert_eq!(location, "global");
-        socket.send(close(1008, &rejection("global"))).await.unwrap();
+        socket
+            .send(close(1008, &rejection("global")))
+            .await
+            .unwrap();
         let (mut serving, location, sent) = provider.accept().await;
         assert_eq!(location, "us");
         let sent: Value = serde_json::from_slice(&sent.into_data()).unwrap();
@@ -1233,13 +1292,22 @@ async fn qa_loc_live_handle_is_never_delivered_without_its_binding() {
     serving.send(setup_complete()).await.unwrap();
     assert_eq!(next(&mut client).await, setup_complete());
     serving.send(handle_update("lost")).await.unwrap();
-    assert_eq!(local_close(&mut client).await, (1011, "session resumption is unavailable".to_owned()));
+    assert_eq!(
+        local_close(&mut client).await,
+        (1011, "session resumption is unavailable".to_owned())
+    );
     while serving.next().await.is_some() {}
 
     store.fail_lookups.store(true, Ordering::SeqCst);
     let mut client = proxy.connect().await;
     client.send(resume("handle-1")).await.unwrap();
-    assert_eq!(local_close(&mut client).await, (1011, "upstream affinity is unavailable for opaque request content".to_owned()));
+    assert_eq!(
+        local_close(&mut client).await,
+        (
+            1011,
+            "upstream affinity is unavailable for opaque request content".to_owned()
+        )
+    );
     provider.assert_no_pending_connection();
 }
 
@@ -1300,8 +1368,14 @@ async fn qa_loc_live_without_fallbacks_relays_the_rejection_and_early_frames_unh
         .unwrap();
     let (mut socket, location, _) = provider.accept().await;
     assert_eq!(location, "global");
-    assert_eq!(next(&mut socket).await, UpstreamMessage::Text("early".into()));
-    socket.send(close(1008, &rejection("global"))).await.unwrap();
+    assert_eq!(
+        next(&mut socket).await,
+        UpstreamMessage::Text("early".into())
+    );
+    socket
+        .send(close(1008, &rejection("global")))
+        .await
+        .unwrap();
     assert_eq!(next_close(&mut client).await, (1008, rejection("global")));
     provider.assert_no_pending_connection();
     assert_eq!(proxy.signed_locations(), ["primary-only"]);
@@ -1339,7 +1413,10 @@ async fn qa_loc_live_client_close_or_drain_during_hold_never_reconnects() {
         sync(&mut client).await;
         if drain {
             proxy.drain.trigger();
-            socket.send(close(1008, &rejection("global"))).await.unwrap();
+            socket
+                .send(close(1008, &rejection("global")))
+                .await
+                .unwrap();
             assert!(matches!(next(&mut client).await, UpstreamMessage::Close(_)));
         } else {
             client.close(None).await.unwrap();
@@ -1366,7 +1443,10 @@ async fn qa_loc_live_silent_provider_receives_held_frames_after_the_hold() {
     tokio::time::pause();
     tokio::time::advance(crate::app::realtime_websocket::LIVE_SETUP_HOLD).await;
     tokio::time::resume();
-    assert_eq!(next(&mut socket).await, UpstreamMessage::Text("early".into()));
+    assert_eq!(
+        next(&mut socket).await,
+        UpstreamMessage::Text("early".into())
+    );
     socket.send(setup_complete()).await.unwrap();
     assert_eq!(next(&mut client).await, setup_complete());
 }
@@ -1378,7 +1458,10 @@ async fn qa_loc_live_failed_second_handshake_reports_its_status() {
     let mut client = proxy.connect().await;
     client.send(setup()).await.unwrap();
     let (mut socket, _, _) = provider.accept().await;
-    socket.send(close(1008, &rejection("global"))).await.unwrap();
+    socket
+        .send(close(1008, &rejection("global")))
+        .await
+        .unwrap();
 
     provider.refuse("429 Too Many Requests").await;
 
@@ -1744,7 +1827,10 @@ async fn qa_loc_live_ending_survives_unread_client_frames() {
                 Ending::RefusedHandshake => provider.refuse("403 Forbidden").await,
                 Ending::RefusedSecondHandshake => {
                     let (mut socket, _, _) = provider.accept().await;
-                    socket.send(close(1008, &rejection("global"))).await.unwrap();
+                    socket
+                        .send(close(1008, &rejection("global")))
+                        .await
+                        .unwrap();
                     provider.refuse("403 Forbidden").await;
                 }
                 Ending::ProviderClose => {
@@ -1769,6 +1855,592 @@ async fn qa_loc_live_ending_survives_unread_client_frames() {
             assert_eq!((code, reason.as_str()), expected, "{ending:?}");
             // The client has not closed yet, but nothing waits for it.
             assert_eq!(proxy.drain.in_flight(), 0, "{ending:?}");
+        }
+    }
+}
+
+/// A conversational model, unlike [`MODEL`].
+const CHAT_MODEL: &str = "gemini-3.8-live";
+const VERTEX_NAME: &str =
+    "projects/project-123/locations/global/publishers/google/models/gemini-3.8-live";
+
+use cc_lb_storage_api::principal::LimitKind;
+
+fn chat_setup(model: &str, fields: &str) -> UpstreamMessage {
+    UpstreamMessage::Text(format!(r#"{{"setup":{{"model":"{model}"{fields}}}}}"#).into())
+}
+
+/// One client text turn that asks for an answer.
+fn text_turn(text: &str) -> UpstreamMessage {
+    UpstreamMessage::Text(
+        format!(
+            r#"{{"clientContent":{{"turns":[{{"role":"user","parts":[{{"text":"{text}"}}]}}],"turnComplete":true}}}}"#
+        )
+        .into(),
+    )
+}
+
+fn model_text(text: &str) -> UpstreamMessage {
+    UpstreamMessage::Text(
+        format!(r#"{{"serverContent":{{"modelTurn":{{"parts":[{{"text":"{text}"}}]}}}}}}"#).into(),
+    )
+}
+
+fn turn_report(input: u64, output: u64) -> UpstreamMessage {
+    UpstreamMessage::Text(
+        format!(
+            r#"{{"serverContent":{{"turnComplete":true}},"usageMetadata":{{"promptTokenCount":{input},"responseTokenCount":{output},"totalTokenCount":{}}}}}"#,
+            input + output
+        )
+        .into(),
+    )
+}
+
+fn limited_lifecycle(lifecycle: Lifecycle) -> Lifecycle {
+    with_static_limit_subject(
+        lifecycle,
+        LimitEngine::new(
+            Arc::new(KeyConcurrencyManager::new()),
+            Arc::new(cc_lb_clock::SystemClock),
+        ),
+        TEST_PRINCIPAL.to_owned(),
+        TEST_KEY.key_id.clone(),
+        TEST_KEY.record.clone(),
+    )
+}
+
+async fn limited_proxy(provider: &LiveProvider, kind: LimitKind, cap: i64) -> LiveProxy {
+    LiveProxy::start_with(
+        upstream(provider.base_url(), &[]),
+        limited_lifecycle,
+        |state| set_limit(state, kind, cap),
+    )
+    .await
+}
+
+/// Sends `setup` and completes it on both sides.
+async fn open_session(
+    provider: &LiveProvider,
+    client: &mut ClientSocket,
+    setup: UpstreamMessage,
+) -> ProviderSocket {
+    client.send(setup).await.unwrap();
+    let (mut socket, _) = provider.accept_socket().await;
+    assert!(next(&mut socket).await.is_text());
+    socket.send(setup_complete()).await.unwrap();
+    assert_eq!(next(client).await, setup_complete());
+    socket
+}
+
+/// The next frame that is not the answer to a ping. cc-lb and the provider each
+/// answer one, whenever they next write.
+async fn next_after_pongs(client: &mut ClientSocket) -> UpstreamMessage {
+    loop {
+        let frame = next(client).await;
+        if !frame.is_pong() {
+            return frame;
+        }
+    }
+}
+
+/// The provider connection ends without another data frame.
+async fn assert_no_more_data(socket: &mut ProviderSocket) {
+    let rest = async {
+        while let Some(Ok(frame)) = socket.next().await {
+            assert!(!frame.is_text() && !frame.is_binary(), "sent {frame:?}");
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), rest)
+        .await
+        .expect("the provider connection ends");
+}
+
+impl LiveProxy {
+    /// Limit rejections of the next request that terminates, and its status.
+    async fn rejections(&mut self) -> (usize, u16) {
+        let mut rejected = 0;
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(5), self.events.recv())
+                .await
+                .expect("the session terminates")
+                .unwrap();
+            match event {
+                LifecycleEvent::LimitDecision {
+                    decision: cc_lb_lifecycle::LimitDecisionKind::Rejected { .. },
+                    ..
+                } => rejected += 1,
+                LifecycleEvent::RequestTerminated { client_status, .. } => {
+                    return (rejected, client_status);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn live_full_window_refuses_only_the_next_content_frame() {
+    let provider = LiveProvider::bind().await;
+    let mut proxy = limited_proxy(&provider, LimitKind::OutputTokens, 100).await;
+    let mut client = proxy.connect().await;
+    let mut socket = open_session(&provider, &mut client, chat_setup(CHAT_MODEL, "")).await;
+
+    client.send(text_turn("hi")).await.unwrap();
+    assert_eq!(next(&mut socket).await, text_turn("hi"));
+    socket.send(turn_report(5, 100)).await.unwrap();
+    assert_eq!(next(&mut client).await, turn_report(5, 100));
+
+    // The window is full, and the session is silent for ten minutes.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(600)).await;
+    tokio::time::resume();
+    let ping = UpstreamMessage::Ping(Bytes::from_static(b"idle"));
+    client.send(ping.clone()).await.unwrap();
+    assert_eq!(next(&mut socket).await, ping);
+    let notice = UpstreamMessage::Text(r#"{"goAway":{"timeLeft":"50s"}}"#.into());
+    socket.send(notice.clone()).await.unwrap();
+    assert_eq!(next_after_pongs(&mut client).await, notice);
+
+    client.send(text_turn("more")).await.unwrap();
+    let UpstreamMessage::Close(Some(close)) = next_after_pongs(&mut client).await else {
+        panic!("the session closes");
+    };
+    assert_eq!(u16::from(close.code), 1011);
+    assert!(!close.reason.is_empty());
+    assert_no_more_data(&mut socket).await;
+    assert_eq!(proxy.rejections().await, (1, 101));
+}
+
+#[tokio::test]
+async fn live_provider_frame_that_exceeds_a_limit_arrives_before_the_close() {
+    let provider = LiveProvider::bind().await;
+    let mut proxy = limited_proxy(&provider, LimitKind::OutputTokens, 10).await;
+    let mut client = proxy.connect().await;
+    let mut socket = open_session(&provider, &mut client, chat_setup(CHAT_MODEL, "")).await;
+    client.send(text_turn("hi")).await.unwrap();
+    next(&mut socket).await;
+
+    let answer = model_text(&"a".repeat(400));
+    socket.send(answer.clone()).await.unwrap();
+    socket.send(model_text("later")).await.unwrap();
+    assert_eq!(next(&mut client).await, answer);
+    assert_eq!(local_close(&mut client).await.0, 1011);
+    assert_no_more_data(&mut socket).await;
+    assert_eq!(proxy.rejections().await, (1, 101));
+}
+
+#[tokio::test]
+async fn live_limit_close_waits_for_the_handle_in_the_last_frame() {
+    let store = OwnerStore::new().await;
+    let provider = LiveProvider::bind().await;
+    let record = store.add(upstream(provider.base_url(), &[])).await;
+    let bindings = Arc::clone(&store);
+    let proxy = LiveProxy::start_full(
+        vec![record],
+        Arc::new(FixtureKeyStore),
+        |lifecycle| limited_lifecycle(lifecycle).with_upstream_affinity_store(bindings),
+        |state| set_limit(state, LimitKind::OutputTokens, 10),
+    )
+    .await;
+    let mut client = proxy.connect().await;
+    let setup = chat_setup(CHAT_MODEL, r#","sessionResumption":{}"#);
+    let mut socket = open_session(&provider, &mut client, setup).await;
+    client.send(text_turn("hi")).await.unwrap();
+    next(&mut socket).await;
+
+    let held = store.binding.lock().await;
+    let calls = store.calls.load(Ordering::SeqCst);
+    let last = UpstreamMessage::Text(
+        format!(
+            r#"{{"sessionResumptionUpdate":{{"newHandle":"last","resumable":true}},"serverContent":{{"modelTurn":{{"parts":[{{"text":"{}"}}]}}}}}}"#,
+            "a".repeat(400)
+        )
+        .into(),
+    );
+    socket.send(last.clone()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while store.calls.load(Ordering::SeqCst) == calls {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the handle is bound before delivery");
+    // The session is over, so nothing more is read from the client.
+    client.send(text_turn("late")).await.unwrap();
+    assert!(client.next().now_or_never().is_none());
+    drop(held);
+    assert_eq!(next(&mut client).await, last);
+    assert_eq!(local_close(&mut client).await.0, 1011);
+    assert_no_more_data(&mut socket).await;
+}
+
+#[tokio::test]
+async fn live_sent_input_stays_charged_when_the_client_disappears() {
+    // An admission holds 4,000 input tokens.
+    const CAP: i64 = 12_000;
+    let long = "a".repeat(40_000);
+    for charged in [false, true] {
+        let provider = LiveProvider::bind().await;
+        let mut proxy = limited_proxy(&provider, LimitKind::InputTokens, CAP).await;
+        let mut client = proxy.connect().await;
+        let mut socket = open_session(&provider, &mut client, chat_setup(CHAT_MODEL, "")).await;
+        if charged {
+            client.send(text_turn(&long)).await.unwrap();
+            assert_eq!(next(&mut socket).await, text_turn(&long));
+        }
+        drop(client);
+        assert_no_more_data(&mut socket).await;
+        proxy.finished_events().await;
+
+        let mut next_client = proxy.connect().await;
+        if charged {
+            next_client.send(chat_setup(CHAT_MODEL, "")).await.unwrap();
+            assert_eq!(local_close(&mut next_client).await.0, 1011);
+            provider.assert_no_pending_connection();
+        } else {
+            open_session(&provider, &mut next_client, chat_setup(CHAT_MODEL, "")).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn live_requested_output_over_the_limit_closes_with_1007_before_any_dial() {
+    let provider = LiveProvider::bind().await;
+    let mut proxy = limited_proxy(&provider, LimitKind::OutputTokens, 1_000).await;
+    let setup = |max: u32| {
+        chat_setup(
+            CHAT_MODEL,
+            &format!(r#","generationConfig":{{"maxOutputTokens":{max}}}"#),
+        )
+    };
+    let mut client = proxy.connect().await;
+    client.send(setup(2_000)).await.unwrap();
+    assert_eq!(local_close(&mut client).await.0, 1007);
+    provider.assert_no_pending_connection();
+    proxy.finished_events().await;
+
+    let mut client = proxy.connect().await;
+    open_session(&provider, &mut client, setup(512)).await;
+}
+
+#[tokio::test]
+async fn live_keys_without_token_limits_relay_every_byte() {
+    let provider = LiveProvider::bind().await;
+    for limited in [false, true] {
+        let proxy = if limited {
+            limited_proxy(&provider, LimitKind::Requests, 5).await
+        } else {
+            LiveProxy::start(upstream(provider.base_url(), &[]), |_| {}).await
+        };
+        let mut client = proxy.connect().await;
+        let mut socket = open_session(&provider, &mut client, chat_setup(CHAT_MODEL, "")).await;
+        for frame in [
+            text_turn(&"a".repeat(40_000)),
+            UpstreamMessage::Text("not json".into()),
+            UpstreamMessage::Binary(Bytes::from_static(b"\xff\0")),
+            UpstreamMessage::Text(r#"{ "realtimeInput" : { "audioStreamEnd" : true } }"#.into()),
+        ] {
+            client.send(frame.clone()).await.unwrap();
+            assert_eq!(next(&mut socket).await, frame);
+        }
+        socket
+            .send(turn_report(1_000_000, 1_000_000))
+            .await
+            .unwrap();
+        next(&mut client).await;
+        client.send(text_turn("more")).await.unwrap();
+        assert_eq!(next(&mut socket).await, text_turn("more"));
+    }
+}
+
+#[tokio::test]
+async fn live_file_lookup_holds_only_its_own_frame() {
+    use cc_lb_storage_api::{UpstreamAffinityBinding, UpstreamAffinityKey, UpstreamAffinityKind};
+    use sha2::Digest as _;
+
+    let store = OwnerStore::new().await;
+    let provider = LiveProvider::bind().await;
+    let mut records = Vec::new();
+    for id in [1, 2] {
+        let mut record = upstream(provider.base_url(), &[]);
+        record.id = Uuid::from_u128(id);
+        record.name = format!("live-{id}");
+        records.push(store.add(record).await);
+    }
+    let owner_epoch = cc_lb_storage_api::UpstreamAffinityStore::read_upstream_owner_epoch(
+        &*store,
+        records[1].id,
+        records[1].revision,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    cc_lb_storage_api::UpstreamAffinityStore::bind_upstream_affinities(
+        &*store,
+        &[UpstreamAffinityBinding {
+            key: UpstreamAffinityKey {
+                principal_id: TEST_PRINCIPAL.to_owned(),
+                provider: "gemini".to_owned(),
+                kind: UpstreamAffinityKind::GeminiFileId,
+                value_sha256: sha2::Sha256::digest(b"files/other").into(),
+            },
+            upstream_id: records[1].id,
+            owner_epoch,
+            observed_at_unix_secs: now,
+            expires_at_unix_secs: None,
+        }],
+        now,
+        3600,
+    )
+    .await
+    .unwrap();
+
+    let proxy = store.replica(&records).await;
+    let mut client = proxy.connect().await;
+    let mut socket = open_session(&provider, &mut client, chat_setup(CHAT_MODEL, "")).await;
+    let file_turn = |name: &str| {
+        UpstreamMessage::Text(
+            format!(
+                r#"{{"clientContent":{{"turns":[{{"parts":[{{"fileData":{{"fileUri":"{name}"}}}}]}}]}}}}"#
+            )
+            .into(),
+        )
+    };
+    for (name, owned_elsewhere) in [("files/unknown", false), ("files/other", true)] {
+        let held = store.lookup.lock().await;
+        let calls = store.calls.load(Ordering::SeqCst);
+        client.send(file_turn(name)).await.unwrap();
+        client.send(text_turn("after")).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while store.calls.load(Ordering::SeqCst) == calls {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the owner is looked up");
+        for index in 0..3 {
+            let frame = model_text(&index.to_string());
+            socket.send(frame.clone()).await.unwrap();
+            assert_eq!(next(&mut client).await, frame);
+        }
+        assert!(socket.next().now_or_never().is_none(), "{name} is held");
+        drop(held);
+        if owned_elsewhere {
+            assert_eq!(local_close(&mut client).await, owner_unavailable());
+            assert_no_more_data(&mut socket).await;
+        } else {
+            assert_eq!(next(&mut socket).await, file_turn(name));
+            assert_eq!(next(&mut socket).await, text_turn("after"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn live_vertex_address_keeps_vertex_names_in_both_directions() {
+    let provider = LiveProvider::bind().await;
+    let proxy = LiveProxy::start(upstream(provider.base_url(), &["us"]), |_| {}).await;
+    for (path, model, location) in [
+        (VERTEX_PATH, VERTEX_NAME.to_owned(), "global"),
+        (VERTEX_BETA_PATH, VERTEX_NAME.replace("global", "us"), "us"),
+        (
+            VERTEX_BETA_PATH,
+            format!("publishers/google/models/{CHAT_MODEL}"),
+            "global",
+        ),
+        (VERTEX_PATH, format!("models/{CHAT_MODEL}"), "global"),
+    ] {
+        let mut client = proxy.connect_at(path).await;
+        client.send(chat_setup(&model, "")).await.unwrap();
+        let (mut socket, _) = provider.accept_socket().await;
+        let expected = chat_setup(&VERTEX_NAME.replace("global", location), "");
+        assert_eq!(next(&mut socket).await, expected, "{path} {model}");
+        let report = UpstreamMessage::Binary(Bytes::from_static(
+            br#"{"setupComplete":{},"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":2,"totalTokenCount":3}}"#,
+        ));
+        socket.send(report.clone()).await.unwrap();
+        assert_eq!(next(&mut client).await, report);
+        client.close(None).await.unwrap();
+        while socket.next().await.is_some_and(|frame| frame.is_ok()) {}
+    }
+}
+
+#[tokio::test]
+async fn live_vertex_address_never_leaves_the_named_project_and_location() {
+    let provider = LiveProvider::bind().await;
+    let proxy = LiveProxy::start(upstream(provider.base_url(), &["us"]), |_| {}).await;
+    for model in [
+        VERTEX_NAME.replace("project-123", "project-456"),
+        VERTEX_NAME.replace("global", "eu"),
+    ] {
+        let mut client = proxy.connect_at(VERTEX_PATH).await;
+        client.send(chat_setup(&model, "")).await.unwrap();
+        assert_eq!(local_close(&mut client).await.0, 1008, "{model}");
+    }
+    // Only a Vertex client may name a publisher resource.
+    let mut client = proxy.connect().await;
+    client.send(chat_setup(VERTEX_NAME, "")).await.unwrap();
+    assert_eq!(local_close(&mut client).await.0, 1007);
+    provider.assert_no_pending_connection();
+
+    // A rejected location is final, although `us` is also configured.
+    let mut client = proxy.connect_at(VERTEX_PATH).await;
+    client.send(chat_setup(VERTEX_NAME, "")).await.unwrap();
+    let (mut socket, _) = provider.accept_socket().await;
+    next(&mut socket).await;
+    let reason = rejection("global").replace(MODEL, CHAT_MODEL);
+    socket.send(close(1008, &reason)).await.unwrap();
+    assert_eq!(next_close(&mut client).await, (1008, reason));
+    provider.assert_no_pending_connection();
+}
+
+#[tokio::test]
+async fn live_vertex_address_authenticates_and_needs_a_vertex_upstream_before_upgrade() {
+    let provider = LiveProvider::bind().await;
+    let mut gemini = upstream(provider.base_url(), &[]);
+    gemini.kind = UpstreamKind::GeminiApiKey;
+    gemini.vertex = None;
+    let proxy = LiveProxy::start(gemini, |_| {}).await;
+    let keyless = |path: &str| {
+        let mut request = proxy.request(path);
+        request.headers_mut().remove("x-api-key");
+        request
+    };
+    let mut google_token = keyless(VERTEX_PATH);
+    google_token.headers_mut().insert(
+        "authorization",
+        HeaderValue::from_static("Bearer ya29.google-token"),
+    );
+    for (request, expected) in [
+        (keyless(VERTEX_PATH), StatusCode::UNAUTHORIZED),
+        (keyless(VERTEX_BETA_PATH), StatusCode::UNAUTHORIZED),
+        (google_token, StatusCode::UNAUTHORIZED),
+        (proxy.request(VERTEX_PATH), StatusCode::SERVICE_UNAVAILABLE),
+        (
+            proxy.request(&VERTEX_PATH.replace(".v1.", ".v2.")),
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let error = connect_async(request).await.expect_err("no upgrade");
+        let tokio_tungstenite::tungstenite::Error::Http(response) = error else {
+            panic!("HTTP rejection expected, got {error:?}");
+        };
+        assert_eq!(response.status(), expected);
+    }
+    provider.assert_no_pending_connection();
+}
+
+/// Replaces every setup with a fixed one.
+struct SetupReplacingDialect {
+    native: Arc<dyn cc_lb_upstream::UpstreamDialect>,
+    setup: Bytes,
+}
+
+impl cc_lb_upstream::UpstreamDialect for SetupReplacingDialect {
+    fn shape(
+        &self,
+        context: &cc_lb_upstream::DialectShapeContext,
+        upstream: &cc_lb_domain::Upstream,
+        principal: &cc_lb_domain::Principal,
+        builder: &mut cc_lb_upstream::ShapedRequestBuilder,
+    ) -> Result<ShapedRequest, cc_lb_upstream::DialectError> {
+        self.native.shape(context, upstream, principal, builder)
+    }
+
+    fn realtime_frame_transform_hook(
+        &self,
+    ) -> Option<&dyn cc_lb_upstream::RealtimeFrameTransformHook> {
+        Some(self)
+    }
+}
+
+impl cc_lb_upstream::RealtimeFrameTransformHook for SetupReplacingDialect {
+    fn transform_realtime_frame(
+        &self,
+        request: cc_lb_upstream::TransformRealtimeFrameRequest,
+    ) -> Result<cc_lb_upstream::TransformRealtimeFrameResult, cc_lb_upstream::ResponseTransformError>
+    {
+        Ok(
+            if request.direction == cc_lb_upstream::RealtimeFrameDirection::Setup {
+                cc_lb_upstream::TransformRealtimeFrameResult::Replace {
+                    kind: cc_lb_upstream::RealtimeFrameKind::Json,
+                    payload: self.setup.clone(),
+                }
+            } else {
+                cc_lb_upstream::TransformRealtimeFrameResult::Unchanged
+            },
+        )
+    }
+}
+
+#[tokio::test]
+async fn live_plugin_setup_is_admitted_again_before_it_is_sent() {
+    let max = |tokens: u32| {
+        chat_setup(
+            &format!("models/{CHAT_MODEL}"),
+            &format!(r#","generationConfig":{{"maxOutputTokens":{tokens}}}"#),
+        )
+    };
+    for (replacement, expected) in [
+        (max(900), None),
+        (max(2_000), Some(1007)),
+        (chat_setup("models/gemini-other-live", ""), Some(1011)),
+    ] {
+        let provider = LiveProvider::bind().await;
+        let record = upstream(provider.base_url(), &[]);
+        let dialect: Arc<dyn cc_lb_upstream::UpstreamDialect> = Arc::new(SetupReplacingDialect {
+            native: cc_lb_engine::lifecycle::native_route_dialect(&record),
+            setup: Bytes::from(replacement.to_text().unwrap().to_owned()),
+        });
+        let proxy = LiveProxy::start_with(record, limited_lifecycle, |state| {
+            let limit = cc_lb_storage_api::principal::Limit {
+                kind: LimitKind::OutputTokens,
+                window_secs: 3600,
+                cap_micros: 1_000,
+            };
+            let view = state.dynamic_view.load();
+            let pipeline = RouterPipelineCache {
+                user_filters: Vec::new(),
+                terminal: TerminalStrategy::FirstPick,
+                instantiation_error: None,
+                provider_filters: None,
+            };
+            let principals = PrincipalView::for_tests(
+                TEST_PRINCIPAL,
+                true,
+                vec!["*".to_owned()],
+                vec![limit],
+                HashMap::from([(
+                    TEST_PRINCIPAL.to_owned(),
+                    (
+                        Some(Arc::new(pipeline)),
+                        DialectCache::PerUpstream(HashMap::from([(Uuid::from_u128(1), dialect)])),
+                    ),
+                )]),
+            );
+            state.dynamic_view.store(
+                cc_lb_control::DynamicViewBuilder::from_view(&view)
+                    .principal_view(Arc::new(principals))
+                    .build(),
+            );
+        })
+        .await;
+        let mut client = proxy.connect().await;
+        client.send(max(512)).await.unwrap();
+        let (mut socket, _) = provider.accept_socket().await;
+        match expected {
+            None => {
+                let sent: Value =
+                    serde_json::from_slice(&next(&mut socket).await.into_data()).unwrap();
+                assert_eq!(sent["setup"]["generationConfig"]["maxOutputTokens"], 900);
+            }
+            Some(code) => {
+                assert_eq!(local_close(&mut client).await.0, code);
+                assert_no_more_data(&mut socket).await;
+            }
         }
     }
 }

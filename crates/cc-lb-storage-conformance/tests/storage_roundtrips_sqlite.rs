@@ -1128,3 +1128,11 @@ fn upstream_affinity_muse_follows_account_sqlite() {
         upstream_affinity_store::muse_bindings_follow_the_account,
     );
 }
+
+#[test]
+fn upstream_affinity_gemini_resources_sqlite() {
+    run_sqlite_scenario(
+        "upstream_affinity_gemini_resources",
+        upstream_affinity_store::gemini_resources_follow_the_owner_identity,
+    );
+}

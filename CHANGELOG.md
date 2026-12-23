@@ -56,6 +56,7 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- Gemini Live accepts Vertex AI's native WebSocket address (`/gemini/ws/google.cloud.aiplatform.v1.LlmBidiService/BidiGenerateContent`, and `v1beta1`) with a cc-lb key. A full model name must match a configured project and location; otherwise the session closes with `1008`.
 - Gemini Live accepts the proxy key in the `key` query parameter, so Google's JavaScript SDK can connect. A request whose `key` differs from its `x-goog-api-key` header is now rejected with `401`; previously the query parameter was ignored.
 - Request logs record audio input, cached, tool and output tokens when the provider reports them, and the time to the first response of a Gemini Live session. The `Audio` filter (`event_kind=audio`) also finds Gemini Live, transcription, translation, speech synthesis and audio-input requests, including embeddings; the new `audio_activity` field names the use. Older rows stay empty.
 - New metric `cc_lb_audio_tokens_total{principal,upstream,model,direction}` counts audio tokens. They are already included in `cc_lb_tokens_total`; do not add the two.
@@ -117,6 +118,10 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- Token and cost limits now apply during a Gemini Live session, not only when it starts. When a limit is used up, cc-lb closes the session with `1011` and the reason, after delivering the provider message that reached it. Silence does not close a session, except for live translation, which Google bills for every second of audio. A `maxOutputTokens` above the key's output limit closes the session with `1007`. Keys without token or cost limits are not affected.
+- Cost limits now reserve the price of one Google Search for Gemini requests and Live sessions that enable a search tool. If the price catalog has no search price for the model, only the tokens are reserved.
+- Gemini requests that name a cached content, file or custom voice with a known owner stay on that upstream, and return `409` when the named resources belong to different upstreams. Files and voices cc-lb does not know are routed as before.
+- Requests that stay active for more than an hour keep their limit reservation and usage tracking for up to 70 minutes instead of 60. A Gemini Live session with token or cost limits keeps its reservation until it ends, whatever the idle timeout.
 - Gemini Live reports cc-lb's own failures after the upgrade as a WebSocket close with Google's documented code (`1007`, `1008` or `1011`) and a short reason, instead of a JSON error message. Google's SDKs did not treat that message as a failure. The request log records these with status `101` and their error code.
 - Gemini Live connections must send their setup message within 30 seconds. A principal can have at most 256 connections waiting for setup; further ones receive `429`.
 - Gemini speech, transcription, translation and Live models no longer receive predicted cache savings, and `cachedContents` creation for them returns `404 operation_not_supported`.
@@ -172,6 +177,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Gemini requests with `cached_content` and `generate_content_request` in snake case are pinned to the cache's upstream and accepted by Vertex AI, like their camelCase forms.
 - Gemini Live usage and cost now add up every report of a session, including output and thinking tokens. Earlier versions kept only the last report, and recorded zero output tokens for sessions served by Vertex AI.
 - Gemini audio is priced at its own input, cached and output rates, including audio-only models, and scheduled price changes take effect at their stated time. Google Search grounding in Live sessions is counted.
 - Gemini Live transcription and translation sessions that end normally are recorded as completed. A session that Google closes with an error is recorded as an upstream error, even after a completed turn.

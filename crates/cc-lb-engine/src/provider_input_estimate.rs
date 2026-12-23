@@ -1,6 +1,7 @@
 //! Native media admission quantities. Routing prefixes and observed usage are separate.
 
 mod audio;
+mod live;
 
 use cc_lb_domain::UpstreamKind;
 use serde_json::Value;
@@ -8,6 +9,11 @@ use serde_json::Value;
 use crate::lifecycle::{
     DEFAULT_MAX_INPUT_ESTIMATE, INPUT_ESTIMATE_MAX_BYTES, INPUT_ESTIMATE_MAX_NODES,
 };
+pub(crate) use audio::{inline_audio_millis, offset_millis};
+pub(crate) use live::{
+    GeminiIncrement, LiveClientFrame, estimate_gemini_increment, estimate_live_client_frame,
+};
+
 use crate::provider_capability::{ProviderCapability, gemini_model_family};
 use crate::provider_image_tokens::{
     dimensions_base64, gemini_image_tokens, muse_image_tokens, openai_image_tokens,
@@ -150,7 +156,25 @@ pub(crate) fn estimate_provider_input(
         }
     }
     estimator.walk_system_and_contents(value, gemini);
-    if let Some(request) = value.get("generateContentRequest") {
+    // Only a Live setup has this field.
+    if capability == ProviderCapability::GeminiGenerateContent
+        && let Some(transcription) = value
+            .get("inputAudioTranscription")
+            .or_else(|| value.get("input_audio_transcription"))
+    {
+        for (camel, snake) in [
+            ("sourceText", "source_text"),
+            ("customVocabulary", "custom_vocabulary"),
+        ] {
+            if let Some(text) = transcription
+                .get(camel)
+                .or_else(|| transcription.get(snake))
+            {
+                estimator.walk(text, Position::Generic);
+            }
+        }
+    }
+    if let Some(request) = wrapped_gemini_request(value) {
         estimator.resolution = request_resolution(request).or(estimator.resolution);
         if let Some(tools) = request.get("tools") {
             estimator.walk(tools, Position::Generic);
@@ -160,10 +184,42 @@ pub(crate) fn estimate_provider_input(
     Some(estimator.finish())
 }
 
+/// The request inside a countTokens body.
+pub(crate) fn wrapped_gemini_request(value: &Value) -> Option<&Value> {
+    value
+        .get("generateContentRequest")
+        .or_else(|| value.get("generate_content_request"))
+}
+
+/// Whether the model may run a billed Google Search. Google Maps is left out:
+/// responses do not report its use.
+pub(crate) fn gemini_search_requested(value: &Value) -> bool {
+    value
+        .get("tools")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+        .flatten()
+        .any(|(name, config)| is_search_tool(name) && !config.is_null())
+}
+
+fn is_search_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "googleSearch"
+            | "google_search"
+            | "googleSearchRetrieval"
+            | "google_search_retrieval"
+            | "enterpriseWebSearch"
+            | "enterprise_web_search"
+    )
+}
+
 /// Google documents 32 tokens per second for the Developer API and 25 for Gemini 4 on
 /// Vertex. Vertex responses for Gemini 3.8 also measure 25. The dedicated speech models
 /// use 25 on both platforms. Other models use the higher rate.
-fn audio_tokens_per_second(model: &str, upstream: Option<UpstreamKind>) -> u64 {
+pub(crate) fn audio_tokens_per_second(model: &str, upstream: Option<UpstreamKind>) -> u64 {
     let family = gemini_model_family(model);
     let speech = family
         .split('-')
@@ -180,6 +236,10 @@ fn audio_tokens_per_second(model: &str, upstream: Option<UpstreamKind>) -> u64 {
     } else {
         32
     }
+}
+
+pub(crate) fn audio_tokens(millis: u64, tokens_per_second: u64) -> u64 {
+    millis.saturating_mul(tokens_per_second).div_ceil(1_000)
 }
 
 /// Models that document `audioMetadata`. Others process the whole file.
@@ -280,14 +340,20 @@ fn source_mime(value: &Value) -> Option<&str> {
 }
 
 fn image_source(value: &Value) -> bool {
-    source_mime(value).is_some_and(|mime| mime.starts_with("image/") && mime.len() > "image/".len())
+    source_mime(value).is_some_and(is_image)
+}
+
+fn is_image(mime: &str) -> bool {
+    mime.starts_with("image/") && mime.len() > "image/".len()
 }
 
 fn audio_mime(value: &Value) -> Option<&str> {
-    source_mime(value).filter(|mime| {
-        mime.get(..6)
-            .is_some_and(|kind| kind.eq_ignore_ascii_case("audio/"))
-    })
+    source_mime(value).filter(|mime| is_audio(mime))
+}
+
+fn is_audio(mime: &str) -> bool {
+    mime.get(..6)
+        .is_some_and(|kind| kind.eq_ignore_ascii_case("audio/"))
 }
 
 /// A data URL's metadata is bounded too; an arbitrary URL is never scanned or fetched.
@@ -323,11 +389,7 @@ impl Estimator<'_> {
             Some(clip) => audio::clipped_millis(millis, clip),
             None => millis,
         };
-        let tokens = |millis: u64| {
-            millis
-                .saturating_mul(self.audio_tokens_per_second)
-                .div_ceil(1_000)
-        };
+        let tokens = |millis| audio_tokens(millis, self.audio_tokens_per_second);
         match (millis, self.audio_max_millis) {
             (Some(millis), max) => {
                 let millis = millis.min(max.unwrap_or(u64::MAX));

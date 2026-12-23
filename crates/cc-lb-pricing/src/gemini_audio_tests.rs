@@ -7,7 +7,7 @@ use cc_lb_lifecycle::{ModalityCounts, ModalityUsage, UsagePricingSlice, UsageSna
 use crate::catalog_parser::parse_litellm_json;
 use crate::{
     ComputedCostBreakdown, ModalityAdmissionEstimate, PriceCatalog, PricingContext, PricingStatus,
-    compute_usage_snapshot_cost_in_catalog,
+    compute_usage_snapshot_cost_in_catalog, gemini_search_charge_in_catalog,
 };
 
 /// Pricing fields of LiteLLM catalog rows, copied unchanged on 2026-12-24.
@@ -716,6 +716,109 @@ fn per_request_grounding_counts_live_turns() {
         grounded(&[("web_search", 5), ("google_search_grounded_turns", 2)]),
         70_000
     );
+}
+
+fn tools(counts: &[(&str, u64)]) -> BTreeMap<String, u64> {
+    counts
+        .iter()
+        .map(|(name, count)| ((*name).to_owned(), *count))
+        .collect()
+}
+
+#[test]
+fn one_turn_is_charged_in_billed_search_units() {
+    let catalog = catalog();
+    let charge = |model, context, counts: &[(&str, u64)]| {
+        let charge = gemini_search_charge_in_catalog(&catalog, model, context, &tools(counts));
+        (charge.micros, charge.known)
+    };
+    let four = [("web_search", 4), ("google_search_grounded_turns", 1)];
+    let unlisted = [
+        ("google_search_grounded_request", 1),
+        ("google_search_grounded_turns", 1),
+    ];
+    // The turn ran at least 257 queries, but nobody knows how many.
+    let overflowed = [
+        ("web_search", 257),
+        ("google_search_grounded_request", 1),
+        ("google_search_grounded_turns", 1),
+    ];
+    let (query, request) = ("gemini-3.8-flash", "gemini-2.5-flash");
+    for context in [PricingContext::Gemini, PricingContext::Vertex] {
+        assert_eq!(charge(query, context, &four), (4 * 14_000, true));
+        assert_eq!(charge(query, context, &unlisted), (14_000, false));
+        assert_eq!(charge(query, context, &overflowed), (257 * 14_000, false));
+        for turn in [&four[..], &unlisted, &overflowed] {
+            assert_eq!(charge(request, context, turn), (35_000, true));
+        }
+    }
+    // No evidence costs nothing, even without a rate.
+    let unpriced = "gemini-3.8-flash-tts";
+    for model in [query, unpriced, "gemini-not-listed"] {
+        assert_eq!(charge(model, PricingContext::Vertex, &[]), (0, true));
+    }
+    for model in [unpriced, "gemini-not-listed"] {
+        assert_eq!(charge(model, PricingContext::Vertex, &four), (0, false));
+    }
+    assert_eq!(charge(query, PricingContext::Api, &four), (0, false));
+}
+
+#[test]
+fn an_unknown_turn_does_not_hide_a_known_one_in_either_order() {
+    let catalog = catalog();
+    let known = [("web_search", 4), ("google_search_grounded_turns", 1)];
+    let unknown = [
+        ("google_search_grounded_request", 1),
+        ("google_search_grounded_turns", 1),
+    ];
+    for turns in [[&known, &unknown], [&unknown, &known]] {
+        let debt: i64 = turns
+            .iter()
+            .map(|turn| {
+                gemini_search_charge_in_catalog(
+                    &catalog,
+                    "gemini-3.8-flash",
+                    PricingContext::Gemini,
+                    &tools(&turn[..]),
+                )
+                .micros
+            })
+            .sum();
+        assert_eq!(debt, 5 * 14_000);
+    }
+    // The recorded cost of the whole session stays unknown.
+    assert_eq!(
+        cost(
+            "gemini-3.8-flash",
+            PricingContext::Gemini,
+            &UsageSnapshot {
+                server_side_tool_usage: Some(tools(&[
+                    ("web_search", 4),
+                    ("google_search_grounded_request", 1),
+                    ("google_search_grounded_turns", 2),
+                ])),
+                ..UsageSnapshot::default()
+            },
+        ),
+        ComputedCostBreakdown::unknown()
+    );
+}
+
+#[test]
+fn one_search_is_reserved_at_the_billed_unit_and_costs_nothing_without_a_rate() {
+    let catalog = catalog();
+    for (model, micros) in [
+        ("gemini-3.8-flash", 14_000),
+        ("gemini-2.5-flash", 35_000),
+        ("gemini-3.8-flash-tts", 0),
+        ("gemini-not-listed", 0),
+    ] {
+        assert_eq!(
+            catalog.gemini_search_micros(model, PricingContext::Vertex),
+            micros,
+            "{model}"
+        );
+    }
 }
 
 #[test]

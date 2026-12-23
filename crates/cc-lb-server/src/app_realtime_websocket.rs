@@ -1,6 +1,6 @@
 use super::*;
 use cc_lb_engine::realtime_websocket::{
-    RealtimeWebSocketDiagnostics, RealtimeWebSocketObservation,
+    LiveIngress, RealtimeWebSocketDiagnostics, RealtimeWebSocketObservation, SendGate,
 };
 use tracing::instrument::WithSubscriber as _;
 
@@ -263,11 +263,12 @@ fn realtime_payload_kind(payload: &[u8], binary: bool) -> cc_lb_upstream::Realti
     }
 }
 
-fn realtime_data_frame(message: &UpstreamMessage) -> bool {
-    matches!(
-        message,
-        UpstreamMessage::Text(_) | UpstreamMessage::Binary(_)
-    )
+fn data_frame_bytes(message: &UpstreamMessage) -> Option<&[u8]> {
+    match message {
+        UpstreamMessage::Text(frame) => Some(frame.as_bytes()),
+        UpstreamMessage::Binary(frame) => Some(frame),
+        _ => None,
+    }
 }
 
 pub(super) fn transform_realtime_message(
@@ -779,11 +780,9 @@ pub(super) async fn gemini_live_websocket_handler(
         headers.remove(name);
     }
     let observation = state.lifecycle.begin_realtime_websocket(&auth, &path);
-    if uri.path()
-        != "/gemini/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
-    {
+    let Some(ingress) = LiveIngress::from_path(&path) else {
         return observation.reject_unsupported_operation(cc_lb_domain::Provider::Gemini, &path);
-    }
+    };
     // The setup frame supplies the model, but cannot make a disabled, unbound,
     // or OAuth-only upstream eligible for Live. Reject that structural absence
     // as HTTP; leave the full model-specific routing pipeline after setup.
@@ -801,7 +800,7 @@ pub(super) async fn gemini_live_websocket_handler(
         records
             .iter()
             .find(|record| record.id == candidate.upstream_id)
-            .is_some_and(cc_lb_engine::lifecycle::live_eligible)
+            .is_some_and(|record| ingress.serves(record))
     }) {
         return observation.reject_no_eligible_upstream(cc_lb_domain::Provider::Gemini);
     }
@@ -915,6 +914,7 @@ async fn run_live_session(
         _ => unreachable!("first message is a data frame"),
     };
     observation.record_setup_frame_wait(Some(setup.len()));
+    let original_setup = setup.clone();
     let drain_observation = observation.clone();
     let prepare_result = tokio::select! {
         biased;
@@ -979,6 +979,23 @@ async fn run_live_session(
             return LiveEnd::close(live_close(500, TRANSFORM_FAILED));
         }
     };
+    // Admission read the client's setup. The provider must not receive a
+    // different one unchecked.
+    let effective_setup = match &first {
+        UpstreamMessage::Text(frame) => frame.as_bytes(),
+        UpstreamMessage::Binary(frame) => frame,
+        _ => unreachable!("a transform returns a data frame"),
+    };
+    if effective_setup != original_setup
+        && let Err(error) =
+            state
+                .lifecycle
+                .readmit_live_setup(auth, &mut session, &original_setup, effective_setup)
+    {
+        let _ = upstream.send(UpstreamMessage::Close(None)).now_or_never();
+        session.finish_setup_failure(&error);
+        return LiveEnd::close(live_error_close(&error));
+    }
     // A move to another location rewrites the client's setup again.
     let setup = state
         .lifecycle
@@ -1110,6 +1127,20 @@ struct RelayWriter<S, M> {
     started: Option<tokio::time::Instant>,
 }
 
+/// Why a write did not finish.
+#[derive(Debug)]
+enum WriteEnd<E> {
+    /// The gate refused the frame, and the sink never received it.
+    Refused,
+    Failed(E),
+}
+
+impl<E> From<E> for WriteEnd<E> {
+    fn from(error: E) -> Self {
+        Self::Failed(error)
+    }
+}
+
 impl<S, M> RelayWriter<S, M>
 where
     S: futures_util::Sink<M> + Unpin,
@@ -1139,20 +1170,28 @@ where
 
     /// Drives the current write. Dropping the future loses nothing; the next
     /// call resumes.
-    async fn write(&mut self) -> Result<(), S::Error> {
+    ///
+    /// `gate` decides on the frame once the sink can take it, and learns of the
+    /// handover in the same poll. No approved frame ever waits, and dropping
+    /// the future at any point leaves the gate's account exact.
+    async fn write(&mut self, gate: &mut impl SendGate) -> Result<(), WriteEnd<S::Error>> {
         let Self { sink, pending, .. } = self;
-        std::future::poll_fn(|cx| {
+        let written = std::future::poll_fn(|cx| {
             if pending.is_some() {
                 std::task::ready!(sink.poll_ready_unpin(cx))?;
                 if let Some(message) = pending.take() {
+                    if !gate.approve(std::time::Instant::now()) {
+                        return std::task::Poll::Ready(Err(WriteEnd::Refused));
+                    }
                     sink.start_send_unpin(message)?;
+                    gate.commit();
                 }
             }
-            sink.poll_flush_unpin(cx)
+            sink.poll_flush_unpin(cx).map_err(WriteEnd::Failed)
         })
-        .await?;
+        .await;
         self.started = None;
-        Ok(())
+        written
     }
 }
 
@@ -1437,6 +1476,24 @@ async fn watch_client(
     }
 }
 
+/// Hands a client frame that nothing holds back any more to the provider writer.
+fn start_client_frame<S>(
+    auth: &cc_lb_engine::Authenticated,
+    kind: RealtimeWebSocketKind,
+    usage: &mut RealtimeUsage,
+    metrics: &mut RealtimeStreamMetrics,
+    to_provider: &mut RelayWriter<S, UpstreamMessage>,
+    message: UpstreamMessage,
+) where
+    S: futures_util::Sink<UpstreamMessage> + Unpin,
+{
+    if let Some(frame) = data_frame_bytes(&message) {
+        usage.stage_client_frame(auth, frame);
+        metrics.observe_client_frame_at(kind, frame, std::time::Instant::now(), usage);
+    }
+    to_provider.start(message);
+}
+
 pub(super) async fn relay_realtime_websocket(
     auth: &cc_lb_engine::Authenticated,
     downstream: &mut WebSocket,
@@ -1449,10 +1506,13 @@ pub(super) async fn relay_realtime_websocket(
     let mut usage = session.start_usage();
     let mut metrics = RealtimeStreamMetrics::new();
     let mut setup_pending = matches!(kind, RealtimeWebSocketKind::Openai);
-    // Live ingress speaks the Developer API whichever platform answers.
     let is_gemini = kind == RealtimeWebSocketKind::Gemini;
     let is_muse = kind.provider() == cc_lb_domain::Provider::Muse;
-    let from_vertex = is_gemini && session.vertex_config().is_some();
+    // The Developer address speaks the Developer API whichever platform
+    // answers. The Vertex address keeps Vertex's own field names.
+    let from_vertex = is_gemini
+        && session.vertex_config().is_some()
+        && session.live_ingress() == Some(LiveIngress::Developer);
     let (client_sink, mut from_client) = downstream.split();
     let (provider_sink, mut from_provider) = upstream.split();
     let mut to_client = RelayWriter::new(client_sink);
@@ -1465,6 +1525,14 @@ pub(super) async fn relay_realtime_websocket(
     activity_heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // A resumption handle on its way to the client, held until it is bound.
     let mut held_handle = None;
+    // A client frame that names a file, held until the file's owner is known.
+    let mut held_file = None;
+    // Set once cc-lb has decided to end the session. The relay reads nothing
+    // more and leaves when the client has the last provider frame.
+    let mut ending: Option<(RealtimeWebSocketTermination, LiveEnd)> = None;
+    let refuse = |termination, error: &WebSocketError| {
+        Some((termination, LiveEnd::close(live_error_close(error))))
+    };
     // How a session ends that no peer closed. Only Live explains it.
     let local_end = |reason: &str| {
         if is_gemini {
@@ -1476,6 +1544,15 @@ pub(super) async fn relay_realtime_websocket(
     let relay = async {
         let mut diagnostics = RealtimeWebSocketDiagnostics::default();
         loop {
+            if held_handle.is_none()
+                && !to_client.is_writing()
+                && let Some((termination, end)) = ending.take()
+            {
+                if let Some(close) = end.close.as_ref() {
+                    diagnostics = diagnostics.with_close(close.code, close.reason.as_str());
+                }
+                return (termination, diagnostics, end);
+            }
             // Each direction reads its next message only after its previous
             // write finished, so a peer that stops reading holds up at most
             // one message and only its own direction.
@@ -1484,7 +1561,7 @@ pub(super) async fn relay_realtime_websocket(
                     if metrics.heartbeat_due() {
                         session.emit_request_activity();
                     }
-                    if is_gemini && to_provider.is_stalled() {
+                    if is_gemini && ending.is_none() && to_provider.is_stalled() {
                         let error = io::Error::new(io::ErrorKind::TimedOut, PROVIDER_STALLED);
                         diagnostics = diagnostics.with_relay_error(&error);
                         return (
@@ -1504,18 +1581,29 @@ pub(super) async fn relay_realtime_websocket(
                         );
                     }
                 }
-                written = to_provider.write(), if to_provider.is_writing() => {
-                    if let Err(error) = written {
-                        diagnostics = diagnostics.with_relay_error(&error);
-                        return (
-                            RealtimeWebSocketTermination::ProxyRelayError,
-                            diagnostics,
-                            local_end(PROVIDER_LOST),
-                        );
+                written = to_provider.write(&mut usage),
+                    if ending.is_none() && to_provider.is_writing() =>
+                {
+                    match written {
+                        Ok(()) => {}
+                        Err(WriteEnd::Refused) => {
+                            if let Some(error) = usage.take_limit_rejection() {
+                                ending =
+                                    refuse(RealtimeWebSocketTermination::LimitReached, &error);
+                            }
+                        }
+                        Err(WriteEnd::Failed(error)) => {
+                            diagnostics = diagnostics.with_relay_error(&error);
+                            return (
+                                RealtimeWebSocketTermination::ProxyRelayError,
+                                diagnostics,
+                                local_end(PROVIDER_LOST),
+                            );
+                        }
                     }
                 }
-                written = to_client.write(), if to_client.is_writing() => {
-                    if let Err(error) = written {
+                written = async { to_client.write(&mut ()).await }, if to_client.is_writing() => {
+                    if let Err(WriteEnd::Failed(error)) = written {
                         diagnostics = diagnostics.with_relay_error(&error);
                         return (
                             RealtimeWebSocketTermination::DownstreamCancelled,
@@ -1546,6 +1634,29 @@ pub(super) async fn relay_realtime_websocket(
                         to_client.start(message);
                     }
                 }
+                owned = async {
+                    match held_file.as_mut() {
+                        Some((lookup, _)) => lookup.await,
+                        None => std::future::pending::<Result<(), WebSocketError>>().await,
+                    }
+                }, if ending.is_none() && held_file.is_some() => {
+                    let Some((_, message)) = held_file.take() else {
+                        continue;
+                    };
+                    match owned {
+                        Ok(()) => start_client_frame(
+                            auth,
+                            kind,
+                            &mut usage,
+                            &mut metrics,
+                            &mut to_provider,
+                            message,
+                        ),
+                        Err(error) => {
+                            ending = refuse(RealtimeWebSocketTermination::ProxyRelayError, &error);
+                        }
+                    }
+                }
                 // The captured provider answer comes first: writing client
                 // frames to a connection it closed would hide its reason.
                 message = async {
@@ -1553,7 +1664,11 @@ pub(super) async fn relay_realtime_websocket(
                         Some(held) => Some(Ok(held)),
                         None => from_client.next().await,
                     }
-                }, if start.provider.is_none() && !to_provider.is_writing() => {
+                }, if ending.is_none()
+                    && held_file.is_none()
+                    && start.provider.is_none()
+                    && !to_provider.is_writing() =>
+                {
                     let message = match message {
                         Some(Ok(Message::Text(frame)))
                             if is_muse
@@ -1620,7 +1735,7 @@ pub(super) async fn relay_realtime_websocket(
                             LiveEnd::default(),
                         ),
                     };
-                    let is_data = realtime_data_frame(&message);
+                    let is_data = data_frame_bytes(&message).is_some();
                     let direction = if setup_pending {
                         cc_lb_upstream::RealtimeFrameDirection::Setup
                     } else {
@@ -1636,17 +1751,24 @@ pub(super) async fn relay_realtime_websocket(
                         ),
                     };
                     // After the transform: a dropped frame owes no answer.
-                    let sent_at = std::time::Instant::now();
-                    match &message {
-                        UpstreamMessage::Text(frame) => {
-                            metrics.observe_client_frame_at(kind, frame.as_bytes(), sent_at);
-                        }
-                        UpstreamMessage::Binary(frame) => {
-                            metrics.observe_client_frame_at(kind, frame, sent_at);
-                        }
-                        _ => {}
+                    let lookup = data_frame_bytes(&message)
+                        .filter(|_| is_gemini)
+                        .and_then(|frame| {
+                            state
+                                .lifecycle
+                                .resolve_live_frame_owner(auth, &session, frame)
+                        });
+                    match lookup {
+                        Some(lookup) => held_file = Some((Box::pin(lookup), message)),
+                        None => start_client_frame(
+                            auth,
+                            kind,
+                            &mut usage,
+                            &mut metrics,
+                            &mut to_provider,
+                            message,
+                        ),
                     }
-                    to_provider.start(message);
                     // Ping/Pong control frames are relayed but do not
                     // consume OpenAI's first-data-frame setup state.
                     if is_data {
@@ -1661,7 +1783,7 @@ pub(super) async fn relay_realtime_websocket(
                         Some(answer) => answer,
                         None => from_provider.next().await,
                     }
-                }, if held_handle.is_none() && !to_client.is_writing() => {
+                }, if ending.is_none() && held_handle.is_none() && !to_client.is_writing() => {
                     let message = match message {
                         Some(Ok(message @ (UpstreamMessage::Text(_) | UpstreamMessage::Binary(_)))) => {
                             let (frame, may_be_json) = match &message {
@@ -1678,6 +1800,12 @@ pub(super) async fn relay_realtime_websocket(
                             }
                             if may_be_json {
                                 metrics.observe_provider_frame_at(kind, frame, now, &mut usage);
+                                if let Some(error) = usage.take_limit_rejection() {
+                                    ending = refuse(
+                                        RealtimeWebSocketTermination::LimitReached,
+                                        &error,
+                                    );
+                                }
                             }
                             message
                         }
@@ -1832,12 +1960,12 @@ mod tests {
 
     #[test]
     fn realtime_control_frames_do_not_consume_openai_setup_state() {
-        assert!(!realtime_data_frame(&UpstreamMessage::Ping(Bytes::new())));
-        assert!(!realtime_data_frame(&UpstreamMessage::Pong(Bytes::new())));
-        assert!(realtime_data_frame(&UpstreamMessage::Text(
-            "response.create".to_owned().into()
-        )));
-        assert!(realtime_data_frame(&UpstreamMessage::Binary(Bytes::new())));
+        assert!(data_frame_bytes(&UpstreamMessage::Ping(Bytes::new())).is_none());
+        assert!(data_frame_bytes(&UpstreamMessage::Pong(Bytes::new())).is_none());
+        assert!(
+            data_frame_bytes(&UpstreamMessage::Text("response.create".to_owned().into())).is_some()
+        );
+        assert!(data_frame_bytes(&UpstreamMessage::Binary(Bytes::new())).is_some());
     }
 
     #[test]
@@ -1906,5 +2034,140 @@ mod tests {
         assert!(pending.try_enter("a").is_some());
         drop(second);
         assert!(pending.waiting.is_empty(), "idle principals leave no entry");
+    }
+
+    /// A sink that answers each poll from a script and records what it took.
+    #[derive(Default)]
+    struct ScriptedSink {
+        ready: bool,
+        fails: bool,
+        flushed: bool,
+        taken: Vec<&'static str>,
+    }
+
+    impl futures_util::Sink<&'static str> for ScriptedSink {
+        type Error = ();
+
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), ()>> {
+            if self.ready {
+                std::task::Poll::Ready(Ok(()))
+            } else {
+                std::task::Poll::Pending
+            }
+        }
+
+        fn start_send(mut self: std::pin::Pin<&mut Self>, item: &'static str) -> Result<(), ()> {
+            if self.fails {
+                return Err(());
+            }
+            self.taken.push(item);
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), ()>> {
+            if self.flushed {
+                std::task::Poll::Ready(Ok(()))
+            } else {
+                std::task::Poll::Pending
+            }
+        }
+
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), ()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    struct CountingGate {
+        open: bool,
+        asked: usize,
+        committed: usize,
+    }
+
+    impl CountingGate {
+        fn new(open: bool) -> Self {
+            Self {
+                open,
+                asked: 0,
+                committed: 0,
+            }
+        }
+    }
+
+    impl SendGate for CountingGate {
+        fn approve(&mut self, _: std::time::Instant) -> bool {
+            self.asked += 1;
+            self.open
+        }
+
+        fn commit(&mut self) {
+            self.committed += 1;
+        }
+    }
+
+    #[test]
+    fn live_waiting_frame_is_judged_only_when_the_sink_can_take_it() {
+        let mut gate = CountingGate::new(true);
+        let mut writer = RelayWriter::new(ScriptedSink::default());
+        writer.start("frame");
+        // Dropping the write here is a cancelled session.
+        assert!(writer.write(&mut gate).now_or_never().is_none());
+        assert_eq!((gate.asked, gate.committed), (0, 0));
+
+        // The window filled up while the frame waited.
+        gate.open = false;
+        writer.sink.ready = true;
+        assert!(matches!(
+            writer.write(&mut gate).now_or_never(),
+            Some(Err(WriteEnd::Refused))
+        ));
+        assert_eq!((gate.asked, gate.committed), (1, 0));
+        assert!(writer.sink.taken.is_empty() && !writer.is_writing());
+    }
+
+    #[test]
+    fn live_frame_is_committed_once_even_if_its_flush_never_finishes() {
+        let mut gate = CountingGate::new(true);
+        let mut writer = RelayWriter::new(ScriptedSink {
+            ready: true,
+            ..Default::default()
+        });
+        writer.start("frame");
+        for _ in 0..2 {
+            assert!(writer.write(&mut gate).now_or_never().is_none());
+            assert_eq!((gate.asked, gate.committed), (1, 1));
+        }
+        writer.sink.flushed = true;
+        assert!(matches!(
+            writer.write(&mut gate).now_or_never(),
+            Some(Ok(()))
+        ));
+        assert_eq!((gate.asked, gate.committed), (1, 1));
+        assert_eq!(writer.sink.taken, ["frame"]);
+        assert!(!writer.is_writing());
+    }
+
+    #[test]
+    fn live_frame_that_the_sink_rejects_is_not_committed() {
+        let mut gate = CountingGate::new(true);
+        let mut writer = RelayWriter::new(ScriptedSink {
+            ready: true,
+            fails: true,
+            ..Default::default()
+        });
+        writer.start("frame");
+        assert!(matches!(
+            writer.write(&mut gate).now_or_never(),
+            Some(Err(WriteEnd::Failed(())))
+        ));
+        assert_eq!((gate.asked, gate.committed), (1, 0));
     }
 }

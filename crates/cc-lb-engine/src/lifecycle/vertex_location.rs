@@ -13,11 +13,13 @@ use cc_lb_vertex_rewrite::{VertexRoute, ingress_path};
 ///
 /// A location that recently rejected the model is chosen only for the first
 /// attempt, when every allowed location did, so the client gets a real answer.
-/// `cooling` locations are never chosen.
+/// `cooling` locations are never chosen. Google serves custom voices at
+/// `global` only, so `custom_voice` prefers it.
 fn choose(
     view: &DynamicView,
     records: &[UpstreamRecord],
     target: Option<(&str, LocationOperation)>,
+    custom_voice: bool,
     cooling: &HashSet<(String, String)>,
     tried: &[usize],
     now_unix_secs: u64,
@@ -39,7 +41,11 @@ fn choose(
     );
     let best = (0..support.len())
         .filter(|&index| available(index))
-        .min_by_key(|&index| support[index])?;
+        .min_by_key(|&index| {
+            let rejected = support[index] == LocationSupport::Rejected;
+            let mute = custom_voice && location_of(&records[index]) != Some("global");
+            (rejected, mute, support[index])
+        })?;
     if support[best] < LocationSupport::Rejected {
         return Some(best);
     }
@@ -98,6 +104,8 @@ pub(super) struct VertexLocations<'v> {
     /// The model and what the request does with it. `None` keeps the request
     /// on the primary location.
     target: Option<(String, LocationOperation)>,
+    /// Whether the request speaks with a custom voice.
+    custom_voice: bool,
     /// Project and location pairs that rate-limited this request.
     cooling: HashSet<(String, String)>,
     /// Routing scores an upstream at the location that will serve it, so one
@@ -122,6 +130,7 @@ impl<'v> VertexLocations<'v> {
         });
         Self {
             view,
+            custom_voice: body.is_some_and(names_custom_voice),
             target,
             cooling: HashSet::new(),
             picks: Vec::new(),
@@ -163,6 +172,7 @@ impl<'v> VertexLocations<'v> {
             self.view,
             records,
             self.target(),
+            self.custom_voice,
             &self.cooling,
             &[],
             now_unix_secs,
@@ -216,6 +226,7 @@ impl<'v> VertexLocations<'v> {
             self.view,
             records,
             self.target(),
+            self.custom_voice,
             &self.cooling,
             &self.tried,
             now_unix_secs,
@@ -308,6 +319,7 @@ pub(super) fn live_location<'v>(
         view,
         records,
         Some((model, LocationOperation::Live)),
+        setup.is_some_and(names_custom_voice),
         &HashSet::new(),
         &[],
         now_unix_secs,
@@ -343,6 +355,8 @@ impl LiveLocations {
             &self.view,
             self.view.vertex_location_records(self.upstream_id),
             Some((&self.model, LocationOperation::Live)),
+            // The first choice already preferred `global`.
+            false,
             &HashSet::new(),
             &self.tried,
             now_unix_secs,

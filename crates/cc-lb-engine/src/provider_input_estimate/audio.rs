@@ -102,6 +102,27 @@ pub(super) fn inline_millis(data: &str, mime: &str) -> u64 {
         .unwrap_or(0)
 }
 
+/// `inline_millis` in microseconds, exact for raw samples. A stream arrives in
+/// many short frames, and rounding each to milliseconds adds up.
+pub(super) fn inline_micros(data: &str, mime: &str) -> u64 {
+    let payload = Payload::new(data);
+    match raw_bytes_per_second(mime) {
+        Some(rate) if rate > 0 && wav(&payload).is_none() => {
+            let micros = (u128::from(payload.len) * 1_000_000).div_ceil(rate.into());
+            u64::try_from(micros).unwrap_or(u64::MAX)
+        }
+        _ => inline_millis(data, mime).saturating_mul(1_000),
+    }
+}
+
+/// Duration of model output audio from its Base64 length alone. The model sends
+/// raw samples, so the MIME type gives the rate.
+pub(crate) fn inline_audio_millis(base64_len: usize, mime: Option<&str>) -> u64 {
+    let rate = raw_bytes_per_second(mime.unwrap_or("audio/pcm;rate=24000"))
+        .unwrap_or(MIN_CODEC_BYTES_PER_SECOND);
+    millis(base64_len as u64 * 3 / 4, rate).unwrap_or(0)
+}
+
 /// Raw formats describe themselves only in the MIME type, such as `audio/pcm;rate=24000`.
 fn raw_bytes_per_second(mime: &str) -> Option<u64> {
     let mut fields = mime.split(';').map(str::trim);
@@ -341,9 +362,10 @@ fn mp3(payload: &Payload<'_>) -> Option<u64> {
 }
 
 /// A protobuf JSON duration, such as `"12.5s"`.
-fn offset_millis(value: &serde_json::Value) -> Option<u64> {
+/// Reads a protobuf duration such as `"5.280s"`.
+pub(crate) fn offset_millis(value: &serde_json::Value) -> Option<u64> {
     let seconds: f64 = value.as_str()?.strip_suffix('s')?.parse().ok()?;
-    (seconds.is_finite() && seconds >= 0.0).then_some((seconds * 1_000.0) as u64)
+    (seconds.is_finite() && seconds >= 0.0).then_some((seconds * 1_000.0).round() as u64)
 }
 
 /// Apply a part's clip. `None` is an unknown duration. The provider rejects an empty
@@ -500,5 +522,22 @@ mod tests {
         ] {
             assert_eq!(clipped_millis(Some(50_000), &rejected), Some(50_000));
         }
+    }
+
+    #[test]
+    fn output_audio_is_measured_from_its_base64_length() {
+        // One second of 24 kHz PCM16, which is the documented output format.
+        assert_eq!(inline_audio_millis(64_000, None), 1_000);
+        assert_eq!(
+            inline_audio_millis(64_000, Some("audio/pcm;rate=24000")),
+            1_000
+        );
+        assert_eq!(
+            inline_audio_millis(64_000, Some("audio/pcm;rate=48000")),
+            500
+        );
+        // An unknown codec counts at the lowest bitrate, as in a request.
+        assert_eq!(inline_audio_millis(1_000, Some("audio/opus")), 1_000);
+        assert_eq!(inline_audio_millis(0, None), 0);
     }
 }

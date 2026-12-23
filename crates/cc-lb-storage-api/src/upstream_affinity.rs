@@ -17,6 +17,10 @@ pub enum UpstreamAffinityKind {
     GeminiCachedContent,
     /// A Live session resumption handle together with the location that issued it.
     GeminiLiveHandle,
+    /// A Developer API file, named `files/{id}`.
+    GeminiFileId,
+    /// A custom voice or a voice key.
+    GeminiVoice,
     XaiVideoRequest,
     MuseFileId,
     MuseContainerId,
@@ -28,12 +32,17 @@ pub enum UpstreamAffinityKind {
 impl UpstreamAffinityKey {
     /// Whether the binding is valid only at the owner epoch it was created in.
     pub fn is_owner_epoch_fenced(&self) -> bool {
-        self.kind == UpstreamAffinityKind::GeminiCachedContent || self.provider == "muse"
+        matches!(
+            self.kind,
+            UpstreamAffinityKind::GeminiCachedContent
+                | UpstreamAffinityKind::GeminiFileId
+                | UpstreamAffinityKind::GeminiVoice
+        ) || self.provider == "muse"
     }
 }
 
 impl UpstreamAffinityKind {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 15] = [
         Self::AnthropicWebSearchEncryptedContent,
         Self::AnthropicFileId,
         Self::AnthropicContainerId,
@@ -42,6 +51,8 @@ impl UpstreamAffinityKind {
         Self::OpenaiRealtimeCall,
         Self::GeminiCachedContent,
         Self::GeminiLiveHandle,
+        Self::GeminiFileId,
+        Self::GeminiVoice,
         Self::XaiVideoRequest,
         Self::MuseFileId,
         Self::MuseContainerId,
@@ -59,6 +70,8 @@ impl UpstreamAffinityKind {
             Self::OpenaiRealtimeCall => "openai_realtime_call",
             Self::GeminiCachedContent => "gemini_cached_content",
             Self::GeminiLiveHandle => "gemini_live_handle",
+            Self::GeminiFileId => "gemini_file_id",
+            Self::GeminiVoice => "gemini_voice",
             Self::XaiVideoRequest => "xai_video_request",
             Self::MuseFileId => "muse_file_id",
             Self::MuseContainerId => "muse_container_id",

@@ -2,6 +2,10 @@
 mod codex_compaction;
 #[path = "upstream_affinity/gemini_implicit.rs"]
 mod gemini_implicit;
+#[path = "upstream_affinity/gemini_resources.rs"]
+mod gemini_resources;
+#[path = "upstream_affinity/live_setup.rs"]
+mod live_setup;
 
 use crate::common::{TestAuthn, TestLifecycleBus, TestState, collect_body, messages_request};
 use crate::lifecycle_client_disconnect::client_disconnect_support::{

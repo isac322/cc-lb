@@ -26,7 +26,7 @@ where
             .create(UpstreamCreate {
                 id: Uuid::new_v4(),
                 name: "affinity-kinds".to_owned(),
-                // Gemini cached content and Muse resources check their owner.
+                // Gemini caches, files and voices and Muse resources check their owner.
                 kind: UpstreamKind::GeminiApiKey,
                 base_url: None,
                 api_key_ciphertext: Some(vec![1]),
@@ -224,6 +224,94 @@ where
                     "a late response was bound to the new account"
                 );
             }
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// Gemini files and voices belong to the identity that created them.
+pub async fn gemini_resources_follow_the_owner_identity<B>(backend: Arc<B>) -> Result<()>
+where
+    B: ConformanceBackend,
+{
+    with_conformance_fixture(backend, |storage| async move {
+        let store = storage.as_ref();
+        let owner = store
+            .create(UpstreamCreate {
+                id: Uuid::new_v4(),
+                name: "gemini-resources".to_owned(),
+                kind: UpstreamKind::GeminiApiKey,
+                base_url: None,
+                api_key_ciphertext: Some(vec![1]),
+                oauth_tokens: None,
+                warmup_enabled: false,
+                warmup_dialect_plugin: None,
+                workspace_id: None,
+                vertex: None,
+                vertex_credential_type: None,
+                vertex_quota_project_id: None,
+                api_key_access: None,
+            })
+            .await?;
+        let binding = |kind, owner_epoch, value| UpstreamAffinityBinding {
+            key: UpstreamAffinityKey {
+                principal_id: "principal-a".to_owned(),
+                provider: "gemini".to_owned(),
+                kind,
+                value_sha256: [value; 32],
+            },
+            upstream_id: owner.id,
+            owner_epoch,
+            observed_at_unix_secs: NOW,
+            expires_at_unix_secs: None,
+        };
+        let kinds = [
+            UpstreamAffinityKind::GeminiFileId,
+            UpstreamAffinityKind::GeminiVoice,
+        ];
+        let first = kinds.map(|kind| binding(kind, 0, 1));
+        let keys: Vec<_> = first.iter().map(|binding| binding.key.clone()).collect();
+        store
+            .bind_upstream_affinities(&first, NOW, TTL_SECS)
+            .await?;
+        ensure!(
+            store
+                .resolve_upstream_affinities(&keys, NOW, TTL_SECS)
+                .await?
+                .len()
+                == 2
+        );
+
+        store
+            .update(
+                owner.id,
+                owner.revision,
+                UpstreamUpdate {
+                    base_url: Some(Some("https://gemini.example.test/".parse().unwrap())),
+                    ..UpstreamUpdate::default()
+                },
+            )
+            .await?;
+
+        ensure!(
+            store
+                .resolve_upstream_affinities(&keys, NOW, TTL_SECS)
+                .await?
+                .is_empty(),
+            "a binding of the old identity must not resolve"
+        );
+        for kind in kinds {
+            ensure!(
+                store
+                    .bind_upstream_affinities(&[binding(kind, 0, 2)], NOW, TTL_SECS)
+                    .await
+                    .is_err(),
+                "{kind:?} must not bind to an old identity"
+            );
+            store
+                .bind_upstream_affinities(&[binding(kind, 1, 3)], NOW, TTL_SECS)
+                .await?;
         }
         Ok(())
     })

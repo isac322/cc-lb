@@ -298,6 +298,21 @@ fn gemini_uses_native_methods_and_code_assist_input_flags_separately() {
         native.assess("off-page", "/v1/models/off-page:generateContent", None),
         Unknown
     );
+    let live = Catalog::parse(
+        GeminiApiKey,
+        &json!({"models": [
+            {"name": "models/live", "supportedGenerationMethods": ["bidiGenerateContent"]}
+        ]}),
+    )
+    .unwrap();
+    for path in [
+        "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
+        "/ws/google.cloud.aiplatform.v1.LlmBidiService/BidiGenerateContent",
+        "/ws/google.cloud.aiplatform.v1beta1.LlmBidiService/BidiGenerateContent",
+    ] {
+        assert_eq!(live.assess("live", path, None), Supported, "{path}");
+        assert_eq!(native.assess("native", path, None), Unsupported, "{path}");
+    }
     let thinking = json!({"generationConfig": {"thinkingConfig": {"thinkingBudget": -1}}});
     assert_eq!(
         native.assess(

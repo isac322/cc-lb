@@ -13,8 +13,8 @@ use crate::tier_resolver::{
     resolve_tier_rate,
 };
 use crate::{
-    CatalogSnapshot, ComputedCostBreakdown, NativePricingStatus, PricingStatus, UsdPerMillion,
-    canonical_service_tier, global_catalog, normalize_model_id,
+    CatalogSnapshot, ComputedCostBreakdown, GeminiSearchCharge, NativePricingStatus, PricingStatus,
+    UsdPerMillion, canonical_service_tier, global_catalog, normalize_model_id,
 };
 
 /// Multiplier the provider applies to base input pricing for a 1-hour cache write.
@@ -605,37 +605,16 @@ pub(crate) fn virtual_cost_with_gemini_rates(
         .saturating_add(write_i.unwrap_or_default());
 
     if let Some(tools) = gemini.tools {
-        let queries = tools.get("web_search").copied().unwrap_or_default();
-        // Turns grounded without a query list; one HTTP request is one turn.
-        let unlisted_turns = tools
-            .get("google_search_grounded_request")
-            .copied()
-            .unwrap_or_default();
-        // A Live session reports how many of its turns were grounded.
-        let grounded_turns = tools
-            .get("google_search_grounded_turns")
-            .copied()
-            .unwrap_or_default();
-        if queries > 0 || unlisted_turns > 0 || grounded_turns > 0 {
-            let Some((rates, per_search_micros)) =
-                gemini_rates.and_then(|rates| Some((rates, rates.search_micros?)))
-            else {
-                record_missing_price_field(&normalized, "search_context_cost_per_query");
-                return Some(ComputedCostBreakdown::unknown());
-            };
-            let units = if rates.search_per_query {
-                if (queries == 0 || unlisted_turns > 0) && per_search_micros > 0 {
-                    record_missing_price_field(&normalized, "web_search_query_count");
-                    return Some(ComputedCostBreakdown::unknown());
-                }
-                queries
-            } else {
-                grounded_turns.max(1)
-            };
-            // Grounding contributes to the catalog total, not to a token component.
-            let search_micros = to_i64(u128::from(units) * u128::from(per_search_micros));
-            total = total.saturating_add(search_micros);
+        let Some(search) = gemini_search_charge(tools, gemini_rates) else {
+            record_missing_price_field(&normalized, "search_context_cost_per_query");
+            return Some(ComputedCostBreakdown::unknown());
+        };
+        if !search.known {
+            record_missing_price_field(&normalized, "web_search_query_count");
+            return Some(ComputedCostBreakdown::unknown());
         }
+        // Grounding contributes to the catalog total, not to a token component.
+        total = total.saturating_add(search.micros);
     }
 
     Some(ComputedCostBreakdown {
@@ -650,6 +629,38 @@ pub(crate) fn virtual_cost_with_gemini_rates(
         total_micros: total,
         pricing_status: PricingStatus::Known,
         total_only: false,
+    })
+}
+
+/// Prices the Google Search use in `tools`. `None` means that it has no rate.
+pub(crate) fn gemini_search_charge(
+    tools: &BTreeMap<String, u64>,
+    rates: Option<&GeminiModelRates>,
+) -> Option<GeminiSearchCharge> {
+    let count = |name| tools.get(name).copied().unwrap_or_default();
+    let queries = count("web_search");
+    // Turns grounded without a query list; one HTTP request is one turn.
+    let unlisted_turns = count("google_search_grounded_request");
+    // A Live session reports how many of its turns were grounded.
+    let grounded_turns = count("google_search_grounded_turns");
+    if queries == 0 && unlisted_turns == 0 && grounded_turns == 0 {
+        return Some(GeminiSearchCharge {
+            micros: 0,
+            known: true,
+        });
+    }
+    let rates = rates?;
+    let per_search_micros = rates.search_micros?;
+    let (units, known) = if rates.search_per_query {
+        let counted = queries > 0 && unlisted_turns == 0;
+        (queries.max(1), counted || per_search_micros == 0)
+    } else {
+        (grounded_turns.max(1), true)
+    };
+    let micros = u128::from(units) * u128::from(per_search_micros);
+    Some(GeminiSearchCharge {
+        micros: micros.try_into().unwrap_or(i64::MAX),
+        known,
     })
 }
 

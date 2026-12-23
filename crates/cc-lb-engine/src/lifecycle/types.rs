@@ -907,6 +907,16 @@ pub trait LimitCostEstimator: Send + Sync {
         cost_micros
     }
 
+    /// Price of one Google Search, or zero without a search rate.
+    fn gemini_search_micros(
+        &self,
+        model: &str,
+        pricing_context: cc_lb_pricing::PricingContext,
+    ) -> i64 {
+        let _ = (model, pricing_context);
+        0
+    }
+
     /// Estimates admission cost for synchronous xAI image generation (`n * unit_price`).
     fn estimate_xai_image_generation(
         &self,
@@ -957,6 +967,13 @@ pub(super) struct RequestAffinityResolution {
     pub(super) pending_keys: Vec<UpstreamAffinityKey>,
 }
 
+/// The upstream identity that owns the Gemini resources of a request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct GeminiOwner {
+    pub(super) upstream_id: Uuid,
+    pub(super) owner_epoch: u64,
+}
+
 pub(super) struct MultiOwnerAffinityMatch {
     pub(super) matched: Vec<(Uuid, UpstreamAffinityKey, u64, u64)>,
     pub(super) pending_keys: Vec<UpstreamAffinityKey>,
@@ -975,6 +992,14 @@ pub(super) struct RequestAffinityFailure {
 }
 
 impl RequestAffinityFailure {
+    pub(super) fn websocket_error(&self) -> WebSocketError {
+        WebSocketError::new(
+            self.status.as_u16(),
+            error_codes::UPSTREAM_AFFINITY_UNAVAILABLE,
+            self.message,
+        )
+    }
+
     pub(super) fn response(&self, capability: ProviderCapability) -> Response<Body> {
         provider_error_response(capability, self.status, self.error_type, self.message, None)
     }
