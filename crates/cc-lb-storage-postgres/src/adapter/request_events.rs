@@ -558,10 +558,11 @@ fn request_event_histogram_query(
     push_harness_filters(&mut builder, &query.filters, "r.");
     if let Some(status_class) = query.filters.status_class {
         let (status_min, status_max) = status_class_range(status_class);
-        builder.push(" AND r.list_status BETWEEN ");
-        builder.push_bind(status_min);
-        builder.push(" AND ");
-        builder.push_bind(status_max);
+        // Literals, not binds: a generic plan could not otherwise prove that the
+        // partial error index covers these statuses.
+        builder.push(format_args!(
+            " AND r.list_status BETWEEN {status_min} AND {status_max}"
+        ));
     }
     if query.filters.errors_only {
         builder.push(" AND (r.list_status >= 400 OR r.error_code IS NOT NULL)");

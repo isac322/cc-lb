@@ -18,6 +18,8 @@ mod cache_keepalive_sessions;
 mod crash_recovery;
 #[path = "drop_redundant_indexes.rs"]
 mod drop_redundant_indexes;
+#[path = "error_index.rs"]
+mod error_index;
 #[path = "hook_metadata_mode_backfill.rs"]
 mod hook_metadata_mode_backfill;
 #[path = "migration_versions.rs"]
