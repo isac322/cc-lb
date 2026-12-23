@@ -1013,20 +1013,15 @@ pub(super) async fn collect_api_key_stop(
     .await
 }
 
-/// Returns the response only when its body names a limit shared by every model.
-/// Otherwise the body is restored for the ordinary relay.
-pub(super) async fn collect_gemini_project_quota(
-    response: &mut Response<Body>,
-    generates: bool,
-) -> Option<CollectedResponse> {
-    let project_wide = |body: &[u8]| {
-        let error = sonic_rs::from_slice::<Value>(body).ok()?;
-        crate::error_envelope::google_quota_is_project_wide(&error, generates).then_some(())
-    };
-    match collect_error_classified(response, false, project_wide).await {
-        ErrorInspection::Matched((), collected) => Some(collected),
-        _ => None,
-    }
+/// Parses a Gemini error body and leaves it in place for the ordinary relay.
+pub(super) async fn peek_gemini_error(response: &mut Response<Body>) -> Option<Value> {
+    let mut error = None;
+    collect_error_classified(response, false, |body| {
+        error = sonic_rs::from_slice(body).ok();
+        None::<()>
+    })
+    .await;
+    error
 }
 
 /// Classifies an error body another path already collected, decoding any

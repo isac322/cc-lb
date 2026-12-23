@@ -25,7 +25,12 @@ const REPUBLISH_STEP_MS: u64 = 1_000;
 pub struct ModelCooldownKey(pub Uuid);
 
 struct Entry {
-    until_ms: u64,
+    /// Deadline that is final and may be shared with other replicas.
+    confirmed_until_ms: u64,
+    /// Guess that holds until the error body is read, with the epoch of its 429.
+    fallback: Option<(u64, u64)>,
+    /// Epoch of the first 429 since the cooldown was last cleared.
+    started_epoch: u64,
     epoch: u64,
     published_until_ms: u64,
 }
@@ -55,36 +60,64 @@ impl UpstreamAvailability {
         let now_ms = self.now_ms();
         self.lock_model_cooldowns()
             .get(&key)
-            .map_or(0, |entry| entry.until_ms.saturating_sub(now_ms))
+            .map_or(0, |entry| entry.until_ms().saturating_sub(now_ms))
     }
 
-    /// Starts or extends a cooldown and returns its epoch for
-    /// [`Self::extend_model_rate_limit`].
-    pub fn record_model_rate_limit(&self, key: ModelCooldownKey, cooldown: Duration) -> u64 {
-        let (epoch, publish) = self.store_model_cooldown(key, cooldown);
-        if publish {
-            self.emit_model_cooldown(key);
-        }
-        epoch
-    }
-
-    /// Applies a longer delay learned after `epoch` was recorded. Does nothing if a
-    /// success has cleared that cooldown or a newer 429 has replaced it.
-    pub fn extend_model_rate_limit(&self, key: ModelCooldownKey, epoch: u64, cooldown: Duration) {
+    /// Time left on the part of a cooldown that other replicas should adopt.
+    pub fn confirmed_model_cooldown_ms(&self, key: ModelCooldownKey) -> u64 {
         let now_ms = self.now_ms();
-        let publish = {
+        self.lock_model_cooldowns()
+            .get(&key)
+            .map_or(0, |entry| entry.confirmed_until_ms.saturating_sub(now_ms))
+    }
+
+    /// Starts or extends a cooldown whose length the provider stated.
+    pub fn record_model_rate_limit(&self, key: ModelCooldownKey, cooldown: Duration) {
+        self.store_model_cooldown(key, cooldown, false);
+        self.publish_model_cooldown(key);
+    }
+
+    /// Cools `key` down for a guessed time until [`Self::settle_model_fallback`]
+    /// receives the returned epoch. Other replicas do not hear about the guess.
+    pub fn record_model_fallback(&self, key: ModelCooldownKey, cooldown: Duration) -> u64 {
+        self.store_model_cooldown(key, cooldown, true)
+    }
+
+    /// Replaces the guess recorded at `epoch` with the stated `cooldown`, or confirms
+    /// the guess without one. The longest stated deadline wins when responses overlap.
+    /// Does nothing once a success has cleared the cooldown that `epoch` belonged to.
+    pub fn settle_model_fallback(
+        &self,
+        key: ModelCooldownKey,
+        epoch: u64,
+        cooldown: Option<Duration>,
+    ) {
+        let now_ms = self.now_ms();
+        {
             let mut entries = self.lock_model_cooldowns();
-            let Some(entry) = entries.get_mut(&key).filter(|entry| entry.epoch == epoch) else {
+            let Some(entry) = entries
+                .get_mut(&key)
+                .filter(|entry| epoch >= entry.started_epoch)
+            else {
                 return;
             };
-            entry.until_ms = entry
-                .until_ms
-                .max(now_ms.saturating_add(clamp_ms(cooldown)));
-            self.model_cooldowns
-                .latest_until_ms
-                .fetch_max(entry.until_ms, Ordering::AcqRel);
-            entry.take_publishable()
-        };
+            let guess = entry.fallback.take_if(|(at, _)| *at == epoch);
+            let stated = cooldown.map(|cooldown| now_ms.saturating_add(clamp_ms(cooldown)));
+            // Without either, a newer 429 still covers this one.
+            let Some(until_ms) = stated.or(guess.map(|(_, until_ms)| until_ms)) else {
+                return;
+            };
+            entry.confirmed_until_ms = entry.confirmed_until_ms.max(until_ms);
+            self.refresh_latest_model_cooldown(&entries);
+        }
+        self.publish_model_cooldown(key);
+    }
+
+    fn publish_model_cooldown(&self, key: ModelCooldownKey) {
+        let publish = self
+            .lock_model_cooldowns()
+            .get_mut(&key)
+            .is_some_and(Entry::take_publishable);
         if publish {
             self.emit_model_cooldown(key);
         }
@@ -92,7 +125,7 @@ impl UpstreamAvailability {
 
     /// Adopts a peer's cooldown without publishing it again.
     pub fn apply_peer_model_cooldown(&self, key: ModelCooldownKey, remaining: Duration) {
-        self.store_model_cooldown(key, remaining);
+        self.store_model_cooldown(key, remaining, false);
     }
 
     /// Clears `key` when the successful request was dispatched after its latest 429.
@@ -108,22 +141,31 @@ impl UpstreamAvailability {
             return;
         }
         entries.remove(&key);
-        let latest = entries.values().map(|entry| entry.until_ms).max();
+        self.refresh_latest_model_cooldown(&entries);
+    }
+
+    fn refresh_latest_model_cooldown(&self, entries: &HashMap<ModelCooldownKey, Entry>) {
+        let latest = entries.values().map(Entry::until_ms).max();
         self.model_cooldowns
             .latest_until_ms
             .store(latest.unwrap_or(0), Ordering::Release);
     }
 
-    fn store_model_cooldown(&self, key: ModelCooldownKey, cooldown: Duration) -> (u64, bool) {
+    fn store_model_cooldown(
+        &self,
+        key: ModelCooldownKey,
+        cooldown: Duration,
+        fallback: bool,
+    ) -> u64 {
         let now_ms = self.now_ms();
         let until_ms = now_ms.saturating_add(clamp_ms(cooldown));
         let mut entries = self.lock_model_cooldowns();
         if entries.len() >= MAX_MODEL_COOLDOWNS && !entries.contains_key(&key) {
-            entries.retain(|_, entry| entry.until_ms > now_ms);
+            entries.retain(|_, entry| entry.until_ms() > now_ms);
             if entries.len() >= MAX_MODEL_COOLDOWNS
                 && let Some(first) = entries
                     .iter()
-                    .min_by_key(|(_, entry)| entry.until_ms)
+                    .min_by_key(|(_, entry)| entry.until_ms())
                     .map(|(key, _)| *key)
             {
                 entries.remove(&first);
@@ -134,16 +176,22 @@ impl UpstreamAvailability {
             .fetch_add(1, Ordering::AcqRel)
             .wrapping_add(1);
         let entry = entries.entry(key).or_insert(Entry {
-            until_ms,
+            confirmed_until_ms: 0,
+            fallback: None,
+            started_epoch: epoch,
             epoch,
             published_until_ms: 0,
         });
         entry.epoch = epoch;
-        entry.until_ms = entry.until_ms.max(until_ms);
+        if fallback {
+            entry.fallback = Some((epoch, until_ms));
+        } else {
+            entry.confirmed_until_ms = entry.confirmed_until_ms.max(until_ms);
+        }
         self.model_cooldowns
             .latest_until_ms
-            .fetch_max(entry.until_ms, Ordering::AcqRel);
-        (epoch, entry.take_publishable())
+            .fetch_max(entry.until_ms(), Ordering::AcqRel);
+        epoch
     }
 
     fn lock_model_cooldowns(&self) -> std::sync::MutexGuard<'_, HashMap<ModelCooldownKey, Entry>> {
@@ -161,10 +209,16 @@ impl UpstreamAvailability {
 }
 
 impl Entry {
+    fn until_ms(&self) -> u64 {
+        self.confirmed_until_ms
+            .max(self.fallback.map_or(0, |(_, until_ms)| until_ms))
+    }
+
     fn take_publishable(&mut self) -> bool {
-        let publish = self.until_ms >= self.published_until_ms.saturating_add(REPUBLISH_STEP_MS);
+        let publish =
+            self.confirmed_until_ms >= self.published_until_ms.saturating_add(REPUBLISH_STEP_MS);
         if publish {
-            self.published_until_ms = self.until_ms;
+            self.published_until_ms = self.confirmed_until_ms;
         }
         publish
     }
@@ -223,17 +277,82 @@ mod tests {
     }
 
     #[test]
-    fn late_retry_info_cannot_revive_or_shorten_a_cooldown() {
-        let (_, availability, _) = fixture();
-        let epoch = availability.record_model_rate_limit(X, MINUTE);
-        availability.extend_model_rate_limit(X, epoch, Duration::from_secs(5));
-        assert_eq!(availability.model_cooldown_remaining_ms(X), 60_000);
-        availability.extend_model_rate_limit(X, epoch, Duration::from_secs(90));
-        assert_eq!(availability.model_cooldown_remaining_ms(X), 90_000);
+    fn a_stated_delay_replaces_the_guess() {
+        for secs in [5, 90] {
+            let (clock, availability, _) = fixture();
+            let epoch = availability.record_model_fallback(X, MINUTE);
+            assert_eq!(availability.model_cooldown_remaining_ms(X), 60_000);
+            availability.settle_model_fallback(X, epoch, Some(Duration::from_secs(secs)));
+            assert_eq!(availability.model_cooldown_remaining_ms(X), secs * 1_000);
+            clock.advance_secs(secs);
+            assert!(!availability.has_model_cooldowns());
+        }
+    }
 
-        availability.record_model_success(X, epoch);
-        availability.extend_model_rate_limit(X, epoch, Duration::from_secs(90));
+    #[test]
+    fn settling_a_guess_keeps_longer_stated_deadlines() {
+        let (_, availability, _) = fixture();
+        availability.record_model_rate_limit(X, Duration::from_secs(300));
+        let epoch = availability.record_model_fallback(X, MINUTE);
+        availability.settle_model_fallback(X, epoch, Some(Duration::from_secs(2)));
+        assert_eq!(availability.model_cooldown_remaining_ms(X), 300_000);
+
+        // A peer's notice raises the epoch between the headers and the body.
+        let epoch = availability.record_model_fallback(Y, MINUTE);
+        availability.apply_peer_model_cooldown(Y, Duration::from_secs(10));
+        availability.settle_model_fallback(Y, epoch, Some(Duration::from_secs(2)));
+        assert_eq!(availability.model_cooldown_remaining_ms(Y), 10_000);
+    }
+
+    #[test]
+    fn overlapping_429s_keep_the_longest_stated_delay() {
+        for first_body_first in [true, false] {
+            let (_, availability, _) = fixture();
+            let first = availability.record_model_fallback(X, MINUTE);
+            let second = availability.record_model_fallback(X, MINUTE);
+            let mut bodies = [(first, 90), (second, 2)];
+            if !first_body_first {
+                bodies.reverse();
+            }
+            for (epoch, secs) in bodies {
+                availability.settle_model_fallback(X, epoch, Some(Duration::from_secs(secs)));
+            }
+            assert_eq!(availability.model_cooldown_remaining_ms(X), 90_000);
+            assert_eq!(availability.confirmed_model_cooldown_ms(X), 90_000);
+        }
+    }
+
+    #[test]
+    fn a_late_body_cannot_revive_a_cooldown_or_settle_a_newer_guess() {
+        let (_, availability, _) = fixture();
+        let first = availability.record_model_fallback(X, MINUTE);
+        let second = availability.record_model_fallback(X, MINUTE);
+        availability.settle_model_fallback(X, first, Some(Duration::from_secs(2)));
+        assert_eq!(availability.model_cooldown_remaining_ms(X), 60_000);
+
+        availability.record_model_success(X, second);
+        availability.settle_model_fallback(X, second, Some(Duration::from_secs(90)));
         assert!(!availability.has_model_cooldowns());
+        // The same holds once another 429 has started a new cooldown.
+        availability.record_model_rate_limit(X, Duration::from_secs(5));
+        availability.settle_model_fallback(X, second, Some(Duration::from_secs(90)));
+        assert_eq!(availability.model_cooldown_remaining_ms(X), 5_000);
+    }
+
+    #[test]
+    fn peers_hear_only_confirmed_deadlines() {
+        let (_, availability, published) = fixture();
+        let epoch = availability.record_model_fallback(X, MINUTE);
+        assert!(published.0.lock().unwrap().is_empty());
+        // A stated delay is shared at once, without the pending guess.
+        availability.record_model_rate_limit(X, Duration::from_secs(5));
+        assert_eq!(*published.0.lock().unwrap(), [X]);
+        assert_eq!(availability.confirmed_model_cooldown_ms(X), 5_000);
+        assert_eq!(availability.model_cooldown_remaining_ms(X), 60_000);
+
+        availability.settle_model_fallback(X, epoch, None);
+        assert_eq!(*published.0.lock().unwrap(), [X, X]);
+        assert_eq!(availability.confirmed_model_cooldown_ms(X), 60_000);
     }
 
     #[test]

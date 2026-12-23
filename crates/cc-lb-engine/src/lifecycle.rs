@@ -8037,20 +8037,15 @@ impl Lifecycle {
 
             let http_rate_limited = response.status() == StatusCode::TOO_MANY_REQUESTS;
             let failed_rate_limit_upstream_id = routed.route.upstream_id;
-            let mut gemini_header_retry_after = None;
-            let mut model_cooldown = None;
+            let mut gemini_rate_limit = None;
             if http_rate_limited && request_capability.provider() == Provider::Gemini {
                 let now = i64::try_from(unix_secs(self.clock.now())).unwrap_or(i64::MAX);
-                gemini_header_retry_after =
-                    crate::error_envelope::parse_retry_after_from_headers(response.headers(), now);
-                let cooldown = gemini_header_retry_after.unwrap_or(HTTP_RATE_LIMIT_FALLBACK);
-                if let Some(key) = attempt_rate_limit.model {
-                    let epoch = self.availability.record_model_rate_limit(key, cooldown);
-                    model_cooldown = Some((key, epoch));
-                } else {
-                    self.availability
-                        .record_rate_limit(failed_rate_limit_upstream_id, cooldown);
-                }
+                gemini_rate_limit = Some(GeminiRateLimit::record(
+                    &self.availability,
+                    failed_rate_limit_upstream_id,
+                    attempt_rate_limit.model,
+                    crate::error_envelope::parse_retry_after_from_headers(response.headers(), now),
+                ));
             }
             // A stored xAI key's 403 was already classified above; its
             // spending-limit body would have stopped the key there.
@@ -8080,37 +8075,18 @@ impl Lifecycle {
                     FailoverReason::RateLimited,
                 )
             {
-                if http_rate_limited && request_capability.provider() == Provider::Gemini {
-                    // The body can lengthen the cooldown or name a project-wide limit.
+                if let Some(rate_limit) = gemini_rate_limit {
+                    // The body can state the delay or name a project-wide limit.
                     // Read it without delaying failover to a healthy peer.
                     let availability = Arc::clone(&self.availability);
                     tokio::spawn(
                         async move {
                             let collected = collect_error_response(response).await;
-                            let Some(error) = gemini_http_error(&collected) else {
-                                return;
-                            };
-                            let retry_info = gemini_header_retry_after
-                                .is_none()
-                                .then(|| crate::error_envelope::parse_google_retry_info(&error))
-                                .flatten();
-                            if let (Some((key, epoch)), Some(retry_after)) =
-                                (model_cooldown, retry_info)
-                            {
-                                availability.extend_model_rate_limit(key, epoch, retry_after);
-                            }
-                            if crate::error_envelope::google_quota_is_project_wide(
-                                &error,
+                            rate_limit.settle(
+                                &availability,
+                                gemini_http_error(&collected).as_ref(),
                                 counts_for_health_recovery,
-                            ) || (model_cooldown.is_none() && retry_info.is_some())
-                            {
-                                availability.record_rate_limit(
-                                    failed_rate_limit_upstream_id,
-                                    gemini_header_retry_after
-                                        .or(retry_info)
-                                        .unwrap_or(HTTP_RATE_LIMIT_FALLBACK),
-                                );
-                            }
+                            );
                         }
                         .instrument(tracing::info_span!("proxy.collect_upstream_error_body")),
                     );
@@ -8148,24 +8124,18 @@ impl Lifecycle {
                 );
                 response = response_from_collected(collected, request_capability);
             }
-            if model_cooldown.is_some()
-                && let Some(collected) = streaming::collect_gemini_project_quota(
-                    &mut response,
+            if let Some(rate_limit) = gemini_rate_limit {
+                // Errors for requests without a model are relayed before their body ends.
+                let error = if attempt_rate_limit.model.is_some() {
+                    streaming::peek_gemini_error(&mut response).await
+                } else {
+                    None
+                };
+                rate_limit.settle(
+                    &self.availability,
+                    error.as_ref(),
                     counts_for_health_recovery,
-                )
-                .await
-            {
-                self.availability.record_rate_limit(
-                    failed_rate_limit_upstream_id,
-                    gemini_header_retry_after
-                        .or_else(|| {
-                            crate::error_envelope::parse_google_retry_info(&gemini_http_error(
-                                &collected,
-                            )?)
-                        })
-                        .unwrap_or(HTTP_RATE_LIMIT_FALLBACK),
                 );
-                response = response_from_collected(collected, request_capability);
             }
             if matches!(response.status().as_u16(), 503 | 529) {
                 let retry_after = crate::error_envelope::parse_retry_after_from_headers(
@@ -14921,6 +14891,66 @@ fn record_api_key_stop(
     let stop = streaming::classify_collected_api_key_stop(record, collected)?;
     view.api_key_stops.record(record, stop, model);
     Some(stop.reason())
+}
+
+/// A Gemini 429 whose cooldown may still depend on its body.
+#[derive(Clone, Copy)]
+struct GeminiRateLimit {
+    upstream_id: Uuid,
+    header_delay: Option<Duration>,
+    /// Model cooldown guessed because the headers gave no delay.
+    fallback: Option<(crate::upstream_health::ModelCooldownKey, u64)>,
+}
+
+impl GeminiRateLimit {
+    fn record(
+        availability: &crate::upstream_health::UpstreamAvailability,
+        upstream_id: Uuid,
+        model: Option<crate::upstream_health::ModelCooldownKey>,
+        header_delay: Option<Duration>,
+    ) -> Self {
+        let mut fallback = None;
+        match (model, header_delay) {
+            (Some(key), Some(delay)) => availability.record_model_rate_limit(key, delay),
+            (Some(key), None) => {
+                let epoch = availability.record_model_fallback(key, HTTP_RATE_LIMIT_FALLBACK);
+                fallback = Some((key, epoch));
+            }
+            (None, Some(delay)) => availability.record_rate_limit(upstream_id, delay),
+            // A stored upstream cooldown can only grow, so record it once.
+            (None, None) => {}
+        }
+        Self {
+            upstream_id,
+            header_delay,
+            fallback,
+        }
+    }
+
+    /// Applies what the body says. `error` is `None` when it could not be read.
+    fn settle(
+        self,
+        availability: &crate::upstream_health::UpstreamAvailability,
+        error: Option<&Value>,
+        generates: bool,
+    ) {
+        let delay = self
+            .header_delay
+            .or_else(|| crate::error_envelope::google_cooldown(error?, HTTP_RATE_LIMIT_FALLBACK));
+        if let Some((key, epoch)) = self.fallback {
+            availability.settle_model_fallback(key, epoch, delay);
+        }
+        // Without a header delay or a model, nothing has been recorded yet.
+        let upstream_pending = self.fallback.is_none() && self.header_delay.is_none();
+        if upstream_pending
+            || error.is_some_and(|error| {
+                crate::error_envelope::google_quota_is_project_wide(error, generates)
+            })
+        {
+            availability
+                .record_rate_limit(self.upstream_id, delay.unwrap_or(HTTP_RATE_LIMIT_FALLBACK));
+        }
+    }
 }
 
 fn gemini_http_error(collected: &types::CollectedResponse) -> Option<Value> {

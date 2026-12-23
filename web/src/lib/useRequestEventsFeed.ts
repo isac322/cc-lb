@@ -1,4 +1,4 @@
-import { useQueryClient } from '@tanstack/react-query';
+import { type QueryKey, useQueryClient } from '@tanstack/react-query';
 import {
   useCallback,
   useEffect,
@@ -9,6 +9,7 @@ import {
 } from 'react';
 import {
   isPermissionDenied,
+  type RecentEventsPayload,
   type RequestEvent,
   type RequestEventKind,
 } from './api';
@@ -101,6 +102,14 @@ export interface RequestEventsFeedState {
   readonly hasMore: boolean;
   /** A next page or older history request is in flight. */
   readonly loadingNext: boolean;
+  /**
+   * How far back a filtered search got before its time ran out, when no
+   * retained rows remain below the current ones. `searchOlder` continues it.
+   */
+  readonly searchedToMs: number | null;
+  /** The user asked for older matches and the search is still running. */
+  readonly searchingOlder: boolean;
+  readonly searchOlder: () => Promise<void>;
   readonly previousPage: () => void;
   readonly nextPage: () => Promise<void>;
   /**
@@ -116,6 +125,17 @@ export interface RequestEventsFeedState {
   readonly statusLabel: string;
   readonly statusColor: 'neutral' | 'ok' | 'warn' | 'danger';
   readonly liveFlashIds: Set<string>;
+}
+
+/**
+ * What lies below the retained history: more pages (`null`), nothing
+ * (`'exhausted'`), or a time below which requests are not searched yet.
+ */
+type HistoryEnd = number | 'exhausted' | null;
+
+function historyEndAfter(page: RecentEventsPayload, limit: number): HistoryEnd {
+  if (page.searched_to_ts_ms != null) return page.searched_to_ts_ms;
+  return page.events.length < limit ? 'exhausted' : null;
 }
 
 const DEFAULT_INITIAL_HISTORY_LIMIT = 500;
@@ -458,29 +478,41 @@ export function useRequestEventsFeed(
       events: readonly RequestEvent[];
     }>
   >([]);
-  const [historyExhausted, setHistoryExhausted] = useState(false);
+  const [historyEnd, setHistoryEnd] = useState<HistoryEnd>(null);
   const [exhaustedCursorKeys, setExhaustedCursorKeys] = useState<Set<string>>(
     () => new Set(),
   );
   const [page, setPage] = useState(0);
   const [visibleCount, setVisibleCount] = useState(pageSize);
   const [loadingNext, setLoadingNext] = useState(false);
+  const [searchingOlder, setSearchingOlder] = useState(false);
   const [nextError, setNextError] = useState<Error | null>(null);
   const requestGenerationRef = useRef(0);
   const loadInFlightRef = useRef(false);
   const paginationRequestIdentityRef = useRef(paginationIdentity);
+  const historyQueryKeyRef = useRef<QueryKey | null>(null);
+  const fetchHistoryPage = useCallback(
+    (pageParam: RecentEventsPageParam) => {
+      const query = recentEventsPageQueryOptions(historyFilters, pageParam);
+      historyQueryKeyRef.current = query.queryKey;
+      return queryClient.fetchQuery(query);
+    },
+    [historyFilters, queryClient],
+  );
+  // `fetchQuery` has no observer, so nothing else aborts an abandoned request.
+  const abandonHistoryRequest = useCallback(() => {
+    requestGenerationRef.current += 1;
+    loadInFlightRef.current = false;
+    const queryKey = historyQueryKeyRef.current;
+    historyQueryKeyRef.current = null;
+    if (queryKey) void queryClient.cancelQueries({ queryKey, exact: true });
+  }, [queryClient]);
   useLayoutEffect(() => {
     if (paginationRequestIdentityRef.current === paginationIdentity) return;
     paginationRequestIdentityRef.current = paginationIdentity;
-    requestGenerationRef.current += 1;
-    loadInFlightRef.current = false;
-  }, [paginationIdentity]);
-  useEffect(
-    () => () => {
-      requestGenerationRef.current += 1;
-    },
-    [],
-  );
+    abandonHistoryRequest();
+  }, [abandonHistoryRequest, paginationIdentity]);
+  useEffect(() => abandonHistoryRequest, [abandonHistoryRequest]);
 
   const paginationIdentityChanged =
     activePaginationIdentity !== paginationIdentity;
@@ -488,7 +520,8 @@ export function useRequestEventsFeed(
     setActivePaginationIdentity(paginationIdentity);
     setHistoryEvents([]);
     setSnapshots([]);
-    setHistoryExhausted(false);
+    setHistoryEnd(null);
+    setSearchingOlder(false);
     setExhaustedCursorKeys(new Set());
     setPage(0);
     setVisibleCount(pageSize);
@@ -497,9 +530,7 @@ export function useRequestEventsFeed(
   }
 
   const activeHistoryEvents = paginationIdentityChanged ? [] : historyEvents;
-  const activeHistoryExhausted = paginationIdentityChanged
-    ? false
-    : historyExhausted;
+  const activeHistoryEnd = paginationIdentityChanged ? null : historyEnd;
   const activePage = paginationIdentityChanged ? 0 : page;
   const activeVisibleCount = paginationIdentityChanged
     ? pageSize
@@ -511,7 +542,14 @@ export function useRequestEventsFeed(
     setHistoryEvents((current) =>
       mergeHistoryEvents(current, events, maxRetained),
     );
-    if (events.length < historyPage.limit) setHistoryExhausted(true);
+    // A refetch covers only the newest rows, so it never moves a search that
+    // already went further back.
+    const end = historyEndAfter(historyPage, historyPage.limit);
+    if (end !== null) {
+      setHistoryEnd((current) =>
+        end === 'exhausted' || current === null ? end : current,
+      );
+    }
   }, [historyPage, maxRetained]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: The SSE reducer mutates eventsMap in place; version is its content revision.
@@ -552,7 +590,7 @@ export function useRequestEventsFeed(
   const historyTailEventId = historyTailCursor?.event_id;
   const canFetchOlder =
     infinite &&
-    !activeHistoryExhausted &&
+    activeHistoryEnd === null &&
     historyTailCursor !== undefined &&
     activeHistoryEvents.length < maxRetained;
   const retainedBeyondWindow = filteredRows.length > renderLimit;
@@ -588,19 +626,17 @@ export function useRequestEventsFeed(
     setLoadingNext(true);
     setNextError(null);
     try {
-      const older = await queryClient.fetchQuery(
-        recentEventsPageQueryOptions(historyFilters, {
-          kind: 'cursor',
-          limit,
-          ts_ms: historyTailTs,
-          event_id: historyTailEventId,
-        }),
-      );
+      const older = await fetchHistoryPage({
+        kind: 'cursor',
+        limit,
+        ts_ms: historyTailTs,
+        event_id: historyTailEventId,
+      });
       if (requestGeneration !== requestGenerationRef.current) return;
       setHistoryEvents((current) =>
         mergeHistoryEvents(current, older.events, maxRetained),
       );
-      if (older.events.length < limit) setHistoryExhausted(true);
+      setHistoryEnd(historyEndAfter(older, limit));
       if (older.events.length > 0 || retainedBeyondWindow) {
         setVisibleCount(nextRenderLimit);
       }
@@ -620,14 +656,13 @@ export function useRequestEventsFeed(
     activeHistoryEvents.length,
     canFetchOlder,
     canRevealNextWindow,
-    historyFilters,
     historyTailEventId,
     historyTailTs,
     infinite,
     maxRetained,
     nextRenderLimit,
-    queryClient,
     retainedBeyondWindow,
+    fetchHistoryPage,
   ]);
 
   // ── paged ──────────────────────────────────────────────────────────────
@@ -703,7 +738,7 @@ export function useRequestEventsFeed(
     currentCursor !== undefined &&
     (clampedPage < pageCount - 1 ||
       remainingHistoryEvents.length > 0 ||
-      (!activeHistoryExhausted &&
+      (activeHistoryEnd === null &&
         currentCursorKey !== undefined &&
         !exhaustedCursorKeys.has(currentCursorKey)));
 
@@ -721,13 +756,15 @@ export function useRequestEventsFeed(
       ts_ms: currentCursorTs,
       event_id: currentCursorEventId,
     };
+    // Leaving this page abandons its search, wherever the next rows come from.
+    abandonHistoryRequest();
+    setSearchingOlder(false);
     const nextPageIndex = clampedPage + 1;
     const cached = activeSnapshots[clampedPage];
     if (
       cached?.cursor.ts_ms === currentCursorTs &&
       cached.cursor.event_id === currentCursorEventId
     ) {
-      requestGenerationRef.current += 1;
       setPage(nextPageIndex);
       return;
     }
@@ -740,27 +777,29 @@ export function useRequestEventsFeed(
     };
     if (
       currentCursorIsRetained &&
-      (remainingHistoryEvents.length >= pageSize || activeHistoryExhausted)
+      (remainingHistoryEvents.length >= pageSize || activeHistoryEnd !== null)
     ) {
       const events = remainingHistoryEvents.slice(0, pageSize);
       if (events.length > 0) rememberPage(events);
       return;
     }
     if (exhaustedCursorKeys.has(currentCursorKey)) return;
-    const requestGeneration = requestGenerationRef.current + 1;
-    requestGenerationRef.current = requestGeneration;
+    const requestGeneration = requestGenerationRef.current;
     setLoadingNext(true);
     setNextError(null);
     try {
-      const next = await queryClient.fetchQuery(
-        recentEventsPageQueryOptions(historyFilters, {
-          kind: 'cursor',
-          limit: pageSize,
-          ...cursor,
-        }),
-      );
+      const next = await fetchHistoryPage({
+        kind: 'cursor',
+        limit: pageSize,
+        ...cursor,
+      });
       if (requestGeneration !== requestGenerationRef.current) return;
+      const end = historyEndAfter(next, next.limit);
       if (next.events.length === 0) {
+        if (typeof end === 'number') {
+          setHistoryEnd(end);
+          return;
+        }
         setExhaustedCursorKeys((current) =>
           new Set(current).add(currentCursorKey),
         );
@@ -769,7 +808,7 @@ export function useRequestEventsFeed(
       setHistoryEvents((current) =>
         mergeHistoryEvents(current, next.events, maxRetained),
       );
-      if (next.events.length < next.limit) setHistoryExhausted(true);
+      setHistoryEnd(end);
       rememberPage(next.events);
     } catch (error) {
       if (requestGeneration === requestGenerationRef.current) {
@@ -783,7 +822,7 @@ export function useRequestEventsFeed(
       }
     }
   }, [
-    activeHistoryExhausted,
+    activeHistoryEnd,
     activeSnapshots,
     clampedPage,
     currentCursorIsRetained,
@@ -791,22 +830,91 @@ export function useRequestEventsFeed(
     currentCursorKey,
     currentCursorTs,
     exhaustedCursorKeys,
-    historyFilters,
     loadingNext,
     maxRetained,
     mode,
     pageSize,
-    queryClient,
     remainingHistoryEvents,
+    fetchHistoryPage,
+    abandonHistoryRequest,
   ]);
 
   const previousPage = useCallback(() => {
     if (mode !== 'paged') return;
-    requestGenerationRef.current += 1;
+    abandonHistoryRequest();
+    setSearchingOlder(false);
     setLoadingNext(false);
     setNextError(null);
     setPage((current) => Math.max(0, current - 1));
-  }, [mode]);
+  }, [mode, abandonHistoryRequest]);
+
+  // -- resume a search that ran out of time -----------------------------------
+  const hasMore = mode === 'paged' ? pagedHasMore : infiniteHasMore;
+  const searchedToMs =
+    typeof activeHistoryEnd === 'number' &&
+    !hasMore &&
+    historyPage !== undefined &&
+    activeHistoryEvents.length < maxRetained &&
+    filteredRows.length < maxRetained
+      ? activeHistoryEnd
+      : null;
+  const searchOlder = useCallback(async () => {
+    if (searchedToMs === null || loadInFlightRef.current) return;
+    const limit = Math.min(pageSize, maxRetained - activeHistoryEvents.length);
+    const requestGeneration = requestGenerationRef.current + 1;
+    requestGenerationRef.current = requestGeneration;
+    loadInFlightRef.current = true;
+    setSearchingOlder(true);
+    setNextError(null);
+    try {
+      const older = await fetchHistoryPage({
+        kind: 'cursor',
+        limit,
+        ts_ms: searchedToMs,
+      });
+      if (requestGeneration !== requestGenerationRef.current) return;
+      setHistoryEvents((current) =>
+        mergeHistoryEvents(current, older.events, maxRetained),
+      );
+      setHistoryEnd(historyEndAfter(older, limit));
+      if (older.events.length === 0) return;
+      setVisibleCount((current) => Math.min(current + pageSize, maxRetained));
+      // Pages after the first are snapshots, so fill the current one here.
+      if (clampedPage > 0) {
+        setSnapshots((current) =>
+          current.map((snapshot, index) =>
+            index === clampedPage - 1
+              ? {
+                  ...snapshot,
+                  events: [...snapshot.events, ...older.events].slice(
+                    0,
+                    pageSize,
+                  ),
+                }
+              : snapshot,
+          ),
+        );
+      }
+    } catch (error) {
+      if (requestGeneration === requestGenerationRef.current) {
+        setNextError(
+          error instanceof Error ? error : new Error('Unable to load requests'),
+        );
+      }
+    } finally {
+      if (requestGeneration === requestGenerationRef.current) {
+        loadInFlightRef.current = false;
+        setSearchingOlder(false);
+      }
+    }
+  }, [
+    activeHistoryEvents.length,
+    clampedPage,
+    maxRetained,
+    pageSize,
+    searchedToMs,
+    fetchHistoryPage,
+  ]);
 
   const loadMore = useCallback(async () => {
     if (mode === 'infinite') return loadOlder();
@@ -814,12 +922,23 @@ export function useRequestEventsFeed(
   }, [loadOlder, mode, nextPage]);
 
   const refresh = useCallback(() => {
-    requestGenerationRef.current += 1;
-    loadInFlightRef.current = false;
+    abandonHistoryRequest();
     setLoadingNext(false);
+    setSearchingOlder(false);
     setNextError(null);
-    void recent.refetch();
-  }, [recent.refetch]);
+    const requestGeneration = requestGenerationRef.current;
+    void recent.refetch().then(({ data }) => {
+      if (!data || requestGeneration !== requestGenerationRef.current) return;
+      // Restart from the newest rows. Older retained rows may no longer meet
+      // them, and paging on from there would skip the rows in between.
+      setHistoryEvents(data.events);
+      setHistoryEnd(historyEndAfter(data, data.limit));
+      setSnapshots([]);
+      setExhaustedCursorKeys(new Set());
+      setPage(0);
+      setVisibleCount(pageSize);
+    });
+  }, [pageSize, recent.refetch, abandonHistoryRequest]);
   const flashStateRef = useRef<{
     filterKey: string | null;
     known: Set<string>;
@@ -878,9 +997,11 @@ export function useRequestEventsFeed(
     visibleCount: infinite ? renderLimit : pageRows.length,
     maxRetained,
     totalRows,
-    hasMore:
-      mode === 'paged' ? pagedHasMore : mode === 'infinite' && infiniteHasMore,
+    hasMore,
     loadingNext,
+    searchedToMs,
+    searchingOlder,
+    searchOlder,
     previousPage,
     nextPage,
     loadMore,

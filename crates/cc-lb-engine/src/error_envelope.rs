@@ -187,11 +187,21 @@ pub(crate) fn google_quota_is_project_wide(event: &Value, generates: bool) -> bo
         })
 }
 
+/// Detail objects of a Google error in any shape a Gemini endpoint returns.
+fn google_error_details(event: &Value) -> impl Iterator<Item = &Value> {
+    // `streamGenerateContent` without SSE wraps the error in an array.
+    [
+        "/error/details",
+        "/response/error/details",
+        "/0/error/details",
+    ]
+    .into_iter()
+    .filter_map(|pointer| event.pointer(pointer)?.as_array())
+    .flatten()
+}
+
 pub(crate) fn parse_google_retry_info(event: &Value) -> Option<Duration> {
-    ["/error/details", "/response/error/details"]
-        .into_iter()
-        .filter_map(|pointer| event.pointer(pointer)?.as_array())
-        .flatten()
+    google_error_details(event)
         .filter(|detail| {
             detail.get("@type").and_then(Value::as_str)
                 == Some("type.googleapis.com/google.rpc.RetryInfo")
@@ -203,6 +213,30 @@ pub(crate) fn parse_google_retry_info(event: &Value) -> Option<Duration> {
                 Duration::from_secs(secs.ceil().min(MAX_RETRY_AFTER_DURATION.as_secs_f64()) as u64)
             })
         })
+}
+
+/// How long a Google 429 body asks to wait, or `None` when it gives no usable delay.
+///
+/// Google attaches a delay of seconds to daily quotas too, so for those the delay can
+/// only lengthen `fallback`.
+pub(crate) fn google_cooldown(event: &Value, fallback: Duration) -> Option<Duration> {
+    let delay = parse_google_retry_info(event).filter(|delay| !delay.is_zero())?;
+    let daily = |name: Option<&Value>| {
+        name.and_then(Value::as_str).is_some_and(|name| {
+            let name = name.to_ascii_lowercase();
+            name.contains("perday") || name.contains("daily")
+        })
+    };
+    let is_daily = google_error_details(event).any(|detail| {
+        daily(detail.pointer("/metadata/quota_limit"))
+            || detail
+                .get("violations")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .any(|violation| daily(violation.get("quotaId")))
+    });
+    Some(if is_daily { delay.max(fallback) } else { delay })
 }
 
 fn google_error_status(identifier: &str) -> Option<u16> {
@@ -447,6 +481,43 @@ mod tests {
                 parse_retry_after_from_event(&event, 0),
                 expected.map(Duration::from_secs),
                 "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn google_cooldown_ignores_zero_and_short_daily_delays() {
+        let body = |delay: &str, details: Value| {
+            let retry =
+                json!({"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": delay});
+            json!({"error": {"details": [details, retry]}})
+        };
+        let quota = |id: &str| json!({"violations": [{"quotaId": id}]});
+        let limit = |id: &str| json!({"metadata": {"quota_limit": id}});
+        let minute = quota("GenerateRequestsPerMinutePerProjectPerModel");
+        for (event, expected) in [
+            (body("2s", minute.clone()), Some(2)),
+            (json!([body("2s", minute)]), Some(2)),
+            (body("0s", json!({})), None),
+            (
+                body(
+                    "34s",
+                    quota("GenerateRequestsPerDayPerProjectPerModel-FreeTier"),
+                ),
+                Some(60),
+            ),
+            (body("34s", limit("DailyRequestsPerProject")), Some(60)),
+            (
+                json!({"response": body("34s", limit("DailyRequestsPerProject"))}),
+                Some(60),
+            ),
+            (body("90s", limit("DailyRequestsPerProject")), Some(90)),
+            (json!({"error": {"message": "Resource exhausted"}}), None),
+        ] {
+            assert_eq!(
+                google_cooldown(&event, Duration::from_secs(60)),
+                expected.map(Duration::from_secs),
+                "{event}"
             );
         }
     }

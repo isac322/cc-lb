@@ -610,6 +610,91 @@ async fn gemini_project_wide_429_cools_the_whole_upstream() {
     }
 }
 
+struct CooldownSettled(tokio::sync::Notify);
+
+impl crate::upstream_health::HealthTransitionSink for CooldownSettled {
+    fn on_transition(&self, _event: crate::upstream_health::UpstreamHealthTransition) {
+        self.0.notify_one();
+    }
+
+    fn on_model_cooldown(&self, _key: crate::upstream_health::ModelCooldownKey) {
+        self.0.notify_one();
+    }
+}
+
+#[tokio::test]
+async fn gemini_429_body_delay_replaces_the_fallback() {
+    const SHORT: &[u8] = br#"{ "error": {"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"2s"}]}}"#;
+    const DAILY: &[u8] = br#"{"error":{"status":"RESOURCE_EXHAUSTED","details":[{"violations":[{"quotaId":"GenerateRequestsPerDayPerProjectPerModel-FreeTier"}]},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"34s"}]}}"#;
+    const GENERATE: &str = "/v1beta/models/gemini-2.5-flash:generateContent";
+    for (path, body, with_peer, without_peer) in [
+        (GENERATE, SHORT, 2, 2),
+        (GENERATE, DAILY, 60, 60),
+        (GENERATE, b"not json".as_slice(), 60, 60),
+        // A model list has no model to cool down, so the upstream does. Without a peer
+        // its error is relayed at once, before the body could state a delay.
+        ("/v1beta/models", SHORT, 2, 60),
+        ("/v1beta/models", b"not json", 60, 60),
+    ] {
+        for (has_peer, secs) in [(true, with_peer), (false, without_peer)] {
+            let mut records = vec![upstream_record_with_kind(StorageRecordKind::GeminiApiKey)];
+            if has_peer {
+                let mut peer = upstream_record_with_kind(StorageRecordKind::GeminiApiKey);
+                peer.name = "alternate".to_owned();
+                records.push(peer);
+            }
+            let ids: Vec<_> = records.iter().map(|record| record.id).collect();
+            let clock = Arc::new(cc_lb_clock::TestClock::new_at_secs(100));
+            let lifecycle = Lifecycle::new_with_dynamic_view(
+                failure_authn(),
+                Arc::new(DynamicViewHolder::new(provenance_view(
+                    failure_principal_view("principal-test", default_artifacts()),
+                    Arc::new(TestSignerFactory),
+                    records,
+                ))),
+                Arc::new(QueueDispatch::new(vec![
+                    Ok(upstream_response(StatusCode::TOO_MANY_REQUESTS, body)),
+                    Ok(upstream_response(StatusCode::OK, br#"{"candidates":[]}"#)),
+                ])),
+                LifecycleConfig::default(),
+                clock.clone(),
+            );
+            let availability = lifecycle.upstream_availability();
+            let settled = Arc::new(CooldownSettled(tokio::sync::Notify::new()));
+            availability.set_transition_sink(Some(settled.clone()));
+            let mut request = gemini_generate(path);
+            if path == "/v1beta/models" {
+                *request.method_mut() = Method::GET;
+                *request.body_mut() = Bytes::new();
+            }
+            let auth = lifecycle
+                .authenticate(request.headers())
+                .await
+                .expect("authenticated");
+            let response = lifecycle.handle(request, &auth).await.expect("answered");
+            let (status, relayed) = collect_response_body(response).await;
+            if has_peer {
+                assert_eq!(status, StatusCode::OK, "{path}");
+            } else {
+                assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{path}");
+                assert_eq!(relayed, Bytes::from_static(body), "{path}");
+            }
+            tokio::time::timeout(Duration::from_secs(5), settled.0.notified())
+                .await
+                .expect("the body settles the cooldown");
+            let cooling = || {
+                availability.has_model_cooldowns()
+                    || ids.iter().any(|id| availability.is_rate_limited(*id))
+            };
+            let case = (path, String::from_utf8_lossy(body), has_peer);
+            clock.advance_secs(secs - 1);
+            assert!(cooling(), "{case:?}");
+            clock.advance_secs(1);
+            assert!(!cooling(), "{case:?}");
+        }
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn gemini_429_with_a_stalled_body_does_not_delay_failover() {
     let first = upstream_record_with_kind(StorageRecordKind::GeminiApiKey);
@@ -645,6 +730,15 @@ async fn gemini_429_with_a_stalled_body_does_not_delay_failover() {
         .expect("failover does not wait for the rejected body")
         .expect("forwarded");
     assert_eq!(collect_response_body(response).await.0, StatusCode::OK);
+    // Giving up on the body confirms the guess and shares it.
+    let settled = Arc::new(CooldownSettled(tokio::sync::Notify::new()));
+    let availability = lifecycle.upstream_availability();
+    availability.set_transition_sink(Some(settled.clone()));
+    assert!(availability.has_model_cooldowns());
+    tokio::time::timeout(Duration::from_secs(30), settled.0.notified())
+        .await
+        .expect("an unreadable body still settles the cooldown");
+    assert!(availability.has_model_cooldowns());
 }
 
 #[tokio::test]

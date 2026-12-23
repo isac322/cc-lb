@@ -264,6 +264,7 @@ Shared primitives live in `src/components/ui/`: `primitives.tsx`, `Select.tsx`, 
 
 - **`/logs` (`src/routes/logs.tsx`)**:
   - Hidden `PageHeader`; 32px toolbar, debounced model search, removable chips. `Errors only` suppresses its duplicate chip. `Kind` defaults to generation; `event_kind=all` sends `source_kind=all`.
+  - Bounded search: show `Searched back to <time>`, or `No matches since <time>` when empty, with `Search older`. Continue only on click.
   - Rows show the original request kind. Session shows the logical ID, then raw thread, then API session. Color logical sessions by principal, harness, and logical ID. The Session filter matches the exact raw thread via `?session=`.
   - Harness filters history, histogram, and live tail. Show the local mark before each harness name in the selector and drawer. Keep version, role, observed kind, evidence sources, and copyable IDs in the drawer.
 

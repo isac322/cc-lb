@@ -149,7 +149,7 @@ function makeRecentPage(
           return (
             eventTsMs < pageParam.ts_ms ||
             (eventTsMs === pageParam.ts_ms &&
-              event.request_id < pageParam.event_id)
+              event.request_id < (pageParam.event_id ?? ''))
           );
         });
   const pageStart = start < 0 ? filtered.length : start;

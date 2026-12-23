@@ -496,6 +496,7 @@ async fn explain_case(storage: &PostgresStorage, case: &Case) -> Result<Value> {
                     limit: 50,
                     filters,
                     source_kind,
+                    ..Default::default()
                 },
             )
             .await?
