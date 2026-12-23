@@ -88,6 +88,41 @@ pub fn ingress_path(path: &str) -> Result<(VertexRoute, Option<&str>), VertexRou
     Ok((VertexRoute::ModelGet, Some(model_id(rest)?)))
 }
 
+/// Longest reason a WebSocket close frame can carry (RFC 6455, section 5.5).
+const MAX_CLOSE_REASON_BYTES: usize = 123;
+
+/// Reports whether a Vertex error message says that `model` itself is not
+/// served at the requested location.
+///
+/// Live close reasons may be cut at the frame limit, so a message that ends
+/// there inside the model name still counts. Every other message must name the
+/// exact model.
+pub fn rejects_publisher_model(message: &str, model: &str) -> bool {
+    const LEAD: &str = "publisher model";
+    const RESOURCE: &str = "publishers/google/models/";
+    if !message
+        .get(..LEAD.len())
+        .is_some_and(|lead| lead.eq_ignore_ascii_case(LEAD))
+    {
+        return false;
+    }
+    let Some((_, named)) = message.split_once(RESOURCE) else {
+        return false;
+    };
+    let end = named
+        .bytes()
+        .position(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')))
+        .unwrap_or(named.len());
+    let run = &named[..end];
+    if run == model || run.trim_end_matches('.') == model {
+        return true;
+    }
+    // A multi-byte character at the limit can leave up to three bytes unused.
+    let truncated = end == named.len()
+        && (MAX_CLOSE_REASON_BYTES - 3..=MAX_CLOSE_REASON_BYTES).contains(&message.len());
+    truncated && !run.is_empty() && model.starts_with(run)
+}
+
 pub fn route_query(url: &Url, route: VertexRoute) -> String {
     let mut pairs = Vec::new();
     for (key, value) in url.query_pairs() {
@@ -926,6 +961,7 @@ mod tests {
                 location: "us-central1".into(),
             },
             api_version: VertexApiVersion::V1Beta1,
+            fallback_locations: Vec::new(),
         }
     }
 
@@ -1086,6 +1122,7 @@ mod tests {
                 location: "eu".into(),
             },
             api_version: VertexApiVersion::V1,
+            fallback_locations: Vec::new(),
         };
         let (route, model) = ingress_path("/v1/models/gemini:generateContent").unwrap();
         let url = build_url(&cfg, None, route, model, "").unwrap();
@@ -1141,6 +1178,7 @@ mod tests {
         let cfg = VertexUpstreamConfig {
             target: VertexTarget::Express,
             api_version: VertexApiVersion::V1Beta1,
+            fallback_locations: Vec::new(),
         };
         assert!(matches!(cfg.target, VertexTarget::Express));
         assert!(vertex_live_target(&cfg, None).is_ok());
@@ -1314,5 +1352,41 @@ mod tests {
                 "projects/demo-project/locations/us-central1/publishers/google/models/gemini-4-neon"
             )
         );
+    }
+
+    #[test]
+    fn publisher_model_rejection_must_name_the_requested_model() {
+        const LIVE: &str = "Publisher model `projects/project-123456/locations/global/publishers/google/models/gemini-transcribe-live-1";
+        let model = "gemini-transcribe-live-1";
+        for message in [
+            "Publisher Model `publishers/google/models/gemini-transcribe-live-1` is not found.",
+            "Publisher Model `projects/p/locations/us/publishers/google/models/gemini-transcribe-live-1` was not found or your project does not have access to it.",
+            LIVE,
+        ] {
+            assert!(rejects_publisher_model(message, model), "{message}");
+        }
+        for message in [
+            "",
+            "Publisher Model `publishers/google/models/gemini-transcribe-live-10` is not found.",
+            "Publisher Model `publishers/google/models/gemini-transcribe-live` is not found.",
+            "Publisher Model `publishers/google/models/gemini-transcribe",
+            "Cached content for publishers/google/models/gemini-transcribe-live-1 is not found.",
+            "Requested entity was not found.",
+        ] {
+            assert!(!rejects_publisher_model(message, model), "{message}");
+        }
+    }
+
+    #[test]
+    fn publisher_model_rejection_accepts_a_reason_cut_at_the_close_frame_limit() {
+        let model = "gemini-transcribe-live-1";
+        let full = format!(
+            "Publisher model `projects/project-with-a-long-name-123/locations/europe-west4/publishers/google/models/{model}` was not found"
+        );
+        let cut = &full[..123];
+        assert!(!cut.contains(model), "the fixture must cut the model name");
+        assert!(rejects_publisher_model(cut, model));
+        assert!(!rejects_publisher_model(cut, "claude-9"));
+        assert!(!rejects_publisher_model(&full[..110], model));
     }
 }

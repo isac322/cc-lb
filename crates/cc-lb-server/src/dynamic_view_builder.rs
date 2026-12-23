@@ -1973,10 +1973,15 @@ fn build_vertex_sources(
     sources
 }
 
+type LocationSigners = Vec<(Box<str>, Arc<dyn Signer>)>;
+
 struct DbCompositeSignerFactoryInner {
     upstreams: Vec<UpstreamRecord>,
     upstreams_by_name: HashMap<String, usize>,
     prebuilt_static_signers: HashMap<Uuid, Arc<dyn Signer>>,
+    /// Signers of upstreams that allow several Vertex locations, per location.
+    /// They share the upstream's credential source.
+    vertex_location_signers: HashMap<Uuid, LocationSigners>,
     prebuilt_subscription_signers: HashMap<Uuid, (cc_lb_aead::OAuthTokenBundle, Arc<dyn Signer>)>,
     upstream_store: Arc<dyn UpstreamStore>,
     aead: Arc<AeadService>,
@@ -2046,6 +2051,7 @@ impl DbCompositeSignerFactory {
         let shared = &vertex_state.shared_signer_state;
         let mut upstreams_by_name = HashMap::with_capacity(upstreams.len());
         let mut prebuilt_static_signers = HashMap::new();
+        let mut vertex_location_signers = HashMap::new();
         let mut prebuilt_subscription_signers = HashMap::new();
         for (idx, record) in upstreams.iter().enumerate() {
             upstreams_by_name.entry(record.name.clone()).or_insert(idx);
@@ -2065,6 +2071,28 @@ impl DbCompositeSignerFactory {
                         &vertex_state.wif_config,
                     ) {
                         prebuilt_static_signers.insert(record.id, signer);
+                    }
+                    if let Some(config) = record
+                        .vertex
+                        .as_ref()
+                        .filter(|config| !config.fallback_locations.is_empty())
+                    {
+                        let signers = config
+                            .locations()
+                            .filter_map(|location| {
+                                let signer = build_static_signer_for_record(
+                                    &record_at_location(record, location)?,
+                                    &aead,
+                                    &vertex_sources,
+                                    &vertex_state.token_registry,
+                                    &vertex_state.status_sink,
+                                    &vertex_state.wif_config,
+                                )
+                                .ok()?;
+                                Some((Box::from(location), signer))
+                            })
+                            .collect();
+                        vertex_location_signers.insert(record.id, signers);
                     }
                 }
                 UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth | UpstreamKind::XaiOauth => {
@@ -2167,6 +2195,7 @@ impl DbCompositeSignerFactory {
                 upstreams,
                 upstreams_by_name,
                 prebuilt_static_signers,
+                vertex_location_signers,
                 prebuilt_subscription_signers,
                 upstream_store,
                 aead,
@@ -2346,6 +2375,46 @@ fn build_wif_signer_for_record(
             reason: format!("WIF mode is unsupported for {}", record.kind.as_str()),
         }),
     }
+}
+
+/// The production signer factory for one WIF upstream, with a scripted token
+/// exchange.
+#[cfg(test)]
+pub(crate) fn wif_signer_factory(
+    record: UpstreamRecord,
+    store: Arc<dyn UpstreamStore>,
+    subject_root: std::path::PathBuf,
+    exchange: Arc<dyn cc_lb_wif::Stage2Transport>,
+) -> Arc<dyn cc_lb_engine::ApiKeyAwareSignerFactory> {
+    let mut runtime = CredentialRuntime::new_with_wif(
+        store.clone(),
+        cc_lb_config::UpstreamWifConfig {
+            enabled: true,
+            allowed_file_roots: vec![subject_root],
+            ..Default::default()
+        },
+    );
+    runtime.wif_stage2_transport = exchange;
+    let aead = Arc::new(AeadService::from_master_key([19; 32]));
+    let clock: cc_lb_clock::ClockHandle = Arc::new(cc_lb_clock::SystemClock);
+    let sources = build_vertex_sources(std::slice::from_ref(&record), &aead, &runtime, &clock);
+    Arc::new(DbCompositeSignerFactory::new_with_vertex_state(
+        vec![record],
+        store,
+        aead,
+        None,
+        clock,
+        Default::default(),
+        (Arc::new(runtime), Arc::new(sources)),
+    ))
+}
+
+/// Narrows `record` to one location its operator allowed.
+fn record_at_location(record: &UpstreamRecord, location: &str) -> Option<UpstreamRecord> {
+    Some(UpstreamRecord {
+        vertex: Some(record.vertex.as_ref()?.at(location)?),
+        ..record.clone()
+    })
 }
 
 fn build_static_signer_for_record(
@@ -2683,6 +2752,37 @@ fn reconcile_subscription_signer_state(
 
 #[async_trait]
 impl SignerFactory for DbCompositeSignerFactory {
+    async fn build_for_vertex_location(
+        &self,
+        upstream: &Upstream,
+        location: &str,
+    ) -> Result<Arc<dyn Signer>, SignerError> {
+        let record =
+            self.lookup_record(upstream)
+                .ok_or_else(|| SignerError::MissingCredentials {
+                    reason: "upstream not present in dynamic signer view".to_owned(),
+                })?;
+        if let Some((_, signer)) = self
+            .inner
+            .vertex_location_signers
+            .get(&record.id)
+            .and_then(|signers| signers.iter().find(|(name, _)| name.as_ref() == location))
+        {
+            return Ok(Arc::clone(signer));
+        }
+        let record =
+            record_at_location(record, location).ok_or_else(|| SignerError::SigningFailed {
+                reason: format!("Vertex location `{location}` is not allowed for this upstream"),
+            })?;
+        build_static_signer_for_record(
+            &record,
+            &self.inner.aead,
+            &self.inner.vertex_sources,
+            &self.inner.token_registry,
+            &self.inner.vertex_status_sink,
+            &self.inner.wif_config,
+        )
+    }
     async fn build(&self, upstream: &Upstream) -> Result<Arc<dyn Signer>, SignerError> {
         let record =
             self.lookup_record(upstream)
@@ -4850,6 +4950,7 @@ mod tests {
                         location: "us-central1".into(),
                     },
                     api_version: cc_lb_domain::VertexApiVersion::V1Beta1,
+                    fallback_locations: Vec::new(),
                 }),
                 vertex_credential_type: Some(cc_lb_domain::VertexCredentialType::AuthorizedUser),
                 vertex_quota_project_id: None,
@@ -5850,6 +5951,7 @@ mod tests {
                     location: "us-central1".into(),
                 },
                 api_version: cc_lb_domain::VertexApiVersion::V1Beta1,
+                fallback_locations: Vec::new(),
             }),
             ..UpstreamRecord::default()
         }
@@ -5905,6 +6007,65 @@ mod tests {
             (state, sources),
         )
         .with_router_choice_state("vertex-credential-test".to_owned())
+    }
+
+    #[tokio::test]
+    async fn qa_loc_factory_signs_for_each_allowed_location_with_one_credential() {
+        let (_dir, storage) = storage_fixture(62).await;
+        let aead = Arc::new(AeadService::from_master_key([19; 32]));
+        let clock: cc_lb_clock::ClockHandle = Arc::new(TestClock::new_at_secs(1_700_000_000));
+        let transport = Arc::new(VertexMintTransport {
+            calls: AtomicUsize::new(0),
+            responses: Mutex::new(VecDeque::from([vertex_token_response("shared")])),
+        });
+        let mut state = VertexState::new(storage.clone());
+        state.token_transport = transport.clone();
+        let id = Uuid::new_v4();
+        let ciphertext = aead
+            .encrypt(
+                br#"{"type":"authorized_user","client_id":"id","client_secret":"secret","refresh_token":"refresh"}"#,
+                &vertex_credential_aad(&id.to_string()),
+            )
+            .expect("ciphertext");
+        let mut record = vertex_credential_record(id, ciphertext);
+        record.vertex_quota_project_id = Some("quota-project".to_owned());
+        record
+            .vertex
+            .as_mut()
+            .expect("Vertex configuration")
+            .fallback_locations = vec!["global".into(), "eu".into()];
+        let factory = vertex_factory(record, storage, aead, Arc::new(state), clock);
+        let upstream = Upstream::GeminiDirect { base_url: None };
+        for (location, host) in [
+            ("us-central1", "us-central1-aiplatform.googleapis.com"),
+            ("global", "aiplatform.googleapis.com"),
+            ("eu", "aiplatform.eu.rep.googleapis.com"),
+        ] {
+            let signer = factory
+                .build_for_vertex_location(&upstream, location)
+                .await
+                .expect("signer for an allowed location");
+            let signed = sign_request(signer.as_ref(), vertex_signed_request())
+                .await
+                .expect("signed request");
+            assert_eq!(signed.url().host_str(), Some(host));
+            assert!(
+                signed
+                    .url()
+                    .path()
+                    .contains(&format!("/projects/project-123/locations/{location}/"))
+            );
+            assert_eq!(signed.headers()["authorization"], "Bearer shared");
+            assert_eq!(signed.headers()["x-goog-user-project"], "quota-project");
+        }
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 1, "one token");
+        assert!(
+            factory
+                .build_for_vertex_location(&upstream, "us")
+                .await
+                .is_err(),
+            "a location the operator did not allow has no signer"
+        );
     }
 
     #[tokio::test]

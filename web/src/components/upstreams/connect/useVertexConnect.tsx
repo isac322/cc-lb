@@ -17,8 +17,13 @@ import {
   usePreflightApiKey,
   useUpdateUpstream,
 } from '../../../lib/queries';
+import {
+  formatLocationList,
+  parseLocationList,
+} from '../../../lib/vertexLocations';
 import { FileInput } from '../../ui/NativeControls';
 import { Button, cx, Field, INPUT_CLASS } from '../../ui/primitives';
+import { FallbackLocationsField } from '../FallbackLocations';
 import { isStaleRevision, STALE_EDITOR_MESSAGE } from '../staleRevision';
 import { ChoiceCard, StepHeading } from './parts';
 
@@ -80,6 +85,9 @@ export function useVertexConnect({
   const [location, setLocation] = useState(
     opened?.vertex?.location ?? 'global',
   );
+  const [fallbacks, setFallbacks] = useState(() =>
+    formatLocationList(opened?.vertex?.fallback_locations),
+  );
   const [name, setName] = useState('');
   const [fieldError, setFieldError] = useState<string | null>(null);
   const [requestError, setRequestError] = useState<string | null>(null);
@@ -110,7 +118,14 @@ export function useVertexConnect({
     opened !== null &&
     canEditTarget &&
     region !== (storedTarget?.location ?? 'global');
-  const targetChanged = projectChanged || locationChanged;
+  const storedFallbacks = formatLocationList(storedTarget?.fallback_locations);
+  const fallbackLocations = parseLocationList(
+    canEditTarget ? fallbacks : storedFallbacks,
+  );
+  const fallbackText = formatLocationList(fallbackLocations);
+  const fallbacksChanged =
+    opened !== null && canEditTarget && fallbackText !== storedFallbacks;
+  const targetChanged = projectChanged || locationChanged || fallbacksChanged;
   const saveLabel = revertingFromWif
     ? 'Switch to Google credential'
     : targetChanged
@@ -191,7 +206,7 @@ export function useVertexConnect({
         );
       } else if (opened && canEditTarget) {
         setRequestError(
-          'Change the project or location to save settings without a replacement.',
+          'Change the project or locations to save settings without a replacement.',
         );
       } else {
         setFieldError(
@@ -252,6 +267,9 @@ export function useVertexConnect({
             (isCredential ? 'Vertex credential' : 'Vertex API key'),
           kind: isCredential ? 'vertex_credential' : 'vertex_api_key',
           ...target,
+          ...(!isExpress && fallbackLocations.length > 0
+            ? { fallback_locations: fallbackLocations }
+            : {}),
           ...(isCredential ? { vertex_credential_type: credential?.type } : {}),
         });
         setSavedUpstream(upstream);
@@ -264,6 +282,9 @@ export function useVertexConnect({
           body: {
             ...(projectChanged ? { project_id: projectId } : {}),
             ...(locationChanged ? { location: region } : {}),
+            ...(fallbacksChanged
+              ? { fallback_locations: fallbackLocations }
+              : {}),
             skip_preflight: hasSecret || undefined,
           },
         });
@@ -383,6 +404,14 @@ export function useVertexConnect({
             <dd className="wrap-anywhere font-mono text-data">{projectId}</dd>
             <dt className="text-text-muted">Location</dt>
             <dd className="wrap-anywhere font-mono text-data">{region}</dd>
+            {fallbacksChanged || fallbackText ? (
+              <>
+                <dt className="text-text-muted">Fallback locations</dt>
+                <dd className="wrap-anywhere font-mono text-data">
+                  {fallbackText || 'None'}
+                </dd>
+              </>
+            ) : null}
           </dl>
         ) : null}
         {!opened ? (
@@ -538,6 +567,14 @@ export function useVertexConnect({
               <dd className="break-all font-mono text-data text-text">
                 {region}
               </dd>
+              {fallbackText ? (
+                <>
+                  <dt className="text-text-muted">Fallback locations</dt>
+                  <dd className="break-all font-mono text-data text-text">
+                    {fallbackText}
+                  </dd>
+                </>
+              ) : null}
             </dl>
           </div>
         ) : !isExpress ? (
@@ -558,6 +595,14 @@ export function useVertexConnect({
                 onChange={(event) => setLocation(event.target.value)}
               />
             </Field>
+            {canEditTarget || fallbackText ? (
+              <FallbackLocationsField
+                value={canEditTarget ? fallbacks : fallbackText}
+                onChange={setFallbacks}
+                customBaseUrl={Boolean(opened?.base_url)}
+                readOnly={!canEditTarget || busy}
+              />
+            ) : null}
           </>
         ) : null}
         {requestNotice}

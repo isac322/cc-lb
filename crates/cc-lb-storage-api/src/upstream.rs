@@ -322,6 +322,9 @@ pub struct WifCredentialWriteOptions {
     pub vertex_project_id: Option<String>,
     /// Regional Vertex target location update (`vertex_credential` only).
     pub vertex_location: Option<String>,
+    /// Ordered fallback locations (`vertex_credential` only). `None` preserves;
+    /// an empty list clears. A write that changes nothing else keeps `owner_epoch`.
+    pub vertex_fallback_locations: Option<Vec<Box<str>>>,
     /// Atomic OpenAI reporting scope update (`openai_api_key` only).
     pub openai_reporting_scope: Option<OpenAiReportingScopeUpdate>,
     /// An exchange verified this exact credential before the revision-checked save.

@@ -21,7 +21,8 @@ use cc_lb_control::anthropic_api_key::{
     validate_base_url, validate_workspace_id,
 };
 use cc_lb_domain::{
-    CredentialMode, VertexApiVersion, VertexTarget, VertexUpstreamConfig, WifConfig,
+    CredentialMode, VertexApiVersion, VertexTarget, VertexUpstreamConfig, VertexValidationError,
+    WifConfig, vertex::MAX_FALLBACK_LOCATIONS,
 };
 use cc_lb_storage_api::{
     ApiKeyAccessWrite, ApiKeyCapabilities, ApiKeyClass, ApiKeyInference, ApiKeyOrgCapability,
@@ -181,6 +182,7 @@ async fn preflight(
                 body.location.as_deref(),
                 body.express,
                 body.api_version,
+                Vec::new(),
             )?)
         } else {
             if body.location.is_some()
@@ -372,6 +374,7 @@ pub(crate) fn vertex_config(
     location: Option<&str>,
     express: Option<bool>,
     api_version: Option<VertexApiVersion>,
+    fallback_locations: Vec<Box<str>>,
 ) -> Result<VertexUpstreamConfig, UpstreamError> {
     let express = express.unwrap_or(false);
     let target = if express {
@@ -399,19 +402,52 @@ pub(crate) fn vertex_config(
     let config = VertexUpstreamConfig {
         target,
         api_version: api_version.unwrap_or_default(),
+        fallback_locations,
     };
     config
         .validate(kind == UpstreamKind::VertexCredential)
-        .map_err(|error| UpstreamError::InvalidInput {
-            field: match error {
-                cc_lb_domain::VertexValidationError::InvalidProjectId => "project_id",
-                cc_lb_domain::VertexValidationError::InvalidLocation => "location",
-                cc_lb_domain::VertexValidationError::CredentialRequiresRegional => "express",
+        .map_err(|error| {
+            // An invalid location is the primary's fault only if the primary is invalid.
+            let primary_is_valid = matches!(
+                &config.target,
+                VertexTarget::Regional { location, .. }
+                    if cc_lb_domain::validate_location(location).is_ok()
+            );
+            let field = match error {
+                VertexValidationError::InvalidFallbackLocations => "fallback_locations",
+                VertexValidationError::InvalidLocation if primary_is_valid => "fallback_locations",
+                VertexValidationError::InvalidProjectId => "project_id",
+                VertexValidationError::InvalidLocation => "location",
+                VertexValidationError::CredentialRequiresRegional => "express",
+            };
+            let reason = if field == "fallback_locations" {
+                format!(
+                    "fallback_locations must list at most {MAX_FALLBACK_LOCATIONS} distinct Google Cloud locations other than the primary location, and Express does not support them"
+                )
+            } else {
+                "invalid Vertex target".to_owned()
+            };
+            UpstreamError::InvalidInput {
+                field: field.to_owned(),
+                reason,
             }
-            .to_owned(),
-            reason: "invalid Vertex target".to_owned(),
         })?;
     Ok(config)
+}
+
+/// Fallback locations each have their own Google host, so a fixed custom host
+/// cannot serve them.
+pub(crate) fn reject_fallbacks_with_custom_base_url(
+    vertex: Option<&VertexUpstreamConfig>,
+    base_url: Option<&Url>,
+) -> Result<(), UpstreamError> {
+    if base_url.is_some() && vertex.is_some_and(|config| !config.fallback_locations.is_empty()) {
+        return Err(UpstreamError::InvalidInput {
+            field: "fallback_locations".to_owned(),
+            reason: "fallback_locations cannot be combined with a custom base_url; clear one of them first".to_owned(),
+        });
+    }
+    Ok(())
 }
 
 pub(crate) async fn vertex_preflight(
@@ -497,6 +533,7 @@ async fn vertex_preflight_with_transport(
         body.location.as_deref(),
         body.express,
         body.api_version,
+        Vec::new(),
     )?;
     let custom = body
         .base_url

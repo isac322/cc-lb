@@ -22,6 +22,7 @@ The shipped implementation has two Vertex kinds. `vertex_api_key` supports Expre
 
 - Express and regional API-key targets ship only generate, stream, and countTokens. Google rejects API keys for cached-content creation, the publisher model catalog, and Live.
 - Regional credential targets ship approved cached-content create/use, publisher model-catalog list/get, and Live WebSocket routes through Vertex. Live rewrites only the first setup model and retries at most one alternate eligible upstream on build/sign/mint failure.
+- Regional targets may list `fallback_locations`. Explicit cached content and resumed Live sessions stay in the primary location. See [ADR 0020](adr/0020-vertex-fallback-locations.md).
 - Model listing is a minimal publisher-catalog name/version projection and is not entitlement-aware; a listed model may still be unavailable to the configured project.
 - Explicit cached-content billing remains provider-controlled; cc-lb does not promise cache discounts or provide billing receipts.
 - Use least-privilege service accounts. Vertex is excluded from subscription quota, warmup, keepalive, embeddings, prediction, Files, and OpenAI-compatible routes.

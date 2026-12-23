@@ -1,6 +1,7 @@
 //! Credential-bound routing evidence. Only normalized catalog facts and key ACLs
 //! cross replicas. Token grants and request failures stay with their credential.
 mod catalog;
+mod location;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -15,6 +16,10 @@ use uuid::Uuid;
 
 use crate::codex_model_catalog::DEFAULT_CODEX_MODEL_CATALOG_REFRESH_INTERVAL_SECS as TTL;
 use catalog::Catalog;
+use location::LocationEvidence;
+pub use location::{
+    ListedModel, LocationOperation, LocationSupport, VertexListing, parse_vertex_catalog,
+};
 
 const PREFIX: &str = "model_support_v1:";
 
@@ -37,6 +42,8 @@ struct Snapshot {
     acl: Option<(u64, KeyAccess)>,
     #[serde(skip)]
     rejected: HashMap<(String, String), u64>,
+    #[serde(default)]
+    locations: LocationEvidence,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -55,6 +62,7 @@ impl Snapshot {
             .as_ref()
             .map_or(0, |v| v.0)
             .max(self.acl.as_ref().map_or(0, |v| v.0))
+            .max(self.locations.newest())
     }
 }
 
@@ -354,6 +362,7 @@ pub async fn restore(store: &dyn MetaStore, records: &[UpstreamRecord], support:
                 if snapshot.acl.as_ref().map(|v| v.0) > slot.acl.as_ref().map(|v| v.0) {
                     slot.acl = snapshot.acl;
                 }
+                slot.locations.merge_catalogs(snapshot.locations);
             });
         }
         if done {

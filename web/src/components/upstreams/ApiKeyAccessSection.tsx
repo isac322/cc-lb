@@ -20,6 +20,7 @@ import {
   useUpstreamWorkspaces,
 } from '../../lib/queries';
 import { undoToast } from '../../lib/undoToast';
+import { formatLocationList } from '../../lib/vertexLocations';
 import { DetailRow, DetailRows, DetailSection } from '../ui/DetailPane';
 import { HelpIcon } from '../ui/HelpIcon';
 import {
@@ -47,6 +48,7 @@ import {
 } from './connect/parts';
 import { errorMessage } from './connect/useOAuthConnectSession';
 import { EndpointRow } from './EndpointRow';
+import { FallbackLocationsHelp } from './FallbackLocations';
 import { isStaleRevision, STALE_EDITOR_MESSAGE } from './staleRevision';
 
 /** `Service account key`, `All workspaces key`, … or null when unknown. */
@@ -482,6 +484,13 @@ function ProviderAccessRows({
           {vertex?.location ? (
             <span className="text-caption text-text-muted">
               Location: {vertex.location}
+            </span>
+          ) : null}
+          {vertex?.fallback_locations?.length ? (
+            <span className="inline-flex items-center gap-1.5 text-caption text-text-muted">
+              Fallback locations:{' '}
+              {formatLocationList(vertex.fallback_locations)}
+              <FallbackLocationsHelp />
             </span>
           ) : null}
           {!vertex?.express && projectSource ? (

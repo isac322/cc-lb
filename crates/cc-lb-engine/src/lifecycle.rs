@@ -22,6 +22,9 @@ mod streaming;
 #[cfg(test)]
 mod tests;
 mod types;
+mod vertex_location;
+pub(crate) use vertex_location::LiveLocations;
+pub use vertex_location::LiveRejection;
 
 #[cfg(test)]
 use self::cache::build_candidates_with_matches_for_bundles;
@@ -2810,6 +2813,7 @@ impl Lifecycle {
                 record,
                 authn_success,
                 pricing_context,
+                false,
                 None,
                 || {
                     let mut req = body_view.limit_request(
@@ -2952,6 +2956,7 @@ impl Lifecycle {
                 record,
                 &limit_request,
                 pricing_context,
+                false,
             );
         match limit_engine.resize_reservation_estimates_by_id(
             &view.principal_view,
@@ -5704,10 +5709,13 @@ impl Lifecycle {
             &*self.clock,
         )
         .await;
+        let mut vertex_locations =
+            vertex_location::VertexLocations::new(&view, &ctx.path, body_view.value());
         let gemini_matches =
             if request_kind == RequestKind::GeminiGenerateContent && request_affinity.is_none() {
                 gemini_cache::lookup(
                     &view,
+                    &mut vertex_locations,
                     &principal.id,
                     &ctx.canonical_model_id,
                     &cache_metadata.gemini_prefixes,
@@ -6506,6 +6514,23 @@ impl Lifecycle {
                 return Ok(response);
             }
         }
+        let listing_page = (request_capability == ProviderCapability::GeminiModels)
+            .then(|| {
+                vertex_location::ListingPage::from_request(
+                    &ctx.method,
+                    &ctx.path,
+                    ctx.query.as_deref(),
+                )
+            })
+            .flatten();
+        // A merged listing continues only on the upstream that started it.
+        if let Some(Ok(cursor)) = listing_page.as_ref().and_then(|page| page.cursor.as_ref())
+            && candidates
+                .iter()
+                .any(|candidate| candidate.upstream_id == cursor.upstream_id)
+        {
+            candidates.retain(|candidate| candidate.upstream_id == cursor.upstream_id);
+        }
         let counts_for_health_recovery = request_capability.counts_for_health_recovery()
             && !(request_capability == ProviderCapability::OpenaiResponses
                 && body_view.value().is_some_and(is_openai_prewarm_request));
@@ -6955,7 +6980,11 @@ impl Lifecycle {
             "cc_lb.upstream.id",
             tracing::field::display(resolved_upstream_id),
         );
-        let (route, raw_passthrough_base_url) = match route_for_record(resolved_record, cached) {
+        let effective_record = vertex_locations
+            .effective(resolved_record, now_unix_secs)
+            .unwrap_or(resolved_record);
+        vertex_locations.begin(effective_record);
+        let (route, raw_passthrough_base_url) = match route_for_record(effective_record, cached) {
             Ok(resolved) => resolved,
             Err(reason) => {
                 route_span.record("cc_lb.route.outcome", "error");
@@ -6995,7 +7024,7 @@ impl Lifecycle {
             numeric_attribute(Some(route_ms)).as_value(),
         );
         let mut routed = RoutedUpstream::new(
-            resolved_record,
+            effective_record,
             route,
             raw_passthrough_base_url,
             &pipeline_result,
@@ -7007,6 +7036,50 @@ impl Lifecycle {
         routed.gemini_prediction = gemini_matches.prediction(resolved_upstream_id);
 
         emit_route_completed(observer.as_ref(), &routed, request_model.as_deref());
+        if let Some(page) = listing_page.as_ref()
+            && (page.cursor.is_some()
+                || !view
+                    .vertex_location_records(resolved_upstream_id)
+                    .is_empty())
+        {
+            let listing = (!view
+                .vertex_location_records(resolved_upstream_id)
+                .is_empty())
+            .then(|| {
+                view.model_support
+                    .vertex_listing(resolved_record, now_unix_secs)
+            })
+            .flatten();
+            let rendered = page.render(resolved_upstream_id, listing.as_ref(), |model| {
+                view.principal_view.is_model_allowed(&principal.id, model)
+            });
+            let response = match rendered {
+                Ok(None) => None,
+                Ok(Some(body)) => Some(
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::to_vec(&body)
+                                .unwrap_or_else(|_| b"{\"models\":[]}".to_vec()),
+                        ))
+                        .unwrap_or_else(|_| Response::new(Body::empty())),
+                ),
+                Err(message) => Some(provider_error_response(
+                    request_capability,
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    message,
+                    None,
+                )),
+            };
+            if let Some(response) = response {
+                if let Some(o) = observer.as_ref() {
+                    o.terminate_local(TerminalClassification::local(response.status()));
+                }
+                return Ok(response);
+            }
+        }
         let chat_fanout_n = (request_capability == ProviderCapability::OpenaiChatCompletions)
             .then(|| {
                 body_view
@@ -7044,6 +7117,7 @@ impl Lifecycle {
         let single_owner = openai_single_owner || xai_single_owner;
         let mut failover = FailoverRouter {
             eligibility,
+            locations: vertex_locations,
             view: &view,
             cached,
             router_pipeline: &router_pipeline,
@@ -7076,7 +7150,6 @@ impl Lifecycle {
                 .into_iter()
                 .map(|(owner, _)| owner)
                 .collect(),
-            vertex_rate_limited_scopes: HashSet::new(),
             upstream_attempts: 1,
         };
         let mut attempt_num: u32 = 0;
@@ -7095,6 +7168,7 @@ impl Lifecycle {
         let mut routed_owner_epoch;
         let mut hybrid_unknown_retried = false;
         let mut same_upstream_hybrid_retry = false;
+        let mut location_retry = false;
         let mut reuse_signer: Option<Arc<dyn Signer>> = None;
         let mut precomputed_usage: Option<UsageCounts> = None;
         let mut overload_already_recorded;
@@ -7121,7 +7195,15 @@ impl Lifecycle {
             // so a terminal failure here never reports the previous upstream's
             // response status or timings under the new route.
             let is_hybrid_retry = std::mem::take(&mut same_upstream_hybrid_retry);
-            let failover_entry = failover.upstream_attempts > 1 && !is_hybrid_retry;
+            // A location retry is announced where a first attempt is, once
+            // admission accepted it: a refused one never reaches the provider.
+            let is_location_retry = std::mem::take(&mut location_retry);
+            let failover_entry =
+                failover.upstream_attempts > 1 && !is_hybrid_retry && !is_location_retry;
+            if is_location_retry {
+                keepalive_shaped_body = None;
+                emit_route_completed(observer.as_ref(), &routed, request_model.as_deref());
+            }
             if failover_entry {
                 keepalive_shaped_body = None;
                 announce_attempt(
@@ -7201,6 +7283,7 @@ impl Lifecycle {
             };
             let pricing_context =
                 cc_lb_pricing::PricingContext::from_upstream_kind(routed.record.kind, None);
+            let regional_price = vertex_location::admits_regional_price(&view, routed.record);
             let replacement_request = active_limit.as_ref().and_then(|limit| {
                 let capability =
                     classify_provider_capability(&ctx.method, &ctx.path, ctx.provider_scope);
@@ -7230,10 +7313,13 @@ impl Lifecycle {
                 (request != limit.request
                     || multiplier != limit.fanout_multiplier
                     || tier != limit.service_tier
-                    || pricing_context != limit.pricing_context)
+                    || pricing_context != limit.pricing_context
+                    || regional_price != limit.regional_price)
                     .then_some(request)
             });
-            if (!failover_entry && !is_hybrid_retry) || replacement_request.is_some() {
+            if (!failover_entry && !is_hybrid_retry && !is_location_retry)
+                || replacement_request.is_some()
+            {
                 // Every prior attempt scope has ended. Its pre-processing
                 // failure is unbilled, so RAII refunds that hold in full before
                 // the replacement is checked; never hold both estimates.
@@ -7250,6 +7336,7 @@ impl Lifecycle {
                         routed.record,
                         success,
                         pricing_context,
+                        regional_price,
                         verified_admission_model.as_deref(),
                         || {
                             replacement_request.unwrap_or_else(|| {
@@ -7347,14 +7434,11 @@ impl Lifecycle {
             let mut signer = if let Some(existing_signer) = reuse_signer.take() {
                 existing_signer
             } else {
-                let signer_factory = view
-                    .signer_factory
-                    .with_router_choice(routed.record.name.clone());
                 let prepare_signer_started = Instant::now();
-                let signer_result = signer_factory
-                    .build(&routed.route.upstream)
-                    .instrument(tracing::info_span!("proxy.prepare_signer"))
-                    .await;
+                let signer_result =
+                    vertex_location::build_signer(&view, routed.record, &routed.route.upstream)
+                        .instrument(tracing::info_span!("proxy.prepare_signer"))
+                        .await;
                 setup_timings.prepare_signer_ms =
                     Some(prepare_signer_started.elapsed().as_secs_f64() * 1_000.0);
                 store_setup_timings(observer.as_ref(), setup_timings);
@@ -7829,6 +7913,44 @@ impl Lifecycle {
                         return Ok(response);
                     }
                     response = response_from_collected(unauthorized, request_capability);
+                }
+            }
+
+            if let Some(model) = failover.locations.movable_model()
+                && let Some(rejection) =
+                    streaming::collect_vertex_model_rejection(&mut response, model).await
+            {
+                let now_unix_secs = unix_secs(self.clock.now());
+                let rejected = match failover.locations.reject(
+                    routed.record,
+                    rejection,
+                    now_unix_secs,
+                ) {
+                    Ok(next) => match route_for_record(next, cached) {
+                        Ok((route, raw_passthrough_base_url)) => {
+                            tracing::info!(
+                                upstream = %next.name,
+                                from_location = vertex_location::location_of(routed.record),
+                                to_location = vertex_location::location_of(next),
+                                "model is not served at this Vertex location; trying the next one"
+                            );
+                            routed.move_to_location(next, route, raw_passthrough_base_url);
+                            location_retry = true;
+                            continue;
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                upstream = %next.name,
+                                %error,
+                                "Vertex location has no upstream route; relaying the rejection"
+                            );
+                            failover.locations.take_first_rejection()
+                        }
+                    },
+                    Err(first) => Some(first),
+                };
+                if let Some(first) = rejected {
+                    response = response_from_collected(first, request_capability);
                 }
             }
 
@@ -8921,6 +9043,7 @@ impl Lifecycle {
         upstream_record: &UpstreamRecord,
         limit_request: &LimitRequest,
         pricing_context: cc_lb_pricing::PricingContext,
+        regional_price: bool,
     ) -> (i64, Option<String>, i64, Option<i64>) {
         let capability = classify_provider_capability(&ctx.method, &ctx.path, ctx.provider_scope);
         let fanout_multiplier = admission_fanout_multiplier(
@@ -9010,6 +9133,12 @@ impl Lifecycle {
                     )
                 }
             })
+        };
+        let cost_estimate = match (cost_estimate, self.limit_cost_estimator.as_ref()) {
+            (Some(cost), Some(estimator)) if regional_price => {
+                Some(estimator.with_vertex_regional_uplift(&limit_request.model, cost))
+            }
+            (cost, _) => cost,
         };
         (
             max_input_estimate,
@@ -9110,6 +9239,7 @@ impl Lifecycle {
         upstream_record: &UpstreamRecord,
         authn_success: &AuthnSuccess,
         pricing_context: cc_lb_pricing::PricingContext,
+        regional_price: bool,
         verified_admission_model: Option<&str>,
         make_limit_request: impl FnOnce() -> LimitRequest,
     ) -> Result<Option<ActiveLimit>, LimitRejectionErr> {
@@ -9134,6 +9264,7 @@ impl Lifecycle {
                 upstream_record,
                 &limit_request,
                 pricing_context,
+                regional_price,
             );
 
         // The HTTP caller supplies the same view snapshot used for the check.
@@ -9174,6 +9305,7 @@ impl Lifecycle {
                     fanout_multiplier,
                     service_tier: sent_service_tier,
                     pricing_context,
+                    regional_price,
                     reservation: Some(reservation),
                 }))
             }

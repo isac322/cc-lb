@@ -50,22 +50,22 @@ impl Lifecycle {
             model,
             codex_backend,
         } = target;
-        let (gemini_model, (thinking_budget_tokens, thinking_level)) = if let Some(gemini_setup) =
-            matches!(kind, RealtimeWebSocketKind::Gemini)
-                .then(|| parse_gemini_setup(auth, &setup))
-                .flatten()
-        {
-            (
-                gemini_model_from_setup(&gemini_setup).map(str::to_owned),
-                if observation.observer.is_some() {
-                    gemini_live_thinking_metadata(&gemini_setup)
-                } else {
-                    (None, None)
-                },
-            )
-        } else {
-            (None, (None, None))
-        };
+        let gemini_setup = matches!(kind, RealtimeWebSocketKind::Gemini)
+            .then(|| parse_gemini_setup(auth, &setup))
+            .flatten();
+        let (gemini_model, (thinking_budget_tokens, thinking_level)) =
+            if let Some(gemini_setup) = gemini_setup.as_ref() {
+                (
+                    gemini_model_from_setup(gemini_setup).map(str::to_owned),
+                    if observation.observer.is_some() {
+                        gemini_live_thinking_metadata(gemini_setup)
+                    } else {
+                        (None, None)
+                    },
+                )
+            } else {
+                (None, (None, None))
+            };
         let model = gemini_model.as_deref().or(model);
         let call_id = path
             .strip_prefix("/v1/live/")
@@ -382,7 +382,7 @@ impl Lifecycle {
             };
             let mut attempted_id = None;
             let mut last_signing_error = None;
-            let (routed, signed, url, prepare_signer_ms, sign_ms, signer, shaped) = loop {
+            let (routed, location, signed, url, prepare_signer_ms, sign_ms, signer, shaped) = loop {
                 let id = match attempted_id {
                     None => first_id,
                     Some(failed_id) => filtered
@@ -415,6 +415,13 @@ impl Lifecycle {
                             "selected upstream is unavailable",
                         )
                     })?;
+                let (record, location) = vertex_location::live_location(
+                    &view,
+                    record,
+                    model.unwrap_or_default(),
+                    gemini_setup.as_ref(),
+                    unix_secs(self.clock.now()),
+                );
                 let (route, base_url) = route_for_record(record, cached).map_err(|message| {
                     WebSocketError::new(502, error_codes::ROUTE_NOT_CONFIGURED, message)
                 })?;
@@ -447,9 +454,8 @@ impl Lifecycle {
                         "could not shape provider WebSocket request",
                     )
                 })?;
-                let factory = view.signer_factory.with_router_choice(record.name.clone());
                 let signer_started = Instant::now();
-                let signer = match factory.build(&upstream).await {
+                let signer = match vertex_location::build_signer(&view, record, &upstream).await {
                     Ok(signer) => signer,
                     Err(_) => {
                         let error = WebSocketError::new(
@@ -499,17 +505,7 @@ impl Lifecycle {
                         StorageUpstreamKind::VertexApiKey | StorageUpstreamKind::VertexCredential
                     )
                 {
-                    let cfg = record.vertex.as_ref().ok_or_else(|| {
-                        WebSocketError::new(
-                            502,
-                            error_codes::ROUTE_NOT_CONFIGURED,
-                            "Vertex upstream is missing target configuration",
-                        )
-                    })?;
-                    url = cc_lb_vertex_rewrite::vertex_live_target(cfg, record.base_url.as_ref())
-                        .map_err(|_| {
-                        WebSocketError::new(502, "invalid_upstream_url", "invalid Vertex Live URL")
-                    })?;
+                    url = vertex_live_url(record)?;
                 } else {
                     if record.kind == StorageUpstreamKind::OpenaiOauth {
                         url = self.config.openai_realtime_origin.clone();
@@ -533,6 +529,7 @@ impl Lifecycle {
                 }
                 break (
                     routed,
+                    location,
                     signed,
                     url,
                     prepare_signer_ms,
@@ -542,8 +539,9 @@ impl Lifecycle {
                 );
             };
             let oauth_token_generation = signed.oauth_token_generation();
-            if let Some(observer) = observer.as_ref() {
-                let info = route_info_for_routed(&routed, model);
+            let route_info = (observer.is_some() || location.is_some())
+                .then(|| route_info_for_routed(&routed, model));
+            if let (Some(observer), Some(info)) = (observer.as_ref(), route_info.clone()) {
                 observer.emit_lifecycle(cc_lb_lifecycle::LifecycleEvent::RouteCompleted {
                     event_id: observer.event_id().to_owned(),
                     routing_trace: info.routing_trace.clone(),
@@ -555,6 +553,7 @@ impl Lifecycle {
             let reserve_started = Instant::now();
             let pricing_context =
                 cc_lb_pricing::PricingContext::from_upstream_kind(record.kind, None);
+            let regional_price = vertex_location::admits_regional_price(&view, record);
             let mut limit = match self
                 .reserve_limit(
                     &view.principal_view,
@@ -563,6 +562,7 @@ impl Lifecycle {
                     record,
                     auth.success(),
                     pricing_context,
+                    regional_price,
                     None,
                     || {
                         let use_image_rates = realtime_use_image_rates(kind);
@@ -640,7 +640,23 @@ impl Lifecycle {
                     .entry(name)
                     .or_insert(http::HeaderValue::from_static(value));
             }
+            let locations = location.zip(route_info).map(|(location, route)| {
+                LiveLocations::new(
+                    Arc::clone(&view),
+                    id,
+                    model.unwrap_or_default(),
+                    location,
+                    vertex_location::LiveAdmission {
+                        ctx: ctx.clone(),
+                        request: limit.as_ref().map(|limit| limit.request.clone()),
+                        regional_price,
+                        route,
+                    },
+                )
+            });
             Ok(RealtimeWebSocketSession {
+                locations,
+                handshakes: 0,
                 upstream_kind: record.kind,
                 credential_revision: record.revision,
                 candidate: WebSocketCandidate {
@@ -741,6 +757,169 @@ impl Lifecycle {
         }
         result
     }
+}
+
+impl Lifecycle {
+    /// Whether a rejection of this session's setup could move it to another
+    /// Vertex location.
+    pub fn live_fallback_available(&self, session: &RealtimeWebSocketSession) -> bool {
+        session
+            .locations
+            .as_ref()
+            .is_some_and(|locations| locations.has_next(unix_secs(self.clock.now())))
+    }
+
+    /// Learns from a provider close that arrived before any provider data.
+    pub fn observe_live_setup_close(
+        &self,
+        session: &mut RealtimeWebSocketSession,
+        code: u16,
+        reason: &str,
+    ) -> LiveRejection {
+        match session.locations.as_mut() {
+            Some(locations) if !session.first_frame_observed => {
+                locations.observe_close(code, reason, unix_secs(self.clock.now()))
+            }
+            _ => LiveRejection::Unrelated,
+        }
+    }
+
+    /// Points a session at its next allowed Vertex location. The caller must
+    /// have closed the previous connection and released its permit.
+    pub async fn move_live_session(
+        &self,
+        auth: &crate::Authenticated,
+        session: &mut RealtimeWebSocketSession,
+    ) -> Result<(), WebSocketError> {
+        let no_location = || {
+            WebSocketError::new(
+                503,
+                error_codes::ROUTE_NOT_CONFIGURED,
+                "no Vertex location is left for this session",
+            )
+        };
+        let locations = session.locations.as_mut().ok_or_else(no_location)?;
+        let view = Arc::clone(locations.view());
+        let next = locations
+            .advance(unix_secs(self.clock.now()))
+            .ok_or_else(no_location)?;
+        let record = &view.vertex_location_records(session.candidate.upstream_id)[next];
+        let regional_price = vertex_location::admits_regional_price(&view, record);
+        let admission = &mut locations.admission;
+
+        admission.route.vertex_regional_endpoint = routing::is_vertex_regional_endpoint(record);
+        if let Some(observer) = session.observer.as_ref() {
+            observer.emit_lifecycle(cc_lb_lifecycle::LifecycleEvent::RouteCompleted {
+                event_id: observer.event_id().to_owned(),
+                routing_trace: admission.route.routing_trace.clone(),
+                result: Ok(admission.route.clone()),
+            });
+        }
+
+        if admission.regional_price != regional_price
+            && let Some(request) = admission.request.clone()
+        {
+            // The rejected connection was not billed. Refund its hold before
+            // the replacement is checked, so both never count at once.
+            drop(session.reservation.take());
+            if let Some(observer) = session.observer.as_ref() {
+                observer.clear_limit_reservation();
+            }
+            let reserve_started = Instant::now();
+            let mut limit = self
+                .reserve_limit(
+                    &view.principal_view,
+                    &admission.ctx,
+                    &session.principal,
+                    record,
+                    auth.success(),
+                    cc_lb_pricing::PricingContext::from_upstream_kind(record.kind, None),
+                    regional_price,
+                    None,
+                    || request,
+                )
+                .await
+                .map_err(|error| {
+                    Self::limit_rejection_to_ws_error(session.observer.as_ref(), error)
+                })?;
+            admission.regional_price = regional_price;
+            session.reservation = limit.as_mut().and_then(|limit| limit.reservation.take());
+            if let (Some(observer), Some(reservation)) =
+                (session.observer.as_ref(), session.reservation.as_ref())
+            {
+                if let Some(engine) = self.limit_engine.as_ref() {
+                    observer
+                        .attach_limit_reservation(Arc::clone(engine), reservation.id().to_owned());
+                }
+                observer.emit_lifecycle(cc_lb_lifecycle::LifecycleEvent::LimitDecision {
+                    event_id: observer.event_id().to_owned(),
+                    decision: cc_lb_lifecycle::LimitDecisionKind::Reserved {
+                        reservation_id: reservation.id().to_owned(),
+                        amount: limit.as_ref().map_or(0, |limit| {
+                            limit.request.max_tokens.unwrap_or(0).max(0) as u64
+                        }),
+                        limit_reserve_ms: Some(duration_to_ms(reserve_started.elapsed())),
+                    },
+                });
+            }
+        }
+
+        let signing_failed =
+            |message: &'static str| WebSocketError::new(502, "upstream_signing_failed", message);
+        let upstream = upstream_for_record(record).map_err(|message| {
+            WebSocketError::new(502, error_codes::ROUTE_NOT_CONFIGURED, message)
+        })?;
+        let shaped = raw_passthrough_request(
+            record.base_url.as_ref(),
+            &admission.ctx,
+            &session.principal,
+            &upstream,
+            false,
+        )
+        .map_err(|_| signing_failed("could not shape provider WebSocket request"))?;
+        let signer_started = Instant::now();
+        let signer = vertex_location::build_signer(&view, record, &upstream)
+            .await
+            .map_err(|_| signing_failed("could not load provider credentials"))?;
+        session.setup_timings.prepare_signer_ms =
+            Some(signer_started.elapsed().as_secs_f64() * 1_000.0);
+        let sign_started = Instant::now();
+        let signed = sign_request(signer.as_ref(), shaped.clone())
+            .await
+            .map_err(|_| signing_failed("could not sign provider WebSocket request"))?;
+        session.begin_signed_attempt(sign_started);
+        session.oauth_token_generation = signed.oauth_token_generation();
+        let mut headers = signed.headers().clone();
+        strip_hop_by_hop(&mut headers);
+        session.headers = headers;
+        session.url = vertex_live_url(record)?;
+        session.vertex_config = record.vertex.clone();
+        session.upstream = upstream;
+        session.resign = Some(crate::realtime_websocket::RealtimeResignContext {
+            signer,
+            shaped,
+            add_alpha_header: false,
+            retried: false,
+        });
+        tracing::info!(
+            upstream = %record.name,
+            to_location = vertex_location::location_of(record),
+            "Live model is not served at this Vertex location; trying the next one"
+        );
+        Ok(())
+    }
+}
+
+fn vertex_live_url(record: &UpstreamRecord) -> Result<Url, WebSocketError> {
+    let cfg = record.vertex.as_ref().ok_or_else(|| {
+        WebSocketError::new(
+            502,
+            error_codes::ROUTE_NOT_CONFIGURED,
+            "Vertex upstream is missing target configuration",
+        )
+    })?;
+    cc_lb_vertex_rewrite::vertex_live_target(cfg, record.base_url.as_ref())
+        .map_err(|_| WebSocketError::new(502, "invalid_upstream_url", "invalid Vertex Live URL"))
 }
 
 /// Returns whether a stored upstream may receive a Gemini Live connection.

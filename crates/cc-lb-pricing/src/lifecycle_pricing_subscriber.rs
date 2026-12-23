@@ -1338,6 +1338,17 @@ mod tests {
         assert_eq!(regional.input_micros, Some(880_000));
         assert_eq!(regional.output_micros, Some(13_200));
         assert_eq!(regional.cache_read_micros, Some(440));
+        // Admission applies the same surcharge, rounded against the caller.
+        for (model, estimate, admitted) in [
+            ("gemini-3-pricing-test", 1_000, 1_100),
+            ("gemini-3-pricing-test", 1, 2),
+            ("unknown-model", 1_000, 1_000),
+        ] {
+            assert_eq!(
+                crate::with_vertex_regional_uplift(model, estimate),
+                admitted
+            );
+        }
 
         let queries = std::collections::BTreeMap::from([("web_search".to_owned(), 3)]);
         partial.server_side_tool_usage = Some(queries.clone());

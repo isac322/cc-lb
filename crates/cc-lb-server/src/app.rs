@@ -67,6 +67,9 @@ mod body;
 mod bootstrap;
 #[path = "input_tokens_ws.rs"]
 mod input_tokens_ws;
+#[cfg(test)]
+#[path = "app/loopback_tls.rs"]
+mod loopback_tls;
 #[path = "app/proxy_router.rs"]
 pub(crate) mod proxy_router;
 #[path = "app_realtime_websocket.rs"]

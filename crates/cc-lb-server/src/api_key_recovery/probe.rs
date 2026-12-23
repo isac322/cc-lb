@@ -958,6 +958,7 @@ mod tests {
                 location: "us-central1".into(),
             },
             api_version: VertexApiVersion::V1,
+            fallback_locations: Vec::new(),
         });
 
         let result = check(&api(), &aead, &record, "gemini-2.5-flash").await;
@@ -1022,6 +1023,7 @@ mod tests {
                         location: "us-central1".into(),
                     },
                     api_version: VertexApiVersion::V1,
+                    fallback_locations: Vec::new(),
                 });
                 record.vertex_quota_project_id = Some("vertex-quota".to_owned());
             }

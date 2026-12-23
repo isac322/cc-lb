@@ -130,6 +130,7 @@ fn record(id: u128, kind: UpstreamKind, regional: bool) -> UpstreamRecord {
                 VertexTarget::Express
             },
             api_version: Default::default(),
+            fallback_locations: Vec::new(),
         }),
         ..UpstreamRecord::default()
     }
@@ -607,6 +608,7 @@ async fn qa_err_3_hintless_vertex_429_excludes_only_its_regional_scope() {
             location: "us-central1".to_owned().into(),
         },
         api_version: Default::default(),
+        fallback_locations: Vec::new(),
     });
     let lifecycle = lifecycle(
         vec![record(17, UpstreamKind::VertexApiKey, true), alternate],
@@ -643,11 +645,13 @@ async fn qa_err_4_vertex_429_scope_exclusions_accumulate_before_express() {
             location: "europe-west4".to_owned().into(),
         },
         api_version: Default::default(),
+        fallback_locations: Vec::new(),
     });
     let mut express = record(22, UpstreamKind::VertexApiKey, false);
     express.vertex = Some(VertexUpstreamConfig {
         target: VertexTarget::Express,
         api_version: Default::default(),
+        fallback_locations: Vec::new(),
     });
     let lifecycle = lifecycle(
         vec![

@@ -119,6 +119,7 @@ fn vertex_live_upstream(
     record.vertex = Some(cc_lb_domain::VertexUpstreamConfig {
         target,
         api_version: cc_lb_domain::VertexApiVersion::V1Beta1,
+        fallback_locations: Vec::new(),
     });
     record
 }

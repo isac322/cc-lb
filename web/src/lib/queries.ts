@@ -1267,6 +1267,7 @@ export interface CreateUpstreamRequest {
   allow_unverified?: boolean;
   project_id?: string | null;
   location?: string | null;
+  fallback_locations?: string[];
   express?: boolean;
   api_version?: 'v1' | 'v1beta1';
   vertex_credential_type?: VertexCredentialType;
@@ -1306,6 +1307,8 @@ export interface UpdateUpstreamRequest {
   name?: string | null;
   project_id?: string | null;
   location?: string | null;
+  /** Omit to keep the stored list; an empty list clears it. */
+  fallback_locations?: string[];
   api_version?: 'v1' | 'v1beta1';
   /**
    * Org-scoped API keys only; the server re-probes before persisting.
@@ -1473,6 +1476,8 @@ export interface InstallUpstreamWifCredentialRequest {
   clear_project_id?: boolean;
   vertex_project_id?: string;
   vertex_location?: string;
+  /** Omit to keep the stored list; an empty list clears it. */
+  fallback_locations?: string[];
   skip_preflight?: boolean;
   allow_unverified?: boolean;
 }

@@ -859,6 +859,10 @@ pub(crate) struct RealtimeResignContext {
 }
 
 pub struct RealtimeWebSocketSession {
+    /// Other Vertex locations this session may use until setup completes.
+    pub(crate) locations: Option<crate::lifecycle::LiveLocations>,
+    /// Handshakes sent to the provider, including refused ones.
+    pub(crate) handshakes: u32,
     pub(crate) upstream_kind: cc_lb_storage_api::upstream::UpstreamKind,
     /// Revision of the upstream record this session was signed from.
     pub(crate) credential_revision: u64,
@@ -950,27 +954,53 @@ impl RealtimeWebSocketSession {
                     "could not sign provider WebSocket request",
                 )
             })?;
-        let rejected_sign = Duration::from_millis(self.sign_ms.unwrap_or(0));
-        let signed_at = Instant::now();
-        let resign = signed_at.saturating_duration_since(sign_started);
-        self.sign_ms = Some(duration_to_ms(resign));
-        self.retry_overhead = Some(
-            (sign_started.saturating_duration_since(self.attempt_started))
-                .saturating_add(rejected_sign),
-        );
-        self.attempt_started = signed_at;
+        ctx.signer = new_signer;
+        let add_alpha_header = ctx.add_alpha_header;
+        self.begin_signed_attempt(sign_started);
         self.oauth_token_generation = signed.oauth_token_generation();
         let mut signed_headers = signed.headers().clone();
         crate::strip_hop_by_hop(&mut signed_headers);
-        if ctx.add_alpha_header {
+        if add_alpha_header {
             let (name, value) = crate::openai_compat::realtime::REALTIME_ALPHA_HEADER;
             signed_headers
                 .entry(name)
                 .or_insert(http::HeaderValue::from_static(value));
         }
         self.headers = signed_headers;
-        ctx.signer = new_signer;
         Ok(true)
+    }
+
+    /// Closes the previous attempt when its replacement has just been signed.
+    /// The previous attempt, its signature and the preparation since then are
+    /// retry overhead; the new signature is its own stage.
+    pub(crate) fn begin_signed_attempt(&mut self, sign_started: Instant) {
+        let signed_at = Instant::now();
+        let previous_sign = Duration::from_millis(self.sign_ms.unwrap_or(0));
+        self.retry_overhead = Some(
+            self.retry_overhead
+                .unwrap_or_default()
+                .saturating_add(sign_started.saturating_duration_since(self.attempt_started))
+                .saturating_add(previous_sign),
+        );
+        self.sign_ms = Some(duration_to_ms(
+            signed_at.saturating_duration_since(sign_started),
+        ));
+        self.attempt_started = signed_at;
+    }
+
+    /// Counts and reports a handshake. Call it immediately before dialing.
+    pub fn announce_handshake(&mut self) {
+        self.handshakes += 1;
+        if let Some(observer) = &self.observer {
+            if self.handshakes > 1 {
+                observer.reset_attempt_timings();
+            }
+            observer.emit_lifecycle(LifecycleEvent::UpstreamAttempt {
+                event_id: observer.event_id().to_owned(),
+                attempt_num: self.handshakes,
+                upstream_id: self.candidate.upstream_id,
+            });
+        }
     }
 
     /// Notifies the retried signer if the second handshake attempt also fails with HTTP 401.
@@ -1035,11 +1065,6 @@ impl RealtimeWebSocketSession {
             });
         if let Some(observer) = &self.observer {
             observer.set_response_stream_span(self.stream_span.clone());
-            observer.emit_lifecycle(LifecycleEvent::UpstreamAttempt {
-                event_id: observer.event_id().to_owned(),
-                attempt_num: 1,
-                upstream_id: self.candidate.upstream_id,
-            });
             observer.set_attempt_bulkhead_wait_ms(timings.bulkhead_wait_ms);
             observer.set_attempt_connection_timings(
                 timings.dns_ms,
@@ -1414,6 +1439,22 @@ impl RealtimeWebSocketSession {
                 observer.set_success_status(status);
             }
             observer.finish();
+        }
+    }
+
+    /// Finish a session that cc-lb could not prepare for its next location.
+    pub fn finish_setup_failure(self, error: &crate::responses_websocket::WebSocketError) {
+        self.record_open_attempt();
+        if let Some(observer) = &self.observer {
+            observer.terminate_failure(InternalFailure {
+                status: StatusCode::from_u16(error.status).unwrap_or(StatusCode::BAD_GATEWAY),
+                error_code: error.code,
+                error: InternalError {
+                    stage: InternalErrorStage::Router,
+                    kind: InternalErrorKind::Unavailable,
+                    message: Some(error.message.clone()),
+                },
+            });
         }
     }
 
@@ -1921,6 +1962,8 @@ mod tests {
                     if zero { 0 } else { 20_000 }
                 );
                 let session = super::RealtimeWebSocketSession {
+                    locations: None,
+                    handshakes: 0,
                     upstream_kind: cc_lb_storage_api::upstream::UpstreamKind::OpenaiApiKey,
                     credential_revision: 1,
                     candidate: crate::responses_websocket::WebSocketCandidate {
@@ -2520,11 +2563,88 @@ mod tests {
         assert_eq!(terminated_ttfb, Some(Some(116)));
     }
 
+    #[tokio::test]
+    async fn refresh_adds_to_the_overhead_of_earlier_attempts() {
+        struct Resigner;
+        #[async_trait::async_trait]
+        impl cc_lb_upstream::Signer for Resigner {
+            async fn sign(
+                &self,
+                shaped: cc_lb_upstream::ShapedRequest,
+                capability: &mut cc_lb_upstream::SigningCapability,
+            ) -> Result<cc_lb_upstream::SignedRequest, cc_lb_upstream::SignerError> {
+                Ok(cc_lb_upstream::SignedRequest::from_shaped(
+                    shaped, capability,
+                ))
+            }
+            async fn on_unauthorized(
+                &self,
+                _: &cc_lb_upstream::UpstreamError,
+            ) -> cc_lb_upstream::RetryDecision {
+                cc_lb_upstream::RetryDecision::Refresh {
+                    new_signer: Arc::new(Self),
+                }
+            }
+        }
+        struct Handshake;
+        impl cc_lb_upstream::UpstreamDialect for Handshake {
+            fn shape(
+                &self,
+                _: &cc_lb_upstream::DialectShapeContext,
+                _: &cc_lb_domain::Upstream,
+                _: &cc_lb_domain::Principal,
+                builder: &mut cc_lb_upstream::ShapedRequestBuilder,
+            ) -> Result<cc_lb_upstream::ShapedRequest, cc_lb_upstream::DialectError> {
+                Ok(builder.shaped_request(
+                    "https://provider.invalid/live".parse().unwrap(),
+                    http::Method::GET,
+                    http::HeaderMap::new(),
+                    Bytes::new(),
+                ))
+            }
+        }
+
+        let clock: cc_lb_clock::ClockHandle = Arc::new(cc_lb_clock::SystemClock);
+        let observer = crate::terminal_observer::LifecycleContext::new(
+            "realtime-overhead".to_owned(),
+            Arc::new(cc_lb_control::event_bus::InMemoryBus::new()),
+            &clock,
+        );
+        let mut session = timing_session(observer, 40);
+        let shaped = cc_lb_upstream::shape_request(
+            &Handshake,
+            &cc_lb_upstream::DialectShapeContext {
+                request_id: String::new(),
+                downstream_headers: http::HeaderMap::new(),
+                method: http::Method::GET,
+                path: "/live".to_owned(),
+                query: None,
+                body_bytes: Bytes::new(),
+            },
+            &session.upstream,
+            &session.principal,
+        )
+        .unwrap();
+        // An earlier location cost a minute, the refused handshake 40 ms and
+        // its signature 3 ms.
+        session.retry_overhead = Some(Duration::from_secs(60));
+        session.resign = Some(super::RealtimeResignContext {
+            signer: Arc::new(Resigner),
+            shaped,
+            add_alpha_header: false,
+            retried: false,
+        });
+        assert!(session.refresh_after_unauthorized().await.unwrap());
+        assert!(session.retry_overhead.unwrap() >= Duration::from_millis(60_043));
+    }
+
     fn timing_session(
         observer: crate::terminal_observer::LifecycleContext,
         attempt_age_ms: u64,
     ) -> super::RealtimeWebSocketSession {
         super::RealtimeWebSocketSession {
+            locations: None,
+            handshakes: 0,
             upstream_kind: cc_lb_storage_api::upstream::UpstreamKind::OpenaiApiKey,
             credential_revision: 1,
             candidate: crate::responses_websocket::WebSocketCandidate {

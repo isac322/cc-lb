@@ -33,7 +33,8 @@ use uuid::Uuid;
 
 use super::add_dynamic_rebind_headers;
 use super::api_key::preflight::{
-    no_store, probe_wif_minted_outcome, validate_wif_workspace_id, vertex_config,
+    no_store, probe_wif_minted_outcome, reject_fallbacks_with_custom_base_url,
+    validate_wif_workspace_id, vertex_config,
 };
 use super::post_commit::{complete_after_commit, rebuild_after_audit_failure};
 use super::upstreams::{
@@ -137,6 +138,8 @@ pub(super) struct PutWifCredentialBody {
     pub(super) clear_project_id: bool,
     pub(super) vertex_project_id: Option<String>,
     pub(super) vertex_location: Option<String>,
+    /// Missing preserves the list; an empty list clears it.
+    pub(super) fallback_locations: Option<Vec<Box<str>>>,
     #[serde(default)]
     pub(super) skip_preflight: bool,
     #[serde(default)]
@@ -822,6 +825,7 @@ async fn execute_wif_candidate_preflight(
                 body.location.as_deref(),
                 body.express,
                 body.api_version,
+                Vec::new(),
             )?)
         } else {
             None
@@ -1049,6 +1053,7 @@ pub(super) async fn create_wif_upstream(
         });
     }
     let base_url = parse_optional_create_base_url(params.kind, params.base_url.as_deref())?;
+    reject_fallbacks_with_custom_base_url(params.vertex.as_ref(), base_url.as_ref())?;
     let verdict = validate_and_preflight_wif(
         &state,
         params.kind,
@@ -1247,19 +1252,22 @@ async fn install_upstream_wif_credential(
     };
     let vertex_project_update = body.vertex_project_id.as_deref().map(str::trim);
     let vertex_location_update = body.vertex_location.as_deref().map(str::trim);
-    if (vertex_project_update.is_some() || vertex_location_update.is_some())
-        && current.kind != UpstreamKind::VertexCredential
-    {
+    let updates_vertex = vertex_project_update.is_some()
+        || vertex_location_update.is_some()
+        || body.fallback_locations.is_some();
+    if updates_vertex && current.kind != UpstreamKind::VertexCredential {
         return Err(UpstreamError::InvalidInput {
             field: if vertex_project_update.is_some() {
                 "vertex_project_id".to_owned()
-            } else {
+            } else if vertex_location_update.is_some() {
                 "vertex_location".to_owned()
+            } else {
+                "fallback_locations".to_owned()
             },
             reason: "vertex target updates apply only to vertex_credential upstreams".to_owned(),
         });
     }
-    let effective_vertex = if vertex_project_update.is_some() || vertex_location_update.is_some() {
+    let effective_vertex = if updates_vertex {
         let base_vertex = current
             .vertex
             .as_ref()
@@ -1282,17 +1290,21 @@ async fn install_upstream_wif_credential(
                 true,
             ),
         };
-        let validated = super::api_key::preflight::vertex_config(
+        let validated = vertex_config(
             current.kind,
             Some(next_project),
             Some(next_location),
             Some(is_express),
             Some(base_vertex.api_version),
+            body.fallback_locations
+                .clone()
+                .unwrap_or_else(|| base_vertex.fallback_locations.clone()),
         )?;
         Some(validated)
     } else {
         current.vertex.clone()
     };
+    reject_fallbacks_with_custom_base_url(effective_vertex.as_ref(), effective_base_url)?;
     let vertex_project_update = vertex_project_update.map(str::to_owned);
     let vertex_location_update = vertex_location_update.map(str::to_owned);
     let verdict = validate_and_preflight_wif(
@@ -1327,6 +1339,7 @@ async fn install_upstream_wif_credential(
                 base_url_update,
                 vertex_project_id: vertex_project_update.clone(),
                 vertex_location: vertex_location_update.clone(),
+                vertex_fallback_locations: body.fallback_locations,
                 openai_reporting_scope,
                 verified_exchange: verdict == "wif_verified",
             },
@@ -1347,11 +1360,20 @@ async fn install_upstream_wif_credential(
         };
 
         let mut fields_changed = vec!["wif_config"];
-        if vertex_project_update.is_some() && updated.vertex != current.vertex {
+        let previous_vertex = current.vertex.as_ref();
+        let updated_vertex = updated.vertex.as_ref();
+        let target_changed = updated_vertex.map(|config| &config.target)
+            != previous_vertex.map(|config| &config.target);
+        if vertex_project_update.is_some() && target_changed {
             fields_changed.push("project_id");
         }
-        if vertex_location_update.is_some() && updated.vertex != current.vertex {
+        if vertex_location_update.is_some() && target_changed {
             fields_changed.push("location");
+        }
+        if updated_vertex.map(|config| &config.fallback_locations)
+            != previous_vertex.map(|config| &config.fallback_locations)
+        {
+            fields_changed.push("fallback_locations");
         }
         if openai_org_id_update.is_some() {
             fields_changed.push("openai_org_id");
@@ -1484,6 +1506,7 @@ mod tests {
                 location: "global".into(),
             },
             api_version: VertexApiVersion::V1Beta1,
+            fallback_locations: Vec::new(),
         };
         let minted = MintedCredential {
             secret: Zeroizing::new("ya29.stage1".to_owned()),

@@ -61,7 +61,8 @@ Use these fields on `POST /admin/v1/upstreams` to create a Vertex upstream:
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `project_id` | string | Regional Google Cloud project identifier or number. |
-| `location` | string | Regional Vertex location. |
+| `location` | string | Primary regional Vertex location. |
+| `fallback_locations` | string array | Optional ordered list of up to eight more locations. cc-lb may process requests there when the primary does not serve the model. |
 | `express` | boolean | Selects the Vertex Express API-key target. |
 | `api_version` | `"v1"` \| `"v1beta1"` | Vertex API path version. |
 | `vertex_credential_type` | string | Required for `vertex_credential`: `service_account`, `authorized_user`, or `impersonated_service_account`. |
@@ -70,6 +71,12 @@ Regional targets require `project_id` and `location`. An Express target must
 use `vertex_api_key` and omit both regional fields. Ordinary upstream updates
 can edit regional target fields and `api_version`, but cannot switch the
 target between Express and regional or install credentials.
+
+On an update, omit `fallback_locations` to keep the list or send `[]` to clear
+it. The list cannot contain duplicates or the primary location. Express targets
+and upstreams with a custom `base_url` reject a non-empty list. Upgrade every
+replica before setting it. See
+[Vertex fallback locations](/docs/reference/source/runtime-management/#vertex-fallback-locations).
 
 Install a `vertex_api_key` credential via `PUT /admin/v1/upstreams/{id}/api-key`.
 For `vertex_credential`, use `PUT /admin/v1/upstreams/{id}/google-credential`
@@ -85,6 +92,7 @@ write can change the stored type with the credential. Use
   "vertex": {
     "project_id": "my-project",
     "location": "us-central1",
+    "fallback_locations": ["us"],
     "api_version": "v1",
     "express": false,
     "credential_type": "service_account",

@@ -966,6 +966,14 @@ fn wif_vertex_target_parity_postgres() {
 }
 
 #[test]
+fn vertex_fallback_locations_postgres() {
+    run_postgres_scenario(
+        "vertex_fallback_locations",
+        cc_lb_storage_conformance::scenarios::wif_identity_fences::vertex_fallback_locations,
+    );
+}
+
+#[test]
 fn wif_verified_recovery_postgres() {
     run_postgres_scenario(
         "wif_verified_recovery",

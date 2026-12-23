@@ -238,7 +238,7 @@ impl UpstreamStore for MemoryUpstreamStore {
         }
         let api_key_changed = update.api_key_ciphertext.is_some();
         self.mutate(id, Some(expected_revision), |record| {
-            let previous_vertex = record.vertex.clone();
+            let previous_target = record.vertex.as_ref().map(|vertex| vertex.target.clone());
             if let Some(name) = update.name {
                 record.name = name;
             }
@@ -283,7 +283,8 @@ impl UpstreamStore for MemoryUpstreamStore {
             if api_key_changed {
                 record.last_apply_error = None;
             }
-            if (api_key_changed || previous_vertex != record.vertex)
+            if (api_key_changed
+                || previous_target.as_ref() != record.vertex.as_ref().map(|vertex| &vertex.target))
                 && matches!(
                     record.kind,
                     UpstreamKind::GeminiApiKey

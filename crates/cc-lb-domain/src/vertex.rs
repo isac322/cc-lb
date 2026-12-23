@@ -76,13 +76,52 @@ pub struct VertexUpstreamConfig {
     /// API version used for requests.
     #[serde(default)]
     pub api_version: VertexApiVersion,
+    /// Additional locations allowed when the primary does not serve a model,
+    /// in order of preference. Empty keeps every request on the primary.
+    #[serde(default)]
+    pub fallback_locations: Vec<Box<str>>,
 }
 
+/// Bounds operator input, not the number of attempts a request makes.
+pub const MAX_FALLBACK_LOCATIONS: usize = 8;
+
 impl VertexUpstreamConfig {
+    /// Returns the allowed locations, primary first. Express has none.
+    pub fn locations(&self) -> impl Iterator<Item = &str> {
+        let primary = match &self.target {
+            VertexTarget::Express => None,
+            VertexTarget::Regional { location, .. } => Some(location.as_ref()),
+        };
+        primary
+            .into_iter()
+            .chain(self.fallback_locations.iter().map(AsRef::as_ref))
+    }
+
+    /// Narrows this configuration to one allowed location. Returns `None` for
+    /// a location the operator did not allow.
+    pub fn at(&self, location: &str) -> Option<Self> {
+        let VertexTarget::Regional { project_id, .. } = &self.target else {
+            return None;
+        };
+        self.locations()
+            .any(|allowed| allowed == location)
+            .then(|| Self {
+                target: VertexTarget::Regional {
+                    project_id: project_id.clone(),
+                    location: location.into(),
+                },
+                api_version: self.api_version,
+                fallback_locations: Vec::new(),
+            })
+    }
+
     /// Validates this configuration against whether a credential is configured.
     pub fn validate(&self, credential: bool) -> Result<(), VertexValidationError> {
         match (&self.target, credential) {
             (VertexTarget::Express, true) => Err(VertexValidationError::CredentialRequiresRegional),
+            (VertexTarget::Express, false) if !self.fallback_locations.is_empty() => {
+                Err(VertexValidationError::InvalidFallbackLocations)
+            }
             (VertexTarget::Express, false) => Ok(()),
             (
                 VertexTarget::Regional {
@@ -92,7 +131,17 @@ impl VertexUpstreamConfig {
                 _,
             ) => {
                 validate_project_id(project_id)?;
-                validate_location(location)
+                validate_location(location)?;
+                if self.fallback_locations.len() > MAX_FALLBACK_LOCATIONS {
+                    return Err(VertexValidationError::InvalidFallbackLocations);
+                }
+                for (index, fallback) in self.fallback_locations.iter().enumerate() {
+                    validate_location(fallback)?;
+                    if fallback == location || self.fallback_locations[..index].contains(fallback) {
+                        return Err(VertexValidationError::InvalidFallbackLocations);
+                    }
+                }
+                Ok(())
             }
         }
     }
@@ -107,6 +156,8 @@ pub enum VertexValidationError {
     InvalidLocation,
     /// A credential requires a regional endpoint.
     CredentialRequiresRegional,
+    /// Fallback locations repeat, exceed the limit, or have no primary.
+    InvalidFallbackLocations,
 }
 /// Validates a Google Cloud project identifier or project number.
 pub fn validate_project_id(value: &str) -> Result<(), VertexValidationError> {
@@ -211,6 +262,7 @@ mod tests {
         let express = VertexUpstreamConfig {
             target: VertexTarget::Express,
             api_version: VertexApiVersion::V1Beta1,
+            fallback_locations: Vec::new(),
         };
         assert_eq!(
             express.validate(false),
@@ -227,6 +279,7 @@ mod tests {
                 location: "global".into(),
             },
             api_version: VertexApiVersion::V1,
+            fallback_locations: Vec::new(),
         };
         assert_eq!(regional.validate(true), Ok(()));
         let _ = VertexCredentialType::ServiceAccount;

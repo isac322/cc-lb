@@ -344,6 +344,21 @@ pub fn compute_usage_snapshot_cost_for_endpoint(
         .unwrap_or_else(ComputedCostBreakdown::unknown)
 }
 
+/// Raises a Vertex admission estimate by the regional-endpoint surcharge of
+/// `model`, matching the final price of a regional request.
+pub fn with_vertex_regional_uplift(model: &str, cost_micros: i64) -> i64 {
+    let installed = global_catalog().snapshot.load();
+    installed
+        .catalog
+        .resolve_model_entry_for_context(model, PricingContext::Vertex)
+        .and_then(|entry| installed.gemini_rates.get(entry.model_key.as_ref()))
+        .and_then(|rates| rates.regional_endpoint_uplift_ppm)
+        .map_or(cost_micros, |ppm| {
+            let raised = (i128::from(cost_micros) * i128::from(ppm) + 999_999) / 1_000_000;
+            i64::try_from(raised).unwrap_or(i64::MAX)
+        })
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TierRate {
     pub input_per_million_usd: UsdPerMillion,

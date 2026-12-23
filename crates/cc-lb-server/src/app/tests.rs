@@ -4,6 +4,9 @@ mod realtime_websocket_tests {
 mod websocket_handshake_tests {
     include!("../app_websocket_handshake_tests.rs");
 }
+mod vertex_live_location_tests {
+    include!("../app_vertex_live_location_tests.rs");
+}
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::convert::Infallible;
 use std::io;
