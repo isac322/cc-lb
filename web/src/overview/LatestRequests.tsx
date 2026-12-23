@@ -1,4 +1,3 @@
-import { Link } from '@tanstack/react-router';
 import { useMemo } from 'react';
 import { SECTION_LINK_CLASS, Section } from '../components/ui/primitives';
 import {
@@ -7,7 +6,6 @@ import {
 } from '../components/ui/RequestEventsFeed';
 import type { RequestEventKind } from '../lib/api';
 import { useUpstreamStates } from '../lib/hooks/useUpstreamStates';
-import { logsLink } from '../lib/links';
 import {
   PROVIDER_FAMILIES,
   type ProviderFamily,
@@ -15,6 +13,7 @@ import {
 } from '../lib/providers';
 import { usePrincipalNameMap } from '../lib/queries';
 import { useRequestEventsFeed } from '../lib/useRequestEventsFeed';
+import { LogsLink } from './LogsLink';
 
 const VISIBLE_ROWS = 8;
 
@@ -60,9 +59,9 @@ export function LatestRequests({
       title="Latest requests"
       titleAddon={<FeedLiveStatus feed={feed} />}
       action={
-        <Link {...logsLink({ provider: scope })} className={SECTION_LINK_CLASS}>
+        <LogsLink target={{ provider: scope }} className={SECTION_LINK_CLASS}>
           Open logs
-        </Link>
+        </LogsLink>
       }
     >
       <RequestEventsFeed

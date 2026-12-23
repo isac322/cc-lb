@@ -10,7 +10,6 @@ import { ProviderLogo } from '../components/ui/ProviderLogo';
 import { cx, SECTION_LINK_CLASS, Skeleton } from '../components/ui/primitives';
 import type { PoolHistory } from '../lib/hooks/useLimitHistory';
 import type { BillingChecks } from '../lib/hooks/useUpstreamStates';
-import { logsLink } from '../lib/links';
 import { percent, useNumbers } from '../lib/numbers';
 import { isIndeterminatePricing } from '../lib/pricingCompleteness';
 import { PROVIDER_LABELS, type ProviderFamily } from '../lib/providers';
@@ -24,6 +23,7 @@ import {
   type UpstreamState,
 } from '../lib/upstreamState';
 import { billingDoubt, scopeBilling } from './BillingNotice';
+import { LogsLink } from './LogsLink';
 import { PoolCreditCell, PoolLimits } from './PoolLimits';
 import { sumTraffic } from './trafficModel';
 import { RANGE_WORDS, stepFor } from './useOverviewRange';
@@ -249,6 +249,10 @@ export function PoolColumns({
           const own = states.filter((state) => state.provider === provider);
           const totals = costs.get(provider);
           const column = index % perRow;
+          const cost =
+            !usage.data || isIndeterminatePricing(totals?.pricing_completeness)
+              ? 'Unknown'
+              : numbers.cost(totals?.costMicros ?? 0);
           return (
             <li
               key={provider}
@@ -328,15 +332,17 @@ export function PoolColumns({
                 {usage.isPending ? (
                   <Skeleton className="h-5 w-20" />
                 ) : (
-                  <Link
-                    {...logsLink({ provider, range })}
+                  <LogsLink
+                    target={{ provider, range }}
                     className={cx(NAME_LINK, 'tabular-nums')}
+                    plain={
+                      <span className="font-medium text-text tabular-nums">
+                        {cost}
+                      </span>
+                    }
                   >
-                    {!usage.data ||
-                    isIndeterminatePricing(totals?.pricing_completeness)
-                      ? 'Unknown'
-                      : numbers.cost(totals?.costMicros ?? 0)}
-                  </Link>
+                    {cost}
+                  </LogsLink>
                 )}
               </Fact>
             </li>

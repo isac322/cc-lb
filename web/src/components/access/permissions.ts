@@ -134,18 +134,93 @@ export function count(value: number, one: string, many = `${one}s`): string {
   return `${value} ${value === 1 ? one : many}`;
 }
 
-const AREA_WORDS: Record<Area, readonly string[]> = {
-  'Usage and logs': ['usage', 'logs'],
-  Upstreams: ['upstreams'],
-  'Principals and keys': ['principals', 'keys'],
-  Federation: ['federation'],
-  Plugins: ['plugins'],
-  Settings: ['settings'],
-  'Console access': ['console access'],
-  Other: ['other things'],
+/**
+ * One word of the summary. `see` and `change` list every permission the word
+ * promises; `also` names finer rights the word already covers.
+ */
+type Topic = {
+  word: string;
+  see: readonly string[];
+  change?: readonly string[];
+  also?: readonly string[];
 };
 
-/** "Changes upstreams and plugins. Sees settings." */
+const TOPICS: readonly Topic[] = [
+  { word: 'usage', see: ['usage:read'] },
+  { word: 'service health', see: ['status:read'] },
+  { word: 'logs', see: ['request_events:list'], also: ['request_events:get'] },
+  { word: 'the audit log', see: ['audit_logs:read'] },
+  {
+    word: 'upstreams',
+    see: ['upstreams:read'],
+    change: ['upstreams:update'],
+    also: [
+      'upstreams:read_account',
+      'upstreams:create',
+      'upstreams:delete',
+      'upstreams:probe',
+      'upstreams:probe_stored',
+      'upstreams:warmup',
+      'upstreams:claim_limit_reset',
+      'upstream_credentials:update',
+      'openai_org_credential:read',
+      'openai_org_credential:update',
+    ],
+  },
+  { word: 'limits', see: ['quotas:read'] },
+  {
+    word: 'principals',
+    see: ['principals:read'],
+    change: ['principals:update'],
+    also: [
+      'principals:create',
+      'principals:delete',
+      'cache_keepalive:read',
+      'cache_keepalive:update',
+    ],
+  },
+  {
+    word: 'keys',
+    see: ['principal_keys:list'],
+    change: ['principal_keys:issue', 'principal_keys:revoke'],
+  },
+  {
+    word: 'federation',
+    see: ['federation_issuers:read', 'federation_rules:read'],
+    change: ['federation_issuers:write', 'federation_rules:write'],
+    also: [
+      'federation_identities:read',
+      'federation_identities:delete',
+      'federation_signing_keys:read',
+      'federation_signing_keys:rotate',
+      'federation_signing_keys:retire',
+    ],
+  },
+  {
+    word: 'plugins',
+    see: ['plugins:read'],
+    change: ['plugins:upload', 'plugins:update'],
+    also: ['plugins:delete', 'plugin_chains:read', 'plugin_chains:update'],
+  },
+  {
+    word: 'settings',
+    see: ['config:read'],
+    change: ['config:update'],
+    also: ['config:export'],
+  },
+  {
+    word: 'console access',
+    see: ['admin_roles:read', 'admin_role_bindings:read'],
+    change: ['admin_roles:write', 'admin_role_bindings:write'],
+    also: ['admin_roles:escalate'],
+  },
+];
+const PHRASES_SHOWN = 3;
+
+/**
+ * "Changes principals and keys. Sees usage." A word appears only when the
+ * role holds all it promises; a right outside those words is named itself.
+ */
 export function permissionSummary(
   names: readonly string[],
   catalogSize: number,
@@ -154,16 +229,38 @@ export function permissionSummary(
   if (names.length === catalogSize) {
     return 'Everything, including who can open and change this console.';
   }
+  const unsaid = new Set(names);
+  const has = (name: string) => names.includes(name);
   const changes: string[] = [];
   const sees: string[] = [];
-  for (const { area, permissions } of permissionAreas(names)) {
-    (permissions.every((name) => READ_ONLY.test(name)) ? sees : changes).push(
-      ...AREA_WORDS[area],
+  for (const { word, see, change = [], also = [] } of TOPICS) {
+    if (!see.every(has)) continue;
+    const changing = change.length > 0 && change.every(has);
+    (changing ? changes : sees).push(word);
+    for (const name of [...see, ...change, ...also]) {
+      if (changing || READ_ONLY.test(name)) unsaid.delete(name);
+    }
+  }
+  const phrases = [...unsaid]
+    .filter((name) => PERMISSIONS[name])
+    .sort((a, b) => (ORDER.get(a) ?? 0) - (ORDER.get(b) ?? 0))
+    .slice(0, PHRASES_SHOWN)
+    .map((name) => {
+      const phrase = permissionPhrase(name);
+      return phrase.charAt(0).toLowerCase() + phrase.slice(1);
+    });
+  const rest = unsaid.size - phrases.length;
+  if (rest > 0) {
+    phrases.push(
+      phrases.length > 0
+        ? count(rest, 'more action')
+        : `use ${count(rest, 'other permission')}`,
     );
   }
   return [
     changes.length ? `Changes ${listWords(changes)}.` : '',
     sees.length ? `Sees ${listWords(sees)}.` : '',
+    phrases.length ? `Can ${listWords(phrases)}.` : '',
   ]
     .filter(Boolean)
     .join(' ');

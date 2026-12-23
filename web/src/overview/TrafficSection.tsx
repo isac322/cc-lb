@@ -1,4 +1,3 @@
-import { Link } from '@tanstack/react-router';
 import { ChevronDown } from 'lucide-react';
 import {
   Fragment,
@@ -36,8 +35,8 @@ import {
   isPermissionDenied,
   type SummaryTotals,
 } from '../lib/api';
+import { useOrdinaryPermission } from '../lib/authSession';
 import { cacheHitRatio, sumTokens } from '../lib/format';
-import { logsLink } from '../lib/links';
 import type { LogStatusFilter } from '../lib/logRows';
 import { useNumbers } from '../lib/numbers';
 import {
@@ -48,6 +47,7 @@ import {
 import { PROVIDER_LABELS, type ProviderFamily } from '../lib/providers';
 import { useEventsHistogram, useSummary, useUsage } from '../lib/queries';
 import type { TimePreset } from '../lib/timePresets';
+import { LogsLink } from './LogsLink';
 import { ProviderBlocks } from './ProviderBlocks';
 import {
   COST_HELP,
@@ -482,6 +482,7 @@ export function TrafficSection({
   const end = points.at(-1)?.at ?? 1;
   const cursor = useCursor(points, start, end);
   const span = useMemo(() => histogramSpan(data, range), [data, range]);
+  const mayOpenLogs = useOrdinaryPermission()('request_events:list');
   const clientErrors = useStatusCount('4xx', span, scope);
   const serverErrors = useStatusCount('5xx', span, scope);
 
@@ -524,23 +525,23 @@ export function TrafficSection({
       sub: !totals ? null : (
         <>
           {`${numbers.compact(totals.error_count)} failed`}
-          {clientErrors != null && serverErrors != null ? (
+          {mayOpenLogs && clientErrors != null && serverErrors != null ? (
             <span className="flex flex-wrap items-center gap-x-1 max-lg:gap-x-4">
               <span className="max-lg:sr-only">In Logs:</span>
-              <Link
-                {...logsLink({ provider: scope, range, status: '4xx' })}
-                aria-label={`${numbers.compact(clientErrors)} 4xx responses, open in Logs`}
+              <LogsLink
+                target={{ provider: scope, range, status: '4xx' }}
+                label={`${numbers.compact(clientErrors)} 4xx responses, open in Logs`}
                 className={SUB_LINK}
               >
                 {`${numbers.compact(clientErrors)} 4xx`}
-              </Link>
-              <Link
-                {...logsLink({ provider: scope, range, status: '5xx' })}
-                aria-label={`${numbers.compact(serverErrors)} 5xx responses, open in Logs`}
+              </LogsLink>
+              <LogsLink
+                target={{ provider: scope, range, status: '5xx' }}
+                label={`${numbers.compact(serverErrors)} 5xx responses, open in Logs`}
                 className={SUB_LINK}
               >
                 {`${numbers.compact(serverErrors)} 5xx`}
-              </Link>
+              </LogsLink>
             </span>
           ) : null}
         </>
@@ -612,12 +613,12 @@ export function TrafficSection({
       title="Traffic"
       subtitle={`${RANGE_WORDS[range].replace('last', 'Last')}${sums && !none ? `, ${numbers.compact(sums.tokens)} tokens` : ''}`}
       action={
-        <Link
-          {...logsLink({ provider: scope, range })}
+        <LogsLink
+          target={{ provider: scope, range }}
           className={SECTION_LINK_CLASS}
         >
           Open logs
-        </Link>
+        </LogsLink>
       }
     >
       <div ref={frameRef} />
@@ -673,17 +674,22 @@ export function TrafficSection({
                   {/* The link covers the name and the figure under it. */}
                   <div className="relative">
                     <div className="flex items-center gap-1.5">
-                      <Link
-                        {...logsLink({
+                      <LogsLink
+                        target={{
                           provider: scope,
                           range,
                           status: metric.status,
-                        })}
-                        aria-label={`${metric.label}, open in Logs`}
+                        }}
+                        plain={
+                          <span className="min-w-0 text-body text-text-muted">
+                            {metric.label}
+                          </span>
+                        }
+                        label={`${metric.label}, open in Logs`}
                         className="min-w-0 rounded-sm text-body text-text-muted after:absolute after:inset-0 hover:text-text hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
                       >
                         {metric.label}
-                      </Link>
+                      </LogsLink>
                       {metric.help ? (
                         <span className={cx('relative z-1', HELP_BESIDE_LINK)}>
                           <HelpIcon

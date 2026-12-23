@@ -28,7 +28,7 @@ export interface LimitVerdict {
   pacePct: number | null;
   /** Estimated moment of 100 %, only for `projected`. */
   fullAtUnixSecs: number | null;
-  /** Full or filling, inside a sentence, e.g. "full in 2h 46m". */
+  /** For a sentence, e.g. "full in 2h 46m"; the time never breaks off. */
   fullWords: string | null;
   /** How long it stops requests once full; Infinity without a known reset. */
   blockedSecs: number;
@@ -189,7 +189,9 @@ export function limitVerdict(
         pacePct,
         nearLimit: true,
         fullWords:
-          until === null ? 'full, reset unknown' : `full until ${until}`,
+          until === null
+            ? 'full, reset unknown'
+            : `full until\u00a0${until.replaceAll(' ', '\u00a0')}`,
         blockedSecs: resetsAt == null ? Infinity : resetsAt - nowUnixSecs,
       },
     );
@@ -254,7 +256,9 @@ export function limitVerdict(
       pacePct,
       fullAtUnixSecs: fullAt,
       blockedSecs: resetsAt - Math.max(fullAt, nowUnixSecs),
-      fullWords: passed ? 'estimated to be full by now' : `full in ${left}`,
+      fullWords: passed
+        ? 'estimated to be full by now'
+        : `full in\u00a0${left}`,
       nearLimit: true,
     });
   }

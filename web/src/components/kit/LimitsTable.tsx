@@ -44,7 +44,7 @@ const LIMIT_COLUMN = 168;
 const ROW_GRID: Record<Layout, string> = {
   wide: 'grid grid-cols-[minmax(12rem,22fr)_minmax(8rem,15fr)_minmax(8rem,25fr)_3rem_minmax(11rem,38fr)_4.5rem_2rem] items-center gap-x-5',
   medium:
-    'grid grid-cols-[minmax(12rem,1.3fr)_minmax(5rem,1fr)_3rem_minmax(9rem,1fr)_4rem_2rem] items-center gap-x-4',
+    'grid grid-cols-[minmax(12rem,1.1fr)_minmax(5rem,0.7fr)_3rem_minmax(9rem,1.4fr)_4rem_2rem] items-center gap-x-4',
   phone: 'grid grid-cols-[minmax(0,1fr)_auto_2.75rem] items-center gap-x-2',
 };
 

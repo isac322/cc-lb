@@ -30,7 +30,6 @@ import {
   type BillingChecks,
   useUpstreamStates,
 } from '../lib/hooks/useUpstreamStates';
-import { logsLink } from '../lib/links';
 import { useNumbers } from '../lib/numbers';
 import {
   isIndeterminatePricing,
@@ -46,6 +45,7 @@ import { useCreditHistory, useUsage } from '../lib/queries';
 import { TIME_PRESET_SECONDS, type TimePreset } from '../lib/timePresets';
 import { needsAction, type UpstreamState } from '../lib/upstreamState';
 import { clearWords } from './BillingNotice';
+import { LogsLink } from './LogsLink';
 import { LIMITS_ID } from './OpeningLine';
 import { RANGE_WORDS, stepFor } from './useOverviewRange';
 
@@ -254,13 +254,14 @@ function KeyUpstreams({
                     )}
                   </TableCell>
                   <TableCell numeric title={numbers.exact(row.requests)}>
-                    <Link
-                      {...logsLink({ upstream: state.upstream.id, range })}
-                      aria-label={`${numbers.exact(row.requests)} requests of ${state.upstream.name}, open in Logs`}
+                    <LogsLink
+                      target={{ upstream: state.upstream.id, range }}
+                      plain={numbers.compact(row.requests)}
+                      label={`${numbers.exact(row.requests)} requests of ${state.upstream.name}, open in Logs`}
                       className="touch-target rounded-sm hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
                     >
                       {numbers.compact(row.requests)}
-                    </Link>
+                    </LogsLink>
                   </TableCell>
                   <TableCell numeric>
                     {row.text ?? numbers.cost(row.costMicros)}

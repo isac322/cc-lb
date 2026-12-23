@@ -34,7 +34,6 @@ import {
   sumCostMicros,
 } from '../components/ui/usage/costCategories';
 import { isPermissionDenied } from '../lib/api';
-import { logsLink } from '../lib/links';
 import { type Numbers, useNumbers } from '../lib/numbers';
 import {
   isIndeterminatePricing,
@@ -48,6 +47,7 @@ import {
   usePrincipalTotalsByProvider,
 } from '../lib/queries';
 import type { TimePreset } from '../lib/timePresets';
+import { LogsLink } from './LogsLink';
 import { ProviderBlocks } from './ProviderBlocks';
 import {
   type MergedPrincipalUsage,
@@ -427,16 +427,16 @@ function PrincipalDetail({
           >
             Open principal
           </Link>
-          <Link
-            {...logsLink({
+          <LogsLink
+            target={{
               principal: row.usage.id,
               provider: providers.length === 1 ? providers[0] : undefined,
               range,
-            })}
+            }}
             className={SECTION_LINK_CLASS}
           >
             Requests in Logs
-          </Link>
+          </LogsLink>
         </p>
       </div>
       <CostCategories row={row} />

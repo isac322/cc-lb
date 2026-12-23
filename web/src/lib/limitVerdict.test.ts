@@ -256,7 +256,7 @@ describe('which limit speaks for an upstream', () => {
     ]);
     const second = secondLimit(limits, closestLimit(limits));
     expect(second?.limit.id).toBe('calm 5h');
-    expect(second?.words).toBe('full in 3h\u00a018m');
+    expect(second?.words).toBe('full in\u00a03h\u00a018m');
   });
 
   it('orders one tone by time and names the one that stops longer', () => {
@@ -264,7 +264,7 @@ describe('which limit speaks for an upstream', () => {
     expect(closestLimit(limits)?.id).toBe('red 5h');
     expect(secondLimit(limits, red5h)).toEqual({
       limit: redWeekly,
-      words: 'also full in 9h\u00a056m',
+      words: 'also full in\u00a09h\u00a056m',
     });
     expect(closestLimit([amberWeekly, red5h])?.id).toBe('red 5h');
   });
@@ -285,7 +285,7 @@ describe('which limit speaks for an upstream', () => {
     expect(closestLimit([redWeekly, full5h])?.id).toBe('full 5h');
     expect(secondLimit([full5h, redWeekly], full5h)).toEqual({
       limit: redWeekly,
-      words: 'also full in 9h\u00a056m',
+      words: 'also full in\u00a09h\u00a056m',
     });
     const calmWeekly = limit('calm weekly', weekly(20, 0.6 * WEEK));
     expect(secondLimit([full5h, calmWeekly], full5h)).toBeNull();
