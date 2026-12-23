@@ -1334,7 +1334,13 @@ pub(super) async fn relay_realtime_websocket(
                                 _ => frame.map(upstream_close_frame),
                             };
                             end.close = frame;
-                            let _ = upstream.flush().await;
+                            // A provider that stopped reading must not hold
+                            // back the client's close.
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(1),
+                                upstream.flush(),
+                            )
+                            .await;
                             return (RealtimeWebSocketTermination::ProviderClosed, diagnostics);
                         }
                         Some(Ok(UpstreamMessage::Frame(_))) => continue,
