@@ -894,8 +894,15 @@ pub(super) fn gemini_cooldowns(
                 .any(|candidate| candidate.upstream_id == record.id)
         })
         .filter_map(|record| {
-            let key = gemini_cooldown_key(record, request_kind, ctx)?;
-            let remaining = availability.model_cooldown_remaining_ms(key);
+            let left = |kind| {
+                gemini_cooldown_key(record, kind, ctx)
+                    .map_or(0, |key| availability.model_cooldown_remaining_ms(key))
+            };
+            let mut remaining = left(request_kind);
+            // A cache pins later generation to its upstream.
+            if request_kind == RequestKind::GeminiCachedContentsCreate {
+                remaining = remaining.max(left(RequestKind::GeminiGenerateContent));
+            }
             (remaining > 0).then_some((record.id, remaining))
         })
         .collect()
