@@ -820,10 +820,11 @@ pub(super) fn vertex_scope(record: &UpstreamRecord) -> Option<(String, String)> 
         cc_lb_domain::VertexTarget::Express => None,
     }
 }
-/// The quota a Gemini 429 speaks for: one model and service tier on one upstream, or on
-/// every credential of the same Vertex project and location.
+/// The quota a Gemini 429 speaks for: one kind of operation on one model and service tier,
+/// on one upstream or on every credential of the same Vertex project and location.
 pub(super) fn gemini_cooldown_key(
     record: &UpstreamRecord,
+    request_kind: RequestKind,
     ctx: &RequestContext,
 ) -> Option<ModelCooldownKey> {
     if record.kind.provider() != Provider::Gemini || ctx.canonical_model_id.is_empty() {
@@ -837,6 +838,12 @@ pub(super) fn gemini_cooldown_key(
                 && tier.trim().eq_ignore_ascii_case(known)
         })
         .unwrap_or("standard");
+    // Token counting and cache creation have request limits of their own.
+    let operation = match request_kind {
+        RequestKind::GeminiCountTokens => "count",
+        RequestKind::GeminiCachedContentsCreate => "cache",
+        _ => "generate",
+    };
     let vertex = matches!(
         record.kind,
         StorageUpstreamKind::VertexApiKey | StorageUpstreamKind::VertexCredential
@@ -853,6 +860,7 @@ pub(super) fn gemini_cooldown_key(
     };
     field(ctx.canonical_model_id.as_bytes());
     field(tier.as_bytes());
+    field(operation.as_bytes());
     match &vertex {
         Some((project, location)) => {
             field(project.as_bytes());
@@ -871,11 +879,11 @@ pub(super) fn gemini_cooldown_key(
 pub(super) fn gemini_cooldowns(
     availability: &UpstreamAvailability,
     view: &DynamicView,
-    provider: Provider,
+    request_kind: RequestKind,
     ctx: &RequestContext,
     candidates: &[UpstreamCandidate],
 ) -> HashMap<Uuid, u64> {
-    if provider != Provider::Gemini || !availability.has_model_cooldowns() {
+    if request_kind.provider() != Provider::Gemini || !availability.has_model_cooldowns() {
         return HashMap::new();
     }
     view.upstreams_snapshot()
@@ -886,7 +894,7 @@ pub(super) fn gemini_cooldowns(
                 .any(|candidate| candidate.upstream_id == record.id)
         })
         .filter_map(|record| {
-            let key = gemini_cooldown_key(record, ctx)?;
+            let key = gemini_cooldown_key(record, request_kind, ctx)?;
             let remaining = availability.model_cooldown_remaining_ms(key);
             (remaining > 0).then_some((record.id, remaining))
         })
@@ -1019,7 +1027,7 @@ impl<'v, 'a> FailoverRouter<'v, 'a> {
         let model_cooldowns = gemini_cooldowns(
             &lifecycle.availability,
             self.view,
-            self.request_kind.provider(),
+            self.request_kind,
             ctx,
             &candidates,
         );

@@ -765,7 +765,8 @@ fn gemini_cooldown_key_follows_googles_quota_scope() {
     };
     let standard = context("gemini-4-neon", None);
     let key = |record: &UpstreamRecord, ctx: &RequestContext| {
-        routing::gemini_cooldown_key(record, ctx).expect("Gemini key")
+        routing::gemini_cooldown_key(record, RequestKind::GeminiGenerateContent, ctx)
+            .expect("Gemini key")
     };
     let a = vertex("project-one", "global");
 
@@ -817,14 +818,22 @@ fn gemini_cooldown_key_follows_googles_quota_scope() {
     let oauth = upstream_record_with_kind(StorageRecordKind::GeminiOauth);
     assert_eq!(key(&oauth, &priority), key(&oauth, &standard));
 
-    assert!(routing::gemini_cooldown_key(&a, &context("", None)).is_none());
+    assert!(
+        routing::gemini_cooldown_key(&a, RequestKind::GeminiGenerateContent, &context("", None))
+            .is_none()
+    );
     for kind in [
         StorageRecordKind::AnthropicOauth,
         StorageRecordKind::OpenaiOauth,
         StorageRecordKind::XaiOauth,
     ] {
         assert!(
-            routing::gemini_cooldown_key(&upstream_record_with_kind(kind), &standard).is_none()
+            routing::gemini_cooldown_key(
+                &upstream_record_with_kind(kind),
+                RequestKind::GeminiGenerateContent,
+                &standard
+            )
+            .is_none()
         );
     }
 }

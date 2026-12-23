@@ -725,6 +725,43 @@ async fn vertex_429_cools_one_model_across_the_projects_credentials() {
 }
 
 #[tokio::test]
+async fn token_counting_429_does_not_move_generation() {
+    let dispatch = Arc::new(Dispatch {
+        replies: Mutex::new(VecDeque::from([
+            Reply::Json(StatusCode::TOO_MANY_REQUESTS, br#"{"error":"quota"}"#),
+            Reply::Json(StatusCode::OK, br#"{"totalTokens":1}"#),
+            Reply::Json(StatusCode::OK, br#"{"candidates":[]}"#),
+            Reply::Json(StatusCode::OK, br#"{"totalTokens":1}"#),
+        ])),
+        ..Dispatch::default()
+    });
+    let upstreams = [(1, "first"), (2, "second")]
+        .map(|(id, host)| {
+            let mut upstream = record(id, UpstreamKind::GeminiApiKey, true);
+            upstream.vertex = None;
+            upstream.base_url = Some(format!("http://{host}.test/").parse().expect("base URL"));
+            upstream
+        })
+        .to_vec();
+    let lifecycle = lifecycle(upstreams, dispatch.clone(), false);
+    for operation in ["countTokens", "generateContent", "countTokens"] {
+        let path = format!("/v1beta/models/gemini-2.5-flash:{operation}");
+        let request = gemini_request(Method::POST, &path, br#"{"contents":[]}"#);
+        assert_eq!(send(&lifecycle, request).await.0, StatusCode::OK);
+    }
+    let requests = dispatch.requests.lock().expect("request lock");
+    let hosts: Vec<_> = requests
+        .iter()
+        .map(|request| request.url().host_str().expect("host"))
+        .collect();
+    // Counting stays on its fallback while generation keeps the first upstream.
+    assert_eq!(
+        hosts,
+        ["first.test", "second.test", "first.test", "second.test"]
+    );
+}
+
+#[tokio::test]
 async fn qa_reg_1_existing_gemini_api_key_wire_shape_is_unchanged() {
     let dispatch = Arc::new(Dispatch {
         replies: Mutex::new(VecDeque::from([Reply::Json(

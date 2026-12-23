@@ -6518,7 +6518,7 @@ impl Lifecycle {
             let model_cooldowns = routing::gemini_cooldowns(
                 &self.availability,
                 &view,
-                request_kind.provider(),
+                request_kind,
                 &ctx,
                 &candidates,
             );
@@ -7114,7 +7114,7 @@ impl Lifecycle {
             let attempt_rate_limit = AttemptRateLimit {
                 epoch: self.availability.current_rate_limit_epoch(),
                 model: (request_capability.provider() == Provider::Gemini)
-                    .then(|| routing::gemini_cooldown_key(routed.record, &ctx))
+                    .then(|| routing::gemini_cooldown_key(routed.record, request_kind, &ctx))
                     .flatten(),
             };
             // A failed-over upstream is announced before its signer is built,
