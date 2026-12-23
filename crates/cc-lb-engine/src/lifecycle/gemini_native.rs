@@ -25,9 +25,39 @@ pub(super) fn rejects_json_success(
             .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("application/json"))
 }
 
-fn requests_sse(path: &str, query: Option<&str>) -> bool {
+pub(super) fn requests_sse(path: &str, query: Option<&str>) -> bool {
     path.ends_with(":streamGenerateContent")
         && query.is_some_and(|query| query.split('&').any(|pair| pair == "alt=sse"))
+}
+
+/// Returns `true` when a `:streamGenerateContent` request will use SSE
+/// upstream — either because the caller asked for `alt=sse`, or because the
+/// Gemini/Vertex signer defaults omitted `alt` to `alt=sse` (while preserving
+/// explicit non-SSE values such as `alt=json`).
+pub(super) fn requests_upstream_sse(
+    path: &str,
+    query: Option<&str>,
+    upstream_kind: StorageUpstreamKind,
+) -> bool {
+    if requests_sse(path, query) {
+        return true;
+    }
+    if !path.ends_with(":streamGenerateContent")
+        || !matches!(
+            upstream_kind,
+            StorageUpstreamKind::GeminiApiKey
+                | StorageUpstreamKind::GeminiOauth
+                | StorageUpstreamKind::VertexApiKey
+                | StorageUpstreamKind::VertexCredential
+        )
+    {
+        return false;
+    }
+    !query.is_some_and(|query| {
+        query
+            .split('&')
+            .any(|pair| pair == "alt" || pair.starts_with("alt="))
+    })
 }
 
 /// Request fields that must not appear beside a wrapped `request`: upstreams
@@ -103,7 +133,10 @@ mod tests {
     use serde_json::json;
 
     use super::super::identity::request_identity_metadata;
-    use super::{ProviderCapability, requests_sse, unwrap_envelope};
+    use super::{
+        ProviderCapability, StorageUpstreamKind, requests_sse, requests_upstream_sse,
+        unwrap_envelope,
+    };
 
     #[test]
     fn native_sse_requires_exact_action_and_query_pair() {
@@ -129,6 +162,39 @@ mod tests {
         assert!(!requests_sse(
             "/v1beta/models/gemini-test:streamGenerateContent/extra",
             Some("alt=sse"),
+        ));
+    }
+
+    #[test]
+    fn upstream_sse_covers_defaulted_alt_for_gemini_and_vertex_signers() {
+        let stream_path = "/v1beta/models/gemini-test:streamGenerateContent";
+        for kind in [
+            StorageUpstreamKind::GeminiApiKey,
+            StorageUpstreamKind::GeminiOauth,
+            StorageUpstreamKind::VertexApiKey,
+            StorageUpstreamKind::VertexCredential,
+        ] {
+            for (query, expected) in [
+                (None, true),
+                (Some("key=ignored"), true),
+                (Some("alt=json"), false),
+                (Some("alt"), false),
+            ] {
+                assert_eq!(
+                    requests_upstream_sse(stream_path, query, kind),
+                    expected,
+                    "{kind:?} query={query:?}"
+                );
+            }
+            assert!(
+                !requests_upstream_sse("/v1beta/models/gemini-test:generateContent", None, kind),
+                "{kind:?}"
+            );
+        }
+        assert!(!requests_upstream_sse(
+            stream_path,
+            None,
+            StorageUpstreamKind::AnthropicApiKey,
         ));
     }
 
