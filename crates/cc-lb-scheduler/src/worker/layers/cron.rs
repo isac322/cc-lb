@@ -117,7 +117,7 @@ fn build_postgres_singleton_worker(
     CronWorker {
         run: Box::new(move |cancel| {
             Box::pin(async move {
-                let pool = storage.pool().clone();
+                let pool = storage.inner().pool().clone();
                 let persist_layer = OutcomePersistLayer::postgres(pool, cancel.clone());
                 let persist_drain = persist_layer.clone();
                 let fatal_check = persist_layer.clone();
