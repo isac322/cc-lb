@@ -121,7 +121,7 @@ pub use terminal_observer::{
     InternalFailure, LifecycleContext, TerminalClassification, UpstreamErrorCode,
 };
 pub use upstream_health::{
-    CandidateHealth, HealthDegradationReason, HealthTransitionSink, LaneAState, PartitionOutcome,
-    PeerHealthSnapshot, ProbeGuard, SlotSnapshot, UpstreamAvailability, UpstreamHealthConfig,
-    UpstreamHealthTransition,
+    CandidateHealth, HealthDegradationReason, HealthTransitionSink, LaneAState, ModelCooldownKey,
+    PartitionOutcome, PeerHealthSnapshot, ProbeGuard, SlotSnapshot, UpstreamAvailability,
+    UpstreamHealthConfig, UpstreamHealthTransition,
 };

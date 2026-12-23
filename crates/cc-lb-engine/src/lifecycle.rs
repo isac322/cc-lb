@@ -86,9 +86,9 @@ pub(crate) use self::streaming::{
 };
 pub(crate) use self::types::to_usage_snapshot;
 use self::types::{
-    AttemptFailure, AttemptResponse, ConcurrentAttemptFuture, ConcurrentAttemptInputs,
-    FanoutAttemptResponse, LimitRejectionErr, LimitRejectionInfo, MultiOwnerAffinityMatch,
-    RawPassthroughDialect, RequestAffinityFailure, RequestAffinityOutcome,
+    AttemptFailure, AttemptRateLimit, AttemptResponse, ConcurrentAttemptFuture,
+    ConcurrentAttemptInputs, FanoutAttemptResponse, LimitRejectionErr, LimitRejectionInfo,
+    MultiOwnerAffinityMatch, RawPassthroughDialect, RequestAffinityFailure, RequestAffinityOutcome,
     RequestAffinityResolution, RequestBodyView, ResponseAffinityContext, ResponseBodyFuture,
     aggregate_fanout_usage_counts, apply_prompt_cache_timings, bind_upstream_affinity_keys,
     body_cap_for_path, canonical_model_for_capability, db_principal_kind_as_str, duration_to_ms,
@@ -757,13 +757,14 @@ impl Lifecycle {
         &self,
         upstream_id: Uuid,
         probe_guard: &mut Option<crate::upstream_health::ProbeGuard>,
-        observed_rate_limit_epoch: u64,
+        rate_limit: AttemptRateLimit,
     ) {
+        rate_limit.clear_model(&self.availability);
         if let Some(guard) = probe_guard.take() {
             guard.record_success();
         } else {
             self.availability
-                .record_success_with_rate_limit_epoch(upstream_id, observed_rate_limit_epoch);
+                .record_success_with_rate_limit_epoch(upstream_id, rate_limit.epoch);
         }
     }
 
@@ -956,6 +957,7 @@ impl Lifecycle {
         }
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn select_http_terminal(
         &self,
         filters: &[Arc<dyn FilterPlugin>],
@@ -964,6 +966,7 @@ impl Lifecycle {
         gemini: &gemini_cache::Matches,
         has_session_key: bool,
         now_ms: u64,
+        model_cooldowns: &HashMap<Uuid, u64>,
     ) -> TerminalDecision {
         if candidates.len() > 1 && (!gemini.scores.is_empty() || !gemini.templates.is_empty()) {
             // Each plugin ranks only the final survivors. Never mix unrelated
@@ -983,6 +986,7 @@ impl Lifecycle {
                         continue;
                     };
                     if Some(rank) < best
+                        || model_cooldowns.contains_key(&id)
                         || self.is_upstream_degraded_or_rate_limited(id, now_ms / 1000, now_ms)
                     {
                         continue;
@@ -6511,11 +6515,28 @@ impl Lifecycle {
         } else {
             let filters = router_pipeline.filters_for(request_kind.provider());
             let mut degraded_fallback: Vec<cc_lb_domain::UpstreamCandidate> = Vec::new();
-            if request_affinity.is_none() && !self.availability.is_fast_all_healthy() {
-                let partitioned = self.availability.partition_candidates_with_probe_policy(
+            let model_cooldowns = routing::gemini_cooldowns(
+                &self.availability,
+                &view,
+                request_kind,
+                &ctx,
+                &candidates,
+            );
+            let model_cooldown_ms = |candidate: &UpstreamCandidate| {
+                model_cooldowns
+                    .get(&candidate.upstream_id)
+                    .copied()
+                    .unwrap_or(0)
+            };
+            if request_affinity.is_none()
+                && !candidates.is_empty()
+                && (!self.availability.is_fast_all_healthy() || !model_cooldowns.is_empty())
+            {
+                let partitioned = self.availability.partition_candidates_with_cooldowns(
                     candidates,
                     |candidate| candidate.upstream_id,
                     counts_for_health_recovery,
+                    model_cooldown_ms,
                 );
                 http_in_panic_mode = partitioned.panic_mode;
                 if !http_in_panic_mode {
@@ -6525,16 +6546,18 @@ impl Lifecycle {
             }
             let mut soft_prefer_fallback = if request_affinity.is_none() {
                 let fallback = eligibility.prefer(&mut candidates, |candidate| {
-                    !self.is_upstream_degraded_or_rate_limited(
-                        candidate.upstream_id,
-                        now_unix_secs,
-                        now_unix_millis,
-                    ) && (!has_sub_pref
-                        || !subscription_hard_blocked(
-                            &ctx.canonical_model_id,
-                            candidate,
+                    model_cooldown_ms(candidate) == 0
+                        && !self.is_upstream_degraded_or_rate_limited(
+                            candidate.upstream_id,
+                            now_unix_secs,
                             now_unix_millis,
-                        ))
+                        )
+                        && (!has_sub_pref
+                            || !subscription_hard_blocked(
+                                &ctx.canonical_model_id,
+                                candidate,
+                                now_unix_millis,
+                            ))
                 });
                 let tier_fallback = prefer_gemini_service_tier(
                     request_kind,
@@ -6612,10 +6635,11 @@ impl Lifecycle {
                 && result.failure.is_none()
                 && result.candidates.is_empty()
             {
-                let panic_part = self.availability.partition_candidates_with_probe_policy(
+                let panic_part = self.availability.partition_candidates_with_cooldowns(
                     degraded_fallback,
                     |candidate| candidate.upstream_id,
                     counts_for_health_recovery,
+                    model_cooldown_ms,
                 );
                 http_in_panic_mode = panic_part.panic_mode;
                 result = run_panic_filter_pipeline(
@@ -6828,6 +6852,8 @@ impl Lifecycle {
                 &gemini_matches,
                 !session_hint_keys.is_empty(),
                 now_unix_millis,
+                // Selection already dropped cooling candidates or kept a single one.
+                &HashMap::new(),
             ),
         };
         route_span.record(
@@ -7078,14 +7104,19 @@ impl Lifecycle {
             dispatch_unix_secs,
             signer,
             attempt_probe_guard,
-            attempt_rl_epoch,
+            attempt_rate_limit,
         ) = 'attempts: loop {
             fanout_responses = None;
             overload_already_recorded = false;
             let mut attempt_probe_guard = counts_for_health_recovery
                 .then(|| self.availability.try_begin_probe(routed.route.upstream_id))
                 .flatten();
-            let attempt_rl_epoch = self.availability.current_rate_limit_epoch();
+            let attempt_rate_limit = AttemptRateLimit {
+                epoch: self.availability.current_rate_limit_epoch(),
+                model: (request_capability.provider() == Provider::Gemini)
+                    .then(|| routing::gemini_cooldown_key(routed.record, request_kind, &ctx))
+                    .flatten(),
+            };
             // A failed-over upstream is announced before its signer is built,
             // so a terminal failure here never reports the previous upstream's
             // response status or timings under the new route.
@@ -7589,7 +7620,7 @@ impl Lifecycle {
                         dispatch_unix_secs,
                         signer,
                         attempt_probe_guard,
-                        attempt_rl_epoch,
+                        attempt_rate_limit,
                     );
                 };
                 announce_attempt(
@@ -7870,21 +7901,26 @@ impl Lifecycle {
                     dispatch_unix_secs,
                     signer,
                     attempt_probe_guard,
-                    attempt_rl_epoch,
+                    attempt_rate_limit,
                 );
             }
 
             let http_rate_limited = response.status() == StatusCode::TOO_MANY_REQUESTS;
             let failed_rate_limit_upstream_id = routed.route.upstream_id;
             let mut gemini_header_retry_after = None;
+            let mut model_cooldown = None;
             if http_rate_limited && request_capability.provider() == Provider::Gemini {
                 let now = i64::try_from(unix_secs(self.clock.now())).unwrap_or(i64::MAX);
                 gemini_header_retry_after =
                     crate::error_envelope::parse_retry_after_from_headers(response.headers(), now);
-                self.availability.record_rate_limit(
-                    failed_rate_limit_upstream_id,
-                    gemini_header_retry_after.unwrap_or(HTTP_RATE_LIMIT_FALLBACK),
-                );
+                let cooldown = gemini_header_retry_after.unwrap_or(HTTP_RATE_LIMIT_FALLBACK);
+                if let Some(key) = attempt_rate_limit.model {
+                    let epoch = self.availability.record_model_rate_limit(key, cooldown);
+                    model_cooldown = Some((key, epoch));
+                } else {
+                    self.availability
+                        .record_rate_limit(failed_rate_limit_upstream_id, cooldown);
+                }
             }
             // A stored xAI key's 403 was already classified above; its
             // spending-limit body would have stopped the key there.
@@ -7914,19 +7950,36 @@ impl Lifecycle {
                     FailoverReason::RateLimited,
                 )
             {
-                if http_rate_limited
-                    && request_capability.provider() == Provider::Gemini
-                    && gemini_header_retry_after.is_none()
-                {
-                    // Refine the fallback cooldown from Google RetryInfo without
-                    // delaying failover to a healthy peer.
+                if http_rate_limited && request_capability.provider() == Provider::Gemini {
+                    // The body can lengthen the cooldown or name a project-wide limit.
+                    // Read it without delaying failover to a healthy peer.
                     let availability = Arc::clone(&self.availability);
                     tokio::spawn(
                         async move {
                             let collected = collect_error_response(response).await;
-                            if let Some(retry_after) = gemini_http_retry_after(&collected) {
-                                availability
-                                    .record_rate_limit(failed_rate_limit_upstream_id, retry_after);
+                            let Some(error) = gemini_http_error(&collected) else {
+                                return;
+                            };
+                            let retry_info = gemini_header_retry_after
+                                .is_none()
+                                .then(|| crate::error_envelope::parse_google_retry_info(&error))
+                                .flatten();
+                            if let (Some((key, epoch)), Some(retry_after)) =
+                                (model_cooldown, retry_info)
+                            {
+                                availability.extend_model_rate_limit(key, epoch, retry_after);
+                            }
+                            if crate::error_envelope::google_quota_is_project_wide(
+                                &error,
+                                counts_for_health_recovery,
+                            ) || (model_cooldown.is_none() && retry_info.is_some())
+                            {
+                                availability.record_rate_limit(
+                                    failed_rate_limit_upstream_id,
+                                    gemini_header_retry_after
+                                        .or(retry_info)
+                                        .unwrap_or(HTTP_RATE_LIMIT_FALLBACK),
+                                );
                             }
                         }
                         .instrument(tracing::info_span!("proxy.collect_upstream_error_body")),
@@ -7962,6 +8015,25 @@ impl Lifecycle {
                     routed.record,
                     stop,
                     request_model.as_deref().unwrap_or(&ctx.canonical_model_id),
+                );
+                response = response_from_collected(collected, request_capability);
+            }
+            if model_cooldown.is_some()
+                && let Some(collected) = streaming::collect_gemini_project_quota(
+                    &mut response,
+                    counts_for_health_recovery,
+                )
+                .await
+            {
+                self.availability.record_rate_limit(
+                    failed_rate_limit_upstream_id,
+                    gemini_header_retry_after
+                        .or_else(|| {
+                            crate::error_envelope::parse_google_retry_info(&gemini_http_error(
+                                &collected,
+                            )?)
+                        })
+                        .unwrap_or(HTTP_RATE_LIMIT_FALLBACK),
                 );
                 response = response_from_collected(collected, request_capability);
             }
@@ -8564,7 +8636,7 @@ impl Lifecycle {
                 dispatch_unix_secs,
                 signer,
                 attempt_probe_guard,
-                attempt_rl_epoch,
+                attempt_rate_limit,
             );
         };
         if compat_response_plan
@@ -8836,7 +8908,7 @@ impl Lifecycle {
                 dispatch_started,
                 dispatch_unix_secs,
                 attempt_probe_guard,
-                attempt_rl_epoch,
+                attempt_rate_limit,
                 overload_already_recorded,
             )
             .await;
@@ -9158,7 +9230,7 @@ impl Lifecycle {
         dispatch_started: Instant,
         dispatch_unix_secs: u64,
         mut probe_guard: Option<crate::upstream_health::ProbeGuard>,
-        attempt_rl_epoch: u64,
+        attempt_rate_limit: AttemptRateLimit,
         overload_already_recorded: bool,
     ) -> Response<Body> {
         let mut compat_compact_pending = false;
@@ -9352,7 +9424,7 @@ impl Lifecycle {
                 dispatch_started,
                 dispatch_unix_secs,
                 probe_guard,
-                attempt_rl_epoch,
+                attempt_rate_limit,
                 overload_already_recorded,
             );
             self.attach_limit_headers(&mut response, active_limit.as_ref(), provider);
@@ -10198,7 +10270,7 @@ impl Lifecycle {
                 self.finish_attempt_success(
                     response_affinity_context.upstream_id,
                     &mut probe_guard,
-                    attempt_rl_epoch,
+                    attempt_rate_limit,
                 );
             }
         }
@@ -11357,7 +11429,7 @@ impl Lifecycle {
         dispatch_started: Instant,
         dispatch_unix_secs: u64,
         mut probe_guard: Option<crate::upstream_health::ProbeGuard>,
-        attempt_rl_epoch: u64,
+        attempt_rate_limit: AttemptRateLimit,
         overload_already_recorded: bool,
     ) -> Response<Body> {
         let (mut parts, mut body) = response.into_parts();
@@ -12235,7 +12307,7 @@ impl Lifecycle {
                                         health_upstream_id,
                                         &mut probe_guard,
                                         &mut health_recorded,
-                                        attempt_rl_epoch,
+                                        attempt_rate_limit,
                                     );
                                 }
                                 if !downstream_drop_guard.has_abnormal_stop()
@@ -13529,7 +13601,7 @@ impl Lifecycle {
                                     health_upstream_id,
                                     &mut probe_guard,
                                     &mut health_recorded,
-                                    attempt_rl_epoch,
+                                    attempt_rate_limit,
                                 );
                             }
                             if !downstream_drop_guard.has_abnormal_stop()
@@ -14184,7 +14256,7 @@ impl Lifecycle {
                         health_upstream_id,
                         &mut probe_guard,
                         &mut health_recorded,
-                        attempt_rl_epoch,
+                        attempt_rate_limit,
                     );
                 }
             }
@@ -14629,16 +14701,17 @@ fn finish_stream_success(
     upstream_id: Uuid,
     probe_guard: &mut Option<crate::upstream_health::ProbeGuard>,
     health_recorded: &mut bool,
-    observed_rate_limit_epoch: u64,
+    rate_limit: AttemptRateLimit,
 ) {
     if *health_recorded {
         return;
     }
     *health_recorded = true;
+    rate_limit.clear_model(availability);
     if let Some(guard) = probe_guard.take() {
         guard.record_success();
     } else {
-        availability.record_success_with_rate_limit_epoch(upstream_id, observed_rate_limit_epoch);
+        availability.record_success_with_rate_limit_epoch(upstream_id, rate_limit.epoch);
     }
 }
 
@@ -14710,15 +14783,14 @@ fn record_api_key_stop(
     Some(stop.reason())
 }
 
-fn gemini_http_retry_after(collected: &types::CollectedResponse) -> Option<Duration> {
+fn gemini_http_error(collected: &types::CollectedResponse) -> Option<Value> {
     let body = crate::usage_decoder::decode_full_body(
         &collected.headers,
         collected.body.as_deref()?,
         streaming::ERROR_BODY_COLLECT_CAP_BYTES,
     )
     .ok()??;
-    let value = sonic_rs::from_slice::<Value>(&body).ok()?;
-    crate::error_envelope::parse_google_retry_info(&value)
+    sonic_rs::from_slice(&body).ok()
 }
 
 fn complete_http_request_kind(
@@ -14993,7 +15065,9 @@ mod gemini_http_parity_tests {
             )),
         };
         assert_eq!(
-            gemini_http_retry_after(&collected),
+            gemini_http_error(&collected)
+                .as_ref()
+                .and_then(crate::error_envelope::parse_google_retry_info),
             Some(Duration::from_secs(2))
         );
     }

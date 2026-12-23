@@ -922,3 +922,119 @@ async fn sessionless_helium_prefers_successful_input_only_for_healthy_continuati
         ]
     );
 }
+
+#[tokio::test]
+async fn another_models_429_does_not_move_a_warm_conversation() {
+    const OTHER: &str = "/v1beta/models/gemini-4-neon:generateContent";
+    let ok = |prompt: u64, read: u64| {
+        ResponseSpec::Json(json!({
+            "candidates":[{"content":{"role":"model","parts":[{"text":"OK"}]},"finishReason":"STOP"}],
+            "usageMetadata":{"promptTokenCount":prompt,"candidatesTokenCount":1,
+                "totalTokenCount":prompt + 1,"cachedContentTokenCount":read}
+        }))
+    };
+    let clock = Arc::new(TestClock::new_at_secs(TEST_NOW_UNIX_SECS));
+    let recording = RecordingDispatch::with_responses(vec![
+        ok(9_000, 0),
+        ok(9_000, 9_000),
+        ResponseSpec::StatusWithHeaders(
+            StatusCode::TOO_MANY_REQUESTS,
+            vec![],
+            json!({"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}),
+        ),
+        ok(10, 0),
+        ok(10_000, 9_000),
+        ok(10, 0),
+        ok(10, 0),
+    ]);
+    let proxy = policy_proxy(
+        clock.clone(),
+        sub_pref_view_with_terminal(cc_lb_domain::TerminalStrategy::FirstPick),
+        Arc::new(GeminiSink::default()),
+        recording.clone(),
+    );
+    let other = json!({"contents":[{"role":"user","parts":[{"text":"go"}]}]});
+    let mut contents = vec![json!({"role":"user","parts":[{"text":" oak".repeat(9_000)}]})];
+    for _ in 0..2 {
+        generate_at(&proxy, PATH, &json!({"contents":contents})).await;
+        clock.advance_secs(5);
+    }
+    generate_at(&proxy, OTHER, &other).await;
+    clock.advance_secs(5);
+    contents.push(json!({"role":"model","parts":[{"text":"OK"}]}));
+    contents.push(json!({"role":"user","parts":[{"text":" ice".repeat(1_000)}]}));
+    generate_at(&proxy, PATH, &json!({"contents":contents})).await;
+    // The rejected model keeps its own cooldown, which the other model's success did not clear.
+    clock.advance_secs(54);
+    generate_at(&proxy, OTHER, &other).await;
+    clock.advance_secs(1);
+    generate_at(&proxy, OTHER, &other).await;
+    let url = |host: &str, path: &str| format!("http://{host}.local{path}");
+    assert_eq!(
+        *recording.urls.lock().unwrap(),
+        [
+            url("a", PATH),
+            url("a", PATH),
+            url("a", OTHER),
+            url("b", OTHER),
+            url("a", PATH),
+            url("b", OTHER),
+            url("a", OTHER),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn retry_prefers_the_shortest_cooldown_over_a_warm_cooling_peer() {
+    let limited = |secs: &'static str| {
+        ResponseSpec::StatusWithHeaders(
+            StatusCode::TOO_MANY_REQUESTS,
+            vec![("retry-after", secs)],
+            json!({"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}),
+        )
+    };
+    let ok = || {
+        ResponseSpec::Json(json!({
+            "candidates":[{"content":{"role":"model","parts":[{"text":"OK"}]},"finishReason":"STOP"}],
+            "usageMetadata":{"promptTokenCount":9_000,"candidatesTokenCount":1,
+                "totalTokenCount":9_001,"cachedContentTokenCount":9_000}
+        }))
+    };
+    let clock = Arc::new(TestClock::new_at_secs(TEST_NOW_UNIX_SECS));
+    let recording = RecordingDispatch::with_responses(vec![
+        // C serves the conversation and becomes warm.
+        limited("1"),
+        limited("1"),
+        ok(),
+        // An unrelated request leaves A ready soon, B later, and C much later.
+        limited("1"),
+        limited("10"),
+        limited("290"),
+        // The conversation tries A, then must not wait on C.
+        limited("1"),
+        ok(),
+    ]);
+    let proxy = policy_proxy(
+        clock.clone(),
+        sub_pref_view_with_terminal(cc_lb_domain::TerminalStrategy::FirstPick),
+        Arc::new(GeminiSink::default()),
+        recording.clone(),
+    );
+    let conversation =
+        json!({"contents":[{"role":"user","parts":[{"text":" oak".repeat(9_000)}]}]});
+    let unrelated = json!({"contents":[{"role":"user","parts":[{"text":"go"}]}]});
+    for body in [&conversation, &unrelated, &conversation] {
+        let request = provider_request(cc_lb_domain::Provider::Gemini, PATH, body.clone());
+        collect_body(handle_authenticated(&proxy, request).await.unwrap()).await;
+        clock.advance_secs(2);
+    }
+    assert!(proxy.upstream_availability().is_fast_all_healthy());
+    let hosts: Vec<_> = recording
+        .urls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|url| url.trim_start_matches("http://")[..1].to_owned())
+        .collect();
+    assert_eq!(hosts, ["a", "b", "c", "a", "b", "c", "a", "b"]);
+}
