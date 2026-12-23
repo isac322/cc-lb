@@ -23,7 +23,7 @@ use std::{collections::BTreeSet, fmt::Write as _, sync::Arc};
 use anyhow::{Context, Result, ensure};
 use cc_lb_storage_api::{
     MetaStore, RequestEventHistogramQuery, RequestEventKind, RequestEventListQuery,
-    RequestEventStore, RequestEventStreamFilters,
+    RequestEventStore, RequestEventStreamFilters, StatusClass,
 };
 use cc_lb_storage_postgres::{
     PostgresStorage,
@@ -110,6 +110,69 @@ fn request_event_filter_indexes_match_p1_2_gate_outcome() {
             result
         })
         .expect("postgres request-event filter index P1-2 gate");
+}
+
+#[tokio::test]
+async fn error_filters_use_the_error_order_index() -> Result<()> {
+    let Some(url) = postgres_url() else {
+        eprintln!("skip: isolated Postgres URL not set");
+        return Ok(());
+    };
+    let fixture = Fixture::create(&url).await?;
+    let result = check_error_filters(&fixture.pool).await;
+    fixture.drop_schema().await?;
+    result
+}
+
+async fn check_error_filters(pool: &PgPool) -> Result<()> {
+    let storage = PostgresStorage::new(pool.clone(), Arc::new(cc_lb_clock::SystemClock));
+    storage.initialize().await?;
+    sqlx::query(
+        "INSERT INTO request_events_v1 \
+         (ts, event_id, list_ts_ms, list_event_key, list_status, error_code, event_kind) \
+         SELECT to_timestamp(1700000000 + g), g::text, (1700000000 + g) * 1000::bigint, g::text, \
+                CASE g % 1000 WHEN 0 THEN 503 WHEN 1 THEN 429 ELSE 200 END, \
+                CASE WHEN g % 1000 = 2 THEN 'upstream_stream_error' END, 'messages' \
+         FROM generate_series(1, 20000) g",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query("ANALYZE request_events_v1")
+        .execute(pool)
+        .await?;
+
+    for (name, status_class, errors_only, expected) in [
+        ("errors", None, true, 60),
+        ("4xx", Some(StatusClass::FourXx), false, 20),
+        ("5xx", Some(StatusClass::FiveXx), false, 20),
+    ] {
+        let query = RequestEventListQuery {
+            until_unix_secs: u64::MAX,
+            limit: 100,
+            filters: RequestEventStreamFilters {
+                status_class,
+                errors_only,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let plan = explain_request_event_list(&storage, &query)
+            .await?
+            .with_context(|| format!("{name} produced no plan"))?;
+        ensure!(
+            summarize(&plan)
+                .indexes
+                .contains("request_events_v1_error_order_idx"),
+            "{name} must read only error rows: {plan}"
+        );
+        let rows = storage.list_request_events(&query).await?;
+        ensure!(
+            rows.len() == expected,
+            "{name} returned {} rows",
+            rows.len()
+        );
+    }
+    Ok(())
 }
 
 #[tokio::test]
