@@ -244,13 +244,13 @@ const STATUS_TEXT: Record<
   'ok' | 'warn' | 'danger' | 'neutral' | 'live',
   string
 > = {
-  ok: 'text-text-muted',
+  ok: 'text-traffic-success-text',
   neutral: 'text-text-muted',
   live: 'text-traffic-success-text',
   warn: 'text-warn-text',
   danger: 'text-danger-text',
 };
-/** Dot + phrase. Healthy is neutral ink; only `live` (connected) is green. */
+/** Dot + phrase. A normal state (`ok`, `live`) is green; the word says which. */
 export function StatusBadge({
   tone,
   label,

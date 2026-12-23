@@ -90,6 +90,7 @@ import {
   type TimePreset,
 } from '../lib/timePresets';
 import { MAX_FORMATTABLE_UNIX_SECONDS } from '../lib/timezone';
+import { useUpstreamType } from '../lib/upstreamType';
 import {
   buildRequestEventsHistoryFilters,
   buildRequestEventsLiveFilters,
@@ -366,6 +367,7 @@ function LogsPage() {
   const filters = Route.useSearch();
   const navigate = useNavigate({ from: Route.fullPath });
   const upstreams = useUpstreams();
+  const upstreamType = useUpstreamType();
   const principalNameMap = usePrincipalNameMap();
   const installation = useInstallation();
   const providerByUpstream = useMemo(
@@ -564,6 +566,7 @@ function LogsPage() {
             icon: (
               <ProviderLogo provider={providerOf(upstream.kind)} size={14} />
             ),
+            hint: upstreamType(upstream) ?? undefined,
           }))
           .sort(byLabel),
       },
@@ -621,7 +624,13 @@ function LogsPage() {
         parse: parseId,
       },
     ];
-  }, [installation.providers, principalNameMap, rows, upstreams.data]);
+  }, [
+    installation.providers,
+    principalNameMap,
+    rows,
+    upstreamType,
+    upstreams.data,
+  ]);
 
   const scope = filters.provider === 'all' ? undefined : filters.provider;
   const values = (

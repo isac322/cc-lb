@@ -52,10 +52,10 @@ export function MissingStep({
 
     case 'loading':
       return (
-        <div aria-busy="true" className="flex flex-col gap-5">
+        <div aria-busy="true" className="flex flex-col gap-3.5">
           <span className="sr-only">Loading sign-in settings</span>
-          <Skeleton className="h-10 w-60 max-w-full" />
-          <Skeleton className="h-44 w-full rounded-md" />
+          <Skeleton className="h-11 w-60 max-w-full" />
+          <Skeleton className="h-4 w-96 max-w-full" />
         </div>
       );
 
@@ -155,7 +155,7 @@ export function MissingStep({
           }
         >
           Without a rule, cc-lb refuses its sign-ins with a 403. Add or turn on
-          one, or choose another identity provider above.
+          one, or choose another identity provider in the options below.
         </Step>
       );
     }

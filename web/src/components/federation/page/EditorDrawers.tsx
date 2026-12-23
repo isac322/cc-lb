@@ -308,7 +308,7 @@ export function RuleDrawer({
             });
             toast.success(`Saved rule ${draft.name.trim()}`);
           } else {
-            const body = createRuleBody(draft, issuer.id);
+            const body = createRuleBody(draft, issuer);
             await create.mutateAsync(body);
             toast.success(`Added rule ${body.name}`);
           }

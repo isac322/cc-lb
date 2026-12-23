@@ -1,21 +1,77 @@
 import { useState } from 'react';
+import { toast } from 'sonner';
 import { isPermissionDenied } from '../../../lib/api';
 import { useOrdinaryPermission } from '../../../lib/authSession';
 import { useNumbers } from '../../../lib/numbers';
-import { type Principal, useCacheKeepaliveSummary } from '../../../lib/queries';
+import {
+  type Principal,
+  useCacheKeepaliveSummary,
+  usePrincipalWritePending,
+  useUpdatePrincipalCacheKeepalive,
+} from '../../../lib/queries';
+import { undoToast } from '../../kit/undoToast';
 import { DetailSection } from '../../ui/DetailPane';
 import { HelpIcon } from '../../ui/HelpIcon';
 import { PermissionState } from '../../ui/PermissionState';
-import { Button, Notice, Skeleton } from '../../ui/primitives';
+import { Button, Notice, Skeleton, ToggleSwitch } from '../../ui/primitives';
+import { isEditConflict } from '../draft';
+import { DURATION_UNITS, inUnits } from '../UnitNumberField';
 import { CacheKeepaliveSessionsDrawer } from './CacheKeepaliveSessionsDrawer';
+import { CacheKeepaliveSettingsDrawer } from './CacheKeepaliveSettingsDrawer';
 import { savedDetail, savedHeadline } from './money';
+import { DEFAULT_KEEPALIVE_CONFIG } from './settingsDraft';
 
-/** What keepalive earned this principal, with the way into its sessions. */
+/** Keepalive in one place: the switch, what it earned, settings, sessions. */
 export function CacheKeepaliveCard({ principal }: { principal: Principal }) {
-  const canRead = useOrdinaryPermission()('cache_keepalive:read');
+  const can = useOrdinaryPermission();
+  const canRead = can('cache_keepalive:read');
+  const canEdit = can('cache_keepalive:update');
+  const update = useUpdatePrincipalCacheKeepalive();
+  // Sibling writes bump the revision this switch would submit.
+  const locked = usePrincipalWritePending(principal.id) > 0;
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const config = principal.cache_keepalive ?? DEFAULT_KEEPALIVE_CONFIG;
+
+  const apply = (
+    enabled: boolean,
+    base: Pick<Principal, 'revision' | 'cache_keepalive'>,
+    offerUndo: boolean,
+  ) =>
+    update.mutate(
+      {
+        id: principal.id,
+        expected_revision: base.revision,
+        cache_keepalive: {
+          ...(base.cache_keepalive ?? DEFAULT_KEEPALIVE_CONFIG),
+          enabled,
+        },
+      },
+      {
+        onSuccess: (updated) => {
+          const message = `Cache keepalive turned ${enabled ? 'on' : 'off'} for ${principal.name}`;
+          if (!offerUndo) {
+            toast.success(message);
+            return;
+          }
+          // Undo writes against the revision this write produced, so it is
+          // refused if someone else wrote since.
+          undoToast({
+            message,
+            onUndo: () => apply(!enabled, updated, false),
+          });
+        },
+        onError: (error) =>
+          toast.error(
+            isEditConflict(error)
+              ? `${principal.name} was changed somewhere else. Reload and try again.`
+              : `Cache keepalive was not changed: ${error.message}`,
+          ),
+      },
+    );
+
   const numbers = useNumbers();
   const [sessionsOpen, setSessionsOpen] = useState(false);
-  const enabled = principal.cache_keepalive?.enabled ?? false;
+  const enabled = config.enabled;
   const summaryQ = useCacheKeepaliveSummary(
     principal.id,
     enabled && !sessionsOpen,
@@ -35,19 +91,42 @@ export function CacheKeepaliveCard({ principal }: { principal: Principal }) {
           />
         }
         action={
-          canRead ? (
-            <Button onClick={() => setSessionsOpen(true)}>
-              {enabled ? 'View sessions' : 'View past sessions'}
-            </Button>
-          ) : undefined
+          <div className="flex flex-wrap items-center gap-2">
+            {canEdit ? (
+              <Button onClick={() => setSettingsOpen(true)}>Settings</Button>
+            ) : null}
+            {canRead ? (
+              <Button onClick={() => setSessionsOpen(true)}>
+                {enabled ? 'View sessions' : 'View past sessions'}
+              </Button>
+            ) : null}
+          </div>
         }
       >
-        {!enabled ? (
-          <p className="max-w-[65ch] text-body text-text-muted">
-            Off. When it is on, idle prompt caches are renewed before they
-            expire. Turn it on under Policy.
-          </p>
-        ) : isPermissionDenied(summaryQ.error) || !canRead ? (
+        <div
+          className="flex min-h-8 flex-wrap items-center gap-x-4 gap-y-1"
+          data-testid="cache-keepalive-policy-row"
+        >
+          <ToggleSwitch
+            variant="compact"
+            role="switch"
+            aria-label="Cache keepalive"
+            aria-busy={update.isPending || undefined}
+            checked={enabled}
+            data-testid="cache-keepalive-switch"
+            disabled={!canEdit || locked}
+            onChange={() => {
+              if (canEdit && !locked) apply(!enabled, principal, true);
+            }}
+          />
+          <span className="text-body-sm text-text-muted">
+            {enabled
+              ? `Renews idle prompt caches, up to ${config.max_refreshes_per_session} times and ${inUnits(config.max_total_duration_secs, DURATION_UNITS)} per session`
+              : 'Idle prompt caches expire as usual'}
+            {canEdit ? null : '. Your role cannot change this.'}
+          </span>
+        </div>
+        {!enabled ? null : isPermissionDenied(summaryQ.error) || !canRead ? (
           <PermissionState headingLevel={4} />
         ) : summaryQ.isLoading ? (
           <div aria-busy="true" className="flex flex-col gap-2 py-1">
@@ -107,13 +186,13 @@ export function CacheKeepaliveCard({ principal }: { principal: Principal }) {
               {(
                 [
                   [
-                    'Being kept warm now',
+                    'Sessions kept warm now',
                     summary.renewing_now,
                     'Sessions with a renewal scheduled or running.',
                   ],
                   ['Active in the last 5 min', summary.sessions_last_5m, null],
                   [
-                    'Cache renewals, 24h',
+                    'Renewals in 24h',
                     summary.retained_successful_hits,
                     'Renewals that found the prompt still in cache.',
                   ],
@@ -138,6 +217,11 @@ export function CacheKeepaliveCard({ principal }: { principal: Principal }) {
           </div>
         )}
       </DetailSection>
+      <CacheKeepaliveSettingsDrawer
+        open={canEdit && settingsOpen}
+        onOpenChange={setSettingsOpen}
+        principal={principal}
+      />
       <CacheKeepaliveSessionsDrawer
         open={canRead && sessionsOpen}
         onOpenChange={setSessionsOpen}

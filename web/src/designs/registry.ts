@@ -25,8 +25,9 @@ export function providerPage(pathname: string): ProviderFamily | undefined {
 
 /** The top-level page an address belongs to; provider pages are Overview's. */
 export function navItemFor(pathname: string): NavItem | undefined {
-  if (pathname.startsWith(PROVIDER_PREFIX)) return NAV_ITEMS[0];
-  const page = pathname.replace(/(?<=.)\/$/, '');
+  const page = pathname.startsWith(PROVIDER_PREFIX)
+    ? '/'
+    : pathname.replace(/(?<=.)\/$/, '');
   return NAV_ITEMS.find(({ path }) => path === page);
 }
 

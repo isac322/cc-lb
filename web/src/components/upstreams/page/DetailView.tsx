@@ -24,7 +24,6 @@ import {
   isMissingCredentialError,
   providerOf,
   upstreamAuthMode,
-  upstreamTypeLabel,
   vertexBillingUrl,
 } from '../../../lib/providers';
 import {
@@ -41,6 +40,7 @@ import {
   useUpstreams,
 } from '../../../lib/queries';
 import { type UpstreamState, upstreamState } from '../../../lib/upstreamState';
+import { useUpstreamType } from '../../../lib/upstreamType';
 import { useCopyButton } from '../../../lib/useCopyButton';
 import { OverflowMenu, type OverflowMenuItem } from '../../kit/OverflowMenu';
 import {
@@ -81,7 +81,6 @@ import { RequestsTab } from './RequestsTab';
 import { SubscriptionUsage } from './SubscriptionUsage';
 import { type UpstreamView, upstreamsRoute, useUpstreamsRange } from './search';
 import { TechnicalDetails } from './TechnicalDetails';
-import { TopPrincipals } from './TopPrincipals';
 import {
   type RiskyAction,
   UpstreamImpactDialog,
@@ -121,6 +120,7 @@ function useStatusParts(state: UpstreamState): StatusPart[] {
 
 /** Facts that tell two upstreams of one kind apart. */
 function useIdentity(upstream: Upstream, subscription: boolean) {
+  const typeOf = useUpstreamType();
   const metadata = useUpstreamSubscriptionMetadata(
     subscription ? upstream.id : null,
   );
@@ -150,18 +150,17 @@ function useIdentity(upstream: Upstream, subscription: boolean) {
         : null,
     );
   }
+  // The account's own answer names a plan the inventory does not know yet.
   const plan = subscription
-    ? (providerPlanLabel(
-        providerOf(upstream.kind),
-        metadata.data ?? upstream.subscription_plan,
-      ) ?? 'Subscription')
-    : upstream.kind === 'vertex_api_key' && upstream.credential_mode !== 'wif'
-      ? upstream.vertex?.express
-        ? 'Vertex Express: generate and count only'
-        : 'Vertex API key'
-      : upstreamTypeLabel(upstream.kind, upstream.credential_mode);
+    ? providerPlanLabel(providerOf(upstream.kind), metadata.data)
+    : null;
+  const type =
+    plan ??
+    (!subscription && upstream.vertex?.express
+      ? 'Vertex Express key: generate and count only'
+      : typeOf(upstream));
   return {
-    plan,
+    type,
     facts: [...new Set(facts.filter((fact): fact is string => !!fact))],
   };
 }
@@ -690,12 +689,7 @@ export function DetailView({
     {
       id: 'requests',
       label: 'Requests',
-      content: (
-        <>
-          <RequestsTab state={state} />
-          <TopPrincipals state={state} />
-        </>
-      ),
+      content: <RequestsTab state={state} />,
     },
   ];
 
@@ -710,7 +704,7 @@ export function DetailView({
             logo={<ProviderLogo provider={provider} size={20} />}
             title={<InlineNameEditor upstream={upstream} />}
             titleId={TITLE_ID}
-            kind={identity.plan}
+            kind={identity.type}
             statusSentence={
               statusParts.length > 0 ? (
                 <StatusSentence parts={statusParts} />

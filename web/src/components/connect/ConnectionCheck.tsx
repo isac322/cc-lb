@@ -2,7 +2,7 @@ import { Link } from '@tanstack/react-router';
 import { useMemo } from 'react';
 import { logsLink } from '../../lib/links';
 import { CodeBlock } from '../kit/CopyField';
-import { SECTION_LINK_CLASS, Section } from '../ui/primitives';
+import { SECTION_LINK_CLASS } from '../ui/primitives';
 import { connectClient } from './clients';
 import {
   buildConnectVerifyCommand,
@@ -16,7 +16,7 @@ export function ConnectionCheck({ input }: { input: ConnectGeneratorInput }) {
   const filtered =
     client.harness !== undefined || client.provider !== undefined;
   return (
-    <Section title="Check the connection">
+    <div className="flex flex-col gap-3">
       <p className="max-w-[70ch] text-body text-text-muted">
         The setup runs this check at the end. Run it again at any time on the
         machine you set up: it prints OK and uses no tokens.
@@ -39,6 +39,6 @@ export function ConnectionCheck({ input }: { input: ConnectGeneratorInput }) {
           ? `Open ${client.harness ? client.label : 'Gemini'} requests in Logs`
           : 'Open Logs'}
       </Link>
-    </Section>
+    </div>
   );
 }

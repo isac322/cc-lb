@@ -14,7 +14,7 @@ import type { RequestEventsFeedState } from '../../lib/useRequestEventsFeed';
 import { LiveTailFailureBanner } from '../LiveTailFailureBanner';
 import { LogsPagination } from './LogsPagination';
 import { PermissionState } from './PermissionState';
-import { Button, cx, Notice, StatusBadge } from './primitives';
+import { Button, Notice, StatusBadge } from './primitives';
 import { RequestEventsTable } from './RequestEventsTable';
 import { eventIdentity } from './requestResult';
 
@@ -23,6 +23,7 @@ export type RequestEventsFeedTableProps = Omit<
   | 'events'
   | 'loading'
   | 'liveFlashIds'
+  | 'held'
   | 'sentinelRef'
   | 'loadingMore'
   | 'hasMore'
@@ -37,6 +38,8 @@ export interface RequestEventsFeedProps extends RequestEventsFeedTableProps {
    */
   readonly showPagination?: boolean;
   readonly onPageChange?: (page: number) => void;
+  /** Told when reading starts or stops holding the rows still. */
+  readonly onHeldChange?: (held: boolean) => void;
   /**
    * Wrapper around the table. Without `compact`, `infinite` feeds load more
    * when the end of the table scrolls into view inside it, so give it a
@@ -50,7 +53,15 @@ export interface RequestEventsFeedProps extends RequestEventsFeedTableProps {
  * The feed's tail state with a polite live region, for the owning page to
  * place in its own section heading or toolbar.
  */
-export function FeedLiveStatus({ feed }: { feed: RequestEventsFeedState }) {
+export function FeedLiveStatus({
+  feed,
+  held = false,
+}: {
+  feed: RequestEventsFeedState;
+  /** Someone is reading the rows, so arrivals wait. */
+  held?: boolean;
+}) {
+  const paused = held && feed.tailStatus === 'live';
   return (
     <span
       role="status"
@@ -59,8 +70,14 @@ export function FeedLiveStatus({ feed }: { feed: RequestEventsFeedState }) {
       className="inline-flex items-center"
     >
       <StatusBadge
-        tone={feed.tailStatus === 'live' ? 'live' : feed.statusColor}
-        label={feed.statusLabel}
+        tone={
+          paused
+            ? 'neutral'
+            : feed.tailStatus === 'live'
+              ? 'live'
+              : feed.statusColor
+        }
+        label={paused ? 'Paused while you read' : feed.statusLabel}
       />
     </span>
   );
@@ -87,6 +104,8 @@ interface Hold {
  */
 function useHeldRows(feed: RequestEventsFeedState) {
   const [hold, setHold] = useState<Hold | null>(null);
+  // Newest row on show when a hold ended: what follows it just came in.
+  const [seenMs, setSeenMs] = useState(Number.POSITIVE_INFINITY);
   const filterKey = JSON.stringify(feed.historyFilters);
   const { filteredRows, pageRows, page, loading, visibleCount, pageSize } =
     feed;
@@ -105,7 +124,18 @@ function useHeldRows(feed: RequestEventsFeedState) {
     };
   }, [active, feed.mode, filteredRows, pageRows, pageSize, visibleCount]);
 
+  const revealed = useMemo(
+    () =>
+      new Set(
+        filteredRows
+          .filter((event) => timestampMs(event) > seenMs)
+          .map(eventIdentity),
+      ),
+    [filteredRows, seenMs],
+  );
+
   const capture = () => {
+    if (active) setSeenMs(active.newestMs);
     if (loading || filteredRows.length === 0) return;
     setHold({
       filterKey,
@@ -119,7 +149,12 @@ function useHeldRows(feed: RequestEventsFeedState) {
     captureOnce: () => {
       if (hold?.filterKey !== filterKey) capture();
     },
-    release: () => setHold(null),
+    release: () => {
+      if (active) setSeenMs(active.newestMs);
+      setHold(null);
+    },
+    held: active !== null,
+    revealed,
   };
 }
 
@@ -128,6 +163,7 @@ export function RequestEventsFeed({
   showLiveFailureBanner = true,
   showPagination = true,
   onPageChange,
+  onHeldChange,
   tableContainerRef,
   tableContainerClassName,
   ...tableProps
@@ -143,7 +179,25 @@ export function RequestEventsFeed({
     },
     [tableContainerRef],
   );
-  const { rows, newCount, capture, captureOnce, release } = useHeldRows(feed);
+  const { rows, newCount, held, revealed, capture, captureOnce, release } =
+    useHeldRows(feed);
+  useEffect(() => onHeldChange?.(held), [held, onHeldChange]);
+  const flashIds = useMemo(
+    () =>
+      revealed.size === 0
+        ? feed.liveFlashIds
+        : new Set([...feed.liveFlashIds, ...revealed]),
+    [feed.liveFlashIds, revealed],
+  );
+  const showNew = () => {
+    capture();
+    // The button goes away with the count; keep focus in the rows.
+    requestAnimationFrame(() =>
+      containerRef.current
+        ?.querySelector<HTMLElement>('[data-request-id]')
+        ?.focus({ preventScroll: true }),
+    );
+  };
 
   const { hasMore, loadingNext, loadMore } = feed;
   const visibleRowCount = rows.length;
@@ -234,36 +288,31 @@ export function RequestEventsFeed({
         onBlur={onBlur}
       >
         {/* A line of its own, kept while empty: rows must not move when the
-            count appears. It stays under the pinned header while scrolling. */}
-        <div
-          className={cx(
-            'pointer-events-none sticky top-[calc(var(--shell-top)+2.25rem)] z-20 flex justify-center',
-            tableProps.compact ? 'h-0' : '-mt-2 mb-1 h-8',
-          )}
-        >
-          {newCount > 0 ? (
-            <Button
-              className="touch-target pointer-events-auto h-8! min-h-8! shadow-overlay"
-              onClick={() => {
-                capture();
-                // The button goes away with the count; keep focus in the rows.
-                requestAnimationFrame(() =>
-                  containerRef.current
-                    ?.querySelector<HTMLElement>('[data-request-id]')
-                    ?.focus({ preventScroll: true }),
-                );
-              }}
-            >
-              {newCount === 1 ? '1 new request' : `${newCount} new requests`}
-            </Button>
-          ) : null}
-        </div>
+            count appears. It stays under the pinned header while scrolling.
+            A compact table offers the count in its header instead. */}
+        {tableProps.compact ? null : (
+          <div className="pointer-events-none sticky top-[calc(var(--shell-top)+2.25rem)] z-20 -mt-2 mb-1 flex h-8 justify-center">
+            {newCount > 0 ? (
+              <Button
+                className="touch-target pointer-events-auto h-8! min-h-8! shadow-overlay"
+                onClick={showNew}
+              >
+                {newCount === 1 ? '1 new request' : `${newCount} new requests`}
+              </Button>
+            ) : null}
+          </div>
+        )}
         {feed.error && !feed.loading && rows.length === 0 ? null : (
           <RequestEventsTable
             {...tableProps}
             events={rows}
             loading={feed.loading}
-            liveFlashIds={feed.liveFlashIds}
+            liveFlashIds={flashIds}
+            held={
+              tableProps.compact
+                ? { count: newCount, onShow: showNew }
+                : undefined
+            }
             sentinelRef={growOnScroll ? sentinelRef : undefined}
             loadingMore={growOnScroll && loadingNext}
             hasMore={growOnScroll && hasMore}

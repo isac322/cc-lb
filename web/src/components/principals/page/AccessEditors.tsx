@@ -19,6 +19,7 @@ import { ImpactDialog } from '../../kit/ImpactDialog';
 import { CheckboxInput } from '../../ui/NativeControls';
 import { ProviderLogo } from '../../ui/ProviderLogo';
 import { Button, Notice, Skeleton } from '../../ui/primitives';
+import { UpstreamType } from '../../ui/UpstreamType';
 import { LimitsEditor } from '../LimitsEditor';
 import {
   AccessForm,
@@ -401,11 +402,14 @@ export function UpstreamsEditor({
                         title={PROVIDER_LABELS[provider]}
                       />
                     </span>
-                    <span className="flex min-w-0 flex-wrap items-baseline gap-x-2 text-body text-text">
-                      <span className="min-w-0 wrap-anywhere">
-                        {upstream.name}
+                    <span className="min-w-0 text-body text-text">
+                      <span className="flex flex-wrap items-baseline gap-x-2">
+                        <span className="min-w-0 wrap-anywhere">
+                          {upstream.name}
+                        </span>
+                        {upstreamCondition(states.get(upstream.id))}
                       </span>
-                      {upstreamCondition(states.get(upstream.id))}
+                      <UpstreamType upstream={upstream} />
                     </span>
                   </label>
                 );

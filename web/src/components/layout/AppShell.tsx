@@ -5,6 +5,7 @@ import {
   type ReactNode,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
 } from 'react';
@@ -109,7 +110,11 @@ function useOpenPageOfPreviewedRole(session: AdminSession | null) {
     if (previous.current === role) return;
     previous.current = role;
     if (role === undefined) return;
-    const page = NAV_ITEMS.find((item) => accessOf(item) !== 'locked');
+    // Connect is open to everyone, so it is the last resort.
+    const page =
+      NAV_ITEMS.find(
+        (item) => item.path !== '/connect' && accessOf(item) === 'open',
+      ) ?? navItemFor('/connect');
     if (page) void navigate({ to: page.path, search: page.search });
   }, [role, accessOf, navigate]);
 }
@@ -123,6 +128,11 @@ export function AppShell({
 }) {
   const navigation = usePreviewVariant('nav');
   const pageWidth = usePreviewVariant('width');
+  const selection = usePreviewVariant('selection');
+  // On <html>, because menus and dialogs render outside the shell.
+  useLayoutEffect(() => {
+    document.documentElement.dataset.selection = selection;
+  }, [selection]);
   const desktop = useMediaQuery(DESKTOP_QUERY);
   const short = useMediaQuery(SHORT_QUERY);
   const layout: ShellLayout = desktop ? navigation : 'phone';

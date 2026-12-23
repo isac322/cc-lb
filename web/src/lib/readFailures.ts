@@ -12,9 +12,9 @@ const OVERVIEW = /^\/(?:$|\?|providers\/)/;
 const OVERVIEW_OR_UPSTREAMS = /^\/(?:$|\?|providers\/|upstreams)/;
 /** The usage tab is the default, so it is every address without another view. */
 const UPSTREAM_USAGE = /^\/upstreams(?!.*[?&]view=(?:requests|setup))/;
-const PRINCIPAL_USAGE = /^\/principals(?!.*[?&]view=(?:keys|policy))/;
+const PRINCIPAL_USAGE = /^\/principals/;
 const PRINCIPAL_KEYS = /^\/principals.*[?&]view=keys/;
-const PRINCIPAL_POLICY = /^\/principals.*[?&]view=policy/;
+const PRINCIPAL_ROUTING = /^\/principals.*[?&]view=routing/;
 
 interface Read {
   /** Start of the query key; the longest match wins. */
@@ -54,12 +54,12 @@ const READS: readonly Read[] = [
   {
     key: ['router-terminal'],
     what: 'the routing policy',
-    inline: PRINCIPAL_POLICY,
+    inline: PRINCIPAL_ROUTING,
   },
   {
     key: ['plugin-chain'],
     what: 'the routing policy',
-    inline: PRINCIPAL_POLICY,
+    inline: PRINCIPAL_ROUTING,
   },
   { key: ['plugins'], what: 'plugins', inline: /^\/plugins/ },
   {

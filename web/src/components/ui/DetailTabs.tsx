@@ -10,6 +10,7 @@ import {
 import { usePreviewVariant } from '../../lib/previewVariants';
 import { cx } from './primitives';
 import { Tabs, tabPanelProps } from './Tabs';
+import { useHeldScroll } from './useHeldScroll';
 
 export interface DetailTabItem<T extends string = string> {
   id: T;
@@ -38,7 +39,8 @@ export function DetailTabs<T extends string>(props: DetailTabsProps<T>) {
   );
 }
 
-function DetailTabBar<T extends string>({
+/** The parts of one object, one at a time. */
+export function DetailTabBar<T extends string>({
   ariaLabel,
   items,
   value,
@@ -70,9 +72,6 @@ function DetailTabBar<T extends string>({
   );
 }
 
-// How long a chosen section is held in place while content above it loads.
-const HOLD_MS = 8_000;
-
 function DetailIndex<T extends string>({
   ariaLabel,
   items,
@@ -86,9 +85,9 @@ function DetailIndex<T extends string>({
   // the top, so it stays current while the page is at its end.
   const requested = useRef<T | null>(null);
   const [active, setActive] = useState(value);
-  // Set while late content may still push the chosen section away.
-  const held = useRef<{ id: T; until: number } | null>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
+
+  const { hold, held } = useHeldScroll(bodyRef);
 
   const updateActive = useCallback(() => {
     const index = indexRef.current;
@@ -113,17 +112,19 @@ function DetailIndex<T extends string>({
     if (!atEnd) requested.current = null;
     const next = requested.current ?? reached;
     if (next !== undefined) setActive(next);
-  }, []);
+  }, [held]);
 
-  const goTo = useCallback((id: T, focus: boolean) => {
-    const section = sections.current.get(id);
-    if (!section) return;
-    requested.current = id;
-    held.current = { id, until: performance.now() + HOLD_MS };
-    setActive(id);
-    section.scrollIntoView({ block: 'start' });
-    if (focus) section.focus({ preventScroll: true });
-  }, []);
+  const goTo = useCallback(
+    (id: T, focus: boolean) => {
+      const section = sections.current.get(id);
+      if (!section) return;
+      requested.current = id;
+      setActive(id);
+      hold(section);
+      if (focus) section.focus({ preventScroll: true });
+    },
+    [hold],
+  );
 
   // Follow `value` when a link inside the page or the URL changes it. The
   // first part needs no scroll on arrival: the page already starts there.
@@ -145,28 +146,9 @@ function DetailIndex<T extends string>({
           ? index.offsetHeight
           : 0;
       body.style.setProperty('--detail-index', `${covered}px`);
-      if (!held.current) return;
-      if (performance.now() > held.current.until) {
-        held.current = null;
-        return;
-      }
-      sections.current.get(held.current.id)?.scrollIntoView({ block: 'start' });
     });
     observer.observe(body);
-    // The reader takes over with the first scroll, tap or key.
-    const release = () => {
-      held.current = null;
-    };
-    const inputs = ['wheel', 'touchstart', 'pointerdown', 'keydown'] as const;
-    for (const input of inputs) {
-      window.addEventListener(input, release, { capture: true, passive: true });
-    }
-    return () => {
-      observer.disconnect();
-      for (const input of inputs) {
-        window.removeEventListener(input, release, { capture: true });
-      }
-    };
+    return () => observer.disconnect();
   }, []);
 
   useEffect(() => {
@@ -193,7 +175,7 @@ function DetailIndex<T extends string>({
               'focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2',
               item.id === active
                 ? 'text-text'
-                : 'text-text-faint hover:text-text',
+                : 'text-text-muted underline-offset-4 hover:text-text hover:underline',
             )}
             onClick={() => {
               shown.current = item.id;

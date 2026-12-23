@@ -4,7 +4,7 @@ import type {
   Principal,
   PrincipalDefaultLimit,
 } from '../../../lib/queries';
-import { TIME_PRESET_SECONDS, type TimePreset } from '../../../lib/timePresets';
+import type { TimePreset } from '../../../lib/timePresets';
 
 const STATUS_FILTERS = ['all', 'enabled', 'disabled'] as const;
 const KIND_FILTERS = ['all', 'human', 'machine', 'admin'] as const;
@@ -18,8 +18,14 @@ const LEGACY_FILTERS = [
   'machine',
   'admin',
 ] as const;
-const SORTS = ['name', 'active'] as const;
-export const PRINCIPAL_VIEWS = ['policy', 'keys', 'usage'] as const;
+const SORTS = ['name', 'cost', 'active'] as const;
+export const PRINCIPAL_VIEWS = [
+  'cost',
+  'policy',
+  'usage',
+  'keys',
+  'routing',
+] as const;
 
 export type StatusFilter = (typeof STATUS_FILTERS)[number];
 export type KindFilter = (typeof KIND_FILTERS)[number];
@@ -33,7 +39,8 @@ export const principalSearchSchema = z.object({
   action: z.literal('new').optional().catch(undefined),
   /** Opens a dialog of the selected principal once, then leaves the URL. */
   dialog: z.literal('issue-key').optional().catch(undefined),
-  view: z.enum(PRINCIPAL_VIEWS).default('policy').catch('policy'),
+  /** The open tab; absent means the first one. */
+  view: z.enum(PRINCIPAL_VIEWS).optional().catch(undefined),
   q: z.string().default('').catch(''),
   filter: z.enum(LEGACY_FILTERS).default('all').catch('all'),
   status: z.enum(STATUS_FILTERS).default('all').catch('all'),
@@ -43,7 +50,6 @@ export const principalSearchSchema = z.object({
 });
 
 export const PRINCIPAL_SEARCH_DEFAULTS = {
-  view: 'policy',
   q: '',
   filter: 'all',
   status: 'all',
@@ -145,14 +151,6 @@ export function capSentence(cap: PrincipalDefaultLimit): string {
   return cap.kind === 'concurrent'
     ? what
     : `${what} per ${windowWords(cap.window_secs)}`;
-}
-
-/** The usage range that covers exactly a cap's window, if there is one. */
-export function capRange(cap: PrincipalDefaultLimit): TimePreset | undefined {
-  if (cap.kind === 'concurrent') return undefined;
-  return (Object.keys(TIME_PRESET_SECONDS) as TimePreset[]).find(
-    (range) => TIME_PRESET_SECONDS[range] === cap.window_secs,
-  );
 }
 
 export function isRestricted(principal: Principal): boolean {

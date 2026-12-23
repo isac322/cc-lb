@@ -309,7 +309,7 @@ const ROW_CONTROL_SELECTOR =
 
 /**
  * 48px row (40px with `dense`) over one hairline. The selected row is a place:
- * it sits between quiet gate brackets. Pass `onOpen` for a row that opens
+ * it is filled, with an accent mark at its start. Pass `onOpen` for a row that opens
  * something: a click anywhere outside its controls and Enter both open it.
  */
 export function TableRow({

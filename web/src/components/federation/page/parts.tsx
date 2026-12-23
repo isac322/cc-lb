@@ -47,7 +47,10 @@ export function CopyValue({
   );
 }
 
-/** Closed by default; the closed line says what is inside. */
+/**
+ * Closed by default; the closed line says what is inside. It can be nested, so
+ * its words follow their own summary, not any open ancestor.
+ */
 export function Disclosure({
   title,
   summary,
@@ -65,12 +68,12 @@ export function Disclosure({
     <details
       open={open}
       onToggle={(event) => onOpenChange(event.currentTarget.open)}
-      className="group/more min-w-0"
+      className="min-w-0"
     >
       <summary className="group/line flex min-h-11 cursor-pointer list-none items-center justify-between gap-4 rounded-sm focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 lg:min-h-8 [&::-webkit-details-marker]:hidden">
         <span className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-0.5">
           <span className="text-title-card text-text">{title}</span>
-          <span className="min-w-0 text-body text-text-faint [overflow-wrap:anywhere] group-open/more:hidden">
+          <span className="min-w-0 text-body text-text-faint [overflow-wrap:anywhere] [details[open]>summary_&]:hidden">
             {summary}
           </span>
         </span>
@@ -78,11 +81,11 @@ export function Disclosure({
           aria-hidden="true"
           className="inline-flex shrink-0 items-center gap-1 text-body-sm text-text-muted transition-colors group-hover/line:text-text"
         >
-          <span className="group-open/more:hidden">Show</span>
-          <span className="hidden group-open/more:inline">Hide</span>
+          <span className="[details[open]>summary_&]:hidden">Show</span>
+          <span className="hidden [details[open]>summary_&]:inline">Hide</span>
           <ChevronRight
             strokeWidth={1.75}
-            className="size-3 transition-transform duration-150 group-open/more:rotate-90 motion-reduce:transition-none"
+            className="size-3 transition-transform duration-150 [details[open]>summary_&]:rotate-90 motion-reduce:transition-none"
           />
         </span>
       </summary>

@@ -11,6 +11,9 @@ export const PREVIEW_VARIANTS = {
   connect: ['guided', 'workbench'],
   logs: ['quiet', 'detailed'],
   settings: ['rows', 'form'],
+  sections: ['panels', 'bands', 'plain'],
+  selection: ['fill', 'brackets'],
+  principal: ['summary', 'tabs'],
 } as const;
 
 export type PreviewVariantKey = keyof typeof PREVIEW_VARIANTS;

@@ -1,6 +1,11 @@
 import { createFileRoute, useNavigate } from '@tanstack/react-router';
-import { useEffect, useRef, useState } from 'react';
-import { ConnectionCheck } from '../components/connect/ConnectionCheck';
+import { ChevronDown } from 'lucide-react';
+import { useEffect, useId, useRef, useState } from 'react';
+import {
+  type ConnectOption,
+  ConnectOptions,
+} from '../components/connect/ConnectOptions';
+import { CopySetup } from '../components/connect/CopySetup';
 import { isConnectClientId } from '../components/connect/clients';
 import type {
   ConnectAuthKind,
@@ -8,15 +13,15 @@ import type {
 } from '../components/connect/connectGenerators';
 import { KeyStep } from '../components/connect/KeyStep';
 import { MissingStep } from '../components/connect/MissingStep';
-import { ProviderAddresses } from '../components/connect/ProviderAddresses';
-import { SetupOutput } from '../components/connect/SetupOutput';
 import {
   focusSignInForm,
-  SignInPanel,
-} from '../components/connect/SignInPanel';
+  SignInFields,
+} from '../components/connect/SignInFields';
 import { ToolPicker } from '../components/connect/ToolPicker';
 import { useConnectSetup } from '../components/connect/useConnectSetup';
+import { useSetupText } from '../components/connect/useSetupText';
 import { DocumentFrame } from '../components/ui/PageFrame';
+import { Button, cx } from '../components/ui/primitives';
 import { usePreviewVariant } from '../lib/previewVariants';
 
 export const Route = createFileRoute('/connect')({
@@ -54,62 +59,89 @@ function ConnectPage() {
         resetScroll: false,
       }),
   });
+  const setupText = useSetupText(setup);
   const workbench = usePreviewVariant('connect') === 'workbench';
-  const [signInOpen, setSignInOpen] = useState(false);
-  const formRef = useRef<HTMLDivElement>(null);
-  const [fixing, setFixing] = useState(false);
+  const [optionsShown, setOptionsShown] = useState(false);
+  // Null until the reader opens or closes something. The workbench starts with
+  // the text in view.
+  const [chosenOptions, setChosenOptions] =
+    useState<ReadonlySet<ConnectOption> | null>(null);
+  const openOptions: ReadonlySet<ConnectOption> =
+    chosenOptions ?? new Set(workbench ? ['steps', 'text'] : []);
+  const signInRef = useRef<HTMLDivElement>(null);
+  const optionsRef = useRef<HTMLDivElement>(null);
+  const optionsId = useId();
+  const [reveal, setReveal] = useState<'sign-in' | 'steps' | null>(null);
+
+  const show = (...options: ConnectOption[]) => {
+    setOptionsShown(true);
+    setChosenOptions(new Set([...openOptions, ...options]));
+  };
+  // Moves to what a button elsewhere on the page has just opened.
   useEffect(() => {
-    if (!fixing) return;
-    setFixing(false);
-    focusSignInForm(formRef.current);
-  }, [fixing]);
+    if (!reveal) return;
+    setReveal(null);
+    if (reveal === 'sign-in') {
+      focusSignInForm(signInRef.current);
+    } else {
+      optionsRef.current
+        ?.querySelector<HTMLElement>('[aria-expanded=true]')
+        ?.focus();
+    }
+  }, [reveal]);
 
   const signIn = (
-    <SignInPanel
-      setup={setup}
-      open={signInOpen}
-      onOpenChange={setSignInOpen}
-      alwaysOpen={workbench}
-      formRef={formRef}
-    />
+    <div ref={signInRef} data-testid="connect-proxy-origin-inline">
+      <SignInFields setup={setup} />
+    </div>
   );
-  const showsSetup = setup.gate === 'ready';
-  const keyStep =
-    showsSetup && setup.authKind === 'static' ? (
-      <KeyStep setup={setup} />
-    ) : null;
-  const output = showsSetup ? (
-    <SetupOutput setup={setup} showText={workbench} />
+  const action = setupText ? (
+    <CopySetup
+      setup={setup}
+      setupText={setupText}
+      onShowText={() => {
+        show('steps', 'text');
+        setReveal('steps');
+      }}
+      onShowSteps={() => {
+        show('steps');
+        setReveal('steps');
+      }}
+    />
   ) : (
     <MissingStep
       setup={setup}
       onFixInput={() => {
-        setSignInOpen(true);
-        setFixing(true);
+        if (!workbench) show('sign-in');
+        setReveal('sign-in');
       }}
     />
   );
-  const reference = (
-    <>
-      {showsSetup ? <ConnectionCheck input={setup.input} /> : null}
-      <ProviderAddresses
-        origin={setup.shownOrigin}
-        client={setup.client}
-        loading={setup.statusPending}
+  const options = (
+    <div ref={optionsRef}>
+      <ConnectOptions
+        setup={setup}
+        setupText={setupText}
+        openOptions={openOptions}
+        onToggle={(option) => {
+          const next = new Set(openOptions);
+          if (!next.delete(option)) next.add(option);
+          setChosenOptions(next);
+        }}
+        signInRef={signInRef}
+        signInElsewhere={workbench}
       />
-    </>
+    </div>
   );
+  // Never copied unseen: what differs from the server's own choice.
+  const changed = [
+    ...(setup.audience === 'other' ? ['for someone else'] : []),
+    ...(setup.shownOrigin !== setup.defaultOrigin ? [setup.shownOrigin] : []),
+    ...setup.changes,
+  ];
 
   return (
-    <DocumentFrame
-      title="Connect"
-      width={workbench ? 'wide' : 'reading'}
-      subtitle={
-        setup.client === 'sdk'
-          ? 'Pick your tool, copy the example code and add it to your project. It gets a current key for every request.'
-          : 'Pick your tool, copy the setup and paste it into the tool. It configures itself and checks the connection.'
-      }
-    >
+    <DocumentFrame title="Connect" width={workbench ? 'wide' : 'reading'}>
       {workbench ? (
         <div className="@container [overflow-wrap:break-word]">
           <div className="grid grid-cols-1 gap-10 @4xl:grid-cols-[21rem_minmax(0,1fr)] @4xl:gap-12">
@@ -120,23 +152,53 @@ function ConnectPage() {
                 onChange={setup.selectClient}
               />
               {signIn}
-              {keyStep}
+              {setupText && setup.authKind === 'static' ? (
+                <KeyStep setup={setup} />
+              ) : null}
             </div>
             <div className="flex min-w-0 flex-col gap-10">
-              {output}
-              {reference}
+              {action}
+              {options}
             </div>
           </div>
         </div>
       ) : (
-        <div className="space-y-10 [overflow-wrap:break-word]">
-          <div className="flex flex-col gap-6">
-            <ToolPicker value={setup.client} onChange={setup.selectClient} />
-            {signIn}
-            {keyStep}
-            {output}
+        <div className="[overflow-wrap:break-word]">
+          <ToolPicker value={setup.client} onChange={setup.selectClient} />
+          <div className="mt-7">{action}</div>
+          <div className="mt-12">
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+              <Button
+                variant="ghost"
+                className="-ml-3"
+                aria-expanded={optionsShown}
+                aria-controls={optionsShown ? optionsId : undefined}
+                onClick={() => setOptionsShown((shown) => !shown)}
+                iconRight={
+                  <ChevronDown
+                    aria-hidden="true"
+                    strokeWidth={1.75}
+                    className={cx(
+                      'transition-transform motion-reduce:transition-none',
+                      optionsShown && 'rotate-180',
+                    )}
+                  />
+                }
+              >
+                Options and details
+              </Button>
+              {!optionsShown && changed.length > 0 ? (
+                <p className="min-w-0 text-body-sm text-text-faint [overflow-wrap:anywhere]">
+                  Changed: {changed.join(', ')}
+                </p>
+              ) : null}
+            </div>
+            {optionsShown ? (
+              <div id={optionsId} className="mt-2">
+                {options}
+              </div>
+            ) : null}
           </div>
-          {reference}
         </div>
       )}
     </DocumentFrame>

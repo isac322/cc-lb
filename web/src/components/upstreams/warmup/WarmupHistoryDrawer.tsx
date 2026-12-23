@@ -401,11 +401,16 @@ function AttemptListRow({
         <span
           className={cx(
             'text-body font-medium',
-            attempt.status === 'success'
-              ? 'text-text'
-              : SEVERITY_TEXT_CLASS[OUTCOME_SEVERITY[attempt.status]],
+            SEVERITY_TEXT_CLASS[OUTCOME_SEVERITY[attempt.status]],
           )}
         >
+          <span
+            aria-hidden="true"
+            className={cx(
+              'status-dot mr-1.5',
+              OUTCOME_SEVERITY[attempt.status],
+            )}
+          />
           {OUTCOME_LABEL[attempt.status]}
         </span>
         <span className="text-body-sm text-text-faint">
@@ -549,9 +554,7 @@ function AttemptDetail({
             tabIndex={-1}
             className={cx(
               'rounded-xs text-title-section outline-none focus-visible:outline-2 focus-visible:outline-accent',
-              attempt.status === 'success'
-                ? 'text-text'
-                : SEVERITY_TEXT_CLASS[OUTCOME_SEVERITY[attempt.status]],
+              SEVERITY_TEXT_CLASS[OUTCOME_SEVERITY[attempt.status]],
             )}
           >
             {OUTCOME_LABEL[attempt.status]}

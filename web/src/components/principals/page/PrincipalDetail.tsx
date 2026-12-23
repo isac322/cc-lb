@@ -1,11 +1,12 @@
 import { getRouteApi, useLocation } from '@tanstack/react-router';
-import { Copy, FileClock, List, Power, Trash2 } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { Copy, FileClock, KeyRound, List, Power, Trash2 } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { useOrdinaryPermission } from '../../../lib/authSession';
 import { auditLink, logsLink } from '../../../lib/links';
 import { useNumbers } from '../../../lib/numbers';
 import { useProviderScope } from '../../../lib/previewControls';
+import { usePreviewVariant } from '../../../lib/previewVariants';
 import { capabilitiesOf, providerOf } from '../../../lib/providers';
 import {
   type Principal,
@@ -29,13 +30,17 @@ import {
   DetailHeaderSkeleton,
   DetailPane,
 } from '../../ui/DetailPane';
-import { DetailTabs } from '../../ui/DetailTabs';
+import { DetailTabBar, type DetailTabItem } from '../../ui/DetailTabs';
 import { cx, Skeleton } from '../../ui/primitives';
+import { useHeldScroll } from '../../ui/useHeldScroll';
+import { CacheKeepaliveCard } from '../cache-keepalive/CacheKeepaliveCard';
 import { saveErrorText } from './accessMutations';
+import { CostSection } from './CostSection';
 import { KeysTab } from './KeysTab';
 import { KIND_LABEL, type PrincipalView } from './model';
 import { PolicyTab } from './PolicyTab';
 import { DeletePrincipalDialog, TurnOffDialog } from './PrincipalImpactDialogs';
+import { RoutingTab } from './RoutingTab';
 import { UsageTab } from './UsageTab';
 
 const route = getRouteApi('/principals');
@@ -88,14 +93,20 @@ export function PrincipalDetailSkeleton() {
 
 export function PrincipalDetail({
   principal,
-  view,
+  view: asked,
+  linked,
+  onViewChange,
   issueKey,
   requests,
   range,
   onBack,
 }: {
   principal: Principal;
-  view: PrincipalView;
+  /** The tab in the URL; undefined for the first one. */
+  view: PrincipalView | undefined;
+  /** Whether a link led to this tab, rather than a click on this page. */
+  linked: () => boolean;
+  onViewChange: (view: PrincipalView | undefined) => void;
   /** The URL asks to open Issue key. */
   issueKey: boolean;
   /** Requests in the shared range; undefined while unknown. */
@@ -138,26 +149,47 @@ export function PrincipalDetail({
     (upstream) => upstream.kind === 'openai_oauth',
   );
 
+  // `summary` keeps cost and keepalive above the tabs; `tabs` makes them one.
+  const summary = usePreviewVariant('principal') === 'summary';
+  const first: PrincipalView = summary ? 'policy' : 'cost';
+  const view =
+    asked === undefined || (summary && asked === 'cost') ? first : asked;
   const setView = (next: PrincipalView) =>
-    void navigate({
-      search: (previous) => ({ ...previous, view: next }),
-      hash: '',
-      replace: true,
-      resetScroll: false,
-    });
+    onViewChange(next === first ? undefined : next);
 
-  // Links from a failed request point at one policy row.
-  const policyAnchor =
-    hash === PRINCIPAL_LIMITS_ANCHOR || hash === PRINCIPAL_ROUTER_ANCHOR;
+  // Links from a failed request point at one row, wherever its tab is now.
+  const anchored: PrincipalView | undefined =
+    hash === PRINCIPAL_LIMITS_ANCHOR
+      ? 'policy'
+      : hash === PRINCIPAL_ROUTER_ANCHOR
+        ? 'routing'
+        : undefined;
   useEffect(() => {
-    if (!policyAnchor || view === 'policy') return;
+    if (!anchored || view === anchored) return;
     void navigate({
-      search: (previous) => ({ ...previous, view: 'policy' as const }),
+      search: (previous) => ({ ...previous, view: anchored }),
       hash: true,
       replace: true,
       resetScroll: false,
     });
-  }, [policyAnchor, view, navigate]);
+  }, [anchored, view, navigate]);
+
+  // A link to a tab lands on the tab, below the summary.
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const tabsRef = useRef<HTMLDivElement>(null);
+  const { hold } = useHeldScroll(bodyRef);
+  useEffect(() => {
+    if (!summary || asked === 'cost' || !linked()) return;
+    if (anchored ? view !== anchored : asked === undefined) return;
+    if (tabsRef.current) hold(tabsRef.current);
+  }, [summary, asked, view, anchored, linked, hold]);
+
+  const editCaps = () =>
+    void navigate({
+      search: (previous) => ({ ...previous, view: 'policy' as const }),
+      hash: PRINCIPAL_LIMITS_ANCHOR,
+      resetScroll: false,
+    });
 
   const lastUsed = Math.max(
     0,
@@ -205,6 +237,24 @@ export function PrincipalDetail({
       description: principal.id,
       onSelect: () => void copy(principal.id, 'Principal ID'),
     },
+    ...(can('principal_keys:issue')
+      ? [
+          {
+            id: 'issue-key',
+            label: 'Issue key',
+            icon: <KeyRound aria-hidden="true" />,
+            onSelect: () =>
+              void navigate({
+                search: (previous) => ({
+                  ...previous,
+                  view: 'keys' as const,
+                  dialog: 'issue-key' as const,
+                }),
+                resetScroll: false,
+              }),
+          },
+        ]
+      : []),
     {
       id: 'logs',
       label: 'Open in Logs',
@@ -250,6 +300,45 @@ export function PrincipalDetail({
     (key) => !key.revoked_at_unix_secs,
   ).length;
 
+  const cost = (
+    <>
+      <CostSection
+        principal={principal}
+        onEditCaps={canEdit ? editCaps : undefined}
+      />
+      {supportsKeepalive ? <CacheKeepaliveCard principal={principal} /> : null}
+    </>
+  );
+  const tabs: DetailTabItem<PrincipalView>[] = [
+    {
+      id: 'policy',
+      label: 'Policy',
+      content: <PolicyTab principal={principal} />,
+    },
+    {
+      id: 'usage',
+      label: 'Traffic',
+      content: <UsageTab principalId={principal.id} rangeControl={!summary} />,
+    },
+    {
+      id: 'keys',
+      label: 'Keys and sign-in',
+      count: activeKeys || undefined,
+      content: <KeysTab principal={principal} issueKey={issueKey} />,
+    },
+    {
+      id: 'routing',
+      label: 'Routing',
+      content: (
+        <RoutingTab
+          principal={principal}
+          supportsSubscriptions={supportsSubscriptions}
+          supportsCompat={supportsCompat}
+        />
+      ),
+    },
+  ];
+
   return (
     <DetailPane
       aria-labelledby={titleId}
@@ -286,41 +375,24 @@ export function PrincipalDetail({
         />
       }
     >
-      <DetailTabs<PrincipalView>
-        ariaLabel={`${principal.name} details`}
-        value={view}
-        onChange={setView}
-        items={[
-          {
-            id: 'policy',
-            label: 'Policy',
-            content: (
-              <PolicyTab
-                principal={principal}
-                supportsKeepalive={supportsKeepalive}
-                supportsSubscriptions={supportsSubscriptions}
-                supportsCompat={supportsCompat}
-              />
-            ),
-          },
-          {
-            id: 'keys',
-            label: 'Keys and sign-in',
-            count: activeKeys || undefined,
-            content: <KeysTab principal={principal} issueKey={issueKey} />,
-          },
-          {
-            id: 'usage',
-            label: 'Usage',
-            content: (
-              <UsageTab
-                principal={principal}
-                supportsKeepalive={supportsKeepalive}
-              />
-            ),
-          },
-        ]}
-      />
+      <div ref={bodyRef} className="flex min-w-0 flex-col gap-10">
+        {summary ? cost : null}
+        <div ref={tabsRef} className="min-w-0 scroll-mt-3">
+          <DetailTabBar<PrincipalView>
+            ariaLabel={`${principal.name} details`}
+            value={view}
+            onChange={setView}
+            items={
+              summary
+                ? tabs
+                : [
+                    { id: 'cost', label: 'Cost and keepalive', content: cost },
+                    ...tabs,
+                  ]
+            }
+          />
+        </div>
+      </div>
       <TurnOffDialog
         open={canEdit && dialog === 'off'}
         principal={principal}

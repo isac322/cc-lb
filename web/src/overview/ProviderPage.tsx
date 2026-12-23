@@ -1,4 +1,5 @@
 import { useMemo } from 'react';
+import { PageSection, SectionStack } from '../components/kit/PageSection';
 import { QuotaPanel } from '../components/kit/QuotaPanel';
 import { RangeControl } from '../components/kit/RangeControl';
 import { PHONE_QUERY } from '../components/kit/useElementWidth';
@@ -6,7 +7,6 @@ import { useMediaQuery } from '../components/layout/useMediaQuery';
 import { FirstRunChecklist } from '../components/onboarding/FirstRunChecklist';
 import { DocumentFrame } from '../components/ui/PageFrame';
 import { PermissionState } from '../components/ui/PermissionState';
-import { Section } from '../components/ui/primitives';
 import { useUpstreamStates } from '../lib/hooks/useUpstreamStates';
 import { PROVIDER_LABELS, type ProviderFamily } from '../lib/providers';
 import { useSummary } from '../lib/queries';
@@ -50,50 +50,52 @@ export function ProviderPage({
     totals !== undefined && totals.request_count <= totals.error_count;
   return (
     <DocumentFrame title={title} data-testid="provider-overview">
-      <div className="flex min-w-0 flex-col gap-5">
-        <InventoryNotice />
-        <ProblemLine
-          states={needsAction.filter((state) => state.provider === provider)}
-          billing={scopeBilling(billing, provider, byId)}
-        />
-        <Section
-          title="Pool usage"
-          titleAddon={pool ? help : undefined}
-          action={
-            <RangeControl
-              ariaLabel="Time range"
-              presets={TIME_PRESET_OPTIONS}
-              value={range}
-              onChange={(next) => {
-                if (typeof next === 'string') setRange(next);
-              }}
-            />
-          }
-        >
-          {denied ? (
-            <PermissionState headingLevel={3} />
-          ) : pool ? (
-            <QuotaPanel
-              limits={limits}
-              credits={credits}
-              history={pool}
-              height={phone ? 200 : 300}
-              ariaLabel={`${PROVIDER_LABELS[provider]} pool history`}
-            />
-          ) : (
-            <p className="text-body text-text-muted">
-              No subscription quota. Its API keys are billed per token.
-            </p>
-          )}
-        </Section>
-      </div>
-      {neverSucceeded ? <FirstRunChecklist /> : null}
-      <TrafficSection range={range} provider={provider} />
-      <TopPrincipals range={range} provider={provider} />
-      {states.length > 0 ? (
-        <UpstreamLimits states={states} provider={provider} range={range} />
-      ) : null}
-      <LatestRequests scope={provider} />
+      <SectionStack>
+        <div className="flex min-w-0 flex-col gap-5">
+          <InventoryNotice />
+          <ProblemLine
+            states={needsAction.filter((state) => state.provider === provider)}
+            billing={scopeBilling(billing, provider, byId)}
+          />
+          <PageSection
+            title="Pool usage"
+            titleAddon={pool ? help : undefined}
+            action={
+              <RangeControl
+                ariaLabel="Time range"
+                presets={TIME_PRESET_OPTIONS}
+                value={range}
+                onChange={(next) => {
+                  if (typeof next === 'string') setRange(next);
+                }}
+              />
+            }
+          >
+            {denied ? (
+              <PermissionState headingLevel={3} />
+            ) : pool ? (
+              <QuotaPanel
+                limits={limits}
+                credits={credits}
+                history={pool}
+                height={phone ? 200 : 300}
+                ariaLabel={`${PROVIDER_LABELS[provider]} pool history`}
+              />
+            ) : (
+              <p className="text-body text-text-muted">
+                No subscription quota. Its API keys are billed per token.
+              </p>
+            )}
+          </PageSection>
+        </div>
+        {neverSucceeded ? <FirstRunChecklist /> : null}
+        <TrafficSection range={range} provider={provider} />
+        <TopPrincipals range={range} provider={provider} />
+        {states.length > 0 ? (
+          <UpstreamLimits states={states} provider={provider} range={range} />
+        ) : null}
+        <LatestRequests scope={provider} />
+      </SectionStack>
     </DocumentFrame>
   );
 }

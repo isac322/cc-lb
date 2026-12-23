@@ -308,8 +308,8 @@ function statusFor(
       stale: 'Stale',
       reconnecting: 'Reconnecting…',
       hidden: 'Paused',
-      error: 'Offline',
-      failed: 'Failed',
+      error: 'Disconnected',
+      failed: 'Disconnected',
     }[tailStatus],
     statusColor: (
       {

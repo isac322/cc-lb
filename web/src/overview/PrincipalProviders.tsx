@@ -1,5 +1,6 @@
 import { Link } from '@tanstack/react-router';
 import { useMemo } from 'react';
+import { PageSection } from '../components/kit/PageSection';
 import { OnboardingLink } from '../components/onboarding/OnboardingLink';
 import { HelpIcon } from '../components/ui/HelpIcon';
 import { PermissionState } from '../components/ui/PermissionState';
@@ -7,7 +8,6 @@ import {
   Button,
   Notice,
   SECTION_LINK_CLASS,
-  Section,
 } from '../components/ui/primitives';
 import { PROVIDER_LABELS, type ProviderFamily } from '../lib/providers';
 import type { TimePreset } from '../lib/timePresets';
@@ -31,7 +31,7 @@ export function PrincipalProviders({
     [providers, failed],
   );
   return (
-    <Section
+    <PageSection
       title="Principal usage"
       titleAddon={<HelpIcon label="About the cost" text={COST_HELP} />}
       subtitle="Cost at list price / cache hit"
@@ -81,6 +81,6 @@ export function PrincipalProviders({
           />
         </>
       )}
-    </Section>
+    </PageSection>
   );
 }

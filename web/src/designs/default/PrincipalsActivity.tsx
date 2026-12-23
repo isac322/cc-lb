@@ -1,7 +1,11 @@
 import { Link } from '@tanstack/react-router';
 import type { ReactNode } from 'react';
-import { RangeControl } from '../../components/kit/RangeControl';
 import { RANGE_LABEL, rangeStep } from '../../components/principals/page/model';
+import { UsageRangeControl } from '../../components/principals/page/UsageRangeControl';
+import {
+  type UsageTotals,
+  usageTotals,
+} from '../../components/principals/page/usageTotals';
 import { useUsageRange } from '../../components/principals/page/useUsageRange';
 import { DetailSection } from '../../components/ui/DetailPane';
 import { HelpIcon } from '../../components/ui/HelpIcon';
@@ -22,8 +26,7 @@ import {
   TableHeadCell,
   TableRow,
 } from '../../components/ui/Table';
-import { isPermissionDenied, type UsageBucket } from '../../lib/api';
-import { cacheHitRatio } from '../../lib/format';
+import { isPermissionDenied } from '../../lib/api';
 import { logsLink } from '../../lib/links';
 import { useNumbers } from '../../lib/numbers';
 import {
@@ -33,43 +36,9 @@ import {
 import {
   isIndeterminatePricing,
   pricingQualifier,
-  sumBucketPricing,
 } from '../../lib/pricingCompleteness';
 import { PROVIDER_LABELS } from '../../lib/providers';
 import { useUpstreams, useUsage } from '../../lib/queries';
-import { TIME_PRESET_OPTIONS, type TimePreset } from '../../lib/timePresets';
-
-function aggregate(buckets: readonly UsageBucket[]) {
-  let requests = 0;
-  let errors = 0;
-  let uncached = 0;
-  let cacheWrite = 0;
-  let cacheRead = 0;
-  let output = 0;
-  let cost = 0;
-  for (const bucket of buckets) {
-    requests += bucket.request_count ?? 0;
-    errors += bucket.error_count ?? 0;
-    uncached += bucket.input_tokens ?? 0;
-    cacheWrite += bucket.cache_creation_input_tokens ?? 0;
-    cacheRead += bucket.cache_read_input_tokens ?? 0;
-    output += bucket.output_tokens ?? 0;
-    cost += bucket.virtual_cost_micros ?? 0;
-  }
-  return {
-    requests,
-    errors,
-    input: uncached + cacheWrite + cacheRead,
-    output,
-    cacheHit: cacheHitRatio({
-      input_tokens: uncached,
-      cache_creation_input_tokens: cacheWrite,
-      cache_read_input_tokens: cacheRead,
-    }),
-    cost,
-    pricing: sumBucketPricing(buckets),
-  };
-}
 
 const LINK_CLASS =
   'rounded-xs underline-offset-4 decoration-text-faint hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2';
@@ -136,12 +105,18 @@ function CellLabel({ children }: { children: ReactNode }) {
 const HELP =
   'Tokens in include cached tokens. Cache hit is the share of tokens in that came from a prompt cache. Cost is what the same use would cost at API list prices, not what you pay for a subscription.';
 
-export function PrincipalsActivity({ principalId }: { principalId: string }) {
+export function PrincipalsActivity({
+  principalId,
+  rangeControl = true,
+}: {
+  principalId: string;
+  rangeControl?: boolean;
+}) {
   const installation = usePreviewInstallation();
   const inventory = useUpstreams();
   const numbers = useNumbers();
   const { scope } = useProviderScope();
-  const { range, setRange } = useUsageRange();
+  const { range } = useUsageRange();
   const providers =
     scope === 'all'
       ? installation.providers
@@ -167,29 +142,27 @@ export function PrincipalsActivity({ principalId }: { principalId: string }) {
   );
   const series = query.data?.series ?? [];
   const byProvider = new Map(
-    series.map((entry) => [entry.key, aggregate(entry.buckets)]),
+    series.map((entry) => [entry.key, usageTotals(entry.buckets)]),
   );
   const rows = providers.flatMap((provider) => {
     const totals = byProvider.get(provider);
     return totals ? [{ provider, totals }] : [];
   });
   const idle = providers.filter((provider) => !byProvider.has(provider));
-  const routed = aggregate(series.flatMap((entry) => entry.buckets));
+  const routed = usageTotals(series.flatMap((entry) => entry.buckets));
   const total = everything.data
-    ? aggregate(everything.data.series.flatMap((entry) => entry.buckets))
+    ? usageTotals(everything.data.series.flatMap((entry) => entry.buckets))
     : routed;
   const unrouted = {
     requests: total.requests - routed.requests,
     errors: total.errors - routed.errors,
   };
 
-  const errorRate = (totals: { errors: number; requests: number }) =>
-    totals.requests > 0 ? totals.errors / totals.requests : 0;
-  const costText = (totals: ReturnType<typeof aggregate>) =>
+  const costText = (totals: UsageTotals) =>
     isIndeterminatePricing(totals.pricing.pricing_completeness)
       ? '-'
       : numbers.cost(totals.cost);
-  const exactCost = (totals: ReturnType<typeof aggregate>) =>
+  const exactCost = (totals: UsageTotals) =>
     isIndeterminatePricing(totals.pricing.pricing_completeness)
       ? undefined
       : `$${(totals.cost / 1e6).toFixed(6)}`;
@@ -281,10 +254,10 @@ export function PrincipalsActivity({ principalId }: { principalId: string }) {
             label="Errors"
             value={numbers.compact(total.errors)}
             exact={numbers.exact(total.errors)}
-            tone={errorRate(total) >= 0.05 ? 'warn' : undefined}
+            tone={total.errorRate >= 0.05 ? 'warn' : undefined}
             caption={
               total.errors > 0
-                ? `${numbers.share(errorRate(total))} of requests`
+                ? `${numbers.share(total.errorRate)} of requests`
                 : 'none'
             }
             to={link({ status: 'errors' })}
@@ -367,12 +340,12 @@ export function PrincipalsActivity({ principalId }: { principalId: string }) {
                       {numbers.exact(totals.errors)}{' '}
                       <span
                         className={
-                          errorRate(totals) >= 0.05
+                          totals.errorRate >= 0.05
                             ? 'text-warn-text'
                             : 'text-text-faint'
                         }
                       >
-                        ({numbers.share(errorRate(totals))})
+                        ({numbers.share(totals.errorRate)})
                       </span>
                     </Link>
                   ) : (
@@ -442,19 +415,10 @@ export function PrincipalsActivity({ principalId }: { principalId: string }) {
 
   return (
     <DetailSection
-      title="Requests and cost"
+      title="Requests and tokens"
       titleAddon={<HelpIcon label="How usage is counted" text={HELP} />}
       description={<span className="@max-lg:hidden">{RANGE_LABEL[range]}</span>}
-      action={
-        <RangeControl<TimePreset>
-          ariaLabel="Usage time range"
-          value={range}
-          presets={TIME_PRESET_OPTIONS}
-          onChange={(next) => {
-            if (typeof next === 'string') setRange(next);
-          }}
-        />
-      }
+      action={rangeControl ? <UsageRangeControl /> : undefined}
     >
       {body()}
     </DetailSection>

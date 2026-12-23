@@ -735,7 +735,7 @@ export function RuleFields({
             ? undefined
             : draft.conditions.some(conditionIsBlank)
               ? 'Left empty, it is named after its first condition.'
-              : `Left empty, it is called “${suggestedRuleName(draft)}”.`
+              : `Left empty, it is called “${suggestedRuleName(draft, issuerName)}”.`
         }
         error={shown.show('name', errors.name)}
       >

@@ -10,7 +10,9 @@ export type FederationTab = NonNullable<FederationSearch['tab']>;
 export const Route = createFileRoute('/federation')({
   validateSearch: (search: Record<string, unknown>): FederationSearch => ({
     tab:
-      search.tab === 'setup' || search.tab === 'config'
+      search.tab === 'setup' ||
+      search.tab === 'manual' ||
+      search.tab === 'config'
         ? search.tab
         : undefined,
     selectedId:

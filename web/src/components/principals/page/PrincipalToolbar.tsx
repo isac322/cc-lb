@@ -17,6 +17,12 @@ const POLICY_LABEL: Record<Exclude<PolicyFilter, 'all'>, string> = {
   compat: 'OpenAI overrides',
 };
 
+const SORT_LABEL: Record<PrincipalSort, string> = {
+  name: 'Name',
+  cost: 'Highest cost',
+  active: 'Most requests',
+};
+
 export interface PrincipalListFilters {
   q: string;
   status: StatusFilter;
@@ -62,10 +68,11 @@ export function PrincipalToolbar({
         action={action}
         sort={{
           value: sort,
-          label: sort === 'active' ? 'Most active' : 'Name',
+          label: SORT_LABEL[sort],
           options: [
-            { id: 'name', label: 'Name' },
-            { id: 'active', label: 'Most active' },
+            { id: 'name', label: SORT_LABEL.name },
+            { id: 'cost', label: SORT_LABEL.cost },
+            { id: 'active', label: SORT_LABEL.active },
           ],
           onChange: (next) => onChange({ sort: next }),
         }}
@@ -111,7 +118,7 @@ export function PrincipalToolbar({
           {plural(total, 'principal')}
           {offCount > 0 ? `, ${offCount} off` : null}
         </span>
-        <span>Requests, {RANGE_LABEL[range]}</span>
+        <span>Cost and requests, {RANGE_LABEL[range]}</span>
       </div>
     </div>
   );

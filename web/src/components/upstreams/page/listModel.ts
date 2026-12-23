@@ -1,6 +1,4 @@
-import { providerPlanLabel } from '../../../lib/providerPlan';
 import {
-  isOAuthUpstreamKind,
   PROVIDER_FAMILIES,
   PROVIDER_LABELS,
   type ProviderFamily,
@@ -17,7 +15,7 @@ import {
   needsAction,
   type UpstreamState,
 } from '../../../lib/upstreamState';
-import { shortUpstreamAuthLabel } from '../UpstreamPlanCaption';
+import { upstreamTypeWords } from '../../../lib/upstreamType';
 import type { UpstreamFacets, UpstreamSort } from './search';
 
 /** The limit with the most of it used, whatever its pace. */
@@ -84,20 +82,6 @@ export function matchesFacets(
   return provider === 'all' || state.provider === provider;
 }
 
-/** The subscription plan, or how the upstream signs in. */
-export function planOrKind(
-  { upstream, provider }: UpstreamState,
-  mayReadAccount: boolean,
-): string {
-  if (!isOAuthUpstreamKind(upstream.kind)) {
-    return shortUpstreamAuthLabel(upstream);
-  }
-  const plan = mayReadAccount
-    ? providerPlanLabel(provider, upstream.subscription_plan)
-    : null;
-  return plan ?? 'Subscription';
-}
-
 export function upstreamSearchText(
   state: UpstreamState,
   mayReadAccount: boolean,
@@ -112,7 +96,7 @@ export function upstreamSearchText(
     upstream.openai_org_id,
     upstream.wif_principal?.organization?.name,
     upstream.wif_principal?.service_account?.name,
-    planOrKind(state, mayReadAccount),
+    upstreamTypeWords(upstream, mayReadAccount),
     ...(upstream.links ?? []).map((link) => link.peer_name),
   ];
 }

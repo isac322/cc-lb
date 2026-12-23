@@ -153,7 +153,7 @@ export function TitleBar({
 }
 
 const BAR_ITEM = cx(
-  'gate relative inline-flex h-8 items-center gap-1.5 whitespace-nowrap rounded-sm px-2.5 text-body font-medium transition-colors hover:text-text xl:px-3',
+  'gate gate-across relative inline-flex h-8 items-center gap-1.5 whitespace-nowrap rounded-sm px-2.5 text-body font-medium transition-colors hover:text-text xl:px-3',
   FOCUS,
 );
 
@@ -302,7 +302,7 @@ function BarMenu({
   );
 }
 
-/** Single-bar navigation: daily links, two menus and the tools in one row. */
+/** Single-bar navigation: Connect, the main links, the Admin menu, the tools. */
 export function NavBar({
   onCommandPalette,
   ref,
@@ -329,7 +329,14 @@ export function NavBar({
             {groups.map((group) =>
               group.label === null ? (
                 group.items.map((item) => (
-                  <li key={item.path} className="flex items-center">
+                  <li
+                    key={item.path}
+                    className={cx(
+                      'flex items-center',
+                      group.id === 'connect' &&
+                        "after:mx-1.5 after:h-4 after:w-px after:bg-border-strong after:content-['']",
+                    )}
+                  >
                     <BarLink
                       item={item}
                       isCurrent={

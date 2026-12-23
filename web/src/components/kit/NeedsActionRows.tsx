@@ -1,6 +1,7 @@
 import { Link } from '@tanstack/react-router';
 import type { UpstreamState } from '../../lib/upstreamState';
 import { buttonClassName, cx } from '../ui/primitives';
+import { UpstreamType } from '../ui/UpstreamType';
 import { FaultIcon } from './FaultIcon';
 
 /**
@@ -29,13 +30,16 @@ export function NeedsActionRows({
             )}
           >
             <FaultIcon faults={faults} />
-            <Link
-              to="/upstreams"
-              search={{ selectedId: upstream.id }}
-              className="touch-target min-w-0 justify-self-start rounded-sm text-body font-medium text-text no-underline wrap-break-word hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
-            >
-              {upstream.name}
-            </Link>
+            <div className="min-w-0">
+              <Link
+                to="/upstreams"
+                search={{ selectedId: upstream.id }}
+                className="touch-target min-w-0 justify-self-start rounded-sm text-body font-medium text-text no-underline wrap-break-word hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+              >
+                {upstream.name}
+              </Link>
+              <UpstreamType upstream={upstream} />
+            </div>
             <p className="col-start-2 row-start-2 text-body text-text-muted @min-[16rem]:col-end-4 @2xl:col-start-3 @2xl:row-start-1">
               {faults
                 .map(

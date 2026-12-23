@@ -7,14 +7,8 @@ import {
   DialogContent,
   DialogTitle,
 } from '@ui-sdk/react/dialog';
-import {
-  ChevronRight,
-  HelpCircle,
-  LayoutDashboard,
-  MoreHorizontal,
-  X,
-} from 'lucide-react';
-import { type Ref, useState } from 'react';
+import { ChevronRight, HelpCircle, MoreHorizontal, X } from 'lucide-react';
+import { type Ref, useId, useState } from 'react';
 import { useDesignNavigation, usePageAccess } from '../../designs/registry';
 import { PreviewControls } from '../../lib/previewControls';
 import { PROVIDER_LABELS } from '../../lib/providers';
@@ -28,7 +22,7 @@ import { PAGE_TITLE_SELECTOR } from './pageTitle';
 import { SettingsBadge } from './SettingsBadge';
 
 const TAB =
-  'gate relative flex min-h-[48px] min-w-0 flex-col items-center justify-center gap-[4px] rounded-sm py-[4px] font-medium transition-colors hover:text-text ' +
+  'gate gate-across relative flex min-h-[48px] min-w-0 flex-col items-center justify-center gap-[4px] rounded-sm py-[4px] font-medium transition-colors hover:text-text ' +
   'focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2';
 
 const SHEET_ROW =
@@ -36,21 +30,19 @@ const SHEET_ROW =
   'focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2';
 
 /**
- * Navigation below `lg`: the four daily pages, then More for everything else.
+ * Navigation below `lg`: the four busiest pages, then More with all of them,
+ * grouped like the rail.
  * It comes before the page in the document, like the rail, so it is one step
  * from the top on every width.
  */
 export function PhoneBar({ ref }: { ref: Ref<HTMLElement> }) {
-  const { groups, current, providers, provider } = useDesignNavigation();
+  const { groups, items, current, providers, provider } = useDesignNavigation();
   const accessOf = usePageAccess();
   const { version } = useConnection();
+  const headingId = useId();
   const [open, setOpen] = useState(false);
   const [leaving, setLeaving] = useState(false);
-  const daily = groups.filter((group) => group.label === null);
-  const rest = groups.filter((group) => group.label !== null);
-  const inMore =
-    current !== undefined &&
-    rest.some((group) => group.items.includes(current));
+  const inMore = current !== undefined && !current.phoneTab;
   const leave = () => {
     setLeaving(true);
     setOpen(false);
@@ -58,8 +50,9 @@ export function PhoneBar({ ref }: { ref: Ref<HTMLElement> }) {
   return (
     <>
       <nav ref={ref} aria-label="Main" className="shell-tabs bg-ground">
-        {daily.flatMap((group) =>
-          group.items.map((item) => {
+        {items
+          .filter((item) => item.phoneTab)
+          .map((item) => {
             const { path, label, Icon, search } = item;
             const isCurrent = item === current;
             return (
@@ -81,8 +74,7 @@ export function PhoneBar({ ref }: { ref: Ref<HTMLElement> }) {
                 <NavMark item={item} access={accessOf(item)} corner />
               </Link>
             );
-          }),
-        )}
+          })}
         <SdkButton
           type="button"
           aria-haspopup="dialog"
@@ -121,72 +113,82 @@ export function PhoneBar({ ref }: { ref: Ref<HTMLElement> }) {
             </DialogClose>
           </div>
           <div className="min-h-0 overflow-y-auto overscroll-contain px-2 pb-[calc(0.75rem+env(safe-area-inset-bottom,0px))]">
-            <nav
-              aria-label="More pages"
-              className="grid gap-x-3 sm:grid-cols-2"
-            >
-              {providers.length > 0 ? (
-                <ul className="sm:col-span-2">
-                  <li>
-                    <Link
-                      to="/"
-                      aria-current={
-                        current?.path === '/' && !provider ? 'page' : undefined
-                      }
-                      onClick={leave}
-                      className={SHEET_ROW}
+            <nav aria-label="All pages">
+              {groups.map((group, index) => (
+                <div
+                  key={group.id}
+                  className={cx(
+                    index > 0 && 'mt-1.5 border-t border-subtle pt-1.5',
+                  )}
+                >
+                  {group.label !== null ? (
+                    <p
+                      id={`${headingId}-${group.id}`}
+                      className="px-3 pb-1 pt-2 text-caption text-text-faint"
                     >
-                      <LayoutDashboard
-                        className="size-5 shrink-0 text-text-muted"
-                        strokeWidth={1.75}
-                        aria-hidden="true"
-                      />
-                      Overview
-                    </Link>
-                    <ul
-                      aria-label="Providers"
-                      className="ml-8 grid grid-cols-2 gap-x-3 sm:grid-cols-4"
-                    >
-                      {providers.map((id) => (
-                        <li key={id}>
+                      {group.label}
+                    </p>
+                  ) : null}
+                  <ul
+                    aria-labelledby={
+                      group.label === null
+                        ? undefined
+                        : `${headingId}-${group.id}`
+                    }
+                    className="grid gap-x-3 sm:grid-cols-2"
+                  >
+                    {group.items.map((item) => {
+                      const nested = item.path === '/' ? providers : [];
+                      return (
+                        <li
+                          key={item.path}
+                          className={cx(nested.length > 0 && 'sm:col-span-2')}
+                        >
                           <Link
-                            to="/providers/$provider"
-                            params={{ provider: id }}
-                            aria-current={id === provider ? 'page' : undefined}
+                            to={item.path}
+                            search={item.search}
+                            aria-current={
+                              item === current && !provider ? 'page' : undefined
+                            }
                             onClick={leave}
                             className={SHEET_ROW}
                           >
-                            <ProviderLogo provider={id} size={16} />
-                            {PROVIDER_LABELS[id]}
+                            <item.Icon
+                              className="size-5 shrink-0 text-text-muted"
+                              strokeWidth={1.75}
+                              aria-hidden="true"
+                            />
+                            {item.label}
+                            <NavMark item={item} access={accessOf(item)} />
                           </Link>
+                          {nested.length > 0 ? (
+                            <ul
+                              aria-label="Providers"
+                              className="ml-8 grid grid-cols-2 gap-x-3 sm:grid-cols-4"
+                            >
+                              {nested.map((id) => (
+                                <li key={id}>
+                                  <Link
+                                    to="/providers/$provider"
+                                    params={{ provider: id }}
+                                    aria-current={
+                                      id === provider ? 'page' : undefined
+                                    }
+                                    onClick={leave}
+                                    className={SHEET_ROW}
+                                  >
+                                    <ProviderLogo provider={id} size={16} />
+                                    {PROVIDER_LABELS[id]}
+                                  </Link>
+                                </li>
+                              ))}
+                            </ul>
+                          ) : null}
                         </li>
-                      ))}
-                    </ul>
-                  </li>
-                </ul>
-              ) : null}
-              {rest.map((group) => (
-                <ul key={group.id} aria-label={group.label ?? undefined}>
-                  {group.items.map((item) => (
-                    <li key={item.path}>
-                      <Link
-                        to={item.path}
-                        search={item.search}
-                        aria-current={item === current ? 'page' : undefined}
-                        onClick={leave}
-                        className={SHEET_ROW}
-                      >
-                        <item.Icon
-                          className="size-5 shrink-0 text-text-muted"
-                          strokeWidth={1.75}
-                          aria-hidden="true"
-                        />
-                        {item.label}
-                        <NavMark item={item} access={accessOf(item)} />
-                      </Link>
-                    </li>
-                  ))}
-                </ul>
+                      );
+                    })}
+                  </ul>
+                </div>
               ))}
             </nav>
             <div className="mt-2 border-t border-subtle pt-2">

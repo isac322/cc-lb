@@ -64,7 +64,7 @@ export interface ConnectPlanStep {
   note?: string;
   /**
    * Credentials or sign-in settings of the reader that this step takes away.
-   * Shown above Copy, so `note` does not repeat it.
+   * One short line above Copy; `note` says where and why.
    */
   replaces?: string;
 }
@@ -515,8 +515,11 @@ function buildClientSetup(
             plan: {
               text: 'Point Claude Code at this proxy in',
               replaces: isProxyHeader
-                ? 'Replaces any ANTHROPIC_API_KEY in ~/.claude/settings.json with a placeholder.'
-                : 'Removes ANTHROPIC_API_KEY and ANTHROPIC_AUTH_TOKEN from ~/.claude/settings.json and from shell startup files, because either would override this sign-in.',
+                ? 'Replaces ANTHROPIC_API_KEY with a placeholder.'
+                : 'Removes ANTHROPIC_API_KEY and ANTHROPIC_AUTH_TOKEN.',
+              note: isProxyHeader
+                ? undefined
+                : 'Both old keys go from here and from shell files, because either would override this sign-in.',
               code: '~/.claude/settings.json',
             },
             title: '~/.claude/settings.json',
@@ -562,8 +565,11 @@ function buildClientSetup(
             plan: {
               text: 'Point Codex CLI at this proxy in',
               replaces: isProxyHeader
-                ? 'Sets CC_LB_PROXY_KEY to a placeholder in the shell that starts Codex, replacing any value there.'
-                : 'Removes CC_LB_PROXY_KEY from shell startup files and replaces an earlier cc-lb entry in ~/.codex/config.toml, because Codex refuses to start with the old and new sign-in combined.',
+                ? 'Replaces CC_LB_PROXY_KEY with a placeholder.'
+                : 'Replaces an earlier cc-lb setup of Codex, including CC_LB_PROXY_KEY.',
+              note: isProxyHeader
+                ? 'The placeholder is set in the shell that starts Codex.'
+                : 'CC_LB_PROXY_KEY is removed from shell files, because Codex refuses to start with the old and new sign-in combined.',
               code: '~/.codex/config.toml',
             },
             title: '~/.codex/config.toml',
@@ -635,8 +641,7 @@ function buildClientSetup(
             id: 'gemini-settings',
             plan: {
               text: 'Switch Gemini CLI to API key sign-in in',
-              replaces:
-                'Replaces the sign-in method chosen in ~/.gemini/settings.json.',
+              replaces: 'Replaces the current Gemini CLI sign-in method.',
               code: '~/.gemini/settings.json',
             },
             title: '~/.gemini/settings.json',
@@ -702,7 +707,7 @@ function buildClientSetup(
               text: 'Point Anthropic, OpenAI, Gemini and xAI at this proxy in',
               code: '~/.omp/agent/models.yml',
               replaces:
-                'Replaces any Anthropic, OpenAI, Gemini and xAI keys in ~/.omp/agent/models.yml.',
+                'Replaces Anthropic, OpenAI, Gemini and xAI keys in oh-my-pi.',
             },
             title: '~/.omp/agent/models.yml',
             subtitle: isProxyHeader
@@ -801,9 +806,11 @@ function buildClientSetup(
               text: 'Point Anthropic, OpenAI, Gemini and xAI at this proxy in',
               code: '~/.config/opencode/opencode.json',
               replaces: usePlugin
-                ? 'Removes any Anthropic, OpenAI, Gemini and xAI keys from ~/.config/opencode/opencode.json.'
-                : 'Replaces any Anthropic, OpenAI, Gemini and xAI keys in ~/.config/opencode/opencode.json, and deletes an earlier cc-lb-auth plugin.',
-              note: 'Needs OpenCode 2.x.',
+                ? 'Removes Anthropic, OpenAI, Gemini and xAI keys from OpenCode.'
+                : 'Replaces Anthropic, OpenAI, Gemini and xAI keys in OpenCode.',
+              note: usePlugin
+                ? 'Needs OpenCode 2.x.'
+                : 'Needs OpenCode 2.x. A cc-lb-auth plugin from an earlier setup is deleted.',
             },
             title: '~/.config/opencode/opencode.json',
             subtitle: usePlugin
@@ -908,7 +915,7 @@ function buildClientSetup(
                 text: 'Set the proxy addresses and a placeholder key in',
                 code: '.env',
                 replaces:
-                  'Replaces any ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY and XAI_API_KEY in the .env file with a placeholder.',
+                  'Replaces the provider API keys in .env with a placeholder.',
               },
             },
           ],

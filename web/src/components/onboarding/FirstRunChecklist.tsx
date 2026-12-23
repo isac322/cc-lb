@@ -11,7 +11,8 @@ import {
   useRecentEventsPage,
   useUpstreams,
 } from '../../lib/queries';
-import { buttonClassName, cx, Section } from '../ui/primitives';
+import { PageSection } from '../kit/PageSection';
+import { buttonClassName, cx } from '../ui/primitives';
 
 /** A new installation has a handful; asking for more would not change it. */
 const KEYS_ASKED = 10;
@@ -142,7 +143,10 @@ export function FirstRunChecklist() {
   const done = steps.filter((step) => step.done).length;
 
   return (
-    <Section title="Set up cc-lb" subtitle={`${done} of ${steps.length} done`}>
+    <PageSection
+      title="Set up cc-lb"
+      subtitle={`${done} of ${steps.length} done`}
+    >
       <ol className="max-w-3xl" data-testid="first-run">
         {steps.map((step, index) => {
           const active = index === current;
@@ -201,6 +205,6 @@ export function FirstRunChecklist() {
           );
         })}
       </ol>
-    </Section>
+    </PageSection>
   );
 }

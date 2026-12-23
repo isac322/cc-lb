@@ -1,6 +1,6 @@
 // The one list pane behind Upstreams, Principals and Federation: search with the
 // action beside it, filter and sort in one quiet row, then two-line rows in
-// optional groups. The open row sits between quiet gate brackets. The list is
+// optional groups. The open row is filled, with an accent mark. The list is
 // one Tab stop: arrows move between rows, Enter opens one and hands focus to
 // the detail's title, and going back returns focus to the row.
 import { Button as SdkButton } from '@ui-sdk/react/button';
@@ -623,7 +623,12 @@ export function EntityList<T, F extends string, S extends string>({
                 <span className="flex min-w-0 flex-wrap items-center gap-x-1.5">
                   {row.caption}
                 </span>
-                <span className="shrink-0 tabular-nums">
+                <span
+                  className={cx(
+                    'shrink-0 tabular-nums',
+                    !row.captionTrailingBelow && 'ml-auto',
+                  )}
+                >
                   {row.captionTrailing}
                 </span>
               </span>

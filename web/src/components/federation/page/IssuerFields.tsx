@@ -44,6 +44,7 @@ export function IssuerFields({
   jwksHint,
   namePlaceholder = 'Google Workspace',
   aside,
+  required = true,
 }: {
   draft: IssuerDraft;
   onChange: (patch: Partial<IssuerDraft>) => void;
@@ -56,6 +57,8 @@ export function IssuerFields({
   namePlaceholder?: string;
   /** Under the issuer URL, such as a note about an existing provider. */
   aside?: ReactNode;
+  /** False when an agent finds what is left empty. */
+  required?: boolean;
 }) {
   const hiddenError = TECHNICAL.some((key) => shown.show(key, errors[key]));
   const [opened, setOpened] = useState(
@@ -74,7 +77,7 @@ export function IssuerFields({
   const audienceCount = splitList(draft.audiences).length;
   return (
     <div className="flex flex-col gap-5">
-      <Field label="Name" required error={error('name')}>
+      <Field label="Name" required={required} error={error('name')}>
         <Input
           {...bind('name')}
           className={INPUT_CLASS}
@@ -83,7 +86,7 @@ export function IssuerFields({
       </Field>
       <Field
         label="Issuer URL"
-        required
+        required={required}
         hint="Copy it exactly as the provider writes it, including any slash at the end."
         error={error('issuerUrl')}
       >
@@ -96,7 +99,7 @@ export function IssuerFields({
       {aside}
       <Field
         label="Accepted audiences"
-        required
+        required={required}
         hint={
           audienceCount > 1
             ? `${audienceCount} audiences. A token needs one of them.`

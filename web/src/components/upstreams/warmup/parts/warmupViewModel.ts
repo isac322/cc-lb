@@ -15,7 +15,7 @@ export const OUTCOME_SEVERITY: Record<WarmupAttemptStatus, Severity> = {
 
 /** Text color for an explicit warm-up outcome; dots use `status-dot <severity>`. */
 export const SEVERITY_TEXT_CLASS: Record<Severity, string> = {
-  ok: 'text-text',
+  ok: 'text-traffic-success-text',
   warn: 'text-warn-text',
   danger: 'text-danger-text',
   neutral: 'text-text-muted',

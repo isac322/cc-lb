@@ -12,9 +12,9 @@ import { cx } from './primitives';
 /** A cross-route trailing link in a page-level `Tabs` bar, as tall as a tab. */
 export const TAB_TRAILING_LINK_CLASS =
   'inline-flex h-11 lg:h-8 items-center gap-1 whitespace-nowrap rounded-sm text-body font-medium text-accent-text hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2';
-/** One tab, or one entry of a section index: a place between quiet brackets. */
+/** One tab, or one entry of a section index: a place in a row of places. */
 export const TAB_CLASS =
-  'gate-quiet group/tab inline-flex min-h-11 max-w-full shrink-0 items-center gap-2 rounded-xs px-3.5 py-1 text-left text-body font-medium text-text-muted transition-colors hover:bg-hover-bg hover:text-text focus-visible:z-10 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 disabled:control-disabled lg:min-h-8';
+  'gate-quiet gate-across group/tab inline-flex min-h-11 max-w-full shrink-0 items-center gap-2 rounded-xs px-3.5 py-1 text-left text-body font-medium text-text-muted transition-colors hover:bg-hover-bg hover:text-text focus-visible:z-10 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 disabled:control-disabled lg:min-h-8';
 
 export interface TabItem<T extends string> {
   value: T;
@@ -140,7 +140,7 @@ const {
 });
 
 /**
- * Tabs are places: the active one sits between quiet gate brackets. They wrap
+ * Tabs are places: the active one is filled over an accent line. They wrap
  * onto further lines when space runs out, never fading off the edge.
  *
  * - `mode="tabs"` (default): an ARIA tablist with roving focus (arrows,

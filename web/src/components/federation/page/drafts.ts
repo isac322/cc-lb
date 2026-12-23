@@ -267,6 +267,13 @@ export function listEntries({ values, value }: Condition): string[] {
   return typed && !values.includes(typed) ? [...values, typed] : values;
 }
 
+/** False for a claim that is named but has no value yet. */
+function hasConditionValue(condition: Condition): boolean {
+  return isListField(condition.field)
+    ? listEntries(condition).length > 0
+    : Boolean(condition.value.trim());
+}
+
 export function conditionIsBlank(condition: Condition): boolean {
   return isListField(condition.field)
     ? listEntries(condition).length === 0
@@ -411,7 +418,18 @@ export function templateOf(draft: RuleDraft): FederationJitTemplate {
 }
 
 /** Used when a new rule is left without a name. */
-export function suggestedRuleName(draft: RuleDraft): string {
+export function suggestedRuleName(
+  draft: RuleDraft,
+  issuerName: string,
+): string {
+  if (draft.conditions.length === 0) return 'Everyone';
+  // Nobody is named yet, or a tenant ID stands for the whole provider.
+  if (
+    !draft.conditions.some(hasConditionValue) ||
+    draft.conditions.every(({ claim }) => claim === 'tid')
+  ) {
+    return `${issuerName.trim() || 'Provider'} sign-in`;
+  }
   const claims = claimsOf(draft);
   return (
     claims.groups_any?.[0] ||
@@ -483,7 +501,7 @@ export function ruleErrors(
   const errors: RuleErrors = { conditions: {} };
   if (nameRequired && !draft.name.trim()) errors.name = 'Enter a name';
   for (const row of draft.conditions) {
-    if (allowBlank && conditionIsBlank(row)) continue;
+    if (allowBlank && !hasConditionValue(row)) continue;
     const error = conditionError(row, draft.conditions, audiences);
     if (error) errors.conditions[row.id] = error;
   }
@@ -517,12 +535,12 @@ export function hasRuleErrors(errors: RuleErrors): boolean {
 
 export function createRuleBody(
   draft: RuleDraft,
-  issuerId: string,
+  issuer: { id: string; name: string },
 ): CreateFederationRuleInput {
   const jit = draft.mode === 'jit_human';
   return {
-    issuer_id: issuerId,
-    name: draft.name.trim() || suggestedRuleName(draft),
+    issuer_id: issuer.id,
+    name: draft.name.trim() || suggestedRuleName(draft, issuer.name),
     match_claims: claimsOf(draft),
     mapping_mode: draft.mode,
     target_principal_id: jit ? null : draft.targetPrincipalId,

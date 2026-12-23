@@ -4,22 +4,37 @@ import {
   isServing,
   type UpstreamState,
 } from '../../../lib/upstreamState';
+import { UpstreamType } from '../../ui/UpstreamType';
 
 /** Names in a sentence. Each one stays whole unless it is wider than the line. */
-export function NameList({
-  items,
-}: {
-  items: readonly { key: string; name: string; condition?: ReactNode }[];
-}) {
-  return items.map((item, index) => (
-    <span key={item.key}>
+export function NameList({ names }: { names: readonly string[] }) {
+  return names.map((name, index) => (
+    <span key={name}>
       <span className="inline-block max-w-full align-top wrap-anywhere">
-        {item.name}
-        {item.condition ? <> {item.condition}</> : null}
-        {index < items.length - 1 ? ',' : null}
+        {name}
+        {index < names.length - 1 ? ',' : null}
       </span>{' '}
     </span>
   ));
+}
+
+/** Upstreams side by side, each with what it is under its name. */
+export function UpstreamNames({
+  items,
+}: {
+  items: readonly { id: string; name: string; condition: ReactNode }[];
+}) {
+  return (
+    <ul className="flex flex-wrap gap-x-8 gap-y-2">
+      {items.map((item) => (
+        <li key={item.id} className="min-w-0 max-w-full">
+          <span className="wrap-anywhere">{item.name}</span>
+          {item.condition ? <> {item.condition}</> : null}
+          <UpstreamType upstream={item.id} />
+        </li>
+      ))}
+    </ul>
+  );
 }
 
 /** What keeps an upstream from taking requests, or null when all is well. */

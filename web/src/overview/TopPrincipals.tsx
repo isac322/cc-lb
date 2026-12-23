@@ -2,6 +2,7 @@ import { Link } from '@tanstack/react-router';
 import { Input } from '@ui-sdk/react/input';
 import { ArrowDown, ArrowUp } from 'lucide-react';
 import { useMemo, useState } from 'react';
+import { PageSection } from '../components/kit/PageSection';
 import { OnboardingLink } from '../components/onboarding/OnboardingLink';
 import { BreakdownPopover } from '../components/ui/BreakdownPopover';
 import { CostFigure } from '../components/ui/CostFigure';
@@ -13,7 +14,6 @@ import {
   INPUT_SM_CLASS,
   Notice,
   SECTION_LINK_CLASS,
-  Section,
   Skeleton,
 } from '../components/ui/primitives';
 import {
@@ -191,7 +191,7 @@ export function TopPrincipals({
   const idle = Math.max(0, known - all.length);
 
   return (
-    <Section
+    <PageSection
       title="Top principals"
       action={
         <Link
@@ -409,6 +409,6 @@ export function TopPrincipals({
           ) : null}
         </div>
       )}
-    </Section>
+    </PageSection>
   );
 }

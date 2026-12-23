@@ -37,14 +37,14 @@ export const PRESET_GUIDES: readonly PresetGuide[] = [
     name: 'Okta',
     audience: 'People in your Okta organization',
     prepare:
-      'In Okta, create a native OpenID Connect app with Authorization Code and PKCE, and http://127.0.0.1 as the redirect address. Allow Device Authorization too if people sign in on machines without a browser. The client ID is the audience.',
+      'In Okta, create a native OpenID Connect app with Authorization Code and PKCE, and http://127.0.0.1:8400/callback as the redirect address. Okta compares the port, so clients need redirect_port = 8400. Allow Device Authorization too if people sign in on machines without a browser. The client ID is the audience.',
   },
   {
     id: 'entra_id',
     name: 'Microsoft Entra ID',
     audience: 'People with a Microsoft work account',
     prepare:
-      'In Entra, register an app, allow public client flows with http://localhost as the redirect address, and use v2.0 ID tokens. The application ID is the audience.',
+      'In Entra, register a single-tenant app and add http://127.0.0.1:8400/callback to its manifest as a mobile and desktop redirect address. The application ID is the audience. Entra does not say whether an email was verified, so match the tenant ID (claim tid) or groups.',
   },
   {
     id: 'cloudflare_access',
@@ -88,6 +88,8 @@ function firstCondition(preset: AdminIdpPreset): Condition {
   switch (preset) {
     case 'cloudflare_access':
       return newCondition('sub_exact');
+    case 'entra_id':
+      return newCondition('exact_claim', { claim: 'tid' });
     case 'github_actions':
       return newCondition('exact_claim', { claim: 'repository' });
     default:

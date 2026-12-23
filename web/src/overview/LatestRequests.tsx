@@ -1,5 +1,6 @@
-import { useMemo } from 'react';
-import { SECTION_LINK_CLASS, Section } from '../components/ui/primitives';
+import { useMemo, useState } from 'react';
+import { PageSection } from '../components/kit/PageSection';
+import { SECTION_LINK_CLASS } from '../components/ui/primitives';
 import {
   FeedLiveStatus,
   RequestEventsFeed,
@@ -36,6 +37,7 @@ export function overviewEventKinds(
 /** The newest requests of a provider, whatever the time range says. */
 export function LatestRequests({ scope }: { scope: ProviderFamily }) {
   const names = usePrincipalNameMap();
+  const [held, setHeld] = useState(false);
   const { byId } = useUpstreamStates();
   const providerByUpstream = useMemo(
     () => new Map([...byId].map(([id, state]) => [id, state.provider])),
@@ -51,9 +53,9 @@ export function LatestRequests({ scope }: { scope: ProviderFamily }) {
     live: true,
   });
   return (
-    <Section
+    <PageSection
       title="Latest requests"
-      titleAddon={<FeedLiveStatus feed={feed} />}
+      titleAddon={<FeedLiveStatus feed={feed} held={held} />}
       action={
         <LogsLink target={{ provider: scope }} className={SECTION_LINK_CLASS}>
           Open logs
@@ -62,6 +64,7 @@ export function LatestRequests({ scope }: { scope: ProviderFamily }) {
     >
       <RequestEventsFeed
         feed={feed}
+        onHeldChange={setHeld}
         compact
         principalNameMap={names}
         providerByUpstream={providerByUpstream}
@@ -70,6 +73,6 @@ export function LatestRequests({ scope }: { scope: ProviderFamily }) {
         emptyDescription="Requests show here as soon as a client sends them."
         emptyHeadingLevel={3}
       />
-    </Section>
+    </PageSection>
   );
 }

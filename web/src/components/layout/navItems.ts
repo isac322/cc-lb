@@ -13,17 +13,42 @@ import {
 import type { NavGroup, NavItem } from '../../designs/types';
 
 /**
- * Every top-level page, grouped the way the navigation shows them. The first
- * group is daily work: it has no heading, and it fills the phone bar.
+ * Every top-level page, grouped the way the navigation shows them. Connect
+ * comes first and alone: it is for anyone adding cc-lb to their own tool, while
+ * the rest is for running it. Overview is still the page the console opens on.
  */
 export const NAV_GROUPS: readonly NavGroup[] = [
   {
-    id: 'daily',
+    id: 'connect',
+    label: null,
+    items: [
+      {
+        path: '/connect',
+        permissions: [],
+        label: 'Connect',
+        Icon: Plug,
+        description: 'Add cc-lb to your own coding tool or SDK',
+        keywords: [
+          'setup',
+          'local client',
+          'claude code',
+          'codex',
+          'gemini',
+          'install',
+          'this machine',
+          'copy',
+        ],
+      },
+    ],
+  },
+  {
+    id: 'main',
     label: null,
     items: [
       {
         path: '/',
         permissions: ['usage:read', 'quotas:read', 'upstreams:read'],
+        phoneTab: true,
         label: 'Overview',
         Icon: LayoutDashboard,
         description: 'Limits, traffic, cost and what needs action',
@@ -32,6 +57,7 @@ export const NAV_GROUPS: readonly NavGroup[] = [
       {
         path: '/upstreams',
         permissions: ['upstreams:read'],
+        phoneTab: true,
         label: 'Upstreams',
         Icon: Server,
         description: 'Provider accounts and API keys requests go through',
@@ -40,35 +66,11 @@ export const NAV_GROUPS: readonly NavGroup[] = [
       {
         path: '/principals',
         permissions: ['principals:read'],
+        phoneTab: true,
         label: 'Principals',
         Icon: Users,
         description: 'People and services that send requests',
         keywords: ['users', 'clients', 'keys', 'caps', 'team'],
-      },
-      {
-        path: '/logs',
-        permissions: ['request_events:list'],
-        label: 'Logs',
-        Icon: ScrollText,
-        description: 'Every request, with its result, time and cost',
-        keywords: ['requests', 'events', 'errors', 'traffic', 'live tail'],
-        // Contextual links to Logs and Audit keep the shared range; these open
-        // the page at its own default.
-        search: { range: undefined },
-      },
-    ],
-  },
-  {
-    id: 'clients',
-    label: 'Clients',
-    items: [
-      {
-        path: '/connect',
-        permissions: [],
-        label: 'Connect',
-        Icon: Plug,
-        description: 'Point a coding tool or SDK at cc-lb',
-        keywords: ['setup', 'local client', 'claude code', 'codex', 'install'],
       },
       {
         path: '/federation',
@@ -77,6 +79,18 @@ export const NAV_GROUPS: readonly NavGroup[] = [
         Icon: KeyRound,
         description: 'Company and workload sign-in, without proxy keys',
         keywords: ['sso', 'oidc', 'identity provider', 'issuer', 'rules'],
+      },
+      {
+        path: '/logs',
+        permissions: ['request_events:list'],
+        phoneTab: true,
+        label: 'Logs',
+        Icon: ScrollText,
+        description: 'Every request, with its result, time and cost',
+        keywords: ['requests', 'events', 'errors', 'traffic', 'live tail'],
+        // Contextual links to Logs and Audit keep the shared range; these open
+        // the page at its own default.
+        search: { range: undefined },
       },
     ],
   },

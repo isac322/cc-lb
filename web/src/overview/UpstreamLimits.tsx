@@ -1,10 +1,12 @@
 import { Link } from '@tanstack/react-router';
+import { Ticket } from 'lucide-react';
 import { useCallback, useMemo, useRef, useState } from 'react';
 import {
   LimitRows,
   limitRowOf,
   UsedPercent,
 } from '../components/kit/LimitRows';
+import { PageSection } from '../components/kit/PageSection';
 import { TONE_TEXT } from '../components/kit/StatusSentence';
 import { useElementWidth } from '../components/kit/useElementWidth';
 import { HelpIcon } from '../components/ui/HelpIcon';
@@ -13,18 +15,20 @@ import { PermissionState } from '../components/ui/PermissionState';
 import {
   Button,
   cx,
+  Hint,
   Notice,
   SECTION_LINK_CLASS,
-  Section,
   Skeleton,
 } from '../components/ui/primitives';
 import {
+  EmptyValue,
   Table,
   TableCell,
   TableHead,
   TableHeadCell,
   TableRow,
 } from '../components/ui/Table';
+import { UpstreamType } from '../components/ui/UpstreamType';
 import { WindowSwatch } from '../components/ui/WindowSwatch';
 import { UpstreamCouponAction } from '../components/upstreams/UpstreamCouponAction';
 import { windowLabel } from '../lib/api';
@@ -42,11 +46,7 @@ import {
   pricingQualifier,
   sumBucketPricing,
 } from '../lib/pricingCompleteness';
-import {
-  capabilitiesOf,
-  type ProviderFamily,
-  upstreamKindLabel,
-} from '../lib/providers';
+import { capabilitiesOf, type ProviderFamily } from '../lib/providers';
 import { useCreditHistory, useUsage } from '../lib/queries';
 import { TIME_PRESET_SECONDS, type TimePreset } from '../lib/timePresets';
 import {
@@ -57,13 +57,19 @@ import {
 import { LogsLink } from './LogsLink';
 import { RANGE_WORDS, stepFor } from './useOverviewRange';
 
+const RESETS_HELP =
+  'Saved limit resets of the subscription. Each clears a used-up limit once, before its own reset time. Past resets are on the upstream page.';
+
 /** Opens the shared dialog of limit resets; the count is what is left. */
 function LimitResetButton({
   state,
   inventory,
+  column,
 }: {
   state: UpstreamState;
   inventory: CouponInventory | undefined;
+  /** Under a column header; without one the button names itself. */
+  column: boolean;
 }) {
   const { upstream } = state;
   const trigger = useRef<HTMLButtonElement>(null);
@@ -76,25 +82,45 @@ function LimitResetButton({
   const groups = inventory?.groups
     .map((group) => `${group.label}: ${group.resets}`)
     .join(', ');
-  const label =
-    left !== null && left > 0 ? `Use, ${left} left` : 'Past limit resets';
+  if (!left) {
+    if (!column) return null;
+    return (
+      <EmptyValue
+        label={left === 0 ? 'No limit resets left' : 'Limit resets not known'}
+      />
+    );
+  }
+  const count =
+    left === 1 ? '1 saved limit reset' : `${left} saved limit resets`;
   return (
     <>
-      <button
-        ref={trigger}
-        type="button"
-        aria-haspopup="dialog"
-        aria-label={`${left ? `Use a limit reset, ${left} left` : label}: ${upstream.name}`}
-        title={groups || undefined}
-        className="touch-target rounded-sm text-left text-body font-medium text-accent-text hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
-        onClick={() => {
-          if (isOpen.current) return;
-          isOpen.current = true;
-          setInstance((previous) => previous + 1);
-        }}
+      <Hint
+        label={
+          <span className="block max-w-72 whitespace-normal">
+            {`${count}. Each clears a used-up limit once. Open to use one or see past resets.${groups ? ` ${groups}.` : ''}`}
+          </span>
+        }
       >
-        {label}
-      </button>
+        <button
+          ref={trigger}
+          type="button"
+          aria-haspopup="dialog"
+          aria-label={`${count} for ${upstream.name}, use one`}
+          className="touch-target inline-flex h-8 items-center gap-1.5 rounded-sm border border-border-strong px-2.5 text-body font-medium text-text tabular-nums hover:bg-hover-bg focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+          onClick={() => {
+            if (isOpen.current) return;
+            isOpen.current = true;
+            setInstance((previous) => previous + 1);
+          }}
+        >
+          <Ticket
+            aria-hidden="true"
+            className="size-4 text-text-muted"
+            strokeWidth={1.75}
+          />
+          {column ? left : left === 1 ? '1 reset' : `${left} resets`}
+        </button>
+      </Hint>
       {instance > 0 && trigger.current ? (
         <UpstreamCouponAction
           key={instance}
@@ -163,6 +189,7 @@ function UpstreamName({ state }: { state: UpstreamState }) {
       >
         {upstream.name}
       </Link>
+      <UpstreamType upstream={upstream} />
       {off ? (
         <span className="block text-caption text-text-faint">Off</span>
       ) : null}
@@ -271,13 +298,14 @@ export function UpstreamLimits({
         : null;
   };
   const hasCredits = sorted.some((state) => balanceOf(state) !== null);
-  const resetOf = (state: UpstreamState) =>
+  const resetOf = (state: UpstreamState, column: boolean) =>
     hasResets &&
     !state.off &&
     capabilitiesOf(state.upstream.kind).limitReset ? (
       <LimitResetButton
         state={state}
         inventory={inventories.get(state.upstream.id)}
+        column={column}
       />
     ) : null;
   const spendOf = ({ upstream }: UpstreamState) => {
@@ -292,7 +320,7 @@ export function UpstreamLimits({
         : `${numbers.cost(use?.costMicros ?? 0)} ${words}`;
     return (
       <>
-        {`${upstreamKindLabel(upstream.kind, upstream.credential_mode)}, no subscription quota. `}
+        {'No subscription quota. '}
         <LogsLink
           target={{ upstream: upstream.id, range }}
           plain={<span className="text-text tabular-nums">{text}</span>}
@@ -348,7 +376,15 @@ export function UpstreamLimits({
               </TableHeadCell>
             ) : null}
             {hasResets ? (
-              <TableHeadCell className="w-40">Limit resets</TableHeadCell>
+              <TableHeadCell className="w-28">
+                <span className="inline-flex items-center gap-1">
+                  Resets
+                  <HelpIcon
+                    label="About saved limit resets"
+                    text={RESETS_HELP}
+                  />
+                </span>
+              </TableHeadCell>
             ) : null}
           </tr>
         </TableHead>
@@ -380,7 +416,9 @@ export function UpstreamLimits({
                       )}
                     </TableCell>
                   ) : null}
-                  {hasResets ? <TableCell>{resetOf(state)}</TableCell> : null}
+                  {hasResets ? (
+                    <TableCell>{resetOf(state, true)}</TableCell>
+                  ) : null}
                 </>
               )}
             </TableRow>
@@ -396,13 +434,13 @@ export function UpstreamLimits({
           return (
             <li
               key={state.upstream.id}
-              className="flex flex-col gap-1.5 border-b border-row py-3 text-body"
+              className="flex flex-col gap-1.5 border-b border-row py-3 text-body last:border-b-0"
             >
               <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
                 <div className="min-w-0">
                   <UpstreamName state={state} />
                 </div>
-                {resetOf(state)}
+                {resetOf(state, false)}
               </div>
               {isKey(state) ? (
                 <p className="text-body-sm text-text-faint">{spendOf(state)}</p>
@@ -419,7 +457,7 @@ export function UpstreamLimits({
     );
   }
   return (
-    <Section
+    <PageSection
       title="Upstreams"
       titleAddon={
         <HelpIcon
@@ -447,7 +485,7 @@ export function UpstreamLimits({
         />
       ) : null}
       <div ref={frameRef}>{body}</div>
-    </Section>
+    </PageSection>
   );
 }
 

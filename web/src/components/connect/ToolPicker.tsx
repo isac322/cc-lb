@@ -3,7 +3,7 @@ import { cx } from '../ui/primitives';
 import { ClientMark, CONNECT_CLIENTS, isConnectClientId } from './clients';
 import type { ConnectClientId } from './connectGenerators';
 
-/** One tile per supported tool; the chosen one sits between the gate brackets. */
+/** One tile per supported tool; the chosen one is filled, with an accent mark. */
 export function ToolPicker({
   value,
   onChange,

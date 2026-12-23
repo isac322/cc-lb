@@ -1,9 +1,9 @@
 import { useMemo } from 'react';
+import { PageSection, SectionStack } from '../../components/kit/PageSection';
 import { RangeControl } from '../../components/kit/RangeControl';
 import { FirstRunChecklist } from '../../components/onboarding/FirstRunChecklist';
 import { DocumentFrame } from '../../components/ui/PageFrame';
 import { PermissionState } from '../../components/ui/PermissionState';
-import { Section } from '../../components/ui/primitives';
 import { useUpstreamStates } from '../../lib/hooks/useUpstreamStates';
 import { usePreviewInstallation } from '../../lib/previewControls';
 import { usePreviewVariant } from '../../lib/previewVariants';
@@ -64,30 +64,37 @@ function Pools() {
   );
   return (
     <DocumentFrame title="Overview" data-testid="overview">
-      <div className="flex min-w-0 flex-col gap-4">
-        <ProblemLine
-          states={needsAction}
-          billing={scopeBilling(billing, undefined, byId)}
-        />
-        {known ? (
-          <Section title="Pool usage" titleAddon={help} action={control}>
-            {denied ? (
-              <PermissionState headingLevel={3} />
-            ) : (
-              <PoolCards
-                providers={providers}
-                pools={pools}
-                states={states}
-                credits={credits}
-                layout={layout}
-              />
-            )}
-          </Section>
-        ) : null}
-        <InventoryNotice action={known ? undefined : control} />
-      </div>
-      {neverSucceeded ? <FirstRunChecklist /> : null}
-      <PrincipalProviders range={range} providers={providers} />
+      <SectionStack>
+        <div className="flex min-w-0 flex-col gap-4">
+          <ProblemLine
+            states={needsAction}
+            billing={scopeBilling(billing, undefined, byId)}
+          />
+          {known ? (
+            <PageSection
+              flush={!denied}
+              title="Pool usage"
+              titleAddon={help}
+              action={control}
+            >
+              {denied ? (
+                <PermissionState headingLevel={3} />
+              ) : (
+                <PoolCards
+                  providers={providers}
+                  pools={pools}
+                  states={states}
+                  credits={credits}
+                  layout={layout}
+                />
+              )}
+            </PageSection>
+          ) : null}
+          <InventoryNotice action={known ? undefined : control} />
+        </div>
+        {neverSucceeded ? <FirstRunChecklist /> : null}
+        <PrincipalProviders range={range} providers={providers} />
+      </SectionStack>
     </DocumentFrame>
   );
 }

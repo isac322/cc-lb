@@ -24,11 +24,17 @@ export interface RequestResult {
   kind: RequestResultKind;
   /** The outcome in words: "OK", "Rate limited by Anthropic". */
   label: string;
-  tone: 'neutral' | 'bad';
+  tone: 'good' | 'neutral' | 'bad';
   /** HTTP code, or the transport when the code says nothing. */
   code: string | null;
   fix: RequestFix | null;
 }
+
+export const RESULT_TONE_CLASS: Record<RequestResult['tone'], string> = {
+  good: 'text-traffic-success-text',
+  neutral: 'text-text',
+  bad: 'text-danger-text',
+};
 
 /** Outcomes cc-lb decided itself, by `error_code`. */
 const OWN_RESULTS: Record<string, string> = {
@@ -146,7 +152,7 @@ export function requestResult(
   const failed =
     event.status >= 400 || errorCode != null || !!event.upstream_error_type;
   if (!failed) {
-    return { kind: 'ok', label: 'OK', tone: 'neutral', code, fix: null };
+    return { kind: 'ok', label: 'OK', tone: 'good', code, fix: null };
   }
   const target =
     errorCode == null ? null : explainErrorCode(errorCode, event.status).target;
@@ -215,6 +221,12 @@ const KIND_LABELS: Record<string, string> = {
 export function requestKindLabel(kind: string): string {
   const words = kind.replaceAll('_', ' ');
   return KIND_LABELS[kind] ?? words.charAt(0).toUpperCase() + words.slice(1);
+}
+
+/** The kind of any request, ordinary main-loop ones included. */
+export function kindLabel(event: RequestEventWithPhase): string | null {
+  const kind = effectiveObservedKind(event)?.trim();
+  return kind ? requestKindLabel(kind) : null;
 }
 
 /** The kind worth naming in a row: none for ordinary main-loop requests. */

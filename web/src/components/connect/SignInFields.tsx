@@ -1,14 +1,7 @@
 import { Link } from '@tanstack/react-router';
 import { Input } from '@ui-sdk/react/input';
 import { ChevronDown } from 'lucide-react';
-import {
-  type ReactNode,
-  type RefObject,
-  useEffect,
-  useId,
-  useRef,
-  useState,
-} from 'react';
+import { type ReactNode, useId, useRef, useState } from 'react';
 import type { UserAuthMode } from '../federation/setupGenerators';
 import {
   Button,
@@ -17,7 +10,6 @@ import {
   INPUT_CLASS,
   SECTION_LINK_CLASS,
   SegmentedControl,
-  Skeleton,
 } from '../ui/primitives';
 import { Select, type SelectOption } from '../ui/Select';
 import type { ConnectSetup } from './useConnectSetup';
@@ -37,10 +29,10 @@ function isAuthMode(value: string): value is UserAuthMode {
 }
 
 /** One line that says how the reader signs in, and where. */
-function SignInSentence({ setup }: { setup: ConnectSetup }) {
+export function SignInSentence({ setup }: { setup: ConnectSetup }) {
   const other = setup.audience === 'other';
   const name = (
-    <strong className="font-medium text-text">
+    <strong className="font-medium">
       {setup.issuer?.name ?? 'your identity provider'}
     </strong>
   );
@@ -49,7 +41,7 @@ function SignInSentence({ setup }: { setup: ConnectSetup }) {
     method = (
       <>
         {other ? 'They use' : 'You use'}{' '}
-        <strong className="font-medium text-text">a proxy key</strong> saved on{' '}
+        <strong className="font-medium">a proxy key</strong> saved on{' '}
         {other ? 'their' : 'this'} machine
       </>
     );
@@ -79,12 +71,10 @@ function SignInSentence({ setup }: { setup: ConnectSetup }) {
     );
   }
   return (
-    <p className="text-body text-text-muted">
-      {method} at{' '}
-      <code className="font-mono text-[0.78125rem] text-text [overflow-wrap:anywhere]">
-        {setup.shownOrigin}
-      </code>
-    </p>
+    <>
+      {method} at {setup.shownOrigin}
+      {setup.changes.length > 0 ? `, with ${setup.changes.join(', ')}` : null}
+    </>
   );
 }
 
@@ -280,7 +270,7 @@ function AdvancedFields({ setup }: { setup: ConnectSetup }) {
   );
 }
 
-function SignInFields({ setup }: { setup: ConnectSetup }) {
+export function SignInFields({ setup }: { setup: ConnectSetup }) {
   const federated = setup.authKind === 'federation';
   return (
     <div className="@container flex flex-col gap-5">
@@ -390,87 +380,4 @@ export function focusSignInForm(form: HTMLElement | null) {
     form?.querySelector<HTMLElement>('[aria-invalid=true]') ??
     form?.querySelector<HTMLElement>('[role=radio][aria-checked=true]');
   target?.focus();
-}
-
-/**
- * How the tool signs in and where it connects. A sentence with "Change" in the
- * guided page; the fields themselves in the workbench.
- */
-export function SignInPanel({
-  setup,
-  open,
-  onOpenChange,
-  alwaysOpen = false,
-  formRef,
-}: {
-  setup: ConnectSetup;
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-  alwaysOpen?: boolean;
-  formRef: RefObject<HTMLDivElement | null>;
-}) {
-  const formId = useId();
-  const openedByUser = useRef(false);
-  useEffect(() => {
-    if (!open || !openedByUser.current) return;
-    openedByUser.current = false;
-    focusSignInForm(formRef.current);
-  }, [open, formRef]);
-
-  if (alwaysOpen) {
-    return (
-      <div ref={formRef} data-testid="connect-proxy-origin-inline">
-        <SignInFields setup={setup} />
-      </div>
-    );
-  }
-
-  const loading = setup.gate === 'loading' && !open;
-  return (
-    <div
-      data-testid="connect-proxy-origin-inline"
-      className="border-y border-subtle"
-    >
-      <div className="flex min-h-12 items-center justify-between gap-4 py-1.5">
-        {loading ? (
-          <div className="min-w-0 flex-1" aria-busy="true">
-            <span className="sr-only">Loading sign-in settings</span>
-            <Skeleton className="h-4 w-72 max-w-full" />
-          </div>
-        ) : (
-          <div className="min-w-0 flex-1 py-1">
-            <SignInSentence setup={setup} />
-            {setup.changes.length > 0 && !open ? (
-              <p className="mt-0.5 text-body-sm text-text-faint [overflow-wrap:anywhere]">
-                With {setup.changes.join(', ')}
-              </p>
-            ) : null}
-          </div>
-        )}
-        <Button
-          variant="ghost"
-          className="-mr-3"
-          aria-expanded={open}
-          aria-controls={open ? formId : undefined}
-          aria-label={open ? 'Done' : 'Change sign-in and public proxy URL'}
-          onClick={() => {
-            // A wrong value keeps the form open and gets the focus instead.
-            if (open && setup.gate === 'invalid') {
-              focusSignInForm(formRef.current);
-              return;
-            }
-            openedByUser.current = !open;
-            onOpenChange(!open);
-          }}
-        >
-          {open ? 'Done' : 'Change'}
-        </Button>
-      </div>
-      {open ? (
-        <div id={formId} ref={formRef} className="pt-2 pb-5">
-          <SignInFields setup={setup} />
-        </div>
-      ) : null}
-    </div>
-  );
 }

@@ -1,9 +1,10 @@
 import { getRouteApi } from '@tanstack/react-router';
 import { Plus } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { isPermissionDenied } from '../../../lib/api';
 import { useOrdinaryPermission } from '../../../lib/authSession';
 import { useNumbers } from '../../../lib/numbers';
+import { isIndeterminatePricing } from '../../../lib/pricingCompleteness';
 import { type Principal, usePrincipals, useUsage } from '../../../lib/queries';
 import { PrincipalsListEmpty } from '../../onboarding/ListEmptyStates';
 import {
@@ -34,6 +35,7 @@ import {
   type PrincipalListFilters,
   PrincipalToolbar,
 } from './PrincipalToolbar';
+import { usageTotals } from './usageTotals';
 import { useUsageRange } from './useUsageRange';
 
 const route = getRouteApi('/principals');
@@ -97,15 +99,16 @@ export function PrincipalsPage() {
     undefined,
     'totals',
   );
-  const requests = useMemo(() => {
-    const byId = new Map<string, number>();
-    for (const series of usage.data?.series ?? []) {
-      let count = 0;
-      for (const bucket of series.buckets) count += bucket.request_count ?? 0;
-      byId.set(series.key, count);
-    }
-    return byId;
-  }, [usage.data]);
+  const totals = useMemo(
+    () =>
+      new Map(
+        (usage.data?.series ?? []).map(({ key, buckets }) => [
+          key,
+          usageTotals(buckets),
+        ]),
+      ),
+    [usage.data],
+  );
   const usagePending = usage.data === undefined && usage.isPending;
   const [createOpen, setCreateOpen] = useState(false);
 
@@ -127,12 +130,15 @@ export function PrincipalsPage() {
       },
       sorts: {
         name: compareNames,
-        active: (a, b) =>
-          (requests.get(b.id) ?? 0) - (requests.get(a.id) ?? 0) ||
+        cost: (a, b) =>
+          (totals.get(b.id)?.cost ?? 0) - (totals.get(a.id)?.cost ?? 0) ||
           compareNames(a, b),
+        active: (a, b) =>
+          (totals.get(b.id)?.requests ?? 0) -
+            (totals.get(a.id)?.requests ?? 0) || compareNames(a, b),
       },
     }),
-    [status, kind, policy, requests, all.length],
+    [status, kind, policy, totals, all.length],
   );
   const listed = useEntityListView(
     all,
@@ -146,17 +152,31 @@ export function PrincipalsPage() {
   );
 
   const selected = all.find((p) => p.id === selectedId) ?? null;
-  // The router's scroll restoration would otherwise return the list to its top
-  // on every selection.
-  const select = (id: string | undefined, nextView: PrincipalView = view) =>
+  // The row and tab last chosen on this page; any other place came from a link.
+  const chosen = useRef('');
+  const place = `${selectedId} ${view}`;
+  const linked = useCallback(() => chosen.current !== place, [place]);
+  // `resetScroll`: scroll restoration would return the list to its top.
+  const open = (id: string | undefined, nextView: PrincipalView | undefined) =>
     void navigate({
-      search: (previous) => ({
-        ...previous,
-        selectedId: id,
-        view: id === undefined ? 'policy' : nextView,
-      }),
+      search: (previous) => ({ ...previous, selectedId: id, view: nextView }),
+      hash: '',
       resetScroll: false,
     });
+  const select = (id: string | undefined) => {
+    const nextView = id === undefined ? undefined : view;
+    chosen.current = `${id} ${nextView}`;
+    open(id, nextView);
+  };
+  const changeView = (next: PrincipalView | undefined) => {
+    chosen.current = `${selectedId} ${next}`;
+    void navigate({
+      search: (previous) => ({ ...previous, view: next }),
+      hash: '',
+      replace: true,
+      resetScroll: false,
+    });
+  };
   const changeFilters = (patch: Partial<PrincipalListFilters>) =>
     void navigate({
       search: (previous) => ({
@@ -238,26 +258,32 @@ export function PrincipalsPage() {
         }
         getId={principalId}
         renderRow={(p) => {
-          const count = requests.get(p.id) ?? 0;
+          const used = totals.get(p.id);
           const facts = [KIND_LABEL[p.kind], ...exceptions(p)].join(', ');
+          const period = RANGE_LABEL[range];
           return {
             name: p.name,
             muted: !p.enabled,
             trailing: usagePending ? (
-              <Skeleton as="span" className="inline-block h-3 w-8" />
+              <Skeleton as="span" className="inline-block h-3 w-12" />
             ) : usage.data === undefined ? (
-              <EmptyValue label="Requests unavailable" />
-            ) : count > 0 ? (
-              <span title={numbers.exact(count)}>
-                {numbers.compact(count)}
-                <span className="sr-only">
-                  {' '}
-                  requests in the {RANGE_LABEL[range]}
-                </span>
-              </span>
+              <EmptyValue label="Cost unavailable" />
+            ) : !used?.requests ? (
+              <EmptyValue label={`No requests in the ${period}`} />
+            ) : isIndeterminatePricing(used.pricing.pricing_completeness) ? (
+              <EmptyValue label="Price unknown" />
             ) : (
-              <EmptyValue label={`No requests in the ${RANGE_LABEL[range]}`} />
+              <span>
+                <span className="sr-only">Cost </span>
+                {numbers.cost(used.cost)}
+              </span>
             ),
+            captionTrailing: used?.requests ? (
+              <span title={numbers.exact(used.requests)}>
+                {numbers.compact(used.requests)}{' '}
+                {used.requests === 1 ? 'request' : 'requests'}
+              </span>
+            ) : undefined,
             caption: p.enabled ? facts : `Off, ${facts.toLowerCase()}`,
           };
         }}
@@ -295,11 +321,13 @@ export function PrincipalsPage() {
               key={selected.id}
               principal={selected}
               view={view}
+              linked={linked}
+              onViewChange={changeView}
               issueKey={dialog === 'issue-key'}
               requests={
                 usage.data === undefined
                   ? undefined
-                  : (requests.get(selected.id) ?? 0)
+                  : (totals.get(selected.id)?.requests ?? 0)
               }
               range={range}
               onBack={() => select(undefined)}
@@ -331,7 +359,7 @@ export function PrincipalsPage() {
       <CreatePrincipalDialog
         open={createOpen && mayCreate && !denied}
         onClose={() => setCreateOpen(false)}
-        onCreated={(id) => select(id, 'keys')}
+        onCreated={(id) => open(id, 'keys')}
       />
     </SplitFrame>
   );

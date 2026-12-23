@@ -1,4 +1,4 @@
-import { ListFilter } from 'lucide-react';
+import { ArrowUp, ListFilter } from 'lucide-react';
 import type React from 'react';
 import {
   Fragment,
@@ -18,18 +18,28 @@ import { type Numbers, useNumbers } from '../../lib/numbers';
 import type { ProviderFamily } from '../../lib/providers';
 import type { RequestEventWithPhase } from '../../lib/RequestEventTypes';
 import { serviceTierBadgeText } from '../../lib/reasoningTier';
+import { useUpstreamType } from '../../lib/upstreamType';
 import { useElementWidth } from '../kit/useElementWidth';
 import { CostCell, costSegments } from './CostCell';
 import { LATENCY_RESPONSIBILITY_META } from './latency/computeStageGroups';
 import { LatencyCell } from './latency/LatencyCell';
 import { ProviderLogo } from './ProviderLogo';
-import { cx, EmptyState, SkeletonRow, Spinner } from './primitives';
+import {
+  Button,
+  cx,
+  EmptyState,
+  Hint,
+  SkeletonRow,
+  Spinner,
+} from './primitives';
+import { RelativeTime } from './RelativeTime';
 import { RequestEventInspector } from './RequestEventDrawer';
 import {
   eventIdentity,
-  notableKind,
+  kindLabel,
   promptTokens,
   providerForEvent,
+  RESULT_TONE_CLASS,
   type RequestResult,
   requestResult,
   shortModel,
@@ -60,21 +70,37 @@ export type OnRequestFilter = (
 ) => void;
 
 /**
- * Rows follow the width of the table's own container:
- *
- * - `line`: one line per request, every figure in its own column.
- * - `double`: principal over upstream and model over tokens.
- * - `card`: three lines without a header, for phones and narrow panes.
+ * Rows follow the width of the table's own container. `line` is one line per
+ * request with every figure in its own column; where that is too wide it gives
+ * up Took, then Session. `double` puts the upstream under the principal and the
+ * kind under the model. `card` is for phones and narrow panes, without a header.
  *
  * Columns take their width from their content, so names stay on one line and
- * every row of a layout has the same height. A layout whose content does not
- * fit gives way to the next one.
+ * every row of a layout has the same height. A step whose content does not fit
+ * gives way to the next one.
  */
 type Layout = 'line' | 'double' | 'card';
-/** In rem, so a larger text size moves on earlier. */
-const MIN_REM: Record<Layout, number> = { line: 67.5, double: 40, card: 0 };
-/** From here the two-line rows have room for a session column of its own. */
-const SESSION_COLUMN_REM = 56;
+
+interface Step {
+  id: string;
+  layout: Layout;
+  /** In rem, so a larger text size moves on earlier. */
+  minRem: number;
+  without: readonly ColumnKey[];
+}
+
+const STEPS: readonly Step[] = [
+  { id: 'line', layout: 'line', minRem: 62, without: [] },
+  { id: 'no-took', layout: 'line', minRem: 57, without: ['took'] },
+  {
+    id: 'no-session',
+    layout: 'line',
+    minRem: 50,
+    without: ['took', 'session'],
+  },
+  { id: 'double', layout: 'double', minRem: 38, without: [] },
+];
+const CARD: Step = { id: 'card', layout: 'card', minRem: 0, without: [] };
 
 type ColumnKey =
   | 'time'
@@ -82,11 +108,10 @@ type ColumnKey =
   | 'upstream'
   | 'route'
   | 'session'
+  | 'kind'
   | 'model'
   | 'result'
   | 'took'
-  | 'in'
-  | 'out'
   | 'cached'
   | 'tokens'
   | 'cost';
@@ -95,51 +120,38 @@ const COLUMNS: Record<ColumnKey, { label: string; numeric?: boolean }> = {
   time: { label: 'Time' },
   principal: { label: 'Principal' },
   upstream: { label: 'Upstream' },
-  route: { label: 'Route' },
+  route: { label: 'Principal, upstream' },
   session: { label: 'Session' },
+  kind: { label: 'Kind' },
   model: { label: 'Model' },
-  result: { label: 'Result' },
+  result: { label: 'Status' },
   took: { label: 'Took', numeric: true },
-  in: { label: 'Tokens in', numeric: true },
-  out: { label: 'Out', numeric: true },
   cached: { label: 'Cache hit', numeric: true },
-  tokens: { label: 'Tokens, cache hit', numeric: true },
+  tokens: { label: 'Tokens in → out', numeric: true },
   cost: { label: 'Cost', numeric: true },
 };
 
-const LINE_COLUMNS: Record<RequestDensity, readonly ColumnKey[]> = {
-  quiet: [
-    'time',
-    'principal',
-    'upstream',
-    'session',
-    'model',
-    'result',
-    'took',
-    'in',
-    'out',
-    'cached',
-    'cost',
-  ],
-  detailed: [
-    'time',
-    'principal',
-    'upstream',
-    'session',
-    'model',
-    'result',
-    'took',
-    'tokens',
-    'cost',
-  ],
-};
+const LINE_COLUMNS: readonly ColumnKey[] = [
+  'time',
+  'principal',
+  'upstream',
+  'session',
+  'kind',
+  'model',
+  'result',
+  'tokens',
+  'cached',
+  'cost',
+  'took',
+];
+
 const DOUBLE_COLUMNS: readonly ColumnKey[] = [
   'time',
   'route',
-  'session',
   'model',
   'result',
-  'took',
+  'tokens',
+  'cached',
   'cost',
 ];
 
@@ -165,8 +177,10 @@ export interface RequestEventsTableProps {
   providerScope?: ProviderFamily;
   /** Hide an entity the surrounding page already implies. */
   columns?: { principal?: boolean; upstream?: boolean };
-  /** Two-line rows at any width, inspector over the page. For embedded feeds. */
+  /** Ticking age instead of the clock, inspector over the page. For embedded feeds. */
   compact?: boolean;
+  /** Requests held back while someone reads; `compact` offers them in its header. */
+  held?: { count: number; onShow: () => void };
   /** `detailed` draws what each figure is made of. `compact` is always quiet. */
   density?: RequestDensity;
   /**
@@ -186,11 +200,6 @@ export interface RequestEventsTableProps {
   selectedId?: string | null;
   onSelect?: (id: string | null) => void;
 }
-
-const TONE_CLASS: Record<RequestResult['tone'], string> = {
-  neutral: 'text-text',
-  bad: 'text-danger-text',
-};
 
 /**
  * Text that stays on one line up to `cap`; only a longer name wraps, wherever
@@ -216,7 +225,7 @@ function OneLine({
 }
 
 /** Characters of a result that fit one line of the two-line rows. */
-const ONE_LINE_RESULT = 18;
+const ONE_LINE_RESULT = 14;
 
 function ResultText({
   result,
@@ -228,7 +237,7 @@ function ResultText({
   // A label that needs two lines takes the code along on its second.
   const inline = !stacked || result.label.length > ONE_LINE_RESULT;
   const text = (
-    <span className={TONE_CLASS[result.tone]}>
+    <span className={RESULT_TONE_CLASS[result.tone]}>
       {result.kind === 'progress' ? (
         <Spinner className="mr-1.5 inline-block size-3 align-[-1px] motion-reduce:animate-none" />
       ) : null}
@@ -247,7 +256,7 @@ function ResultText({
   ) : null;
   if (stacked) {
     return (
-      <OneLine cap="max-w-36">
+      <OneLine cap="max-w-28">
         {text}
         {inline ? ' ' : null}
         {code}
@@ -293,11 +302,32 @@ function FilterButton({
   );
 }
 
-/** "55.3k in, 928 out". */
-function tokenSentence(event: RequestEventWithPhase, n: Numbers): string {
+/** "55.3k → 928", the arrow in one column over all rows. */
+function TokenFigures({
+  event,
+  numbers: n,
+  className,
+}: {
+  event: RequestEventWithPhase;
+  numbers: Numbers;
+  className?: string;
+}) {
   const { prompt, output } = promptTokens(event);
-  if (prompt === 0 && output === 0) return '';
-  return `${n.compact(prompt)} in, ${n.compact(output)} out`;
+  if (prompt + output === 0) return <EmptyValue label="No tokens" />;
+  return (
+    <span
+      className={cx('tabular-nums', className)}
+      title={`${n.exact(prompt)} in, ${n.exact(output)} out`}
+    >
+      {n.compact(prompt)}
+      <span aria-hidden="true" className="px-1 text-text-faint">
+        →
+      </span>
+      <span className="sr-only"> in, </span>
+      <span className="inline-block min-w-[4.5ch]">{n.compact(output)}</span>
+      <span className="sr-only"> out</span>
+    </span>
+  );
 }
 
 /** Duration over a bar on the scale all listed rows share. */
@@ -347,6 +377,10 @@ interface RequestEventRowProps {
   flash: boolean;
   maxTookMs: number;
   numbers: Numbers;
+  /** Show the request's age, ticking, instead of the clock. */
+  relative: boolean;
+  /** "Claude Ultra", "API key"; null when unknown. */
+  upstreamType: string | null;
   /** The date to print in the row, when no day heading gives it. */
   date: string | null;
   onOpen: (id: string) => void;
@@ -373,6 +407,8 @@ const RequestEventRow = memo(function RequestEventRow({
   flash,
   maxTookMs,
   numbers: n,
+  relative,
+  upstreamType,
   date,
   onOpen,
   onFilter,
@@ -383,26 +419,39 @@ const RequestEventRow = memo(function RequestEventRow({
   const clock = n.clockTime(atSecs, { seconds: true });
   const upstreamName = event.upstream_name ?? null;
   const model = event.model ?? null;
-  const kind = notableKind(event);
+  const kind = kindLabel(event);
   const tier = serviceTierBadgeText(event.service_tier);
   const isPartial = event._phase === 'partial';
-  const tokens = tokenSentence(event, n);
-  const { cached } = promptTokens(event);
-  const cachedText = cached == null ? null : `${n.share(cached)} cached`;
+  const { prompt, output, cached } = promptTokens(event);
+  const hasTokens = prompt + output > 0;
   const costText =
     event.cost_usd_micros == null
       ? null
       : `${isPartial ? 'Est. ' : ''}${n.requestCost(event.cost_usd_micros)}`;
 
   const principalText = principalName ?? <EmptyValue label="No principal" />;
-  const upstreamText = upstreamName ?? <EmptyValue label="No upstream" />;
+  const upstreamText =
+    upstreamName === null ? (
+      <EmptyValue label="No upstream" />
+    ) : (
+      <Hint label={upstreamType}>
+        <span>{upstreamName}</span>
+      </Hint>
+    );
+  const time = relative ? (
+    <RelativeTime compact ts={at} className="cursor-[inherit]!" />
+  ) : date ? (
+    `${date}, ${clock}`
+  ) : (
+    clock
+  );
   const session = (
     <SessionChip
       sessionId={displayedSession(event)}
       colorKey={logicalSessionScope(event)?.key}
     />
   );
-  const notes = [kind, tier].filter(Boolean).join(', ');
+  const kindText = kind ?? <EmptyValue label="No kind recorded" />;
   const modelText = (
     <span
       className={cx(
@@ -421,7 +470,11 @@ const RequestEventRow = memo(function RequestEventRow({
         <span
           className={cx(
             'font-mono text-data [overflow-wrap:anywhere]',
-            layout === 'card' ? 'min-w-0' : 'w-max max-w-44',
+            layout === 'card'
+              ? 'min-w-0'
+              : layout === 'double'
+                ? 'w-max max-w-36'
+                : 'w-max max-w-44',
           )}
           title={model}
         >
@@ -430,22 +483,13 @@ const RequestEventRow = memo(function RequestEventRow({
       ) : (
         <EmptyValue label="No model" />
       )}
-      {notes ? (
+      {tier ? (
         <span className="shrink-0 whitespace-nowrap text-caption text-text-faint">
-          {notes}
+          {tier}
         </span>
       ) : null}
     </span>
   );
-  // The one-line layout has a token column with its own bar.
-  const tokenBar =
-    density === 'detailed' && layout === 'double' && tokens ? (
-      <StackedBar
-        size="xs"
-        className="mt-0.5"
-        segments={tokenSegments(event)}
-      />
-    ) : null;
 
   const rowProps = {
     selected,
@@ -475,34 +519,53 @@ const RequestEventRow = memo(function RequestEventRow({
             <span className="min-w-0 font-medium text-text [overflow-wrap:anywhere]">
               {showPrincipal ? principalText : upstreamText}
             </span>
-            <span className={cx('ml-auto text-right', TONE_CLASS[result.tone])}>
+            <span
+              className={cx(
+                'ml-auto text-right',
+                RESULT_TONE_CLASS[result.tone],
+              )}
+            >
               {result.kind === 'progress' ? (
                 <Spinner className="mr-1.5 inline-block size-3 align-[-1px] motion-reduce:animate-none" />
               ) : null}
               {result.label}
+              {result.kind === 'ok' || !result.code ? null : ` ${result.code}`}
             </span>
           </span>
           <span className="mt-0.5 flex flex-wrap items-baseline justify-between gap-x-3 text-text-muted">
-            <span className="min-w-0 [overflow-wrap:anywhere]">
-              {both ? upstreamText : tokens || result.code}
-            </span>
-            <span className="ml-auto tabular-nums">
-              {n.latency(tookMs(event))}
-              {costText ? `, ${costText}` : ''}
+            {both ? (
+              <span className="min-w-0 [overflow-wrap:anywhere]">
+                {upstreamText}
+              </span>
+            ) : null}
+            <span className={cx('min-w-0', both && 'ml-auto')}>
+              {modelText}
             </span>
           </span>
-          <span className="mt-1 flex flex-wrap items-baseline gap-x-3 text-caption text-text-faint">
-            <span className="tabular-nums">
-              {date ? `${date}, ${clock}` : clock}
-            </span>
-            <span className="flex w-20">{session}</span>
-            <span className="ml-auto min-w-0">{modelText}</span>
-          </span>
-          {detailed && (tokens || cachedText) ? (
-            <span className="mt-1 block text-caption tabular-nums text-text-muted">
-              {[both ? tokens : null, cachedText].filter(Boolean).join(', ')}
+          {hasTokens || costText ? (
+            <span className="mt-0.5 flex flex-wrap items-baseline justify-between gap-x-3">
+              <span className="flex flex-wrap items-baseline gap-x-3">
+                <TokenFigures event={event} numbers={n} />
+                {cached == null ? null : (
+                  <span className="tabular-nums">
+                    {n.share(cached)}
+                    <span className="text-text-muted"> cache hit</span>
+                  </span>
+                )}
+              </span>
+              <span className="ml-auto tabular-nums">
+                {costText ?? <EmptyValue label="No cost recorded" />}
+              </span>
             </span>
           ) : null}
+          <span className="mt-1 flex flex-wrap items-baseline gap-x-3 text-caption text-text-faint">
+            <span className="tabular-nums">{time}</span>
+            <span>{kindText}</span>
+            <span className="flex w-20">{session}</span>
+            <span className="ml-auto tabular-nums">
+              {n.latency(tookMs(event))}
+            </span>
+          </span>
           {mixes.map(({ label, segments }) => (
             <span
               key={label}
@@ -528,20 +591,12 @@ const RequestEventRow = memo(function RequestEventRow({
     time: () => (
       <TableCell
         key="time"
-        className="whitespace-nowrap tabular-nums text-text-muted"
+        className={cx(
+          'whitespace-nowrap tabular-nums text-text-muted',
+          relative && 'min-w-18',
+        )}
       >
-        {date ? `${date}, ${clock}` : clock}
-        {layout === 'double' && !visible.includes('session') ? (
-          <span className="group/cell relative flex w-20">
-            {session}
-            <FilterButton
-              field="session"
-              value={event.thread_id}
-              label="this session"
-              onFilter={onFilter}
-            />
-          </span>
-        ) : null}
+        {time}
       </TableCell>
     ),
     principal: () => (
@@ -570,7 +625,7 @@ const RequestEventRow = memo(function RequestEventRow({
       <TableCell key="route">
         {showPrincipal ? (
           <span className="group/cell relative block font-medium">
-            <OneLine cap="max-w-44">{principalText}</OneLine>
+            <OneLine cap="max-w-40">{principalText}</OneLine>
             <FilterButton
               field="principal_id"
               value={event.principal_id}
@@ -588,7 +643,7 @@ const RequestEventRow = memo(function RequestEventRow({
                 : 'font-medium text-text',
             )}
           >
-            <OneLine cap="max-w-44">{upstreamText}</OneLine>
+            <OneLine cap="max-w-40">{upstreamText}</OneLine>
             <FilterButton
               field="upstream_id"
               value={event.upstream_id}
@@ -610,15 +665,17 @@ const RequestEventRow = memo(function RequestEventRow({
         />
       </TableCell>
     ),
+    kind: () => (
+      <TableCell key="kind" className="whitespace-nowrap text-text-muted">
+        {kindText}
+      </TableCell>
+    ),
     model: () => (
       <TableCell key="model" className="group/cell relative">
         {modelText}
-        {layout === 'double' && tokens ? (
-          <span className="block whitespace-nowrap text-caption tabular-nums text-text-faint">
-            {tokens}
-          </span>
+        {layout === 'double' ? (
+          <span className="block text-caption text-text-faint">{kindText}</span>
         ) : null}
-        {tokenBar}
         <FilterButton
           field="model"
           value={model}
@@ -640,39 +697,25 @@ const RequestEventRow = memo(function RequestEventRow({
           <TookFigure event={event} maxMs={maxTookMs} numbers={n} />
         </TableCell>
       ),
-    in: () => {
-      const { prompt } = promptTokens(event);
-      return (
-        <TableCell key="in" numeric title={n.exact(prompt)}>
-          {prompt > 0 ? n.compact(prompt) : <EmptyValue label="No tokens" />}
-        </TableCell>
-      );
-    },
-    out: () => {
-      const { output } = promptTokens(event);
-      return (
-        <TableCell key="out" numeric title={n.exact(output)}>
-          {output > 0 ? n.compact(output) : <EmptyValue label="No tokens" />}
-        </TableCell>
-      );
-    },
     cached: () => (
       <TableCell key="cached" numeric>
         {cached == null ? <EmptyValue label="No prompt" /> : n.share(cached)}
       </TableCell>
     ),
-    tokens: () => <TokenCell key="tokens" event={event} />,
+    tokens: () =>
+      density === 'detailed' ? (
+        <TokenCell key="tokens" event={event} />
+      ) : (
+        <TableCell key="tokens" numeric>
+          <TokenFigures event={event} numbers={n} />
+        </TableCell>
+      ),
     cost: () =>
       density === 'detailed' ? (
         <CostCell key="cost" event={event} isPartial={isPartial} />
       ) : (
         <TableCell key="cost" numeric>
           {costText ?? <EmptyValue label="No cost recorded" />}
-          {layout === 'double' && cachedText ? (
-            <span className="block text-caption text-text-faint">
-              {cachedText}
-            </span>
-          ) : null}
         </TableCell>
       ),
   };
@@ -781,6 +824,7 @@ export const RequestEventsTable = memo(function RequestEventsTable({
   showProviderLogo = true,
   columns,
   compact = false,
+  held,
   density: requestedDensity = 'quiet',
   byDay = true,
   sentinelRef,
@@ -793,6 +837,7 @@ export const RequestEventsTable = memo(function RequestEventsTable({
   onSelect,
 }: RequestEventsTableProps) {
   const numbers = useNumbers();
+  const typeOf = useUpstreamType();
   const [frameRef, width] = useElementWidth<HTMLDivElement>();
   const rootRef = useRef<HTMLDivElement | null>(null);
   const setRoot = useCallback(
@@ -822,30 +867,35 @@ export const RequestEventsTable = memo(function RequestEventsTable({
       : Number.parseFloat(
           getComputedStyle(document.documentElement).fontSize,
         ) || 16;
-  const fits = (candidate: Layout) =>
-    // Zero is "not measured", e.g. inside a hidden panel.
-    width === 0 ||
-    width >=
-      Math.max(MIN_REM[candidate] * rem, needs[`${candidate}:${density}`] ?? 0);
-  const layout: Layout =
-    !compact && fits('line') ? 'line' : fits('double') ? 'double' : 'card';
-  const sessionColumn = width >= SESSION_COLUMN_REM * rem;
+  // A column the page leaves out makes room for the next ones.
+  const sparedRem = showPrincipal && showUpstream ? 0 : 9;
+  const step =
+    STEPS.find(
+      ({ id, minRem }) =>
+        // Zero is "not measured", e.g. inside a hidden panel.
+        width === 0 ||
+        width >=
+          Math.max((minRem - sparedRem) * rem, needs[`${id}:${density}`] ?? 0),
+    ) ?? CARD;
+  const { layout } = step;
   const visible = useMemo(
     () =>
-      (layout === 'line' ? LINE_COLUMNS[density] : DOUBLE_COLUMNS).filter(
+      (step.layout === 'line' ? LINE_COLUMNS : DOUBLE_COLUMNS).filter(
         (key) =>
+          !step.without.includes(key) &&
           (key !== 'principal' || showPrincipal) &&
           (key !== 'upstream' || showUpstream) &&
-          (key !== 'session' || layout === 'line' || sessionColumn),
+          // The detailed token cell states the cache hit itself.
+          (key !== 'cached' || density === 'quiet'),
       ),
-    [density, layout, sessionColumn, showPrincipal, showUpstream],
+    [density, step, showPrincipal, showUpstream],
   );
   // biome-ignore lint/correctness/useExhaustiveDependencies: the listed rows decide the width of the table that is measured.
   useLayoutEffect(() => {
     const needed = rootRef.current?.querySelector('table')?.offsetWidth ?? 0;
     if (layout === 'card' || width === 0 || needed <= width + 1) return;
-    setNeeds((known) => ({ ...known, [`${layout}:${density}`]: needed }));
-  }, [density, events, layout, visible, width]);
+    setNeeds((known) => ({ ...known, [`${step.id}:${density}`]: needed }));
+  }, [density, events, step, visible, width]);
 
   const dayOf = (event: RequestEventWithPhase): string => {
     const at = eventTime(event);
@@ -865,14 +915,34 @@ export const RequestEventsTable = memo(function RequestEventsTable({
       ? 'Upstream'
       : key === 'route' && !showUpstream
         ? 'Principal'
-        : key === 'time' && layout === 'double' && !visible.includes('session')
-          ? 'Time, session'
-          : COLUMNS[key].label;
+        : key === 'tokens' && density === 'detailed'
+          ? 'Tokens in → out, cache hit'
+          : key === 'model' && layout === 'double'
+            ? 'Model, kind'
+            : COLUMNS[key].label;
+  const showHeld =
+    held && held.count > 0 ? (
+      <Button
+        className={cx(
+          'touch-target h-7! min-h-7! px-2! text-body-sm!',
+          layout === 'card' && 'pointer-events-auto shadow-overlay',
+        )}
+        onClick={held.onShow}
+      >
+        <ArrowUp aria-hidden="true" className="size-3.5!" strokeWidth={2} />
+        {`${held.count} new`}
+      </Button>
+    ) : null;
 
   const table = (
     <div ref={setRoot} className="min-w-0">
       {density === 'detailed' ? (
         <DetailedLegend events={events} tokensOnly={layout === 'card'} />
+      ) : null}
+      {layout === 'card' && showHeld ? (
+        <div className="pointer-events-none sticky top-[calc(var(--shell-top)+0.5rem)] z-20 flex h-0 justify-center">
+          {showHeld}
+        </div>
       ) : null}
       <Table
         aria-label="Requests"
@@ -884,14 +954,11 @@ export const RequestEventsTable = memo(function RequestEventsTable({
         )}
       >
         {layout === 'card' ? null : (
-          <TableHead
-            sticky={!compact}
-            className={cx(!compact && 'top-(--shell-top)!')}
-          >
+          <TableHead className="top-(--shell-top)!">
             <tr>
               {visible.map((key) => (
                 <TableHeadCell key={key} numeric={COLUMNS[key].numeric}>
-                  {headLabel(key)}
+                  {(key === 'time' && showHeld) || headLabel(key)}
                 </TableHeadCell>
               ))}
             </tr>
@@ -906,14 +973,14 @@ export const RequestEventsTable = memo(function RequestEventsTable({
                 className={cx(
                   layout === 'line' && 'h-10',
                   layout === 'double' && 'h-14',
-                  layout === 'card' && 'flex h-[5.25rem] items-center',
+                  layout === 'card' && 'flex h-28 items-center',
                 )}
                 cellClassNames={
                   layout === 'card' ? ['block flex-1 px-0!'] : undefined
                 }
                 skeletonClassNames={
                   layout === 'card'
-                    ? ['h-10 w-full']
+                    ? ['h-16 w-full']
                     : visible.map((key) =>
                         COLUMNS[key].numeric ? 'w-3/5 ml-auto' : 'w-4/5',
                       )
@@ -976,6 +1043,10 @@ export const RequestEventsTable = memo(function RequestEventsTable({
                     flash={liveFlashIds?.has(key) ?? false}
                     maxTookMs={maxTookMs}
                     numbers={numbers}
+                    relative={compact}
+                    upstreamType={
+                      event.upstream_id ? typeOf(event.upstream_id) : null
+                    }
                     date={byDay || day === 'Today' ? null : day}
                     onOpen={select}
                     onFilter={onFilter}

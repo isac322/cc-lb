@@ -54,11 +54,13 @@ import {
   promptTokens,
   providerForEvent,
   providerName,
+  RESULT_TONE_CLASS,
   type RequestResult,
   requestResult,
   tookMs,
 } from './requestResult';
 import { SessionChip } from './SessionChip';
+import { UpstreamType } from './UpstreamType';
 import { CostBreakdown, TokenBreakdown } from './usage/UsageBreakdown';
 
 /** Minutes either side of a request that "Show around" offers. */
@@ -140,9 +142,7 @@ export function RequestEventInspector({
       ariaLabel="Request details"
       title={
         result ? (
-          <span className={result.tone === 'bad' ? 'text-danger-text' : ''}>
-            {result.label}
-          </span>
+          <span className={RESULT_TONE_CLASS[result.tone]}>{result.label}</span>
         ) : (
           'Request'
         )
@@ -598,6 +598,11 @@ function RequestDetail({
             <Entity
               name={event.upstream_name ?? event.upstream_id ?? null}
               none="No upstream"
+              detail={
+                event.upstream_id ? (
+                  <UpstreamType upstream={event.upstream_id} />
+                ) : null
+              }
               link={
                 event.upstream_id
                   ? {
@@ -862,11 +867,14 @@ function Entity({
   name,
   none,
   link,
+  detail,
   action,
 }: {
   name: ReactNode;
   none: string;
   link?: AppLinkTarget | null;
+  /** What the named thing is, under its name. */
+  detail?: ReactNode;
   action: ReactNode;
 }) {
   if (name == null) return <span className="text-text-faint">{none}</span>;
@@ -880,6 +888,7 @@ function Entity({
         ) : (
           name
         )}
+        {detail}
       </span>
       {action}
     </span>

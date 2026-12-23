@@ -5,10 +5,24 @@ import { QuotaPanel } from '../components/kit/QuotaPanel';
 import { ProviderLogo } from '../components/ui/ProviderLogo';
 import { cx } from '../components/ui/primitives';
 import type { PoolHistory } from '../lib/hooks/useLimitHistory';
+import { type PreviewVariant, usePreviewVariant } from '../lib/previewVariants';
 import { PROVIDER_LABELS, type ProviderFamily } from '../lib/providers';
 import type { UpstreamState } from '../lib/upstreamState';
 import { poolRows } from './poolRows';
 import type { PoolCredits } from './usePoolExtras';
+
+/** In a panel the pools are its cells; only `plain` frames each of them. */
+const CELL: Record<PreviewVariant<'sections'>, string> = {
+  panels:
+    '-mt-px -ml-px border-t border-l border-(--raise-line) px-4 pt-3 pb-3',
+  bands: '',
+  plain: 'rounded-md border border-subtle px-4 pt-3 pb-3',
+};
+const GRID: Record<PreviewVariant<'sections'>, string> = {
+  panels: 'overflow-hidden rounded-b-[inherit]',
+  bands: 'gap-x-12 gap-y-8',
+  plain: 'gap-4',
+};
 
 function PoolCard({
   provider,
@@ -16,6 +30,7 @@ function PoolCard({
   states,
   credits,
   wide,
+  look,
 }: {
   provider: ProviderFamily;
   pool: PoolHistory | undefined;
@@ -23,6 +38,7 @@ function PoolCard({
   credits: PoolCredits | null;
   /** One provider per line: limits left, chart right. */
   wide: boolean;
+  look: PreviewVariant<'sections'>;
 }) {
   const limits = useMemo(
     () => (pool ? poolRows(pool, states) : []),
@@ -30,7 +46,7 @@ function PoolCard({
   );
   return (
     <li
-      className="flex min-w-0 flex-col gap-2 rounded-md border border-subtle px-4 pt-3 pb-3"
+      className={cx('flex min-w-0 flex-col gap-2', CELL[look])}
       data-testid={`provider-pool-${provider}`}
     >
       <h3 className="text-title-section">
@@ -82,6 +98,7 @@ export function PoolCards({
   credits: PoolCredits | null;
   layout: 'grid' | 'rows';
 }) {
+  const look = usePreviewVariant('sections');
   const byProvider = useMemo(() => {
     const groups = new Map<ProviderFamily, UpstreamState[]>();
     for (const state of states) {
@@ -94,7 +111,8 @@ export function PoolCards({
   return (
     <ul
       className={cx(
-        'grid min-w-0 gap-4',
+        'grid min-w-0',
+        GRID[look],
         layout === 'grid' && providers.length > 1 && 'md:grid-cols-2',
       )}
     >
@@ -106,6 +124,7 @@ export function PoolCards({
           states={byProvider.get(provider) ?? NO_STATES}
           credits={provider === 'openai' ? credits : null}
           wide={layout === 'rows'}
+          look={look}
         />
       ))}
     </ul>

@@ -12,6 +12,7 @@ import {
   useCreateUpstreamLink,
   useDeleteUpstreamLink,
 } from '../../lib/queries';
+import { useUpstreamType } from '../../lib/upstreamType';
 import { undoToast } from '../kit/undoToast';
 import { DetailSection } from '../ui/DetailPane';
 import { HelpIcon } from '../ui/HelpIcon';
@@ -19,6 +20,7 @@ import { ProviderLogo } from '../ui/ProviderLogo';
 import { Button, Notice } from '../ui/primitives';
 import { Select } from '../ui/Select';
 
+/** Used when the peer itself is not in the inventory this role can read. */
 function peerModeLabel(link: UpstreamLink): string {
   if (link.peer_credential_mode === 'wif') return 'Workload identity';
   if (link.peer_kind === 'vertex_credential') return 'Vertex credential';
@@ -26,6 +28,11 @@ function peerModeLabel(link: UpstreamLink): string {
   if (upstreamAuthMode(link.peer_kind) === 'subscription')
     return 'Subscription';
   return 'API key';
+}
+
+function PeerType({ link }: { link: UpstreamLink }) {
+  const words = useUpstreamType()(link.peer_id) ?? peerModeLabel(link);
+  return <span className="block text-body-sm text-text-faint">{words}</span>;
 }
 
 export function UpstreamLinksSection({
@@ -56,6 +63,7 @@ export function UpstreamLinksSection({
   const isSubscription = upstreamAuthMode(upstream.kind) === 'subscription';
   const provider = providerOf(upstream.kind);
   const links = upstream.links ?? [];
+  const typeOf = useUpstreamType();
   const createLink = useCreateUpstreamLink();
   const deleteLink = useDeleteUpstreamLink();
 
@@ -94,8 +102,16 @@ export function UpstreamLinksSection({
       .map((item) => ({
         value: item.id,
         label: item.name,
+        hint: typeOf(item),
       }));
-  }, [allUpstreams, isSubscription, linkedPeerIds, provider, upstream.id]);
+  }, [
+    allUpstreams,
+    isSubscription,
+    linkedPeerIds,
+    provider,
+    typeOf,
+    upstream.id,
+  ]);
 
   // Subscriptions always show a quiet 1-line Linked API credits section when editable.
   // Non-subscriptions show when linked or when editable subscriptions exist to link to.
@@ -326,36 +342,36 @@ export function UpstreamLinksSection({
             {relevantLinks.map((link) => (
               <li
                 key={`${link.direction}:${link.peer_id}:${link.relation}`}
-                className="grid min-h-12 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-0.5 border-b border-subtle py-1.5 text-body @xl:grid-cols-[minmax(0,15rem)_minmax(0,1fr)_auto]"
+                className="flex min-h-12 items-center justify-between gap-x-4 border-b border-subtle py-2 text-body"
               >
-                <span className="text-text-muted @max-xl:col-start-1 @xl:text-text">
-                  {peerModeLabel(link)}
-                </span>
                 <SdkButton
                   type="button"
                   data-testid={`upstream-link-jump-${link.peer_id}`}
                   onClick={() => {
                     onSelectUpstream(link.peer_id);
                   }}
-                  className="inline-flex min-w-0 items-center gap-2 justify-self-start rounded-xs text-left hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 max-lg:min-h-11 @max-xl:col-start-1"
+                  className="group/peer inline-flex min-w-0 items-start gap-2 rounded-xs text-left focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 max-lg:min-h-11"
                 >
-                  <span className="flex shrink-0 text-text-muted">
+                  <span className="mt-0.5 flex shrink-0 text-text-muted">
                     <ProviderLogo
                       provider={providerOf(link.peer_kind)}
                       size={16}
                     />
                   </span>
-                  <span className="font-medium text-text wrap-anywhere">
-                    {link.peer_name}
+                  <span className="min-w-0">
+                    <span className="font-medium text-text wrap-anywhere group-hover/peer:underline">
+                      {link.peer_name}
+                    </span>
+                    {!link.peer_enabled ? (
+                      <span className="ml-2 text-text-faint">Off</span>
+                    ) : null}
+                    <PeerType link={link} />
                   </span>
-                  {!link.peer_enabled ? (
-                    <span className="shrink-0 text-text-faint">Off</span>
-                  ) : null}
                 </SdkButton>
                 {canUpdate ? (
                   <Button
                     variant="ghost"
-                    className="-mr-3 @max-xl:col-start-2 @max-xl:row-span-2 @max-xl:row-start-1"
+                    className="-mr-3 shrink-0"
                     iconLeft={<Unlink />}
                     aria-label={`Unlink ${link.peer_name}`}
                     disabled={busy}

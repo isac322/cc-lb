@@ -19,6 +19,7 @@ import {
   validateEndpointInput,
   validateProfileName,
 } from '../federation/setupGenerators';
+import { isConnectClientId } from './clients';
 import {
   type ConnectAudience,
   type ConnectAuthKind,
@@ -26,6 +27,25 @@ import {
   type ConnectGeneratorInput,
   validateStaticProxyOrigin,
 } from './connectGenerators';
+
+const LAST_TOOL_KEY = 'cclb.connect.tool';
+
+function readLastTool(): ConnectClientId {
+  try {
+    const stored = window.localStorage.getItem(LAST_TOOL_KEY);
+    return isConnectClientId(stored) ? stored : 'claude';
+  } catch {
+    return 'claude';
+  }
+}
+
+function storeLastTool(tool: ConnectClientId) {
+  try {
+    window.localStorage.setItem(LAST_TOOL_KEY, tool);
+  } catch {
+    // Storage can be unavailable; the choice still holds for this visit.
+  }
+}
 
 const DEFAULT_PROFILE = 'default';
 const DEFAULT_CONFIG_PATH = '$HOME/.config/cc-lb-auth/config.toml';
@@ -150,7 +170,9 @@ export function useConnectSetup({
   const principalsQuery = usePrincipals();
 
   const [pickedAuth, setPickedAuth] = useState(auth);
-  const [client, setClient] = useState<ConnectClientId>(tool ?? 'claude');
+  const [client, setClient] = useState<ConnectClientId>(
+    () => tool ?? readLastTool(),
+  );
   useEffect(() => {
     if (auth) setPickedAuth(auth);
   }, [auth]);
@@ -329,6 +351,7 @@ export function useConnectSetup({
     client,
     selectClient(next: ConnectClientId) {
       setClient(next);
+      storeLastTool(next);
       onToolChange(next);
     },
     authKind,

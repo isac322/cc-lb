@@ -49,11 +49,7 @@ import { WindowSwatch } from '../../ui/WindowSwatch';
 import { ANCHOR_CLASS } from '../connect/parts';
 import { Fact } from '../Fact';
 import { OUTCOME_LABEL, REASON_LABEL } from './parts/copy';
-import {
-  laneFailureAttempt,
-  OUTCOME_SEVERITY,
-  SEVERITY_TEXT_CLASS,
-} from './parts/warmupViewModel';
+import { laneFailureAttempt, OUTCOME_SEVERITY } from './parts/warmupViewModel';
 import { WarmupHistoryDrawer } from './WarmupHistoryDrawer';
 
 function pluginSupportsWarmup(
@@ -140,9 +136,10 @@ function LanePrefix({ lane }: { lane: FireTarget }) {
 /** What one attempt did, in words: outcome, reason and age. */
 function AttemptValue({ attempt }: { attempt: WarmupAttempt }) {
   return (
-    <span className={SEVERITY_TEXT_CLASS[OUTCOME_SEVERITY[attempt.status]]}>
-      {OUTCOME_LABEL[attempt.status]}
-    </span>
+    <StatusBadge
+      tone={OUTCOME_SEVERITY[attempt.status]}
+      label={OUTCOME_LABEL[attempt.status]}
+    />
   );
 }
 

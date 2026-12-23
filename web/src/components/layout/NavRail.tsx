@@ -171,12 +171,14 @@ export function NavRail({
         aria-label="Main"
         className="-mx-1 min-h-0 flex-1 overflow-y-auto px-1 py-1"
       >
-        {groups.map((group) => (
+        {groups.map((group, index) => (
           <div
             key={group.id}
             className={cx(
-              group.label !== null &&
-                (collapsed ? 'mt-3 border-t border-subtle pt-3' : 'mt-4'),
+              index > 0 &&
+                (collapsed || group.label === null
+                  ? 'mt-3 border-t border-subtle pt-3'
+                  : 'mt-4'),
             )}
           >
             {group.label !== null ? (

@@ -67,13 +67,13 @@ export function shortName(window: string, name: LimitName): string {
 export function upstreamRow(
   state: UpstreamState,
   {
-    plan,
+    type,
     limitsPending,
     spend,
     credits,
   }: {
-    /** The subscription plan, or how the upstream signs in. */
-    plan: string;
+    /** From `upstreamTypeWords`: the plan, or how it signs in. */
+    type: string;
     limitsPending: boolean;
     /** Formatted cost of the last 7 days, for API keys. */
     spend: string | undefined;
@@ -88,7 +88,7 @@ export function upstreamRow(
   );
   const most = subscription ? mostUsedLimit(state) : null;
   const facts = [
-    plan,
+    type,
     credits,
     payer ? `credits from ${payer.peer_name}` : null,
   ].filter(Boolean);

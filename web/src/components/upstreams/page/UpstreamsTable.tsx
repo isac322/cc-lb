@@ -24,9 +24,9 @@ import {
   TableHeadCell,
   TableRow,
 } from '../../ui/Table';
+import { UpstreamType } from '../../ui/UpstreamType';
 import { WindowSwatch } from '../../ui/WindowSwatch';
 import { useLimitExtras } from './LimitExtras';
-import { planOrKind } from './listModel';
 import { FaultText } from './UpstreamRow';
 import type { Usage7d } from './usage7d';
 
@@ -115,13 +115,7 @@ function sortStates(
   });
 }
 
-function NameCell({
-  state,
-  mayReadAccount,
-}: {
-  state: UpstreamState;
-  mayReadAccount: boolean;
-}) {
+function NameCell({ state }: { state: UpstreamState }) {
   return (
     <span className="flex min-w-0 items-start gap-2.5">
       <span
@@ -142,10 +136,10 @@ function NameCell({
         >
           {state.upstream.name}
         </span>
-        <span className="block text-body-sm text-text-faint wrap-anywhere">
-          {planOrKind(state, mayReadAccount)}
-          {state.off ? ', off' : ''}
-        </span>
+        <UpstreamType upstream={state.upstream} />
+        {state.off ? (
+          <span className="block text-body-sm text-text-faint">Off</span>
+        ) : null}
         {state.faults.length > 0 ? (
           <span className="block text-body-sm wrap-anywhere">
             <FaultText state={state} />
@@ -182,7 +176,9 @@ function LimitCell({ limit }: { limit: LimitView }) {
         </span>
       )}
       {/* Says why a reading is missing or old; a current one speaks itself. */}
-      {verdict.pacePct === null && verdict.kind !== 'full' ? (
+      {verdict.pacePct === null &&
+      verdict.kind !== 'full' &&
+      verdict.kind !== 'no_forecast' ? (
         <span className="block text-body-sm text-text-muted">
           {verdict.title}
         </span>
@@ -216,12 +212,10 @@ function limitColumns(states: readonly UpstreamState[]) {
 
 function StackedRow({
   state,
-  mayReadAccount,
   onOpen,
   children,
 }: {
   state: UpstreamState;
-  mayReadAccount: boolean;
   onOpen: (id: string) => void;
   children: ReactNode;
 }) {
@@ -233,7 +227,7 @@ function StackedRow({
         className="flex w-full flex-col gap-3 rounded-xs py-3 text-left text-body hover:bg-hover-bg focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
         onClick={() => onOpen(state.upstream.id)}
       >
-        <NameCell state={state} mayReadAccount={mayReadAccount} />
+        <NameCell state={state} />
         {children}
       </button>
     </li>
@@ -247,7 +241,6 @@ function SubscriptionTable({
   pending,
   legend,
   extrasOf,
-  mayReadAccount,
   onOpen,
 }: {
   title: string;
@@ -257,7 +250,6 @@ function SubscriptionTable({
   /** Carries the key of the lanes, once per page. */
   legend: boolean;
   extrasOf: (state: UpstreamState) => ReactNode;
-  mayReadAccount: boolean;
   onOpen: (id: string) => void;
 }) {
   const [sorting, setSorting] = useState<Sorting | null>(null);
@@ -316,7 +308,7 @@ function SubscriptionTable({
                 onOpen={() => onOpen(state.upstream.id)}
               >
                 <TableCell className="py-3 align-top">
-                  <NameCell state={state} mayReadAccount={mayReadAccount} />
+                  <NameCell state={state} />
                 </TableCell>
                 {columns.map(([column]) => {
                   const limit = limitOf(state, column);
@@ -348,12 +340,7 @@ function SubscriptionTable({
           {sorted.map((state) => {
             const extra = extras.get(state.upstream.id);
             return (
-              <StackedRow
-                key={state.upstream.id}
-                state={state}
-                mayReadAccount={mayReadAccount}
-                onOpen={onOpen}
-              >
+              <StackedRow key={state.upstream.id} state={state} onOpen={onOpen}>
                 <span
                   className={cx(
                     'grid gap-x-6 gap-y-3 pl-6.5',
@@ -386,13 +373,11 @@ function KeyTable({
   states,
   width,
   usage,
-  mayReadAccount,
   onOpen,
 }: {
   states: readonly UpstreamState[];
   width: number;
   usage: ReadonlyMap<string, Usage7d> | undefined;
-  mayReadAccount: boolean;
   onOpen: (id: string) => void;
 }) {
   const { cost, compact, exact } = useNumbers();
@@ -454,21 +439,23 @@ function KeyTable({
                   onOpen={() => onOpen(state.upstream.id)}
                 >
                   <TableCell className="py-3 align-top">
-                    <NameCell state={state} mayReadAccount={mayReadAccount} />
+                    <NameCell state={state} />
                   </TableCell>
                   {hasPayers ? (
                     <TableCell className="py-3 align-top">
                       {payers(state).length > 0 ? (
                         payers(state).map((link) => (
-                          <button
-                            key={link.peer_id}
-                            type="button"
-                            aria-label={`Credits from ${link.peer_name}, open it`}
-                            className="touch-target block rounded-xs text-left text-accent-text wrap-anywhere hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
-                            onClick={() => onOpen(link.peer_id)}
-                          >
-                            {link.peer_name}
-                          </button>
+                          <div key={link.peer_id}>
+                            <button
+                              type="button"
+                              aria-label={`Credits from ${link.peer_name}, open it`}
+                              className="touch-target block rounded-xs text-left text-accent-text wrap-anywhere hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                              onClick={() => onOpen(link.peer_id)}
+                            >
+                              {link.peer_name}
+                            </button>
+                            <UpstreamType upstream={link.peer_id} />
+                          </div>
                         ))
                       ) : (
                         <EmptyValue label="No linked subscription" />
@@ -495,12 +482,7 @@ function KeyTable({
           {sorted.map((state) => {
             const used = spent(state.upstream.id);
             return (
-              <StackedRow
-                key={state.upstream.id}
-                state={state}
-                mayReadAccount={mayReadAccount}
-                onOpen={onOpen}
-              >
+              <StackedRow key={state.upstream.id} state={state} onOpen={onOpen}>
                 <span className="flex flex-col gap-0.5 pl-6.5 text-text-muted tabular-nums">
                   {used ? (
                     <span>
@@ -528,7 +510,6 @@ export function UpstreamsTable({
   states,
   pending,
   usage,
-  mayReadAccount,
   returnTo,
   onOpen,
 }: {
@@ -536,7 +517,6 @@ export function UpstreamsTable({
   states: readonly UpstreamState[];
   pending: boolean;
   usage: ReadonlyMap<string, Usage7d> | undefined;
-  mayReadAccount: boolean;
   /** The row a detail was opened from; it takes focus back. */
   returnTo: string | null;
   onOpen: (id: string) => void;
@@ -563,7 +543,7 @@ export function UpstreamsTable({
   const providers = PROVIDER_FAMILIES.filter((provider) =>
     subscriptions.some((state) => state.provider === provider),
   );
-  const shared = { width, mayReadAccount, onOpen };
+  const shared = { width, onOpen };
   return (
     <div ref={frameRef} className="flex min-w-0 flex-col gap-10">
       {/* The width decides between table and stacked rows, so wait for it. */}

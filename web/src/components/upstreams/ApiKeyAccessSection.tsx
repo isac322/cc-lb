@@ -166,7 +166,7 @@ export function ApiKeyAccessSection({
       ]
     : access.usage_report === 'ok'
       ? [
-          'Reported by Anthropic',
+          <StatusBadge key="v" tone="ok" label="Reported by Anthropic" />,
           usageAttribution === 'workspace'
             ? 'for the whole workspace'
             : 'updated every 5 minutes',
@@ -451,6 +451,8 @@ function ProviderAccessRows({
           value={
             state === 'denied' || state === 'failed' ? (
               <span className="text-warn-text">{value}</span>
+            ) : state === 'reported' ? (
+              <StatusBadge tone="ok" label={value} />
             ) : (
               value
             )

@@ -9,6 +9,7 @@ import {
   useRef,
   useState,
 } from 'react';
+import { PageSection } from '../components/kit/PageSection';
 import { useElementWidth } from '../components/kit/useElementWidth';
 import { HelpIcon } from '../components/ui/HelpIcon';
 import { PermissionState } from '../components/ui/PermissionState';
@@ -17,7 +18,6 @@ import {
   cx,
   Notice,
   SECTION_LINK_CLASS,
-  Section,
   Skeleton,
 } from '../components/ui/primitives';
 import {
@@ -425,9 +425,9 @@ export function TrafficSection({
 
   if (isPermissionDenied(summary.error)) {
     return (
-      <Section title="Traffic">
+      <PageSection title="Traffic">
         <PermissionState headingLevel={3} />
-      </Section>
+      </PageSection>
     );
   }
 
@@ -562,7 +562,7 @@ export function TrafficSection({
       .join(', ')}`;
 
   return (
-    <Section
+    <PageSection
       title="Traffic"
       subtitle={RANGE_WORDS[range].replace('last', 'Last')}
       action={
@@ -746,6 +746,6 @@ export function TrafficSection({
           ) : null}
         </div>
       )}
-    </Section>
+    </PageSection>
   );
 }

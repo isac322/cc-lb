@@ -3,7 +3,7 @@ import { useId, useMemo, useState } from 'react';
 import type { ProviderFamily } from '../../lib/providers';
 import { useCopyButton } from '../../lib/useCopyButton';
 import { ProviderLogo } from '../ui/ProviderLogo';
-import { Button, cx, IconButton, Section, Skeleton } from '../ui/primitives';
+import { Button, cx, IconButton, Skeleton } from '../ui/primitives';
 import { connectClient } from './clients';
 import {
   buildProviderEndpointRows,
@@ -100,37 +100,7 @@ export function ProviderAddresses({
   const rows = useMemo(() => buildProviderEndpointRows(origin), [origin]);
   const { endpoint, label } = connectClient(client);
   return (
-    <Section
-      title="Provider addresses"
-      subtitle="For a tool that is not listed above"
-      action={
-        // The wrapper carries the outdent, so the label keeps its full width.
-        <div className="sm:-mr-3 max-sm:-ml-3">
-          <Button
-            variant="ghost"
-            aria-expanded={showNotes}
-            aria-controls={
-              showNotes
-                ? rows.map((row) => `${notesId}-${row.id}`).join(' ')
-                : undefined
-            }
-            onClick={() => setShowNotes((value) => !value)}
-            iconRight={
-              <ChevronDown
-                aria-hidden="true"
-                strokeWidth={1.75}
-                className={cx(
-                  'transition-transform motion-reduce:transition-none',
-                  showNotes && 'rotate-180',
-                )}
-              />
-            }
-          >
-            Technical notes
-          </Button>
-        </div>
-      }
-    >
+    <div className="flex flex-col gap-3">
       <ul
         aria-busy={loading || undefined}
         className="@container border-t border-subtle"
@@ -155,6 +125,29 @@ export function ProviderAddresses({
           ),
         )}
       </ul>
+      <Button
+        variant="ghost"
+        className="-ml-3 self-start"
+        aria-expanded={showNotes}
+        aria-controls={
+          showNotes
+            ? rows.map((row) => `${notesId}-${row.id}`).join(' ')
+            : undefined
+        }
+        onClick={() => setShowNotes((value) => !value)}
+        iconRight={
+          <ChevronDown
+            aria-hidden="true"
+            strokeWidth={1.75}
+            className={cx(
+              'transition-transform motion-reduce:transition-none',
+              showNotes && 'rotate-180',
+            )}
+          />
+        }
+      >
+        Technical notes
+      </Button>
       {showNotes ? (
         <p className="max-w-[70ch] text-body-sm text-text-muted">
           Always keep the provider part of the path. Requests to a bare{' '}
@@ -166,6 +159,6 @@ export function ProviderAddresses({
           .
         </p>
       ) : null}
-    </Section>
+    </div>
   );
 }

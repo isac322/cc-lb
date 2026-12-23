@@ -21,6 +21,7 @@ import {
   useUsage,
 } from '../../../lib/queries';
 import type { UpstreamState } from '../../../lib/upstreamState';
+import { upstreamTypeWords } from '../../../lib/upstreamType';
 import {
   BillingNotice,
   billingGap,
@@ -50,7 +51,6 @@ import {
   facetCounts,
   groupLabels,
   matchesFacets,
-  planOrKind,
   UPSTREAM_COMPARE,
   upstreamSearchText,
 } from './listModel';
@@ -396,7 +396,6 @@ export function UpstreamsPage() {
                   states={result.visible}
                   pending={limitsPending}
                   usage={usage}
-                  mayReadAccount={mayReadAccount}
                   returnTo={openedFromTable.current}
                   onOpen={(id) => {
                     openedFromTable.current = id;
@@ -480,7 +479,7 @@ export function UpstreamsPage() {
           renderRow={(state) => {
             const used = usage?.get(state.upstream.id);
             return upstreamRow(state, {
-              plan: planOrKind(state, mayReadAccount),
+              type: upstreamTypeWords(state.upstream, mayReadAccount),
               credits: creditsOf(state),
               limitsPending,
               spend: usage && cost(used?.cost_usd_micros ?? 0),

@@ -28,7 +28,6 @@ import {
   type LucideIcon,
   Monitor,
   Moon,
-  Plug,
   Plus,
   RotateCcw,
   Search,
@@ -46,6 +45,7 @@ import {
   useState,
 } from 'react';
 import { useDesignNavigation, usePageAccess } from '../designs/registry';
+import type { NavGroup } from '../designs/types';
 import { useOrdinaryPermission } from '../lib/authSession';
 import {
   couponInventoryForUpstream,
@@ -277,7 +277,7 @@ function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
   const upstreams = useUpstreams();
   const { byId, needsAction } = useUpstreamStates();
   const principals = usePrincipals();
-  const { items: pages, providers } = useDesignNavigation();
+  const { groups, providers } = useDesignNavigation();
   const accessOf = usePageAccess();
   const { theme, setTheme } = useTheme();
   const [command] = useState(createCommandController);
@@ -436,14 +436,6 @@ function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
           },
         ]
       : []),
-    {
-      value: 'action:connect',
-      label: 'Connect this machine',
-      description: 'Copy the setup for a coding tool or SDK',
-      synonyms: ['local client setup install claude code codex gemini'],
-      icon: glyph(Plug),
-      target: { to: '/connect' },
-    },
     ...(mayReadSettings
       ? [
           {
@@ -547,29 +539,30 @@ function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
       ]
     : [];
 
+  const pagesOf = (id: NavGroup['id']): PaletteItem[] =>
+    (groups.find((entry) => entry.id === id)?.items ?? []).map((page) => {
+      const { path, label, Icon, description, keywords, search } = page;
+      const access = accessOf(page);
+      return {
+        value: `page:${path}`,
+        label,
+        description:
+          access === 'open'
+            ? description
+            : access === 'limited'
+              ? 'Limited for this role'
+              : 'This role cannot open it',
+        synonyms: ['go to open', ...keywords],
+        icon: glyph(access === 'locked' ? Lock : Icon),
+        target: { to: path, search },
+      };
+    });
+
   const items = [
     group('From what you typed', lookups),
     group('Needs action', fixes),
-    group(
-      'Pages',
-      pages.map((page) => {
-        const { path, label, Icon, description, keywords, search } = page;
-        const access = accessOf(page);
-        return {
-          value: `page:${path}`,
-          label,
-          description:
-            access === 'open'
-              ? description
-              : access === 'limited'
-                ? 'Limited for this role'
-                : 'This role cannot open it',
-          synonyms: ['go to open', ...keywords],
-          icon: glyph(access === 'locked' ? Lock : Icon),
-          target: { to: path, search },
-        };
-      }),
-    ),
+    group('Your own tool', pagesOf('connect')),
+    group('Pages', pagesOf('main')),
     group(
       'Providers',
       providers.map((provider) => ({
@@ -581,6 +574,7 @@ function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
         target: { to: '/providers/$provider', params: { provider } },
       })),
     ),
+    group('Admin', pagesOf('admin')),
     group('Actions', actions),
     group(
       'Upstreams',

@@ -25,8 +25,8 @@ const UNMATCHED = 'unmatched';
 const NO_PROVIDER = 'none';
 
 export interface FederationSearch {
-  /** `setup` opens "Add identity provider". */
-  tab?: 'config' | 'setup';
+  /** `setup` adds a provider with an agent, `manual` by hand. */
+  tab?: 'config' | 'setup' | 'manual';
   /** A provider ID, `signing-keys` or `unmatched`. */
   selectedId?: string;
   /** Opens the rule form of the selected provider once. */
@@ -171,11 +171,11 @@ export function FederationPage({
   const selected = issuers?.find(({ id }) => id === selectedId);
   const select = (id: string | undefined) => onSearch({ selectedId: id });
   const back = () => select(undefined);
-  const add = () => onSearch({ tab: 'setup' });
+  const adding = search.tab === 'setup' || search.tab === 'manual';
 
   useShellTitle(
     null,
-    search.tab === 'setup'
+    adding
       ? 'Add identity provider'
       : search.selectedId === SIGNING_KEYS
         ? 'Signing keys'
@@ -223,9 +223,10 @@ export function FederationPage({
     );
   }
 
-  if (search.tab === 'setup') {
+  if (adding) {
     return (
       <AddProvider
+        initialPath={search.tab === 'manual' ? 'manual' : 'agent'}
         data={data}
         canCreate={canEditIssuers && canEditRules}
         onLeave={(issuerId) => {
@@ -236,10 +237,13 @@ export function FederationPage({
     );
   }
 
-  const addButton = (
-    <Button variant="primary" onClick={add}>
-      Add identity provider
-    </Button>
+  const addButtons = (
+    <div className="flex flex-wrap gap-2">
+      <Button variant="primary" onClick={() => onSearch({ tab: 'setup' })}>
+        Automated setup
+      </Button>
+      <Button onClick={() => onSearch({ tab: 'manual' })}>Add by hand</Button>
+    </div>
   );
 
   const detail = (): ReactNode => {
@@ -343,9 +347,7 @@ export function FederationPage({
             service account proves who it is and gets a short-lived token, so no
             key has to be stored.
           </p>
-          <Button variant="primary" onClick={add}>
-            Add identity provider
-          </Button>
+          {layout.sideBySide ? null : addButtons}
         </div>
       </PlainPane>
     );
@@ -385,9 +387,19 @@ export function FederationPage({
           }}
           toolbarSlot={
             <div className="flex flex-col gap-3">
-              <p className="px-3 text-body-sm text-text-muted max-md:px-0">
-                Company and workload sign-in, without proxy keys
-              </p>
+              <div className="surface-raise flex flex-col gap-3 rounded-md px-4 py-3.5">
+                <div className="flex flex-col gap-1">
+                  <h2 className="text-title-card text-text">
+                    Add an identity provider
+                  </h2>
+                  <p className="text-body-sm text-text-muted">
+                    {
+                      'Answer a question or two and copy a prompt. Your coding agent sets up the provider and cc\u2011lb.'
+                    }
+                  </p>
+                </div>
+                {addButtons}
+              </div>
               <div className="flex flex-wrap items-center gap-2">
                 <label className="relative block min-w-[min(100%,8rem)] flex-1">
                   <span className="sr-only">Find an identity provider</span>
@@ -409,7 +421,6 @@ export function FederationPage({
                     className={cx(INPUT_SM_CLASS, 'pl-8')}
                   />
                 </label>
-                {addButton}
               </div>
               {needle && providers.length === 0 && issuers?.length ? (
                 <p role="status" className="px-3 text-body-sm text-text-muted">

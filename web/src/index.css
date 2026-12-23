@@ -210,8 +210,8 @@
     --color-accent-dim: rgb(204 221 238 / 0.14);
     --color-accent-text: #a9c6e3;
     --color-accent-ink: #181a1c;
-    /* Healthy is neutral ink. Green (`traffic-success`) only says live,
-       connected or passed. Amber will be a problem; red is one. */
+    /* Normal states with a word beside them (connected, healthy, passed)
+       are green, `traffic-success`; `ok` is neutral ink for the rest. Amber will be a problem; red is one. */
     --color-ok: #c0c1c3;
     --color-success-text: #c0c1c3;
     --color-traffic-success: #67d69c;
@@ -231,6 +231,10 @@
     --color-row-hover-solid: color-mix(in srgb, var(--color-bg), rgb(255 255 255) 4%);
     /* The faint fill between two gate brackets. */
     --color-selected: rgb(255 255 255 / 0.06);
+    /* The current place; `hover` and `pressed` are its neighbours. */
+    --color-place: color-mix(in srgb, var(--color-accent) 18%, transparent);
+    --color-place-hover: color-mix(in srgb, var(--color-accent) 21%, transparent);
+    --color-place-pressed: color-mix(in srgb, var(--color-accent) 12%, transparent);
     --color-overlay-1: rgb(255 255 255 / 0.02);
     --color-overlay-2: rgb(255 255 255 / 0.03);
     --color-overlay-3: rgb(255 255 255 / 0.04);
@@ -315,6 +319,9 @@
     --color-hover-bg: rgb(24 25 28 / 0.04);
     --color-row-hover-solid: color-mix(in srgb, var(--color-bg), rgb(24 25 28) 4%);
     --color-selected: rgb(24 25 28 / 0.05);
+    --color-place: color-mix(in srgb, var(--color-accent) 13%, transparent);
+    --color-place-hover: color-mix(in srgb, var(--color-accent) 16%, transparent);
+    --color-place-pressed: color-mix(in srgb, var(--color-accent) 9%, transparent);
     --color-overlay-1: rgb(24 25 28 / 0.02);
     --color-overlay-2: rgb(24 25 28 / 0.03);
     --color-overlay-3: rgb(24 25 28 / 0.04);
@@ -396,6 +403,9 @@
       --color-hover-bg: rgb(24 25 28 / 0.04);
       --color-row-hover-solid: color-mix(in srgb, var(--color-bg), rgb(24 25 28) 4%);
       --color-selected: rgb(24 25 28 / 0.05);
+    --color-place: color-mix(in srgb, var(--color-accent) 13%, transparent);
+    --color-place-hover: color-mix(in srgb, var(--color-accent) 16%, transparent);
+    --color-place-pressed: color-mix(in srgb, var(--color-accent) 9%, transparent);
       --color-overlay-1: rgb(24 25 28 / 0.02);
       --color-overlay-2: rgb(24 25 28 / 0.03);
       --color-overlay-3: rgb(24 25 28 / 0.04);
@@ -585,56 +595,66 @@
 }
 
 /* ── Gate: "you are here" ──
-   The current place sits between two square brackets over a faint fill. `gate`
-   draws ink brackets (primary place: the rail), `gate-quiet` mute ones (tab,
-   list row, tile, table row). Only for places; never on buttons, filters or as
-   decoration. Brackets are borders, so forced colors keeps them. */
+   The current place is a tinted surface, a clear step above hover, with full
+   ink and one accent mark: an upright at the start of a stacked place (rail,
+   list row, tile, table row), a line under a place in a row (`gate-across`:
+   tabs, top bar, phone bar). `gate` is the shell's own navigation, `gate-quiet`
+   places inside a page. Only for places; never on buttons, filters or as
+   decoration. `data-selection="brackets"` on <html> draws the earlier look. */
 @layer utilities {
   .gate,
   .gate-quiet {
     position: relative;
   }
-  .gate-quiet {
-    --gate-ink: var(--color-text-muted);
-  }
-  :is(.gate, .gate-quiet)::before,
-  :is(.gate, .gate-quiet)::after {
+  :is(.gate, .gate-quiet)::before {
     content: "";
     position: absolute;
-    inset-block: 0;
-    width: 6px;
-    border: 1.5px solid var(--gate-ink, var(--color-text));
+    inset-block: 22%;
+    left: var(--gate-edge, 0);
+    width: 3px;
+    border-radius: 2px;
+    background: var(--color-accent);
     opacity: 0;
     pointer-events: none;
     transition: opacity 150ms ease-out;
   }
-  :is(.gate, .gate-quiet)::before {
-    left: calc(var(--gate-outset, 0px) * -1);
-    border-right: 0;
+  .gate-across::before {
+    inset: auto 8px 0;
+    width: auto;
+    height: 3px;
   }
-  :is(.gate, .gate-quiet)::after {
-    right: calc(var(--gate-outset, 0px) * -1);
-    border-left: 0;
+  /* Pressed: between hover and selected. */
+  :root
+    :is(.gate, .gate-quiet):is(a, button, [role], [tabindex]):active:not(
+      :has(:is(a, button, input, [role="switch"]):active)
+    ) {
+    background-color: var(--color-place-pressed);
   }
-  :is(.gate, .gate-quiet):is(
+  :root
+    :is(.gate, .gate-quiet):is(
       [aria-current]:not([aria-current="false"]),
       [aria-selected="true"],
       [aria-checked="true"][role="radio"],
       [data-selected="true"]
     ) {
-    border-radius: 0;
-    background-color: var(--color-selected);
+    --color-text-faint: var(--color-text-muted);
+    background-color: var(--color-place);
     color: var(--color-text);
-    &::before,
-    &::after {
+    &::before {
       opacity: 1;
     }
+    &:is(:hover, [data-highlighted]) {
+      background-color: var(--color-place-hover);
+    }
   }
-  /* Table rows start flush with the section title, so their gate stands in
-     the gutter outside the first and last cell. A pseudo-element of a `tr`
-     would become a cell, so the brackets belong to the outer cells. */
-  tr:is(.gate, .gate-quiet)::before,
-  tr:is(.gate, .gate-quiet)::after {
+  /* Stacked navigation has a fixed width, so heavier ink moves nothing. */
+  :root .gate:not(.gate-across)[aria-current="page"] {
+    font-weight: 600;
+  }
+  /* Table rows start flush with the section title, so their fill and mark
+     reach into the gutter. A pseudo-element of a `tr` would become a cell, so
+     the mark belongs to the first cell. */
+  tr:is(.gate, .gate-quiet)::before {
     content: var(--gate-row, none);
   }
   tr:is(.gate, .gate-quiet):is(
@@ -642,24 +662,28 @@
       [aria-selected="true"],
       [data-selected="true"]
     ) {
-    box-shadow: -10px 0 0 var(--gate-gutter, var(--color-selected)),
-      10px 0 0 var(--gate-gutter, var(--color-selected));
-    & > :first-child::before,
-    & > :last-child::after {
-      content: var(--gate-cell, "");
-      position: absolute;
-      inset-block: 0;
-      width: 6px;
-      border: 1.5px solid var(--gate-ink, var(--color-text));
-      pointer-events: none;
+    box-shadow: -10px 0 0 var(--gate-gutter, var(--color-place)),
+      10px 0 0 var(--gate-gutter, var(--color-place));
+    &:hover {
+      box-shadow: -10px 0 0 var(--gate-gutter, var(--color-place-hover)),
+        10px 0 0 var(--gate-gutter, var(--color-place-hover));
     }
     & > :first-child::before {
+      content: var(--gate-cell, "");
+      position: absolute;
+      inset-block: 22%;
       left: -10px;
-      border-right: 0;
+      width: 3px;
+      border-radius: 2px;
+      background: var(--color-accent);
+      pointer-events: none;
     }
-    & > :last-child::after {
-      right: -10px;
-      border-left: 0;
+  }
+  /* Forced colors drop fills; a border survives as the mark. */
+  @media (forced-colors: active) {
+    :is(.gate, .gate-quiet)::before,
+    tr:is(.gate, .gate-quiet) > :first-child::before {
+      border: 2px solid Highlight;
     }
   }
 }
@@ -668,12 +692,80 @@
     position: relative;
   }
 }
+
+/* The compared alternative: two square brackets over a faint fill, ink in the
+   shell's navigation and mute inside a page. */
+@layer utilities {
+  :root[data-selection="brackets"] {
+    --color-place: var(--color-selected);
+    --color-place-hover: var(--color-selected);
+    & .gate-quiet {
+      --gate-ink: var(--color-text-muted);
+    }
+    & :is(.gate, .gate-quiet)::before,
+    & :is(.gate, .gate-quiet)::after,
+    & tr:is(.gate, .gate-quiet) > :first-child::before,
+    & tr:is(.gate, .gate-quiet) > :last-child::after {
+      position: absolute;
+      inset-block: 0;
+      width: 6px;
+      height: auto;
+      border: 1.5px solid var(--gate-ink, var(--color-text));
+      border-radius: 0;
+      background: none;
+      pointer-events: none;
+    }
+    & :is(.gate, .gate-quiet)::after {
+      content: "";
+      opacity: 0;
+      transition: opacity 150ms ease-out;
+    }
+    & tr:is(.gate, .gate-quiet)::after {
+      content: var(--gate-row, none);
+    }
+    & :is(.gate, .gate-quiet)::before {
+      inset-inline: var(--gate-edge, 0) auto;
+      border-right: 0;
+    }
+    & :is(.gate, .gate-quiet)::after {
+      inset-inline: auto var(--gate-edge, 0);
+      border-left: 0;
+    }
+    & :is(.gate, .gate-quiet):is(
+        [aria-current]:not([aria-current="false"]),
+        [aria-selected="true"],
+        [aria-checked="true"][role="radio"],
+        [data-selected="true"]
+      ) {
+      border-radius: 0;
+      font-weight: 500;
+      &::after {
+        opacity: 1;
+      }
+    }
+    & tr:is(.gate, .gate-quiet) > :first-child::before {
+      inset-inline: -10px auto;
+      border-right: 0;
+    }
+    & tr:is(.gate, .gate-quiet):is(
+        [aria-current="true"],
+        [aria-selected="true"],
+        [data-selected="true"]
+      )
+      > :last-child::after {
+      content: var(--gate-cell, "");
+      inset-inline: auto -10px;
+      border-left: 0;
+    }
+  }
+}
 /* For a table row laid out as a card (`display: flex` or `block`, usually
-   under a container variant): the brackets go back to the row's own edges. */
+   under a container variant): the row itself
+   draws the mark, in the same gutter. */
 @utility gate-card {
   --gate-row: "";
   --gate-cell: none;
-  --gate-gutter: transparent;
+  --gate-edge: -10px;
 }
 
 /* ── Lane: one limit ──
@@ -768,7 +860,7 @@
    also carried by text. */
 .status-dot { display: inline-block; flex-shrink: 0; width: 6px; height: 6px; border-radius: 50%; vertical-align: middle; }
 .status-dot.lg { width: 8px; height: 8px; }
-.status-dot.ok { background: var(--color-neutral); }
+.status-dot.ok { background: var(--color-traffic-success); }
 .status-dot.warn { background: var(--color-warn); }
 .status-dot.danger { background: var(--color-danger); }
 .status-dot.neutral { background: var(--color-neutral); }
