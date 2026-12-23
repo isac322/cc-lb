@@ -45,6 +45,10 @@ mod limit_input_estimate;
 #[cfg(not(loom))]
 pub use cc_lb_routing_eval::model_resolution;
 #[cfg(not(loom))]
+pub mod muse;
+#[cfg(not(loom))]
+pub mod muse_websocket;
+#[cfg(not(loom))]
 pub mod openai_compat;
 #[cfg(not(loom))]
 pub mod provider_cache;
@@ -100,7 +104,9 @@ pub use dns_cache::MetricDnsResolver;
 pub use drain::{DrainController, proxy_drain_middleware};
 pub use error_envelope::parse_retry_after_from_headers;
 #[cfg(not(loom))]
-pub use error_format::{anthropic_error_response, provider_scope_error_response};
+pub use error_format::{
+    anthropic_error_response, provider_route_error_response, provider_scope_error_response,
+};
 #[cfg(not(loom))]
 pub use hop_by_hop::{
     HopByHopStripLayer, HopByHopStripService, is_ingress_proxy_header,
@@ -112,6 +118,8 @@ pub use lifecycle::{
     AuthLimitSubject, Body, DispatchError, Lifecycle, LifecycleConfig, LimitCostEstimator,
     LimitSubjectProvider, ProxyError, RequestKind, UpstreamDispatch, build_candidates,
 };
+#[cfg(not(loom))]
+pub use muse::{is_muse_code_client, is_muse_http_route};
 #[cfg(not(loom))]
 pub use provider_capability::{is_unscoped_gemini_http_route, is_xai_http_route};
 #[cfg(not(loom))]

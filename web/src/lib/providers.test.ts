@@ -11,6 +11,7 @@ import { intersectProviders } from './previewControls';
 import {
   capabilitiesOf,
   defaultEndpointFor,
+  inferProviderFromModel,
   installationFromUpstreams,
   isDefaultProviderEndpoint,
   isMissingCredentialError,
@@ -147,17 +148,17 @@ describe('Vertex web contracts', () => {
 
 describe('request event provider taxonomy', () => {
   test.each([
-    ['messages', ['anthropic']],
-    ['count_tokens', ['anthropic', 'openai']],
-    ['openai_responses', ['openai', 'xai']],
+    ['messages', ['anthropic', 'muse']],
+    ['count_tokens', ['anthropic', 'openai', 'muse']],
+    ['openai_responses', ['openai', 'xai', 'muse']],
     ['gemini_generate_content', ['gemini']],
     ['gemini_count_tokens', ['gemini']],
-    ['chat_completions', ['openai', 'gemini', 'xai']],
+    ['chat_completions', ['openai', 'gemini', 'xai', 'muse']],
     ['completions', ['anthropic', 'openai']],
     ['embeddings', ['openai', 'gemini']],
     ['moderations', ['openai']],
-    ['audio', ['openai', 'xai']],
-    ['images', ['openai', 'gemini', 'xai']],
+    ['audio', ['openai', 'xai', 'muse']],
+    ['images', ['openai', 'gemini', 'xai', 'muse']],
     ['codex_auxiliary', ['openai']],
     ['gemini_predict', ['gemini']],
     ['models', []],
@@ -213,6 +214,18 @@ describe('request event provider taxonomy', () => {
     ]);
   });
 
+  test.each([
+    ['muse-spark-1.3', 'muse'],
+    ['meta/muse-video-2.0', 'muse'],
+    ['sam-3.1', 'muse'],
+    ['assetgen-pro', 'muse'],
+    ['sample-model', null],
+    ['claude-sonnet-4-6', 'anthropic'],
+    ['grok-4', 'xai'],
+  ] as const)('infers the family of model %s as %s', (model, family) => {
+    expect(inferProviderFromModel(model)).toBe(family);
+  });
+
   test('recognizes every OAuth credential kind', () => {
     expect(
       (
@@ -244,6 +257,24 @@ describe('provider capability and display truth', () => {
         subscriptionQuota: kind === 'xai_oauth',
         routingQuota: kind === 'xai_oauth',
         quotaHistory: kind === 'xai_oauth',
+        limitReset: false,
+        warmup: false,
+        cacheKeepalive: false,
+        anthropicBillingNotice: false,
+      });
+    },
+  );
+  test.each(['muse_api_key', 'muse_oauth'] as const)(
+    'limits %s to quota, routing and history on the Meta endpoint',
+    (kind) => {
+      const subscription = kind === 'muse_oauth';
+      expect(providerOf(kind)).toBe('muse');
+      expect(isOAuthUpstreamKind(kind)).toBe(subscription);
+      expect(defaultEndpointFor(kind)).toBe('https://api.meta.ai/');
+      expect(capabilitiesOf(kind)).toEqual({
+        subscriptionQuota: subscription,
+        routingQuota: subscription,
+        quotaHistory: subscription,
         limitReset: false,
         warmup: false,
         cacheKeepalive: false,

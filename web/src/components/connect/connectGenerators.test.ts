@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { describe, expect, test } from 'vitest';
 import type { FederationIssuer, FederationRule } from '../../lib/api';
 import {
@@ -110,25 +111,68 @@ describe('connectGenerators', () => {
     ).toMatch(/brackets/i);
   });
 
-  test('buildProviderEndpointRows returns all four providers with prefixed paths', () => {
+  test('buildProviderEndpointRows returns every provider with prefixed paths', () => {
     const rows = buildProviderEndpointRows('https://proxy.example.com///');
     expect(rows.map((r) => r.provider)).toEqual([
       'Anthropic',
       'OpenAI',
       'Gemini',
       'xAI',
+      'Muse',
     ]);
     expect(rows[0]?.baseUrl).toBe('https://proxy.example.com/anthropic');
     expect(rows[1]?.baseUrl).toContain('https://proxy.example.com/openai/v1');
     expect(rows[2]?.baseUrl).toBe('https://proxy.example.com/gemini');
     expect(rows[3]?.baseUrl).toBe('https://proxy.example.com/xai/v1');
+    expect(rows[4]?.baseUrl).toContain('https://proxy.example.com/muse/v1');
   });
 
-  test('buildConnectAgentPrompt covers all six clients with zero-token verification in both static and federation modes', () => {
+  test('Muse Code reads a cc-lb credential from bearer_command', () => {
+    type MuseSettings = {
+      endpoint_transport: {
+        base_url: string;
+        auth: string;
+        bearer_command: string[];
+        bearer_refresh_secs?: number;
+      };
+    };
+    const settings = (snippets: ConnectSnippet[]) =>
+      JSON.parse(snippetCode(snippets, 'muse-settings')) as MuseSettings;
+
+    const federated = settings(buildConnectManualSnippets(fedInput('muse')));
+    expect(federated).toEqual({
+      schema_version: 1,
+      provider: 'meta',
+      endpoint_transport: {
+        base_url: 'https://proxy.example.com/muse/v1',
+        auth: 'command',
+        bearer_command: ['/bin/sh', '-c', helper],
+        bearer_refresh_secs: 300,
+      },
+    });
+    const fixed = settings(
+      buildConnectManualSnippets({ ...fedInput('muse'), authKind: 'static' }),
+    );
+    expect(fixed.endpoint_transport.bearer_command).toEqual([
+      '/bin/sh',
+      '-c',
+      'cat "$HOME/.config/cc-lb/proxy-key"',
+    ]);
+    expect(fixed.endpoint_transport.bearer_refresh_secs).toBeUndefined();
+
+    const prompt = buildConnectAgentPrompt(fedInput('muse'));
+    expect(prompt).toContain('changing only `base_url` sends the key Meta');
+    expect(prompt).toContain('muse_subscription_requires_muse_code');
+    // The check must never imitate Muse Code to reach a subscription.
+    expect(prompt).not.toMatch(/x-client-id|x-tbh-|user-agent/i);
+  });
+
+  test('buildConnectAgentPrompt covers all seven clients with zero-token verification in both static and federation modes', () => {
     const clients: ConnectClientId[] = [
       'claude',
       'codex',
       'gemini',
+      'muse',
       'omp',
       'opencode',
       'sdk',
@@ -247,6 +291,7 @@ describe('connectGenerators', () => {
         settings: { baseURL: 'https://proxy.example.com/gemini/v1beta' },
       },
       xai: { settings: { baseURL: 'https://proxy.example.com/xai/v1' } },
+      meta: { settings: { baseURL: 'https://proxy.example.com/muse/v1' } },
     });
     const plugin = snippetCode(snippets, 'opencode-plugin');
     expect(plugin).toContain('ctx.session.hook("http.request"');
@@ -320,6 +365,7 @@ describe('connectGenerators', () => {
       'omp',
       'opencode',
       'sdk',
+      'muse',
     ];
     for (const client of clients) {
       const prompt = buildConnectAgentPrompt({
@@ -358,6 +404,53 @@ describe('connectGenerators', () => {
     expect(claudeManual[0]?.code).not.toContain('apiKeyHelper');
   });
 
+  test.each(['omp', 'opencode', 'sdk'] as const)(
+    '%s verification reports Muse without failing on it',
+    (client) => {
+      const command = snippetCode(
+        buildConnectManualSnippets({
+          ...fedInput(client),
+          federation: { ...baseFederation, authMode: 'proxy_header' },
+        }),
+        'verify-zero-token',
+      );
+      const fakeCurl =
+        'curl() { for url; do :; done; case "$url" in */muse/*) printf "%s" "$MUSE" ;; *) printf "%s" "$OTHERS" ;; esac; }';
+      const verify = (muse: string, others = '200 application/json') => {
+        const result = spawnSync('/bin/sh', ['-c', `${fakeCurl}\n${command}`], {
+          encoding: 'utf8',
+          env: { ...process.env, MUSE: muse, OTHERS: others },
+        });
+        return { status: result.status, stdout: result.stdout };
+      };
+
+      expect(verify('{}\n200 application/json')).toEqual({
+        status: 0,
+        stdout: 'OK\nMuse: OK\n',
+      });
+      const subscriptionOnly = verify(
+        '{"error":{"code":"muse_subscription_requires_muse_code"}}\n403 application/json',
+      );
+      expect(subscriptionOnly.status).toBe(0);
+      expect(subscriptionOnly.stdout).toContain('Muse: Muse Code only');
+      const missing = verify('{}\n503 application/json');
+      expect(missing.status).toBe(0);
+      expect(missing.stdout).toContain('Muse: not available (503');
+      expect(verify('{}\n200 application/json', '401 text/html').status).toBe(
+        1,
+      );
+    },
+  );
+
+  test('path guidance says unprefixed calls can reach another provider', () => {
+    const prompt = buildConnectAgentPrompt({
+      ...fedInput('sdk'),
+      federation: { ...baseFederation, authMode: 'proxy_header' },
+    });
+    expect(prompt).toContain('`/v1/responses` goes to OpenAI');
+    expect(prompt).toContain('`/v1/messages` goes to Anthropic');
+  });
+
   test('verify commands require HTTP 200 application/json so 302 redirects and SPA HTML fallbacks fail', () => {
     const clients: ConnectClientId[] = [
       'claude',
@@ -366,6 +459,7 @@ describe('connectGenerators', () => {
       'omp',
       'opencode',
       'sdk',
+      'muse',
     ];
     for (const client of clients) {
       const prompt = buildConnectAgentPrompt({

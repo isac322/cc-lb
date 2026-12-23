@@ -78,6 +78,7 @@ async fn renewal_is_priced_only_after_terminal() {
             setup_timings: Default::default(),
             io_timings: Default::default(),
             upstream_body_ms: None,
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,
@@ -142,6 +143,7 @@ async fn send_renewal_pricing_inputs(tx: &mpsc::Sender<LifecycleEvent>, event_id
         stream: false,
         source_kind: Some("renewal".to_owned()),
         source_ref_id: Some(format!("session-{event_id}")),
+        ingress_provider: None,
         event_kind: Some(cc_lb_request_log::RequestEventKind::Renewal),
         protocol: None,
     })

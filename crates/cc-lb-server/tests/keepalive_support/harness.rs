@@ -231,6 +231,7 @@ impl Harness {
             oauth_profile: Default::default(),
             scopes: vec!["messages".to_owned()],
             never_refresh: true,
+            muse: None,
         };
         let encrypted =
             cc_lb_aead::EncryptedOAuthTokens::encrypt(&aead, &tokens, upstream_id.as_bytes())

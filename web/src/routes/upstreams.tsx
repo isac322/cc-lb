@@ -128,6 +128,7 @@ import {
   geminiRetainedReading,
   hasQuotaCardPace,
   hasReportedXaiQuota,
+  isSubscriptionInactive,
   selectQuotaCardSnapshots,
   selectQuotaDetailState,
   selectVisibleGraphWindows,
@@ -160,6 +161,7 @@ import {
   apiKeyAccessOf,
   isPermissionDenied,
   keyUsageProvenance,
+  MUSE_QUOTA_WINDOWS,
   type OrganizationMetadataInner,
   type UpstreamOAuthStatusResponse,
   WIF_RECONFIGURATION_REQUIRED,
@@ -323,6 +325,7 @@ const ROW_WINDOWS_BY_PROVIDER: Record<
     ['7d', '7d'],
   ],
   xai: XAI_QUOTA_WINDOWS.map((window) => [window, windowLabel(window)]),
+  muse: MUSE_QUOTA_WINDOWS.map((window) => [window, windowLabel(window)]),
   gemini: [
     ['gemini_5h', windowLabel('gemini_5h')],
     ['gemini_7d', windowLabel('gemini_7d')],
@@ -346,6 +349,7 @@ function visibleRowWindowsByProvider(
     openai: ROW_WINDOWS_BY_PROVIDER.openai,
     gemini: ROW_WINDOWS_BY_PROVIDER.gemini,
     xai: ROW_WINDOWS_BY_PROVIDER.xai,
+    muse: ROW_WINDOWS_BY_PROVIDER.muse,
   };
 
   for (const provider of PROVIDER_FAMILIES) {
@@ -389,6 +393,7 @@ const PEAK_WINDOWS: ReadonlySet<string> = new Set([
   '7d_opus',
   '7d_fable',
   ...XAI_QUOTA_WINDOWS,
+  ...MUSE_QUOTA_WINDOWS,
 ]);
 
 type RowSnapshot = UpstreamUsageRow['windows'][number];
@@ -472,6 +477,8 @@ function rowProblem(
     return { tone: 'warn', label: 'Key not verified' };
   if (attentionReason === 'credential_check')
     return { tone: 'warn', label: 'Credential check failed' };
+  if (row.upstream.enabled && isSubscriptionInactive(row.windows))
+    return { tone: 'warn', label: 'Plan inactive' };
   return null;
 }
 
@@ -1465,8 +1472,8 @@ const QUOTA_CHART_HEIGHT = 280;
 
 /**
  * Windows that keep a gradient fill in the quota-history chart: the two
- * shared windows, Gemini's model-family windows, xAI's subscription windows
- * and Anthropic's Fable window. Legacy model windows and Anthropic overage
+ * shared windows, Gemini's model-family windows, xAI's and Muse's subscription
+ * windows and Anthropic's Fable window. Legacy model windows and Anthropic overage
  * draw as bare strokes so five-plus overlapping windows stay readable.
  * Unified restrictions and Codex credits never draw.
  */
@@ -1479,6 +1486,8 @@ const QUOTA_FILL_WINDOWS: Record<string, true> = {
   third_party_7d: true,
   xai_weekly: true,
   xai_monthly: true,
+  muse_5h: true,
+  muse_7d: true,
   '7d_fable': true,
 };
 
@@ -2171,7 +2180,9 @@ export function DetailView({
           ? 'gemini'
           : upstream.kind === 'xai_api_key'
             ? 'xai'
-            : null;
+            : upstream.kind === 'muse_api_key'
+              ? 'muse'
+              : null;
   /** Replace key, from the key notice or Access: one dialog for the pane. */
   const [replaceOpen, setReplaceOpen] = useState(false);
   const [wifSwitchOpen, setWifSwitchOpen] = useState(false);
@@ -2425,6 +2436,12 @@ export function DetailView({
             tone="help"
             label="xAI quota and warm-up"
             text="Grok subscriptions use billing-period quotas (7d and untimed 1mo) rather than rolling 5-hour windows, so xAI OAuth upstreams are excluded from scheduled warm-up unless rolling windows are verified."
+          />
+        ) : upstream.kind === 'muse_oauth' ? (
+          <HelpIcon
+            tone="help"
+            label="Muse Code subscription routing"
+            text="Meta limits this subscription to Muse Code, so cc-lb routes only Muse Code requests here and never sends warm-up requests. Add a Muse API key for other clients."
           />
         ) : undefined
       }
@@ -2976,7 +2993,9 @@ export function DetailView({
       upstream.status.last_apply_error ||
         upstreamRuntimeStatus?.last_apply_error,
     );
+  const planInactive = isSubscriptionInactive(selectedLatest?.windows);
   const hasNotices =
+    planInactive ||
     reconnectNudge != null ||
     refreshFailing ||
     credentialMissing ||
@@ -3041,6 +3060,13 @@ export function DetailView({
                   nudge={reconnectNudge}
                   onReconnect={onConnect}
                 />
+              ) : null}
+              {planInactive ? (
+                <Notice tone="warning" title="Plan inactive">
+                  Meta reports no active Muse Code plan for this account. New
+                  requests use another Muse upstream when one is available.
+                  Renew the plan with Meta.
+                </Notice>
               ) : null}
               {refreshFailing ? (
                 <Notice tone="warning" title="Refresh failing">
@@ -3221,6 +3247,7 @@ export function DetailView({
                   upstream.kind !== 'gemini_api_key' &&
                   upstream.kind !== 'vertex_api_key' &&
                   providerOf(upstream.kind) !== 'xai' &&
+                  providerOf(upstream.kind) !== 'muse' &&
                   apiKeyUsable(keyAccess)
                 }
                 vertexBillingHref={

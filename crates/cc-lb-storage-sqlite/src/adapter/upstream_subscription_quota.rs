@@ -252,7 +252,7 @@ async fn record_samples_under_generation(
     Ok(true)
 }
 
-/// Deletes the current quota readings of an OpenAI or Gemini OAuth upstream
+/// Deletes the current quota readings of an OpenAI, Gemini or Muse OAuth upstream
 /// inside the caller's credential-replacement transaction. Checkpoint history
 /// is kept, and xAI keeps its own boundary handling.
 pub(crate) async fn reset_current_oauth_quota_in_tx(
@@ -264,7 +264,7 @@ pub(crate) async fn reset_current_oauth_quota_in_tx(
         "DELETE FROM upstream_subscription_quota_latest_v1
          WHERE upstream_id = ?1
            AND EXISTS (SELECT 1 FROM upstream_spec_v1
-                       WHERE id = ?1 AND kind IN ('openai_oauth','gemini_oauth'))",
+                       WHERE id = ?1 AND kind IN ('openai_oauth','gemini_oauth','muse_oauth'))",
     )
     .bind(upstream_id)
     .execute(&mut **tx)
@@ -1146,12 +1146,13 @@ const fn provider_lot_window_secs(window: SubscriptionQuotaWindow) -> Option<u64
         | SubscriptionQuotaWindow::SevenDaySonnet
         | SubscriptionQuotaWindow::SevenDayOpus
         | SubscriptionQuotaWindow::SevenDayFable => Some(7 * 24 * 3_600),
-        SubscriptionQuotaWindow::GeminiFiveHour | SubscriptionQuotaWindow::ThirdPartyFiveHour => {
-            Some(5 * 3_600)
-        }
+        SubscriptionQuotaWindow::GeminiFiveHour
+        | SubscriptionQuotaWindow::ThirdPartyFiveHour
+        | SubscriptionQuotaWindow::MuseFiveHour => Some(5 * 3_600),
         SubscriptionQuotaWindow::GeminiSevenDay
         | SubscriptionQuotaWindow::ThirdPartySevenDay
-        | SubscriptionQuotaWindow::XaiWeekly => Some(7 * 24 * 3_600),
+        | SubscriptionQuotaWindow::XaiWeekly
+        | SubscriptionQuotaWindow::MuseWeekly => Some(7 * 24 * 3_600),
         SubscriptionQuotaWindow::Overage
         | SubscriptionQuotaWindow::Unified
         | SubscriptionQuotaWindow::XaiMonthly => None,

@@ -39,18 +39,20 @@ export const subscriptionPreference = {
     ],
   },
   supported_slots: ['router'],
-  supported_providers: ['anthropic', 'gemini', 'openai', 'xai'],
+  supported_providers: ['anthropic', 'gemini', 'muse', 'openai', 'xai'],
   provider_hooks: {
     anthropic: ['filter'],
     gemini: ['filter'],
     openai: ['filter'],
     xai: ['filter'],
+    muse: ['filter'],
   },
   provider_hook_credential_kinds: {
     anthropic: { filter: ['anthropic_api_key', 'anthropic_oauth'] },
     gemini: { filter: ['gemini_api_key', 'gemini_oauth'] },
     openai: { filter: ['openai_api_key', 'openai_oauth'] },
     xai: { filter: ['xai_api_key', 'xai_oauth'] },
+    muse: { filter: ['muse_api_key', 'muse_oauth'] },
   },
 } satisfies PluginEntry & Record<string, unknown>;
 

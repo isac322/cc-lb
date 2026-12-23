@@ -47,7 +47,7 @@ fn realtime_data_frame(message: &UpstreamMessage) -> bool {
     )
 }
 
-fn transform_realtime_message(
+pub(super) fn transform_realtime_message(
     session: &RealtimeWebSocketSession,
     direction: cc_lb_upstream::RealtimeFrameDirection,
     message: UpstreamMessage,
@@ -109,7 +109,7 @@ pub(crate) fn rewrite_vertex_live_setup_message(
     }
 }
 
-type RealtimeProvider = WebSocketStream<MaybeTlsStream<TcpStream>>;
+pub(super) type RealtimeProvider = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 fn websocket_http_error(error: &WebSocketError) -> Response<Body> {
     let mut response = Response::new(Body::from(error.to_bytes()));
@@ -223,7 +223,7 @@ fn is_valid_live_call_id(call_id: &str) -> bool {
         })
 }
 
-async fn connect_realtime_provider_with_retry(
+pub(super) async fn connect_realtime_provider_with_retry(
     state: &ProxyState,
     session: &mut RealtimeWebSocketSession,
 ) -> Result<
@@ -777,7 +777,7 @@ pub(super) async fn gemini_live_websocket_handler(
         })
 }
 
-async fn relay_realtime_websocket(
+pub(super) async fn relay_realtime_websocket(
     _auth: &cc_lb_engine::Authenticated,
     mut downstream: WebSocket,
     mut upstream: RealtimeProvider,
@@ -791,6 +791,7 @@ async fn relay_realtime_websocket(
         spawn_realtime_usage_worker(kind, Some(session.usage_observer()));
     let mut metrics = RealtimeStreamMetrics::new();
     let mut setup_pending = matches!(kind, RealtimeWebSocketKind::Openai);
+    let is_muse = kind.provider() == cc_lb_domain::Provider::Muse;
     let heartbeat_period = cc_lb_lifecycle::DEFAULT_STREAM_ACTIVITY_HEARTBEAT_INTERVAL;
     let mut activity_heartbeat = tokio::time::interval_at(
         tokio::time::Instant::now() + heartbeat_period,
@@ -809,6 +810,30 @@ async fn relay_realtime_websocket(
                 }
                 message = downstream.next() => {
                     let message = match message {
+                        Some(Ok(Message::Text(frame)))
+                            if is_muse
+                                && cc_lb_engine::muse_websocket::frame_has_authorization(
+                                    frame.as_bytes(),
+                                ) =>
+                        {
+                            let error = WebSocketError::new(
+                                400,
+                                "authorization_not_allowed",
+                                "authorization is accepted only in the first frame",
+                            );
+                            super::muse_websocket::send_error_close(
+                                &mut downstream,
+                                kind,
+                                None,
+                                &error,
+                            )
+                            .await;
+                            diagnostics = diagnostics.with_close(
+                                cc_lb_engine::muse_websocket::POLICY_VIOLATION_CLOSE_CODE,
+                                error.code,
+                            );
+                            return (RealtimeWebSocketTermination::DownstreamCancelled, diagnostics);
+                        }
                         Some(Ok(Message::Text(frame))) => UpstreamMessage::Text(Bytes::from(frame).try_into().expect("valid client text")),
                         Some(Ok(Message::Binary(frame))) => UpstreamMessage::Binary(frame),
                         Some(Ok(Message::Ping(frame))) => UpstreamMessage::Ping(frame),
@@ -988,6 +1013,9 @@ async fn relay_realtime_websocket(
     drop(usage_tx);
     let usage = usage_worker.await.unwrap_or_default();
     session.finish(usage, metrics, termination, diagnostics);
+    if is_muse {
+        super::muse_websocket::await_client_close(&mut downstream).await;
+    }
 }
 
 #[cfg(test)]

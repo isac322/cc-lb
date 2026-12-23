@@ -464,6 +464,7 @@ describe('provider selection and imported credentials', () => {
     ['OpenAI', 'openai_api_key', 'openai-test-key'],
     ['Gemini', 'gemini_api_key', 'AIza-test-key_123'],
     ['xAI (Grok)', 'xai_api_key', 'xai-test-key'],
+    ['Muse (Meta)', 'muse_api_key', 'LLM_1_test'],
   ] as const)(
     'creates a provider API-key upstream through provider preflight (%s)',
     async (label, kind, key) => {
@@ -490,7 +491,7 @@ describe('provider selection and imported credentials', () => {
       const { dialog, onCreated } = renderDialog({ mode: 'create' });
       await user.click(
         within(dialog).getByRole('button', {
-          name: label === 'xAI (Grok)' ? /xAI \(Grok\)/ : new RegExp(label),
+          name: new RegExp(label.replace(/[()]/g, '\\$&')),
         }),
       );
       await user.click(within(dialog).getByRole('button', { name: /API key/ }));
@@ -2178,6 +2179,28 @@ test('shows backend detail caption when xAI key_forbidden preflight returns deta
     'no compatible text model available to verify inference',
   );
   cleanup();
+});
+
+test('a Muse subscription key passes the check but is marked Muse Code only', async () => {
+  route = (call) =>
+    call.path === PREFLIGHT
+      ? {
+          status: 200,
+          body: wire({
+            verdict: 'ok',
+            keyClass: 'unknown',
+            inference: 'subscription_only',
+          }),
+        }
+      : { status: 404, body: {} };
+  const { dialog } = renderDialog({ mode: 'create' });
+  await user.click(within(dialog).getByRole('button', { name: /Muse/ }));
+  await user.click(within(dialog).getByRole('button', { name: /API key/ }));
+  await paste(dialog, 'LLM_1_test');
+  await within(dialog).findByText('Muse (Meta) key verified');
+  expect(within(dialog).getByText('Muse Code only')).toBeDefined();
+  expect(within(dialog).getByText('Subscription key')).toBeDefined();
+  expect(within(dialog).queryByText('Key not verified')).toBeNull();
 });
 
 test('media-only xAI ok/unverified preflight shows Key not verified with backend detail without forcing skip_preflight', async () => {

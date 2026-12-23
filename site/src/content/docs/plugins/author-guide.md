@@ -84,16 +84,16 @@ Wire versions are independent per hook slot. `cc_lb_plugin_wire::schema::host_su
 
 | Hook | Host-supported wire versions |
 | --- | --- |
-| `filter` | `v3`, `v4` |
+| `filter` | `v3`, `v4`, `v5` |
 | `shape` | `v2`, `v3` |
 | `transform_response` | `v2` |
 | `transform_sse_event` | `v2` |
 | `transform_realtime_frame` | `v2` |
 | `shape_envelope_gemini` | `v2` |
 
-Every handler requires `provider = "anthropic"`, `provider = "openai"`, `provider = "gemini"`, or `provider = "xai"`. `filter` supports `wire = 3` or `wire = 4` (`v4::FilterRequest` adds `NativeCachePricingProvider::Xai` and `now_unix_millis`); `shape` supports `wire = 2` or `wire = 3` (`v3::ShapeResponse` adds `Passthrough` and `ResponseTransformDirective::Bypass`); `transform_response`, `transform_sse_event`, `transform_realtime_frame`, and `shape_envelope_gemini` use `wire = 2`. `shape_envelope_gemini` is Gemini-only (`provider = "gemini"`) and requires a declared Gemini `shape` hook.
+Every handler requires `provider = "anthropic"`, `provider = "openai"`, `provider = "gemini"`, `provider = "xai"`, or `provider = "muse"`. `filter` supports `wire = 3`, `wire = 4` (`v4::FilterRequest` adds `NativeCachePricingProvider::Xai` and `now_unix_millis`), or `wire = 5` (`v5::FilterRequest` adds `NativeCachePricingProvider::Muse`); `shape` supports `wire = 2` or `wire = 3` (`v3::ShapeResponse` adds `Passthrough` and `ResponseTransformDirective::Bypass`); `transform_response`, `transform_sse_event`, `transform_realtime_frame`, and `shape_envelope_gemini` use `wire = 2`. `shape_envelope_gemini` is Gemini-only (`provider = "gemini"`) and requires a declared Gemini `shape` hook.
 
-V4's `now_unix_millis: u64` is the host's time in milliseconds since the Unix epoch. It is fixed for one routing decision and refreshed for failover. Use it for deadline and freshness checks instead of client-supplied timestamps. V3 has no decision timestamp.
+V4 and V5's `now_unix_millis: u64` is the host's time in milliseconds since the Unix epoch. It is fixed for one routing decision and refreshed for failover. Use it for deadline and freshness checks instead of client-supplied timestamps. V3 has no decision timestamp.
 
 ## Build and upload
 

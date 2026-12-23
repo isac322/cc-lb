@@ -7,8 +7,9 @@ use cc_lb_scheduler::jobs::prompt_cache_purge::PromptCacheObservationPurgeStore;
 use cc_lb_scheduler::jobs::upstream_affinity_purge::UpstreamAffinityPurgeStore;
 use cc_lb_scheduler::jobs::usage_prune::UsagePruneRunner;
 use cc_lb_storage_api::{
-    ApiKeyUsageBucketStore, ApiKeyUsageCompactionRun, PromptCacheObservationStore, Storage,
-    StorageError, StorageResult, UpstreamAffinityStore, UpstreamRecord, UpstreamStore,
+    ApiKeyUsageBucketStore, ApiKeyUsageCompactionRun, AsyncJobSettlementStore,
+    PromptCacheObservationStore, Storage, StorageError, StorageResult, UpstreamAffinityStore,
+    UpstreamRecord, UpstreamStore,
     usage_pruner::{PruneResult, UsagePruner},
 };
 use uuid::Uuid;
@@ -67,6 +68,19 @@ impl UpstreamAffinityPurgeStore for StorageHandle {
 }
 
 impl UsagePruneRunner for StorageHandle {
+    async fn prune_async_jobs_created_before(
+        &self,
+        cutoff_unix_secs: i64,
+        batch_size: usize,
+    ) -> StorageResult<u64> {
+        AsyncJobSettlementStore::prune_async_jobs_created_before(
+            self.storage.as_ref(),
+            cutoff_unix_secs,
+            batch_size,
+        )
+        .await
+    }
+
     async fn prune_once_for_retention(
         &self,
         retention_days: u64,

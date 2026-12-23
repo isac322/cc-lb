@@ -197,6 +197,7 @@ struct Partial {
     request_id: Option<String>,
     source_kind: Option<String>,
     event_kind: Option<RequestEventKind>,
+    ingress_provider: Option<cc_lb_domain::Provider>,
     protocol: Option<RequestProtocol>,
     source_ref_id: Option<String>,
     ts_ms: u64,
@@ -345,6 +346,7 @@ impl Partial {
             source_kind: self.source_kind.clone(),
             source_ref_id: self.source_ref_id.clone(),
             event_kind: self.event_kind,
+            ingress_provider: self.ingress_provider,
             protocol: self.protocol,
             ts: ts_ms / 1_000,
             ts_ms,
@@ -439,6 +441,7 @@ impl Partial {
                     .filter(|map| !map.is_empty())
                     .cloned()
             }),
+            media_usage: self.usage.media_usage.clone(),
             thinking_budget_tokens: self.thinking_budget_tokens,
             reasoning_effort: self.reasoning_effort.clone(),
             thinking_level: self.thinking_level.clone(),
@@ -1311,6 +1314,7 @@ async fn handle_event(
         io_timings,
         internal_errors,
         event_kind,
+        ingress_provider,
         funding_attempt,
         funding_ambiguous,
         funding,
@@ -1354,6 +1358,7 @@ async fn handle_event(
             // Terminal-carried classification is the only metadata left when
             // `RequestStarted` was dropped on the writer channel.
             partial.event_kind = *event_kind;
+            partial.ingress_provider = *ingress_provider;
             partial.protocol = *protocol;
             publish_partial(bus, &partial, PartialTrigger::RequestTerminated, now_ms);
             write_finalized_rows(
@@ -1385,6 +1390,7 @@ async fn handle_event(
         // from `RequestStarted` (including renewal precedence) stays
         // authoritative.
         partial.event_kind = partial.event_kind.or(*event_kind);
+        partial.ingress_provider = partial.ingress_provider.or(*ingress_provider);
         partial.protocol = partial.protocol.or(*protocol);
         if let Some(terminal_attempt) = funding_attempt.filter(|&attempt| attempt > 0) {
             if terminal_attempt >= partial.funding_attempt {
@@ -1518,9 +1524,11 @@ fn merge(partial: &mut Partial, event: LifecycleEvent) {
             source_kind,
             source_ref_id,
             event_kind,
+            ingress_provider,
             protocol,
             ..
         } => {
+            partial.ingress_provider = ingress_provider;
             partial.request_id = Some(request_id);
             partial.ts_ms = ts_ms;
             partial.stream = stream;
@@ -1697,7 +1705,11 @@ fn merge(partial: &mut Partial, event: LifecycleEvent) {
                 .as_ref()
                 .filter(|map| !map.is_empty())
                 .cloned();
+            let prior_media_usage = partial.usage.media_usage.take();
+            let prior_history_unreported = partial.usage.input_history_unreported;
             partial.usage = usage;
+            partial.usage.media_usage = partial.usage.media_usage.take().or(prior_media_usage);
+            partial.usage.input_history_unreported |= prior_history_unreported;
             partial.usage.tool_use_prompt_tokens =
                 incoming_tool_use_prompt_tokens.or(prior_tool_use_prompt_tokens);
             partial.usage.server_side_tool_usage =
@@ -1720,7 +1732,12 @@ fn merge(partial: &mut Partial, event: LifecycleEvent) {
                         .as_ref()
                         .filter(|map| !map.is_empty())
                         .cloned();
+                    let prior_media_usage = partial.usage.media_usage.take();
+                    let prior_history_unreported = partial.usage.input_history_unreported;
                     partial.usage = success.usage;
+                    partial.usage.media_usage =
+                        partial.usage.media_usage.take().or(prior_media_usage);
+                    partial.usage.input_history_unreported |= prior_history_unreported;
                     partial.usage.tool_use_prompt_tokens =
                         incoming_tool_use_prompt_tokens.or(prior_tool_use_prompt_tokens);
                     partial.usage.server_side_tool_usage =
@@ -1934,6 +1951,7 @@ fn finalize_base(
         request_id,
         source_kind: partial.source_kind.clone(),
         event_kind: partial.event_kind,
+        ingress_provider: partial.ingress_provider,
         protocol,
         source_ref_id: partial.source_ref_id.clone(),
         principal_id,
@@ -2005,6 +2023,7 @@ fn finalize_base(
                 .filter(|map| !map.is_empty())
                 .cloned()
         }),
+        media_usage: partial.usage.media_usage.clone(),
         thinking_tokens: (partial.usage.thinking_tokens > 0)
             .then_some(partial.usage.thinking_tokens),
         service_tier: partial.usage.service_tier.clone(),
@@ -2962,6 +2981,7 @@ mod tests {
                         setup_timings: Default::default(),
                         io_timings: Default::default(),
                         upstream_body_ms: None,
+                        ingress_provider: None,
                         event_kind: None,
                         funding_attempt: None,
                         funding_ambiguous: false,
@@ -3056,6 +3076,7 @@ mod tests {
                         setup_timings: Default::default(),
                         io_timings: Default::default(),
                         upstream_body_ms: None,
+                        ingress_provider: None,
                         event_kind: None,
                         funding_attempt: None,
                         funding_ambiguous: false,
@@ -3109,6 +3130,7 @@ mod tests {
                 stream: true,
                 source_kind: None,
                 source_ref_id: None,
+                ingress_provider: None,
                 event_kind: None,
                 protocol: None,
             })
@@ -3170,6 +3192,7 @@ mod tests {
                 setup_timings: Default::default(),
                 io_timings: Default::default(),
                 upstream_body_ms: None,
+                ingress_provider: None,
                 event_kind: None,
                 funding_attempt: None,
                 funding_ambiguous,
@@ -3391,6 +3414,7 @@ mod tests {
                 setup_timings: Default::default(),
                 io_timings: Default::default(),
                 upstream_body_ms: None,
+                ingress_provider: None,
                 event_kind: None,
                 funding_attempt: None,
                 funding_ambiguous: false,
@@ -3468,6 +3492,7 @@ mod tests {
                 first_body_chunk_ms: Some(0),
                 first_content_delta_ms: None,
                 internal_errors: Vec::new(),
+                ingress_provider: None,
                 event_kind: None,
                 funding_attempt: None,
                 funding_ambiguous: false,
@@ -3502,6 +3527,7 @@ mod tests {
                 first_body_chunk_ms: None,
                 first_content_delta_ms: None,
                 internal_errors: Vec::new(),
+                ingress_provider: None,
                 event_kind: None,
                 funding_attempt: None,
                 funding_ambiguous: false,
@@ -3563,6 +3589,7 @@ mod tests {
             stream: false,
             source_kind: None,
             source_ref_id: None,
+            ingress_provider: None,
             event_kind: None,
             protocol: None,
         })
@@ -3594,6 +3621,7 @@ mod tests {
             setup_timings: Default::default(),
             io_timings: Default::default(),
             upstream_body_ms: None,
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,
@@ -3638,6 +3666,7 @@ mod tests {
                 stream: false,
                 source_kind: Some("proxy".to_owned()),
                 source_ref_id: None,
+                ingress_provider: None,
                 event_kind: None,
                 protocol: None,
             })
@@ -3667,6 +3696,7 @@ mod tests {
                 first_body_chunk_ms: None,
                 first_content_delta_ms: None,
                 internal_errors: Vec::new(),
+                ingress_provider: None,
                 event_kind: None,
                 funding_attempt: None,
                 funding_ambiguous: false,
@@ -3710,6 +3740,7 @@ mod tests {
             stream: false,
             source_kind: Some("proxy".to_owned()),
             source_ref_id: Some("ingress-123".to_owned()),
+            ingress_provider: None,
             event_kind: None,
             protocol: None,
         })
@@ -3730,6 +3761,7 @@ mod tests {
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
             internal_errors: Vec::new(),
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,
@@ -3764,6 +3796,7 @@ mod tests {
             stream: false,
             source_kind: Some("proxy".to_owned()),
             source_ref_id: None,
+            ingress_provider: None,
             event_kind: Some(RequestEventKind::CountTokens),
             protocol: None,
         })
@@ -3784,6 +3817,7 @@ mod tests {
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
             internal_errors: Vec::new(),
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,
@@ -3818,6 +3852,7 @@ mod tests {
             source_kind: Some("renewal".to_owned()),
             source_ref_id: Some("session:9".to_owned()),
             // A renewal replaying /v1/messages must not land as messages.
+            ingress_provider: None,
             event_kind: Some(RequestEventKind::Messages),
             protocol: None,
         })
@@ -3838,6 +3873,7 @@ mod tests {
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
             internal_errors: Vec::new(),
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,
@@ -3881,6 +3917,7 @@ mod tests {
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
             internal_errors: Vec::new(),
+            ingress_provider: None,
             event_kind: Some(RequestEventKind::Messages),
             funding_attempt: None,
             funding_ambiguous: false,
@@ -3927,6 +3964,7 @@ mod tests {
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
             internal_errors: Vec::new(),
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,
@@ -3977,6 +4015,7 @@ mod tests {
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
             internal_errors: Vec::new(),
+            ingress_provider: None,
             event_kind: Some(RequestEventKind::Messages),
             funding_attempt: None,
             funding_ambiguous: false,
@@ -4012,6 +4051,7 @@ mod tests {
             stream: false,
             source_kind: Some("renewal".to_owned()),
             source_ref_id: Some("session:7".to_owned()),
+            ingress_provider: None,
             event_kind: Some(RequestEventKind::Renewal),
             protocol: None,
         })
@@ -4032,6 +4072,7 @@ mod tests {
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
             internal_errors: Vec::new(),
+            ingress_provider: None,
             event_kind: Some(RequestEventKind::Messages),
             funding_attempt: None,
             funding_ambiguous: false,
@@ -4064,6 +4105,7 @@ mod tests {
             stream: true,
             source_kind: None,
             source_ref_id: None,
+            ingress_provider: None,
             event_kind: None,
             protocol: None,
         })
@@ -4094,6 +4136,7 @@ mod tests {
             setup_timings: Default::default(),
             io_timings: Default::default(),
             upstream_body_ms: None,
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,
@@ -4131,6 +4174,7 @@ mod tests {
             stream: false,
             source_kind: None,
             source_ref_id: None,
+            ingress_provider: None,
             event_kind: None,
             protocol: None,
         })
@@ -4160,6 +4204,7 @@ mod tests {
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
             internal_errors: Vec::new(),
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,
@@ -4211,6 +4256,7 @@ mod tests {
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
             internal_errors: Vec::new(),
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,
@@ -4230,6 +4276,7 @@ mod tests {
             stream: true,
             source_kind: None,
             source_ref_id: None,
+            ingress_provider: None,
             event_kind: None,
             protocol: None,
         }
@@ -4492,6 +4539,7 @@ mod tests {
             stream: false,
             source_kind: None,
             source_ref_id: None,
+            ingress_provider: None,
             event_kind: None,
             protocol: None,
         })
@@ -4518,6 +4566,7 @@ mod tests {
             setup_timings: Default::default(),
             io_timings: Default::default(),
             upstream_body_ms: None,
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,
@@ -4559,6 +4608,7 @@ mod tests {
             setup_timings: Default::default(),
             io_timings: Default::default(),
             upstream_body_ms: None,
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,
@@ -4613,6 +4663,7 @@ mod tests {
             setup_timings: Default::default(),
             io_timings: Default::default(),
             upstream_body_ms: None,
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,
@@ -4657,6 +4708,7 @@ mod tests {
             stream: false,
             source_kind: None,
             source_ref_id: None,
+            ingress_provider: None,
             event_kind: None,
             protocol: None,
         })
@@ -4696,6 +4748,7 @@ mod tests {
             setup_timings: Default::default(),
             io_timings: Default::default(),
             upstream_body_ms: None,
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,
@@ -4744,6 +4797,7 @@ mod tests {
             setup_timings: Default::default(),
             io_timings: Default::default(),
             upstream_body_ms: Some(4),
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,
@@ -4762,6 +4816,7 @@ mod tests {
             stream: false,
             source_kind: None,
             source_ref_id: None,
+            ingress_provider: None,
             event_kind: None,
             protocol: None,
         })
@@ -4812,6 +4867,7 @@ mod tests {
                 stream: false,
                 source_kind: Some("renewal".to_owned()),
                 source_ref_id: Some("orphan-session:1".to_owned()),
+                ingress_provider: None,
                 event_kind: None,
                 protocol: None,
             },
@@ -4919,6 +4975,7 @@ mod tests {
                 stream: true,
                 source_kind: Some("proxy".to_owned()),
                 source_ref_id: None,
+                ingress_provider: None,
                 event_kind: None,
                 protocol: None,
             },
@@ -4991,6 +5048,7 @@ mod tests {
                 request_body_read_ms: None,
                 request_body_bytes: None,
                 finalize_ms: None,
+                ingress_provider: None,
                 event_kind: None,
                 funding_attempt: None,
                 funding_ambiguous: false,
@@ -5081,6 +5139,7 @@ mod tests {
                 stream: true,
                 source_kind: Some("proxy".to_owned()),
                 source_ref_id: None,
+                ingress_provider: None,
                 event_kind: None,
                 protocol: None,
             },
@@ -5196,6 +5255,7 @@ mod tests {
                 stream: false,
                 source_kind: None,
                 source_ref_id: None,
+                ingress_provider: None,
                 event_kind: None,
                 protocol: None,
             },
@@ -5237,6 +5297,7 @@ mod tests {
                 stream: false,
                 source_kind: None,
                 source_ref_id: None,
+                ingress_provider: None,
                 event_kind: None,
                 protocol: None,
             },
@@ -5268,6 +5329,7 @@ mod tests {
                 stream: false,
                 source_kind: None,
                 source_ref_id: None,
+                ingress_provider: None,
                 event_kind: None,
                 protocol: None,
             },
@@ -5303,6 +5365,7 @@ mod tests {
                 setup_timings: Default::default(),
                 io_timings: Default::default(),
                 upstream_body_ms: None,
+                ingress_provider: None,
                 event_kind: None,
                 funding_attempt: None,
                 funding_ambiguous: false,
@@ -5357,6 +5420,7 @@ mod tests {
             stream: false,
             source_kind: None,
             source_ref_id: None,
+            ingress_provider: None,
             event_kind: None,
             protocol: None,
         })
@@ -5377,6 +5441,7 @@ mod tests {
             setup_timings: Default::default(),
             io_timings: Default::default(),
             upstream_body_ms: None,
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,
@@ -5433,6 +5498,7 @@ mod tests {
             stream: true,
             source_kind: None,
             source_ref_id: None,
+            ingress_provider: None,
             event_kind: None,
             protocol: None,
         })
@@ -5562,6 +5628,7 @@ mod tests {
                 request_id: format!("req-{event_id}"),
                 source_kind: None,
                 source_ref_id: None,
+                ingress_provider: None,
                 event_kind: None,
                 ts_ms: 1_730_000_000_000,
                 stream: false,
@@ -5603,6 +5670,7 @@ mod tests {
                 setup_timings: Default::default(),
                 io_timings: Default::default(),
                 upstream_body_ms: None,
+                ingress_provider: None,
                 event_kind: None,
                 funding_attempt: None,
                 funding_ambiguous: false,
@@ -5676,6 +5744,7 @@ mod tests {
             request_id: "req-classification-parity".to_owned(),
             source_kind: None,
             source_ref_id: None,
+            ingress_provider: None,
             event_kind: None,
             ts_ms: 1_730_000_000_000,
             stream: false,
@@ -5725,6 +5794,7 @@ mod tests {
             setup_timings: Default::default(),
             io_timings: Default::default(),
             upstream_body_ms: None,
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,
@@ -5838,6 +5908,7 @@ mod tests {
             stream: true,
             source_kind: None,
             source_ref_id: None,
+            ingress_provider: None,
             event_kind: None,
             protocol: None,
         })
@@ -5988,6 +6059,7 @@ mod tests {
                 retry_overhead_ms: None,
             },
             upstream_body_ms: Some(12),
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,
@@ -6149,6 +6221,7 @@ mod tests {
             stream: false,
             source_kind: None,
             source_ref_id: None,
+            ingress_provider: None,
             event_kind: None,
             protocol: None,
         })
@@ -6184,6 +6257,7 @@ mod tests {
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
             internal_errors: Vec::new(),
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,
@@ -6257,6 +6331,7 @@ mod tests {
             stream: false,
             source_kind: None,
             source_ref_id: None,
+            ingress_provider: None,
             event_kind: None,
             protocol: None,
         });
@@ -6316,6 +6391,7 @@ mod tests {
             setup_timings: Default::default(),
             io_timings: Default::default(),
             upstream_body_ms: None,
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,
@@ -6695,6 +6771,7 @@ mod tests {
             setup_timings: Default::default(),
             io_timings: Default::default(),
             upstream_body_ms: None,
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,
@@ -7062,6 +7139,7 @@ mod tests {
             stream: false,
             source_kind: None,
             source_ref_id: None,
+            ingress_provider: None,
             event_kind: None,
             protocol: None,
         };
@@ -7717,6 +7795,7 @@ mod tests {
                     stream: protocol != Some(RequestProtocol::Http),
                     source_kind: source_kind.map(str::to_owned),
                     source_ref_id: None,
+                    ingress_provider: None,
                     event_kind: None,
                     protocol,
                 },
@@ -7784,6 +7863,7 @@ mod tests {
                     setup_timings: Default::default(),
                     io_timings: Default::default(),
                     upstream_body_ms: None,
+                    ingress_provider: None,
                     event_kind: None,
                     funding_attempt: None,
                     funding_ambiguous: false,
@@ -7852,6 +7932,7 @@ mod tests {
                         ..Default::default()
                     },
                     upstream_body_ms: Some(50),
+                    ingress_provider: None,
                     event_kind: None,
                     funding_attempt: None,
                     funding_ambiguous: false,
@@ -7885,6 +7966,7 @@ mod tests {
             stream: false,
             source_kind: None,
             source_ref_id: None,
+            ingress_provider: None,
             event_kind: None,
             protocol: None,
         });
@@ -7895,6 +7977,7 @@ mod tests {
             stream: false,
             source_kind: None,
             source_ref_id: None,
+            ingress_provider: None,
             event_kind: None,
             protocol: None,
         });
@@ -7939,6 +8022,7 @@ mod tests {
             first_body_chunk_ms: None,
             finalize_ms: None,
             internal_errors: Vec::new(),
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,
@@ -8122,6 +8206,7 @@ mod tests {
                         setup_timings: Default::default(),
                         io_timings: Default::default(),
                         upstream_body_ms: None,
+                        ingress_provider: None,
                         event_kind: None,
                         funding_attempt: Some(2),
                         funding_ambiguous: false,
@@ -8199,6 +8284,7 @@ mod tests {
                         setup_timings: Default::default(),
                         io_timings: Default::default(),
                         upstream_body_ms: None,
+                        ingress_provider: None,
                         event_kind: None,
                         funding_attempt: Some(1),
                         funding_ambiguous: false,
@@ -8261,6 +8347,7 @@ mod tests {
                         setup_timings: Default::default(),
                         io_timings: Default::default(),
                         upstream_body_ms: None,
+                        ingress_provider: None,
                         event_kind: None,
                         funding_attempt: Some(1),
                         funding_ambiguous: false,
@@ -8339,6 +8426,7 @@ mod tests {
             stream: false,
             source_kind: Some("proxy".into()),
             source_ref_id: None,
+            ingress_provider: None,
             event_kind: None,
             protocol: None,
         })
@@ -8384,6 +8472,7 @@ mod tests {
             setup_timings: Default::default(),
             io_timings: Default::default(),
             upstream_body_ms: None,
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,
@@ -8426,6 +8515,122 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn media_usage_persists_to_final_and_partial_events() {
+        use cc_lb_control::event_bus::InMemoryBus;
+
+        let storage = Arc::new(CapturingStore::default());
+        let bus = Arc::new(InMemoryBus::new());
+        let mut updates_rx = bus.subscribe();
+        let (tx, rx) = mpsc::channel(16);
+        let handle = spawn_request_event_assembler(
+            rx,
+            storage.clone(),
+            Some(bus.clone() as Arc<dyn RequestEventBus>),
+            noop_metrics(),
+        );
+
+        let media_usage = cc_lb_lifecycle::MediaUsage {
+            images: Some(2),
+            web_search_queries: Some(0),
+            ..Default::default()
+        };
+        tx.send(LifecycleEvent::RequestStarted {
+            event_id: "evt-muse-media".into(),
+            request_id: "req-muse-media".into(),
+            ts_ms: 1_765_000_000_000,
+            stream: false,
+            source_kind: Some("proxy".into()),
+            source_ref_id: None,
+            ingress_provider: Some(cc_lb_domain::Provider::Muse),
+            event_kind: None,
+            protocol: None,
+        })
+        .await
+        .unwrap();
+        tx.send(LifecycleEvent::UsageObserved {
+            event_id: "evt-muse-media".into(),
+            source: UsageSource::NonStreamBody,
+            usage: UsageSnapshot {
+                media_usage: Some(media_usage.clone()),
+                ..Default::default()
+            },
+        })
+        .await
+        .unwrap();
+        // Final usage without media units must not erase the observed ones.
+        tx.send(LifecycleEvent::StreamCompleted {
+            event_id: "evt-muse-media".into(),
+            result: Ok(cc_lb_lifecycle::StreamSuccess {
+                usage_present: true,
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap();
+        tx.send(LifecycleEvent::Priced {
+            event_id: "evt-muse-media".into(),
+            cost: CostBreakdown {
+                total_micros: Some(20_000),
+                cost_source: Some("catalog".to_owned()),
+                ..CostBreakdown::default()
+            },
+        })
+        .await
+        .unwrap();
+        tx.send(LifecycleEvent::RequestTerminated {
+            event_id: "evt-muse-media".into(),
+            reason: TerminationReason::Success,
+            client_status: 200,
+            duration_ms: 120,
+            first_body_chunk_ms: None,
+            first_content_delta_ms: None,
+            internal_errors: Vec::new(),
+            proxy_setup_ms: None,
+            request_body_read_ms: None,
+            request_body_bytes: None,
+            finalize_ms: None,
+            setup_timings: Default::default(),
+            io_timings: Default::default(),
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
+            upstream_body_ms: None,
+            ingress_provider: None,
+            event_kind: None,
+            funding_attempt: None,
+            funding_ambiguous: false,
+            funding: None,
+            funding_response_id: None,
+            upstream_kind: Some("muse_api_key".into()),
+            protocol: None,
+        })
+        .await
+        .unwrap();
+
+        drop(tx);
+        handle.shutdown().await;
+
+        let rows = storage.rows.lock().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].cost_usd_micros, Some(20_000));
+        assert_eq!(rows[0].cost_source.as_deref(), Some("catalog"));
+        assert_eq!(rows[0].media_usage, Some(media_usage.clone()));
+        assert_eq!(rows[0].ingress_provider, Some(cc_lb_domain::Provider::Muse));
+
+        let (mut saw_partial, mut saw_final) = (false, false);
+        while let Ok(update) = updates_rx.try_recv() {
+            match update {
+                RequestEventUpdate::Partial(partial) => {
+                    saw_partial |= partial.media_usage.as_ref() == Some(&media_usage);
+                }
+                RequestEventUpdate::Final(final_update) => {
+                    assert_eq!(final_update.event.media_usage, Some(media_usage.clone()));
+                    saw_final = true;
+                }
+            }
+        }
+        assert!(saw_partial && saw_final);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn empty_server_side_tool_usage_is_omitted_and_non_empty_usage_survives_empty_priced() {
         let storage = Arc::new(CapturingStore::default());
         let (tx, rx) = mpsc::channel(16);
@@ -8439,6 +8644,7 @@ mod tests {
             stream: false,
             source_kind: None,
             source_ref_id: None,
+            ingress_provider: None,
             event_kind: None,
             protocol: None,
         })
@@ -8482,6 +8688,7 @@ mod tests {
             setup_timings: Default::default(),
             io_timings: Default::default(),
             upstream_body_ms: None,
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,
@@ -8503,6 +8710,7 @@ mod tests {
             stream: false,
             source_kind: None,
             source_ref_id: None,
+            ingress_provider: None,
             event_kind: None,
             protocol: None,
         })
@@ -8545,6 +8753,7 @@ mod tests {
             setup_timings: Default::default(),
             io_timings: Default::default(),
             upstream_body_ms: None,
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,

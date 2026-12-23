@@ -328,6 +328,24 @@ pub(crate) async fn wif_billing_history_since(
     super::upstreams::i64_to_u64(cutoff.unwrap_or(0), "WIF billing history cutoff")
 }
 
+pub(crate) async fn recorded_at(
+    storage: &SqliteStorage,
+    stop: &ApiKeyStop,
+) -> StorageResult<Option<u64>> {
+    let recorded: Option<i64> = sqlx::query_scalar(
+        "SELECT created_at_ms / 1000 FROM upstream_api_key_stop_v1
+         WHERE upstream_id = ? AND generation = ?",
+    )
+    .bind(stop.upstream_id.to_string())
+    .bind(stop.generation.to_string())
+    .fetch_optional(storage.pool())
+    .await
+    .map_err(map_sqlx_error)?;
+    recorded
+        .map(|secs| super::upstreams::i64_to_u64(secs, "API key stop time"))
+        .transpose()
+}
+
 pub(crate) async fn claim(
     storage: &SqliteStorage,
     token: Uuid,

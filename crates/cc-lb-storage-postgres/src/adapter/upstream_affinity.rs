@@ -27,7 +27,7 @@ const BIND_UPSTREAM_AFFINITIES_SQL: &str = "\
       $1::text[], $2::text[], $3::text[], $4::bytea[], $5::uuid[], $6::bigint[], $7::bigint[], $8::bigint[] \
     ) AS input(principal_id, provider, kind, value_sha256, upstream_id, owner_epoch, observed_at_unix_secs, expires_at_unix_secs) \
     JOIN upstream_spec_v1 spec ON spec.id = input.upstream_id \
-      AND (input.kind <> 'gemini_cached_content' OR (spec.kind IN ('gemini_api_key','vertex_api_key','vertex_credential') AND spec.deleted_at IS NULL AND spec.owner_epoch = input.owner_epoch)) \
+      AND ((input.kind <> 'gemini_cached_content' AND input.provider <> 'muse') OR (spec.kind IN ('gemini_api_key','vertex_api_key','vertex_credential','muse_api_key','muse_oauth') AND spec.deleted_at IS NULL AND spec.owner_epoch = input.owner_epoch)) \
     ON CONFLICT(principal_id, provider, kind, value_sha256) DO UPDATE SET \
       upstream_id = CASE WHEN \
         (upstream_affinity_v1.expires_at_unix_secs IS NOT NULL AND upstream_affinity_v1.expires_at_unix_secs <= $9) \
@@ -96,7 +96,7 @@ impl UpstreamAffinityStore for PostgresStorage {
                     "SELECT affinity.principal_id, affinity.provider, affinity.kind, affinity.value_sha256, affinity.upstream_id, affinity.owner_epoch, affinity.observed_at_unix_secs, affinity.expires_at_unix_secs \
                      FROM upstream_affinity_v1 affinity \
                      JOIN upstream_spec_v1 spec ON spec.id = affinity.upstream_id \
-                     WHERE (affinity.kind <> 'gemini_cached_content' \
+                     WHERE ((affinity.kind <> 'gemini_cached_content' AND affinity.provider <> 'muse') \
                         OR (spec.deleted_at IS NULL AND affinity.owner_epoch = spec.owner_epoch)) \
                        AND CASE WHEN affinity.expires_at_unix_secs IS NULL THEN (",
                 );
@@ -183,12 +183,12 @@ impl UpstreamAffinityStore for PostgresStorage {
                 expires_at_unix_secs.clear();
 
                 for binding in chunk {
-                    if binding.key.kind == UpstreamAffinityKind::GeminiCachedContent
+                    if binding.key.is_owner_epoch_fenced()
                         && fenced_upstreams.insert((binding.upstream_id, binding.owner_epoch))
                     {
                         let current_epoch: Option<i64> = sqlx::query_scalar(
                             "SELECT owner_epoch FROM upstream_spec_v1 \
-                             WHERE id = $1 AND kind IN ('gemini_api_key','vertex_api_key','vertex_credential') AND deleted_at IS NULL FOR UPDATE",
+                             WHERE id = $1 AND kind IN ('gemini_api_key','vertex_api_key','vertex_credential','muse_api_key','muse_oauth') AND deleted_at IS NULL FOR SHARE",
                         )
                         .bind(binding.upstream_id)
                         .fetch_optional(&mut *tx)
@@ -237,6 +237,42 @@ impl UpstreamAffinityStore for PostgresStorage {
         }
         .await;
         record_storage_operation("upstream_affinity_bind", start, &result);
+        result
+    }
+
+    async fn unbind_upstream_affinities(&self, keys: &[UpstreamAffinityKey]) -> StorageResult<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let start = Instant::now();
+        let result = async {
+            record_affinity_batch_keys("upstream_affinity_unbind", keys.len());
+            let principal_ids: Vec<&str> =
+                keys.iter().map(|key| key.principal_id.as_str()).collect();
+            let providers: Vec<&str> = keys.iter().map(|key| key.provider.as_str()).collect();
+            let kinds: Vec<&str> = keys.iter().map(|key| key.kind.as_str()).collect();
+            let value_sha256s: Vec<&[u8]> =
+                keys.iter().map(|key| key.value_sha256.as_slice()).collect();
+            sqlx::query(
+                "DELETE FROM upstream_affinity_v1 AS target \
+                 USING UNNEST($1::text[], $2::text[], $3::text[], $4::bytea[]) \
+                     AS input(principal_id, provider, kind, value_sha256) \
+                 WHERE target.principal_id = input.principal_id \
+                   AND target.provider = input.provider \
+                   AND target.kind = input.kind \
+                   AND target.value_sha256 = input.value_sha256",
+            )
+            .bind(&principal_ids)
+            .bind(&providers)
+            .bind(&kinds)
+            .bind(&value_sha256s)
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx_error)?;
+            Ok(())
+        }
+        .await;
+        record_storage_operation("upstream_affinity_unbind", start, &result);
         result
     }
 

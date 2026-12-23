@@ -502,6 +502,7 @@ function ConnectDialogBody({
 
   const usesPaste =
     provider !== 'xai' &&
+    provider !== 'muse' &&
     (provider !== 'openai' || session.flow === 'paste_code');
   const steps: Exclude<StepId, 'apikey' | 'vertex' | 'wif'>[] = [
     ...(isCreate ? (['provider', 'kind'] as const) : []),
@@ -828,7 +829,9 @@ function ConnectDialogBody({
                       ? 'Sign in with Google'
                       : provider === 'xai'
                         ? 'Sign in with Grok'
-                        : 'Sign in with Claude'
+                        : provider === 'muse'
+                          ? 'Sign in with Meta'
+                          : 'Sign in with Claude'
                 }
               />
               {upstream && !firstConnect && previousAccount ? (
@@ -872,6 +875,18 @@ function ConnectDialogBody({
                   <DeviceCodePanel
                     session={session}
                     label="Sign in with Grok"
+                  />
+                </>
+              ) : provider === 'muse' ? (
+                <>
+                  <p className="text-body-sm text-text-muted">
+                    Open the verification page and enter the one-time code below
+                    to connect your Muse Code subscription. Meta limits it to
+                    requests from Muse Code; other clients need an API key.
+                  </p>
+                  <DeviceCodePanel
+                    session={session}
+                    label="Sign in with Meta"
                   />
                 </>
               ) : provider === 'gemini' ? (
@@ -1089,7 +1104,9 @@ function stepMeta(
               ? 'Google'
               : provider === 'xai'
                 ? 'Grok'
-                : 'Claude'
+                : provider === 'muse'
+                  ? 'Meta'
+                  : 'Claude'
         } tab`,
       };
     case 'paste':
@@ -1210,6 +1227,11 @@ function KindStep({
       subscription: 'Grok subscription sign-in',
       apiKey: 'xAI Console',
       googleCloud: 'Not available for xAI',
+    },
+    muse: {
+      subscription: 'Muse Code subscription, for Muse Code only',
+      apiKey: 'Meta Model API',
+      googleCloud: 'Not available for Muse',
     },
   };
   const wifKind = wifUpstreamKindForProvider(provider);

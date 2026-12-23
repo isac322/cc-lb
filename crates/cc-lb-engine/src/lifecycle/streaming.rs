@@ -97,6 +97,10 @@ pub(super) const XAI_NO_HOST_ELIGIBLE_OWNER_MESSAGE: &str = "xAI external resour
 pub(super) const XAI_STORE_NO_HOST_ELIGIBLE_MESSAGE: &str = "xAI store: true requests require an api.x.ai upstream; cli-chat-proxy.grok.com does not support stored responses";
 pub(super) const XAI_DEFERRED_IMAGE_UNSUPPORTED_MESSAGE: &str =
     "deferred xAI image generation is not supported; use synchronous image generation";
+pub(super) const MUSE_LIST_TOO_LONG_MESSAGE: &str = "too many entries of other API keys precede \
+     yours in this Muse list; try the opposite `order` or read a resource by its ID";
+pub(super) const MUSE_SINGLE_OWNER_AMBIGUOUS_MESSAGE: &str = "this Muse list belongs to one account, but \
+     more than one Muse upstream is eligible; restrict the API key to one";
 pub(super) const UPSTREAM_SSE_INSPECTION_FAILED_MESSAGE: &str =
     "upstream SSE response could not be safely processed";
 pub(super) const UPSTREAM_BUFFERED_BODY_FAILED_MESSAGE: &str =
@@ -283,6 +287,8 @@ pub(super) fn make_stream_error_frame(
             | ProviderCapability::OpenaiResponsesCompact
             | ProviderCapability::XaiResponses
             | ProviderCapability::XaiResponsesCompact
+            | ProviderCapability::MuseResponses
+            | ProviderCapability::MuseStoredResponse
     ) {
         make_responses_failed_frame(context, error_type, message)
     } else {
@@ -481,7 +487,8 @@ pub(super) fn is_semantic_content_frame(
     };
 
     match capability.usage_shape() {
-        crate::provider_capability::UsageShape::AnthropicMessages => {
+        crate::provider_capability::UsageShape::AnthropicMessages
+        | crate::provider_capability::UsageShape::MuseMessages => {
             event.event_name() == Some(b"content_block_delta")
         }
         crate::provider_capability::UsageShape::OpenaiChatCompletions
@@ -513,7 +520,8 @@ pub(super) fn is_semantic_content_frame(
                     .any(|choice| non_empty_string(choice.get("text")))
             }),
         crate::provider_capability::UsageShape::OpenaiResponses
-        | crate::provider_capability::UsageShape::XaiResponses => {
+        | crate::provider_capability::UsageShape::XaiResponses
+        | crate::provider_capability::UsageShape::MuseResponses => {
             matches!(
                 event.event_type(),
                 Some(
@@ -558,7 +566,8 @@ pub(crate) fn sse_event_completes_response(
     event: &crate::sse_frame::ParsedSseFrame,
 ) -> bool {
     match capability.usage_shape() {
-        crate::provider_capability::UsageShape::AnthropicMessages => {
+        crate::provider_capability::UsageShape::AnthropicMessages
+        | crate::provider_capability::UsageShape::MuseMessages => {
             event
                 .value()
                 .ok()
@@ -568,7 +577,8 @@ pub(crate) fn sse_event_completes_response(
                 == Some("message_stop")
         }
         crate::provider_capability::UsageShape::OpenaiResponses
-        | crate::provider_capability::UsageShape::XaiResponses => {
+        | crate::provider_capability::UsageShape::XaiResponses
+        | crate::provider_capability::UsageShape::MuseResponses => {
             event.value().ok().flatten().is_some_and(|_| {
                 event.event_name() == Some(b"response.completed")
                     || event.event_name() == Some(b"response.incomplete")
@@ -593,6 +603,9 @@ pub(crate) fn sse_event_completes_response(
         | crate::provider_capability::UsageShape::OpenaiAudio
         | crate::provider_capability::UsageShape::OpenaiImages
         | crate::provider_capability::UsageShape::XaiImages
+        | crate::provider_capability::UsageShape::MuseImages
+        | crate::provider_capability::UsageShape::MuseVideo
+        | crate::provider_capability::UsageShape::MuseTranscribe
         | crate::provider_capability::UsageShape::None => false,
     }
 }
@@ -625,6 +638,8 @@ pub(crate) fn keepalive_event_reaches_upstream_terminal(
                         | ProviderCapability::OpenaiResponsesCompact
                         | ProviderCapability::XaiResponses
                         | ProviderCapability::XaiResponsesCompact
+                        | ProviderCapability::MuseResponses
+                        | ProviderCapability::MuseStoredResponse
                 ) || (value.get("message").is_some_and(Value::is_string)
                     && value
                         .get("code")
@@ -665,6 +680,9 @@ pub(super) fn keepalive_http_end_is_terminal(
                 | crate::provider_capability::UsageShape::OpenaiAudio
                 | crate::provider_capability::UsageShape::OpenaiImages
                 | crate::provider_capability::UsageShape::XaiImages
+                | crate::provider_capability::UsageShape::MuseImages
+                | crate::provider_capability::UsageShape::MuseVideo
+                | crate::provider_capability::UsageShape::MuseTranscribe
                 | crate::provider_capability::UsageShape::None
         )
 }
@@ -675,9 +693,11 @@ pub(super) const fn semantic_terminal_event_type(
     capability: ProviderCapability,
 ) -> Option<&'static str> {
     match capability.usage_shape() {
-        crate::provider_capability::UsageShape::AnthropicMessages => Some("message_stop"),
+        crate::provider_capability::UsageShape::AnthropicMessages
+        | crate::provider_capability::UsageShape::MuseMessages => Some("message_stop"),
         crate::provider_capability::UsageShape::OpenaiResponses
-        | crate::provider_capability::UsageShape::XaiResponses => Some("response.completed"),
+        | crate::provider_capability::UsageShape::XaiResponses
+        | crate::provider_capability::UsageShape::MuseResponses => Some("response.completed"),
         crate::provider_capability::UsageShape::OpenaiChatCompletions
         | crate::provider_capability::UsageShape::XaiChatCompletions
         | crate::provider_capability::UsageShape::OpenaiCompletions
@@ -685,6 +705,9 @@ pub(super) const fn semantic_terminal_event_type(
         | crate::provider_capability::UsageShape::OpenaiAudio
         | crate::provider_capability::UsageShape::OpenaiImages
         | crate::provider_capability::UsageShape::XaiImages
+        | crate::provider_capability::UsageShape::MuseImages
+        | crate::provider_capability::UsageShape::MuseVideo
+        | crate::provider_capability::UsageShape::MuseTranscribe
         | crate::provider_capability::UsageShape::GeminiGenerateContent
         | crate::provider_capability::UsageShape::GeminiEmbed
         | crate::provider_capability::UsageShape::None => None,
@@ -708,6 +731,7 @@ pub(super) fn observe_sse_terminal_event(
         capability.usage_shape(),
         crate::provider_capability::UsageShape::OpenaiResponses
             | crate::provider_capability::UsageShape::XaiResponses
+            | crate::provider_capability::UsageShape::MuseResponses
     );
     let event_name_terminal = responses_wire
         && (event.event_name() == Some(b"response.completed")
@@ -807,7 +831,8 @@ pub(super) fn observe_sse_lifecycle_markers(
     };
     match capability.usage_shape() {
         crate::provider_capability::UsageShape::OpenaiResponses
-        | crate::provider_capability::UsageShape::XaiResponses => match event.event_type() {
+        | crate::provider_capability::UsageShape::XaiResponses
+        | crate::provider_capability::UsageShape::MuseResponses => match event.event_type() {
             Some("response.created" | "response.in_progress") if message_start_at.is_none() => {
                 *message_start_at = Some(now);
                 if let Some(guard) = downstream_drop_guard {
@@ -955,6 +980,23 @@ async fn collect_xai_error_matching(
     }
 }
 
+/// Collects a Muse 403 that rejects the calling client rather than the key.
+pub(super) async fn collect_muse_attestation_denial(
+    response: &mut Response<Body>,
+) -> Option<CollectedResponse> {
+    let status = response.status();
+    let inspection = collect_error_classified(response, false, |body| {
+        let value = sonic_rs::from_slice::<Value>(body).ok()?;
+        let code = crate::error_envelope::extract_raw_error_envelope(&value)?.error_code;
+        cc_lb_provider_muse::error::is_muse_client_attestation_denied(status, code).then_some(())
+    })
+    .await;
+    match inspection {
+        ErrorInspection::Matched((), collected) => Some(collected),
+        ErrorInspection::Unmatched | ErrorInspection::Pending | ErrorInspection::Incomplete => None,
+    }
+}
+
 /// 401 and xAI's invalid-key 400 already pass through the signer path.
 pub(super) fn is_api_key_stop_candidate(
     record: &cc_lb_storage_api::UpstreamRecord,
@@ -965,6 +1007,7 @@ pub(super) fn is_api_key_stop_candidate(
 
     let reason = match (record.kind.provider(), status.as_u16()) {
         (Provider::Anthropic, 400 | 402 | 429)
+        | (Provider::Muse, 402)
         | (Provider::Openai, 429)
         | (Provider::Gemini, 402 | 403)
         | (Provider::Xai, 403) => ApiKeyStopReason::Billing,
@@ -1351,6 +1394,7 @@ pub(super) fn is_sse_response(
                 capability.usage_shape(),
                 crate::provider_capability::UsageShape::OpenaiResponses
                     | crate::provider_capability::UsageShape::XaiResponses
+                    | crate::provider_capability::UsageShape::MuseResponses
             );
     }
     headers

@@ -3441,6 +3441,7 @@ async fn issue_1002_sse_relay_expires_from_dispatch_not_message_start()
         ttl_secs: 3_600,
         counts_for_health_recovery: true,
         codex_catalog_eligible_oauth_ids: Vec::new(),
+        settlement_parse: None,
     };
     let response = lifecycle.relay_response(
         response,
@@ -3512,6 +3513,7 @@ async fn issue_1002_sse_relay_expires_from_dispatch_not_message_start()
                 model: None,
             },
             false,
+            None,
         )
         .await;
     assert_eq!(response.into_body().collect().await?.to_bytes(), BUFFERED);
@@ -6871,7 +6873,7 @@ async fn scoped_unsupported_operations_use_provider_errors_and_one_terminal_even
                 assert!(body["error"]["param"].is_null());
                 assert!(body.get("type").is_none());
             }
-            Provider::Xai => {
+            Provider::Xai | Provider::Muse => {
                 assert_eq!(body["error"]["type"], "operation_not_supported");
             }
             Provider::Gemini => {

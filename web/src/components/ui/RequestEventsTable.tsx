@@ -16,6 +16,7 @@ import {
 } from '../../lib/harnessIdentity';
 import { useLocale, useTimezone } from '../../lib/locale';
 import {
+  inferProviderFromModel,
   PROVIDER_LABELS,
   type ProviderFamily,
   providersForRequestEventKind,
@@ -409,46 +410,6 @@ interface RequestEventRowProps {
   onAnchorRange?: (tsMs: number, radiusSecs: number) => void;
 }
 
-function inferProviderFromModel(
-  model: string | null | undefined,
-): ProviderFamily | null {
-  if (model == null) return null;
-  let normalized = model.trim().toLowerCase();
-  if (!normalized) return null;
-  const slashIndex = normalized.lastIndexOf('/');
-  if (slashIndex >= 0) {
-    normalized = normalized.slice(slashIndex + 1);
-  }
-  if (normalized.startsWith('claude')) return 'anthropic';
-  if (
-    normalized.startsWith('gpt-') ||
-    normalized.startsWith('gpt4') ||
-    normalized.startsWith('gpt5') ||
-    normalized.startsWith('gpt6') ||
-    normalized.startsWith('o1') ||
-    normalized.startsWith('o3') ||
-    normalized.startsWith('o4') ||
-    normalized.startsWith('chatgpt') ||
-    normalized.startsWith('codex') ||
-    normalized.startsWith('text-embedding') ||
-    normalized.startsWith('whisper') ||
-    normalized.startsWith('tts-') ||
-    normalized.startsWith('dall-e')
-  ) {
-    return 'openai';
-  }
-  if (
-    normalized.startsWith('gemini') ||
-    normalized.startsWith('imagen') ||
-    normalized.startsWith('veo') ||
-    normalized.startsWith('gemma')
-  ) {
-    return 'gemini';
-  }
-  if (normalized.startsWith('grok')) return 'xai';
-  return null;
-}
-
 export function providerForEvent(
   event: RequestEventWithPhase,
   providerByUpstream?: ReadonlyMap<string, ProviderFamily>,
@@ -459,7 +420,11 @@ export function providerForEvent(
       ? undefined
       : providerByUpstream?.get(event.upstream_id);
   if (upstreamProvider != null) return upstreamProvider;
-  const inferred = providersForRequestEventKind(event.event_kind);
+  if (event.ingress_provider != null) return event.ingress_provider;
+  // Rows without a recorded ingress provider predate Muse.
+  const inferred = providersForRequestEventKind(event.event_kind).filter(
+    (provider) => provider !== 'muse',
+  );
   if (inferred.length === 1) return inferred[0];
   if (providerScope != null) return providerScope;
   return inferProviderFromModel(event.model);

@@ -784,6 +784,7 @@ where
         Some(
             cc_lb_pricing::NativePricingProvider::OpenAi
                 | cc_lb_pricing::NativePricingProvider::Gemini
+                | cc_lb_pricing::NativePricingProvider::Muse
         )
     ) {
         let native = catalog_native.map(native_cache_pricing_from_catalog);
@@ -932,6 +933,7 @@ pub(super) fn native_cache_pricing_provider(
         cc_lb_pricing::NativePricingProvider::OpenAi => NativeCachePricingProvider::OpenAi,
         cc_lb_pricing::NativePricingProvider::Gemini => NativeCachePricingProvider::Gemini,
         cc_lb_pricing::NativePricingProvider::Xai => NativeCachePricingProvider::Xai,
+        cc_lb_pricing::NativePricingProvider::Muse => NativeCachePricingProvider::Muse,
         cc_lb_pricing::NativePricingProvider::Unknown => NativeCachePricingProvider::Unknown,
     }
 }

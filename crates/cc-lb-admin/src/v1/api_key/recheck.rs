@@ -16,12 +16,12 @@ use cc_lb_control::anthropic_api_key::{
     preflight::{PreflightInput, PreflightMode, run_preflight},
     remediation::{endpoint_operator_message, operator_message},
     resolve_stored_api_key,
-    wire::PreflightVerdict,
+    wire::{PreflightVerdict, WireInference},
 };
 use cc_lb_storage_api::upstream::{WifRecheckState, WifRecheckStatus};
 use cc_lb_storage_api::{
-    ApiKeyClass, ApiKeyOrgCapability, Provider, RemediationCode, Storage, StorageError,
-    UpstreamKind, UpstreamRecord, UpstreamStore,
+    ApiKeyClass, ApiKeyInference, ApiKeyOrgCapability, Provider, RemediationCode, Storage,
+    StorageError, UpstreamKind, UpstreamRecord, UpstreamStore,
 };
 use cc_lb_vertex_auth::vertex_credential_aad;
 use uuid::Uuid;
@@ -73,6 +73,7 @@ pub(super) async fn load_api_key_or_provider_upstream(
             | UpstreamKind::OpenaiApiKey
             | UpstreamKind::GeminiApiKey
             | UpstreamKind::XaiApiKey
+            | UpstreamKind::MuseApiKey
             | UpstreamKind::VertexApiKey
             | UpstreamKind::VertexCredential
     ) {
@@ -366,10 +367,24 @@ pub(crate) async fn recheck_upstream_api_key(
         UpstreamKind::OpenaiApiKey
             | UpstreamKind::GeminiApiKey
             | UpstreamKind::XaiApiKey
+            | UpstreamKind::MuseApiKey
             | UpstreamKind::VertexApiKey
             | UpstreamKind::VertexCredential
     ) {
         preserve_provider_metadata(&mut outcome.access, previous_details.as_ref(), false);
+    }
+    // The free checks succeed for a subscription key too, so they cannot
+    // withdraw a refusal the provider already gave to a client of this key.
+    if record.kind == UpstreamKind::MuseApiKey
+        && outcome.wire.verdict == PreflightVerdict::Ok
+        && previous_details.as_ref().is_some_and(|details| {
+            details.capabilities.inference == ApiKeyInference::SubscriptionOnly
+        })
+    {
+        outcome.wire.capabilities.inference = WireInference::SubscriptionOnly;
+        outcome.access.capabilities.inference = ApiKeyInference::SubscriptionOnly;
+        outcome.access.verified = true;
+        outcome.access.last_error = None;
     }
     drop(key);
     // A stored key that is now refused (401/403) leaves the operator a
@@ -430,8 +445,10 @@ pub(crate) async fn recheck_upstream_api_key(
     complete_after_commit(&post_commit_tracker, async move {
         if persisted
             && outcome.wire.verdict == PreflightVerdict::Ok
-            && outcome.wire.capabilities.inference
-                == cc_lb_control::anthropic_api_key::wire::WireInference::Ok
+            // `GET /v1/models` already proved a Muse key when the verdict is
+            // `ok`; its inference state says nothing more about the key.
+            && (outcome.wire.capabilities.inference == WireInference::Ok
+                || record.kind == UpstreamKind::MuseApiKey)
             && let Some(stop) = prior_stop
         {
             let store = crate::v1::upstreams::storage(&state)?;
@@ -443,6 +460,14 @@ pub(crate) async fn recheck_upstream_api_key(
                 }
                 cc_lb_storage_api::ApiKeyStopReason::Billing => {
                     // A successful free preflight does not prove that inference is funded.
+                    if record.kind == UpstreamKind::MuseApiKey {
+                        // The operator asks for a trial now, not after the next wait.
+                        store
+                            .delete_meta_value(
+                                &cc_lb_control::api_key_stop::muse_half_open_meta_key(record.id),
+                            )
+                            .await?;
+                    }
                     store
                         .expedite_api_key_probe(record.id, record.revision)
                         .await?;

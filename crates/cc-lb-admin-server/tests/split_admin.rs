@@ -807,6 +807,7 @@ mod sqlite_tests {
             oauth_profile: cc_lb_aead::GeminiOAuthProfile::default(),
             scopes: Vec::new(),
             never_refresh: false,
+            muse: None,
         };
         let encrypted_oauth =
             cc_lb_aead::EncryptedOAuthTokens::encrypt(&aead, &bundle, upstream_id.as_bytes())
@@ -990,6 +991,7 @@ mod sqlite_tests {
             oauth_profile: cc_lb_aead::GeminiOAuthProfile::default(),
             scopes: Vec::new(),
             never_refresh: false,
+            muse: None,
         };
         UpstreamStore::create(
             storage_arc.as_ref(),
@@ -1319,6 +1321,7 @@ mod sqlite_tests {
             oauth_profile: cc_lb_aead::GeminiOAuthProfile::default(),
             scopes: Vec::new(),
             never_refresh: false,
+            muse: None,
         };
         UpstreamStore::create(
             storage_arc.as_ref(),
@@ -1580,6 +1583,7 @@ mod sqlite_tests {
             oauth_profile: cc_lb_aead::GeminiOAuthProfile::default(),
             scopes: Vec::new(),
             never_refresh: false,
+            muse: None,
         };
         UpstreamStore::create(
             storage_arc.as_ref(),
@@ -1624,6 +1628,7 @@ mod sqlite_tests {
             oauth_profile: cc_lb_aead::GeminiOAuthProfile::default(),
             scopes: Vec::new(),
             never_refresh: true,
+            muse: None,
         };
         UpstreamStore::create(
             storage_arc.as_ref(),
@@ -1668,6 +1673,7 @@ mod sqlite_tests {
             oauth_profile: cc_lb_aead::GeminiOAuthProfile::default(),
             scopes: Vec::new(),
             never_refresh: true,
+            muse: None,
         };
         UpstreamStore::create(
             storage_arc.as_ref(),
@@ -1925,6 +1931,7 @@ mod sqlite_tests {
             oauth_profile: cc_lb_aead::GeminiOAuthProfile::default(),
             scopes: Vec::new(),
             never_refresh: false,
+            muse: None,
         };
         UpstreamStore::create(
             storage_arc.as_ref(),
@@ -2261,6 +2268,7 @@ mod sqlite_tests {
             oauth_profile: cc_lb_aead::GeminiOAuthProfile::default(),
             scopes: Vec::new(),
             never_refresh: false,
+            muse: None,
         };
         UpstreamStore::create(
             storage_arc.as_ref(),

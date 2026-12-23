@@ -97,6 +97,7 @@ scenario!(
             oauth_profile: Default::default(),
             scopes: Vec::new(),
             never_refresh: false,
+            muse: None,
         };
         let tokens =
             EncryptedOAuthTokens::encrypt(&aead, &token_bundle("initial-access"), id.as_bytes())?;
@@ -243,6 +244,7 @@ scenario!(
                 oauth_profile: Default::default(),
                 scopes: Vec::new(),
                 never_refresh: false,
+                muse: None,
             };
             let tokens = EncryptedOAuthTokens::encrypt(&aead, &bundle, id.as_bytes())?;
             let current = storage

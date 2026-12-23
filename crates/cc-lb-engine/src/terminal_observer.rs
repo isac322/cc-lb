@@ -277,6 +277,8 @@ pub mod error_codes {
     pub const OUTPUT_CAP_EXCEEDED: &str = "output_cap_exceeded";
     pub const LIMIT_UNSATISFIABLE: &str = "limit_unsatisfiable";
     pub const LIMIT_UNAVAILABLE: &str = "limit_unavailable";
+    pub const MUSE_SUBSCRIPTION_REQUIRES_MUSE_CODE: &str =
+        crate::muse::SUBSCRIPTION_CLIENT_ERROR_CODE;
 
     /// Request error codes in the order of the shared web contract.
     pub const ALL: &[&str] = &[
@@ -312,6 +314,7 @@ pub mod error_codes {
         OUTPUT_CAP_EXCEEDED,
         LIMIT_UNSATISFIABLE,
         LIMIT_UNAVAILABLE,
+        MUSE_SUBSCRIPTION_REQUIRES_MUSE_CODE,
     ];
 }
 
@@ -353,6 +356,11 @@ impl TerminalClassification {
     pub const OPERATION_NOT_SUPPORTED: Self = Self {
         status: StatusCode::NOT_FOUND,
         error_code: Some(error_codes::OPERATION_NOT_SUPPORTED),
+    };
+    /// Only a Muse Code subscription could serve a request from another client.
+    pub const MUSE_SUBSCRIPTION_REQUIRES_MUSE_CODE: Self = Self {
+        status: StatusCode::FORBIDDEN,
+        error_code: Some(error_codes::MUSE_SUBSCRIPTION_REQUIRES_MUSE_CODE),
     };
     /// Method-not-allowed fallback on an otherwise registered path.
     pub const METHOD_NOT_ALLOWED: Self = Self {
@@ -515,6 +523,7 @@ struct Inner {
 struct TerminalState {
     request_id: String,
     event_kind: Option<cc_lb_request_log::RequestEventKind>,
+    ingress_provider: Option<cc_lb_domain::Provider>,
     protocol: Option<cc_lb_request_log::RequestProtocol>,
     stream: bool,
     status: u16,
@@ -646,6 +655,28 @@ impl LifecycleContext {
     /// rejections (400/413/auth) are categorized before parsing runs.
     pub fn set_event_kind(&self, event_kind: cc_lb_request_log::RequestEventKind) {
         self.lock_state().event_kind = Some(event_kind);
+    }
+
+    /// Record the endpoint kind and the provider that owns the ingress route.
+    /// An explicit provider scope wins; an unprefixed path is attributed only
+    /// when it belongs to exactly one provider.
+    pub fn set_ingress(
+        &self,
+        method: &http::Method,
+        path: &str,
+        scope: Option<cc_lb_domain::Provider>,
+    ) {
+        let provider = scope.or_else(|| {
+            crate::provider_capability::classify(method, path, None)
+                .map(crate::provider_capability::ProviderCapability::provider)
+        });
+        let mut state = self.lock_state();
+        state.event_kind = Some(cc_lb_request_log::RequestEventKind::from_path(path));
+        state.ingress_provider = provider;
+    }
+
+    pub(crate) fn set_ingress_provider(&self, provider: cc_lb_domain::Provider) {
+        self.lock_state().ingress_provider = Some(provider);
     }
 
     pub(crate) fn set_protocol(&self, protocol: cc_lb_request_log::RequestProtocol) {
@@ -1051,14 +1082,19 @@ impl LifecycleContext {
     /// response. Idempotent: a second call is a no-op, so terminal paths may
     /// emit it unconditionally to cover requests the handler never saw.
     pub(crate) fn emit_request_started(&self, stream: bool) {
-        let (request_id, event_kind, protocol) = {
+        let (request_id, event_kind, ingress_provider, protocol) = {
             let mut state = self.lock_state();
             if state.request_started_emitted {
                 return;
             }
             state.request_started_emitted = true;
             state.stream = stream;
-            (state.request_id.clone(), state.event_kind, state.protocol)
+            (
+                state.request_id.clone(),
+                state.event_kind,
+                state.ingress_provider,
+                state.protocol,
+            )
         };
         self.inner.emit_or_buffer(LifecycleEvent::RequestStarted {
             event_id: self.inner.event_id.clone(),
@@ -1067,6 +1103,7 @@ impl LifecycleContext {
             stream,
             source_kind: Some("proxy".to_owned()),
             source_ref_id: None,
+            ingress_provider,
             event_kind,
             protocol,
         });
@@ -1633,6 +1670,7 @@ impl Inner {
                     first_body_chunk_ms: state.first_body_chunk_ms,
                     finalize_ms: state.finalize_ms,
                     internal_errors: state.internal_errors.clone(),
+                    ingress_provider: state.ingress_provider,
                     event_kind: state.event_kind,
                     funding_attempt,
                     funding_ambiguous,
@@ -2758,6 +2796,53 @@ mod tests {
         assert_eq!(client_status, StatusCode::PAYLOAD_TOO_LARGE.as_u16());
         assert_eq!(request_body_read_ms, Some(3));
         assert_eq!(request_body_bytes, None);
+    }
+
+    #[tokio::test]
+    async fn early_rejections_carry_the_ingress_provider() {
+        use cc_lb_domain::Provider;
+
+        for (path, scope, expected) in [
+            ("/v1/messages", Some(Provider::Muse), Some(Provider::Muse)),
+            (
+                "/v1/messages",
+                Some(Provider::Anthropic),
+                Some(Provider::Anthropic),
+            ),
+            ("/v1/messages", None, Some(Provider::Anthropic)),
+            ("/v1/responses", None, Some(Provider::Openai)),
+            ("/v1/chat/completions", None, None),
+        ] {
+            let bus = Arc::new(InMemoryBus::new());
+            let mut rx = subscribe(&bus);
+            let clock: ClockHandle = Arc::new(SystemClock);
+            let observer = LifecycleContext::new(
+                "req_ingress".to_owned(),
+                bus.clone() as Arc<dyn RequestEventBus>,
+                &clock,
+            );
+            observer.mark_authn_reached();
+            observer.set_ingress(&http::Method::POST, path, scope);
+            observer.terminate_body_too_large(1_024);
+
+            let started = rx.recv().await.expect("request started delivered");
+            let LifecycleEvent::RequestStarted {
+                ingress_provider, ..
+            } = started
+            else {
+                panic!("expected request started");
+            };
+            assert_eq!(ingress_provider, expected, "{path} {scope:?}");
+            let _ = rx.recv().await.expect("parse failure delivered");
+            let terminated = rx.recv().await.expect("terminal event delivered");
+            let LifecycleEvent::RequestTerminated {
+                ingress_provider, ..
+            } = terminated
+            else {
+                panic!("expected request termination");
+            };
+            assert_eq!(ingress_provider, expected, "{path} {scope:?}");
+        }
     }
 
     #[tokio::test]

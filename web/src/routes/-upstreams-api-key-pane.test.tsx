@@ -610,6 +610,17 @@ describe('UI-U-09 one surface for a usage load failure', () => {
     expect(within(card).getByRole('link', { name: 'Billing' })).toBeDefined();
   });
 
+  test('Muse links to Meta billing when the first usage request fails', () => {
+    renderPane(
+      keyUpstream(null, { kind: 'muse_api_key' }),
+      failedQuery(new ApiError(500, null, null, 'Request failed (500)')),
+    );
+    const card = within(screen.getByTestId('api-usage-card'));
+    expect(
+      card.getByRole('link', { name: 'Billing' }).getAttribute('href'),
+    ).toBe('https://dev.meta.ai/billing');
+  });
+
   test('xAI does not link to Claude billing when the first usage request fails', () => {
     renderPane(
       keyUpstream(null, { kind: 'xai_api_key' }),

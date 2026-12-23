@@ -806,10 +806,12 @@ pub(super) fn upstream_base_url(upstream: &UpstreamRecord) -> SchedulerResult<Ur
             .map_err(|error| SchedulerError::Job(error.to_string()));
         }
         cc_lb_storage_api::upstream::UpstreamKind::XaiApiKey
-        | cc_lb_storage_api::upstream::UpstreamKind::XaiOauth => {
+        | cc_lb_storage_api::upstream::UpstreamKind::XaiOauth
+        | cc_lb_storage_api::upstream::UpstreamKind::MuseApiKey
+        | cc_lb_storage_api::upstream::UpstreamKind::MuseOauth => {
             return cc_lb_providers::builtin_provider_registry()
                 .auth_kind_for_upstream_kind(upstream.kind)
-                .ok_or_else(|| SchedulerError::Job("missing xAI auth kind".to_owned()))?
+                .ok_or_else(|| SchedulerError::Job("missing provider auth kind".to_owned()))?
                 .default_base_url_parsed()
                 .map_err(|error| SchedulerError::Job(error.to_string()));
         }

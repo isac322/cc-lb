@@ -509,7 +509,7 @@ export interface UsageSeries {
   key: string;
   buckets: UsageBucket[];
 }
-/** Provider grouping uses family keys: anthropic, openai, gemini, xai.
+/** Provider grouping uses family keys: anthropic, openai, gemini, xai, muse.
  * `providers=<comma-separated families>` is supported by summary, usage and
  * request-event list/delta/stream/histogram endpoints; absent means no filter.
  */
@@ -602,6 +602,16 @@ export const RequestEventKindSchema = z.enum([
 ]);
 export type RequestEventKind = z.infer<typeof RequestEventKindSchema>;
 
+/** Provider that owns the ingress route; absent on older rows. */
+export const IngressProviderSchema = z.enum([
+  'anthropic',
+  'openai',
+  'gemini',
+  'xai',
+  'muse',
+]);
+export type IngressProvider = z.infer<typeof IngressProviderSchema>;
+
 export const RequestProtocolSchema = z.enum([
   'http',
   'http_sse',
@@ -612,6 +622,25 @@ export type RequestProtocol = z.infer<typeof RequestProtocolSchema>;
 
 export const RequestCostSourceSchema = z.enum(['catalog', 'provider_total']);
 export type RequestCostSource = z.infer<typeof RequestCostSourceSchema>;
+
+const mediaUnitSchema = z.number().finite().nonnegative().optional();
+/**
+ * Usage billed in units other than tokens. An absent key means the provider
+ * did not report the unit; 0 is a reported zero.
+ */
+export const MediaUsageSchema = z.object({
+  images: mediaUnitSchema,
+  output_video_seconds: mediaUnitSchema,
+  input_video_seconds: mediaUnitSchema,
+  audio_seconds: mediaUnitSchema,
+  session_seconds: mediaUnitSchema,
+  segmented_images: mediaUnitSchema,
+  segmented_frames: mediaUnitSchema,
+  web_search_queries: mediaUnitSchema,
+  /** The session used a separately billed model whose usage is unknown. */
+  delegated: z.boolean().optional(),
+});
+export type MediaUsage = z.infer<typeof MediaUsageSchema>;
 
 const optionalIdentityString = z.string().nullable().optional();
 const HarnessIdentitySchema = z.looseObject({
@@ -639,6 +668,7 @@ export const RequestEventPartialSchema = z.looseObject({
   stream: z.boolean().nullable().optional(),
   source_kind: z.string().nullable().optional(),
   event_kind: RequestEventKindSchema.nullable().optional(),
+  ingress_provider: IngressProviderSchema.nullable().optional(),
   protocol: RequestProtocolSchema.nullable().optional(),
   principal_id: z.string().nullable().optional(),
   principal_kind: z.string().nullable().optional(),
@@ -682,6 +712,7 @@ export const RequestEventPartialSchema = z.looseObject({
   cost_cache_write_30m_micros: z.number().nullable().optional(),
   cost_cache_write_12h_micros: z.number().nullable().optional(),
   cost_source: RequestCostSourceSchema.nullable().optional(),
+  media_usage: MediaUsageSchema.nullable().optional(),
   server_side_tool_usage: z
     .record(z.string(), z.number())
     .nullable()
@@ -726,6 +757,7 @@ export const FinalRequestEventUpdateSchema = z.object({
       ...requestIoTimingFields,
       thinking_level: z.string().nullable().optional(),
       cost_source: RequestCostSourceSchema.nullable().optional(),
+      media_usage: MediaUsageSchema.nullable().optional(),
       harness_identity: HarnessIdentitySchema.nullable().optional(),
       server_side_tool_usage: z
         .record(z.string(), z.number())
@@ -790,6 +822,7 @@ export interface RequestEvent {
   provider?: string | null;
   source_kind?: string;
   event_kind?: RequestEventKind | null;
+  ingress_provider?: IngressProvider | null;
   protocol?: RequestProtocol | null;
   status: number;
   upstream_error_type?: string;
@@ -811,6 +844,7 @@ export interface RequestEvent {
   tool_use_prompt_tokens?: number | null;
   cache_read_input_tokens?: number;
   native_cache?: RequestNativeCacheObservation | null;
+  media_usage?: MediaUsage | null;
   cost_usd_micros?: number | null;
   cost_input_micros?: number | null;
   cost_output_micros?: number | null;
@@ -1034,7 +1068,8 @@ export type ApiKeyClass =
   | 'org_scoped'
   | 'unknown';
 /** Inference probe result: `unverified` when Anthropic was not asked. */
-export type ApiKeyInference = 'ok' | 'denied' | 'unverified';
+export type ApiKeyInference =
+  'ok' | 'denied' | 'unverified' | 'subscription_only';
 /**
  * Org Admin API capability: `denied` = 401/403 (a permission verdict);
  * `error` = any other answer or a timeout (temporary, re-check later);
@@ -1069,6 +1104,7 @@ export const ApiKeyProviderSchema = z.enum([
   'openai',
   'gemini',
   'xai',
+  'muse',
 ]);
 export type ApiKeyProvider = z.infer<typeof ApiKeyProviderSchema>;
 export const ProviderReportStateSchema = z.enum([
@@ -1122,7 +1158,8 @@ export const ApiKeyAccessSchema = z.object({
     'org_scoped',
     'unknown',
   ]),
-  inference: z.enum(['ok', 'denied', 'unverified']),
+  /** `subscription_only`: Meta accepts this key from Muse Code only. */
+  inference: z.enum(['ok', 'denied', 'unverified', 'subscription_only']),
   workspace: ApiKeyWorkspaceSchema,
   workspace_list: z.enum(['ok', 'denied', 'error', 'not_applicable']),
   usage_report: z.enum(['ok', 'denied', 'error', 'not_applicable']),
@@ -1164,6 +1201,7 @@ export interface PreflightRequest {
     | 'openai_api_key'
     | 'gemini_api_key'
     | 'xai_api_key'
+    | 'muse_api_key'
     | 'vertex_api_key'
     | 'vertex_credential'
   >;
@@ -1208,7 +1246,13 @@ export const PreflightWireResponseSchema = z.object({
   }),
   capabilities: z.object({
     /** `ok_limited`: `count_tokens` answered 429 — the key works. */
-    inference: z.enum(['ok', 'ok_limited', 'denied', 'unverified']),
+    inference: z.enum([
+      'ok',
+      'ok_limited',
+      'denied',
+      'unverified',
+      'subscription_only',
+    ]),
     workspace_list: ApiKeyOrgCapabilitySchema,
     usage_report: ApiKeyOrgCapabilitySchema,
     /** Whether usage can be attributed to this key (`api_keys` hint match). */
@@ -1476,6 +1520,7 @@ export const KeyBillingStopKindSchema = z.enum([
   'gemini_billing_disabled',
   'xai_spending_limit',
   'xai_zero_rpm',
+  'muse_billing_error',
 ]);
 export type KeyBillingStopKind = z.infer<typeof KeyBillingStopKindSchema>;
 
@@ -1605,6 +1650,8 @@ export const UpstreamKindSchema = z.enum([
   'gemini_oauth',
   'xai_api_key',
   'xai_oauth',
+  'muse_api_key',
+  'muse_oauth',
   'vertex_api_key',
   'vertex_credential',
 ]);
@@ -2053,6 +2100,7 @@ export function apiKeyAccessOf(upstream: Upstream): ApiKeyAccess | null {
     case 'openai_api_key':
     case 'gemini_api_key':
     case 'xai_api_key':
+    case 'muse_api_key':
     case 'vertex_api_key':
     case 'vertex_credential':
       return upstream.api_key_access ?? API_KEY_ACCESS_NOT_CHECKED;
@@ -2190,6 +2238,8 @@ export type SubscriptionQuotaWindow =
   | 'third_party_7d'
   | 'xai_weekly'
   | 'xai_monthly'
+  | 'muse_5h'
+  | 'muse_7d'
   | '7d_sonnet'
   | '7d_opus'
   | '7d_fable'
@@ -2199,6 +2249,11 @@ export type SubscriptionQuotaWindow =
 export const XAI_QUOTA_WINDOWS = [
   'xai_weekly',
   'xai_monthly',
+] as const satisfies readonly SubscriptionQuotaWindow[];
+
+export const MUSE_QUOTA_WINDOWS = [
+  'muse_5h',
+  'muse_7d',
 ] as const satisfies readonly SubscriptionQuotaWindow[];
 
 export function isXaiQuotaWindow(
@@ -2222,6 +2277,8 @@ export const WINDOW_LABELS: Record<SubscriptionQuotaWindow, string> = {
   third_party_7d: 'Claude and GPT-OSS models · weekly limit',
   xai_weekly: 'Weekly limit',
   xai_monthly: 'Monthly limit',
+  muse_5h: 'Muse Code · 5-hour limit',
+  muse_7d: 'Muse Code · weekly limit',
   '7d_sonnet': '7d (Sonnet)',
   '7d_opus': '7d (Opus)',
   '7d_fable': '7d (Fable)',
@@ -2236,6 +2293,8 @@ const WINDOW_SHORT_LABELS: Partial<Record<SubscriptionQuotaWindow, string>> = {
   third_party_7d: 'Claude·OSS 7d',
   xai_weekly: '7d',
   xai_monthly: '1mo',
+  muse_5h: '5h',
+  muse_7d: '7d',
 };
 
 /**
@@ -2451,7 +2510,8 @@ export interface DraftCompleteResponse {
   suggested_name: string;
   subscription_metadata: SubscriptionMetadataInner | null;
   organization_metadata: OrganizationMetadataInner | null;
-  mode: OAuthTokenMode;
+  /** Null when the provider reports no token lifetime (Muse). */
+  mode: OAuthTokenMode | null;
   long_lived_fallback: boolean;
   fallback_reason: OAuthFallbackReason | null;
   granted_expires_in_secs: number | null;

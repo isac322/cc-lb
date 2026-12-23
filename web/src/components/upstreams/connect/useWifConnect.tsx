@@ -103,6 +103,7 @@ export function wifUpstreamKindForProvider(
     case 'gemini':
       return 'vertex_credential';
     case 'xai':
+    case 'muse':
       return null;
   }
 }

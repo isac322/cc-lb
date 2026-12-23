@@ -942,24 +942,28 @@ fn request_body_caps_select_files_and_messages_independently() {
     };
 
     // When / Then
-    assert_eq!(caps.for_path("/v1/messages"), 3);
-    assert_eq!(caps.for_path("/v1/files"), 7);
-    assert_eq!(caps.for_path("/v1/files/id/content"), 7);
+    assert_eq!(caps.for_path("/v1/messages", None), 3);
+    assert_eq!(caps.for_path("/v1/files", None), 7);
+    assert_eq!(caps.for_path("/v1/files/id/content", None), 7);
     for path in [
         "/v1/audio/transcriptions",
         "/v1/audio/translations",
         "/v1/images/edits",
         "/v1/images/variations",
     ] {
-        assert_eq!(caps.for_path(path), 7, "{path}");
+        assert_eq!(caps.for_path(path, None), 7, "{path}");
     }
-    assert_eq!(caps.for_path("/v1/models"), 3);
+    assert_eq!(caps.for_path("/v1/models", None), 3);
+    let muse = Some(cc_lb_domain::Provider::Muse);
+    assert_eq!(caps.for_path("/v1/containers/cntr_1/files", muse), 7);
+    assert_eq!(caps.for_path("/v1/containers/cntr_1/files", None), 3);
+    assert_eq!(caps.for_path("/v1/asr/transcribe", muse), 7);
 }
 
 #[tokio::test]
 async fn body_too_large_response_reuses_anthropic_error_shape() {
     // Given / When
-    let response = body_too_large_response(cc_lb_domain::Provider::Anthropic);
+    let response = body_too_large_response(cc_lb_domain::Provider::Anthropic, "/v1/messages");
     let status = response.status();
     let content_type = response.headers()[axum::http::header::CONTENT_TYPE].clone();
     let body = response
@@ -2784,6 +2788,105 @@ async fn xai_scope_authenticates_before_rejecting_unsupported_routes_without_pol
             }
         }
         assert_eq!(terminal_count, 1, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn muse_scope_authenticates_before_rejecting_unsupported_routes_without_polling_body() {
+    let mut state = websocket_test_state(
+        Vec::new(),
+        TerminalStrategy::FirstPick,
+        DrainController::new(),
+        Arc::new(WebSocketTestSignerFactory),
+        Arc::new(FixtureKeyStore),
+        vec!["*".to_owned()],
+    )
+    .await;
+    let bus = Arc::new(cc_lb_control::InMemoryBus::new());
+    let mut events = bus.subscribe_lifecycle();
+    let lifecycle = Arc::try_unwrap(state.lifecycle)
+        .unwrap_or_else(|_| panic!("private fixture lifecycle must have one owner"));
+    state.lifecycle = Arc::new(lifecycle.with_event_bus(bus));
+    let router = proxy_router(state, 30);
+    let unauthenticated = [
+        ("POST", "/muse/v1/messages"),
+        ("POST", "/muse/v1/messages/count_tokens"),
+        ("POST", "/muse/v1/responses"),
+        ("GET", "/muse/v1/responses/resp_1"),
+        ("POST", "/muse/v1/chat/completions"),
+        ("POST", "/muse/v1/images/edits"),
+        ("POST", "/muse/v1/videos"),
+        ("POST", "/muse/v1/files"),
+        ("GET", "/muse/v1/containers"),
+        ("POST", "/muse/v1/asr/transcribe"),
+        ("POST", "/muse/v1/3d/generation"),
+        ("GET", "/muse/v1/status"),
+        ("GET", "/muse/muse-code/models"),
+        ("GET", "/muse-code/models"),
+        ("POST", "/muse-code/search"),
+        ("POST", "/muse-code/browser_open"),
+        ("GET", "/muse/nonexistent"),
+        ("POST", "/muse/v1/oauth/token"),
+    ]
+    .map(|(method, path)| (false, method, path));
+    let unsupported = [
+        ("POST", "/muse/v1/responses/compact"),
+        ("GET", "/muse/v1/responses"),
+        ("PUT", "/muse/v1/messages"),
+        ("POST", "/muse/v1/messages/batches"),
+        ("POST", "/muse/v1/embeddings"),
+        ("POST", "/muse/v1/asr/realtime"),
+        ("DELETE", "/muse/v1/voice/realtime"),
+        ("GET", "/muse/api/oauth/usage"),
+        ("POST", "/muse-code/key"),
+        ("POST", "/muse-code/logout"),
+        ("POST", "/muse/muse-code/key"),
+    ]
+    .map(|(method, path)| (true, method, path));
+    for (authenticated, method, path) in unauthenticated.into_iter().chain(unsupported) {
+        let mut request = Request::builder().method(method).uri(path);
+        if authenticated {
+            request = request.header("x-api-key", TEST_KEY.plaintext.as_str());
+        }
+        let response = router
+            .clone()
+            .oneshot(
+                request
+                    .body(Body::from_stream(stream::once(panic_when_polled())))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, error_type) = if authenticated {
+            (StatusCode::NOT_FOUND, "operation_not_supported")
+        } else {
+            (StatusCode::UNAUTHORIZED, "authentication_error")
+        };
+        assert_eq!(response.status(), status, "{method} {path}");
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        // Only Messages routes use the Anthropic envelope.
+        assert_eq!(
+            body.get("type").is_some(),
+            path.starts_with("/muse/v1/messages"),
+            "{method} {path}"
+        );
+        assert_eq!(body["error"]["type"], error_type, "{method} {path}");
+        let mut terminal_count = 0;
+        while let Ok(event) = events.try_recv() {
+            if let LifecycleEvent::RequestTerminated {
+                ingress_provider, ..
+            } = event
+            {
+                terminal_count += 1;
+                assert_eq!(
+                    ingress_provider,
+                    Some(cc_lb_domain::Provider::Muse),
+                    "{method} {path}"
+                );
+            }
+        }
+        assert_eq!(terminal_count, 1, "{method} {path}");
     }
 }
 

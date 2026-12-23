@@ -2436,7 +2436,7 @@ export function RouterSlotEditor({
                         text={
                           isGeminiCacheOnly
                             ? 'Favors Gemini API-key and Vertex upstreams likely to reuse a matching prompt prefix, even without subscriptions. Turning this off skips cache ranking and uses the terminal strategy. Explicit cached content stays bound to its owner.'
-                            : 'Ranks subscription upstreams for Anthropic, OpenAI, Gemini, and xAI by quota and cache cost. For Gemini API keys and Vertex, it favors upstreams likely to reuse a matching prompt prefix. Turning this off skips both preferences and uses the terminal strategy. Explicit cached content stays bound to its owner.'
+                            : 'Ranks subscription upstreams for Anthropic, OpenAI, Gemini, xAI, and Muse by quota and cache cost. For Gemini API keys and Vertex, it favors upstreams likely to reuse a matching prompt prefix. Turning this off skips both preferences and uses the terminal strategy. Explicit cached content stays bound to its owner.'
                         }
                       />
                     </div>

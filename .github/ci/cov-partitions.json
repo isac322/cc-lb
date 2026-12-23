@@ -245,6 +245,7 @@
             "cc-lb-pricing",
             "cc-lb-provider-anthropic",
             "cc-lb-provider-gemini",
+            "cc-lb-provider-muse",
             "cc-lb-provider-openai",
             "cc-lb-provider-spi",
             "cc-lb-provider-vertex",

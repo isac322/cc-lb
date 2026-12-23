@@ -488,6 +488,8 @@ pub(crate) fn make_response_transform_error_frame(
             | ProviderCapability::OpenaiResponsesCompact
             | ProviderCapability::XaiResponses
             | ProviderCapability::XaiResponsesCompact
+            | ProviderCapability::MuseResponses
+            | ProviderCapability::MuseStoredResponse
     ) {
         make_responses_failed_frame(context, "response_transform_error", &error.to_string())
     } else {

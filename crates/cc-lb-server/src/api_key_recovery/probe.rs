@@ -18,6 +18,10 @@
 //! the rejected one. Billing, credential, transient, and ambiguous responses
 //! never cause a second inference. Each send and WIF mint has a 10-second
 //! deadline. Together they have 30 seconds within the 60-second lease.
+//!
+//! Muse is the exception: a pasted key may belong to a subscription, which
+//! serves only the Muse Code client, so its probe never sends inference. The
+//! free model list confirms the key, and the next client request tests billing.
 
 use bytes::Bytes;
 use cc_lb_aead::AeadService;
@@ -166,6 +170,10 @@ async fn check_wif_with_minter(
 
 async fn probe(api: &AnthropicOrgApi, target: Target<'_>, model: &str) -> Option<ProbeResult> {
     let record = target.record;
+    if record.kind == UpstreamKind::MuseApiKey {
+        let (status, body) = send(api, target.discovery()?).await?;
+        return Some(muse_key_verdict(record, status, &body));
+    }
     if safe_model(record.kind, model) {
         let (status, body) = send(api, target.inference(model)?).await?;
         let result = verdict(record, status, &body);
@@ -202,7 +210,7 @@ impl<'a> Target<'a> {
         let key = resolve_api_key(aead, record).ok()?;
         let (auth_name, value) = match record.kind {
             UpstreamKind::AnthropicApiKey => ("x-api-key", key.as_str().to_owned()),
-            UpstreamKind::OpenaiApiKey | UpstreamKind::XaiApiKey => {
+            UpstreamKind::OpenaiApiKey | UpstreamKind::XaiApiKey | UpstreamKind::MuseApiKey => {
                 (AUTHORIZATION.as_str(), format!("Bearer {}", key.as_str()))
             }
             UpstreamKind::GeminiApiKey | UpstreamKind::VertexApiKey => {
@@ -212,7 +220,8 @@ impl<'a> Target<'a> {
             | UpstreamKind::OpenaiOauth
             | UpstreamKind::GeminiOauth
             | UpstreamKind::VertexCredential
-            | UpstreamKind::XaiOauth => return None,
+            | UpstreamKind::XaiOauth
+            | UpstreamKind::MuseOauth => return None,
         };
         let mut auth_value = HeaderValue::from_str(&zeroize::Zeroizing::new(value)).ok()?;
         auth_value.set_sensitive(true);
@@ -311,7 +320,9 @@ impl<'a> Target<'a> {
     fn discovery(&self) -> Option<Request<Full<Bytes>>> {
         let url = match self.record.kind {
             UpstreamKind::AnthropicApiKey => self.url("/v1/models", Some("limit=1000"))?,
-            UpstreamKind::OpenaiApiKey | UpstreamKind::XaiApiKey => self.url("/v1/models", None)?,
+            UpstreamKind::OpenaiApiKey | UpstreamKind::XaiApiKey | UpstreamKind::MuseApiKey => {
+                self.url("/v1/models", None)?
+            }
             UpstreamKind::GeminiApiKey => self.url("/v1beta/models", Some("pageSize=1000"))?,
             UpstreamKind::VertexApiKey | UpstreamKind::VertexCredential => {
                 self.vertex_url(VertexRoute::Models, None, "pageSize=1000")?
@@ -428,7 +439,10 @@ fn model_rejected(kind: UpstreamKind, status: StatusCode, body: &[u8]) -> bool {
         UpstreamKind::AnthropicOauth
         | UpstreamKind::OpenaiOauth
         | UpstreamKind::GeminiOauth
-        | UpstreamKind::XaiOauth => false,
+        | UpstreamKind::XaiOauth
+        // The Muse probe names no model.
+        | UpstreamKind::MuseApiKey
+        | UpstreamKind::MuseOauth => false,
     }
 }
 
@@ -546,6 +560,28 @@ async fn send(api: &AnthropicOrgApi, request: Request<Full<Bytes>>) -> Option<(S
         .flatten()
 }
 
+/// `Recovered` means only that the key is valid. A client request that still
+/// gets a 402 stops the upstream again.
+fn muse_key_verdict(record: &UpstreamRecord, status: StatusCode, body: &[u8]) -> ProbeResult {
+    #[derive(Deserialize)]
+    struct Listing {
+        object: String,
+        #[serde(rename = "data")]
+        _data: Vec<serde::de::IgnoredAny>,
+    }
+    if status.is_success() {
+        // A captive portal or gateway page proves nothing about the key.
+        return if serde_json::from_slice::<Listing>(body)
+            .is_ok_and(|listing| listing.object == "list")
+        {
+            ProbeResult::Recovered
+        } else {
+            ProbeResult::Inconclusive
+        };
+    }
+    verdict(record, status, body)
+}
+
 fn verdict(record: &UpstreamRecord, status: StatusCode, body: &[u8]) -> ProbeResult {
     if status.is_success() {
         return if metered(record.kind, body) {
@@ -659,7 +695,10 @@ fn metered(kind: UpstreamKind, body: &[u8]) -> bool {
         UpstreamKind::AnthropicOauth
         | UpstreamKind::OpenaiOauth
         | UpstreamKind::GeminiOauth
-        | UpstreamKind::XaiOauth => false,
+        | UpstreamKind::XaiOauth
+        // The Muse probe never sends inference.
+        | UpstreamKind::MuseApiKey
+        | UpstreamKind::MuseOauth => false,
     }
 }
 
@@ -888,6 +927,65 @@ mod tests {
             json_body(&seen),
             json!({"model": "gpt-5-mini", "input": "ping", "max_output_tokens": 16, "store": false})
         );
+    }
+
+    #[tokio::test]
+    async fn muse_probe_only_lists_models_and_never_generates() {
+        for (status, body, expected) in [
+            (
+                StatusCode::OK,
+                r#"{"object":"list","data":[{"id":"muse-spark-1.3"}]}"#,
+                ProbeResult::Recovered,
+            ),
+            (
+                StatusCode::OK,
+                r#"{"object":"list","data":[]}"#,
+                ProbeResult::Recovered,
+            ),
+            (
+                StatusCode::OK,
+                "<html>sign in</html>",
+                ProbeResult::Inconclusive,
+            ),
+            (
+                StatusCode::UNAUTHORIZED,
+                r#"{"error":{"message":"Unauthorized","type":"authentication_error","code":"invalid_api_key"}}"#,
+                ProbeResult::Invalid,
+            ),
+            (
+                StatusCode::PAYMENT_REQUIRED,
+                r#"{"error":{"message":"Billing","type":"billing_error","code":"billing_not_configured"}}"#,
+                ProbeResult::Billing { reset: None },
+            ),
+            (
+                StatusCode::FORBIDDEN,
+                r#"{"error":{"message":"Denied","type":"permission_error","code":"client_attestation_denied"}}"#,
+                ProbeResult::Inconclusive,
+            ),
+            (StatusCode::BAD_GATEWAY, "", ProbeResult::Inconclusive),
+        ] {
+            for model in ["muse-spark-1.3", "", "../unsafe"] {
+                let (base, log) = fake(status, Bytes::from_static(body.as_bytes()), None).await;
+                let aead = aead();
+                let record = record(&aead, UpstreamKind::MuseApiKey, Some(base));
+
+                assert_eq!(
+                    check(&api(), &aead, &record, model).await,
+                    expected,
+                    "{status} {body}"
+                );
+                let seen = only(&log);
+                assert_eq!(seen.method, Method::GET);
+                assert_eq!(seen.path_and_query, "/v1/models");
+                assert!(seen.body.is_empty());
+                assert_eq!(
+                    header(&seen, "authorization"),
+                    Some(format!("Bearer {KEY}").as_str())
+                );
+                assert_eq!(header(&seen, "x-client-id"), None);
+                assert_eq!(header(&seen, "user-agent"), None);
+            }
+        }
     }
 
     #[tokio::test]

@@ -8,6 +8,7 @@ export const HARNESS_LABELS = {
   hermes: 'Hermes',
   aside: 'Aside',
   senpi: 'Senpi',
+  muse_code: 'Muse Code',
 } as const;
 
 export type MissingIdentity = 'harness' | 'session' | 'kind';

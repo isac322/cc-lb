@@ -1293,6 +1293,9 @@ pub(super) async fn build_runtime_with_storage_core(
     lifecycle = lifecycle.with_upstream_affinity_store(
         storage.clone() as Arc<dyn cc_lb_storage_api::UpstreamAffinityStore>
     );
+    lifecycle = lifecycle.with_async_job_settlement_store(
+        storage.clone() as Arc<dyn cc_lb_storage_api::AsyncJobSettlementStore>
+    );
     lifecycle = lifecycle.with_cache_keepalive_enqueuer(cache_keepalive_enqueuer.clone());
     lifecycle = lifecycle.with_limit_engine(limit_engine.clone(), builtin_authn.clone());
     lifecycle = lifecycle.with_limit_cost_estimator(Arc::new(PricingLimitCostEstimator {
@@ -1565,6 +1568,7 @@ pub(super) async fn build_runtime_with_storage_core(
             anthropic_org_api.clone(),
             aead.clone(),
             stores.vertex_state.clone(),
+            clock.clone(),
             scheduler_cancel.clone(),
         )));
         tasks
@@ -2693,6 +2697,7 @@ mod tests {
                 stream: false,
                 source_kind: None,
                 source_ref_id: None,
+                ingress_provider: None,
                 event_kind: None,
                 protocol: None,
             });
@@ -2733,6 +2738,7 @@ mod tests {
                 first_body_chunk_ms: None,
                 finalize_ms: None,
                 internal_errors: Vec::new(),
+                ingress_provider: None,
                 event_kind: None,
                 funding_attempt: None,
                 funding_ambiguous: false,

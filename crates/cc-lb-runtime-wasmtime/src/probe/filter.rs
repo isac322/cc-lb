@@ -14,6 +14,7 @@ use cc_lb_plugin_wire::v4::{
     self, FilterRequest as FilterRequestV4, NativeCachePricing as NativeCachePricingV4,
     NativeCachePricingProvider as NativeCachePricingProviderV4,
 };
+use cc_lb_plugin_wire::v5;
 use rkyv::rancor::Error as RkyvError;
 use rkyv::util::AlignedVec;
 
@@ -51,6 +52,21 @@ pub(super) fn probe_filter_v4(
             )
         })?;
     probe_filter_encoded(cell, export, "V4", input.as_slice())
+}
+
+pub(super) fn probe_filter_v5(
+    cell: &Arc<PluginCell>,
+    provider: ProviderFamily,
+    export: &str,
+) -> Result<(), WasmtimeRuntimeError> {
+    let input =
+        rkyv::to_bytes::<RkyvError>(&sample_filter_request_v5(provider)).map_err(|error| {
+            probe_failed(
+                HookKind::Filter,
+                format!("encode V5 FilterRequest: {error}"),
+            )
+        })?;
+    probe_filter_encoded(cell, export, "V5", input.as_slice())
 }
 
 fn probe_filter_encoded(
@@ -91,9 +107,9 @@ fn sample_filter_request_v3(provider: ProviderFamily) -> FilterRequestV3 {
                 ProviderFamily::Anthropic => NativeCachePricingProvider::Anthropic,
                 ProviderFamily::Openai => NativeCachePricingProvider::OpenAi,
                 ProviderFamily::Gemini => NativeCachePricingProvider::Gemini,
-                ProviderFamily::Xai => NativeCachePricingProvider::Unknown,
+                ProviderFamily::Xai | ProviderFamily::Muse => NativeCachePricingProvider::Unknown,
             },
-            rates: if provider == ProviderFamily::Xai {
+            rates: if matches!(provider, ProviderFamily::Xai | ProviderFamily::Muse) {
                 Box::new([])
             } else {
                 Box::new([
@@ -150,8 +166,11 @@ pub(crate) fn sample_filter_request_v4(provider: ProviderFamily) -> FilterReques
                 ProviderFamily::Openai => NativeCachePricingProviderV4::OpenAi,
                 ProviderFamily::Gemini => NativeCachePricingProviderV4::Gemini,
                 ProviderFamily::Xai => NativeCachePricingProviderV4::Xai,
+                ProviderFamily::Muse => NativeCachePricingProviderV4::Unknown,
             },
-            rates: if provider == ProviderFamily::Xai {
+            rates: if provider == ProviderFamily::Muse {
+                Box::new([])
+            } else if provider == ProviderFamily::Xai {
                 Box::new([
                     v4::NativeCachePricingRate {
                         component: NativeCachePricingComponent::OrdinaryInput,
@@ -200,9 +219,88 @@ pub(crate) fn sample_filter_request_v4(provider: ProviderFamily) -> FilterReques
     }
 }
 
+pub(crate) fn sample_filter_request_v5(provider: ProviderFamily) -> v5::FilterRequest {
+    let v4_request = sample_filter_request_v4(provider);
+    v5::FilterRequest {
+        request_id: v4_request.request_id,
+        now_unix_millis: v4_request.now_unix_millis,
+        thread_id: v4_request.thread_id,
+        service_tier: v4_request.service_tier,
+        canonical_model_id: v4_request.canonical_model_id,
+        cache_pricing: v4_request.cache_pricing,
+        native_pricing: v5::NativeCachePricing {
+            version: 1,
+            provider: match provider {
+                ProviderFamily::Anthropic => v5::NativeCachePricingProvider::Anthropic,
+                ProviderFamily::Openai => v5::NativeCachePricingProvider::OpenAi,
+                ProviderFamily::Gemini => v5::NativeCachePricingProvider::Gemini,
+                ProviderFamily::Xai => v5::NativeCachePricingProvider::Xai,
+                ProviderFamily::Muse => v5::NativeCachePricingProvider::Muse,
+            },
+            rates: if provider == ProviderFamily::Muse {
+                Box::new([
+                    v5::NativeCachePricingRate {
+                        component: NativeCachePricingComponent::OrdinaryInput,
+                        lifetime: None,
+                        status: NativeCachePricingStatus::Known,
+                        micros_per_million: Some(2_000_000),
+                    },
+                    v5::NativeCachePricingRate {
+                        component: NativeCachePricingComponent::CachedInputRead,
+                        lifetime: None,
+                        status: NativeCachePricingStatus::Known,
+                        micros_per_million: Some(500_000),
+                    },
+                ])
+            } else {
+                v4_request.native_pricing.rates
+            },
+        },
+        method: v4_request.method,
+        path: v4_request.path,
+        query: v4_request.query,
+        headers: v4_request.headers,
+        body: v4_request.body,
+        principal: v4_request.principal,
+        candidates: v4_request.candidates,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sample_filter_requests_identify_muse_pricing_only_on_v5() {
+        let v3_muse = sample_filter_request_v3(ProviderFamily::Muse);
+        assert_eq!(
+            v3_muse.native_pricing.provider,
+            NativeCachePricingProvider::Unknown
+        );
+        assert!(v3_muse.native_pricing.rates.is_empty());
+
+        let v4_muse = sample_filter_request_v4(ProviderFamily::Muse);
+        assert_eq!(
+            v4_muse.native_pricing.provider,
+            NativeCachePricingProviderV4::Unknown
+        );
+        assert!(v4_muse.native_pricing.rates.is_empty());
+
+        let v5_muse = sample_filter_request_v5(ProviderFamily::Muse);
+        assert_eq!(
+            v5_muse.native_pricing.provider,
+            v5::NativeCachePricingProvider::Muse
+        );
+        assert_eq!(v5_muse.canonical_model_id.as_ref(), "muse-spark-1.3");
+        assert_eq!(v5_muse.native_pricing.rates.len(), 2);
+
+        let v5_xai = sample_filter_request_v5(ProviderFamily::Xai);
+        assert_eq!(
+            v5_xai.native_pricing.provider,
+            v5::NativeCachePricingProvider::Xai
+        );
+        assert_eq!(v5_xai.native_pricing.rates.len(), 2);
+    }
 
     #[test]
     fn sample_filter_requests_v3_and_v4_distinguish_xai_pricing_provider() {

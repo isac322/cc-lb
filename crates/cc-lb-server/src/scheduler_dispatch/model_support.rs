@@ -140,6 +140,31 @@ impl SchedulerDispatch {
             let base = base();
             let base = base.as_ref();
             let bundle = &bundle;
+            if upstream.kind == UpstreamKind::MuseOauth {
+                let Some(base) = base else {
+                    return;
+                };
+                let mut listings = [None, None];
+                for (listing, path) in listings.iter_mut().zip(MUSE_CATALOG_PATHS) {
+                    if !self.model_support_target_is_current(upstream).await {
+                        return;
+                    }
+                    let Some(request) = muse_oauth_catalog_request(base, path, bundle) else {
+                        return;
+                    };
+                    *listing = fetch_complete_catalog(upstream.kind, |_| {
+                        fetch_model_evidence(&self.http, request.clone(), &self.cancel)
+                    })
+                    .await
+                    .and_then(|(_, body)| body);
+                }
+                let [models, client] = listings;
+                if let Some(body) = merge_muse_catalogs(models, client) {
+                    self.observe_model_support(view, upstream, &body, EvidenceKind::Catalog)
+                        .await;
+                }
+                return;
+            }
             let result = fetch_complete_catalog(upstream.kind, move |query| async move {
                 if bundle.expires_at_unix_secs <= unix_secs(self.clock.now())
                     || !self.model_support_target_is_current(upstream).await
@@ -171,6 +196,9 @@ impl SchedulerDispatch {
                 base_url: upstream.base_url.clone(),
             },
             UpstreamKind::XaiApiKey => Upstream::XaiDirect {
+                base_url: upstream.base_url.clone(),
+            },
+            UpstreamKind::MuseApiKey => Upstream::MuseDirect {
                 base_url: upstream.base_url.clone(),
             },
             _ => return,
@@ -217,6 +245,34 @@ impl SchedulerDispatch {
             fetch_model_evidence(&self.http, request, &self.cancel).await
         })
         .await;
+        if upstream.kind == UpstreamKind::MuseApiKey {
+            let models = result.and_then(|(_, body)| body);
+            let client = if self.model_support_target_is_current(upstream).await
+                && let Some(request) = signed_catalog_get(
+                    signer_ref,
+                    direct,
+                    upstream,
+                    target,
+                    MUSE_CATALOG_PATHS[1],
+                    None,
+                    || true,
+                )
+                .await
+            {
+                fetch_complete_catalog(upstream.kind, |_| {
+                    fetch_model_evidence(&self.http, request.clone(), &self.cancel)
+                })
+                .await
+                .and_then(|(_, body)| body)
+            } else {
+                None
+            };
+            if let Some(body) = merge_muse_catalogs(models, client) {
+                self.observe_model_support(view, upstream, &body, EvidenceKind::Catalog)
+                    .await;
+            }
+            return;
+        }
         let Some((status, body)) = result else {
             return;
         };
@@ -321,7 +377,15 @@ impl Pagination {
         match kind {
             UpstreamKind::AnthropicApiKey | UpstreamKind::AnthropicOauth => Some(Self::Anthropic),
             UpstreamKind::GeminiApiKey => Some(Self::Gemini),
-            _ => None,
+            UpstreamKind::OpenaiApiKey
+            | UpstreamKind::OpenaiOauth
+            | UpstreamKind::GeminiOauth
+            | UpstreamKind::VertexApiKey
+            | UpstreamKind::VertexCredential
+            | UpstreamKind::XaiApiKey
+            | UpstreamKind::XaiOauth
+            | UpstreamKind::MuseApiKey
+            | UpstreamKind::MuseOauth => None,
         }
     }
 
@@ -433,10 +497,15 @@ fn eligible(view: &DynamicView, upstream: &UpstreamRecord) -> bool {
             UpstreamKind::OpenaiOauth
             | UpstreamKind::VertexApiKey
             | UpstreamKind::VertexCredential => false,
-            UpstreamKind::AnthropicOauth | UpstreamKind::GeminiOauth | UpstreamKind::XaiOauth => {
-                upstream.oauth_credentials.is_some()
-            }
-            _ => {
+            UpstreamKind::AnthropicOauth
+            | UpstreamKind::GeminiOauth
+            | UpstreamKind::XaiOauth
+            | UpstreamKind::MuseOauth => upstream.oauth_credentials.is_some(),
+            UpstreamKind::AnthropicApiKey
+            | UpstreamKind::OpenaiApiKey
+            | UpstreamKind::GeminiApiKey
+            | UpstreamKind::XaiApiKey
+            | UpstreamKind::MuseApiKey => {
                 (upstream.credential_mode == CredentialMode::Wif
                     || upstream.api_key_ciphertext.is_some())
                     && !view.api_key_stops.is_blocked(upstream)
@@ -456,6 +525,61 @@ fn valid_catalog_url(url: &Url) -> bool {
         && url.host_str().is_some()
         && url.username().is_empty()
         && url.password().is_none()
+}
+
+/// `/v1/models` lists the ids of the public API. The Muse Code listing covers
+/// subscription models and describes their modalities.
+const MUSE_CATALOG_PATHS: [&str; 2] = ["/v1/models", "/muse-code/models"];
+
+/// Meta serves the subscription catalog to the exchanged key, never to the
+/// OAuth token.
+fn muse_oauth_catalog_request(
+    base: &Url,
+    path: &str,
+    bundle: &OAuthTokenBundle,
+) -> Option<Request<Full<Bytes>>> {
+    bundle.muse.as_ref()?;
+    let mut bearer =
+        HeaderValue::from_str(&format!("Bearer {}", bundle.inference_secret())).ok()?;
+    bearer.set_sensitive(true);
+    let mut url = upstream_request_url(base, path, None);
+    url.set_fragment(None);
+    Request::builder()
+        .method(Method::GET)
+        .uri(url.as_str())
+        .header(ACCEPT, "application/json")
+        .header(AUTHORIZATION, bearer)
+        .body(Full::new(Bytes::new()))
+        .ok()
+}
+
+/// Adds the client metadata to the public rows and appends rows that only the
+/// client listing has. Either listing alone is still evidence.
+fn merge_muse_catalogs(models: Option<Value>, client: Option<Value>) -> Option<Value> {
+    let (mut models, mut client) = match (models, client) {
+        (Some(models), Some(client)) => (models, client),
+        (models, client) => return models.or(client),
+    };
+    let Some(client_rows) = client.get_mut("data").and_then(Value::as_array_mut) else {
+        return Some(models);
+    };
+    let Some(rows) = models.get_mut("data").and_then(Value::as_array_mut) else {
+        return Some(client);
+    };
+    for client_row in client_rows.drain(..) {
+        match rows.iter_mut().find(|row| row["id"] == client_row["id"]) {
+            Some(row) => {
+                if let Some(row) = row.as_object_mut()
+                    && let Value::Object(mut client_row) = client_row
+                    && let Some(metadata) = client_row.remove("metadata")
+                {
+                    row.insert("metadata".to_owned(), metadata);
+                }
+            }
+            None => rows.push(client_row),
+        }
+    }
+    Some(models)
 }
 
 fn oauth_catalog_request(

@@ -158,7 +158,7 @@ pub(super) struct CreateWifParams {
     pub(super) allow_unverified: bool,
 }
 
-const ALL_UPSTREAM_KINDS: [UpstreamKind; 10] = [
+const ALL_UPSTREAM_KINDS: [UpstreamKind; 12] = [
     UpstreamKind::AnthropicApiKey,
     UpstreamKind::AnthropicOauth,
     UpstreamKind::OpenaiApiKey,
@@ -167,6 +167,8 @@ const ALL_UPSTREAM_KINDS: [UpstreamKind; 10] = [
     UpstreamKind::GeminiOauth,
     UpstreamKind::XaiApiKey,
     UpstreamKind::XaiOauth,
+    UpstreamKind::MuseApiKey,
+    UpstreamKind::MuseOauth,
     UpstreamKind::VertexApiKey,
     UpstreamKind::VertexCredential,
 ];

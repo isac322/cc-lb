@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 const ANTHROPIC_PROVIDER: &str = "anthropic";
 const OPENAI_PROVIDER: &str = "openai";
 const GEMINI_PROVIDER: &str = "gemini";
+const MUSE_PROVIDER: &str = "muse";
 const WEB_SEARCH_TOOL_RESULT: &str = "web_search_tool_result";
 const WEB_SEARCH_TOOL_PREFIX: &str = "web_search_";
 const CODE_EXECUTION_TOOL_PREFIX: &str = "code_execution_";
@@ -43,6 +44,7 @@ pub(crate) const fn affinity_provider(capability: ProviderCapability) -> &'stati
         cc_lb_domain::Provider::Openai => OPENAI_PROVIDER,
         cc_lb_domain::Provider::Gemini => GEMINI_PROVIDER,
         cc_lb_domain::Provider::Xai => "xai",
+        cc_lb_domain::Provider::Muse => MUSE_PROVIDER,
     }
 }
 
@@ -53,6 +55,20 @@ pub(crate) fn request_observes_response_affinity(
     value: &Value,
 ) -> bool {
     match capability {
+        // A Muse Messages response names provider state only when code
+        // execution gives it a container.
+        ProviderCapability::MuseMessages => {
+            value
+                .get("container")
+                .is_some_and(|container| !container.is_null())
+                || value
+                    .get("tools")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|tool| tool.get("type").and_then(Value::as_str))
+                    .any(|tool_type| tool_type.starts_with("code_execution"))
+        }
         ProviderCapability::AnthropicMessages => {
             value
                 .get("container")
@@ -79,7 +95,8 @@ pub(crate) fn request_observes_response_affinity(
         | ProviderCapability::OpenaiResponsesCompact
         | ProviderCapability::XaiResponses
         | ProviderCapability::XaiResponsesCompact
-        | ProviderCapability::XaiVideos => true,
+        | ProviderCapability::XaiVideos
+        | ProviderCapability::MuseResponses => true,
         ProviderCapability::GeminiCachedContentsCreate => true,
         _ => false,
     }
@@ -143,6 +160,62 @@ pub(crate) fn extract_request_affinity_keys_with_scope(
     Ok(collector.keys)
 }
 
+pub(crate) struct MuseRequestReferences {
+    pub(crate) keys: Vec<UpstreamAffinityKey>,
+    /// The operation reads these objects, so the caller must own all of them.
+    pub(crate) required: bool,
+}
+
+/// Extracts the provider state a Muse request names in its path, query, and
+/// body.
+///
+/// Replayed history (encrypted reasoning and finished containers) only guides
+/// routing. It is ignored when a required object already decides the owner.
+pub(crate) fn extract_muse_request_affinity_keys(
+    capability: ProviderCapability,
+    value: Option<&Value>,
+    path: &str,
+    query: Option<&str>,
+    principal_id: &str,
+) -> Result<MuseRequestReferences, UpstreamAffinityExtractionError> {
+    use crate::muse::references::{Reference, visit_request};
+
+    let mut collector = KeyCollector::new(capability, principal_id);
+    if let Some(key) = path_affinity_key(capability, path, principal_id) {
+        collector.push_digest(key.kind, key.value_sha256)?;
+    } else if let Some(kind) =
+        crate::muse::listing::listed_kind(capability, &http::Method::GET, path)
+        && let Some(query) = query
+    {
+        // `after` names a resource; an opaque `cursor` does not.
+        for (name, id) in url::form_urlencoded::parse(query.as_bytes()) {
+            if name == "after" {
+                collector.push(kind, &id)?;
+            }
+        }
+    }
+    if let Some(value) = value {
+        visit_request(capability, value, Reference::Required, &mut |kind, id| {
+            collector.push(kind, id)
+        })?;
+    }
+    let required = !collector.keys.is_empty();
+    if !required && let Some(value) = value {
+        visit_request(capability, value, Reference::History, &mut |kind, id| {
+            collector.push(kind, id)
+        })?;
+        if capability == ProviderCapability::MuseResponses
+            || capability == ProviderCapability::MuseResponsesInputTokens
+        {
+            collector.openai_reasoning_tree(value.get("input"))?;
+        }
+    }
+    Ok(MuseRequestReferences {
+        keys: collector.keys,
+        required,
+    })
+}
+
 /// A Responses continuation must already own its durable previous response.
 /// Other references (a conversation, encrypted reasoning) may establish
 /// affinity, but cannot authorize a continuation or bind an unowned response
@@ -191,8 +264,8 @@ pub(crate) fn realtime_call_affinity_key(
 }
 
 /// Build the affinity key a resource path names: the realtime call a hangup
-/// targets, the response a stored-response operation reads, or the video
-/// request a video poll targets. Returns `None` for every other operation or for
+/// targets, the response a stored-response operation reads, the video
+/// request a video poll targets, or the Muse resource a route names. Returns `None` for every other operation or for
 /// a malformed id segment.
 pub(crate) fn path_affinity_key(
     capability: ProviderCapability,
@@ -213,6 +286,27 @@ pub(crate) fn path_affinity_key(
             UpstreamAffinityKind::XaiVideoRequest,
             path.strip_prefix("/v1/videos/")?,
         ),
+        ProviderCapability::MuseStoredResponse => (
+            UpstreamAffinityKind::OpenaiResponseId,
+            path.strip_prefix("/v1/responses/")?.split('/').next()?,
+        ),
+        ProviderCapability::MuseVideoResource => (
+            UpstreamAffinityKind::MuseVideoId,
+            path.strip_prefix("/v1/videos/")?.split('/').next()?,
+        ),
+        ProviderCapability::MuseFiles => (
+            UpstreamAffinityKind::MuseFileId,
+            path.strip_prefix("/v1/files/")?.split('/').next()?,
+        ),
+        // Files inside a container belong to whoever owns the container.
+        ProviderCapability::MuseContainers => (
+            UpstreamAffinityKind::MuseContainerId,
+            path.strip_prefix("/v1/containers/")?.split('/').next()?,
+        ),
+        ProviderCapability::Muse3dJob => (
+            UpstreamAffinityKind::Muse3dJobId,
+            path.strip_prefix("/v1/3d/")?.split('/').next()?,
+        ),
         _ => return None,
     };
     if !safe_openai_resource_path(path) || id.is_empty() || id.contains('/') {
@@ -232,6 +326,9 @@ pub(crate) struct ResponseAffinityKeys {
     /// Digest of the root response ID, not encrypted reasoning or compaction.
     /// The request's effective `store` policy must also allow storage.
     pub(crate) stored_response_id: Option<[u8; 32]>,
+    /// Muse output items. A later request can name one through an
+    /// `item_reference` for as long as its response is stored.
+    pub(crate) item_keys: Vec<UpstreamAffinityKey>,
 }
 
 /// Extracts the provider-owned state a buffered successful response creates.
@@ -248,6 +345,22 @@ pub(crate) fn extract_response_affinity_keys(
         | ProviderCapability::XaiResponses
         | ProviderCapability::XaiResponsesCompact => {
             collector.openai_response(value)?;
+        }
+        ProviderCapability::MuseResponses => collector.muse_response(value)?,
+        ProviderCapability::MuseStoredResponse => collector.muse_stored_response(value)?,
+        ProviderCapability::MuseMessages => collector.muse_message(value)?,
+        ProviderCapability::MuseVideos => {
+            collector.reference(UpstreamAffinityKind::MuseVideoId, value.get("id"))?;
+        }
+        ProviderCapability::Muse3dGeneration => {
+            collector.reference(UpstreamAffinityKind::Muse3dJobId, value.get("id"))?;
+        }
+        // Uploads return the file itself. Lists have no ID and a deletion
+        // receipt must not renew ownership.
+        ProviderCapability::MuseFiles
+            if value.get("deleted").and_then(Value::as_bool) != Some(true) =>
+        {
+            collector.reference(UpstreamAffinityKind::MuseFileId, value.get("id"))?;
         }
         ProviderCapability::XaiVideos => {
             collector.reference(
@@ -297,6 +410,60 @@ pub(crate) fn gemini_cached_content_expiry(
         .ok_or(UpstreamAffinityExtractionError::InvalidResponseAffinity)
 }
 
+/// Extracts provider-owned state that a stream can spread over several events.
+#[derive(Default)]
+pub(crate) struct SseAffinityExtractor {
+    /// Input JSON received so far for each open Muse server tool call, by
+    /// content block index.
+    muse_tool_inputs: HashMap<u64, String>,
+}
+
+impl SseAffinityExtractor {
+    pub(crate) fn extract(
+        &mut self,
+        capability: ProviderCapability,
+        event: &ParsedSseFrame,
+        principal_id: &str,
+    ) -> Result<ResponseAffinityKeys, UpstreamAffinityExtractionError> {
+        let mut extracted =
+            extract_response_affinity_keys_from_sse_event(capability, event, principal_id)?;
+        if capability == ProviderCapability::MuseMessages
+            && let Some(input) = self.finished_muse_tool_input(event)
+        {
+            let mut collector = KeyCollector::new(capability, principal_id);
+            collector.reference(
+                UpstreamAffinityKind::MuseContainerId,
+                input.get("container_id"),
+            )?;
+            extracted.keys.append(&mut collector.keys);
+        }
+        Ok(extracted)
+    }
+
+    fn finished_muse_tool_input(&mut self, event: &ParsedSseFrame) -> Option<Value> {
+        let value = event.value().ok().flatten()?;
+        let index = value.get("index").and_then(Value::as_u64)?;
+        match event.event_type()? {
+            "content_block_start" => {
+                let block_type = value.pointer("/content_block/type").and_then(Value::as_str);
+                if block_type == Some("server_tool_use") {
+                    self.muse_tool_inputs.insert(index, String::new());
+                }
+                None
+            }
+            "content_block_delta" => {
+                let input = self.muse_tool_inputs.get_mut(&index)?;
+                input.push_str(value.pointer("/delta/partial_json")?.as_str()?);
+                None
+            }
+            "content_block_stop" => {
+                serde_json::from_str(&self.muse_tool_inputs.remove(&index)?).ok()
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Extracts the provider-owned state a single successful SSE event creates.
 pub(crate) fn extract_response_affinity_keys_from_sse_event(
     capability: ProviderCapability,
@@ -310,6 +477,9 @@ pub(crate) fn extract_response_affinity_keys_from_sse_event(
             | ProviderCapability::OpenaiResponsesCompact
             | ProviderCapability::XaiResponses
             | ProviderCapability::XaiResponsesCompact
+            | ProviderCapability::MuseResponses
+            | ProviderCapability::MuseStoredResponse
+            | ProviderCapability::MuseMessages
     ) {
         return Ok(ResponseAffinityKeys::default());
     }
@@ -349,6 +519,48 @@ pub(crate) fn extract_response_affinity_keys_from_sse_event(
                 collector.openai_reasoning_tree(value.get("item"))?;
             }
         }
+        (
+            ProviderCapability::MuseResponses | ProviderCapability::MuseStoredResponse,
+            Some(event_type),
+        ) if event_type.starts_with(OPENAI_RESPONSE_EVENT_PREFIX) => {
+            if let Some(response) = value.get("response") {
+                if capability == ProviderCapability::MuseResponses {
+                    collector.muse_response(response)?;
+                } else {
+                    collector.muse_stored_response(response)?;
+                }
+            }
+            // Announced items are recorded early, so ownership is settled by the
+            // time the client can reference them.
+            if matches!(
+                event_type,
+                "response.output_item.added" | "response.output_item.done"
+            ) && let Some(item) = value.get("item")
+            {
+                if event_type == "response.output_item.done" {
+                    collector.openai_reasoning_tree(Some(item))?;
+                }
+                collector.muse_output_item(item)?;
+            }
+        }
+        (ProviderCapability::MuseMessages, Some("message_start")) => {
+            if let Some(message) = value.get("message") {
+                collector.muse_message(message)?;
+            }
+        }
+        (ProviderCapability::MuseMessages, Some("content_block_start")) => {
+            if let Some(block) = value.get("content_block") {
+                crate::muse::references::message_block_container(block, &mut |kind, id| {
+                    collector.push(kind, id)
+                })?;
+            }
+        }
+        (ProviderCapability::MuseMessages, Some("message_delta")) => {
+            collector.reference(
+                UpstreamAffinityKind::MuseContainerId,
+                value.pointer("/delta/container"),
+            )?;
+        }
         _ => {}
     }
     Ok(collector.into_response_keys())
@@ -362,6 +574,7 @@ struct KeyCollector<'a> {
     keys: Vec<UpstreamAffinityKey>,
     response_scope: OpenaiResponseReferenceScope,
     stored_response_id: Option<[u8; 32]>,
+    item_keys: Vec<UpstreamAffinityKey>,
 }
 
 fn extract_gemini_cached_content(
@@ -389,6 +602,7 @@ impl<'a> KeyCollector<'a> {
             keys: Vec::new(),
             response_scope: OpenaiResponseReferenceScope::Durable,
             stored_response_id: None,
+            item_keys: Vec::new(),
         }
     }
 
@@ -396,6 +610,7 @@ impl<'a> KeyCollector<'a> {
         ResponseAffinityKeys {
             keys: self.keys,
             stored_response_id: self.stored_response_id,
+            item_keys: self.item_keys,
         }
     }
 
@@ -469,6 +684,70 @@ impl<'a> KeyCollector<'a> {
             object.get("conversation"),
         )?;
         self.openai_reasoning_tree(object.get("output"))
+    }
+
+    fn muse_response(&mut self, response: &Value) -> Result<(), UpstreamAffinityExtractionError> {
+        self.openai_response(response)?;
+        self.muse_output(response)
+    }
+
+    /// The caller already owns a stored response, so only the state its output
+    /// introduces is new. A deletion receipt must not renew ownership.
+    fn muse_stored_response(
+        &mut self,
+        response: &Value,
+    ) -> Result<(), UpstreamAffinityExtractionError> {
+        self.openai_reasoning_tree(response.get("output"))?;
+        self.muse_output(response)
+    }
+
+    fn muse_message(&mut self, message: &Value) -> Result<(), UpstreamAffinityExtractionError> {
+        self.reference(
+            UpstreamAffinityKind::MuseContainerId,
+            message.get("container"),
+        )?;
+        for block in message
+            .get("content")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            crate::muse::references::message_block_container(block, &mut |kind, id| {
+                self.push(kind, id)
+            })?;
+        }
+        Ok(())
+    }
+
+    fn muse_output(&mut self, response: &Value) -> Result<(), UpstreamAffinityExtractionError> {
+        for item in response
+            .get("output")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            self.muse_output_item(item)?;
+        }
+        Ok(())
+    }
+
+    fn muse_output_item(&mut self, item: &Value) -> Result<(), UpstreamAffinityExtractionError> {
+        crate::muse::references::response_item_containers(item, &mut |kind, id| {
+            self.push(kind, id)
+        })?;
+        let kind = UpstreamAffinityKind::OpenaiResponseId;
+        if let Some(id) = reference_id(item.get("id")) {
+            let value_sha256 = Sha256::digest(id.as_bytes()).into();
+            if self.seen.insert((kind, value_sha256)) {
+                self.item_keys.push(UpstreamAffinityKey {
+                    principal_id: self.principal_id.to_owned(),
+                    provider: self.provider.to_owned(),
+                    kind,
+                    value_sha256,
+                });
+            }
+        }
+        Ok(())
     }
 
     fn openai_reasoning_tree(
@@ -1528,6 +1807,103 @@ mod tests {
             .expect("extracts")
             .is_empty()
         );
+    }
+
+    #[test]
+    fn muse_stored_responses_bind_output_containers_but_not_the_response() {
+        let capability = ProviderCapability::MuseStoredResponse;
+        let container = HashSet::from([(UpstreamAffinityKind::MuseContainerId, digest("cntr_1"))]);
+        let call = serde_json::json!({
+            "type": "code_interpreter_call", "status": "completed", "container_id": "cntr_1"
+        });
+        let response = serde_json::json!({
+            "id": "resp_1", "object": "response", "status": "completed", "output": [call]
+        });
+
+        let body = extract_response_affinity_keys(capability, &response, "principal-muse")
+            .expect("extracts");
+        assert_eq!(kinds_and_digests(&body.keys), container);
+        assert_eq!(body.stored_response_id, None);
+
+        for event in [
+            serde_json::json!({"type": "response.output_item.done", "item": call}),
+            serde_json::json!({"type": "response.completed", "response": response}),
+        ] {
+            let event = parse_sse_event(format!("data: {event}\n\n").as_bytes());
+            let keys = SseAffinityExtractor::default()
+                .extract(capability, &event, "principal-muse")
+                .expect("extracts");
+            assert_eq!(kinds_and_digests(&keys.keys), container);
+        }
+
+        let receipt = serde_json::json!({"id": "resp_1", "deleted": true});
+        let keys = extract_response_affinity_keys(capability, &receipt, "principal-muse")
+            .expect("extracts");
+        assert!(keys.keys.is_empty());
+    }
+
+    #[test]
+    fn muse_messages_bind_the_container_of_a_server_tool_call() {
+        let capability = ProviderCapability::MuseMessages;
+        let container = HashSet::from([(UpstreamAffinityKind::MuseContainerId, digest("cntr_1"))]);
+        let extract_stream = |events: &[Value]| {
+            let mut extractor = SseAffinityExtractor::default();
+            let mut keys = Vec::new();
+            for event in events {
+                let event = parse_sse_event(format!("data: {event}\n\n").as_bytes());
+                keys.extend(
+                    extractor
+                        .extract(capability, &event, "principal-muse")
+                        .expect("extracts")
+                        .keys,
+                );
+            }
+            kinds_and_digests(&keys)
+        };
+        let call = serde_json::json!({
+            "type": "server_tool_use", "id": "srvtoolu_1", "name": "code_execution",
+            "input": {"code": "1", "container_id": "cntr_1"}
+        });
+        // A client tool may use the same field name for its own value.
+        let client_call = serde_json::json!({
+            "type": "tool_use", "id": "toolu_1", "name": "run",
+            "input": {"container_id": "client-value"}
+        });
+
+        let body = extract_response_affinity_keys(
+            capability,
+            &serde_json::json!({"type": "message", "content": [client_call, call]}),
+            "principal-muse",
+        )
+        .expect("extracts");
+        assert_eq!(kinds_and_digests(&body.keys), container);
+
+        assert_eq!(
+            extract_stream(&[serde_json::json!({
+                "type": "content_block_start", "index": 0, "content_block": call
+            })]),
+            container
+        );
+
+        let deltas = |block_type: &str| {
+            let delta = |json: &str| {
+                serde_json::json!({
+                    "type": "content_block_delta", "index": 1,
+                    "delta": {"type": "input_json_delta", "partial_json": json}
+                })
+            };
+            [
+                serde_json::json!({
+                    "type": "content_block_start", "index": 1,
+                    "content_block": {"type": block_type, "name": "code_execution", "input": {}}
+                }),
+                delta("{\"code\":\"1\",\"container_id\":\"cn"),
+                delta("tr_1\"}"),
+                serde_json::json!({"type": "content_block_stop", "index": 1}),
+            ]
+        };
+        assert_eq!(extract_stream(&deltas("server_tool_use")), container);
+        assert!(extract_stream(&deltas("tool_use")).is_empty());
     }
 
     #[test]

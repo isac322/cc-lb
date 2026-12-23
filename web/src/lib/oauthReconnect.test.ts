@@ -363,7 +363,7 @@ describe('classifyOAuthReconnect — provider-specific renewal', () => {
       ).toBeNull();
     },
   );
-  it.each(['openai_oauth', 'gemini_oauth', 'xai_oauth'] as const)(
+  it.each(['openai_oauth', 'gemini_oauth', 'xai_oauth', 'muse_oauth'] as const)(
     'keeps terminal reconnect markers visible for %s',
     (kind) => {
       expect(
@@ -411,6 +411,23 @@ describe('classifyOAuthReconnect — access-only provider imports', () => {
       ).toBeNull();
     },
   );
+
+  it('stays quiet for a Muse sign-in, which reports neither mode nor expiry', () => {
+    expect(
+      classifyOAuthReconnect(
+        oauthStatus({
+          kind: 'muse_oauth',
+          mode: null,
+          can_refresh: false,
+          refresh_token_present: false,
+          refresh_token_expires_at_unix_secs: null,
+          expires_at_unix_secs: null,
+        }),
+        null,
+        NOW,
+      ),
+    ).toBeNull();
+  });
 
   it.each(['openai_oauth', 'gemini_oauth'])(
     '%s invents no warning for an access-only token with unknown expiry',

@@ -69,6 +69,8 @@ snake_case_vocabulary! {
         Ok => "ok",
         Denied => "denied",
         Unverified => "unverified",
+        // The provider serves this key only to its own subscription client.
+        SubscriptionOnly => "subscription_only",
     }
 }
 

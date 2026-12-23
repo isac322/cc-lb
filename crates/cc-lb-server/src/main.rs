@@ -308,6 +308,37 @@ fn defer_oauth_import_warmup(spec: &mut Map<String, Value>, creating: bool) -> b
     enable
 }
 
+/// Turns the contents of a Muse Code `auth.json` into `oauth_tokens`. Only the
+/// login is sent; any API key in the file stays on this machine.
+fn take_muse_code_login(
+    spec: &mut Map<String, Value>,
+    providers: Value,
+) -> Result<(), AdminCliError> {
+    use cc_lb_oauth_protocol::{MuseImportError, parse_muse_import};
+
+    spec.remove("schema_version");
+    if ["oauth_tokens", "oauth_token_bundle"]
+        .iter()
+        .any(|field| spec.contains_key(*field))
+    {
+        return Err(AdminCliError::InvalidInput(
+            "provide either a Muse Code auth.json or oauth_tokens, not both",
+        ));
+    }
+    let document = Value::Object(Map::from_iter([("providers".to_owned(), providers)]));
+    let grant = parse_muse_import(&document).map_err(|error| {
+        AdminCliError::InvalidInput(match error {
+            MuseImportError::ApiKeyOnly => {
+                "this auth.json holds only an API key; create a muse_api_key upstream with api_key_value instead"
+            }
+            MuseImportError::MissingAccessToken => "auth.json has no Muse Code access_token",
+            MuseImportError::InvalidRefreshToken => "auth.json refresh_token must be a string",
+        })
+    })?;
+    spec.insert("oauth_tokens".to_owned(), serde_json::to_value(grant)?);
+    Ok(())
+}
+
 fn split_credential(
     spec: &mut Map<String, Value>,
     create: bool,
@@ -329,6 +360,9 @@ fn split_credential(
         return Err(AdminCliError::InvalidInput(
             "provide either base_url or clear_base_url, not both",
         ));
+    }
+    if let Some(providers) = spec.remove("providers") {
+        take_muse_code_login(spec, providers)?;
     }
     let tokens = spec.remove("oauth_tokens");
     let bundle = spec.remove("oauth_token_bundle");
@@ -551,6 +585,38 @@ fn run() -> Result<(), RunError> {
 mod wif_cli_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn split_credential_reads_a_muse_code_auth_file_without_sending_its_api_key() {
+        let auth = |meta: Value| {
+            let Value::Object(spec) = json!({
+                "schema_version": 1,
+                "providers": {"meta": meta},
+            }) else {
+                unreachable!()
+            };
+            spec
+        };
+        let mut spec = auth(json!({
+            "access_token": "muse-oauth-test", "api_key": "LLM_1_test", "mechanism": "oauth"
+        }));
+        let write = split_credential(&mut spec, false)
+            .expect("valid auth.json")
+            .expect("credential write");
+        assert_eq!(write.subresource, "oauth-credential");
+        assert_eq!(
+            Value::Object(write.body),
+            json!({"oauth_tokens": {"access_token": "muse-oauth-test"}})
+        );
+        assert!(spec.is_empty());
+
+        let error = split_credential(&mut auth(json!({"api_key": "LLM_1_test"})), false)
+            .err()
+            .expect("a key-only file is refused before any request");
+        let rendered = error.to_string();
+        assert!(rendered.contains("muse_api_key"));
+        assert!(!rendered.contains("LLM_1_test"));
+    }
 
     #[test]
     fn split_credential_handles_wif_create_update_and_rejects_mixed_families() {

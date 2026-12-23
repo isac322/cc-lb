@@ -494,6 +494,7 @@ where
     C: Connect + Clone + Send + Sync + 'static,
 {
     let span = tracing::Span::current();
+    let keeps_client_trace = request.keeps_client_trace();
     let (url, method, headers, body) = request.into_parts();
     let uri = url.as_str().parse::<http::Uri>().map_err(|source| {
         record_dispatch_failure(&span, "invalid_uri");
@@ -504,7 +505,7 @@ where
 
     let mut builder = Request::builder().method(method).uri(uri);
     copy_headers(headers, builder.headers_mut());
-    if let Some(headers) = builder.headers_mut() {
+    if !keeps_client_trace && let Some(headers) = builder.headers_mut() {
         cc_lb_observability::inject_current_trace_context(headers);
     }
     let request = builder.body(Full::new(body)).map_err(|source| {
@@ -964,6 +965,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn muse_dispatch_leaves_client_trace_headers_untouched() -> TestResult {
+        use opentelemetry::trace::TracerProvider as _;
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        const CLIENT_TRACE: &str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+
+        let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder().build();
+        let _subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::Registry::default()
+                .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("dispatch"))),
+        );
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let address = listener.local_addr()?;
+        let (trace_tx, mut trace_rx) = tokio::sync::mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let trace_tx = trace_tx.clone();
+                tokio::spawn(http1::Builder::new().serve_connection(
+                    TokioIo::new(stream),
+                    service_fn(move |request: Request<hyper::body::Incoming>| {
+                        let traces: Vec<HeaderValue> = request
+                            .headers()
+                            .get_all("traceparent")
+                            .iter()
+                            .cloned()
+                            .collect();
+                        let _ = trace_tx.send(traces);
+                        async move {
+                            Ok::<_, std::convert::Infallible>(Response::new(Full::new(
+                                Bytes::from_static(b"ok"),
+                            )))
+                        }
+                    }),
+                ));
+            }
+        });
+
+        let client = build_client(HttpConnector::new(), 1);
+        let base_url = Url::parse(&format!("http://{address}/"))?;
+        let mut client_trace = HeaderMap::new();
+        client_trace.insert("traceparent", HeaderValue::from_static(CLIENT_TRACE));
+        let muse = Upstream::MuseDirect { base_url: None };
+        let anthropic = Upstream::AnthropicDirect { base_url: None };
+        let mut observed = Vec::new();
+        for (upstream, headers) in [
+            (&muse, client_trace),
+            (&muse, HeaderMap::new()),
+            (&anthropic, HeaderMap::new()),
+        ] {
+            let request = signed_request_for_upstream(upstream, base_url.clone(), headers).await?;
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                dispatch_with_client(&client, request),
+            )
+            .await??;
+            observed.push(trace_rx.recv().await.ok_or("server saw no request")?);
+        }
+        assert_eq!(observed[0], [HeaderValue::from_static(CLIENT_TRACE)]);
+        assert!(observed[1].is_empty(), "a trace was synthesized");
+        // Other providers prove that trace propagation was active.
+        assert_eq!(observed[2].len(), 1);
+
+        server.abort();
+        let _ = server.await;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn http2_dispatch_omits_ordinary_host_and_keeps_authority() -> TestResult {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let address = listener.local_addr()?;
@@ -1115,6 +1185,14 @@ mod tests {
         downstream_headers: HeaderMap,
     ) -> Result<SignedRequest, Box<dyn std::error::Error + Send + Sync>> {
         let upstream = Upstream::AnthropicDirect { base_url: None };
+        signed_request_for_upstream(&upstream, base_url, downstream_headers).await
+    }
+
+    async fn signed_request_for_upstream(
+        upstream: &Upstream,
+        base_url: Url,
+        downstream_headers: HeaderMap,
+    ) -> Result<SignedRequest, Box<dyn std::error::Error + Send + Sync>> {
         let context = DialectShapeContext {
             request_id: "test-request".to_owned(),
             downstream_headers,
@@ -1130,7 +1208,7 @@ mod tests {
         let shaped = shape_request(
             &PassthroughDialect { base_url },
             &context,
-            &upstream,
+            upstream,
             &principal,
         )?;
 

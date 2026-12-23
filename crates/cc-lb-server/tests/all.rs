@@ -74,6 +74,8 @@ mod multi_instance_storage_tail;
 mod multi_instance_truncated_partial;
 #[path = "multi_route_dispatch.rs"]
 mod multi_route_dispatch;
+#[path = "muse_subscription_usage.rs"]
+mod muse_subscription_usage;
 #[path = "native_cached_input_pricing.rs"]
 mod native_cached_input_pricing;
 #[path = "native_image_admission.rs"]

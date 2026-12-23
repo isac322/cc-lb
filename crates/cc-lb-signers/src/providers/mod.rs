@@ -31,6 +31,10 @@ pub enum ProviderKeyKind {
     Xai,
     /// Sends a Grok subscription token and supplies a default client version.
     XaiOauth,
+    /// Sends a Meta Model API key, including one minted for a Muse Code
+    /// subscription, as a bearer credential. Client identity headers are never
+    /// added or changed.
+    Muse,
 }
 
 #[derive(Clone, Debug)]
@@ -68,7 +72,7 @@ impl ProviderKeySigner {
     /// Builds a provider signer with a prebuilt, sensitive header value.
     pub fn new(kind: ProviderKeyKind, api_key: &str) -> Result<Self, SignerError> {
         let (policy, auth) = match kind {
-            ProviderKeyKind::Openai => (
+            ProviderKeyKind::Openai | ProviderKeyKind::Muse => (
                 ProviderPolicy::Openai(openai::OpenaiHeaderPolicy),
                 AuthMaterial::static_bearer(
                     api_key,
@@ -132,6 +136,11 @@ impl ProviderKeySigner {
             ProviderKeyKind::Xai | ProviderKeyKind::XaiOauth => {
                 return Err(SignerError::SigningFailed {
                     reason: "xAI does not support dynamic bearer credential sources".to_owned(),
+                });
+            }
+            ProviderKeyKind::Muse => {
+                return Err(SignerError::SigningFailed {
+                    reason: "Muse does not support dynamic bearer credential sources".to_owned(),
                 });
             }
         };

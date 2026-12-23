@@ -183,11 +183,12 @@ function timingField(
 
 // Gemini serves WebSockets only for Live. An OpenAI Responses turn shares its
 // protocol and kind with OpenAI Realtime, but it always times local relay work,
-// which a Realtime connection never does.
+// which a Realtime connection never does. Only Muse serves audio WebSockets.
 function isLiveConnection(event: RequestEventWithPhase): boolean {
   return (
     event.protocol === 'websocket' &&
     (event.event_kind === 'gemini_generate_content' ||
+      event.event_kind === 'audio' ||
       (event.response_body_wait_ms != null &&
         event.response_body_process_ms == null))
   );

@@ -48,7 +48,7 @@ The host and generated guest code use a small C ABI surface:
 - `cc_lb_transform_realtime_frame_<provider>(in_ptr, in_len) -> packed_u64`
 - `cc_lb_shape_envelope_gemini(in_ptr, in_len) -> packed_u64`
 
-`<provider>` is `anthropic`, `openai`, `gemini`, or `xai`. The host does not
+`<provider>` is `anthropic`, `openai`, `gemini`, `xai`, or `muse`. The host does not
 fall back to one provider's hook for another provider.
 
 Hooks return `(out_ptr, out_len)` packed into a `u64` as

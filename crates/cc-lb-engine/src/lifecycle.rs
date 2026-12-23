@@ -17,6 +17,7 @@ pub(crate) use self::identity::{
 };
 mod limits;
 mod model_support;
+mod muse_list;
 pub(crate) mod routing;
 mod streaming;
 #[cfg(test)]
@@ -59,7 +60,8 @@ use self::routing::{
 };
 pub use self::routing::{native_route_dialect, observe_rate_limits};
 use self::streaming::{
-    ANTHROPIC_PROVIDER_STATE_MARKER_PROBE_BYTES, ErrorBodyClass, SINGLE_OWNER_AMBIGUOUS_MESSAGE,
+    ANTHROPIC_PROVIDER_STATE_MARKER_PROBE_BYTES, ErrorBodyClass, MUSE_LIST_TOO_LONG_MESSAGE,
+    MUSE_SINGLE_OWNER_AMBIGUOUS_MESSAGE, SINGLE_OWNER_AMBIGUOUS_MESSAGE,
     SSE_BUFFER_MAX_RETAINED_CAPACITY_BYTES, SSE_BUFFER_SMALL_EVENT_CAPACITY_FRACTION,
     SseDownstreamBoundaryTracker, UPSTREAM_AFFINITY_KEY_LIMIT_MESSAGE,
     UPSTREAM_AFFINITY_NOT_ESTABLISHED_MESSAGE, UPSTREAM_AFFINITY_TARGET_INELIGIBLE_MESSAGE,
@@ -90,12 +92,12 @@ use self::types::{
     ConcurrentAttemptInputs, FanoutAttemptResponse, LimitRejectionErr, LimitRejectionInfo,
     MultiOwnerAffinityMatch, RawPassthroughDialect, RequestAffinityFailure, RequestAffinityOutcome,
     RequestAffinityResolution, RequestBodyView, ResponseAffinityContext, ResponseBodyFuture,
-    aggregate_fanout_usage_counts, apply_prompt_cache_timings, bind_upstream_affinity_keys,
-    body_cap_for_path, canonical_model_for_capability, db_principal_kind_as_str, duration_to_ms,
-    gemini_model_from_path, header_snapshot_from, header_to_string, lifecycle_request_model,
-    merge_fanout_directives, multipart_request_model, multipart_xai_image_body_value,
-    next_request_id, principal_kind_lite, push_buffered_data, raw_passthrough_request,
-    record_shape_internal_error, reduce_fanout, resolve_fanout_call_usage,
+    StreamItemWrites, aggregate_fanout_usage_counts, apply_prompt_cache_timings,
+    bind_upstream_affinity_keys, body_cap_for_path, canonical_model_for_capability,
+    db_principal_kind_as_str, duration_to_ms, gemini_model_from_path, header_snapshot_from,
+    header_to_string, lifecycle_request_model, merge_fanout_directives, multipart_request_model,
+    multipart_xai_image_body_value, next_request_id, principal_kind_lite, push_buffered_data,
+    raw_passthrough_request, record_shape_internal_error, reduce_fanout, resolve_fanout_call_usage,
     response_start_unix_secs, responses_usage_value_to_counts, rewrite_json_request_body_headers,
     signer_error_kind, store_setup_timings, system_time_to_unix_millis, unix_now_ms,
     unsupported_operation_response,
@@ -146,10 +148,10 @@ use cc_lb_request_log::{
 use cc_lb_routing::{FilterError, FilterOutput, FilterPlugin, RouteDecision};
 use cc_lb_routing_trace::{RoutingTrace, StageDecision, TerminalDecision};
 use cc_lb_storage_api::{
-    API_KEY_STOP_FIRST_PROBE_DELAY_SECS, ApiKeyStopReason, KeyStatus as StoredKeyStatus,
-    PrincipalKind as DbPrincipalKind, PrincipalKindLite, PromptCacheObservationRecord,
-    ProviderPromptCacheObservationRecord, StoredApiKeyRecord, UpstreamAffinityBinding,
-    UpstreamAffinityKey, UpstreamAffinityKind, UpstreamAffinityStore,
+    API_KEY_STOP_FIRST_PROBE_DELAY_SECS, ApiKeyStopReason, AsyncJobRecord, AsyncJobSettlementStore,
+    KeyStatus as StoredKeyStatus, PrincipalKind as DbPrincipalKind, PrincipalKindLite,
+    PromptCacheObservationRecord, ProviderPromptCacheObservationRecord, StoredApiKeyRecord,
+    UpstreamAffinityBinding, UpstreamAffinityKey, UpstreamAffinityKind, UpstreamAffinityStore,
     UpstreamRateLimitObservationRecord, UpstreamRecord,
     upstream::UpstreamKind as StorageUpstreamKind,
 };
@@ -235,12 +237,12 @@ use crate::terminal_observer::{
 };
 use crate::upstream_affinity::{
     OpenaiReasoningFailover, OpenaiReasoningPool, OpenaiResponseReferenceScope,
-    ResponseAffinityKeys, UpstreamAffinityExtractionError,
-    collect_openai_pending_reasoning_digests, extract_openai_reasoning_affinity_keys,
-    extract_request_affinity_keys, extract_request_affinity_keys_with_scope,
-    extract_response_affinity_keys, extract_response_affinity_keys_from_sse_event,
-    extract_websocket_response_affinity_keys, gemini_cached_content_expiry,
-    is_openai_codex_ws_previous_response_failover_eligible,
+    ResponseAffinityKeys, SseAffinityExtractor, UpstreamAffinityExtractionError,
+    collect_openai_pending_reasoning_digests, extract_muse_request_affinity_keys,
+    extract_openai_reasoning_affinity_keys, extract_request_affinity_keys,
+    extract_request_affinity_keys_with_scope, extract_response_affinity_keys,
+    extract_response_affinity_keys_from_sse_event, extract_websocket_response_affinity_keys,
+    gemini_cached_content_expiry, is_openai_codex_ws_previous_response_failover_eligible,
     is_openai_invalid_encrypted_content_http_error, is_openai_reasoning_owner_failover_eligible,
     is_openai_unknown_reasoning_only, openai_encrypted_state_digests_by_last_occurrence,
     openai_reasoning_owner_failover_mode, path_affinity_key, realtime_call_affinity_key,
@@ -255,7 +257,7 @@ use cc_lb_clock::{Clock, ClockHandle, unix_millis, unix_secs};
 use cc_lb_control::RequestEventBus;
 use cc_lb_control::api_keys::builtin_authn::{AuthnSuccess, BuiltinAuthError, BuiltinAuthn};
 use cc_lb_control::api_keys::limit_engine::{
-    LimitEngine, RejectReason, Reservation as LimitReservation,
+    JobInput, LimitEngine, RejectReason, Reservation as LimitReservation, has_limit_kind,
 };
 use cc_lb_control::api_keys::principal_view::{
     PrincipalSpecCached, PrincipalStatus, PrincipalView, RouterPipelineCache,
@@ -283,6 +285,7 @@ pub struct Lifecycle {
     dynamic_view: Arc<DynamicViewHolder>,
     dispatcher: Arc<dyn UpstreamDispatch>,
     upstream_affinity_store: Option<Arc<dyn UpstreamAffinityStore>>,
+    async_job_settlement_store: Option<Arc<dyn AsyncJobSettlementStore>>,
     config: LifecycleConfig,
     limit_engine: Option<Arc<LimitEngine>>,
     limit_subject_provider: Option<Arc<dyn LimitSubjectProvider>>,
@@ -636,6 +639,7 @@ impl Lifecycle {
             dynamic_view: Arc::clone(&dynamic_view),
             dispatcher,
             upstream_affinity_store: None,
+            async_job_settlement_store: None,
             config,
             limit_engine: None,
             limit_subject_provider: None,
@@ -670,6 +674,14 @@ impl Lifecycle {
 
     pub fn with_upstream_affinity_store(mut self, store: Arc<dyn UpstreamAffinityStore>) -> Self {
         self.upstream_affinity_store = Some(store);
+        self
+    }
+
+    pub fn with_async_job_settlement_store(
+        mut self,
+        store: Arc<dyn AsyncJobSettlementStore>,
+    ) -> Self {
+        self.async_job_settlement_store = Some(store);
         self
     }
 
@@ -1372,6 +1384,21 @@ impl Lifecycle {
         }
     }
 
+    /// Provider that owns a WebSocket route. Handlers may already have removed
+    /// the scope prefix, so provider-specific paths are recognized without it.
+    fn websocket_ingress_provider(path: &str) -> cc_lb_domain::Provider {
+        let is_under = |prefixes: &[&str]| prefixes.iter().any(|prefix| path.starts_with(prefix));
+        if is_under(&["/xai/"]) {
+            cc_lb_domain::Provider::Xai
+        } else if is_under(&["/muse/", "/v1/asr/", "/v1/voice/"]) {
+            cc_lb_domain::Provider::Muse
+        } else if is_under(&["/gemini/", "/ws/"]) {
+            cc_lb_domain::Provider::Gemini
+        } else {
+            cc_lb_domain::Provider::Openai
+        }
+    }
+
     /// Allocate observation state without recording a successful upgrade as a turn.
     pub fn websocket_observer(&self, path: &str) -> (Option<LifecycleContext>, String) {
         self.websocket_observer_started_at(path, Instant::now())
@@ -1391,6 +1418,7 @@ impl Lifecycle {
                 started,
             );
             observer.set_event_kind(cc_lb_request_log::RequestEventKind::from_path(path));
+            observer.set_ingress_provider(Self::websocket_ingress_provider(path));
             observer
         });
         (observer, request_id)
@@ -1463,6 +1491,9 @@ impl Lifecycle {
     ) -> Response<Body> {
         let (observer, _) = self.websocket_observer(path);
         if let Some(observer) = observer.as_ref() {
+            if let Some(provider) = provider {
+                observer.set_ingress_provider(provider);
+            }
             observer.mark_authn_reached();
         }
         crate::authn_rail::reject_unauthenticated_for_route(
@@ -2325,10 +2356,12 @@ impl Lifecycle {
         let service_tier = body.get("service_tier").and_then(Value::as_str);
         let observed_session_id =
             identity::routing_session_id(&downstream_headers, body, capability);
-        let pricing_context = if capability.provider() == Provider::Xai {
-            cc_lb_pricing::PricingContext::Xai
-        } else {
-            cc_lb_pricing::PricingContext::Api
+        let pricing_context = match capability.provider() {
+            Provider::Xai => cc_lb_pricing::PricingContext::Xai,
+            Provider::Muse => cc_lb_pricing::PricingContext::Muse,
+            Provider::Anthropic | Provider::Openai | Provider::Gemini => {
+                cc_lb_pricing::PricingContext::Api
+            }
         };
         let cache_pricing = cache_pricing_summary_for_model_for_context_with_estimator(
             cc_lb_pricing::global_catalog(),
@@ -2795,6 +2828,7 @@ impl Lifecycle {
         let body_view = RequestBodyView {
             parsed: Ok(Arc::clone(effective_body)),
             json_parse_ms: 0.0,
+            body_len: 0,
         };
         let capability = if record.kind.provider() == Provider::Xai {
             ProviderCapability::XaiResponses
@@ -2938,6 +2972,7 @@ impl Lifecycle {
         let body_view = RequestBodyView {
             parsed: Ok(Arc::clone(effective_body)),
             json_parse_ms: 0.0,
+            body_len: 0,
         };
         let limit_request = body_view.limit_request(
             &deferred.ctx.canonical_model_id,
@@ -2952,6 +2987,7 @@ impl Lifecycle {
                 record,
                 &limit_request,
                 pricing_context,
+                true,
             );
         match limit_engine.resize_reservation_estimates_by_id(
             &view.principal_view,
@@ -4875,13 +4911,14 @@ impl Lifecycle {
             session_hint_keys: Vec::new(),
             counts_for_health_recovery: true,
             codex_catalog_eligible_oauth_ids: Vec::new(),
+            settlement_parse: None,
         };
         bind_upstream_affinity_keys(
             &context,
             &extracted.keys,
             unix_secs(self.clock.now()),
             None,
-            extracted.stored_response_id,
+            extracted.stored_response_id.as_slice(),
         )
         .await
         .map_err(|_| {
@@ -4974,7 +5011,11 @@ impl Lifecycle {
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.split(';').next())
             .map(str::trim);
-        let multipart = is_multipart_operation(&ctx.path)
+        let request_capability =
+            classify_provider_capability(&ctx.method, &ctx.path, ctx.provider_scope);
+        let muse_operation =
+            request_capability.filter(|capability| capability.provider() == Provider::Muse);
+        let multipart = (is_multipart_operation(&ctx.path) || muse_operation.is_some())
             && content_mime.is_some_and(|mime| mime.eq_ignore_ascii_case("multipart/form-data"));
         // A public Realtime call carries an SDP offer, optionally wrapped with its
         // session config in a multipart form; neither envelope is JSON.
@@ -4983,15 +5024,16 @@ impl Lifecycle {
                 mime.eq_ignore_ascii_case("application/sdp")
                     || mime.eq_ignore_ascii_case("multipart/form-data")
             });
-        let non_json_body = multipart || realtime_call_envelope;
+        // Reading a job takes no request body. One sent anyway must not choose
+        // the model or the streaming mode the job is settled with.
+        let job_retrieval = request_capability.is_some_and(crate::muse::settlement::defers_usage);
+        let non_json_body = multipart || realtime_call_envelope || job_retrieval;
         let empty_body = Bytes::new();
         let mut body_view = RequestBodyView::new(if non_json_body {
             &empty_body
         } else {
             &ctx.body_bytes
         });
-        let request_capability =
-            classify_provider_capability(&ctx.method, &ctx.path, ctx.provider_scope);
         let mut multipart_parse_error: Option<&'static str> = None;
         let path_model = if multipart && body_too_large.is_none() {
             if request_capability == Some(ProviderCapability::XaiImages) {
@@ -5011,6 +5053,21 @@ impl Lifecycle {
                         None
                     }
                 }
+            } else if let Some(capability) = muse_operation {
+                if matches!(
+                    capability,
+                    ProviderCapability::MuseImages | ProviderCapability::MuseTranscribe
+                ) && let Some(fields) = crate::muse::multipart::control_fields(
+                    auth,
+                    capability,
+                    &ctx.downstream_headers,
+                    &ctx.body_bytes,
+                )
+                .await
+                {
+                    body_view.parsed = Ok(Arc::new(fields));
+                }
+                None
             } else {
                 multipart_request_model(auth, &ctx.downstream_headers, &ctx.body_bytes).await
             }
@@ -5025,6 +5082,8 @@ impl Lifecycle {
             json_parse_ms: Some(body_view.json_parse_ms()),
             ..cc_lb_lifecycle::RequestSetupTimings::default()
         };
+        let stream_requested = body_view.stream()
+            || crate::muse::query_requests_stream(request_capability, ctx.query.as_deref());
         let handle_span = tracing::Span::current();
         handle_span.record("cc_lb.request.id", ctx.request_id.as_str());
         handle_span.record("http.request.method", ctx.method.as_str());
@@ -5032,7 +5091,7 @@ impl Lifecycle {
         if let Some(model) = request_model.as_deref() {
             handle_span.record("gen_ai.request.model", model);
         }
-        if body_view.stream() {
+        if stream_requested {
             handle_span.record("gen_ai.request.stream", true);
         }
         let observer: Option<LifecycleContext> = observer_from_ext.or_else(|| {
@@ -5052,8 +5111,8 @@ impl Lifecycle {
             // and every caller reaching it has passed the credential check.
             o.mark_authn_reached();
             o.set_request_span(handle_span.clone());
-            o.set_event_kind(cc_lb_request_log::RequestEventKind::from_path(&ctx.path));
-            o.emit_request_started(body_view.stream());
+            o.set_ingress(&ctx.method, &ctx.path, ctx.provider_scope);
+            o.emit_request_started(stream_requested);
         }
         store_setup_timings(observer.as_ref(), setup_timings);
         // Authentication already succeeded: `auth` is the proof obtained from
@@ -5383,41 +5442,43 @@ impl Lifecycle {
             path_model.as_deref(),
         );
         complete_http_request_kind(request_capability, body_view.value(), &mut cache_metadata);
+        let mut settlement_parse = None;
         if let Some(o) = observer.as_ref() {
+            let parse = cc_lb_lifecycle::ParseInfo {
+                path: ctx.path.clone(),
+                method: ctx.method.to_string(),
+                model: request_model.clone(),
+                stream: stream_requested,
+                body_bytes: ctx.body_bytes.len() as u64,
+                thinking_budget_tokens: cache_metadata.thinking_budget_tokens,
+                reasoning_effort: cache_metadata.reasoning_effort.clone(),
+                thinking_level: cache_metadata.thinking_level.clone(),
+                cache_breakpoints: cache_metadata.cache_breakpoints.clone(),
+                cache_prefix_hash: cache_metadata.cache_prefix_hash.clone(),
+                thread_id: cache_metadata.thread_id.clone(),
+                observed_session_id: cache_metadata.observed_session_id.clone(),
+                request_kind: cache_metadata.request_kind.clone(),
+                claude_agent_id: cache_metadata.claude_agent_id.clone(),
+                claude_parent_agent_id: cache_metadata.claude_parent_agent_id.clone(),
+                parent_session_id: cache_metadata.parent_session_id.clone(),
+                client_app: cache_metadata.client_app.clone(),
+                session_id_source: cache_metadata.session_id_source.clone(),
+                harness_identity: cache_metadata.harness_identity.take().map(|id| *id),
+                message_id: cache_metadata.message_id.clone(),
+                message_index: cache_metadata.message_index,
+                message_count: cache_metadata.message_count,
+                cache_control_message_indices: cache_metadata.cache_control_message_indices.clone(),
+                native_cache: cache_metadata.native_cache.clone(),
+                keepalive_session_key_hash: crate::cache_keepalive::follow_up_session_key_hash(
+                    &principal,
+                    &cache_metadata,
+                ),
+            };
+            settlement_parse =
+                crate::muse::settlement::defers_usage(request_capability).then(|| parse.clone());
             o.emit_lifecycle(cc_lb_lifecycle::LifecycleEvent::ParseCompleted {
                 event_id: o.event_id().to_owned(),
-                result: Ok(cc_lb_lifecycle::ParseInfo {
-                    path: ctx.path.clone(),
-                    method: ctx.method.to_string(),
-                    model: request_model.clone(),
-                    stream: body_view.stream(),
-                    body_bytes: ctx.body_bytes.len() as u64,
-                    thinking_budget_tokens: cache_metadata.thinking_budget_tokens,
-                    reasoning_effort: cache_metadata.reasoning_effort.clone(),
-                    thinking_level: cache_metadata.thinking_level.clone(),
-                    cache_breakpoints: cache_metadata.cache_breakpoints.clone(),
-                    cache_prefix_hash: cache_metadata.cache_prefix_hash.clone(),
-                    thread_id: cache_metadata.thread_id.clone(),
-                    observed_session_id: cache_metadata.observed_session_id.clone(),
-                    request_kind: cache_metadata.request_kind.clone(),
-                    claude_agent_id: cache_metadata.claude_agent_id.clone(),
-                    claude_parent_agent_id: cache_metadata.claude_parent_agent_id.clone(),
-                    parent_session_id: cache_metadata.parent_session_id.clone(),
-                    client_app: cache_metadata.client_app.clone(),
-                    session_id_source: cache_metadata.session_id_source.clone(),
-                    harness_identity: cache_metadata.harness_identity.take().map(|id| *id),
-                    message_id: cache_metadata.message_id.clone(),
-                    message_index: cache_metadata.message_index,
-                    message_count: cache_metadata.message_count,
-                    cache_control_message_indices: cache_metadata
-                        .cache_control_message_indices
-                        .clone(),
-                    native_cache: cache_metadata.native_cache.clone(),
-                    keepalive_session_key_hash: crate::cache_keepalive::follow_up_session_key_hash(
-                        &principal,
-                        &cache_metadata,
-                    ),
-                }),
+                result: Ok(parse),
             });
         }
         ctx.cache_breakpoints = cache_metadata.plugin_cache_breakpoints();
@@ -5433,10 +5494,12 @@ impl Lifecycle {
         };
         ctx.thread_id = cache_metadata.thread_id.clone();
         ctx.requested_service_tier = cache_metadata.requested_service_tier.clone();
-        let pricing_context = if request_capability.provider() == Provider::Xai {
-            cc_lb_pricing::PricingContext::Xai
-        } else {
-            cc_lb_pricing::PricingContext::Api
+        let pricing_context = match request_capability.provider() {
+            Provider::Xai => cc_lb_pricing::PricingContext::Xai,
+            Provider::Muse => cc_lb_pricing::PricingContext::Muse,
+            Provider::Anthropic | Provider::Openai | Provider::Gemini => {
+                cc_lb_pricing::PricingContext::Api
+            }
         };
         ctx.cache_pricing = cache_pricing_summary_for_model_for_context_with_estimator(
             cc_lb_pricing::global_catalog(),
@@ -5455,14 +5518,33 @@ impl Lifecycle {
 
         // Authentication was already recorded before the body-dependent exits
         // above (413 / invalid-JSON 400), so no `AuthCompleted` event here.
-        let request_affinity_keys = match body_view
-            .value()
-            .map(|value| extract_request_affinity_keys(request_capability, value, &principal.id))
-            .transpose()
-        {
-            Ok(keys) => {
-                let mut keys = keys.unwrap_or_default();
-                let path_key = path_affinity_key(request_capability, &ctx.path, &principal.id);
+        let mut muse_references_required = false;
+        let extracted_affinity_keys = if request_capability.provider() == Provider::Muse {
+            extract_muse_request_affinity_keys(
+                request_capability,
+                body_view.value(),
+                &ctx.path,
+                ctx.query.as_deref(),
+                &principal.id,
+            )
+            .map(|references| {
+                muse_references_required = references.required;
+                references.keys
+            })
+        } else {
+            body_view
+                .value()
+                .map(|value| {
+                    extract_request_affinity_keys(request_capability, value, &principal.id)
+                })
+                .transpose()
+                .map(Option::unwrap_or_default)
+        };
+        let request_affinity_keys = match extracted_affinity_keys {
+            Ok(mut keys) => {
+                // Muse path keys are already among the required references.
+                let path_key = path_affinity_key(request_capability, &ctx.path, &principal.id)
+                    .filter(|_| request_capability.provider() != Provider::Muse);
                 if request_capability == ProviderCapability::OpenaiRealtimeHangup
                     && path_key.is_none()
                 {
@@ -5581,6 +5663,11 @@ impl Lifecycle {
             }
             Err(failure) => Err(failure),
         };
+        let resolved_affinity_outcome = if request_capability.provider() == Provider::Muse {
+            enforce_muse_ownership(resolved_affinity_outcome, muse_references_required)
+        } else {
+            resolved_affinity_outcome
+        };
         let unestablished_mode = if matches!(
             &resolved_affinity_outcome,
             Err(failure) if failure.message == UPSTREAM_AFFINITY_NOT_ESTABLISHED_MESSAGE
@@ -5617,7 +5704,12 @@ impl Lifecycle {
                     && failure.message == UPSTREAM_AFFINITY_NOT_ESTABLISHED_MESSAGE;
                 let xai_video_missing = request_capability == ProviderCapability::XaiVideoPoll
                     && failure.message == UPSTREAM_AFFINITY_NOT_ESTABLISHED_MESSAGE;
-                let status = if realtime_call_missing || xai_video_missing {
+                let muse_resource_missing = failure.message
+                    == UPSTREAM_AFFINITY_NOT_ESTABLISHED_MESSAGE
+                    && request_capability.provider() == Provider::Muse
+                    && path_affinity_key(request_capability, &ctx.path, &principal.id).is_some();
+                let status = if realtime_call_missing || xai_video_missing || muse_resource_missing
+                {
                     StatusCode::NOT_FOUND
                 } else {
                     failure.status
@@ -5651,11 +5743,22 @@ impl Lifecycle {
                         None,
                     ));
                 }
+                if muse_resource_missing {
+                    return Ok(provider_error_response(
+                        request_capability,
+                        StatusCode::NOT_FOUND,
+                        "not_found",
+                        "No resource with this id belongs to this API key",
+                        None,
+                    ));
+                }
                 return Ok(failure.response(request_capability));
             }
         };
-        let keepalive_response_enabled = request_capability.provider() != Provider::Xai
-            && self.cache_keepalive.has_enqueuer()
+        let keepalive_response_enabled = !matches!(
+            request_capability.provider(),
+            Provider::Xai | Provider::Muse
+        ) && self.cache_keepalive.has_enqueuer()
             && cached.cache_keepalive().is_some();
         let track_keepalive_response = keepalive_response_enabled
             && (cache_metadata.cache_keepalive_surface.is_some()
@@ -5755,13 +5858,60 @@ impl Lifecycle {
             candidates
                 .retain(|candidate| candidate.kind == cc_lb_domain::UpstreamKind::OpenaiOauth);
         }
-        let filters = router_pipeline.filters_for(request_kind.provider());
+        let pinned_muse_filters;
+        let mut filters = router_pipeline.filters_for(request_kind.provider());
+        // The preference filter drops an exhausted subscription even when it is
+        // alone. A request pinned to provider state must still reach its owner.
+        if request_kind.provider() == Provider::Muse && request_affinity.is_some() {
+            pinned_muse_filters = filters
+                .iter()
+                .filter(|filter| filter.plugin_id() != BUILTIN_SUBSCRIPTION_PREFERENCE_ID)
+                .cloned()
+                .collect::<Vec<_>>();
+            filters = &pinned_muse_filters;
+        }
         let has_sub_pref = filters
             .iter()
             .any(|filter| filter.plugin_id() == BUILTIN_SUBSCRIPTION_PREFERENCE_ID);
         let now_unix_millis =
             u64::try_from(cc_lb_clock::unix_millis(self.clock.now())).unwrap_or(u64::MAX);
         let now_unix_secs = now_unix_millis / 1_000;
+        if request_kind.provider() == Provider::Muse {
+            let subscription_owner = request_affinity.as_ref().is_some_and(|affinity| {
+                candidates.iter().any(|candidate| {
+                    candidate.upstream_id == affinity.target_upstream_id
+                        && candidate.kind == CandidateUpstreamKind::MuseOauth
+                })
+            });
+            let dropped =
+                crate::muse::retain_client_eligible(&mut candidates, &ctx.downstream_headers);
+            if dropped && (candidates.is_empty() || subscription_owner) {
+                route_span.record("cc_lb.route.outcome", "error");
+                route_span.record("otel.status_code", "ERROR");
+                route_span.record(
+                    "error.type",
+                    error_codes::MUSE_SUBSCRIPTION_REQUIRES_MUSE_CODE,
+                );
+                if let Some(o) = observer.as_ref() {
+                    o.emit_lifecycle(cc_lb_lifecycle::LifecycleEvent::RouteCompleted {
+                        event_id: o.event_id().to_owned(),
+                        result: Err(cc_lb_lifecycle::RouteFailure::RouteNoUpstreamAfterFilter),
+                        routing_trace: None,
+                    });
+                    o.terminate_local(TerminalClassification::MUSE_SUBSCRIPTION_REQUIRES_MUSE_CODE);
+                }
+                return Ok(crate::muse::subscription_client_error_response(
+                    request_capability,
+                ));
+            }
+            if request_affinity.is_none() && ctx.method == Method::POST {
+                crate::muse::retain_quota_available(
+                    &mut candidates,
+                    &ctx.canonical_model_id,
+                    now_unix_millis,
+                );
+            }
+        }
         let eligibility = model_support::Eligibility::filter(
             &view,
             &ctx,
@@ -6372,6 +6522,10 @@ impl Lifecycle {
                 request_kind,
                 RequestKind::OpenaiAccountOwned | RequestKind::OpenaiStoredResponse
             );
+        // A list exposes one account. Never guess which one the caller means.
+        let muse_single_owner = request_affinity.is_none()
+            && crate::muse::listing::listed_kind(request_capability, &ctx.method, &ctx.path)
+                .is_some();
         if openai_single_owner && candidates.is_empty() {
             if let Some(o) = observer.as_ref() {
                 o.terminate_local(TerminalClassification::OPERATION_NOT_SUPPORTED);
@@ -6382,7 +6536,12 @@ impl Lifecycle {
                 &ctx.path,
             ));
         }
-        if openai_single_owner && candidates.len() > 1 {
+        if (openai_single_owner || muse_single_owner) && candidates.len() > 1 {
+            let message = if muse_single_owner {
+                MUSE_SINGLE_OWNER_AMBIGUOUS_MESSAGE
+            } else {
+                SINGLE_OWNER_AMBIGUOUS_MESSAGE
+            };
             route_span.record("cc_lb.route.outcome", "error");
             route_span.record("otel.status_code", "ERROR");
             route_span.record("error.type", error_codes::UPSTREAM_AFFINITY_UNAVAILABLE);
@@ -6398,7 +6557,7 @@ impl Lifecycle {
                     error: InternalError {
                         stage: InternalErrorStage::RouterFilter,
                         kind: InternalErrorKind::Unavailable,
-                        message: Some(SINGLE_OWNER_AMBIGUOUS_MESSAGE.to_owned()),
+                        message: Some(message.to_owned()),
                     },
                 });
             }
@@ -6406,7 +6565,7 @@ impl Lifecycle {
                 request_capability,
                 StatusCode::CONFLICT,
                 error_codes::UPSTREAM_AFFINITY_UNAVAILABLE,
-                SINGLE_OWNER_AMBIGUOUS_MESSAGE,
+                message,
                 None,
             ));
         }
@@ -6513,7 +6672,6 @@ impl Lifecycle {
         let mut pipeline_result = if let Some(precomputed) = precomputed_pipeline_result.take() {
             precomputed
         } else {
-            let filters = router_pipeline.filters_for(request_kind.provider());
             let mut degraded_fallback: Vec<cc_lb_domain::UpstreamCandidate> = Vec::new();
             let model_cooldowns = routing::gemini_cooldowns(
                 &self.availability,
@@ -6810,8 +6968,10 @@ impl Lifecycle {
             cache_metadata.observed_session_id.as_deref(),
         );
         let hint_provider = request_capability.provider();
-        let hinted_candidate = if matches!(hint_provider, Provider::Xai | Provider::Gemini)
-            && request_affinity.is_none()
+        let hinted_candidate = if matches!(
+            hint_provider,
+            Provider::Xai | Provider::Gemini | Provider::Muse
+        ) && request_affinity.is_none()
             && pipeline_result.candidates.len() > 1
             && !session_hint_keys.is_empty()
         {
@@ -7041,7 +7201,7 @@ impl Lifecycle {
                 }))
             .then_some(OpenaiReasoningFailover::Strip)
         };
-        let single_owner = openai_single_owner || xai_single_owner;
+        let single_owner = openai_single_owner || xai_single_owner || muse_single_owner;
         let mut failover = FailoverRouter {
             eligibility,
             view: &view,
@@ -7134,13 +7294,28 @@ impl Lifecycle {
                 emit_route_completed(observer.as_ref(), &routed, request_model.as_deref());
             }
 
-            routed_owner_epoch = if affinity_owner_epoch_required {
+            routed_owner_epoch = if affinity_owner_epoch_required || muse_operation.is_some() {
                 enum EpochLookupFailure {
                     Storage,
                     StaleSnapshot,
                     Conflict,
                 }
                 let lookup = match self.upstream_affinity_store.as_ref() {
+                    // The credential comes from the same snapshot as this epoch.
+                    // Storage compares it when a new ID is bound, so Muse needs
+                    // no read here. Resolved owners are current in storage; a
+                    // different epoch means this snapshot is behind.
+                    _ if muse_operation.is_some() => {
+                        let epoch = routed.record.owner_epoch;
+                        if request_affinity
+                            .as_ref()
+                            .is_none_or(|affinity| affinity.owner_epoch == epoch)
+                        {
+                            Ok(epoch)
+                        } else {
+                            Err(EpochLookupFailure::StaleSnapshot)
+                        }
+                    }
                     None => Err(EpochLookupFailure::Storage),
                     Some(store) => match store
                         .read_upstream_owner_epoch(routed.route.upstream_id, routed.record.revision)
@@ -7917,6 +8092,18 @@ impl Lifecycle {
                     crate::error_envelope::parse_retry_after_from_headers(response.headers(), now),
                 ));
             }
+            // Meta names the wait in `Retry-After`. Without it, a limit on one
+            // model must not sideline the account for the others.
+            if http_rate_limited
+                && request_capability.provider() == Provider::Muse
+                && let Some(retry_after) = crate::error_envelope::parse_retry_after_from_headers(
+                    response.headers(),
+                    i64::try_from(unix_secs(self.clock.now())).unwrap_or(i64::MAX),
+                )
+            {
+                self.availability
+                    .record_rate_limit(failed_rate_limit_upstream_id, retry_after);
+            }
             // A stored xAI key's 403 was already classified above; its
             // spending-limit body would have stopped the key there.
             let xai_spending_limit = if !http_rate_limited
@@ -8039,6 +8226,16 @@ impl Lifecycle {
                 }
             }
             if let Some(collected) = xai_spending_limit {
+                response = response_from_collected(collected, request_capability);
+            }
+            // Meta refused the client, not the key: relay the answer unchanged
+            // and only note that this key belongs to a subscription.
+            if response.status() == StatusCode::FORBIDDEN
+                && routed.record.kind == StorageUpstreamKind::MuseApiKey
+                && let Some(collected) =
+                    streaming::collect_muse_attestation_denial(&mut response).await
+            {
+                view.api_key_stops.observe_subscription_only(routed.record);
                 response = response_from_collected(collected, request_capability);
             }
             if !hybrid_unknown_retried
@@ -8804,9 +9001,11 @@ impl Lifecycle {
             principal_id: principal.id.clone(),
             upstream_id: resolved_upstream_id,
             pending_request_keys,
-            observe_response_keys: body_view
-                .value()
-                .is_some_and(|value| request_observes_response_affinity(request_capability, value)),
+            // A stored response is retrieved without a request body.
+            observe_response_keys: request_capability == ProviderCapability::MuseStoredResponse
+                || body_view.value().is_some_and(|value| {
+                    request_observes_response_affinity(request_capability, value)
+                }),
             // The ChatGPT subscription HTTP adapter sends `store: false`.
             response_storage_allowed: matches!(
                 request_capability,
@@ -8814,6 +9013,8 @@ impl Lifecycle {
                     | ProviderCapability::OpenaiResponsesCompact
                     | ProviderCapability::XaiResponses
                     | ProviderCapability::XaiResponsesCompact
+                    | ProviderCapability::MuseResponses
+                    | ProviderCapability::MuseStoredResponse
             ) && routed.record.kind != StorageUpstreamKind::OpenaiOauth
                 && body_view
                     .value()
@@ -8825,13 +9026,25 @@ impl Lifecycle {
             session_hint_keys,
             counts_for_health_recovery,
             codex_catalog_eligible_oauth_ids,
+            settlement_parse,
         };
+        let muse_list =
+            crate::muse::listing::listed_kind(request_capability, &ctx.method, &ctx.path).map(
+                |_| muse_list::MuseListRequest {
+                    auth,
+                    ctx: &ctx,
+                    principal: &principal,
+                    routed: &routed,
+                    signer: Arc::clone(&signer),
+                    cache_metadata: &cache_metadata,
+                },
+            );
         response = self
             .finish_success_response(
                 response,
                 routed.record,
                 signer,
-                body_view.stream(),
+                stream_requested,
                 native_sse_framing_error,
                 active_limit.take(),
                 reserved.map(|reserved| reserved.into_response_accounting_guard()),
@@ -8880,6 +9093,7 @@ impl Lifecycle {
                 attempt_probe_guard,
                 attempt_rate_limit,
                 overload_already_recorded,
+                muse_list.as_ref(),
             )
             .await;
         Ok(response)
@@ -8891,7 +9105,12 @@ impl Lifecycle {
         upstream_record: &UpstreamRecord,
         limit_request: &LimitRequest,
         pricing_context: cc_lb_pricing::PricingContext,
+        cost_limited: bool,
     ) -> (i64, Option<String>, i64, Option<i64>) {
+        // A background Response keeps this estimate as its recorded cost, so
+        // the upper bound is for keys that limit cost.
+        let can_cross_cache_cliff =
+            limit_request.can_cross_cache_cliff && limit_request.muse_background.is_none();
         let capability = classify_provider_capability(&ctx.method, &ctx.path, ctx.provider_scope);
         let fanout_multiplier = admission_fanout_multiplier(
             upstream_record.kind,
@@ -8901,6 +9120,10 @@ impl Lifecycle {
         let max_input_estimate = limit_request
             .input_tokens_estimate
             .saturating_mul(fanout_multiplier);
+        let priced_input = match limit_request.muse_background {
+            Some(JobInput::AtMost(max_input)) if cost_limited => max_input,
+            _ => max_input_estimate,
+        };
         let local_cache_input = limit_request.local_cache_input.map(|mut input| {
             input.uncached_input_tokens = input
                 .uncached_input_tokens
@@ -8933,6 +9156,15 @@ impl Lifecycle {
             None
         } else if limit_request.model.is_empty() {
             Some(0)
+        } else if capability == Some(ProviderCapability::Muse3dGeneration) {
+            // Meta publishes no 3D price; fail closed under CostUsd limits.
+            None
+        } else if let Some(media) = limit_request.muse_media {
+            self.limit_cost_estimator.as_ref().and_then(|estimator| {
+                estimator.estimate_muse_media(&limit_request.model, &media.usage())
+            })
+        } else if limit_request.muse_unbounded_background {
+            None
         } else if capability == Some(ProviderCapability::XaiImages) {
             self.limit_cost_estimator.as_ref().and_then(|estimator| {
                 estimator.estimate_xai_image_generation(
@@ -8952,7 +9184,7 @@ impl Lifecycle {
                 if local_cache_input.is_none() && limit_request.body_bounded_cache_hint {
                     estimator.estimate_max_body_bounded_cache_for_context(
                         &limit_request.model,
-                        max_input_estimate.max(0) as u64,
+                        priced_input.max(0) as u64,
                         limit_request.max_tokens.unwrap_or(0).max(0) as u64,
                         limit_request.use_image_rates,
                         sent_service_tier.as_deref(),
@@ -8970,10 +9202,10 @@ impl Lifecycle {
                 } else {
                     estimator.estimate_max_with_cache_and_images_for_context(
                         &limit_request.model,
-                        max_input_estimate as u64,
+                        priced_input as u64,
                         limit_request.max_tokens.unwrap_or(0).max(0) as u64,
                         limit_request.estimated_cache_tokens,
-                        limit_request.can_cross_cache_cliff,
+                        can_cross_cache_cliff,
                         limit_request.use_image_rates,
                         sent_service_tier.as_deref(),
                         pricing_context,
@@ -9104,13 +9336,32 @@ impl Lifecycle {
                 upstream_record,
                 &limit_request,
                 pricing_context,
+                has_limit_kind(
+                    &subject.record,
+                    view.default_limits(&subject.principal_id),
+                    LimitKind::CostUsd,
+                ),
             );
 
         // The HTTP caller supplies the same view snapshot used for the check.
         // The limit subject and effective model must also match.
-        let result = if verified_admission_model == Some(limit_request.model.as_str())
-            && subject.principal_id == principal.id
-        {
+        let model_verified = verified_admission_model == Some(limit_request.model.as_str())
+            && subject.principal_id == principal.id;
+        let result = if let Some(job) = limit_request.muse_background {
+            limit_engine
+                .reserve_async_for_job(
+                    view,
+                    &subject.record,
+                    &subject.principal_id,
+                    &limit_request.model,
+                    model_verified,
+                    limit_request.max_tokens,
+                    max_input_estimate,
+                    cost_estimate,
+                    job,
+                )
+                .await
+        } else if model_verified {
             limit_engine
                 .reserve_async_with_verified_model(
                     view,
@@ -9202,6 +9453,7 @@ impl Lifecycle {
         mut probe_guard: Option<crate::upstream_health::ProbeGuard>,
         attempt_rate_limit: AttemptRateLimit,
         overload_already_recorded: bool,
+        muse_list: Option<&muse_list::MuseListRequest<'_>>,
     ) -> Response<Body> {
         let mut compat_compact_pending = false;
         let compat_tier_policy = if response_affinity_context
@@ -9338,13 +9590,19 @@ impl Lifecycle {
             ProviderCapability::OpenaiAudio
                 | ProviderCapability::OpenaiAudioTranscriptions
                 | ProviderCapability::XaiTts
+                | ProviderCapability::MuseTranscribe
         ) && !response_is_json;
         let opaque_file_download = status.is_success()
-            && response_affinity_context.capability == ProviderCapability::OpenaiAccountOwned
-            && is_openai_opaque_content_download(
-                &transform_ctx.request_method,
-                &transform_ctx.request_path,
-            );
+            && (response_affinity_context.capability == ProviderCapability::OpenaiAccountOwned
+                && is_openai_opaque_content_download(
+                    &transform_ctx.request_method,
+                    &transform_ctx.request_path,
+                )
+                || crate::muse::is_opaque_content_download(
+                    response_affinity_context.capability,
+                    &transform_ctx.request_method,
+                    &transform_ctx.request_path,
+                ));
         let stream_response = stream_requested || audio_stream || opaque_file_download;
         // A streamed public Responses request still gets a non-SSE error body
         // (Codex `{detail}`) buffered so it is rewritten to the public error shape.
@@ -9366,8 +9624,17 @@ impl Lifecycle {
                 .load()
                 .principal_view
                 .has_model_allowlist(&transform_ctx.principal.id);
+        // An account-wide page must pass the ownership filter below, whatever
+        // the request body or the response content type says about streaming.
+        let muse_account_list = crate::muse::listing::listed_kind(
+            response_affinity_context.capability,
+            &transform_ctx.request_method,
+            &transform_ctx.request_path,
+        )
+        .is_some();
         let force_buffered_response = compat_force_buffered
             || restricted_codex_models
+            || muse_account_list
             || (gemini_catalog && status.is_success())
             || response_affinity_context.capability
                 == ProviderCapability::GeminiCachedContentsCreate;
@@ -9583,12 +9850,15 @@ impl Lifecycle {
             .filter(|plan| matches!(plan.kind, CompatResponseKind::Chat { .. }))
             .map(|_| crate::provider_capability::UsageShape::OpenaiResponses)
             .unwrap_or_else(|| response_affinity_context.capability.usage_shape());
-        let skip_full_image_ast = usage_shape == crate::provider_capability::UsageShape::XaiImages
-            && status.is_success()
+        let skip_full_image_ast = matches!(
+            usage_shape,
+            crate::provider_capability::UsageShape::XaiImages
+                | crate::provider_capability::UsageShape::MuseImages
+        ) && status.is_success()
             && !transform_ctx.vertex
             && compat_response_plan.is_none()
             && transform_ctx.effective_response_transform_hook().is_none();
-        let response_body_json = if skip_full_image_ast {
+        let mut response_body_json = if skip_full_image_ast {
             None
         } else {
             semantic_body
@@ -9620,7 +9890,11 @@ impl Lifecycle {
         let observation = if skip_full_image_ast {
             semantic_body.as_deref().map_or_else(
                 usage_parser::NonStreamObservation::default,
-                usage_parser::observe_xai_images_json_body,
+                if usage_shape == crate::provider_capability::UsageShape::MuseImages {
+                    usage_parser::observe_muse_images_json_body
+                } else {
+                    usage_parser::observe_xai_images_json_body
+                },
             )
         } else {
             response_body_json.as_ref().map_or_else(
@@ -9660,6 +9934,87 @@ impl Lifecycle {
             .as_ref()
             .and_then(usage_parser::detect_abnormal_stop_non_stream);
         let mut usage = observation.usage;
+        let muse_limit = (response_affinity_context.capability.provider() == Provider::Muse)
+            .then(|| {
+                crate::muse::settlement::LimitHold::new(
+                    self.limit_engine.as_ref(),
+                    response_accounting_guard.as_ref(),
+                )
+            })
+            .flatten();
+        let finished_muse_creation = response_body_json
+            .as_ref()
+            .filter(|_| status.is_success())
+            .and_then(|body| {
+                crate::muse::settlement::finished_creation_usage(
+                    response_affinity_context.capability,
+                    body,
+                )
+            });
+        let created_muse_job = response_body_json
+            .as_ref()
+            .filter(|_| status.is_success())
+            .and_then(|body| {
+                crate::muse::settlement::created_job(response_affinity_context.capability, body)
+            })
+            .map(|(kind, id)| {
+                crate::muse::settlement::job_key(response_affinity_context.upstream_id, kind, id)
+            });
+        if created_muse_job.is_some() {
+            usage = UsageCounts::default();
+            if let Some(limit) = muse_limit.as_ref() {
+                if let Some(finished) = finished_muse_creation.as_ref() {
+                    limit.charge_measured(Some(&event_ctx.canonical_model_id), finished);
+                } else {
+                    // Nothing else charges the creating key if nobody reads
+                    // the job.
+                    limit.keep_estimate(true);
+                }
+            }
+        }
+        let muse_settlement =
+            if crate::muse::settlement::defers_usage(response_affinity_context.capability) {
+                let observed = std::mem::take(&mut usage);
+                response_body_json
+                    .as_ref()
+                    .filter(|_| status.is_success() && observed.has_billable_usage())
+                    .and_then(|body| {
+                        crate::muse::settlement::finished_job(
+                            response_affinity_context.capability,
+                            body,
+                        )
+                    })
+                    .zip(self.async_job_settlement_store.clone())
+                    .map(|((kind, id), store)| crate::muse::settlement::Settlement {
+                        store,
+                        key: crate::muse::settlement::job_key(
+                            response_affinity_context.upstream_id,
+                            kind,
+                            id,
+                        ),
+                        settled_at_unix_secs: i64::try_from(unix_secs(self.clock.now()))
+                            .unwrap_or(i64::MAX),
+                        usage: observed,
+                        parse: response_affinity_context.settlement_parse.take(),
+                        settler: crate::muse::settlement::Settler::Poll,
+                    })
+            } else {
+                // Later reads find the job settled instead of waiting for it.
+                finished_muse_creation
+                    .zip(created_muse_job.clone())
+                    .zip(self.async_job_settlement_store.clone())
+                    .map(
+                        |((usage, key), store)| crate::muse::settlement::Settlement {
+                            store,
+                            key,
+                            settled_at_unix_secs: i64::try_from(unix_secs(self.clock.now()))
+                                .unwrap_or(i64::MAX),
+                            usage,
+                            parse: None,
+                            settler: crate::muse::settlement::Settler::Creation,
+                        },
+                    )
+            };
         if response_affinity_context.precomputed_usage.is_none()
             && let Some(sent) = response_affinity_context
                 .openai_oauth_sent_service_tier
@@ -9851,6 +10206,71 @@ impl Lifecycle {
                             );
                         }
                     }
+                }
+            }
+        }
+        let mut muse_list_unresolved = false;
+        if status.is_success()
+            && !body_collect_failed
+            && let Some(kind) = crate::muse::listing::listed_kind(
+                response_affinity_context.capability,
+                &transform_ctx.request_method,
+                &transform_ctx.request_path,
+            )
+        {
+            let page = match (
+                response_body_json.take(),
+                response_affinity_context.store.as_ref(),
+            ) {
+                (Some(page), Some(store)) => {
+                    Box::pin(self.owned_muse_page(
+                        store.as_ref(),
+                        crate::muse::listing::Owner {
+                            principal_id: &response_affinity_context.principal_id,
+                            upstream_id: response_affinity_context.upstream_id,
+                            owner_epoch: response_affinity_context.owner_epoch,
+                            now_unix_secs: unix_secs(self.clock.now()),
+                            ttl_secs: response_affinity_context.ttl_secs,
+                        },
+                        kind,
+                        page,
+                        muse_list,
+                    ))
+                    .await
+                }
+                _ => Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    UPSTREAM_AFFINITY_UNAVAILABLE_MESSAGE,
+                )),
+            };
+            muse_list_unresolved = page.is_err();
+            match page {
+                Ok(page) => {
+                    // The transform hook must not see the account-wide page either.
+                    semantic_body = Some(page.clone());
+                    downstream_body = page;
+                    parts.headers.remove(http::header::ETAG);
+                    parts.headers = sanitize_downstream_response_headers(
+                        std::mem::take(&mut parts.headers),
+                        downstream_body.len(),
+                        None,
+                    );
+                }
+                Err((status, message)) => {
+                    semantic_body = None;
+                    parts.status = status;
+                    parts.headers.clear();
+                    parts.headers.insert(
+                        CONTENT_TYPE,
+                        HeaderValue::from_static("application/json; charset=utf-8"),
+                    );
+                    downstream_body = provider_error_body(
+                        response_affinity_context.capability,
+                        parts.status,
+                        "api_error",
+                        message,
+                        None,
+                    );
                 }
             }
         }
@@ -10102,7 +10522,7 @@ impl Lifecycle {
                 }
             }
         }
-        let mut affinity_bind_failed = false;
+        let mut affinity_bind_failed = muse_list_unresolved;
         if parts.status.is_success() && !body_collect_failed && !vertex_translation_failed {
             let mut affinity_keys = response_affinity_context.pending_request_keys.clone();
             if response_affinity_context.capability == ProviderCapability::OpenaiRealtimeCall
@@ -10126,10 +10546,15 @@ impl Lifecycle {
                     .as_ref()
                     .and_then(|response_json| gemini_cached_content_expiry(response_json).ok())
                     .filter(|expiry| *expiry > now_unix_secs)
+            } else if response_affinity_context.capability == ProviderCapability::MuseFiles {
+                response_body_json
+                    .as_ref()
+                    .and_then(|file| file.get("expires_at"))
+                    .and_then(Value::as_u64)
             } else {
                 None
             };
-            let mut stored_response_id = None;
+            let mut stored_ids = Vec::new();
             let extraction_failed = if let Some(response_json) = response_body_json.as_ref() {
                 match extract_response_affinity_keys(
                     response_affinity_context.capability,
@@ -10137,8 +10562,13 @@ impl Lifecycle {
                     &response_affinity_context.principal_id,
                 ) {
                     Ok(response_keys) => {
-                        stored_response_id = response_keys.stored_response_id;
+                        stored_ids.extend(response_keys.stored_response_id);
                         affinity_keys.extend(response_keys.keys);
+                        if response_affinity_context.response_storage_allowed {
+                            stored_ids
+                                .extend(response_keys.item_keys.iter().map(|key| key.value_sha256));
+                            affinity_keys.extend(response_keys.item_keys);
+                        }
                         response_affinity_context.capability
                             == ProviderCapability::GeminiCachedContentsCreate
                             && response_expiry.is_none()
@@ -10155,7 +10585,7 @@ impl Lifecycle {
                     &affinity_keys,
                     now_unix_secs,
                     response_expiry,
-                    stored_response_id,
+                    &stored_ids,
                 )
                 .await
                 .is_err()
@@ -10176,6 +10606,43 @@ impl Lifecycle {
                     None,
                 );
             }
+        }
+        if let Some(key) = created_muse_job
+            && let Some(store) = self.async_job_settlement_store.clone()
+        {
+            crate::muse::settlement::spawn_record_created(
+                store,
+                AsyncJobRecord {
+                    key,
+                    principal_id: response_affinity_context.principal_id.clone(),
+                    model: Some(event_ctx.canonical_model_id.clone())
+                        .filter(|model| !model.is_empty()),
+                    create_request_id: event_ctx.request_id.clone(),
+                    created_at_unix_secs: i64::try_from(unix_secs(self.clock.now()))
+                        .unwrap_or(i64::MAX),
+                },
+            );
+        }
+        // Files and 3D jobs have no expiry of their own, so their ownership
+        // ends when the owner deletes them or Meta no longer has them.
+        if matches!(
+            response_affinity_context.capability,
+            ProviderCapability::MuseFiles | ProviderCapability::Muse3dJob
+        ) && ((status == StatusCode::NOT_FOUND
+            && !transform_ctx.request_path.ends_with("/content"))
+            || (status.is_success() && transform_ctx.request_method == Method::DELETE))
+            && let Some(key) = path_affinity_key(
+                response_affinity_context.capability,
+                &transform_ctx.request_path,
+                &response_affinity_context.principal_id,
+            )
+            && let Some(store) = response_affinity_context.store.clone()
+        {
+            tokio::spawn(async move {
+                if let Err(error) = store.unbind_upstream_affinities(&[key]).await {
+                    tracing::warn!(%error, "failed to remove deleted Muse resource ownership");
+                }
+            });
         }
         let client_status = parts.status;
         if !overload_already_recorded {
@@ -10346,6 +10813,47 @@ impl Lifecycle {
             );
         }
 
+        if muse_settlement.is_some()
+            && let Some(limit) = muse_limit.as_ref()
+        {
+            limit.refund();
+        }
+        if let Some(settlement) = muse_settlement
+            && !affinity_bind_failed
+            && buffered_transform_error.is_none()
+            && let Some(o) = observer.clone()
+        {
+            let response_span = tracing::Span::current();
+            response_span.record(
+                "cc_lb.response_body_ms",
+                numeric_attribute(Some(body_collect_ms)).as_value(),
+            );
+            crate::muse::settlement::spawn_finish(
+                o,
+                settlement,
+                crate::muse::settlement::Completion {
+                    status: client_status,
+                    body_bytes: downstream_body.len() as u64,
+                    body_chunk_count,
+                    sse_event_count: 0,
+                    first_body_chunk_ms,
+                    first_content_delta_ms: None,
+                    proxy_setup_ms: event_ctx.proxy_setup_ms,
+                    body_ms: body_collect_ms,
+                    failure: non_error_status_response_failed.then(|| {
+                        cc_lb_lifecycle::StreamError {
+                            error_type: upstream_error_type
+                                .unwrap_or_else(|| "response_failed".to_owned()),
+                            error_message: upstream_error_message
+                                .unwrap_or_else(|| "The provider response failed".to_owned()),
+                            upstream_error_code,
+                            ..Default::default()
+                        }
+                    }),
+                },
+            );
+            return Response::from_parts(parts, Body::from(downstream_body));
+        }
         let finalize_ms = if let Some(o) = observer.as_ref() {
             if usage.has_billable_usage() {
                 o.set_usage_counts(&usage, true);
@@ -10757,10 +11265,12 @@ impl Lifecycle {
                 ProviderCapability::OpenaiAudio
                     | ProviderCapability::OpenaiAudioTranscriptions
                     | ProviderCapability::XaiTts
+                    | ProviderCapability::MuseTranscribe
             ) && !has_json_content_type(response.headers());
             let opaque_file_download = response.status().is_success()
-                && capability == ProviderCapability::OpenaiAccountOwned
-                && is_openai_opaque_content_download(&ctx.method, &ctx.path);
+                && (capability == ProviderCapability::OpenaiAccountOwned
+                    && is_openai_opaque_content_download(&ctx.method, &ctx.path)
+                    || crate::muse::is_opaque_content_download(capability, &ctx.method, &ctx.path));
             let protocol = if response_is_sse && !compat_forces_buffered {
                 cc_lb_request_log::RequestProtocol::HttpSse
             } else if !compat_forces_buffered
@@ -11554,6 +12064,14 @@ impl Lifecycle {
             tracing::Level::DEBUG
         )
         .then(|| tracing::dispatcher::get_default(|dispatch| dispatch.clone()));
+        let muse_limit = (response_affinity_context.capability.provider() == Provider::Muse)
+            .then(|| {
+                crate::muse::settlement::LimitHold::new(
+                    self.limit_engine.as_ref(),
+                    response_accounting_guard.as_ref(),
+                )
+            })
+            .flatten();
         let downstream_drop_guard = DownstreamStreamDropGuard::armed(
             observer.clone(),
             stream_span.clone(),
@@ -11594,15 +12112,54 @@ impl Lifecycle {
         let explicit_non_sse_non_json = parts.headers.contains_key(CONTENT_TYPE)
             && !upstream_is_sse
             && !has_json_content_type(&parts.headers);
-        let audio_binary_passthrough = matches!(
+        let audio_binary_passthrough = (matches!(
             response_affinity_context.capability,
-            ProviderCapability::OpenaiAudio | ProviderCapability::XaiTts
-        ) && !upstream_is_sse;
+            ProviderCapability::OpenaiAudio
+                | ProviderCapability::XaiTts
+                | ProviderCapability::MuseTranscribe
+        ) || crate::muse::is_opaque_content_download(
+            response_affinity_context.capability,
+            &transform_ctx.request_method,
+            &transform_ctx.request_path,
+        )) && !upstream_is_sse;
         let parse_sse_events = !audio_binary_passthrough
             && (upstream_is_sse || (!upstream_error_status && !explicit_non_sse_non_json));
         let stream_body_io_timing = response_body_timing.clone();
         let downstream_poll_timing = response_body_timing;
         let has_retry_after_header = parts.headers.get(RETRY_AFTER).is_some();
+        let muse_usage_deferred =
+            crate::muse::settlement::defers_usage(response_affinity_context.capability);
+        let muse_creation = (status.is_success()
+            && response_affinity_context.capability == ProviderCapability::MuseResponses)
+            .then(|| crate::muse::stream::Creation {
+                principal_id: response_affinity_context.principal_id.clone(),
+                model: Some(event_ctx.canonical_model_id.clone()).filter(|model| !model.is_empty()),
+                request_id: event_ctx.request_id.clone(),
+                recorded: false,
+            });
+        let muse_accounting = crate::muse::stream::StreamAccounting {
+            limit: muse_limit,
+            capability: response_affinity_context.capability,
+            upstream_id: response_affinity_context.upstream_id,
+            clock: self.clock.clone(),
+            settlement_store: self
+                .async_job_settlement_store
+                .clone()
+                .filter(|_| muse_usage_deferred || muse_creation.is_some()),
+            usage_publisher: (response_affinity_context.capability
+                == ProviderCapability::MuseResponses)
+                .then_some(event_ctx.stage_timings.oauth_token_generation)
+                .flatten()
+                .zip(self.subscription_quota_sink.clone())
+                .map(
+                    |(oauth_token_generation, sink)| crate::muse::subscription::UsagePublisher {
+                        sink,
+                        upstream_id: response_affinity_context.upstream_id,
+                        oauth_token_generation,
+                    },
+                ),
+            creation: muse_creation,
+        };
         let protocol_codec = Box::new(protocol_codec::ProtocolCodec::from_compat_plan(
             compat_response_plan.as_ref(),
         ));
@@ -11631,6 +12188,8 @@ impl Lifecycle {
                     custom_sse_hook
                 };
             let mut downstream_drop_guard = downstream_drop_guard;
+            let mut observer = observer;
+            let mut muse_accounting = muse_accounting;
             let mut usage_decoder = usage_decoder;
             let mut upstream_diagnostics = upstream_diagnostics;
             let mut batch_index = 0_u64;
@@ -11684,7 +12243,9 @@ impl Lifecycle {
             let mut stream_transform_error: Option<ResponseTransformError> = None;
             let mut stream_upstream_error: Option<cc_lb_lifecycle::StreamError> = None;
             let mut stream_affinity_error: Option<cc_lb_lifecycle::StreamError> = None;
+            let mut sse_affinity = SseAffinityExtractor::default();
             let mut bound_response_affinity_keys = HashSet::new();
+            let mut stream_item_writes = StreamItemWrites::default();
             let mut pending_request_affinity_keys =
                 response_affinity_context.pending_request_keys.clone();
             let mut stream_upstream_error_frame_emitted = false;
@@ -11911,11 +12472,13 @@ impl Lifecycle {
                                         && upstream_end_after_message_stop_is_acceptable(
                                             status,
                                             match response_affinity_context.capability {
-                                                ProviderCapability::OpenaiChatCompletions | ProviderCapability::XaiChatCompletions => chat_done_emitted,
+                                                ProviderCapability::OpenaiChatCompletions | ProviderCapability::XaiChatCompletions | ProviderCapability::MuseChatCompletions => chat_done_emitted,
                                                 ProviderCapability::OpenaiResponses
                                                 | ProviderCapability::OpenaiResponsesCompact
                                                 | ProviderCapability::XaiResponses
-                                                | ProviderCapability::XaiResponsesCompact => semantic_completion_emitted,
+                                                | ProviderCapability::XaiResponsesCompact
+                                                | ProviderCapability::MuseResponses
+                                                | ProviderCapability::MuseStoredResponse => semantic_completion_emitted,
                                                 _ => semantic_message_stop_seen,
                                             },
                                             stream_upstream_error.is_some()
@@ -12148,6 +12711,8 @@ impl Lifecycle {
                                         | ProviderCapability::OpenaiResponsesCompact
                                         | ProviderCapability::XaiResponses
                                         | ProviderCapability::XaiResponsesCompact
+                                        | ProviderCapability::MuseResponses
+                                        | ProviderCapability::MuseStoredResponse
                                 ) {
                                     responses_error_context.observe(
                                         parsed_event.value().ok().flatten(),
@@ -12165,7 +12730,7 @@ impl Lifecycle {
                                     usage_parser::accumulate_sse_usage_for_shape_with_policy(
                                         &parsed_event,
                                         &mut usage,
-                                        if precomputed_usage_present {
+                                        if precomputed_usage_present || muse_usage_deferred {
                                             crate::provider_capability::UsageShape::None
                                         } else {
                                             response_affinity_context
@@ -12188,6 +12753,28 @@ impl Lifecycle {
                                         sent.as_deref(),
                                     );
                                 }
+                                muse_accounting.observe(
+                                    &parsed_event,
+                                    signer.as_ref(),
+                                    response_affinity_context.settlement_parse.as_ref(),
+                                    &mut observer,
+                                    &mut downstream_drop_guard,
+                                    || crate::muse::settlement::Completion {
+                                        status,
+                                        body_bytes: total_bytes,
+                                        body_chunk_count: batch_index.saturating_add(1),
+                                        sse_event_count: sse_event_count.saturating_add(1),
+                                        first_body_chunk_ms: first_chunk_at.map(|at| {
+                                            duration_to_ms(at.saturating_duration_since(relay_start))
+                                        }),
+                                        first_content_delta_ms: first_content_delta_at.map(|at| {
+                                            duration_to_ms(at.saturating_duration_since(relay_start))
+                                        }),
+                                        proxy_setup_ms: event_ctx.proxy_setup_ms,
+                                        body_ms: duration_to_ms(relay_start.elapsed()),
+                                        failure: None,
+                                    },
+                                );
                                 downstream_drop_guard.record_observed_usage(&usage);
                                 downstream_drop_guard.set_keepalive_cached_tokens(
                                     usage
@@ -12291,13 +12878,11 @@ impl Lifecycle {
                                 sse_event_count = sse_event_count.saturating_add(1);
                                 let mut affinity_persist_failed = false;
                                 let affinity_binding = if success_sse_affinity_gate {
-                                    let response_keys = match
-                                        extract_response_affinity_keys_from_sse_event(
-                                            response_affinity_context.capability,
-                                            &parsed_event,
-                                            &response_affinity_context.principal_id,
-                                        )
-                                    {
+                                    let response_keys = match sse_affinity.extract(
+                                        response_affinity_context.capability,
+                                        &parsed_event,
+                                        &response_affinity_context.principal_id,
+                                    ) {
                                         Ok(keys) => keys,
                                         Err(_) => {
                                             tracing::warn!(
@@ -12369,9 +12954,18 @@ impl Lifecycle {
                                 } else {
                                     None
                                 };
-                                if let Some((response_keys, bind_pending_request)) =
+                                if let Some((mut response_keys, bind_pending_request)) =
                                     affinity_binding
                                 {
+                                    let stored_ids = stream_item_writes
+                                        .observe(
+                                            &response_affinity_context,
+                                            &parsed_event,
+                                            &mut response_keys,
+                                            &mut bound_response_affinity_keys,
+                                            unix_secs(affinity_clock.now()),
+                                        )
+                                        .await;
                                     let mut affinity_keys = response_keys
                                         .keys
                                         .iter()
@@ -12390,7 +12984,7 @@ impl Lifecycle {
                                         &affinity_keys,
                                         unix_secs(affinity_clock.now()),
                                         None,
-                                        response_keys.stored_response_id,
+                                        &stored_ids,
                                     )
                                     .await
                                     .is_err()
@@ -12455,7 +13049,10 @@ impl Lifecycle {
                                     &parsed_event,
                                 );
                                 if semantic_content_frame {
+                                    // Leaving a job's stream early must not
+                                    // charge the reader for content.
                                     if status.is_success()
+                                        && !muse_usage_deferred
                                         && !upstream_error_status
                                         && !stream_provider_error_seen
                                     {
@@ -13110,6 +13707,7 @@ impl Lifecycle {
                                             stream_provider_error_forwarded = true;
                                         }
                                         if !upstream_is_sse
+                                            && !muse_usage_deferred
                                             && status.is_success()
                                             && !upstream_error_status
                                             && !provider_error_in_chunk
@@ -13164,11 +13762,13 @@ impl Lifecycle {
                             && upstream_end_after_message_stop_is_acceptable(
                                 status,
                                 match response_affinity_context.capability {
-                                    ProviderCapability::OpenaiChatCompletions | ProviderCapability::XaiChatCompletions => chat_done_emitted,
+                                    ProviderCapability::OpenaiChatCompletions | ProviderCapability::XaiChatCompletions | ProviderCapability::MuseChatCompletions => chat_done_emitted,
                                     ProviderCapability::OpenaiResponses
                                     | ProviderCapability::OpenaiResponsesCompact
                                     | ProviderCapability::XaiResponses
-                                    | ProviderCapability::XaiResponsesCompact => semantic_completion_emitted,
+                                    | ProviderCapability::XaiResponsesCompact
+                                    | ProviderCapability::MuseResponses
+                                    | ProviderCapability::MuseStoredResponse => semantic_completion_emitted,
                                     _ => semantic_message_stop_seen,
                                 },
                                 stream_upstream_error.is_some()
@@ -13310,6 +13910,8 @@ impl Lifecycle {
                                     | ProviderCapability::OpenaiResponsesCompact
                                     | ProviderCapability::XaiResponses
                                     | ProviderCapability::XaiResponsesCompact
+                                    | ProviderCapability::MuseResponses
+                                    | ProviderCapability::MuseStoredResponse
                             ) {
                                 responses_error_context
                                     .observe(parsed_event.value().ok().flatten());
@@ -13326,7 +13928,7 @@ impl Lifecycle {
                                 usage_parser::accumulate_sse_usage_for_shape_with_policy(
                                     &parsed_event,
                                     &mut usage,
-                                    if precomputed_usage_present {
+                                    if precomputed_usage_present || muse_usage_deferred {
                                         crate::provider_capability::UsageShape::None
                                     } else {
                                         response_affinity_context
@@ -13347,6 +13949,28 @@ impl Lifecycle {
                                     sent.as_deref(),
                                 );
                             }
+                            muse_accounting.observe(
+                                &parsed_event,
+                                signer.as_ref(),
+                                response_affinity_context.settlement_parse.as_ref(),
+                                &mut observer,
+                                &mut downstream_drop_guard,
+                                || crate::muse::settlement::Completion {
+                                    status,
+                                    body_bytes: total_bytes,
+                                    body_chunk_count: batch_index.saturating_add(1),
+                                    sse_event_count: sse_event_count.saturating_add(1),
+                                    first_body_chunk_ms: first_chunk_at.map(|at| {
+                                        duration_to_ms(at.saturating_duration_since(relay_start))
+                                    }),
+                                    first_content_delta_ms: first_content_delta_at.map(|at| {
+                                        duration_to_ms(at.saturating_duration_since(relay_start))
+                                    }),
+                                    proxy_setup_ms: event_ctx.proxy_setup_ms,
+                                    body_ms: duration_to_ms(relay_start.elapsed()),
+                                    failure: None,
+                                },
+                            );
                             downstream_drop_guard.record_observed_usage(&usage);
                             downstream_drop_guard.set_keepalive_cached_tokens(
                                 usage
@@ -13361,13 +13985,11 @@ impl Lifecycle {
                             }
                             let mut affinity_persist_failed = false;
                             let affinity_binding = if success_sse_affinity_gate {
-                                let response_keys = match
-                                    extract_response_affinity_keys_from_sse_event(
-                                        response_affinity_context.capability,
-                                        &parsed_event,
-                                        &response_affinity_context.principal_id,
-                                    )
-                                {
+                                let response_keys = match sse_affinity.extract(
+                                    response_affinity_context.capability,
+                                    &parsed_event,
+                                    &response_affinity_context.principal_id,
+                                ) {
                                     Ok(keys) => keys,
                                     Err(_) => {
                                         tracing::warn!(
@@ -13430,7 +14052,16 @@ impl Lifecycle {
                             } else {
                                 None
                             };
-                            if let Some((response_keys, bind_pending_request)) = affinity_binding {
+                            if let Some((mut response_keys, bind_pending_request)) = affinity_binding {
+                                let stored_ids = stream_item_writes
+                                    .observe(
+                                        &response_affinity_context,
+                                        &parsed_event,
+                                        &mut response_keys,
+                                        &mut bound_response_affinity_keys,
+                                        unix_secs(affinity_clock.now()),
+                                    )
+                                    .await;
                                 let mut affinity_keys = response_keys
                                     .keys
                                     .iter()
@@ -13449,7 +14080,7 @@ impl Lifecycle {
                                     &affinity_keys,
                                     unix_secs(affinity_clock.now()),
                                     None,
-                                    response_keys.stored_response_id,
+                                    &stored_ids,
                                 )
                                 .await
                                 .is_err()
@@ -13861,11 +14492,13 @@ impl Lifecycle {
                         && upstream_end_after_message_stop_is_acceptable(
                             status,
                             match response_affinity_context.capability {
-                                ProviderCapability::OpenaiChatCompletions | ProviderCapability::XaiChatCompletions => chat_done_emitted,
+                                ProviderCapability::OpenaiChatCompletions | ProviderCapability::XaiChatCompletions | ProviderCapability::MuseChatCompletions => chat_done_emitted,
                                 ProviderCapability::OpenaiResponses
                                 | ProviderCapability::OpenaiResponsesCompact
                                 | ProviderCapability::XaiResponses
-                                | ProviderCapability::XaiResponsesCompact => semantic_completion_emitted,
+                                | ProviderCapability::XaiResponsesCompact
+                                | ProviderCapability::MuseResponses
+                                | ProviderCapability::MuseStoredResponse => semantic_completion_emitted,
                                 _ => semantic_message_stop_seen,
                             },
                             stream_upstream_error.is_some()
@@ -14141,6 +14774,8 @@ impl Lifecycle {
                         | ProviderCapability::OpenaiResponsesCompact
                         | ProviderCapability::XaiResponses
                         | ProviderCapability::XaiResponsesCompact
+                        | ProviderCapability::MuseResponses
+                        | ProviderCapability::MuseStoredResponse
                 ) {
                     "upstream SSE response ended before a terminal Responses event"
                 } else if response_affinity_context.capability.is_chat_completions_wire() {
@@ -14163,6 +14798,8 @@ impl Lifecycle {
                         | ProviderCapability::OpenaiResponsesCompact
                         | ProviderCapability::XaiResponses
                         | ProviderCapability::XaiResponsesCompact
+                        | ProviderCapability::MuseResponses
+                        | ProviderCapability::MuseStoredResponse
                 ) {
                     if let Some(o) = observer.as_ref() {
                         o.set_upstream_error(status, UpstreamErrorCode::StreamError);
@@ -14241,7 +14878,7 @@ impl Lifecycle {
                     &pending_request_affinity_keys,
                     unix_secs(affinity_clock.now()),
                     None,
-                    None,
+                    &[],
                 )
                 .await
                 .is_err()
@@ -14715,7 +15352,16 @@ fn collect_provider_session_hint_keys(
     observed_session_id: Option<&str>,
 ) -> Vec<String> {
     let mut keys = Vec::new();
-    if let Some(key) = body.and_then(crate::responses_wire::prompt_cache_key) {
+    // Child agents of one Muse Code session use their own cache keys but share
+    // most of the prefix, so the root session decides first.
+    if provider == Provider::Muse
+        && let Some((session, _)) = crate::muse::session::root_session(headers)
+    {
+        keys.push(session);
+    }
+    if let Some(key) = body.and_then(crate::responses_wire::prompt_cache_key)
+        && !keys.iter().any(|existing| existing == key)
+    {
         keys.push(key.to_owned());
     }
     if provider == Provider::Xai
@@ -14823,6 +15469,40 @@ fn gemini_http_error(collected: &types::CollectedResponse) -> Option<Value> {
     sonic_rs::from_slice(&body).ok()
 }
 
+/// Muse operations read only objects the caller created on one upstream.
+fn enforce_muse_ownership(
+    outcome: Result<Option<RequestAffinityResolution>, RequestAffinityFailure>,
+    references_required: bool,
+) -> Result<Option<RequestAffinityResolution>, RequestAffinityFailure> {
+    match outcome {
+        Ok(Some(resolved)) if references_required && !resolved.pending_keys.is_empty() => {
+            Err(RequestAffinityFailure {
+                status: StatusCode::CONFLICT,
+                error_type: "api_error",
+                message: UPSTREAM_AFFINITY_NOT_ESTABLISHED_MESSAGE,
+            })
+        }
+        // Naming an ID never makes the caller its owner; only creating it does.
+        Ok(Some(resolved)) => Ok(Some(RequestAffinityResolution {
+            pending_keys: Vec::new(),
+            ..resolved
+        })),
+        Err(failure)
+            if !references_required
+                && failure.message == UPSTREAM_AFFINITY_NOT_ESTABLISHED_MESSAGE =>
+        {
+            Ok(None)
+        }
+        Err(failure) if failure.message == MULTIPLE_UPSTREAMS_AFFINITY_MESSAGE => {
+            Err(RequestAffinityFailure {
+                status: StatusCode::CONFLICT,
+                ..failure
+            })
+        }
+        outcome => outcome,
+    }
+}
+
 fn complete_http_request_kind(
     capability: ProviderCapability,
     body: Option<&Value>,
@@ -14884,6 +15564,9 @@ fn collect_http_session_hint_keys(
         ProviderCapability::OpenaiResponses => !body.is_some_and(is_openai_prewarm_request),
         ProviderCapability::XaiResponses
         | ProviderCapability::XaiChatCompletions
+        | ProviderCapability::MuseMessages
+        | ProviderCapability::MuseResponses
+        | ProviderCapability::MuseChatCompletions
         | ProviderCapability::GeminiGenerateContent => true,
         _ => false,
     };

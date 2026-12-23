@@ -62,10 +62,13 @@ impl FilterPlugin for WasmtimeFilterPlugin {
                 .ok_or_else(|| FilterError::Runtime {
                     reason: "plugin metadata missing filter hook".to_owned(),
                 })?;
-        if !matches!(wire_version, WireVersion::V3 | WireVersion::V4) {
+        if !matches!(
+            wire_version,
+            WireVersion::V3 | WireVersion::V4 | WireVersion::V5
+        ) {
             return Err(FilterError::Runtime {
                 reason: format!(
-                    "filter wire version {} is unsupported (requires V3 or V4)",
+                    "filter wire version {} is unsupported (requires V3, V4, or V5)",
                     wire_version.as_u8()
                 ),
             });

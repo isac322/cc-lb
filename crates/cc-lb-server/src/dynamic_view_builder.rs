@@ -1183,6 +1183,7 @@ async fn build_principal_chains_with_scope(
                 Provider::Openai,
                 Provider::Gemini,
                 Provider::Xai,
+                Provider::Muse,
             ]
             .into_iter()
             .filter(|provider| {
@@ -1375,6 +1376,7 @@ fn wire_provider(provider: Provider) -> cc_lb_plugin_wire::schema::ProviderFamil
         Provider::Openai => cc_lb_plugin_wire::schema::ProviderFamily::Openai,
         Provider::Gemini => cc_lb_plugin_wire::schema::ProviderFamily::Gemini,
         Provider::Xai => cc_lb_plugin_wire::schema::ProviderFamily::Xai,
+        Provider::Muse => cc_lb_plugin_wire::schema::ProviderFamily::Muse,
     }
 }
 
@@ -1384,6 +1386,7 @@ fn domain_provider(family: cc_lb_plugin_wire::schema::ProviderFamily) -> Provide
         cc_lb_plugin_wire::schema::ProviderFamily::Openai => Provider::Openai,
         cc_lb_plugin_wire::schema::ProviderFamily::Gemini => Provider::Gemini,
         cc_lb_plugin_wire::schema::ProviderFamily::Xai => Provider::Xai,
+        cc_lb_plugin_wire::schema::ProviderFamily::Muse => Provider::Muse,
     }
 }
 
@@ -1432,6 +1435,7 @@ fn declared_shape_providers(
         Provider::Openai,
         Provider::Gemini,
         Provider::Xai,
+        Provider::Muse,
     ]
 }
 
@@ -1670,6 +1674,7 @@ async fn apply_upstreams(
                     | UpstreamKind::OpenaiOauth
                     | UpstreamKind::GeminiOauth
                     | UpstreamKind::XaiOauth
+                    | UpstreamKind::MuseOauth
                     | UpstreamKind::VertexCredential
             );
         let terminal_wif = wif_requires_reconfiguration(upstream);
@@ -1769,6 +1774,7 @@ async fn apply_upstreams(
                                         | UpstreamKind::OpenaiOauth
                                         | UpstreamKind::GeminiOauth
                                         | UpstreamKind::XaiOauth
+                                        | UpstreamKind::MuseOauth
                                 )
                                 .then_some(upstream.oauth_token_generation),
                                 ..UpstreamStatusUpdate::default()
@@ -2054,6 +2060,7 @@ impl DbCompositeSignerFactory {
                 | UpstreamKind::OpenaiApiKey
                 | UpstreamKind::GeminiApiKey
                 | UpstreamKind::XaiApiKey
+                | UpstreamKind::MuseApiKey
                 | UpstreamKind::VertexApiKey
                 | UpstreamKind::VertexCredential => {
                     if let Ok(signer) = build_static_signer_for_record(
@@ -2067,9 +2074,13 @@ impl DbCompositeSignerFactory {
                         prebuilt_static_signers.insert(record.id, signer);
                     }
                 }
-                UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth | UpstreamKind::XaiOauth => {
+                UpstreamKind::OpenaiOauth
+                | UpstreamKind::GeminiOauth
+                | UpstreamKind::XaiOauth
+                | UpstreamKind::MuseOauth => {
                     if let Some(encrypted) = record.oauth_credentials.as_ref()
                         && let Ok(tokens) = encrypted.decrypt(&aead, record.id.as_bytes())
+                        && let Ok(tokens) = signing_tokens(record.kind, tokens)
                         && let Ok(signer) = build_subscription_signer_with_policy(
                             record,
                             &tokens,
@@ -2084,7 +2095,12 @@ impl DbCompositeSignerFactory {
                             // state before view publication, so failed or superseded view builds
                             // cannot retarget live requests using the active view.
                             prebuilt_subscription_signers.insert(record.id, (tokens, signer));
-                        } else if tokens.never_refresh || record.kind == UpstreamKind::XaiOauth {
+                        } else if tokens.never_refresh
+                            || matches!(
+                                record.kind,
+                                UpstreamKind::XaiOauth | UpstreamKind::MuseOauth
+                            )
+                        {
                             prebuilt_static_signers.insert(
                                 record.id,
                                 Arc::new(PersistedAccessOnlySubscriptionSigner {
@@ -2381,12 +2397,16 @@ fn build_static_signer_for_record(
                 record.workspace_id.as_deref(),
             )?))
         }
-        UpstreamKind::OpenaiApiKey | UpstreamKind::GeminiApiKey | UpstreamKind::XaiApiKey => {
+        UpstreamKind::OpenaiApiKey
+        | UpstreamKind::GeminiApiKey
+        | UpstreamKind::XaiApiKey
+        | UpstreamKind::MuseApiKey => {
             let api_key = resolve_api_key(aead, record).map_err(|reason| {
                 let provider = match record.kind {
                     UpstreamKind::OpenaiApiKey => "openai",
                     UpstreamKind::GeminiApiKey => "gemini",
                     UpstreamKind::XaiApiKey => "xai",
+                    UpstreamKind::MuseApiKey => "muse",
                     _ => unreachable!("provider arm restricts upstream kind"),
                 };
                 SignerError::MissingCredentials {
@@ -2413,6 +2433,7 @@ fn build_static_signer_for_record(
                 UpstreamKind::OpenaiApiKey => cc_lb_signers::ProviderKeyKind::Openai,
                 UpstreamKind::GeminiApiKey => cc_lb_signers::ProviderKeyKind::Gemini,
                 UpstreamKind::XaiApiKey => cc_lb_signers::ProviderKeyKind::Xai,
+                UpstreamKind::MuseApiKey => cc_lb_signers::ProviderKeyKind::Muse,
                 _ => unreachable!("provider arm restricts upstream kind"),
             };
             Ok(Arc::new(cc_lb_signers::ProviderKeySigner::new(
@@ -2493,7 +2514,8 @@ fn build_static_signer_for_record(
         UpstreamKind::OpenaiOauth
         | UpstreamKind::GeminiOauth
         | UpstreamKind::AnthropicOauth
-        | UpstreamKind::XaiOauth => {
+        | UpstreamKind::XaiOauth
+        | UpstreamKind::MuseOauth => {
             unreachable!("static signer builder called for oauth upstream")
         }
     }
@@ -2563,6 +2585,7 @@ fn reconcile_existing_subscription_signer_state(
         guard.forced_refresh_generation = None;
         guard.oauth_token_generation = record.oauth_token_generation;
         guard.spec_revision = record.revision;
+        guard.owner_epoch = record.owner_epoch;
         guard.base_url = record.base_url.clone();
         guard.oauth_profile = tokens.oauth_profile;
         guard.project_id = tokens.project_id.clone();
@@ -2582,6 +2605,7 @@ fn reconcile_existing_subscription_signer_state(
                 project_id: guard.project_id.clone(),
                 scopes: Vec::new(),
                 never_refresh: guard.never_refresh,
+                muse: None,
             };
             // The preserved token keeps its own generation in the rebuilt signer.
             let mut newer_record = record.clone();
@@ -2596,6 +2620,7 @@ fn reconcile_existing_subscription_signer_state(
             )?;
         }
         guard.spec_revision = record.revision;
+        guard.owner_epoch = record.owner_epoch;
         guard.base_url = record.base_url.clone();
     }
     Ok(())
@@ -2622,12 +2647,14 @@ fn insert_or_reconcile_subscription_signer_state(
                 expires_at_unix_secs: tokens.expires_at_unix_secs,
                 forced_refresh_generation: None,
                 oauth_token_generation: record.oauth_token_generation,
+                owner_epoch: record.owner_epoch,
                 spec_revision: record.revision,
                 base_url: record.base_url.clone(),
                 oauth_profile: tokens.oauth_profile,
                 project_id: tokens.project_id.clone(),
                 account_id: tokens.account_id.clone(),
                 never_refresh: tokens.never_refresh,
+                last_muse_renewal: None,
             })))
             .clone()),
         Entry::Occupied(entry) => {
@@ -2697,6 +2724,7 @@ impl SignerFactory for DbCompositeSignerFactory {
             | UpstreamKind::OpenaiApiKey
             | UpstreamKind::GeminiApiKey
             | UpstreamKind::XaiApiKey
+            | UpstreamKind::MuseApiKey
             | UpstreamKind::VertexApiKey
             | UpstreamKind::VertexCredential => build_static_signer_for_record(
                 record,
@@ -2706,7 +2734,10 @@ impl SignerFactory for DbCompositeSignerFactory {
                 &self.inner.vertex_status_sink,
                 &self.inner.wif_config,
             ),
-            UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth | UpstreamKind::XaiOauth => {
+            UpstreamKind::OpenaiOauth
+            | UpstreamKind::GeminiOauth
+            | UpstreamKind::XaiOauth
+            | UpstreamKind::MuseOauth => {
                 if record.oauth_credentials.is_some()
                     && let Some(refresh_handle) = self.inner.lazy_refresher.clone()
                     && let Some(state) = self
@@ -2760,6 +2791,7 @@ impl SignerFactory for DbCompositeSignerFactory {
                     .map_err(|source| SignerError::SigningFailed {
                         reason: source.to_string(),
                     })?;
+                let tokens = signing_tokens(record.kind, tokens)?;
                 let signer = build_subscription_signer_with_policy(
                     record,
                     &tokens,
@@ -2781,7 +2813,12 @@ impl SignerFactory for DbCompositeSignerFactory {
                         &self.inner.antigravity_config,
                     )?;
                     Ok(self.make_refreshing_subscription_signer(state, record, refresh_handle))
-                } else if tokens.never_refresh || record.kind == UpstreamKind::XaiOauth {
+                } else if tokens.never_refresh
+                    || matches!(
+                        record.kind,
+                        UpstreamKind::XaiOauth | UpstreamKind::MuseOauth
+                    )
+                {
                     Ok(Arc::new(PersistedAccessOnlySubscriptionSigner {
                         signer,
                         store: self.inner.upstream_store.clone(),
@@ -2833,6 +2870,30 @@ impl SignerFactory for DbCompositeSignerFactory {
     }
 }
 
+/// Returns the credential as inference signing sees it. A Muse Code bundle is
+/// reduced to its minted key, which has no known expiry and is renewed after a
+/// 401, so the OAuth token can never reach an inference request.
+fn signing_tokens(
+    kind: UpstreamKind,
+    mut tokens: cc_lb_aead::OAuthTokenBundle,
+) -> Result<cc_lb_aead::OAuthTokenBundle, SignerError> {
+    if kind != UpstreamKind::MuseOauth {
+        return Ok(tokens);
+    }
+    let key = tokens
+        .muse
+        .take()
+        .ok_or_else(|| SignerError::MissingCredentials {
+            reason: "Muse Code upstream has no minted API key; reconnect it".to_owned(),
+        })?;
+    tokens.access_token = key.api_key;
+    tokens.refresh_token = String::new();
+    tokens.expires_at_unix_secs = cc_lb_aead::OAuthTokenBundle::EXPIRY_UNKNOWN;
+    tokens.refresh_token_expires_at_unix_secs = None;
+    tokens.never_refresh = false;
+    Ok(tokens)
+}
+
 /// Shared proxy and background-request signer construction for subscription OAuth.
 pub(crate) fn build_subscription_signer(
     record: &UpstreamRecord,
@@ -2841,9 +2902,12 @@ pub(crate) fn build_subscription_signer(
     gemini_config: Option<&cc_lb_config::GeminiOAuthConfig>,
     antigravity_config: Option<&cc_lb_config::AntigravityOAuthConfig>,
 ) -> Result<Arc<dyn Signer>, SignerError> {
+    let muse_tokens = (record.kind == UpstreamKind::MuseOauth)
+        .then(|| signing_tokens(record.kind, tokens.clone()))
+        .transpose()?;
     build_subscription_signer_with_policy(
         record,
-        tokens,
+        muse_tokens.as_ref().unwrap_or(tokens),
         clock,
         gemini_config,
         antigravity_config,
@@ -2851,6 +2915,7 @@ pub(crate) fn build_subscription_signer(
     )
 }
 
+/// `tokens` must come from [`signing_tokens`].
 fn build_subscription_signer_with_policy(
     record: &UpstreamRecord,
     tokens: &cc_lb_aead::OAuthTokenBundle,
@@ -2953,8 +3018,19 @@ fn build_subscription_signer_with_policy(
             tokens.never_refresh || !refreshing,
             clock,
         )?)),
-        _ => Err(SignerError::SigningFailed {
-            reason: "subscription signer requires OpenAI, Gemini, or xAI OAuth".to_owned(),
+        UpstreamKind::MuseOauth => Ok(Arc::new(cc_lb_signers::ProviderKeySigner::new(
+            cc_lb_signers::ProviderKeyKind::Muse,
+            tokens.access_token.as_str(),
+        )?)),
+        UpstreamKind::AnthropicApiKey
+        | UpstreamKind::AnthropicOauth
+        | UpstreamKind::OpenaiApiKey
+        | UpstreamKind::GeminiApiKey
+        | UpstreamKind::VertexApiKey
+        | UpstreamKind::VertexCredential
+        | UpstreamKind::XaiApiKey
+        | UpstreamKind::MuseApiKey => Err(SignerError::SigningFailed {
+            reason: "subscription signer requires OpenAI, Gemini, xAI, or Muse OAuth".to_owned(),
         }),
     }
 }
@@ -2982,10 +3058,12 @@ async fn persist_subscription_unauthorized(
     }
 }
 
-/// Generation provenance is attached only for `openai_oauth`; other kinds keep
+/// Generation provenance is attached for the kinds whose responses carry quota
+/// evidence that must be fenced to the signing credential; other kinds keep
 /// unknown provenance so their quota evidence stays on its existing path.
 fn signed_generation_for(kind: UpstreamKind, oauth_token_generation: u64) -> Option<u64> {
-    (kind == UpstreamKind::OpenaiOauth).then_some(oauth_token_generation)
+    matches!(kind, UpstreamKind::OpenaiOauth | UpstreamKind::MuseOauth)
+        .then_some(oauth_token_generation)
 }
 
 fn stamp_signed_generation(signed: SignedRequest, generation: Option<u64>) -> SignedRequest {
@@ -3090,11 +3168,14 @@ pub(crate) struct SubscriptionSignerState {
     forced_refresh_generation: Option<u64>,
     oauth_token_generation: u64,
     spec_revision: u64,
+    owner_epoch: u64,
     base_url: Option<url::Url>,
     oauth_profile: cc_lb_aead::GeminiOAuthProfile,
     project_id: Option<String>,
     account_id: Option<String>,
     never_refresh: bool,
+    /// When the last Muse key exchange finished, and whether it succeeded.
+    last_muse_renewal: Option<(std::time::Instant, bool)>,
 }
 
 fn scrub_secret_owned(secret: &str, text: &str) -> Option<String> {
@@ -3161,7 +3242,10 @@ impl RefreshingSubscriptionSigner {
             })?;
         if !matches!(
             record.kind,
-            UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth | UpstreamKind::XaiOauth
+            UpstreamKind::OpenaiOauth
+                | UpstreamKind::GeminiOauth
+                | UpstreamKind::XaiOauth
+                | UpstreamKind::MuseOauth
         ) || record.deleted_at_unix_secs.is_some()
         {
             return Err(SignerError::MissingCredentials {
@@ -3190,7 +3274,55 @@ impl RefreshingSubscriptionSigner {
             .map_err(|_| SignerError::SigningFailed {
                 reason: "oauth credentials could not be decrypted".to_owned(),
             })?;
+        let tokens = signing_tokens(record.kind, tokens)?;
+        self.ensure_muse_target(record.owner_epoch, record.base_url.as_ref())?;
         Ok((record, tokens))
+    }
+
+    /// The request URL and the resources it names were fixed from
+    /// `self.record`. A Muse key stored for another destination or account must
+    /// not be sent there, so only a renewal of the same login is adopted.
+    fn ensure_muse_target(
+        &self,
+        owner_epoch: u64,
+        base_url: Option<&url::Url>,
+    ) -> Result<(), SignerError> {
+        if self.record.kind == UpstreamKind::MuseOauth
+            && (owner_epoch != self.record.owner_epoch || base_url != self.record.base_url.as_ref())
+        {
+            return Err(SignerError::SigningFailed {
+                reason: "upstream destination or account changed during the request".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Builds a signer from the credential this request was routed with.
+    fn snapshot_signer(&self) -> Result<(Arc<dyn Signer>, secrecy::SecretString), SignerError> {
+        let tokens = self
+            .record
+            .oauth_credentials
+            .as_ref()
+            .ok_or_else(|| SignerError::MissingCredentials {
+                reason: "subscription oauth upstream has no stored credential".to_owned(),
+            })?
+            .decrypt(&self.aead, self.record.id.as_bytes())
+            .map_err(|_| SignerError::SigningFailed {
+                reason: "oauth credentials could not be decrypted".to_owned(),
+            })?;
+        let tokens = signing_tokens(self.record.kind, tokens)?;
+        let signer = build_subscription_signer_with_policy(
+            &self.record,
+            &tokens,
+            self.clock.clone(),
+            Some(&self.gemini_config),
+            Some(&self.antigravity_config),
+            true,
+        )?;
+        Ok((
+            signer,
+            secrecy::SecretString::new(tokens.access_token.into_boxed_str()),
+        ))
     }
 
     fn update_state(
@@ -3267,6 +3399,7 @@ impl RefreshingSubscriptionSigner {
                 project_id: state.project_id.clone(),
                 scopes: Vec::new(),
                 never_refresh: state.never_refresh,
+                muse: None,
             };
             // The preserved token keeps its own generation in the rebuilt signer.
             let mut newer_record = record.clone();
@@ -3281,6 +3414,7 @@ impl RefreshingSubscriptionSigner {
             )?;
             state.signer = rebuilt.clone();
             state.spec_revision = record.revision;
+            state.owner_epoch = record.owner_epoch;
             state.base_url = record.base_url.clone();
             return Ok((rebuilt, state.oauth_token_generation));
         }
@@ -3302,6 +3436,7 @@ impl RefreshingSubscriptionSigner {
         state.forced_refresh_generation = forced_refresh_generation;
         state.oauth_token_generation = oauth_token_generation;
         state.spec_revision = record.revision;
+        state.owner_epoch = record.owner_epoch;
         state.base_url = record.base_url.clone();
         state.oauth_profile = tokens.oauth_profile;
         state.project_id = tokens.project_id.clone();
@@ -3323,6 +3458,7 @@ impl RefreshingSubscriptionSigner {
         &self,
         force: bool,
     ) -> Result<(Arc<dyn Signer>, Option<u64>, u64), SignerError> {
+        let requested_at = std::time::Instant::now();
         let lock = cc_lb_signer_anthropic_oauth::lock_for(
             &self.refresh_locks,
             "upstream",
@@ -3421,12 +3557,35 @@ impl RefreshingSubscriptionSigner {
                 return Ok((signer, None, generation));
             }
         }
-        self.refresh_handle
-            .refresh_one(self.record.id)
-            .await
-            .map_err(|_| SignerError::SigningFailed {
-                reason: "oauth refresh failed".to_owned(),
-            })?;
+        let muse = record.kind == UpstreamKind::MuseOauth;
+        if muse {
+            // Meta usually returns the same key, so a changed token cannot tell
+            // requests that waited here that the exchange already happened.
+            let state = self.state.read();
+            if let Some((finished_at, succeeded)) = state.last_muse_renewal
+                && finished_at >= requested_at
+            {
+                return if succeeded {
+                    Ok((
+                        state.signer.clone(),
+                        Some(state.oauth_token_generation),
+                        state.oauth_token_generation,
+                    ))
+                } else {
+                    Err(SignerError::SigningFailed {
+                        reason: "oauth refresh failed".to_owned(),
+                    })
+                };
+            }
+        }
+        let refreshed = self.refresh_handle.refresh_one(self.record.id).await;
+        if muse {
+            self.state.write().last_muse_renewal =
+                Some((std::time::Instant::now(), refreshed.is_ok()));
+        }
+        refreshed.map_err(|_| SignerError::SigningFailed {
+            reason: "oauth refresh failed".to_owned(),
+        })?;
         let (record, tokens) = self.load().await?;
         if tokens.expires_at_unix_secs <= unix_secs(self.clock.now()).saturating_add(30) {
             return Err(SignerError::ExpiredToken {
@@ -3466,10 +3625,19 @@ impl Signer for RefreshingSubscriptionSigner {
         // attached generation names the exact credential that signs.
         let (signer, attempted) = {
             let state = self.state.read();
-            (
-                Arc::clone(&state.signer),
-                (state.access_token.clone(), state.oauth_token_generation),
-            )
+            if self
+                .ensure_muse_target(state.owner_epoch, state.base_url.as_ref())
+                .is_ok()
+            {
+                (
+                    Arc::clone(&state.signer),
+                    (state.access_token.clone(), state.oauth_token_generation),
+                )
+            } else {
+                drop(state);
+                let (signer, token) = self.snapshot_signer()?;
+                (signer, (token, self.record.oauth_token_generation))
+            }
         };
         let signed_generation = signed_generation_for(self.record.kind, attempted.1);
         *self.attempted_access_token.write() = attempted;
@@ -3490,6 +3658,9 @@ impl Signer for RefreshingSubscriptionSigner {
 
     async fn on_unauthorized(&self, err: &UpstreamError) -> RetryDecision {
         let xai = self.record.kind == UpstreamKind::XaiOauth;
+        // A Muse exchange records its own terminal rejection. A transient
+        // exchange failure must leave the credential eligible.
+        let muse = self.record.kind == UpstreamKind::MuseOauth;
         let attempted_generation = xai.then(|| self.attempted_access_token.read().1);
         if let Some(generation) = attempted_generation
             && matches!(
@@ -3509,7 +3680,13 @@ impl Signer for RefreshingSubscriptionSigner {
             .await;
             return RetryDecision::Fail;
         }
-        match self.refresh(true).await {
+        let refreshed = self.refresh(true).await.and_then(|refreshed| {
+            // Another view may have moved the shared signer after the load.
+            let state = self.state.read();
+            self.ensure_muse_target(state.owner_epoch, state.base_url.as_ref())?;
+            Ok(refreshed)
+        });
+        match refreshed {
             Ok((signer, oauth_token_generation, signed_generation)) => RetryDecision::Refresh {
                 new_signer: Arc::new(PersistedRefreshedSubscriptionSigner {
                     signer,
@@ -3517,7 +3694,7 @@ impl Signer for RefreshingSubscriptionSigner {
                     store: self.store.clone(),
                     upstream_id: self.record.id,
                     oauth_token_generation: oauth_token_generation
-                        .or_else(|| xai.then(|| self.attempted_access_token.read().1)),
+                        .or_else(|| (xai || muse).then(|| self.attempted_access_token.read().1)),
                     signed_generation: signed_generation_for(self.record.kind, signed_generation),
                 }),
             },
@@ -3583,6 +3760,9 @@ fn upstream_matches(record: &UpstreamRecord, upstream: &Upstream) -> bool {
         ) | (
             UpstreamKind::XaiApiKey | UpstreamKind::XaiOauth,
             Upstream::XaiDirect { .. }
+        ) | (
+            UpstreamKind::MuseApiKey | UpstreamKind::MuseOauth,
+            Upstream::MuseDirect { .. }
         )
     )
 }
@@ -3701,6 +3881,7 @@ mod tests {
             cc_lb_plugin_wire::schema::ProviderFamily::Openai => "openai",
             cc_lb_plugin_wire::schema::ProviderFamily::Gemini => "gemini",
             cc_lb_plugin_wire::schema::ProviderFamily::Xai => "xai",
+            cc_lb_plugin_wire::schema::ProviderFamily::Muse => "muse",
             cc_lb_plugin_wire::schema::ProviderFamily::Anthropic => "anthropic",
         };
         let plugin_name = if noop {
@@ -4449,6 +4630,7 @@ mod tests {
                     Provider::Openai => cc_lb_domain::UpstreamKind::OpenaiOauth,
                     Provider::Gemini => cc_lb_domain::UpstreamKind::GeminiApiKey,
                     Provider::Xai => cc_lb_domain::UpstreamKind::XaiApiKey,
+                    Provider::Muse => cc_lb_domain::UpstreamKind::MuseApiKey,
                 },
                 subscription_quotas: Vec::new(),
                 observed_at_unix_secs: 1,
@@ -4785,6 +4967,7 @@ mod tests {
                 oauth_profile: Default::default(),
                 scopes: vec!["messages".to_owned()],
                 never_refresh: true,
+                muse: None,
             },
             snapshot.id.as_bytes(),
         )
@@ -5268,6 +5451,7 @@ mod tests {
                     oauth_profile: Default::default(),
                     scopes: vec!["messages".to_owned()],
                     never_refresh: false,
+                    muse: None,
                 },
                 created.id.as_bytes(),
             )
@@ -5395,6 +5579,7 @@ mod tests {
                 Provider::Openai,
                 Provider::Gemini,
                 Provider::Xai,
+                Provider::Muse,
             ],
             &mut has_retryable_plugin_failure,
         )
@@ -5425,6 +5610,7 @@ mod tests {
             Provider::Openai,
             Provider::Gemini,
             Provider::Xai,
+            Provider::Muse,
         ] {
             assert_eq!(
                 plugin_ids(provider_filters.get(provider)),
@@ -6564,6 +6750,7 @@ mod tests {
                 oauth_profile: Default::default(),
                 scopes: vec!["messages".to_owned()],
                 never_refresh: false,
+                muse: None,
             },
             created.id.as_bytes(),
         )
@@ -6802,6 +6989,7 @@ mod tests {
             oauth_profile: Default::default(),
             scopes: vec!["messages".to_owned()],
             never_refresh: false,
+            muse: None,
         }
     }
 
@@ -7149,6 +7337,7 @@ mod tests {
             oauth_profile: Default::default(),
             scopes: vec!["openid".to_owned()],
             never_refresh: false,
+            muse: None,
         }
     }
 
@@ -7579,6 +7768,367 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(stored.last_apply_error.as_deref(), Some("status_401"));
+    }
+
+    fn muse_bundle(api_key: &str) -> cc_lb_aead::OAuthTokenBundle {
+        cc_lb_aead::OAuthTokenBundle::for_muse(
+            "muse-oauth-test".to_owned(),
+            None,
+            Some("alice@example.com".to_owned()),
+            cc_lb_aead::MuseMintedKey {
+                api_key: api_key.to_owned(),
+                minted_at_unix_secs: 1,
+                api_origin: "https://api.meta.ai/".to_owned(),
+            },
+        )
+    }
+
+    /// Re-exchange double: `next_key` of `None` returns the stored key again.
+    struct MuseExchangeHandle {
+        storage: Arc<Storage>,
+        aead: Arc<AeadService>,
+        next_key: Option<&'static str>,
+        fail: bool,
+        calls: AtomicUsize,
+        gate: Option<Arc<RefreshGate>>,
+    }
+
+    #[async_trait]
+    impl cc_lb_signer_anthropic_oauth::LazyRefreshHandle for MuseExchangeHandle {
+        async fn refresh_one(
+            &self,
+            upstream_id: Uuid,
+        ) -> Result<(), cc_lb_signer_anthropic_oauth::LazyRefreshError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(gate) = &self.gate {
+                gate.entered.notify_waiters();
+                while !gate.released.load(Ordering::SeqCst) {
+                    gate.release.notified().await;
+                }
+            }
+            if self.fail {
+                return Err(cc_lb_signer_anthropic_oauth::LazyRefreshError::Failed {
+                    reason: "scripted transient failure".to_owned(),
+                });
+            }
+            if let Some(key) = self.next_key {
+                let record = UpstreamStore::get_by_id(self.storage.as_ref(), upstream_id)
+                    .await
+                    .expect("load")
+                    .expect("upstream");
+                let encrypted = cc_lb_aead::EncryptedOAuthTokens::encrypt(
+                    &self.aead,
+                    &muse_bundle(key),
+                    record.id.as_bytes(),
+                )
+                .expect("encrypt");
+                UpstreamStore::complete_refresh(
+                    self.storage.as_ref(),
+                    record.id,
+                    Uuid::nil(),
+                    encrypted,
+                )
+                .await
+                .expect("commit new key");
+            }
+            Ok(())
+        }
+    }
+
+    async fn muse_signer(
+        next_key: Option<&'static str>,
+        fail: bool,
+        gate: Option<Arc<RefreshGate>>,
+    ) -> (
+        tempfile::TempDir,
+        Arc<Storage>,
+        Uuid,
+        Arc<MuseExchangeHandle>,
+        DbCompositeSignerFactory,
+    ) {
+        let (dir, storage) = storage_fixture(48).await;
+        let aead = Arc::new(AeadService::from_master_key([19; 32]));
+        let record = oauth_record(
+            &storage,
+            &aead,
+            "muse-subscription",
+            UpstreamKind::MuseOauth,
+            muse_bundle("LLM_1_test"),
+            None,
+        )
+        .await;
+        let id = record.id;
+        let handle = Arc::new(MuseExchangeHandle {
+            storage: storage.clone(),
+            aead: aead.clone(),
+            next_key,
+            fail,
+            calls: AtomicUsize::new(0),
+            gate,
+        });
+        let factory = refreshing_factory(
+            record,
+            storage.clone(),
+            aead,
+            handle.clone(),
+            Arc::new(TestClock::new_at_secs(1_700_000_000)),
+            &cc_lb_config::Config::default(),
+        );
+        (dir, storage, id, handle, factory)
+    }
+
+    fn muse_rejection() -> UpstreamError {
+        UpstreamError::Unauthorized {
+            status: http::StatusCode::UNAUTHORIZED,
+            body: None,
+        }
+    }
+
+    async fn muse_apply_error(storage: &Storage, id: Uuid) -> Option<String> {
+        UpstreamStore::get_by_id(storage, id)
+            .await
+            .expect("load")
+            .expect("upstream")
+            .last_apply_error
+    }
+
+    #[tokio::test]
+    async fn muse_oauth_signs_with_the_minted_key_and_retries_once_after_an_exchange() {
+        for (next_key, retried_with) in [
+            (None, "Bearer LLM_1_test"),
+            (Some("LLM_2_test"), "Bearer LLM_2_test"),
+        ] {
+            let (_dir, storage, id, handle, factory) = muse_signer(next_key, false, None).await;
+            let signer = factory
+                .build(&Upstream::MuseDirect { base_url: None })
+                .await
+                .expect("Muse signer");
+            let signed = cc_lb_upstream::sign_request(signer.as_ref(), shaped_request())
+                .await
+                .expect("sign without a known expiry");
+            assert_eq!(
+                signed.headers()[http::header::AUTHORIZATION],
+                "Bearer LLM_1_test"
+            );
+            let stored_generation = async || {
+                UpstreamStore::read_oauth_token_generation(storage.as_ref(), id)
+                    .await
+                    .expect("read generation")
+            };
+            let initial_generation = stored_generation().await;
+            assert!(initial_generation.is_some());
+            assert_eq!(signed.oauth_token_generation(), initial_generation);
+            for (name, value) in signed.headers() {
+                assert!(
+                    !value
+                        .to_str()
+                        .unwrap_or_default()
+                        .contains("muse-oauth-test"),
+                    "{name} carried the OAuth token"
+                );
+            }
+            assert_eq!(handle.calls.load(Ordering::SeqCst), 0);
+
+            let RetryDecision::Refresh { new_signer } =
+                signer.on_unauthorized(&muse_rejection()).await
+            else {
+                panic!("a 401 exchanges the key for one retry");
+            };
+            let retry = cc_lb_upstream::sign_request(new_signer.as_ref(), shaped_request())
+                .await
+                .expect("retry");
+            assert_eq!(retry.headers()[http::header::AUTHORIZATION], retried_with);
+            let retry_generation = stored_generation().await;
+            assert_eq!(retry_generation > initial_generation, next_key.is_some());
+            assert_eq!(retry.oauth_token_generation(), retry_generation);
+            assert_eq!(handle.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(muse_apply_error(&storage, id).await, None);
+
+            new_signer.on_retry_unauthorized(&muse_rejection()).await;
+            assert_eq!(handle.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                muse_apply_error(&storage, id).await.as_deref(),
+                Some("status_401"),
+                "a rejected retry requires reconnecting"
+            );
+            let scrubbed = signer.scrub_secrets("LLM_1_test LLM_2_test").into_owned();
+            assert!(!scrubbed.contains("LLM_1_test"));
+            assert_eq!(scrubbed.contains("LLM_2_test"), next_key.is_none());
+        }
+    }
+
+    /// A request keeps the URL it was routed to, so a key stored for another
+    /// destination or account must never reach it.
+    #[tokio::test]
+    async fn muse_401_does_not_adopt_a_key_of_another_destination_or_account() {
+        enum Change {
+            Destination,
+            Account,
+            SameAccount,
+        }
+        for change in [Change::Destination, Change::Account, Change::SameAccount] {
+            let (_dir, storage, id, handle, factory) = muse_signer(None, false, None).await;
+            let build = async |factory: &DbCompositeSignerFactory| {
+                factory
+                    .build(&Upstream::MuseDirect { base_url: None })
+                    .await
+                    .expect("Muse signer")
+            };
+            let signer = build(&factory).await;
+            cc_lb_upstream::sign_request(signer.as_ref(), shaped_request())
+                .await
+                .expect("first attempt");
+            let unsent = build(&factory).await;
+
+            let current = UpstreamStore::get_by_id(storage.as_ref(), id)
+                .await
+                .expect("load")
+                .expect("upstream");
+            let tokens = cc_lb_aead::EncryptedOAuthTokens::encrypt(
+                &handle.aead,
+                &muse_bundle("LLM_2_test"),
+                id.as_bytes(),
+            )
+            .expect("encrypt");
+            let destination: Option<url::Url> = matches!(change, Change::Destination)
+                .then(|| "https://eu.meta.ai/".parse().expect("url"));
+            let updated = UpstreamStore::update(
+                storage.as_ref(),
+                id,
+                current.revision,
+                cc_lb_storage_api::UpstreamUpdate {
+                    base_url: destination.clone().map(Some),
+                    oauth_tokens: Some(cc_lb_storage_api::OAuthTokensCreate {
+                        tokens,
+                        never_refresh: true,
+                    }),
+                    same_account: !matches!(change, Change::Account),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("operator change");
+
+            let decision = signer.on_unauthorized(&muse_rejection()).await;
+            if matches!(change, Change::SameAccount) {
+                let RetryDecision::Refresh { new_signer } = decision else {
+                    panic!("a newer key of the same login is adopted");
+                };
+                let retry = cc_lb_upstream::sign_request(new_signer.as_ref(), shaped_request())
+                    .await
+                    .expect("retry");
+                assert_eq!(
+                    retry.headers()[http::header::AUTHORIZATION],
+                    "Bearer LLM_2_test"
+                );
+                continue;
+            }
+            assert!(matches!(decision, RetryDecision::Fail));
+            assert_eq!(handle.calls.load(Ordering::SeqCst), 0);
+            assert_eq!(muse_apply_error(&storage, id).await, None);
+
+            // A newer view shares its signer state with requests of the old one.
+            factory
+                .insert_or_reconcile_subscription_signer_state(
+                    &updated,
+                    &oauth_bundle("LLM_2_test", ""),
+                    Arc::new(
+                        cc_lb_signers::ProviderKeySigner::new(
+                            cc_lb_signers::ProviderKeyKind::Muse,
+                            "LLM_2_test",
+                        )
+                        .expect("signer"),
+                    ),
+                )
+                .expect("newer view");
+            let first = cc_lb_upstream::sign_request(unsent.as_ref(), shaped_request())
+                .await
+                .expect("signed with the routed credential");
+            assert_eq!(
+                first.headers()[http::header::AUTHORIZATION],
+                "Bearer LLM_1_test"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn muse_oauth_transient_exchange_failure_keeps_the_credential() {
+        let (_dir, storage, id, handle, factory) = muse_signer(None, true, None).await;
+        let signer = factory
+            .build(&Upstream::MuseDirect { base_url: None })
+            .await
+            .expect("Muse signer");
+        assert!(matches!(
+            signer.on_unauthorized(&muse_rejection()).await,
+            RetryDecision::Fail
+        ));
+        assert_eq!(handle.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(muse_apply_error(&storage, id).await, None);
+    }
+
+    #[tokio::test]
+    async fn concurrent_muse_401s_share_one_exchange() {
+        let gate = RefreshGate::new();
+        let (_dir, storage, id, handle, factory) =
+            muse_signer(None, false, Some(gate.clone())).await;
+        let mut waiting = Vec::new();
+        for _ in 0..4 {
+            let signer = factory
+                .build(&Upstream::MuseDirect { base_url: None })
+                .await
+                .expect("Muse signer");
+            waiting.push(Box::pin(async move {
+                signer.on_unauthorized(&muse_rejection()).await
+            }));
+        }
+        let mut all = Box::pin(futures_util::future::join_all(waiting));
+        // One poll starts every request: the first enters the exchange and the
+        // rest queue behind it.
+        while handle.calls.load(Ordering::SeqCst) == 0 {
+            assert!(futures_util::poll!(all.as_mut()).is_pending());
+            tokio::task::yield_now().await;
+        }
+        gate.released.store(true, Ordering::SeqCst);
+        gate.release.notify_waiters();
+        for decision in all.await {
+            assert!(matches!(decision, RetryDecision::Refresh { .. }));
+        }
+        assert_eq!(handle.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(muse_apply_error(&storage, id).await, None);
+    }
+
+    #[tokio::test]
+    async fn muse_oauth_bundle_without_a_minted_key_never_signs() {
+        let (_dir, storage) = storage_fixture(48).await;
+        let aead = Arc::new(AeadService::from_master_key([19; 32]));
+        let record = oauth_record(
+            &storage,
+            &aead,
+            "muse-without-key",
+            UpstreamKind::MuseOauth,
+            oauth_bundle("muse-oauth-test", ""),
+            None,
+        )
+        .await;
+        let factory = DbCompositeSignerFactory::new(
+            vec![record],
+            storage,
+            aead,
+            None,
+            Arc::new(TestClock::new_at_secs(1_700_000_000)),
+            (
+                cc_lb_config::GeminiOAuthConfig::default(),
+                cc_lb_config::AntigravityOAuthConfig::default(),
+            ),
+        )
+        .with_router_choice_state("muse-without-key".to_owned());
+        assert!(matches!(
+            factory
+                .build(&Upstream::MuseDirect { base_url: None })
+                .await
+                .err(),
+            Some(SignerError::MissingCredentials { .. })
+        ));
     }
 
     #[tokio::test]
@@ -9580,7 +10130,8 @@ mod tests {
                 Provider::Anthropic,
                 Provider::Openai,
                 Provider::Gemini,
-                Provider::Xai
+                Provider::Xai,
+                Provider::Muse
             ],
             "unknown metadata plus uninspectable bytes must still fail closed across all providers"
         );

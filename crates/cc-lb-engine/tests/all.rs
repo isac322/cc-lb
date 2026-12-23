@@ -90,6 +90,8 @@ mod load_once_bind_dispatch;
 mod loom_principal_view;
 #[path = "model_resolution_provider.rs"]
 mod model_resolution_provider;
+#[path = "muse_proxy.rs"]
+mod muse_proxy;
 #[path = "no_modification_of_success_body.rs"]
 mod no_modification_of_success_body;
 #[path = "open_rejects_immediately.rs"]

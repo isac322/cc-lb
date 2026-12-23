@@ -1167,7 +1167,8 @@ export function useSubscriptionQuotaPoolHistory(
           overview ||
           provider === 'openai' ||
           provider === 'gemini' ||
-          provider === 'xai'
+          provider === 'xai' ||
+          provider === 'muse'
         ) {
           // Query and display bounds must share the server's clock so skew
           // cannot make a clamped ancient anchor look like recent history.
@@ -1928,9 +1929,9 @@ export function useOAuthComplete({
       postJson<
         | {
             upstream_id: string;
-            expires_at_unix_secs: number;
+            expires_at_unix_secs: number | null;
             access_token_fingerprint: string;
-            mode: OAuthTokenMode;
+            mode: OAuthTokenMode | null;
             long_lived_fallback: boolean;
             fallback_reason: OAuthFallbackReason | null;
             granted_expires_in_secs: number | null;

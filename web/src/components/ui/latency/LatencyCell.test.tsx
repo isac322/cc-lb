@@ -76,6 +76,9 @@ describe('LatencyCell timing breakdown', () => {
     cleanup();
     renderCell({ ...live, protocol: 'http' });
     expect(screen.queryByText('Live session')).toBeNull();
+    cleanup();
+    renderCell({ ...live, event_kind: 'audio', response_body_wait_ms: null });
+    expect(screen.getByText('Live session')).toBeTruthy();
   });
 
   it('shows all measured setup labels, measured zero, and Other setup', () => {

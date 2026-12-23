@@ -36,6 +36,9 @@ use uuid::Uuid;
 
 use crate::dynamic_view_builder::Stores;
 
+mod muse;
+pub(crate) use muse::{MuseKeyRenewer, MuseRenewal};
+
 const LAZY_REFRESH_CONTENTION_WAIT_SECS: u64 = 60;
 const LAZY_REFRESH_POLL_INTERVAL_SECS: u64 = 1;
 pub(crate) const OAUTH_REFRESH_LEASE_TTL_SECS: u64 = 90;
@@ -964,6 +967,7 @@ pub struct LazyRefresher {
     apalis_handle: SchedulerBackend,
     clock: ClockHandle,
     in_flight: InFlightRefreshMap,
+    muse_key_endpoint: Arc<str>,
 }
 
 #[derive(Clone, Copy)]
@@ -1667,6 +1671,7 @@ impl LazyRefresher {
             apalis_handle,
             clock: deps.clock,
             in_flight: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            muse_key_endpoint: Arc::from(cc_lb_oauth_protocol::MUSE_KEY_EXCHANGE_URL),
         }
     }
 
@@ -1864,6 +1869,10 @@ impl LazyRefresher {
             .ok_or_else(|| LazyRefreshError::Failed {
                 reason: "oauth upstream not found".to_owned(),
             })?;
+        if upstream.kind == UpstreamKind::MuseOauth {
+            // Muse has no refresh grant; its key is renewed by the exchange.
+            return self.renew_muse_key(upstream).await;
+        }
         let bundle = oauth_token_bundle(&upstream, &self.aead)?;
         if bundle.never_refresh {
             // Access-only imports and Anthropic long-lived grants must stop
@@ -2374,6 +2383,10 @@ pub enum RefreshError {
     /// access-only imports and Anthropic long-lived grants from rotation.
     #[error("long-lived oauth credential must not be refreshed; reauthorization required")]
     NotRefreshable,
+    #[error("oauth provider returned a credential for a different account")]
+    AccountMismatch,
+    #[error("{}", cc_lb_control::muse_key_exchange::MUSE_ORIGIN_CHANGED)]
+    OriginChanged,
 }
 
 pub(crate) fn oauth_refresh_http_status_proves_no_rotation(status: StatusCode) -> bool {
@@ -2527,6 +2540,7 @@ async fn refresh_flow(
                 account_id,
                 project_id: previous.project_id,
                 oauth_profile: previous.oauth_profile,
+                muse: None,
             };
             let fingerprint = access_token_fingerprint(&bundle.access_token);
             let expires_at = bundle.expires_at_unix_secs;
@@ -2665,7 +2679,14 @@ async fn request_refresh(
                 ),
             )
         }
-        _ => return Err(RefreshError::NotRefreshable),
+        UpstreamKind::MuseOauth
+        | UpstreamKind::MuseApiKey
+        | UpstreamKind::AnthropicApiKey
+        | UpstreamKind::OpenaiApiKey
+        | UpstreamKind::GeminiApiKey
+        | UpstreamKind::VertexApiKey
+        | UpstreamKind::VertexCredential
+        | UpstreamKind::XaiApiKey => return Err(RefreshError::NotRefreshable),
     };
     let content_length = HeaderValue::from_str(&body.len().to_string())
         .map_err(|error| RefreshError::Http(error.to_string()))?;
@@ -2803,6 +2824,8 @@ fn reason_for(error: &RefreshError) -> String {
         // `refresh_one` guard long before that. The arm exists because the
         // variant does, and a catch-all would silently swallow future ones.
         RefreshError::NotRefreshable => "not_refreshable".to_owned(),
+        RefreshError::AccountMismatch => "account_mismatch".to_owned(),
+        RefreshError::OriginChanged => "origin_changed".to_owned(),
     }
 }
 
@@ -3478,6 +3501,7 @@ mod tests {
                 project_id: None,
                 scopes: vec!["messages".to_owned()],
                 never_refresh: false,
+                muse: None,
             },
             upstream_id.as_bytes(),
         )?;
@@ -3541,6 +3565,7 @@ mod tests {
                 project_id: None,
                 scopes: vec!["messages".to_owned()],
                 never_refresh: false,
+                muse: None,
             },
             upstream_id.as_bytes(),
         )?;
@@ -3584,6 +3609,7 @@ mod tests {
                 project_id: None,
                 scopes: vec!["messages".to_owned()],
                 never_refresh: false,
+                muse: None,
             },
             upstream_id.as_bytes(),
         )?;
@@ -3666,6 +3692,7 @@ mod tests {
                 project_id: None,
                 scopes: vec!["messages".to_owned()],
                 never_refresh: false,
+                muse: None,
             },
             upstream_id.as_bytes(),
         )?;
@@ -3876,6 +3903,7 @@ mod tests {
                 project_id: None,
                 scopes: vec!["messages".to_owned()],
                 never_refresh: false,
+                muse: None,
             },
             upstream_id.as_bytes(),
         )?;
@@ -4204,6 +4232,7 @@ mod tests {
                 project_id: None,
                 scopes: vec!["messages".to_owned()],
                 never_refresh: false,
+                muse: None,
             },
             upstream_id.as_bytes(),
         )?;
@@ -4286,6 +4315,7 @@ mod tests {
                 project_id: None,
                 scopes: vec!["messages".to_owned()],
                 never_refresh: false,
+                muse: None,
             },
             upstream_id.as_bytes(),
         )?;
@@ -4563,6 +4593,7 @@ mod tests {
                 project_id: None,
                 scopes: vec!["messages".to_owned()],
                 never_refresh: false,
+                muse: None,
             },
             upstream_id.as_bytes(),
         )?;
@@ -8043,6 +8074,7 @@ mod tests {
                 project_id: (kind == UpstreamKind::GeminiOauth).then(|| "test-project".to_owned()),
                 scopes: Vec::new(),
                 never_refresh: true,
+                muse: None,
             };
             let encrypted =
                 EncryptedOAuthTokens::encrypt(fixture.aead.as_ref(), &bundle, id.as_bytes())?;
@@ -8302,6 +8334,7 @@ mod tests {
                     project_id: None,
                     scopes: vec!["messages".to_owned()],
                     never_refresh,
+                    muse: None,
                 },
                 record.id.as_bytes(),
             )
@@ -8607,6 +8640,7 @@ mod tests {
                         project_id: None,
                         scopes: vec!["messages".to_owned()],
                         never_refresh: false,
+                        muse: None,
                     },
                     self.upstream_id.as_bytes(),
                 )

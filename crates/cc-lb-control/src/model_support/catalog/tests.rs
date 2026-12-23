@@ -396,3 +396,36 @@ fn persisted_catalog_keeps_only_typed_evidence() {
         Unsupported
     );
 }
+
+#[test]
+fn muse_lists_ids_and_uses_client_modalities_only_as_evidence() {
+    let modalities = |input: Value, output: Value| json!({"muse-code": {"modalities": {"input": input, "output": output}}});
+    let body = json!({"object": "list", "data": [
+        {"id": "text-only", "metadata": modalities(json!(["text"]), json!(["text"]))},
+        {"id": "maker", "metadata": modalities(json!(["text", "image"]), json!(["image", "3d"]))},
+        {"id": "listed"},
+    ]});
+    let image = json!({"input": [{"type": "message", "content": [{"type": "input_image"}]}]});
+    let message = json!({"messages": [{"role": "user", "content": [{"type": "image"}]}]});
+    for kind in [MuseApiKey, MuseOauth] {
+        let catalog = Catalog::parse(kind, &body).unwrap();
+        for (model, path, request, expected) in [
+            ("text-only", "/muse/v1/responses", None, Supported),
+            ("text-only", "/v1/responses", Some(&image), Unsupported),
+            ("text-only", "/v1/messages", Some(&message), Unsupported),
+            ("text-only", "/v1/images/generations", None, Unsupported),
+            ("maker", "/v1/responses", Some(&image), Supported),
+            ("maker", "/muse/v1/images/generations", None, Supported),
+            ("maker", "/v1/3d/generation", None, Supported),
+            ("listed", "/v1/responses", None, Supported),
+            ("listed", "/v1/responses", Some(&image), Unknown),
+            ("unlisted", "/v1/responses", None, Unknown),
+        ] {
+            assert_eq!(
+                catalog.assess(model, path, request),
+                expected,
+                "{kind:?} {model} {path}"
+            );
+        }
+    }
+}
