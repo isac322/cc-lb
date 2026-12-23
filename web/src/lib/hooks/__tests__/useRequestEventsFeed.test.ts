@@ -292,6 +292,126 @@ describe('useRequestEventsFeed', () => {
     );
   });
 
+  describe('a search that ran out of time', () => {
+    const page = (
+      ids: readonly number[],
+      searchedTo: number | null,
+    ): RecentEventsPayload => ({
+      events: ids.map(makeEvent),
+      observed: ids.length > 0,
+      count: ids.length,
+      limit: 50,
+      cursor: 600,
+      searched_to_ts_ms: searchedTo,
+    });
+    const range = (newest: number, length: number) =>
+      Array.from({ length }, (_, offset) => newest - offset);
+    const setup = (
+      initial: RecentEventsPayload,
+      responses: readonly RecentEventsPayload[],
+      mode: 'paged' | 'infinite' = 'paged',
+    ) => {
+      mocks.recent.data = initial;
+      const client = new QueryClient();
+      const pending = [...responses];
+      client.fetchQuery = vi.fn(async () =>
+        pending.shift(),
+      ) as typeof client.fetchQuery;
+      return renderHook(
+        () => useRequestEventsFeed({ initialHistoryLimit: 50, mode }),
+        { wrapper: makeWrapper(client) },
+      );
+    };
+    const ids = (rows: readonly { event_id?: string }[]) =>
+      rows.map((row) => row.event_id);
+    const names = (numbers: readonly number[]) =>
+      numbers.map((number) => `event-${number}`);
+
+    it('resumes below the searched time until the range is exhausted', async () => {
+      const { result } = setup(page([], 900), [page([], 500), page([7], null)]);
+      expect(result.current.searchedToMs).toBe(900);
+      expect(result.current.hasMore).toBe(false);
+
+      await act(() => result.current.searchOlder());
+      expect(mocks.recentEventsPageQueryOptions).toHaveBeenLastCalledWith(
+        {},
+        { kind: 'cursor', limit: 50, ts_ms: 900 },
+      );
+      expect(result.current.searchedToMs).toBe(500);
+
+      await act(() => result.current.searchOlder());
+      expect(ids(result.current.pageRows)).toEqual(names([7]));
+      expect(result.current.searchedToMs).toBeNull();
+      expect(result.current.hasMore).toBe(false);
+    });
+
+    it('fills the open page first and leaves the rest to Next', async () => {
+      const { result } = setup(page(range(500, 30), 460), [
+        page(range(450, 50), null),
+      ]);
+      await act(() => result.current.searchOlder());
+      expect(ids(result.current.pageRows)).toEqual(
+        names([...range(500, 30), ...range(450, 20)]),
+      );
+      expect(result.current.searchedToMs).toBeNull();
+      expect(result.current.hasMore).toBe(true);
+    });
+
+    it('extends a later page without losing or repeating rows', async () => {
+      const { result } = setup(page(range(500, 50), null), [
+        page(range(450, 10), 400),
+        page(range(399, 50), 300),
+      ]);
+      await act(() => result.current.nextPage());
+      expect(result.current.page).toBe(1);
+      expect(result.current.searchedToMs).toBe(400);
+
+      await act(() => result.current.searchOlder());
+      expect(ids(result.current.pageRows)).toEqual(
+        names([...range(450, 10), ...range(399, 40)]),
+      );
+      // Ten found rows still wait behind Next, so no search is offered yet.
+      expect(result.current.searchedToMs).toBeNull();
+      expect(result.current.hasMore).toBe(true);
+
+      await act(() => result.current.nextPage());
+      expect(ids(result.current.pageRows)).toEqual(names(range(359, 10)));
+      expect(result.current.searchedToMs).toBe(300);
+    });
+
+    it('restarts from the newest rows on refresh so none are skipped', async () => {
+      const { result } = setup(page([], 900), [page(range(950, 10), null)]);
+      mocks.recent.refetch.mockResolvedValueOnce({
+        data: page(range(1_000, 50), null),
+      });
+      await act(async () => result.current.refresh());
+      expect(result.current.searchedToMs).toBeNull();
+      expect(result.current.hasMore).toBe(true);
+
+      await act(() => result.current.nextPage());
+      expect(mocks.recentEventsPageQueryOptions).toHaveBeenLastCalledWith(
+        {},
+        { kind: 'cursor', limit: 50, ts_ms: 951, event_id: 'event-951' },
+      );
+      expect(ids(result.current.pageRows)).toEqual(names(range(950, 10)));
+    });
+
+    it('does not search by itself while an infinite feed scrolls', async () => {
+      const { result } = setup(
+        page(range(500, 3), 400),
+        [page([9], null)],
+        'infinite',
+      );
+      expect(result.current.hasMore).toBe(false);
+      await act(() => result.current.loadMore());
+      expect(result.current.searchedToMs).toBe(400);
+      await act(() => result.current.searchOlder());
+      expect(ids(result.current.pageRows)).toEqual(
+        names([...range(500, 3), 9]),
+      );
+    });
+  });
+
   it('keeps the new scope at its first page when an older request resolves late', async () => {
     mocks.recent.data = {
       events: Array.from({ length: 50 }, (_, offset) =>

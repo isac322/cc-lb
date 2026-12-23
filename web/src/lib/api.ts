@@ -878,6 +878,11 @@ export interface RequestEvent {
 
 export interface RecentEventsPayload {
   events: RequestEvent[];
+  /**
+   * Set when the search ran out of time: every match at or after this time is
+   * in `events`, and older requests are not searched yet.
+   */
+  searched_to_ts_ms?: number | null;
   observed: boolean;
   count: number;
   limit: number;
