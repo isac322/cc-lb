@@ -188,6 +188,7 @@ fn event_op_strategy(include_terminated: bool) -> BoxedStrategy<EventOp> {
 fn usage(profile: Profile) -> UsageSnapshot {
     let base = profile.token_base();
     UsageSnapshot {
+        modalities: None,
         input_tokens: base,
         output_tokens: base + 10,
         cache_creation_input_tokens: base + 20,

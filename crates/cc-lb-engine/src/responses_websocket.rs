@@ -7497,6 +7497,7 @@ fn terminate_error(observer: &LifecycleContext, error: &WebSocketError) {
 
 fn usage_snapshot(usage: UsageCounts) -> UsageSnapshot {
     UsageSnapshot {
+        modalities: usage.modalities,
         input_tokens: usage.input_tokens,
         output_tokens: usage.output_tokens,
         input_image_tokens: usage.input_image_tokens,

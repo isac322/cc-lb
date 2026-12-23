@@ -7,6 +7,40 @@ use serde_json::Value as JsonValue;
 // Stage payloads: Usage
 // ---------------------------------------------------------------------------
 
+/// Token counts by modality. `None` means the provider did not report the
+/// modality; `Some(0)` is a reported zero.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModalityCounts {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document: Option<u64>,
+}
+
+/// Provider-reported modality split of the aggregate counters beside it.
+/// Every bucket is a subset of its aggregate and never adds to it.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModalityUsage {
+    /// Uncached prompt tokens, a subset of `input_tokens`.
+    #[serde(default)]
+    pub input: ModalityCounts,
+    /// Cached prompt tokens, a subset of `cache_read_input_tokens`.
+    #[serde(default)]
+    pub cache_read: ModalityCounts,
+    /// Tool results fed back as input, a subset of `tool_use_prompt_tokens`.
+    #[serde(default)]
+    pub tool_input: ModalityCounts,
+    /// Generated tokens without thinking, a subset of `output_tokens`.
+    #[serde(default)]
+    pub output: ModalityCounts,
+}
+
 /// Normalized billable counters and service tier for a single upstream call
 /// when one proxy request aggregates multiple calls (such as OpenAI `n > 1`
 /// chat fan-out).
@@ -18,6 +52,9 @@ pub struct UsagePricingSlice {
     pub input_image_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_image_tokens: Option<u64>,
+    /// Modality split of the counters, when the provider reports one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modalities: Option<ModalityUsage>,
     pub cache_creation_input_tokens: u64,
     pub cache_creation_input_tokens_5m: u64,
     pub cache_creation_input_tokens_1h: u64,
@@ -79,6 +116,9 @@ pub struct UsageSnapshot {
     /// Numeric OpenAI output image-token details, when reported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_image_tokens: Option<u64>,
+    /// Modality split of the counters, when the provider reports one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modalities: Option<ModalityUsage>,
     /// Gemini `usageMetadata.toolUsePromptTokenCount`, when reported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_use_prompt_tokens: Option<u64>,

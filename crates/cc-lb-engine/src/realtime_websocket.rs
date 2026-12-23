@@ -1637,6 +1637,7 @@ impl RealtimeUsage {
         self.counts
             .as_ref()
             .map(|counts| UsageSnapshot {
+                modalities: counts.modalities,
                 input_tokens: counts.input_tokens,
                 output_tokens: counts.output_tokens,
                 input_image_tokens: counts.input_image_tokens,

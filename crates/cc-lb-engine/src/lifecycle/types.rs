@@ -1188,6 +1188,7 @@ fn select_fanout_service_tier(calls: &[UsageCounts]) -> Option<String> {
 pub(super) fn usage_counts_to_pricing_slice(u: &UsageCounts) -> cc_lb_lifecycle::UsagePricingSlice {
     cc_lb_lifecycle::UsagePricingSlice {
         input_tokens: u.input_tokens,
+        modalities: u.modalities,
         output_tokens: u.output_tokens,
         input_image_tokens: u.input_image_tokens,
         output_image_tokens: u.output_image_tokens,
@@ -1795,6 +1796,7 @@ pub(super) fn duration_to_us(duration: Duration) -> u64 {
 pub(crate) fn to_usage_snapshot(u: &UsageCounts) -> cc_lb_lifecycle::UsageSnapshot {
     cc_lb_lifecycle::UsageSnapshot {
         input_tokens: u.input_tokens,
+        modalities: u.modalities,
         output_tokens: u.output_tokens,
         input_image_tokens: u.input_image_tokens,
         output_image_tokens: u.output_image_tokens,

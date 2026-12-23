@@ -48,6 +48,8 @@ pub(crate) enum ServiceTierMergePolicy {
 /// SSE stream (or non-stream JSON body).
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub(crate) struct UsageCounts {
+    /// Modality split of the counters below, when reported.
+    pub(crate) modalities: Option<cc_lb_lifecycle::ModalityUsage>,
     /// Progress-aware presence, including lossy thinking estimates.
     pub(crate) present: bool,
     /// Provider usage object presence, suitable for billing and reconciliation.
