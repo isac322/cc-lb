@@ -5,6 +5,7 @@ import {
   OFFLINE_SCOPES,
   REDIRECT_URI,
 } from '../federation/browserClient';
+import { CLOUDFLARED_CHECK, cloudflaredLogin } from '../federation/cloudflared';
 import {
   buildAuthCliConfigToml,
   buildInstallCommands,
@@ -223,6 +224,13 @@ function browserSignInNotes({ federation }: ConnectGeneratorInput): string {
   return notes.map((note) => `\n   - ${note}`).join('');
 }
 
+function normalizeAccessApp({ federation }: ConnectGeneratorInput): string {
+  return normalizeBaseUrl(
+    federation.cfAppUrl,
+    'https://<your-cf-access-app-host>',
+  );
+}
+
 interface PrepSteps {
   contextLines: string[];
   setupSteps: string[];
@@ -285,11 +293,12 @@ function buildFederationPrepSteps(input: ConnectGeneratorInput): PrepSteps {
   const tokenCmd = `cc-lb-auth token --config ${cfgExpr} --profile ${shellSingleQuote(profileName)}`;
   const statusCmd = `cc-lb-auth status --config ${cfgExpr} --profile ${shellSingleQuote(profileName)}`;
 
+  const accessApp = normalizeAccessApp(input);
   const loginStep =
     input.federation.authMode === 'oidc'
       ? `3. Run \`cc-lb-auth login --config ${cfgExpr} --profile ${shellSingleQuote(profileName)}\` once (pass \`--device-code\` on headless hosts), then verify \`${tokenCmd} >/dev/null && ${statusCmd}\` without printing tokens.${browserSignInNotes(input)}`
       : input.federation.authMode === 'cloudflare_access'
-        ? `3. Verify Cloudflare Access session (\`cloudflared access login\` if needed), then test \`${tokenCmd} >/dev/null && ${statusCmd}\` without printing tokens.`
+        ? `3. ${CLOUDFLARED_CHECK}\n   - ${cloudflaredLogin(shellSingleQuote(accessApp))}\n   - Then test \`${tokenCmd} >/dev/null && ${statusCmd}\` without printing tokens.`
         : `3. Confirm \`${input.federation.assertionFilePath || '/var/run/secrets/oidc/token'}\` exists as a regular file (symlinked Kubernetes projected token and Secret mounts are fine), then verify \`${tokenCmd} >/dev/null && ${statusCmd}\` without printing tokens.`;
   const loginPlan: ConnectPlanStep =
     input.federation.authMode === 'oidc'
@@ -303,7 +312,9 @@ function buildFederationPrepSteps(input: ConnectGeneratorInput): PrepSteps {
         }
       : input.federation.authMode === 'cloudflare_access'
         ? {
-            text: 'Check the Cloudflare Access session, and sign in again if it has ended',
+            text: 'Sign in to Cloudflare Access once in the browser, at',
+            code: accessApp,
+            note: 'Needs cloudflared. It asks before installing it.',
           }
         : {
             text: 'Check that the token file exists at',
@@ -1248,6 +1259,18 @@ export function buildConnectManualSnippets(
       lang: 'sh',
       code: fromSource ? install.cargo : install.unix,
     });
+    if (input.federation.authMode === 'cloudflare_access') {
+      addStep({
+        id: 'cloudflare-login',
+        name: 'Sign in to Cloudflare Access',
+        subtitle:
+          'Opens the browser once. Needs cloudflared: https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/downloads/',
+        run: true,
+        lang: 'sh',
+        // It can print the token.
+        code: `cloudflared access login ${shellSingleQuote(normalizeAccessApp(input))} >/dev/null`,
+      });
+    }
     addStep({
       id: 'auth-toml',
       name: `${configPath} (chmod 600)`,

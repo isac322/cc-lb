@@ -705,6 +705,14 @@ export function AddProvider({
     </Button>
   );
 
+  const matchedFields = new Set(rule.conditions.map(({ field }) => field));
+  const commandsMatching = ruleLater
+    ? undefined
+    : guide?.matching && matchedFields.has('email_domain')
+      ? 'The rule below matches the email domain.'
+      : guide?.matching && matchedFields.has('email')
+        ? 'The rule below matches one email address.'
+        : guide?.matching;
   const agentBrowses = !(
     presetId === 'github_actions' ||
     (presetId === 'custom_oidc' && rule.mode === 'explicit_principal')
@@ -854,7 +862,9 @@ export function AddProvider({
           <div className="flex flex-col gap-6 pb-6">
             <p className="max-w-[65ch] text-body text-text-muted">
               They cover cc-lb only, so prepare the provider yourself first.
-              {guide ? ` ${guide.prepare}` : ''} Then replace every value in
+              {guide ? ` ${guide.prepare}` : ''}
+              {commandsMatching ? ` ${commandsMatching}` : ''} Then replace
+              every value in
               {' <angle brackets>.'}
             </p>
             {canCopy ? commands : null}
@@ -936,7 +946,9 @@ export function AddProvider({
                     title={`At ${guide.name === 'Another provider' ? 'your provider' : guide.name}`}
                   >
                     <p className="max-w-[65ch] text-body text-text-muted">
-                      {guide.prepare}
+                      {[guide.prepare, guide.matching]
+                        .filter(Boolean)
+                        .join(' ')}
                     </p>
                   </Section>
                 ) : null}

@@ -1,6 +1,7 @@
 import { createFileRoute, useNavigate } from '@tanstack/react-router';
 import { ChevronDown } from 'lucide-react';
 import { useEffect, useId, useRef, useState } from 'react';
+import { AccessAppField } from '../components/connect/AccessAppField';
 import {
   type ConnectOption,
   ConnectOptions,
@@ -18,7 +19,10 @@ import {
   SignInFields,
 } from '../components/connect/SignInFields';
 import { ToolPicker } from '../components/connect/ToolPicker';
-import { useConnectSetup } from '../components/connect/useConnectSetup';
+import {
+  accessAppError,
+  useConnectSetup,
+} from '../components/connect/useConnectSetup';
 import { useSetupText } from '../components/connect/useSetupText';
 import { DocumentFrame } from '../components/ui/PageFrame';
 import { Button, cx } from '../components/ui/primitives';
@@ -30,12 +34,19 @@ export const Route = createFileRoute('/connect')({
   ): {
     auth?: ConnectAuthKind;
     tool?: ConnectClientId;
+    issuer?: string;
+    accessApp?: string;
   } => ({
     auth:
       search.auth === 'federation' || search.auth === 'static'
         ? search.auth
         : undefined,
     tool: isConnectClientId(search.tool) ? search.tool : undefined,
+    issuer: typeof search.issuer === 'string' ? search.issuer : undefined,
+    accessApp:
+      typeof search.accessApp === 'string' && !accessAppError(search.accessApp)
+        ? search.accessApp
+        : undefined,
   }),
   component: ConnectPage,
 });
@@ -46,6 +57,8 @@ function ConnectPage() {
   const setup = useConnectSetup({
     auth: search.auth,
     tool: search.tool,
+    issuer: search.issuer,
+    accessApp: search.accessApp,
     onAuthChange: (auth) =>
       void navigate({
         search: (prev) => ({ ...prev, auth }),
@@ -58,8 +71,15 @@ function ConnectPage() {
         replace: true,
         resetScroll: false,
       }),
+    onIssuerChange: (issuer) =>
+      void navigate({
+        search: (prev) => ({ ...prev, issuer, accessApp: undefined }),
+        replace: true,
+        resetScroll: false,
+      }),
   });
   const setupText = useSetupText(setup);
+  const accessAppRef = useRef<HTMLDivElement>(null);
   const workbench = usePreviewVariant('connect') === 'workbench';
   const [optionsShown, setOptionsShown] = useState(false);
   // Null until the reader opens or closes something. The workbench starts with
@@ -71,6 +91,20 @@ function ConnectPage() {
   const signInRef = useRef<HTMLDivElement>(null);
   const optionsRef = useRef<HTMLDivElement>(null);
   const optionsId = useId();
+  const actionRef = useRef<HTMLDivElement>(null);
+  const [focusAction, setFocusAction] = useState(false);
+  const { gate } = setup;
+  // The button that switched to a proxy key is gone with its notice, so the
+  // focus goes on to Copy, or to the step that is missing instead.
+  useEffect(() => {
+    if (!focusAction || gate === 'loading') return;
+    setFocusAction(false);
+    const root = actionRef.current;
+    (
+      root?.querySelector<HTMLElement>('[data-copy-setup]') ??
+      root?.querySelector<HTMLElement>('button, a[href]')
+    )?.focus();
+  }, [focusAction, gate]);
   const [reveal, setReveal] = useState<'sign-in' | 'steps' | null>(null);
 
   const show = (...options: ConnectOption[]) => {
@@ -115,8 +149,24 @@ function ConnectPage() {
         if (!workbench) show('sign-in');
         setReveal('sign-in');
       }}
+      onUseKey={() => {
+        setup.selectAuth('static');
+        setFocusAction(true);
+      }}
+      onAskAccessApp={() =>
+        accessAppRef.current?.querySelector('input')?.focus()
+      }
     />
   );
+  const accessApp =
+    setup.cfAppUrl !== null &&
+    (setup.gate === 'ready' || setup.gate === 'access-app-missing') ? (
+      <AccessAppField
+        key={setup.issuer?.id}
+        setup={setup}
+        fieldRef={accessAppRef}
+      />
+    ) : null;
   const options = (
     <div ref={optionsRef}>
       <ConnectOptions
@@ -157,7 +207,10 @@ function ConnectPage() {
               ) : null}
             </div>
             <div className="flex min-w-0 flex-col gap-10">
-              {action}
+              <div ref={actionRef} className="flex flex-col gap-5">
+                {accessApp}
+                {action}
+              </div>
               {options}
             </div>
           </div>
@@ -165,7 +218,10 @@ function ConnectPage() {
       ) : (
         <div className="[overflow-wrap:break-word]">
           <ToolPicker value={setup.client} onChange={setup.selectClient} />
-          <div className="mt-7">{action}</div>
+          <div ref={actionRef} className="mt-7 flex flex-col gap-5">
+            {accessApp}
+            {action}
+          </div>
           <div className="mt-12">
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
               <Button

@@ -17,7 +17,7 @@ import { ProviderLogo } from '../../ui/ProviderLogo';
 import { Button, cx, Notice, Skeleton } from '../../ui/primitives';
 import { CapUse } from './CapUse';
 import { type CostShare, CostShares } from './CostShares';
-import { RANGE_LABEL, rangeStep } from './model';
+import { CAP_RULE, RANGE_LABEL, rangeStep } from './model';
 import { UsageRangeControl } from './UsageRangeControl';
 import { usageTotals } from './usageTotals';
 import { useUsageRange } from './useUsageRange';
@@ -67,7 +67,7 @@ export function CostSection({
   usedBy,
 }: {
   principal: Principal;
-  /** Who made the recorded use together: "all keys"; undefined for just one. */
+  /** Whose use is summed: "all keys together"; undefined for just one. */
   usedBy: string | undefined;
   onEditCaps?: (() => void) | undefined;
 }) {
@@ -258,8 +258,8 @@ export function CostSection({
                 label="How caps are counted"
                 text={
                   usedBy
-                    ? `Each proxy key has these caps to itself, and federated sign-ins share one more set. The use shown is everything together (${usedBy}), so each may be further from its cap.`
-                    : 'Each proxy key has these caps to itself, and federated sign-ins share one more set.'
+                    ? `${CAP_RULE} The use shown here is ${usedBy}, so each one may be further from its cap.`
+                    : CAP_RULE
                 }
               />
             ) : null}

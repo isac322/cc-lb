@@ -321,12 +321,10 @@ export function PrincipalDetail({
   const usedBy = signsIn
     ? usedKeys === 0
       ? undefined
-      : usedKeys === 1
-        ? 'key and sign-ins'
-        : 'all keys and sign-ins'
+      : 'all keys and sign-ins together'
     : usedKeys !== undefined && usedKeys <= 1
       ? undefined
-      : 'all keys';
+      : 'all keys together';
   const cost = (
     <>
       <CostSection
@@ -414,7 +412,7 @@ export function PrincipalDetail({
         ref={bodyRef}
         className={cx(
           'flex min-w-0 flex-col',
-          summary ? 'gap-6 max-md:gap-8' : 'gap-10',
+          summary ? 'gap-5 max-md:gap-8' : 'gap-10',
         )}
       >
         {summary ? (

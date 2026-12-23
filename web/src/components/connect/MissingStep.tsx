@@ -33,15 +33,19 @@ function Step({
 export function MissingStep({
   setup,
   onFixInput,
+  onAskAccessApp,
+  onUseKey,
 }: {
   setup: ConnectSetup;
   onFixInput: () => void;
+  onAskAccessApp: () => void;
+  onUseKey: () => void;
 }) {
   const can = useOrdinaryPermission();
   const tool = connectClient(setup.client).label;
   const at = `${tool} to cc-lb at ${setup.shownOrigin}`;
   const useKey = setup.keysDisabled ? null : (
-    <Button variant="ghost" onClick={() => setup.selectAuth('static')}>
+    <Button variant="ghost" onClick={onUseKey}>
       Use a proxy key instead
     </Button>
   );
@@ -75,7 +79,12 @@ export function MissingStep({
         <Notice
           tone="danger"
           title="Sign-in settings could not be loaded"
-          action={<Button onClick={setup.retryFederation}>Retry</Button>}
+          action={
+            <div className="flex flex-wrap items-center gap-2">
+              <Button onClick={setup.retryFederation}>Retry</Button>
+              {useKey}
+            </div>
+          }
         >
           The setup depends on the identity providers and rules on this server,
           and they could not be read.
@@ -127,6 +136,28 @@ export function MissingStep({
       );
     }
 
+    case 'access-app-missing':
+      return (
+        <div className="flex flex-col items-start gap-3">
+          <Button
+            aria-disabled
+            aria-describedby="connect-access-app-reason"
+            className="control-disabled h-auto! min-h-11 whitespace-normal! px-5 py-2 max-sm:w-full"
+            onClick={onAskAccessApp}
+          >
+            {setup.client === 'sdk'
+              ? 'Copy example code'
+              : `Copy setup for ${tool}`}
+          </Button>
+          <p
+            id="connect-access-app-reason"
+            className="text-body text-text-muted"
+          >
+            Enter the address of your Access application first.
+          </p>
+        </div>
+      );
+
     case 'people-missing':
       return (
         <Step
@@ -138,10 +169,7 @@ export function MissingStep({
           actions={
             <>
               {setup.keysDisabled ? null : (
-                <Button
-                  variant="primary"
-                  onClick={() => setup.selectAuth('static')}
-                >
+                <Button variant="primary" onClick={onUseKey}>
                   Continue with a proxy key
                 </Button>
               )}

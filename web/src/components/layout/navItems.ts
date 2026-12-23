@@ -13,6 +13,21 @@ import {
 import type { NavGroup, NavItem } from '../../designs/types';
 
 /**
+ * What people call the identity providers that Federation's automated setup
+ * offers. Its own list sits with the setup texts, too large for the shell.
+ */
+export const IDENTITY_PROVIDER_NAMES: readonly string[] = [
+  'Cloudflare Access',
+  'Google Workspace',
+  'Okta',
+  'Microsoft Entra ID',
+  'Azure AD',
+  'GitHub Actions (WIF)',
+  'Kubernetes',
+  'Custom OIDC',
+];
+
+/**
  * Every top-level page, grouped the way the navigation shows them. Connect
  * comes first and alone: it is for anyone adding cc-lb to their own tool, while
  * the rest is for running it. Overview is still the page the console opens on.
@@ -80,7 +95,7 @@ export const NAV_GROUPS: readonly NavGroup[] = [
         description: 'Company and workload sign-in, without proxy keys',
         keywords: [
           'sso oidc identity provider idp issuer rules',
-          'okta entra azure google cloudflare github kubernetes',
+          ...IDENTITY_PROVIDER_NAMES,
           'automated setup signing keys jwks',
         ],
       },

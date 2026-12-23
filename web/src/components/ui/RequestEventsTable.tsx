@@ -104,20 +104,20 @@ type Widths = Partial<Record<ColumnKey, number>>;
 /**
  * Column widths in rem, so a larger text size moves on earlier. They never
  * follow the content: columns stay put while requests come in, and a long name
- * wraps inside its row.
+ * is cut short, so every row keeps one height.
  */
 const LINE: Widths = {
   time: 4.5,
-  principal: 7.75,
-  upstream: 10.75,
-  session: 6,
-  kind: 5.25,
+  principal: 7.625,
+  upstream: 10.5,
+  session: 5.75,
+  kind: 6,
   model: 9.25,
-  result: 6.5,
+  result: 7.125,
   tokens: 7,
-  cached: 4.5,
+  cached: 4.25,
   cost: 4.25,
-  took: 4,
+  took: 3.5,
 };
 const { took: _took, ...LINE_NO_TOOK } = LINE;
 const { session: _session, ...LINE_NO_SESSION } = LINE_NO_TOOK;
@@ -164,7 +164,7 @@ export interface RequestEventsTableProps {
   columns?: { principal?: boolean; upstream?: boolean };
   /** Ticking age instead of the clock, inspector over the page. For embedded feeds. */
   compact?: boolean;
-  /** Requests held back while someone reads; `compact` offers them in its header. */
+  /** Requests held back while someone reads, offered in the header. */
   held?: { count: number; onShow: () => void };
   /** `detailed` draws what each figure is made of. `compact` is always quiet. */
   density?: RequestDensity;
@@ -184,11 +184,6 @@ export interface RequestEventsTableProps {
    */
   selectedId?: string | null;
   onSelect?: (id: string | null) => void;
-}
-
-/** Wraps wherever it has to, so a long name stays inside its column. */
-function Name({ children }: { children: React.ReactNode }) {
-  return <span className="[overflow-wrap:anywhere]">{children}</span>;
 }
 
 /** Characters of a result that fit one line of the two-line rows. */
@@ -222,11 +217,18 @@ function ResultText({
     </span>
   ) : null;
   return (
-    <Name>
+    // As many lines as the row's fixed height holds.
+    <span
+      className={cx(
+        '[overflow-wrap:anywhere]',
+        stacked ? 'line-clamp-3 leading-[1.125rem]' : 'line-clamp-2 leading-4',
+      )}
+      title={result.code ? `${result.label} ${result.code}` : result.label}
+    >
       {text}
       {inline ? ' ' : null}
       {code}
-    </Name>
+    </span>
   );
 }
 
@@ -389,14 +391,25 @@ const RequestEventRow = memo(function RequestEventRow({
       : `${isPartial ? 'Est. ' : ''}${n.requestCost(event.cost_usd_micros)}`;
 
   const principalText = principalName ?? <EmptyValue label="No principal" />;
-  const upstreamText =
-    upstreamName === null ? (
-      <EmptyValue label="No upstream" />
-    ) : (
-      <Hint label={upstreamType}>
-        <span>{upstreamName}</span>
-      </Hint>
-    );
+  const upstreamText = upstreamName ?? <EmptyValue label="No upstream" />;
+  // The whole width answers to the pointer, and a click still opens the row.
+  const upstreamCell = (
+    <Hint
+      label={
+        upstreamName === null ? null : (
+          <>
+            <span className="block">{upstreamName}</span>
+            <span className="block text-text-muted">{upstreamType}</span>
+          </>
+        )
+      }
+      stopClickPropagation={false}
+    >
+      <span className={cx('block truncate', layout === 'line' && 'leading-10')}>
+        {upstreamText}
+      </span>
+    </Hint>
+  );
   const time = relative ? (
     <RelativeTime compact ts={at} className="cursor-[inherit]!" />
   ) : date ? (
@@ -426,14 +439,16 @@ const RequestEventRow = memo(function RequestEventRow({
           size={14}
         />
       ) : null}
-      <span className="min-w-0">
+      <span
+        className={
+          layout === 'card'
+            ? 'min-w-0 [overflow-wrap:anywhere]'
+            : 'min-w-0 truncate'
+        }
+        title={[model, tier].filter(Boolean).join(', ') || undefined}
+      >
         {model != null ? (
-          <span
-            className="font-mono text-data [overflow-wrap:anywhere]"
-            title={model}
-          >
-            {shortModel(model)}
-          </span>
+          <span className="font-mono text-data">{shortModel(model)}</span>
         ) : (
           <EmptyValue label="No model" />
         )}
@@ -546,7 +561,7 @@ const RequestEventRow = memo(function RequestEventRow({
         key="time"
         className={cx(
           'tabular-nums text-text-muted',
-          !date && 'whitespace-nowrap',
+          date ? 'leading-4' : 'whitespace-nowrap',
         )}
       >
         {time}
@@ -554,7 +569,9 @@ const RequestEventRow = memo(function RequestEventRow({
     ),
     principal: () => (
       <TableCell key="principal" className="group/cell relative font-medium">
-        <Name>{principalText}</Name>
+        <span className="block truncate" title={principalName ?? undefined}>
+          {principalText}
+        </span>
         <FilterButton
           field="principal_id"
           value={event.principal_id}
@@ -565,7 +582,7 @@ const RequestEventRow = memo(function RequestEventRow({
     ),
     upstream: () => (
       <TableCell key="upstream" className="group/cell relative">
-        <Name>{upstreamText}</Name>
+        {upstreamCell}
         <FilterButton
           field="upstream_id"
           value={event.upstream_id}
@@ -578,7 +595,9 @@ const RequestEventRow = memo(function RequestEventRow({
       <TableCell key="route">
         {showPrincipal ? (
           <span className="group/cell relative block font-medium">
-            <Name>{principalText}</Name>
+            <span className="block truncate" title={principalName ?? undefined}>
+              {principalText}
+            </span>
             <FilterButton
               field="principal_id"
               value={event.principal_id}
@@ -596,7 +615,7 @@ const RequestEventRow = memo(function RequestEventRow({
                 : 'font-medium text-text',
             )}
           >
-            <Name>{upstreamText}</Name>
+            {upstreamCell}
             <FilterButton
               field="upstream_id"
               value={event.upstream_id}
@@ -873,6 +892,7 @@ export const RequestEventsTable = memo(function RequestEventsTable({
           'touch-target -ml-1 h-7! min-h-7! gap-1! px-1.5! text-body-sm! whitespace-nowrap!',
           layout === 'card' && 'pointer-events-auto shadow-overlay',
         )}
+        aria-label={`${held.count} new ${held.count === 1 ? 'request' : 'requests'}, show`}
         onClick={held.onShow}
       >
         {layout === 'double' ? null : (

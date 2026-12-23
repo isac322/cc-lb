@@ -292,32 +292,13 @@ export function RequestEventsFeed({
         onFocus={captureOnce}
         onBlur={onBlur}
       >
-        {/* A line of its own, kept while empty: rows must not move when the
-            count appears. It stays under the pinned header while scrolling.
-            A compact table offers the count in its header instead. */}
-        {tableProps.compact ? null : (
-          <div className="pointer-events-none sticky top-[calc(var(--shell-top)+2.25rem)] z-20 -mt-2 mb-1 flex h-8 justify-center">
-            {newCount > 0 ? (
-              <Button
-                className="touch-target pointer-events-auto h-8! min-h-8! shadow-overlay"
-                onClick={showNew}
-              >
-                {newCount === 1 ? '1 new request' : `${newCount} new requests`}
-              </Button>
-            ) : null}
-          </div>
-        )}
         {feed.error && !feed.loading && rows.length === 0 ? null : (
           <RequestEventsTable
             {...tableProps}
             events={rows}
             loading={feed.loading}
             liveFlashIds={flashIds}
-            held={
-              tableProps.compact
-                ? { count: newCount, onShow: showNew }
-                : undefined
-            }
+            held={{ count: newCount, onShow: showNew }}
             sentinelRef={growOnScroll ? sentinelRef : undefined}
             loadingMore={growOnScroll && loadingNext}
             hasMore={growOnScroll && hasMore}

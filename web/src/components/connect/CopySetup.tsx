@@ -4,7 +4,6 @@ import { useCopyButton } from '../../lib/useCopyButton';
 import { isLoopbackHostname } from '../federation/setupGenerators';
 import { Button, SegmentedControl } from '../ui/primitives';
 import { connectClient } from './clients';
-import { authHelperInstallMethod } from './connectGenerators';
 import type { ConnectSetup } from './useConnectSetup';
 import type { SetupText } from './useSetupText';
 
@@ -77,21 +76,9 @@ export function CopySetup({
   } else if (setup.authKind === 'static') {
     hint = `Paste it into ${tool}. If no proxy key is saved yet, it shows you how to add one.`;
   } else {
-    // What will be asked of the reader before it is done.
-    const signIn =
-      setup.authMode === 'oidc'
-        ? ' You sign in once in the browser.'
-        : setup.authMode === 'cloudflare_access'
-          ? ' You may have to sign in to Cloudflare in the browser.'
-          : '';
-    const rust =
-      setup.authMode !== 'proxy_header' &&
-      authHelperInstallMethod(setup.input.serverVersion) === 'cargo'
-        ? ' It needs Rust, and asks before installing it.'
-        : '';
     hint =
-      signIn || rust
-        ? `Paste it into ${tool}.${signIn}${rust}`
+      setup.authMode === 'oidc' || setup.authMode === 'cloudflare_access'
+        ? `Paste it into ${tool}. You sign in once in the browser.`
         : `Paste it into ${tool}. It sets itself up and checks the connection.`;
   }
 
@@ -122,6 +109,7 @@ export function CopySetup({
       ) : null}
       <Button
         variant="primary"
+        data-copy-setup
         aria-describedby={replaces.length > 0 ? replacesId : undefined}
         className="h-auto! min-h-11 whitespace-normal! px-5 py-2 max-sm:w-full"
         iconLeft={

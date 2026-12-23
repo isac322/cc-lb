@@ -158,14 +158,14 @@ export function PhoneBar({ ref }: { ref: RefObject<HTMLElement | null> }) {
                         ? undefined
                         : `${headingId}-${group.id}`
                     }
-                    className="grid gap-x-3 sm:grid-cols-2"
+                    className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,16rem),1fr))] gap-x-3"
                   >
                     {group.items.map((item) => {
                       const nested = item.path === '/' ? providers : [];
                       return (
                         <li
                           key={item.path}
-                          className={cx(nested.length > 0 && 'sm:col-span-2')}
+                          className={cx(nested.length > 0 && 'col-span-full')}
                         >
                           <Link
                             to={item.path}
@@ -187,7 +187,7 @@ export function PhoneBar({ ref }: { ref: RefObject<HTMLElement | null> }) {
                           {nested.length > 0 ? (
                             <ul
                               aria-label="Providers"
-                              className="ml-8 grid grid-cols-2 gap-x-3 sm:grid-cols-4"
+                              className="ml-8 grid grid-cols-[repeat(auto-fill,minmax(min(100%,8rem),1fr))] gap-x-3"
                             >
                               {nested.map((id) => (
                                 <li key={id}>

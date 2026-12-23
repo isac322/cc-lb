@@ -137,6 +137,10 @@ const CAP_NOUN: Record<LimitKind, string> = {
   concurrent: 'requests at once',
 };
 
+/** How the server counts: per key, and one shared count for federated sign-ins. */
+export const CAP_RULE =
+  'Each proxy key is counted on its own. All federated sign-ins are counted together, as one.';
+
 /** "120 requests per minute", "$150.00 per day", "16 requests at once". */
 export function capSentence(cap: PrincipalDefaultLimit): string {
   const amount =

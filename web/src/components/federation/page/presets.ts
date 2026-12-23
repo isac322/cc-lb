@@ -22,6 +22,8 @@ export interface PresetGuide {
   audience: string;
   /** What to do at the provider first. */
   prepare: string;
+  /** What to match on, where the usual choice does not work. */
+  matching?: string;
 }
 
 export const PRESET_GUIDES: readonly PresetGuide[] = [
@@ -51,7 +53,9 @@ export const PRESET_GUIDES: readonly PresetGuide[] = [
     name: 'Cloudflare Access',
     audience: 'People and services already behind Cloudflare Access or WARP',
     prepare:
-      'In Cloudflare, open the Access application and copy its Application Audience (AUD) tag. Cloudflare does not say whether an email was verified, so match the subject. Match an email only if your Access policy checks it, and then accept unverified email.',
+      'In Cloudflare, open the Access application and copy its Application Audience (AUD) tag.',
+    matching:
+      'Cloudflare does not say whether an email was verified, so match the subject. Match an email only if your Access policy checks it, and then accept unverified email.',
   },
   {
     id: 'github_actions',

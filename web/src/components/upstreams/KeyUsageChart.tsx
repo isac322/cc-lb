@@ -407,7 +407,7 @@ export function KeyUsageChart({
                             : 'Show only this model'
                         }
                         className={cx(
-                          'inline-flex min-h-11 items-center gap-2 rounded-xs text-left wrap-anywhere hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 lg:min-h-6',
+                          'inline-flex min-h-11 items-center gap-2 rounded-xs text-left whitespace-nowrap hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 lg:min-h-6',
                           active !== null &&
                             active !== model.key &&
                             'text-text-faint',

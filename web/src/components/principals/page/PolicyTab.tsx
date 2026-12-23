@@ -7,8 +7,9 @@ import { PRINCIPAL_LIMITS_ANCHOR } from '../../../lib/requestErrorCodes';
 import { DirtyGuardDialog, useDirtyGuard } from '../../kit/DirtyGuard';
 import { ValueRow } from '../../kit/ValueRow';
 import { DetailSection } from '../../ui/DetailPane';
+import { HelpIcon } from '../../ui/HelpIcon';
 import { CapsEditor, ModelsEditor, UpstreamsEditor } from './AccessEditors';
-import { capSentence } from './model';
+import { CAP_RULE, capSentence } from './model';
 import { NameList, UpstreamNames, upstreamCondition } from './NameList';
 
 type Editing = 'models' | 'upstreams' | 'caps' | null;
@@ -107,7 +108,16 @@ export function PolicyTab({ principal }: { principal: Principal }) {
           />
           <ValueRow
             id={PRINCIPAL_LIMITS_ANCHOR}
-            label="Caps"
+            label={
+              principal.default_limits.length > 0 ? (
+                <span className="inline-flex items-center gap-1.5">
+                  Caps
+                  <HelpIcon label="How caps are counted" text={CAP_RULE} />
+                </span>
+              ) : (
+                'Caps'
+              )
+            }
             value={
               principal.default_limits.length === 0 ? (
                 'None'
@@ -119,11 +129,6 @@ export function PolicyTab({ principal }: { principal: Principal }) {
                   ))}
                 </ul>
               )
-            }
-            note={
-              principal.default_limits.length > 0 && editing !== 'caps'
-                ? 'Counted for each proxy key.'
-                : undefined
             }
             editLabel="Edit caps"
             onEdit={edit('caps')}

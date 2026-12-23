@@ -62,6 +62,7 @@ import {
   useUpstreams,
 } from '../lib/queries';
 import { type Theme, useTheme } from '../lib/theme';
+import { IDENTITY_PROVIDER_NAMES } from './layout/navItems';
 import { PAGE_TITLE_SELECTOR } from './layout/pageTitle';
 import { ProviderLogo } from './ui/ProviderLogo';
 import { cx } from './ui/primitives';
@@ -84,6 +85,8 @@ type PaletteItem = CommandDataItem & {
   synonyms?: readonly string[];
   /** Listed below every other kind of match. */
   minor?: boolean;
+  /** Things this entry is about; their words count like the label's. */
+  names?: readonly string[];
   /** Made from the query itself, so it always matches. */
   fromQuery?: boolean;
 } & (
@@ -125,26 +128,29 @@ const MAJOR = 2;
 
 /**
  * Every typed word must appear, in any order: best at the start of a word of
- * the label, then inside it, then in a synonym. 0 drops the entry.
+ * the label or of a name, then inside the label, then in a synonym. 0 drops
+ * the entry.
  */
 function matchScore(item: PaletteItem, query: string): number {
   if (item.fromQuery) return MAJOR + 3;
   const label = item.label.toLowerCase();
+  const names = (item.names ?? []).join(' ').toLowerCase();
   const synonyms = (item.synonyms ?? []).join(' ').toLowerCase();
   let total = 0;
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
   for (const word of words) {
     const starts = (text: string) =>
       text.startsWith(word) || text.includes(` ${word}`);
-    const score = starts(label)
-      ? 1
-      : label.includes(word)
-        ? 0.7
-        : starts(synonyms)
-          ? 0.5
-          : synonyms.includes(word)
-            ? 0.3
-            : 0;
+    const score =
+      starts(label) || starts(names)
+        ? 1
+        : label.includes(word)
+          ? 0.7
+          : starts(synonyms)
+            ? 0.5
+            : synonyms.includes(word)
+              ? 0.3
+              : 0;
     if (score === 0) return 0;
     total += score;
   }
@@ -390,10 +396,8 @@ function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
             value: 'action:federation-setup',
             label: 'Federation automated setup',
             description: 'A prompt that connects your identity provider',
-            synonyms: [
-              'add identity provider idp sso oidc sign in agent',
-              'okta entra azure google cloudflare github kubernetes',
-            ],
+            names: IDENTITY_PROVIDER_NAMES,
+            synonyms: ['add identity provider idp sso oidc sign in agent'],
             icon: glyph(Plus),
             target: { to: '/federation', search: { tab: 'setup' } },
           },

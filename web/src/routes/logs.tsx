@@ -966,8 +966,11 @@ function LogsPage() {
 }
 
 const HELD_LABEL = 'Paused while you read';
-/** The longest visible state; its width is kept so the toolbar never shifts. */
-const LONGEST_LIVE_LABEL = 'Disconnected';
+/**
+ * Its width is kept, so the toolbar holds still between Live and Paused. Rarer
+ * states may widen the button.
+ */
+const HELD_SHORT_LABEL = 'Paused';
 
 function LiveButton({
   feed,
@@ -1009,14 +1012,15 @@ function LiveButton({
         <span className="grid text-left">
           <span
             aria-hidden="true"
-            className="invisible col-start-1 row-start-1 max-sm:hidden"
+            className="invisible col-start-1 row-start-1"
           >
-            {LONGEST_LIVE_LABEL}
+            {HELD_SHORT_LABEL}
           </span>
           <span role="status" className="col-start-1 row-start-1">
             {label === HELD_LABEL ? (
               <>
-                Paused<span className="sr-only"> while you read</span>
+                {HELD_SHORT_LABEL}
+                <span className="sr-only"> while you read</span>
               </>
             ) : (
               label

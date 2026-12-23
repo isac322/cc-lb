@@ -47,6 +47,38 @@ function storeLastTool(tool: ConnectClientId) {
   }
 }
 
+const ACCESS_APP_KEY = 'cclb.connect.accessApp';
+
+/** The Access application last used with an identity provider, if any. */
+function readAccessApp(issuerId: string): string {
+  try {
+    return window.localStorage.getItem(`${ACCESS_APP_KEY}.${issuerId}`) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+function storeAccessApp(issuerId: string, url: string) {
+  try {
+    window.localStorage.setItem(`${ACCESS_APP_KEY}.${issuerId}`, url);
+  } catch {
+    // Storage can be unavailable; the address still holds for this visit.
+  }
+}
+
+/** Checks the address `cloudflared` signs in to; null when it is usable. */
+export function accessAppError(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (trimmed && !/^https:\/\//i.test(trimmed)) {
+    return 'The address must start with https://.';
+  }
+  const error = validateEndpointInput(trimmed, 'The address');
+  if (error) return error;
+  return new URL(trimmed).hostname.endsWith('.cloudflareaccess.com')
+    ? 'This is the address of your Cloudflare team. Enter the one of the application.'
+    : null;
+}
+
 const DEFAULT_PROFILE = 'default';
 const DEFAULT_CONFIG_PATH = '$HOME/.config/cc-lb-auth/config.toml';
 const DEFAULT_ASSERTION_FILE = '/var/run/secrets/oidc/token';
@@ -61,6 +93,7 @@ export type ConnectGate =
   | 'federation-missing'
   | 'people-missing'
   | 'rule-missing'
+  | 'access-app-missing'
   | 'keys-off'
   | 'principal-missing';
 
@@ -80,7 +113,7 @@ export interface ConnectSetup {
   setAudience: (audience: ConnectAudience) => void;
 
   gate: ConnectGate;
-  /** The first problem in `errors`. */
+  /** The first problem in `errors`; `cfAppUrl` has its own gate. */
   error: string | null;
   errors: ConnectFieldErrors;
   /** Everything the generators need; only meaningful when `gate` is ready. */
@@ -116,7 +149,12 @@ export interface ConnectSetup {
   setProfileName: (name: string) => void;
   configPath: string;
   setConfigPath: (path: string) => void;
-  cfAppUrl: string;
+  /**
+   * The Access application `cloudflared` signs in to, or null when the sign-in
+   * needs none. Empty until the reader or a link gives it: it is often not the
+   * proxy itself, and the server does not know it.
+   */
+  cfAppUrl: string | null;
   setCfAppUrl: (url: string) => void;
   oidcClientId: string;
   setOidcClientId: (id: string) => void;
@@ -166,13 +204,20 @@ function federationOriginError(raw: string): string | null {
 export function useConnectSetup({
   auth,
   tool,
+  issuer: linkedIssuerId,
+  accessApp: linkedAccessApp,
   onAuthChange,
   onToolChange,
+  onIssuerChange,
 }: {
   auth: ConnectAuthKind | undefined;
   tool: ConnectClientId | undefined;
+  /** Identity provider and Access application of a link an admin sent. */
+  issuer: string | undefined;
+  accessApp: string | undefined;
   onAuthChange: (auth: ConnectAuthKind) => void;
   onToolChange: (tool: ConnectClientId) => void;
+  onIssuerChange: (issuerId: string) => void;
 }): ConnectSetup {
   const status = useStatus();
   const issuersQuery = useFederationIssuers();
@@ -191,12 +236,18 @@ export function useConnectSetup({
   }, [tool]);
 
   const [audience, setAudience] = useState<ConnectAudience>('self');
-  const [issuerId, setIssuerId] = useState('');
+  const [issuerId, setIssuerId] = useState(linkedIssuerId ?? '');
+  useEffect(() => {
+    if (linkedIssuerId) setIssuerId(linkedIssuerId);
+  }, [linkedIssuerId]);
   const [ruleId, setRuleId] = useState('');
   const [pickedMode, setPickedMode] = useState<UserAuthMode | null>(null);
   const [profileName, setProfileName] = useState(DEFAULT_PROFILE);
   const [configPath, setConfigPath] = useState(DEFAULT_CONFIG_PATH);
-  const [ownCfAppUrl, setCfAppUrl] = useState<string | null>(null);
+  // By identity provider, because each has its own Access application.
+  const [typedAccessApps, setTypedAccessApps] = useState<
+    Readonly<Record<string, string>>
+  >({});
   const [oidcClientId, setOidcClientId] = useState('');
   const [assertionFile, setAssertionFile] = useState(DEFAULT_ASSERTION_FILE);
 
@@ -208,7 +259,6 @@ export function useConnectSetup({
   const [lastValidOrigin, setLastValidOrigin] = useState<string | null>(null);
   const origin = typedOrigin ?? defaultOrigin;
   const shownOrigin = lastValidOrigin ?? defaultOrigin;
-  const cfAppUrl = ownCfAppUrl ?? defaultOrigin;
 
   const keysDisabled = status.data?.proxy_keys_disabled === true;
   const issuers = useMemo(
@@ -263,6 +313,28 @@ export function useConnectSetup({
         ? 'cloudflare_access'
         : inferredMode;
 
+  const accessIssuerId =
+    authKind === 'federation' && authMode === 'cloudflare_access'
+      ? issuer?.id
+      : undefined;
+  const storedAccessApp = useMemo(
+    () => (accessIssuerId ? readAccessApp(accessIssuerId) : ''),
+    [accessIssuerId],
+  );
+  const cfAppUrl = accessIssuerId
+    ? (typedAccessApps[accessIssuerId] ??
+      (linkedIssuerId === undefined || linkedIssuerId === accessIssuerId
+        ? linkedAccessApp
+        : undefined) ??
+      storedAccessApp)
+    : null;
+  const accessAppIssue = cfAppUrl === null ? null : accessAppError(cfAppUrl);
+  useEffect(() => {
+    if (accessIssuerId && cfAppUrl && !accessAppIssue) {
+      storeAccessApp(accessIssuerId, cfAppUrl.trim());
+    }
+  }, [accessIssuerId, cfAppUrl, accessAppIssue]);
+
   const usesHelper = authKind === 'federation' && authMode !== 'proxy_header';
   const errors: ConnectFieldErrors = {
     origin:
@@ -271,13 +343,9 @@ export function useConnectSetup({
         : federationOriginError(origin),
     profile: usesHelper ? validateProfileName(profileName) : null,
     configPath: usesHelper ? validateConfigPath(configPath) : null,
-    cfAppUrl:
-      usesHelper && authMode === 'cloudflare_access'
-        ? validateEndpointInput(cfAppUrl, 'Access application URL')
-        : null,
+    cfAppUrl: accessAppIssue,
   };
-  const error =
-    errors.origin ?? errors.profile ?? errors.configPath ?? errors.cfAppUrl;
+  const error = errors.origin ?? errors.profile ?? errors.configPath;
 
   const principals = principalsQuery.data?.principals;
   const gate = ((): ConnectGate => {
@@ -304,7 +372,8 @@ export function useConnectSetup({
         return 'principal-missing';
       }
     }
-    return error ? 'invalid' : 'ready';
+    if (error) return 'invalid';
+    return accessAppIssue ? 'access-app-missing' : 'ready';
   })();
 
   const serverVersion = status.data?.version;
@@ -323,7 +392,7 @@ export function useConnectSetup({
         issuer,
         rule: authMode === 'proxy_header' ? null : rule,
         candidateRules: issuerRules,
-        cfAppUrl,
+        cfAppUrl: cfAppUrl ?? '',
         oidcClientId,
         assertionFilePath: assertionFile,
       },
@@ -358,9 +427,6 @@ export function useConnectSetup({
       if (configPath.trim() && configPath.trim() !== DEFAULT_CONFIG_PATH) {
         changes.push(`config file ${configPath.trim()}`);
       }
-    }
-    if (authMode === 'cloudflare_access' && cfAppUrl !== defaultOrigin) {
-      changes.push(`Access application ${cfAppUrl}`);
     }
     if (authMode === 'oidc' && oidcClientId.trim()) {
       changes.push(`client ID ${oidcClientId.trim()}`);
@@ -436,6 +502,7 @@ export function useConnectSetup({
       setIssuerId(next);
       setRuleId('');
       setPickedMode(null);
+      onIssuerChange(next);
     },
     issuerRules,
     ruleId: rule?.id ?? '',
@@ -448,7 +515,11 @@ export function useConnectSetup({
     configPath,
     setConfigPath,
     cfAppUrl,
-    setCfAppUrl,
+    setCfAppUrl(next: string) {
+      if (accessIssuerId) {
+        setTypedAccessApps((all) => ({ ...all, [accessIssuerId]: next }));
+      }
+    },
     oidcClientId,
     setOidcClientId,
     assertionFile,
@@ -458,7 +529,6 @@ export function useConnectSetup({
       setRuleId('');
       setProfileName(DEFAULT_PROFILE);
       setConfigPath(DEFAULT_CONFIG_PATH);
-      setCfAppUrl(null);
       setOidcClientId('');
       setAssertionFile(DEFAULT_ASSERTION_FILE);
     },

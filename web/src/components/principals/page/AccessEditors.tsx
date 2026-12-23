@@ -35,6 +35,7 @@ import {
 } from './accessMutations';
 import { ModelPicker, useSeenModels } from './ModelPicker';
 import {
+  CAP_RULE,
   capSentence,
   joinWords,
   modelEntryCovers,
@@ -550,7 +551,7 @@ export function CapsEditor({
       <p className="pt-1 text-body text-text-muted">
         {draft.length === 0
           ? 'No caps. This principal can send as much as its upstreams allow.'
-          : 'Each proxy key is counted on its own. Requests above a cap are refused with 429.'}
+          : `${CAP_RULE} Requests above a cap are refused with 429.`}
       </p>
       <LimitsEditor
         value={draft}

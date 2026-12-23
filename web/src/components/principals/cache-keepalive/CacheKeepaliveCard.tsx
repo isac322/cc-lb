@@ -186,9 +186,6 @@ export function CacheKeepaliveCard({
                   </span>{' '}
                   <span className="text-body text-text-muted">in {range}</span>
                 </p>
-                <p className="mt-0.5 text-body-sm text-text-muted tabular-nums">
-                  {savedDetail(summary, numbers)}
-                </p>
               </div>
               <dl className="grid grid-cols-3 gap-x-6 tabular-nums @2xl:self-start @2xl:pt-1">
                 {(
@@ -222,6 +219,9 @@ export function CacheKeepaliveCard({
                 ))}
               </dl>
             </div>
+            <p className="-mt-2 text-body-sm text-text-muted tabular-nums">
+              {savedDetail(summary, numbers)}
+            </p>
           </div>
         )}
       </DetailSection>

@@ -92,7 +92,7 @@ function oktaSteps({
       `Open the Admin Console of ${account ? `\`${account}\`` : 'our Okta organization (ask me for its address)'}.`,
       `Decide which authorization server issues the tokens. \`${issuerUrl}\` is the custom server "default"; it exists only with API Access Management and is listed under Security > API. If it is missing, use the organization's own server, whose issuer is the plain Okta address without \`/oauth2/default\`. Use the choice consistently and put it into \`issuer_url\`.`,
       reuseClient('native OpenID Connect app integration', hasAudience),
-      `To create it: Applications and Resources > Applications > "Create App Integration" > "OIDC - OpenID Connect" > "Native Application" > name ${CLIENT_NAME}.`,
+      `To create it: Applications and Resources > Applications > "Create App Integration" > "Classic experience" (Okta Integrator Free Plan organizations do not show this choice) > "OIDC - OpenID Connect" > "Native Application" > name ${CLIENT_NAME}.`,
       `Grant types: Authorization Code and Refresh Token. Ask me whether people also sign in on machines without a browser; only then add Device Authorization. Client authentication: None, with PKCE required.`,
       `Sign-in redirect URI: \`${REDIRECT_URI}\`. The port is part of the match in Okta, so the client uses this fixed port.`,
       'Ask me who gets access: everyone, or selected groups. Do not decide it for me.',

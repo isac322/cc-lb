@@ -64,7 +64,7 @@ export function ProblemLine({
             {summary}
           </span>
           <span className="min-w-0 flex-1 truncate text-text-muted max-sm:hidden">
-            {open
+            {open || !settled
               ? null
               : states.map(({ upstream }) => upstream.name).join(', ')}
           </span>

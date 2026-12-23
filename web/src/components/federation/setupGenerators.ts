@@ -5,6 +5,7 @@ import type {
   FederationRule,
 } from '../../lib/api';
 import { browserClientToml, browserSignInClient } from './browserClient';
+import { CLOUDFLARED_CHECK, cloudflaredLogin } from './cloudflared';
 import { type ConsoleSteps, consoleSteps } from './consoleSteps';
 
 export type SetupAudience = 'user' | 'admin';
@@ -1210,10 +1211,8 @@ function signInCheck(
       ...check(
         [
           install,
-          'It also needs `cloudflared`. Check with `cloudflared --version`. If it is missing, ask me before you install it, and follow https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/downloads/ .',
-          ...run(
-            'Run `cloudflared access login <address of the Access application> >/dev/null`, because it can print the token. I sign in myself in the browser.',
-          ),
+          CLOUDFLARED_CHECK,
+          ...run(cloudflaredLogin('<address of the Access application>')),
         ],
         [
           '   assertion_command = ["cloudflared", "access", "token", "-app=<address of the Access application>"]',
@@ -1384,7 +1383,12 @@ export function buildAdminSetupPrompt(input: AdminSetupInput): string {
           ...githubWorkflowRecipe(proxyUrl, audience),
         ]
       : [
-          `   - Where people continue: \`${adminUrl}/connect?auth=federation\` sets up their tools.`,
+          `   - Where people continue: \`${adminUrl}/connect?auth=federation\` sets up their tools.${preset.id === 'cloudflare_access' && !proxyHeader ? ' This link is enough in case A.' : ''}`,
+          ...(preset.id === 'cloudflare_access' && !proxyHeader
+            ? [
+                `   - In case B, tell me the address of the Access application you used, and give me this link for people instead, with both values filled in: \`${adminUrl}/connect?auth=federation&issuer=<issuer id>&accessApp=<that address, URL-encoded>\`. It fills in the address for them.`,
+              ]
+            : []),
         ]),
   ].join('\n');
 }

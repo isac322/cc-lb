@@ -79,7 +79,7 @@ export function SignInSentence({ setup }: { setup: ConnectSetup }) {
 }
 
 /** A text field that reports its problem once the reader leaves it. */
-function TextField({
+export function TextField({
   label,
   hint,
   value,
@@ -155,8 +155,7 @@ function AdvancedFields({ setup }: { setup: ConnectSetup }) {
   const [open, setOpen] = useState(false);
   const contentId = useId();
   const proxyHeader = setup.authMode === 'proxy_header';
-  const advancedError =
-    setup.errors.profile ?? setup.errors.configPath ?? setup.errors.cfAppUrl;
+  const advancedError = setup.errors.profile ?? setup.errors.configPath;
   const shown = open || advancedError !== null;
   const summary = proxyHeader
     ? `Header ${setup.issuer?.proxy_header?.trim() ?? ''}`
@@ -225,15 +224,7 @@ function AdvancedFields({ setup }: { setup: ConnectSetup }) {
                   onChange={setup.setRuleId}
                 />
               </Field>
-              {setup.authMode === 'cloudflare_access' ? (
-                <TextField
-                  label="Access application URL"
-                  type="url"
-                  value={setup.cfAppUrl}
-                  error={setup.errors.cfAppUrl}
-                  onChange={setup.setCfAppUrl}
-                />
-              ) : setup.authMode === 'oidc' ? (
+              {setup.authMode === 'oidc' ? (
                 <TextField
                   label="OIDC client ID"
                   hint="Leave empty to use the identity provider's first audience."
@@ -243,13 +234,13 @@ function AdvancedFields({ setup }: { setup: ConnectSetup }) {
                   }
                   onChange={setup.setOidcClientId}
                 />
-              ) : (
+              ) : setup.authMode === 'workload_file' ? (
                 <TextField
                   label="Token file"
                   value={setup.assertionFile}
                   onChange={setup.setAssertionFile}
                 />
-              )}
+              ) : null}
               <TextField
                 label="Profile name"
                 value={setup.profileName}
