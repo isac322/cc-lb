@@ -226,7 +226,7 @@ async fn run_model_cooldown_task(
             let notices: Vec<_> = queued
                 .drain(..)
                 .filter_map(|key| {
-                    let remaining_ms = availability.model_cooldown_remaining_ms(key);
+                    let remaining_ms = availability.confirmed_model_cooldown_ms(key);
                     (remaining_ms > 0).then_some(ModelCooldownNotice {
                         origin,
                         key: key.0,
