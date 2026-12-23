@@ -174,7 +174,7 @@ pub(crate) fn apply_threshold_bands(
     }
 }
 
-fn fallback_price(base: UsdPerMillion, tier: Option<&str>) -> UsdPerMillion {
+pub(crate) fn fallback_price(base: UsdPerMillion, tier: Option<&str>) -> UsdPerMillion {
     match tier {
         Some("batch") => UsdPerMillion::from_micros_usd(base.as_micros_usd() / 2),
         Some(_) | None => base,

@@ -335,11 +335,20 @@ describe('filterLogRows event_kind', () => {
       gemini,
       kindRow('gemini-text', { event_kind: 'gemini_generate_content' }),
       { ...gemini, request_id: 'renewed', source_kind: 'renewal' },
+      {
+        ...kindRow('audio-embedding', { event_kind: 'embeddings' }),
+        audio_activity: 'understanding' as const,
+      },
+      kindRow('text-embedding', { event_kind: 'embeddings' }),
     ];
     const ids = (event_kind: RequestEventKind) =>
       filterLogRows(audioRows, { event_kind }).map((row) => row.request_id);
 
-    expect(ids('audio')).toEqual(['openai-speech', 'gemini-live']);
+    expect(ids('audio')).toEqual([
+      'openai-speech',
+      'gemini-live',
+      'audio-embedding',
+    ]);
     expect(ids('gemini_generate_content')).toEqual([
       'gemini-live',
       'gemini-text',

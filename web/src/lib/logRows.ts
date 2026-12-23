@@ -138,7 +138,9 @@ function matchesEventKind(
     kind === filter ||
     (filter === 'audio' &&
       row.audio_activity != null &&
-      (kind === 'gemini_generate_content' || kind === 'chat_completions'))
+      (kind === 'gemini_generate_content' ||
+        kind === 'chat_completions' ||
+        kind === 'embeddings'))
   );
 }
 

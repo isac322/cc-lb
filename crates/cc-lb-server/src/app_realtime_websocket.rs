@@ -88,6 +88,15 @@ async fn close_live_downstream(
     .await;
 }
 
+/// Headers that may carry a client's credential.
+const CLIENT_CREDENTIAL_HEADERS: [&str; 5] = [
+    "authorization",
+    "x-api-key",
+    "x-goog-api-key",
+    "api-key",
+    "x-openai-actor-authorization",
+];
+
 /// Moves the `key` query parameter that Google's JavaScript SDK sends into the
 /// header that authentication reads. A key that contradicts a header is left
 /// for authentication to reject.
@@ -745,6 +754,11 @@ pub(super) async fn gemini_live_websocket_handler(
                 );
         }
     };
+    // Authentication was their only use. Routing filters read these headers,
+    // and signing sets the provider's own.
+    for name in CLIENT_CREDENTIAL_HEADERS {
+        headers.remove(name);
+    }
     let observation = state.lifecycle.begin_realtime_websocket(&auth, &path);
     if uri.path()
         != "/gemini/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"

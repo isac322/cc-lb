@@ -431,6 +431,7 @@ impl Partial {
                 .modalities
                 .and_then(|split| split.tool_input.audio),
             output_audio_tokens: self.usage.modalities.and_then(|split| split.output.audio),
+            first_meaningful_output_ms: self.first_meaningful_output_ms,
             thinking_tokens: (self.usage_seen && self.usage.thinking_tokens > 0)
                 .then_some(self.usage.thinking_tokens),
             service_tier: self.usage.service_tier.clone(),
@@ -502,11 +503,11 @@ impl Partial {
     }
 
     fn audio_activity(&self) -> Option<AudioActivity> {
-        // Gemini's native endpoint names its provider. Its OpenAI-compatible
-        // one shares a path with other providers, so the route decides.
+        // Gemini's generation endpoint names its provider. Chat and embedding
+        // kinds are shared with other providers, so the route decides.
         let gemini = match self.event_kind? {
             RequestEventKind::GeminiGenerateContent => true,
-            RequestEventKind::ChatCompletions => self
+            RequestEventKind::ChatCompletions | RequestEventKind::Embeddings => self
                 .route
                 .as_ref()
                 .and_then(|route| route.upstream_kind.as_deref())
@@ -1727,6 +1728,9 @@ fn merge(partial: &mut Partial, event: LifecycleEvent) {
             source: _source,
             ..
         } => {
+            partial.first_meaningful_output_ms = partial
+                .first_meaningful_output_ms
+                .or(usage.first_meaningful_output_ms);
             let prior_tool_use_prompt_tokens = partial.usage.tool_use_prompt_tokens;
             let incoming_tool_use_prompt_tokens = usage.tool_use_prompt_tokens;
             let prior_server_side_tool_usage = partial
@@ -1778,7 +1782,9 @@ fn merge(partial: &mut Partial, event: LifecycleEvent) {
                 partial.stream_last_content_delta_ms = success.stream_last_content_delta_ms;
                 partial.stream_message_stop_ms = success.stream_message_stop_ms;
                 partial.stream_first_output_ms = success.first_body_chunk_ms;
-                partial.first_meaningful_output_ms = success.first_meaningful_output_ms;
+                partial.first_meaningful_output_ms = success
+                    .first_meaningful_output_ms
+                    .or(partial.first_meaningful_output_ms);
                 partial.stream_last_chunk_ms = success.stream_last_chunk_ms;
                 partial.stream_total_ms = success.stream_total_ms;
                 partial.stream_content_delta_count = success.content_delta_count;
@@ -1799,9 +1805,9 @@ fn merge(partial: &mut Partial, event: LifecycleEvent) {
                     partial.stream_body_chunk_count.or(error.body_chunk_count);
                 partial.stream_first_output_ms =
                     partial.stream_first_output_ms.or(error.first_body_chunk_ms);
-                partial.first_meaningful_output_ms = partial
+                partial.first_meaningful_output_ms = error
                     .first_meaningful_output_ms
-                    .or(error.first_meaningful_output_ms);
+                    .or(partial.first_meaningful_output_ms);
                 partial.stream_last_chunk_ms =
                     partial.stream_last_chunk_ms.or(error.stream_last_chunk_ms);
                 partial.stream_total_ms = partial.stream_total_ms.or(error.stream_total_ms);
@@ -3814,6 +3820,40 @@ mod tests {
     }
 
     #[test]
+    fn live_first_response_reaches_the_active_row_and_the_terminal_value_wins() {
+        let event_id = eid("live-first-response");
+        let mut partial = Partial::orphan(event_id.clone());
+        let observe = |first_meaningful_output_ms| LifecycleEvent::UsageObserved {
+            event_id: event_id.clone(),
+            usage: UsageSnapshot {
+                first_meaningful_output_ms,
+                ..Default::default()
+            },
+            source: UsageSource::MessageDelta,
+        };
+        let complete = |first_meaningful_output_ms| LifecycleEvent::StreamCompleted {
+            event_id: event_id.clone(),
+            result: Ok(StreamSuccess {
+                first_meaningful_output_ms,
+                ..Default::default()
+            }),
+        };
+        merge(&mut partial, observe(None));
+        assert_eq!(partial.snapshot_partial(0).first_meaningful_output_ms, None);
+        merge(&mut partial, observe(Some(640)));
+        // Later reports that omit the time do not erase it.
+        merge(&mut partial, observe(None));
+        merge(&mut partial, complete(None));
+        assert_eq!(
+            partial.snapshot_partial(0).first_meaningful_output_ms,
+            Some(640)
+        );
+        merge(&mut partial, complete(Some(641)));
+        let finished = finalize_base(&partial, &TerminationReason::Success, 101, 1, false);
+        assert_eq!(finished.first_meaningful_output_ms, Some(641));
+    }
+
+    #[test]
     fn gemini_audio_input_is_a_classified_subset_in_active_and_final_rows() {
         // Measured: gemini-3.8-flash with a spoken prompt, 107 of 110 tokens.
         let partial = Partial {
@@ -3853,6 +3893,28 @@ mod tests {
         assert_eq!(finished.cache_read_audio_tokens, Some(0));
         assert_eq!(finished.output_audio_tokens, None);
         assert_eq!(finished.audio_activity, active.audio_activity);
+
+        // Embedding paths are shared, so the served upstream decides.
+        for (upstream_kind, expected) in [
+            ("vertex_credential", Some(AudioActivity::Understanding)),
+            ("openai_api_key", None),
+        ] {
+            let embedding = Partial {
+                event_kind: Some(RequestEventKind::Embeddings),
+                usage_seen: true,
+                usage: partial.usage.clone(),
+                route: Some(
+                    serde_json::from_value(serde_json::json!({
+                        "upstream_id": Uuid::nil(),
+                        "upstream_name": "embedding",
+                        "upstream_kind": upstream_kind,
+                    }))
+                    .expect("route info"),
+                ),
+                ..Default::default()
+            };
+            assert_eq!(embedding.snapshot_partial(0).audio_activity, expected);
+        }
 
         // The same evidence from another provider's endpoint stays unclassified.
         let responses = Partial {

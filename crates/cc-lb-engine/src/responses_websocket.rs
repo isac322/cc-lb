@@ -7522,6 +7522,7 @@ fn usage_snapshot(usage: UsageCounts) -> UsageSnapshot {
         },
         cache_write_input_tokens_30m: usage.cache_write_input_tokens_30m,
         cache_write_input_tokens_12h: usage.cache_write_input_tokens_12h,
+        first_meaningful_output_ms: None,
         cache_read_evidence: match usage.cache_read_evidence {
             crate::usage_parser::CacheTokenEvidence::Unreported => None,
             crate::usage_parser::CacheTokenEvidence::Zero => {

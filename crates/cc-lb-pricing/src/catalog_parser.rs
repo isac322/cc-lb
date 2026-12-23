@@ -116,7 +116,8 @@ pub(crate) fn compile_pricing_epochs(
     epochs
 }
 
-type GeminiRows = HashMap<String, Map<String, Value>>;
+type RawRow = Map<String, Value>;
+type GeminiRows = HashMap<String, RawRow>;
 
 fn is_gemini_row(model: &str, row: &Map<String, Value>) -> bool {
     native_provider(row) == Some(NativePricingProvider::Gemini)
@@ -156,7 +157,14 @@ fn install_gemini_rows(
 ) -> HashMap<String, GeminiModelRates> {
     let mut rates = HashMap::with_capacity(rows.len());
     for (model, own) in rows {
-        let completed = complete_from_other_provider(model, own, rows);
+        let (applicable, other) = sibling_rows(model, own, rows);
+        let mut completed = fill_missing_rates(own, &applicable);
+        if let Some(other) = other {
+            let equal = equal_text_rates(completed.as_ref().unwrap_or(own), other);
+            if !equal.is_empty() {
+                completed.get_or_insert_with(|| own.clone()).extend(equal);
+            }
+        }
         if completed.is_some() || repriced.contains(model) {
             match parse_row(model, completed.as_ref().unwrap_or(own)) {
                 Ok(Some(parsed)) => parsed.install(catalog, model.clone()),
@@ -175,39 +183,70 @@ fn install_gemini_rows(
     rates
 }
 
-/// Adds rates that `own` does not state from the same model's other rows. The
-/// Developer API and Vertex charge the same wherever both state a rate, but
-/// the catalog leaves different fields out. A stated rate is never replaced.
-/// The regional multiplier only ever applies to Vertex requests.
-fn complete_from_other_provider(
+fn is_developer_row(row: &Map<String, Value>) -> bool {
+    row.get("litellm_provider").and_then(Value::as_str) == Some("gemini")
+}
+
+/// The same model's other rows: those whose rates apply to `own`'s platform,
+/// best first, and the one of the other platform. The unqualified row is the
+/// catalog's default for the model, so it applies to both.
+fn sibling_rows<'a>(
     model: &str,
-    own: &Map<String, Value>,
-    rows: &GeminiRows,
-) -> Option<Map<String, Value>> {
+    own: &RawRow,
+    rows: &'a GeminiRows,
+) -> (Vec<&'a RawRow>, Option<&'a RawRow>) {
     let name = model
         .strip_prefix("vertex_ai/")
         .or_else(|| model.strip_prefix("gemini/"))
         .unwrap_or(model);
     if name.contains('/') {
-        return None;
+        return (Vec::new(), None);
     }
-    let developer = |row: &Map<String, Value>| {
-        row.get("litellm_provider").and_then(Value::as_str) == Some("gemini")
-    };
-    let mut others = [
-        name.to_owned(),
+    let mut applicable = Vec::new();
+    let mut other = None;
+    for key in [
         format!("vertex_ai/{name}"),
         format!("gemini/{name}"),
+        name.to_owned(),
+    ] {
+        let Some(row) = rows.get(&key).filter(|_| key != model) else {
+            continue;
+        };
+        if is_developer_row(row) == is_developer_row(own) {
+            applicable.insert(0, row);
+        } else if key == name {
+            applicable.push(row);
+        } else {
+            other = Some(row);
+        }
+    }
+    (applicable, other)
+}
+
+/// Text rates of `other` for a side that `own` prices for audio only, at the
+/// same rate. That confirms the row's sole rate instead of adding a new one.
+fn equal_text_rates(own: &Map<String, Value>, other: &Map<String, Value>) -> Vec<(String, Value)> {
+    [
+        ("input_cost_per_token", "input_cost_per_audio_token"),
+        ("output_cost_per_token", "output_cost_per_audio_token"),
     ]
     .into_iter()
-    .filter(|key| key != model)
-    .filter_map(|key| rows.get(&key))
-    .collect::<Vec<_>>();
-    // Another row of the same provider comes first.
-    others.sort_by_key(|other| developer(other) != developer(own));
+    .filter(|(text, _)| !own.contains_key(*text))
+    .filter_map(|(text, audio)| {
+        let rate = other.get(text)?;
+        (own.get(audio) == Some(rate)).then(|| (text.to_owned(), rate.clone()))
+    })
+    .collect()
+}
 
+/// Copies rates that `own` does not state from `others`, in order. A stated
+/// rate is never replaced.
+fn fill_missing_rates(
+    own: &Map<String, Value>,
+    others: &[&Map<String, Value>],
+) -> Option<Map<String, Value>> {
     let mut completed: Option<Map<String, Value>> = None;
-    for other in others {
+    for &other in others {
         let known = completed.as_ref().unwrap_or(own);
         let has_search = SEARCH_FIELDS[..2]
             .iter()
@@ -222,7 +261,7 @@ fn complete_from_other_provider(
                     return !has_search;
                 }
                 if field.as_str() == REGIONAL_UPLIFT_FIELD {
-                    return true;
+                    return is_developer_row(other) == is_developer_row(own);
                 }
                 value.is_number()
                     && RATE_FIELDS.iter().any(|base| {

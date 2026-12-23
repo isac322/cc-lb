@@ -304,8 +304,7 @@ function RequestDetail({
                 </span>
               }
             />
-            {merged._phase === 'final' &&
-            merged.first_meaningful_output_ms != null ? (
+            {merged.first_meaningful_output_ms != null ? (
               <KvRow
                 label="First response"
                 value={

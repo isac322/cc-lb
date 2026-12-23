@@ -357,7 +357,7 @@ fn compute_usage_snapshot_cost_in_catalog(
         usage.cache_write_input_tokens_12h,
         usage.cache_write_evidence,
         usage.service_tier.as_deref(),
-        usage_present,
+        true,
         pricing_context,
         cost::GeminiCostOptions {
             model_rates: Some(&installed.gemini_rates),
@@ -1902,6 +1902,7 @@ impl PriceCatalog {
         service_tier: Option<&str>,
         pricing_context: PricingContext,
     ) -> Option<u64> {
+        let installed = self.active();
         let counts = &estimate.input;
         let text = counts.text.unwrap_or_default();
         let max_input = [counts.audio, counts.image, counts.video, counts.document]
@@ -1910,7 +1911,6 @@ impl PriceCatalog {
             .chain([text, estimate.unattributed_input_tokens])
             .fold(0_u64, u64::saturating_add);
 
-        let installed = self.active();
         let Some(entry) = installed
             .catalog
             .resolve_model_entry_for_context(model, pricing_context)
@@ -1958,7 +1958,6 @@ impl PriceCatalog {
                 tier: tier.as_deref(),
                 gross_input_tokens,
                 generic_band_floor: cost::band_floor(bands, gross_input_tokens),
-                estimate: true,
             },
             input_price,
             output_price,

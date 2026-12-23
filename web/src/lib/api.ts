@@ -685,6 +685,7 @@ export const RequestEventPartialSchema = z.looseObject({
   cache_read_audio_tokens: z.number().nullable().optional(),
   tool_use_prompt_audio_tokens: z.number().nullable().optional(),
   output_audio_tokens: z.number().nullable().optional(),
+  first_meaningful_output_ms: z.number().nullable().optional(),
   thinking_tokens: z.number().nullable().optional(),
   thinking_budget_tokens: z.number().nullable().optional(),
   thinking_level: z.string().nullable().optional(),

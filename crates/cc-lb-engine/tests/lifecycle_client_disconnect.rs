@@ -1790,8 +1790,20 @@ async fn gemini_audio_cancelled_after_the_first_chunk_keeps_its_reservation() {
         .split_inclusive("\n\n")
         .next()
         .expect("captured first audio chunk");
+    cancelled_gemini_audio_keeps_its_reservation(first.to_owned()).await;
+    // A zero for one part of the request does not measure the rest.
+    let zero_cache = first.replacen(
+        "\"trafficType\"",
+        "\"cachedContentTokenCount\":0,\"trafficType\"",
+        1,
+    );
+    assert_ne!(zero_cache, first);
+    cancelled_gemini_audio_keeps_its_reservation(zero_cache).await;
+}
+
+async fn cancelled_gemini_audio_keeps_its_reservation(first: String) {
     let upstream = async_stream::stream! {
-        yield Ok::<Bytes, Infallible>(Bytes::from_static(first.as_bytes()));
+        yield Ok::<Bytes, Infallible>(Bytes::from(first));
         std::future::pending::<()>().await;
     };
     let test_bus = TestLifecycleBus::new();
@@ -1855,7 +1867,7 @@ async fn gemini_audio_cancelled_after_the_first_chunk_keeps_its_reservation() {
                     ..
                 } => reservation = Some(reservation_id),
                 LifecycleEvent::UsageObserved { usage, .. } => {
-                    panic!("trafficType alone is not measured usage: {usage:?}")
+                    panic!("the first chunk does not measure usage: {usage:?}")
                 }
                 LifecycleEvent::RequestTerminated { client_status, .. } => {
                     assert_eq!(client_status, 499);

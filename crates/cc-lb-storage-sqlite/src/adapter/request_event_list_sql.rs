@@ -169,7 +169,7 @@ macro_rules! audio_activity_sql {
         "(audio_activity IS NOT NULL \
           AND CASE WHEN source_kind = 'renewal' THEN 'renewal' \
                    ELSE COALESCE(event_kind, 'unclassified') END IN \
-              ('gemini_generate_content', 'chat_completions'))"
+              ('gemini_generate_content', 'chat_completions', 'embeddings'))"
     };
 }
 pub(super) use audio_activity_sql;

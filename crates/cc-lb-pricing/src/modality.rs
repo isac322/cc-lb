@@ -10,7 +10,9 @@ use cc_lb_lifecycle::ModalityCounts;
 use serde_json::{Map, Value};
 
 use crate::catalog_parser::{insert_above_token_costs, parse_optional_cost, parse_tier_costs};
-use crate::tier_resolver::{lookup_by_tier, lookup_by_tier_component, resolve_optional_price};
+use crate::tier_resolver::{
+    fallback_price, lookup_by_tier, lookup_by_tier_component, resolve_optional_price,
+};
 use crate::{Pricing, ThresholdBand, UsdPerMillion};
 
 /// Catalog field that fills the generic rate of one side of a row.
@@ -51,12 +53,11 @@ impl RateCard {
         })
     }
 
-    /// Resolves the rate, or `None` when the tier or band reprices text and
-    /// the catalog does not say what this modality then costs.
-    fn resolve(&self, text: &GenericRate, scope: &RateScope<'_>) -> Option<UsdPerMillion> {
-        let mut price = resolve_optional_price(Some(self.base), Some(&self.by_tier), scope.tier)?;
-        let mut stated =
-            scope.tier.is_none() || lookup_by_tier(&self.by_tier, scope.tier).is_some();
+    /// Resolves the rate. Where the catalog reprices text for the tier or band
+    /// but not this modality, a rate equal to text's follows it and any other
+    /// keeps its own standard value.
+    fn resolve(&self, text: &GenericRate, scope: &RateScope<'_>) -> UsdPerMillion {
+        let mut price = lookup_by_tier(&self.by_tier, scope.tier).copied();
         let mut band_floor = 0;
         for (threshold, band) in self.bands.range(..scope.gross_input_tokens) {
             let banded = lookup_by_tier_component(&band.by_tier, scope.tier, |rate| {
@@ -66,33 +67,18 @@ impl RateCard {
                 resolve_optional_price(band.default.input_per_million_usd, None, scope.tier)
             });
             if let Some(banded) = banded {
-                price = banded;
-                stated = true;
+                price = Some(banded);
                 band_floor = *threshold;
             }
         }
-        if stated && band_floor >= scope.generic_band_floor {
-            return Some(price);
+        let stated = scope.tier.is_none() || price.is_some();
+        if (!stated || band_floor < scope.generic_band_floor)
+            && text.base == Some(self.base)
+            && let Some(effective) = text.effective
+        {
+            return effective;
         }
-        let (Some(base), Some(effective)) = (text.base, text.effective) else {
-            return Some(price);
-        };
-        if self.base == base {
-            return Some(effective);
-        }
-        let unscaled = resolve_optional_price(Some(base), None, scope.tier);
-        if Some(effective) == unscaled {
-            return Some(price);
-        }
-        // A reservation must not reject the request over the missing tier;
-        // assume it moves both rates by the same factor.
-        (scope.estimate && base.as_micros_usd() > 0).then(|| {
-            crate::subscription_rules::scale_price(
-                self.base,
-                effective.as_micros_usd(),
-                base.as_micros_usd(),
-            )
-        })
+        price.unwrap_or_else(|| fallback_price(self.base, scope.tier))
     }
 }
 
@@ -107,8 +93,6 @@ pub(crate) struct RateScope<'a> {
     pub(crate) gross_input_tokens: u64,
     /// Highest generic threshold the request exceeds, 0 when none.
     pub(crate) generic_band_floor: u64,
-    /// True for a reservation, which may approximate a rate; settlement may not.
-    pub(crate) estimate: bool,
 }
 
 pub(crate) struct ModalityRates {
@@ -191,7 +175,7 @@ impl ModalityRates {
             effective: (!self.text_output_missing).then_some(output),
         };
         let own = |card: &Option<RateCard>, generic: &GenericRate| match card {
-            Some(card) => card.resolve(generic, scope),
+            Some(card) => Some(card.resolve(generic, scope)),
             None => generic.effective,
         };
         let input_prices = SidePrices {
@@ -203,26 +187,16 @@ impl ModalityRates {
             video: own(&self.input_video, &input),
         };
 
-        // A cached modality without its own rate shares another modality's
-        // cached rate only when their ordinary rates are the same.
-        let shared = |ordinary: Option<UsdPerMillion>| {
-            cached
-                .effective
-                .filter(|_| ordinary.is_some() && ordinary == input_prices.text)
-        };
-        let cached_image = match &self.cached_image {
-            Some(card) => card.resolve(&cached, scope),
-            None => shared(input_prices.image),
-        };
+        let cached_image = own(&self.cached_image, &cached);
         let cached_prices = SidePrices {
-            text: cached.effective.filter(|_| input_prices.text.is_some()),
-            audio: match &self.cached_audio {
-                Some(card) => card.resolve(&cached, scope),
-                None => shared(input_prices.audio),
-            },
+            text: cached.effective,
+            audio: own(&self.cached_audio, &cached),
             image: cached_image,
-            video: shared(input_prices.video)
-                .or_else(|| cached_image.filter(|_| input_prices.video == input_prices.image)),
+            video: if input_prices.video == input_prices.image {
+                cached_image
+            } else {
+                cached.effective
+            },
         };
 
         ModalityPrices {

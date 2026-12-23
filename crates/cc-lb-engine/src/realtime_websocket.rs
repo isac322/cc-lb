@@ -415,6 +415,10 @@ struct LiveActivity {
     generation_ended: bool,
     /// The session behaves like a transcription model.
     transcribes: bool,
+    /// The last output was cut off and none followed.
+    cut_off: bool,
+    /// The provider's last status said that it still works.
+    in_progress: bool,
 }
 
 impl LiveActivity {
@@ -431,6 +435,8 @@ impl LiveActivity {
     fn observe(&mut self, event: &GeminiServerFrame) -> Option<bool> {
         let default = GeminiServerContent::default();
         let content = event.server_content.as_ref().unwrap_or(&default);
+        self.cut_off =
+            content.interrupted == Some(true) || (self.cut_off && content.model_turn.is_none());
         let mut complete = None;
         if content.model_turn.is_some() || event.tool_call.is_some() {
             self.answering = true;
@@ -463,6 +469,9 @@ impl LiveActivity {
             Some("IDLE") => Some(true),
             _ => (content.turn_complete == Some(true)).then_some(true),
         };
+        if let Some(idle) = idle {
+            self.in_progress = !idle;
+        }
         match idle {
             Some(true) => {
                 // A turn may end without output, which still answers its input.
@@ -740,7 +749,8 @@ impl RealtimeStreamMetrics {
                         }),
                     setup("connectionId").or_else(|| setup("connection_id")),
                 );
-                usage.observe_gemini(&event);
+                usage.first_meaningful_output_ms = self.first_meaningful_output_ms();
+                usage.observe_gemini(&event, self.live.input_pending);
             }
         }
     }
@@ -1422,8 +1432,11 @@ impl RealtimeWebSocketSession {
         // Completion is scoped to the terminal transport path, rather than
         // allowing sticky usage state to turn a later failure into success.
         let turn_complete = metrics.turn_complete().unwrap_or(false);
-        let idle =
-            turn_complete || (self.continuous_output && metrics.first_model_output_ms.is_some());
+        let idle = turn_complete
+            || (self.continuous_output
+                && metrics.first_model_output_ms.is_some()
+                && !metrics.live.cut_off
+                && !metrics.live.in_progress);
         // Google reports failures through the close code, so an earlier
         // completed turn does not excuse them. A server going away (1001)
         // cuts a continuous stream but costs an idle session nothing.
@@ -1708,6 +1721,23 @@ impl RealtimeWebSocketSession {
                 reservation.handoff_after_response();
             }
             let recorded = self.recorded_status(status);
+            let rejected = status.is_client_error() || status.is_server_error();
+            if self.is_gemini() && !rejected {
+                // Any other answer, such as a redirect, also refused the upgrade.
+                observer.set_failure(InternalFailure {
+                    status: recorded,
+                    error_code: crate::terminal_observer::error_codes::UPSTREAM_DISPATCH_FAILED,
+                    error: InternalError {
+                        stage: InternalErrorStage::Relay,
+                        kind: InternalErrorKind::Unavailable,
+                        message: Some(format!(
+                            "provider answered the WebSocket handshake with HTTP {status}"
+                        )),
+                    },
+                });
+                observer.finish();
+                return;
+            }
             if recorded != status {
                 observer.record_internal_error(InternalError {
                     stage: InternalErrorStage::Relay,
@@ -1769,28 +1799,36 @@ impl RealtimeWebSocketSession {
 /// Publishes active totals off the relay path. The channel holds only the
 /// latest cumulative value, so a slow reader skips values but loses no tokens.
 struct UsagePublisher {
-    latest: tokio::sync::watch::Sender<Option<Arc<UsageCounts>>>,
+    latest: tokio::sync::watch::Sender<Option<Arc<ActiveUsage>>>,
     worker: tokio::task::JoinHandle<()>,
     observer: LifecycleContext,
 }
 
+struct ActiveUsage {
+    counts: UsageCounts,
+    first_meaningful_output_ms: Option<u64>,
+}
+
 impl UsagePublisher {
     fn spawn(observer: LifecycleContext) -> Self {
-        let (latest, mut updates) = tokio::sync::watch::channel(None::<Arc<UsageCounts>>);
+        let (latest, mut updates) = tokio::sync::watch::channel(None::<Arc<ActiveUsage>>);
         let context = observer.clone();
         let worker = tokio::spawn(async move {
             let mut published = None;
             while updates.changed().await.is_ok() {
-                let Some(counts) = updates.borrow_and_update().clone() else {
+                let Some(active) = updates.borrow_and_update().clone() else {
                     continue;
                 };
-                let snapshot = usage_snapshot(&counts);
+                let snapshot = UsageSnapshot {
+                    first_meaningful_output_ms: active.first_meaningful_output_ms,
+                    ..usage_snapshot(&active.counts)
+                };
                 if published.as_ref() == Some(&snapshot) {
                     continue;
                 }
                 // Active counters are cumulative replacements. Only finish can
                 // declare completeness after the terminal relay path is known.
-                context.set_usage_counts(&counts, false);
+                context.set_usage_counts(&active.counts, false);
                 context.emit_lifecycle(LifecycleEvent::UsageObserved {
                     event_id: context.event_id().to_owned(),
                     usage: snapshot.clone(),
@@ -1825,6 +1863,8 @@ impl UsagePublisher {
 #[derive(Default)]
 pub struct RealtimeUsage {
     counts: Option<UsageCounts>,
+    /// Travels with the totals so that active sessions show it too.
+    first_meaningful_output_ms: Option<u64>,
     /// Model and price list used to group Gemini Live turns by price band.
     tariff: Option<(String, cc_lb_pricing::PricingContext)>,
     /// Price band of each entry of `counts.pricing_slices`.
@@ -1835,6 +1875,9 @@ pub struct RealtimeUsage {
     publisher: Option<UsagePublisher>,
 }
 
+/// Distinct search queries remembered for one turn.
+const MAX_TURN_SEARCH_QUERIES: usize = 256;
+
 /// Google Search evidence of the current Gemini Live turn.
 #[derive(Default)]
 struct LiveSearch {
@@ -1844,14 +1887,31 @@ struct LiveSearch {
     counted: BTreeMap<String, u64>,
     /// The slice that holds `counted`.
     slice: Option<usize>,
+    /// The turn searched too often to tell new queries from repeated ones.
+    overflowed: bool,
     turn_ended: bool,
 }
 
 impl LiveSearch {
+    fn observe(&mut self, metadata: &Value) {
+        if self.overflowed {
+            return;
+        }
+        gemini_grounding_usage(std::iter::once(metadata), &mut self.turn);
+        if self.turn.gemini_search_query_digests.len() > MAX_TURN_SEARCH_QUERIES {
+            self.overflowed = true;
+            self.turn.gemini_search_query_digests.clear();
+        }
+    }
+
     fn turn_tools(&self) -> BTreeMap<String, u64> {
         let mut tools = self.turn.server_side_tool_usage.clone().unwrap_or_default();
         if !tools.is_empty() {
             tools.insert("google_search_grounded_turns".to_owned(), 1);
+        }
+        if self.overflowed {
+            // The count so far is a lower bound, so a price per query is unknown.
+            tools.insert("google_search_grounded_request".to_owned(), 1);
         }
         tools
     }
@@ -1894,25 +1954,30 @@ impl RealtimeUsage {
 
     fn publish(&self) {
         if let (Some(publisher), Some(counts)) = (&self.publisher, &self.counts) {
-            publisher
-                .latest
-                .send_replace(Some(Arc::new(counts.clone())));
+            publisher.latest.send_replace(Some(Arc::new(ActiveUsage {
+                counts: counts.clone(),
+                first_meaningful_output_ms: self.first_meaningful_output_ms,
+            })));
         }
     }
 
     /// Every Live report is an increment: one second of a continuous stream, or
     /// everything billed for one turn. A turn's prompt includes the history.
-    fn observe_gemini(&mut self, event: &GeminiServerFrame) {
+    ///
+    /// Google generates after `turnComplete` only in response to new input, so
+    /// metadata that follows such input belongs to the next turn.
+    fn observe_gemini(&mut self, event: &GeminiServerFrame, input_pending: bool) {
         let content = event.server_content.as_ref();
         if self.search.turn_ended
-            && (event.tool_call.is_some()
+            && (input_pending
+                || event.tool_call.is_some()
                 || content.is_some_and(|content| content.model_turn.is_some()))
         {
             self.search = LiveSearch::default();
         }
         let grounding = content.and_then(|content| content.grounding_metadata.as_ref());
         if let Some(metadata) = grounding {
-            gemini_grounding_usage(std::iter::once(metadata), &mut self.search.turn);
+            self.search.observe(metadata);
         }
         let report = event
             .usage_metadata
@@ -2102,12 +2167,16 @@ impl RealtimeUsage {
     }
 
     fn snapshot(&self) -> UsageSnapshot {
-        self.counts.as_ref().map(usage_snapshot).unwrap_or_default()
+        UsageSnapshot {
+            first_meaningful_output_ms: self.first_meaningful_output_ms,
+            ..self.counts.as_ref().map(usage_snapshot).unwrap_or_default()
+        }
     }
 }
 
 fn usage_snapshot(counts: &UsageCounts) -> UsageSnapshot {
     UsageSnapshot {
+        first_meaningful_output_ms: None,
         modalities: counts.modalities,
         input_tokens: counts.input_tokens,
         output_tokens: counts.output_tokens,
@@ -2695,6 +2764,25 @@ mod tests {
                 assert!(!finish_live(frames, continuous, termination, None).0);
             }
         }
+        // Translation has no turns, but an explicit unfinished state counts.
+        const CUT: &str = r#"{"serverContent":{"interrupted":true}}"#;
+        const BUSY: &str = r#"{"serverContent":{"interactionStatus":"IN_PROGRESS"}}"#;
+        const IDLE: &str = r#"{"serverContent":{"interactionStatus":"IDLE"}}"#;
+        const OUTPUT: &str = r#"{"serverContent":{"modelTurn":{"parts":[{"text":"hi"}]}}}"#;
+        for (tail, expected) in [
+            (vec![CUT], false),
+            (vec![CUT, OUTPUT], true),
+            (vec![BUSY], false),
+            (vec![BUSY, OUTPUT], false),
+            (vec![BUSY, OUTPUT, IDLE], true),
+        ] {
+            let frames = format!("{}\n{}", translate.trim_end(), tail.join("\n"));
+            assert_eq!(
+                finish_live(&frames, true, DownstreamClosed, Some(1000)).0,
+                expected,
+                "{tail:?}"
+            );
+        }
         // A translation session that produced nothing did no work.
         assert!(!finish_live(SETUP.2, true, DownstreamClosed, Some(1000)).0);
         // Conversational output without the end of its turn stays unfinished.
@@ -2728,6 +2816,127 @@ mod tests {
             }
         }
         panic!("no terminal event");
+    }
+
+    #[test]
+    fn any_refused_live_handshake_is_an_upstream_failure() {
+        for status in [StatusCode::OK, StatusCode::FOUND] {
+            let (observer, mut events) = timing_observer();
+            live_session(observer).finish_handshake(status);
+            let (client_status, reason, errors) = std::iter::from_fn(|| events.try_recv().ok())
+                .find_map(|event| match event {
+                    cc_lb_lifecycle::LifecycleEvent::RequestTerminated {
+                        client_status,
+                        reason,
+                        internal_errors,
+                        ..
+                    } => Some((client_status, reason, internal_errors)),
+                    _ => None,
+                })
+                .expect("terminal event");
+            assert_eq!(client_status, 101, "{status}");
+            assert_eq!(
+                reason,
+                TerminationReason::ErrorCode("upstream_dispatch_failed".to_owned())
+            );
+            let message = errors[0].message.as_deref().expect("provider status kept");
+            assert!(message.contains(status.as_str()), "{message}");
+        }
+    }
+
+    #[test]
+    fn live_search_before_the_first_output_belongs_to_the_new_turn() {
+        const USED: &str = r#"{"serverContent":{"modelTurn":{"parts":[{"text":"hi"}]},"turnComplete":true},"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":2}}"#;
+        const QUERIES: &str =
+            r#"{"serverContent":{"groundingMetadata":{"webSearchQueries":["a","b"]}}}"#;
+        let frames = |middle: &str| [QUERIES, USED, middle, QUERIES, QUERIES, USED].join("\n");
+        let searched = |usage: RealtimeUsage| {
+            let tools = usage.snapshot().server_side_tool_usage.unwrap();
+            (tools["web_search"], tools["google_search_grounded_turns"])
+        };
+        assert_eq!(searched(replay(&frames(SPEECH)).0), (4, 2));
+
+        // The client's own turn marks the boundary as well.
+        let (mut usage, mut metrics) = replay(&[QUERIES, USED].join("\n"));
+        let now = Instant::now();
+        metrics.observe_client_frame_at(
+            G,
+            br#"{"clientContent":{"turns":[],"turnComplete":true}}"#,
+            now,
+        );
+        for frame in [QUERIES, USED] {
+            metrics.observe_provider_frame_at(G, frame.as_bytes(), now, &mut usage);
+        }
+        assert_eq!(searched(usage), (4, 2));
+
+        // Without new input, repeated metadata still describes the ended turn.
+        assert_eq!(searched(replay(&frames(SPEECH_END)).0), (2, 1));
+    }
+
+    #[test]
+    fn live_search_evidence_is_bounded_and_marks_overflow() {
+        let mut usage = RealtimeUsage::default();
+        for query in 0..10_000 {
+            let frame = format!(
+                r#"{{"serverContent":{{"groundingMetadata":{{"webSearchQueries":["q{query}"]}}}}}}"#
+            );
+            usage.observe(G, &Bytes::from(frame.into_bytes()));
+            assert!(
+                usage.search.turn.gemini_search_query_digests.len()
+                    <= super::MAX_TURN_SEARCH_QUERIES
+            );
+        }
+        usage.observe(
+            G,
+            &Bytes::from_static(
+                br#"{"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":2}}"#,
+            ),
+        );
+        let snapshot = usage.snapshot();
+        let tools = snapshot.server_side_tool_usage.unwrap();
+        assert!(tools["web_search"] > super::MAX_TURN_SEARCH_QUERIES as u64);
+        assert_eq!(tools["google_search_grounded_request"], 1);
+        assert_eq!(tools["google_search_grounded_turns"], 1);
+        assert_eq!(
+            snapshot.pricing_slices[0].server_side_tool_usage,
+            Some(tools)
+        );
+    }
+
+    #[tokio::test]
+    async fn active_live_usage_carries_the_first_output_time() {
+        // The session keeps its observer, so nothing ends the request here.
+        let (observer, mut events) = timing_observer();
+        let mut usage = RealtimeUsage {
+            publisher: Some(super::UsagePublisher::spawn(observer.clone())),
+            ..Default::default()
+        };
+        let mut metrics = RealtimeStreamMetrics::new();
+        let at = |ms| metrics.started + Duration::from_millis(ms);
+        let times = [at(50), at(200), at(300)];
+        metrics.observe_client_frame_at(G, AUDIO.as_bytes(), times[0]);
+        for (now, frame) in [
+            (
+                times[1],
+                r#"{"serverContent":{"modelTurn":{"parts":[{"text":"hi"}]}}}"#,
+            ),
+            (
+                times[2],
+                r#"{"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":2}}"#,
+            ),
+        ] {
+            metrics.observe_provider_frame_at(G, frame.as_bytes(), now, &mut usage);
+        }
+        let _usage = usage.settle().await;
+        // One event: output without a usage report must not look like zero usage.
+        let cc_lb_lifecycle::LifecycleEvent::UsageObserved { usage, .. } =
+            events.try_recv().expect("active usage")
+        else {
+            panic!("expected active usage first");
+        };
+        assert_eq!((usage.input_tokens, usage.output_tokens), (10, 2));
+        assert_eq!(usage.first_meaningful_output_ms, Some(150));
+        assert!(events.try_recv().is_err());
     }
 
     #[test]

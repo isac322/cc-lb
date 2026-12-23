@@ -250,7 +250,8 @@ fn audio_input_and_cache_use_audio_rates() {
         cost("gemini-live-1", PricingContext::Gemini, &cached_audio).total_micros,
         150_000
     );
-    // The Vertex row prices cached text only; the Developer row adds audio.
+    // Only the Developer row states a cached audio rate for this model; Vertex
+    // keeps its own cached rate.
     assert_eq!(
         cost(
             "gemini-3.1-flash-lite-preview",
@@ -258,12 +259,12 @@ fn audio_input_and_cache_use_audio_rates() {
             &cached_audio
         )
         .total_micros,
-        50_000
+        25_000
     );
 }
 
 #[test]
-fn audio_tier_follows_text_only_when_both_share_a_rate() {
+fn audio_without_a_tier_rate_follows_text_only_when_both_share_a_rate() {
     let priority = |model, input, output| {
         cost(
             model,
@@ -281,15 +282,12 @@ fn audio_tier_follows_text_only_when_both_share_a_rate() {
         priority("gemini-3.8-flash-tts", 0, M).total_micros,
         16_200_000
     );
+    // No row states audio's priority rate, so admission and settlement both
+    // use its standard one.
     assert_eq!(
-        priority("gemini-3.1-flash-lite-preview", M, 0),
-        ComputedCostBreakdown::unknown()
+        priority("gemini-3.1-flash-lite-preview", M, 0).total_micros,
+        500_000
     );
-}
-
-#[test]
-fn missing_audio_tier_is_estimated_at_admission_instead_of_rejected() {
-    // Text priority costs 1.8 times the standard rate; no row states audio's.
     assert_eq!(
         catalog().estimate_max_with_modalities_for_context(
             "gemini-3.1-flash-lite-preview",
@@ -300,7 +298,7 @@ fn missing_audio_tier_is_estimated_at_admission_instead_of_rejected() {
             Some("priority"),
             PricingContext::Gemini,
         ),
-        Some(900_000)
+        Some(500_000)
     );
 }
 
@@ -413,73 +411,92 @@ fn model_without_an_own_row_uses_the_other_providers_row() {
 }
 
 #[test]
-fn missing_rate_comes_from_the_other_row_without_overriding_a_stated_one() {
-    let rows = r#"{
-        "vertex_ai/gemini-pair":{"litellm_provider":"vertex_ai","input_cost_per_token":0.000001,"output_cost_per_token":0.000002},
-        "gemini/gemini-pair":{"litellm_provider":"gemini","input_cost_per_token":0.000007,"input_cost_per_audio_token":0.000003,
-            "input_cost_per_token_above_200k_tokens":0.000009,
-            "output_cost_per_token":0.000008,"cache_read_input_token_cost":0.0000001,"search_context_cost_per_query":0.014,
-            "web_search_billing_unit":"per_query"}}"#;
-    let usage = UsageSnapshot {
-        input_tokens: 2 * M,
-        output_tokens: M,
-        cache_read_input_tokens: M,
-        modalities: Some(ModalityUsage {
-            input: counts(M, M),
-            cache_read: counts(M, 0),
-            output: counts(M, 0),
-            ..ModalityUsage::default()
-        }),
-        server_side_tool_usage: Some(BTreeMap::from([("web_search".to_owned(), 2)])),
-        ..UsageSnapshot::default()
-    };
-    let priced = inline_cost(rows, PricingContext::Vertex, &usage);
-    assert_eq!(priced.input_micros, 1_000_000 + 3_000_000);
-    assert_eq!(priced.output_micros, 2_000_000);
-    assert_eq!(priced.cache_read_micros, 100_000);
-    assert_eq!(priced.total_micros, 6_100_000 + 28_000);
-}
-
-#[test]
-fn tiers_are_borrowed_only_when_the_standard_rates_agree() {
-    let flex = |developer_input: &str| {
-        let rows = format!(
-            r#"{{"vertex_ai/gemini-pair":{{"litellm_provider":"vertex_ai","input_cost_per_token":0.000001,"input_cost_per_token_flex":0.0000004,"output_cost_per_token":0}},
-            "gemini/gemini-pair":{{"litellm_provider":"gemini","input_cost_per_token":{developer_input},"output_cost_per_token":0}}}}"#
-        );
-        let usage = UsageSnapshot {
-            input_tokens: M,
-            service_tier: Some("flex".to_owned()),
-            ..UsageSnapshot::default()
-        };
-        inline_cost(&rows, PricingContext::Gemini, &usage).total_micros
-    };
-    assert_eq!(flex("0.000001"), 400_000);
-    assert_eq!(flex("0"), 0);
-}
-
-#[test]
-fn borrowed_rate_follows_its_own_schedule() {
-    let rows = br#"{
-        "vertex_ai/gemini-pair":{"litellm_provider":"vertex_ai","input_cost_per_token":0.000001,"output_cost_per_token":0.000002},
-        "gemini/gemini-pair":{"litellm_provider":"gemini","input_cost_per_token":0.000001,"input_cost_per_audio_token":0.000003,"output_cost_per_token":0.000002,
-            "scheduled_pricing":[{"effective_at":"2027-01-01T08:00:00Z","input_cost_per_audio_token":0.000006}]}}"#;
-    let clock = Arc::new(TestClock::new_at_secs(PRICE_CHANGE - 1));
-    let catalog = catalog_at(rows, &clock);
-    let priced = || {
-        compute_usage_snapshot_cost_in_catalog(
-            &catalog,
-            "gemini-pair",
-            &audio_input(M),
-            true,
-            PricingContext::Vertex,
-            false,
+fn tier_stated_only_for_the_other_platform_settles_at_the_own_standard_rate() {
+    let speech = |context, tier: &str| {
+        cost(
+            "gemini-3.8-flash-tts",
+            context,
+            &UsageSnapshot {
+                output_tokens: M,
+                modalities: split(ModalityCounts::default(), counts(0, M)),
+                service_tier: Some(tier.to_owned()),
+                ..UsageSnapshot::default()
+            },
         )
         .total_micros
     };
-    assert_eq!(priced(), 3_000_000);
-    clock.advance_secs(1);
-    assert_eq!(priced(), 6_000_000);
+    for (tier, developer, vertex) in [
+        ("priority", 16_200_000, 9_000_000),
+        ("flex", 4_500_000, 9_000_000),
+        ("batch", 4_500_000, 4_500_000),
+    ] {
+        assert_eq!(speech(PricingContext::Gemini, tier), developer, "{tier}");
+        assert_eq!(speech(PricingContext::Vertex, tier), vertex, "{tier}");
+        assert_eq!(
+            catalog().estimate_max_with_modalities_for_context(
+                "gemini-3.8-flash-tts",
+                ModalityAdmissionEstimate {
+                    max_output_tokens: M,
+                    output_may_be_audio: true,
+                    ..ModalityAdmissionEstimate::default()
+                },
+                Some(tier),
+                PricingContext::Vertex,
+            ),
+            Some(vertex as u64),
+            "{tier}"
+        );
+    }
+}
+
+#[test]
+fn audio_rate_stated_only_for_the_other_platform_is_not_borrowed() {
+    let rows = r#"{
+        "vertex_ai/gemini-pair":{"litellm_provider":"vertex_ai","input_cost_per_token":0.000001,"output_cost_per_token":0.000002},
+        "gemini/gemini-pair":{"litellm_provider":"gemini","input_cost_per_token":0.000001,"input_cost_per_audio_token":0.000003,"output_cost_per_token":0.000002}}"#;
+    for (context, expected) in [
+        (PricingContext::Vertex, 1_000_000),
+        (PricingContext::Gemini, 3_000_000),
+    ] {
+        assert_eq!(
+            inline_cost(rows, context, &audio_input(M)).total_micros,
+            expected
+        );
+    }
+}
+
+#[test]
+fn unqualified_row_completes_both_platforms_without_overriding() {
+    // Before provider-first lookup this row priced both platforms.
+    let rows = r#"{
+        "gemini-pair":{"litellm_provider":"vertex_ai-language-models","input_cost_per_token":0.000007,"output_cost_per_token":0.000002,
+            "output_cost_per_token_flex":0.0000005,"cache_read_input_token_cost":0.0000001},
+        "gemini/gemini-pair":{"litellm_provider":"gemini","input_cost_per_token":0.000001,"output_cost_per_token":0.000002}}"#;
+    let usage = UsageSnapshot {
+        input_tokens: M,
+        output_tokens: M,
+        cache_read_input_tokens: M,
+        service_tier: Some("flex".to_owned()),
+        ..UsageSnapshot::default()
+    };
+    let priced = inline_cost(rows, PricingContext::Gemini, &usage);
+    assert_eq!(priced.input_micros, 1_000_000);
+    assert_eq!(priced.output_micros, 500_000);
+    assert_eq!(priced.cache_read_micros, 100_000);
+}
+
+#[test]
+fn text_rate_equal_to_the_sole_audio_rate_is_accepted() {
+    // The Vertex row states audio only; the Developer row charges text the same.
+    let usage = UsageSnapshot {
+        input_tokens: M,
+        modalities: split(counts(M, 0), ModalityCounts::default()),
+        ..UsageSnapshot::default()
+    };
+    assert_eq!(
+        cost("gemini-3.5-transcribe-live", PricingContext::Vertex, &usage).total_micros,
+        3_500_000
+    );
 }
 
 #[test]
@@ -501,6 +518,30 @@ fn cached_tokens_without_any_cached_rate_are_not_free() {
         inline_cost(rows, PricingContext::Gemini, &usage(1)),
         ComputedCostBreakdown::unknown()
     );
+    // The same holds where only that unqualified row exists, split or not.
+    let vertex_only = r#"{"gemini-pair":{"litellm_provider":"vertex_ai-language-models","input_cost_per_token":0.000001,"output_cost_per_token":0.000002}}"#;
+    for modalities in [
+        None,
+        Some(ModalityUsage {
+            input: counts(M, 0),
+            cache_read: counts(1, 0),
+            ..ModalityUsage::default()
+        }),
+    ] {
+        let usage = UsageSnapshot {
+            modalities,
+            ..usage(1)
+        };
+        assert_eq!(
+            inline_cost(vertex_only, PricingContext::Vertex, &usage),
+            ComputedCostBreakdown::unknown()
+        );
+        // Free input makes cached input free.
+        let free = vertex_only.replace("0.000001", "0");
+        let priced = inline_cost(&free, PricingContext::Vertex, &usage);
+        assert_eq!(priced.pricing_status, PricingStatus::Known);
+        assert_eq!(priced.total_micros, 0);
+    }
 }
 
 #[test]

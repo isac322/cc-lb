@@ -1284,28 +1284,40 @@ pub(crate) fn merge_usage_value_for_shape_with_policy(
     }
 }
 
-/// Whether a usage object carries a token counter. Gemini attaches
+/// Whether a usage object measures its request. Gemini attaches
 /// `usageMetadata` holding only `trafficType` to every streamed chunk; that is
-/// not a measured zero.
+/// not a measured zero. Neither is a zero for one part of the request: only
+/// input and output, or input and the total, prove that nothing was used.
 fn is_measured_usage(reported: &Value, shape: Option<UsageShape>) -> bool {
-    const COUNTERS: [&str; 10] = [
-        "promptTokenCount",
+    const INPUT: [&str; 3] = ["promptTokenCount", "prompt_tokens", "input_tokens"];
+    const OUTPUT: [&str; 6] = [
         "candidatesTokenCount",
         "responseTokenCount",
+        "completion_tokens",
+        "output_tokens",
+        "totalTokenCount",
+        "total_tokens",
+    ];
+    const PARTS: [&str; 3] = [
         "thoughtsTokenCount",
         "cachedContentTokenCount",
         "toolUsePromptTokenCount",
-        "prompt_tokens",
-        "completion_tokens",
-        "input_tokens",
-        "output_tokens",
     ];
-    !matches!(
-        shape,
-        Some(UsageShape::GeminiGenerateContent | UsageShape::GeminiEmbed)
-    ) || COUNTERS
+    let count = |name: &&str| reported.get(*name).and_then(Value::as_u64);
+    let embeds = match shape {
+        Some(UsageShape::GeminiGenerateContent) => false,
+        Some(UsageShape::GeminiEmbed) => true,
+        _ => return true,
+    };
+    let counted = INPUT
         .iter()
-        .any(|name| reported.get(name).is_some_and(Value::is_u64))
+        .chain(&OUTPUT[..4])
+        .chain(&PARTS)
+        .filter_map(count)
+        .any(|tokens| tokens > 0);
+    counted
+        || (INPUT.iter().any(|name| count(name).is_some())
+            && (embeds || OUTPUT.iter().any(|name| count(name).is_some())))
 }
 
 /// Normalize the `usageMetadata` of one Gemini message on its own.
@@ -5754,11 +5766,14 @@ mod tests {
     }
 
     #[test]
-    fn gemini_metadata_without_counters_is_not_a_measured_zero() {
+    fn gemini_metadata_must_prove_a_measured_zero() {
         for metadata in [
             serde_json::json!({}),
             serde_json::json!({"trafficType": "ON_DEMAND"}),
             serde_json::json!({"promptTokenCount": null, "candidatesTokenCount": "4"}),
+            serde_json::json!({"cachedContentTokenCount": 0}),
+            serde_json::json!({"candidatesTokenCount": 0, "thoughtsTokenCount": 0}),
+            serde_json::json!({"totalTokenCount": 0}),
         ] {
             for shape in [UsageShape::GeminiGenerateContent, UsageShape::GeminiEmbed] {
                 let usage = usage_from_value_for_shape(
@@ -5769,7 +5784,22 @@ mod tests {
             }
             assert!(!gemini_message_usage(&metadata).has_billable_usage());
         }
-        let zero = gemini_message_usage(&serde_json::json!({"candidatesTokenCount": 0}));
+        for metadata in [
+            serde_json::json!({"promptTokenCount": 0, "candidatesTokenCount": 0}),
+            serde_json::json!({"promptTokenCount": 0, "totalTokenCount": 0}),
+            serde_json::json!({"promptTokenCount": 7}),
+            serde_json::json!({"cachedContentTokenCount": 0, "responseTokenCount": 2}),
+        ] {
+            assert!(
+                gemini_message_usage(&metadata).has_billable_usage(),
+                "{metadata}"
+            );
+        }
+        // An embedding has no output to report.
+        let zero = usage_from_value_for_shape(
+            &serde_json::json!({"usageMetadata": {"promptTokenCount": 0}}),
+            Some(UsageShape::GeminiEmbed),
+        );
         assert!(zero.has_billable_usage());
 
         // A later metadata-only frame does not erase what was measured.

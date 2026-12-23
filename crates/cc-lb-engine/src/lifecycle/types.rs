@@ -1861,6 +1861,7 @@ pub(crate) fn to_usage_snapshot(u: &UsageCounts) -> cc_lb_lifecycle::UsageSnapsh
         cache_creation_input_tokens: u.cache_creation_input_tokens,
         cache_creation_input_tokens_5m: u.cache_creation_input_tokens_5m,
         cache_creation_input_tokens_1h: u.cache_creation_input_tokens_1h,
+        first_meaningful_output_ms: None,
         cache_read_evidence: match u.cache_read_evidence {
             usage_parser::CacheTokenEvidence::Unreported => None,
             usage_parser::CacheTokenEvidence::Zero => {

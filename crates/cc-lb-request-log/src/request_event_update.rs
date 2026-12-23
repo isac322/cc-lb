@@ -117,6 +117,10 @@ pub struct RequestEventPartial {
     pub tool_use_prompt_audio_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_audio_tokens: Option<u64>,
+    /// Mirrors [`RequestEvent::first_meaningful_output_ms`]; appears with the
+    /// first usage report after the model responds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_meaningful_output_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_tokens: Option<u64>,
     pub service_tier: Option<String>,

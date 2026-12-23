@@ -118,6 +118,10 @@ impl UsagePricingSlice {
 /// safe to expose to subscribers.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct UsageSnapshot {
+    /// See [`StreamSuccess::first_meaningful_output_ms`]. Active Gemini Live
+    /// sessions carry it here because their stream has not completed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_meaningful_output_ms: Option<u64>,
     pub input_tokens: u64,
     pub output_tokens: u64,
     /// Numeric OpenAI input image-token details, when reported.

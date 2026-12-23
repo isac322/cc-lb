@@ -417,6 +417,10 @@ pub(crate) fn virtual_cost_with_gemini_rates(
             .then_some(rate.price_per_million_usd)
             .flatten();
     }
+    if gemini_rates.is_some() && cache_read_price.is_none() && input_price.as_micros_usd() == 0 {
+        // Cached input never costs more than input.
+        cache_read_price = Some(input_price);
+    }
     let price_multiplier = if pricing_context == PricingContext::Vertex && gemini.regional_vertex {
         gemini_rates
             .and_then(|rates| rates.regional_endpoint_uplift_ppm)
@@ -435,7 +439,6 @@ pub(crate) fn virtual_cost_with_gemini_rates(
                     resolved_entry.above_tokens_rates.as_deref(),
                     gross_input_tokens,
                 ),
-                estimate: false,
             };
             let cached_base = match native_pricing {
                 Some(native) => native.cached_input_read.price_per_million_usd,
@@ -526,7 +529,7 @@ pub(crate) fn virtual_cost_with_gemini_rates(
     let cr_micros = if let Some(charges) = &modality_charges {
         charges.cached / 1_000_000
     } else {
-        if (native_pricing.is_some() || is_xai)
+        if (native_pricing.is_some() || is_xai || gemini_rates.is_some())
             && cache_read_input > 0
             && cache_read_price.is_none()
         {

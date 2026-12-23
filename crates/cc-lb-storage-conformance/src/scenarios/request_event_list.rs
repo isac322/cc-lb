@@ -604,6 +604,16 @@ pub async fn request_event_audio_round_trip_and_filter<B: ConformanceBackend>(
                 audio_activity: Some(AudioActivity::Live),
                 ..gemini.clone()
             },
+            RequestEvent {
+                event_kind: Some(RequestEventKind::Embeddings),
+                audio_activity: Some(AudioActivity::Understanding),
+                input_audio_tokens: Some(64),
+                ..gemini.clone()
+            },
+            RequestEvent {
+                event_kind: Some(RequestEventKind::Embeddings),
+                ..gemini.clone()
+            },
         ];
         let mut rows = Vec::new();
         for (index, event) in events.into_iter().enumerate() {
@@ -627,21 +637,28 @@ pub async fn request_event_audio_round_trip_and_filter<B: ConformanceBackend>(
             .wait_for_events_visible_for_rollup(storage.as_ref())
             .await?;
 
-        use RequestEventKind::{Audio, ChatCompletions, GeminiGenerateContent, Messages};
+        use RequestEventKind::{
+            Audio, ChatCompletions, Embeddings, GeminiGenerateContent, Messages,
+        };
         let unrouted_gemini = RequestEventStreamFilters {
             provider_upstream_ids: Some(Vec::new()),
             provider_unrouted_event_kinds: Some(vec![GeminiGenerateContent, ChatCompletions]),
             ..Default::default()
         };
         for (name, kinds, scope, expected) in [
-            ("audio", vec![Audio], None, vec![0, 2, 3]),
-            ("audio in a set", vec![Messages, Audio], None, vec![0, 2, 3]),
+            ("audio", vec![Audio], None, vec![0, 2, 3, 5]),
+            (
+                "audio in a set",
+                vec![Messages, Audio],
+                None,
+                vec![0, 2, 3, 5],
+            ),
             ("other kinds stay exact", vec![Messages], None, vec![]),
             (
                 "every carrier kind",
-                vec![Audio, GeminiGenerateContent, ChatCompletions],
+                vec![Audio, GeminiGenerateContent, ChatCompletions, Embeddings],
                 None,
-                vec![0, 1, 2, 3],
+                vec![0, 1, 2, 3, 5, 6],
             ),
             (
                 "unrouted Gemini audio",
@@ -672,7 +689,7 @@ pub async fn request_event_audio_round_trip_and_filter<B: ConformanceBackend>(
             let mut windowed = Vec::new();
             for start in (0..rows.len())
                 .rev()
-                .map(|age| 1_999_996_000 + age as u64 * 1_000)
+                .map(|age| (2_000_001 - rows.len() as u64 + age as u64) * 1_000)
             {
                 let mut query = list_query(filters.clone(), None, 500, Some(start + 1_000), None);
                 query.since_ts_ms = Some(start);

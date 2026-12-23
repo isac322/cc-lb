@@ -37,9 +37,10 @@ pub struct AudioEvidence<'a> {
 
 impl AudioActivity {
     /// Endpoint kinds whose rows can carry an activity.
-    pub const CARRIER_KINDS: [RequestEventKind; 2] = [
+    pub const CARRIER_KINDS: [RequestEventKind; 3] = [
         RequestEventKind::GeminiGenerateContent,
         RequestEventKind::ChatCompletions,
+        RequestEventKind::Embeddings,
     ];
 
     pub const fn as_str(self) -> &'static str {

@@ -370,7 +370,7 @@ event_kind=messages,openai_responses
 event_kind=messages&event_kind=openai_responses
 ```
 
-`event_kind=audio` also selects `gemini_generate_content` and Gemini-served `chat_completions` rows that carry `audio_activity` (`live`, `transcription`, `translation`, `speech_synthesis`, or `understanding`). `input_audio_tokens`, `cache_read_audio_tokens`, `tool_use_prompt_audio_tokens`, and `output_audio_tokens` are subsets of the matching totals. An absent field was not reported; `0` was reported as zero. `first_meaningful_output_ms` measures a Live session from the first client content to the first model text, speech, or transcript.
+`event_kind=audio` also selects `gemini_generate_content` and Gemini-served `chat_completions` and `embeddings` rows that carry `audio_activity` (`live`, `transcription`, `translation`, `speech_synthesis`, or `understanding`). `input_audio_tokens`, `cache_read_audio_tokens`, `tool_use_prompt_audio_tokens`, and `output_audio_tokens` are subsets of the matching totals. An absent field was not reported; `0` was reported as zero. `first_meaningful_output_ms` measures a Live session from the first client content to the first model text, speech, or transcript.
 
 The filter applies to retained rows, histogram buckets, SSE backfill, and live partial and final updates. A repeated or comma-separated value with any unknown or empty entry returns `400 {"error":"invalid_event_kind"}`. An omitted `event_kind` keeps the default that excludes cache-keepalive renewal events. Supplying `event_kind` makes renewal an explicit effective kind, while `source_kind` remains conjunctive when both filters are present.
 
@@ -486,11 +486,18 @@ cached-read rate.
 
 Gemini audio input, cached audio, and audio output use their own catalog rates.
 When those rates differ from the text rates and the provider did not report a
-modality split, the cost is unknown, not zero. Vertex and Developer API requests
-use their own catalog row first. A missing row or a single missing rate comes
-from the other platform's row for the same model; a stated rate is never
-replaced. The regional surcharge applies only to Vertex. Scheduled catalog price
-changes take effect at their stated time.
+modality split, the cost is unknown, not zero.
+
+Requests use the serving platform's own catalog row first, and the other
+platform's row only when there is none. The catalog's unqualified row for the
+model can fill a missing rate on either platform. A stated rate is never
+replaced. If the platform's own rates do not cover the request's service tier,
+cc-lb uses the standard rate, or half of it for batch, even when the other
+platform publishes a tier rate. The cost can then be too high, for example
+Vertex flex on Gemini 4, or too low, for example Vertex priority on Gemini 3.8
+Flash TTS. The regional surcharge applies only to Vertex. A scheduled price
+change applies by the time a request or Live session ends: all of its usage is
+priced at the rates in effect at that moment.
 
 Requests and cache keep-alive renewals routed to an `openai_oauth` upstream
 still read shared Standard (`1x`) and matching rates from the catalog, but

@@ -3551,3 +3551,141 @@ async fn live_ambiguous_or_invalid_query_keys_are_rejected_once() {
         task.abort();
     }
 }
+
+/// Records the request that a native routing filter sees.
+#[derive(Default)]
+struct RecordingFilter(Mutex<Vec<(Option<String>, HeaderMap)>>);
+
+impl cc_lb_routing::FilterPlugin for RecordingFilter {
+    fn filter(
+        &self,
+        ctx: &cc_lb_routing::RoutingContext,
+        _principal: &cc_lb_domain::Principal,
+        candidates: &[cc_lb_domain::UpstreamCandidate],
+    ) -> Result<cc_lb_routing::FilterOutput, cc_lb_routing::FilterError> {
+        self.0
+            .lock()
+            .unwrap()
+            .push((ctx.query.clone(), ctx.downstream_headers.clone()));
+        Ok(cc_lb_routing::FilterOutput {
+            kept_upstream_ids: candidates
+                .iter()
+                .map(|candidate| candidate.upstream_id)
+                .collect(),
+            reason: "recorded".to_owned(),
+            per_candidate_reasons: Vec::new(),
+            subscription_preference: None,
+        })
+    }
+
+    fn plugin_id(&self) -> Uuid {
+        Uuid::from_u128(0x11FE)
+    }
+
+    fn plugin_name(&self) -> &str {
+        "recording-filter"
+    }
+}
+
+#[tokio::test]
+async fn live_client_credentials_never_reach_routing_filters() {
+    let key = TEST_KEY.plaintext.as_str();
+    let bearer = format!("Bearer {key}");
+    let cases: Vec<(String, Vec<(&'static str, String)>)> = vec![
+        (format!("?key={key}&alt=json"), vec![]),
+        ("?alt=json".to_owned(), vec![("x-goog-api-key", key.to_owned())]),
+        ("?alt=json".to_owned(), vec![("x-api-key", key.to_owned())]),
+        ("?alt=json".to_owned(), vec![("authorization", bearer.clone())]),
+        (
+            format!("?key={key}&alt=json"),
+            vec![
+                ("x-goog-api-key", key.to_owned()),
+                ("x-api-key", key.to_owned()),
+                ("authorization", bearer),
+                ("api-key", key.to_owned()),
+                ("x-openai-actor-authorization", key.to_owned()),
+            ],
+        ),
+    ];
+    for (query, mut headers) in cases {
+        headers.push(("x-client-note", "kept".to_owned()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (sender, handshake) = tokio::sync::oneshot::channel();
+        let provider = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_hdr_async(
+                stream,
+                HandshakeCapture {
+                    sender: Some(sender),
+                },
+            )
+            .await
+            .unwrap();
+            while socket.next().await.is_some_and(|frame| frame.is_ok()) {}
+        });
+        let bus = Arc::new(cc_lb_control::InMemoryBus::new());
+        let state = native_websocket_observed_state(address, true, bus, None).await;
+        let filter = Arc::new(RecordingFilter::default());
+        let view = state.dynamic_view.load();
+        let principals = PrincipalView::for_tests(
+            TEST_PRINCIPAL,
+            true,
+            vec!["*".to_owned()],
+            Vec::new(),
+            HashMap::from([(
+                TEST_PRINCIPAL.to_owned(),
+                (
+                    Some(Arc::new(RouterPipelineCache {
+                        user_filters: vec![filter.clone()],
+                        terminal: TerminalStrategy::FirstPick,
+                        instantiation_error: None,
+                        provider_filters: None,
+                    })),
+                    DialectCache::Inherit,
+                ),
+            )]),
+        );
+        state.dynamic_view.store(
+            cc_lb_control::DynamicViewBuilder::from_view(&view)
+                .principal_view(Arc::new(principals))
+                .build(),
+        );
+        let (proxy, task) = spawn_proxy_router(proxy_router(state, 30)).await;
+        let (mut client, _) = connect_async(live_request(proxy, &query, &headers))
+            .await
+            .expect("the key authenticates");
+        client
+            .send(UpstreamMessage::Text(
+                r#"{"setup":{"model":"models/gemini-live"}}"#.into(),
+            ))
+            .await
+            .unwrap();
+        let (_, upstream_headers) = tokio::time::timeout(Duration::from_secs(5), handshake)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            upstream_headers["x-goog-api-key"],
+            "provider-test-credential"
+        );
+
+        let seen = std::mem::take(&mut *filter.0.lock().unwrap());
+        assert!(!seen.is_empty(), "the filter ran");
+        for (seen_query, seen_headers) in seen {
+            assert_eq!(seen_query.as_deref(), Some("alt=json"));
+            assert_eq!(seen_headers["x-client-note"], "kept");
+            // Values, not `Debug`: a sensitive value is readable by a plugin.
+            for (name, value) in &seen_headers {
+                assert!(
+                    !String::from_utf8_lossy(value.as_bytes()).contains(key),
+                    "{name} reached a filter for {:?}",
+                    headers.iter().map(|(name, _)| *name).collect::<Vec<_>>()
+                );
+            }
+        }
+        client.close(None).await.unwrap();
+        provider.await.unwrap();
+        task.abort();
+    }
+}
