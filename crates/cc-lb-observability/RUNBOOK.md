@@ -337,7 +337,7 @@ The diagnostic I/O stages have narrower meanings:
 - `request_body_first_chunk_marker` and `request_body_receive_marker` are overlapping markers. Do not add them to the request-body parent or to its wait/process split.
 - `request_body_wait_mixed` combines client pacing, downstream transit, and runtime scheduling after handler entry. It is not RTT.
 - `request_body_process` is elapsed local frame handling, copying, and validation, not CPU time.
-- `response_body_wait_mixed` combines provider generation, upstream transit, and runtime scheduling. It is not a pure provider-processing metric.
+- `response_body_wait_mixed` combines provider generation, upstream transit, and runtime scheduling. It is not a pure provider-processing metric. For a realtime or Live connection it covers only the time from the end of an input to the end of its answer.
 - `response_body_process` is local relay or buffered-body work contained in the response-body parent.
 - `downstream_poll_gap_mixed` is the streamed consumer/backpressure/scheduler gap between a yielded item and the next downstream poll. It is not a TCP acknowledgement, wire delivery, or RTT. Buffered non-stream delivery after finalization is unobserved.
 

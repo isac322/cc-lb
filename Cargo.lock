@@ -972,6 +972,7 @@ dependencies = [
  "hyper-util",
  "insta",
  "loom",
+ "memchr",
  "metrics",
  "metrics-exporter-prometheus",
  "metrics-util",

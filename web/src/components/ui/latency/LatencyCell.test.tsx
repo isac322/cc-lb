@@ -60,6 +60,24 @@ describe('LatencyCell timing breakdown', () => {
     vi.useRealTimers();
   });
 
+  it('shows Live session only for a realtime connection', () => {
+    const live = {
+      ...baseEvent,
+      status: 101,
+      protocol: 'websocket',
+      event_kind: 'gemini_generate_content',
+      duration_ms: 1000,
+      upstream_ttfb_ms: 100,
+      upstream_body_ms: 900,
+      response_body_wait_ms: 300,
+    } satisfies RequestEventWithPhase;
+    renderCell(live);
+    expect(screen.getByText('Live session')).toBeTruthy();
+    cleanup();
+    renderCell({ ...live, protocol: 'http' });
+    expect(screen.queryByText('Live session')).toBeNull();
+  });
+
   it('shows all measured setup labels, measured zero, and Other setup', () => {
     renderCell({
       ...baseEvent,

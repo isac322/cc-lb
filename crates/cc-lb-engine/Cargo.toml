@@ -26,6 +26,7 @@ cc-lb-routing.workspace = true
 cc-lb-routing-trace.workspace = true
 cc-lb-upstream.workspace = true
 cc-lb-vertex-rewrite.workspace = true
+memchr.workspace = true
 serde = { workspace = true, features = ["derive"] }
 
 [target.'cfg(not(loom))'.dependencies]

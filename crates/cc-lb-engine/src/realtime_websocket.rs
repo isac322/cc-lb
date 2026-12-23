@@ -169,6 +169,146 @@ fn has_provider_metadata_marker(kind: RealtimeWebSocketKind, frame: &[u8]) -> bo
     }
 }
 
+/// Time in which the provider owed the client an answer.
+///
+/// Both sides pace a realtime connection, so silence alone says nothing about
+/// who is slow. The protocols do say it: the client ends its input, and the
+/// provider ends its answer. Only the time between those two is a wait.
+#[derive(Debug, Default)]
+struct ProviderWait {
+    total: Duration,
+    owed_since: Option<Instant>,
+    /// The provider's last word on an answer that may never come. The wait
+    /// ends here unless output follows.
+    settled_at: Option<Instant>,
+    /// Gemini reported speech that it has not reported as ended.
+    speech_open: bool,
+    /// OpenAI can run several responses at once on one connection.
+    open_responses: u32,
+    /// OpenAI responses the client requested that have not started.
+    requested_responses: u32,
+}
+
+impl ProviderWait {
+    /// The client ended its input, so an answer is due.
+    fn begin(&mut self, now: Instant) {
+        if self.owed_since.is_none() || self.settled_at.is_some() {
+            self.abandon(now);
+            self.owed_since = Some(now);
+        }
+    }
+
+    /// The provider is producing the answer.
+    fn working(&mut self, now: Instant) {
+        self.settled_at = None;
+        self.owed_since.get_or_insert(now);
+    }
+
+    /// The provider may have nothing to answer.
+    fn settle(&mut self, now: Instant) {
+        if self.owed_since.is_some() {
+            self.settled_at.get_or_insert(now);
+        }
+    }
+
+    /// The answer is complete.
+    fn complete(&mut self, now: Instant) {
+        self.settled_at = None;
+        self.abandon(now);
+    }
+
+    /// No answer will come for this input.
+    fn abandon(&mut self, now: Instant) {
+        self.total = self.total_at(now);
+        self.owed_since = None;
+        self.settled_at = None;
+    }
+
+    /// Time before the first provider frame already belongs to TTFB.
+    fn start_body(&mut self, now: Instant) {
+        self.total = Duration::ZERO;
+        self.owed_since = self.owed_since.map(|_| now);
+        self.settled_at = None;
+    }
+
+    fn total_at(&self, now: Instant) -> Duration {
+        self.total
+            + self.owed_since.map_or(Duration::ZERO, |since| {
+                self.settled_at
+                    .unwrap_or(now)
+                    .saturating_duration_since(since)
+            })
+    }
+}
+
+/// The fields of a Gemini Live client frame that hand the turn over.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GeminiClientFrame {
+    #[serde(alias = "realtime_input")]
+    realtime_input: Option<GeminiRealtimeInput>,
+    #[serde(alias = "client_content")]
+    client_content: Option<GeminiClientContent>,
+    #[serde(alias = "tool_response")]
+    tool_response: Option<GeminiToolResponse>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GeminiToolResponse {
+    #[serde(default, alias = "function_responses")]
+    function_responses: Vec<GeminiFunctionResponse>,
+}
+
+impl GeminiToolResponse {
+    /// A `SILENT` result only adds context, so it asks for no answer.
+    fn asks_for_an_answer(&self) -> bool {
+        self.function_responses.iter().any(|result| {
+            let nested = result
+                .response
+                .as_ref()
+                .and_then(|r| r.scheduling.as_deref());
+            result.scheduling.as_deref().or(nested) != Some("SILENT")
+        })
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct GeminiFunctionResponse {
+    scheduling: Option<String>,
+    /// Some clients put `scheduling` inside the result.
+    response: Option<GeminiFunctionResult>,
+}
+
+#[derive(serde::Deserialize)]
+struct GeminiFunctionResult {
+    scheduling: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GeminiRealtimeInput {
+    #[serde(alias = "activity_start")]
+    activity_start: Option<serde::de::IgnoredAny>,
+    #[serde(alias = "activity_end")]
+    activity_end: Option<serde::de::IgnoredAny>,
+    #[serde(alias = "audio_stream_end")]
+    audio_stream_end: Option<bool>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GeminiClientContent {
+    #[serde(alias = "turn_complete")]
+    turn_complete: Option<bool>,
+}
+
+#[derive(serde::Deserialize)]
+struct OpenaiClientFrame<'a> {
+    #[serde(borrow, rename = "type")]
+    kind: Option<std::borrow::Cow<'a, str>>,
+}
+
 #[derive(Debug)]
 pub struct RealtimeStreamMetrics {
     started: Instant,
@@ -184,6 +324,7 @@ pub struct RealtimeStreamMetrics {
     /// Completion state for the current provider turn. `None` means that no
     /// turn boundary has been observed on the relay path yet.
     turn_complete: Option<bool>,
+    provider_wait: ProviderWait,
 }
 
 impl RealtimeStreamMetrics {
@@ -200,6 +341,7 @@ impl RealtimeStreamMetrics {
             provider_session_id: None,
             provider_connection_id: None,
             turn_complete: None,
+            provider_wait: ProviderWait::default(),
         }
     }
 
@@ -227,6 +369,9 @@ impl RealtimeStreamMetrics {
     }
 
     pub fn observe_frame_at(&mut self, bytes: &[u8], now: Instant) -> bool {
+        if self.relay_started.is_none() {
+            self.provider_wait.start_body(now);
+        }
         let relay_start = *self.relay_started.get_or_insert(now);
         let frame_elapsed_ms = now
             .saturating_duration_since(relay_start)
@@ -250,10 +395,79 @@ impl RealtimeStreamMetrics {
         self.relay_started
     }
 
+    /// Observe the client events that end an input. A marker check keeps
+    /// ordinary audio frames from being parsed.
+    pub fn observe_client_frame_at(
+        &mut self,
+        kind: RealtimeWebSocketKind,
+        frame: &[u8],
+        now: Instant,
+    ) {
+        if !is_json_object_frame(frame) {
+            return;
+        }
+        match kind {
+            RealtimeWebSocketKind::Openai => {
+                if contains_bytes(frame, b"response.create")
+                    && sonic_rs::from_slice::<OpenaiClientFrame>(frame)
+                        .is_ok_and(|event| event.kind.as_deref() == Some("response.create"))
+                {
+                    let wait = &mut self.provider_wait;
+                    wait.requested_responses = wait.requested_responses.saturating_add(1);
+                    wait.begin(now);
+                }
+            }
+            RealtimeWebSocketKind::Gemini => {
+                // Each marker matches the camelCase and snake_case spelling.
+                let markers: [&[u8]; 5] = [
+                    b"ctivity",
+                    b"treamEnd",
+                    b"tream_end",
+                    b"complete",
+                    b"Complete",
+                ];
+                if !markers.iter().any(|marker| contains_bytes(frame, marker))
+                    && !contains_bytes(frame, b"toolResponse")
+                    && !contains_bytes(frame, b"tool_response")
+                {
+                    return;
+                }
+                let Ok(event) = sonic_rs::from_slice::<GeminiClientFrame>(frame) else {
+                    return;
+                };
+                if let Some(input) = event.realtime_input {
+                    if input.activity_start.is_some() {
+                        self.provider_wait.abandon(now);
+                    }
+                    // `audioStreamEnd` after silence gets no reply at all.
+                    if input.activity_end.is_some()
+                        || (input.audio_stream_end == Some(true) && self.provider_wait.speech_open)
+                    {
+                        self.provider_wait.begin(now);
+                    }
+                }
+                if event
+                    .tool_response
+                    .is_some_and(|response| response.asks_for_an_answer())
+                    || event
+                        .client_content
+                        .is_some_and(|content| content.turn_complete == Some(true))
+                {
+                    self.provider_wait.begin(now);
+                }
+            }
+        }
+    }
+
     /// Observe provider turn boundaries on the relay path, which sees every
     /// frame. Usage accounting is intentionally marker-filtered and therefore
     /// cannot observe OpenAI `response.created` frames reliably.
-    pub fn observe_turn_boundary(&mut self, kind: RealtimeWebSocketKind, frame: &[u8]) {
+    pub fn observe_turn_boundary_at(
+        &mut self,
+        kind: RealtimeWebSocketKind,
+        frame: &[u8],
+        now: Instant,
+    ) {
         if !is_json_object_frame(frame) {
             return;
         }
@@ -261,10 +475,20 @@ impl RealtimeStreamMetrics {
             RealtimeWebSocketKind::Openai => {
                 contains_bytes(frame, b"response.created")
                     || contains_bytes(frame, b"response.done")
+                    || contains_bytes(frame, b"speech_stopped")
+                    || contains_bytes(frame, b"\"error\"")
             }
-            RealtimeWebSocketKind::Gemini => {
-                contains_bytes(frame, b"modelTurn") || contains_bytes(frame, b"turnComplete")
-            }
+            RealtimeWebSocketKind::Gemini => [
+                "modelTurn",
+                "turnComplete",
+                "generationComplete",
+                "interrupted",
+                "waitingForInput",
+                "toolCall",
+                "voiceActivity",
+            ]
+            .iter()
+            .any(|marker| contains_bytes(frame, marker.as_bytes())),
         };
         if !has_boundary_marker {
             return;
@@ -272,6 +496,7 @@ impl RealtimeStreamMetrics {
         let Ok(value) = sonic_rs::from_slice::<Value>(frame) else {
             return;
         };
+        self.observe_provider_wait(kind, &value, now);
         let complete = match kind {
             RealtimeWebSocketKind::Openai => match value.get("type").and_then(Value::as_str) {
                 Some("response.created") => Some(false),
@@ -295,6 +520,83 @@ impl RealtimeStreamMetrics {
         if let Some(complete) = complete {
             self.turn_complete = Some(complete);
         }
+    }
+
+    fn observe_provider_wait(&mut self, kind: RealtimeWebSocketKind, value: &Value, now: Instant) {
+        let wait = &mut self.provider_wait;
+        match kind {
+            RealtimeWebSocketKind::Openai => match value.get("type").and_then(Value::as_str) {
+                Some("response.created") => {
+                    wait.requested_responses = wait.requested_responses.saturating_sub(1);
+                    wait.open_responses = wait.open_responses.saturating_add(1);
+                    wait.working(now);
+                }
+                Some("response.done") => {
+                    wait.open_responses = wait.open_responses.saturating_sub(1);
+                    if wait.open_responses == 0 && wait.requested_responses == 0 {
+                        wait.complete(now);
+                    }
+                }
+                // Server turn detection usually starts a response next, but a
+                // transcription session never does.
+                Some("input_audio_buffer.speech_stopped")
+                    if wait.owed_since.is_none() || wait.settled_at.is_some() =>
+                {
+                    wait.begin(now);
+                    wait.settle(now);
+                }
+                // Taken as a rejected request. An unrelated error can only end
+                // a queued wait early, never extend one.
+                Some("error") => {
+                    wait.requested_responses = wait.requested_responses.saturating_sub(1);
+                    if wait.open_responses == 0 && wait.requested_responses == 0 {
+                        wait.settle(now);
+                    }
+                }
+                _ => {}
+            },
+            RealtimeWebSocketKind::Gemini => {
+                let is_true =
+                    |pointer: &str| value.pointer(pointer).and_then(Value::as_bool) == Some(true);
+                if value.pointer("/serverContent/modelTurn").is_some() {
+                    wait.working(now);
+                }
+                // `toolCall` hands the turn to the client.
+                if [
+                    "/serverContent/generationComplete",
+                    "/serverContent/turnComplete",
+                    "/serverContent/interrupted",
+                    "/serverContent/waitingForInput",
+                ]
+                .into_iter()
+                .any(is_true)
+                    || value.get("toolCall").is_some()
+                {
+                    wait.complete(now);
+                }
+                match value.pointer("/voiceActivity/type").and_then(Value::as_str) {
+                    Some("ACTIVITY_START") => {
+                        wait.speech_open = true;
+                        if wait.settled_at.is_some() {
+                            wait.abandon(now);
+                        }
+                    }
+                    // Silence ends here without any other reply.
+                    Some("ACTIVITY_END") => {
+                        wait.speech_open = false;
+                        wait.settle(now);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Part of the relay in which the provider owed an answer. `None` before
+    /// the first provider frame, when there is no relay interval to split.
+    fn provider_wait_ms_at(&self, now: Instant) -> Option<f64> {
+        self.relay_started
+            .map(|_| self.provider_wait.total_at(now).as_secs_f64() * 1_000.0)
     }
 
     pub fn turn_complete(&self) -> Option<bool> {
@@ -339,6 +641,7 @@ impl RealtimeStreamMetrics {
     pub fn observe_ping(&mut self) {
         self.ping_count = self.ping_count.saturating_add(1);
     }
+    #[cfg(test)]
     fn latency(&self, status: u16) -> StreamLatency {
         self.latency_at(status, Instant::now())
     }
@@ -423,12 +726,7 @@ fn is_json_object_frame(frame: &[u8]) -> bool {
 }
 
 fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() {
-        return true;
-    }
-    haystack
-        .windows(needle.len())
-        .any(|window| window == needle)
+    memchr::memmem::find(haystack, needle).is_some()
 }
 
 #[must_use]
@@ -920,7 +1218,15 @@ impl RealtimeWebSocketSession {
                     },
                 });
             }
-            let latency = metrics.latency(status.as_u16());
+            let relay_ended = Instant::now();
+            let latency = metrics.latency_at(status.as_u16(), relay_ended);
+            observer.set_io_timings(cc_lb_lifecycle::RequestIoTimings {
+                // The parent is whole milliseconds; its child cannot exceed it.
+                response_body_wait_ms: metrics
+                    .provider_wait_ms_at(relay_ended)
+                    .map(|wait_ms| wait_ms.min(latency.stream_total_ms as f64)),
+                ..Default::default()
+            });
             latency.record_on_span(&self.stream_span);
             let finalize_started = Instant::now();
             observer.set_setup_timings(self.setup_timings);
@@ -1735,14 +2041,16 @@ mod tests {
     #[test]
     fn relay_turn_boundaries_reset_completion_before_later_termination() {
         let mut metrics = RealtimeStreamMetrics::new();
-        metrics.observe_turn_boundary(
+        metrics.observe_turn_boundary_at(
             RealtimeWebSocketKind::Openai,
             br#"{"type":"response.done","response":{"usage":{"input_tokens":1}}}"#,
+            Instant::now(),
         );
         assert_eq!(metrics.turn_complete(), Some(true));
-        metrics.observe_turn_boundary(
+        metrics.observe_turn_boundary_at(
             RealtimeWebSocketKind::Openai,
             br#"{"type":"response.created","response":{"id":"later"}}"#,
+            Instant::now(),
         );
         assert_eq!(metrics.turn_complete(), Some(false));
 
@@ -1781,7 +2089,7 @@ mod tests {
             ),
         ] {
             let mut metrics = RealtimeStreamMetrics::new();
-            metrics.observe_turn_boundary(kind, completed);
+            metrics.observe_turn_boundary_at(kind, completed, Instant::now());
             assert_eq!(metrics.turn_complete(), Some(true));
             let complete = realtime_stream_complete(
                 RealtimeWebSocketTermination::DownstreamClosed,
@@ -1794,7 +2102,7 @@ mod tests {
                 StreamTerminationOutcome::Completed
             );
 
-            metrics.observe_turn_boundary(kind, next_turn);
+            metrics.observe_turn_boundary_at(kind, next_turn, Instant::now());
             assert_eq!(metrics.turn_complete(), Some(false));
             assert!(!realtime_stream_complete(
                 RealtimeWebSocketTermination::DownstreamClosed,
@@ -2360,9 +2668,10 @@ mod tests {
             let mut metrics = RealtimeStreamMetrics::new();
             // Start from a prior completed turn to verify non-completed status
             // resets completion rather than leaving it sticky.
-            metrics.observe_turn_boundary(
+            metrics.observe_turn_boundary_at(
                 RealtimeWebSocketKind::Openai,
                 br#"{"type":"response.done","response":{"status":"completed"}}"#,
+                Instant::now(),
             );
             assert_eq!(metrics.turn_complete(), Some(true));
 
@@ -2372,9 +2681,10 @@ mod tests {
                 }
                 None => r#"{"type":"response.done","response":{}}"#.to_owned(),
             };
-            metrics.observe_turn_boundary(
+            metrics.observe_turn_boundary_at(
                 RealtimeWebSocketKind::Openai,
                 frame_without_usage.as_bytes(),
+                Instant::now(),
             );
             assert_eq!(
                 metrics.turn_complete(),
@@ -2632,5 +2942,199 @@ mod tests {
         );
         assert_eq!(gemini.provider_session_id.as_deref(), Some("gem_s2"));
         assert_eq!(gemini.provider_connection_id.as_deref(), Some("gem_c1"));
+    }
+
+    /// Replays `(ms, from_client, frame)` and returns the provider wait at `end`.
+    fn provider_wait(
+        kind: RealtimeWebSocketKind,
+        frames: &[(u64, bool, &str)],
+        end: u64,
+    ) -> Option<f64> {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut metrics = RealtimeStreamMetrics::new();
+        for (ms, from_client, frame) in frames {
+            if *from_client {
+                metrics.observe_client_frame_at(kind, frame.as_bytes(), at(*ms));
+            } else {
+                metrics.observe_frame_at(frame.as_bytes(), at(*ms));
+                metrics.observe_turn_boundary_at(kind, frame.as_bytes(), at(*ms));
+            }
+        }
+        metrics.provider_wait_ms_at(at(end))
+    }
+
+    const G: RealtimeWebSocketKind = RealtimeWebSocketKind::Gemini;
+    const O: RealtimeWebSocketKind = RealtimeWebSocketKind::Openai;
+    const SETUP: (u64, bool, &str) = (0, false, r#"{"setupComplete":{}}"#);
+    const SPEECH: &str = r#"{"voiceActivity":{"type":"ACTIVITY_START","audioOffset":"0s"}}"#;
+    const SPEECH_END: &str = r#"{"voiceActivity":{"type":"ACTIVITY_END","audioOffset":"3s"}}"#;
+    const DONE: &str = r#"{"serverContent":{"generationComplete":true}}"#;
+    const AUDIO: &str = r#"{"realtimeInput":{"audio":{"data":"AAAA","mimeType":"audio/pcm"}}}"#;
+
+    #[test]
+    fn live_wait_runs_from_the_end_of_input_to_the_end_of_the_answer() {
+        // Event order and gaps recorded from gemini-3.5-transcribe-live.
+        for end_of_input in [
+            r#"{"realtimeInput":{"activityEnd":{}}}"#,
+            r#"{"realtime_input":{"activity_end":{}}}"#,
+            r#"{"realtimeInput":{"audioStreamEnd":true}}"#,
+        ] {
+            let frames = [
+                SETUP,
+                (230, false, SPEECH),
+                (1000, true, AUDIO),
+                (
+                    1100,
+                    false,
+                    r#"{"serverContent":{"interimInputTranscription":{"text":"Hi"}}}"#,
+                ),
+                (3800, true, end_of_input),
+                (
+                    4300,
+                    false,
+                    r#"{"serverContent":{"inputTranscription":{"text":"Hi."}}}"#,
+                ),
+                (4310, false, DONE),
+                (4311, false, SPEECH_END),
+            ];
+            assert_eq!(
+                provider_wait(G, &frames, 15_000),
+                Some(510.0),
+                "{end_of_input}"
+            );
+        }
+    }
+
+    #[test]
+    fn live_silence_is_not_a_provider_wait() {
+        let stream_end = (1500, true, r#"{"realtimeInput":{"audioStreamEnd":true}}"#);
+        assert_eq!(provider_wait(G, &[SETUP, stream_end], 9_000), Some(0.0));
+        // Manual activity gets ACTIVITY_END and nothing else.
+        let frames = [
+            SETUP,
+            (0, true, r#"{"realtimeInput":{"activityStart":{}}}"#),
+            (200, false, SPEECH),
+            (1500, true, r#"{"realtimeInput":{"activityEnd":{}}}"#),
+            (1960, false, SPEECH_END),
+        ];
+        assert_eq!(provider_wait(G, &frames, 9_000), Some(460.0));
+        let mut next = frames.to_vec();
+        next.push((6000, true, r#"{"realtimeInput":{"activityStart":{}}}"#));
+        assert_eq!(provider_wait(G, &next, 9_000), Some(460.0));
+    }
+
+    #[test]
+    fn live_agent_turns_exclude_client_tool_time() {
+        let frames = [
+            SETUP,
+            (
+                100,
+                true,
+                r#"{"clientContent":{"turns":[],"turnComplete":true}}"#,
+            ),
+            (150, false, SPEECH_END),
+            (600, false, r#"{"toolCall":{"functionCalls":[]}}"#),
+            (
+                5600,
+                true,
+                r#"{"toolResponse":{"functionResponses":[{"name":"f","response":{"r":1}}]}}"#,
+            ),
+            (
+                6000,
+                false,
+                r#"{"serverContent":{"modelTurn":{"parts":[]}}}"#,
+            ),
+            (6400, false, DONE),
+            (9000, false, r#"{"serverContent":{"turnComplete":true}}"#),
+        ];
+        assert_eq!(provider_wait(G, &frames, 20_000), Some(1300.0));
+        for silent in [
+            r#"{"toolResponse":{"functionResponses":[{"scheduling":"SILENT","response":{"r":1}}]}}"#,
+            r#"{"toolResponse":{"functionResponses":[{"response":{"scheduling":"SILENT"}}]}}"#,
+            r#"{"toolResponse":{"functionResponses":[]}}"#,
+        ] {
+            assert_eq!(
+                provider_wait(G, &[SETUP, (100, true, silent)], 9_000),
+                Some(0.0)
+            );
+        }
+        // Automatic detection sends no end of input, so the wait starts with output.
+        let automatic = [
+            SETUP,
+            (
+                600,
+                false,
+                r#"{"serverContent":{"modelTurn":{"parts":[]}}}"#,
+            ),
+            (900, false, r#"{"serverContent":{"interrupted":true}}"#),
+        ];
+        assert_eq!(provider_wait(G, &automatic, 5_000), Some(300.0));
+    }
+
+    #[test]
+    fn openai_realtime_wait_covers_each_response() {
+        let created = r#"{"type":"response.created","response":{}}"#;
+        let done = r#"{"type":"response.done","response":{"status":"completed"}}"#;
+        let stopped = r#"{"type":"input_audio_buffer.speech_stopped"}"#;
+        let first = (0, false, r#"{"type":"session.created"}"#);
+        let frames = [
+            first,
+            (1000, true, r#"{"type":"response.create"}"#),
+            (1300, false, created),
+            (1450, false, done),
+            (5000, false, stopped),
+            (5200, false, created),
+            (5700, false, done),
+        ];
+        assert_eq!(provider_wait(O, &frames, 30_000), Some(1150.0));
+        let cancelled = r#"{"type":"response.done","response":{"status":"cancelled"}}"#;
+        let overlapping = [
+            first,
+            (1000, false, created),
+            (1200, false, created),
+            (1500, false, cancelled),
+            (1600, false, r#"{"type":"error","error":{}}"#),
+            (3000, false, done),
+        ];
+        assert_eq!(provider_wait(O, &overlapping, 9_000), Some(2000.0));
+        let queued = [
+            first,
+            (1000, false, created),
+            (1200, true, r#"{"type":"response.create"}"#),
+            (1500, false, done),
+            (1800, false, created),
+            (2000, false, done),
+        ];
+        assert_eq!(provider_wait(O, &queued, 9_000), Some(1000.0));
+        let error = r#"{"type":"error","error":{}}"#;
+        let twice_rejected = [
+            first,
+            (1000, true, r#"{"type":"response.create"}"#),
+            (1010, true, r#"{"type":"response.create"}"#),
+            (1100, false, error),
+            (1200, false, error),
+        ];
+        assert_eq!(provider_wait(O, &twice_rejected, 9_000), Some(200.0));
+        // A transcription session never answers with a response.
+        let transcription = [first, (1000, false, stopped), (4000, false, stopped)];
+        assert_eq!(provider_wait(O, &transcription, 9_000), Some(0.0));
+        let rejected = [
+            first,
+            (1000, true, r#"{"type":"response.create"}"#),
+            (1100, false, r#"{"type":"error","error":{}}"#),
+        ];
+        assert_eq!(provider_wait(O, &rejected, 9_000), Some(100.0));
+    }
+
+    #[test]
+    fn provider_wait_never_exceeds_the_relay_interval() {
+        let request = r#"{"type":"response.create"}"#;
+        assert_eq!(provider_wait(O, &[(0, true, request)], 500), None);
+        let frames = [
+            (0, true, request),
+            (400, false, r#"{"type":"session.created"}"#),
+        ];
+        assert_eq!(provider_wait(O, &frames, 1_000), Some(600.0));
     }
 }

@@ -77,6 +77,7 @@ export type LatencyResponsibilityKey =
   | 'cc-lb'
   | 'upstream-net'
   | 'upstream-wait'
+  | 'live-session'
   | 'unattributed'
   | 'renewal';
 
@@ -113,6 +114,12 @@ export const LATENCY_RESPONSIBILITY_META: Record<
     color: 'bg-series-latency-wait',
     description:
       'Combines provider generation, upstream transit, and runtime scheduling. Those parts cannot be separated.',
+  },
+  'live-session': {
+    label: 'Live session',
+    color: 'bg-neutral',
+    description:
+      'The connection was open and the provider owed no answer: the client was sending, or neither side was. This includes relay time. If the client never signals the end of its input, the wait before the first output is counted here.',
   },
   unattributed: {
     label: 'Unattributed',
@@ -155,6 +162,7 @@ export interface LatencyAttribution {
   ccLbMs: number;
   upstreamNetMs: number;
   upstreamWaitMs: number;
+  liveSessionMs: number;
   unattributedMs: number;
   isFinalRenewal: boolean;
   isCancelledPartial: boolean;
@@ -171,6 +179,18 @@ function timingField(
   return typeof value === 'number' && Number.isFinite(value) && value >= 0
     ? value
     : null;
+}
+
+// Gemini serves WebSockets only for Live. An OpenAI Responses turn shares its
+// protocol and kind with OpenAI Realtime, but it always times local relay work,
+// which a Realtime connection never does.
+function isLiveConnection(event: RequestEventWithPhase): boolean {
+  return (
+    event.protocol === 'websocket' &&
+    (event.event_kind === 'gemini_generate_content' ||
+      (event.response_body_wait_ms != null &&
+        event.response_body_process_ms == null))
+  );
 }
 
 export function computeLatencyAttribution(
@@ -203,6 +223,7 @@ export function computeLatencyAttribution(
       ccLbMs: 0,
       upstreamNetMs: 0,
       upstreamWaitMs: 0,
+      liveSessionMs: 0,
       unattributedMs: 0,
       isFinalRenewal,
       isCancelledPartial: false,
@@ -274,7 +295,7 @@ export function computeLatencyAttribution(
   const hasResponseBodyParent =
     event._phase === 'final' &&
     (event.stream_total_ms != null || event.upstream_body_ms != null);
-  const responseBodyOtherMs = hasResponseBodyParent
+  const responseBodyRemainderMs = hasResponseBodyParent
     ? Math.max(
         0,
         responseBodyMs -
@@ -283,6 +304,9 @@ export function computeLatencyAttribution(
           downstreamPollGapMs,
       )
     : 0;
+  const isLiveSession = hasResponseBodyParent && isLiveConnection(event);
+  const liveSessionMs = isLiveSession ? responseBodyRemainderMs : 0;
+  const responseBodyOtherMs = isLiveSession ? 0 : responseBodyRemainderMs;
   const downstreamMs = requestBodyWaitMs + downstreamPollGapMs;
   const ccLbMs =
     (event.auth_ms ?? 0) +
@@ -363,6 +387,15 @@ export function computeLatencyAttribution(
       timingField(event, 'upstream_ttfb_ms') != null ||
         responseBodyWaitValue != null,
     ],
+    ...(isLiveSession
+      ? [
+          ['live-session', liveSessionMs, true] as [
+            LatencyResponsibilityKey,
+            number,
+            boolean,
+          ],
+        ]
+      : []),
     [
       'unattributed',
       unattributedMs,
@@ -393,6 +426,7 @@ export function computeLatencyAttribution(
     ccLbMs,
     upstreamNetMs,
     upstreamWaitMs,
+    liveSessionMs,
     unattributedMs,
     isFinalRenewal,
     isCancelledPartial,
