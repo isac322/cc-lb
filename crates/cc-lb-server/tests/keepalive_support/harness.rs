@@ -84,6 +84,7 @@ pub struct HarnessOptions {
     pub clock: ClockMode,
     pub keepalive: KeepaliveOptions,
     pub scheduler_keepalive_dispatch_timeout_secs: u64,
+    pub keepalive_snapshot_hold_secs: u64,
 }
 
 impl Default for HarnessOptions {
@@ -93,6 +94,7 @@ impl Default for HarnessOptions {
             clock: ClockMode::Test { now_secs: NOW },
             keepalive: KeepaliveOptions::default(),
             scheduler_keepalive_dispatch_timeout_secs: 30,
+            keepalive_snapshot_hold_secs: 0,
         }
     }
 }
@@ -311,6 +313,7 @@ impl Harness {
         }
         config.scheduler.keepalive_dispatch_timeout_secs =
             options.scheduler_keepalive_dispatch_timeout_secs;
+        config.scheduler.keepalive_snapshot_hold_secs = options.keepalive_snapshot_hold_secs;
         if matches!(options.clock, ClockMode::System) {
             // Disable unrelated recurring inserts so D1/D2 cannot borrow their notification wakes.
             for job in config.scheduler.recurring_jobs.values_mut() {
@@ -409,6 +412,11 @@ impl Harness {
         let response = request.send().await.expect("proxy request");
         assert_eq!(response.status(), reqwest::StatusCode::OK);
         response.json().await.expect("proxy JSON")
+    }
+    /// Starts the same graceful shutdown as SIGTERM.
+    pub fn start_shutdown(&self) {
+        let app = self.app.as_ref().expect("app is running");
+        app.signal_handle().start_shutdown();
     }
     pub async fn admin_get(&self, path: &str) -> Response {
         self.client

@@ -657,6 +657,12 @@ pub struct SchedulerConfig {
     #[serde(default = "default_scheduler_keepalive_dispatch_timeout_secs")]
     #[schemars(range(min = 1, max = 59))]
     pub keepalive_dispatch_timeout_secs: u64,
+    /// Longest time a replica keeps a keep-alive request snapshot in memory
+    /// before storing it. A new request in the session discards the snapshot
+    /// unwritten. A crash loses held snapshots, and their sessions stop renewing
+    /// until the next request. `0` stores every snapshot immediately.
+    #[serde(default = "default_scheduler_keepalive_snapshot_hold_secs")]
+    pub keepalive_snapshot_hold_secs: u64,
 }
 
 impl Default for SchedulerConfig {
@@ -669,6 +675,7 @@ impl Default for SchedulerConfig {
             singleton_concurrency: 2,
             keepalive_concurrency: 4,
             keepalive_dispatch_timeout_secs: 30,
+            keepalive_snapshot_hold_secs: 120,
         }
     }
 }
@@ -1542,6 +1549,10 @@ fn default_scheduler_keepalive_concurrency() -> usize {
 
 fn default_scheduler_keepalive_dispatch_timeout_secs() -> u64 {
     SchedulerConfig::default().keepalive_dispatch_timeout_secs
+}
+
+fn default_scheduler_keepalive_snapshot_hold_secs() -> u64 {
+    SchedulerConfig::default().keepalive_snapshot_hold_secs
 }
 
 fn default_tracing_level() -> String {

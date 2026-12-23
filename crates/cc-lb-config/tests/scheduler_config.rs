@@ -334,3 +334,14 @@ fn keepalive_dispatch_timeout_round_trips() {
 fn default_scheduler_config_matches_snapshot() {
     insta::assert_json_snapshot!(SchedulerConfig::default());
 }
+
+#[test]
+fn keepalive_snapshot_hold_defaults_to_two_minutes_and_accepts_zero() {
+    assert_eq!(SchedulerConfig::default().keepalive_snapshot_hold_secs, 120);
+    let config = Config::from_stored_toml("[scheduler]\nkeepalive_snapshot_hold_secs = 0\n")
+        .expect("hold parses");
+    config
+        .validate_without_filesystem()
+        .expect("zero stores snapshots immediately");
+    assert_eq!(config.scheduler.keepalive_snapshot_hold_secs, 0);
+}

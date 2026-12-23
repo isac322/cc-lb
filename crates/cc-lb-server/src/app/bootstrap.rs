@@ -1267,6 +1267,7 @@ pub(super) async fn build_runtime_with_storage_core(
             config.scheduler.keepalive_dispatch_timeout_secs,
         )),
     );
+    let keepalive_writer_shutdown = CancellationToken::new();
     let cache_keepalive_enqueuer = Arc::new(
         crate::cache_keepalive_enqueuer::ServerCacheKeepaliveEnqueuer::new(
             crate::cache_keepalive_enqueuer::ServerCacheKeepaliveEnqueuerDeps {
@@ -1275,6 +1276,10 @@ pub(super) async fn build_runtime_with_storage_core(
                 aead: Arc::clone(&aead),
                 clock: clock.clone(),
                 request_timeout: Duration::from_secs(config.timeouts.upstream_total_secs.max(1)),
+                max_payload_hold: Duration::from_secs(
+                    config.scheduler.keepalive_snapshot_hold_secs,
+                ),
+                shutdown: keepalive_writer_shutdown.clone(),
             },
         ),
     );
@@ -1288,7 +1293,7 @@ pub(super) async fn build_runtime_with_storage_core(
     lifecycle = lifecycle.with_upstream_affinity_store(
         storage.clone() as Arc<dyn cc_lb_storage_api::UpstreamAffinityStore>
     );
-    lifecycle = lifecycle.with_cache_keepalive_enqueuer(cache_keepalive_enqueuer);
+    lifecycle = lifecycle.with_cache_keepalive_enqueuer(cache_keepalive_enqueuer.clone());
     lifecycle = lifecycle.with_limit_engine(limit_engine.clone(), builtin_authn.clone());
     lifecycle = lifecycle.with_limit_cost_estimator(Arc::new(PricingLimitCostEstimator {
         catalog: price_catalog.clone(),
@@ -1321,6 +1326,8 @@ pub(super) async fn build_runtime_with_storage_core(
     {
         // Stop claiming new background scheduler jobs as soon as graceful drain begins.
         signals.add_drain_start_cancel_token(scheduler_cancel.clone());
+        // Store held keep-alive payloads without waiting for in-flight requests.
+        signals.add_drain_start_cancel_token(keepalive_writer_shutdown);
     }
     {
         // Join active scheduler workers BEFORE draining/shutting down downstream
@@ -1328,14 +1335,18 @@ pub(super) async fn build_runtime_with_storage_core(
         // in-flight cache-keepalive finalizers flush into `LimitEngine` first.
         let scheduler_cancel_for_hook = scheduler_cancel.clone();
         let scheduler_tasks_slot = scheduler_tasks_slot.clone();
+        let cache_keepalive_enqueuer = Arc::clone(&cache_keepalive_enqueuer);
         signals.add_shutdown_hook(move || {
             let scheduler_cancel_for_hook = scheduler_cancel_for_hook.clone();
             let scheduler_tasks_slot = scheduler_tasks_slot.clone();
+            let cache_keepalive_enqueuer = Arc::clone(&cache_keepalive_enqueuer);
             async move {
                 scheduler_cancel_for_hook.cancel();
                 let tasks = std::mem::take(&mut *scheduler_tasks_slot.lock().await);
-                await_tasks_with_shared_timeout(tasks, SCHEDULER_SHUTDOWN_TIMEOUT, "scheduler")
-                    .await;
+                tokio::join!(
+                    await_tasks_with_shared_timeout(tasks, SCHEDULER_SHUTDOWN_TIMEOUT, "scheduler"),
+                    cache_keepalive_enqueuer.finish_payload_writes(SCHEDULER_SHUTDOWN_TIMEOUT),
+                );
             }
         });
     }
