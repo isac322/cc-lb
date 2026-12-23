@@ -13,12 +13,12 @@ use serde_json::Value;
 use super::{audio, is_audio, is_image, is_search_tool, supports_audio_clips};
 use crate::provider_image_tokens::{dimensions_base64, gemini_image_tokens};
 
-/// Text and images are in tokens. Audio stays in milliseconds so that short
+/// Text and images are in tokens. Audio stays in microseconds so that short
 /// frames do not each round up.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct GeminiIncrement {
     pub(crate) text: u64,
-    pub(crate) audio_millis: u64,
+    pub(crate) audio_micros: u64,
     pub(crate) images: u64,
 }
 
@@ -184,7 +184,7 @@ struct Walk<'a> {
     model: &'a str,
     resolution: Option<&'a Value>,
     text_bytes: usize,
-    audio_millis: u64,
+    audio_micros: u64,
     images: u64,
 }
 
@@ -194,7 +194,7 @@ impl<'a> Walk<'a> {
             model,
             resolution,
             text_bytes: 0,
-            audio_millis: 0,
+            audio_micros: 0,
             images: 0,
         }
     }
@@ -202,7 +202,7 @@ impl<'a> Walk<'a> {
     fn finish(self) -> GeminiIncrement {
         GeminiIncrement {
             text: text_tokens(self.text_bytes),
-            audio_millis: self.audio_millis,
+            audio_micros: self.audio_micros,
             images: self.images,
         }
     }
@@ -257,8 +257,8 @@ impl<'a> Walk<'a> {
         match kind {
             Media::Audio => {
                 // Live audio is raw PCM unless it says otherwise.
-                let millis = audio::inline_millis(data, blob.mime().unwrap_or("audio/pcm"));
-                self.audio(Some(millis), part);
+                let micros = audio::inline_micros(data, blob.mime().unwrap_or("audio/pcm"));
+                self.audio(Some(micros), part);
             }
             Media::Image => self.image(part, dimensions_base64(data)),
         }
@@ -273,15 +273,19 @@ impl<'a> Walk<'a> {
         }
     }
 
-    fn audio(&mut self, millis: Option<u64>, part: Option<&Json<'_>>) {
+    fn audio(&mut self, micros: Option<u64>, part: Option<&Json<'_>>) {
         let clip = part
             .and_then(|part| part.get("audioMetadata", "audio_metadata"))
             .filter(|_| supports_audio_clips(self.model));
-        let millis = match clip {
-            Some(clip) => audio::clipped_millis(millis, &clip.to_value()),
-            None => millis,
+        let micros = match clip {
+            Some(clip) => {
+                let millis = micros.map(|micros| micros.div_ceil(1_000));
+                audio::clipped_millis(millis, &clip.to_value())
+                    .map(|millis| millis.saturating_mul(1_000))
+            }
+            None => micros,
         };
-        self.audio_millis = self.audio_millis.saturating_add(millis.unwrap_or(0));
+        self.audio_micros = self.audio_micros.saturating_add(micros.unwrap_or(0));
     }
 
     fn image(&mut self, part: Option<&Json<'_>>, dimensions: Option<(u32, u32)>) {
@@ -466,7 +470,7 @@ mod tests {
         let snake_audio = json!({"mime_type": "audio/pcm;rate=16000", "data": base64(SECOND)});
         let image = json!({"mimeType": "image/jpeg", "data": "AAAA"});
         let second = GeminiIncrement {
-            audio_millis: 1_000,
+            audio_micros: 1_000_000,
             ..Default::default()
         };
         for (value, expected) in [
@@ -488,7 +492,7 @@ mod tests {
             (
                 json!({"realtimeInput": {"mediaChunks": [&audio, &image, &audio]}}),
                 GeminiIncrement {
-                    audio_millis: 2_000,
+                    audio_micros: 2_000_000,
                     images: 1_120,
                     text: 0,
                 },
@@ -563,7 +567,7 @@ mod tests {
             facts.history,
             GeminiIncrement {
                 text: 10,
-                audio_millis: 1_000,
+                audio_micros: 1_000_000,
                 images: 1_120,
             }
         );
@@ -578,7 +582,7 @@ mod tests {
         .to_string();
         for (model, millis) in [("gemini-helium", 120_000), (MODEL, 0)] {
             let facts = estimate_live_client_frame(turn.as_bytes(), model, None).unwrap();
-            assert_eq!(facts.history.audio_millis, millis, "{model}");
+            assert_eq!(facts.history.audio_micros, millis * 1_000, "{model}");
         }
     }
 
@@ -601,7 +605,7 @@ mod tests {
             {"parts": [{"inline_data": {"mime_type": "audio/pcm", "data": base64(SECOND)}}]},
         ]}}));
         assert!(snake.answers_tool);
-        assert_eq!(snake.history.audio_millis, 1_000);
+        assert_eq!(snake.history.audio_micros, 1_000_000);
         assert!(!frame(&json!({"toolResponse": {"functionResponses": []}})).answers_tool);
     }
 

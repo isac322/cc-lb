@@ -24,7 +24,7 @@ use crate::realtime_websocket::{LiveTotals, usage_snapshot};
 use crate::usage_parser::UsageCounts;
 
 /// Reserved beside the needed work, so that a hold lasts for many frames.
-const HEADROOM_MILLIS: u64 = 10_000;
+const HEADROOM_MICROS: u64 = 10_000_000;
 
 /// Which realtime input the provider bills without detected speech.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -63,6 +63,8 @@ pub(crate) struct LiveBudgetPlan {
     pub(crate) coverage: TurnCoverage,
     /// The provider bills only new input. Conversations bill their history again.
     pub(crate) continuous: bool,
+    /// Live translation reports one token of audio output for each of input.
+    pub(crate) translates_to_audio: bool,
     pub(crate) initial_history: bool,
     pub(crate) system_tokens: u64,
     pub(crate) tool_tokens: u64,
@@ -134,10 +136,10 @@ impl LiveBudgetPlan {
     }
 
     fn headroom(&self) -> Tokens {
-        let audio = HEADROOM_MILLIS.saturating_mul(self.audio_tokens_per_second);
+        let audio = self.audio(HEADROOM_MICROS);
         let output = self
             .max_output
-            .map_or(audio, |tokens| tokens.saturating_mul(MILLI));
+            .map_or(audio, |tokens| tokens.saturating_mul(MICRO));
         let mut headroom = Tokens::default();
         headroom.input[AUDIO] = audio;
         headroom.output[if self.output_may_be_audio {
@@ -148,14 +150,22 @@ impl LiveBudgetPlan {
         headroom
     }
 
+    /// Millionths of a token for `micros` of audio.
+    fn audio(&self, micros: u64) -> u64 {
+        micros.saturating_mul(self.audio_tokens_per_second)
+    }
+
+    /// Whether audio without a speech signal is billed only with later speech.
+    fn sets_silence_aside(&self) -> bool {
+        self.continuous && self.coverage != TurnCoverage::AllInput
+    }
+
     fn increment(&self, increment: GeminiIncrement) -> Tokens {
         Tokens {
             input: [
-                increment.text.saturating_mul(MILLI),
-                increment
-                    .audio_millis
-                    .saturating_mul(self.audio_tokens_per_second),
-                increment.images.saturating_mul(MILLI),
+                increment.text.saturating_mul(MICRO),
+                self.audio(increment.audio_micros),
+                increment.images.saturating_mul(MICRO),
             ],
             output: [0; 2],
         }
@@ -170,13 +180,13 @@ const TEXT: usize = 0;
 const AUDIO: usize = 1;
 const IMAGE: usize = 2;
 
-const MILLI: u64 = 1_000;
+const MICRO: u64 = 1_000_000;
 
-fn tokens_of(milli: u64) -> u64 {
-    milli.div_ceil(MILLI)
+fn tokens_of(micro: u64) -> u64 {
+    micro.div_ceil(MICRO)
 }
 
-/// Quantities in thousandths of a token, so that short audio frames do not each
+/// Quantities in millionths of a token, so that short audio frames do not each
 /// round up. Text input is `[TEXT]`, and so on.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct Tokens {
@@ -192,13 +202,13 @@ impl Tokens {
     fn input_tokens(&self) -> u64 {
         self.input
             .iter()
-            .fold(0, |sum, milli| sum.saturating_add(tokens_of(*milli)))
+            .fold(0, |sum, micro| sum.saturating_add(tokens_of(*micro)))
     }
 
     fn output_tokens(&self) -> u64 {
         self.output
             .iter()
-            .fold(0, |sum, milli| sum.saturating_add(tokens_of(*milli)))
+            .fold(0, |sum, micro| sum.saturating_add(tokens_of(*micro)))
     }
 
     fn covers(&self, other: &Self) -> bool {
@@ -283,8 +293,8 @@ impl Reported {
         let spoken = split.output.audio.unwrap_or(0).min(output);
         Self {
             tokens: Tokens {
-                input: [input - audio - image, audio, image].map(|n| n.saturating_mul(MILLI)),
-                output: [output - spoken, spoken].map(|n| n.saturating_mul(MILLI)),
+                input: [input - audio - image, audio, image].map(|n| n.saturating_mul(MICRO)),
+                output: [output - spoken, spoken].map(|n| n.saturating_mul(MICRO)),
             },
             input_is_split: split.input != ModalityCounts::default()
                 || split.tool_input != ModalityCounts::default(),
@@ -317,8 +327,11 @@ struct Turns {
     /// Audio that a transcription received outside speech. The provider bills it
     /// only together with later speech.
     silence: u64,
-    /// The speech that `silence` waits behind has been reported.
-    speech_reported: bool,
+    /// All realtime audio that a transcription received. The provider places the
+    /// end of speech in it.
+    heard: u64,
+    /// The last speech ended at an unknown place, so `current` may hold silence.
+    end_unknown: bool,
     /// Turns that ended without a report.
     unreported: Tokens,
     /// Generation of the current turn was requested or has started.
@@ -348,7 +361,7 @@ impl Turns {
             context.input[TEXT] = plan
                 .system_tokens
                 .saturating_add(plan.tool_tokens)
-                .saturating_mul(MILLI);
+                .saturating_mul(MICRO);
         }
         Self {
             context,
@@ -369,19 +382,26 @@ impl Turns {
         };
         let silence = std::mem::take(&mut self.silence);
         self.current.input[AUDIO] = self.current.input[AUDIO].saturating_add(silence);
-        self.speech_reported = false;
+        self.end_unknown = false;
     }
 
-    fn end_speech(&mut self) {
-        self.speech = Speech::None;
-        if self.speech_reported {
-            self.set_audio_aside();
+    /// Ends the speech where the provider places it. The provider says so late,
+    /// so audio that it already received after that place was silence.
+    fn end_speech_at(&mut self, millis: Option<u64>, plan: &LiveBudgetPlan) {
+        let open = std::mem::take(&mut self.speech) != Speech::None;
+        if !open || !plan.sets_silence_aside() {
+            return;
+        }
+        let end = millis.map(|millis| plan.audio(millis.saturating_mul(1_000)));
+        match end.and_then(|end| self.heard.checked_sub(end)) {
+            Some(after) => self.set_audio_aside(after),
+            None => self.end_unknown = true,
         }
     }
 
-    /// Audio left after the report of a finished utterance was silence.
-    fn set_audio_aside(&mut self) {
-        let audio = std::mem::take(&mut self.current.input[AUDIO]);
+    fn set_audio_aside(&mut self, audio: u64) {
+        let audio = audio.min(self.current.input[AUDIO]);
+        self.current.input[AUDIO] -= audio;
         self.silence = self.silence.saturating_add(audio);
     }
 
@@ -400,6 +420,7 @@ impl Turns {
         }
         let spoken = self.speech != Speech::None || plan.coverage == TurnCoverage::AllInput;
         let mut media = plan.increment(frame.realtime);
+        self.heard = self.heard.saturating_add(media.input[AUDIO]);
         if !spoken {
             let silence = std::mem::take(&mut media.input[AUDIO]);
             if plan.continuous {
@@ -436,8 +457,8 @@ impl Turns {
             let mut replace = |known: &mut u64, tokens: u64| {
                 let change = &mut change[TEXT];
                 *change = change
-                    .saturating_add(clamp(tokens.saturating_mul(MILLI)))
-                    .saturating_sub(clamp(known.saturating_mul(MILLI)));
+                    .saturating_add(clamp(tokens.saturating_mul(MICRO)))
+                    .saturating_sub(clamp(known.saturating_mul(MICRO)));
                 *known = tokens;
             };
             if let Some(system) = frame.system {
@@ -464,7 +485,7 @@ impl Turns {
             }
         }
         if frame.activity_end {
-            self.end_speech();
+            self.speech = Speech::None;
         }
         self
     }
@@ -481,8 +502,11 @@ impl Turns {
     }
 
     /// Sent work that no report covers.
-    fn exposed(&self) -> Tokens {
+    fn exposed(&self, plan: &LiveBudgetPlan) -> Tokens {
         let mut next = self.next;
+        if plan.translates_to_audio {
+            next.output[AUDIO] = self.current.input[AUDIO];
+        }
         if self.next_open {
             next = next + self.turn_as_history().changed_by(self.next_context);
         }
@@ -513,9 +537,8 @@ impl Turns {
             self.silence = self.silence.min(left.input[AUDIO]);
             left.input[AUDIO] -= self.silence;
             self.current = left;
-            self.speech_reported = plan.coverage != TurnCoverage::AllInput;
-            if self.speech_reported && self.speech == Speech::None {
-                self.set_audio_aside();
+            if std::mem::take(&mut self.end_unknown) {
+                self.set_audio_aside(u64::MAX);
             }
             self.searched = false;
         } else {
@@ -544,7 +567,7 @@ impl Turns {
             self.late_search = false;
         }
         if plan.continuous {
-            self.observe_speech(frame.speech);
+            self.observe_speech(frame.speech, plan);
             self.searched |= searched && !self.late_search;
             if let Some(report) = frame.report {
                 self.report(&Reported::new(report), plan);
@@ -572,7 +595,7 @@ impl Turns {
         if self.open {
             self.add_output(frame.transcript, plan);
         }
-        self.observe_speech(frame.speech);
+        self.observe_speech(frame.speech, plan);
         self.searched |= searched && !self.late_search;
         if let Some(report) = frame.report {
             self.report(&Reported::new(report), plan);
@@ -581,10 +604,10 @@ impl Turns {
         }
     }
 
-    fn observe_speech(&mut self, speech: Option<bool>) {
+    fn observe_speech(&mut self, speech: Option<LiveSpeech>, plan: &LiveBudgetPlan) {
         match speech {
-            Some(true) => self.start_speech(),
-            Some(false) => self.end_speech(),
+            Some(LiveSpeech::Started) => self.start_speech(),
+            Some(LiveSpeech::Ended { at_millis }) => self.end_speech_at(at_millis, plan),
             None => {}
         }
     }
@@ -592,13 +615,20 @@ impl Turns {
     fn add_output(&mut self, output: LiveOutput, plan: &LiveBudgetPlan) {
         // Four bytes of text are about one token.
         self.output.output[TEXT] =
-            self.output.output[TEXT].saturating_add(output.text_bytes.saturating_mul(MILLI / 4));
-        self.output.output[AUDIO] = self.output.output[AUDIO].saturating_add(
-            output
-                .audio_millis
-                .saturating_mul(plan.audio_tokens_per_second),
-        );
+            self.output.output[TEXT].saturating_add(output.text_bytes.saturating_mul(MICRO / 4));
+        self.output.output[AUDIO] = self.output.output[AUDIO]
+            .saturating_add(plan.audio(output.audio_millis.saturating_mul(1_000)));
     }
+}
+
+/// A speech signal of the provider.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LiveSpeech {
+    Started,
+    /// `at_millis` counts from the first audio of the connection.
+    Ended {
+        at_millis: Option<u64>,
+    },
 }
 
 /// Model output of one provider frame.
@@ -614,8 +644,7 @@ pub(crate) struct LiveServerFrame<'a> {
     /// `modelTurn` or `toolCall`.
     pub(crate) output: Option<LiveOutput>,
     pub(crate) transcript: LiveOutput,
-    /// Speech started (`true`) or ended.
-    pub(crate) speech: Option<bool>,
+    pub(crate) speech: Option<LiveSpeech>,
     /// All search evidence of the turn, when this frame carries some.
     pub(crate) evidence: Option<&'a BTreeMap<String, u64>>,
     /// The evidence of the previous turn was closed before this frame.
@@ -687,9 +716,9 @@ impl LiveCharges {
             let mut tokens = Reported::new(report).tokens;
             // Thoughts and cached input are billed, although neither is history.
             tokens.output[TEXT] =
-                tokens.output[TEXT].saturating_add(report.thinking_tokens.saturating_mul(MILLI));
+                tokens.output[TEXT].saturating_add(report.thinking_tokens.saturating_mul(MICRO));
             tokens.input[TEXT] = tokens.input[TEXT]
-                .saturating_add(report.cache_read_input_tokens.saturating_mul(MILLI));
+                .saturating_add(report.cache_read_input_tokens.saturating_mul(MICRO));
             plan.cost(&Need {
                 tokens,
                 ..Need::default()
@@ -842,7 +871,7 @@ impl LiveBudget {
         let plan = &self.plan;
         let frame = self.pending.as_ref().filter(|_| sending);
         let projected = frame.map_or(self.turns, |frame| self.turns.with_client(frame, plan));
-        let tokens = projected.exposed();
+        let tokens = projected.exposed(plan);
         let needed = Need {
             tokens,
             searches: if plan.limits_cost() {
@@ -871,7 +900,7 @@ impl LiveBudget {
             }
         };
         let exposed = plan.amounts(&Need {
-            tokens: self.turns.exposed(),
+            tokens: self.turns.exposed(&self.plan),
             ..Need::default()
         });
         let advance = plan.engine.advance_session_by_id(
@@ -912,7 +941,7 @@ impl Drop for LiveBudget {
     fn drop(&mut self) {
         let exposed = self.used.then(|| {
             self.plan.amounts(&Need {
-                tokens: self.turns.exposed(),
+                tokens: self.turns.exposed(&self.plan),
                 ..Need::default()
             })
         });

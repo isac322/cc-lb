@@ -1094,6 +1094,9 @@ impl Lifecycle {
         let coverage = either_case(setup, "realtimeInputConfig", "realtime_input_config")
             .and_then(|config| either_case(config, "turnCoverage", "turn_coverage"))
             .and_then(Value::as_str);
+        let output_may_be_audio = request
+            .modality_estimate
+            .is_some_and(|estimate| estimate.output_may_be_audio);
         Some(LiveBudgetPlan {
             engine: Arc::clone(engine),
             limits: limits.into(),
@@ -1109,9 +1112,8 @@ impl Lifecycle {
                 Some(ProviderCapability::GeminiGenerateContent),
             )
             .and_then(|tokens| u64::try_from(tokens).ok()),
-            output_may_be_audio: request
-                .modality_estimate
-                .is_some_and(|estimate| estimate.output_may_be_audio),
+            output_may_be_audio,
+            translates_to_audio: continuous_output && output_may_be_audio,
             coverage: match coverage {
                 // Translation bills every second, and signals no speech.
                 _ if continuous_output => TurnCoverage::AllInput,

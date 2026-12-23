@@ -485,6 +485,52 @@ async fn the_sweeper_never_takes_the_reservation_of_a_running_session() {
     sweeper.shutdown().await;
 }
 
+/// Google reports as many output as input tokens for each translated second,
+/// ahead of the audio that it delivers.
+#[tokio::test]
+async fn a_live_translation_owes_as_much_audio_as_it_heard() {
+    let pcm = |bytes: usize| base64::engine::general_purpose::STANDARD.encode(vec![0_u8; bytes]);
+    let second = json!({"realtimeInput": {
+        "audio": {"mimeType": "audio/pcm;rate=16000", "data": pcm(32_000)},
+    }});
+    let delivered = json!({"serverContent": {"modelTurn": {"parts": [{
+        "inlineData": {"mimeType": "audio/pcm;rate=24000", "data": pcm(96_000)},
+    }]}}});
+    let billed = json!({"usageMetadata": {"promptTokenCount": 25, "responseTokenCount": 25}});
+    for (modality, owed) in [("AUDIO", 25), ("TEXT", 0)] {
+        for (reports, seconds) in [(0, 3), (1, 3), (3, 3)] {
+            let proxy = Proxy::with(
+                vec![limit(LimitKind::OutputTokens, 1_000)],
+                vec![vertex_record(1, "project-a", "global", &[])],
+                DialectCache::Inherit,
+                true,
+            )
+            .await;
+            let setup = json!({"setup": {
+                "model": "models/gemini-4-live-translate",
+                "generationConfig": {"responseModalities": [modality]},
+            }});
+            let mut session = proxy.prepare(DEVELOPER, setup).await.expect("opens");
+            let mut usage = session.start_usage();
+            let mut metrics = RealtimeStreamMetrics::new();
+            for sent in 0..seconds {
+                assert!(proxy.send(&mut usage, second.clone()));
+                receive(&mut metrics, &mut usage, delivered.clone());
+                if sent < reports {
+                    receive(&mut metrics, &mut usage, billed.clone());
+                }
+            }
+            receive(&mut metrics, &mut usage, delivered.clone());
+            drop((usage, session));
+            assert_eq!(
+                proxy.output_left(1_000),
+                1_000 - 25 * reports - owed * (seconds - reports),
+                "{modality}, {reports} reports"
+            );
+        }
+    }
+}
+
 /// Measured on Vertex with gemini-4-live-translate: silence brings no speech
 /// signal, and one report of 25 input and 25 output tokens per second.
 #[tokio::test]

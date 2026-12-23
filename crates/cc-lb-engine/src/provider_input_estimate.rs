@@ -9,7 +9,7 @@ use serde_json::Value;
 use crate::lifecycle::{
     DEFAULT_MAX_INPUT_ESTIMATE, INPUT_ESTIMATE_MAX_BYTES, INPUT_ESTIMATE_MAX_NODES,
 };
-pub(crate) use audio::inline_audio_millis;
+pub(crate) use audio::{inline_audio_millis, offset_millis};
 pub(crate) use live::{
     GeminiIncrement, LiveClientFrame, estimate_gemini_increment, estimate_live_client_frame,
 };

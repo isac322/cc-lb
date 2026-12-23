@@ -102,6 +102,19 @@ pub(super) fn inline_millis(data: &str, mime: &str) -> u64 {
         .unwrap_or(0)
 }
 
+/// `inline_millis` in microseconds, exact for raw samples. A stream arrives in
+/// many short frames, and rounding each to milliseconds adds up.
+pub(super) fn inline_micros(data: &str, mime: &str) -> u64 {
+    let payload = Payload::new(data);
+    match raw_bytes_per_second(mime) {
+        Some(rate) if rate > 0 && wav(&payload).is_none() => {
+            let micros = (u128::from(payload.len) * 1_000_000).div_ceil(rate.into());
+            u64::try_from(micros).unwrap_or(u64::MAX)
+        }
+        _ => inline_millis(data, mime).saturating_mul(1_000),
+    }
+}
+
 /// Duration of model output audio from its Base64 length alone. The model sends
 /// raw samples, so the MIME type gives the rate.
 pub(crate) fn inline_audio_millis(base64_len: usize, mime: Option<&str>) -> u64 {
@@ -349,9 +362,10 @@ fn mp3(payload: &Payload<'_>) -> Option<u64> {
 }
 
 /// A protobuf JSON duration, such as `"12.5s"`.
-fn offset_millis(value: &serde_json::Value) -> Option<u64> {
+/// Reads a protobuf duration such as `"5.280s"`.
+pub(crate) fn offset_millis(value: &serde_json::Value) -> Option<u64> {
     let seconds: f64 = value.as_str()?.strip_suffix('s')?.parse().ok()?;
-    (seconds.is_finite() && seconds >= 0.0).then_some((seconds * 1_000.0) as u64)
+    (seconds.is_finite() && seconds >= 0.0).then_some((seconds * 1_000.0).round() as u64)
 }
 
 /// Apply a part's clip. `None` is an unknown duration. The provider rejects an empty

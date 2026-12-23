@@ -1,8 +1,8 @@
 //! Connection-pinned OpenAI Realtime, Gemini Live, and Muse admission/accounting.
 use crate::completion_observer::{CompletionObserver, StreamCompletionLog, StreamLatency};
 use crate::downstream_stream_drop_guard::record_stream_termination_metric;
-use crate::live_budget::{LiveBudget, LiveBudgetPlan, LiveOutput, LiveServerFrame};
-use crate::provider_input_estimate::{LiveClientFrame, inline_audio_millis};
+use crate::live_budget::{LiveBudget, LiveBudgetPlan, LiveOutput, LiveServerFrame, LiveSpeech};
+use crate::provider_input_estimate::{LiveClientFrame, inline_audio_millis, offset_millis};
 use crate::responses_websocket::{WebSocketCandidate, WebSocketError};
 use crate::terminal_observer::{
     InternalFailure, LifecycleContext, StreamErrorClassification, StreamTerminationCause,
@@ -627,18 +627,24 @@ struct GeminiTranscription {
 struct GeminiVoiceActivity {
     #[serde(rename = "type")]
     kind: Option<String>,
+    /// Kept as a value: an unknown form must not hide the rest of the frame.
+    #[serde(rename = "audioOffset")]
+    audio_offset: Option<Value>,
 }
 
 impl GeminiServerFrame<'_> {
     fn starts_speech(&self) -> bool {
-        self.speech() == Some(true)
+        self.speech() == Some(LiveSpeech::Started)
     }
 
     /// Whether speech started or ended.
-    fn speech(&self) -> Option<bool> {
-        match self.voice_activity.as_ref()?.kind.as_deref()? {
-            "ACTIVITY_START" => Some(true),
-            "ACTIVITY_END" => Some(false),
+    fn speech(&self) -> Option<LiveSpeech> {
+        let activity = self.voice_activity.as_ref()?;
+        match activity.kind.as_deref()? {
+            "ACTIVITY_START" => Some(LiveSpeech::Started),
+            "ACTIVITY_END" => Some(LiveSpeech::Ended {
+                at_millis: activity.audio_offset.as_ref().and_then(offset_millis),
+            }),
             _ => None,
         }
     }

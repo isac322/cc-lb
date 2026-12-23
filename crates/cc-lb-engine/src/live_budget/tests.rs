@@ -236,6 +236,7 @@ impl Key {
             output_may_be_audio: true,
             coverage: TurnCoverage::Activity,
             continuous: false,
+            translates_to_audio: false,
             initial_history: false,
             system_tokens: 0,
             tool_tokens: 0,
@@ -341,9 +342,14 @@ impl Live {
         self.usage.budget_mut().turns
     }
 
+    fn exposure(&mut self) -> Tokens {
+        let budget = self.usage.budget_mut();
+        budget.turns.exposed(&budget.plan)
+    }
+
     /// Unreported input and output tokens.
     fn exposed(&mut self) -> (u64, u64) {
-        let exposed = self.turns().exposed();
+        let exposed = self.exposure();
         (exposed.input_tokens(), exposed.output_tokens())
     }
 
@@ -410,6 +416,11 @@ fn speech_starts() -> Value {
 
 fn speech_ends() -> Value {
     voice("ACTIVITY_END")
+}
+
+/// The provider reports the end late, and says where in the audio it was.
+fn speech_ends_at(offset: Value) -> Value {
+    json!({"voiceActivity": {"type": "ACTIVITY_END", "audioOffset": offset}})
 }
 
 fn activity(name: &str) -> Value {
@@ -699,6 +710,7 @@ fn translator(key: &Key) -> Live {
     key.open_with(|plan| {
         plan.continuous = true;
         plan.coverage = TurnCoverage::AllInput;
+        plan.translates_to_audio = true;
     })
 }
 
@@ -713,7 +725,8 @@ fn a_continuous_session_holds_only_input_that_is_not_reported() {
         live.receive(spoken(1_000));
         live.receive(usage(25, 25));
         let sent_tokens = (second as u64 * 1_500 * 25).div_ceil(1_000);
-        assert_eq!(live.exposed(), (sent_tokens - second as u64 * 25, 0));
+        let owed = sent_tokens - second as u64 * 25;
+        assert_eq!(live.exposed(), (owed, owed));
     }
 }
 
@@ -729,7 +742,7 @@ fn a_cut_continuous_session_keeps_the_unreported_seconds() {
     stream_audio(&mut live, &mut sent, 3_000);
     live.receive(usage(25, 25));
     drop(live);
-    assert_eq!(key.tokens(), (25 + 50, 25));
+    assert_eq!(key.tokens(), (25 + 50, 25 + 50));
 }
 
 // QA 15
@@ -818,7 +831,7 @@ fn speech_that_makes_too_much_silence_billable_ends_a_transcription() {
 
 /// The end of speech is reported late, so some silence was sent as speech.
 #[test]
-fn silence_after_a_reported_utterance_waits_for_the_next_one() {
+fn silence_after_an_utterance_waits_for_the_next_one() {
     let key = Key::new(&[(LimitKind::InputTokens, PLENTY)]);
     for report_first in [true, false] {
         let mut live = transcriber(&key);
@@ -827,10 +840,10 @@ fn silence_after_a_reported_utterance_waits_for_the_next_one() {
         assert_eq!(live.exposed(), (90, 0));
         if report_first {
             live.receive(usage(50, 5));
-            live.receive(speech_ends());
+            live.receive(speech_ends_at(json!("2s")));
         } else {
-            live.receive(speech_ends());
-            assert_eq!(live.exposed(), (90, 0), "not reported yet");
+            live.receive(speech_ends_at(json!("2s")));
+            assert_eq!(live.exposed(), (50, 0), "only the speech");
             live.receive(usage(50, 5));
         }
         assert_eq!(live.exposed(), (0, 0), "report first: {report_first}");
@@ -838,6 +851,114 @@ fn silence_after_a_reported_utterance_waits_for_the_next_one() {
         live.receive(speech_starts());
         assert_eq!(live.exposed(), (40 + 10, 0));
     }
+}
+
+#[test]
+fn speech_after_a_mid_speech_report_stays_charged() {
+    for (ends, sent) in [(None, 100), (Some("4.000s"), 100), (Some("3.200s"), 80)] {
+        let key = Key::new(&[(LimitKind::InputTokens, PLENTY)]);
+        let mut live = transcriber(&key);
+        live.receive(speech_starts());
+        live.sent(audio(2_000));
+        live.receive(usage(50, 5));
+        live.sent(audio(2_000));
+        if let Some(offset) = ends {
+            live.receive(speech_ends_at(json!(offset)));
+        }
+        drop(live);
+        assert_eq!(key.total(LimitKind::InputTokens), sent, "end: {ends:?}");
+    }
+}
+
+#[test]
+fn long_silence_after_a_mid_speech_report_adds_nothing() {
+    let key = Key::new(&[(LimitKind::InputTokens, 200)]);
+    let mut live = transcriber(&key);
+    let mut sent = 0;
+    live.receive(speech_starts());
+    stream_audio(&mut live, &mut sent, 2_000);
+    live.receive(usage(50, 5));
+    stream_audio(&mut live, &mut sent, 5_500);
+    live.receive(speech_ends_at(json!("4s")));
+    assert_eq!(
+        live.exposed(),
+        (50, 0),
+        "two seconds of speech are not reported"
+    );
+    stream_audio(&mut live, &mut sent, 600_000);
+    assert_eq!((live.exposed(), live.ended()), ((50, 0), None));
+    live.receive(usage(50, 5));
+    assert_eq!((live.exposed(), live.ended()), ((0, 0), None));
+}
+
+#[test]
+fn an_end_without_a_usable_offset_keeps_the_audio_until_the_next_report() {
+    let ends = [
+        speech_ends(),
+        speech_ends_at(Value::Null),
+        speech_ends_at(json!("")),
+        speech_ends_at(json!("soon")),
+        speech_ends_at(json!("-2s")),
+        speech_ends_at(json!({"at": 2})),
+        // More than was sent.
+        speech_ends_at(json!("90s")),
+    ];
+    for end in ends {
+        let key = Key::new(&[(LimitKind::InputTokens, PLENTY)]);
+        let mut live = transcriber(&key);
+        live.receive(speech_starts());
+        live.sent(audio(3_600));
+        live.receive(usage(50, 5));
+        live.receive(end.clone());
+        live.sent(audio(1_000));
+        assert_eq!(live.exposed(), (40, 0), "{end}");
+        live.receive(usage(30, 5));
+        assert_eq!(live.exposed(), (0, 0), "{end}");
+        live.receive(speech_starts());
+        assert_eq!(live.exposed(), (10 + 25, 0), "{end}");
+    }
+}
+
+#[test]
+fn an_unreadable_offset_does_not_hide_the_report_in_its_frame() {
+    let key = Key::new(&[(LimitKind::InputTokens, PLENTY)]);
+    let mut live = transcriber(&key);
+    let mut frame = speech_ends_at(json!([2]));
+    frame["usageMetadata"] = usage(50, 5)["usageMetadata"].clone();
+    live.receive(frame);
+    drop(live);
+    assert_eq!(key.total(LimitKind::InputTokens), 50);
+}
+
+#[test]
+fn the_client_knows_exactly_when_speech_ends() {
+    let key = Key::new(&[(LimitKind::InputTokens, PLENTY)]);
+    let mut live = transcriber(&key);
+    live.sent(activity("activityStart"));
+    live.sent(audio(2_000));
+    live.receive(usage(25, 5));
+    live.sent(activity("activityEnd"));
+    live.sent(audio(1_000));
+    assert_eq!(live.exposed(), (25, 0));
+    live.receive(speech_ends_at(json!("1s")));
+    assert_eq!(live.exposed(), (25, 0), "the provider does not correct it");
+}
+
+/// 341 samples last 21.3125 ms. Rounding each frame would move the split.
+#[test]
+fn the_end_of_speech_is_exact_after_many_odd_frames() {
+    let key = Key::new(&[(LimitKind::InputTokens, PLENTY)]);
+    let mut live = transcriber(&key);
+    live.receive(speech_starts());
+    let data = base64::engine::general_purpose::STANDARD.encode([0_u8; 682]);
+    for _ in 0..10_000 {
+        live.sent(json!({"realtimeInput": {
+            "audio": {"mimeType": "audio/pcm;rate=16000", "data": data},
+        }}));
+    }
+    assert_eq!(live.exposed(), (5_329, 0), "213.125 seconds");
+    live.receive(speech_ends_at(json!("200s")));
+    assert_eq!(live.exposed(), (5_000, 0));
 }
 
 // QA 16
@@ -934,9 +1055,9 @@ fn spoken_output_returns_as_audio_input() {
     live.receive(spoken(1_600));
     assert_eq!(live.exposed(), (10, 40));
     live.sent(say(3));
-    let exposed = live.turns().exposed();
-    assert_eq!(exposed.output, [0, 40 * MILLI], "output counts once");
-    assert_eq!(exposed.input, [(10 + 10 + 3) * MILLI, 40 * MILLI, 0]);
+    let exposed = live.exposure();
+    assert_eq!(exposed.output, [0, 40 * MICRO], "output counts once");
+    assert_eq!(exposed.input, [(10 + 10 + 3) * MICRO, 40 * MICRO, 0]);
 }
 
 // QA 16e
@@ -1443,7 +1564,7 @@ fn a_tool_result_continues_the_turn_that_asked_for_it() {
     live.receive(call);
     live.sent(result("SILENT"));
     assert_eq!(live.exposed(), called);
-    assert!(live.turns().next_context[TEXT] >= 8 * MILLI as i64);
+    assert!(live.turns().next_context[TEXT] >= 8 * MICRO as i64);
 }
 
 #[test]
