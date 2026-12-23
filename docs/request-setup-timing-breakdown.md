@@ -69,7 +69,7 @@ WebSocket connections use the same parent stages:
 | Connection | The wait starts at | The wait ends at |
 | --- | --- | --- |
 | Gemini Live | The client's `activityEnd`, `audioStreamEnd` after detected speech, `clientContent.turnComplete`, or a `toolResponse` that is not `SILENT`; otherwise the first `modelTurn` | `generationComplete`, `turnComplete`, `interrupted`, `waitingForInput`, or `toolCall` |
-| OpenAI Realtime | The client's `response.create`, or `input_audio_buffer.speech_stopped` when a response follows; otherwise `response.created` | `response.done` |
+| OpenAI Realtime | The client's `response.create`, or `input_audio_buffer.speech_stopped` or `timeout_triggered` when a response follows; otherwise `response.created` | `response.done` |
 
 If the provider reports that it has nothing to answer (`ACTIVITY_END`, or an `error` event) and no output follows, the wait ends at that report. A client that relies on automatic speech detection sends no end of input. Gemini then reports the end of speech only together with the transcript, so the wait before the first output stays in session time.
 

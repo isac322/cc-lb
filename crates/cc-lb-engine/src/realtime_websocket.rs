@@ -436,7 +436,8 @@ impl RealtimeStreamMetrics {
                     return;
                 };
                 if let Some(input) = event.realtime_input {
-                    if input.activity_start.is_some() {
+                    // The provider may still be answering the previous input.
+                    if input.activity_start.is_some() && self.provider_wait.settled_at.is_some() {
                         self.provider_wait.abandon(now);
                     }
                     // `audioStreamEnd` after silence gets no reply at all.
@@ -476,6 +477,7 @@ impl RealtimeStreamMetrics {
                 contains_bytes(frame, b"response.created")
                     || contains_bytes(frame, b"response.done")
                     || contains_bytes(frame, b"speech_stopped")
+                    || contains_bytes(frame, b"timeout_triggered")
                     || contains_bytes(frame, b"\"error\"")
             }
             RealtimeWebSocketKind::Gemini => [
@@ -539,9 +541,9 @@ impl RealtimeStreamMetrics {
                 }
                 // Server turn detection usually starts a response next, but a
                 // transcription session never does.
-                Some("input_audio_buffer.speech_stopped")
-                    if wait.owed_since.is_none() || wait.settled_at.is_some() =>
-                {
+                Some(
+                    "input_audio_buffer.speech_stopped" | "input_audio_buffer.timeout_triggered",
+                ) if wait.owed_since.is_none() || wait.settled_at.is_some() => {
                     wait.begin(now);
                     wait.settle(now);
                 }
@@ -550,7 +552,7 @@ impl RealtimeStreamMetrics {
                 Some("error") => {
                     wait.requested_responses = wait.requested_responses.saturating_sub(1);
                     if wait.open_responses == 0 && wait.requested_responses == 0 {
-                        wait.settle(now);
+                        wait.complete(now);
                     }
                 }
                 _ => {}
@@ -3022,6 +3024,15 @@ mod tests {
         let mut next = frames.to_vec();
         next.push((6000, true, r#"{"realtimeInput":{"activityStart":{}}}"#));
         assert_eq!(provider_wait(G, &next, 9_000), Some(460.0));
+        // Speaking again does not end the wait for the previous answer.
+        let overlapping = [
+            SETUP,
+            (1000, true, r#"{"realtimeInput":{"activityEnd":{}}}"#),
+            (1100, true, r#"{"realtimeInput":{"activityStart":{}}}"#),
+            (1500, false, DONE),
+            (1501, false, SPEECH_END),
+        ];
+        assert_eq!(provider_wait(G, &overlapping, 9_000), Some(500.0));
     }
 
     #[test]
@@ -3116,6 +3127,27 @@ mod tests {
             (1200, false, error),
         ];
         assert_eq!(provider_wait(O, &twice_rejected, 9_000), Some(200.0));
+        // Later automatic responses do not revive an earlier wait.
+        let timeout = r#"{"type":"input_audio_buffer.timeout_triggered"}"#;
+        for (earlier, at_end) in [(error, Some(1100.0)), (stopped, Some(1000.0))] {
+            let idle = [
+                first,
+                (
+                    1000,
+                    earlier == error,
+                    if earlier == error {
+                        r#"{"type":"response.create"}"#
+                    } else {
+                        stopped
+                    },
+                ),
+                (1100, false, earlier),
+                (10_000, false, timeout),
+                (10_100, false, created),
+                (11_000, false, done),
+            ];
+            assert_eq!(provider_wait(O, &idle, 20_000), at_end);
+        }
         // A transcription session never answers with a response.
         let transcription = [first, (1000, false, stopped), (4000, false, stopped)];
         assert_eq!(provider_wait(O, &transcription, 9_000), Some(0.0));
