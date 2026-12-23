@@ -236,7 +236,7 @@ Shared primitives live in `src/components/ui/`: `primitives.tsx`, `Select.tsx`, 
   - Anthropic WIF: SA **Reported** else **Estimated**; missing `org:admin` shows `Finish report setup` + `UsageReportLinkGuide` (only `Check now` re-checks; passive polling reads report status). OpenAI reporting uses one `<Drawer>`.
   - WIF billing: show active reason, observation, remedy, last probe, and next check or suspension reason; failed refreshes show last-known state without schedule; legacy rejections are neutral history.
   - Links (`upstream_links_v1`): flat `DetailRows`/`.well`, `undoToast` on `Unlink`, `+N` header, `initialCredentialMode: 'api_key'`. Credit grant `.well` sub-block under `This month (UTC)`: square `CreditMeterBar`, `$X.XX est. remaining`, confirmed `Remove budget`. Settings `#workload-identities` 5-col table (clickable `Upstreams`, `Retry`, example TOML w/ `allow_k8s_token_request`); `ConfigEditor` marks `upstream_wif` `Deployment-owned`.
-  - Vertex project/location/`Fallback locations` edit apart from credential. The fallback hint must say cc-lb may process requests there; it is disabled under a custom base URL, and detail shows the ordered list only when set; endpoint edits need `upstream_credentials:update` in enforce.
+  - Vertex project/location/fallbacks edit apart; fallback hint: may run there, off with custom URL; endpoint edits need `upstream_credentials:update` in enforce.
   - OpenAI coupons: future-expiry valid Codex credit (`—` if stale); `warn` within 24h or before next reset; keep dialog open on reject, hold uncertain claims pending.
 
 - **`/principals` (`src/routes/principals.tsx`, `src/components/principals/`)**:
