@@ -484,7 +484,7 @@ fn request_cache_metadata_without_capability_warns_for_unknown_anthropic_model()
 }
 
 #[tokio::test]
-async fn gemini_http_429_fails_over_and_cools_down_only_the_failed_upstream() {
+async fn gemini_http_429_fails_over_and_cools_down_only_the_failed_model() {
     for (header, cooldown_secs) in [(None, 60), (Some("5"), 5)] {
         let clock = Arc::new(cc_lb_clock::TestClock::new_at_secs(100));
         let first = upstream_record_with_kind(StorageRecordKind::GeminiApiKey);
@@ -533,17 +533,299 @@ async fn gemini_http_429_fails_over_and_cools_down_only_the_failed_upstream() {
         assert_eq!(body, Bytes::from_static(br#"{"candidates":[]}"#));
         assert_eq!(dispatch.call_count(), 2);
         let availability = lifecycle.upstream_availability();
-        let limited = ids
-            .into_iter()
-            .filter(|id| availability.is_rate_limited(*id))
-            .collect::<Vec<_>>();
-        let [failed] = limited.as_slice() else {
-            panic!("exactly one upstream must cool down: {limited:?}");
-        };
+        assert!(ids.iter().all(|id| !availability.is_rate_limited(*id)));
+        assert!(availability.is_fast_all_healthy());
         clock.advance_secs(cooldown_secs - 1);
-        assert!(availability.is_rate_limited(*failed));
+        assert!(availability.has_model_cooldowns());
         clock.advance_secs(1);
-        assert!(!availability.is_rate_limited(*failed));
+        assert!(!availability.has_model_cooldowns());
+    }
+}
+
+fn gemini_generate(path: &'static str) -> Request<Bytes> {
+    let mut request = failure_request(Bytes::from_static(br#"{"contents":[]}"#));
+    *request.uri_mut() = path.parse().expect("Gemini URI");
+    request
+        .extensions_mut()
+        .insert(ProviderScope(Provider::Gemini));
+    request
+}
+
+struct WideCooldown(tokio::sync::Notify);
+
+impl crate::upstream_health::HealthTransitionSink for WideCooldown {
+    fn on_transition(&self, _event: crate::upstream_health::UpstreamHealthTransition) {
+        self.0.notify_one();
+    }
+}
+
+#[tokio::test]
+async fn gemini_project_wide_429_cools_the_whole_upstream() {
+    const WIDE: &[u8] = br#"{"error":{"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","metadata":{"quota_limit":"OnlinePredictionRequestsPerMinutePerProjectPerRegion"}}]}}"#;
+    // The body also matters when a header already supplies the delay.
+    for header in [None, Some("5")] {
+        let first = upstream_record_with_kind(StorageRecordKind::GeminiApiKey);
+        let mut second = upstream_record_with_kind(StorageRecordKind::GeminiApiKey);
+        second.name = "alternate".to_owned();
+        let ids = [first.id, second.id];
+        let mut rejected = upstream_response(StatusCode::TOO_MANY_REQUESTS, WIDE);
+        if let Some(header) = header {
+            rejected
+                .headers_mut()
+                .insert(RETRY_AFTER, HeaderValue::from_static(header));
+        }
+        let lifecycle = Lifecycle::new_with_dynamic_view(
+            failure_authn(),
+            Arc::new(DynamicViewHolder::new(provenance_view(
+                failure_principal_view("principal-test", default_artifacts()),
+                Arc::new(TestSignerFactory),
+                vec![first, second],
+            ))),
+            Arc::new(QueueDispatch::new(vec![
+                Ok(rejected),
+                Ok(upstream_response(StatusCode::OK, br#"{"candidates":[]}"#)),
+            ])),
+            LifecycleConfig::default(),
+            Arc::new(cc_lb_clock::TestClock::new_at_secs(100)),
+        );
+        let wide = Arc::new(WideCooldown(tokio::sync::Notify::new()));
+        let availability = lifecycle.upstream_availability();
+        availability.set_transition_sink(Some(wide.clone()));
+        let request = gemini_generate("/v1beta/models/gemini-2.5-flash:generateContent");
+        let auth = lifecycle
+            .authenticate(request.headers())
+            .await
+            .expect("authenticated");
+        let response = lifecycle.handle(request, &auth).await.expect("forwarded");
+        assert_eq!(collect_response_body(response).await.0, StatusCode::OK);
+        tokio::time::timeout(Duration::from_secs(5), wide.0.notified())
+            .await
+            .expect("project-wide quota reaches the upstream cooldown");
+        assert_eq!(
+            ids.iter()
+                .filter(|id| availability.is_rate_limited(**id))
+                .count(),
+            1
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn gemini_429_with_a_stalled_body_does_not_delay_failover() {
+    let first = upstream_record_with_kind(StorageRecordKind::GeminiApiKey);
+    let mut second = upstream_record_with_kind(StorageRecordKind::GeminiApiKey);
+    second.name = "alternate".to_owned();
+    let mut stalled = upstream_response(StatusCode::TOO_MANY_REQUESTS, b"");
+    *stalled.body_mut() = Body::from_stream(async_stream::stream! {
+        std::future::pending::<()>().await;
+        yield Ok::<Bytes, std::io::Error>(Bytes::new());
+    });
+    let lifecycle = Lifecycle::new_with_dynamic_view(
+        failure_authn(),
+        Arc::new(DynamicViewHolder::new(provenance_view(
+            failure_principal_view("principal-test", default_artifacts()),
+            Arc::new(TestSignerFactory),
+            vec![first, second],
+        ))),
+        Arc::new(QueueDispatch::new(vec![
+            Ok(stalled),
+            Ok(upstream_response(StatusCode::OK, br#"{"candidates":[]}"#)),
+        ])),
+        LifecycleConfig::default(),
+        Arc::new(cc_lb_clock::TestClock::new_at_secs(100)),
+    );
+    let request = gemini_generate("/v1beta/models/gemini-2.5-flash:generateContent");
+    let auth = lifecycle
+        .authenticate(request.headers())
+        .await
+        .expect("authenticated");
+    // Shorter than the deadline for reading an error body.
+    let response = tokio::time::timeout(Duration::from_secs(1), lifecycle.handle(request, &auth))
+        .await
+        .expect("failover does not wait for the rejected body")
+        .expect("forwarded");
+    assert_eq!(collect_response_body(response).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn gemini_429_without_a_peer_is_relayed_unchanged_and_still_classified() {
+    const WIDE: &[u8] = br#"{ "error": {"status":"RESOURCE_EXHAUSTED","message":"Project exceeded its monthly spending cap."}}"#;
+    const MODEL: &[u8] = br#"{ "error": {"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted, please try again later."}}"#;
+    for (body, wide) in [(WIDE, true), (MODEL, false)] {
+        let record = upstream_record_with_kind(StorageRecordKind::GeminiApiKey);
+        let id = record.id;
+        let lifecycle = Lifecycle::new_with_dynamic_view(
+            failure_authn(),
+            Arc::new(DynamicViewHolder::new(provenance_view(
+                failure_principal_view("principal-test", default_artifacts()),
+                Arc::new(TestSignerFactory),
+                vec![record],
+            ))),
+            Arc::new(QueueDispatch::new(vec![Ok(upstream_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                body,
+            ))])),
+            LifecycleConfig::default(),
+            Arc::new(cc_lb_clock::TestClock::new_at_secs(100)),
+        );
+        let request = gemini_generate("/v1beta/models/gemini-2.5-flash:generateContent");
+        let auth = lifecycle
+            .authenticate(request.headers())
+            .await
+            .expect("authenticated");
+        let response = lifecycle.handle(request, &auth).await.expect("relayed");
+        assert_eq!(
+            collect_response_body(response).await,
+            (StatusCode::TOO_MANY_REQUESTS, Bytes::from_static(body))
+        );
+        let availability = lifecycle.upstream_availability();
+        assert_eq!(availability.is_rate_limited(id), wide);
+        assert!(availability.has_model_cooldowns());
+    }
+}
+
+#[tokio::test]
+async fn gemini_success_clears_the_models_cooldown_for_json_and_sse() {
+    const DONE: &[u8] = br#"{"candidates":[{"content":{"role":"model","parts":[{"text":"OK"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1,"totalTokenCount":2}}"#;
+    const DONE_SSE: &[u8] = b"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"OK\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":1,\"candidatesTokenCount\":1,\"totalTokenCount\":2}}\n\n";
+    const JSON_PATH: &str = "/v1beta/models/gemini-2.5-flash:generateContent";
+    const SSE_PATH: &str = "/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse";
+    for (path, body, content_type) in [
+        (JSON_PATH, DONE, "application/json"),
+        (SSE_PATH, DONE_SSE, "text/event-stream"),
+    ] {
+        let rejected = upstream_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            br#"{"error":{"status":"RESOURCE_EXHAUSTED"}}"#,
+        );
+        let mut last = upstream_response(StatusCode::OK, body);
+        last.headers_mut()
+            .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+        // One upstream, so a cooling model is still sent to it as the last resort.
+        let lifecycle = Lifecycle::new_with_dynamic_view(
+            failure_authn(),
+            Arc::new(DynamicViewHolder::new(provenance_view(
+                failure_principal_view("principal-test", default_artifacts()),
+                Arc::new(TestSignerFactory),
+                vec![upstream_record_with_kind(StorageRecordKind::GeminiApiKey)],
+            ))),
+            Arc::new(QueueDispatch::new(vec![
+                Ok(rejected),
+                Ok(upstream_response(StatusCode::OK, DONE)),
+                Ok(last),
+            ])),
+            LifecycleConfig::default(),
+            Arc::new(cc_lb_clock::TestClock::new_at_secs(100)),
+        );
+        let mut seen = Vec::new();
+        for path in [path, "/v1beta/models/gemini-2.5-pro:generateContent", path] {
+            let request = gemini_generate(path);
+            let auth = lifecycle
+                .authenticate(request.headers())
+                .await
+                .expect("authenticated");
+            let response = lifecycle.handle(request, &auth).await.expect("forwarded");
+            let (status, _) = collect_response_body(response).await;
+            seen.push((
+                status,
+                lifecycle.upstream_availability().has_model_cooldowns(),
+            ));
+        }
+        assert_eq!(
+            seen,
+            [
+                (StatusCode::TOO_MANY_REQUESTS, true),
+                (StatusCode::OK, true),
+                (StatusCode::OK, false),
+            ],
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn gemini_cooldown_key_follows_googles_quota_scope() {
+    use cc_lb_domain::{VertexTarget, VertexUpstreamConfig};
+    let context = |model: &str, tier: Option<&str>| {
+        let mut ctx = RequestContext::builder().build();
+        ctx.canonical_model_id = model.to_owned();
+        ctx.requested_service_tier = tier.map(str::to_owned);
+        ctx
+    };
+    let vertex = |project: &str, location: &str| {
+        let mut record = upstream_record_with_kind(StorageRecordKind::VertexCredential);
+        record.vertex = Some(VertexUpstreamConfig {
+            target: VertexTarget::Regional {
+                project_id: project.to_owned().into(),
+                location: location.to_owned().into(),
+            },
+            api_version: Default::default(),
+        });
+        record
+    };
+    let standard = context("gemini-4-neon", None);
+    let key = |record: &UpstreamRecord, ctx: &RequestContext| {
+        routing::gemini_cooldown_key(record, ctx).expect("Gemini key")
+    };
+    let a = vertex("project-one", "global");
+
+    // Credentials of one project and location share a quota; nothing else does.
+    assert_eq!(
+        key(&a, &standard),
+        key(&vertex("project-one", "global"), &standard)
+    );
+    assert_ne!(
+        key(&a, &standard),
+        key(&vertex("project-one", "us"), &standard)
+    );
+    assert_ne!(
+        key(&a, &standard),
+        key(&vertex("project-two", "global"), &standard)
+    );
+    let mut custom = vertex("project-one", "global");
+    custom.base_url = Some("https://proxy.example/".parse().expect("URL"));
+    assert_ne!(key(&a, &standard), key(&custom, &standard));
+    for kind in [
+        StorageRecordKind::GeminiApiKey,
+        StorageRecordKind::GeminiOauth,
+        StorageRecordKind::VertexApiKey,
+    ] {
+        let (one, two) = (
+            upstream_record_with_kind(kind),
+            upstream_record_with_kind(kind),
+        );
+        assert_eq!(key(&one, &standard), key(&one, &standard));
+        assert_ne!(key(&one, &standard), key(&two, &standard));
+    }
+
+    assert_ne!(key(&a, &standard), key(&a, &context("gemini-helium", None)));
+    for same in ["", "standard", "surprise"] {
+        assert_eq!(
+            key(&a, &standard),
+            key(&a, &context("gemini-4-neon", Some(same)))
+        );
+    }
+    let priority = context("gemini-4-neon", Some("priority"));
+    let flex = context("gemini-4-neon", Some("flex"));
+    assert_eq!(
+        key(&a, &priority),
+        key(&a, &context("gemini-4-neon", Some(" PRIORITY ")))
+    );
+    assert_ne!(key(&a, &priority), key(&a, &standard));
+    assert_ne!(key(&a, &priority), key(&a, &flex));
+    // Subscriptions have no service tiers.
+    let oauth = upstream_record_with_kind(StorageRecordKind::GeminiOauth);
+    assert_eq!(key(&oauth, &priority), key(&oauth, &standard));
+
+    assert!(routing::gemini_cooldown_key(&a, &context("", None)).is_none());
+    for kind in [
+        StorageRecordKind::AnthropicOauth,
+        StorageRecordKind::OpenaiOauth,
+        StorageRecordKind::XaiOauth,
+    ] {
+        assert!(
+            routing::gemini_cooldown_key(&upstream_record_with_kind(kind), &standard).is_none()
+        );
     }
 }
 
@@ -3074,7 +3356,10 @@ async fn issue_1002_sse_relay_expires_from_dispatch_not_message_start()
         dispatch_started,
         dispatch_unix_secs,
         None,
-        0,
+        AttemptRateLimit {
+            epoch: 0,
+            model: None,
+        },
         false,
     );
     let mut body = response.into_body();
@@ -3119,7 +3404,10 @@ async fn issue_1002_sse_relay_expires_from_dispatch_not_message_start()
             dispatch_started,
             dispatch_unix_secs,
             None,
-            0,
+            AttemptRateLimit {
+                epoch: 0,
+                model: None,
+            },
             false,
         )
         .await;

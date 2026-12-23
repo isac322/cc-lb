@@ -675,6 +675,56 @@ async fn qa_err_4_vertex_429_scope_exclusions_accumulate_before_express() {
 }
 
 #[tokio::test]
+async fn vertex_429_cools_one_model_across_the_projects_credentials() {
+    let credential = |id: u128, location: &str| {
+        let mut upstream = record(id, UpstreamKind::VertexApiKey, true);
+        upstream.base_url = None;
+        upstream.vertex = Some(VertexUpstreamConfig {
+            target: VertexTarget::Regional {
+                project_id: "shared-project-1".to_owned().into(),
+                location: location.to_owned().into(),
+            },
+            api_version: Default::default(),
+        });
+        upstream
+    };
+    let dispatch = Arc::new(Dispatch {
+        replies: Mutex::new(VecDeque::from([
+            Reply::Json(StatusCode::TOO_MANY_REQUESTS, br#"{"error":"quota"}"#),
+            Reply::Json(StatusCode::OK, br#"{"candidates":[]}"#),
+            Reply::Json(StatusCode::OK, br#"{"candidates":[]}"#),
+            Reply::Json(StatusCode::OK, br#"{"candidates":[]}"#),
+        ])),
+        ..Dispatch::default()
+    });
+    let lifecycle = lifecycle(
+        vec![
+            credential(1, "us-central1"),
+            credential(2, "us-central1"),
+            credential(3, "europe-west4"),
+        ],
+        dispatch.clone(),
+        false,
+    );
+    for model in ["gemini-2.5-flash", "gemini-2.5-flash", "gemini-2.5-pro"] {
+        let path = format!("/v1beta/models/{model}:generateContent");
+        let request = gemini_request(Method::POST, &path, br#"{"contents":[]}"#);
+        assert_eq!(send(&lifecycle, request).await.0, StatusCode::OK);
+    }
+    let requests = dispatch.requests.lock().expect("request lock");
+    let hosts: Vec<_> = requests
+        .iter()
+        .map(|request| request.url().host_str().expect("host").to_owned())
+        .collect();
+    // Rejected, failed over, sibling skipped on the next request, other model unaffected.
+    let (us, eu) = (
+        "us-central1-aiplatform.googleapis.com",
+        "europe-west4-aiplatform.googleapis.com",
+    );
+    assert_eq!(hosts, [us, eu, eu, us]);
+}
+
+#[tokio::test]
 async fn qa_reg_1_existing_gemini_api_key_wire_shape_is_unchanged() {
     let dispatch = Arc::new(Dispatch {
         replies: Mutex::new(VecDeque::from([Reply::Json(

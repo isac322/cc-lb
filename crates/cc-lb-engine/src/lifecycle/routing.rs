@@ -1,5 +1,6 @@
 use super::types::duration_to_us;
 use super::*;
+use crate::upstream_health::{ModelCooldownKey, UpstreamAvailability};
 
 pub fn observe_rate_limits(
     headers: &HeaderMap,
@@ -819,6 +820,79 @@ pub(super) fn vertex_scope(record: &UpstreamRecord) -> Option<(String, String)> 
         cc_lb_domain::VertexTarget::Express => None,
     }
 }
+/// The quota a Gemini 429 speaks for: one model and service tier on one upstream, or on
+/// every credential of the same Vertex project and location.
+pub(super) fn gemini_cooldown_key(
+    record: &UpstreamRecord,
+    ctx: &RequestContext,
+) -> Option<ModelCooldownKey> {
+    if record.kind.provider() != Provider::Gemini || ctx.canonical_model_id.is_empty() {
+        return None;
+    }
+    let tier = ctx.requested_service_tier.as_deref().unwrap_or_default();
+    let tier = ["priority", "flex"]
+        .into_iter()
+        .find(|known| {
+            record.kind != StorageUpstreamKind::GeminiOauth
+                && tier.trim().eq_ignore_ascii_case(known)
+        })
+        .unwrap_or("standard");
+    let vertex = matches!(
+        record.kind,
+        StorageUpstreamKind::VertexApiKey | StorageUpstreamKind::VertexCredential
+    )
+    .then(|| vertex_scope(record))
+    .flatten()
+    // A custom endpoint is not Google's quota, whatever project it is labelled with.
+    .filter(|_| record.base_url.is_none());
+    let mut digest = Sha256::new();
+    digest.update(b"gemini-cooldown-v1\0");
+    let mut field = |value: &[u8]| {
+        digest.update((value.len() as u64).to_be_bytes());
+        digest.update(value);
+    };
+    field(ctx.canonical_model_id.as_bytes());
+    field(tier.as_bytes());
+    match &vertex {
+        Some((project, location)) => {
+            field(project.as_bytes());
+            field(location.as_bytes());
+        }
+        None => field(record.id.as_bytes()),
+    }
+    let digest: [u8; 32] = digest.finalize().into();
+    let mut key = [0; 16];
+    key.copy_from_slice(&digest[..16]);
+    Some(ModelCooldownKey(Uuid::from_bytes(key)))
+}
+
+/// Milliseconds left on the requested model's cooldown for each cooling candidate.
+/// Empty for other providers and whenever no model is cooling down.
+pub(super) fn gemini_cooldowns(
+    availability: &UpstreamAvailability,
+    view: &DynamicView,
+    provider: Provider,
+    ctx: &RequestContext,
+    candidates: &[UpstreamCandidate],
+) -> HashMap<Uuid, u64> {
+    if provider != Provider::Gemini || !availability.has_model_cooldowns() {
+        return HashMap::new();
+    }
+    view.upstreams_snapshot()
+        .iter()
+        .filter(|record| {
+            candidates
+                .iter()
+                .any(|candidate| candidate.upstream_id == record.id)
+        })
+        .filter_map(|record| {
+            let key = gemini_cooldown_key(record, ctx)?;
+            let remaining = availability.model_cooldown_remaining_ms(key);
+            (remaining > 0).then_some((record.id, remaining))
+        })
+        .collect()
+}
+
 /// Re-routes a request after a failover-eligible failure. Re-runs the
 /// principal's filter pipeline over fresh candidates minus every upstream
 /// already tried, so one routing convention covers the first pick and each
@@ -942,14 +1016,27 @@ impl<'v, 'a> FailoverRouter<'v, 'a> {
             candidates
                 .retain(|candidate| candidate.kind != cc_lb_domain::UpstreamKind::OpenaiOauth);
         }
-        if !lifecycle.availability.is_fast_all_healthy() {
-            let partitioned = lifecycle
-                .availability
-                .partition_candidates_with_probe_policy(
-                    candidates,
-                    |candidate| candidate.upstream_id,
-                    self.counts_for_health_recovery,
-                );
+        let model_cooldowns = gemini_cooldowns(
+            &lifecycle.availability,
+            self.view,
+            self.request_kind.provider(),
+            ctx,
+            &candidates,
+        );
+        if !candidates.is_empty()
+            && (!lifecycle.availability.is_fast_all_healthy() || !model_cooldowns.is_empty())
+        {
+            let partitioned = lifecycle.availability.partition_candidates_with_cooldowns(
+                candidates,
+                |candidate| candidate.upstream_id,
+                self.counts_for_health_recovery,
+                |candidate| {
+                    model_cooldowns
+                        .get(&candidate.upstream_id)
+                        .copied()
+                        .unwrap_or(0)
+                },
+            );
             if partitioned.panic_mode
                 && matches!(
                     reason,
@@ -983,11 +1070,13 @@ impl<'v, 'a> FailoverRouter<'v, 'a> {
             .filters_for(self.request_kind.provider());
         let now_ms = unix_now_ms(&*lifecycle.clock);
         let fallback = self.eligibility.prefer(&mut candidates, |candidate| {
-            !lifecycle.is_upstream_degraded_or_rate_limited(
-                candidate.upstream_id,
-                now_ms / 1000,
-                now_ms,
-            ) && !subscription_hard_blocked(&ctx.canonical_model_id, candidate, now_ms)
+            !model_cooldowns.contains_key(&candidate.upstream_id)
+                && !lifecycle.is_upstream_degraded_or_rate_limited(
+                    candidate.upstream_id,
+                    now_ms / 1000,
+                    now_ms,
+                )
+                && !subscription_hard_blocked(&ctx.canonical_model_id, candidate, now_ms)
         });
         let mut soft_prefer_fallback = fallback.or(prefer_gemini_service_tier(
             self.request_kind,
@@ -1044,6 +1133,7 @@ impl<'v, 'a> FailoverRouter<'v, 'a> {
             &gemini_matches,
             self.has_session_key,
             now_ms,
+            &model_cooldowns,
         );
         let selected = terminal_decision.upstream_id.and_then(|upstream_id| {
             pipeline_result

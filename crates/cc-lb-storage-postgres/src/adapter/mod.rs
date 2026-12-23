@@ -2,7 +2,8 @@ use std::sync::{Arc, atomic::AtomicBool};
 
 use cc_lb_clock::ClockHandle;
 use cc_lb_storage_api::{
-    ChangeEvent, GeminiCacheHint, NotifierConnectionState, StorageError, StorageResult,
+    ChangeEvent, GeminiCacheHint, ModelCooldownNotice, NotifierConnectionState, StorageError,
+    StorageResult,
 };
 use chrono::{DateTime, TimeZone, Utc};
 use sqlx::PgPool;
@@ -52,6 +53,7 @@ pub struct PostgresStorage {
     pub(crate) clock: ClockHandle,
     pub(crate) change_tx: tokio::sync::broadcast::Sender<ChangeEvent>,
     pub(crate) gemini_hint_tx: tokio::sync::broadcast::Sender<GeminiCacheHint>,
+    pub(crate) model_cooldown_tx: tokio::sync::broadcast::Sender<ModelCooldownNotice>,
     pub(crate) notifier_running: Arc<AtomicBool>,
     pub(crate) notifier_connection_state: Arc<NotifierConnectionState>,
 }
@@ -68,6 +70,7 @@ impl PostgresStorage {
             clock,
             change_tx: notifier::sender(),
             gemini_hint_tx: notifier::sender(),
+            model_cooldown_tx: notifier::sender(),
             notifier_running: Arc::new(AtomicBool::new(false)),
             notifier_connection_state: Arc::new(NotifierConnectionState::new_disconnected()),
         }

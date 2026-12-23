@@ -2303,6 +2303,58 @@ async fn healthy_native_buffered_responses_preserve_bytes_and_cached_content_own
         assert_eq!(store.len(), 1);
     }
 }
+
+#[tokio::test]
+async fn cached_content_stays_with_its_owner_while_the_model_cools_down() {
+    let owner = Uuid::from_u128(2);
+    let store = Arc::new(MemoryAffinityStore::default());
+    store.insert(
+        UpstreamAffinityKey {
+            principal_id: "principal-test".to_owned(),
+            provider: "gemini".to_owned(),
+            kind: UpstreamAffinityKind::GeminiCachedContent,
+            value_sha256: Sha256::digest(b"cachedContents/pinned").into(),
+        },
+        owner,
+    );
+    let records = [(Uuid::from_u128(1), "gemini-peer"), (owner, "gemini-owner")]
+        .map(|(id, name)| {
+            let mut record = upstream_record(id, name, true);
+            record.kind = cc_lb_storage_api::upstream::UpstreamKind::GeminiApiKey;
+            record
+        })
+        .to_vec();
+    let dispatch = RecordingDispatch::with_responses(vec![
+        ResponseSpec::StatusWithHeaders(
+            StatusCode::TOO_MANY_REQUESTS,
+            vec![],
+            json!({"error":{"status":"RESOURCE_EXHAUSTED"}}),
+        ),
+        ResponseSpec::Json(
+            json!({"candidates":[{"content":{"parts":[{"text":"hello"}]},"finishReason":"STOP"}]}),
+        ),
+    ]);
+    let lifecycle = lifecycle(records, dispatch.clone(), Some(store));
+    let mut statuses = Vec::new();
+    for _ in 0..2 {
+        let request = provider_request(
+            cc_lb_domain::Provider::Gemini,
+            "/v1beta/models/gemini-test:generateContent",
+            json!({"contents":[],"cachedContent":"cachedContents/pinned"}),
+        );
+        let response = handle_authenticated(&lifecycle, request)
+            .await
+            .expect("pinned request");
+        statuses.push(collect_body(response).await.0);
+    }
+    assert_eq!(statuses, [StatusCode::TOO_MANY_REQUESTS, StatusCode::OK]);
+    let urls = dispatch.urls.lock().unwrap();
+    assert!(
+        urls.iter().all(|url| url.contains("gemini-owner")),
+        "{urls:?}"
+    );
+}
+
 #[tokio::test]
 async fn ordinary_anthropic_sse_without_affinity_state_passes_through() {
     let upstream = Uuid::parse_str("00000000-0000-0000-0000-000000000002").unwrap();

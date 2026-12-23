@@ -985,6 +985,23 @@ impl LimitSubjectProvider for BuiltinAuthn {
         })
     }
 }
+/// Cooldown state captured before an attempt is dispatched, so its success can clear
+/// only the 429s that preceded it.
+#[derive(Clone, Copy)]
+pub(crate) struct AttemptRateLimit {
+    pub(super) epoch: u64,
+    /// Set for Gemini requests that name a model.
+    pub(super) model: Option<crate::upstream_health::ModelCooldownKey>,
+}
+
+impl AttemptRateLimit {
+    pub(super) fn clear_model(self, availability: &crate::upstream_health::UpstreamAvailability) {
+        if let Some(key) = self.model {
+            availability.record_model_success(key, self.epoch);
+        }
+    }
+}
+
 pub(super) struct CollectedResponse {
     pub(super) status: StatusCode,
     pub(super) headers: HeaderMap,
