@@ -37,6 +37,16 @@ export function quotaSeverity(
   return 'ok';
 }
 
+/** Far ahead of even pace, or used up. */
+export function limitSeverity(
+  usedPct: number | null,
+  pacePct: number | null,
+): QuotaSeverity {
+  return usedPct !== null && usedPct >= 100
+    ? 'danger'
+    : quotaSeverity(usedPct, pacePct);
+}
+
 /**
  * The one display rule for a quota utilization figure (0-100): whole
  * percent everywhere, lists, cards and chart tooltips alike. A reading that

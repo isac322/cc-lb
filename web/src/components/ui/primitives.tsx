@@ -61,6 +61,30 @@ export function cx(...parts: Array<string | false | null | undefined>): string {
 
 // ─── Card ────────────────────────────────────────────────────────────────────
 /** Groups one object. It has no box: it sits directly on the sheet. */
+/**
+ * Text that may turn semibold when chosen: it always takes the room of its
+ * heavier form, so choosing it moves nothing.
+ */
+export function SteadyLabel({
+  text,
+  className,
+}: {
+  text: string;
+  className?: string;
+}) {
+  return (
+    <span
+      data-text={text}
+      className={cx(
+        'grid *:[grid-area:1/1] after:invisible after:font-semibold after:[grid-area:1/1] after:content-[attr(data-text)]',
+        className,
+      )}
+    >
+      <span>{text}</span>
+    </span>
+  );
+}
+
 export function Card({ className, ...rest }: HTMLAttributes<HTMLDivElement>) {
   return <div className={cx('glass rounded-md', className)} {...rest} />;
 }
@@ -1421,8 +1445,8 @@ const SEGMENT_SIZES = {
 
 /**
  * Single-choice segmented control (ARIA radiogroup): text options; the chosen
- * one gets the raise-2 fill, ink text and a 2px ink underline. It is a filter
- * or a mode, not a place, so it never gets brackets. Arrow keys move and
+ * one has the fill and accent line of a chosen tab. It is a filter or a mode,
+ * not a place, so it never gets brackets. Arrow keys move and
  * select, Home/End jump to the ends; only the selected segment is tabbable.
  */
 export function SegmentedControl<T extends string | number>({
@@ -1484,7 +1508,7 @@ export function SegmentedControl<T extends string | number>({
             'focus-visible:z-10 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2',
             SEGMENT_SIZES[size],
             option.value === value
-              ? 'bg-raise-2 text-text'
+              ? 'bg-(--color-place) text-text'
               : 'text-text-muted hover:bg-hover-bg hover:text-text',
           )}
         >

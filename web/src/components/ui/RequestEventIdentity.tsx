@@ -227,7 +227,7 @@ export function IdentifierFacts({
     ['Thread', identity?.thread_id],
     ['Parent thread', identity?.parent_thread_id],
     ['API session', identity?.api_session_id],
-    [identity ? 'Raw thread' : 'Session', event.thread_id],
+    [identity?.session_id ? 'Raw thread' : 'Session', event.thread_id],
     ['Observed session', event.observed_session_id],
     ['Parent session', event.parent_session_id],
   ] as const) {

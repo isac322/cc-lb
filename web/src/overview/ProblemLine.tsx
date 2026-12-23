@@ -4,7 +4,7 @@ import { NeedsActionRows } from '../components/kit/NeedsActionRows';
 import { Button, cx } from '../components/ui/primitives';
 import type { BillingChecks } from '../lib/hooks/useUpstreamStates';
 import type { UpstreamState } from '../lib/upstreamState';
-import { billingGap } from './BillingNotice';
+import { billingGap, billingGapShort } from './BillingNotice';
 
 /**
  * The one line about upstreams that need an operator. Opening it lists them
@@ -13,10 +13,13 @@ import { billingGap } from './BillingNotice';
 export function ProblemLine({
   states,
   billing,
+  settling,
 }: {
   /** The upstreams that need action, worst first. */
   states: readonly UpstreamState[];
   billing: BillingChecks;
+  /** More problems may still come in. */
+  settling: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const listId = useId();
@@ -28,13 +31,13 @@ export function ProblemLine({
     faults.some(({ severity }) => severity === 'bad'),
   );
   const Icon = bad ? CircleAlert : TriangleAlert;
-  // A count that grows as billing answers arrive would be wrong twice.
-  const summary =
-    count === 0
-      ? gap
-      : billing.pending.length > 0
-        ? 'Upstreams need action'
-        : `${count} ${count === 1 ? 'upstream needs' : 'upstreams need'} action`;
+  // A count that grows as answers arrive would be wrong twice.
+  const settled = !settling && billing.pending.length === 0;
+  const need = settled
+    ? `${count} ${count === 1 ? 'upstream needs' : 'upstreams need'} action`
+    : 'Upstreams need action';
+  const short = settled ? billingGapShort(billing) : null;
+  const summary = count === 0 ? gap : [need, short].filter(Boolean).join(', ');
   return (
     <section
       aria-label="Problems"

@@ -47,8 +47,8 @@ function useHasKey(principals: readonly Principal[] | undefined) {
 
 /**
  * The way from an empty installation to the first answered request. Mount it
- * while no success is known; it asks once whether there ever was one and then
- * renders nothing.
+ * while there is no upstream or no success is known; it asks once whether there
+ * ever was one and then renders nothing.
  */
 export function FirstRunChecklist() {
   const upstreamsQuery = useUpstreams();
@@ -64,7 +64,9 @@ export function FirstRunChecklist() {
   ) {
     return null;
   }
-  if (succeeded.data && succeeded.data.events.length > 0) return null;
+  const answered = (succeeded.data?.events.length ?? 0) > 0;
+  // Without any upstream the next request fails, whatever once succeeded.
+  if (answered && upstreamsQuery.data?.upstreams.length !== 0) return null;
 
   // A list the viewer may not read counts as not done; its step says how.
   const [firstPrincipal] = principals ?? [];
@@ -131,7 +133,7 @@ export function FirstRunChecklist() {
       title: 'Connect a client',
       detail:
         'Point Claude Code, Codex or your own code at cc-lb. This finishes with the first successful request.',
-      done: false,
+      done: answered,
       action: (className) => (
         <Link to="/connect" className={className}>
           Open Connect

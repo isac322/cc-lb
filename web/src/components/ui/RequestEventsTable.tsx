@@ -1,14 +1,6 @@
 import { ArrowUp, ListFilter } from 'lucide-react';
 import type React from 'react';
-import {
-  Fragment,
-  memo,
-  useCallback,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-} from 'react';
+import { Fragment, memo, useCallback, useMemo, useRef, useState } from 'react';
 import { eventTime } from '../../lib/api';
 import {
   displayedSession,
@@ -42,6 +34,7 @@ import {
   RESULT_TONE_CLASS,
   type RequestResult,
   requestResult,
+  sessionFilterOf,
   shortModel,
   tookMs,
 } from './requestResult';
@@ -62,45 +55,12 @@ export { providerForEvent } from './requestResult';
 
 export type RequestDensity = 'quiet' | 'detailed';
 export type RequestFilterField =
-  'principal_id' | 'upstream_id' | 'session' | 'model';
+  'principal_id' | 'upstream_id' | 'session' | 'session_id' | 'model';
 export type OnRequestFilter = (
   field: RequestFilterField,
   value: string,
   label: string,
 ) => void;
-
-/**
- * Rows follow the width of the table's own container. `line` is one line per
- * request with every figure in its own column; where that is too wide it gives
- * up Took, then Session. `double` puts the upstream under the principal and the
- * kind under the model. `card` is for phones and narrow panes, without a header.
- *
- * Columns take their width from their content, so names stay on one line and
- * every row of a layout has the same height. A step whose content does not fit
- * gives way to the next one.
- */
-type Layout = 'line' | 'double' | 'card';
-
-interface Step {
-  id: string;
-  layout: Layout;
-  /** In rem, so a larger text size moves on earlier. */
-  minRem: number;
-  without: readonly ColumnKey[];
-}
-
-const STEPS: readonly Step[] = [
-  { id: 'line', layout: 'line', minRem: 62, without: [] },
-  { id: 'no-took', layout: 'line', minRem: 57, without: ['took'] },
-  {
-    id: 'no-session',
-    layout: 'line',
-    minRem: 50,
-    without: ['took', 'session'],
-  },
-  { id: 'double', layout: 'double', minRem: 38, without: [] },
-];
-const CARD: Step = { id: 'card', layout: 'card', minRem: 0, without: [] };
 
 type ColumnKey =
   | 'time'
@@ -131,29 +91,54 @@ const COLUMNS: Record<ColumnKey, { label: string; numeric?: boolean }> = {
   cost: { label: 'Cost', numeric: true },
 };
 
-const LINE_COLUMNS: readonly ColumnKey[] = [
-  'time',
-  'principal',
-  'upstream',
-  'session',
-  'kind',
-  'model',
-  'result',
-  'tokens',
-  'cached',
-  'cost',
-  'took',
-];
+/**
+ * Rows follow the width of the table's own container. `line` is one line per
+ * request with every figure in its own column; where that is too wide it gives
+ * up Took, then Session. `double` puts the upstream under the principal and the
+ * kind under the model. `card` is for phones and narrow panes, without a header.
+ */
+type Layout = 'line' | 'double' | 'card';
 
-const DOUBLE_COLUMNS: readonly ColumnKey[] = [
-  'time',
-  'route',
-  'model',
-  'result',
-  'tokens',
-  'cached',
-  'cost',
+type Widths = Partial<Record<ColumnKey, number>>;
+
+/**
+ * Column widths in rem, so a larger text size moves on earlier. They never
+ * follow the content: columns stay put while requests come in, and a long name
+ * wraps inside its row.
+ */
+const LINE: Widths = {
+  time: 4.5,
+  principal: 7.75,
+  upstream: 11,
+  session: 6,
+  kind: 4.5,
+  model: 9.5,
+  result: 6.5,
+  tokens: 7,
+  cached: 4.5,
+  cost: 4.5,
+  took: 4,
+};
+const { took: _took, ...LINE_NO_TOOK } = LINE;
+const { session: _session, ...LINE_NO_SESSION } = LINE_NO_TOOK;
+const DOUBLE: Widths = {
+  time: 4,
+  route: 8,
+  model: 9.5,
+  result: 6.75,
+  tokens: 6.5,
+  cached: 4,
+  cost: 4,
+};
+const STEPS: readonly { layout: Layout; widths: Widths }[] = [
+  { layout: 'line', widths: LINE },
+  { layout: 'line', widths: LINE_NO_TOOK },
+  { layout: 'line', widths: LINE_NO_SESSION },
+  { layout: 'double', widths: DOUBLE },
 ];
+const CARD: { layout: Layout; widths: Widths } = { layout: 'card', widths: {} };
+/** The detailed token cell states the cache hit itself. */
+const DETAILED_TOKENS_REM = 11.75;
 
 export interface RequestEventsTableProps {
   events: readonly RequestEventWithPhase[];
@@ -201,27 +186,9 @@ export interface RequestEventsTableProps {
   onSelect?: (id: string | null) => void;
 }
 
-/**
- * Text that stays on one line up to `cap`; only a longer name wraps, wherever
- * it has to, instead of at its first hyphen.
- */
-function OneLine({
-  cap,
-  children,
-}: {
-  cap: string;
-  children: React.ReactNode;
-}) {
-  return (
-    <span
-      className={cx(
-        'inline-block w-max align-top [overflow-wrap:anywhere]',
-        cap,
-      )}
-    >
-      {children}
-    </span>
-  );
+/** Wraps wherever it has to, so a long name stays inside its column. */
+function Name({ children }: { children: React.ReactNode }) {
+  return <span className="[overflow-wrap:anywhere]">{children}</span>;
 }
 
 /** Characters of a result that fit one line of the two-line rows. */
@@ -254,20 +221,12 @@ function ResultText({
       {result.code}
     </span>
   ) : null;
-  if (stacked) {
-    return (
-      <OneLine cap="max-w-28">
-        {text}
-        {inline ? ' ' : null}
-        {code}
-      </OneLine>
-    );
-  }
   return (
-    <span className="flex flex-wrap items-baseline gap-x-2">
-      <OneLine cap="max-w-48">{text}</OneLine>
+    <Name>
+      {text}
+      {inline ? ' ' : null}
       {code}
-    </span>
+    </Name>
   );
 }
 
@@ -445,6 +404,7 @@ const RequestEventRow = memo(function RequestEventRow({
   ) : (
     clock
   );
+  const sessionFilter = sessionFilterOf(event);
   const session = (
     <SessionChip
       sessionId={displayedSession(event)}
@@ -466,28 +426,21 @@ const RequestEventRow = memo(function RequestEventRow({
           size={14}
         />
       ) : null}
-      {model != null ? (
-        <span
-          className={cx(
-            'font-mono text-data [overflow-wrap:anywhere]',
-            layout === 'card'
-              ? 'min-w-0'
-              : layout === 'double'
-                ? 'w-max max-w-36'
-                : 'w-max max-w-44',
-          )}
-          title={model}
-        >
-          {shortModel(model)}
-        </span>
-      ) : (
-        <EmptyValue label="No model" />
-      )}
-      {tier ? (
-        <span className="shrink-0 whitespace-nowrap text-caption text-text-faint">
-          {tier}
-        </span>
-      ) : null}
+      <span className="min-w-0">
+        {model != null ? (
+          <span
+            className="font-mono text-data [overflow-wrap:anywhere]"
+            title={model}
+          >
+            {shortModel(model)}
+          </span>
+        ) : (
+          <EmptyValue label="No model" />
+        )}
+        {tier ? (
+          <span className="text-caption text-text-faint"> {tier}</span>
+        ) : null}
+      </span>
     </span>
   );
 
@@ -592,8 +545,8 @@ const RequestEventRow = memo(function RequestEventRow({
       <TableCell
         key="time"
         className={cx(
-          'whitespace-nowrap tabular-nums text-text-muted',
-          relative && 'min-w-18',
+          'tabular-nums text-text-muted',
+          !date && 'whitespace-nowrap',
         )}
       >
         {time}
@@ -601,7 +554,7 @@ const RequestEventRow = memo(function RequestEventRow({
     ),
     principal: () => (
       <TableCell key="principal" className="group/cell relative font-medium">
-        <OneLine cap="max-w-52">{principalText}</OneLine>
+        <Name>{principalText}</Name>
         <FilterButton
           field="principal_id"
           value={event.principal_id}
@@ -612,7 +565,7 @@ const RequestEventRow = memo(function RequestEventRow({
     ),
     upstream: () => (
       <TableCell key="upstream" className="group/cell relative">
-        <OneLine cap="max-w-52">{upstreamText}</OneLine>
+        <Name>{upstreamText}</Name>
         <FilterButton
           field="upstream_id"
           value={event.upstream_id}
@@ -625,7 +578,7 @@ const RequestEventRow = memo(function RequestEventRow({
       <TableCell key="route">
         {showPrincipal ? (
           <span className="group/cell relative block font-medium">
-            <OneLine cap="max-w-40">{principalText}</OneLine>
+            <Name>{principalText}</Name>
             <FilterButton
               field="principal_id"
               value={event.principal_id}
@@ -643,7 +596,7 @@ const RequestEventRow = memo(function RequestEventRow({
                 : 'font-medium text-text',
             )}
           >
-            <OneLine cap="max-w-40">{upstreamText}</OneLine>
+            <Name>{upstreamText}</Name>
             <FilterButton
               field="upstream_id"
               value={event.upstream_id}
@@ -658,15 +611,15 @@ const RequestEventRow = memo(function RequestEventRow({
       <TableCell key="session" className="group/cell relative">
         <span className="flex w-20">{session}</span>
         <FilterButton
-          field="session"
-          value={event.thread_id}
+          field={sessionFilter?.field ?? 'session'}
+          value={sessionFilter?.value}
           label="this session"
           onFilter={onFilter}
         />
       </TableCell>
     ),
     kind: () => (
-      <TableCell key="kind" className="whitespace-nowrap text-text-muted">
+      <TableCell key="kind" className="text-text-muted">
         {kindText}
       </TableCell>
     ),
@@ -714,7 +667,7 @@ const RequestEventRow = memo(function RequestEventRow({
       density === 'detailed' ? (
         <CostCell key="cost" event={event} isPartial={isPartial} />
       ) : (
-        <TableCell key="cost" numeric>
+        <TableCell key="cost" numeric className="whitespace-normal!">
           {costText ?? <EmptyValue label="No cost recorded" />}
         </TableCell>
       ),
@@ -858,44 +811,37 @@ export const RequestEventsTable = memo(function RequestEventsTable({
   const showUpstream = columns?.upstream ?? true;
   const density = compact ? 'quiet' : requestedDensity;
 
-  // What the content of a layout turned out to need, in px. Kept, so a row
-  // that scrolls out of the list does not switch the layout back and forth.
-  const [needs, setNeeds] = useState<Partial<Record<string, number>>>({});
   const rem =
     typeof document === 'undefined'
       ? 16
       : Number.parseFloat(
           getComputedStyle(document.documentElement).fontSize,
         ) || 16;
-  // A column the page leaves out makes room for the next ones.
-  const sparedRem = showPrincipal && showUpstream ? 0 : 9;
-  const step =
-    STEPS.find(
-      ({ id, minRem }) =>
-        // Zero is "not measured", e.g. inside a hidden panel.
-        width === 0 ||
-        width >=
-          Math.max((minRem - sparedRem) * rem, needs[`${id}:${density}`] ?? 0),
-    ) ?? CARD;
-  const { layout } = step;
-  const visible = useMemo(
-    () =>
-      (step.layout === 'line' ? LINE_COLUMNS : DOUBLE_COLUMNS).filter(
-        (key) =>
-          !step.without.includes(key) &&
-          (key !== 'principal' || showPrincipal) &&
-          (key !== 'upstream' || showUpstream) &&
-          // The detailed token cell states the cache hit itself.
-          (key !== 'cached' || density === 'quiet'),
-      ),
-    [density, step, showPrincipal, showUpstream],
-  );
-  // biome-ignore lint/correctness/useExhaustiveDependencies: the listed rows decide the width of the table that is measured.
-  useLayoutEffect(() => {
-    const needed = rootRef.current?.querySelector('table')?.offsetWidth ?? 0;
-    if (layout === 'card' || width === 0 || needed <= width + 1) return;
-    setNeeds((known) => ({ ...known, [`${step.id}:${density}`]: needed }));
-  }, [density, events, step, visible, width]);
+  // Not measured yet, e.g. inside a hidden panel: the full set.
+  const widthRem = width === 0 ? Number.POSITIVE_INFINITY : width / rem;
+  const { layout, visible, widths } = useMemo(() => {
+    const own = ({ widths: all }: (typeof STEPS)[number]) =>
+      (Object.entries(all) as [ColumnKey, number][]).flatMap(
+        ([key, value]): [ColumnKey, number][] => {
+          if (key === 'principal' && !showPrincipal) return [];
+          if (key === 'upstream' && !showUpstream) return [];
+          if (density === 'quiet') return [[key, value]];
+          if (key === 'cached') return [];
+          return [[key, key === 'tokens' ? DETAILED_TOKENS_REM : value]];
+        },
+      );
+    const step =
+      STEPS.find(
+        (candidate) =>
+          own(candidate).reduce((sum, [, value]) => sum + value, 0) <= widthRem,
+      ) ?? CARD;
+    const columnWidths = own(step);
+    return {
+      layout: step.layout,
+      visible: columnWidths.map(([key]) => key),
+      widths: columnWidths,
+    };
+  }, [density, showPrincipal, showUpstream, widthRem]);
 
   const dayOf = (event: RequestEventWithPhase): string => {
     const at = eventTime(event);
@@ -924,13 +870,15 @@ export const RequestEventsTable = memo(function RequestEventsTable({
     held && held.count > 0 ? (
       <Button
         className={cx(
-          'touch-target h-7! min-h-7! px-2! text-body-sm!',
+          'touch-target -ml-1 h-7! min-h-7! gap-1! px-1.5! text-body-sm! whitespace-nowrap!',
           layout === 'card' && 'pointer-events-auto shadow-overlay',
         )}
         onClick={held.onShow}
       >
-        <ArrowUp aria-hidden="true" className="size-3.5!" strokeWidth={2} />
-        {`${held.count} new`}
+        {layout === 'double' ? null : (
+          <ArrowUp aria-hidden="true" className="size-3.5!" strokeWidth={2} />
+        )}
+        {`${held.count > 99 ? '99+' : held.count} new`}
       </Button>
     ) : null;
 
@@ -950,9 +898,16 @@ export const RequestEventsTable = memo(function RequestEventsTable({
         className={cx(
           layout === 'card'
             ? 'block'
-            : '[&_td]:py-0 [&_td>button]:min-w-0! [&_td>button]:px-0! [&_td>span.block]:min-w-0! [&_td>span.block]:px-0! [&_td]:px-1.5 [&_th]:px-1.5 [&_td:first-child]:pl-0 [&_td:last-child]:pr-0 [&_th:first-child]:pl-0 [&_th:last-child]:pr-0',
+            : 'table-fixed [&_td]:py-0 [&_td>button]:min-w-0! [&_td>button]:px-0! [&_td>span.block]:min-w-0! [&_td>span.block]:px-0! [&_td]:px-1.5 [&_th]:px-1.5 [&_td:first-child]:pl-0 [&_td:last-child]:pr-0 [&_th:first-child]:pl-0 [&_th:last-child]:pr-0',
         )}
       >
+        {layout === 'card' ? null : (
+          <colgroup>
+            {widths.map(([key, value]) => (
+              <col key={key} style={{ width: `${value}rem` }} />
+            ))}
+          </colgroup>
+        )}
         {layout === 'card' ? null : (
           <TableHead className="top-(--shell-top)!">
             <tr>

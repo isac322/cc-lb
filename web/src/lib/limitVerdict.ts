@@ -30,8 +30,6 @@ export interface LimitVerdict {
   fullAtUnixSecs: number | null;
   /** How long it stops requests once full; Infinity without a known reset. */
   blockedSecs: number;
-  /** Full, projected full before reset, or filling fast. */
-  nearLimit: boolean;
 }
 
 export interface LimitReading {
@@ -124,7 +122,6 @@ export function limitVerdict(
     pacePct: null,
     fullAtUnixSecs: null,
     blockedSecs: 0,
-    nearLimit: false,
     ...rest,
   });
 
@@ -180,7 +177,6 @@ export function limitVerdict(
       {
         tone: 'bad',
         pacePct,
-        nearLimit: true,
         blockedSecs: resetsAt == null ? Infinity : resetsAt - nowUnixSecs,
       },
     );
@@ -208,7 +204,6 @@ export function limitVerdict(
           tone: 'warn',
           caption: 'The window has just opened',
           pacePct,
-          nearLimit: true,
         })
       : say('too_early', 'Too early to tell', { pacePct });
   }
@@ -245,7 +240,6 @@ export function limitVerdict(
       pacePct,
       fullAtUnixSecs: fullAt,
       blockedSecs: resetsAt - Math.max(fullAt, nowUnixSecs),
-      nearLimit: true,
     });
   }
 
@@ -323,4 +317,23 @@ export function closestLimit<T extends RankableLimit>(
   limits: readonly T[],
 ): T | null {
   return rankLimits(limits)[0] ?? null;
+}
+
+/**
+ * When a limit resets, for a "Resets in" column: "1d 7h", or why there is no
+ * time. A window without use has not opened; one with use whose provider sent
+ * no time is not the same.
+ */
+export function resetText(
+  { usedPct, resetsAt }: { usedPct: number | null; resetsAt: number | null },
+  nowUnixSecs: number,
+): string {
+  if (resetsAt === null) {
+    return usedPct !== null && usedPct <= 0
+      ? 'Not started'
+      : 'No reset reported';
+  }
+  return resetsAt <= nowUnixSecs
+    ? 'Reset time passed'
+    : duration(resetsAt - nowUnixSecs);
 }

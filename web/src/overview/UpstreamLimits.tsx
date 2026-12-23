@@ -40,7 +40,8 @@ import {
 import { formatCreditInteger } from '../lib/creditHistory';
 import { useUpstreamStates } from '../lib/hooks/useUpstreamStates';
 import { limitName } from '../lib/limitNames';
-import { duration, useNumbers } from '../lib/numbers';
+import { resetText } from '../lib/limitVerdict';
+import { useNumbers } from '../lib/numbers';
 import {
   isIndeterminatePricing,
   pricingQualifier,
@@ -165,11 +166,9 @@ function LimitCell({ limit }: { limit: LimitView | undefined }) {
         }
       >
         {row.note ??
-          (row.resetsAt === null
-            ? 'No reset reported'
-            : row.resetsAt <= now
-              ? 'Reset time passed'
-              : `Resets in ${duration(row.resetsAt - now)}`)}
+          (row.resetsAt !== null && row.resetsAt > now
+            ? `Resets in ${resetText(row, now)}`
+            : resetText(row, now))}
       </span>
     </>
   );

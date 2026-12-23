@@ -34,6 +34,9 @@ export function PoolWeightingHelp({
       <span className="mt-2 block">
         This changes the figure only, never which upstream is chosen.
       </span>
+      <span className="mt-2 block">
+        Resets in: the next reset of any serving upstream in the pool.
+      </span>
     </>
   );
 }

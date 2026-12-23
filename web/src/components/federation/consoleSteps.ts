@@ -3,6 +3,11 @@
 // wording follows the official pages listed in `docs`. Anything those pages do
 // not confirm is phrased as something for the agent to look up.
 import type { FederationMatchClaims } from '../../lib/api';
+import {
+  type BrowserSignInClient,
+  browserSignInClient,
+  REDIRECT_URI,
+} from './browserClient';
 import type { AdminIdpPreset } from './setupGenerators';
 
 export interface ConsoleStepsInput {
@@ -24,16 +29,20 @@ export interface ConsoleSteps {
   steps: string[];
   docs: string[];
   /** Settings of a `cc-lb-auth` sign-in; null when nobody signs in with it. */
-  client: { scopes: string[]; redirectPort: number | null } | null;
+  client: BrowserSignInClient | null;
+  /** Whether the steps happen on web pages. */
+  browser: boolean;
 }
 
-/** Fixed, because not every provider ignores the port of a loopback address. */
-const REDIRECT_PORT = 8400;
-const REDIRECT_URI = `http://127.0.0.1:${REDIRECT_PORT}/callback`;
-const BASE_SCOPES = ['openid', 'profile', 'email'];
-const OFFLINE_SCOPES = [...BASE_SCOPES, 'offline_access'];
-
 const CLIENT_NAME = '`cc-lb`';
+
+/** The client for an address that may still have open parts in it. */
+function clientFor({
+  issuerUrl,
+  claims,
+}: Pick<ConsoleStepsInput, 'issuerUrl' | 'claims'>): BrowserSignInClient {
+  return browserSignInClient(issuerUrl.replace(/<[^>]*>/g, 'open'), [claims]);
+}
 
 function reuseClient(what: string, hasAudience: boolean): string {
   return hasAudience
@@ -41,9 +50,14 @@ function reuseClient(what: string, hasAudience: boolean): string {
     : `Look for an existing ${what} made for cc-lb and show it to me before you reuse it. Otherwise create a new one. Never repurpose a client that another product uses.`;
 }
 
-function googleSteps({ hasAudience, claims }: ConsoleStepsInput): ConsoleSteps {
+function googleSteps({
+  issuerUrl,
+  hasAudience,
+  claims,
+}: ConsoleStepsInput): ConsoleSteps {
   return {
     steps: [
+      'Before anything else, tell me about this risk and ask whether to go on: Google documents the client secret of desktop clients as optional, but developers report that its token endpoint answers "client_secret is missing" without one. `cc-lb-auth` cannot send a client secret, so people may not be able to sign in after all of this. Step 5 shows whether they can.',
       'Open https://console.cloud.google.com/auth/clients. Ask me which Google Cloud project to use; do not create a project without asking.',
       'If Google Auth Platform is not configured yet, configure it. Under Audience, choose the user type "Internal" when the project belongs to our organization: then only its members can sign in. If "Internal" is not available, stop and ask me, because "External" lets any Google account reach the sign-in page.',
       reuseClient('OAuth client of the type "Desktop app"', hasAudience),
@@ -61,7 +75,8 @@ function googleSteps({ hasAudience, claims }: ConsoleStepsInput): ConsoleSteps {
       'https://support.google.com/cloud/answer/15549945',
       'https://developers.google.com/identity/openid-connect/openid-connect',
     ],
-    client: { scopes: BASE_SCOPES, redirectPort: null },
+    client: clientFor({ issuerUrl, claims }),
+    browser: true,
   };
 }
 
@@ -77,14 +92,14 @@ function oktaSteps({
       `Open the Admin Console of ${account ? `\`${account}\`` : 'our Okta organization (ask me for its address)'}.`,
       `Decide which authorization server issues the tokens. \`${issuerUrl}\` is the custom server "default"; it exists only with API Access Management and is listed under Security > API. If it is missing, use the organization's own server, whose issuer is the plain Okta address without \`/oauth2/default\`. Use the choice consistently and put it into \`issuer_url\`.`,
       reuseClient('native OpenID Connect app integration', hasAudience),
-      `To create it: Applications > "Create App Integration" > "OIDC - OpenID Connect" > "Native Application" > name ${CLIENT_NAME}.`,
+      `To create it: Applications and Resources > Applications > "Create App Integration" > "OIDC - OpenID Connect" > "Native Application" > name ${CLIENT_NAME}.`,
       `Grant types: Authorization Code and Refresh Token. Ask me whether people also sign in on machines without a browser; only then add Device Authorization. Client authentication: None, with PKCE required.`,
       `Sign-in redirect URI: \`${REDIRECT_URI}\`. The port is part of the match in Okta, so the client uses this fixed port.`,
       'Ask me who gets access: everyone, or selected groups. Do not decide it for me.',
       'With a custom authorization server, check on its "Access Policies" tab that a policy and rule allow this client, the grant types above and the scopes below. Show me any change first.',
       ...(groups
         ? [
-            'The rule matches groups. Make sure the ID token carries a `groups` claim, following the groups claim page below for the server you use, and limit its filter to the groups in the rule.',
+            'The rule matches groups, so the ID token must carry a `groups` claim. Custom server: its Claims tab, for the ID token and "Always". Organization server: the Sign On tab of the app, and add `"groups"` to `scopes` in step 5. Follow the groups claim page below, and limit the filter to the groups in the rule.',
           ]
         : []),
       'Copy the client ID into `audiences`.',
@@ -99,10 +114,8 @@ function oktaSteps({
           ]
         : []),
     ],
-    client: {
-      scopes: groups ? [...OFFLINE_SCOPES, 'groups'] : OFFLINE_SCOPES,
-      redirectPort: REDIRECT_PORT,
-    },
+    client: clientFor({ issuerUrl, claims }),
+    browser: true,
   };
 }
 
@@ -150,7 +163,8 @@ function entraSteps({
           ]
         : []),
     ],
-    client: { scopes: OFFLINE_SCOPES, redirectPort: REDIRECT_PORT },
+    client: clientFor({ issuerUrl, claims }),
+    browser: true,
   };
 }
 
@@ -164,19 +178,27 @@ function cloudflareSteps({
   const byEmail = Boolean(claims.email || claims.email_domain);
   return {
     steps: [
-      `Open https://dash.cloudflare.com, then Zero Trust > Access controls > Applications. Find the application that covers \`${proxyUrl}\`.`,
+      `Find out first how clients reach cc-lb. Open https://dash.cloudflare.com, then Zero Trust > Access controls > Applications, and look for an application that covers \`${proxyUrl}\`. Then request \`${proxyUrl}/anthropic/v1/models\` without credentials from a device that people work on, and look only at the status, the content type and the redirect target.`,
+      proxyHeader
+        ? `I chose sign-in by the header \`${proxyHeader}\`. It needs case A. In the other cases stop and tell me.`
+        : 'Tell me which case it is, and how you know, before you go on:',
+      'Case A: an application covers the proxy, and cc-lb itself answers (JSON, a 401 is fine). Devices already pass Access, for example through the Cloudflare One Client. Use that application, and in step 3 add `"proxy_header": "cf-access-jwt-assertion"` to the issuer. People then need no helper and no token exchange.',
+      'Case B: no application covers the proxy, so clients reach it directly. People then use `cc-lb-auth`, which gets its token from an Access application. Ask me which application to use; it does not have to cover the proxy. Leave `proxy_header` out. Do not put Access in front of a running proxy: that blocks every client that does not sign in through Access.',
+      'Case C: an application covers the proxy, and the answer is a redirect to `cloudflareaccess.com`. Coding tools cannot pass that page. Stop and tell me; do not weaken the application or its policies to get through.',
       ...(hasAudience
         ? [
-            'Its audience tag must be the one in `audiences` below. If it is not, stop and ask me.',
+            'The audience tag of the application must be the one in `audiences` below. If it is not, stop and ask me.',
           ]
         : []),
-      'If there is none, stop and ask me before you create one: putting Access in front of a running proxy blocks every client that does not sign in through Access. To create it: "Create new application" > "Self-hosted and private" > "Add public hostname", then an Allow policy that I have approved.',
+      'If I ask for a new application: "Create new application" > "Self-hosted and private" > "Add public hostname", then an Allow policy that I have approved.',
       'Open "Edit" for the application and copy the "Application Audience (AUD) Tag" from "Additional settings" into `audiences`.',
       "Read the team name from the team domain `https://<team>.cloudflareaccess.com` and use it in `issuer_url` and `jwks_uri`. Confirm it by fetching the team's `/cdn-cgi/access/certs`.",
       'Read the Allow policies of the application and tell me who they let in.',
       ...(byEmail
         ? [
-            'The rule matches email, but Access tokens carry no `email_verified` claim. The rule only works with `"allow_unverified_email": true`. Set it only if every Allow policy requires a sign-in at an identity provider that proves the address, and only after I say yes.',
+            claims.allow_unverified_email
+              ? 'The rule matches email and accepts unverified addresses, because Access tokens carry no `email_verified` claim. Check that every Allow policy requires a sign-in at an identity provider that proves the address. If one does not, stop and tell me.'
+              : 'The rule matches email, but Access tokens carry no `email_verified` claim, so as written it refuses everyone. It only works with `"allow_unverified_email": true`. Set that only if every Allow policy requires a sign-in at an identity provider that proves the address, and only after I say yes.',
           ]
         : []),
       ...(workload
@@ -184,11 +206,6 @@ function cloudflareSteps({
             "Service tokens have an empty `sub`; their client ID is in `common_name`. To match one, set the issuer's `fallback_subject_claim` to `common_name`, and in the rule set `sub_exact` to that client ID and `allow_fallback_subject` to true.",
           ]
         : []),
-      ...(proxyHeader
-        ? []
-        : [
-            'Tell me about the second way to connect: with `"proxy_header": "cf-access-jwt-assertion"` on the issuer, devices that already pass Access need no helper and no token exchange. It is safe only if nobody can reach cc-lb around Cloudflare. Leave it out unless I ask for it.',
-          ]),
     ],
     docs: [
       'https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/self-hosted-public-app/',
@@ -196,6 +213,7 @@ function cloudflareSteps({
       'https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/application-token/',
     ],
     client: null,
+    browser: true,
   };
 }
 
@@ -222,15 +240,17 @@ function githubSteps({
       'https://docs.github.com/en/actions/how-tos/secure-your-work/security-harden-deployments/oidc-in-cloud-providers',
     ],
     client: null,
+    browser: false,
   };
 }
 
 function customSteps({
   issuerUrl,
   hasAudience,
+  claims,
   workload,
 }: ConsoleStepsInput): ConsoleSteps {
-  const known = !issuerUrl.includes('idp.example.com');
+  const known = !issuerUrl.includes('<');
   const discovery = known
     ? `Fetch \`${issuerUrl.replace(/\/+$/, '')}/.well-known/openid-configuration\` and work out which product this is.`
     : 'Ask me for the issuer URL, fetch its `/.well-known/openid-configuration` and work out which product this is.';
@@ -247,6 +267,7 @@ function customSteps({
         'https://kubernetes.io/docs/tasks/configure-pod-container/configure-service-account/',
       ],
       client: null,
+      browser: false,
     };
   }
   return {
@@ -258,7 +279,8 @@ function customSteps({
       'Copy the value of `aud`, normally the client ID, into `audiences`.',
     ],
     docs: [],
-    client: { scopes: BASE_SCOPES, redirectPort: REDIRECT_PORT },
+    client: clientFor({ issuerUrl, claims }),
+    browser: true,
   };
 }
 

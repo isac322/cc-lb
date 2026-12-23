@@ -8,7 +8,7 @@ import {
   useState,
 } from 'react';
 import { usePreviewVariant } from '../../lib/previewVariants';
-import { cx } from './primitives';
+import { cx, SteadyLabel } from './primitives';
 import { Tabs, tabPanelProps } from './Tabs';
 import { useHeldScroll } from './useHeldScroll';
 
@@ -163,7 +163,7 @@ function DetailIndex<T extends string>({
       <nav
         ref={indexRef}
         aria-label={ariaLabel}
-        className="top-0 z-10 flex @min-[20rem]:sticky flex-wrap items-center gap-x-6 gap-y-3 border-b border-subtle bg-bg py-3"
+        className="top-0 z-10 flex @min-[20rem]:sticky flex-wrap items-center gap-x-2 gap-y-1 border-b border-subtle bg-bg"
       >
         {items.map((item) => (
           <button
@@ -171,11 +171,11 @@ function DetailIndex<T extends string>({
             type="button"
             aria-current={item.id === active ? 'location' : undefined}
             className={cx(
-              'touch-target inline-flex min-h-6 items-center gap-1.5 rounded-xs text-body font-medium transition-colors',
+              'gate-quiet gate-across gate-line inline-flex min-h-11 items-center gap-1.5 rounded-xs px-2 text-body transition-colors first:-ml-2',
               'focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2',
               item.id === active
-                ? 'text-text'
-                : 'text-text-muted underline-offset-4 hover:text-text hover:underline',
+                ? 'font-semibold text-text'
+                : 'font-medium text-text-muted hover:text-text',
             )}
             onClick={() => {
               shown.current = item.id;
@@ -183,7 +183,7 @@ function DetailIndex<T extends string>({
               if (item.id !== value) onChange(item.id);
             }}
           >
-            <span>{item.label}</span>
+            <SteadyLabel text={item.label} />
             {item.count != null ? (
               <span className="text-caption text-text-faint tabular-nums">
                 {item.count}

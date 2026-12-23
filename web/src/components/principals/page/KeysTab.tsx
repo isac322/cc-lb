@@ -96,7 +96,11 @@ export function ProxyKeysSection({
     if (!openIssue || !statusKnown) return;
     if (canIssue && !keysOff) setIssueOpen(true);
     void navigate({
-      search: (previous) => ({ ...previous, dialog: undefined }),
+      search: (previous) => ({
+        ...previous,
+        view: 'keys' as const,
+        dialog: undefined,
+      }),
       replace: true,
       resetScroll: false,
     });

@@ -16,6 +16,7 @@ import { PoolCards } from '../../overview/PoolCards';
 import { PrincipalProviders } from '../../overview/PrincipalProviders';
 import { ProblemLine } from '../../overview/ProblemLine';
 import { ProviderPage } from '../../overview/ProviderPage';
+import { TrafficSection } from '../../overview/TrafficSection';
 import { useOverviewRange } from '../../overview/useOverviewRange';
 import { usePoolPage } from '../../overview/usePoolPage';
 
@@ -43,7 +44,7 @@ export default function OverviewPage() {
 function Pools() {
   const installation = usePreviewInstallation();
   const layout = usePreviewVariant('overview');
-  const { byId, needsAction, billing } = useUpstreamStates();
+  const { byId, needsAction, billing, settling } = useUpstreamStates();
   const { range, setRange } = useOverviewRange();
   const known = installation.providers.length > 0;
   const providers = known ? installation.providers : PROVIDER_FAMILIES;
@@ -52,47 +53,48 @@ function Pools() {
   const totals = useSummary(range).data?.totals;
   const neverSucceeded =
     totals !== undefined && totals.request_count <= totals.error_count;
-  const control = (
-    <RangeControl
-      ariaLabel="Time range"
-      presets={TIME_PRESET_OPTIONS}
-      value={range}
-      onChange={(next) => {
-        if (typeof next === 'string') setRange(next);
-      }}
-    />
-  );
+  // Without the upstream list the pools themselves say which providers exist.
+  const shown = known ? providers : pools.map(({ provider }) => provider);
   return (
     <DocumentFrame title="Overview" data-testid="overview">
       <SectionStack>
-        <div className="flex min-w-0 flex-col gap-4">
-          <ProblemLine
-            states={needsAction}
-            billing={scopeBilling(billing, undefined, byId)}
-          />
-          {known ? (
-            <PageSection
-              flush={!denied}
-              title="Pool usage"
-              titleAddon={help}
-              action={control}
-            >
-              {denied ? (
-                <PermissionState headingLevel={3} />
-              ) : (
-                <PoolCards
-                  providers={providers}
-                  pools={pools}
-                  states={states}
-                  credits={credits}
-                  layout={layout}
-                />
-              )}
-            </PageSection>
-          ) : null}
-          <InventoryNotice action={known ? undefined : control} />
-        </div>
+        <InventoryNotice />
+        <ProblemLine
+          states={needsAction}
+          billing={scopeBilling(billing, undefined, byId)}
+          settling={settling}
+        />
+        <PageSection
+          flush={!denied && shown.length > 0}
+          title="Pool usage"
+          titleAddon={denied ? undefined : help}
+          action={
+            <RangeControl
+              ariaLabel="Time range"
+              presets={TIME_PRESET_OPTIONS}
+              value={range}
+              onChange={(next) => {
+                if (typeof next === 'string') setRange(next);
+              }}
+            />
+          }
+        >
+          {denied ? (
+            <PermissionState headingLevel={3} />
+          ) : shown.length === 0 ? (
+            <p className="text-body text-text-muted">No pool has a reading.</p>
+          ) : (
+            <PoolCards
+              providers={shown}
+              pools={pools}
+              states={states}
+              credits={credits}
+              layout={layout}
+            />
+          )}
+        </PageSection>
         {neverSucceeded ? <FirstRunChecklist /> : null}
+        {known ? null : <TrafficSection range={range} />}
         <PrincipalProviders range={range} providers={providers} />
       </SectionStack>
     </DocumentFrame>

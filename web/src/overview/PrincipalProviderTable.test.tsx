@@ -77,12 +77,12 @@ describe('PrincipalProviderTable pricing truth', () => {
   it('qualifies shares only when the cost denominator is incomplete', () => {
     const view = show([row('Priced', 'priced', 2_500_000)]);
     expect(
-      screen.getByRole('columnheader', { name: 'Provider share' }),
+      screen.getByRole('columnheader', { name: 'Share of cost' }),
     ).toBeDefined();
     view.unmount();
     show([row('Priced', 'priced', 2_500_000), row('Legacy', 'unknown')]);
     expect(
-      screen.getByRole('columnheader', { name: 'Known-cost share' }),
+      screen.getByRole('columnheader', { name: 'Share of known cost' }),
     ).toBeDefined();
   });
 

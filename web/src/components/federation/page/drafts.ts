@@ -268,10 +268,22 @@ export function listEntries({ values, value }: Condition): string[] {
 }
 
 /** False for a claim that is named but has no value yet. */
-function hasConditionValue(condition: Condition): boolean {
+export function hasConditionValue(condition: Condition): boolean {
   return isListField(condition.field)
     ? listEntries(condition).length > 0
     : Boolean(condition.value.trim());
+}
+
+/** `owner/repo`, also from the address of a repository page or clone. */
+export function githubRepository(raw: string): string {
+  const value = raw.trim();
+  const path = value.replace(
+    /^(?:https?:\/\/|ssh:\/\/|git@)?(?:[\w-]+@)?(?:www\.)?github\.com[/:]/i,
+    '',
+  );
+  if (path === value) return value;
+  const [owner = '', repo = ''] = path.replace(/[?#].*$/, '').split('/');
+  return repo ? `${owner}/${repo.replace(/\.git$/, '')}` : owner;
 }
 
 export function conditionIsBlank(condition: Condition): boolean {
@@ -367,7 +379,11 @@ export function claimsOf(draft: RuleDraft, gap = ''): FederationMatchClaims {
       draft.mode === 'explicit_principal' && draft.allowFallbackSubject,
   };
   for (const row of draft.conditions) {
-    const value = row.value.trim() || gap;
+    const typed = row.value.trim() || gap;
+    const value =
+      row.field === 'exact_claim' && row.claim.trim() === 'repository'
+        ? githubRepository(typed)
+        : typed;
     switch (row.field) {
       case 'groups_any':
       case 'audiences_any': {
@@ -491,7 +507,10 @@ export function ruleErrors(
     audiences,
     nameRequired = false,
     allowBlank = false,
+    github = false,
   }: {
+    /** GitHub signs the tokens, so `repository` is always owner/repo. */
+    github?: boolean;
     /** The provider's accepted audiences; `null` while unknown. */
     audiences: readonly string[] | null;
     nameRequired?: boolean;
@@ -503,7 +522,16 @@ export function ruleErrors(
   for (const row of draft.conditions) {
     if (allowBlank && !hasConditionValue(row)) continue;
     const error = conditionError(row, draft.conditions, audiences);
-    if (error) errors.conditions[row.id] = error;
+    if (error) {
+      errors.conditions[row.id] = error;
+    } else if (
+      github &&
+      row.field === 'exact_claim' &&
+      row.claim.trim() === 'repository' &&
+      !/^[\w.-]+\/[\w.-]+$/.test(githubRepository(row.value))
+    ) {
+      errors.conditions[row.id] = 'Enter owner/repository';
+    }
   }
   if (
     draft.mode === 'explicit_principal' &&

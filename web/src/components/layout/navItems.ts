@@ -51,7 +51,7 @@ export const NAV_GROUPS: readonly NavGroup[] = [
         phoneTab: true,
         label: 'Overview',
         Icon: LayoutDashboard,
-        description: 'Limits, traffic, cost and what needs action',
+        description: 'Limits, cost and what needs action',
         keywords: ['home', 'dashboard', 'usage', 'cost', 'limits', 'quota'],
       },
       {
@@ -78,7 +78,11 @@ export const NAV_GROUPS: readonly NavGroup[] = [
         label: 'Federation',
         Icon: KeyRound,
         description: 'Company and workload sign-in, without proxy keys',
-        keywords: ['sso', 'oidc', 'identity provider', 'issuer', 'rules'],
+        keywords: [
+          'sso oidc identity provider idp issuer rules',
+          'okta entra azure google cloudflare github kubernetes',
+          'automated setup signing keys jwks',
+        ],
       },
       {
         path: '/logs',

@@ -31,7 +31,7 @@ export function ProviderPage({
   /** The page's name; the only provider's page is the Overview itself. */
   title: string;
 }) {
-  const { byId, needsAction, billing } = useUpstreamStates();
+  const { byId, needsAction, billing, settling } = useUpstreamStates();
   const { range, setRange } = useOverviewRange();
   const phone = useMediaQuery(PHONE_QUERY);
   const scope = useMemo(() => [provider], [provider]);
@@ -51,43 +51,44 @@ export function ProviderPage({
   return (
     <DocumentFrame title={title} data-testid="provider-overview">
       <SectionStack>
-        <div className="flex min-w-0 flex-col gap-5">
-          <InventoryNotice />
-          <ProblemLine
-            states={needsAction.filter((state) => state.provider === provider)}
-            billing={scopeBilling(billing, provider, byId)}
-          />
-          <PageSection
-            title="Pool usage"
-            titleAddon={pool ? help : undefined}
-            action={
-              <RangeControl
-                ariaLabel="Time range"
-                presets={TIME_PRESET_OPTIONS}
-                value={range}
-                onChange={(next) => {
-                  if (typeof next === 'string') setRange(next);
-                }}
-              />
-            }
-          >
-            {denied ? (
-              <PermissionState headingLevel={3} />
-            ) : pool ? (
-              <QuotaPanel
-                limits={limits}
-                credits={credits}
-                history={pool}
-                height={phone ? 200 : 300}
-                ariaLabel={`${PROVIDER_LABELS[provider]} pool history`}
-              />
-            ) : (
-              <p className="text-body text-text-muted">
-                No subscription quota. Its API keys are billed per token.
-              </p>
-            )}
-          </PageSection>
-        </div>
+        <InventoryNotice />
+        <ProblemLine
+          states={needsAction.filter((state) => state.provider === provider)}
+          billing={scopeBilling(billing, provider, byId)}
+          settling={settling}
+        />
+        <PageSection
+          title="Pool usage"
+          titleAddon={pool ? help : undefined}
+          action={
+            <RangeControl
+              ariaLabel="Time range"
+              presets={TIME_PRESET_OPTIONS}
+              value={range}
+              onChange={(next) => {
+                if (typeof next === 'string') setRange(next);
+              }}
+            />
+          }
+        >
+          {denied ? (
+            <PermissionState headingLevel={3} />
+          ) : pool ? (
+            <QuotaPanel
+              limits={limits}
+              credits={credits}
+              history={pool}
+              height={phone ? 200 : 300}
+              ariaLabel={`${PROVIDER_LABELS[provider]} pool history`}
+            />
+          ) : (
+            <p className="text-body text-text-muted">
+              {states.length > 0
+                ? 'No subscription quota. Its API keys are billed per token.'
+                : 'This pool has no reading.'}
+            </p>
+          )}
+        </PageSection>
         {neverSucceeded ? <FirstRunChecklist /> : null}
         <TrafficSection range={range} provider={provider} />
         <TopPrincipals range={range} provider={provider} />

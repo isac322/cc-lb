@@ -133,11 +133,12 @@ export function RangeControl<T extends string>({
             aria-label={
               custom ? `Custom time range: ${customLabel}` : 'Custom time range'
             }
+            data-chosen={custom ? '' : undefined}
             className={cx(
               'inline-flex min-h-11 items-center gap-1 rounded-xs px-3 text-sm font-medium transition-colors lg:min-h-8',
               'focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2',
               custom
-                ? 'relative bg-raise-2 text-text after:absolute after:inset-x-0 after:bottom-0 after:border-b-2 after:border-text'
+                ? 'segment bg-(--color-place) text-text'
                 : 'text-text-muted hover:text-text data-[open]:text-text',
             )}
           >

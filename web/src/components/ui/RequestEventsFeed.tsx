@@ -50,6 +50,22 @@ export interface RequestEventsFeedProps extends RequestEventsFeedTableProps {
 }
 
 /**
+ * What the tail is doing, in words and tone. `held`: someone is reading the
+ * rows, so arrivals wait.
+ */
+export function liveStatus(
+  feed: RequestEventsFeedState,
+  held: boolean,
+): { label: string; tone: 'live' | RequestEventsFeedState['statusColor'] } {
+  if (feed.tailStatus !== 'live') {
+    return { label: feed.statusLabel, tone: feed.statusColor };
+  }
+  return held
+    ? { label: 'Paused while you read', tone: 'neutral' }
+    : { label: feed.statusLabel, tone: 'live' };
+}
+
+/**
  * The feed's tail state with a polite live region, for the owning page to
  * place in its own section heading or toolbar.
  */
@@ -58,10 +74,8 @@ export function FeedLiveStatus({
   held = false,
 }: {
   feed: RequestEventsFeedState;
-  /** Someone is reading the rows, so arrivals wait. */
   held?: boolean;
 }) {
-  const paused = held && feed.tailStatus === 'live';
   return (
     <span
       role="status"
@@ -69,16 +83,7 @@ export function FeedLiveStatus({
       data-feed-status={feed.tailStatus}
       className="inline-flex items-center"
     >
-      <StatusBadge
-        tone={
-          paused
-            ? 'neutral'
-            : feed.tailStatus === 'live'
-              ? 'live'
-              : feed.statusColor
-        }
-        label={paused ? 'Paused while you read' : feed.statusLabel}
-      />
+      <StatusBadge {...liveStatus(feed, held)} />
     </span>
   );
 }

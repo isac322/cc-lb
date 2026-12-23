@@ -623,6 +623,11 @@
     width: auto;
     height: 3px;
   }
+  /* For an index inside a page: ink and the line, no surface. */
+  :root .gate-line {
+    --color-place: transparent;
+    --color-place-hover: transparent;
+  }
   /* Pressed: between hover and selected. */
   :root
     :is(.gate, .gate-quiet):is(a, button, [role], [tabindex]):active:not(
@@ -821,15 +826,15 @@
 .lane[data-window] .lane-track { inset-inline: 0; top: calc(50% - 3px); height: 6px; }
 .lane[data-window] .lane-pace { inset-block: -4px; background: var(--color-text); }
 
-/* ── Segmented control ── text; the chosen one gets raise-2 and a 2px ink
-   underline, drawn as a border so forced colors keeps it. */
+/* ── Segmented control ── the chosen range, filter or mode looks like a chosen
+   tab. The line is a border so forced colors keep it. */
 .segment { position: relative; }
-.segment[aria-checked="true"]::after {
+.segment:is([aria-checked="true"], [data-chosen])::after {
   content: "";
   position: absolute;
-  inset-inline: 0;
-  bottom: 0;
-  border-bottom: 2px solid var(--color-text);
+  inset: auto 8px 0;
+  border-bottom: 3px solid var(--color-accent);
+  border-radius: 2px;
 }
 
 /* ── Forced colors ── fills vanish there, so state that is a fill gets a

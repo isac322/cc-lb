@@ -56,7 +56,7 @@ export function PrincipalToolbar({
 
   return (
     <div className="flex flex-col gap-2">
-      <p className="pb-1 text-body-sm text-text-muted md:px-3">
+      <p className="pb-1 text-body-sm text-text-muted">
         People and services that send requests.
       </p>
       <EntityToolbar<PrincipalSort>
@@ -113,7 +113,7 @@ export function PrincipalToolbar({
           ]}
         />
       </EntityToolbar>
-      <div className="flex items-baseline justify-between gap-3 text-caption text-text-faint md:px-3">
+      <div className="flex items-baseline justify-between gap-3 text-caption text-text-faint">
         <span>
           {plural(total, 'principal')}
           {offCount > 0 ? `, ${offCount} off` : null}

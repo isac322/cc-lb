@@ -7,7 +7,10 @@ export interface LogsLinkTarget {
   upstream?: string | undefined;
   provider?: ProviderFamily | undefined;
   harness?: string | undefined;
+  /** A client's session, with the requests of its subagents. */
   session?: string | undefined;
+  /** One thread, or the session of a client that reports only that. */
+  thread?: string | undefined;
   status?: LogStatusFilter | undefined;
   range?: TimePreset | undefined;
   request?: string | undefined;
@@ -22,7 +25,8 @@ export function logsLink(target: LogsLinkTarget = {}) {
       upstream_id: target.upstream,
       provider: target.provider,
       harness: target.harness,
-      session: target.session,
+      session_id: target.session,
+      session: target.thread,
       status: target.status,
       range: target.range,
       request: target.request,

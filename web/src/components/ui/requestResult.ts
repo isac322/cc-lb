@@ -223,6 +223,19 @@ export function requestKindLabel(kind: string): string {
   return KIND_LABELS[kind] ?? words.charAt(0).toUpperCase() + words.slice(1);
 }
 
+/**
+ * The filter for the session a row shows. Clients that report a session run
+ * subagents in threads of their own, so only the session finds all of its
+ * requests; for the others the thread is the session.
+ */
+export function sessionFilterOf(
+  event: RequestEventWithPhase,
+): { field: 'session_id' | 'session'; value: string } | null {
+  const session = event.harness_identity?.session_id;
+  if (session) return { field: 'session_id', value: session };
+  return event.thread_id ? { field: 'session', value: event.thread_id } : null;
+}
+
 /** The kind of any request, ordinary main-loop ones included. */
 export function kindLabel(event: RequestEventWithPhase): string | null {
   const kind = effectiveObservedKind(event)?.trim();

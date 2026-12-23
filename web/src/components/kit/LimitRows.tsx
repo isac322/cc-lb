@@ -1,12 +1,13 @@
 import { CircleAlert, Coins, TriangleAlert } from 'lucide-react';
 import { type ReactNode, useMemo } from 'react';
 import { windowLabel } from '../../lib/api';
-import { duration, useNumbers } from '../../lib/numbers';
+import { resetText } from '../../lib/limitVerdict';
+import { useNumbers } from '../../lib/numbers';
 import {
   formatQuotaPercent,
+  limitSeverity,
   QUOTA_SEVERITY_TEXT_CLASS,
   type QuotaSeverity,
-  quotaSeverity,
 } from '../../lib/quotaSeverity';
 import type { LimitView } from '../../lib/upstreamState';
 import { HelpIcon } from '../ui/HelpIcon';
@@ -50,20 +51,11 @@ export function limitRowOf(limit: LimitView): LimitRowData {
     usedPct: unread ? null : usedPct,
     pacePct: verdict.pacePct,
     severity: limitSeverity(unread || stale ? null : usedPct, verdict.pacePct),
-    resetsAt,
+    // A window that has not opened has no reset, whatever the provider says.
+    resetsAt: verdict.kind === 'not_started' ? null : resetsAt,
     ...(unread ? { status: verdict.title } : {}),
     ...(stale ? { note: verdict.title } : {}),
   };
-}
-
-/** Far ahead of even pace, or used up. */
-export function limitSeverity(
-  usedPct: number | null,
-  pacePct: number | null,
-): QuotaSeverity {
-  return usedPct !== null && usedPct >= 100
-    ? 'danger'
-    : quotaSeverity(usedPct, pacePct);
 }
 
 const SEVERITY_WORDS: Partial<Record<QuotaSeverity, string>> = {
@@ -236,25 +228,14 @@ export function LimitRows({
                       className="text-right whitespace-nowrap text-text-muted"
                       title={
                         resetsAt === null
-                          ? 'No reset reported'
+                          ? undefined
                           : `Resets ${momentLabel(resetsAt)}`
                       }
                     >
-                      {resetsAt === null ? (
-                        <>
-                          <span aria-hidden="true">—</span>
-                          <span className="sr-only">no reset reported</span>
-                        </>
-                      ) : resetsAt <= now ? (
-                        'passed'
-                      ) : (
-                        <>
-                          <span className="@min-[18rem]:sr-only">
-                            resets in{' '}
-                          </span>
-                          {duration(resetsAt - now)}
-                        </>
-                      )}
+                      {resetsAt !== null && resetsAt > now ? (
+                        <span className="@min-[18rem]:sr-only">resets in </span>
+                      ) : null}
+                      {resetText(limit, now)}
                     </span>
                   </>
                 )}

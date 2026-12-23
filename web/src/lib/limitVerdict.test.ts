@@ -5,6 +5,7 @@ import {
   type LimitReadingHistory,
   limitVerdict,
   rankLimits,
+  resetText,
 } from './limitVerdict';
 
 const NOW = 1_800_000_000;
@@ -50,7 +51,6 @@ describe('limitVerdict precedence', () => {
     );
     expect(stale).toMatchObject({
       title: 'Last read 1d ago',
-      nearLimit: false,
       fullAtUnixSecs: null,
     });
     expect(verdict(reading(0, H, { resetsAt: null })).title).toBe(
@@ -66,7 +66,6 @@ describe('limitVerdict precedence', () => {
     expect(verdict(reading(100, H))).toMatchObject({
       title: 'Full until 14:20',
       tone: 'bad',
-      nearLimit: true,
     });
     expect(
       verdict(reading(100, H, { resetsAt: null, durationSecs: null })).title,
@@ -78,7 +77,7 @@ describe('limitVerdict precedence', () => {
     const noLength = verdict(reading(95, H, { durationSecs: null }));
     const notCumulative = verdict(reading(95, H, { cumulative: false }));
     for (const result of [noReset, noLength, notCumulative]) {
-      expect(result).toMatchObject({ title: 'No forecast', nearLimit: false });
+      expect(result).toMatchObject({ title: 'No forecast' });
       expect(result.caption).not.toBe('');
     }
     expect(noReset.caption).not.toBe(noLength.caption);
@@ -91,7 +90,6 @@ describe('limitVerdict precedence', () => {
     expect(verdict(reading(50, early))).toMatchObject({
       title: 'Filling fast',
       tone: 'warn',
-      nearLimit: true,
     });
     expect(verdict(reading(50, 0.05 * WINDOW)).kind).toBe('projected');
   });
@@ -108,11 +106,9 @@ describe('limitVerdict precedence', () => {
       caption: '50\u00a0min before it resets',
       tone: 'warn',
       pacePct: 50,
-      nearLimit: true,
     });
     expect(verdict(reading(55, 2.5 * H))).toMatchObject({
       tone: 'neutral',
-      nearLimit: true,
     });
     expect(verdict(reading(90, 4.4 * H)).tone).toBe('bad');
     // 80 % after 1 h: 15 min to full, 4 h to reset.
@@ -123,7 +119,6 @@ describe('limitVerdict precedence', () => {
     expect(verdict(reading(80, H), undefined, NOW + 0.5 * H)).toMatchObject({
       kind: 'projected',
       title: 'Last read 30 min ago',
-      nearLimit: true,
     });
   });
 
@@ -131,7 +126,6 @@ describe('limitVerdict precedence', () => {
     expect(verdict(reading(28, 2.5 * H))).toMatchObject({
       title: 'Lasts to reset',
       caption: '22 points below even pace',
-      nearLimit: false,
     });
     expect(verdict(reading(45, 2.5 * H)).caption).toBe('Close to even pace');
   });
@@ -268,5 +262,17 @@ describe('which limit speaks for an upstream', () => {
       rankLimits(limits).map(({ id }) => id);
     expect(ids([full5h, fullWeekly])).toEqual(['full weekly', 'full 5h']);
     expect(ids([full5h, fullWeekly, unknown])[0]).toBe('unknown');
+  });
+});
+
+describe('resetText', () => {
+  it.each([
+    [{ usedPct: 0, resetsAt: null }, 'Not started'],
+    [{ usedPct: 34, resetsAt: null }, 'No reset reported'],
+    [{ usedPct: null, resetsAt: null }, 'No reset reported'],
+    [{ usedPct: 34, resetsAt: 1_000 }, 'Reset time passed'],
+    [{ usedPct: 0, resetsAt: 1_600 }, '10\u00a0min'],
+  ])('says %j as %s', (limit, text) => {
+    expect(resetText(limit, 1_000)).toBe(text);
   });
 });

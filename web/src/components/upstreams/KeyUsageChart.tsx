@@ -9,7 +9,6 @@ import {
   YAxis,
 } from 'recharts';
 import type { DashboardUsageResponse, UsageBucket } from '../../lib/api';
-import { getWindowColor } from '../../lib/colors';
 import { sumTokens } from '../../lib/format';
 import { useTimezone } from '../../lib/locale';
 import { useNumbers } from '../../lib/numbers';
@@ -38,6 +37,7 @@ import {
   TableHead,
   TableHeadCell,
   TableRow,
+  TableScroll,
 } from '../ui/Table';
 
 type Metric = 'tokens' | 'cost';
@@ -54,45 +54,50 @@ const PERIOD: Record<TimePreset, string> = {
   '7d': 'last 7 days',
 };
 
-// A model family keeps the hue it has elsewhere. Its newest model claims it
-// first and the others take free ones, so rows never share a swatch and a
-// model keeps its colour when the range changes.
-const FAMILY_HUE: readonly [family: string, window: string][] = [
-  ['opus', '7d_opus'],
-  ['sonnet', '7d_sonnet'],
-  ['haiku', '5h'],
-  ['fable', '7d_fable'],
+// Model colours share no hue with the quota windows, which keep theirs on every
+// page. A family always starts from its own; its newest model claims it first
+// and the others take free ones, so a model keeps its colour when the range
+// changes and no two rows share a swatch.
+const MODEL_COLORS = [
+  'light-dark(#d1500f, #f07b3f)',
+  'light-dark(#115bcd, #5b76f0)',
+  'light-dark(#239382, #7fe8cf)',
+  'light-dark(#d265b4, #f3a8fb)',
+  'light-dark(#18460c, #2aa866)',
+  'light-dark(#a67c00, #ecc63a)',
+] as const;
+const FAMILY_COLOR: readonly [family: string, color: number][] = [
+  ['opus', 0],
+  ['sonnet', 1],
+  ['haiku', 2],
+  ['fable', 3],
 ];
-const HUES = ['7d', '5h', '7d_fable', '7d_sonnet', '7d_opus', 'xai_monthly'];
 
 /** Half the width of an axis character, rounded up. */
 const HALF_CHAR_PX = 3.5;
 
 function seriesColors(models: readonly string[]): string[] {
-  const hues = new Map<string, string>();
-  const taken = new Set<string>();
+  const chosen = new Map<string, number>();
+  const taken = new Set<number>();
   const newestFirst = [...models].sort((a, b) =>
     b.localeCompare(a, 'en', { numeric: true }),
   );
-  const claim = (model: string, hue: string) => {
-    hues.set(model, hue);
-    taken.add(hue);
+  const claim = (model: string, color: number) => {
+    chosen.set(model, color);
+    taken.add(color);
   };
   for (const model of newestFirst) {
-    const own = FAMILY_HUE.find(([family]) =>
+    const own = FAMILY_COLOR.find(([family]) =>
       model.toLowerCase().includes(family),
     )?.[1];
-    if (own && !taken.has(own)) claim(model, own);
+    if (own !== undefined && !taken.has(own)) claim(model, own);
   }
   for (const [index, model] of newestFirst.entries()) {
-    if (hues.has(model)) continue;
-    claim(
-      model,
-      HUES.find((hue) => !taken.has(hue)) ??
-        (HUES[index % HUES.length] as string),
-    );
+    if (chosen.has(model)) continue;
+    const free = MODEL_COLORS.findIndex((_, color) => !taken.has(color));
+    claim(model, free === -1 ? index % MODEL_COLORS.length : free);
   }
-  return models.map((model) => getWindowColor(hues.get(model) ?? '7d').stroke);
+  return models.map((model) => MODEL_COLORS[chosen.get(model) ?? 0] as string);
 }
 
 interface Model {
@@ -372,88 +377,90 @@ export function KeyUsageChart({
               </AreaChart>
             </ResponsiveContainer>
           </div>
-          <Table
-            aria-label={`Usage by model, ${PERIOD[range]}`}
-            data-testid="api-usage-legend-slot"
-          >
-            <TableHead sticky={false}>
-              <tr>
-                <TableHeadCell>Model</TableHeadCell>
-                <TableHeadCell numeric>
-                  Total, {PERIOD[range].replace('last ', '')}
-                </TableHeadCell>
-                <TableHeadCell numeric>
-                  {latestLabel}
-                  {latestAt === undefined ? '' : `, ${clockTime(latestAt)}`}
-                </TableHeadCell>
-              </tr>
-            </TableHead>
-            <tbody>
-              {models.map((model) => (
-                <TableRow key={model.key} dense>
-                  <TableCell>
-                    <button
-                      type="button"
-                      aria-pressed={active === model.key}
-                      title={
-                        active === model.key
-                          ? 'Show all models'
-                          : 'Show only this model'
-                      }
-                      className={cx(
-                        'inline-flex min-h-11 items-center gap-2 rounded-xs text-left wrap-anywhere hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 lg:min-h-6',
-                        active !== null &&
-                          active !== model.key &&
-                          'text-text-faint',
-                      )}
-                      onClick={() =>
-                        setSolo(active === model.key ? null : model.key)
-                      }
-                    >
-                      <Swatch color={model.color} />
-                      {model.label}
-                    </button>
-                  </TableCell>
-                  <TableCell numeric title={model.qualifier}>
-                    {model.total === null ? (
-                      <EmptyValue label="Price unknown" />
-                    ) : (
-                      long(model.total)
-                    )}
-                    {model.qualifier ? (
-                      <span className="block text-caption text-text-faint">
-                        {model.qualifier}
-                      </span>
-                    ) : null}
-                  </TableCell>
-                  <TableCell numeric className="text-text-muted">
-                    {model.latest === null ? (
-                      <EmptyValue label="Price unknown" />
-                    ) : (
-                      long(model.latest)
-                    )}
-                  </TableCell>
-                </TableRow>
-              ))}
-              {models.length > 1 ? (
-                <tr className="h-10 font-medium">
-                  <TableCell>Total</TableCell>
-                  <TableCell numeric>
-                    {unpriced ? 'at least ' : ''}
-                    {long(total)}
-                  </TableCell>
-                  <TableCell numeric>
-                    {long(
-                      models.reduce(
-                        (sum, model) => sum + (model.latest ?? 0),
-                        0,
-                      ),
-                    )}
-                  </TableCell>
+          <TableScroll label={`Usage by model, ${PERIOD[range]}`}>
+            <Table
+              aria-label={`Usage by model, ${PERIOD[range]}`}
+              data-testid="api-usage-legend-slot"
+            >
+              <TableHead sticky={false}>
+                <tr>
+                  <TableHeadCell>Model</TableHeadCell>
+                  <TableHeadCell numeric>
+                    Total, {PERIOD[range].replace('last ', '')}
+                  </TableHeadCell>
+                  <TableHeadCell numeric>
+                    {latestLabel}
+                    {latestAt === undefined ? '' : `, ${clockTime(latestAt)}`}
+                  </TableHeadCell>
                 </tr>
-              ) : null}
-            </tbody>
-          </Table>
+              </TableHead>
+              <tbody>
+                {models.map((model) => (
+                  <TableRow key={model.key} dense>
+                    <TableCell>
+                      <button
+                        type="button"
+                        aria-pressed={active === model.key}
+                        title={
+                          active === model.key
+                            ? 'Show all models'
+                            : 'Show only this model'
+                        }
+                        className={cx(
+                          'inline-flex min-h-11 items-center gap-2 rounded-xs text-left wrap-anywhere hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 lg:min-h-6',
+                          active !== null &&
+                            active !== model.key &&
+                            'text-text-faint',
+                        )}
+                        onClick={() =>
+                          setSolo(active === model.key ? null : model.key)
+                        }
+                      >
+                        <Swatch color={model.color} />
+                        {model.label}
+                      </button>
+                    </TableCell>
+                    <TableCell numeric title={model.qualifier}>
+                      {model.total === null ? (
+                        <EmptyValue label="Price unknown" />
+                      ) : (
+                        long(model.total)
+                      )}
+                      {model.qualifier ? (
+                        <span className="block text-caption text-text-faint">
+                          {model.qualifier}
+                        </span>
+                      ) : null}
+                    </TableCell>
+                    <TableCell numeric className="text-text-muted">
+                      {model.latest === null ? (
+                        <EmptyValue label="Price unknown" />
+                      ) : (
+                        long(model.latest)
+                      )}
+                    </TableCell>
+                  </TableRow>
+                ))}
+                {models.length > 1 ? (
+                  <tr className="h-10 font-medium">
+                    <TableCell>Total</TableCell>
+                    <TableCell numeric>
+                      {unpriced ? 'at least ' : ''}
+                      {long(total)}
+                    </TableCell>
+                    <TableCell numeric>
+                      {long(
+                        models.reduce(
+                          (sum, model) => sum + (model.latest ?? 0),
+                          0,
+                        ),
+                      )}
+                    </TableCell>
+                  </tr>
+                ) : null}
+              </tbody>
+            </Table>
+          </TableScroll>
         </>
       )}
     </DetailSection>

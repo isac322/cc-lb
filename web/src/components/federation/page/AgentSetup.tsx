@@ -263,7 +263,7 @@ export function AgentQuestions({
             <WhoField
               {...who}
               label="Repository"
-              hint="Its workflows may sign in."
+              hint="Its workflows may sign in. A GitHub address works too."
               placeholder="owner/repository"
               field="exact_claim"
               claim="repository"

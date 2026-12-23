@@ -289,13 +289,14 @@ export function SignInFields({ setup }: { setup: ConnectSetup }) {
           ]}
         />
       </Field>
-      {federated && setup.issuer ? (
+      {federated && setup.issuers.length > 0 ? (
         <>
           <div className="grid grid-cols-1 gap-4 @xl:grid-cols-2">
             <Field label="Identity provider">
               <Select
                 aria-label="Federation issuer"
-                value={setup.issuer.id}
+                value={setup.issuer?.id ?? ''}
+                placeholder="Choose a provider"
                 options={setup.issuers.map((issuer) => ({
                   value: issuer.id,
                   label: issuer.name,
@@ -303,24 +304,26 @@ export function SignInFields({ setup }: { setup: ConnectSetup }) {
                 onChange={setup.selectIssuer}
               />
             </Field>
-            <Field label="How to sign in">
-              <Select
-                aria-label="Federation auth mode"
-                value={setup.authMode}
-                options={
-                  setup.supportsProxyHeader
-                    ? AUTH_MODE_OPTIONS
-                    : AUTH_MODE_OPTIONS.filter(
-                        (option) => option.value !== 'proxy_header',
-                      )
-                }
-                onChange={(next) => {
-                  if (isAuthMode(next)) setup.setAuthMode(next);
-                }}
-              />
-            </Field>
+            {setup.issuer ? (
+              <Field label="How to sign in">
+                <Select
+                  aria-label="Federation auth mode"
+                  value={setup.authMode}
+                  options={
+                    setup.supportsProxyHeader
+                      ? AUTH_MODE_OPTIONS
+                      : AUTH_MODE_OPTIONS.filter(
+                          (option) => option.value !== 'proxy_header',
+                        )
+                  }
+                  onChange={(next) => {
+                    if (isAuthMode(next)) setup.setAuthMode(next);
+                  }}
+                />
+              </Field>
+            ) : null}
           </div>
-          <AdvancedFields setup={setup} />
+          {setup.issuer ? <AdvancedFields setup={setup} /> : null}
         </>
       ) : null}
       <div className="flex flex-col items-start gap-1">

@@ -381,21 +381,6 @@ export function DetailView({
   const { copy } = useCopyButton();
   const noEdit = canEdit ? undefined : 'Your role cannot change upstreams';
   const menu: OverflowMenuItem[] = [
-    ...(isSubscription
-      ? [
-          {
-            id: 'reconnect',
-            label:
-              nudge?.actionLabel ??
-              (oauth.data?.has_credentials === false ? 'Connect' : 'Reconnect'),
-            icon: <KeyRound />,
-            disabledReason: canReplace
-              ? undefined
-              : 'Your role cannot change upstream credentials',
-            onSelect: onConnect,
-          },
-        ]
-      : []),
     {
       id: 'copy',
       label: 'Copy upstream ID',
@@ -645,7 +630,9 @@ export function DetailView({
     keyNotice === 'rejected' ||
     applyError === WIF_RECONFIGURATION_REQUIRED;
   const credentialLabel = isSubscription
-    ? 'Reconnect'
+    ? oauth.data?.has_credentials === false
+      ? 'Connect'
+      : 'Reconnect'
     : isWif
       ? 'Edit workload identity'
       : isVertexCredential

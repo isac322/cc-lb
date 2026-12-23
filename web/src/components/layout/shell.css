@@ -33,8 +33,9 @@ html {
   z-index: 30;
   --shell-icon: min(1.25rem, max(20px, 6.2vw));
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
-  font-size: min(0.75rem, max(12px, 3.3vw));
+  grid-auto-columns: auto;
+  grid-auto-flow: column;
+  font-size: 0.75rem;
   line-height: 1.333;
   border-top: 1px solid var(--color-border);
   padding: 4px 4px calc(4px + env(safe-area-inset-bottom, 0px));
@@ -58,7 +59,7 @@ html {
   position: absolute;
   top: 2px;
   left: calc(50% + var(--shell-icon, 1rem) / 2 + 3px);
-  font-size: min(0.75rem, max(12px, 3.3vw));
+  font-size: 0.75rem;
   line-height: 1.333;
 }
 

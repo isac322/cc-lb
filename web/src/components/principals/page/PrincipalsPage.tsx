@@ -69,7 +69,9 @@ export function PrincipalsPage() {
   const layout = useSplitLayout();
   const navigate = route.useNavigate();
   const search = route.useSearch();
-  const { selectedId, action, dialog, view } = search;
+  const { selectedId, action, dialog } = search;
+  // The dialog lives on the keys tab, so a link to it needs no `view`.
+  const view = dialog === 'issue-key' ? 'keys' : search.view;
   const legacy: LegacyFilter = search.filter;
   const status: StatusFilter =
     search.status === 'all' && (legacy === 'enabled' || legacy === 'disabled')
@@ -260,6 +262,7 @@ export function PrincipalsPage() {
         renderRow={(p) => {
           const used = totals.get(p.id);
           const facts = [KIND_LABEL[p.kind], ...exceptions(p)].join(', ');
+          const tags = p.enabled ? facts : `Off, ${facts.toLowerCase()}`;
           const period = RANGE_LABEL[range];
           return {
             name: p.name,
@@ -278,13 +281,22 @@ export function PrincipalsPage() {
                 {numbers.cost(used.cost)}
               </span>
             ),
-            captionTrailing: used?.requests ? (
-              <span title={numbers.exact(used.requests)}>
-                {numbers.compact(used.requests)}{' '}
-                {used.requests === 1 ? 'request' : 'requests'}
+            caption: (
+              <span className="flex items-baseline justify-between gap-3">
+                <span className="min-w-0 truncate" title={tags}>
+                  {tags}
+                </span>
+                {used?.requests ? (
+                  <span
+                    className="shrink-0 tabular-nums"
+                    title={numbers.exact(used.requests)}
+                  >
+                    {numbers.compact(used.requests)}{' '}
+                    {used.requests === 1 ? 'request' : 'requests'}
+                  </span>
+                ) : null}
               </span>
-            ) : undefined,
-            caption: p.enabled ? facts : `Off, ${facts.toLowerCase()}`,
+            ),
           };
         }}
         selectedId={selectedId}

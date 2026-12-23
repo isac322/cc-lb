@@ -15,7 +15,7 @@ import { HelpIcon } from '../../ui/HelpIcon';
 import { PermissionState } from '../../ui/PermissionState';
 import { ProviderLogo } from '../../ui/ProviderLogo';
 import { Button, cx, Notice, Skeleton } from '../../ui/primitives';
-import { CapUse, recordedRange } from './CapUse';
+import { CapUse } from './CapUse';
 import { type CostShare, CostShares } from './CostShares';
 import { RANGE_LABEL, rangeStep } from './model';
 import { UsageRangeControl } from './UsageRangeControl';
@@ -64,8 +64,11 @@ function Figure({
 export function CostSection({
   principal,
   onEditCaps,
+  usedBy,
 }: {
   principal: Principal;
+  /** Who made the recorded use together: "all keys"; undefined for just one. */
+  usedBy: string | undefined;
   onEditCaps?: (() => void) | undefined;
 }) {
   const numbers = useNumbers();
@@ -166,13 +169,13 @@ export function CostSection({
       }),
     );
     return (
-      <div className="flex flex-col gap-7">
+      <div className="flex flex-col gap-4">
         {queries.some((query) => query.isError) ? (
           <p role="status" className="text-body-sm text-warn-text">
             Could not refresh. These are the last figures read.
           </p>
         ) : null}
-        <dl className="grid grid-cols-2 items-end gap-x-6 gap-y-5 @lg:grid-cols-3">
+        <dl className="grid grid-cols-2 items-end @max-[18rem]:grid-cols-1 gap-x-6 gap-y-5 @lg:grid-cols-3">
           <Figure
             lead
             label={`Total, ${RANGE_LABEL[range]}`}
@@ -212,7 +215,7 @@ export function CostSection({
             }
           />
         </dl>
-        <div className="grid grid-cols-1 items-start gap-x-12 gap-y-7 @2xl:grid-cols-2">
+        <div className="grid grid-cols-1 items-start gap-x-12 gap-y-4 @2xl:grid-cols-2">
           <CostShares
             title="By provider"
             noun="provider"
@@ -240,43 +243,54 @@ export function CostSection({
       {usage()}
       <section
         aria-labelledby={`caps-use-${principal.id}`}
-        className="mt-4 border-t border-border-row pt-4"
+        className="mt-3 flex flex-wrap items-center gap-x-6 gap-y-1 border-t border-border-row pt-2"
       >
-        <div className="flex min-h-8 items-center justify-between gap-4">
-          <h4
-            id={`caps-use-${principal.id}`}
-            className="text-body-sm font-medium text-text-muted"
-          >
-            Use against caps
-          </h4>
-          {onEditCaps ? (
-            <Button variant="ghost" className="-mr-3" onClick={onEditCaps}>
-              {caps.length > 0 ? 'Edit caps' : 'Add a cap'}
-            </Button>
+        <div>
+          <div className="flex items-center gap-1.5">
+            <h4
+              id={`caps-use-${principal.id}`}
+              className="text-body-sm font-medium text-text-muted"
+            >
+              Use against caps
+            </h4>
+            {caps.length > 0 ? (
+              <HelpIcon
+                label="How caps are counted"
+                text={
+                  usedBy
+                    ? `Each proxy key has these caps to itself, and federated sign-ins share one more set. The use shown is everything together (${usedBy}), so each may be further from its cap.`
+                    : 'Each proxy key has these caps to itself, and federated sign-ins share one more set.'
+                }
+              />
+            ) : null}
+          </div>
+          {caps.length > 0 && usedBy ? (
+            <p className="text-body-sm text-text-faint">{usedBy}</p>
           ) : null}
         </div>
         {caps.length === 0 ? (
-          <p className="text-body text-text-muted">No caps.</p>
+          <p className="flex-1 text-body text-text-muted">None set</p>
         ) : (
-          <>
-            <ul className="mt-1 grid grid-cols-1 items-start gap-x-12 gap-y-3 @2xl:grid-cols-2">
-              {caps.map((cap, index) => (
-                <CapUse
-                  // biome-ignore lint/suspicious/noArrayIndexKey: caps have no identity of their own.
-                  key={index}
-                  cap={cap}
-                  principalId={principal.id}
-                />
-              ))}
-            </ul>
-            <p className="mt-3 max-w-[70ch] text-body-sm text-text-faint">
-              Each proxy key has these caps to itself.
-              {caps.some((cap) => recordedRange(cap))
-                ? ' The use shown is all keys together.'
-                : null}
-            </p>
-          </>
+          <ul className="grid min-w-0 flex-1 basis-80 grid-cols-1 items-start gap-x-8 gap-y-2 max-md:order-last max-md:basis-full @2xl:grid-cols-2">
+            {caps.map((cap, index) => (
+              <CapUse
+                // biome-ignore lint/suspicious/noArrayIndexKey: caps have no identity of their own.
+                key={index}
+                cap={cap}
+                principalId={principal.id}
+              />
+            ))}
+          </ul>
         )}
+        {onEditCaps ? (
+          <Button
+            variant="ghost"
+            className="-mr-3 ml-auto"
+            onClick={onEditCaps}
+          >
+            {caps.length > 0 ? 'Edit caps' : 'Add a cap'}
+          </Button>
+        ) : null}
       </section>
     </DetailSection>
   );

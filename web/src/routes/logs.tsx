@@ -31,7 +31,10 @@ import { PermissionState } from '../components/ui/PermissionState';
 import { ProviderLogo } from '../components/ui/ProviderLogo';
 import { Button, buttonClassName, cx, Hint } from '../components/ui/primitives';
 import { RequestEventInspector } from '../components/ui/RequestEventDrawer';
-import { RequestEventsFeed } from '../components/ui/RequestEventsFeed';
+import {
+  liveStatus,
+  RequestEventsFeed,
+} from '../components/ui/RequestEventsFeed';
 import {
   findRequestRow,
   type OnRequestFilter,
@@ -144,6 +147,9 @@ export const logsSearchSchema = z
       .regex(/^[\da-f]{8}(-[\da-f]{4}){3}-[\da-f]{12}$/i)
       .optional()
       .catch(undefined),
+    /** The session as rows show it, subagents included. */
+    session_id: textSearchParam,
+    /** One raw thread. Older links use it for sessions too. */
     session: textSearchParam,
     harness: textSearchParam,
     thread_id: textSearchParam,
@@ -200,6 +206,7 @@ export function buildHistoricalFilters(
   const eventKind = effectiveEventKind(filters.event_kind);
   return buildRequestEventsHistoryFilters({
     ...filters,
+    harness_session_id: filters.session_id,
     event_kind: eventKind === 'generation' ? undefined : eventKind,
     event_kind_set:
       eventKind === 'generation' ? GENERATION_REQUEST_EVENT_KINDS : undefined,
@@ -210,6 +217,7 @@ export function buildLiveFilters(filters: z.infer<typeof logsSearchSchema>) {
   const eventKind = effectiveEventKind(filters.event_kind);
   return buildRequestEventsLiveFilters({
     ...filters,
+    harness_session_id: filters.session_id,
     event_kind: eventKind === 'generation' ? undefined : eventKind,
     event_kind_set:
       eventKind === 'generation' ? GENERATION_REQUEST_EVENT_KINDS : undefined,
@@ -296,6 +304,9 @@ function parseId(text: string): FilterOption | null {
     ? { value: text, label: text }
     : null;
 }
+
+const shortId = (id: string) =>
+  id.length > 16 ? `${id.slice(0, 8)}…${id.slice(-4)}` : id;
 
 const byLabel = (left: FilterOption, right: FilterOption) =>
   left.label.localeCompare(right.label, undefined, { numeric: true });
@@ -443,6 +454,7 @@ function LogsPage() {
   const feedFilters = {
     principal_id: filters.principal_id,
     upstream_id: filters.upstream_id,
+    harness_session_id: filters.session_id,
     session: filters.session,
     harness: filters.harness,
     model: filters.model,
@@ -464,6 +476,7 @@ function LogsPage() {
     feed.refresh();
   };
 
+  const [held, setHeld] = useState(false);
   const [slowestFirst, setSlowestFirst] = useState(false);
   const slowest = useMemo(
     () =>
@@ -525,7 +538,14 @@ function LogsPage() {
     (field, value) => {
       void navigate({
         resetScroll: false,
-        search: (prev) => ({ ...prev, [field]: value }),
+        search: (prev) => ({
+          ...prev,
+          // A session and a thread of another one would match nothing.
+          ...(field === 'session_id' || field === 'session'
+            ? { session_id: undefined, session: undefined }
+            : null),
+          [field]: value,
+        }),
       });
     },
     [navigate],
@@ -533,17 +553,21 @@ function LogsPage() {
   const { rows } = feed;
   const fields = useMemo<FilterField[]>(() => {
     const sessions = new Map<string, FilterOption>();
+    const threads = new Map<string, FilterOption>();
     const models = new Set<string>();
     for (const row of rows) {
       if (row.model) models.add(row.model);
-      if (!row.thread_id || sessions.has(row.thread_id)) continue;
-      sessions.set(row.thread_id, {
-        value: row.thread_id,
-        label: row.thread_id,
-        hint: row.principal_id
-          ? principalNameMap.get(row.principal_id)
-          : undefined,
-      });
+      const hint = row.principal_id
+        ? principalNameMap.get(row.principal_id)
+        : undefined;
+      const session = row.harness_identity?.session_id;
+      if (session && !sessions.has(session)) {
+        sessions.set(session, { value: session, label: session, hint });
+      }
+      const thread = row.thread_id;
+      if (thread && thread !== session && !threads.has(thread)) {
+        threads.set(thread, { value: thread, label: thread, hint });
+      }
     }
     return [
       {
@@ -598,11 +622,18 @@ function LogsPage() {
         options: HARNESS_OPTIONS,
       },
       {
-        id: 'session',
+        id: 'session_id',
         label: 'Session',
-        description: 'Paste an ID or choose a loaded one',
+        description: 'With its subagents; paste an ID or choose one',
         parse: parseId,
         options: [...sessions.values()],
+      },
+      {
+        id: 'session',
+        label: 'Thread',
+        description: 'One subagent, or a client without sessions',
+        parse: parseId,
+        options: [...threads.values()],
       },
       {
         id: 'status',
@@ -644,11 +675,8 @@ function LogsPage() {
       ['provider', scope, (id) => PROVIDER_LABELS[id as ProviderFamily]],
       ['model', filters.model, (model) => model],
       ['harness', filters.harness, harnessLabel],
-      [
-        'session',
-        filters.session,
-        (id) => (id.length > 16 ? `${id.slice(0, 8)}…${id.slice(-4)}` : id),
-      ],
+      ['session_id', filters.session_id, shortId],
+      ['session', filters.session, shortId],
       [
         'status',
         filters.status,
@@ -675,7 +703,15 @@ function LogsPage() {
         provider: of('provider') as ProviderFamily | undefined,
         model: of('model'),
         harness: of('harness'),
-        session: of('session'),
+        // Choosing one of the two replaces the other.
+        session_id:
+          of('session') !== filters.session && of('session')
+            ? undefined
+            : of('session_id'),
+        session:
+          of('session_id') !== filters.session_id && of('session_id')
+            ? undefined
+            : of('session'),
         status: of('status') as LogStatusFilter | undefined,
         event_kind: of('event_kind') as EffectiveEventKind | undefined,
         request: of('request') ?? prev.request,
@@ -825,6 +861,7 @@ function LogsPage() {
                   />
                   <LiveButton
                     feed={feed}
+                    held={held && !slowestFirst}
                     blockedReason={
                       !canTail
                         ? 'Your role can read past requests but not follow new ones.'
@@ -912,6 +949,7 @@ function LogsPage() {
             ) : (
               <RequestEventsFeed
                 feed={feed}
+                onHeldChange={setHeld}
                 {...tableProps}
                 onPageChange={() => {
                   if ((listRef.current?.getBoundingClientRect().top ?? 0) < 0) {
@@ -927,18 +965,25 @@ function LogsPage() {
   );
 }
 
+/** The longest state; its width is kept so the toolbar never shifts. */
+const LONGEST_LIVE_LABEL = 'Paused while you read';
+
 function LiveButton({
   feed,
+  held,
   blockedReason,
   onToggle,
 }: {
   feed: RequestEventsFeedState;
+  /** New rows wait because someone is reading the list. */
+  held: boolean;
   blockedReason: string | null;
   onToggle: () => void;
 }) {
   const on = feed.liveEnabled;
-  const troubled =
-    on && feed.statusColor !== 'ok' && feed.statusColor !== 'neutral';
+  const { label, tone } = on
+    ? liveStatus(feed, held)
+    : ({ label: 'Live off', tone: 'neutral' } as const);
   return (
     <Hint label={blockedReason} openOnActivate>
       <button
@@ -950,22 +995,30 @@ function LiveButton({
         className={cx(
           buttonClassName('secondary'),
           NARROW_LAST,
+          // Room for "Paused" beside the range.
+          '@max-[20rem]:px-1.5',
           blockedReason != null && 'cursor-not-allowed text-text-faint!',
-          troubled && 'text-warn-text!',
+          (tone === 'warn' || tone === 'danger') && 'text-warn-text!',
         )}
       >
-        <span
-          aria-hidden="true"
-          className={cx(
-            'status-dot',
-            !on
-              ? 'neutral'
-              : feed.tailStatus === 'live'
-                ? 'live'
-                : feed.statusColor,
-          )}
-        />
-        <span role="status">{on ? feed.statusLabel : 'Live off'}</span>
+        <span aria-hidden="true" className={cx('status-dot', tone)} />
+        <span className="grid text-left">
+          <span
+            aria-hidden="true"
+            className="invisible col-start-1 row-start-1 max-sm:hidden"
+          >
+            {LONGEST_LIVE_LABEL}
+          </span>
+          <span role="status" className="col-start-1 row-start-1">
+            {label === LONGEST_LIVE_LABEL ? (
+              <>
+                Paused<span className="max-sm:sr-only"> while you read</span>
+              </>
+            ) : (
+              label
+            )}
+          </span>
+        </span>
       </button>
     </Hint>
   );

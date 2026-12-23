@@ -90,7 +90,7 @@ interface Metric {
   status?: LogStatusFilter;
   sub: ReactNode;
   value: (point: TrafficPoint) => number | null;
-  format: (value: number) => string;
+  format: (value: number, point: TrafficPoint) => string;
   /** The trend's colour; neutral without one. */
   color?: string | undefined;
   /** A share drawn dashed over the trend on its own 0 to 100 % scale. */
@@ -117,10 +117,16 @@ function Trend({
 }) {
   const [ref, width] = useElementWidth<HTMLDivElement>();
   const { value, format } = metric;
-  const highest = useMemo(
-    () => points.reduce((top, point) => Math.max(top, value(point) ?? 0), 0),
+  const peak = useMemo(
+    () =>
+      points.reduce<TrafficPoint | null>(
+        (top, point) =>
+          (value(point) ?? 0) > (top ? (value(top) ?? 0) : 0) ? point : top,
+        null,
+      ),
     [points, value],
   );
+  const highest = peak ? (value(peak) ?? 0) : 0;
   const max = highest > 0 ? highest : 1;
   const share = metric.share;
   const shareAt = cursor && share ? share.value(cursor) : null;
@@ -132,11 +138,13 @@ function Trend({
       <p className="mt-3 text-caption text-text-faint tabular-nums">
         {cursor ? (
           <span className="font-medium text-text">
-            {at === null ? 'No figure' : format(at)}
+            {at === null || !cursor ? 'No figure' : format(at, cursor)}
             {shareAt === null ? null : `, ${percent(shareAt)} ${share?.label}`}
           </span>
+        ) : peak ? (
+          `Trend, peak ${format(highest, peak)}`
         ) : (
-          `Trend, peak ${format(highest)}`
+          'Trend'
         )}
       </p>
       <div ref={ref} className="mt-1" style={{ height: TREND_HEIGHT }}>
@@ -286,9 +294,13 @@ function costText(
 function ExactFigures({
   range,
   provider,
+  errors,
 }: {
+  /** The headline count; usage figures count failures differently. */
+  errors: number;
   range: TimePreset;
-  provider: ProviderFamily;
+  /** Every provider without one. */
+  provider?: ProviderFamily | undefined;
 }) {
   const numbers = useNumbers();
   const usage = useUsage(
@@ -297,7 +309,7 @@ function ExactFigures({
     'provider',
     undefined,
     'totals',
-    { providers: [provider] },
+    provider ? { providers: [provider] } : {},
   );
   if (usage.isPending) return <Skeleton className="h-28" />;
   if (!usage.data) {
@@ -308,7 +320,9 @@ function ExactFigures({
     );
   }
   const totals = sumTraffic(
-    usage.data.series.find(({ key }) => key === provider)?.buckets ?? [],
+    provider
+      ? (usage.data.series.find(({ key }) => key === provider)?.buckets ?? [])
+      : usage.data.series.flatMap(({ buckets }) => buckets),
   );
   const figures: { label: string; value: string; note?: string }[] = [
     { label: 'Requests', value: numbers.exact(totals.requests) },
@@ -317,7 +331,7 @@ function ExactFigures({
       value:
         totals.requests === 0
           ? '0'
-          : `${numbers.exact(totals.errors)} (${((totals.errors / totals.requests) * 100).toFixed(1)}%)`,
+          : `${numbers.exact(errors)} (${((errors / totals.requests) * 100).toFixed(1)}%)`,
     },
     { label: 'Average time', value: numbers.latency(totals.avgMs) },
     { label: 'First response', value: numbers.latency(totals.firstMs) },
@@ -364,7 +378,7 @@ function ExactFigures({
 function useStatusCount(
   statusClass: '4xx' | '5xx',
   span: EventsHistogramRange | null,
-  providers: readonly ProviderFamily[],
+  providers: readonly ProviderFamily[] | undefined,
 ): number | null {
   const filters = useMemo(() => ({ status_class: statusClass }), [statusClass]);
   const { data } = useEventsHistogram(filters, span, {
@@ -399,15 +413,19 @@ export function TrafficSection({
   provider,
 }: {
   range: TimePreset;
-  provider: ProviderFamily;
+  /** Every provider without one. */
+  provider?: ProviderFamily | undefined;
 }) {
-  const providers = useMemo(() => [provider], [provider]);
+  const providers = useMemo(
+    () => (provider ? [provider] : undefined),
+    [provider],
+  );
   const numbers = useNumbers();
   const [open, setOpen] = useState(false);
   const tableId = useId();
   const [frameRef, pixelWidth, scale] = useElementWidth<HTMLDivElement>();
   const frameWidth = pixelWidth / scale;
-  const summary = useSummary(range, { providers });
+  const summary = useSummary(range, providers ? { providers } : {});
   const { data } = summary;
   const totals = data?.totals;
   const stepSecs = stepFor(range) === 'hour' ? 3_600 : 60;
@@ -507,12 +525,17 @@ export function TrafficSection({
         ? null
         : `First response after ${numbers.latency(totals.avg_upstream_ttfb_ms)}`,
       value: (point) => point.avgMs,
-      format: numbers.latency,
+      format: (value) => numbers.latency(value),
     },
     {
       id: 'errors',
       label: 'Errors',
       status: 'errors',
+      help: `Failed leaves out 401, 403 and 404 responses${
+        provider
+          ? ', and requests cc-lb refused before it chose an upstream, for example over a cap'
+          : ''
+      }. The 4xx and 5xx counts come from Logs, which lists those too, so they can add up to more.`,
       figure: !totals
         ? '—'
         : `${((totals.error_count / totals.request_count) * 100).toFixed(1)}%`,
@@ -541,7 +564,8 @@ export function TrafficSection({
         </>
       ),
       value: (point) => point.errorPct,
-      format: (value) => `${value.toFixed(1)}%`,
+      format: (value, { requests }) =>
+        `${value.toFixed(1)}% of ${numbers.compact(requests)} ${requests === 1 ? 'request' : 'requests'}`,
       color: totals?.error_count ? 'var(--color-danger)' : undefined,
     },
   ];
@@ -557,7 +581,7 @@ export function TrafficSection({
     `${numbers.momentLabel(point.at)}: ${metrics
       .map(({ label, value, format }) => {
         const figure = value(point);
-        return `${label} ${figure === null ? 'no figure' : format(figure)}`;
+        return `${label} ${figure === null ? 'no figure' : format(figure, point)}`;
       })
       .join(', ')}`;
 
@@ -741,7 +765,11 @@ export function TrafficSection({
           </Button>
           {open ? (
             <div id={tableId} className="@container mt-2">
-              <ExactFigures range={range} provider={provider} />
+              <ExactFigures
+                range={range}
+                provider={provider}
+                errors={data.totals.error_count}
+              />
             </div>
           ) : null}
         </div>

@@ -18,6 +18,7 @@ import {
   useCreditHistory,
   useUpstreamSubscriptionMetadata,
 } from '../../../lib/queries';
+import { limitSeverity } from '../../../lib/quotaSeverity';
 import {
   TIME_PRESET_OPTIONS,
   TIME_PRESET_SECONDS,
@@ -28,7 +29,6 @@ import {
   LimitRows,
   LimitRowsSkeleton,
   limitRowOf,
-  limitSeverity,
 } from '../../kit/LimitRows';
 import { CreditChart, QuotaChartSkeleton } from '../../kit/QuotaChart';
 import { QuotaPanel } from '../../kit/QuotaPanel';

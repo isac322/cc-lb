@@ -1,5 +1,11 @@
 import type { FederationIssuer, FederationRule } from '../../lib/api';
 import {
+  browserClientToml,
+  browserSignInClient,
+  OFFLINE_SCOPES,
+  REDIRECT_URI,
+} from '../federation/browserClient';
+import {
   buildAuthCliConfigToml,
   buildInstallCommands,
   buildUnixAuthConfigSnippetCode,
@@ -34,6 +40,8 @@ export interface ConnectGeneratorInput {
     configPath: string;
     issuer: FederationIssuer | null;
     rule: FederationRule | null;
+    /** The issuer's rules, for when the server picks one. */
+    candidateRules?: readonly FederationRule[];
     cfAppUrl: string;
     oidcClientId: string;
     assertionFilePath: string;
@@ -178,17 +186,42 @@ const HELPER_CARGO_COMMAND =
 
 const HELPER_INSTALL_STEP: Record<AuthHelperInstallMethod, string> = {
   installer: HELPER_INSTALLER_STEP,
-  cargo: `build it with ${HELPER_CARGO_COMMAND} (needs a Rust toolchain)`,
-  either: `${HELPER_INSTALLER_STEP}, or build via ${HELPER_CARGO_COMMAND}`,
+  cargo: `build it with ${HELPER_CARGO_COMMAND}. This needs a Rust toolchain: if \`cargo\` is missing, ask me before you install Rust`,
+  either: `${HELPER_INSTALLER_STEP}, or build via ${HELPER_CARGO_COMMAND} (ask me before you install Rust for it)`,
 };
 
 const HELPER_INSTALL_NOTE: Record<AuthHelperInstallMethod, string | undefined> =
   {
     installer: undefined,
     cargo:
-      'This server version has no ready-made download, so the helper is built from source. That needs Rust.',
+      'This server version has no ready-made download, so the helper is built from source. That needs Rust; it asks before installing it.',
     either: undefined,
   };
+
+/** What can go wrong between the profile and the client the provider knows. */
+function browserSignInNotes({ federation }: ConnectGeneratorInput): string {
+  const { provider, redirectPort } = browserSignInClient(
+    federation.issuer?.issuer_url ?? '',
+  );
+  const notes = [
+    ...(provider === 'other'
+      ? [
+          `If the \`scopes_supported\` list of the provider's \`/.well-known/openid-configuration\` contains \`offline_access\`, add \`${browserClientToml({ scopes: OFFLINE_SCOPES, redirectPort: null })[0]}\` to the \`oidc\` table before the login, so that the sign-in can renew itself.`,
+        ]
+      : []),
+    ...(provider === 'google'
+      ? [
+          'If Google answers "client_secret is missing", stop and tell me: `cc-lb-auth` cannot send a client secret. Do not work around it.',
+        ]
+      : []),
+    ...(redirectPort !== null
+      ? [
+          `If the provider refuses the redirect address, stop and tell me: its client has to allow \`${REDIRECT_URI}\`. If port ${redirectPort} is already in use, tell me which program holds it.`,
+        ]
+      : []),
+  ];
+  return notes.map((note) => `\n   - ${note}`).join('');
+}
 
 interface PrepSteps {
   contextLines: string[];
@@ -243,6 +276,7 @@ function buildFederationPrepSteps(input: ConnectGeneratorInput): PrepSteps {
     configPath,
     issuer: input.federation.issuer,
     rule: input.federation.rule,
+    candidateRules: input.federation.candidateRules,
     cfAppUrl: input.federation.cfAppUrl,
     oidcClientId: input.federation.oidcClientId,
     assertionFilePath: input.federation.assertionFilePath,
@@ -253,7 +287,7 @@ function buildFederationPrepSteps(input: ConnectGeneratorInput): PrepSteps {
 
   const loginStep =
     input.federation.authMode === 'oidc'
-      ? `3. Run \`cc-lb-auth login --config ${cfgExpr} --profile ${shellSingleQuote(profileName)}\` once (pass \`--device-code\` on headless hosts), then verify \`${tokenCmd} >/dev/null && ${statusCmd}\` without printing tokens.`
+      ? `3. Run \`cc-lb-auth login --config ${cfgExpr} --profile ${shellSingleQuote(profileName)}\` once (pass \`--device-code\` on headless hosts), then verify \`${tokenCmd} >/dev/null && ${statusCmd}\` without printing tokens.${browserSignInNotes(input)}`
       : input.federation.authMode === 'cloudflare_access'
         ? `3. Verify Cloudflare Access session (\`cloudflared access login\` if needed), then test \`${tokenCmd} >/dev/null && ${statusCmd}\` without printing tokens.`
         : `3. Confirm \`${input.federation.assertionFilePath || '/var/run/secrets/oidc/token'}\` exists as a regular file (symlinked Kubernetes projected token and Secret mounts are fine), then verify \`${tokenCmd} >/dev/null && ${statusCmd}\` without printing tokens.`;
@@ -261,6 +295,11 @@ function buildFederationPrepSteps(input: ConnectGeneratorInput): PrepSteps {
     input.federation.authMode === 'oidc'
       ? {
           text: `Sign in to ${input.federation.issuer?.name ?? 'your identity provider'} once in the browser`,
+          note:
+            browserSignInClient(input.federation.issuer?.issuer_url ?? '')
+              .provider === 'google'
+              ? 'If Google asks for a client secret, this sign-in cannot be used yet. Use a proxy key then.'
+              : undefined,
         }
       : input.federation.authMode === 'cloudflare_access'
         ? {
@@ -1019,6 +1058,14 @@ const CLIENT_TITLES: Record<ConnectClientId, string> = {
   sdk: 'Anthropic / OpenAI / Gemini / xAI SDKs',
 };
 
+const RESTART_STEP: Record<Exclude<ConnectClientId, 'sdk'>, string> = {
+  claude: 'quit and restart Claude Code',
+  codex: 'quit Codex CLI and start it again from a new terminal',
+  gemini: 'quit Gemini CLI and start it again from a new terminal',
+  omp: 'quit and restart oh-my-pi',
+  opencode: 'quit OpenCode, including its background service, and restart it',
+};
+
 function buildPrepSteps(input: ConnectGeneratorInput): PrepSteps {
   if (input.authKind === 'federation') return buildFederationPrepSteps(input);
   return buildStaticKeyPrepSteps(
@@ -1050,6 +1097,7 @@ export function buildConnectPlan(
                 ? 'Send one test call that uses no tokens'
                 : `Send ${verify.calls} test calls that use no tokens`,
           },
+          { text: `Ask you to restart ${CLIENT_TITLES[input.client]}` },
         ]),
   ];
 }
@@ -1146,6 +1194,11 @@ export function buildConnectAgentPrompt(input: ConnectGeneratorInput): string {
     '```',
     '',
     'Report which files were updated and whether verification passed.',
+    ...(input.client === 'sdk'
+      ? []
+      : [
+          `Then tell me to ${RESTART_STEP[input.client]}, because a session that is already open keeps its old settings.`,
+        ]),
     ...(forOther
       ? [
           'If a request is refused with HTTP 401 or 403, stop, tell me the status code, and ask me to contact my cc-lb admin.',
@@ -1176,6 +1229,7 @@ export function buildConnectManualSnippets(
       configPath,
       issuer: input.federation.issuer,
       rule: input.federation.rule,
+      candidateRules: input.federation.candidateRules,
       cfAppUrl: input.federation.cfAppUrl,
       oidcClientId: input.federation.oidcClientId,
       assertionFilePath: input.federation.assertionFilePath,
@@ -1188,7 +1242,7 @@ export function buildConnectManualSnippets(
         ? 'Install cc-lb-auth CLI from source (macOS / Linux / Windows)'
         : 'Install cc-lb-auth CLI (macOS / Linux)',
       subtitle: fromSource
-        ? 'Builds the sign-in helper with Cargo. Needs a Rust toolchain.'
+        ? 'Builds the sign-in helper with Cargo. Needs a Rust toolchain (rustup.rs).'
         : 'Downloads the sign-in helper, checks it, and puts it in ~/.local/bin.',
       run: true,
       lang: 'sh',
@@ -1222,7 +1276,10 @@ export function buildConnectManualSnippets(
   addStep({
     id: 'verify-zero-token',
     name: '0-token endpoint check',
-    subtitle: 'Prints OK when sign-in and addresses work. Uses no tokens.',
+    subtitle:
+      input.client === 'sdk'
+        ? 'Prints OK when sign-in and addresses work. Uses no tokens.'
+        : `Prints OK when sign-in and addresses work. Uses no tokens. Then ${RESTART_STEP[input.client]}.`,
     run: true,
     lang: 'sh',
     code: verify.command,

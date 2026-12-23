@@ -1,6 +1,7 @@
 import { ArrowDown, ArrowUp } from 'lucide-react';
 import { type ReactNode, useEffect, useRef, useState } from 'react';
-import { duration, percent, useNumbers } from '../../../lib/numbers';
+import { resetText } from '../../../lib/limitVerdict';
+import { percent, useNumbers } from '../../../lib/numbers';
 import {
   isOAuthUpstreamKind,
   PROVIDER_FAMILIES,
@@ -151,8 +152,9 @@ function NameCell({ state }: { state: UpstreamState }) {
 }
 
 function LimitCell({ limit }: { limit: LimitView }) {
-  const { usedPct, resetsAt, verdict } = limit;
-  const left = resetsAt == null ? null : resetsAt - Date.now() / 1000;
+  const { usedPct, verdict } = limit;
+  const row = limitRowOf(limit);
+  const reset = resetText(row, Date.now() / 1000);
   return (
     <span className="block min-w-0">
       {usedPct == null ? null : (
@@ -169,23 +171,17 @@ function LimitCell({ limit }: { limit: LimitView }) {
                 : `${percent(usedPct)} used, even pace ${percent(verdict.pacePct)}`
             }
           />
-          <UsedPercent
-            usedPct={usedPct}
-            severity={limitRowOf(limit).severity}
-          />
+          <UsedPercent usedPct={usedPct} severity={row.severity} />
         </span>
       )}
-      {/* Says why a reading is missing or old; a current one speaks itself. */}
-      {verdict.pacePct === null &&
-      verdict.kind !== 'full' &&
-      verdict.kind !== 'no_forecast' ? (
+      {row.status || row.note ? (
         <span className="block text-body-sm text-text-muted">
-          {verdict.title}
+          {row.status ?? row.note}
         </span>
       ) : null}
-      {left == null ? null : (
+      {row.status ? null : (
         <span className="block text-body-sm text-text-faint tabular-nums">
-          {left > 0 ? `Resets in ${duration(left)}` : 'Reset time passed'}
+          {/^\d/.test(reset) ? `Resets in ${reset}` : reset}
         </span>
       )}
     </span>

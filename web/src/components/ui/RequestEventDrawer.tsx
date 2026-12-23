@@ -6,6 +6,10 @@ import {
   isPermissionDenied,
 } from '../../lib/api';
 import { useOrdinaryPermission } from '../../lib/authSession';
+import {
+  displayedSession,
+  logicalSessionScope,
+} from '../../lib/harnessIdentity';
 import { useUpstreamStates } from '../../lib/hooks/useUpstreamStates';
 import { effectiveRequestEventKind } from '../../lib/logRows';
 import { type Numbers, useNumbers } from '../../lib/numbers';
@@ -57,6 +61,7 @@ import {
   RESULT_TONE_CLASS,
   type RequestResult,
   requestResult,
+  sessionFilterOf,
   tookMs,
 } from './requestResult';
 import { SessionChip } from './SessionChip';
@@ -482,6 +487,8 @@ function RequestDetail({
     state: event.upstream_id ? byId.get(event.upstream_id) : undefined,
     numbers: n,
   });
+  const session = displayedSession(event);
+  const sessionFilter = sessionFilterOf(event);
   const tokens = promptTokens(event);
   const hasTokens = tokens.prompt + tokens.output > 0;
   const tools = Object.entries(event.server_side_tool_usage ?? {}).filter(
@@ -655,16 +662,18 @@ function RequestDetail({
           <Fact label="Session">
             <Entity
               name={
-                event.thread_id ? (
-                  <SessionChip sessionId={event.thread_id} />
+                session ? (
+                  <SessionChip
+                    sessionId={session}
+                    colorKey={logicalSessionScope(event)?.key}
+                  />
                 ) : null
               }
               none="Not recorded"
               action={
-                event.thread_id ? (
+                sessionFilter ? (
                   <FilterAction
-                    field="session"
-                    value={event.thread_id}
+                    {...sessionFilter}
                     label="this session"
                     onFilter={onFilter}
                   />
@@ -672,6 +681,22 @@ function RequestDetail({
               }
             />
           </Fact>
+          {event.thread_id && event.thread_id !== session ? (
+            <Fact label="Thread">
+              <Entity
+                name={<SessionChip sessionId={event.thread_id} />}
+                none="Not recorded"
+                action={
+                  <FilterAction
+                    field="session"
+                    value={event.thread_id}
+                    label="this thread"
+                    onFilter={onFilter}
+                  />
+                }
+              />
+            </Fact>
+          ) : null}
           <Fact label="Time">
             {atSecs == null ? (
               'Not recorded'

@@ -42,6 +42,8 @@ export interface UpstreamStates {
   byId: ReadonlyMap<string, UpstreamState>;
   /** Confirmed failures first. */
   needsAction: UpstreamState[];
+  /** Inventory or run state still loads, so `needsAction` may grow. */
+  settling: boolean;
   /** The inventory itself. */
   isPending: boolean;
   isError: boolean;
@@ -291,6 +293,7 @@ export function UpstreamStatesProvider({ children }: { children: ReactNode }) {
     return {
       byId,
       needsAction: states.filter(needsAction).sort(compareByFault),
+      settling: inventory.isPending || status.isPending,
       isPending: inventory.isPending,
       isError: inventory.isError,
       limitsPending: hasSubscription && latest.isPending,
@@ -307,6 +310,7 @@ export function UpstreamStatesProvider({ children }: { children: ReactNode }) {
     latest.isError,
     latest.isPending,
     status.data,
+    status.isPending,
     nudges,
     stops,
     billing,

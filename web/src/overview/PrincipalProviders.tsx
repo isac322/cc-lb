@@ -33,15 +33,27 @@ export function PrincipalProviders({
   return (
     <PageSection
       title="Principal usage"
-      titleAddon={<HelpIcon label="About the cost" text={COST_HELP} />}
-      subtitle="Cost at list price / cache hit"
+      titleAddon={
+        <HelpIcon
+          label="About the cost"
+          text={`${COST_HELP} The percentage beside a provider’s cost is its cache hit.`}
+        />
+      }
+      subtitle={
+        <>
+          {RANGE_WORDS[range].replace('last', 'Last')}
+          <span className="max-sm:hidden">
+            , cost at list price / cache hit
+          </span>
+        </>
+      }
       action={
         <Link
           to="/principals"
           search={{ sort: 'active' }}
           className={SECTION_LINK_CLASS}
         >
-          View all principals
+          View all<span className="max-sm:sr-only"> principals</span>
         </Link>
       }
     >

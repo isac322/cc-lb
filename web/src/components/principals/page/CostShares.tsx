@@ -16,7 +16,7 @@ export interface CostShare {
   totals: UsageTotals;
 }
 
-const SHOWN = 5;
+const SHOWN = 4;
 
 /** What each part cost, dearest first, with its share of the total. */
 export function CostShares({
@@ -50,11 +50,14 @@ export function CostShares({
     total > 0 ? numbers.share(micros / total) : null;
 
   return (
-    <section aria-labelledby={headingId} className="min-w-0">
+    <section aria-labelledby={headingId} className="@container min-w-0">
       <h4 id={headingId} className="text-body-sm font-medium text-text-muted">
         {title}
       </h4>
-      <ul id={listId} className="mt-2.5 flex flex-col gap-3">
+      <ul
+        id={listId}
+        className="mt-1.5 grid grid-cols-[fit-content(55%)_minmax(2rem,1fr)_auto_auto] gap-x-3 gap-y-1.5"
+      >
         {shown.map(({ id, name, logo, totals }) => {
           const unknown = isIndeterminatePricing(
             totals.pricing.pricing_completeness,
@@ -64,39 +67,42 @@ export function CostShares({
             <li
               key={id}
               data-testid="cost-share-row"
-              className="flex min-w-0 flex-col gap-1"
+              className="col-span-full grid grid-cols-subgrid items-center text-body tabular-nums @max-[18rem]:grid-cols-[1fr_auto] @max-[18rem]:gap-x-3 @max-[18rem]:gap-y-1"
             >
-              <span className="flex min-w-0 flex-wrap items-center justify-between gap-x-4">
-                <span className="flex min-w-0 items-center gap-2 text-body text-text">
-                  {logo ? (
-                    <span aria-hidden="true" className="flex text-text-muted">
-                      {logo}
+              <span className="flex min-w-0 items-center gap-2 text-text @max-[18rem]:col-span-full">
+                {logo ? (
+                  <span aria-hidden="true" className="flex text-text-muted">
+                    {logo}
+                  </span>
+                ) : null}
+                <span className="min-w-0 wrap-anywhere">
+                  {name}
+                  {qualifier && !unknown ? (
+                    <span className="text-body-sm text-text-faint">
+                      {' '}
+                      {qualifier}
                     </span>
                   ) : null}
-                  <span className="min-w-0 wrap-anywhere">{name}</span>
-                </span>
-                <span className="ml-auto flex items-baseline gap-2 text-body tabular-nums">
-                  {unknown ? (
-                    <span className="text-text-muted">{qualifier}</span>
-                  ) : (
-                    <>
-                      {qualifier ? (
-                        <span className="text-body-sm text-text-faint">
-                          {qualifier}
-                        </span>
-                      ) : null}
-                      <span className="text-text-muted">
-                        {numbers.cost(totals.cost)}
-                      </span>
-                      <span className="min-w-9 text-right font-medium text-text">
-                        {shareText(totals.cost)}
-                      </span>
-                    </>
-                  )}
                 </span>
               </span>
-              {unknown || total <= 0 ? null : (
-                <ShareBar fraction={totals.cost / total} />
+              {unknown ? (
+                <span className="col-span-3 text-right text-text-muted">
+                  {qualifier}
+                </span>
+              ) : (
+                <>
+                  <span className="@max-[18rem]:order-last @max-[18rem]:col-span-full">
+                    {total > 0 ? (
+                      <ShareBar fraction={totals.cost / total} />
+                    ) : null}
+                  </span>
+                  <span className="text-right text-text-muted">
+                    {numbers.cost(totals.cost)}
+                  </span>
+                  <span className="text-right font-medium text-text">
+                    {shareText(totals.cost)}
+                  </span>
+                </>
               )}
             </li>
           );
@@ -105,7 +111,7 @@ export function CostShares({
       {folded.length > 0 ? (
         <Button
           variant="ghost"
-          className="mt-2 -ml-3"
+          className="mt-1 -ml-3"
           aria-expanded={open}
           aria-controls={listId}
           onClick={() => setOpen(!open)}

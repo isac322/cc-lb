@@ -127,6 +127,47 @@ export function MissingStep({
       );
     }
 
+    case 'people-missing':
+      return (
+        <Step
+          title={
+            setup.keysDisabled
+              ? 'No sign-in for people is set up'
+              : 'Use a proxy key'
+          }
+          actions={
+            <>
+              {setup.keysDisabled ? null : (
+                <Button
+                  variant="primary"
+                  onClick={() => setup.selectAuth('static')}
+                >
+                  Continue with a proxy key
+                </Button>
+              )}
+              {can('federation_issuers:write') ? (
+                <Link
+                  to="/federation"
+                  className={buttonClassName(
+                    setup.keysDisabled ? 'primary' : 'ghost',
+                  )}
+                >
+                  Set up sign-in for people
+                </Link>
+              ) : setup.keysDisabled ? (
+                <CopyRequest
+                  text={`Could you set up sign-in for people on cc-lb? I want to connect ${at}, and only workloads can sign in so far.`}
+                />
+              ) : null}
+            </>
+          }
+        >
+          Federated sign-in on this server only covers workloads such as CI jobs
+          and clusters. To set one of those up, choose it under Sign-in and
+          address in the options.
+        </Step>
+      );
+
     case 'rule-missing': {
       const name = setup.issuer?.name ?? 'this identity provider';
       return (

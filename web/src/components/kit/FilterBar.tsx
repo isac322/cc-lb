@@ -240,7 +240,12 @@ function InlineFilterBar({
       }),
       ...fields.flatMap((entry) =>
         (entry.options ?? [])
-          .filter((option) => matches(option, query))
+          .filter(
+            (option) =>
+              matches(option, query) &&
+              // Already offered above as the pasted value.
+              entry.parse?.(query)?.value !== option.value,
+          )
           .slice(0, MAX_VALUES_PER_FIELD)
           .map((option) => readValue(entry, option)),
       ),

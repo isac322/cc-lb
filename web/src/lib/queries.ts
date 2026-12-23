@@ -439,8 +439,10 @@ export const qk = {
     principalId: string,
     filters: CacheKeepaliveSessionsFilters,
   ) => ['cache-keepalive', 'sessions', principalId, filters] as const,
-  cacheKeepaliveSummary: (principalId: string) =>
-    ['cache-keepalive', 'summary', principalId] as const,
+  cacheKeepaliveSummary: (
+    principalId: string,
+    horizon: CacheKeepaliveHorizon = '24h',
+  ) => ['cache-keepalive', 'summary', principalId, horizon] as const,
   cacheKeepaliveSessionDetail: (
     principalId: string,
     sessionId: string,
@@ -2945,18 +2947,22 @@ export function useCacheKeepaliveSessions(
   };
 }
 
-export function useCacheKeepaliveSummary(principalId: string, enabled = true) {
+export function useCacheKeepaliveSummary(
+  principalId: string,
+  enabled = true,
+  horizon: CacheKeepaliveHorizon = '24h',
+) {
   return usePermittedPolledData(
     'cache_keepalive:read',
     {
-      queryKey: qk.cacheKeepaliveSummary(principalId),
+      queryKey: qk.cacheKeepaliveSummary(principalId, horizon),
       enabled: enabled && Boolean(principalId),
       meta: { inlineError: true },
       placeholderData: undefined,
       queryFn: () =>
         getCacheKeepaliveSessions(principalId, {
           limit: 0,
-          horizon: '24h',
+          horizon,
         }),
       select: (response) => response.summary,
     },

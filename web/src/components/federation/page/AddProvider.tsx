@@ -27,9 +27,9 @@ import {
   Notice,
   SECTION_LINK_CLASS,
   Section,
-  SegmentedControl,
   ToggleSwitch,
 } from '../../ui/primitives';
+import { Tabs, tabPanelProps } from '../../ui/Tabs';
 import {
   type AdminIdpPreset,
   type AdminSetupInput,
@@ -42,14 +42,17 @@ import {
 } from '../setupGenerators';
 import { AgentQuestions, accountError, ProviderTiles } from './AgentSetup';
 import {
+  type ConditionField,
   claimsOf,
   conditionIsBlank,
   createRuleBody,
+  hasConditionValue,
   hasRuleErrors,
   type IssuerDraft,
   issuerBody,
   issuerErrors,
   mergeDraft,
+  newCondition,
   type RuleDraft,
   ruleErrors,
   sameValue,
@@ -64,7 +67,7 @@ import { IssuerFields } from './IssuerFields';
 import { Disclosure, focusFirstError, useShownErrors } from './parts';
 import { PRESET_GUIDES, type PresetGuide, presetDrafts } from './presets';
 import { RuleFields } from './RuleFields';
-import { countOf, matchesEveryone } from './ruleWords';
+import { countOf } from './ruleWords';
 import type { FederationData } from './useFederationData';
 
 type Step = 'provider' | 'details' | 'finish';
@@ -76,6 +79,8 @@ const STEPS: readonly { id: Step; label: string }[] = [
   { id: 'details', label: 'Details' },
   { id: 'finish', label: 'Finish' },
 ];
+const PANEL_FOCUS_CLASS =
+  'rounded-xs focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-4';
 const GUARDED_SEARCH = ['tab', 'selectedId'] as const;
 
 const SNIPPET_WORDS: Record<
@@ -134,18 +139,38 @@ const NOT_LIVE_WORDS: typeof SNIPPET_WORDS = {
   },
 };
 
-/** The claims as the generators take them; blank means "use the example". */
+const OPEN_VALUES: Record<ConditionField, string> = {
+  email_domain: '<your-company.com>',
+  email: '<person@your-company.com>',
+  groups_any: '<group>',
+  sub_exact: '<subject>',
+  sub_prefix: '<start-of-subject>',
+  audiences_any: '<audience>',
+  exact_claim: '<value>',
+};
+const OPEN_CLAIM_VALUES: Record<string, string> = {
+  tid: '<tenant-id>',
+  repository: '<owner>/<repo>',
+};
+
+/** The claims as the generators take them; what is blank stays visibly open. */
 function claimInput(
   rule: RuleDraft,
 ): Pick<AdminSetupInput, 'matchHint' | 'allowUnrestricted'> {
   if (rule.conditions.length === 0) return { allowUnrestricted: true };
-  const claims = claimsOf(rule);
-  if (matchesEveryone(claims)) {
-    return rule.conditions[0]?.field === 'sub_exact' &&
-      rule.mode === 'explicit_principal'
-      ? { matchHint: JSON.stringify({ sub_exact: '<workload-subject>' }) }
-      : {};
-  }
+  const claims = claimsOf({
+    ...rule,
+    conditions: rule.conditions.map((row) =>
+      hasConditionValue(row)
+        ? row
+        : {
+            ...row,
+            claim: row.claim.trim() || '<claim>',
+            value:
+              OPEN_CLAIM_VALUES[row.claim.trim()] ?? OPEN_VALUES[row.field],
+          },
+    ),
+  });
   const filled = Object.fromEntries(
     Object.entries(claims).filter(([, value]) =>
       Array.isArray(value)
@@ -334,10 +359,21 @@ export function AddProvider({
 
   // Choosing again replaces only what is still as the last choice left it.
   // Conditions stay only between providers that are asked the same question.
-  const pick = (id: AdminIdpPreset) => {
+  const pick = (id: AdminIdpPreset, by: AddPath = path) => {
     if (id === preset) return;
     const next = presetDrafts(id);
-    const merged = mergeDraft(start.rule, rule, next.rule).draft;
+    // The agent path asks for the email domain, not for a subject.
+    if (by === 'agent' && id === 'cloudflare_access') {
+      next.rule = {
+        ...next.rule,
+        conditions: [newCondition('email_domain')],
+      };
+    }
+    const merged = {
+      ...mergeDraft(start.rule, rule, next.rule).draft,
+      // Accepted for one provider, never for the next one.
+      allowUnverifiedEmail: next.rule.allowUnverifiedEmail,
+    };
     const byClaim = [...rule.conditions, ...next.rule.conditions].some(
       ({ field }) => field === 'exact_claim',
     );
@@ -365,15 +401,31 @@ export function AddProvider({
     if (next === 'manual' && issuerUrl && !issuer.issuerUrl.trim()) {
       setIssuer({ ...issuer, issuerUrl });
     }
-    if (next === 'agent' && !preset) pick('google_workspace');
+    if (next === 'agent') {
+      if (!preset) pick('google_workspace', next);
+      else if (
+        preset === 'cloudflare_access' &&
+        rule.conditions.length === 1 &&
+        rule.conditions.every(conditionIsBlank)
+      ) {
+        setRule({ ...rule, conditions: [newCondition('email_domain')] });
+      }
+    }
     setPath(next);
   };
 
   const audiences = splitList(issuer.audiences);
   const typedIssuerErrors = issuerErrors(issuer, { allowBlank: true });
-  const typedRuleErrors = ruleErrors(rule, { audiences, allowBlank: true });
+  const typedRuleErrors = ruleErrors(rule, {
+    audiences,
+    allowBlank: true,
+    github: preset === 'github_actions',
+  });
   const allIssuerErrors = issuerErrors(issuer);
-  const allRuleErrors = ruleErrors(rule, { audiences });
+  const allRuleErrors = ruleErrors(rule, {
+    audiences,
+    github: preset === 'github_actions',
+  });
   const mistyped =
     Object.values(typedIssuerErrors).some(Boolean) ||
     (!ruleLater && hasRuleErrors(typedRuleErrors));
@@ -563,8 +615,39 @@ export function AddProvider({
     showMistakes();
   };
 
+  // These two never say in a token whether an email was verified.
+  const emailChoice =
+    !ruleLater &&
+    (presetId === 'cloudflare_access' || presetId === 'entra_id') &&
+    rule.conditions.some(
+      ({ field }) => field === 'email' || field === 'email_domain',
+    ) ? (
+      <div className="flex flex-col gap-4">
+        {rule.allowUnverifiedEmail ? null : (
+          <Notice tone="warning" title="As it is, this rule refuses everyone">
+            {presetId === 'cloudflare_access'
+              ? 'It matches email, and Cloudflare Access does not say whether an email was verified. Match subjects instead, or accept unverified email.'
+              : 'It matches email, and Entra ID does not say whether an email was verified. Match the tenant ID (claim tid) or groups instead.'}
+          </Notice>
+        )}
+        <ToggleSwitch
+          label="Accept unverified email"
+          description={
+            presetId === 'cloudflare_access'
+              ? 'Safe only if every Access policy that lets people in requires an identity provider that proves the address.'
+              : 'Microsoft advises against using email to decide who gets access.'
+          }
+          disabled={pending}
+          checked={rule.allowUnverifiedEmail}
+          onChange={(event) =>
+            setRule({ ...rule, allowUnverifiedEmail: event.target.checked })
+          }
+        />
+      </div>
+    ) : null;
   const commands = (
     <div className="flex flex-col gap-8" data-agent-secret="">
+      {emailChoice}
       {buildAdminManualSnippets(setupInput).map(
         ({ id, title, subtitle, code }) => {
           const words =
@@ -622,11 +705,21 @@ export function AddProvider({
     </Button>
   );
 
+  const agentBrowses = !(
+    presetId === 'github_actions' ||
+    (presetId === 'custom_oidc' && rule.mode === 'explicit_principal')
+  );
+  const providerName =
+    presetId === 'custom_oidc' ? 'the provider' : guide?.name;
   const prompt = canCopy ? buildAdminSetupPrompt(setupInput) : null;
   const agentPath = () => (
-    <div ref={detailsRef} className="flex max-w-[48rem] flex-col gap-10">
+    <div
+      ref={detailsRef}
+      {...tabPanelProps('add-provider', 'agent')}
+      className={cx('flex max-w-[48rem] flex-col gap-10', PANEL_FOCUS_CLASS)}
+    >
       <Section title="Identity provider" subtitle={existing}>
-        <ProviderTiles value={presetId} onChange={pick} />
+        <ProviderTiles value={presetId} onChange={(id) => pick(id)} />
       </Section>
       <AgentQuestions
         key={presetId}
@@ -659,11 +752,14 @@ export function AddProvider({
       <Section title="Prompt for your coding agent">
         <div className="flex flex-col gap-4">
           <p className="max-w-[65ch] text-body text-text-muted">
-            It prepares{' '}
-            {guide?.id === 'custom_oidc' ? 'the provider' : guide?.name} in your
-            browser, adds it{ruleLater ? '' : ' and its rule'} to cc-lb
-            {startsLive ? ' and checks a real sign-in' : ''}. Sign-in and
-            two-factor steps stay with you, and it asks before each change.
+            {agentBrowses
+              ? `It prepares ${providerName} in your browser, adds it`
+              : `It checks who exactly signs in, adds ${providerName}`}
+            {ruleLater ? '' : ' and its rule'} to cc-lb
+            {startsLive ? ' and checks a real sign-in' : ''}.{' '}
+            {agentBrowses
+              ? 'Sign-in and two-factor steps stay with you, and it asks before each change.'
+              : 'It asks before each change.'}
           </p>
           {prompt ? (
             <CopyButton
@@ -681,9 +777,10 @@ export function AddProvider({
             </Notice>
           )}
           <p className="max-w-[65ch] text-body-sm text-text-muted">
-            Start the agent with a browser tool and the admin token in{' '}
-            <code className="font-mono text-data">CC_LB_ADMIN_TOKEN</code>. The
-            prompt contains no secret.
+            The agent needs {agentBrowses ? 'a browser tool and ' : ''}
+            <code className="font-mono text-data">CC_LB_ADMIN_TOKEN</code>, the
+            admin token your cc-lb server runs with. The prompt contains no
+            secret.
           </p>
           {prompt ? (
             <div data-agent-secret="">
@@ -785,12 +882,12 @@ export function AddProvider({
     >
       <div className="flex flex-col gap-4">
         <h2 className="text-title-page text-text">Add identity provider</h2>
-        <SegmentedControl<AddPath>
+        <Tabs<AddPath>
           ariaLabel="How to add it"
-          className="self-start"
+          idPrefix="add-provider"
           value={path}
           onChange={switchPath}
-          options={[
+          items={[
             { value: 'agent', label: 'Automated setup' },
             { value: 'manual', label: 'By hand' },
           ]}
@@ -799,7 +896,10 @@ export function AddProvider({
       {path === 'agent' ? (
         agentPath()
       ) : (
-        <>
+        <div
+          {...tabPanelProps('add-provider', 'manual')}
+          className={cx('flex flex-col gap-8', PANEL_FOCUS_CLASS)}
+        >
           <StepList
             ariaLabel="Steps to add an identity provider"
             steps={STEPS.map((item) =>
@@ -896,154 +996,167 @@ export function AddProvider({
               </div>
             ) : (
               <div className="@container flex flex-col gap-6">
-                <SegmentedControl<Ending>
+                <Tabs<Ending>
                   ariaLabel="How to finish"
-                  className="self-start"
+                  idPrefix="add-provider-finish"
+                  rule={false}
                   value={ending}
                   onChange={setEnding}
-                  options={[
+                  items={[
                     { value: 'here', label: 'Add it here' },
                     { value: 'commands', label: 'Run commands' },
                   ]}
                 />
-                {ending === 'here' ? (
-                  <>
-                    <DetailRows>
-                      <DetailRow label="Identity provider">
-                        {issuer.name.trim() || (
-                          <span className="text-text-faint">Not filled in</span>
-                        )}
-                      </DetailRow>
-                      <DetailRow label="Issuer URL">
-                        {issuer.issuerUrl.trim() ? (
-                          <span className="font-mono text-data [overflow-wrap:anywhere]">
-                            {issuer.issuerUrl.trim()}
-                          </span>
-                        ) : (
-                          <span className="text-text-faint">Not filled in</span>
-                        )}
-                      </DetailRow>
-                      <DetailRow label="Accepted audiences">
-                        {audiences.length > 0 ? (
-                          <span className="font-mono text-data [overflow-wrap:anywhere]">
-                            {audiences.join(', ')}
-                          </span>
-                        ) : (
-                          <span className="text-text-faint">Not filled in</span>
-                        )}
-                      </DetailRow>
-                      <DetailRow
-                        label="First rule"
-                        action={
-                          <Button
-                            variant="ghost"
-                            className="-my-1.5 max-w-none shrink-0 @lg:-mr-3 @max-lg:-ml-3"
-                            disabled={pending}
-                            onClick={() =>
-                              ruleLater ? addRuleNow() : setRuleLater(true)
-                            }
-                          >
-                            {ruleLater
-                              ? 'Add a rule now'
-                              : 'Add the rule later'}
-                          </Button>
-                        }
-                      >
-                        {ruleLater ? (
-                          'Later. Nobody can sign in until it has one.'
-                        ) : (
-                          <>
-                            <RulePreview draft={rule} data={data} />
-                            {ruleIsOff ? (
-                              <p className="mt-1 text-body-sm text-text-muted">
-                                Added turned off
-                              </p>
-                            ) : null}
-                          </>
-                        )}
-                      </DetailRow>
-                    </DetailRows>
-                    {turnOn}
-                    {error ? (
-                      <Notice tone="danger" title="Not finished">
-                        {error}
-                      </Notice>
-                    ) : null}
-                    {!canCreate ? (
-                      <Notice title="Your role cannot add identity providers">
-                        Give the automated setup prompt or the commands to
-                        someone who can.
-                      </Notice>
-                    ) : missing.length > 0 ? (
-                      <Notice
-                        title="A few details are missing"
-                        action={
-                          <Button onClick={backToDetails}>Fill in</Button>
-                        }
-                      >
-                        Still needed: {missing.join(', ')}.
-                      </Notice>
-                    ) : null}
-                    <div className="flex flex-wrap gap-2">
-                      <Button
-                        variant="primary"
-                        loading={pending}
-                        disabled={!canCreate || missing.length > 0}
-                        onClick={() => void create()}
-                      >
-                        {!created
-                          ? `Add ${issuer.name.trim() || 'identity provider'}`
-                          : ruleLater
-                            ? 'Finish without a rule'
-                            : 'Try adding the rule again'}
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        disabled={pending}
-                        onClick={() => setStep('details')}
-                      >
-                        Back
-                      </Button>
-                    </div>
-                    {connectNext}
-                  </>
-                ) : (
-                  <>
-                    <p className="max-w-[65ch] text-body text-text-muted">
-                      The same setup as commands for the admin API, or as
-                      cc-lb.toml. They read the admin token from
-                      CC_LB_ADMIN_TOKEN.
-                    </p>
-                    {addresses}
-                    {turnOn}
-                    {missing.length > 0 ? (
-                      <Notice
-                        action={
-                          <Button onClick={backToDetails}>Fill in</Button>
-                        }
-                      >
-                        {`Replace the values in <angle brackets> first: ${missing.join(', ')}.`}
-                      </Notice>
-                    ) : null}
-                    {canGenerate ? commands : null}
-                    <div className="flex flex-wrap items-center gap-2 border-t border-subtle pt-5">
-                      <Button onClick={() => onLeave()}>
-                        Done, show identity providers
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        onClick={() => setStep('details')}
-                      >
-                        Back
-                      </Button>
-                    </div>
-                    {connectNext}
-                  </>
-                )}
+                <div
+                  {...tabPanelProps('add-provider-finish', ending)}
+                  className={cx('flex flex-col gap-6', PANEL_FOCUS_CLASS)}
+                >
+                  {ending === 'here' ? (
+                    <>
+                      <DetailRows>
+                        <DetailRow label="Identity provider">
+                          {issuer.name.trim() || (
+                            <span className="text-text-faint">
+                              Not filled in
+                            </span>
+                          )}
+                        </DetailRow>
+                        <DetailRow label="Issuer URL">
+                          {issuer.issuerUrl.trim() ? (
+                            <span className="font-mono text-data [overflow-wrap:anywhere]">
+                              {issuer.issuerUrl.trim()}
+                            </span>
+                          ) : (
+                            <span className="text-text-faint">
+                              Not filled in
+                            </span>
+                          )}
+                        </DetailRow>
+                        <DetailRow label="Accepted audiences">
+                          {audiences.length > 0 ? (
+                            <span className="font-mono text-data [overflow-wrap:anywhere]">
+                              {audiences.join(', ')}
+                            </span>
+                          ) : (
+                            <span className="text-text-faint">
+                              Not filled in
+                            </span>
+                          )}
+                        </DetailRow>
+                        <DetailRow
+                          label="First rule"
+                          action={
+                            <Button
+                              variant="ghost"
+                              className="-my-1.5 max-w-none shrink-0 @lg:-mr-3 @max-lg:-ml-3"
+                              disabled={pending}
+                              onClick={() =>
+                                ruleLater ? addRuleNow() : setRuleLater(true)
+                              }
+                            >
+                              {ruleLater
+                                ? 'Add a rule now'
+                                : 'Add the rule later'}
+                            </Button>
+                          }
+                        >
+                          {ruleLater ? (
+                            'Later. Nobody can sign in until it has one.'
+                          ) : (
+                            <>
+                              <RulePreview draft={rule} data={data} />
+                              {ruleIsOff ? (
+                                <p className="mt-1 text-body-sm text-text-muted">
+                                  Added turned off
+                                </p>
+                              ) : null}
+                            </>
+                          )}
+                        </DetailRow>
+                      </DetailRows>
+                      {emailChoice}
+                      {turnOn}
+                      {error ? (
+                        <Notice tone="danger" title="Not finished">
+                          {error}
+                        </Notice>
+                      ) : null}
+                      {!canCreate ? (
+                        <Notice title="Your role cannot add identity providers">
+                          Give the automated setup prompt or the commands to
+                          someone who can.
+                        </Notice>
+                      ) : missing.length > 0 ? (
+                        <Notice
+                          title="A few details are missing"
+                          action={
+                            <Button onClick={backToDetails}>Fill in</Button>
+                          }
+                        >
+                          Still needed: {missing.join(', ')}.
+                        </Notice>
+                      ) : null}
+                      <div className="flex flex-wrap gap-2">
+                        <Button
+                          variant="primary"
+                          loading={pending}
+                          disabled={!canCreate || missing.length > 0}
+                          onClick={() => void create()}
+                        >
+                          {!created
+                            ? `Add ${issuer.name.trim() || 'identity provider'}`
+                            : ruleLater
+                              ? 'Finish without a rule'
+                              : 'Try adding the rule again'}
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          disabled={pending}
+                          onClick={() => setStep('details')}
+                        >
+                          Back
+                        </Button>
+                      </div>
+                      {connectNext}
+                    </>
+                  ) : (
+                    <>
+                      <p className="max-w-[65ch] text-body text-text-muted">
+                        The same setup as commands for the admin API, or as
+                        cc-lb.toml. They read the admin token from
+                        CC_LB_ADMIN_TOKEN.
+                      </p>
+                      {addresses}
+                      {turnOn}
+                      {missing.length > 0 ? (
+                        <Notice
+                          action={
+                            <Button onClick={backToDetails}>Fill in</Button>
+                          }
+                        >
+                          {`Replace the values in <angle brackets> first: ${missing.join(', ')}.`}
+                        </Notice>
+                      ) : null}
+                      {canGenerate ? commands : null}
+                      <div className="flex flex-wrap items-center gap-2 border-t border-subtle pt-5">
+                        <Button onClick={() => onLeave()}>
+                          Done, show identity providers
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          onClick={() => setStep('details')}
+                        >
+                          Back
+                        </Button>
+                      </div>
+                      {connectNext}
+                    </>
+                  )}
+                </div>
               </div>
             )}
           </div>
-        </>
+        </div>
       )}
       <DirtyGuardDialog guard={guard} subject="the new identity provider" />
     </DocumentFrame>

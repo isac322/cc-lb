@@ -270,8 +270,11 @@ export function usePoolHistory(
   isError: boolean;
   refetch: () => void;
 } {
-  const { byId } = useUpstreamStates();
-  const pooled = new Set<ProviderFamily>();
+  const { byId, isError } = useUpstreamStates();
+  // Without the upstream list every pool is asked for, and those that have
+  // something to say are shown.
+  const unlisted = byId.size === 0 && isError;
+  const pooled = new Set<ProviderFamily>(unlisted ? providers : []);
   for (const { upstream, provider, off } of byId.values()) {
     if (
       !off &&
@@ -289,8 +292,10 @@ export function usePoolHistory(
   const openai = useProviderPool('openai', range, pooled.has('openai'));
   const gemini = useProviderPool('gemini', range, pooled.has('gemini'));
   const xai = useProviderPool('xai', range, pooled.has('xai'));
-  const pools = [anthropic, openai, gemini, xai].filter((pool) =>
-    pooled.has(pool.provider),
+  const pools = [anthropic, openai, gemini, xai].filter(
+    (pool) =>
+      pooled.has(pool.provider) &&
+      (!unlisted || pool.isPending || pool.isError || pool.current.length > 0),
   );
   return {
     pools,

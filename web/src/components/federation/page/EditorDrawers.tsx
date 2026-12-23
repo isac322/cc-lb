@@ -270,6 +270,7 @@ export function RuleDrawer({
   const errors = ruleErrors(draft, {
     audiences: issuer.audiences,
     nameRequired: rule !== null,
+    github: issuer.issuer_url.includes('token.actions.githubusercontent.com'),
   });
   const key = claimsKey(claimsOf(draft));
   const twin = data.rulesByIssuer

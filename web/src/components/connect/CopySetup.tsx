@@ -4,6 +4,7 @@ import { useCopyButton } from '../../lib/useCopyButton';
 import { isLoopbackHostname } from '../federation/setupGenerators';
 import { Button, SegmentedControl } from '../ui/primitives';
 import { connectClient } from './clients';
+import { authHelperInstallMethod } from './connectGenerators';
 import type { ConnectSetup } from './useConnectSetup';
 import type { SetupText } from './useSetupText';
 
@@ -76,7 +77,22 @@ export function CopySetup({
   } else if (setup.authKind === 'static') {
     hint = `Paste it into ${tool}. If no proxy key is saved yet, it shows you how to add one.`;
   } else {
-    hint = `Paste it into ${tool}. It sets itself up and checks the connection.`;
+    // What will be asked of the reader before it is done.
+    const signIn =
+      setup.authMode === 'oidc'
+        ? ' You sign in once in the browser.'
+        : setup.authMode === 'cloudflare_access'
+          ? ' You may have to sign in to Cloudflare in the browser.'
+          : '';
+    const rust =
+      setup.authMode !== 'proxy_header' &&
+      authHelperInstallMethod(setup.input.serverVersion) === 'cargo'
+        ? ' It needs Rust, and asks before installing it.'
+        : '';
+    hint =
+      signIn || rust
+        ? `Paste it into ${tool}.${signIn}${rust}`
+        : `Paste it into ${tool}. It sets itself up and checks the connection.`;
   }
 
   return (
@@ -96,6 +112,13 @@ export function CopySetup({
       URL.canParse(proxyOrigin) &&
       isLoopbackHostname(new URL(proxyOrigin).hostname) ? (
         <Warning>{proxyOrigin} only works on this machine.</Warning>
+      ) : null}
+      {setup.defaultOriginSource === 'unread' &&
+      proxyOrigin === setup.defaultOrigin ? (
+        <Warning>
+          You cannot read the proxy address, so this uses {proxyOrigin}. Check
+          it with your cc-lb admin.
+        </Warning>
       ) : null}
       <Button
         variant="primary"
@@ -117,7 +140,7 @@ export function CopySetup({
       >
         {justCopied ? 'Copied' : setupText.action}
       </Button>
-      <p className="max-w-[70ch] text-body text-text-muted">{hint}</p>
+      <p className="max-w-[90ch] text-body text-text-muted">{hint}</p>
     </div>
   );
 }

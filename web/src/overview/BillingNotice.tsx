@@ -39,6 +39,15 @@ export function billingGap({ failed, denied }: BillingChecks): string | null {
     : null;
 }
 
+/** The same after a count of problems: "billing of 6 not checked". */
+export function billingGapShort({
+  failed,
+  denied,
+}: BillingChecks): string | null {
+  if (failed.length > 0) return `billing of ${failed.length} not checked`;
+  return denied.length > 0 ? `billing of ${denied.length} not shown` : null;
+}
+
 /** Says which upstreams may have stopped without this page knowing. */
 export function BillingNotice({ billing }: { billing: BillingChecks }) {
   const { failed, denied, retry } = billing;

@@ -31,6 +31,7 @@ import {
   INPUT_SM_CLASS,
   PageHeader,
   Skeleton,
+  SteadyLabel,
 } from './primitives';
 import { Select, type SelectOption } from './Select';
 
@@ -121,10 +122,6 @@ export interface EntityListRowContent {
   trailing?: ReactNode;
   /** The second line. It wraps; a status is never cut off. */
   caption?: ReactNode;
-  /** Right of the caption: compact tabular facts. */
-  captionTrailing?: ReactNode;
-  /** Put wider fact grids below the caption rather than compressing its text. */
-  captionTrailingBelow?: boolean;
   /** Full value for the truncated line(s); defaults to the name. */
   title?: string;
   /** Additional screen-reader-only state copy. */
@@ -217,7 +214,7 @@ function EntitySearch({
       <Input
         type="search"
         value={value}
-        placeholder={`Search ${noun}`}
+        placeholder="Search"
         onValueChange={onChange}
         onKeyDown={(event) => {
           if (event.key === 'Escape' && value) {
@@ -329,6 +326,8 @@ export function EntityToolbar<T extends string>({
               className={cx(
                 buttonClassName(summary ? 'secondary' : 'ghost', 'sm'),
                 'px-2',
+                // The words start on the column, not the empty button.
+                !summary && !wide && '-ml-2',
               )}
             >
               <SlidersHorizontal className="size-3.5" aria-hidden="true" />
@@ -372,7 +371,11 @@ export function EntityToolbar<T extends string>({
           <PopoverTrigger
             type="button"
             data-testid={`${entity}-sort-trigger`}
-            className={cx(buttonClassName('ghost', 'sm'), 'shrink-0 px-2')}
+            className={cx(
+              buttonClassName('ghost', 'sm'),
+              'shrink-0 px-2',
+              !wide && '-mr-2 ml-auto',
+            )}
           >
             <ArrowUpDown className="size-3.5" aria-hidden="true" />
             <span className="text-text-muted">
@@ -597,42 +600,21 @@ export function EntityList<T, F extends string, S extends string>({
           ) : null}
           <span className="flex min-w-0 flex-1 flex-col gap-0.5">
             <span className="flex min-w-0 items-baseline justify-between gap-3">
-              <span
+              <SteadyLabel
+                text={row.name}
                 className={cx(
-                  'min-w-0 text-body font-medium wrap-anywhere',
+                  'min-w-0 text-body wrap-anywhere',
+                  selected ? 'font-semibold' : 'font-medium',
                   row.muted && !selected ? 'text-text-faint' : 'text-text',
                 )}
-              >
-                {row.name}
-              </span>
+              />
               {row.trailing != null ? (
                 <span className="shrink-0 text-body font-medium text-text tabular-nums">
                   {row.trailing}
                 </span>
               ) : null}
             </span>
-            {row.captionTrailing != null ? (
-              <span
-                className={cx(
-                  'flex min-w-0 text-body-sm text-text-faint',
-                  row.captionTrailingBelow
-                    ? 'flex-col items-stretch gap-1'
-                    : 'flex-wrap items-center justify-between gap-x-3',
-                )}
-              >
-                <span className="flex min-w-0 flex-wrap items-center gap-x-1.5">
-                  {row.caption}
-                </span>
-                <span
-                  className={cx(
-                    'shrink-0 tabular-nums',
-                    !row.captionTrailingBelow && 'ml-auto',
-                  )}
-                >
-                  {row.captionTrailing}
-                </span>
-              </span>
-            ) : row.caption != null ? (
+            {row.caption != null ? (
               <span className="block min-w-0 text-body-sm text-text-faint wrap-anywhere">
                 {row.caption}
               </span>
@@ -655,12 +637,12 @@ export function EntityList<T, F extends string, S extends string>({
         className,
       )}
     >
-      <div className="flex shrink-0 flex-col gap-2 px-4 pt-4 pb-2 md:px-3">
+      <div className="flex shrink-0 flex-col gap-2 px-4 pt-4 pb-2 md:px-6">
         <PageHeader
           title={title}
           description={
             countLine === undefined ? undefined : (
-              <span className="flex h-4 items-center pl-3 text-caption text-text-faint max-md:pl-0">
+              <span className="flex h-4 items-center text-caption text-text-faint">
                 {countLine === null ? (
                   <span
                     className="skeleton inline-block h-3 w-24"

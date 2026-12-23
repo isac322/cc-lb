@@ -8,10 +8,12 @@ import {
   DialogTitle,
 } from '@ui-sdk/react/dialog';
 import { ChevronRight, HelpCircle, MoreHorizontal, X } from 'lucide-react';
-import { type Ref, useId, useState } from 'react';
+import { type RefObject, useCallback, useId, useState } from 'react';
 import { useDesignNavigation, usePageAccess } from '../../designs/registry';
+import type { NavItem } from '../../designs/types';
 import { PreviewControls } from '../../lib/previewControls';
 import { PROVIDER_LABELS } from '../../lib/providers';
+import { useElementWidth } from '../kit/useElementWidth';
 import { ProviderLogo } from '../ui/ProviderLogo';
 import { cx } from '../ui/primitives';
 import { useConnection } from './connection';
@@ -22,7 +24,7 @@ import { PAGE_TITLE_SELECTOR } from './pageTitle';
 import { SettingsBadge } from './SettingsBadge';
 
 const TAB =
-  'gate gate-across relative flex min-h-[48px] min-w-0 flex-col items-center justify-center gap-[4px] rounded-sm py-[4px] font-medium transition-colors hover:text-text ' +
+  'gate gate-across relative flex min-h-[48px] min-w-0 flex-col items-center justify-center gap-[4px] rounded-sm px-[3px] py-[4px] font-medium transition-colors hover:text-text ' +
   'focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2';
 
 const SHEET_ROW =
@@ -30,51 +32,72 @@ const SHEET_ROW =
   'focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2';
 
 /**
+ * Pages that leave the bar, for its More sheet, when enlarged text needs the
+ * room: labels grow in full and stay on one row. `width` is in unscaled pixels.
+ */
+function crowdedOut(width: number): readonly NavItem['path'][] {
+  if (width >= 244) return [];
+  return width >= 184 ? ['/principals'] : ['/principals', '/logs'];
+}
+
+/**
  * Navigation below `lg`: the four busiest pages, then More with all of them,
  * grouped like the rail.
  * It comes before the page in the document, like the rail, so it is one step
  * from the top on every width.
  */
-export function PhoneBar({ ref }: { ref: Ref<HTMLElement> }) {
+export function PhoneBar({ ref }: { ref: RefObject<HTMLElement | null> }) {
   const { groups, items, current, providers, provider } = useDesignNavigation();
   const accessOf = usePageAccess();
   const { version } = useConnection();
   const headingId = useId();
   const [open, setOpen] = useState(false);
   const [leaving, setLeaving] = useState(false);
-  const inMore = current !== undefined && !current.phoneTab;
+  const [measureRef, width, scale] = useElementWidth<HTMLElement>();
+  const navRef = useCallback(
+    (nav: HTMLElement | null) => {
+      ref.current = nav;
+      const stop = measureRef(nav);
+      return () => {
+        ref.current = null;
+        stop?.();
+      };
+    },
+    [ref, measureRef],
+  );
+  const hidden = width > 0 ? crowdedOut(width / scale) : [];
+  const tabs = items.filter(
+    (item) => item.phoneTab && !hidden.includes(item.path),
+  );
+  const inMore = current !== undefined && !tabs.includes(current);
   const leave = () => {
     setLeaving(true);
     setOpen(false);
   };
   return (
     <>
-      <nav ref={ref} aria-label="Main" className="shell-tabs bg-ground">
-        {items
-          .filter((item) => item.phoneTab)
-          .map((item) => {
-            const { path, label, Icon, search } = item;
-            const isCurrent = item === current;
-            return (
-              <Link
-                key={path}
-                to={path}
-                search={search}
-                aria-current={
-                  isCurrent ? (provider ? true : 'page') : undefined
-                }
-                className={cx(TAB, isCurrent ? 'text-text' : 'text-text-muted')}
-              >
-                <Icon
-                  className="shell-tab-icon"
-                  strokeWidth={1.75}
-                  aria-hidden="true"
-                />
-                <span>{label}</span>
-                <NavMark item={item} access={accessOf(item)} corner />
-              </Link>
-            );
-          })}
+      <nav ref={navRef} aria-label="Main" className="shell-tabs bg-ground">
+        {tabs.map((item) => {
+          const { path, label, Icon, search } = item;
+          const isCurrent = item === current;
+          return (
+            <Link
+              key={path}
+              to={path}
+              search={search}
+              aria-current={isCurrent ? (provider ? true : 'page') : undefined}
+              className={cx(TAB, isCurrent ? 'text-text' : 'text-text-muted')}
+            >
+              <Icon
+                className="shell-tab-icon"
+                strokeWidth={1.75}
+                aria-hidden="true"
+              />
+              <span>{label}</span>
+              <NavMark item={item} access={accessOf(item)} corner />
+            </Link>
+          );
+        })}
         <SdkButton
           type="button"
           aria-haspopup="dialog"

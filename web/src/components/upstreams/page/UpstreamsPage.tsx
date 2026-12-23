@@ -440,7 +440,7 @@ export function UpstreamsPage() {
           <BillingNotice billing={billingChecks} />
         )}
       </div>
-      <div className="flex flex-col gap-1 text-body-sm md:px-3">
+      <div className="flex flex-col gap-1 text-body-sm">
         <p className="text-text-muted">{PURPOSE}</p>
         <p className="flex flex-wrap justify-between gap-x-4 text-text-faint tabular-nums">
           {total}

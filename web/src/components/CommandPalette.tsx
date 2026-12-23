@@ -376,6 +376,21 @@ function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
           },
         ]
       : []),
+    ...(can('federation_issuers:write') && can('federation_rules:write')
+      ? [
+          {
+            value: 'action:federation-setup',
+            label: 'Federation automated setup',
+            description: 'A prompt that connects your identity provider',
+            synonyms: [
+              'add identity provider idp sso oidc sign in agent',
+              'okta entra azure google cloudflare github kubernetes',
+            ],
+            icon: glyph(Plus),
+            target: { to: '/federation', search: { tab: 'setup' } },
+          },
+        ]
+      : []),
     ...(can('principal_keys:issue') && principalList.length > 0
       ? [
           {

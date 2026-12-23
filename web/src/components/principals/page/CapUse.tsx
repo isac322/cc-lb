@@ -40,7 +40,7 @@ function counted(
  * The range that can say what a cap has used. Usage is recorded by the minute,
  * and how many requests ran at once is not recorded at all.
  */
-export function recordedRange(cap: PrincipalDefaultLimit) {
+function recordedRange(cap: PrincipalDefaultLimit) {
   return cap.kind === 'concurrent' || cap.window_secs % 60 !== 0
     ? undefined
     : TIME_PRESETS.find(
@@ -136,8 +136,8 @@ function RecordedUse({
               ? numbers.cost(used)
               : numbers.compact(used)}
           </span>
+          {fraction === null ? null : ` (${numbers.share(fraction)})`}
           {` in the last ${period}`}
-          {fraction === null ? null : `, ${numbers.share(fraction)}`}
         </>,
       )}
       {fraction === null ? null : <ShareBar fraction={fraction} />}

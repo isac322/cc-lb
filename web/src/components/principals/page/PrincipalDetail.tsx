@@ -1,5 +1,13 @@
 import { getRouteApi, useLocation } from '@tanstack/react-router';
-import { Copy, FileClock, KeyRound, List, Power, Trash2 } from 'lucide-react';
+import {
+  ArrowDown,
+  Copy,
+  FileClock,
+  KeyRound,
+  List,
+  Power,
+  Trash2,
+} from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { useOrdinaryPermission } from '../../../lib/authSession';
@@ -31,9 +39,12 @@ import {
   DetailPane,
 } from '../../ui/DetailPane';
 import { DetailTabBar, type DetailTabItem } from '../../ui/DetailTabs';
-import { cx, Skeleton } from '../../ui/primitives';
+import { Button, cx, Skeleton } from '../../ui/primitives';
 import { useHeldScroll } from '../../ui/useHeldScroll';
-import { CacheKeepaliveCard } from '../cache-keepalive/CacheKeepaliveCard';
+import {
+  CacheKeepaliveCard,
+  CacheKeepaliveUnavailable,
+} from '../cache-keepalive/CacheKeepaliveCard';
 import { saveErrorText } from './accessMutations';
 import { CostSection } from './CostSection';
 import { KeysTab } from './KeysTab';
@@ -300,13 +311,37 @@ export function PrincipalDetail({
     (key) => !key.revoked_at_unix_secs,
   ).length;
 
+  // Recorded use reaches back a week, so a key revoked since may be part of it.
+  const weekAgo = Date.now() / 1000 - 7 * 86_400;
+  const usedKeys = keys.data?.keys.filter(
+    (key) =>
+      !key.revoked_at_unix_secs || (key.last_used_at_unix_secs ?? 0) > weekAgo,
+  ).length;
+  const signsIn = (identities.data?.identities.length ?? 0) > 0;
+  const usedBy = signsIn
+    ? usedKeys === 0
+      ? undefined
+      : usedKeys === 1
+        ? 'key and sign-ins'
+        : 'all keys and sign-ins'
+    : usedKeys !== undefined && usedKeys <= 1
+      ? undefined
+      : 'all keys';
   const cost = (
     <>
       <CostSection
         principal={principal}
         onEditCaps={canEdit ? editCaps : undefined}
+        usedBy={usedBy}
       />
-      {supportsKeepalive ? <CacheKeepaliveCard principal={principal} /> : null}
+      {supportsKeepalive ? (
+        <CacheKeepaliveCard principal={principal} range={range} />
+      ) : inventory.isLoading ? null : (
+        <CacheKeepaliveUnavailable
+          enabled={principal.cache_keepalive?.enabled ?? false}
+          upstreamsKnown={inventory.data !== undefined}
+        />
+      )}
     </>
   );
   const tabs: DetailTabItem<PrincipalView>[] = [
@@ -375,8 +410,33 @@ export function PrincipalDetail({
         />
       }
     >
-      <div ref={bodyRef} className="flex min-w-0 flex-col gap-10">
-        {summary ? cost : null}
+      <div
+        ref={bodyRef}
+        className={cx(
+          'flex min-w-0 flex-col',
+          summary ? 'gap-6 max-md:gap-8' : 'gap-10',
+        )}
+      >
+        {summary ? (
+          <>
+            <Button
+              variant="ghost"
+              className="-my-4 -ml-3 self-start md:hidden"
+              iconRight={<ArrowDown aria-hidden="true" strokeWidth={1.75} />}
+              onClick={() => {
+                setView('policy');
+                if (!tabsRef.current) return;
+                hold(tabsRef.current);
+                tabsRef.current
+                  .querySelector<HTMLElement>('[role="tab"]')
+                  ?.focus({ preventScroll: true });
+              }}
+            >
+              Policy
+            </Button>
+            {cost}
+          </>
+        ) : null}
         <div ref={tabsRef} className="min-w-0 scroll-mt-3">
           <DetailTabBar<PrincipalView>
             ariaLabel={`${principal.name} details`}

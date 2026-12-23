@@ -36,6 +36,8 @@ interface Props {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   principal: Principal;
+  /** The range the page shows; where the drawer starts. */
+  range?: CacheKeepaliveHorizon;
 }
 
 const HORIZON_OPTIONS: SegmentedOption<CacheKeepaliveHorizon>[] = [
@@ -306,6 +308,7 @@ export function CacheKeepaliveSessionsDrawer({
   open,
   onOpenChange,
   principal,
+  range = '24h',
 }: Props) {
   const queryClient = useQueryClient();
   const labelsByPrincipal = useRef(new Map<string, Map<string, string>>());
@@ -313,7 +316,7 @@ export function CacheKeepaliveSessionsDrawer({
     Record<string, boolean>
   >({});
   const [horizon, setHorizon] = useState<CacheKeepaliveHorizon>(
-    () => horizonByPrincipal.get(principal.id) ?? '24h',
+    () => horizonByPrincipal.get(principal.id) ?? range,
   );
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(
     null,
@@ -322,8 +325,12 @@ export function CacheKeepaliveSessionsDrawer({
   useEffect(() => {
     setSelectedSessionId(null);
     setCollapsedTriggers({});
-    setHorizon(horizonByPrincipal.get(principal.id) ?? '24h');
   }, [principal.id]);
+
+  // Until a range is chosen here, the drawer opens with the page's.
+  useEffect(() => {
+    setHorizon(horizonByPrincipal.get(principal.id) ?? range);
+  }, [principal.id, range]);
 
   const handleHorizonChange = (next: CacheKeepaliveHorizon) => {
     horizonByPrincipal.set(principal.id, next);
@@ -369,14 +376,17 @@ export function CacheKeepaliveSessionsDrawer({
 
   useEffect(() => {
     const overviewSummary = query.data?.pages[0]?.summary;
-    if (open && horizon === '24h' && overviewSummary) {
+    if (open && overviewSummary) {
       // The summary query stores the list response and selects `.summary`.
-      queryClient.setQueryData(qk.cacheKeepaliveSummary(principal.id), {
-        summary: overviewSummary,
-        groups: null,
-        rows: [],
-        next_cursor: null,
-      });
+      queryClient.setQueryData(
+        qk.cacheKeepaliveSummary(principal.id, horizon),
+        {
+          summary: overviewSummary,
+          groups: null,
+          rows: [],
+          next_cursor: null,
+        },
+      );
     }
   }, [horizon, open, principal.id, query.data, queryClient]);
 

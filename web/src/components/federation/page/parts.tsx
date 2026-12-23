@@ -162,7 +162,10 @@ export function useShownErrors() {
     // Leaving a field for a button shows nothing yet: a new line of text would
     // move the button away from under the pointer before the click lands.
     touch: (field: string, { relatedTarget }: FocusEvent) => {
-      if (relatedTarget instanceof Element && relatedTarget.closest('button')) {
+      if (
+        relatedTarget instanceof Element &&
+        relatedTarget.closest('button:not([role="combobox"])')
+      ) {
         return;
       }
       setTouched((prev) => (prev.has(field) ? prev : new Set(prev).add(field)));

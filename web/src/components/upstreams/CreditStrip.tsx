@@ -321,7 +321,7 @@ export function CreditStrip({
   const sub = <Skeleton as="span" className="inline-block h-4 w-20" />;
   return (
     <div data-testid="api-key-credits" className="flex flex-col gap-3">
-      <dl className="grid grid-cols-2 gap-x-8 gap-y-5 @lg:grid-cols-3">
+      <dl className="grid grid-cols-1 gap-x-8 gap-y-5 @min-[14rem]:grid-cols-2 @lg:grid-cols-3">
         <Figure
           label="Tokens"
           title={month ? `${exact(month.tokens)} tokens` : undefined}
@@ -356,7 +356,7 @@ export function CreditStrip({
           sub={loading ? sub : month ? (qualifier ?? 'at list price') : null}
         />
         <Figure
-          className="col-span-2 @lg:col-span-1"
+          className="@min-[14rem]:col-span-2 @lg:col-span-1"
           label={stop ? 'Billing' : 'Balance'}
           value={
             loading ? (

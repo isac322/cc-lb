@@ -59,6 +59,7 @@ export type ConnectGate =
   | 'federation-denied'
   | 'federation-error'
   | 'federation-missing'
+  | 'people-missing'
   | 'rule-missing'
   | 'keys-off'
   | 'principal-missing';
@@ -126,17 +127,26 @@ export interface ConnectSetup {
   resetAdvanced: () => void;
 }
 
-function preferredIssuer(
-  issuers: readonly FederationIssuer[],
-  rules: readonly FederationRule[],
-): FederationIssuer | null {
+/** Hosts that issue tokens to machines and never sign a person in. */
+const WORKLOAD_ISSUER =
+  /token\.actions\.githubusercontent\.com|kubernetes|\bk8s\b|oidc\.eks\.|oic\..*azure\.com|container\.googleapis\.com|accounts\.gcp|sts\.amazonaws\.com/i;
+const WORKLOAD_SUBJECT = /^(system:serviceaccount:|repo:)/;
+
+function isWorkloadRule({ match_claims: claims }: FederationRule): boolean {
   return (
-    issuers.find((issuer) =>
-      rules.some((rule) => rule.issuer_id === issuer.id),
-    ) ??
-    issuers[0] ??
-    null
+    WORKLOAD_SUBJECT.test(claims.sub_exact ?? claims.sub_prefix ?? '') ||
+    claims.exact_claims?.repository !== undefined
   );
+}
+
+/** Whether only machines sign in here: known by its address or by its rules. */
+function isWorkloadIssuer(
+  issuer: FederationIssuer,
+  rules: readonly FederationRule[],
+): boolean {
+  if (WORKLOAD_ISSUER.test(issuer.issuer_url)) return true;
+  const own = rules.filter((rule) => rule.issuer_id === issuer.id);
+  return own.length > 0 && own.every(isWorkloadRule);
 }
 
 function federationOriginError(raw: string): string | null {
@@ -215,14 +225,26 @@ export function useConnectSetup({
   const federationWorks = rules.some((rule) =>
     issuers.some((issuer) => issuer.id === rule.issuer_id),
   );
+  // The reader is a person until they say otherwise, so an issuer for
+  // machines is only ever used when it was picked.
+  const peopleIssuers = issuers.filter(
+    (candidate) => !isWorkloadIssuer(candidate, rules),
+  );
+  const peopleIssuer =
+    peopleIssuers.find((candidate) =>
+      rules.some((rule) => rule.issuer_id === candidate.id),
+    ) ?? null;
 
+  // Unreadable federation settings are said, not taken for "there are none".
   const suggestedAuth: ConnectAuthKind =
-    keysDisabled || federationWorks ? 'federation' : 'static';
+    keysDisabled || federationError || peopleIssuer ? 'federation' : 'static';
   const authKind = pickedAuth ?? suggestedAuth;
 
   const issuer =
     issuers.find((candidate) => candidate.id === issuerId) ??
-    preferredIssuer(issuers, rules);
+    peopleIssuer ??
+    peopleIssuers[0] ??
+    null;
   const issuerRules = useMemo(
     () => (issuer ? rules.filter((rule) => rule.issuer_id === issuer.id) : []),
     [issuer, rules],
@@ -230,7 +252,10 @@ export function useConnectSetup({
   const rule = issuerRules.find((candidate) => candidate.id === ruleId) ?? null;
   const supportsProxyHeader =
     Boolean(issuer?.proxy_header?.trim()) && issuerRules.length > 0;
-  const inferredMode = inferAuthModeForIssuer(issuer);
+  const inferredMode =
+    issuer && isWorkloadIssuer(issuer, rules)
+      ? 'workload_file'
+      : inferAuthModeForIssuer(issuer);
   const authMode: UserAuthMode =
     pickedMode && (pickedMode !== 'proxy_header' || supportsProxyHeader)
       ? pickedMode
@@ -270,6 +295,7 @@ export function useConnectSetup({
       if (federationError) return 'federation-error';
       if (federationPending) return 'loading';
       if (!federationWorks) return 'federation-missing';
+      if (!issuer) return 'people-missing';
       if (issuerRules.length === 0) return 'rule-missing';
     } else {
       if (keysDisabled) return 'keys-off';
@@ -296,6 +322,7 @@ export function useConnectSetup({
         configPath,
         issuer,
         rule: authMode === 'proxy_header' ? null : rule,
+        candidateRules: issuerRules,
         cfAppUrl,
         oidcClientId,
         assertionFilePath: assertionFile,
@@ -312,6 +339,7 @@ export function useConnectSetup({
       configPath,
       issuer,
       rule,
+      issuerRules,
       cfAppUrl,
       oidcClientId,
       assertionFile,
