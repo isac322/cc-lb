@@ -135,14 +135,16 @@ function matchScore(item: PaletteItem, query: string): number {
   if (item.fromQuery) return MAJOR + 3;
   const label = item.label.toLowerCase();
   const names = (item.names ?? []).join(' ').toLowerCase();
-  const synonyms = (item.synonyms ?? []).join(' ').toLowerCase();
+  const synonyms = [...(item.synonyms ?? []), names].join(' ').toLowerCase();
   let total = 0;
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
   for (const word of words) {
     const starts = (text: string) =>
       text.startsWith(word) || text.includes(` ${word}`);
+    // "key" means a key, not Keycloak.
+    const named = word.length > 3 && starts(names);
     const score =
-      starts(label) || starts(names)
+      starts(label) || named
         ? 1
         : label.includes(word)
           ? 0.7

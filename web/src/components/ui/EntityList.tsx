@@ -187,7 +187,7 @@ function RowSkeleton({ testId }: { testId: string }) {
           <Skeleton className="h-4 w-32" />
           <Skeleton className="h-4 w-8" />
         </div>
-        <Skeleton className="h-3.5 w-44" />
+        <Skeleton className="h-3.5 w-44 max-w-full" />
       </div>
     </div>
   );

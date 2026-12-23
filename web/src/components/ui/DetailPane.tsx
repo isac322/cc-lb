@@ -291,7 +291,7 @@ export function DetailHeaderSkeleton() {
       className={cx('shrink-0 pt-4 pb-5 md:pt-6', PANE_INSET_CLASS)}
     >
       <div className="flex min-h-11 flex-wrap items-center justify-between gap-x-6 gap-y-2 lg:min-h-8">
-        <div className="flex items-center gap-3">
+        <div className="flex max-w-full min-w-0 items-center gap-3">
           <Skeleton className="h-7 w-48" />
           <Skeleton className="h-5 w-20" />
         </div>

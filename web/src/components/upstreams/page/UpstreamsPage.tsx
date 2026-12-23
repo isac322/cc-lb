@@ -205,7 +205,7 @@ export function UpstreamsPage() {
   const comparing = tableOnly || search.compare === true;
 
   const inventory = useUpstreams();
-  const { byId, limitsPending, billing } = useUpstreamStates();
+  const { byId, limitsPending, billing, settling } = useUpstreamStates();
   const states = useMemo(() => [...byId.values()], [byId]);
   const creditsOf = useListCredits();
   const usageQ = useUsage('7d', 'hour', 'upstream', undefined, 'totals');
@@ -295,6 +295,8 @@ export function UpstreamsPage() {
     ...scopeBilling(billing, undefined, byId),
     retry: retryUsage,
   };
+  // As on Overview: a count that grows as answers arrive would be wrong twice.
+  const settled = !settling && billingChecks.pending.length === 0;
   const showTable = comparing && !selected && !missing;
 
   const denied = isPermissionDenied(inventory.error);
@@ -326,7 +328,7 @@ export function UpstreamsPage() {
       query={query}
       facets={facets}
       sort={sort}
-      counts={counts}
+      counts={settled ? counts : { ...counts, action: 0 }}
       action={action}
       wide={wide}
       onChange={change}
@@ -334,7 +336,7 @@ export function UpstreamsPage() {
   );
   const total = [
     `${states.length} ${states.length === 1 ? 'upstream' : 'upstreams'}`,
-    ...(counts.action > 0
+    ...(settled && counts.action > 0
       ? [`${counts.action} ${counts.action === 1 ? 'needs' : 'need'} action`]
       : []),
     ...(counts.off > 0 ? [`${counts.off} off`] : []),

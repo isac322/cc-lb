@@ -107,19 +107,20 @@ type Widths = Partial<Record<ColumnKey, number>>;
  * is cut short, so every row keeps one height.
  */
 const LINE: Widths = {
-  time: 4.5,
-  principal: 7.625,
-  upstream: 10.5,
-  session: 5.75,
+  time: 4,
+  principal: 7.5,
+  upstream: 10.3125,
+  session: 5.625,
   kind: 6,
-  model: 9.25,
-  result: 7.125,
-  tokens: 7,
-  cached: 4.25,
-  cost: 4.25,
-  took: 3.5,
+  model: 10.5625,
+  result: 6.75,
+  tokens: 6.75,
+  cached: 3.875,
+  cost: 3.8125,
+  took: 3.1875,
 };
-const { took: _took, ...LINE_NO_TOOK } = LINE;
+// A 1280px window has room for every name in full only without slack.
+const { took: _took, ...LINE_NO_TOOK } = { ...LINE, kind: 5.5, cost: 3.5 };
 const { session: _session, ...LINE_NO_SESSION } = LINE_NO_TOOK;
 const DOUBLE: Widths = {
   time: 4,
@@ -895,7 +896,8 @@ export const RequestEventsTable = memo(function RequestEventsTable({
         aria-label={`${held.count} new ${held.count === 1 ? 'request' : 'requests'}, show`}
         onClick={held.onShow}
       >
-        {layout === 'double' ? null : (
+        {/* Two digits need the arrow's room. */}
+        {layout === 'double' || held.count > 9 ? null : (
           <ArrowUp aria-hidden="true" className="size-3.5!" strokeWidth={2} />
         )}
         {`${held.count > 99 ? '99+' : held.count} new`}
@@ -918,7 +920,7 @@ export const RequestEventsTable = memo(function RequestEventsTable({
         className={cx(
           layout === 'card'
             ? 'block'
-            : 'table-fixed [&_td]:py-0 [&_td>button]:min-w-0! [&_td>button]:px-0! [&_td>span.block]:min-w-0! [&_td>span.block]:px-0! [&_td]:px-1.5 [&_th]:px-1.5 [&_td:first-child]:pl-0 [&_td:last-child]:pr-0 [&_th:first-child]:pl-0 [&_th:last-child]:pr-0',
+            : 'table-fixed [&_td]:py-0 [&_td>button]:min-w-0! [&_td>button]:px-0! [&_td>span.block]:min-w-0! [&_td>span.block]:px-0! [&_td]:px-[5px] [&_th]:px-[5px] [&_td:first-child]:pl-0 [&_td:last-child]:pr-0 [&_th:first-child]:pl-0 [&_th:last-child]:pr-0',
         )}
       >
         {layout === 'card' ? null : (

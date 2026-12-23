@@ -25,6 +25,7 @@ export const IDENTITY_PROVIDER_NAMES: readonly string[] = [
   'GitHub Actions (WIF)',
   'Kubernetes',
   'Custom OIDC',
+  'Keycloak',
 ];
 
 /**
