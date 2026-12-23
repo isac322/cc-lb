@@ -45,6 +45,16 @@ fn admission_model_is_optional(capability: Option<ProviderCapability>) -> bool {
                 | ProviderCapability::XaiImageModels
                 | ProviderCapability::XaiVideoPoll
                 | ProviderCapability::XaiTts
+                | ProviderCapability::MuseStoredResponse
+                | ProviderCapability::MuseVideoResource
+                | ProviderCapability::MuseFiles
+                | ProviderCapability::MuseContainers
+                | ProviderCapability::MuseModels
+                | ProviderCapability::MuseStatus
+                | ProviderCapability::MuseTranscribe
+                | ProviderCapability::MuseClientModels
+                | ProviderCapability::MuseClientTools
+                | ProviderCapability::Muse3dJob
                 | ProviderCapability::OpenaiModerations
                 | ProviderCapability::OpenaiCodexAuxiliary
                 | ProviderCapability::OpenaiRealtimeHangup
@@ -115,16 +125,28 @@ pub(super) struct LimitRequest {
     pub(super) xai_image_resolution: Option<String>,
     pub(super) xai_image_size: Option<String>,
     pub(super) xai_unbounded_server_side_tools: bool,
+    /// Set for a Muse background Response, whose estimate is its charge. The
+    /// body view fills it in, because the bound depends on the body size.
+    pub(super) muse_background: Option<JobInput>,
+    /// A Muse background Response that the request does not bound. Its creation
+    /// is charged by estimate alone, so none is possible.
+    pub(super) muse_unbounded_background: bool,
+    /// Largest media quantity a Muse request can be billed for.
+    pub(super) muse_media: Option<crate::muse::admission::MediaAdmission>,
 }
 pub(super) fn extract_requested_max_tokens(
     value: Option<&Value>,
     capability: Option<ProviderCapability>,
 ) -> Option<i64> {
     match capability {
-        Some(ProviderCapability::OpenaiResponses | ProviderCapability::XaiResponses) => value
+        Some(
+            ProviderCapability::OpenaiResponses
+            | ProviderCapability::XaiResponses
+            | ProviderCapability::MuseResponses,
+        ) => value
             .and_then(|v| v.get("max_output_tokens"))
             .and_then(Value::as_i64),
-        Some(ProviderCapability::AnthropicMessages) => value
+        Some(ProviderCapability::AnthropicMessages | ProviderCapability::MuseMessages) => value
             .and_then(|v| v.get("max_tokens"))
             .and_then(Value::as_i64),
         Some(ProviderCapability::AnthropicComplete) => value
@@ -133,7 +155,8 @@ pub(super) fn extract_requested_max_tokens(
         Some(
             ProviderCapability::OpenaiChatCompletions
             | ProviderCapability::GeminiOpenaiChatCompletions
-            | ProviderCapability::XaiChatCompletions,
+            | ProviderCapability::XaiChatCompletions
+            | ProviderCapability::MuseChatCompletions,
         ) => value.and_then(|v| {
             ["max_completion_tokens", "max_tokens"]
                 .into_iter()
@@ -210,6 +233,11 @@ impl LimitRequest {
         let local_cache_input = anthropic_input.filter(|_| !breakpoints.is_empty());
         let xai_image_facts = (capability == Some(ProviderCapability::XaiImages))
             .then(|| crate::xai::request::inspect_xai_image_request(value));
+        let muse_media = capability.and_then(|capability| {
+            crate::muse::admission::MediaAdmission::from_request(capability, model.as_ref(), value)
+        });
+        let muse_unbounded_background = capability == Some(ProviderCapability::MuseResponses)
+            && value.is_some_and(crate::muse::admission::is_unbounded_background);
         let xai_unbounded_server_side_tools = capability.is_some_and(|cap| {
             crate::xai::request::requests_unbounded_server_side_tools(cap, value)
         });
@@ -250,6 +278,9 @@ impl LimitRequest {
                 .as_ref()
                 .and_then(|facts| facts.size.clone()),
             xai_unbounded_server_side_tools,
+            muse_background: None,
+            muse_unbounded_background,
+            muse_media,
         }
     }
 }
@@ -639,6 +670,9 @@ pub(super) fn classify_limit_rejection(
         OutputCapRequired { cap } => output_cap(format!(
             "provider output limit is required for configured cap {cap}"
         )),
+        ToolCallCapRequired => output_cap(
+            "a valid max_tool_calls is required to bound input tokens for this key".to_owned(),
+        ),
         RequestsRateLimit => quota("requests/window cap exceeded", LimitKind::Requests, 60),
         TokenRateLimit { kind } => quota("token/window cap exceeded", *kind, 60),
         CostRateLimit => quota("cost/window cap exceeded", LimitKind::CostUsd, 60),
@@ -832,6 +866,21 @@ mod limit_request_estimate_tests {
                 Some(-3),
             ),
             (
+                ProviderCapability::MuseResponses,
+                json!({"max_tokens": 1, "max_output_tokens": 98}),
+                Some(98),
+            ),
+            (
+                ProviderCapability::MuseMessages,
+                json!({"max_tokens": 97, "max_output_tokens": 1}),
+                Some(97),
+            ),
+            (
+                ProviderCapability::MuseChatCompletions,
+                json!({"max_completion_tokens": 96}),
+                Some(96),
+            ),
+            (
                 ProviderCapability::XaiResponses,
                 json!({"max_tokens": 1, "max_output_tokens": 99}),
                 Some(99),
@@ -908,6 +957,16 @@ mod limit_request_estimate_tests {
             ProviderCapability::XaiVideos,
             ProviderCapability::XaiVideoPoll,
             ProviderCapability::XaiTts,
+            ProviderCapability::MuseStoredResponse,
+            ProviderCapability::MuseVideoResource,
+            ProviderCapability::MuseFiles,
+            ProviderCapability::MuseContainers,
+            ProviderCapability::MuseModels,
+            ProviderCapability::MuseStatus,
+            ProviderCapability::MuseTranscribe,
+            ProviderCapability::MuseClientModels,
+            ProviderCapability::MuseClientTools,
+            ProviderCapability::Muse3dJob,
         ] {
             let request = LimitRequest::from_value(
                 Some(&json!({"max_tokens": 99, "max_output_tokens": 88})),
@@ -959,6 +1018,16 @@ mod limit_request_estimate_tests {
             ProviderCapability::XaiImageModels,
             ProviderCapability::XaiVideoPoll,
             ProviderCapability::XaiTts,
+            ProviderCapability::MuseStoredResponse,
+            ProviderCapability::MuseVideoResource,
+            ProviderCapability::MuseFiles,
+            ProviderCapability::MuseContainers,
+            ProviderCapability::MuseModels,
+            ProviderCapability::MuseStatus,
+            ProviderCapability::MuseTranscribe,
+            ProviderCapability::MuseClientModels,
+            ProviderCapability::MuseClientTools,
+            ProviderCapability::Muse3dJob,
         ] {
             let request = LimitRequest::from_value(None, "", Some(capability), &[], false);
             assert_eq!(request.model, "", "{capability:?}");

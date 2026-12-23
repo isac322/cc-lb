@@ -247,10 +247,18 @@ pub(crate) async fn get_upstream_usage(
                 Some(ProviderReportState::NotApplicable),
                 None,
             ),
+            // Meta exposes no usage-report API either.
+            UpstreamKind::MuseApiKey => (
+                Provenance::estimated(None),
+                Some(Provider::Muse),
+                Some(ProviderReportState::NotApplicable),
+                None,
+            ),
             UpstreamKind::AnthropicOauth
             | UpstreamKind::OpenaiOauth
             | UpstreamKind::GeminiOauth
-            | UpstreamKind::XaiOauth => (
+            | UpstreamKind::XaiOauth
+            | UpstreamKind::MuseOauth => (
                 Provenance::estimated(None),
                 None,
                 Some(ProviderReportState::NotApplicable),
@@ -532,6 +540,7 @@ pub(crate) async fn put_upstream_credit_grant(
             | UpstreamKind::OpenaiOauth
             | UpstreamKind::GeminiOauth
             | UpstreamKind::XaiOauth
+            | UpstreamKind::MuseOauth
     ) {
         return Err(UpstreamError::InvalidInput {
             field: "upstream_id".to_owned(),

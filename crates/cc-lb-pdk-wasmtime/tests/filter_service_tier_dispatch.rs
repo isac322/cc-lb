@@ -8,6 +8,7 @@ use cc_lb_pdk_wasmtime::types::v4::{
     FilterRequest as FilterRequestV4, NativeCachePricing as NativeCachePricingV4,
     NativeCachePricingProvider as NativeCachePricingProviderV4,
 };
+use cc_lb_pdk_wasmtime::types::v5;
 use rkyv::rancor::Error as RkyvError;
 
 fn request() -> FilterRequest {
@@ -129,6 +130,62 @@ fn request_v4_xai() -> FilterRequestV4 {
         },
         candidates: Box::new([]),
     }
+}
+
+fn request_v5_muse() -> v5::FilterRequest {
+    let base = request_v4_xai();
+    v5::FilterRequest {
+        request_id: Box::from("req-pdk-v5-muse"),
+        now_unix_millis: base.now_unix_millis,
+        thread_id: base.thread_id,
+        service_tier: base.service_tier,
+        canonical_model_id: Box::from("muse-spark-1.3"),
+        cache_pricing: base.cache_pricing,
+        native_pricing: v5::NativeCachePricing {
+            version: 1,
+            provider: v5::NativeCachePricingProvider::Muse,
+            rates: base.native_pricing.rates,
+        },
+        method: base.method,
+        path: base.path,
+        query: base.query,
+        headers: base.headers,
+        body: base.body,
+        principal: base.principal,
+        candidates: base.candidates,
+    }
+}
+
+#[test]
+fn run_filter_v5_dispatches_owned_muse_pricing_provider() {
+    let (ptr, len) = copy_to_guest(&request_v5_muse());
+    let packed = cc_lb_pdk_wasmtime::__private::run_filter_v5(ptr, len, |request| {
+        assert_eq!(
+            request.native_pricing.provider,
+            v5::NativeCachePricingProvider::Muse
+        );
+        FilterResponse {
+            results: Box::new([]),
+        }
+    });
+
+    free_response(packed);
+}
+
+#[test]
+fn run_filter_v5_dispatches_archived_muse_pricing_provider() {
+    let (ptr, len) = copy_to_guest(&request_v5_muse());
+    let packed = cc_lb_pdk_wasmtime::__private::run_filter_v5_view(ptr, len, |request| {
+        assert!(matches!(
+            request.native_pricing.provider,
+            v5::ArchivedNativeCachePricingProvider::Muse
+        ));
+        FilterResponse {
+            results: Box::new([]),
+        }
+    });
+
+    free_response(packed);
 }
 
 #[test]

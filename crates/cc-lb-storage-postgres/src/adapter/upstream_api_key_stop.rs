@@ -296,6 +296,24 @@ pub(crate) async fn wif_billing_history_since(
     super::i64_to_u64(cutoff.unwrap_or(0), "WIF billing history cutoff")
 }
 
+pub(crate) async fn recorded_at(
+    storage: &PostgresStorage,
+    stop: &ApiKeyStop,
+) -> StorageResult<Option<u64>> {
+    let recorded: Option<i64> = sqlx::query_scalar(
+        "SELECT FLOOR(EXTRACT(EPOCH FROM created_at))::BIGINT FROM upstream_api_key_stop_v1
+         WHERE upstream_id = $1 AND generation = $2",
+    )
+    .bind(stop.upstream_id)
+    .bind(stop.generation)
+    .fetch_optional(&storage.pool)
+    .await
+    .map_err(map_sqlx_error)?;
+    recorded
+        .map(|secs| super::i64_to_u64(secs, "API key stop time"))
+        .transpose()
+}
+
 pub(crate) async fn claim(
     storage: &PostgresStorage,
     token: Uuid,

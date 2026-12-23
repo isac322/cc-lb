@@ -14,7 +14,7 @@ mod filter;
 mod v2;
 mod v3;
 
-use filter::{probe_filter_v3, probe_filter_v4};
+use filter::{probe_filter_v3, probe_filter_v4, probe_filter_v5};
 use v2::{
     probe_envelope as probe_shape_envelope_gemini_v2,
     probe_frame as probe_transform_realtime_frame_v2,
@@ -62,6 +62,7 @@ pub(crate) fn probe_hook_dispatch(
     match (hook, wire_version) {
         (HookKind::Filter, WireVersion::V3) => probe_filter_v3(&cell, provider, export),
         (HookKind::Filter, WireVersion::V4) => probe_filter_v4(&cell, provider, export),
+        (HookKind::Filter, WireVersion::V5) => probe_filter_v5(&cell, provider, export),
         (HookKind::Shape, WireVersion::V2) => probe_shape_v2(&cell, provider, export),
         (HookKind::Shape, WireVersion::V3) => probe_shape_v3(&cell, provider, export),
         (HookKind::TransformResponse, WireVersion::V2) => {
@@ -114,7 +115,7 @@ fn copy_aligned(output: &[u8]) -> AlignedVec<16> {
 fn sample_path(provider: ProviderFamily) -> &'static str {
     match provider {
         ProviderFamily::Anthropic => "/v1/messages",
-        ProviderFamily::Openai | ProviderFamily::Xai => "/v1/responses",
+        ProviderFamily::Openai | ProviderFamily::Xai | ProviderFamily::Muse => "/v1/responses",
         ProviderFamily::Gemini => "/v1beta/models/gemini-2.5-flash:generateContent",
     }
 }
@@ -125,6 +126,7 @@ fn sample_model(provider: ProviderFamily) -> &'static str {
         ProviderFamily::Openai => "gpt-4.1",
         ProviderFamily::Gemini => "gemini-2.5-flash",
         ProviderFamily::Xai => "grok-4",
+        ProviderFamily::Muse => "muse-spark-1.3",
     }
 }
 
@@ -134,5 +136,6 @@ fn sample_body(provider: ProviderFamily) -> &'static [u8] {
         ProviderFamily::Openai => br#"{"model":"gpt-4.1","input":"probe"}"#,
         ProviderFamily::Gemini => br#"{"contents":[{"role":"user","parts":[{"text":"probe"}]}]}"#,
         ProviderFamily::Xai => br#"{"model":"grok-4","input":"probe"}"#,
+        ProviderFamily::Muse => br#"{"model":"muse-spark-1.3","input":"probe"}"#,
     }
 }

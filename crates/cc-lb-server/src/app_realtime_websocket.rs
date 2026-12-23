@@ -47,7 +47,7 @@ fn realtime_data_frame(message: &UpstreamMessage) -> bool {
     )
 }
 
-fn transform_realtime_message(
+pub(super) fn transform_realtime_message(
     session: &RealtimeWebSocketSession,
     direction: cc_lb_upstream::RealtimeFrameDirection,
     message: UpstreamMessage,
@@ -109,7 +109,7 @@ pub(crate) fn rewrite_vertex_live_setup_message(
     }
 }
 
-type RealtimeProvider = WebSocketStream<MaybeTlsStream<TcpStream>>;
+pub(super) type RealtimeProvider = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 fn websocket_http_error(error: &WebSocketError) -> Response<Body> {
     let mut response = Response::new(Body::from(error.to_bytes()));
@@ -230,7 +230,7 @@ fn is_valid_live_call_id(call_id: &str) -> bool {
         })
 }
 
-async fn connect_realtime_provider_with_retry(
+pub(super) async fn connect_realtime_provider_with_retry(
     state: &ProxyState,
     session: &mut RealtimeWebSocketSession,
 ) -> Result<
@@ -531,7 +531,7 @@ async fn openai_realtime_websocket_for_target(
                     .await
                 }
                 .await;
-                close_live_downstream(downstream, end).await;
+                close_live_downstream(&mut downstream, end).await;
             }
             .with_subscriber(request_dispatch)
         })
@@ -668,7 +668,7 @@ pub(super) async fn gemini_live_websocket_handler(
                 let mut session = match prepare_result {
                     Ok(session) => session,
                     Err(error) => {
-                        return LiveEnd::error(error);
+                        return LiveEnd::error(&error);
                     }
                 };
                 if state.drain_controller.is_draining() {
@@ -690,7 +690,7 @@ pub(super) async fn gemini_live_websocket_handler(
                             let status = StatusCode::from_u16(error.status)
                                 .unwrap_or(StatusCode::BAD_GATEWAY);
                             session.finish_handshake(status);
-                        return LiveEnd::error(error);
+                        return LiveEnd::error(&error);
                         }
                     };
                 session.connected_with_timings(&response_headers, connect_timings);
@@ -799,7 +799,7 @@ pub(super) async fn gemini_live_websocket_handler(
                 .await
                 }
                 .await;
-                close_live_downstream(downstream, end).await;
+                close_live_downstream(&mut downstream, end).await;
             }
             .instrument(request_span)
             .with_subscriber(request_dispatch)
@@ -813,7 +813,7 @@ pub(crate) const LIVE_SETUP_HOLD: std::time::Duration = std::time::Duration::fro
 
 /// Frames that were read before the relay started, in arrival order.
 #[derive(Default)]
-struct RelayStart {
+pub(super) struct RelayStart {
     client: std::collections::VecDeque<Message>,
     provider: Option<Option<Result<UpstreamMessage, tokio_tungstenite::tungstenite::Error>>>,
 }
@@ -825,31 +825,31 @@ struct LiveConnection {
 
 /// What a client still has to learn when its Realtime or Live socket ends.
 #[derive(Default)]
-struct LiveEnd {
-    error: Option<WebSocketError>,
-    close: Option<axum::extract::ws::CloseFrame>,
+pub(super) struct LiveEnd {
+    pub(super) error: Option<Message>,
+    pub(super) close: Option<axum::extract::ws::CloseFrame>,
 }
 
 impl LiveEnd {
-    fn error(error: WebSocketError) -> Self {
+    fn error(error: &WebSocketError) -> Self {
         Self {
-            error: Some(error),
+            error: Some(websocket_error_message(error)),
             close: None,
         }
     }
 }
 
-/// Ends a Realtime or Live client connection so that the client can read why.
+/// Ends a Realtime, Live or Muse client connection so that the client can read why.
 ///
 /// A client streams media until it sees the close. Dropping the socket with its
 /// frames unread makes the kernel reset the connection, and the reset can
 /// destroy an error or close frame the client has not read. This sends both and
 /// then discards client frames until the client closes, for one second at most.
 /// Call it after releasing the session's permits and in-flight guard.
-async fn close_live_downstream(mut downstream: WebSocket, end: LiveEnd) {
+pub(super) async fn close_live_downstream(downstream: &mut WebSocket, end: LiveEnd) {
     let closing = async {
-        if let Some(error) = &end.error {
-            let _ = downstream.send(websocket_error_message(error)).await;
+        if let Some(error) = end.error {
+            let _ = downstream.send(error).await;
         }
         // After a client close this fails, and flushing sends the queued reply.
         let _ = downstream.send(Message::Close(end.close)).await;
@@ -888,13 +888,13 @@ impl LiveSetupEnd {
             }
             Self::Refused(error) => {
                 session.finish_setup_failure(&error);
-                LiveEnd::error(error)
+                LiveEnd::error(&error)
             }
             Self::Handshake(error) => {
                 session.finish_handshake(
                     StatusCode::from_u16(error.status).unwrap_or(StatusCode::BAD_GATEWAY),
                 );
-                LiveEnd::error(error)
+                LiveEnd::error(&error)
             }
             Self::Closed(termination, diagnostics, close) => {
                 session.finish(
@@ -1120,7 +1120,7 @@ async fn watch_client(
     }
 }
 
-async fn relay_realtime_websocket(
+pub(super) async fn relay_realtime_websocket(
     auth: &cc_lb_engine::Authenticated,
     downstream: &mut WebSocket,
     mut upstream: RealtimeProvider,
@@ -1136,6 +1136,7 @@ async fn relay_realtime_websocket(
         spawn_realtime_usage_worker(kind, Some(session.usage_observer()));
     let mut metrics = RealtimeStreamMetrics::new();
     let mut setup_pending = matches!(kind, RealtimeWebSocketKind::Openai);
+    let is_muse = kind.provider() == cc_lb_domain::Provider::Muse;
     let heartbeat_period = cc_lb_lifecycle::DEFAULT_STREAM_ACTIVITY_HEARTBEAT_INTERVAL;
     let mut activity_heartbeat = tokio::time::interval_at(
         tokio::time::Instant::now() + heartbeat_period,
@@ -1161,6 +1162,24 @@ async fn relay_realtime_websocket(
                     }
                 }, if start.provider.is_none() => {
                     let message = match message {
+                        Some(Ok(Message::Text(frame)))
+                            if is_muse
+                                && cc_lb_engine::muse_websocket::frame_has_authorization(
+                                    frame.as_bytes(),
+                                ) =>
+                        {
+                            let error = WebSocketError::new(
+                                400,
+                                "authorization_not_allowed",
+                                "authorization is accepted only in the first frame",
+                            );
+                            end = super::muse_websocket::error_end(kind, None, &error);
+                            diagnostics = diagnostics.with_close(
+                                cc_lb_engine::muse_websocket::POLICY_VIOLATION_CLOSE_CODE,
+                                error.code,
+                            );
+                            return (RealtimeWebSocketTermination::DownstreamCancelled, diagnostics);
+                        }
                         Some(Ok(Message::Text(frame))) => UpstreamMessage::Text(Bytes::from(frame).try_into().expect("valid client text")),
                         Some(Ok(Message::Binary(frame))) => UpstreamMessage::Binary(frame),
                         Some(Ok(Message::Ping(frame))) => UpstreamMessage::Ping(frame),
@@ -1348,7 +1367,7 @@ async fn relay_realtime_websocket(
                         const REASON: &str = "session resumption is unavailable";
                         let code = axum::extract::ws::close_code::ERROR;
                         end = LiveEnd {
-                            error: Some(error),
+                            error: Some(websocket_error_message(&error)),
                             close: Some(axum::extract::ws::CloseFrame {
                                 code,
                                 reason: REASON.into(),

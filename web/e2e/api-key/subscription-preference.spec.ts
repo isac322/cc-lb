@@ -8,7 +8,7 @@ import type {
 import { type APIRequestContext, expect, type Page, test, uiSdkFor } from '../ui-sdk';
 import { e2eState } from './harness';
 
-const PROVIDERS = ['anthropic', 'openai', 'gemini', 'xai'] as const;
+const PROVIDERS = ['anthropic', 'openai', 'gemini', 'xai', 'muse'] as const;
 type Provider = (typeof PROVIDERS)[number];
 const GEMINI_NON_QUOTA_KINDS = [
   'gemini_api_key',

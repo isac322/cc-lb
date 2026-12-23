@@ -221,7 +221,7 @@ async fn qa_sto_3_sqlite_vertex_check_rejects_invalid_rows_and_accepts_positive_
     Ok(())
 }
 #[tokio::test]
-async fn sqlite_0159_reads_existing_vertex_rows_without_fallback_locations() -> TestResult {
+async fn sqlite_0160_reads_existing_vertex_rows_without_fallback_locations() -> TestResult {
     let temp_dir = tempfile::tempdir()?;
     let database_url = format!(
         "sqlite://{}",
@@ -232,7 +232,7 @@ async fn sqlite_0159_reads_existing_vertex_rows_without_fallback_locations() -> 
     Migrator::with_migrations(
         current
             .iter()
-            .filter(|migration| migration.version < 159)
+            .filter(|migration| migration.version < 160)
             .cloned()
             .collect(),
     )

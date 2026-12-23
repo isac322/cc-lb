@@ -784,6 +784,7 @@ mod tests {
             stream: false,
             source_kind: source_kind.map(str::to_owned),
             source_ref_id: None,
+            ingress_provider: None,
             event_kind: None,
             protocol: None,
         }
@@ -889,6 +890,7 @@ mod tests {
             first_body_chunk_ms: None,
             finalize_ms: timing.finalize_ms,
             internal_errors: Vec::new(),
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,
@@ -1525,6 +1527,7 @@ mod tests {
                 first_body_chunk_ms: Some(90),
                 finalize_ms: None,
                 internal_errors: Vec::new(),
+                ingress_provider: None,
                 event_kind: None,
                 funding_attempt: None,
                 funding_ambiguous: false,

@@ -1,6 +1,6 @@
 ---
 title: Upstreams
-description: Compare Anthropic, OpenAI, Gemini, Vertex, and xAI upstream credentials, proxy routes, and warm-up eligibility.
+description: Compare Anthropic, OpenAI, Gemini, Vertex, xAI, and Muse upstream credentials, proxy routes, and warm-up eligibility.
 slug: docs/concepts/upstreams
 ---
 
@@ -18,8 +18,10 @@ An upstream is a named destination in the database-backed runtime view. cc-lb su
 | `vertex_credential` | Regional Vertex service-account, authorized-user, or impersonated-service-account JSON | Disabled; Vertex warm-up is not applicable |
 | `xai_api_key` | Operator-supplied xAI API key; defaults to `https://api.x.ai/` | Disabled |
 | `xai_oauth` | Grok subscription device sign-in or imported token bundle; defaults to `https://cli-chat-proxy.grok.com/` | Disabled |
+| `muse_api_key` | Pay-as-you-go Meta Model API key for any client; defaults to `https://api.meta.ai/` | Disabled; unsupported |
+| `muse_oauth` | Muse Code subscription device sign-in or imported credential, for the Muse Code client only; defaults to `https://api.meta.ai/` | Disabled; unsupported |
 
-The pool can contain all supported kinds. cc-lb selects only enabled candidates compatible with the request's provider and operation that satisfy principal and routing constraints. OAuth warm-up starts eligible subscription quota windows; neither Vertex nor xAI participates in warm-up, subscription quota, or keepalive. Express and regional Vertex API-key targets have no cached-content, model-catalog, or Live support because Google rejects API keys for those operations; regional credentials add approved cache, publisher catalog, and Live routes. See the [warm-up reference](/docs/reference/source/upstream-warmup/) for provider-specific windows and limits.
+The pool can contain all supported kinds. cc-lb selects only enabled candidates compatible with the request's provider and operation that satisfy principal and routing constraints. OAuth warm-up starts eligible subscription quota windows; Vertex, xAI, and Muse do not participate in warm-up or keepalive. Vertex has no subscription quota. Express and regional Vertex API-key targets have no cached-content, model-catalog, or Live support because Google rejects API keys for those operations; regional credentials add approved cache, publisher catalog, and Live routes. See the [warm-up reference](/docs/reference/source/upstream-warmup/) for provider-specific windows and limits.
 
 ## Native route families
 
@@ -32,6 +34,10 @@ The pool can contain all supported kinds. cc-lb selects only enabled candidates 
 Provider-prefixed routes use `/anthropic/v1/...`, `/openai/v1/...`, or `/gemini/v1beta/...` (Gemini model catalogs and model actions also work under `/gemini/v1/...`). The [runtime endpoint reference](/docs/reference/source/runtime-management/#proxy-capability-boundary) lists supported operations and credential restrictions.
 
 xAI uses `/xai/v1/` for Responses, Chat Completions, compaction, synchronous image generation (`/xai/v1/images/generations`), and model/image-model list/detail (`/xai/v1/models`, `/xai/v1/image-generation-models`). Responses WebSocket mode, stored responses (`store: true`), external resource requests (`collections_search`, `attachment_search`, `input_file`/`file_id`), and image endpoints require the public API host (`api.x.ai` or `*.api.x.ai`) and exclude `cli-chat-proxy.grok.com`. Requests referencing external resources without a prior `previous_response_id` binding require a single eligible `api.x.ai` owner (rejecting ambiguous multi-account pools with `409 Conflict` and keeping failover disabled), while stateless built-in tools (`web_search`, `x_search`, `code_execution`, `mcp`) with `store: false` keep soft session affinity and normal failover. Synchronous image generation rejects `"deferred": true` pre-dispatch with `400`. See the [xAI endpoint reference](/docs/reference/source/runtime-management/#xai-endpoint-reference) for the OAuth `base_url` override. Unscoped `/v1/responses` stays OpenAI-only.
+
+Muse uses `/muse/v1/` for Messages, Responses, Chat Completions, images, videos, files, containers, transcription, realtime voice, and 3D. See the [Muse endpoint reference](/docs/reference/source/runtime-management/#muse-endpoint-reference) for each route and credential.
+
+A Muse Code subscription (`muse_oauth`) serves only the Muse Code client. cc-lb forwards Muse Code's identity headers but never creates them. SDKs, Claude Code, Codex, and other clients need a `muse_api_key` upstream with a pay-as-you-go key. If only subscriptions are available, those clients receive `403 muse_subscription_requires_muse_code`.
 
 cc-lb does not translate between providers or act as a universal multi-provider gateway. Vertex AI Gemini is supported through `vertex_api_key` and `vertex_credential`; Express and regional API-key targets support generate/stream/countTokens only because Google rejects API keys for cached-content create, publisher model-catalog list/get, and Live. Regional credential targets additionally support approved cached-content create/use, publisher model-catalog list/get, and Live routes through Vertex. The catalog is a minimal publisher projection, not entitlement-aware; explicit cached-content billing remains Vertex-controlled, and regional credential deployments should use least-privilege service accounts. Bedrock remains unsupported; ambient ADC/metadata-server credentials, external-account files, and account-bound provider-management APIs remain outside scope.
 
@@ -134,11 +140,11 @@ See [Vertex fallback locations](/docs/reference/source/runtime-management/#verte
 
 ## OAuth upstreams
 
-For an Anthropic, OpenAI, Gemini, or xAI (`xai_oauth`) OAuth upstream, use the authenticated [interactive provider OAuth flow](/docs/reference/admin-api/#oauth-flow): start the provider-specific draft, open the returned authorization or verification URL (follow the device-code instructions for OpenAI device mode or Grok/xAI), then complete it with the returned state token (and code where required).
+For an Anthropic, OpenAI, Gemini, xAI (`xai_oauth`), or Muse (`muse_oauth`) OAuth upstream, use the authenticated [interactive provider OAuth flow](/docs/reference/admin-api/#oauth-flow): start the provider-specific draft, open the returned authorization or verification URL (follow the device-code instructions for OpenAI device mode, Grok/xAI, or Muse), then complete it with the returned state token (and code where required).
 
-OpenAI, Gemini, and xAI also accept token bundles via `PUT /admin/v1/upstreams/{id}/oauth-credential` with `If-Match`; see the [CLI/API OAuth bundle reference](/docs/reference/source/runtime-management/#cliapi-oauth-bundle-import) for provider-specific fields. Gemini subscription sign-in requires operator-configured [Antigravity client credentials](/docs/reference/configuration/#subscription-oauth-providers); Vertex uses its separate `vertex_api_key` or `vertex_credential` upstreams and does not use subscription OAuth or ambient ADC.
+OpenAI, Gemini, xAI, and Muse also accept token bundles via `PUT /admin/v1/upstreams/{id}/oauth-credential` with `If-Match`; see the [CLI/API OAuth bundle reference](/docs/reference/source/runtime-management/#cliapi-oauth-bundle-import) for provider-specific fields. Gemini subscription sign-in requires operator-configured [Antigravity client credentials](/docs/reference/configuration/#subscription-oauth-providers); Vertex uses its separate `vertex_api_key` or `vertex_credential` upstreams and does not use subscription OAuth or ambient ADC.
 
-OAuth warm-up is opt-out after credentials exist for all three warm-up-eligible OAuth kinds (`anthropic_oauth`, `openai_oauth`, and `gemini_oauth`; `xai_oauth` excludes warm-up). Operators can disable it per upstream with an ETag-protected update.
+OAuth warm-up is opt-out after credentials exist for all three warm-up-eligible OAuth kinds (`anthropic_oauth`, `openai_oauth`, and `gemini_oauth`; `xai_oauth` and `muse_oauth` exclude warm-up). Operators can disable it per upstream with an ETag-protected update.
 
 The upstream list and detail header show the provider's plan name, including
 ChatGPT plans and Gemini's reported paid tier. Claude's previous Max 20x and

@@ -1239,8 +1239,10 @@ function FinishStep({
   const replacing = name === null;
   if (provider !== 'anthropic') {
     const label = PROVIDER_LABELS[provider];
+    const subscriptionOnly = final?.inference === 'subscription_only';
     const showUnverified =
-      unverified || (final !== null && final.inference !== 'ok');
+      unverified ||
+      (final !== null && final.inference !== 'ok' && !subscriptionOnly);
     return (
       <div className="flex flex-col gap-4">
         {showUnverified ? (
@@ -1263,12 +1265,20 @@ function FinishStep({
             {final.detail}
           </Notice>
         ) : null}
+        {subscriptionOnly && !unverified ? (
+          <Notice tone="warning" title="Subscription key">
+            Meta accepts this key from Muse Code only. For other clients, use a
+            pay-as-you-go Meta Model API key.
+          </Notice>
+        ) : null}
         <div className="well @container p-3">
           <DetailFacts>
             <DetailFact label="Provider">{label}</DetailFact>
             <DetailFact label="Inference">
               {final?.inference === 'ok' ? (
                 <StatusBadge tone="ok" label="Key accepted" />
+              ) : subscriptionOnly && !unverified ? (
+                <StatusBadge tone="warn" label="Muse Code only" />
               ) : (
                 <StatusBadge tone="warn" label="Key not verified" />
               )}

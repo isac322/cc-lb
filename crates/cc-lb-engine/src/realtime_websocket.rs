@@ -1,4 +1,4 @@
-//! Connection-pinned OpenAI Realtime and Gemini Live admission/accounting.
+//! Connection-pinned OpenAI Realtime, Gemini Live, and Muse admission/accounting.
 use crate::completion_observer::{CompletionObserver, StreamCompletionLog, StreamLatency};
 use crate::downstream_stream_drop_guard::record_stream_termination_metric;
 use crate::responses_websocket::WebSocketCandidate;
@@ -32,6 +32,10 @@ fn duration_to_ms(duration: Duration) -> u64 {
 pub enum RealtimeWebSocketKind {
     Openai,
     Gemini,
+    /// Muse streaming transcription: binary audio in, JSON events out.
+    MuseAsr,
+    /// Muse speech-to-speech: JSON text frames both ways.
+    MuseVoice,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -101,6 +105,8 @@ impl RealtimeWebSocketDiagnostics {
 #[derive(Clone)]
 pub struct RealtimeUsageObserver {
     observer: Option<LifecycleContext>,
+    /// The Muse voice handshake asked Meta to run a separately billed model.
+    muse_server_delegation: bool,
 }
 
 fn realtime_stream_complete(
@@ -166,6 +172,8 @@ fn has_provider_metadata_marker(kind: RealtimeWebSocketKind, frame: &[u8]) -> bo
             contains_bytes(frame, b"setupComplete")
                 || contains_bytes(frame, b"sessionResumptionUpdate")
         }
+        RealtimeWebSocketKind::MuseAsr => contains_bytes(frame, b"sessionId"),
+        RealtimeWebSocketKind::MuseVoice => contains_bytes(frame, b"session.created"),
     }
 }
 
@@ -315,6 +323,8 @@ pub struct RealtimeStreamMetrics {
     total_bytes: u64,
     provider_session_id: Option<String>,
     provider_connection_id: Option<String>,
+    /// When Muse voice accepted the handshake and session billing began.
+    muse_voice_accepted_at: Option<Instant>,
     /// Completion state for the current provider turn. `None` means that no
     /// turn boundary has been observed on the relay path yet.
     turn_complete: Option<bool>,
@@ -334,6 +344,7 @@ impl RealtimeStreamMetrics {
             total_bytes: 0,
             provider_session_id: None,
             provider_connection_id: None,
+            muse_voice_accepted_at: None,
             turn_complete: None,
             provider_wait: ProviderWait::default(),
         }
@@ -451,6 +462,7 @@ impl RealtimeStreamMetrics {
                     self.provider_wait.begin(now);
                 }
             }
+            RealtimeWebSocketKind::MuseAsr | RealtimeWebSocketKind::MuseVoice => {}
         }
     }
 
@@ -485,6 +497,8 @@ impl RealtimeStreamMetrics {
             ]
             .iter()
             .any(|marker| contains_bytes(frame, marker.as_bytes())),
+            // The close code, not a turn event, decides Muse completion.
+            RealtimeWebSocketKind::MuseAsr | RealtimeWebSocketKind::MuseVoice => return,
         };
         if !has_boundary_marker {
             return;
@@ -512,6 +526,7 @@ impl RealtimeStreamMetrics {
                     None
                 }
             }
+            RealtimeWebSocketKind::MuseAsr | RealtimeWebSocketKind::MuseVoice => None,
         };
         if let Some(complete) = complete {
             self.turn_complete = Some(complete);
@@ -588,12 +603,20 @@ impl RealtimeStreamMetrics {
                     _ => {}
                 }
             }
+            RealtimeWebSocketKind::MuseAsr | RealtimeWebSocketKind::MuseVoice => {}
         }
     }
 
     /// Part of the relay in which the provider owed an answer. `None` before
-    /// the first provider frame, when there is no relay interval to split.
-    fn provider_wait_ms_at(&self, now: Instant) -> Option<f64> {
+    /// the first provider frame, when there is no relay interval to split, and
+    /// for Muse, whose events are not known to say when an answer is owed.
+    fn provider_wait_ms_at(&self, kind: RealtimeWebSocketKind, now: Instant) -> Option<f64> {
+        if matches!(
+            kind,
+            RealtimeWebSocketKind::MuseAsr | RealtimeWebSocketKind::MuseVoice
+        ) {
+            return None;
+        }
         self.relay_started
             .map(|_| self.provider_wait.total_at(now).as_secs_f64() * 1_000.0)
     }
@@ -632,6 +655,17 @@ impl RealtimeStreamMetrics {
                 self.provider_connection_id = bounded(value.pointer("/setupComplete/connectionId"))
                     .or_else(|| bounded(value.pointer("/setupComplete/connection_id")))
                     .or(self.provider_connection_id.take());
+            }
+            RealtimeWebSocketKind::MuseAsr => {
+                self.provider_session_id =
+                    bounded(value.get("sessionId")).or(self.provider_session_id.take());
+            }
+            RealtimeWebSocketKind::MuseVoice
+                if value.get("type").and_then(Value::as_str) == Some("session.created") =>
+            {
+                self.muse_voice_accepted_at.get_or_insert_with(Instant::now);
+                self.provider_session_id = bounded(value.pointer("/message/session/id"))
+                    .or(self.provider_session_id.take());
             }
             _ => {}
         }
@@ -703,6 +737,7 @@ impl RealtimeWebSocketKind {
         match self {
             Self::Openai => Provider::Openai,
             Self::Gemini => Provider::Gemini,
+            Self::MuseAsr | Self::MuseVoice => Provider::Muse,
         }
     }
 
@@ -716,6 +751,8 @@ impl RealtimeWebSocketKind {
             Self::Gemini => ["usageMetadata", "turnComplete"]
                 .iter()
                 .any(|marker| contains_bytes(frame, marker.as_bytes())),
+            Self::MuseAsr => contains_bytes(frame, b"audioProcessedMs"),
+            Self::MuseVoice => contains_bytes(frame, b"delegation."),
         }
     }
 }
@@ -724,7 +761,7 @@ fn is_json_object_frame(frame: &[u8]) -> bool {
     matches!(frame.iter().find(|b| !b.is_ascii_whitespace()), Some(b'{'))
 }
 
-fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+pub(crate) fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     memchr::memmem::find(haystack, needle).is_some()
 }
 
@@ -811,6 +848,22 @@ impl RealtimeWebSocketObservation {
         )
     }
 
+    /// Records a local rejection that happens before provider selection.
+    pub fn finish_rejected(self, error: &crate::responses_websocket::WebSocketError) {
+        self.record_setup_end();
+        if let Some(observer) = &self.observer {
+            observer.terminate_failure(InternalFailure {
+                status: StatusCode::from_u16(error.status).unwrap_or(StatusCode::BAD_GATEWAY),
+                error_code: error.code,
+                error: InternalError {
+                    stage: InternalErrorStage::Router,
+                    kind: InternalErrorKind::Unavailable,
+                    message: Some(error.message.clone()),
+                },
+            });
+        }
+    }
+
     pub fn finish_draining(self) {
         self.finish_draining_with_status(StatusCode::SWITCHING_PROTOCOLS);
     }
@@ -866,6 +919,11 @@ pub struct RealtimeWebSocketSession {
     pub(crate) resumption_owner_epoch: Option<u64>,
     /// Handshakes sent to the provider, including refused ones.
     pub(crate) handshakes: u32,
+    pub(crate) kind: RealtimeWebSocketKind,
+    /// Set only for Muse, whose key travels in the first frame.
+    pub(crate) muse_credential: Option<crate::muse_websocket::MuseFrameCredential>,
+    /// Set when the Muse handshake is authorized, before the relay starts.
+    pub(crate) muse_server_delegation: bool,
     pub(crate) upstream_kind: cc_lb_storage_api::upstream::UpstreamKind,
     /// Revision of the upstream record this session was signed from.
     pub(crate) credential_revision: u64,
@@ -904,6 +962,19 @@ impl RealtimeWebSocketSession {
     pub fn has_frame_transform(&self) -> bool {
         self.dialect.realtime_frame_transform_hook().is_some()
     }
+    /// Adds the upstream key to `frame`, the Muse handshake after plugins. The
+    /// result goes straight to the provider and must not reach plugins or logs.
+    pub fn authorize_muse_handshake(
+        &mut self,
+        handshake: crate::muse_websocket::MuseHandshake,
+        frame: &[u8],
+    ) -> Option<String> {
+        self.muse_server_delegation = handshake.server_delegation();
+        self.muse_credential
+            .as_ref()?
+            .authorize(self.kind, handshake, frame)
+    }
+
     pub fn vertex_config(&self) -> Option<&cc_lb_domain::VertexUpstreamConfig> {
         self.vertex_config.as_ref()
     }
@@ -963,6 +1034,10 @@ impl RealtimeWebSocketSession {
         self.oauth_token_generation = signed.oauth_token_generation();
         let mut signed_headers = signed.headers().clone();
         crate::strip_hop_by_hop(&mut signed_headers);
+        if let Some(credential) = self.muse_credential.as_mut() {
+            *credential =
+                crate::muse_websocket::MuseFrameCredential::take_from(&mut signed_headers)?;
+        }
         if add_alpha_header {
             let (name, value) = crate::openai_compat::realtime::REALTIME_ALPHA_HEADER;
             signed_headers
@@ -1123,6 +1198,10 @@ impl RealtimeWebSocketSession {
 
     /// Trace propagation belongs to the engine-created connection child span.
     pub fn inject_trace_context(&self, headers: &mut HeaderMap) {
+        // Muse receives the client's identity headers exactly as sent.
+        if self.kind.provider() == Provider::Muse {
+            return;
+        }
         self.stream_span.in_scope(|| {
             cc_lb_observability::inject_current_trace_context(headers);
         });
@@ -1131,6 +1210,7 @@ impl RealtimeWebSocketSession {
     pub fn usage_observer(&self) -> RealtimeUsageObserver {
         RealtimeUsageObserver {
             observer: self.observer.clone(),
+            muse_server_delegation: self.muse_server_delegation,
         }
     }
 
@@ -1143,7 +1223,7 @@ impl RealtimeWebSocketSession {
     /// Called after the usage worker drains; emits one terminal event per connection.
     pub fn finish(
         mut self,
-        usage: RealtimeUsage,
+        mut usage: RealtimeUsage,
         metrics: RealtimeStreamMetrics,
         termination: RealtimeWebSocketTermination,
         diagnostics: RealtimeWebSocketDiagnostics,
@@ -1153,9 +1233,19 @@ impl RealtimeWebSocketSession {
         // completion marker from an earlier turn on the same connection.
         // Completion is scoped to the terminal transport path, rather than
         // allowing sticky usage state to turn a later failure into success.
-        let complete = realtime_stream_complete(
-            termination,
-            metrics.turn_complete().unwrap_or(usage.complete),
+        let protocol_complete = match self.kind {
+            RealtimeWebSocketKind::Openai | RealtimeWebSocketKind::Gemini => {
+                metrics.turn_complete().unwrap_or(usage.complete)
+            }
+            RealtimeWebSocketKind::MuseAsr | RealtimeWebSocketKind::MuseVoice => {
+                matches!(&diagnostics.close, Some((1000, _)))
+            }
+        };
+        let complete = realtime_stream_complete(termination, protocol_complete);
+        usage.settle_muse(
+            &metrics,
+            Instant::now(),
+            termination == RealtimeWebSocketTermination::ProviderClosed && !complete,
         );
         let (outcome, mut cause) = realtime_terminal_outcome(termination, complete);
         if !complete && let Some(error) = &diagnostics.relay_error {
@@ -1250,7 +1340,7 @@ impl RealtimeWebSocketSession {
             observer.set_io_timings(cc_lb_lifecycle::RequestIoTimings {
                 // The parent is whole milliseconds; its child cannot exceed it.
                 response_body_wait_ms: metrics
-                    .provider_wait_ms_at(relay_ended)
+                    .provider_wait_ms_at(self.kind, relay_ended)
                     .map(|wait_ms| wait_ms.min(latency.stream_total_ms as f64)),
                 ..Default::default()
             });
@@ -1377,7 +1467,17 @@ impl RealtimeWebSocketSession {
             self.reservation.take(),
             usage.counts.as_ref(),
         ) {
-            let cost = cc_lb_pricing::virtual_cost_micros_full_with_context_and_provider_writes_for_context(
+            let pricing_context =
+                cc_lb_pricing::PricingContext::from_upstream_kind(self.upstream_kind, None);
+            let cost = if self.kind.provider() == Provider::Muse {
+                cc_lb_pricing::compute_usage_snapshot_cost_with_context(
+                    &self.model,
+                    &usage.snapshot(),
+                    true,
+                    pricing_context,
+                )
+            } else {
+                cc_lb_pricing::virtual_cost_micros_full_with_context_and_provider_writes_for_context(
                 &self.model,
                 counts.input_tokens,
                 counts.output_tokens,
@@ -1391,9 +1491,10 @@ impl RealtimeWebSocketSession {
                 counts.cache_write_input_tokens_30m,
                 counts.cache_write_input_tokens_12h,
                 counts.service_tier.as_deref(),
-                cc_lb_pricing::PricingContext::from_upstream_kind(self.upstream_kind, None),
+                pricing_context,
             )
-            .unwrap_or_else(cc_lb_pricing::ComputedCostBreakdown::unknown);
+            .unwrap_or_else(cc_lb_pricing::ComputedCostBreakdown::unknown)
+            };
             engine.reconcile(
                 reservation,
                 counts.input_tokens,
@@ -1489,6 +1590,8 @@ pub struct RealtimeUsage {
     complete: bool,
     observer: Option<RealtimeUsageObserver>,
     published: Option<UsageSnapshot>,
+    muse_transcript_seen: bool,
+    muse_delegated: bool,
 }
 
 impl RealtimeUsage {
@@ -1496,6 +1599,36 @@ impl RealtimeUsage {
         Self {
             observer: Some(observer),
             ..Default::default()
+        }
+    }
+
+    /// Turns the Muse session facts into billed units once the socket ends.
+    fn settle_muse(
+        &mut self,
+        metrics: &RealtimeStreamMetrics,
+        ended_at: Instant,
+        provider_failed: bool,
+    ) {
+        if let Some(accepted_at) = metrics.muse_voice_accepted_at {
+            let counts = self.counts.get_or_insert_with(UsageCounts::default);
+            counts.present = true;
+            counts.billable_present = true;
+            counts.media_usage = Some(cc_lb_lifecycle::MediaUsage {
+                session_seconds: Some(ended_at.saturating_duration_since(accepted_at).as_secs()),
+                delegated: self.muse_delegated.then_some(true),
+                ..Default::default()
+            });
+        }
+        // Meta does not bill a transcription that fails before any transcript.
+        if provider_failed
+            && !self.muse_transcript_seen
+            && let Some(audio_seconds) = self
+                .counts
+                .as_mut()
+                .and_then(|counts| counts.media_usage.as_mut())
+                .and_then(|media| media.audio_seconds.as_mut())
+        {
+            *audio_seconds = 0;
         }
     }
 
@@ -1615,6 +1748,37 @@ impl RealtimeUsage {
                     .saturating_add(number(usage, "thoughtsTokenCount"));
                 self.counts = Some(normalized);
             }
+            // Muse reports media progress too often to publish each step, so
+            // `finish` emits the settled units once.
+            RealtimeWebSocketKind::MuseAsr => {
+                self.muse_transcript_seen |= matches!(
+                    value.get("type").and_then(Value::as_str),
+                    Some("transcript" | "speechComplete")
+                );
+                let _ = crate::usage_parser::accumulate_sse_usage_value_for_shape_with_policy(
+                    &value,
+                    None,
+                    self.counts.get_or_insert_with(UsageCounts::default),
+                    crate::provider_capability::UsageShape::MuseTranscribe,
+                    crate::usage_parser::ServiceTierMergePolicy::Standard,
+                );
+                return;
+            }
+            RealtimeWebSocketKind::MuseVoice => {
+                // `delegation.*` exists only when Meta runs the delegated model.
+                // `conversation.delegation.created` also covers client delegation.
+                let event_type = value
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                self.muse_delegated |= event_type.starts_with("delegation.")
+                    || (event_type == "conversation.delegation.created"
+                        && self
+                            .observer
+                            .as_ref()
+                            .is_some_and(|observer| observer.muse_server_delegation));
+                return;
+            }
         }
         if let Some(observer) = self
             .observer
@@ -1697,6 +1861,8 @@ impl RealtimeUsage {
                 num_sources_used: counts.num_sources_used,
                 server_side_tool_usage: counts.server_side_tool_usage.clone(),
                 prefer_provider_cost_when_zero_token: counts.prefer_provider_cost_when_zero_token,
+                media_usage: counts.media_usage.clone(),
+                input_history_unreported: counts.input_history_unreported,
             })
             .unwrap_or_default()
     }
@@ -1829,6 +1995,7 @@ mod tests {
             observer.mark_authn_reached();
             let mut usage = RealtimeUsage::with_observer(super::RealtimeUsageObserver {
                 observer: Some(observer.clone()),
+                muse_server_delegation: false,
             });
             let frames = match kind {
                 RealtimeWebSocketKind::Openai => [
@@ -1839,6 +2006,9 @@ mod tests {
                     br#"{"usageMetadata":{"promptTokenCount":10,"responseTokenCount":2,"thoughtsTokenCount":1,"cachedContentTokenCount":0,"toolUsePromptTokenCount":0}}"#.as_slice(),
                     br#"{"usageMetadata":{"promptTokenCount":25,"responseTokenCount":5,"thoughtsTokenCount":2,"cachedContentTokenCount":5,"toolUsePromptTokenCount":9}}"#.as_slice(),
                 ],
+                RealtimeWebSocketKind::MuseAsr | RealtimeWebSocketKind::MuseVoice => {
+                    unreachable!("token-reporting kinds only")
+                }
             };
             for (index, (frame, expected)) in frames.into_iter().zip([(10, 3), (20, 7)]).enumerate()
             {
@@ -1979,6 +2149,9 @@ mod tests {
                         },
                         "serverContent": { "turnComplete": true }
                     }),
+                    RealtimeWebSocketKind::MuseAsr | RealtimeWebSocketKind::MuseVoice => {
+                        unreachable!("token-reporting kinds only")
+                    }
                 };
                 let mut usage = RealtimeUsage::default();
                 usage.observe(kind, &Bytes::from(serde_json::to_vec(&frame).unwrap()));
@@ -1995,6 +2168,9 @@ mod tests {
                     locations: None,
                     handshakes: 0,
                     resumption_owner_epoch: None,
+                    kind,
+                    muse_credential: None,
+                    muse_server_delegation: false,
                     upstream_kind: cc_lb_storage_api::upstream::UpstreamKind::OpenaiApiKey,
                     credential_revision: 1,
                     candidate: crate::responses_websocket::WebSocketCandidate {
@@ -2024,6 +2200,9 @@ mod tests {
                         }
                         RealtimeWebSocketKind::Gemini => {
                             cc_lb_domain::Upstream::GeminiDirect { base_url: None }
+                        }
+                        RealtimeWebSocketKind::MuseAsr | RealtimeWebSocketKind::MuseVoice => {
+                            unreachable!("token-reporting kinds only")
                         }
                     },
                     path: "/realtime".to_owned(),
@@ -2677,6 +2856,9 @@ mod tests {
             locations: None,
             handshakes: 0,
             resumption_owner_epoch: None,
+            kind: RealtimeWebSocketKind::Openai,
+            muse_credential: None,
+            muse_server_delegation: false,
             upstream_kind: cc_lb_storage_api::upstream::UpstreamKind::OpenaiApiKey,
             credential_revision: 1,
             candidate: crate::responses_websocket::WebSocketCandidate {
@@ -2902,6 +3084,7 @@ mod tests {
             observer.mark_authn_reached();
             let mut usage = RealtimeUsage::with_observer(super::RealtimeUsageObserver {
                 observer: Some(observer.clone()),
+                muse_server_delegation: false,
             });
             usage.observe(
                 RealtimeWebSocketKind::Openai,
@@ -3095,6 +3278,87 @@ mod tests {
         assert_eq!(gemini.provider_connection_id.as_deref(), Some("gem_c1"));
     }
 
+    #[test]
+    fn muse_asr_bills_last_cumulative_audio_and_waives_failures_without_transcript() {
+        let kind = RealtimeWebSocketKind::MuseAsr;
+        let observe = |frames: &[&'static str]| {
+            let mut usage = RealtimeUsage::default();
+            for frame in frames {
+                assert!(kind.may_report_usage(frame.as_bytes()));
+                usage.observe(kind, &Bytes::from_static(frame.as_bytes()));
+            }
+            usage
+        };
+        let audio_seconds =
+            |usage: &RealtimeUsage| usage.snapshot().media_usage.unwrap().audio_seconds;
+        let progress = r#"{"type":"audioProgress","audioProcessedMs":30400}"#;
+        let transcript = r#"{"type":"transcript","transcript":"hi","audioProcessedMs":10000}"#;
+        let metrics = RealtimeStreamMetrics::new();
+        let now = std::time::Instant::now();
+
+        let mut completed = observe(&[transcript, progress]);
+        completed.settle_muse(&metrics, now, false);
+        assert_eq!(audio_seconds(&completed), Some(30));
+
+        let mut failed_late = observe(&[transcript, progress]);
+        failed_late.settle_muse(&metrics, now, true);
+        assert_eq!(audio_seconds(&failed_late), Some(30));
+
+        let mut failed_early = observe(&[progress]);
+        failed_early.settle_muse(&metrics, now, true);
+        assert_eq!(audio_seconds(&failed_early), Some(0));
+
+        let mut unreported = RealtimeUsage::default();
+        unreported.settle_muse(&metrics, now, true);
+        assert!(unreported.counts.is_none(), "unreported audio is not zero");
+    }
+
+    #[test]
+    fn muse_voice_bills_accepted_session_time_and_flags_server_delegation() {
+        let kind = RealtimeWebSocketKind::MuseVoice;
+        let settle = |server_delegation: bool, event: &'static str| {
+            let mut metrics = RealtimeStreamMetrics::new();
+            metrics.observe_provider_metadata(
+                kind,
+                br#"{"type":"session.created","message":{"type":"session.created","session":{}}}"#,
+            );
+            let accepted_at = metrics.muse_voice_accepted_at.expect("handshake accepted");
+            let mut usage = RealtimeUsage::with_observer(super::RealtimeUsageObserver {
+                observer: None,
+                muse_server_delegation: server_delegation,
+            });
+            usage.observe(kind, &Bytes::from_static(event.as_bytes()));
+            usage.settle_muse(
+                &metrics,
+                accepted_at + std::time::Duration::from_millis(61_900),
+                false,
+            );
+            usage.snapshot().media_usage.unwrap()
+        };
+        let created = r#"{"type":"conversation.delegation.created","message":{}}"#;
+        let tool_call = r#"{"type":"delegation.tool_call","message":{}}"#;
+        for (server_delegation, event, delegated) in [
+            (false, created, None),
+            (true, created, Some(true)),
+            (false, tool_call, Some(true)),
+        ] {
+            let media = settle(server_delegation, event);
+            assert_eq!(media.session_seconds, Some(61));
+            assert_eq!(media.delegated, delegated, "{event}");
+        }
+
+        let mut rejected = RealtimeUsage::default();
+        rejected.settle_muse(
+            &RealtimeStreamMetrics::new(),
+            std::time::Instant::now(),
+            true,
+        );
+        assert!(
+            rejected.counts.is_none(),
+            "a rejected handshake opens no session"
+        );
+    }
+
     /// Replays `(ms, from_client, frame)` and returns the provider wait at `end`.
     fn provider_wait(
         kind: RealtimeWebSocketKind,
@@ -3112,7 +3376,7 @@ mod tests {
                 metrics.observe_turn_boundary_at(kind, frame.as_bytes(), at(*ms));
             }
         }
-        metrics.provider_wait_ms_at(at(end))
+        metrics.provider_wait_ms_at(kind, at(end))
     }
 
     const G: RealtimeWebSocketKind = RealtimeWebSocketKind::Gemini;
@@ -3154,6 +3418,17 @@ mod tests {
                 Some(510.0),
                 "{end_of_input}"
             );
+        }
+    }
+
+    #[test]
+    fn muse_sockets_leave_the_provider_wait_unmeasured() {
+        for kind in [
+            RealtimeWebSocketKind::MuseAsr,
+            RealtimeWebSocketKind::MuseVoice,
+        ] {
+            let frames = [(100, false, r#"{"type":"session.created"}"#)];
+            assert_eq!(provider_wait(kind, &frames, 5_000), None);
         }
     }
 

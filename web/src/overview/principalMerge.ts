@@ -6,7 +6,7 @@ import {
   sumBucketPricing,
   sumPricingCounts,
 } from '../lib/pricingCompleteness';
-import type { ProviderFamily } from '../lib/providers';
+import { PROVIDER_FAMILIES, type ProviderFamily } from '../lib/providers';
 
 export interface PrincipalProviderMetric extends PricingCounts {
   readonly costMicros: number;
@@ -80,7 +80,7 @@ export function mergePrincipalProviderUsage(
       providers: Partial<Record<ProviderFamily, PrincipalProviderMetric>>;
     }
   >();
-  for (const provider of ['anthropic', 'openai', 'gemini', 'xai'] as const) {
+  for (const provider of PROVIDER_FAMILIES) {
     for (const series of usageByProvider[provider]?.series ?? []) {
       if (!series.key) continue;
       const metric = metricsForSeries(series);

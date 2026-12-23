@@ -166,6 +166,9 @@ pub enum LifecycleEvent {
         /// producer did not classify the request.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         event_kind: Option<cc_lb_request_log::RequestEventKind>,
+        /// Provider that owns the ingress route, known before routing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ingress_provider: Option<cc_lb_domain::Provider>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         protocol: Option<cc_lb_request_log::RequestProtocol>,
     },
@@ -325,6 +328,9 @@ pub enum LifecycleEvent {
         /// classify the request.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         event_kind: Option<cc_lb_request_log::RequestEventKind>,
+        /// Mirrored from `RequestStarted` for the same reason as `event_kind`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ingress_provider: Option<cc_lb_domain::Provider>,
         /// Attempt number whose funding state (`funding_ambiguous`, `funding`,
         /// `funding_response_id`) this terminal snapshot reports.
         ///

@@ -38,7 +38,7 @@ use cc_lb_engine::responses_websocket::{
 };
 use cc_lb_engine::{
     DrainController, HopByHopStripLayer, ProviderScope, UpstreamDispatch, anthropic_error_response,
-    provider_scope_error_response,
+    provider_route_error_response, provider_scope_error_response,
 };
 use cc_lb_storage_api::UpstreamRecord;
 use cc_lb_storage_api::upstream::UpstreamKind;
@@ -70,6 +70,8 @@ mod input_tokens_ws;
 #[cfg(test)]
 #[path = "app/loopback_tls.rs"]
 mod loopback_tls;
+#[path = "app_muse_websocket.rs"]
+mod muse_websocket;
 #[path = "app/proxy_router.rs"]
 pub(crate) mod proxy_router;
 #[path = "app_realtime_websocket.rs"]
@@ -84,6 +86,7 @@ mod tests;
 
 use body::*;
 use bootstrap::*;
+use muse_websocket::muse_websocket_handler;
 use proxy_router::*;
 use realtime_websocket::{
     codex_backend_root_handler, gemini_live_websocket_handler, openai_live_call_websocket_handler,

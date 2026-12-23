@@ -298,6 +298,7 @@ pub(crate) fn virtual_cost_with_gemini_rates(
             crate::NativePricingProvider::OpenAi
                 | crate::NativePricingProvider::Gemini
                 | crate::NativePricingProvider::Xai
+                | crate::NativePricingProvider::Muse
         )
     });
     let mut cache_read_price = if native_pricing.is_none() {
@@ -417,10 +418,14 @@ pub(crate) fn virtual_cost_with_gemini_rates(
         }
         (0, 0)
     };
-    let is_xai = pricing_context == PricingContext::Xai
+    let requires_cache_read_rate = pricing_context == PricingContext::Xai
+        || pricing_context == PricingContext::Muse
         || resolved_entry.model_key.starts_with("xai/")
         || model.starts_with("xai/");
-    if (native_pricing.is_some() || is_xai) && cache_read_input > 0 && cache_read_price.is_none() {
+    if (native_pricing.is_some() || requires_cache_read_rate)
+        && cache_read_input > 0
+        && cache_read_price.is_none()
+    {
         record_missing_price_field(&normalized, "cache_read_per_million_usd");
         return Some(ComputedCostBreakdown::unknown());
     }

@@ -709,6 +709,7 @@ fn schema_fingerprints_and_sections_are_distinct() {
     let fingerprints = [
         <FilterRequest as WireSchema>::FINGERPRINT,
         <FilterRequestV4 as WireSchema>::FINGERPRINT,
+        <cc_lb_plugin_wire::v5::FilterRequest as WireSchema>::FINGERPRINT,
         <ShapeRequest as WireSchema>::FINGERPRINT,
         <ShapeContract as WireSchema>::FINGERPRINT,
         <TransformResponseRequest as WireSchema>::FINGERPRINT,
@@ -734,6 +735,11 @@ fn schema_fingerprints_and_sections_are_distinct() {
             "{}.{}",
             HookKind::Filter.section_prefix(),
             WireVersion::V4.as_str()
+        ),
+        format!(
+            "{}.{}",
+            HookKind::Filter.section_prefix(),
+            WireVersion::V5.as_str()
         ),
         format!(
             "{}.{}",

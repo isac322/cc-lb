@@ -7,6 +7,7 @@ pub enum WireVersion {
     V2 = 2,
     V3 = 3,
     V4 = 4,
+    V5 = 5,
 }
 
 impl WireVersion {
@@ -18,6 +19,7 @@ impl WireVersion {
             2 => Some(Self::V2),
             3 => Some(Self::V3),
             4 => Some(Self::V4),
+            5 => Some(Self::V5),
             _ => None,
         }
     }
@@ -26,6 +28,7 @@ impl WireVersion {
             Self::V2 => "v2",
             Self::V3 => "v3",
             Self::V4 => "v4",
+            Self::V5 => "v5",
         }
     }
 }
@@ -41,6 +44,7 @@ pub enum ProviderFamily {
     Openai,
     Gemini,
     Xai,
+    Muse,
 }
 impl ProviderFamily {
     pub const fn as_str(self) -> &'static str {
@@ -49,6 +53,7 @@ impl ProviderFamily {
             Self::Openai => "openai",
             Self::Gemini => "gemini",
             Self::Xai => "xai",
+            Self::Muse => "muse",
         }
     }
     pub fn parse(value: &str) -> Option<Self> {
@@ -57,6 +62,7 @@ impl ProviderFamily {
             "openai" => Some(Self::Openai),
             "gemini" => Some(Self::Gemini),
             "xai" => Some(Self::Xai),
+            "muse" => Some(Self::Muse),
             _ => None,
         }
     }
@@ -88,22 +94,26 @@ impl HookKind {
             (Self::Filter, ProviderFamily::Openai) => "cc_lb_filter_openai",
             (Self::Filter, ProviderFamily::Gemini) => "cc_lb_filter_gemini",
             (Self::Filter, ProviderFamily::Xai) => "cc_lb_filter_xai",
+            (Self::Filter, ProviderFamily::Muse) => "cc_lb_filter_muse",
             (Self::Shape, ProviderFamily::Anthropic) => "cc_lb_shape_anthropic",
             (Self::Shape, ProviderFamily::Openai) => "cc_lb_shape_openai",
             (Self::Shape, ProviderFamily::Gemini) => "cc_lb_shape_gemini",
             (Self::Shape, ProviderFamily::Xai) => "cc_lb_shape_xai",
+            (Self::Shape, ProviderFamily::Muse) => "cc_lb_shape_muse",
             (Self::TransformResponse, ProviderFamily::Anthropic) => {
                 "cc_lb_transform_response_anthropic"
             }
             (Self::TransformResponse, ProviderFamily::Openai) => "cc_lb_transform_response_openai",
             (Self::TransformResponse, ProviderFamily::Gemini) => "cc_lb_transform_response_gemini",
             (Self::TransformResponse, ProviderFamily::Xai) => "cc_lb_transform_response_xai",
+            (Self::TransformResponse, ProviderFamily::Muse) => "cc_lb_transform_response_muse",
             (Self::TransformSseEvent, ProviderFamily::Anthropic) => {
                 "cc_lb_transform_sse_event_anthropic"
             }
             (Self::TransformSseEvent, ProviderFamily::Openai) => "cc_lb_transform_sse_event_openai",
             (Self::TransformSseEvent, ProviderFamily::Gemini) => "cc_lb_transform_sse_event_gemini",
             (Self::TransformSseEvent, ProviderFamily::Xai) => "cc_lb_transform_sse_event_xai",
+            (Self::TransformSseEvent, ProviderFamily::Muse) => "cc_lb_transform_sse_event_muse",
             (Self::TransformRealtimeFrame, ProviderFamily::Anthropic) => {
                 "cc_lb_transform_realtime_frame_anthropic"
             }
@@ -115,6 +125,9 @@ impl HookKind {
             }
             (Self::TransformRealtimeFrame, ProviderFamily::Xai) => {
                 "cc_lb_transform_realtime_frame_xai"
+            }
+            (Self::TransformRealtimeFrame, ProviderFamily::Muse) => {
+                "cc_lb_transform_realtime_frame_muse"
             }
             (Self::ShapeEnvelopeGemini, _) => "cc_lb_shape_envelope_gemini",
         }
@@ -166,7 +179,8 @@ impl fmt::Display for HookKind {
         f.write_str(self.as_str())
     }
 }
-pub const HOST_SUPPORTED_FILTER_VERSIONS: &[WireVersion] = &[WireVersion::V3, WireVersion::V4];
+pub const HOST_SUPPORTED_FILTER_VERSIONS: &[WireVersion] =
+    &[WireVersion::V3, WireVersion::V4, WireVersion::V5];
 pub const HOST_SUPPORTED_SHAPE_VERSIONS: &[WireVersion] = &[WireVersion::V2, WireVersion::V3];
 pub const HOST_SUPPORTED_TRANSFORM_RESPONSE_VERSIONS: &[WireVersion] = &[WireVersion::V2];
 pub const HOST_SUPPORTED_TRANSFORM_SSE_EVENT_VERSIONS: &[WireVersion] = &[WireVersion::V2];

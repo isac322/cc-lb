@@ -1,4 +1,5 @@
 import { formatCostMicros } from '../../lib/format';
+import { hasMediaUnits } from '../../lib/mediaUsage';
 import type { RequestEventWithPhase } from '../../lib/RequestEventTypes';
 import { BreakdownPopover } from './BreakdownPopover';
 import { CostFigure } from './CostFigure';
@@ -110,7 +111,9 @@ export function CostCell({
             ? 'No billable cost'
             : event.cost_source === 'provider_total'
               ? 'Provider-reported total'
-              : 'Per-category cost not recorded'
+              : hasMediaUnits(event.media_usage)
+                ? 'Billed by unit, not by token'
+                : 'Per-category cost not recorded'
           : undefined
       }
       footer={{ label: 'Total', value: c.total, fmt: formatCostMicros }}

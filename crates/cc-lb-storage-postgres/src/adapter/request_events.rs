@@ -11,8 +11,8 @@ use sqlx::{Postgres, QueryBuilder, Row};
 use std::time::Duration;
 
 use super::request_event_list_sql::{
-    self, parse_event_kind, parse_protocol, push_harness_filters, push_provider_event_filter,
-    status_class_range,
+    self, parse_event_kind, parse_ingress_provider, parse_protocol, push_harness_filters,
+    push_provider_event_filter, status_class_range,
 };
 use crate::{
     adapter::{
@@ -558,10 +558,11 @@ fn request_event_histogram_query(
     push_harness_filters(&mut builder, &query.filters, "r.");
     if let Some(status_class) = query.filters.status_class {
         let (status_min, status_max) = status_class_range(status_class);
-        builder.push(" AND r.list_status BETWEEN ");
-        builder.push_bind(status_min);
-        builder.push(" AND ");
-        builder.push_bind(status_max);
+        // Literals, not binds: a generic plan could not otherwise prove that the
+        // partial error index covers these statuses.
+        builder.push(format_args!(
+            " AND r.list_status BETWEEN {status_min} AND {status_max}"
+        ));
     }
     if query.filters.errors_only {
         builder.push(" AND (r.list_status >= 400 OR r.error_code IS NOT NULL)");
@@ -664,6 +665,14 @@ async fn insert_request_event_in_tx(
         .map_err(|error| StorageError::Corrupted {
             message: format!("failed to serialize request event server_side_tool_usage: {error}"),
         })?;
+    let media_usage_json = event
+        .media_usage
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|error| StorageError::Corrupted {
+            message: format!("failed to serialize request event media_usage: {error}"),
+        })?;
     let identity = event.harness_identity.as_ref();
     // Assign this transaction's xid BEFORE `INSERT`'s targetlist allocates `seq`
     // via `nextval()` in one round-trip. Evaluating `pg_current_xact_id()` in a
@@ -673,9 +682,10 @@ async fn insert_request_event_in_tx(
          INSERT INTO request_events_v1 (tx_id, ts, request_id, source_kind, source_ref_id, event_kind, list_ts_ms, principal_id, key_id, principal_kind, upstream_id, upstream_name, model, list_status, input_tokens, output_tokens, cache_creation_input_tokens, cache_creation_input_tokens_5m, cache_creation_input_tokens_1h, cache_read_input_tokens, thread_id, observed_session_id, request_kind, claude_agent_id, claude_parent_agent_id, parent_session_id, client_app, session_id_source, thinking_budget_tokens, reasoning_effort, token_estimate_source, list_cost_usd_micros, list_cost_input_micros, list_cost_output_micros, list_cost_cache_creation_5m_micros, list_cost_cache_creation_1h_micros, list_cost_cache_read_micros, auth_ms, route_ms, limit_reserve_ms, json_parse_ms, cache_structure_ms, cache_token_key_ms, cache_count_lookup_ms, cache_tokenizer_queue_ms, cache_serialize_ms, cache_tokenize_ms, prepare_signer_ms, bulkhead_wait_ms, dns_ms, connect_ms, connection_reused, request_body_read_ms, request_body_first_chunk_ms, request_body_receive_ms, request_body_wait_ms, request_body_process_ms, request_body_chunk_count, request_body_bytes, duration_ms, proxy_setup_ms, shape_ms, sign_ms, upstream_ttfb_ms, upstream_body_ms, response_body_wait_ms, response_body_process_ms, response_body_downstream_poll_gap_ms, retry_overhead_ms, finalize_ms, body_chunk_count, body_bytes, stream_message_start_ms, stream_content_block_start_ms, stream_first_content_delta_ms, stream_last_content_delta_ms, stream_message_stop_ms, stream_last_chunk_ms, stream_total_ms, sse_event_count, content_delta_count, ping_count, inter_token_avg_ms, error_code, event_id, thinking_tokens, service_tier, upstream_error_type, upstream_error_message, upstream_http_version, upstream_request_id, upstream_content_encoding, upstream_content_length, upstream_body_bytes, upstream_body_end, upstream_body_error_cause, upstream_body_error_io_kind, upstream_body_error_h2_reason, upstream_stream_warning_type, upstream_stream_warning_message, list_event_key, tool_use_prompt_tokens, stream_first_output_ms, stream_inter_output_avg_ms, provider_session_id, provider_connection_id, created_at, cache_write_input_tokens, cache_write_input_tokens_30m, cache_write_input_tokens_12h, list_cost_cache_write_micros, list_cost_cache_write_30m_micros, list_cost_cache_write_12h_micros, thinking_level, upstream_error_code, funding, protocol, cost_source, server_side_tool_usage_json, \
              harness_detection, harness, harness_version, harness_source, harness_session_id, \
              harness_thread_id, harness_parent_thread_id, harness_api_session_id, \
-             harness_session_role, harness_kind, harness_kind_source) \
+             harness_session_role, harness_kind, harness_kind_source, media_usage_json, \
+             ingress_provider) \
          SELECT _xid.tx_id, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51, $52, $53, $54, $55, $56, $57, $58, $59, $60, $61, $62, $63, $64, $65, $66, $67, $68, $69, $70, $71, $72, $73, $74, $75, $76, $77, $78, $79, $80, $81, $82, $83, $84, $85, $86, $87, $88, $89, $90, $91, $92, $93, $94, $95, $96, $97, $98, $99, $100, $101, $102, $103, $104, $105, NOW(), $106, $107, $108, $109, $110, $111, $112, $113, $114, $115, $116, $117, \
-             $118, $119, $120, $121, $122, $123, $124, $125, $126, $127, $128 \
+             $118, $119, $120, $121, $122, $123, $124, $125, $126, $127, $128, $129, $130 \
          FROM _xid \
          ON CONFLICT(event_id) WHERE event_id IS NOT NULL DO NOTHING RETURNING seq",
     )
@@ -807,6 +817,8 @@ async fn insert_request_event_in_tx(
     .bind(identity.and_then(|value| value.session_role.as_deref()))
     .bind(identity.and_then(|value| value.kind.as_deref()))
     .bind(identity.and_then(|value| value.kind_source.as_deref()))
+    .bind(media_usage_json)
+    .bind(event.ingress_provider.map(|provider| provider.as_str()))
     .fetch_optional(&mut **tx)
     .await
     .map_err(map_sqlx_error)

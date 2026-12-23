@@ -66,8 +66,9 @@ cc-lb-pdk-wasmtime = "0.3"
 > server built from `master` commit `708dfdf2` or later (or an upcoming server
 > release including it). Filter V4 (`wire = 4`) requires a server build with
 > the `now_unix_millis` layout. Rebuild any V4 plugin compiled before that field
-> was added; the host rejects its older fingerprint. If you target
-> `cc-lb-v2.2.1`, follow the
+> was added; the host rejects its older fingerprint. The `muse` provider and
+> Filter V5 (`wire = 5`) require upcoming releases of these crates and of the
+> server that include Muse support. If you target `cc-lb-v2.2.1`, follow the
 > [cc-lb-v2.2.1 plugin author guide](https://github.com/isac322/cc-lb/blob/cc-lb-v2.2.1/docs/plugin-author-guide.md)
 > (Filter/Shape Wire V1 and `cc_lb.plugin.v1`).
 
@@ -142,7 +143,7 @@ metadata section.
 ### Provider-qualified handlers
 
 Every handler requires `provider = "anthropic"`, `provider = "openai"`,
-`provider = "gemini"`, or `provider = "xai"`. The attribute selects the export;
+`provider = "gemini"`, `provider = "xai"`, or `provider = "muse"`. The attribute selects the export;
 Rust function names remain author-controlled.
 For example, this complete plugin exports request shaping for Anthropic and
 OpenAI without claiming any response-transform or Gemini capability:
@@ -208,11 +209,12 @@ mod provider_request_shaper {
 
 The generated exports are `cc_lb_shape_anthropic` and `cc_lb_shape_openai`;
 metadata keys use the matching hook/provider form, such as `shape_anthropic`
-and `shape_openai`. Filter handlers support both `wire = 3` (`v3::FilterRequest` with
-native cache pricing context and `v2::FilterResponse`, where xAI maps to
-`v3::NativeCachePricingProvider::Unknown`) and `wire = 4` (`v4::FilterRequest`,
-adding `v4::NativeCachePricingProvider::Xai` and `now_unix_millis`). Shape
-handlers support both `wire = 2` (`v2::ShapeRequest` → `v2::ShapeResponse`) and `wire = 3`
+and `shape_openai`. Filter handlers support `wire = 3` (`v3::FilterRequest` with
+native cache pricing context and `v2::FilterResponse`, where xAI and Muse map to
+`v3::NativeCachePricingProvider::Unknown`), `wire = 4` (`v4::FilterRequest`, adding
+`v4::NativeCachePricingProvider::Xai` and `now_unix_millis`; Muse still maps to `Unknown`), and `wire = 5`
+(`v5::FilterRequest`, adding `v5::NativeCachePricingProvider::Muse`). Shape handlers support
+both `wire = 2` (`v2::ShapeRequest` → `v2::ShapeResponse`) and `wire = 3`
 (`v3::ShapeRequest` → `v3::ShapeResponse::{Passthrough, Shaped { url, method, headers, body: Option<Box<[u8]>>, response_transform }}`
 with `v3::ResponseTransformDirective::{Default, Bypass}`, letting plugins avoid
 copying unchanged request bodies or bypass response/SSE hooks per request).
@@ -289,17 +291,20 @@ cc-lb supports two plugin slot kinds. A wasm artifact may implement one or more 
 |---|---|---|---|---|
 | `filter` | `cc_lb_filter_{anthropic,openai,gemini}` | `v3::FilterRequest` or `v4::FilterRequest` | `v2::FilterResponse` | Keep or reject upstream candidates. |
 | `filter` (xAI) | `cc_lb_filter_xai` | `v3::FilterRequest` or `v4::FilterRequest` | `v2::FilterResponse` | Keep or reject xAI upstream candidates (`wire = 4` distinguishes `NativeCachePricingProvider::Xai`). |
+| `filter` (Muse) | `cc_lb_filter_muse` | `v3::FilterRequest`, `v4::FilterRequest`, or `v5::FilterRequest` | `v2::FilterResponse` | Keep or reject Muse upstream candidates (`wire = 5` distinguishes `NativeCachePricingProvider::Muse`). |
 | `shape` | `cc_lb_{shape,transform_response,transform_sse_event,transform_realtime_frame}_{anthropic,openai,gemini}`<br>`cc_lb_shape_envelope_gemini` | `v2::ShapeRequest` or `v3::ShapeRequest`<br>`v2::TransformResponseRequest`<br>`v2::TransformSseEventRequest`<br>`v2::TransformRealtimeFrameRequest`<br>`v2::ShapeEnvelopeGeminiRequest` | `v2::ShapeResponse` or `v3::ShapeResponse`<br>`v2::TransformResponseResult`<br>`v2::TransformSseEventResult`<br>`v2::TransformRealtimeFrameResult`<br>`v2::ShapeEnvelopeGeminiResponse` | Provider-specific request, response, streaming, and frame processing (`wire = 3` adds `Passthrough` and `ResponseTransformDirective::Bypass`). |
 
 Use `provider = "xai"` (`ProviderFamily::Xai`) for xAI shape hooks: `cc_lb_shape_xai`, `cc_lb_transform_response_xai`, `cc_lb_transform_sse_event_xai`, and `cc_lb_transform_realtime_frame_xai`. The family uses the same per-hook wire versions (`wire = 2` or `wire = 3` for `shape`; `wire = 2` for response/SSE/frame hooks). xAI Responses WebSocket turns run `cc_lb_shape_xai` and `cc_lb_transform_sse_event_xai` using the same contract as OpenAI Responses WebSockets, while `cc_lb_transform_realtime_frame_xai` is reserved for future xAI Realtime support.
 
-V4 filters receive `now_unix_millis: u64`, the host's time in milliseconds
+Use `provider = "muse"` (`ProviderFamily::Muse`) for Muse shape hooks: `cc_lb_shape_muse`, `cc_lb_transform_response_muse`, `cc_lb_transform_sse_event_muse`, and `cc_lb_transform_realtime_frame_muse`, with the same per-hook wire versions as xAI. Requests carry `Upstream::OpenaiDirect` and `UpstreamIdentity::provider = "muse"`. Muse serves both Anthropic and OpenAI formats, so check the request path: `/v1/messages` bodies and events use the Anthropic format, and `/v1/responses` and `/v1/chat/completions` use the OpenAI format. Muse has no Responses WebSocket; the frame hook runs for its speech recognition and voice WebSockets, after the host removes the client's `authorization` object from the first frame. Do not add or change Muse Code client identity headers (`user-agent`, `x-client-id`, `x-tbh-*`): Meta uses them to restrict subscription credentials.
+
+V4 and V5 filters receive `now_unix_millis: u64`, the host's time in milliseconds
 since the Unix epoch. All filters in one routing decision use the same
 timestamp. The host takes a fresh timestamp for failover routing. Use this
 field for deadline and freshness checks; client headers, query parameters,
 and bodies do not set it. V3 does not carry a decision timestamp.
 
-Before encoding V3/V4 filter (`v3::FilterRequest` / `v4::FilterRequest`) and V2/V3 shape (`v2::ShapeRequest` / `v3::ShapeRequest`)
+Before encoding V3/V4/V5 filter (`v3::FilterRequest` / `v4::FilterRequest` / `v5::FilterRequest`) and V2/V3 shape (`v2::ShapeRequest` / `v3::ShapeRequest`)
 requests, the host removes:
 
 - Query segments whose parameter name is `key`, case-insensitively (other
@@ -534,14 +539,14 @@ The host exposes its supported versions through
 
 | Hook | Host-supported wire versions |
 | --- | --- |
-| `filter` | `v3`, `v4` |
+| `filter` | `v3`, `v4`, `v5` |
 | `shape` | `v2`, `v3` |
 | `transform_response` | `v2` |
 | `transform_sse_event` | `v2` |
 | `transform_realtime_frame` | `v2` |
 | `shape_envelope_gemini` | `v2` |
 
-All hooks require provider-qualified metadata in `cc_lb.plugin.v2` (`filter` uses `wire = 3` or `wire = 4`; `shape` uses `wire = 2` or `wire = 3`; buffered-response, SSE, Realtime/Live frame, and `shape_envelope_gemini` hooks use `wire = 2`). `shape_envelope_gemini` is Gemini-only and requires a declared Gemini `shape` hook.
+All hooks require provider-qualified metadata in `cc_lb.plugin.v2` (`filter` uses `wire = 3`, `wire = 4`, or `wire = 5`; `shape` uses `wire = 2` or `wire = 3`; buffered-response, SSE, Realtime/Live frame, and `shape_envelope_gemini` hooks use `wire = 2`). `shape_envelope_gemini` is Gemini-only and requires a declared Gemini `shape` hook.
 
 Admission rejects a plugin when the declared hook version is not in the host's
 supported list. This rejection happens before the plugin is persisted into a

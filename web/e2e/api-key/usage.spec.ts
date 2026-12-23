@@ -495,6 +495,14 @@ test.describe('API usage card', () => {
       null,
       null,
     ],
+    [
+      'muse_billing_error',
+      'Billing issue',
+      'Fix billing in the Meta Model API dashboard to resume requests.',
+      'muse',
+      'https://dev.meta.ai/billing',
+      /Meta billing/i,
+    ],
   ] as const) {
     test(`billing stop ${kind}`, async ({
       page,
@@ -510,7 +518,9 @@ test.describe('API usage card', () => {
             ? { ...upstream, kind: 'gemini_api_key' as const }
             : provider === 'xai'
               ? { ...upstream, kind: 'xai_api_key' as const }
-              : upstream;
+              : provider === 'muse'
+                ? { ...upstream, kind: 'muse_api_key' as const }
+                : upstream;
       await serve(
         routeEnvelope,
         providerUpstream,

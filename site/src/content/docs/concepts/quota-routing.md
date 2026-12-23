@@ -38,6 +38,12 @@ When a Grok CLI subscription reaches 100%, stateless HTTP Responses requests wit
 
 xAI subscription accounts expose either a `7d` (`xai_weekly`, `604,800s`) or `1mo` (`xai_monthly`, approximated with a `30d` nominal window and `time_ratio` clamped to `[0, 1]`) billing window, with the inactive window marked `Absent`. Because the auxiliary billing meter does not prove whether inference is blocked or extra usage is available, a fresh `100%` meter soft-demotes `xai_oauth` below `UnknownProbe` (keeping `xai_oauth` ahead of `xai_api_key` fallback and reporting `unknown_probe` in the trace) rather than hard-blocking or claiming `Overage`. A stale 100% reading keeps its lower priority until the reported reset or a newer reading shows capacity. An explicit `disabled_reason` or `rejected` status remains a hard negative.
 
+## Muse Code (`muse_oauth`) five-hour and weekly pacing
+
+Muse subscriptions report `muse_5h` and `muse_7d`. They are candidates only for requests from Muse Code, and an inactive subscription gets no preference. `muse_api_key` upstreams remain the fallback and serve all other clients.
+
+At 100% of either window, new generation skips the subscription until that window resets. This applies even when it is the only subscription. A request that references a response, file, container, video, or 3D job still goes to the account that owns it.
+
 ## Inspecting a decision
 
 Use request-event and routing metrics to inspect the selected tier, formula version, warning multiplier, and bounded reason fields. Do not treat a routing choice as a promise of a specific provider response or quota outcome.

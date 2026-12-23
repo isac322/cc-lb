@@ -203,7 +203,7 @@ async fn usage_principal_filter_precedes_every_grouping_and_intersects_provider_
         2,
     );
     let batch_uri = format!(
-        "/admin/v1/dashboard/usage?range=6h&step=hour&group_by=principal&projection=totals&by_provider=true&providers=anthropic,openai,gemini,xai&principal_id={principal_a}"
+        "/admin/v1/dashboard/usage?range=6h&step=hour&group_by=principal&projection=totals&by_provider=true&providers=anthropic,openai,gemini,xai,muse&principal_id={principal_a}"
     );
     let (status, headers, batch, _) = authed_json(admin_app.clone(), "GET", &batch_uri, None).await;
     assert_eq!(status, StatusCode::OK);
@@ -221,6 +221,7 @@ async fn usage_principal_filter_precedes_every_grouping_and_intersects_provider_
     );
     assert_eq!(batch["providers"]["gemini"]["data"]["observed"], false);
     assert_eq!(batch["providers"]["xai"]["data"]["observed"], false);
+    assert_eq!(batch["providers"]["muse"]["data"]["observed"], false);
 
     // The summary must fail on a rollup error, not emit an empty success.
     let summary_uri = "/admin/v1/dashboard/summary?range=6h&providers=anthropic";

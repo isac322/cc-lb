@@ -411,6 +411,9 @@ pub(crate) fn expected_fingerprint(hook: HookKind, version: WireVersion) -> Opti
         (HookKind::Filter, WireVersion::V4) => {
             Some(<cc_lb_plugin_wire::v4::FilterRequest as WireSchema>::FINGERPRINT)
         }
+        (HookKind::Filter, WireVersion::V5) => {
+            Some(<cc_lb_plugin_wire::v5::FilterRequest as WireSchema>::FINGERPRINT)
+        }
         (HookKind::Shape, WireVersion::V2) => {
             Some(<cc_lb_plugin_wire::v2::ShapeRequest as WireSchema>::FINGERPRINT)
         }
@@ -584,7 +587,7 @@ mod tests {
 
     #[test]
     fn accepts_provider_qualified_filter_v3_plugin() {
-        for provider in ["anthropic", "openai", "gemini", "xai"] {
+        for provider in ["anthropic", "openai", "gemini", "xai", "muse"] {
             let wat = qualified_filter_v3_plugin_wat(provider);
             let hook_name = format!("filter_{provider}");
             let bytes = wat_with_custom_sections(
@@ -1023,7 +1026,7 @@ mod tests {
 
     #[test]
     fn accepts_provider_qualified_filter_v4_plugin() {
-        for provider in ["anthropic", "openai", "gemini", "xai"] {
+        for provider in ["anthropic", "openai", "gemini", "xai", "muse"] {
             let wat = qualified_filter_v3_plugin_wat(provider);
             let hook_name = format!("filter_{provider}");
             let bytes = wat_with_custom_sections(
@@ -1040,6 +1043,75 @@ mod tests {
             assert_eq!(inspection.metadata.name, "x");
             assert_eq!(inspection.hook_fingerprints.len(), 1);
             assert_eq!(inspection.hook_versions[&HookKind::Filter], WireVersion::V4);
+        }
+    }
+
+    fn filter_metadata_section(hook: &str, wire_version: u8) -> Vec<u8> {
+        format!(
+            r#"{{"name":"x","version":"0.0.1","description":"test plugin","usage":"test usage","hooks":{{"{hook}":{{"wire_version":{wire_version},"description":"{hook} hook","usage":"call {hook}","mode":"active"}}}}}}"#
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn accepts_provider_qualified_filter_v5_plugin() {
+        let fingerprint =
+            expected_fingerprint(HookKind::Filter, WireVersion::V5).expect("filter V5 schema");
+        for provider in ["anthropic", "openai", "gemini", "xai", "muse"] {
+            let wat = qualified_filter_v3_plugin_wat(provider);
+            let bytes = wat_with_custom_sections(
+                &wat,
+                &[
+                    (
+                        &schema_section_name(HookKind::Filter, WireVersion::V5),
+                        &fingerprint,
+                    ),
+                    (
+                        "cc_lb.plugin.v2",
+                        &filter_metadata_section(&format!("filter_{provider}"), 5),
+                    ),
+                ],
+            );
+            let inspection = inspect_wasm(HookKind::Filter, &bytes).expect("filter V5 plugin OK");
+            assert_eq!(inspection.hook_versions[&HookKind::Filter], WireVersion::V5);
+        }
+    }
+
+    #[test]
+    fn rejects_muse_filter_with_v4_schema_hash_in_v5_slot() {
+        let wat = qualified_filter_v3_plugin_wat("muse");
+        let bytes = wat_with_custom_sections(
+            &wat,
+            &[
+                (
+                    &schema_section_name(HookKind::Filter, WireVersion::V5),
+                    &filter_v4_section_bytes(),
+                ),
+                (
+                    "cc_lb.plugin.v2",
+                    &filter_metadata_section("filter_muse", 5),
+                ),
+            ],
+        );
+        let err = inspect_wasm(HookKind::Filter, &bytes).expect_err("V4 hash in V5 slot");
+        assert!(format!("{err}").contains("hash mismatch"), "got: {err}");
+    }
+
+    #[test]
+    fn rejects_muse_filter_with_unsupported_wire_versions() {
+        let wat = qualified_filter_v3_plugin_wat("muse");
+        for wire_version in [2, 6] {
+            let bytes = wat_with_custom_sections(
+                &wat,
+                &[(
+                    "cc_lb.plugin.v2",
+                    &filter_metadata_section("filter_muse", wire_version),
+                )],
+            );
+            assert!(
+                inspect_wasm(HookKind::Filter, &bytes).is_err(),
+                "filter wire {wire_version} must be rejected"
+            );
         }
     }
 

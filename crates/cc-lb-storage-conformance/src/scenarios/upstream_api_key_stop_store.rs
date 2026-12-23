@@ -979,6 +979,13 @@ scenario!(
         let upstream = create_api_key_upstream(store, "stop-outcomes").await?;
         let billing = stop(&upstream, ApiKeyStopReason::Billing);
         ensure!(store.record_api_key_stop(&billing).await?);
+        let recorded = store.api_key_stop_recorded_at(&billing).await?;
+        ensure!(recorded.is_some_and(|at| at > 0));
+        let other = ApiKeyStop {
+            generation: Uuid::new_v4(),
+            ..billing.clone()
+        };
+        ensure!(store.api_key_stop_recorded_at(&other).await?.is_none());
         ensure!(
             store
                 .expedite_api_key_probe(upstream.id, upstream.revision)
@@ -1024,6 +1031,10 @@ scenario!(
         ensure!(
             store.list_api_key_stops().await?[0].failures == 3,
             "failures are visible in the listed stop"
+        );
+        ensure!(
+            store.api_key_stop_recorded_at(&billing).await? == recorded,
+            "rescheduling a probe must not change when the stop was recorded"
         );
 
         ensure!(

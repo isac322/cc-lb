@@ -1295,6 +1295,7 @@ async fn create_kind_oauth_upstream(
         "openai_oauth" => UpstreamKind::OpenaiOauth,
         "gemini_oauth" => UpstreamKind::GeminiOauth,
         "xai_oauth" => UpstreamKind::XaiOauth,
+        "muse_oauth" => UpstreamKind::MuseOauth,
         other => panic!("unexpected provider fixture kind: {other}"),
     };
     UpstreamStore::create(
@@ -2268,7 +2269,7 @@ async fn pool_history_overview_separates_anthropic_live_and_recorded() {
 }
 
 #[tokio::test]
-async fn pool_history_overview_preserves_gemini_and_xai_live_shape() {
+async fn pool_history_overview_preserves_gemini_xai_and_muse_live_shape() {
     let server = admin_test_common::spawn_admin_server_with_clock(test_clock()).await;
     let now = CHECKPOINT_TEST_NOW_UNIX_SECS;
     for (seed, provider, name, kind, window, period_secs) in [
@@ -2287,6 +2288,14 @@ async fn pool_history_overview_preserves_gemini_and_xai_live_shape() {
             "xai_oauth",
             SubscriptionQuotaWindow::XaiWeekly,
             7 * 24 * 60 * 60,
+        ),
+        (
+            105_002,
+            Provider::Muse,
+            "muse",
+            "muse_oauth",
+            SubscriptionQuotaWindow::MuseFiveHour,
+            5 * 60 * 60,
         ),
     ] {
         let upstream = create_kind_oauth_upstream(&server, name, kind).await;
@@ -3578,6 +3587,7 @@ async fn replace_gemini_credential_with_profile(
         oauth_profile: profile,
         scopes: Vec::new(),
         never_refresh: false,
+        muse: None,
     };
     let tokens = EncryptedOAuthTokens::encrypt(
         &AeadService::from_master_key([0; 32]),
@@ -4013,6 +4023,78 @@ async fn latest_same_poll_canonical_and_unlabeled_meters_remain_visible() {
     let (status, _, series_after) = server.client.get(&series_url).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(series_after, series_before);
+}
+
+#[tokio::test]
+async fn muse_quota_reaches_latest_series_and_aggregate_by_provider() {
+    let clock = Arc::new(TestClock::new_at_secs(CHECKPOINT_TEST_NOW_UNIX_SECS));
+    let server = admin_test_common::spawn_admin_server_with_clock(clock).await;
+    let muse = create_kind_oauth_upstream(&server, "muse-quota", "muse_oauth").await;
+    let samples = [
+        (SubscriptionQuotaWindow::MuseFiveHour, 0.24, 3_600, 0x7781),
+        (SubscriptionQuotaWindow::MuseWeekly, 0.5, 86_400, 0x7782),
+    ]
+    .map(|(window, utilization, reset_in, seed)| {
+        let mut sample = quota_observation_with_reset(
+            muse,
+            CHECKPOINT_TEST_NOW_UNIX_SECS - 20,
+            seed,
+            SubscriptionQuotaSource::Api,
+            utilization,
+            CHECKPOINT_TEST_NOW_UNIX_SECS + reset_in,
+        );
+        sample.window = window;
+        sample
+    });
+    server
+        .storage
+        .record_subscription_quota_samples(&samples)
+        .await
+        .unwrap();
+
+    let (status, _, latest) = server
+        .client
+        .get("/admin/v1/subscription-quotas/latest")
+        .await;
+    assert_eq!(status, StatusCode::OK, "{latest}");
+    for window in ["muse_5h", "muse_7d"] {
+        assert!(latest.to_string().contains(window), "{latest}");
+    }
+
+    let (status, _, series) = server
+        .client
+        .get(&format!(
+            "/admin/v1/subscription-quotas/series?since_unix_secs={}&until_unix_secs={}",
+            CHECKPOINT_TEST_NOW_UNIX_SECS - 3_600,
+            CHECKPOINT_TEST_NOW_UNIX_SECS,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{series}");
+    let mut windows = series["series"]
+        .as_array()
+        .expect("series array")
+        .iter()
+        .filter(|entry| entry["upstream_id"] == muse.to_string())
+        .map(|entry| entry["window"].as_str().expect("window").to_owned())
+        .collect::<Vec<_>>();
+    windows.sort_unstable();
+    assert_eq!(windows, ["muse_5h", "muse_7d"]);
+
+    let (status, _, aggregate) = server
+        .client
+        .get("/admin/v1/subscription-quotas/aggregate?provider=muse")
+        .await;
+    assert_eq!(status, StatusCode::OK, "{aggregate}");
+    assert_eq!(aggregate["weighting"], "equal");
+    for (window, utilization) in [("muse_5h", 0.24), ("muse_7d", 0.5)] {
+        let entry = aggregate["windows"]
+            .as_array()
+            .expect("aggregate windows")
+            .iter()
+            .find(|entry| entry["window"] == window)
+            .unwrap_or_else(|| panic!("missing {window}: {aggregate}"));
+        assert_close(entry["utilization"].as_f64(), utilization);
+    }
 }
 
 #[tokio::test]

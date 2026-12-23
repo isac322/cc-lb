@@ -43,6 +43,7 @@ const providers = [
   ['openai', 'OpenAI'],
   ['gemini', 'Gemini'],
   ['xai', 'xAI (Grok)'],
+  ['muse', 'Muse (Meta)'],
 ] as const;
 
 const routes: RouteCase[] = [

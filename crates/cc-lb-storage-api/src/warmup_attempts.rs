@@ -60,7 +60,9 @@ impl WarmupLane {
             | UpstreamKind::VertexApiKey
             | UpstreamKind::VertexCredential
             | UpstreamKind::XaiApiKey
-            | UpstreamKind::XaiOauth => &[],
+            | UpstreamKind::XaiOauth
+            | UpstreamKind::MuseApiKey
+            | UpstreamKind::MuseOauth => &[],
         }
     }
 

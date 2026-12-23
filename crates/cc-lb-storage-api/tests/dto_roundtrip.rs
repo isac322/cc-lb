@@ -353,6 +353,7 @@ fn batch_b_wire_snapshots_are_stable() {
         source_kind: Some("renewal".to_owned()),
         source_ref_id: Some("session-hash:4".to_owned()),
         event_kind: Some(RequestEventKind::Renewal),
+        ingress_provider: Some(cc_lb_storage_api::Provider::Muse),
         ts_ms: Some(1_700_000_000_123),
         protocol: Some(RequestProtocol::HttpSse),
         principal_id: Some("principal_batch_b".to_owned()),
@@ -413,6 +414,11 @@ fn batch_b_wire_snapshots_are_stable() {
             "web_search".to_owned(),
             2,
         )])),
+        media_usage: Some(cc_lb_storage_api::MediaUsage {
+            images: Some(0),
+            output_video_seconds: Some(5.5),
+            ..Default::default()
+        }),
         auth_ms: Some(5),
         route_ms: Some(6),
         limit_reserve_ms: Some(7),
@@ -512,6 +518,7 @@ fn batch_b_wire_snapshots_are_stable() {
         "source_kind": "renewal",
         "source_ref_id": "session-hash:4",
         "event_kind": "renewal",
+        "ingress_provider": "muse",
         "ts_ms": 1_700_000_000_123u64,
         "protocol": "http_sse",
         "principal_id": "principal_batch_b",
@@ -562,6 +569,10 @@ fn batch_b_wire_snapshots_are_stable() {
         "cost_source": "provider_total",
         "server_side_tool_usage": {
             "web_search": 2
+        },
+        "media_usage": {
+            "images": 0,
+            "output_video_seconds": 5.5
         },
         "auth_ms": 5,
         "route_ms": 6,

@@ -10,11 +10,13 @@ use sqlx::PgPool;
 
 pub mod anthropic_compatibility_kv;
 pub mod api_key_usage;
+pub mod async_job_settlement;
 pub mod audit;
 mod cache_keepalive_session_read_row;
 pub mod cache_keepalive_session_reads;
 pub mod cache_keepalive_sessions;
 pub mod config_store;
+pub mod error_index;
 pub mod federation;
 pub mod managed_keys;
 pub mod meta;

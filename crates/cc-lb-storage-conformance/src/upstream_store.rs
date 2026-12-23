@@ -557,6 +557,7 @@ fn tokens(label: &str) -> EncryptedOAuthTokens {
             refresh_token_expires_at_unix_secs: None,
             scopes: vec!["org:profile".to_owned()],
             never_refresh: false,
+            muse: None,
         },
         b"upstream-id",
     )

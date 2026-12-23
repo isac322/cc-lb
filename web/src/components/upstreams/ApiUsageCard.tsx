@@ -1010,10 +1010,12 @@ export function ApiUsageCard({
         ? 'Gemini'
         : effectiveProvider === 'xai'
           ? 'xAI (Grok)'
-          : effectiveProvider === 'anthropic' ||
-              provenance?.provider_report_state === undefined
-            ? 'Anthropic'
-            : 'the provider';
+          : effectiveProvider === 'muse'
+            ? 'Muse (Meta)'
+            : effectiveProvider === 'anthropic' ||
+                provenance?.provider_report_state === undefined
+              ? 'Anthropic'
+              : 'the provider';
   const reportState =
     provenance?.provider_report_state ??
     (provenance?.source !== 'reported' && provenance?.source !== 'estimated'
@@ -1114,6 +1116,7 @@ export function ApiUsageCard({
     usageModeShown &&
     reportState !== 'not_applicable' &&
     effectiveProvider !== 'xai' &&
+    effectiveProvider !== 'muse' &&
     effectiveProvider !== 'gemini' ? (
     <SdkButton
       type="button"

@@ -6,7 +6,11 @@ import { type ApiKeyProvider, isPermissionDenied } from '../../lib/api';
 import { useOrdinaryPermission } from '../../lib/authSession';
 import { fmtBytes, fmtMs, fmtN } from '../../lib/format';
 import { effectiveRequestEventKind } from '../../lib/logRows';
-import type { ProviderFamily } from '../../lib/providers';
+import { mediaUnitRows } from '../../lib/mediaUsage';
+import {
+  inferProviderFromModel,
+  type ProviderFamily,
+} from '../../lib/providers';
 import { useRequestEventDetail } from '../../lib/queries';
 import type { RequestEventWithPhase } from '../../lib/RequestEventTypes';
 import { useCopyButton } from '../../lib/useCopyButton';
@@ -150,8 +154,14 @@ function RequestDetail({
   const serverSideTools = Object.entries(
     merged.server_side_tool_usage ?? {},
   ).filter(([, count]) => Number.isFinite(count) && count > 0);
+  const mediaUnits = mediaUnitRows(merged.media_usage);
+  const delegated = merged.media_usage?.delegated === true;
+  const hasMediaUsage = mediaUnits.length > 0 || delegated;
   const hasCostSection =
-    hasAnyToken || merged.cost_usd_micros != null || serverSideTools.length > 0;
+    hasAnyToken ||
+    merged.cost_usd_micros != null ||
+    serverSideTools.length > 0 ||
+    hasMediaUsage;
 
   const principalLabel = principalName ?? merged.principal_id ?? DASH;
   const upstreamProvider =
@@ -167,19 +177,19 @@ function RequestDetail({
   // Legacy rows without provider metadata still get endpoint-specific timing hints.
   let latencyProvider: ApiKeyProvider | undefined = upstreamProvider;
   if (latencyProvider === undefined) {
-    const normalizedModel = (merged.model ?? '')
-      .trim()
-      .toLowerCase()
-      .replace(/^.*\//, '');
+    const modelProvider = inferProviderFromModel(merged.model);
     switch (effectiveRequestEventKind(merged)) {
       case 'messages':
-        latencyProvider = 'anthropic';
+        latencyProvider = modelProvider === 'muse' ? 'muse' : 'anthropic';
         break;
       case 'openai_responses':
       case 'chat_completions':
       case 'images':
       case 'audio':
-        latencyProvider = normalizedModel.startsWith('grok') ? 'xai' : 'openai';
+        latencyProvider =
+          modelProvider === 'xai' || modelProvider === 'muse'
+            ? modelProvider
+            : 'openai';
         break;
     }
   }
@@ -187,6 +197,24 @@ function RequestDetail({
   const costSection = (
     <DetailSection title={isPartial ? 'Estimated cost' : 'Cost'}>
       <CostBreakdown event={merged} />
+      {hasMediaUsage ? (
+        <div
+          className="mt-3 pt-3 border-t border-row space-y-1.5"
+          data-testid="media-usage"
+        >
+          <div className="text-caption text-text-faint">Billed units</div>
+          {mediaUnits.map((row) => (
+            <KvRow
+              key={row.key}
+              label={row.label}
+              value={<span className="tabular-nums">{row.formatted}</span>}
+            />
+          ))}
+          {delegated ? (
+            <KvRow label="Delegated model usage" value="Not reported" />
+          ) : null}
+        </div>
+      ) : null}
       {serverSideTools.length > 0 ? (
         <div
           className="mt-3 pt-3 border-t border-row space-y-1.5"

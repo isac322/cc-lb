@@ -35,6 +35,10 @@ enum Descriptor {
         output: Names,
         effort: Names,
     },
+    Muse {
+        input: Names,
+        output: Names,
+    },
 }
 
 type Names = Option<Box<[String]>>;
@@ -72,7 +76,7 @@ impl Catalog {
         let rows = match kind {
             OpenaiOauth | XaiApiKey | XaiOauth => native.or(data)?,
             GeminiApiKey | GeminiOauth | VertexApiKey | VertexCredential => native?,
-            OpenaiApiKey | AnthropicApiKey | AnthropicOauth => data?,
+            OpenaiApiKey | AnthropicApiKey | AnthropicOauth | MuseApiKey | MuseOauth => data?,
         };
         for row in rows {
             match kind {
@@ -134,6 +138,28 @@ impl Catalog {
                         },
                     );
                 }
+                MuseApiKey | MuseOauth => {
+                    let Some(id) = text(row.get("id")) else {
+                        continue;
+                    };
+                    // `/v1/models` lists ids only. The Muse Code listing adds
+                    // the modalities under its client key.
+                    let modalities = row.pointer("/metadata/muse-code/modalities");
+                    let names_of = |key: &str| {
+                        names(
+                            modalities.and_then(|modalities| modalities.get(key)),
+                            Value::as_str,
+                        )
+                    };
+                    catalog.insert(
+                        id,
+                        std::iter::empty(),
+                        Descriptor::Muse {
+                            input: names_of("input"),
+                            output: names_of("output"),
+                        },
+                    );
+                }
                 OpenaiApiKey | OpenaiOauth => {
                     if let Some(id) = text(row.get("id")) {
                         catalog.insert(id, std::iter::empty(), Descriptor::Listed);
@@ -184,6 +210,7 @@ impl Catalog {
                 ("/gemini", gemini_id(model))
             }
             XaiApiKey | XaiOauth => ("/xai", model),
+            MuseApiKey | MuseOauth => ("/muse", model),
         };
         let operation = operation
             .strip_prefix(scope)
@@ -322,6 +349,31 @@ impl Descriptor {
                     evidence.requested_name(input, Some("image"));
                     evidence.requested_name(output, Some("image"));
                 }
+                _ => {}
+            },
+            Self::Muse { input, output } => match operation {
+                "/v1/responses" => evidence.input_modalities(
+                    |name| contains_name(input, name),
+                    responses_content(body),
+                    "input_image",
+                    "input_audio",
+                ),
+                "/v1/chat/completions" => evidence.input_modalities(
+                    |name| contains_name(input, name),
+                    message_content(body),
+                    "image_url",
+                    "input_audio",
+                ),
+                "/v1/messages" => evidence.input_modalities(
+                    |name| contains_name(input, name),
+                    message_content(body),
+                    "image",
+                    "input_audio",
+                ),
+                "/v1/images/generations" | "/v1/images/edits" => {
+                    evidence.requested_name(output, Some("image"));
+                }
+                "/v1/3d/generation" => evidence.requested_name(output, Some("3d")),
                 _ => {}
             },
         }

@@ -13,7 +13,11 @@ CREATE TABLE upstream_affinity_v1_new (
         'openai_realtime_call',
         'gemini_cached_content',
         'gemini_live_handle',
-        'xai_video_request'
+        'xai_video_request',
+        'muse_file_id',
+        'muse_container_id',
+        'muse_video_id',
+        'muse_3d_job_id'
     )),
     value_sha256 BLOB NOT NULL CHECK (length(value_sha256) = 32),
     upstream_id TEXT NOT NULL REFERENCES upstream_spec_v1(id) ON DELETE CASCADE,

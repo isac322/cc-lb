@@ -393,12 +393,16 @@ async fn open_postgres(
     let storage = Arc::new(
         cc_lb_storage_postgres::PostgresStorage::new_with_listener_pool(
             pool.clone(),
-            listener_pool,
+            listener_pool.clone(),
             clock.clone(),
         ),
     );
     storage.initialize().await.map_err(init_error)?;
     record_postgres_pool_metrics(storage.pool());
+    tokio::spawn(build_error_index(
+        listener_pool.connect_options(),
+        Arc::downgrade(&storage),
+    ));
     let weak_storage = Arc::downgrade(&storage);
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
@@ -419,6 +423,34 @@ async fn open_postgres(
         storage: storage as Arc<dyn Storage>,
         managed_key_store,
     })
+}
+
+/// Retries until the index is ready, or until this storage is closed. The first
+/// attempt waits too: on a small database the build can take the capacity that
+/// startup queries need.
+#[cfg(feature = "postgres")]
+async fn build_error_index(
+    options: Arc<sqlx::postgres::PgConnectOptions>,
+    storage: std::sync::Weak<cc_lb_storage_postgres::PostgresStorage>,
+) {
+    use std::time::Duration;
+
+    let mut delay = Duration::from_secs(60);
+    loop {
+        tokio::time::sleep(delay).await;
+        if storage.strong_count() == 0 {
+            return;
+        }
+        match cc_lb_storage_postgres::adapter::error_index::build(&options).await {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(error) => tracing::warn!(
+                %error,
+                "request-log error index is not ready; error filters stay slower",
+            ),
+        }
+        delay = (delay * 2).min(Duration::from_secs(3_600));
+    }
 }
 
 #[cfg(feature = "postgres")]

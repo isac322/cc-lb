@@ -285,6 +285,8 @@ struct ReservationRecord {
     /// Held until refund/reconcile removes the record, or an explicit response
     /// handoff releases concurrency while retaining token/cost liability.
     concurrent_guards: Vec<ConcurrentSlot>,
+    /// See [`LimitEngine::keep_estimate_by_id`].
+    keep_estimate: bool,
     created_at: Instant,
     last_activity_at: Instant,
 }
@@ -309,6 +311,14 @@ impl ReservedAmount {
     fn is_live_at(&self, now_sec: u64) -> bool {
         self.bucket_start.saturating_add(self.window_sec) > now_sec
     }
+}
+
+/// Whether admitting `amount` passes the cap. A total too large to represent does.
+fn exceeds_cap(local: i64, remote: i64, amount: i64, cap: i64) -> bool {
+    local
+        .checked_add(remote)
+        .and_then(|total| total.checked_add(amount))
+        .is_none_or(|total| total > cap)
 }
 
 fn rolling_bucket_start(now_sec: u64, window_sec: u64) -> u64 {
@@ -344,11 +354,32 @@ pub enum RejectReason {
     OutputCapRequired {
         cap: i64,
     },
+    /// Provider-run tools can add input without bound; see [`JobInput`].
+    ToolCallCapRequired,
     Unsatisfiable {
         kind: LimitKind,
         cap: i64,
         requested: i64,
     },
+}
+
+/// Input of work that is charged by its admission estimate, because it is
+/// billed after its request ends.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum JobInput {
+    /// It cannot exceed this many tokens.
+    AtMost(i64),
+    /// Nothing limits how often the provider's own tools add to it.
+    Unbounded,
+}
+
+/// Whether a key has a limit of `kind`, its own or from its principal.
+pub fn has_limit_kind(record: &StoredApiKeyRecord, defaults: &[Limit], kind: LimitKind) -> bool {
+    defaults.iter().any(|limit| limit.kind == kind)
+        || record
+            .limit_overrides
+            .iter()
+            .any(|limit| limit.kind == kind)
 }
 
 pub struct RingCounter {
@@ -366,15 +397,16 @@ impl RingCounter {
 
     pub fn current_total(&mut self, now_sec: u64) -> i64 {
         self.evict_old(now_sec);
-        self.buckets.iter().map(|(_, delta)| *delta).sum()
+        self.buckets
+            .iter()
+            .fold(0, |total: i64, (_, delta)| total.saturating_add(*delta))
     }
 
     fn total_at(&self, now_sec: u64) -> i64 {
         self.buckets
             .iter()
             .filter(|(bucket_sec, _)| bucket_sec.saturating_add(self.window_sec) > now_sec)
-            .map(|(_, delta)| *delta)
-            .sum()
+            .fold(0, |total: i64, (_, delta)| total.saturating_add(*delta))
     }
 
     pub fn record(&mut self, now_sec: u64, delta: i64) {
@@ -570,6 +602,7 @@ impl LimitEngine {
             max_tokens,
             max_input_estimate,
             cost_estimate_micros,
+            None,
         )?;
         let caps = self.compute_admission_caps(
             plan.durable_usage.as_ref(),
@@ -656,6 +689,7 @@ impl LimitEngine {
             max_tokens,
             max_input_estimate,
             cost_estimate_micros,
+            None,
         )
         .await
     }
@@ -682,6 +716,38 @@ impl LimitEngine {
             max_tokens,
             max_input_estimate,
             cost_estimate_micros,
+            None,
+        )
+        .await
+    }
+
+    /// Reserve for work whose estimate is its final charge.
+    ///
+    /// A token limit that the request leaves open rejects it instead of
+    /// charging too little. Keys without token limits are admitted as usual.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn reserve_async_for_job(
+        self: &Arc<Self>,
+        view: &PrincipalView,
+        record: &StoredApiKeyRecord,
+        principal_id: &str,
+        model: &str,
+        model_already_allowed: bool,
+        max_tokens: Option<i64>,
+        max_input_estimate: i64,
+        cost_estimate_micros: Option<i64>,
+        job: JobInput,
+    ) -> Result<Reservation, RejectReason> {
+        self.reserve_async_inner(
+            view,
+            record,
+            principal_id,
+            model,
+            model_already_allowed,
+            max_tokens,
+            max_input_estimate,
+            cost_estimate_micros,
+            Some(job),
         )
         .await
     }
@@ -697,6 +763,7 @@ impl LimitEngine {
         max_tokens: Option<i64>,
         max_input_estimate: i64,
         cost_estimate_micros: Option<i64>,
+        job: Option<JobInput>,
     ) -> Result<Reservation, RejectReason> {
         let plan = self.prepare_reservation_plan(
             view,
@@ -707,6 +774,7 @@ impl LimitEngine {
             max_tokens,
             max_input_estimate,
             cost_estimate_micros,
+            job,
         )?;
         if let Some(state) = plan.durable_usage.as_ref()
             && !plan.planned_rolling.is_empty()
@@ -793,6 +861,7 @@ impl LimitEngine {
         max_tokens: Option<i64>,
         max_input_estimate: i64,
         cost_estimate_micros: Option<i64>,
+        job: Option<JobInput>,
     ) -> Result<ReservationPlan, RejectReason> {
         let now_sec = unix_secs(self.inner.clock.now());
         let key_id = key_id_for(record);
@@ -827,6 +896,17 @@ impl LimitEngine {
         }
 
         let effective_limits = effective_limits(record, view.default_limits(principal_id));
+        // Only a key that limits input is charged the upper bound.
+        let max_input_estimate = match job {
+            Some(JobInput::AtMost(max_input))
+                if effective_limits.iter().any(|limit| {
+                    matches!(limit.kind, LimitKind::InputTokens | LimitKind::TotalTokens)
+                }) =>
+            {
+                max_input
+            }
+            _ => max_input_estimate,
+        };
         let durable_usage = self.inner.durable_usage.read().clone();
         let mut durable_bucket_widths = Vec::new();
         if let Some(state) = durable_usage.as_ref() {
@@ -859,7 +939,18 @@ impl LimitEngine {
                         });
                     }
                 },
+                LimitKind::InputTokens if job == Some(JobInput::Unbounded) => {
+                    return Err(RejectReason::ToolCallCapRequired);
+                }
                 LimitKind::InputTokens => max_input_estimate,
+                LimitKind::TotalTokens if job.is_some() && max_tokens.is_none() => {
+                    return Err(RejectReason::OutputCapRequired {
+                        cap: limit.cap_micros,
+                    });
+                }
+                LimitKind::TotalTokens if job == Some(JobInput::Unbounded) => {
+                    return Err(RejectReason::ToolCallCapRequired);
+                }
                 LimitKind::TotalTokens => {
                     max_input_estimate.saturating_add(max_tokens.unwrap_or(0))
                 }
@@ -954,7 +1045,7 @@ impl LimitEngine {
             let key = (key_id.to_owned(), limit.kind, limit.window_secs);
             let local = rolling.get(&key).map_or(0, |c| c.total_at(now_sec));
             let remote_total = remote.get(&key).map_or(0, |c| c.total_at(now_sec));
-            if local.saturating_add(remote_total).saturating_add(*amount) > *cap {
+            if exceeds_cap(local, remote_total, *amount, *cap) {
                 return Err(reject_reason_for_limit_kind(limit.kind));
             }
         }
@@ -987,7 +1078,7 @@ impl LimitEngine {
                         let key = (key_id.to_owned(), limit.kind, limit.window_secs);
                         let local = rolling.get(&key).map_or(0, |c| c.total_at(now_sec));
                         let remote_total = remote.get(&key).map_or(0, |c| c.total_at(now_sec));
-                        if local.saturating_add(remote_total).saturating_add(*amount) > *cap {
+                        if exceeds_cap(local, remote_total, *amount, *cap) {
                             drop(remote);
                             drop(rolling);
                             drop(reservations);
@@ -1025,6 +1116,7 @@ impl LimitEngine {
                     admitted_cost_estimate_micros: cost_estimate_micros,
                     durable_bucket_widths,
                     concurrent_guards,
+                    keep_estimate: false,
                     created_at: now,
                     last_activity_at: now,
                 },
@@ -1170,6 +1262,7 @@ impl LimitEngine {
             max_tokens,
             max_input_estimate,
             cost_estimate_micros,
+            None,
         )?;
         let caps = self.compute_admission_caps(
             plan.durable_usage.as_ref(),
@@ -1199,7 +1292,7 @@ impl LimitEngine {
                             let local = rolling.get(&key).map_or(0, |c| c.total_at(plan.now_sec));
                             let remote_total =
                                 remote.get(&key).map_or(0, |c| c.total_at(plan.now_sec));
-                            if local.saturating_add(remote_total).saturating_add(delta) > *cap {
+                            if exceeds_cap(local, remote_total, delta, *cap) {
                                 return Err(reject_reason_for_limit_kind(limit.kind));
                             }
                         }
@@ -1325,89 +1418,53 @@ impl LimitEngine {
     /// usage event or an expired hold was skipped across handoff). Releases
     /// concurrency guards and records durable usage.
     pub fn commit_reserved_by_id(&self, id: &str) -> bool {
-        let durable_usage = self.inner.durable_usage.read().clone();
         let concurrent_guards = {
             let mut reservations = self.inner.reservations.lock();
             let Some(mut record) = reservations.remove(id) else {
                 return false;
             };
-            let concurrent_guards = std::mem::take(&mut record.concurrent_guards);
-            let now_sec = unix_secs(self.inner.clock.now());
-            {
-                let mut rolling = self.inner.rolling.write();
-                for amount in &record.reserved {
-                    if amount.kind != LimitKind::Concurrent
-                        && !amount.is_live_at(now_sec)
-                        && amount.amount != 0
-                    {
-                        record_amount_locked(
-                            &mut rolling,
-                            &record.key_id,
-                            amount.kind,
-                            amount.window_sec,
-                            amount.amount,
-                            now_sec,
-                        );
-                    }
-                }
-            }
-            if let Some(state) = durable_usage.as_ref()
-                && !record.durable_bucket_widths.is_empty()
-            {
-                state.record(
-                    &record.key_id,
-                    &record.durable_bucket_widths,
-                    ApiKeyUsage {
-                        requests: 1,
-                        input_tokens: record.admitted_input_estimate,
-                        output_tokens: record.admitted_output_estimate,
-                        cost_usd_micros: 0,
-                    },
-                    record.admitted_cost_estimate_micros,
-                    now_sec,
-                );
-            }
-            concurrent_guards
+            self.inner.commit(&record);
+            std::mem::take(&mut record.concurrent_guards)
         };
         drop(concurrent_guards);
         true
     }
 
-    /// Refund a reservation in full by ID.
+    /// Whether a reservation that would be refunded is committed instead.
+    ///
+    /// Set for work the provider accepted but bills after this request ends.
+    /// Reconciling with measured usage still replaces the estimate. Returns
+    /// `false` if the ID is unknown.
+    pub fn keep_estimate_by_id(&self, id: &str, keep: bool) -> bool {
+        let mut reservations = self.inner.reservations.lock();
+        let Some(record) = reservations.get_mut(id) else {
+            return false;
+        };
+        record.keep_estimate = keep;
+        true
+    }
+
+    /// Refund a reservation in full by ID, unless its estimate is kept.
     ///
     /// Used by the TTL sweeper and by out-of-band callers that know a
     /// request will never reconcile (e.g. client hang-up before response).
-    /// Returns `true` if the reservation was found and refunded.
+    /// Returns `true` if the reservation was found.
     pub fn refund_by_id(&self, id: &str) -> bool {
         let concurrent_guards = {
             let mut reservations = self.inner.reservations.lock();
             let Some(mut record) = reservations.remove(id) else {
                 return false;
             };
-            let concurrent_guards = std::mem::take(&mut record.concurrent_guards);
-            let now_sec = unix_secs(self.inner.clock.now());
-            {
-                let mut rolling = self.inner.rolling.write();
-                for amount in &record.reserved {
-                    remove_reserved_bucket_locked(&mut rolling, &record.key_id, amount, now_sec);
-                }
-            }
-            concurrent_guards
+            self.inner.release(&record);
+            std::mem::take(&mut record.concurrent_guards)
         };
         drop(concurrent_guards);
         true
     }
 
-    fn refund_record(&self, mut record: ReservationRecord) {
-        let concurrent_guards = std::mem::take(&mut record.concurrent_guards);
-        let now_sec = unix_secs(self.inner.clock.now());
-        {
-            let mut rolling = self.inner.rolling.write();
-            for amount in &record.reserved {
-                remove_reserved_bucket_locked(&mut rolling, &record.key_id, amount, now_sec);
-            }
-        }
-        drop(concurrent_guards);
+    fn refund_record(&self, record: ReservationRecord) {
+        self.inner.release(&record);
+        drop(record);
     }
 
     /// Format the local request/token windows for a provider's response.
@@ -1489,9 +1546,9 @@ impl LimitEngine {
                     headers.push((format!("{prefix}-limit"), limit.cap_micros.to_string()));
                     headers.push((format!("{prefix}-reset"), unix_to_iso8601(reset_sec)));
                 }
-                Provider::Openai | Provider::Gemini | Provider::Xai => {
+                Provider::Openai | Provider::Gemini | Provider::Xai | Provider::Muse => {
                     let prefix = match provider {
-                        Provider::Openai | Provider::Xai => "x-ratelimit",
+                        Provider::Openai | Provider::Xai | Provider::Muse => "x-ratelimit",
                         Provider::Gemini => "x-cc-lb-ratelimit",
                         Provider::Anthropic => unreachable!(),
                     };
@@ -2427,6 +2484,60 @@ async fn refresh_remote_api_key_usage(
     Ok(())
 }
 
+impl LimitEngineInner {
+    /// Ends a reservation that no measured usage settled.
+    fn release(&self, record: &ReservationRecord) {
+        if record.keep_estimate {
+            self.commit(record);
+            return;
+        }
+        let now_sec = unix_secs(self.clock.now());
+        let mut rolling = self.rolling.write();
+        for amount in &record.reserved {
+            remove_reserved_bucket_locked(&mut rolling, &record.key_id, amount, now_sec);
+        }
+    }
+
+    fn commit(&self, record: &ReservationRecord) {
+        let durable_usage = self.durable_usage.read().clone();
+        let now_sec = unix_secs(self.clock.now());
+        {
+            let mut rolling = self.rolling.write();
+            for amount in &record.reserved {
+                if amount.kind != LimitKind::Concurrent
+                    && !amount.is_live_at(now_sec)
+                    && amount.amount != 0
+                {
+                    record_amount_locked(
+                        &mut rolling,
+                        &record.key_id,
+                        amount.kind,
+                        amount.window_sec,
+                        amount.amount,
+                        now_sec,
+                    );
+                }
+            }
+        }
+        if let Some(state) = durable_usage.as_ref()
+            && !record.durable_bucket_widths.is_empty()
+        {
+            state.record(
+                &record.key_id,
+                &record.durable_bucket_widths,
+                ApiKeyUsage {
+                    requests: 1,
+                    input_tokens: record.admitted_input_estimate,
+                    output_tokens: record.admitted_output_estimate,
+                    cost_usd_micros: 0,
+                },
+                record.admitted_cost_estimate_micros,
+                now_sec,
+            );
+        }
+    }
+}
+
 impl Drop for Reservation {
     fn drop(&mut self) {
         // RAII refund: if the engine still holds our record (nobody called
@@ -2443,15 +2554,8 @@ impl Drop for Reservation {
             let Some(mut record) = reservations.remove(&self.id) else {
                 return;
             };
-            let concurrent_guards = std::mem::take(&mut record.concurrent_guards);
-            let now_sec = unix_secs(engine.clock.now());
-            {
-                let mut rolling = engine.rolling.write();
-                for amount in &record.reserved {
-                    remove_reserved_bucket_locked(&mut rolling, &record.key_id, amount, now_sec);
-                }
-            }
-            concurrent_guards
+            engine.release(&record);
+            std::mem::take(&mut record.concurrent_guards)
         };
         drop(concurrent_guards);
     }
@@ -2748,6 +2852,15 @@ mod tests {
                 .iter()
                 .all(|(name, _)| name.starts_with("x-ratelimit-") && name.ends_with("-requests"))
         );
+        // Meta documents the same `x-ratelimit-*` names as OpenAI.
+        let names = |headers: &[(String, String)]| {
+            headers
+                .iter()
+                .map(|(name, _)| name.clone())
+                .collect::<Vec<_>>()
+        };
+        let muse = engine.headers_for_provider(Provider::Muse, "key-a", "principal-a");
+        assert_eq!(names(&muse), names(&openai));
         let gemini = engine.headers_for_provider(Provider::Gemini, "key-a", "principal-a");
         assert_eq!(gemini.len(), 3);
         assert!(gemini.iter().all(|(name, _)| {
@@ -3458,6 +3571,46 @@ mod tests {
     }
 
     #[test]
+    fn kept_estimate_survives_every_refund_but_yields_to_measured_usage() {
+        let (engine, view, record) = engine_with_output_token_limit(1_000_000);
+        let key_id = key_id_for(&record);
+        let now_sec = unix_secs(engine.inner.clock.now());
+        let total = || engine.current_total(&key_id, LimitKind::OutputTokens, 60, now_sec);
+        let reserve = || {
+            let model = "claude-3-opus";
+            let reservation = engine
+                .reserve(&view, &record, "principal-a", model, Some(55), 0, None)
+                .expect("reserve");
+            assert!(engine.keep_estimate_by_id(reservation.id(), true));
+            reservation
+        };
+
+        drop(reserve());
+        assert_eq!(total(), 55, "dropped");
+
+        let subscriber_owned = reserve();
+        let id = subscriber_owned.id().to_owned();
+        subscriber_owned.forget();
+        assert!(engine.refund_by_id(&id));
+        assert_eq!(total(), 110, "refunded by the subscriber");
+
+        reserve().forget();
+        sweep_expired(&engine, Duration::ZERO, Duration::ZERO);
+        assert_eq!(total(), 165, "swept");
+
+        let measured = reserve();
+        let id = measured.id().to_owned();
+        measured.forget();
+        assert!(engine.reconcile_by_id(&id, 0, 5, None));
+        assert_eq!(total(), 170, "reconciled");
+
+        let withdrawn = reserve();
+        assert!(engine.keep_estimate_by_id(withdrawn.id(), false));
+        drop(withdrawn);
+        assert_eq!(total(), 170, "refunded once the estimate is not kept");
+    }
+
+    #[test]
     fn drop_refunds_when_neither_reconcile_nor_refund_called() {
         let (engine, view, record) = engine_with_output_token_limit(1_000_000);
         let key_id = key_id_for(&record);
@@ -3644,6 +3797,18 @@ mod tests {
             engine.current_total(&key_id, LimitKind::OutputTokens, 60, now_sec),
             12,
         );
+    }
+
+    #[test]
+    fn totals_too_large_to_represent_exceed_every_cap() {
+        let huge = 1_i64 << 62;
+        let mut counter = RingCounter::new(3_600);
+        counter.record(1_000, huge);
+        counter.record(2_000, huge);
+        assert_eq!(counter.total_at(2_000), i64::MAX);
+        assert_eq!(counter.current_total(2_000), i64::MAX);
+        assert!(exceeds_cap(huge, 0, huge, i64::MAX));
+        assert!(!exceeds_cap(huge, 0, huge - 1, i64::MAX));
     }
 
     #[test]
@@ -4608,6 +4773,7 @@ mod tests {
                     live_hold_id,
                     "key-long".to_owned(),
                 ))],
+                keep_estimate: false,
                 created_at: mono_now,
                 last_activity_at: mono_now,
             },

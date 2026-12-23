@@ -9,6 +9,7 @@ publish = false
 [dependencies]
 cc-lb-provider-anthropic.workspace = true
 cc-lb-provider-gemini.workspace = true
+cc-lb-provider-muse.workspace = true
 cc-lb-provider-openai.workspace = true
 cc-lb-provider-spi.workspace = true
 cc-lb-provider-vertex.workspace = true

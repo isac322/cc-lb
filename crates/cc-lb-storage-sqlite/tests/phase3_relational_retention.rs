@@ -391,6 +391,14 @@ async fn canonicalize_gemini_model_identity_migration_preserves_historical_rollu
     .execute(storage.pool())
     .await
     .expect("install harness identity columns for current writer");
+    sqlx::query("ALTER TABLE request_events_v1 ADD COLUMN media_usage_json TEXT")
+        .execute(storage.pool())
+        .await
+        .expect("install media usage column for current writer");
+    sqlx::query("ALTER TABLE request_events_v1 ADD COLUMN ingress_provider TEXT")
+        .execute(storage.pool())
+        .await
+        .expect("install ingress provider column for current writer");
     sqlx::raw_sql(include_str!(
         "../migrations/0124_usage_rollups_pricing_completeness.sql"
     ))

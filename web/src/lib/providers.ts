@@ -13,6 +13,7 @@ export const PROVIDER_FAMILIES = [
   'openai',
   'gemini',
   'xai',
+  'muse',
 ] as const;
 export type ProviderFamily = (typeof PROVIDER_FAMILIES)[number];
 export const PROVIDER_LABELS: Record<ProviderFamily, string> = {
@@ -20,6 +21,7 @@ export const PROVIDER_LABELS: Record<ProviderFamily, string> = {
   openai: 'OpenAI',
   gemini: 'Gemini',
   xai: 'xAI (Grok)',
+  muse: 'Muse (Meta)',
 };
 
 /**
@@ -53,6 +55,14 @@ export const REQUEST_EVENT_KINDS_BY_PROVIDER: Record<
     'gemini_predict',
   ],
   xai: ['openai_responses', 'chat_completions', 'images', 'audio'],
+  muse: [
+    'messages',
+    'count_tokens',
+    'openai_responses',
+    'chat_completions',
+    'images',
+    'audio',
+  ],
 };
 
 export function requestEventKindsForProvider(
@@ -70,6 +80,54 @@ export function providersForRequestEventKind(
   );
 }
 
+/** Best-effort family of a model id, for rows without an upstream identity. */
+export function inferProviderFromModel(
+  model: string | null | undefined,
+): ProviderFamily | null {
+  if (model == null) return null;
+  let normalized = model.trim().toLowerCase();
+  if (!normalized) return null;
+  const slashIndex = normalized.lastIndexOf('/');
+  if (slashIndex >= 0) {
+    normalized = normalized.slice(slashIndex + 1);
+  }
+  if (normalized.startsWith('claude')) return 'anthropic';
+  if (
+    normalized.startsWith('gpt-') ||
+    normalized.startsWith('gpt4') ||
+    normalized.startsWith('gpt5') ||
+    normalized.startsWith('gpt6') ||
+    normalized.startsWith('o1') ||
+    normalized.startsWith('o3') ||
+    normalized.startsWith('o4') ||
+    normalized.startsWith('chatgpt') ||
+    normalized.startsWith('codex') ||
+    normalized.startsWith('text-embedding') ||
+    normalized.startsWith('whisper') ||
+    normalized.startsWith('tts-') ||
+    normalized.startsWith('dall-e')
+  ) {
+    return 'openai';
+  }
+  if (
+    normalized.startsWith('gemini') ||
+    normalized.startsWith('imagen') ||
+    normalized.startsWith('veo') ||
+    normalized.startsWith('gemma')
+  ) {
+    return 'gemini';
+  }
+  if (normalized.startsWith('grok')) return 'xai';
+  if (
+    normalized.startsWith('muse') ||
+    normalized.startsWith('sam-') ||
+    normalized.startsWith('assetgen')
+  ) {
+    return 'muse';
+  }
+  return null;
+}
+
 const UPSTREAM_AUTH_MODES: Record<
   UpstreamKind,
   'subscription' | 'api_key' | 'google_credential'
@@ -82,6 +140,8 @@ const UPSTREAM_AUTH_MODES: Record<
   gemini_api_key: 'api_key',
   xai_oauth: 'subscription',
   xai_api_key: 'api_key',
+  muse_oauth: 'subscription',
+  muse_api_key: 'api_key',
   vertex_api_key: 'api_key',
   vertex_credential: 'google_credential',
 };
@@ -121,6 +181,8 @@ const PROVIDER_BY_KIND: Record<UpstreamKind, ProviderFamily> = {
   vertex_credential: 'gemini',
   xai_oauth: 'xai',
   xai_api_key: 'xai',
+  muse_oauth: 'muse',
+  muse_api_key: 'muse',
 };
 
 export function providerOf(kind: UpstreamKind): ProviderFamily {
@@ -200,8 +262,8 @@ const NONE: ProviderCapabilities = {
   anthropicBillingNotice: false,
 };
 /** UI-exposed backend capabilities. Subscription quota is available for
- * imported OpenAI/Gemini/xAI credentials through the shared quota endpoints.
- */
+ * imported OpenAI/Gemini/xAI/Muse credentials through the shared quota
+ * endpoints. */
 export const PROVIDER_CAPABILITIES: Record<
   UpstreamKind,
   Readonly<ProviderCapabilities>
@@ -242,6 +304,13 @@ export const PROVIDER_CAPABILITIES: Record<
     quotaHistory: true,
   },
   xai_api_key: NONE,
+  muse_oauth: {
+    ...NONE,
+    subscriptionQuota: true,
+    routingQuota: true,
+    quotaHistory: true,
+  },
+  muse_api_key: NONE,
   vertex_api_key: NONE,
   vertex_credential: NONE,
 };
@@ -257,6 +326,7 @@ const PROVIDER_DEFAULT_ENDPOINTS: Record<ProviderFamily, string> = {
   openai: 'https://api.openai.com',
   gemini: 'https://generativelanguage.googleapis.com',
   xai: 'https://api.x.ai/',
+  muse: 'https://api.meta.ai/',
 };
 
 export function vertexHostFor(location: string | null | undefined): string {
@@ -376,6 +446,7 @@ export function installationFromUpstreams(
     openai: { configured: 0, enabled: 0, attention: 0 },
     gemini: { configured: 0, enabled: 0, attention: 0 },
     xai: { configured: 0, enabled: 0, attention: 0 },
+    muse: { configured: 0, enabled: 0, attention: 0 },
   };
   for (const upstream of upstreams ?? []) {
     const count = counts[providerOf(upstream.kind)];

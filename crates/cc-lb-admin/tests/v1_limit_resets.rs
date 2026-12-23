@@ -201,6 +201,7 @@ async fn seed_provider_oauth_upstream(
         account_id: (kind == UpstreamKind::OpenaiOauth).then(|| ACCOUNT_UUID.to_owned()),
         project_id: None,
         never_refresh: true,
+        muse: None,
     };
     let encrypted = AeadEncryptedField::<OAuthTokenBundle>::encrypt(
         &AeadService::from_master_key([0; 32]),
@@ -420,6 +421,7 @@ async fn get_limit_resets_hides_coupon_after_credential_rotation() {
         refresh_token_expires_at_unix_secs: None,
         scopes: vec!["user:profile".to_owned()],
         never_refresh: true,
+        muse: None,
     };
     let encrypted = AeadEncryptedField::<OAuthTokenBundle>::encrypt(
         &AeadService::from_master_key([0; 32]),
@@ -549,6 +551,33 @@ async fn get_limit_resets_rejects_non_oauth_upstream() {
 
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body["error"], "not_oauth_upstream");
+
+    let muse = UpstreamStore::create(
+        server.storage.as_ref(),
+        UpstreamCreate {
+            vertex: None,
+            vertex_credential_type: None,
+            vertex_quota_project_id: None,
+            id: Uuid::new_v4(),
+            name: "muse-subscription".to_owned(),
+            kind: UpstreamKind::MuseOauth,
+            base_url: None,
+            api_key_ciphertext: None,
+            oauth_tokens: None,
+            warmup_enabled: false,
+            warmup_dialect_plugin: None,
+            workspace_id: None,
+            api_key_access: None,
+        },
+    )
+    .await
+    .expect("create Muse upstream");
+    let (status, _, body) = server
+        .client
+        .get(&format!("/admin/v1/upstreams/{}/limit-resets", muse.id))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "limit_reset_unsupported_kind");
 }
 
 async fn claim_dispatches_exact_grant_and_request_id_once() {

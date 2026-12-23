@@ -5,6 +5,7 @@ mod cost;
 pub mod lifecycle_pricing_subscriber;
 pub mod loader;
 mod loader_cache;
+mod muse;
 mod subscription_rules;
 mod tier_resolver;
 pub mod xai_catalog_parser;
@@ -24,6 +25,7 @@ pub use cost::{
 use cost::{
     record_missing_price_field, resolved_cache_creation_1h_price, virtual_cost_with_gemini_rates,
 };
+pub use muse::estimate_muse_media_cost;
 pub use subscription_rules::PricingContext;
 use tier_resolver::{resolve_optional_price, resolve_tier_rate};
 
@@ -149,31 +151,36 @@ pub(crate) fn compute_usage_slices_cost_in_snapshot(
             PricingContext::Api
             | PricingContext::Gemini
             | PricingContext::Vertex
-            | PricingContext::Xai => pricing_context,
+            | PricingContext::Xai
+            | PricingContext::Muse => pricing_context,
             PricingContext::OpenaiSubscription { .. } => PricingContext::OpenaiSubscription {
                 funding: slice.funding,
             },
         };
-        let slice_cost = compute_usage_fields_cost_in_snapshot(
-            snapshot,
-            model,
-            slice.input_tokens,
-            slice.output_tokens,
-            slice.input_image_tokens,
-            slice.output_image_tokens,
-            slice.cache_creation_input_tokens,
-            slice.cache_creation_input_tokens_5m,
-            slice.cache_creation_input_tokens_1h,
-            slice.cache_read_input_tokens,
-            slice.cache_write_input_tokens,
-            slice.cache_write_input_tokens_30m,
-            slice.cache_write_input_tokens_12h,
-            slice.cache_write_evidence,
-            slice.service_tier.as_deref(),
-            true,
-            slice_context,
-            cost::GeminiCostOptions::default(),
-        );
+        let slice_cost = if pricing_context == PricingContext::Muse {
+            muse_slice_cost(snapshot, model, slice, now_unix_secs())
+        } else {
+            compute_usage_fields_cost_in_snapshot(
+                snapshot,
+                model,
+                slice.input_tokens,
+                slice.output_tokens,
+                slice.input_image_tokens,
+                slice.output_image_tokens,
+                slice.cache_creation_input_tokens,
+                slice.cache_creation_input_tokens_5m,
+                slice.cache_creation_input_tokens_1h,
+                slice.cache_read_input_tokens,
+                slice.cache_write_input_tokens,
+                slice.cache_write_input_tokens_30m,
+                slice.cache_write_input_tokens_12h,
+                slice.cache_write_evidence,
+                slice.service_tier.as_deref(),
+                true,
+                slice_context,
+                cost::GeminiCostOptions::default(),
+            )
+        };
         if slice_cost.pricing_status == PricingStatus::Unknown {
             all_slices_catalog_priced = false;
             if let Some(ticks) = slice.provider_cost_usd_ticks {
@@ -229,6 +236,109 @@ pub(crate) fn compute_usage_slices_cost_in_snapshot(
             catalog_total_micros.saturating_add(xai_ticks_to_micros_usd_u128(ticks_only_sum)),
         )
     }
+}
+
+fn now_unix_secs() -> u64 {
+    cc_lb_clock::unix_secs(cc_lb_clock::Clock::now(&cc_lb_clock::SystemClock))
+}
+
+fn muse_slice_cost(
+    snapshot: &CatalogSnapshot,
+    model: &str,
+    slice: &cc_lb_lifecycle::UsagePricingSlice,
+    now_unix_secs: u64,
+) -> ComputedCostBreakdown {
+    muse::muse_cost(
+        snapshot,
+        model,
+        muse::MuseUsage {
+            media: slice.media_usage.as_ref(),
+            tools: slice.server_side_tool_usage.as_ref(),
+            gross_input_tokens: slice
+                .input_tokens
+                .saturating_add(slice.cache_read_input_tokens)
+                .saturating_add(slice.cache_creation_input_tokens),
+            input_history_unreported: slice.input_history_unreported,
+        },
+        now_unix_secs,
+        || {
+            muse_token_cost(
+                snapshot,
+                model,
+                slice.input_tokens,
+                slice.output_tokens,
+                slice.cache_creation_input_tokens,
+                slice.cache_read_input_tokens,
+                slice.service_tier.as_deref(),
+            )
+        },
+    )
+}
+
+fn muse_snapshot_cost(
+    snapshot: &CatalogSnapshot,
+    model: &str,
+    usage: &cc_lb_lifecycle::UsageSnapshot,
+    now_unix_secs: u64,
+) -> ComputedCostBreakdown {
+    muse::muse_cost(
+        snapshot,
+        model,
+        muse::MuseUsage {
+            media: usage.media_usage.as_ref(),
+            tools: usage.server_side_tool_usage.as_ref(),
+            gross_input_tokens: usage
+                .input_tokens
+                .saturating_add(usage.cache_read_input_tokens)
+                .saturating_add(usage.cache_creation_input_tokens),
+            input_history_unreported: usage.input_history_unreported,
+        },
+        now_unix_secs,
+        || {
+            muse_token_cost(
+                snapshot,
+                model,
+                usage.input_tokens,
+                usage.output_tokens,
+                usage.cache_creation_input_tokens,
+                usage.cache_read_input_tokens,
+                usage.service_tier.as_deref(),
+            )
+        },
+    )
+}
+
+/// Muse has no cache-write price, so created cache tokens are passed without a
+/// lifetime and billed as ordinary input.
+fn muse_token_cost(
+    snapshot: &CatalogSnapshot,
+    model: &str,
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_creation_input_tokens: u64,
+    cache_read_input_tokens: u64,
+    service_tier: Option<&str>,
+) -> ComputedCostBreakdown {
+    compute_usage_fields_cost_in_snapshot(
+        snapshot,
+        model,
+        input_tokens,
+        output_tokens,
+        None,
+        None,
+        cache_creation_input_tokens,
+        0,
+        0,
+        cache_read_input_tokens,
+        None,
+        None,
+        None,
+        None,
+        service_tier,
+        true,
+        PricingContext::Muse,
+        cost::GeminiCostOptions::default(),
+    )
 }
 
 /// Prices each upstream call slice independently against a single catalog snapshot.
@@ -294,6 +404,9 @@ pub fn compute_usage_snapshot_cost_for_endpoint(
             .map(xai_ticks_to_micros_usd)
             .map(ComputedCostBreakdown::known_total_only)
             .unwrap_or_else(ComputedCostBreakdown::unknown);
+    }
+    if pricing_context == PricingContext::Muse {
+        return muse_snapshot_cost(snapshot, model, usage, now_unix_secs());
     }
     let is_derived_variant = snapshot.is_derived_xai_variant(model, pricing_context);
     let breakdown = compute_usage_fields_cost_in_snapshot(
@@ -413,6 +526,7 @@ pub enum NativePricingProvider {
     OpenAi,
     Gemini,
     Xai,
+    Muse,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -808,6 +922,14 @@ impl CatalogSnapshot {
                     return Some(found);
                 }
             }
+            // Resellers list Muse models under other prefixes at other rates.
+            PricingContext::Muse => {
+                return if model.contains('/') {
+                    self.models.get_key_value(model)
+                } else {
+                    self.models.get_key_value(&format!("meta/{model}"))
+                };
+            }
             PricingContext::Vertex => {
                 if let Some(found) = self.lookup_model_entry(model) {
                     return Some(found);
@@ -868,7 +990,7 @@ impl CatalogSnapshot {
                 }
                 return None;
             }
-            _ => {}
+            PricingContext::Xai | PricingContext::OpenaiSubscription { .. } => {}
         }
         self.lookup_model_entry(model)
     }

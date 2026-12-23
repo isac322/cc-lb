@@ -1590,6 +1590,68 @@ describe('RequestEventDrawer', () => {
       expect(screen.getByRole('row', { name: /Total 42/ })).toBeDefined();
     });
 
+    it('shows Muse media units and their cost without a Tokens section', () => {
+      const event = {
+        event_id: 'evt_muse_video',
+        request_id: 'req_muse_video',
+        ts: 1718553120,
+        ts_ms: 1718553120000,
+        status: 200,
+        duration_ms: 420,
+        event_kind: 'other',
+        model: 'muse-video-2.0',
+        cost_usd_micros: 1_100_000,
+        cost_source: 'catalog',
+        media_usage: { output_video_seconds: 5.5, images: 0 },
+        _phase: 'final',
+      } satisfies RequestEventWithPhase;
+
+      render(
+        <RequestEventDrawer
+          event={event}
+          principalName="dev-user"
+          onClose={() => {}}
+        />,
+      );
+
+      expect(screen.queryByRole('heading', { name: 'Tokens' })).toBeNull();
+      expect(screen.getByText('$1.1000')).toBeDefined();
+      expect(screen.getByText('Billed by unit, not by token')).toBeDefined();
+      const units = screen.getByTestId('media-usage');
+      expect(within(units).getByText('Video generated')).toBeDefined();
+      expect(within(units).getByText('5.5 s')).toBeDefined();
+      expect(within(units).queryByText('Images generated')).toBeNull();
+    });
+
+    it('keeps the cost unknown when a voice session delegated work', () => {
+      const event = {
+        event_id: 'evt_muse_voice',
+        request_id: 'req_muse_voice',
+        ts: 1718553120,
+        ts_ms: 1718553120000,
+        status: 200,
+        duration_ms: 90_000,
+        event_kind: 'audio',
+        model: 'muse-realtime-voice-1.0',
+        media_usage: { session_seconds: 90, delegated: true },
+        _phase: 'final',
+      } satisfies RequestEventWithPhase;
+
+      render(
+        <RequestEventDrawer
+          event={event}
+          principalName="dev-user"
+          onClose={() => {}}
+        />,
+      );
+
+      expect(screen.getByText('List price unavailable')).toBeDefined();
+      const units = screen.getByTestId('media-usage');
+      expect(within(units).getByText('90 s')).toBeDefined();
+      expect(within(units).getByText('Delegated model usage')).toBeDefined();
+      expect(within(units).getByText('Not reported')).toBeDefined();
+    });
+
     it('renders Cost without Tokens for zero-token xAI image/TTS calls and shows provider_total + server_side_tool_usage', () => {
       const event = {
         event_id: 'evt_xai_image',

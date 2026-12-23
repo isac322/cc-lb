@@ -403,6 +403,7 @@ mod tests {
             oauth_profile: profile,
             scopes: Vec::new(),
             never_refresh: false,
+            muse: None,
         };
         upstream.oauth_credentials = Some(
             EncryptedOAuthTokens::encrypt(&aead(), &bundle, upstream.id.as_bytes())

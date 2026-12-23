@@ -3,7 +3,7 @@
 - Status: Accepted
 - Date: 2026-11-20
 - Amends: Gemini provider scope and runtime-management documentation
-- Amended by: [ADR 0020](0020-vertex-fallback-locations.md) (fallback locations)
+- Amended by: [ADR 0021](0021-vertex-fallback-locations.md) (fallback locations)
 
 ## Context
 

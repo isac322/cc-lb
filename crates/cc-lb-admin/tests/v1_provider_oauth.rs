@@ -254,6 +254,7 @@ impl Fixture {
             project_id: (kind == UpstreamKind::GeminiOauth).then(|| "old-project".to_owned()),
             scopes: Vec::new(),
             never_refresh: false,
+            muse: None,
         };
         let tokens =
             AeadEncryptedField::encrypt(&self.aead, &bundle, id.as_bytes()).expect("encrypt");
@@ -402,6 +403,7 @@ async fn store_completed_xai_draft(fixture: &Fixture) -> StoredOAuthPkceFlow {
             oauth_profile: Default::default(),
             scopes: Vec::new(),
             never_refresh: false,
+            muse: None,
         },
         Uuid::nil().as_bytes(),
     )
@@ -2439,6 +2441,7 @@ async fn project_only_gemini_credential_reads_generation_bound_metadata()
         oauth_profile: Default::default(),
         scopes: vec!["openid".to_owned()],
         never_refresh: false,
+        muse: None,
     };
     let ciphertext = AeadEncryptedField::encrypt(&fixture.aead, &bundle, id.as_bytes())?;
     let upstream = fixture

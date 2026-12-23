@@ -228,6 +228,15 @@ test('supports inline Proxy Origin editing: allows LAN HTTP in Static mode, enfo
   expect(screen.queryByText('http://192.168.1.50:8080/anthropic')).toBeNull();
 });
 
+test('opens the Muse Code setup from the tool search param', () => {
+  routeMocks.search = { tool: 'muse' };
+  renderConnect();
+  const panel = screen
+    .getByText('Muse Code prompt')
+    .closest('[role="tabpanel"]');
+  expect(panel?.textContent).toContain('"auth": "command"');
+  expect(panel?.textContent).toContain('/muse/v1');
+});
 test('switches client tool tabs and Agent prompt vs Manual snippets', async () => {
   const user = createSdkUser();
   const { sdk } = user;

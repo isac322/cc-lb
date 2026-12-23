@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::provider_capability::UsageShape;
 pub(crate) use crate::sse_frame::ParsedSseFrame;
+use cc_lb_lifecycle::MediaUsage;
 use cc_lb_upstream::Signer;
 use serde_json::Value;
 
@@ -46,7 +47,7 @@ pub(crate) enum ServiceTierMergePolicy {
 
 /// Cumulative token + extended usage state extracted from a single request's
 /// SSE stream (or non-stream JSON body).
-#[derive(Default, Debug, Clone, PartialEq, Eq)]
+#[derive(Default, Debug, Clone, PartialEq)]
 pub(crate) struct UsageCounts {
     /// Progress-aware presence, including lossy thinking estimates.
     pub(crate) present: bool,
@@ -101,6 +102,11 @@ pub(crate) struct UsageCounts {
     pub(crate) num_sources_used: Option<u64>,
     /// Per-tool server-side invocation counts (`server_side_tool_usage`).
     pub(crate) server_side_tool_usage: Option<BTreeMap<String, u64>>,
+    /// Usage billed in images, seconds, frames or queries (Muse).
+    pub(crate) media_usage: Option<MediaUsage>,
+    /// True when a Muse response continued stored history, whose tokens Meta
+    /// leaves out of the reported input.
+    pub(crate) input_history_unreported: bool,
     // Search metadata can repeat across candidates and SSE frames. Retain only
     // digests so query text is never exposed by usage observations or Debug.
     pub(crate) gemini_search_query_digests: BTreeSet<[u8; 32]>,
@@ -291,7 +297,7 @@ impl CanonicalUpstreamError {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct NonStreamObservation {
     pub(crate) usage: UsageCounts,
     pub(crate) canonical_error: Option<CanonicalUpstreamError>,
@@ -383,6 +389,9 @@ fn accumulate_sse_usage_value(
     if shape == Some(UsageShape::GeminiGenerateContent) {
         merge_gemini_grounding(usage, value);
     }
+    if let Some(shape) = shape {
+        merge_muse_event(usage, value, event_type, shape);
+    }
     let Some(reported) = usage_value_for_shape(value, shape).filter(|value| !value.is_null())
     else {
         if matches!(
@@ -439,19 +448,24 @@ fn usage_value_for_shape(value: &Value, shape: Option<UsageShape>) -> Option<&Va
                 .get("response")
                 .and_then(|response| response.get("usageMetadata"))
         }),
-        Some(UsageShape::OpenaiResponses | UsageShape::XaiResponses) => {
-            value.get("usage").or_else(|| {
-                value
-                    .get("response")
-                    .and_then(|response| response.get("usage"))
-            })
-        }
+        Some(
+            UsageShape::OpenaiResponses | UsageShape::XaiResponses | UsageShape::MuseResponses,
+        ) => value.get("usage").or_else(|| {
+            value
+                .get("response")
+                .and_then(|response| response.get("usage"))
+        }),
         Some(UsageShape::OpenaiAudio) => value
             .get("usage")
             .filter(|usage| usage.get("type").and_then(Value::as_str) == Some("tokens")),
-        Some(UsageShape::OpenaiImages | UsageShape::XaiImages) => value.get("usage"),
+        Some(UsageShape::OpenaiImages | UsageShape::XaiImages | UsageShape::MuseImages) => {
+            value.get("usage")
+        }
+        // Billed in seconds, which `merge_muse_body` reads.
+        Some(UsageShape::MuseVideo | UsageShape::MuseTranscribe) => None,
         Some(
             UsageShape::AnthropicMessages
+            | UsageShape::MuseMessages
             | UsageShape::OpenaiChatCompletions
             | UsageShape::XaiChatCompletions
             | UsageShape::OpenaiCompletions
@@ -535,6 +549,273 @@ pub(crate) fn observe_xai_images_json_body(body: &[u8]) -> NonStreamObservation 
     observation
 }
 
+/// Observes a Muse image response without decoding its base64 images.
+pub(crate) fn observe_muse_images_json_body(body: &[u8]) -> NonStreamObservation {
+    let mut usage = UsageCounts::default();
+    if let Ok(reported) = sonic_rs::get_from_slice(body, &["usage"])
+        && let Ok(reported) = sonic_rs::from_str::<Value>(reported.as_raw_str())
+        && reported.is_object()
+    {
+        mark_billable(&mut usage);
+        merge_usage_value_for_shape_with_policy(
+            &mut usage,
+            &reported,
+            Some(UsageShape::MuseImages),
+            ServiceTierMergePolicy::Standard,
+        );
+    }
+    if let Ok(data) = sonic_rs::get_from_slice(body, &["data"])
+        && let Some(images) = data.into_array_iter()
+    {
+        let returned = images
+            .filter(|image| {
+                image
+                    .as_ref()
+                    .is_ok_and(|image| image.as_raw_str().trim_start().starts_with('{'))
+            })
+            .count();
+        record_muse_images(&mut usage, returned as u64);
+    }
+    NonStreamObservation {
+        usage,
+        ..NonStreamObservation::default()
+    }
+}
+
+fn mark_billable(usage: &mut UsageCounts) {
+    usage.present = true;
+    usage.billable_present = true;
+}
+
+fn record_muse_images(usage: &mut UsageCounts, images: u64) {
+    mark_billable(usage);
+    usage.media_usage.get_or_insert_default().images = Some(images);
+}
+
+/// Reads billed units from one Muse stream event.
+fn merge_muse_event(
+    usage: &mut UsageCounts,
+    value: &Value,
+    event_type: Option<&str>,
+    shape: UsageShape,
+) {
+    match shape {
+        UsageShape::MuseMessages => {
+            if event_type == Some("content_block_start")
+                && let Some(block) = value.get("content_block")
+            {
+                merge_muse_server_tool(usage, block);
+            }
+        }
+        UsageShape::MuseResponses => {
+            // Terminal events repeat every output item, so earlier item events
+            // must not be counted as well.
+            if matches!(
+                event_type,
+                Some("response.completed" | "response.incomplete" | "response.failed")
+            ) && let Some(response) = value.get("response")
+            {
+                merge_muse_response(usage, response);
+            }
+        }
+        UsageShape::MuseImages => {
+            // Partial previews are not billed.
+            if matches!(
+                event_type,
+                Some("image_generation.completed" | "image_edit.completed")
+            ) {
+                let returned = usage
+                    .media_usage
+                    .as_ref()
+                    .and_then(|media| media.images)
+                    .unwrap_or_default();
+                record_muse_images(usage, returned.saturating_add(1));
+            }
+        }
+        UsageShape::MuseTranscribe => merge_muse_audio_ms(usage, value.get("audioProcessedMs")),
+        UsageShape::MuseVideo
+        | UsageShape::AnthropicMessages
+        | UsageShape::OpenaiResponses
+        | UsageShape::XaiResponses
+        | UsageShape::OpenaiChatCompletions
+        | UsageShape::XaiChatCompletions
+        | UsageShape::OpenaiCompletions
+        | UsageShape::OpenaiEmbeddings
+        | UsageShape::OpenaiAudio
+        | UsageShape::OpenaiImages
+        | UsageShape::XaiImages
+        | UsageShape::GeminiGenerateContent
+        | UsageShape::GeminiEmbed
+        | UsageShape::None => {}
+    }
+}
+
+/// Reads billed units from a complete Muse response body.
+fn merge_muse_body(usage: &mut UsageCounts, value: &Value, shape: UsageShape) {
+    match shape {
+        UsageShape::MuseMessages => {
+            for block in value
+                .get("content")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                merge_muse_server_tool(usage, block);
+            }
+        }
+        UsageShape::MuseResponses => merge_muse_response(usage, value),
+        UsageShape::MuseImages => {
+            if let Some(images) = value.get("data").and_then(Value::as_array) {
+                let returned = images.iter().filter(|image| image.is_object()).count();
+                record_muse_images(usage, returned as u64);
+            }
+        }
+        UsageShape::MuseVideo => merge_muse_video(usage, value),
+        UsageShape::MuseTranscribe => merge_muse_audio_ms(usage, value.get("audioDurationMs")),
+        UsageShape::AnthropicMessages
+        | UsageShape::OpenaiResponses
+        | UsageShape::XaiResponses
+        | UsageShape::OpenaiChatCompletions
+        | UsageShape::XaiChatCompletions
+        | UsageShape::OpenaiCompletions
+        | UsageShape::OpenaiEmbeddings
+        | UsageShape::OpenaiAudio
+        | UsageShape::OpenaiImages
+        | UsageShape::XaiImages
+        | UsageShape::GeminiGenerateContent
+        | UsageShape::GeminiEmbed
+        | UsageShape::None => {}
+    }
+}
+
+fn merge_muse_server_tool(usage: &mut UsageCounts, block: &Value) {
+    if block.get("type").and_then(Value::as_str) != Some("server_tool_use") {
+        return;
+    }
+    match block.get("name").and_then(Value::as_str) {
+        Some("web_search") => {
+            // A streamed block starts with empty input. Input without a query
+            // opens or searches a page, which is not a billed search.
+            let searches = block
+                .get("input")
+                .and_then(Value::as_object)
+                .is_none_or(|input| input.is_empty() || input.contains_key("query"));
+            if searches {
+                let media = usage.media_usage.get_or_insert_default();
+                media.web_search_queries = Some(
+                    media
+                        .web_search_queries
+                        .unwrap_or_default()
+                        .saturating_add(1),
+                );
+            }
+        }
+        Some("code_execution") => {
+            let runs = usage
+                .server_side_tool_usage
+                .get_or_insert_default()
+                .entry("code_interpreter".to_owned())
+                .or_default();
+            *runs = runs.saturating_add(1);
+        }
+        _ => {}
+    }
+}
+
+fn merge_muse_response(usage: &mut UsageCounts, response: &Value) {
+    usage.input_history_unreported |= response
+        .get("previous_response_id")
+        .is_some_and(Value::is_string);
+    let Some(output) = response.get("output").and_then(Value::as_array) else {
+        return;
+    };
+    let (mut queries, mut code_runs, mut images) = (0_u64, 0_u64, 0_u64);
+    for item in output {
+        match item.get("type").and_then(Value::as_str) {
+            Some("web_search_call") => {
+                queries = queries.saturating_add(muse_search_queries(item));
+            }
+            Some("code_interpreter_call") => code_runs += 1,
+            Some("image_generation_call")
+                if item
+                    .get("result")
+                    .and_then(Value::as_str)
+                    .is_some_and(|image| !image.is_empty()) =>
+            {
+                images += 1;
+            }
+            _ => {}
+        }
+    }
+    if queries > 0 {
+        usage.media_usage.get_or_insert_default().web_search_queries = Some(queries);
+    }
+    if code_runs > 0 {
+        usage
+            .server_side_tool_usage
+            .get_or_insert_default()
+            .insert("code_interpreter".to_owned(), code_runs);
+    }
+    if images > 0 {
+        record_muse_images(usage, images);
+    }
+}
+
+fn muse_search_queries(call: &Value) -> u64 {
+    if call.get("status").and_then(Value::as_str) == Some("failed") {
+        return 0;
+    }
+    // Meta may leave `action` out; the item still confirms that a search ran.
+    let Some(action) = call.get("action").filter(|action| !action.is_null()) else {
+        return 1;
+    };
+    if action.get("type").and_then(Value::as_str) != Some("search") {
+        return 0;
+    }
+    action
+        .get("queries")
+        .and_then(Value::as_array)
+        .map_or(1, |queries| (queries.len() as u64).max(1))
+}
+
+/// A video job is billed once it completes, from its reported usage only. Both
+/// durations are billed, so usage that lacks one leaves the job for a later poll.
+fn merge_muse_video(usage: &mut UsageCounts, video: &Value) {
+    if video.get("status").and_then(Value::as_str) != Some("completed") {
+        return;
+    }
+    let Some(reported) = video.get("usage") else {
+        return;
+    };
+    let seconds = |field: &str| {
+        let value = reported.get(field)?;
+        value
+            .as_f64()
+            .or_else(|| value.as_str()?.trim().parse().ok())
+            .filter(|seconds: &f64| seconds.is_finite() && *seconds >= 0.0)
+    };
+    let (Some(output), Some(input)) = (
+        seconds("output_video_seconds"),
+        seconds("input_video_seconds"),
+    ) else {
+        return;
+    };
+    mark_billable(usage);
+    let media = usage.media_usage.get_or_insert_default();
+    media.output_video_seconds = Some(output);
+    media.input_video_seconds = Some(input);
+}
+
+/// Audio progress is cumulative and billed in whole seconds, rounded down.
+fn merge_muse_audio_ms(usage: &mut UsageCounts, processed_ms: Option<&Value>) {
+    let Some(processed_ms) = processed_ms.and_then(Value::as_u64) else {
+        return;
+    };
+    mark_billable(usage);
+    let media = usage.media_usage.get_or_insert_default();
+    media.audio_seconds = media.audio_seconds.max(Some(processed_ms / 1_000));
+}
+
 pub(crate) fn observe_non_stream_json_value_for_shape(
     value: &Value,
     shape: UsageShape,
@@ -551,8 +832,10 @@ pub(crate) fn observe_non_stream_json_value_for_shape_with_policy(
     shape: UsageShape,
     policy: ServiceTierMergePolicy,
 ) -> NonStreamObservation {
+    let mut usage = usage_from_value_for_shape_with_policy(value, Some(shape), policy);
+    merge_muse_body(&mut usage, value, shape);
     NonStreamObservation {
-        usage: usage_from_value_for_shape_with_policy(value, Some(shape), policy),
+        usage,
         canonical_error: canonical_upstream_error_from_value(value),
     }
 }
@@ -1052,6 +1335,7 @@ pub(crate) fn merge_usage_value_for_shape_with_policy(
                 | UsageShape::OpenaiCompletions
                 | UsageShape::OpenaiImages
                 | UsageShape::XaiImages
+                | UsageShape::MuseImages
         )
     ) {
         let input_image_tokens = reported
@@ -1174,6 +1458,17 @@ pub(crate) fn merge_usage_value_for_shape_with_policy(
     {
         usage.cache_read_input_tokens = cache_read;
     }
+    if shape == Some(UsageShape::MuseMessages)
+        && let Some(gross) = usage.gross_input_tokens
+    {
+        // Meta bills cached tokens as a discounted part of the input. Counts that
+        // cannot fit inside the input follow Anthropic's separate counters.
+        let cached = usage
+            .cache_read_input_tokens
+            .saturating_add(usage.cache_creation_input_tokens);
+        usage.input_includes_cached = cached <= gross;
+        usage.input_tokens = gross;
+    }
     if usage.input_includes_cached
         && let Some(gross) = usage.gross_input_tokens
     {
@@ -1224,6 +1519,17 @@ pub(crate) fn merge_usage_value_for_shape_with_policy(
         });
     if let Some(tier) = usage_tier {
         apply_service_tier_with_source(usage, tier, ServiceTierSource::Usage, policy);
+    }
+    if shape == Some(UsageShape::MuseResponses) {
+        let images = reported.get("images_processed").and_then(Value::as_u64);
+        let frames = reported
+            .get("video_frames_processed")
+            .and_then(Value::as_u64);
+        if images.is_some() || frames.is_some() {
+            let media = usage.media_usage.get_or_insert_default();
+            media.segmented_images = images.or(media.segmented_images);
+            media.segmented_frames = frames.or(media.segmented_frames);
+        }
     }
     if let Some(iterations) = reported.get("iterations").filter(|v| !v.is_null()) {
         usage.iterations = Some(iterations.clone());
@@ -5342,5 +5648,410 @@ mod tests {
             UsageShape::OpenaiChatCompletions,
         );
         assert_eq!(openai_obs.usage.service_tier.as_deref(), Some("priority"));
+    }
+
+    fn observe_muse(value: &Value, shape: UsageShape) -> UsageCounts {
+        observe_non_stream_json_value_for_shape(value, shape).usage
+    }
+
+    fn stream_muse(events: &[Value], shape: UsageShape) -> UsageCounts {
+        let mut usage = UsageCounts::default();
+        for event in events {
+            accumulate_sse_usage_value_for_shape_with_policy(
+                event,
+                None,
+                &mut usage,
+                shape,
+                ServiceTierMergePolicy::Standard,
+            );
+        }
+        usage
+    }
+
+    #[test]
+    fn muse_token_usage_counts_cached_input_once_in_every_wire_format() {
+        let responses_usage = serde_json::json!({
+            "input_tokens": 1847, "output_tokens": 98, "total_tokens": 1945,
+            "input_tokens_details": {"cached_tokens": 1792},
+            "output_tokens_details": {"reasoning_tokens": 40}
+        });
+        let chat = serde_json::json!({"usage": {
+            "prompt_tokens": 1847, "completion_tokens": 98, "total_tokens": 1945,
+            "prompt_tokens_details": {"cached_tokens": 1792},
+            "completion_tokens_details": {"reasoning_tokens": 40}
+        }});
+        let messages_usage = serde_json::json!({
+            "input_tokens": 1847, "output_tokens": 98, "cache_read_input_tokens": 1792,
+            "output_tokens_details": {"thinking_tokens": 40}
+        });
+        for (name, usage) in [
+            (
+                "responses body",
+                observe_muse(
+                    &serde_json::json!({"status": "completed", "usage": responses_usage}),
+                    UsageShape::MuseResponses,
+                ),
+            ),
+            (
+                "responses stream",
+                stream_muse(
+                    &[
+                        serde_json::json!({"type": "response.created", "response": {"usage": null}}),
+                        serde_json::json!({
+                            "type": "response.completed",
+                            "response": {"usage": responses_usage}
+                        }),
+                    ],
+                    UsageShape::MuseResponses,
+                ),
+            ),
+            (
+                "chat body",
+                observe_muse(&chat, UsageShape::OpenaiChatCompletions),
+            ),
+            (
+                "chat stream",
+                stream_muse(
+                    std::slice::from_ref(&chat),
+                    UsageShape::OpenaiChatCompletions,
+                ),
+            ),
+            (
+                "messages body",
+                observe_muse(
+                    &serde_json::json!({"content": [], "usage": messages_usage}),
+                    UsageShape::MuseMessages,
+                ),
+            ),
+            (
+                "messages stream",
+                stream_muse(
+                    &[
+                        serde_json::json!({
+                            "type": "message_start",
+                            "message": {"usage": {"input_tokens": 0, "output_tokens": 0}}
+                        }),
+                        serde_json::json!({"type": "message_delta", "usage": messages_usage}),
+                    ],
+                    UsageShape::MuseMessages,
+                ),
+            ),
+        ] {
+            assert!(usage.has_billable_usage(), "{name}");
+            assert_eq!(usage.input_tokens, 55, "{name}");
+            assert_eq!(usage.cache_read_input_tokens, 1792, "{name}");
+            assert_eq!(usage.output_tokens, 98, "{name}");
+            assert_eq!(usage.thinking_tokens, 40, "{name}");
+            assert_eq!(usage.cache_read_evidence, CacheTokenEvidence::Positive);
+            assert_eq!(usage.media_usage, None, "{name}");
+        }
+    }
+
+    #[test]
+    fn muse_messages_cached_counts_larger_than_input_are_separate_counters() {
+        for (input, read, creation, expected_input) in [
+            (100, 100, 0, 0),
+            (100, 101, 0, 100),
+            (100, 60, 30, 10),
+            (100, 60, 50, 100),
+            (100, 0, 0, 100),
+        ] {
+            let usage = observe_muse(
+                &serde_json::json!({"usage": {
+                    "input_tokens": input, "output_tokens": 1,
+                    "cache_read_input_tokens": read, "cache_creation_input_tokens": creation
+                }}),
+                UsageShape::MuseMessages,
+            );
+            assert_eq!(
+                usage.input_tokens, expected_input,
+                "{input}/{read}/{creation}"
+            );
+            assert_eq!(usage.cache_read_input_tokens, read);
+            assert_eq!(usage.cache_creation_input_tokens, creation);
+        }
+    }
+
+    #[test]
+    fn muse_responses_report_searches_code_runs_history_and_segmentation() {
+        let response = serde_json::json!({
+            "status": "completed",
+            "previous_response_id": "resp_prior",
+            "output": [
+                {"type": "web_search_call", "status": "completed"},
+                {"type": "web_search_call", "status": "completed",
+                 "action": {"type": "search", "query": "a", "queries": ["a", "b"]}},
+                {"type": "web_search_call", "status": "completed",
+                 "action": {"type": "open_page", "url": "https://example.com"}},
+                {"type": "web_search_call", "status": "failed",
+                 "action": {"type": "search", "query": "c"}},
+                {"type": "code_interpreter_call", "status": "completed"},
+                {"type": "message", "content": []}
+            ],
+            "usage": {"input_tokens": 10, "output_tokens": 5}
+        });
+        let body = observe_muse(&response, UsageShape::MuseResponses);
+        let streamed = stream_muse(
+            &[
+                serde_json::json!({
+                    "type": "response.output_item.done",
+                    "item": {"type": "web_search_call", "status": "completed"}
+                }),
+                serde_json::json!({"type": "response.completed", "response": response}),
+            ],
+            UsageShape::MuseResponses,
+        );
+        for usage in [body, streamed] {
+            assert_eq!(
+                usage.media_usage,
+                Some(MediaUsage {
+                    web_search_queries: Some(3),
+                    ..MediaUsage::default()
+                })
+            );
+            assert_eq!(
+                usage.server_side_tool_usage,
+                Some(BTreeMap::from([("code_interpreter".to_owned(), 1)]))
+            );
+            assert!(usage.input_history_unreported);
+        }
+
+        for (field, expected) in [
+            (
+                "images_processed",
+                MediaUsage {
+                    segmented_images: Some(1),
+                    ..MediaUsage::default()
+                },
+            ),
+            (
+                "video_frames_processed",
+                MediaUsage {
+                    segmented_frames: Some(50),
+                    ..MediaUsage::default()
+                },
+            ),
+        ] {
+            let count = expected
+                .segmented_images
+                .or(expected.segmented_frames)
+                .unwrap();
+            let mut reported = serde_json::json!({"input_tokens": 1, "output_tokens": 1});
+            reported[field] = count.into();
+            let usage = observe_muse(
+                &serde_json::json!({"previous_response_id": null, "usage": reported}),
+                UsageShape::MuseResponses,
+            );
+            assert_eq!(usage.media_usage, Some(expected), "{field}");
+            assert!(!usage.input_history_unreported);
+        }
+    }
+
+    #[test]
+    fn muse_queued_background_response_has_no_billable_usage() {
+        let usage = observe_muse(
+            &serde_json::json!({"status": "queued", "background": true, "output": [], "usage": null}),
+            UsageShape::MuseResponses,
+        );
+        assert!(!usage.has_billable_usage());
+        assert_eq!(usage.media_usage, None);
+    }
+
+    #[test]
+    fn muse_messages_count_server_tools_once() {
+        let search = serde_json::json!({
+            "type": "server_tool_use", "name": "web_search", "input": {"query": "q"}
+        });
+        let open = serde_json::json!({
+            "type": "server_tool_use", "name": "web_search", "input": {"url": "https://example.com"}
+        });
+        let run = serde_json::json!({
+            "type": "server_tool_use", "name": "code_execution", "input": {"code": "1"}
+        });
+        let body = observe_muse(
+            &serde_json::json!({
+                "content": [search, open, run, {"type": "tool_use", "name": "web_search"}],
+                "usage": {"input_tokens": 1, "output_tokens": 1}
+            }),
+            UsageShape::MuseMessages,
+        );
+        let streamed = stream_muse(
+            &[
+                serde_json::json!({"type": "content_block_start", "content_block": {
+                    "type": "server_tool_use", "name": "web_search", "input": {}
+                }}),
+                serde_json::json!({"type": "content_block_delta", "delta": {
+                    "type": "input_json_delta", "partial_json": "{\"query\":\"q\"}"
+                }}),
+                serde_json::json!({"type": "content_block_start", "content_block": run}),
+                serde_json::json!({"type": "message_delta", "usage": {"output_tokens": 1}}),
+            ],
+            UsageShape::MuseMessages,
+        );
+        for usage in [body, streamed] {
+            assert_eq!(
+                usage.media_usage.and_then(|media| media.web_search_queries),
+                Some(1)
+            );
+            assert_eq!(
+                usage.server_side_tool_usage,
+                Some(BTreeMap::from([("code_interpreter".to_owned(), 1)]))
+            );
+        }
+    }
+
+    #[test]
+    fn muse_images_count_final_images_and_keep_zero_apart_from_unreported() {
+        for (body, expected) in [
+            (
+                r#"{"data":[{"b64_json":"QUJD"},{"url":"https://example.com/1"}],"usage":{"input_tokens":7,"output_tokens":9}}"#,
+                Some(2),
+            ),
+            (r#"{"data":[]}"#, Some(0)),
+            (r#"{"created":1}"#, None),
+        ] {
+            let value: Value = serde_json::from_str(body).unwrap();
+            for usage in [
+                observe_muse_images_json_body(body.as_bytes()).usage,
+                observe_muse(&value, UsageShape::MuseImages),
+            ] {
+                assert_eq!(
+                    usage.media_usage.as_ref().and_then(|media| media.images),
+                    expected,
+                    "{body}"
+                );
+                assert_eq!(usage.has_billable_usage(), expected.is_some(), "{body}");
+            }
+        }
+
+        let streamed = stream_muse(
+            &[
+                serde_json::json!({"type": "image_generation.partial_image", "b64_json": "QQ=="}),
+                serde_json::json!({"type": "image_generation.completed", "b64_json": "QQ=="}),
+                serde_json::json!({
+                    "type": "image_generation.completed", "b64_json": "QQ==",
+                    "usage": {"input_tokens": 7, "output_tokens": 9}
+                }),
+            ],
+            UsageShape::MuseImages,
+        );
+        assert_eq!(streamed.media_usage.and_then(|media| media.images), Some(2));
+        assert_eq!(streamed.output_tokens, 9);
+
+        let in_response = observe_muse(
+            &serde_json::json!({
+                "output": [
+                    {"type": "image_generation_call", "result": "QQ=="},
+                    {"type": "image_generation_call", "result": null}
+                ],
+                "usage": {"input_tokens": 1, "output_tokens": 1}
+            }),
+            UsageShape::MuseResponses,
+        );
+        assert_eq!(
+            in_response.media_usage.and_then(|media| media.images),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn muse_video_is_billable_only_when_completed_with_reported_seconds() {
+        let reported = serde_json::json!({
+            "output_video_seconds": 10, "input_video_seconds": 0, "input_images": 2
+        });
+        for (video, billable, media) in [
+            (
+                serde_json::json!({"status": "queued", "seconds": "10"}),
+                false,
+                None,
+            ),
+            (
+                serde_json::json!({"status": "failed", "seconds": "10", "usage": reported}),
+                false,
+                None,
+            ),
+            (
+                serde_json::json!({"object": "list", "data": [
+                    {"status": "completed", "usage": reported}
+                ]}),
+                false,
+                None,
+            ),
+            // `seconds` alone does not say whether input video was billed.
+            (
+                serde_json::json!({"status": "completed", "seconds": "10"}),
+                false,
+                None,
+            ),
+            (
+                serde_json::json!({"status": "completed", "usage": null}),
+                false,
+                None,
+            ),
+            (
+                serde_json::json!({"status": "completed", "seconds": "10", "usage": reported}),
+                true,
+                Some(MediaUsage {
+                    output_video_seconds: Some(10.0),
+                    input_video_seconds: Some(0.0),
+                    ..MediaUsage::default()
+                }),
+            ),
+            (
+                serde_json::json!({"status": "completed", "usage": {
+                    "output_video_seconds": "4.5", "input_video_seconds": -1
+                }}),
+                false,
+                None,
+            ),
+            (
+                serde_json::json!({"status": "completed", "usage": {
+                    "output_video_seconds": "4.5", "input_video_seconds": 0
+                }}),
+                true,
+                Some(MediaUsage {
+                    output_video_seconds: Some(4.5),
+                    input_video_seconds: Some(0.0),
+                    ..MediaUsage::default()
+                }),
+            ),
+        ] {
+            let usage = observe_muse(&video, UsageShape::MuseVideo);
+            assert_eq!(usage.has_billable_usage(), billable, "{video}");
+            assert_eq!(usage.media_usage, media, "{video}");
+        }
+    }
+
+    #[test]
+    fn muse_transcription_uses_the_last_cumulative_audio_time_in_whole_seconds() {
+        let seconds = |usage: &UsageCounts| {
+            usage
+                .media_usage
+                .as_ref()
+                .and_then(|media| media.audio_seconds)
+        };
+        for (ms, expected) in [(8_240, Some(8)), (999, Some(0)), (1_000, Some(1))] {
+            let usage = observe_muse(
+                &serde_json::json!({"transcript": "hi", "audioDurationMs": ms}),
+                UsageShape::MuseTranscribe,
+            );
+            assert_eq!(seconds(&usage), expected, "{ms}");
+        }
+        let streamed = stream_muse(
+            &[
+                serde_json::json!({"type": "transcript", "audioProcessedMs": 2_400}),
+                serde_json::json!({"type": "audioProgress", "audioProcessedMs": 4_640}),
+                serde_json::json!({"type": "speechComplete", "audioProcessedMs": 3_600}),
+            ],
+            UsageShape::MuseTranscribe,
+        );
+        assert_eq!(seconds(&streamed), Some(4));
+
+        let unreported = stream_muse(
+            &[serde_json::json!({"type": "transcript", "transcript": "hi"})],
+            UsageShape::MuseTranscribe,
+        );
+        assert_eq!(seconds(&unreported), None);
+        assert!(!unreported.has_billable_usage());
     }
 }

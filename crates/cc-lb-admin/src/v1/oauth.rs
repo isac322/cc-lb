@@ -18,6 +18,7 @@ use cc_lb_control::anthropic_compat::{
     CLAUDE_CODE_STABLE_VERSION_FALLBACK, CLAUDE_CODE_STABLE_VERSION_KEY, claude_code_user_agent,
 };
 use cc_lb_control::anthropic_metadata::make_metadata_http_client;
+use cc_lb_control::muse_subscription::{MuseBootstrap, metadata_record, quota_samples};
 use cc_lb_control::xai_subscription::{XaiBootstrap, XaiSubscriptionObservation, xai_quota_fence};
 use cc_lb_control::{AuditPayload, MetadataRefreshRecords, fetch_metadata_only};
 use cc_lb_oauth_protocol::{
@@ -55,6 +56,9 @@ use crate::oauth_pkce::{
     PkceExchangeOutcome, PkceHandshakeState, complete_pkce_flow, complete_pkce_form_flow,
     start_pkce_flow, start_pkce_flow_without_code,
 };
+
+mod muse;
+pub(super) use muse::{prepare_muse_import, publish_muse_import};
 
 const PKCE_FLOW_TTL_SECS: u64 = 900;
 
@@ -125,12 +129,13 @@ impl OAuthReconnectProjection {
     fn from_bundle(bundle: &OAuthTokenBundle, now: u64) -> Self {
         Self {
             has_credentials: true,
-            status: if bundle.expires_at_unix_secs <= now {
+            // A Muse key has no expiry; only a rejection ends it.
+            status: if bundle.muse.is_none() && bundle.expires_at_unix_secs <= now {
                 "expired"
             } else {
                 "active"
             },
-            expires_at_unix_secs: Some(bundle.expires_at_unix_secs),
+            expires_at_unix_secs: bundle.known_expires_at_unix_secs(),
             refresh_token_present: !bundle.refresh_token.is_empty(),
             // A stored refresh deadline cannot drive warnings for access-only grants.
             refresh_token_expires_at_unix_secs: if bundle.never_refresh {
@@ -138,7 +143,10 @@ impl OAuthReconnectProjection {
             } else {
                 bundle.refresh_token_expires_at_unix_secs
             },
-            mode: Some(OAuthTokenMode::from_never_refresh(bundle.never_refresh)),
+            mode: bundle
+                .muse
+                .is_none()
+                .then(|| OAuthTokenMode::from_never_refresh(bundle.never_refresh)),
             can_refresh: !bundle.never_refresh,
         }
     }
@@ -188,6 +196,17 @@ enum OAuthProvider {
     Openai,
     Gemini,
     Xai,
+    Muse,
+}
+
+impl OAuthProvider {
+    /// Device-code providers whose one-use grant is polled under a flow lease.
+    fn uses_leased_device_flow(self) -> bool {
+        match self {
+            Self::Xai | Self::Muse => true,
+            Self::Anthropic | Self::Openai | Self::Gemini => false,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -272,9 +291,11 @@ struct CreateFromDraftRequest {
 #[derive(Serialize)]
 struct CompleteResponse {
     upstream_id: Uuid,
-    expires_at_unix_secs: u64,
+    /// `None` when the provider reports no token lifetime.
+    expires_at_unix_secs: Option<u64>,
     access_token_fingerprint: String,
-    mode: OAuthTokenMode,
+    /// `None` for Muse, like the status endpoint.
+    mode: Option<OAuthTokenMode>,
     long_lived_fallback: bool,
     fallback_reason: Option<LongLivedFallbackReason>,
     granted_expires_in_secs: Option<u64>,
@@ -286,7 +307,8 @@ struct DraftCompleteResponse {
     suggested_name: String,
     subscription_metadata: Option<UpstreamSubscriptionMetadataRecord>,
     organization_metadata: Option<OrganizationMetadataRecord>,
-    mode: OAuthTokenMode,
+    /// `None` for Muse, like the status endpoint.
+    mode: Option<OAuthTokenMode>,
     long_lived_fallback: bool,
     fallback_reason: Option<LongLivedFallbackReason>,
     granted_expires_in_secs: Option<u64>,
@@ -323,6 +345,9 @@ struct DeviceState {
     expires_at_unix_secs: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     next_poll_at_unix_secs: Option<u64>,
+    /// Redeemed Muse grant whose key exchange has not succeeded yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    muse_grant: Option<cc_lb_oauth_protocol::MuseImportedGrant>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -395,6 +420,7 @@ async fn start_oauth(
             | UpstreamKind::OpenaiOauth
             | UpstreamKind::GeminiOauth
             | UpstreamKind::XaiOauth
+            | UpstreamKind::MuseOauth
     ) {
         return (
             StatusCode::BAD_REQUEST,
@@ -404,11 +430,11 @@ async fn start_oauth(
     }
     if matches!(
         upstream.kind,
-        UpstreamKind::OpenaiOauth | UpstreamKind::XaiOauth
+        UpstreamKind::OpenaiOauth | UpstreamKind::XaiOauth | UpstreamKind::MuseOauth
     ) {
         let flow = match parse_openai_flow(payload.flow.as_deref()) {
             Ok(flow)
-                if upstream.kind != UpstreamKind::XaiOauth || flow == OpenAiFlow::DeviceCode =>
+                if upstream.kind == UpstreamKind::OpenaiOauth || flow == OpenAiFlow::DeviceCode =>
             {
                 flow
             }
@@ -579,7 +605,8 @@ async fn start_oauth_draft(
     let Some(storage) = state.storage.as_ref() else {
         return StatusCode::NOT_IMPLEMENTED.into_response();
     };
-    if payload.provider == OAuthProvider::Xai {
+    if payload.provider.uses_leased_device_flow() {
+        let provider = payload.provider;
         if payload
             .flow
             .as_deref()
@@ -588,16 +615,14 @@ async fn start_oauth_draft(
             return unsupported_flow_response();
         }
         let now = cc_lb_clock::unix_secs(state.clock.now());
-        let Some((device, verification_url)) =
-            start_xai_device(&http_client(), XAI_OAUTH_DEVICE_CODE_URL, now).await
-        else {
-            return xai_device_unavailable("device_login_unavailable");
+        let Some((device, verification_url)) = start_leased_device(provider, now).await else {
+            return device_unavailable(provider, "device_login_unavailable");
         };
         let Ok(state_token) = encode_state(Uuid::nil()) else {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         };
         let in_flight = InFlightPkce {
-            provider: OAuthProvider::Xai,
+            provider,
             handshake: None,
             created_at_unix_secs: now,
             initiated_by: identity.audit_fields(),
@@ -612,7 +637,7 @@ async fn start_oauth_draft(
         return Json(DraftStartResponse {
             authorize_url: None,
             state_token,
-            provider: OAuthProvider::Xai,
+            provider,
             flow: "device_code",
             verification_url: Some(verification_url),
             user_code: Some(device.user_code),
@@ -967,6 +992,7 @@ async fn complete_oauth_draft_at(
     let provider = in_flight.provider;
     let storage = Arc::clone(storage);
     let response = async {
+        let mut muse_exchange = None;
         let (
             credentials,
             account_identity,
@@ -988,6 +1014,48 @@ async fn complete_oauth_draft_at(
                 Ok(value) => value,
                 Err(response) => return *response,
             };
+            (
+                credentials,
+                identity,
+                OAuthTokenMode::Refreshing,
+                false,
+                None,
+                None,
+            )
+        } else if provider == OAuthProvider::Muse {
+            // Runs detached: a disconnect must not lose the one-use device code
+            // between redeeming it and sealing the token into the flow.
+            let endpoints = muse::MuseEndpoints::current();
+            let completion = {
+                let (state, storage) = (state.clone(), Arc::clone(&storage));
+                let (state_token, flow) = (payload.state_token.clone(), in_flight.clone());
+                let sealed = snapshot.encrypted_payload.clone();
+                complete_after_commit(&state.post_commit_tracker.clone(), async move {
+                    muse::complete_muse_device(
+                        &state,
+                        storage.as_ref(),
+                        &state_token,
+                        &flow,
+                        sealed,
+                        &endpoints,
+                    )
+                    .await
+                })
+                .await
+            };
+            let login = match completion {
+                Ok(Ok((login, sealed))) => {
+                    snapshot.encrypted_payload = sealed;
+                    login
+                }
+                Ok(Err(response)) => return *response,
+                Err(PostCommitAborted) => {
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
+            };
+            let credentials = login.credentials();
+            let identity = muse::identity(&login.exchange);
+            muse_exchange = Some(login.exchange);
             (
                 credentials,
                 identity,
@@ -1230,7 +1298,7 @@ async fn complete_oauth_draft_at(
             expires_at_unix_secs: credentials.expires_at,
             refresh_token_expires_at_unix_secs: credentials.refresh_token_expires_at_unix_secs,
             account_id: account_identity.account_id.clone().or_else(|| {
-                (provider != OAuthProvider::Xai)
+                (!provider.uses_leased_device_flow())
                     .then(|| account_identity.account_email.clone())
                     .flatten()
             }),
@@ -1241,7 +1309,10 @@ async fn complete_oauth_draft_at(
                 cc_lb_aead::GeminiOAuthProfile::default()
             },
             scopes: credentials.scopes,
-            never_refresh: mode.never_refresh(),
+            never_refresh: mode.never_refresh() || muse_exchange.is_some(),
+            muse: muse_exchange.as_deref().and_then(|exchange| {
+                muse::minted_key(exchange, cc_lb_clock::unix_secs(state.clock.now()))
+            }),
         };
         let encrypted_tokens = match AeadEncryptedField::<OAuthTokenBundle>::encrypt(
             &state.aead,
@@ -1251,11 +1322,12 @@ async fn complete_oauth_draft_at(
             Ok(encrypted) => encrypted,
             Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         };
-        // xAI has already consumed its one-use device code. Register the
+        // The one-use device code is already consumed. Register the
         // continuation before optional HTTP reads so a disconnect cannot lose
         // the exchanged grant or interrupt its audit.
-        let exchange_tracker =
-            (provider == OAuthProvider::Xai).then(|| state.post_commit_tracker.clone());
+        let exchange_tracker = provider
+            .uses_leased_device_flow()
+            .then(|| state.post_commit_tracker.clone());
         let finish_exchange = async move {
             let mut account_identity = account_identity;
             let mut xai_quota_samples = Vec::new();
@@ -1300,7 +1372,7 @@ async fn complete_oauth_draft_at(
                     &bundle.access_token,
                 )
                 .await;
-                let observed_at = now_xai_observation_millis(&state);
+                let observed_at = now_observation_millis(&state);
                 xai_quota_samples = observation.quota_samples(Uuid::nil(), observed_at);
                 let (record, identity) = observation.metadata_record(
                     Uuid::nil(),
@@ -1309,6 +1381,16 @@ async fn complete_oauth_draft_at(
                     None,
                     observed_at,
                 );
+                account_identity = identity;
+                MetadataRefreshRecords {
+                    subscription_metadata_record: record,
+                    organization_metadata_record: None,
+                }
+            } else if let Some(exchange) = muse_exchange.as_deref() {
+                let observed_at = now_observation_millis(&state);
+                xai_quota_samples = quota_samples(exchange, observed_at, Uuid::nil());
+                let (record, identity) =
+                    metadata_record(Uuid::nil(), 1, exchange, None, observed_at);
                 account_identity = identity;
                 MetadataRefreshRecords {
                     subscription_metadata_record: record,
@@ -1353,7 +1435,7 @@ async fn complete_oauth_draft_at(
                     return invalid_state_response("state token is for an existing upstream");
                 }
             }
-            if provider != OAuthProvider::Xai
+            if !provider.uses_leased_device_flow()
                 && let Err(response) =
                     persist_pkce_flow(&state, storage.as_ref(), &payload.state_token, &in_flight)
                         .await
@@ -1363,14 +1445,14 @@ async fn complete_oauth_draft_at(
             let state_token = payload.state_token;
             let post_commit_tracker = state.post_commit_tracker.clone();
             let save_and_reply = async move {
-                if provider == OAuthProvider::Xai
-                    && let Err(response) = commit_xai_device_success(
+                if provider.uses_leased_device_flow()
+                    && let Err(response) = commit_device_success(
                         &state.aead,
                         state.clock.as_ref(),
                         storage.as_ref(),
                         &state_token,
                         snapshot.encrypted_payload,
-                        XaiDeviceSuccess::Draft(&in_flight),
+                        DeviceSuccess::Draft(&in_flight),
                     )
                     .await
                 {
@@ -1410,7 +1492,7 @@ async fn complete_oauth_draft_at(
                     suggested_name,
                     subscription_metadata: Some(records.subscription_metadata_record),
                     organization_metadata: records.organization_metadata_record,
-                    mode,
+                    mode: (provider != OAuthProvider::Muse).then_some(mode),
                     long_lived_fallback,
                     fallback_reason,
                     granted_expires_in_secs,
@@ -1419,7 +1501,7 @@ async fn complete_oauth_draft_at(
                 })
                 .into_response()
             };
-            if provider == OAuthProvider::Xai {
+            if provider.uses_leased_device_flow() {
                 save_and_reply.await
             } else {
                 complete_after_commit(&post_commit_tracker, save_and_reply)
@@ -1481,7 +1563,8 @@ async fn create_upstream_from_oauth_draft(
         return invalid_state_response("OAuth draft is missing or incomplete");
     };
     let name = payload.name.clone();
-    let base_url = match payload.base_url {
+    let has_custom_base_url = payload.base_url.is_some();
+    let mut base_url = match payload.base_url {
         Some(base_url) => Some(base_url),
         None => {
             let value = match provider {
@@ -1489,6 +1572,7 @@ async fn create_upstream_from_oauth_draft(
                 OAuthProvider::Openai => "https://chatgpt.com/backend-api/codex",
                 OAuthProvider::Gemini => "https://daily-cloudcode-pa.googleapis.com",
                 OAuthProvider::Xai => "https://cli-chat-proxy.grok.com/",
+                OAuthProvider::Muse => "https://api.meta.ai/",
             };
             match Url::parse(value) {
                 Ok(base_url) => Some(base_url),
@@ -1516,6 +1600,15 @@ async fn create_upstream_from_oauth_draft(
             .await;
         }
     };
+    // Meta names the origin each key belongs to.
+    if !has_custom_base_url
+        && let Some(origin) = bundle
+            .muse
+            .as_ref()
+            .and_then(|key| cc_lb_oauth_protocol::muse_api_origin(&key.api_origin))
+    {
+        base_url = Some(origin);
+    }
     let tokens = match AeadEncryptedField::<OAuthTokenBundle>::encrypt(
         state.aead.as_ref(),
         &bundle,
@@ -1536,9 +1629,9 @@ async fn create_upstream_from_oauth_draft(
     let state_token = payload.state_token;
     let post_commit_tracker = state.post_commit_tracker.clone();
     match complete_after_commit(&post_commit_tracker, async move {
-        if provider == OAuthProvider::Xai
+        if provider.uses_leased_device_flow()
             && let Err(response) =
-                consume_xai_pkce_flow(storage.as_ref(), &state_token, &snapshot.encrypted_payload)
+                consume_device_flow(storage.as_ref(), &state_token, &snapshot.encrypted_payload)
                     .await
         {
             return *response;
@@ -1553,6 +1646,7 @@ async fn create_upstream_from_oauth_draft(
                     OAuthProvider::Openai => UpstreamKind::OpenaiOauth,
                     OAuthProvider::Gemini => UpstreamKind::GeminiOauth,
                     OAuthProvider::Xai => UpstreamKind::XaiOauth,
+                    OAuthProvider::Muse => UpstreamKind::MuseOauth,
                 },
                 base_url,
                 api_key_ciphertext: None,
@@ -1560,7 +1654,7 @@ async fn create_upstream_from_oauth_draft(
                     tokens,
                     never_refresh: bundle.never_refresh,
                 }),
-                warmup_enabled: provider != OAuthProvider::Xai,
+                warmup_enabled: !matches!(provider, OAuthProvider::Xai | OAuthProvider::Muse),
                 warmup_dialect_plugin: None,
                 workspace_id: None,
                 vertex: None,
@@ -1570,8 +1664,8 @@ async fn create_upstream_from_oauth_draft(
             },
         )
         .await;
-        let result = if provider == OAuthProvider::Xai {
-            settle_xai_draft_insert(
+        let result = if provider.uses_leased_device_flow() {
+            settle_device_draft_insert(
                 storage.as_ref(),
                 state.clock.as_ref(),
                 &snapshot,
@@ -1635,7 +1729,7 @@ async fn create_upstream_from_oauth_draft(
             if let Some(base_url) = created.base_url.as_ref().filter(|url| {
                 !matches!(url.host_str(), Some("api.x.ai" | "cli-chat-proxy.grok.com"))
             }) {
-                let observed_at = now_xai_observation_millis(&state);
+                let observed_at = now_observation_millis(&state);
                 let observation =
                     XaiSubscriptionObservation::fetch(Some(base_url), &bundle.access_token).await;
                 let custom_samples = observation.quota_samples(created.id, observed_at);
@@ -1651,7 +1745,7 @@ async fn create_upstream_from_oauth_draft(
                     Some(&subscription_record),
                     observed_at,
                 );
-                store_xai_onboarding_metadata(
+                store_onboarding_metadata(
                     storage.as_ref(),
                     &created,
                     &record,
@@ -1659,10 +1753,21 @@ async fn create_upstream_from_oauth_draft(
                 )
                 .await;
             }
-            publish_xai_onboarding_quota(
+            publish_onboarding_quota(
                 storage.as_ref(),
                 &state.dynamic_view,
                 &created,
+                &xai_quota_fence(&created),
+                &mut samples,
+            )
+            .await;
+        } else if provider == OAuthProvider::Muse {
+            let mut samples = completion.xai_quota_samples;
+            publish_onboarding_quota(
+                storage.as_ref(),
+                &state.dynamic_view,
+                &created,
+                &cc_lb_control::muse_subscription::muse_quota_fence(&created),
                 &mut samples,
             )
             .await;
@@ -1680,7 +1785,7 @@ async fn create_upstream_from_oauth_draft(
             .await;
         }
 
-        if provider != OAuthProvider::Xai
+        if !provider.uses_leased_device_flow()
             && let Err(response) = delete_pkce_flow(storage.as_ref(), &state_token).await
         {
             // The upstream and its metadata are committed even though PKCE
@@ -1792,7 +1897,10 @@ async fn complete_oauth(
     };
     if matches!(
         current.kind,
-        UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth | UpstreamKind::XaiOauth
+        UpstreamKind::OpenaiOauth
+            | UpstreamKind::GeminiOauth
+            | UpstreamKind::XaiOauth
+            | UpstreamKind::MuseOauth
     ) {
         let storage = Arc::clone(storage);
         let post_commit_tracker = state.post_commit_tracker.clone();
@@ -1893,6 +2001,7 @@ async fn complete_oauth(
         oauth_profile: cc_lb_aead::GeminiOAuthProfile::default(),
         scopes: credentials.scopes,
         never_refresh: mode.never_refresh(),
+        muse: None,
     };
     let encrypted = match cc_lb_aead::AeadEncryptedField::<OAuthTokenBundle>::encrypt(
         &state.aead,
@@ -1976,9 +2085,9 @@ async fn complete_oauth(
 
         let mut response = Json(CompleteResponse {
             upstream_id: updated.id,
-            expires_at_unix_secs: bundle.expires_at_unix_secs,
+            expires_at_unix_secs: Some(bundle.expires_at_unix_secs),
             access_token_fingerprint,
-            mode,
+            mode: Some(mode),
             long_lived_fallback,
             fallback_reason,
             granted_expires_in_secs,
@@ -2118,6 +2227,20 @@ pub(super) fn provider_account_identity_from_bootstrap(
                 claims.account_id.clone_from(&bundle.account_id);
                 claims
             }),
+        UpstreamKind::MuseOauth => raw_bootstrap
+            .and_then(|raw| {
+                MuseBootstrap::bound_from_raw(
+                    raw,
+                    bundle.account_id.as_deref(),
+                    upstream.oauth_token_generation,
+                )
+            })
+            .map(|bootstrap| bootstrap.oauth_account)
+            .unwrap_or_else(|| OAuthAccountIdentity {
+                account_id: bundle.account_id.clone(),
+                account_email: bundle.account_id.clone(),
+                ..OAuthAccountIdentity::default()
+            }),
         UpstreamKind::GeminiOauth => {
             let (mut identity, metadata_generation) = oauth_account_from_bootstrap(raw_bootstrap);
             if !gemini_identity_is_bound(
@@ -2194,7 +2317,7 @@ fn open_pkce_payload(aead: &AeadService, flow: &StoredOAuthPkceFlow) -> Option<I
     serde_json::from_slice(&payload).ok()
 }
 
-async fn settle_xai_draft_insert<F>(
+async fn settle_device_draft_insert<F>(
     storage: &dyn OAuthPkceStore,
     clock: &dyn cc_lb_clock::Clock,
     snapshot: &StoredOAuthPkceFlow,
@@ -2240,7 +2363,7 @@ async fn delete_pkce_flow(storage: &dyn Storage, state_token: &str) -> Result<()
         .map_err(|error| storage_error_response(&error))
 }
 
-async fn replace_xai_pkce_flow(
+async fn replace_device_flow(
     aead: &AeadService,
     storage: &dyn OAuthPkceStore,
     state_token: &str,
@@ -2249,14 +2372,14 @@ async fn replace_xai_pkce_flow(
 ) -> Result<(), Box<Response>> {
     let replacement = seal_pkce_payload(aead, state_token, flow)
         .ok_or_else(|| Box::new(StatusCode::INTERNAL_SERVER_ERROR.into_response()))?;
-    check_xai_pkce_mutation(
+    check_device_flow_mutation(
         storage
             .replace_pkce_flow_if_current(state_token, snapshot, &replacement)
             .await,
     )
 }
 
-enum XaiDeviceSuccess<'a> {
+enum DeviceSuccess<'a> {
     Draft(&'a InFlightPkce),
     Reconnect {
         upstream_id: Uuid,
@@ -2264,21 +2387,21 @@ enum XaiDeviceSuccess<'a> {
     },
 }
 
-async fn commit_xai_device_success(
+async fn commit_device_success(
     aead: &AeadService,
     clock: &dyn cc_lb_clock::Clock,
     storage: &dyn OAuthPkceStore,
     state_token: &str,
     mut expected: Vec<u8>,
-    success: XaiDeviceSuccess<'_>,
+    success: DeviceSuccess<'_>,
 ) -> Result<(), Box<Response>> {
     const MAX_ATTEMPTS: usize = 4;
     let replacement = match &success {
-        XaiDeviceSuccess::Draft(completed) => Some(
+        DeviceSuccess::Draft(completed) => Some(
             seal_pkce_payload(aead, state_token, completed)
                 .ok_or_else(|| Box::new(StatusCode::INTERNAL_SERVER_ERROR.into_response()))?,
         ),
-        XaiDeviceSuccess::Reconnect { .. } => None,
+        DeviceSuccess::Reconnect { .. } => None,
     };
     for attempt in 1..=MAX_ATTEMPTS {
         let result = if let Some(replacement) = &replacement {
@@ -2307,20 +2430,20 @@ async fn commit_xai_device_success(
         };
         let same_pending_target = match (&success, open_pkce_payload(aead, &current)) {
             (
-                XaiDeviceSuccess::Draft(_),
+                DeviceSuccess::Draft(completed),
                 Some(InFlightPkce {
-                    provider: OAuthProvider::Xai,
+                    provider,
                     target: PkceTarget::PendingDraft { completed: None },
                     ..
                 }),
-            ) => true,
+            ) => completed.provider == provider,
             (
-                XaiDeviceSuccess::Reconnect {
+                DeviceSuccess::Reconnect {
                     upstream_id,
                     expected_revision,
                 },
                 Some(InFlightPkce {
-                    provider: OAuthProvider::Xai,
+                    provider: OAuthProvider::Xai | OAuthProvider::Muse,
                     target:
                         PkceTarget::ExistingUpstream {
                             upstream_id: current_id,
@@ -2337,22 +2460,22 @@ async fn commit_xai_device_success(
         }
         expected = current.encrypted_payload;
     }
-    check_xai_pkce_mutation(Ok(false))
+    check_device_flow_mutation(Ok(false))
 }
 
-async fn consume_xai_pkce_flow(
+async fn consume_device_flow(
     storage: &dyn Storage,
     state_token: &str,
     snapshot: &[u8],
 ) -> Result<(), Box<Response>> {
-    check_xai_pkce_mutation(
+    check_device_flow_mutation(
         storage
             .delete_pkce_flow_if_current(state_token, snapshot)
             .await,
     )
 }
 
-fn check_xai_pkce_mutation(result: Result<bool, StorageError>) -> Result<(), Box<Response>> {
+fn check_device_flow_mutation(result: Result<bool, StorageError>) -> Result<(), Box<Response>> {
     match result {
         Ok(true) => Ok(()),
         Ok(false) => Err(Box::new(invalid_state_response(
@@ -2867,6 +2990,7 @@ async fn request_openai_device_code(
         poll_interval_secs,
         expires_at_unix_secs,
         next_poll_at_unix_secs: None,
+        muse_grant: None,
     })
 }
 
@@ -3407,7 +3531,16 @@ fn provider_flow_error(
         }
         "missing_existing_identity" => "The saved account identity could not be verified.",
         "missing_account_identity" => "The provider did not return an account identity.",
+        "account_mismatch" if provider == OAuthProvider::Muse => {
+            "Reconnect with the same Meta account as the saved upstream."
+        }
         "account_mismatch" => "Reconnect with the same xAI account as the saved upstream.",
+        "origin_changed" => cc_lb_control::muse_key_exchange::MUSE_ORIGIN_CHANGED,
+        "credential_rejected" => "Meta rejected this login. Sign in to Muse Code again.",
+        "muse_exchange_failed" => "Meta did not answer the key exchange. Try again.",
+        "muse_key_unavailable" => {
+            "Meta did not issue an API key for this account. Check the account's Muse Code plan and billing."
+        }
         _ => "The connection could not be completed.",
     };
     oauth_provider_error_response(
@@ -3443,6 +3576,7 @@ async fn complete_provider_oauth(
             || (current.kind == UpstreamKind::GeminiOauth
                 && in_flight.provider != OAuthProvider::Gemini)
             || (current.kind == UpstreamKind::XaiOauth && provider != OAuthProvider::Xai)
+            || (current.kind == UpstreamKind::MuseOauth && provider != OAuthProvider::Muse)
         {
             return invalid_state_response("state token provider does not match this upstream");
         }
@@ -3461,11 +3595,11 @@ async fn complete_provider_oauth(
             )
                 .into_response();
         }
-        let xai_bundle = if provider == OAuthProvider::Xai {
-            match xai_reconnect_bundle(state, &current, upstream_id) {
+        let device_bundle = if provider.uses_leased_device_flow() {
+            match device_reconnect_bundle(state, &current, upstream_id, provider) {
                 Some(bundle) => Some(bundle),
                 None => {
-                    if let Err(response) = consume_xai_pkce_flow(
+                    if let Err(response) = consume_device_flow(
                         storage,
                         &payload.state_token,
                         &snapshot.encrypted_payload,
@@ -3474,12 +3608,13 @@ async fn complete_provider_oauth(
                     {
                         return *response;
                     }
-                    return missing_xai_existing_identity();
+                    return missing_existing_identity(provider);
                 }
             }
         } else {
             None
         };
+        let mut muse_exchange = None;
         let (credentials, account_identity) = if provider == OAuthProvider::Xai {
             match complete_xai_device(
                 state,
@@ -3492,6 +3627,27 @@ async fn complete_provider_oauth(
             .await
             {
                 Ok(value) => value,
+                Err(response) => return *response,
+            }
+        } else if provider == OAuthProvider::Muse {
+            let sealed = std::mem::take(&mut snapshot.encrypted_payload);
+            match muse::complete_muse_device(
+                state,
+                storage,
+                &payload.state_token,
+                &in_flight,
+                sealed,
+                &muse::MuseEndpoints::current(),
+            )
+            .await
+            {
+                Ok((login, sealed)) => {
+                    snapshot.encrypted_payload = sealed;
+                    let credentials = login.credentials();
+                    let identity = muse::identity(&login.exchange);
+                    muse_exchange = Some(login.exchange);
+                    (credentials, identity)
+                }
                 Err(response) => return *response,
             }
         } else if current.kind == UpstreamKind::OpenaiOauth {
@@ -3649,7 +3805,7 @@ async fn complete_provider_oauth(
             };
             (credentials, account_identity)
         };
-        let mut old_bundle = if let Some(bundle) = xai_bundle {
+        let mut old_bundle = if let Some(bundle) = device_bundle {
             bundle
         } else {
             let Some(mut bundle) = decrypt_saved_oauth_bundle(state, &current, upstream_id) else {
@@ -3680,11 +3836,19 @@ async fn complete_provider_oauth(
             provider,
             old_bundle.account_id.as_deref(),
             &account_identity,
-        ) {
+        )
+        .and_then(|account| {
+            muse::ensure_key_origin(
+                muse_exchange.as_deref(),
+                old_bundle.muse.as_ref(),
+                current.base_url.as_ref(),
+            )?;
+            Ok(account)
+        }) {
             Ok(account) => account.to_owned(),
             Err(response) => {
-                if provider == OAuthProvider::Xai
-                    && let Err(response) = consume_xai_pkce_flow(
+                if provider.uses_leased_device_flow()
+                    && let Err(response) = consume_device_flow(
                         storage,
                         &payload.state_token,
                         &snapshot.encrypted_payload,
@@ -3707,7 +3871,10 @@ async fn complete_provider_oauth(
         old_bundle.account_id = Some(new_account);
         old_bundle.project_id = account_identity.project_id.clone();
         old_bundle.scopes = credentials.scopes;
-        old_bundle.never_refresh = false;
+        old_bundle.never_refresh = muse_exchange.is_some();
+        old_bundle.muse = muse_exchange.as_deref().and_then(|exchange| {
+            muse::minted_key(exchange, cc_lb_clock::unix_secs(state.clock.now()))
+        });
         if current.kind == UpstreamKind::GeminiOauth {
             old_bundle.oauth_profile = cc_lb_aead::GeminiOAuthProfile::Antigravity;
         }
@@ -3734,7 +3901,7 @@ async fn complete_provider_oauth(
             Err(response) => return *response,
         };
         if provider == OAuthProvider::Xai {
-            let observed_at = now_xai_observation_millis(state);
+            let observed_at = now_observation_millis(state);
             let observation = XaiSubscriptionObservation::fetch(
                 updated.base_url.as_ref(),
                 &old_bundle.access_token,
@@ -3752,16 +3919,23 @@ async fn complete_provider_oauth(
                         previous.as_ref(),
                         observed_at,
                     );
-                    store_xai_onboarding_metadata(storage, &updated, &record, previous.as_ref())
-                        .await;
+                    store_onboarding_metadata(storage, &updated, &record, previous.as_ref()).await;
                 }
                 Err(error) => {
                     tracing::warn!(%upstream_id, %error, "xAI subscription metadata read failed")
                 }
             }
             let mut samples = observation.quota_samples(upstream_id, observed_at);
-            publish_xai_onboarding_quota(storage, &state.dynamic_view, &updated, &mut samples)
-                .await;
+            publish_onboarding_quota(
+                storage,
+                &state.dynamic_view,
+                &updated,
+                &xai_quota_fence(&updated),
+                &mut samples,
+            )
+            .await;
+        } else if let Some(exchange) = muse_exchange.as_deref() {
+            muse::publish_exchange(state, storage, &updated, exchange).await;
         } else {
             let records = provider_metadata_records(
                 upstream_id,
@@ -3787,7 +3961,8 @@ async fn complete_provider_oauth(
         let audit_action = AuditPayload::UpstreamOauthComplete {
             upstream_id: upstream_id.to_string(),
             upstream_name: current.name.clone(),
-            expires_at_unix_secs: old_bundle.expires_at_unix_secs,
+            // 0 records an unknown expiry.
+            expires_at_unix_secs: old_bundle.known_expires_at_unix_secs().unwrap_or(0),
             access_token_fingerprint: access_token_fingerprint.clone(),
         }
         .to_string();
@@ -3818,9 +3993,9 @@ async fn complete_provider_oauth(
         }
         let mut response = Json(CompleteResponse {
             upstream_id: updated.id,
-            expires_at_unix_secs: old_bundle.expires_at_unix_secs,
+            expires_at_unix_secs: old_bundle.known_expires_at_unix_secs(),
             access_token_fingerprint,
-            mode: OAuthTokenMode::Refreshing,
+            mode: (provider != OAuthProvider::Muse).then_some(OAuthTokenMode::Refreshing),
             long_lived_fallback: false,
             fallback_reason: None,
             granted_expires_in_secs: None,
@@ -3833,11 +4008,11 @@ async fn complete_provider_oauth(
     finish_provider_completion(provider, response)
 }
 
-fn now_xai_observation_millis(state: &AdminState) -> u64 {
+fn now_observation_millis(state: &AdminState) -> u64 {
     u64::try_from(cc_lb_clock::unix_millis(state.clock.now())).unwrap_or(u64::MAX)
 }
 
-async fn store_xai_onboarding_metadata(
+async fn store_onboarding_metadata(
     storage: &dyn Storage,
     upstream: &UpstreamRecord,
     record: &UpstreamSubscriptionMetadataRecord,
@@ -3856,14 +4031,15 @@ async fn store_xai_onboarding_metadata(
         )
         .await
     {
-        tracing::warn!(upstream_id = %upstream.id, %error, "xAI subscription metadata write failed");
+        tracing::warn!(upstream_id = %upstream.id, %error, "subscription metadata write failed");
     }
 }
 
-async fn publish_xai_onboarding_quota(
+async fn publish_onboarding_quota(
     storage: &dyn Storage,
     dynamic_view: &cc_lb_control::DynamicViewHolder,
     upstream: &UpstreamRecord,
+    fence: &cc_lb_storage_api::SubscriptionQuotaPollFence,
     samples: &mut [cc_lb_storage_api::SubscriptionQuotaSample],
 ) {
     if samples.is_empty() {
@@ -3872,10 +4048,7 @@ async fn publish_xai_onboarding_quota(
     for sample in &mut *samples {
         sample.upstream_id = upstream.id;
     }
-    match storage
-        .record_subscription_quota_poll(samples, &xai_quota_fence(upstream))
-        .await
-    {
+    match storage.record_subscription_quota_poll(samples, fence).await {
         Ok(true) => {
             let view = dynamic_view.load();
             for sample in samples {
@@ -3884,7 +4057,7 @@ async fn publish_xai_onboarding_quota(
         }
         Ok(false) => {}
         Err(error) => {
-            tracing::warn!(upstream_id = %upstream.id, %error, "xAI subscription quota write failed");
+            tracing::warn!(upstream_id = %upstream.id, %error, "subscription quota write failed");
         }
     }
 }
@@ -3898,14 +4071,14 @@ async fn persist_reconnect_grant(
     snapshot: StoredOAuthPkceFlow,
     (encrypted, reset_quota): (EncryptedOAuthTokens, bool),
 ) -> Result<UpstreamRecord, Box<Response>> {
-    if provider == OAuthProvider::Xai {
-        commit_xai_device_success(
+    if provider.uses_leased_device_flow() {
+        commit_device_success(
             aead,
             clock,
             storage,
             &snapshot.state_token,
             snapshot.encrypted_payload,
-            XaiDeviceSuccess::Reconnect {
+            DeviceSuccess::Reconnect {
                 upstream_id: current.id,
                 expected_revision: current.revision,
             },
@@ -3921,8 +4094,9 @@ async fn persist_reconnect_grant(
             .store_oauth_tokens_and_reset_quota(current.id, current.revision, encrypted, false)
             .await
     } else {
+        let never_refresh = provider == OAuthProvider::Muse;
         storage
-            .store_oauth_tokens(current.id, current.revision, encrypted, false)
+            .store_oauth_tokens(current.id, current.revision, encrypted, never_refresh)
             .await
     };
     match result {
@@ -3950,16 +4124,18 @@ fn decrypt_saved_oauth_bundle(
         .ok()
 }
 
-fn xai_reconnect_bundle(
+fn device_reconnect_bundle(
     state: &AdminState,
     upstream: &UpstreamRecord,
     upstream_id: Uuid,
+    provider: OAuthProvider,
 ) -> Option<OAuthTokenBundle> {
     let mut bundle = decrypt_saved_oauth_bundle(state, upstream, upstream_id)?;
-    if bundle
-        .account_id
-        .as_deref()
-        .is_none_or(|value| value.trim().is_empty())
+    if provider == OAuthProvider::Xai
+        && bundle
+            .account_id
+            .as_deref()
+            .is_none_or(|value| value.trim().is_empty())
     {
         bundle.account_id = xai_identity_from_token(&bundle.access_token).account_id;
     }
@@ -3970,12 +4146,8 @@ fn xai_reconnect_bundle(
     Some(bundle)
 }
 
-fn missing_xai_existing_identity() -> Response {
-    provider_flow_error(
-        OAuthProvider::Xai,
-        "missing_existing_identity",
-        StatusCode::CONFLICT,
-    )
+fn missing_existing_identity(provider: OAuthProvider) -> Response {
+    provider_flow_error(provider, "missing_existing_identity", StatusCode::CONFLICT)
 }
 
 #[allow(clippy::result_large_err)]
@@ -4005,7 +4177,10 @@ fn reconnect_account_id<'a>(
             StatusCode::BAD_REQUEST,
         ));
     };
-    if provider == OAuthProvider::Xai && old_account != new_account {
+    if (provider == OAuthProvider::Xai && old_account != new_account)
+        || (provider == OAuthProvider::Muse
+            && old_account.trim().to_lowercase() != new_account.trim().to_lowercase())
+    {
         return Err(provider_flow_error(
             provider,
             "account_mismatch",
@@ -4040,7 +4215,7 @@ fn reconnect_account_id<'a>(
 }
 
 #[derive(Deserialize)]
-struct XaiDeviceAuthorization {
+struct DeviceAuthorization {
     device_code: String,
     user_code: String,
     verification_uri: Url,
@@ -4049,7 +4224,7 @@ struct XaiDeviceAuthorization {
     interval: Option<u64>,
 }
 
-fn xai_device_request(
+fn device_request(
     client: &reqwest::Client,
     endpoint: &str,
     fields: &[(&str, &str)],
@@ -4064,24 +4239,46 @@ fn xai_device_request(
         .body(body)
 }
 
+async fn start_leased_device(provider: OAuthProvider, now: u64) -> Option<(DeviceState, String)> {
+    match provider {
+        OAuthProvider::Xai => {
+            start_xai_device(&http_client(), XAI_OAUTH_DEVICE_CODE_URL, now).await
+        }
+        OAuthProvider::Muse => muse::start_muse_device(now).await,
+        OAuthProvider::Anthropic | OAuthProvider::Openai | OAuthProvider::Gemini => None,
+    }
+}
+
 async fn start_xai_device(
     client: &reqwest::Client,
     endpoint: &str,
     now: u64,
 ) -> Option<(DeviceState, String)> {
-    let response = xai_device_request(
-        client,
-        endpoint,
-        &[
-            ("client_id", XAI_OAUTH_CLIENT_ID),
-            ("scope", XAI_OAUTH_SCOPE),
-        ],
-    )
-    .send()
-    .await
-    .and_then(reqwest::Response::error_for_status)
-    .ok()?;
-    let granted: XaiDeviceAuthorization = response.json().await.ok()?;
+    let fields = [
+        ("client_id", XAI_OAUTH_CLIENT_ID),
+        ("scope", XAI_OAUTH_SCOPE),
+    ];
+    start_device(client, endpoint, &fields, 5, now).await
+}
+
+async fn start_device(
+    client: &reqwest::Client,
+    endpoint: &str,
+    fields: &[(&str, &str)],
+    min_interval: u64,
+    now: u64,
+) -> Option<(DeviceState, String)> {
+    let response = device_request(client, endpoint, fields)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .inspect_err(|error| tracing::warn!(?error, "device authorization request failed"))
+        .ok()?;
+    let granted: DeviceAuthorization = response
+        .json()
+        .await
+        .inspect_err(|error| tracing::warn!(?error, "device authorization response was not usable"))
+        .ok()?;
     if granted.device_code.is_empty() || granted.user_code.is_empty() || granted.expires_in == 0 {
         return None;
     }
@@ -4091,7 +4288,7 @@ async fn start_xai_device(
     if !matches!(verification_url.scheme(), "http" | "https") {
         return None;
     }
-    let interval = granted.interval.unwrap_or(5).max(5);
+    let interval = granted.interval.unwrap_or(5).max(min_interval);
     let expires_at_unix_secs = now.saturating_add(granted.expires_in.min(PKCE_FLOW_TTL_SECS));
     Some((
         DeviceState {
@@ -4100,12 +4297,13 @@ async fn start_xai_device(
             poll_interval_secs: interval,
             expires_at_unix_secs,
             next_poll_at_unix_secs: Some(now.saturating_add(interval).min(expires_at_unix_secs)),
+            muse_grant: None,
         },
         verification_url.to_string(),
     ))
 }
 
-enum XaiDevicePollError {
+enum DevicePollError {
     Pending,
     SlowDown,
     Expired,
@@ -4113,23 +4311,25 @@ enum XaiDevicePollError {
     Unavailable,
 }
 
-async fn poll_xai_device(
+/// Sends one RFC 8628 token poll and returns the successful response body.
+async fn poll_device_grant(
     client: &reqwest::Client,
     endpoint: &str,
+    (grant_type, client_id): (&str, &str),
     device: &DeviceState,
     now: u64,
-) -> Result<(OAuthCredentials, OAuthAccountIdentity), XaiDevicePollError> {
-    use XaiDevicePollError as PollError;
+) -> Result<bytes::Bytes, DevicePollError> {
+    use DevicePollError as PollError;
     if now >= device.expires_at_unix_secs {
         return Err(PollError::Expired);
     }
-    let response = xai_device_request(
+    let response = device_request(
         client,
         endpoint,
         &[
-            ("grant_type", XAI_OAUTH_DEVICE_GRANT),
+            ("grant_type", grant_type),
             ("device_code", &device.device_auth_id),
-            ("client_id", XAI_OAUTH_CLIENT_ID),
+            ("client_id", client_id),
         ],
     )
     .send()
@@ -4150,6 +4350,24 @@ async fn poll_xai_device(
             },
         );
     }
+    Ok(body)
+}
+
+async fn poll_xai_device(
+    client: &reqwest::Client,
+    endpoint: &str,
+    device: &DeviceState,
+    now: u64,
+) -> Result<(OAuthCredentials, OAuthAccountIdentity), DevicePollError> {
+    use DevicePollError as PollError;
+    let body = poll_device_grant(
+        client,
+        endpoint,
+        (XAI_OAUTH_DEVICE_GRANT, XAI_OAUTH_CLIENT_ID),
+        device,
+        now,
+    )
+    .await?;
     let tokens = parse_token_endpoint_response(&body).map_err(|_| PollError::Unavailable)?;
     let Some(refresh_token) = tokens
         .refresh_token
@@ -4199,7 +4417,33 @@ async fn complete_xai_device(
     snapshot: &mut Vec<u8>,
     endpoint: &str,
 ) -> Result<(OAuthCredentials, OAuthAccountIdentity), Box<Response>> {
-    use XaiDevicePollError as PollError;
+    complete_device_grant(
+        state,
+        storage,
+        state_token,
+        flow,
+        snapshot,
+        |device, now| async move { poll_xai_device(&http_client(), endpoint, &device, now).await },
+    )
+    .await
+}
+
+/// Claims the flow, runs one `poll`, and settles every non-success outcome. On
+/// success the claim is still held and `snapshot` names it.
+async fn complete_device_grant<T, Poll, Polled>(
+    state: &AdminState,
+    storage: &dyn Storage,
+    state_token: &str,
+    flow: &InFlightPkce,
+    snapshot: &mut Vec<u8>,
+    poll: Poll,
+) -> Result<T, Box<Response>>
+where
+    Poll: FnOnce(DeviceState, u64) -> Polled,
+    Polled: Future<Output = Result<T, DevicePollError>>,
+{
+    use DevicePollError as PollError;
+    let provider = flow.provider;
     let Some(device) = flow.device.as_ref() else {
         return Err(Box::new(invalid_state_response(
             "missing device authorization",
@@ -4210,11 +4454,12 @@ async fn complete_xai_device(
         .next_poll_at_unix_secs
         .filter(|next_poll| now < *next_poll)
     {
-        return Err(Box::new(xai_device_pending(next_poll - now)));
+        return Err(Box::new(device_pending(next_poll - now)));
     }
-    if now >= device.expires_at_unix_secs {
+    // A redeemed grant outlives its device code.
+    if device.muse_grant.is_none() && now >= device.expires_at_unix_secs {
         return Err(Box::new(provider_flow_error(
-            OAuthProvider::Xai,
+            provider,
             "device_code_expired",
             StatusCode::BAD_REQUEST,
         )));
@@ -4238,20 +4483,20 @@ async fn complete_xai_device(
         .await
         .map_err(|error| Box::new(storage_error_response(&error)))?;
     if !acquired {
-        return Err(Box::new(xai_device_pending(device.poll_interval_secs)));
+        return Err(Box::new(device_pending(device.poll_interval_secs)));
     }
     *snapshot = lease;
     let now = cc_lb_clock::unix_secs(state.clock.now());
     // Storage contention can spend part of the lease before the claim returns.
     // Do not start an exchange unless its full timeout fits within the lease.
     if now.saturating_add(METADATA_REFRESH_TIMEOUT.as_secs().saturating_add(1)) >= lease_deadline {
-        return Err(Box::new(xai_device_pending(
+        return Err(Box::new(device_pending(
             lease_deadline.saturating_sub(now).max(1),
         )));
     }
-    let result = poll_xai_device(&http_client(), endpoint, device, now).await;
+    let result = poll(device.clone(), now).await;
     match result {
-        Ok(credentials) => Ok(credentials),
+        Ok(granted) => Ok(granted),
         Err(PollError::Pending | PollError::SlowDown) => {
             let interval = if matches!(result, Err(PollError::SlowDown)) {
                 device.poll_interval_secs.saturating_add(5)
@@ -4266,8 +4511,8 @@ async fn complete_xai_device(
                         .min(device.expires_at_unix_secs),
                 );
             }
-            replace_xai_pkce_flow(&state.aead, storage, state_token, snapshot, &claimed).await?;
-            Err(Box::new(xai_device_pending(interval)))
+            replace_device_flow(&state.aead, storage, state_token, snapshot, &claimed).await?;
+            Err(Box::new(device_pending(interval)))
         }
         Err(PollError::Expired | PollError::Denied) => {
             let error = if matches!(result, Err(PollError::Expired)) {
@@ -4277,28 +4522,29 @@ async fn complete_xai_device(
                     device.expires_at_unix_secs = now;
                     device.next_poll_at_unix_secs = None;
                 }
-                replace_xai_pkce_flow(&state.aead, storage, state_token, snapshot, &claimed)
-                    .await?;
+                replace_device_flow(&state.aead, storage, state_token, snapshot, &claimed).await?;
                 "device_code_expired"
             } else {
-                consume_xai_pkce_flow(storage, state_token, snapshot).await?;
+                consume_device_flow(storage, state_token, snapshot).await?;
                 "access_denied"
             };
             Err(Box::new(provider_flow_error(
-                OAuthProvider::Xai,
+                provider,
                 error,
                 StatusCode::BAD_REQUEST,
             )))
         }
-        Err(PollError::Unavailable) => Err(Box::new(xai_device_unavailable("device_poll_failed"))),
+        Err(PollError::Unavailable) => {
+            Err(Box::new(device_unavailable(provider, "device_poll_failed")))
+        }
     }
 }
 
-fn xai_device_unavailable(code: &'static str) -> Response {
-    provider_flow_error(OAuthProvider::Xai, code, StatusCode::BAD_GATEWAY)
+fn device_unavailable(provider: OAuthProvider, code: &'static str) -> Response {
+    provider_flow_error(provider, code, StatusCode::BAD_GATEWAY)
 }
 
-fn xai_device_pending(interval: u64) -> Response {
+fn device_pending(interval: u64) -> Response {
     (
         StatusCode::ACCEPTED,
         Json(json!({
@@ -4320,22 +4566,23 @@ async fn start_provider_oauth(
     let provider = match upstream.kind {
         UpstreamKind::OpenaiOauth => OAuthProvider::Openai,
         UpstreamKind::XaiOauth => OAuthProvider::Xai,
+        UpstreamKind::MuseOauth => OAuthProvider::Muse,
         _ => OAuthProvider::Gemini,
     };
-    if provider == OAuthProvider::Xai
-        && xai_reconnect_bundle(state, &upstream, upstream_id).is_none()
+    if provider.uses_leased_device_flow()
+        && device_reconnect_bundle(state, &upstream, upstream_id, provider).is_none()
     {
-        return missing_xai_existing_identity();
+        return missing_existing_identity(provider);
     }
     let state_token = match encode_state(upstream_id) {
         Ok(value) => value,
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
     let now = cc_lb_clock::unix_secs(state.clock.now());
-    let (handshake, device, verification_url) = if provider == OAuthProvider::Xai {
-        match start_xai_device(&http_client(), XAI_OAUTH_DEVICE_CODE_URL, now).await {
+    let (handshake, device, verification_url) = if provider.uses_leased_device_flow() {
+        match start_leased_device(provider, now).await {
             Some((device, verification_url)) => (None, Some(device), Some(verification_url)),
-            None => return xai_device_unavailable("device_login_unavailable"),
+            None => return device_unavailable(provider, "device_login_unavailable"),
         }
     } else if provider == OAuthProvider::Openai {
         let config = state.config.oauth.openai.clone().unwrap_or_default();
@@ -4793,19 +5040,19 @@ mod tests {
         let endpoint = format!("http://{addr}/token");
         assert!(matches!(
             poll_xai_device(&client, &endpoint, &device, 105).await,
-            Err(XaiDevicePollError::Pending)
+            Err(DevicePollError::Pending)
         ));
         assert!(matches!(
             poll_xai_device(&client, &endpoint, &device, 110).await,
-            Err(XaiDevicePollError::SlowDown)
+            Err(DevicePollError::SlowDown)
         ));
         assert!(matches!(
             poll_xai_device(&client, &endpoint, &device, 120).await,
-            Err(XaiDevicePollError::Denied)
+            Err(DevicePollError::Denied)
         ));
         assert!(matches!(
             poll_xai_device(&client, &endpoint, &device, 130).await,
-            Err(XaiDevicePollError::Expired)
+            Err(DevicePollError::Expired)
         ));
         let state_token = "expiring-xai-claim";
         let aead = AeadService::from_master_key([7; 32]);
@@ -4853,7 +5100,7 @@ mod tests {
             .as_mut()
             .expect("device")
             .next_poll_at_unix_secs = Some(200);
-        replace_xai_pkce_flow(&aead, &storage, state_token, &snapshot, &competing)
+        replace_device_flow(&aead, &storage, state_token, &snapshot, &competing)
             .await
             .expect("poller B takes over the elapsed claim");
         let competing_snapshot = storage
@@ -4871,6 +5118,7 @@ mod tests {
             oauth_profile: Default::default(),
             scopes: tokens.scopes,
             never_refresh: false,
+            muse: None,
         };
         let records = provider_metadata_records(Uuid::nil(), &identity, 142_000);
         claimed.target = PkceTarget::PendingDraft {
@@ -4887,13 +5135,13 @@ mod tests {
                 xai_quota_samples: Vec::new(),
             })),
         };
-        commit_xai_device_success(
+        commit_device_success(
             &aead,
             clock.as_ref(),
             &storage,
             state_token,
             snapshot,
-            XaiDeviceSuccess::Draft(&claimed),
+            DeviceSuccess::Draft(&claimed),
         )
         .await
         .expect("poller A's success supersedes poller B's claim");
@@ -4903,7 +5151,7 @@ mod tests {
             .expect("device")
             .next_poll_at_unix_secs = Some(147);
         assert!(
-            replace_xai_pkce_flow(
+            replace_device_flow(
                 &aead,
                 &storage,
                 state_token,
@@ -4993,11 +5241,12 @@ mod tests {
         assert!(
             matches!(&result, Err(StorageError::Unavailable { message }) if message == "test lost commit acknowledgement")
         );
-        let created = settle_xai_draft_insert(&storage, clock.as_ref(), &snapshot, result, || {
-            storage.get_by_id(id)
-        })
-        .await
-        .expect("recover the committed row");
+        let created =
+            settle_device_draft_insert(&storage, clock.as_ref(), &snapshot, result, || {
+                storage.get_by_id(id)
+            })
+            .await
+            .expect("recover the committed row");
         assert_eq!(created.id, id);
         assert_eq!(
             storage
@@ -5007,7 +5256,7 @@ mod tests {
             None
         );
 
-        let result = settle_xai_draft_insert(
+        let result = settle_device_draft_insert(
             &storage,
             clock.as_ref(),
             &snapshot,
@@ -5028,7 +5277,7 @@ mod tests {
             None
         );
 
-        let result = settle_xai_draft_insert(
+        let result = settle_device_draft_insert(
             &storage,
             clock.as_ref(),
             &snapshot,
@@ -5077,6 +5326,7 @@ mod tests {
             oauth_profile: Default::default(),
             scopes: Vec::new(),
             never_refresh: false,
+            muse: None,
         };
         let current = storage
             .create(UpstreamCreate {
@@ -5116,6 +5366,7 @@ mod tests {
                 expires_at_unix_secs: 200,
                 poll_interval_secs: 5,
                 next_poll_at_unix_secs: Some(101),
+                muse_grant: None,
             }),
         };
         let snapshot = StoredOAuthPkceFlow {
@@ -5127,7 +5378,7 @@ mod tests {
         storage.put_pkce_flow(&snapshot).await.unwrap();
         clock.advance_secs(2);
         claimed.device.as_mut().unwrap().next_poll_at_unix_secs = Some(163);
-        replace_xai_pkce_flow(
+        replace_device_flow(
             &aead,
             &storage,
             state_token,
@@ -5158,7 +5409,7 @@ mod tests {
         .expect("poller A saves its successful reconnect");
         claimed.device.as_mut().unwrap().next_poll_at_unix_secs = Some(107);
         assert!(
-            replace_xai_pkce_flow(
+            replace_device_flow(
                 &aead,
                 &storage,
                 state_token,

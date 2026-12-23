@@ -118,6 +118,7 @@ pub fn touch_scheduler_metric_handles() {
     ::metrics::counter!(PROMPT_CACHE_PURGE_ROWS_REMOVED_TOTAL).increment(0);
     ::metrics::counter!(METADATA_REFRESH_STATUS_TOTAL, "status" => "unknown").increment(0);
     ::metrics::counter!(PRUNE_ROWS_REMOVED_TOTAL, "table" => "upstream_api_usage").increment(0);
+    ::metrics::counter!(PRUNE_ROWS_REMOVED_TOTAL, "table" => "async_job_settlements").increment(0);
 }
 
 pub fn record_scheduler_job_status(job_type: &'static str, status: &'static str) {

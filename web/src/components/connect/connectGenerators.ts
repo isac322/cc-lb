@@ -15,7 +15,7 @@ import {
 
 export type ConnectAuthKind = 'federation' | 'static';
 export type ConnectClientId =
-  'claude' | 'codex' | 'gemini' | 'omp' | 'opencode' | 'sdk';
+  'claude' | 'codex' | 'gemini' | 'muse' | 'omp' | 'opencode' | 'sdk';
 
 export interface ConnectGeneratorInput {
   authKind: ConnectAuthKind;
@@ -42,7 +42,7 @@ export interface ConnectSnippet {
 }
 
 export interface ProviderEndpointRow {
-  provider: 'Anthropic' | 'OpenAI' | 'Gemini' | 'xAI';
+  provider: 'Anthropic' | 'OpenAI' | 'Gemini' | 'xAI' | 'Muse';
   baseUrl: string;
   authHeaders: string;
   notes: string;
@@ -78,6 +78,13 @@ export function buildProviderEndpointRows(
       authHeaders: 'Authorization: Bearer (or x-api-key)',
       notes:
         'Responses HTTP + WebSocket (/xai/v1/responses), Chat Completions, Images, Audio/TTS, Videos.',
+    },
+    {
+      provider: 'Muse',
+      baseUrl: `${origin}/muse/v1 (Anthropic SDK: /muse)`,
+      authHeaders: 'Authorization: Bearer or x-api-key',
+      notes:
+        'Responses, Messages, Chat Completions, Images, Videos, Files, Containers, 3D, ASR and voice WebSocket. Muse Code also calls /muse-code/* at the origin root.',
     },
   ];
 }
@@ -288,6 +295,7 @@ function buildClientSetup(
   const codexOmpUrl = `${origin}/openai/backend-api`;
   const geminiUrl = `${origin}/gemini`;
   const xaiUrl = `${origin}/xai/v1`;
+  const museUrl = `${origin}/muse/v1`;
 
   const isProxyHeader = cred.mode === 'proxy_header';
   const verifyAuthHeaderFlag = isProxyHeader
@@ -310,9 +318,16 @@ function buildClientSetup(
       ...(credAssignment ? [`  ${credAssignment}`] : []),
       ...curlArgLines.map((args, idx) =>
         idx === curlArgLines.length - 1
-          ? `  cclb_check ${args} && echo "OK"`
+          ? `  cclb_check ${args} && echo "OK" || exit 1`
           : `  cclb_check ${args} && \\`,
       ),
+      // Muse is optional, and a pool with only Muse Code subscriptions refuses
+      // these clients by design. Report its state without failing the check.
+      `  r=$(curl -sS -w '\\n%{http_code} %{content_type}' ${museModelsCheck})`,
+      '  case "$r" in',
+      '    *muse_subscription_requires_muse_code*) echo "Muse: Muse Code only; add a Muse API key upstream for this client" ;;',
+      '    *) s=$(printf \'%s\\n\' "$r" | tail -n 1); case "$s" in "200 application/json"*) echo "Muse: OK" ;; *) echo "Muse: not available ($s)" ;; esac ;;',
+      '  esac',
       ')',
     ];
     return lines.join('\n');
@@ -323,6 +338,7 @@ function buildClientSetup(
   const codexModelsCheck = `${verifyAuthHeaderFlag} -H "x-openai-actor-authorization: cclb" ${shellSingleQuote(`${codexBackendUrl}/models?client_version=0.100.0`)}`;
   const geminiModelsCheck = `${verifyGeminiHeaderFlag} ${shellSingleQuote(`${geminiUrl}/v1beta/models`)}`;
   const xaiModelsCheck = `${verifyAuthHeaderFlag} ${shellSingleQuote(`${xaiUrl}/models`)}`;
+  const museModelsCheck = `${verifyAuthHeaderFlag} ${shellSingleQuote(`${museUrl}/models`)}`;
 
   switch (input.client) {
     case 'claude':
@@ -478,6 +494,62 @@ function buildClientSetup(
       };
     }
 
+    case 'muse': {
+      const command = isProxyHeader ? 'printf %s warp' : cred.helperCmd;
+      const settings = {
+        schema_version: 1,
+        provider: 'meta',
+        endpoint_transport: {
+          base_url: museUrl,
+          auth: 'command',
+          bearer_command: ['/bin/sh', '-c', command],
+          // Federated tokens can expire before the default 3000 s refresh.
+          ...(cred.federated && !isProxyHeader
+            ? { bearer_refresh_secs: 300 }
+            : {}),
+        },
+      };
+      // A pool with only Muse Code subscriptions refuses curl by design. That
+      // answer still proves the origin, the path and the cc-lb credential.
+      const verifyCommand = [
+        '(',
+        ...(credAssignment ? [`  ${credAssignment}`] : []),
+        `  r=$(curl -sS -w '\\n%{http_code} %{content_type}' ${museModelsCheck}) || exit 1`,
+        '  case "$(printf \'%s\\n\' "$r" | tail -n 1)" in',
+        '    "200 application/json"*) echo "OK" ;;',
+        '    *) case "$r" in',
+        '      *muse_subscription_requires_muse_code*) echo "OK: connected; this pool serves Muse Code only" ;;',
+        '      *) echo "Unexpected response: $(printf \'%s\\n\' "$r" | tail -n 1)" >&2; exit 1 ;;',
+        '    esac ;;',
+        '  esac',
+        ')',
+      ].join('\n');
+      return {
+        providerPaths: [
+          `- Muse base URL: \`${museUrl}\` (Muse Code also requests \`${origin}/muse-code/*\` at the origin root)`,
+        ],
+        instructions: [
+          'Merge into the user-level `~/.config/muse/settings.json` (or `$XDG_CONFIG_HOME/muse/settings.json`) WITHOUT deleting unrelated settings. Muse Code ignores `auth: "command"` in enterprise-managed configuration.',
+          'Keep `auth: "command"`. Signing in with `muse login` and changing only `base_url` sends the key Meta issued to that account, not a cc-lb key, so cc-lb rejects it.',
+          isProxyHeader
+            ? 'The command prints the placeholder key `warp`; the IAP / WARP proxy supplies the identity header.'
+            : 'Muse Code runs `bearer_command` on a schedule and once more after HTTP 401, and keeps the output in memory only. The command must print one token and nothing else.',
+          'Restart Muse Code after saving. `muse usage` reports the account signed in on this machine, not the cc-lb pool.',
+        ],
+        artifacts: [
+          {
+            id: 'muse-settings',
+            title: '~/.config/muse/settings.json',
+            subtitle:
+              'Merge without overwriting unrelated settings. Keep auth set to command: signing in and changing only base_url sends Meta’s key, not a cc-lb key.',
+            lang: 'json',
+            code: JSON.stringify(settings, null, 2),
+          },
+        ],
+        verifyCommand,
+      };
+    }
+
     case 'omp': {
       const ompApiKey = tomlQuote(
         isProxyHeader ? 'warp' : `!${cred.helperCmd}`,
@@ -489,6 +561,7 @@ function buildClientSetup(
           `- OpenAI public v1 path: \`${openaiV1Url}\` (\`api: openai-responses\`)`,
           `- Gemini path: \`${geminiUrl}/v1beta\``,
           `- xAI (Grok) path: \`${xaiUrl}\` (\`api: openai-responses\`; built-in \`xai-oauth\` override also needs \`auth: apiKey\`)`,
+          `- Muse (Meta) path: \`${museUrl}\` (provider \`meta\`, \`api: openai-responses\`)`,
         ],
         instructions: [
           'Merge provider overrides into `~/.omp/agent/models.yml` WITHOUT deleting unrelated entries.',
@@ -533,6 +606,10 @@ function buildClientSetup(
               `    apiKey: ${ompApiKey}`,
               '    auth: apiKey',
               '    api: openai-responses',
+              '  meta:',
+              `    baseUrl: ${tomlQuote(museUrl)}`,
+              `    apiKey: ${ompApiKey}`,
+              '    api: openai-responses',
             ].join('\n'),
           },
         ],
@@ -564,6 +641,7 @@ function buildClientSetup(
             openai: provider(openaiV1Url),
             google: provider(`${geminiUrl}/v1beta`),
             xai: provider(xaiUrl),
+            meta: provider(museUrl),
           },
         },
         null,
@@ -575,6 +653,7 @@ function buildClientSetup(
           `- OpenAI baseURL: \`${openaiV1Url}\``,
           `- Gemini baseURL: \`${geminiUrl}/v1beta\``,
           `- xAI (Grok) baseURL: \`${xaiUrl}\``,
+          `- Muse (Meta) baseURL: \`${museUrl}\` (provider \`meta\`)`,
         ],
         instructions: [
           'Requires OpenCode 2.x. Merge into `~/.config/opencode/opencode.json` WITHOUT deleting unrelated entries.',
@@ -619,6 +698,7 @@ function buildClientSetup(
                     `  [${JSON.stringify(serializedUrl(`${origin}/openai/`))}, "authorization"],`,
                     `  [${JSON.stringify(serializedUrl(`${geminiUrl}/`))}, "x-goog-api-key"],`,
                     `  [${JSON.stringify(serializedUrl(`${origin}/xai/`))}, "authorization"],`,
+                    `  [${JSON.stringify(serializedUrl(`${origin}/muse/`))}, "authorization"],`,
                     ']',
                     'type HttpRequestEvent = { request: { url: string; headers: Headers } }',
                     'type PluginContext = {',
@@ -656,6 +736,7 @@ function buildClientSetup(
         `- OpenAI SDK: base URL \`${openaiV1Url}\` (\`Authorization: Bearer\`)`,
         `- Google Gen AI SDK: base URL \`${geminiUrl}\` with API version \`v1beta\` (\`x-goog-api-key\` or \`Authorization: Bearer\`)`,
         `- xAI through the OpenAI SDK: base URL \`${xaiUrl}\` (\`Authorization: Bearer\`)`,
+        `- Muse through the OpenAI SDK: base URL \`${museUrl}\`; through the Anthropic SDK: base URL \`${origin}/muse\``,
       ];
       const verifyCommand = buildMultiVerifyCommand([
         anthropicModelsCheck,
@@ -667,14 +748,14 @@ function buildClientSetup(
         return {
           providerPaths,
           instructions: [
-            "Update the project's `.env` / SDK client configuration with explicit provider paths (unprefixed `/v1/models` and xAI calls without `/xai/v1` return 404). Use placeholder key `warp` (`ANTHROPIC_API_KEY=warp`, `OPENAI_API_KEY=warp`, `GEMINI_API_KEY=warp`, `XAI_API_KEY=warp`); the IAP / WARP reverse proxy supplies the identity header.",
+            "Update the project's `.env` / SDK client configuration with explicit provider paths (unprefixed `/v1/models` returns 404; without `/xai/v1` or `/muse/v1`, `/v1/responses` goes to OpenAI and `/v1/messages` goes to Anthropic). Use placeholder key `warp` (`ANTHROPIC_API_KEY=warp`, `OPENAI_API_KEY=warp`, `GEMINI_API_KEY=warp`, `XAI_API_KEY=warp`, `MODEL_API_KEY=warp`); the IAP / WARP reverse proxy supplies the identity header.",
           ],
           artifacts: [
             {
               id: 'sdk-env',
               title: 'Project .env',
               subtitle:
-                'Placeholder keys; the proxy injects identity. The OpenAI SDK has no xAI base URL variable, so pass the xAI base URL in code.',
+                'Placeholder keys; the proxy injects identity. The OpenAI SDK has no xAI or Muse base URL variable, so pass those base URLs in code.',
               lang: 'sh',
               code: [
                 `ANTHROPIC_BASE_URL=${anthropicUrl}`,
@@ -686,6 +767,8 @@ function buildClientSetup(
                 'GEMINI_API_KEY=warp',
                 `# xAI: OpenAI(base_url="${xaiUrl}", api_key="warp")`,
                 'XAI_API_KEY=warp',
+                `# Muse: OpenAI(base_url="${museUrl}", api_key="warp")`,
+                'MODEL_API_KEY=warp',
               ].join('\n'),
             },
           ],
@@ -724,6 +807,7 @@ function buildClientSetup(
               '',
               `openai = OpenAI(base_url=${q(openaiV1Url)}, api_key=cc_lb_token)`,
               `xai = OpenAI(base_url=${q(xaiUrl)}, api_key=cc_lb_token)`,
+              `muse = OpenAI(base_url=${q(museUrl)}, api_key=cc_lb_token)`,
               'anthropic = Anthropic(',
               `    base_url=${q(anthropicUrl)},`,
               '    credentials=lambda *, force_refresh=False: AccessToken(token=cc_lb_token(), expires_at=0),',
@@ -758,6 +842,7 @@ function buildClientSetup(
               '',
               `export const openai = new OpenAI({ baseURL: ${q(openaiV1Url)}, apiKey: ccLbToken })`,
               `export const xai = new OpenAI({ baseURL: ${q(xaiUrl)}, apiKey: ccLbToken })`,
+              `export const muse = new OpenAI({ baseURL: ${q(museUrl)}, apiKey: ccLbToken })`,
               `export const anthropic = new Anthropic({ baseURL: ${q(anthropicUrl)}, apiKey: ccLbToken })`,
               'export const gemini = new GoogleGenAI({',
               '  apiKey: "cc-lb",',
@@ -784,9 +869,10 @@ const CLIENT_TITLES: Record<ConnectClientId, string> = {
   claude: 'Claude Code',
   codex: 'Codex CLI',
   gemini: 'Gemini CLI',
+  muse: 'Muse Code',
   omp: 'oh-my-pi',
   opencode: 'OpenCode',
-  sdk: 'Anthropic / OpenAI / Gemini / xAI SDKs',
+  sdk: 'Anthropic / OpenAI / Gemini / xAI / Muse SDKs',
 };
 
 export function buildConnectAgentPrompt(input: ConnectGeneratorInput): string {
