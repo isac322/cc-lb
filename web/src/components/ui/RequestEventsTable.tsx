@@ -14,6 +14,7 @@ import {
   displayedSession,
   logicalSessionScope,
 } from '../../lib/harnessIdentity';
+import { useLocale, useTimezone } from '../../lib/locale';
 import {
   inferProviderFromModel,
   PROVIDER_LABELS,
@@ -27,6 +28,7 @@ import { LatencyCell } from './latency/LatencyCell';
 import { ProviderLogo } from './ProviderLogo';
 import {
   Badge,
+  Button,
   cx,
   EmptyState,
   Hint,
@@ -285,6 +287,10 @@ interface RequestEventsTableProps {
   sentinelRef?: React.RefObject<HTMLTableRowElement | null>;
   loadingMore?: boolean;
   hasMore?: boolean;
+  /** Requests older than this are not searched yet; `null` when all are. */
+  searchedToMs?: number | null;
+  searchingOlder?: boolean;
+  onSearchOlder?: () => void;
   /** Focus the surrounding time range on a row, in seconds either side. */
   onAnchorRange?: (tsMs: number, radiusSecs: number) => void;
 }
@@ -658,6 +664,20 @@ const RequestEventRow = memo(function RequestEventRow({
   );
 });
 
+function SearchedTo({ ms }: { ms: number }) {
+  const { effective: locale } = useLocale();
+  const { effective: timeZone } = useTimezone();
+  return (
+    <time dateTime={new Date(ms).toISOString()} className="tabular-nums">
+      {new Date(ms).toLocaleString(locale, {
+        dateStyle: 'medium',
+        timeStyle: 'short',
+        timeZone,
+      })}
+    </time>
+  );
+}
+
 export const RequestEventsTable = memo(function RequestEventsTable({
   events,
   principalNameMap,
@@ -674,6 +694,9 @@ export const RequestEventsTable = memo(function RequestEventsTable({
   sentinelRef,
   loadingMore,
   hasMore,
+  searchedToMs = null,
+  searchingOlder = false,
+  onSearchOlder,
   providerByUpstream,
   providerScope,
   onAnchorRange,
@@ -682,6 +705,16 @@ export const RequestEventsTable = memo(function RequestEventsTable({
   const selected = selectedId
     ? (events.find((e) => (e.event_id ?? e.request_id) === selectedId) ?? null)
     : null;
+  const searchOlderButton = (
+    <Button
+      variant="secondary"
+      size="sm"
+      loading={searchingOlder}
+      onClick={onSearchOlder}
+    >
+      Search older
+    </Button>
+  );
   const showPrincipal = columns?.principal ?? true;
   const showUpstream = columns?.upstream ?? true;
   const bothEntities = showPrincipal && showUpstream;
@@ -839,16 +872,44 @@ export const RequestEventsTable = memo(function RequestEventsTable({
             ) : (
               <tr className="h-full">
                 <td colSpan={colCount} className="px-4 align-middle">
-                  <EmptyState
-                    title={emptyTitle}
-                    description={emptyDescription}
-                    action={emptyAction}
-                    headingLevel={emptyHeadingLevel}
-                  />
+                  {searchedToMs !== null ? (
+                    <EmptyState
+                      title={
+                        <span role="status">
+                          No matches since <SearchedTo ms={searchedToMs} />
+                        </span>
+                      }
+                      description="Older requests are not searched yet."
+                      action={searchOlderButton}
+                      headingLevel={emptyHeadingLevel}
+                    />
+                  ) : (
+                    <EmptyState
+                      title={emptyTitle}
+                      description={emptyDescription}
+                      action={emptyAction}
+                      headingLevel={emptyHeadingLevel}
+                    />
+                  )}
                 </td>
               </tr>
             )}
-            {events.length > 0 && sentinelRef && (
+            {events.length > 0 && searchedToMs !== null && (
+              <tr className="@max-[43.25rem]/events:block">
+                <td
+                  colSpan={colCount}
+                  className="px-4 py-3 @max-[43.25rem]/events:block"
+                >
+                  <div className="flex flex-wrap items-center justify-center gap-x-3 gap-y-2 text-body-sm text-text-muted">
+                    <span role="status">
+                      Searched back to <SearchedTo ms={searchedToMs} />
+                    </span>
+                    {searchOlderButton}
+                  </div>
+                </td>
+              </tr>
+            )}
+            {events.length > 0 && searchedToMs === null && sentinelRef && (
               <tr ref={sentinelRef}>
                 <td
                   colSpan={colCount}

@@ -770,7 +770,8 @@ export type RecentEventsPageParam =
       readonly kind: 'cursor';
       readonly limit: number;
       readonly ts_ms: number;
-      readonly event_id: string;
+      /** Absent when resuming a search, which starts strictly before `ts_ms`. */
+      readonly event_id?: string;
     };
 
 type RecentEventsPageQueryKey = readonly [
@@ -797,16 +798,20 @@ export function getRecentEventsCursor(event: {
 export function fetchRecentEventsPage(
   filters: Record<string, string | undefined>,
   pageParam: RecentEventsPageParam,
+  signal?: AbortSignal,
 ): Promise<RecentEventsPayload> {
   const params = new URLSearchParams();
   appendQueryParams(params, filters);
   if (pageParam.kind === 'cursor') {
     params.set('until_ts_ms', String(pageParam.ts_ms));
-    params.set('until_event_id', pageParam.event_id);
+    if (pageParam.event_id !== undefined) {
+      params.set('until_event_id', pageParam.event_id);
+    }
   }
   params.set('limit', String(pageParam.limit));
   return getJson<RecentEventsPayload>(
     `/admin/v1/events/recent?${params.toString()}`,
+    { signal },
   );
 }
 
@@ -815,7 +820,8 @@ export function recentEventsPageQueryOptions(
   pageParam: RecentEventsPageParam,
 ) {
   const cursorTs = pageParam.kind === 'cursor' ? pageParam.ts_ms : null;
-  const cursorEventId = pageParam.kind === 'cursor' ? pageParam.event_id : null;
+  const cursorEventId =
+    pageParam.kind === 'cursor' ? (pageParam.event_id ?? null) : null;
   return queryOptions<
     RecentEventsPayload,
     Error,
@@ -829,7 +835,7 @@ export function recentEventsPageQueryOptions(
       cursorTs,
       cursorEventId,
     ],
-    queryFn: () => fetchRecentEventsPage(filters, pageParam),
+    queryFn: ({ signal }) => fetchRecentEventsPage(filters, pageParam, signal),
     enabled: filters.providers !== '',
   });
 }

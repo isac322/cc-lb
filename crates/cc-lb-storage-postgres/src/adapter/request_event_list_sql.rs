@@ -10,7 +10,7 @@ use crate::adapter::{PostgresStorage, u64_to_i64, unix_secs_to_datetime_opt};
 use crate::error_map::map_sqlx_error;
 
 use super::request_event_list_row::list_row_to_item;
-use super::request_events::row::HarnessIdentityRow;
+use super::request_events::{HISTOGRAM_INDEX_HINT_SLACK_MS, row::HarnessIdentityRow};
 
 const LIST_REQUEST_EVENTS_SELECT: &str = "\
 SELECT \
@@ -213,11 +213,38 @@ pub(super) async fn list_request_events(
         return Ok(Vec::new());
     };
 
-    let rows = builder
-        .build_query_as::<ListRow>()
-        .fetch_all(&storage.pool)
-        .await
-        .map_err(map_sqlx_error)?;
+    let rows = match query.time_limit {
+        None => builder
+            .build_query_as::<ListRow>()
+            .fetch_all(&storage.pool)
+            .await
+            .map_err(map_sqlx_error)?,
+        Some(time_limit) => {
+            let mut tx = storage.pool.begin().await.map_err(map_sqlx_error)?;
+            // Zero would disable the timeout.
+            let millis = time_limit.as_millis().max(1);
+            sqlx::query("SELECT set_config('statement_timeout', $1, true)")
+                .bind(millis.to_string())
+                .execute(&mut *tx)
+                .await
+                .map_err(map_sqlx_error)?;
+            let rows = builder
+                .build_query_as::<ListRow>()
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(|error| match error {
+                    // query_canceled
+                    sqlx::Error::Database(db_error)
+                        if db_error.code().as_deref() == Some("57014") =>
+                    {
+                        StorageError::TimedOut
+                    }
+                    error => map_sqlx_error(error),
+                })?;
+            tx.commit().await.map_err(map_sqlx_error)?;
+            rows
+        }
+    };
 
     rows.into_iter().map(list_row_to_item).collect()
 }
@@ -604,6 +631,24 @@ fn push_list_filters(
         }
     }
 
+    if let Some(since_ts_ms) = query.since_ts_ms {
+        builder
+            .push(" AND r.list_ts_ms >= ")
+            .push_bind(u64_to_i64(since_ts_ms, "request event list since_ts_ms")?);
+        if until.is_some() && query.until_ts_ms.is_none() {
+            // Widened like the histogram's bound, so a window that ends in the
+            // past does not walk the newer rows. `r.ts` decides membership.
+            builder.push(" AND r.list_ts_ms < ").push_bind(u64_to_i64(
+                query
+                    .until_unix_secs
+                    .saturating_add(1)
+                    .saturating_mul(1_000)
+                    .saturating_add(HISTOGRAM_INDEX_HINT_SLACK_MS)
+                    .min(i64::MAX as u64),
+                "request event list index hint upper bound",
+            )?);
+        }
+    }
     if let Some(until_ts_ms) = query.until_ts_ms {
         let until_ts_ms = u64_to_i64(until_ts_ms, "request event list until_ts_ms")?;
         if let Some(until_event_id) = query.until_event_id.as_deref() {

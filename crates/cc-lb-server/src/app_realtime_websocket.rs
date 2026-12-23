@@ -872,6 +872,17 @@ pub(super) async fn relay_realtime_websocket(
                         Ok(None) => continue,
                         Err(()) => return (RealtimeWebSocketTermination::ProxyRelayError, diagnostics),
                     };
+                    // After the transform: a dropped frame owes no answer.
+                    let sent_at = std::time::Instant::now();
+                    match &message {
+                        UpstreamMessage::Text(frame) => {
+                            metrics.observe_client_frame_at(kind, frame.as_bytes(), sent_at);
+                        }
+                        UpstreamMessage::Binary(frame) => {
+                            metrics.observe_client_frame_at(kind, frame, sent_at);
+                        }
+                        _ => {}
+                    }
                     if let Err(error) = upstream.send(message).await {
                         diagnostics = diagnostics.with_relay_error(&error);
                         return (RealtimeWebSocketTermination::ProxyRelayError, diagnostics);
@@ -894,7 +905,7 @@ pub(super) async fn relay_realtime_websocket(
                                 if metrics.observe_frame_at(frame.as_bytes(), now) {
                                     session.emit_request_activity();
                                 }
-                                metrics.observe_turn_boundary(kind, frame.as_bytes());
+                                metrics.observe_turn_boundary_at(kind, frame.as_bytes(), now);
                                 metrics.observe_provider_metadata(kind, frame.as_bytes());
                                 if kind.may_report_usage(frame.as_bytes()) {
                                     let _ = usage_tx.send(Bytes::from(frame.clone()));
@@ -910,7 +921,7 @@ pub(super) async fn relay_realtime_websocket(
                                     session.emit_request_activity();
                                 }
                                 if kind == RealtimeWebSocketKind::Gemini {
-                                    metrics.observe_turn_boundary(kind, frame);
+                                    metrics.observe_turn_boundary_at(kind, frame, now);
                                     metrics.observe_provider_metadata(kind, frame);
                                     if kind.may_report_usage(frame) {
                                         let _ = usage_tx.send(frame.clone());

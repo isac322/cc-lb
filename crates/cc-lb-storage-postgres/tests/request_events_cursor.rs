@@ -10,6 +10,7 @@ use anyhow::{Context, Result, ensure};
 use cc_lb_storage_api::{
     MetaStore, RequestEvent, RequestEventHistogramQuery, RequestEventKeyLastUsedQuery,
     RequestEventKind, RequestEventListQuery, RequestEventStore, RequestEventStreamFilters,
+    StorageError,
 };
 use cc_lb_storage_postgres::PostgresStorage;
 use sqlx::{AssertSqlSafe, PgPool};
@@ -415,7 +416,40 @@ async fn run_regression(pool: &PgPool) -> Result<()> {
     assert_order_index_is_usable(pool).await?;
     assert_histogram_matches_list(&storage).await?;
     assert_idempotent_append_keeps_cursor_columns(&storage).await?;
+    assert_list_time_limit_stays_on_its_query(&storage).await?;
 
+    Ok(())
+}
+
+async fn assert_list_time_limit_stays_on_its_query(storage: &PostgresStorage) -> Result<()> {
+    let query = RequestEventListQuery {
+        until_unix_secs: u64::MAX,
+        limit: 1,
+        source_kind: Some("all".to_owned()),
+        time_limit: Some(std::time::Duration::from_millis(200)),
+        ..Default::default()
+    };
+    let mut lock = storage.pool().begin().await?;
+    sqlx::query("LOCK TABLE request_events_v1 IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await?;
+    let blocked = storage.list_request_events(&query).await;
+    ensure!(
+        matches!(blocked, Err(StorageError::TimedOut)),
+        "blocked list returned {blocked:?}"
+    );
+    lock.rollback().await?;
+
+    ensure!(storage.list_request_events(&query).await?.len() == 1);
+    let mut connections = Vec::new();
+    while let Some(mut connection) = storage.pool().try_acquire() {
+        let timeout: String = sqlx::query_scalar("SHOW statement_timeout")
+            .fetch_one(&mut *connection)
+            .await?;
+        ensure!(timeout != "200ms", "a pooled connection kept the limit");
+        connections.push(connection);
+    }
+    ensure!(!connections.is_empty(), "no idle connection to check");
     Ok(())
 }
 
@@ -617,6 +651,7 @@ async fn assert_relational_list_semantics(storage: &PostgresStorage) -> Result<(
             ..Default::default()
         },
         source_kind: Some("all".to_owned()),
+        ..Default::default()
     };
 
     let page = storage.list_request_events(&query()).await?;
@@ -736,6 +771,7 @@ async fn assert_cursor_pages(storage: &PostgresStorage, expected_keys: &[String]
                 limit: PAGE_LIMIT,
                 filters: RequestEventStreamFilters::default(),
                 source_kind: Some("all".to_owned()),
+                ..Default::default()
             })
             .await?;
         if page.is_empty() {

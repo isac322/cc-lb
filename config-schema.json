@@ -165,6 +165,7 @@
         "entity_concurrency": 8,
         "keepalive_concurrency": 4,
         "keepalive_dispatch_timeout_secs": 30,
+        "keepalive_snapshot_hold_secs": 120,
         "recurring_jobs": {
           "anthropic_compat_refresh": {
             "enabled": true,
@@ -1517,6 +1518,13 @@
           "default": 30,
           "maximum": 59,
           "minimum": 1
+        },
+        "keepalive_snapshot_hold_secs": {
+          "description": "Longest time a replica keeps a keep-alive request snapshot in memory\nbefore storing it. A new request in the session discards the snapshot\nunwritten. A crash loses held snapshots, and their sessions stop renewing\nuntil the next request. `0` stores every snapshot immediately.",
+          "type": "integer",
+          "format": "uint64",
+          "default": 120,
+          "minimum": 0
         },
         "recurring_jobs": {
           "description": "Built-in recurring jobs by name. `api_key_usage_poll` (default every\n300 s, 15 s jitter) requires `60 <= interval_secs <= 604800` and\n`jitter_secs < interval_secs`.",

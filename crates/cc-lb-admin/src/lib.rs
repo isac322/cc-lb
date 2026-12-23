@@ -3,6 +3,7 @@ pub mod auth;
 pub mod cache_keepalive_view;
 pub mod dashboard;
 pub mod dashboard_routes;
+mod event_search;
 pub mod events;
 pub mod events_detail_route;
 pub mod events_routes;

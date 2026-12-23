@@ -15,6 +15,7 @@ use tokio_util::sync::CancellationToken;
 use crate::adapter::{
     PostgresStorage,
     prompt_cache_observation::{GEMINI_HINT_CHANNEL, decode_gemini_hints},
+    upstream_health::{MODEL_COOLDOWN_CHANNEL, decode_model_cooldowns},
 };
 
 const INITIAL_RECONNECT_BACKOFF: Duration = Duration::from_millis(50);
@@ -99,7 +100,7 @@ impl PostgresStorage {
                 ChangeChannel::ALL
                     .iter()
                     .map(|channel| channel.postgres_channel())
-                    .chain([GEMINI_HINT_CHANNEL]),
+                    .chain([GEMINI_HINT_CHANNEL, MODEL_COOLDOWN_CHANNEL]),
             )
             .await?;
         *established = true;
@@ -135,6 +136,16 @@ impl PostgresStorage {
                 continue;
             }
 
+            if notification.channel() == MODEL_COOLDOWN_CHANNEL {
+                if self.model_cooldown_tx.receiver_count() != 0
+                    && let Some(notices) = decode_model_cooldowns(notification.payload())
+                {
+                    for notice in notices {
+                        let _ = self.model_cooldown_tx.send(notice);
+                    }
+                }
+                continue;
+            }
             let Some(channel) = ChangeChannel::from_postgres_channel(notification.channel()) else {
                 continue;
             };

@@ -179,6 +179,8 @@ key_env = "CC_LB_MASTER_KEY"
 [price_catalog]
 url = "http://127.0.0.1:9/price-catalog.json"
 cache_path = "{price_catalog}"
+[scheduler]
+keepalive_snapshot_hold_secs = 0
 [[admin.auth.providers]]
 kind = "static_token"
 id = "sdk-test"

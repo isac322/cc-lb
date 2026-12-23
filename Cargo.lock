@@ -975,6 +975,7 @@ dependencies = [
  "hyper-util",
  "insta",
  "loom",
+ "memchr",
  "metrics",
  "metrics-exporter-prometheus",
  "metrics-util",
@@ -1210,6 +1211,7 @@ name = "cc-lb-property-tests"
 version = "2.2.1"
 dependencies = [
  "bytes",
+ "cc-lb-clock",
  "cc-lb-control",
  "cc-lb-domain",
  "cc-lb-engine",
@@ -5956,6 +5958,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "libc",
  "pin-project-lite",
  "tokio",

@@ -1908,6 +1908,10 @@ async fn realtime_and_live_publish_active_cumulative_usage_then_preserve_provide
         let upstream_ttfb_ms = stored
             .upstream_ttfb_ms
             .expect("realtime WebSocket records first-frame TTFB");
+        let wait_ms = stored
+            .response_body_wait_ms
+            .expect("realtime WebSocket records the provider wait");
+        assert!(wait_ms <= stored.upstream_body_ms.unwrap_or(0) as f64);
         assert!(
             upstream_ttfb_ms >= min_ttfb_ms,
             "expected upstream_ttfb_ms ({upstream_ttfb_ms}) >= connect+bulkhead ({min_ttfb_ms})"

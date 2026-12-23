@@ -126,7 +126,7 @@ Night (`:root`, `[data-theme="dark"]`) is default; Day (`[data-theme="light"]`, 
 - **Accent discipline**: silver with a faint blue whisper (night) / deep ink (day). Reserved strictly for the brand lane, **one `primary` button per view**, focus outlines, switch "on" tracks, active tab underlines, accent badges, and links (`accent-text`). Never on KPI lines, sparklines, chart series, card fills, or selection highlights. Live/connected indicators use green `traffic-success` tokens (`ok`), never accent.
 - **Token & cost segments** (`src/components/ui/usage/sliceColors.ts`, `src/components/ui/usage/costCategories.ts`): fixed segment order — cache read (`--color-series-cache-read` green), cache create 5m (amber), cache create 1h (burnt orange, deeper than `warn` amber so cost isn't confused with an error), cache write 30m (amber) and cache write 12h (burnt orange), uncached input (slate), output (violet). Unsplit / total-only cost (unlisted models, server tools, images, or legacy rows) uses neutral.
 - **Quota windows** (`src/lib/colors.ts#getWindowColor`): `5h` sky, `7d` magenta, `7d_fable` lime, `1mo` violet; legacy Sonnet/Opus muted; `overage` neutral; unknown falls back to `--color-neutral`. Window colors appear only in chart strokes/fills/legends—never on `UsageMeter` bars or quota numerals.
-- **Latency responsibility segments**: `--color-series-latency-{downstream,cclb,net,wait}` differ in lightness and hue (OKLab ΔE ≥ 0.13); internal stages step lightness via `STAGE_SHADE_OFFSETS`.
+- **Latency responsibility segments**: `--color-series-latency-{downstream,cclb,net,wait}` differ in lightness and hue (OKLab ΔE ≥ 0.13); internal stages step lightness via `STAGE_SHADE_OFFSETS`. `Live session` uses `--color-neutral`: it is open connection time, not latency.
 - **Categorical chips** (`src/lib/colors.ts`, `src/lib/requestKind.ts`): session chips cycle 9 safe hues skipping warn/danger bands; request kinds use fixed safe hues (`main` stays quiet neutral `overlay-5`; `unknown` is outlined dashed neutral).
 - **Usage & severity** (`src/lib/quotaSeverity.ts`):
   - `formatQuotaPercent`: whole percents everywhere (`<1%` for nonzero `<1`, `99%` for `99..<100`, `100%` only when exhausted, `—` for missing).
@@ -264,6 +264,7 @@ Shared primitives live in `src/components/ui/`: `primitives.tsx`, `Select.tsx`, 
 
 - **`/logs` (`src/routes/logs.tsx`)**:
   - Hidden `PageHeader`; 32px toolbar, debounced model search, removable chips. `Errors only` suppresses its duplicate chip. `Kind` defaults to generation; `event_kind=all` sends `source_kind=all`.
+  - Bounded search: show `Searched back to <time>`, or `No matches since <time>` when empty, with `Search older`. Continue only on click.
   - Rows show the original request kind. Session shows the logical ID, then raw thread, then API session. Color logical sessions by principal, harness, and logical ID. The Session filter matches the exact raw thread via `?session=`.
   - Harness filters history, histogram, and live tail. Show the local mark before each harness name in the selector and drawer. Keep version, role, observed kind, evidence sources, and copyable IDs in the drawer.
 

@@ -454,6 +454,8 @@ The authenticated request-event endpoints accept the same filters:
 - `GET /admin/v1/events/delta`
 - `GET /admin/v1/events/stream`
 
+`/admin/v1/events/recent` searches for up to about three seconds and returns the newest matches first. If time runs out before the page is full or the range ends, the response sets `searched_to_ts_ms`: every match at or after that time is in `events`. Send the value back as `until_ts_ms`, without `until_event_id`, to search older events. When the field is `null`, a page shorter than `limit` means nothing older matches.
+
 Use `harness` to select a client family and `harness_session_id` to follow its logical session. Include `principal_id` and `harness` when following a session to avoid collisions across callers or clients. `thread_id` still matches the complete request thread exactly. `request_kind` matches the observed task, falling back to the stored kind on older rows. Use `missing_identity=harness`, `session`, or `kind` to investigate gaps. The harness filter for missing data includes ambiguous and historical requests.
 
 The optional `harness_identity` object records the detection outcome (`identified`, `ambiguous`, or `unknown`), available client name and version, logical session, thread and parent thread, API conversation, session role, task kind, and evidence sources. A side session can issue a title or recap request. The session role and task kind describe those two facts independently. Routing uses the original request identity. [Cache renewal](cache-keepalive-operator.md) follows the individual task or agent. Kind reflects the current request, so a later turn without a delegation marker can appear as main or unknown after compaction. Historical rows retain their recorded classifications.

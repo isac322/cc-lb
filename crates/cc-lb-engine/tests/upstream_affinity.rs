@@ -2306,6 +2306,122 @@ async fn healthy_native_buffered_responses_preserve_bytes_and_cached_content_own
         assert_eq!(store.len(), 1);
     }
 }
+
+#[tokio::test]
+async fn cache_creation_avoids_a_cooling_generator_but_does_not_cool_it() {
+    let limited = || {
+        ResponseSpec::StatusWithHeaders(
+            StatusCode::TOO_MANY_REQUESTS,
+            vec![],
+            json!({"error":{"status":"RESOURCE_EXHAUSTED"}}),
+        )
+    };
+    let generated = || ResponseSpec::Json(json!({"candidates":[]}));
+    let created = || {
+        ResponseSpec::Json(json!({
+            "name":"cachedContents/new","expireTime":"2100-01-01T00:00:00Z"
+        }))
+    };
+    // The cache pins later generation to its upstream, so it must not land on one that
+    // cannot generate. A creation limit says nothing about generation.
+    for (create_first, replies, expected) in [
+        (
+            false,
+            vec![limited(), generated(), created()],
+            ["first", "second", "second"],
+        ),
+        (
+            true,
+            vec![limited(), created(), generated()],
+            ["first", "second", "first"],
+        ),
+    ] {
+        let dispatch = RecordingDispatch::with_responses(replies);
+        let lifecycle = lifecycle(
+            vec![
+                gemini_upstream_record(Uuid::from_u128(1), "first", true),
+                gemini_upstream_record(Uuid::from_u128(2), "second", true),
+            ],
+            dispatch.clone(),
+            Some(Arc::new(MemoryAffinityStore::default())),
+        );
+        for create in [create_first, !create_first] {
+            let request = if create {
+                gemini_cached_contents_request(
+                    json!({"model":"models/gemini-2.5-flash","contents":[]}),
+                )
+            } else {
+                provider_request(
+                    cc_lb_domain::Provider::Gemini,
+                    "/v1beta/models/gemini-2.5-flash:generateContent",
+                    json!({"contents":[]}),
+                )
+            };
+            let response = handle_authenticated(&lifecycle, request)
+                .await
+                .expect("Gemini request handled");
+            assert_eq!(collect_body(response).await.0, StatusCode::OK);
+        }
+        let urls = dispatch.urls.lock().unwrap();
+        let hosts: Vec<_> = urls
+            .iter()
+            .map(|url| url.trim_start_matches("http://").split('.').next().unwrap())
+            .collect();
+        assert_eq!(hosts, expected, "create first: {create_first}");
+    }
+}
+
+#[tokio::test]
+async fn cached_content_stays_with_its_owner_while_the_model_cools_down() {
+    let owner = Uuid::from_u128(2);
+    let store = Arc::new(MemoryAffinityStore::default());
+    store.insert(
+        UpstreamAffinityKey {
+            principal_id: "principal-test".to_owned(),
+            provider: "gemini".to_owned(),
+            kind: UpstreamAffinityKind::GeminiCachedContent,
+            value_sha256: Sha256::digest(b"cachedContents/pinned").into(),
+        },
+        owner,
+    );
+    let records = [(Uuid::from_u128(1), "gemini-peer"), (owner, "gemini-owner")]
+        .map(|(id, name)| {
+            let mut record = upstream_record(id, name, true);
+            record.kind = cc_lb_storage_api::upstream::UpstreamKind::GeminiApiKey;
+            record
+        })
+        .to_vec();
+    let dispatch = RecordingDispatch::with_responses(vec![
+        ResponseSpec::StatusWithHeaders(
+            StatusCode::TOO_MANY_REQUESTS,
+            vec![],
+            json!({"error":{"status":"RESOURCE_EXHAUSTED"}}),
+        ),
+        ResponseSpec::Json(
+            json!({"candidates":[{"content":{"parts":[{"text":"hello"}]},"finishReason":"STOP"}]}),
+        ),
+    ]);
+    let lifecycle = lifecycle(records, dispatch.clone(), Some(store));
+    let mut statuses = Vec::new();
+    for _ in 0..2 {
+        let request = provider_request(
+            cc_lb_domain::Provider::Gemini,
+            "/v1beta/models/gemini-test:generateContent",
+            json!({"contents":[],"cachedContent":"cachedContents/pinned"}),
+        );
+        let response = handle_authenticated(&lifecycle, request)
+            .await
+            .expect("pinned request");
+        statuses.push(collect_body(response).await.0);
+    }
+    assert_eq!(statuses, [StatusCode::TOO_MANY_REQUESTS, StatusCode::OK]);
+    let urls = dispatch.urls.lock().unwrap();
+    assert!(
+        urls.iter().all(|url| url.contains("gemini-owner")),
+        "{urls:?}"
+    );
+}
+
 #[tokio::test]
 async fn ordinary_anthropic_sse_without_affinity_state_passes_through() {
     let upstream = Uuid::parse_str("00000000-0000-0000-0000-000000000002").unwrap();

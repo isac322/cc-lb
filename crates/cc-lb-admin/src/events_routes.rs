@@ -81,7 +81,9 @@ pub async fn handle_recent_events(
     params.provider_upstream_ids = scope.upstream_ids;
     params.provider_unrouted_event_kinds = scope.unrouted_event_kinds;
     params.ingress_providers = scope.ingress_providers;
-    match build_recent_events_payload(storage.as_ref(), &params).await {
+    let now_unix_ms =
+        u64::try_from(cc_lb_clock::unix_millis(state.clock.now())).unwrap_or(u64::MAX);
+    match build_recent_events_payload(storage.as_ref(), &params, now_unix_ms).await {
         Ok(payload) => Json(payload).into_response(),
         Err(EventsError::Storage(error)) => {
             tracing::error!(%error, "recent events query failed");

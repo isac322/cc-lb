@@ -266,10 +266,11 @@ export const CONFIG_EDITOR_SECTIONS = [
     id: 'concurrency',
     categoryId: 'scheduling',
     label: 'Concurrency and timeouts',
-    description: 'Scheduler parallelism limits and keepalive dispatch timeout.',
+    description: 'Scheduler parallelism limits and keepalive timing.',
     paths: [
       'scheduler.*_concurrency',
       'scheduler.keepalive_dispatch_timeout_secs',
+      'scheduler.keepalive_snapshot_hold_secs',
     ],
     advancedPaths: [],
     danger: [],
@@ -1638,6 +1639,18 @@ const CONFIG_FIELD_GUIDANCE: readonly {
       higher:
         'Tolerates slow upstreams, but a stuck renewal holds a keepalive worker slot longer.',
       impactDimensions: ['availability', 'cost', 'latency'],
+    },
+  },
+  {
+    pattern: 'scheduler.keepalive_snapshot_hold_secs',
+    guidance: {
+      description:
+        'How long a replica keeps a keepalive snapshot in memory before storing it. Capped at half the time left until the renewal. 0 stores it immediately.',
+      lower:
+        'Loses fewer renewals if a replica crashes, but writes more to the database.',
+      higher:
+        'Skips more unneeded database writes, but a crash loses more pending renewals.',
+      impactDimensions: ['cost', 'availability'],
     },
   },
   {

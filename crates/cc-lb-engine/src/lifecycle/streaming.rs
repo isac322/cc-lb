@@ -1037,6 +1037,17 @@ pub(super) async fn collect_api_key_stop(
     .await
 }
 
+/// Parses a Gemini error body and leaves it in place for the ordinary relay.
+pub(super) async fn peek_gemini_error(response: &mut Response<Body>) -> Option<Value> {
+    let mut error = None;
+    collect_error_classified(response, false, |body| {
+        error = sonic_rs::from_slice(body).ok();
+        None::<()>
+    })
+    .await;
+    error
+}
+
 /// Classifies an error body another path already collected, decoding any
 /// content encoding first.
 pub(super) fn classify_collected_api_key_stop(

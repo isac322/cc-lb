@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{StorageResult, runtime_change_notifier::MAX_CHANGE_PAYLOAD_LEN};
+use crate::{StorageError, StorageResult, runtime_change_notifier::MAX_CHANGE_PAYLOAD_LEN};
 
 /// Replicated upstream health and rate-limit cooldown snapshot.
 ///
@@ -19,6 +19,17 @@ pub struct UpstreamHealthSnapshot {
     pub last_reason: u8,
     pub probe_lease_owner: Option<String>,
     pub probe_lease_remaining_ms: u64,
+}
+
+/// A cooldown for one model, sent to live replicas and never stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelCooldownNotice {
+    /// Random per process, so a replica can ignore its own notification.
+    pub origin: Uuid,
+    /// Opaque digest; it names neither the project nor the model.
+    pub key: Uuid,
+    /// A duration, so replicas never compare wall clocks.
+    pub remaining_ms: u64,
 }
 
 /// Desired health transition persisted asynchronously by a replica.
@@ -239,6 +250,22 @@ pub trait UpstreamHealthStateStore: Send + Sync {
     ) -> StorageResult<UpstreamHealthSnapshot>;
 
     async fn list_active_upstream_health(&self) -> StorageResult<Vec<UpstreamHealthSnapshot>>;
+
+    /// Subscribe to model cooldowns, including echoes of local ones. Local-only stores
+    /// return `None`. Missed notices are not replayed.
+    fn subscribe_model_cooldowns(
+        &self,
+    ) -> Option<tokio::sync::broadcast::Receiver<ModelCooldownNotice>> {
+        None
+    }
+
+    /// Send 1–16 model cooldowns to listening replicas without persisting them.
+    async fn publish_model_cooldowns(&self, _notices: &[ModelCooldownNotice]) -> StorageResult<()> {
+        Err(StorageError::Unavailable {
+            message: "UpstreamHealthStateStore::publish_model_cooldowns is not implemented"
+                .to_owned(),
+        })
+    }
 
     async fn try_acquire_upstream_probe_lease(
         &self,

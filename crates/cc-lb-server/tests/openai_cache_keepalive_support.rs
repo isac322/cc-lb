@@ -279,7 +279,7 @@ impl OpenAiFixture {
         let now = unix_secs(SystemClock.now()) + 86_400;
         let clock = Arc::new(TestClock::new_at_secs(now));
         let server = common::spawn_inprocess_server_with_two_upstreams_and_clock(
-            "[price_catalog]\nurl = \"http://127.0.0.1:9/price-catalog.json\"\n",
+            "[price_catalog]\nurl = \"http://127.0.0.1:9/price-catalog.json\"\n[scheduler]\nkeepalive_snapshot_hold_secs = 0\n",
             fake_anthropic::AppConfig::default(),
             clock.clone(),
         )
