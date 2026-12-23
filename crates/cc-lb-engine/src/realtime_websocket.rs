@@ -193,7 +193,7 @@ impl ProviderWait {
     /// The client ended its input, so an answer is due.
     fn begin(&mut self, now: Instant) {
         if self.owed_since.is_none() || self.settled_at.is_some() {
-            self.abandon(now);
+            self.end(now);
             self.owed_since = Some(now);
         }
     }
@@ -211,14 +211,8 @@ impl ProviderWait {
         }
     }
 
-    /// The answer is complete.
-    fn complete(&mut self, now: Instant) {
-        self.settled_at = None;
-        self.abandon(now);
-    }
-
-    /// No answer will come for this input.
-    fn abandon(&mut self, now: Instant) {
+    /// The answer is complete, or none will come.
+    fn end(&mut self, now: Instant) {
         self.total = self.total_at(now);
         self.owed_since = None;
         self.settled_at = None;
@@ -438,7 +432,7 @@ impl RealtimeStreamMetrics {
                 if let Some(input) = event.realtime_input {
                     // The provider may still be answering the previous input.
                     if input.activity_start.is_some() && self.provider_wait.settled_at.is_some() {
-                        self.provider_wait.abandon(now);
+                        self.provider_wait.end(now);
                     }
                     // `audioStreamEnd` after silence gets no reply at all.
                     if input.activity_end.is_some()
@@ -536,7 +530,7 @@ impl RealtimeStreamMetrics {
                 Some("response.done") => {
                     wait.open_responses = wait.open_responses.saturating_sub(1);
                     if wait.open_responses == 0 && wait.requested_responses == 0 {
-                        wait.complete(now);
+                        wait.end(now);
                     }
                 }
                 // Server turn detection usually starts a response next, but a
@@ -552,7 +546,7 @@ impl RealtimeStreamMetrics {
                 Some("error") => {
                     wait.requested_responses = wait.requested_responses.saturating_sub(1);
                     if wait.open_responses == 0 && wait.requested_responses == 0 {
-                        wait.complete(now);
+                        wait.end(now);
                     }
                 }
                 _ => {}
@@ -560,7 +554,10 @@ impl RealtimeStreamMetrics {
             RealtimeWebSocketKind::Gemini => {
                 let is_true =
                     |pointer: &str| value.pointer(pointer).and_then(Value::as_bool) == Some(true);
-                if value.pointer("/serverContent/modelTurn").is_some() {
+                if value.pointer("/serverContent/modelTurn").is_some()
+                    || is_true("/serverContent/generationComplete")
+                    || value.get("toolCall").is_some()
+                {
                     wait.working(now);
                 }
                 // `toolCall` hands the turn to the client.
@@ -574,13 +571,13 @@ impl RealtimeStreamMetrics {
                 .any(is_true)
                     || value.get("toolCall").is_some()
                 {
-                    wait.complete(now);
+                    wait.end(now);
                 }
                 match value.pointer("/voiceActivity/type").and_then(Value::as_str) {
                     Some("ACTIVITY_START") => {
                         wait.speech_open = true;
                         if wait.settled_at.is_some() {
-                            wait.abandon(now);
+                            wait.end(now);
                         }
                     }
                     // Silence ends here without any other reply.
@@ -3021,6 +3018,9 @@ mod tests {
             (1960, false, SPEECH_END),
         ];
         assert_eq!(provider_wait(G, &frames, 9_000), Some(460.0));
+        let mut idle = frames.to_vec();
+        idle.push((8000, false, r#"{"serverContent":{"waitingForInput":true}}"#));
+        assert_eq!(provider_wait(G, &idle, 9_000), Some(460.0));
         let mut next = frames.to_vec();
         next.push((6000, true, r#"{"realtimeInput":{"activityStart":{}}}"#));
         assert_eq!(provider_wait(G, &next, 9_000), Some(460.0));
@@ -3129,6 +3129,8 @@ mod tests {
         assert_eq!(provider_wait(O, &twice_rejected, 9_000), Some(200.0));
         // Later automatic responses do not revive an earlier wait.
         let timeout = r#"{"type":"input_audio_buffer.timeout_triggered"}"#;
+        let late_error = [first, (1000, false, stopped), (60_000, false, error)];
+        assert_eq!(provider_wait(O, &late_error, 61_000), Some(0.0));
         for (earlier, at_end) in [(error, Some(1100.0)), (stopped, Some(1000.0))] {
             let idle = [
                 first,
