@@ -344,6 +344,18 @@ struct GeminiServerContent {
     grounding_metadata: Option<Value>,
 }
 
+impl GeminiServerContent {
+    /// Whether the frame says that the turn is over, or `None` if it does not
+    /// say. An explicit status outranks `turnComplete`, as in Google's SDKs.
+    fn idle(&self) -> Option<bool> {
+        match self.interaction_status.as_deref() {
+            Some("IN_PROGRESS") => Some(false),
+            Some("IDLE") => Some(true),
+            _ => (self.turn_complete == Some(true)).then_some(true),
+        }
+    }
+}
+
 #[derive(serde::Deserialize)]
 struct GeminiModelTurn {
     parts: Option<Vec<GeminiPart>>,
@@ -470,12 +482,7 @@ impl LiveActivity {
             self.transcribes = true;
             complete = Some(true);
         }
-        // An explicit status outranks `turnComplete`, as in Google's SDKs.
-        let idle = match content.interaction_status.as_deref() {
-            Some("IN_PROGRESS") => Some(false),
-            Some("IDLE") => Some(true),
-            _ => (content.turn_complete == Some(true)).then_some(true),
-        };
+        let idle = content.idle();
         if let Some(idle) = idle {
             self.in_progress = !idle;
         }
@@ -768,8 +775,11 @@ impl RealtimeStreamMetrics {
                         }),
                     setup("connectionId").or_else(|| setup("connection_id")),
                 );
-                usage.first_meaningful_output_ms = self.first_meaningful_output_ms();
-                usage.observe_gemini(&event, input_was_pending || self.live.input_pending);
+                usage.observe_gemini(
+                    &event,
+                    input_was_pending || self.live.input_pending,
+                    self.first_meaningful_output_ms(),
+                );
             }
             // The close code, not a turn event, decides Muse completion.
             RealtimeWebSocketKind::MuseAsr => {
@@ -2121,9 +2131,17 @@ impl RealtimeUsage {
     /// Every Live report is an increment: one second of a continuous stream, or
     /// everything billed for one turn. A turn's prompt includes the history.
     ///
-    /// Google generates after `turnComplete` only in response to new input, so
+    /// Google generates after a turn ends only in response to new input, so
     /// metadata that follows such input belongs to the next turn.
-    fn observe_gemini(&mut self, event: &GeminiServerFrame, input_pending: bool) {
+    fn observe_gemini(
+        &mut self,
+        event: &GeminiServerFrame,
+        input_pending: bool,
+        first_meaningful_output_ms: Option<u64>,
+    ) {
+        let first_output =
+            self.first_meaningful_output_ms.is_none() && first_meaningful_output_ms.is_some();
+        self.first_meaningful_output_ms = first_meaningful_output_ms;
         let content = event.server_content.as_ref();
         if self.search.turn_ended
             && (input_pending
@@ -2142,7 +2160,8 @@ impl RealtimeUsage {
             .filter(|usage| usage.is_object())
             .map(gemini_message_usage)
             .filter(|report| report.present);
-        let changed = report.is_some() || grounding.is_some();
+        // Nothing is published before the first usage report.
+        let changed = report.is_some() || grounding.is_some() || first_output;
         if let Some(report) = report {
             self.add_live_report(report);
             self.search.slice.get_or_insert(self.current_slice);
@@ -2151,8 +2170,7 @@ impl RealtimeUsage {
             self.count_search();
             self.publish();
         }
-        self.search.turn_ended |=
-            content.is_some_and(|content| content.turn_complete == Some(true));
+        self.search.turn_ended |= content.and_then(GeminiServerContent::idle) == Some(true);
     }
 
     fn add_live_report(&mut self, report: UsageCounts) {
@@ -3210,6 +3228,55 @@ mod tests {
         assert_eq!((usage.input_tokens, usage.output_tokens), (10, 2));
         assert_eq!(usage.first_meaningful_output_ms, Some(150));
         assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn first_output_after_a_usage_report_is_published_once() {
+        const USED: &str = r#"{"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":2}}"#;
+        const OUTPUT: &str = r#"{"serverContent":{"modelTurn":{"parts":[{"text":"hi"}]}}}"#;
+        let (observer, mut events) = timing_observer();
+        let mut usage = RealtimeUsage {
+            publisher: Some(super::UsagePublisher::spawn(observer.clone())),
+            ..Default::default()
+        };
+        let mut metrics = RealtimeStreamMetrics::new();
+        let started = metrics.started;
+        for (ms, frame) in [(100, USED), (200, OUTPUT), (300, OUTPUT)] {
+            let now = started + Duration::from_millis(ms);
+            metrics.observe_provider_frame_at(G, frame.as_bytes(), now, &mut usage);
+            // Let the publisher handle each frame before the next one.
+            tokio::task::yield_now().await;
+        }
+        let _usage = usage.settle().await;
+        let published: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+            .map(|event| match event {
+                cc_lb_lifecycle::LifecycleEvent::UsageObserved { usage, .. } => {
+                    (usage.input_tokens, usage.first_meaningful_output_ms)
+                }
+                other => panic!("unexpected event {other:?}"),
+            })
+            .collect();
+        assert_eq!(published, [(10, None), (10, Some(200))]);
+    }
+
+    #[test]
+    fn live_search_turns_end_by_explicit_status() {
+        const USED: &str = r#"{"serverContent":{"modelTurn":{"parts":[{"text":"hi"}]}},"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":2}}"#;
+        const QUERIES: &str =
+            r#"{"serverContent":{"groundingMetadata":{"webSearchQueries":["a","b"]}}}"#;
+        for (end, expected) in [
+            (r#"{"serverContent":{"interactionStatus":"IDLE"}}"#, 4),
+            (r#"{"serverContent":{"turnComplete":true}}"#, 4),
+            // The provider still works on the same turn.
+            (
+                r#"{"serverContent":{"turnComplete":true,"interactionStatus":"IN_PROGRESS"}}"#,
+                2,
+            ),
+        ] {
+            let frames = [QUERIES, USED, end, SPEECH, QUERIES, USED].join("\n");
+            let tools = replay(&frames).0.snapshot().server_side_tool_usage.unwrap();
+            assert_eq!(tools["web_search"], expected, "{end}");
+        }
     }
 
     #[test]
