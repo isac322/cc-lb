@@ -794,7 +794,8 @@ struct LiveHandleOwner {
 
 impl Lifecycle {
     /// Finds the session of a handle that this principal received. `None` means
-    /// that no binding exists, as for a handle issued before bindings did.
+    /// that no binding exists, as for a handle issued before bindings did. A
+    /// handle whose location is no longer configured is an error.
     async fn resolve_live_handle(
         &self,
         auth: &crate::Authenticated,
@@ -812,13 +813,14 @@ impl Lifecycle {
             })
             .map(|record| vertex_location::location_of(record).unwrap_or_default())
             .collect();
-        let (locations, keys): (Vec<_>, Vec<_>) = locations
-            .into_iter()
-            .map(|location| {
-                let key = live_handle_affinity_key(auth.principal_id(), location, handle);
-                (location, key)
-            })
-            .unzip();
+        let locations: Vec<_> = locations.into_iter().collect();
+        let keys: Vec<_> = locations
+            .iter()
+            .copied()
+            .map(Some)
+            .chain([None])
+            .map(|location| live_handle_affinity_key(auth.principal_id(), location, handle))
+            .collect();
         let store = self
             .upstream_affinity_store
             .as_ref()
@@ -831,17 +833,23 @@ impl Lifecycle {
             )
             .await
             .map_err(|_| live_affinity_failed())?;
-        Ok(bindings
+        let issued = !bindings.is_empty();
+        let owner = bindings
             .into_iter()
-            .max_by_key(|binding| binding.observed_at_unix_secs)
-            .and_then(|binding| {
+            .filter_map(|binding| {
                 let index = keys.iter().position(|key| *key == binding.key)?;
-                Some(LiveHandleOwner {
-                    upstream_id: binding.upstream_id,
-                    owner_epoch: binding.owner_epoch,
-                    location: locations[index].to_owned(),
-                })
-            }))
+                Some((binding, *locations.get(index)?))
+            })
+            .max_by_key(|(binding, _)| binding.observed_at_unix_secs)
+            .map(|(binding, location)| LiveHandleOwner {
+                upstream_id: binding.upstream_id,
+                owner_epoch: binding.owner_epoch,
+                location: location.to_owned(),
+            });
+        if issued && owner.is_none() {
+            return Err(live_owner_unavailable());
+        }
+        Ok(owner)
     }
 
     /// The identity epoch under which `record` issues handles. It must still be
@@ -889,20 +897,20 @@ impl Lifecycle {
             Some(cc_lb_domain::VertexTarget::Express) | None => "",
         };
         let now_unix_secs = unix_secs(self.clock.now());
-        let binding = UpstreamAffinityBinding {
+        let bindings = [Some(location), None].map(|location| UpstreamAffinityBinding {
             key: live_handle_affinity_key(&session.principal.id, location, &handle),
             upstream_id: session.candidate.upstream_id,
             owner_epoch,
             observed_at_unix_secs: now_unix_secs,
             expires_at_unix_secs: Some(now_unix_secs.saturating_add(LIVE_HANDLE_RETENTION_SECS)),
-        };
+        });
         let store = self
             .upstream_affinity_store
             .as_ref()
             .ok_or_else(live_affinity_failed)?;
         store
             .bind_upstream_affinities(
-                &[binding],
+                &bindings,
                 now_unix_secs,
                 self.config.upstream_affinity_ttl.as_secs(),
             )

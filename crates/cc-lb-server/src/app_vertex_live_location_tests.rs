@@ -1146,6 +1146,42 @@ async fn qa_loc_live_handle_binding_belongs_to_its_principal_and_owner_identity(
 }
 
 #[tokio::test]
+async fn qa_loc_live_handle_of_a_removed_location_is_refused() {
+    let store = OwnerStore::new().await;
+    let provider = LiveProvider::bind().await;
+    let mut record = store.add(upstream(provider.base_url(), &["us"])).await;
+    let proxy = store.replica(std::slice::from_ref(&record)).await;
+    let mut client = proxy.connect().await;
+    client
+        .send(resumption_setup(r#""sessionResumption":{}"#))
+        .await
+        .unwrap();
+    let (mut socket, _, _) = provider.accept().await;
+    socket.send(close(1008, &rejection("global"))).await.unwrap();
+    let (mut serving, _, _) = provider.accept().await;
+    issue_handles(&mut client, &mut serving, &[handle_update("handle-1")]).await;
+
+    record.vertex.as_mut().unwrap().fallback_locations.clear();
+    record.revision = cc_lb_storage_api::UpstreamStore::update(
+        &store.inner,
+        record.id,
+        record.revision,
+        cc_lb_storage_api::UpstreamUpdate {
+            vertex: Some(record.vertex.clone()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap()
+    .revision;
+    let proxy = store.replica(&[record]).await;
+    let mut client = proxy.connect().await;
+    client.send(resume("handle-1")).await.unwrap();
+    assert_eq!(refused_status(&mut client).await, 409);
+    provider.assert_no_pending_connection();
+}
+
+#[tokio::test]
 async fn qa_loc_live_unknown_handle_moves_past_a_location_that_refuses_the_model() {
     for key in ["sessionResumption", "session_resumption"] {
         let store = OwnerStore::new().await;

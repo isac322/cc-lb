@@ -771,7 +771,7 @@ Vertex offers different models in different locations. `fallback_locations` list
 - cc-lb moves a request only when Google reports that the location does not serve the model: an HTTP `404` that names the model, or a Live close with code `1008` before `setupComplete`. Permission, quota, and server errors do not change the location. cc-lb remembers the refusal for a while, so later requests for that model skip the location.
 - If no listed location serves the model, the client receives the error from the first location cc-lb tried.
 - Creating explicit `cachedContents` and using them always happens in the primary location. Pick a primary that serves the models you use with this feature.
-- A Live session resumed with a `sessionResumption` handle returns to the location that issued the handle. If you remove that location from the list, the handle can no longer resume its session.
+- A Live session resumed with a `sessionResumption` handle returns to the location that issued the handle. If you remove that location from the list, resuming returns `409 upstream_affinity_unavailable`.
 - Cost estimates follow the location that served the request.
 - With a `vertex_credential` upstream, `GET /gemini/v1beta/models` combines the model lists of all allowed locations. cc-lb drops a model from the list only when Google refuses its metadata, or both generation and Live, in every listed location that offers it. A model on the list can still be unavailable to your project.
 - Preflight checks only the primary location. Changing the list keeps existing cached-content bindings; changing the primary invalidates them.

@@ -38,7 +38,7 @@ A Live session can start in any allowed location, and its resumption handles wor
 - A bound handle uses its upstream and location only. If the owner is unavailable or its identity changed, the session ends with `409 upstream_affinity_unavailable`.
 - A handle without a binding, such as one issued before the upgrade, follows normal selection and can move when a location refuses the model. A location that refuses the model cannot have issued the handle.
 - If cc-lb cannot store a binding, it ends the session with a `503` error and does not deliver the handle.
-- Removing a location from every upstream makes the handles issued there unbound.
+- cc-lb also binds the handle without its location, in the same write. If the issuing location is no longer configured, that binding still shows that cc-lb issued the handle, and the session ends with `409` instead of starting elsewhere.
 
 ### Model lists
 
