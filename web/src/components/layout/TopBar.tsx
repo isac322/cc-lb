@@ -14,7 +14,9 @@ import {
   useDesignNavigation,
   usePageAccess,
 } from '../../designs/registry';
-import type { NavGroup, NavItem } from '../../designs/types';
+import type { NavGroup, NavItem, ProviderFamily } from '../../designs/types';
+import { PROVIDER_LABELS } from '../../lib/providers';
+import { ProviderLogo } from '../ui/ProviderLogo';
 import { cx } from '../ui/primitives';
 import { AccountMenu } from './AccountMenu';
 import { BrandMark } from './BrandMark';
@@ -142,7 +144,7 @@ export function TitleBar({
       ref={ref}
       className="shell-sticky sticky top-[var(--shell-role,0px)] z-30 bg-ground pt-[var(--shell-inset)] pr-[var(--shell-inset)]"
     >
-      <header className="@container/shell flex min-h-13 flex-wrap items-center gap-x-3 border-b border-subtle bg-bg py-1 pl-4 pr-2 md:px-6 lg:rounded-t-[10px] lg:px-7">
+      <header className="@container/shell page-title-row flex min-h-13 flex-wrap items-center gap-x-3 border-b border-subtle bg-bg py-1 pr-2 md:pr-6 lg:rounded-t-[10px] lg:pr-7">
         <PageTitle title={title} />
         <Tools layout={layout} onCommandPalette={onCommandPalette} />
       </header>
@@ -161,14 +163,15 @@ function BarLink({
   access,
 }: {
   item: NavItem;
-  isCurrent: boolean;
+  /** `true` when a page nested under this one is open. */
+  isCurrent: 'page' | true | undefined;
   access: PageAccess;
 }) {
   return (
     <Link
       to={item.path}
       search={item.search}
-      aria-current={isCurrent ? 'page' : undefined}
+      aria-current={isCurrent}
       className={cx(
         BAR_ITEM,
         isCurrent ? 'text-text' : 'text-text-muted hover:bg-overlay-5',
@@ -177,6 +180,58 @@ function BarLink({
       {item.label}
       <NavMark item={item} access={access} />
     </Link>
+  );
+}
+
+/** The provider pages, opened from the arrow beside Overview. */
+function BarProviders({
+  providers,
+  current,
+}: {
+  providers: readonly ProviderFamily[];
+  current: ProviderFamily | undefined;
+}) {
+  return (
+    <Menu>
+      <MenuTrigger
+        aria-label="Provider pages"
+        className={cx(
+          'inline-flex h-8 w-6 items-center justify-center rounded-sm text-text-faint transition-colors hover:bg-overlay-5 hover:text-text data-[open]:bg-overlay-5 data-[open]:text-text',
+          FOCUS,
+        )}
+      >
+        <ChevronDown
+          className="size-3.5"
+          strokeWidth={1.75}
+          aria-hidden="true"
+        />
+      </MenuTrigger>
+      <MenuContent
+        align="start"
+        sideOffset={6}
+        collisionPadding={8}
+        className="surface-overlay z-50 min-w-48 rounded-[10px] p-1.5 outline-none"
+      >
+        {providers.map((provider) => (
+          <MenuItem
+            key={provider}
+            value={provider}
+            label={PROVIDER_LABELS[provider]}
+            render={
+              <Link
+                to="/providers/$provider"
+                params={{ provider }}
+                aria-current={provider === current ? 'page' : undefined}
+              />
+            }
+            className="gate relative flex min-h-9 cursor-pointer items-center gap-2.5 rounded-sm px-2.5 text-body font-medium text-text no-underline outline-none data-[highlighted]:bg-raise-2"
+          >
+            <ProviderLogo provider={provider} size={16} />
+            {PROVIDER_LABELS[provider]}
+          </MenuItem>
+        ))}
+      </MenuContent>
+    </Menu>
   );
 }
 
@@ -255,7 +310,7 @@ export function NavBar({
   onCommandPalette: () => void;
   ref: Ref<HTMLDivElement>;
 }) {
-  const { groups, current } = useDesignNavigation();
+  const { groups, current, providers, provider } = useDesignNavigation();
   const accessOf = usePageAccess();
   return (
     <div
@@ -274,12 +329,21 @@ export function NavBar({
             {groups.map((group) =>
               group.label === null ? (
                 group.items.map((item) => (
-                  <li key={item.path}>
+                  <li key={item.path} className="flex items-center">
                     <BarLink
                       item={item}
-                      isCurrent={item === current}
+                      isCurrent={
+                        item === current
+                          ? provider
+                            ? true
+                            : 'page'
+                          : undefined
+                      }
                       access={accessOf(item)}
                     />
+                    {item.path === '/' && providers.length > 0 ? (
+                      <BarProviders providers={providers} current={provider} />
+                    ) : null}
                   </li>
                 ))
               ) : (
@@ -307,9 +371,9 @@ export function TitleRow({
   return (
     <div
       ref={ref}
-      className="mx-[var(--shell-inset)] flex min-h-13 items-center rounded-t-[10px] border-b border-subtle bg-bg px-7 py-1"
+      className="mx-[var(--shell-inset)] flex min-h-13 items-center rounded-t-[10px] border-b border-subtle bg-bg py-1"
     >
-      <div className="shell-title-column flex min-w-0 flex-1">
+      <div className="page-title-row flex min-w-0 flex-1">
         <PageTitle title={title} />
       </div>
     </div>

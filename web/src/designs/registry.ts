@@ -2,11 +2,7 @@ import { useRouterState } from '@tanstack/react-router';
 import { NAV_GROUPS, NAV_ITEMS } from '../components/layout/navItems';
 import { useOrdinaryPermission } from '../lib/authSession';
 import { usePreviewInstallation } from '../lib/previewControls';
-import {
-  PROVIDER_FAMILIES,
-  PROVIDER_LABELS,
-  type ProviderFamily,
-} from '../lib/providers';
+import { PROVIDER_FAMILIES, type ProviderFamily } from '../lib/providers';
 import defaultDesign from './default';
 import type { Design, NavItem } from './types';
 
@@ -19,7 +15,15 @@ export function useDesign(): Design {
 
 const PROVIDER_PREFIX = '/providers/';
 
-/** Provider scopes are views of Overview, not places of their own. */
+const NO_PROVIDERS: readonly ProviderFamily[] = [];
+
+export function providerPage(pathname: string): ProviderFamily | undefined {
+  return PROVIDER_FAMILIES.find(
+    (provider) => pathname === `${PROVIDER_PREFIX}${provider}`,
+  );
+}
+
+/** The top-level page an address belongs to; provider pages are Overview's. */
 export function navItemFor(pathname: string): NavItem | undefined {
   if (pathname.startsWith(PROVIDER_PREFIX)) return NAV_ITEMS[0];
   const page = pathname.replace(/(?<=.)\/$/, '');
@@ -45,17 +49,14 @@ export function useDesignNavigation() {
   const pathname = useRouterState({
     select: (state) => state.location.pathname,
   });
-  const scope = PROVIDER_FAMILIES.find(
-    (provider) => pathname === `${PROVIDER_PREFIX}${provider}`,
-  );
-  /** Provider scopes offered on Overview; one provider needs no scopes. */
-  const scopes: readonly ProviderFamily[] =
-    installation.mode === 'multi' ? installation.providers : [];
   return {
     groups: NAV_GROUPS,
     items: NAV_ITEMS,
     current: navItemFor(pathname),
-    scopes,
-    scopeLabel: scope ? PROVIDER_LABELS[scope] : undefined,
+    /** Provider pages, nested under Overview; one provider has Overview only. */
+    providers:
+      installation.mode === 'multi' ? installation.providers : NO_PROVIDERS,
+    /** The provider page that is open. */
+    provider: providerPage(pathname),
   };
 }

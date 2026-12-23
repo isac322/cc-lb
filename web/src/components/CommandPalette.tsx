@@ -277,7 +277,7 @@ function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
   const upstreams = useUpstreams();
   const { byId, needsAction } = useUpstreamStates();
   const principals = usePrincipals();
-  const { items: pages, scopes } = useDesignNavigation();
+  const { items: pages, providers } = useDesignNavigation();
   const accessOf = usePageAccess();
   const { theme, setTheme } = useTheme();
   const [command] = useState(createCommandController);
@@ -571,12 +571,12 @@ function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
       }),
     ),
     group(
-      'Overview of one provider',
-      scopes.map((provider) => ({
+      'Providers',
+      providers.map((provider) => ({
         value: `page:/providers/${provider}`,
         label: PROVIDER_LABELS[provider],
-        description: `Overview with ${PROVIDER_LABELS[provider]} only`,
-        synonyms: ['go to open overview provider scope pool'],
+        description: 'Its pool, traffic, principals and upstreams',
+        synonyms: ['go to open overview provider pool limits quota'],
         icon: <ProviderLogo provider={provider} size={16} />,
         target: { to: '/providers/$provider', params: { provider } },
       })),

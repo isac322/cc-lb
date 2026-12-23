@@ -26,7 +26,7 @@ export function RequestsTab({ state }: { state: UpstreamState }) {
     providers: [provider],
     mode: 'infinite',
     initialHistoryLimit: 500,
-    pageSize: 25,
+    pageSize: 10,
     maxRetained: 500,
   });
   return (

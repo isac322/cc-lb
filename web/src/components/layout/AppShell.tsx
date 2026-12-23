@@ -10,6 +10,7 @@ import {
 } from 'react';
 import {
   navItemFor,
+  providerPage,
   useDesignNavigation,
   usePageAccess,
 } from '../../designs/registry';
@@ -18,6 +19,7 @@ import {
   useAuthSessionContext,
 } from '../../lib/authSession';
 import { usePreviewVariant } from '../../lib/previewVariants';
+import { PROVIDER_LABELS } from '../../lib/providers';
 import { cx } from '../ui/primitives';
 import { useConnection } from './connection';
 import { NavRail } from './NavRail';
@@ -62,7 +64,7 @@ function useRailCollapsed() {
  * "(3) claude-max-platform · Upstreams · cc-lb": the count first, so a
  * background tab still says that something needs an administrator.
  */
-function useDocumentTitle(title: string, object: string | null | undefined) {
+function useDocumentTitle(title: string, object: string | null) {
   const attention = useNeedsActionCount().count ?? 0;
   useEffect(() => {
     const parts = [object, title, 'cc-lb'].filter(
@@ -74,13 +76,15 @@ function useDocumentTitle(title: string, object: string | null | undefined) {
 
 /**
  * Moves focus to the title when another page opens, so assistive tech hears
- * where it is and Tab starts from the top. Provider scopes of Overview are the
- * same page, and a dialog that the page opens on arrival keeps its focus.
+ * where it is and Tab starts from the top. A dialog that the page opens on
+ * arrival keeps its focus.
  */
 function useFocusTitleOnPageChange() {
   const page = useRouterState({
-    select: (state) =>
-      navItemFor((state.resolvedLocation ?? state.location).pathname)?.path,
+    select: (state) => {
+      const { pathname } = state.resolvedLocation ?? state.location;
+      return providerPage(pathname) ?? navItemFor(pathname)?.path;
+    },
   });
   const previous = useRef(page);
   useEffect(() => {
@@ -118,22 +122,21 @@ export function AppShell({
   onCommandPalette: () => void;
 }) {
   const navigation = usePreviewVariant('nav');
+  const pageWidth = usePreviewVariant('width');
   const desktop = useMediaQuery(DESKTOP_QUERY);
   const short = useMediaQuery(SHORT_QUERY);
   const layout: ShellLayout = desktop ? navigation : 'phone';
   const { collapsed, toggle } = useRailCollapsed();
-  const { current, scopeLabel } = useDesignNavigation();
+  const { current, provider } = useDesignNavigation();
   const registered = useRegisteredShellTitle();
   const { version } = useConnection();
   const session = useAuthSessionContext();
   const previewing = session?.view_as != null;
   useOpenPageOfPreviewedRole(session);
-  // A provider scope is Overview seen through one provider: the page keeps
-  // its title and the tab names the scope.
-  const title = scopeLabel
-    ? (current?.label ?? 'Overview')
+  const title = provider
+    ? PROVIDER_LABELS[provider]
     : (registered.title ?? current?.label ?? 'cc-lb');
-  useDocumentTitle(title, registered.object ?? scopeLabel);
+  useDocumentTitle(title, registered.object);
   useFocusTitleOnPageChange();
 
   const roleRef = useRef<HTMLDivElement>(null);
@@ -145,7 +148,11 @@ export function AppShell({
     { short, layoutKey: `${layout}:${previewing}` },
   );
   return (
-    <div data-shell={layout} className="min-h-dvh bg-ground text-text">
+    <div
+      data-shell={layout}
+      data-page-width={pageWidth}
+      className="min-h-dvh bg-ground text-text"
+    >
       <a
         href={`#${MAIN_ID}`}
         onClick={(event) => {

@@ -39,30 +39,6 @@ export function billingGap({ failed, denied }: BillingChecks): string | null {
     : null;
 }
 
-/** What is not known yet about billing; undefined once every check answered. */
-export function billingDoubt({
-  pending,
-  failed,
-  denied,
-}: BillingChecks): string | undefined {
-  const unknown = failed.length + denied.length;
-  if (unknown > 0) return 'Billing not checked';
-  return pending.length > 0
-    ? `Checking billing of ${countOf(pending)}`
-    : undefined;
-}
-
-/**
- * Opens the Limits sentence of a page whose action list is empty. All clear
- * only once every billing check has answered.
- */
-export function clearWords(billing: BillingChecks): string {
-  if (billing.failed.length > 0 || billing.denied.length > 0) {
-    return 'No other upstream needs action';
-  }
-  return billingDoubt(billing) ?? 'No upstream needs action';
-}
-
 /** Says which upstreams may have stopped without this page knowing. */
 export function BillingNotice({ billing }: { billing: BillingChecks }) {
   const { failed, denied, retry } = billing;

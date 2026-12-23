@@ -50,7 +50,7 @@ import {
   facetCounts,
   groupLabels,
   matchesFacets,
-  mostUsedLimit,
+  planOrKind,
   UPSTREAM_COMPARE,
   upstreamSearchText,
 } from './listModel';
@@ -65,6 +65,7 @@ import { upstreamRow } from './UpstreamRow';
 import { UpstreamsTable } from './UpstreamsTable';
 import { UpstreamToolbar } from './UpstreamToolbar';
 import { usage7dByUpstream } from './usage7d';
+import { useListCredits } from './useListCredits';
 import { useRetryUsage } from './useRetryUsage';
 
 const PURPOSE =
@@ -206,6 +207,7 @@ export function UpstreamsPage() {
   const inventory = useUpstreams();
   const { byId, limitsPending, billing } = useUpstreamStates();
   const states = useMemo(() => [...byId.values()], [byId]);
+  const creditsOf = useListCredits();
   const usageQ = useUsage('7d', 'hour', 'upstream', undefined, 'totals');
   const usage = useMemo(
     () => (usageQ.data ? usage7dByUpstream(usageQ.data.series) : undefined),
@@ -332,6 +334,9 @@ export function UpstreamsPage() {
   );
   const total = [
     `${states.length} ${states.length === 1 ? 'upstream' : 'upstreams'}`,
+    ...(counts.action > 0
+      ? [`${counts.action} ${counts.action === 1 ? 'needs' : 'need'} action`]
+      : []),
     ...(counts.off > 0 ? [`${counts.off} off`] : []),
   ].join(', ');
   const empty = (
@@ -475,7 +480,8 @@ export function UpstreamsPage() {
           renderRow={(state) => {
             const used = usage?.get(state.upstream.id);
             return upstreamRow(state, {
-              limit: sort === 'usage' ? mostUsedLimit(state) : state.closest,
+              plan: planOrKind(state, mayReadAccount),
+              credits: creditsOf(state),
               limitsPending,
               spend: usage && cost(used?.cost_usd_micros ?? 0),
             });

@@ -24,7 +24,6 @@ import {
   type LimitReadingHistory,
   type LimitVerdict,
   limitVerdict,
-  secondLimit as rankedSecond,
 } from './limitVerdict';
 import { duration } from './numbers';
 import type {
@@ -458,21 +457,6 @@ export function upstreamState(
     windows,
     off: !upstream.enabled,
   };
-}
-
-/**
- * The other limit to name beside the closest one. `words` follow the name and
- * bring their own separator: " also full in 5h 17m", ", full in 3h 31m".
- */
-export function secondLimit({
-  limits,
-  closest,
-}: UpstreamState): { name: LimitName; words: string } | null {
-  const second = rankedSecond(limits, closest);
-  if (!second) return null;
-  const { name } = second.limit;
-  const separator = name.short.includes(',') ? ', ' : ' ';
-  return { name, words: `${separator}${second.words}` };
 }
 
 export function needsAction(state: UpstreamState): boolean {

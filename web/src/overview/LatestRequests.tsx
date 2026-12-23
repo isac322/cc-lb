@@ -33,12 +33,8 @@ export function overviewEventKinds(
   ];
 }
 
-/** The newest requests of the scope, whatever the time range says. */
-export function LatestRequests({
-  scope,
-}: {
-  scope: ProviderFamily | undefined;
-}) {
+/** The newest requests of a provider, whatever the time range says. */
+export function LatestRequests({ scope }: { scope: ProviderFamily }) {
   const names = usePrincipalNameMap();
   const { byId } = useUpstreamStates();
   const providerByUpstream = useMemo(
@@ -47,7 +43,7 @@ export function LatestRequests({
   );
   const feed = useRequestEventsFeed({
     filters: { event_kind_set: overviewEventKinds(scope) },
-    ...(scope ? { providers: [scope] } : {}),
+    providers: [scope],
     mode: 'infinite',
     initialHistoryLimit: 50,
     pageSize: VISIBLE_ROWS,
@@ -69,7 +65,7 @@ export function LatestRequests({
         compact
         principalNameMap={names}
         providerByUpstream={providerByUpstream}
-        {...(scope ? { providerScope: scope } : {})}
+        providerScope={scope}
         emptyTitle="No requests yet"
         emptyDescription="Requests show here as soon as a client sends them."
         emptyHeadingLevel={3}

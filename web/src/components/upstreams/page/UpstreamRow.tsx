@@ -1,17 +1,14 @@
-import { percent } from '../../../lib/numbers';
+import { windowLabel } from '../../../lib/api';
+import type { LimitName } from '../../../lib/limitNames';
 import { isOAuthUpstreamKind } from '../../../lib/providers';
-import {
-  type LimitView,
-  secondLimit,
-  type UpstreamState,
-} from '../../../lib/upstreamState';
-import { LimitNameText } from '../../kit/LimitNameText';
+import type { LimitView, UpstreamState } from '../../../lib/upstreamState';
+import { limitRowOf, UsedPercent } from '../../kit/LimitRows';
 import { TONE_TEXT } from '../../kit/StatusSentence';
 import type { EntityListRowContent } from '../../ui/EntityList';
 import { ProviderLogo } from '../../ui/ProviderLogo';
-import { cx, Skeleton } from '../../ui/primitives';
-import { shortUpstreamAuthLabel } from '../UpstreamPlanCaption';
-import { lowerFirst } from './listModel';
+import { Skeleton } from '../../ui/primitives';
+import { WindowSwatch } from '../../ui/WindowSwatch';
+import { mostUsedLimit } from './listModel';
 
 /** Every fault in words; the tone is the worst one's. */
 export function FaultText({ state }: { state: UpstreamState }) {
@@ -26,23 +23,76 @@ export function FaultText({ state }: { state: UpstreamState }) {
   );
 }
 
-/** One upstream in the list: its name with one figure, then what it means. */
+/** What is used, with the severity in ink and as an icon. */
+function Used({ limit }: { limit: LimitView }) {
+  const { usedPct, severity } = limitRowOf(limit);
+  return <UsedPercent usedPct={usedPct} severity={severity} />;
+}
+
+/** Every limit of one subscription: colour, short name and what is used. */
+function WindowFigures({ limits }: { limits: readonly LimitView[] }) {
+  return (
+    <span className="flex flex-wrap gap-x-3 gap-y-0.5 tabular-nums">
+      {limits.map((limit) => {
+        const { window, name, usedPct } = limit;
+        return (
+          <span
+            key={window}
+            title={name.full}
+            className="inline-flex items-center gap-1.5 whitespace-nowrap"
+          >
+            <WindowSwatch window={window} />
+            <span aria-hidden="true">{shortName(window, name)}</span>
+            <span className="sr-only">{name.full}</span>
+            {usedPct === null ? (
+              <span>no reading</span>
+            ) : (
+              <Used limit={limit} />
+            )}
+          </span>
+        );
+      })}
+    </span>
+  );
+}
+
+/** "7d (Fable)" as on the charts; unnamed Gemini meters keep their own name. */
+export function shortName(window: string, name: LimitName): string {
+  return window.startsWith('period_unknown:')
+    ? name.short
+    : windowLabel(window);
+}
+
+/** One upstream in the list: every limit of a subscription, or what a key spent. */
 export function upstreamRow(
   state: UpstreamState,
   {
-    limit,
+    plan,
     limitsPending,
     spend,
+    credits,
   }: {
-    /** The limit this sort is about; null without one. */
-    limit: LimitView | null;
+    /** The subscription plan, or how the upstream signs in. */
+    plan: string;
     limitsPending: boolean;
     /** Formatted cost of the last 7 days, for API keys. */
     spend: string | undefined;
+    /** Credits left on top of the plan, in words. */
+    credits: string | null;
   },
 ): EntityListRowContent {
-  const { upstream, provider, off, faults } = state;
-  const base = {
+  const { upstream, provider, off, faults, limits } = state;
+  const subscription = isOAuthUpstreamKind(upstream.kind);
+  const payer = (upstream.links ?? []).find(
+    (link) => link.direction === 'incoming',
+  );
+  const most = subscription ? mostUsedLimit(state) : null;
+  const facts = [
+    plan,
+    credits,
+    payer ? `credits from ${payer.peer_name}` : null,
+  ].filter(Boolean);
+  return {
     name: upstream.name,
     title: upstream.name,
     leading: (
@@ -53,65 +103,32 @@ export function upstreamRow(
       />
     ),
     muted: off,
-  };
-  const subscription = isOAuthUpstreamKind(upstream.kind);
-  if (off) {
-    return {
-      ...base,
-      trailing: <span className="font-normal text-text-faint">Off</span>,
-      caption: subscription ? 'Subscription' : shortUpstreamAuthLabel(upstream),
-    };
-  }
-  // The figure always belongs to the limit named under it, so a row that
-  // spells out a fault instead shows none.
-  if (faults.length > 0) {
-    return { ...base, caption: <FaultText state={state} /> };
-  }
-  if (!subscription) {
-    return {
-      ...base,
-      trailing: spend,
-      caption: `${shortUpstreamAuthLabel(upstream)}${spend ? ', last 7 days' : ''}`,
-    };
-  }
-  if (limitsPending) {
-    return {
-      ...base,
-      trailing: <Skeleton as="span" className="inline-block h-4 w-8" />,
-      caption: <Skeleton as="span" className="inline-block h-3.5 w-36" />,
-    };
-  }
-  if (!limit) return { ...base, caption: 'Subscription, no limit reading' };
-  const { verdict } = limit;
-  const second = limit === state.closest ? secondLimit(state) : null;
-  return {
-    ...base,
-    trailing:
-      limit.usedPct == null ? undefined : (
-        <span className={TONE_TEXT[verdict.tone]}>
-          {percent(limit.usedPct)}
-          <span className="sr-only"> used</span>
+    trailing: off ? (
+      <span className="font-normal text-text-faint">Off</span>
+    ) : !subscription ? (
+      spend && (
+        <span title="Cost at list price, last 7 days">
+          {spend}
+          <span className="sr-only"> in the last 7 days</span>
         </span>
-      ),
+      )
+    ) : limitsPending ? (
+      <Skeleton as="span" className="inline-block h-4 w-8" />
+    ) : most ? (
+      <Used limit={most} />
+    ) : undefined,
     caption: (
-      <>
-        <LimitNameText name={limit.name} />,{' '}
-        <span
-          className={cx(
-            // Moves to the next line whole.
-            'inline-block',
-            verdict.tone !== 'neutral' && TONE_TEXT[verdict.tone],
-          )}
-        >
-          {lowerFirst(verdict.title)}
-        </span>
-        {second ? (
-          <span className="block">
-            <LimitNameText name={second.name} />
-            {second.words}
-          </span>
-        ) : null}
-      </>
+      <span className="flex flex-col gap-0.5">
+        <span className="wrap-anywhere">{facts.join(', ')}</span>
+        {off || faults.length === 0 ? null : <FaultText state={state} />}
+        {!subscription ? null : limitsPending ? (
+          <Skeleton as="span" className="inline-block h-3.5 w-36" />
+        ) : limits.length > 0 ? (
+          <WindowFigures limits={limits} />
+        ) : (
+          <span>No limit reading</span>
+        )}
+      </span>
     ),
   };
 }

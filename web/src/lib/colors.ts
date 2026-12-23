@@ -46,6 +46,11 @@ export function getWindowColor(window: string): {
   return { stroke: token, fill: token };
 }
 
+/** The one colour a quota window has in every swatch, meter, line and legend. */
+export function windowColor(window: string): string {
+  return getWindowColor(window).stroke;
+}
+
 // FNV-1a: better hue distribution than djb2 for short opaque ids.
 export function fnv1aHash(input: string): number {
   let hash = 0x811c9dc5;

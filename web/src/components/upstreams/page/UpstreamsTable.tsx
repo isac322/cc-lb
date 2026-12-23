@@ -11,7 +11,7 @@ import {
   type LimitView,
   type UpstreamState,
 } from '../../../lib/upstreamState';
-import { TONE_TEXT } from '../../kit/StatusSentence';
+import { limitRowOf, UsedPercent } from '../../kit/LimitRows';
 import { useElementWidth } from '../../kit/useElementWidth';
 import { Lane, LaneKey } from '../../ui/Lane';
 import { ProviderLogo } from '../../ui/ProviderLogo';
@@ -24,8 +24,9 @@ import {
   TableHeadCell,
   TableRow,
 } from '../../ui/Table';
+import { WindowSwatch } from '../../ui/WindowSwatch';
 import { useLimitExtras } from './LimitExtras';
-import { lowerFirst, planOrKind } from './listModel';
+import { planOrKind } from './listModel';
 import { FaultText } from './UpstreamRow';
 import type { Usage7d } from './usage7d';
 
@@ -52,7 +53,7 @@ function SortHead({
   sorting: Sorting | null;
   onSort: (sorting: Sorting) => void;
   numeric?: boolean;
-  children: string;
+  children: ReactNode;
 }) {
   const active = sorting?.column === column ? sorting : null;
   const Arrow = active?.descending ? ArrowDown : ArrowUp;
@@ -163,33 +164,29 @@ function LimitCell({ limit }: { limit: LimitView }) {
       {usedPct == null ? null : (
         <span className="flex h-5 items-center gap-2.5">
           <Lane
+            window={limit.window}
             size="sm"
             usedPct={usedPct}
             pacePct={verdict.pacePct}
-            tone={verdict.tone}
             label={limit.name.full}
-            valueText={`${percent(usedPct)} used, ${lowerFirst(verdict.title)}`}
+            valueText={
+              verdict.pacePct === null
+                ? `${percent(usedPct)} used`
+                : `${percent(usedPct)} used, even pace ${percent(verdict.pacePct)}`
+            }
           />
-          <span
-            className={cx(
-              'w-9 shrink-0 text-right font-medium tabular-nums',
-              TONE_TEXT[verdict.tone],
-            )}
-          >
-            {percent(usedPct)}
-          </span>
+          <UsedPercent
+            usedPct={usedPct}
+            severity={limitRowOf(limit).severity}
+          />
         </span>
       )}
-      <span
-        className={cx(
-          'block text-body-sm',
-          verdict.tone === 'neutral'
-            ? 'text-text-muted'
-            : TONE_TEXT[verdict.tone],
-        )}
-      >
-        {verdict.title}
-      </span>
+      {/* Says why a reading is missing or old; a current one speaks itself. */}
+      {verdict.pacePct === null && verdict.kind !== 'full' ? (
+        <span className="block text-body-sm text-text-muted">
+          {verdict.title}
+        </span>
+      ) : null}
       {left == null ? null : (
         <span className="block text-body-sm text-text-faint tabular-nums">
           {left > 0 ? `Resets in ${duration(left)}` : 'Reset time passed'}
@@ -298,6 +295,7 @@ function SubscriptionTable({
                   sorting={sorting}
                   onSort={setSorting}
                 >
+                  <WindowSwatch window={column} />
                   {label}
                 </SortHead>
               ))}
@@ -364,7 +362,8 @@ function SubscriptionTable({
                 >
                   {state.limits.map((limit) => (
                     <span key={limit.window} className="block min-w-0">
-                      <span className="block text-text-muted">
+                      <span className="flex items-center gap-1.5 text-text-muted">
+                        <WindowSwatch window={limit.window} />
                         {limit.name.full}
                       </span>
                       <LimitCell limit={limit} />

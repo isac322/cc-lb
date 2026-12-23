@@ -1,4 +1,4 @@
-import { KeyRound, RefreshCw } from 'lucide-react';
+import { RefreshCw } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { toast } from 'sonner';
 import {
@@ -13,23 +13,26 @@ import {
   REFRESH_EXPIRING_SOON_SECS,
 } from '../../../lib/oauthReconnect';
 import { providerPlanLabel } from '../../../lib/providerPlan';
-import {
-  isMissingCredentialError,
-  PROVIDER_LABELS,
-  providerOf,
-} from '../../../lib/providers';
+import { PROVIDER_LABELS, providerOf } from '../../../lib/providers';
 import {
   type Upstream,
   useTriggerSubscriptionMetadataRefresh,
   useUpstreamOAuthStatus,
   useUpstreamSubscriptionMetadata,
 } from '../../../lib/queries';
-import { ValueRow } from '../../kit/ValueRow';
-import { DetailSection } from '../../ui/DetailPane';
+import { DetailFacts, DetailSection } from '../../ui/DetailPane';
 import { PermissionState } from '../../ui/PermissionState';
-import { Button, cx, IconButton, Notice, Skeleton } from '../../ui/primitives';
+import {
+  Button,
+  cx,
+  IconButton,
+  Notice,
+  Skeleton,
+  StatusBadge,
+} from '../../ui/primitives';
 import { RelativeTime } from '../../ui/RelativeTime';
 import { EndpointRow } from '../EndpointRow';
+import { Fact } from '../Fact';
 import { formatMinorUnits } from './money';
 import { NoticeDetails } from './NoticeDetails';
 
@@ -47,13 +50,13 @@ function signInStatus(
   nudge: OAuthReconnectNudge | null,
   applyError: string | null,
   nowUnixSecs: number,
-): { tone: Tone; label: string } {
+): { tone: 'ok' | 'neutral' | 'warn' | 'danger'; label: string } {
   if (entry?.status === 'corrupted') {
-    return { tone: 'bad', label: 'Reconnect required' };
+    return { tone: 'danger', label: 'Reconnect required' };
   }
   if (nudge?.tone === 'danger') {
     return {
-      tone: 'bad',
+      tone: 'danger',
       label:
         nudge.reason === 'long_lived_expired' ||
         nudge.reason === 'refresh_token_expired' ||
@@ -93,24 +96,29 @@ function signInStatus(
   ) {
     return { tone: 'neutral', label: 'Renewing' };
   }
-  return { tone: 'neutral', label: 'Connected' };
+  return { tone: 'ok', label: 'Connected' };
 }
 
 const at = (unixSecs: number) => (
   <RelativeTime ts={new Date(unixSecs * 1000)} />
 );
 
-function SkeletonRows({ count }: { count: number }) {
-  return Array.from({ length: count }, (_, index) => (
-    <ValueRow
-      key={index}
-      label={<Skeleton as="span" className="inline-block h-4 w-24" />}
-      value={<Skeleton as="span" className="inline-block h-4 w-40" />}
-    />
-  ));
+function SkeletonFacts({ count }: { count: number }) {
+  return (
+    <DetailFacts className="pb-4">
+      {Array.from({ length: count }, (_, index) => (
+        <Fact
+          // biome-ignore lint/suspicious/noArrayIndexKey: identical placeholders.
+          key={index}
+          label={<Skeleton as="span" className="inline-block h-4 w-24" />}
+          value={<Skeleton as="span" className="inline-block h-4 w-32" />}
+        />
+      ))}
+    </DetailFacts>
+  );
 }
 
-interface Fact {
+interface TokenState {
   tone: Tone;
   value: ReactNode;
   note?: string;
@@ -121,7 +129,7 @@ function renewalFact(
   entry: UpstreamOAuthStatusResponse,
   nudge: OAuthReconnectNudge | null,
   applyError: string | null,
-): Fact | null {
+): TokenState | null {
   if (nudge?.tone === 'danger') {
     return { tone: 'bad', value: 'Stopped, sign in again' };
   }
@@ -154,7 +162,7 @@ function accessFact(
   nudge: OAuthReconnectNudge | null,
   provider: string,
   nowUnixSecs: number,
-): Fact {
+): TokenState {
   if (nudge?.reason === 'credentials_unreadable') {
     return { tone: 'bad', value: 'Cannot be read' };
   }
@@ -178,7 +186,7 @@ function refreshFact(
   nudge: OAuthReconnectNudge | null,
   provider: string,
   nowUnixSecs: number,
-): Fact {
+): TokenState {
   if (nudge?.reason === 'credentials_unreadable') {
     return { tone: 'bad', value: 'Cannot be read' };
   }
@@ -221,7 +229,7 @@ function refreshFact(
   };
 }
 
-function TokenRows({
+function TokenFacts({
   entry,
   nudge,
   applyError,
@@ -237,22 +245,22 @@ function TokenRows({
   const access = accessFact(entry, nudge, provider, nowUnixSecs);
   const renewal = renewalFact(entry, nudge, applyError);
   const refresh = refreshFact(entry, nudge, provider, nowUnixSecs);
-  const colored = ({ tone, value }: Fact) => (
+  const colored = ({ tone, value }: TokenState) => (
     <span className={TONE_CLASS[tone]}>{value}</span>
   );
   return (
-    <>
-      <ValueRow label="Access token" value={colored(access)} />
+    <DetailFacts className="pb-4">
+      <Fact label="Access token" value={colored(access)} />
       {renewal ? (
-        <ValueRow
+        <Fact
           data-testid="oauth-credential-mode"
           label="Renewal"
           value={colored(renewal)}
           note={renewal.note}
         />
       ) : null}
-      <ValueRow label="Refresh token" value={colored(refresh)} />
-    </>
+      <Fact label="Refresh token" value={colored(refresh)} />
+    </DetailFacts>
   );
 }
 
@@ -260,18 +268,14 @@ function TokenRows({
 export function OAuthConnection({
   upstream,
   nudge,
-  onConnect,
   endpointEditing,
   onEndpointEditingChange,
 }: {
   upstream: Upstream;
   nudge: OAuthReconnectNudge | null;
-  onConnect: () => void;
   endpointEditing: boolean;
   onEndpointEditingChange: (editing: boolean) => void;
 }) {
-  const can = useOrdinaryPermission();
-  const mayReconnect = can('upstream_credentials:update');
   const statusQ = useUpstreamOAuthStatus(upstream.id);
   const entry = statusQ.data;
   const denied = isPermissionDenied(statusQ.error);
@@ -287,26 +291,23 @@ export function OAuthConnection({
   return (
     <DetailSection
       title="Connection"
-      data-testid="provider-oauth-connection"
-      action={
-        // A notice above the tabs then holds the one button that fixes it.
-        !mayReconnect ||
-        nudge ||
-        isMissingCredentialError(
-          upstream.status.last_apply_error,
-        ) ? undefined : pending ? (
-          <Skeleton className="h-8 w-28" />
-        ) : (
-          <Button iconLeft={<KeyRound />} onClick={onConnect}>
-            {/* An unread status must not pass for a missing sign-in. */}
-            {entry && !connected ? 'Connect' : 'Reconnect'}
-          </Button>
-        )
+      titleAddon={
+        entry ? (
+          <span role="status" data-testid="oauth-current-status">
+            <StatusBadge tone={status.tone} label={status.label} />
+          </span>
+        ) : undefined
       }
+      description={
+        entry && statusQ.isError
+          ? 'last loaded status, could not refresh'
+          : undefined
+      }
+      data-testid="provider-oauth-connection"
     >
       <div data-testid="oauth-status-card-body">
         {pending ? (
-          <SkeletonRows count={4} />
+          <SkeletonFacts count={3} />
         ) : denied ? (
           <PermissionState headingLevel={4} />
         ) : entry === undefined ? (
@@ -321,33 +322,15 @@ export function OAuthConnection({
             <NoticeDetails code={statusQ.error?.message} />
           </Notice>
         ) : (
-          <>
-            <ValueRow
-              label="Sign-in"
-              value={
-                <span
-                  data-testid="oauth-current-status"
-                  className={cx(TONE_CLASS[status.tone])}
-                >
-                  {status.label}
-                </span>
-              }
-              note={
-                statusQ.isError
-                  ? 'last loaded status, could not refresh'
-                  : undefined
-              }
+          connected && (
+            <TokenFacts
+              entry={entry}
+              nudge={nudge}
+              applyError={upstream.status.last_apply_error}
+              provider={PROVIDER_LABELS[providerOf(upstream.kind)]}
+              nowUnixSecs={nowUnixSecs}
             />
-            {connected ? (
-              <TokenRows
-                entry={entry}
-                nudge={nudge}
-                applyError={upstream.status.last_apply_error}
-                provider={PROVIDER_LABELS[providerOf(upstream.kind)]}
-                nowUnixSecs={nowUnixSecs}
-              />
-            ) : null}
-          </>
+          )
         )}
         <EndpointRow
           upstream={upstream}
@@ -483,7 +466,7 @@ export function AccountSection({
         <PermissionState headingLevel={4} />
       ) : pending ? (
         <div data-testid="upstream-metadata-loading">
-          <SkeletonRows count={4} />
+          <SkeletonFacts count={3} />
         </div>
       ) : data === undefined ? (
         <Notice
@@ -496,11 +479,11 @@ export function AccountSection({
           <NoticeDetails code={metadataQ.error?.message} />
         </Notice>
       ) : shown.length > 0 ? (
-        <div>
+        <DetailFacts>
           {shown.map(([label, value]) => (
-            <ValueRow key={label} label={label} value={value} />
+            <Fact key={label} label={label} value={value} />
           ))}
-        </div>
+        </DetailFacts>
       ) : (
         <p className="text-body text-text-muted">
           The provider has not reported account details yet.

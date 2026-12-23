@@ -722,6 +722,12 @@
   box-shadow: 0 0 0 1px var(--color-bg);
 }
 .lane[data-size="sm"] .lane-pace { inset-block: -5px; }
+/* A quota window's lane is part of a legend: a plain, thicker bar in that
+   window's colour. */
+.lane[data-window]::before,
+.lane[data-window]::after { content: none; }
+.lane[data-window] .lane-track { inset-inline: 0; top: calc(50% - 3px); height: 6px; }
+.lane[data-window] .lane-pace { inset-block: -4px; background: var(--color-text); }
 
 /* ── Segmented control ── text; the chosen one gets raise-2 and a 2px ink
    underline, drawn as a border so forced colors keeps it. */

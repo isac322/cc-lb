@@ -33,7 +33,7 @@ import { DetailTabs } from '../../ui/DetailTabs';
 import { cx, Skeleton } from '../../ui/primitives';
 import { saveErrorText } from './accessMutations';
 import { KeysTab } from './KeysTab';
-import { KIND_LABEL, type PrincipalView, plural } from './model';
+import { KIND_LABEL, type PrincipalView } from './model';
 import { PolicyTab } from './PolicyTab';
 import { DeletePrincipalDialog, TurnOffDialog } from './PrincipalImpactDialogs';
 import { UsageTab } from './UsageTab';
@@ -69,31 +69,21 @@ export function PrincipalDetailSkeleton() {
         <Skeleton className="h-5 w-28" />
         <Skeleton className="h-5 w-14" />
       </div>
-      <div className="grid grid-cols-2 gap-6 @2xl:grid-cols-5">
-        {['requests', 'errors', 'tokens', 'cache', 'cost'].map((figure) => (
-          <div key={figure} className="flex flex-col gap-2">
-            <Skeleton className="h-3 w-16" />
-            <Skeleton className="h-8 w-24" />
-            <Skeleton className="h-3 w-20" />
+      <div className="flex flex-col border-t border-row">
+        {['w-24', 'w-20', 'w-16', 'w-32', 'w-28'].map((width) => (
+          <div
+            key={width}
+            className="flex h-12 items-center gap-10 border-b border-row"
+          >
+            <span className="flex w-1/4 shrink-0">
+              <Skeleton as="span" className={cx('h-4', width)} />
+            </span>
+            <Skeleton as="span" className="h-4 w-1/3" />
           </div>
         ))}
       </div>
-      <div className="flex flex-col gap-4">
-        <Skeleton className="h-6" />
-        <Skeleton className="h-6" />
-        <Skeleton className="h-6" />
-      </div>
     </DetailPane>
   );
-}
-
-function accessSentence(principal: Principal): string {
-  const models = principal.allowed_models.length;
-  const upstreams = principal.allowed_upstreams.length;
-  const caps = principal.default_limits.length;
-  return `Can use ${models > 0 ? plural(models, 'selected model') : 'any model'} on ${
-    upstreams > 0 ? plural(upstreams, 'selected upstream') : 'all upstreams'
-  }, with ${caps > 0 ? plural(caps, 'cap') : 'no caps'}.`;
 }
 
 export function PrincipalDetail({
@@ -177,7 +167,7 @@ export function PrincipalDetail({
     ),
   );
   const status: StatusPart[] = principal.enabled
-    ? [{ text: accessSentence(principal) }]
+    ? []
     : [{ text: 'Turned off. Every request is refused.', tone: 'warn' }];
   if (lastUsed > 0) {
     status.push({
@@ -302,25 +292,14 @@ export function PrincipalDetail({
         onChange={setView}
         items={[
           {
-            id: 'usage',
-            label: 'Usage',
+            id: 'policy',
+            label: 'Policy',
             content: (
-              <UsageTab
+              <PolicyTab
                 principal={principal}
                 supportsKeepalive={supportsKeepalive}
-                onEditCaps={
-                  canEdit
-                    ? () =>
-                        void navigate({
-                          search: (previous) => ({
-                            ...previous,
-                            view: 'policy' as const,
-                          }),
-                          hash: PRINCIPAL_LIMITS_ANCHOR,
-                          resetScroll: false,
-                        })
-                    : undefined
-                }
+                supportsSubscriptions={supportsSubscriptions}
+                supportsCompat={supportsCompat}
               />
             ),
           },
@@ -331,14 +310,12 @@ export function PrincipalDetail({
             content: <KeysTab principal={principal} issueKey={issueKey} />,
           },
           {
-            id: 'policy',
-            label: 'Policy',
+            id: 'usage',
+            label: 'Usage',
             content: (
-              <PolicyTab
+              <UsageTab
                 principal={principal}
                 supportsKeepalive={supportsKeepalive}
-                supportsSubscriptions={supportsSubscriptions}
-                supportsCompat={supportsCompat}
               />
             ),
           },

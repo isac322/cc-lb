@@ -1,4 +1,8 @@
-import type { PeriodUnknownQuotaMeter, QuotaSnapshot } from '../../lib/api';
+import type {
+  PeriodUnknownQuotaMeter,
+  PoolHistoryWindowResponse,
+  QuotaSnapshot,
+} from '../../lib/api';
 import { isXaiQuotaWindow, XAI_QUOTA_WINDOWS } from '../../lib/api';
 import type { ProviderFamily } from '../../lib/providers';
 import { selectCodexCredits } from './codexCredits';
@@ -73,6 +77,13 @@ export function isOverageActive(snap: QuotaSnapshot): boolean {
  * `absent`, `no-reading` when it is `unobserved` or missing.
  */
 export type GeminiGroupPlaceholderState = 'not-reported' | 'no-reading';
+
+export const GEMINI_GROUP_PLACEHOLDER_TEXT: Readonly<
+  Record<GeminiGroupPlaceholderState, string>
+> = {
+  'not-reported': 'Not reported',
+  'no-reading': 'No reading',
+};
 
 const GEMINI_GROUP_SIBLING: Readonly<Record<string, string>> = {
   gemini_5h: 'gemini_7d',
@@ -268,4 +279,35 @@ export function selectQuotaDetailState({
     return 'not-offered';
   }
   return 'no-reading';
+}
+
+/**
+ * Pool counterpart of `geminiGroupPlaceholderState`: Gemini group windows
+ * left out of the pool while their same-group sibling is shown. The legend
+ * keeps them as a neutral status, never a chart series or a value inferred
+ * from the sibling. `not-reported` when the live pool readout confirms no
+ * eligible account; otherwise `no-reading`. Empty while loading.
+ */
+export function poolGroupPlaceholders(
+  defaults: readonly string[],
+  visibleWindows: readonly string[],
+  history: readonly PoolHistoryWindowResponse[] | undefined,
+  loading: boolean,
+): Partial<Record<string, GeminiGroupPlaceholderState>> {
+  const placeholders: Partial<Record<string, GeminiGroupPlaceholderState>> = {};
+  if (loading) return placeholders;
+  for (const window of defaults) {
+    const sibling = geminiGroupSibling(window);
+    if (
+      sibling == null ||
+      visibleWindows.includes(window) ||
+      !visibleWindows.includes(sibling)
+    ) {
+      continue;
+    }
+    const live = history?.find((entry) => entry.window === window)?.current;
+    placeholders[window] =
+      live?.eligible_upstreams === 0 ? 'not-reported' : 'no-reading';
+  }
+  return placeholders;
 }

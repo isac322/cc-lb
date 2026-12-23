@@ -23,8 +23,9 @@ import { OpenaiOauthCompatDrawer } from '../openai-oauth-compat/OpenaiOauthCompa
 import { RoutingDrawer } from '../routing/RoutingDrawer';
 import { useRoutingSummary } from '../routing/useRoutingSummary';
 import { CapsEditor, ModelsEditor, UpstreamsEditor } from './AccessEditors';
-import { capSentence } from './model';
+import { capRange, capSentence } from './model';
 import { NameList, upstreamCondition } from './NameList';
+import { RecordedUse } from './RecordedUse';
 
 type Editing = 'models' | 'upstreams' | 'caps' | null;
 
@@ -129,7 +130,7 @@ export function PolicyTab({
       >
         <div className="border-t border-subtle">
           <ValueRow
-            label="Can use"
+            label="Models"
             value={
               principal.allowed_models.length === 0 ? (
                 'Any model'
@@ -149,7 +150,7 @@ export function PolicyTab({
             }
           />
           <ValueRow
-            label="Runs on"
+            label="Upstreams"
             value={
               upstreams.length === 0 ? (
                 'All upstreams'
@@ -173,15 +174,33 @@ export function PolicyTab({
                 'None'
               ) : (
                 <ul className="flex flex-col gap-0.5">
-                  {principal.default_limits.map((cap, index) => (
-                    <li key={index}>{capSentence(cap)}</li>
-                  ))}
+                  {principal.default_limits.map((cap, index) => {
+                    const range = capRange(cap);
+                    return (
+                      <li
+                        // biome-ignore lint/suspicious/noArrayIndexKey: caps have no identity of their own.
+                        key={index}
+                        className="flex flex-wrap items-baseline gap-x-3"
+                      >
+                        {capSentence(cap)}
+                        {range ? (
+                          <span className="text-body-sm font-normal text-text-muted">
+                            <RecordedUse
+                              cap={cap}
+                              range={range}
+                              principalId={principal.id}
+                            />
+                          </span>
+                        ) : null}
+                      </li>
+                    );
+                  })}
                 </ul>
               )
             }
             note={
               principal.default_limits.length > 0 && editing !== 'caps'
-                ? 'for each proxy key'
+                ? 'Counted for each proxy key. Recorded use is the total of all keys.'
                 : undefined
             }
             editLabel="Edit caps"

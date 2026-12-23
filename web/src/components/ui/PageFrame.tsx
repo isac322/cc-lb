@@ -78,14 +78,12 @@ export type DocumentFrameProps<T extends string = string> =
         }
     );
 
-// The measures include the sheet padding (16 / 24 / 28px), which every frame
-// owns so that the page's left edge is the top bar's title edge.
-const FRAME_PADDING = 'px-4 md:px-6 lg:px-7';
-const FRAME_WIDTH: Record<FrameWidth, string> = {
-  wide: 'max-w-[81rem]',
-  reading: 'max-w-[57.25rem]',
-  full: 'max-w-none',
-};
+/**
+ * Every page sits in the same frame: `page-frame` (shell.css) sets its measure,
+ * its centring and its padding, and the shell puts the title on its left edge.
+ * `reading` keeps the frame and gives text and forms a shorter line inside it.
+ */
+const FRAME_CLASS = 'page-frame px-[var(--page-pad)]';
 
 /**
  * Closed page frame for document and tabbed routes. The shell owns the title,
@@ -138,9 +136,8 @@ export function DocumentFrame<T extends string = string>(
       data-scroll-policy={fit ? 'panes-from-lg' : 'page'}
       data-testid={testId}
       className={cx(
-        'flex w-full flex-col gap-5 pt-4 md:pt-6 lg:pt-7',
-        FRAME_PADDING,
-        FRAME_WIDTH[width],
+        'flex flex-col gap-5 pt-4 md:pt-6 lg:pt-7',
+        FRAME_CLASS,
         fit
           ? 'pb-10 lg:h-shell lg:min-h-[36rem] lg:overflow-hidden lg:pb-6'
           : 'pb-10 lg:pb-14',
@@ -169,6 +166,7 @@ export function DocumentFrame<T extends string = string>(
             {...tabPanelProps(tabs.idPrefix, tabs.value)}
             className={cx(
               'min-w-0 rounded-xs',
+              width === 'reading' && 'page-reading',
               fit ? 'flex flex-col lg:min-h-0 lg:flex-1' : 'space-y-10',
             )}
           >
@@ -176,15 +174,22 @@ export function DocumentFrame<T extends string = string>(
           </div>
         </>
       ) : (
-        <div className="min-w-0 space-y-10">{children}</div>
+        <div
+          className={cx(
+            'min-w-0 space-y-10',
+            width === 'reading' && 'page-reading',
+          )}
+        >
+          {children}
+        </div>
       )}
     </div>
   );
 }
 
 /**
- * Closed page frame for full-viewport streams (`/logs`, `/audit`): the whole
- * sheet, 12px between toolbar and feed, locked to `h-shell` from `md`.
+ * Closed page frame for a stream that scrolls inside the viewport (`/audit`):
+ * 12px between toolbar and feed, locked to `h-shell` from `md`.
  */
 export function ConsoleFrame({
   title,
@@ -205,8 +210,8 @@ export function ConsoleFrame({
       data-scroll-policy="panes-from-md"
       data-testid={testId}
       className={cx(
-        'flex min-h-0 w-full flex-col gap-3 pt-4 pb-4 md:h-shell md:pt-5',
-        FRAME_PADDING,
+        'flex min-h-0 flex-col gap-3 pt-4 pb-4 md:h-shell md:pt-5',
+        FRAME_CLASS,
       )}
     >
       <PageHeader title={title} description={subtitle} actions={actions} />
@@ -264,8 +269,8 @@ export const SplitPaneContext = createContext<{
 } | null>(null);
 
 /**
- * Closed page frame for list + detail routes, edge to edge; `EntityList` and
- * `DetailPane` own their padding. With `layout` (from `useSplitLayout`) the
+ * Closed page frame for list + detail routes; `EntityList` and `DetailPane`
+ * own their padding, 24px from `md`, so 4px more meets the frame's left edge. With `layout` (from `useSplitLayout`) the
  * panes show side by side when they fit, otherwise the list, or the detail
  * with its back link once `detailOpen`.
  */
@@ -291,7 +296,7 @@ export function SplitFrame({
       data-frame="split"
       data-scroll-policy="panes-always"
       data-testid={testId}
-      className="flex h-shell min-h-0 w-full"
+      className="page-frame flex h-shell min-h-0 lg:pl-1"
     >
       <SplitPaneContext.Provider value={panes}>
         {children}

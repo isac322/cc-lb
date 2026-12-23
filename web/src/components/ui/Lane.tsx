@@ -1,3 +1,5 @@
+import type { CSSProperties } from 'react';
+import { windowColor } from '../../lib/colors';
 import { cx } from './primitives';
 
 export type LaneTone = 'neutral' | 'warn' | 'bad';
@@ -10,7 +12,12 @@ export interface LaneProps {
    * period as `usedPct`; otherwise leave it out and no line is drawn.
    */
   pacePct?: number | null;
-  /** From the verdict. Colour never stands alone: print the words beside it. */
+  /**
+   * Quota window the lane is about: the bar takes that window's colour, and
+   * severity belongs on the number beside it.
+   */
+  window?: string;
+  /** Colours a lane that has no window. Print the words beside it. */
   tone?: LaneTone;
   size?: 'sm' | 'md';
   /** The limit's name: "5-hour limit". */
@@ -63,6 +70,7 @@ function LaneMarks({
 export function Lane({
   usedPct,
   pacePct,
+  window,
   tone = 'neutral',
   size = 'md',
   label,
@@ -74,6 +82,12 @@ export function Lane({
     className: cx('lane w-full', className),
     'data-size': size,
     'data-tone': tone,
+    ...(window === undefined
+      ? {}
+      : {
+          'data-window': window,
+          style: { '--lane-fill': windowColor(window) } as CSSProperties,
+        }),
   };
   const marks = <LaneMarks used={used} pace={clampPct(pacePct)} />;
   // A meter must have a value; without a reading the lane is a named picture.

@@ -75,6 +75,7 @@ export interface TrafficPoint {
   /** Null where the figure has no meaning: no requests in the step. */
   errorPct: number | null;
   avgMs: number | null;
+  tokens: number;
   cacheHitPct: number | null;
   costMicros: number | null;
   costNote: string | undefined;
@@ -107,6 +108,7 @@ export function trafficPoints(
           requests: 0,
           errorPct: null,
           avgMs: null,
+          tokens: 0,
           cacheHitPct: null,
           costMicros: 0,
           costNote: undefined,
@@ -122,6 +124,7 @@ export function trafficPoints(
           bucket.latency_count > 0
             ? bucket.latency_ms_sum / bucket.latency_count
             : null,
+        tokens: sumTokens(bucket),
         cacheHitPct: hit == null ? null : hit * 100,
         costMicros: isIndeterminatePricing(pricing.pricing_completeness)
           ? null

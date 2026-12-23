@@ -28,9 +28,7 @@ import {
   useUpstreams,
 } from '../queries';
 import {
-  compareByClosestLimit,
   compareByFault,
-  isNearLimit,
   needsAction,
   type UpstreamState,
   upstreamFaults,
@@ -44,8 +42,6 @@ export interface UpstreamStates {
   byId: ReadonlyMap<string, UpstreamState>;
   /** Confirmed failures first. */
   needsAction: UpstreamState[];
-  /** Closest to a limit first; may also contain upstreams that need action. */
-  nearLimit: UpstreamState[];
   /** The inventory itself. */
   isPending: boolean;
   isError: boolean;
@@ -53,8 +49,6 @@ export interface UpstreamStates {
   limitsPending: boolean;
   limitsError: boolean;
   limitsDenied: boolean;
-  /** Without recent readings a forecast knows only the average pace. */
-  recentError: boolean;
   billing: BillingChecks;
 }
 
@@ -243,10 +237,6 @@ export function UpstreamStatesProvider({ children }: { children: ReactNode }) {
     return byKey;
   }, [recentShort.data, recentWeekly.data]);
 
-  const recentError =
-    (recentShort.isError && !isPermissionDenied(recentShort.error)) ||
-    (recentWeekly.isError && !isPermissionDenied(recentWeekly.error));
-
   const value = useMemo<UpstreamStates>(() => {
     const readings = latest.data;
     // Compare readings with the server's clock, advanced by our own.
@@ -301,13 +291,11 @@ export function UpstreamStatesProvider({ children }: { children: ReactNode }) {
     return {
       byId,
       needsAction: states.filter(needsAction).sort(compareByFault),
-      nearLimit: states.filter(isNearLimit).sort(compareByClosestLimit),
       isPending: inventory.isPending,
       isError: inventory.isError,
       limitsPending: hasSubscription && latest.isPending,
       limitsError: latest.isError && !limitsDenied,
       limitsDenied,
-      recentError,
       billing,
     };
   }, [
@@ -323,7 +311,6 @@ export function UpstreamStatesProvider({ children }: { children: ReactNode }) {
     stops,
     billing,
     history,
-    recentError,
     canReconnect,
     canCheck,
     momentLabel,

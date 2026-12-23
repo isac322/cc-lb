@@ -19,7 +19,7 @@ const LEGACY_FILTERS = [
   'admin',
 ] as const;
 const SORTS = ['name', 'active'] as const;
-export const PRINCIPAL_VIEWS = ['usage', 'keys', 'policy'] as const;
+export const PRINCIPAL_VIEWS = ['policy', 'keys', 'usage'] as const;
 
 export type StatusFilter = (typeof STATUS_FILTERS)[number];
 export type KindFilter = (typeof KIND_FILTERS)[number];
@@ -33,7 +33,7 @@ export const principalSearchSchema = z.object({
   action: z.literal('new').optional().catch(undefined),
   /** Opens a dialog of the selected principal once, then leaves the URL. */
   dialog: z.literal('issue-key').optional().catch(undefined),
-  view: z.enum(PRINCIPAL_VIEWS).default('usage').catch('usage'),
+  view: z.enum(PRINCIPAL_VIEWS).default('policy').catch('policy'),
   q: z.string().default('').catch(''),
   filter: z.enum(LEGACY_FILTERS).default('all').catch('all'),
   status: z.enum(STATUS_FILTERS).default('all').catch('all'),
@@ -43,7 +43,7 @@ export const principalSearchSchema = z.object({
 });
 
 export const PRINCIPAL_SEARCH_DEFAULTS = {
-  view: 'usage',
+  view: 'policy',
   q: '',
   filter: 'all',
   status: 'all',

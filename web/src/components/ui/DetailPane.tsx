@@ -107,6 +107,7 @@ export function DetailHeader({
   enabledDisabled,
   switchLabel = 'Enabled',
   pendingLabel,
+  actions,
   menu,
   onDelete,
   deleteDisabled,
@@ -139,6 +140,8 @@ export function DetailHeader({
   switchLabel?: string;
   /** `Enabling...` / `Disabling...` while the toggle is in flight. */
   pendingLabel?: string | null;
+  /** The frequent actions, as buttons. On a narrow pane they get their own row. */
+  actions?: ReactNode;
   /** An `OverflowMenu`: copy ID, view in Audit, turn off, delete. */
   menu?: ReactNode;
   onDelete?: () => void;
@@ -202,6 +205,11 @@ export function DetailHeader({
           {badge}
           {status}
         </div>
+        {actions ? (
+          <div className="flex min-h-11 flex-wrap items-center gap-2 @max-2xl:order-last @max-2xl:basis-full lg:min-h-8">
+            {actions}
+          </div>
+        ) : null}
         <div className="flex min-h-11 shrink-0 items-center gap-2 lg:min-h-8">
           {pendingLabel ? (
             <span

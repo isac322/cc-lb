@@ -14,7 +14,6 @@ import {
   compareNames,
   isNearLimit,
   type LimitView,
-  NEAR_LIMIT_LABEL,
   needsAction,
   type UpstreamState,
 } from '../../../lib/upstreamState';
@@ -32,30 +31,14 @@ export function mostUsedLimit(state: UpstreamState): LimitView | null {
   return most;
 }
 
-type Group = 'action' | 'near' | 'off' | ProviderFamily;
-
-const GROUP_ORDER: readonly Group[] = [
-  'action',
-  'near',
-  ...PROVIDER_FAMILIES,
-  'off',
-];
-
-function groupOf(state: UpstreamState): Group {
-  if (state.off) return 'off';
-  if (needsAction(state)) return 'action';
-  return isNearLimit(state) ? 'near' : state.provider;
-}
-
-function compareByGroup(a: UpstreamState, b: UpstreamState): number {
-  const group = groupOf(a);
+/** By provider; inside one, problems first and turned-off upstreams last. */
+function compareByAttention(a: UpstreamState, b: UpstreamState): number {
   return (
-    GROUP_ORDER.indexOf(group) - GROUP_ORDER.indexOf(groupOf(b)) ||
-    (group === 'action'
-      ? compareByFault(a, b)
-      : group === 'off'
-        ? compareNames(a, b)
-        : compareByClosestLimit(a, b))
+    PROVIDER_FAMILIES.indexOf(a.provider) -
+      PROVIDER_FAMILIES.indexOf(b.provider) ||
+    Number(a.off) - Number(b.off) ||
+    Number(needsAction(b)) - Number(needsAction(a)) ||
+    (needsAction(a) ? compareByFault(a, b) : compareByClosestLimit(a, b))
   );
 }
 
@@ -63,7 +46,7 @@ export const UPSTREAM_COMPARE: Record<
   UpstreamSort,
   (a: UpstreamState, b: UpstreamState) => number
 > = {
-  attention: compareByGroup,
+  attention: compareByAttention,
   usage: (a, b) =>
     Number(a.off) - Number(b.off) ||
     (mostUsedLimit(b)?.usedPct ?? -1) - (mostUsedLimit(a)?.usedPct ?? -1) ||
@@ -79,29 +62,9 @@ export function groupLabels(
   sort: UpstreamSort,
 ): ((state: UpstreamState) => string) | undefined {
   if (sort === 'usage') return undefined;
-  if (sort === 'name') {
-    return new Set(visible.map((state) => state.provider)).size > 1
-      ? (state) => PROVIDER_LABELS[state.provider]
-      : undefined;
-  }
-  const counts = new Map<Group, number>();
-  for (const state of visible) {
-    const group = groupOf(state);
-    counts.set(group, (counts.get(group) ?? 0) + 1);
-  }
-  return (state) => {
-    const group = groupOf(state);
-    switch (group) {
-      case 'action':
-        return `Needs action, ${counts.get(group)}`;
-      case 'near':
-        return `${NEAR_LIMIT_LABEL}, ${counts.get(group)}`;
-      case 'off':
-        return `Turned off, ${counts.get(group)}`;
-      default:
-        return PROVIDER_LABELS[group];
-    }
-  };
+  return new Set(visible.map((state) => state.provider)).size > 1
+    ? (state) => PROVIDER_LABELS[state.provider]
+    : undefined;
 }
 
 export function matchesFacets(
@@ -186,6 +149,3 @@ export function facetCounts(states: readonly UpstreamState[]): FacetCounts {
   }
   return counts;
 }
-
-export const lowerFirst = (text: string) =>
-  text.charAt(0).toLowerCase() + text.slice(1);

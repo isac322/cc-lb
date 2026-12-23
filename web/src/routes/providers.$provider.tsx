@@ -1,8 +1,9 @@
 import { createFileRoute, Navigate } from '@tanstack/react-router';
 import OverviewPage from '../designs/default/OverviewPage';
 import { usePreviewInstallation } from '../lib/previewControls';
-import { PROVIDER_FAMILIES } from '../lib/providers';
+import { PROVIDER_FAMILIES, PROVIDER_LABELS } from '../lib/providers';
 import { OverviewLoading } from '../overview/OverviewLoading';
+import { ProviderPage } from '../overview/ProviderPage';
 
 export const Route = createFileRoute('/providers/$provider')({
   component: ProviderRoute,
@@ -18,5 +19,11 @@ function ProviderRoute() {
   if (provider === undefined || !installation.providers.includes(provider)) {
     return <Navigate to="/" />;
   }
-  return <OverviewPage key={provider} provider={provider} />;
+  return (
+    <ProviderPage
+      key={provider}
+      provider={provider}
+      title={PROVIDER_LABELS[provider]}
+    />
+  );
 }

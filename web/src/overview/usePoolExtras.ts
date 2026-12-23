@@ -1,11 +1,6 @@
 import { useMemo } from 'react';
-import type { CreditHistoryStrip } from '../components/kit/HistoryStrips';
 import type { CreditPoolHistory } from '../lib/api';
-import {
-  creditChartCoordinate,
-  formatCreditInteger,
-  hasCreditHistory,
-} from '../lib/creditHistory';
+import { formatCreditInteger, hasCreditHistory } from '../lib/creditHistory';
 import { LIMIT_WINDOWS } from '../lib/limitNames';
 import type { ProviderFamily } from '../lib/providers';
 import { useSubscriptionQuotaPoolHistory } from '../lib/queries';
@@ -19,7 +14,6 @@ export interface PoolCredits {
   balance: string;
   /** Set when some upstreams did not report a balance. */
   note: string | null;
-  strip: CreditHistoryStrip;
 }
 
 function poolCredits(
@@ -28,26 +22,11 @@ function poolCredits(
   if (!history || !hasCreditHistory(history)) return null;
   const { latest } = history;
   const partial = latest.contributing_upstreams < latest.eligible_upstreams;
-  const last = history.series.at(-1);
-  const points =
-    last && last.at_unix_millis >= latest.at_unix_millis
-      ? history.series
-      : [...history.series, latest];
-  const note = partial
-    ? `${latest.contributing_upstreams} of ${latest.eligible_upstreams} upstreams reported a balance. `
-    : '';
   return {
     balance: formatCreditInteger(latest.balance),
-    note: partial ? note.trim() : null,
-    strip: {
-      label: 'Credit balance',
-      note: `${note}Balances belong to separate upstreams and cannot be moved between them.`,
-      points: points.map((point) => ({
-        at: point.at_unix_millis / 1000,
-        value: creditChartCoordinate(point.balance),
-        text: formatCreditInteger(point.balance),
-      })),
-    },
+    note: partial
+      ? `${latest.contributing_upstreams} of ${latest.eligible_upstreams} upstreams reported a balance. Balances belong to separate upstreams and cannot be moved between them.`
+      : null,
   };
 }
 

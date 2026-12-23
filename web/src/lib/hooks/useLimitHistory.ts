@@ -1,15 +1,15 @@
 import { useMemo } from 'react';
 import {
+  GEMINI_GROUP_PLACEHOLDER_TEXT,
+  isOverageActive,
+  poolGroupPlaceholders,
+} from '../../components/upstreams/quotaWindowVisibility';
+import {
   buildPoolQuotaChartData,
   poolQuotaWindowsPresent,
 } from '../../routes/-overviewPoolQuota';
 import type { PoolHistoryCurrent } from '../api';
-import {
-  LIMIT_WINDOWS,
-  type LimitName,
-  limitName,
-  type ReadingSource,
-} from '../limitNames';
+import { LIMIT_WINDOWS, type LimitName, limitName } from '../limitNames';
 import type { LimitHistoryPoint } from '../limitVerdict';
 import {
   capabilitiesOf,
@@ -20,7 +20,6 @@ import {
   useSubscriptionQuotaPoolHistory,
   useSubscriptionQuotaSeries,
 } from '../queries';
-import { QUOTA_PACE_WARN_GAP } from '../quotaSeverity';
 import { TIME_PRESET_SECONDS, type TimePreset } from '../timePresets';
 import { limitSeries } from './limitSeries';
 import { useUpstreamStates } from './useUpstreamStates';
@@ -30,14 +29,6 @@ export interface HistorySeries {
   name: LimitName;
   /** In time order; a null value breaks the line. */
   points: LimitHistoryPoint[];
-  /** Known resets inside the range, unix seconds. */
-  resets: number[];
-  /** The live reading the rest of the page shows for this limit. */
-  now?: { usedPct: number; at: number };
-  /** Where the live reading came from. */
-  source?: ReadingSource;
-  /** Coverage or freshness, in words. */
-  note?: string;
 }
 
 export interface HistoryData {
@@ -68,12 +59,26 @@ export function useUpstreamHistory(
   range: TimePreset,
 ): HistoryData {
   const state = useUpstreamStates().byId.get(upstreamId);
+  const provider = state?.provider;
   const rangeSecs = TIME_PRESET_SECONDS[range];
   const enabled =
     state !== undefined && capabilitiesOf(state.upstream.kind).quotaHistory;
+  // Extra usage is a budget with a used share of its own; it has a line only
+  // while the account has it turned on.
+  const extra =
+    state?.windows.some(
+      (snap) => snap.window === 'overage' && isOverageActive(snap),
+    ) ?? false;
+  const windows = useMemo(
+    () => [
+      ...(provider ? LIMIT_WINDOWS[provider] : []),
+      ...(extra ? (['overage'] as const) : []),
+    ],
+    [provider, extra],
+  );
   const query = useSubscriptionQuotaSeries({
     upstreamIds: upstreamId,
-    windows: state ? LIMIT_WINDOWS[state.provider].join(',') : '',
+    windows: windows.join(','),
     source: 'merged',
     rangeSecs,
     bucketSecs: BUCKET_SECS[range],
@@ -81,15 +86,14 @@ export function useUpstreamHistory(
   });
   const { data, isError, error, refetch } = query;
   const limits = state?.limits;
-  const provider = state?.provider;
   return useMemo(() => {
     const end = data?.until_unix_secs ?? Math.floor(Date.now() / 1000);
     const start = data?.since_unix_secs ?? end - rangeSecs;
     const series: HistorySeries[] = [];
-    for (const window of provider ? LIMIT_WINDOWS[provider] : []) {
+    for (const window of windows) {
       const item = data?.series.find((entry) => entry.window === window);
       if (!item || !provider) continue;
-      const { points, resets } = limitSeries(item, data?.bucket_secs ?? 0);
+      const { points } = limitSeries(item, data?.bucket_secs ?? 0);
       const limit = limits?.find((candidate) => candidate.window === window);
       // Past the last real reading the server only repeats it.
       const cut =
@@ -108,12 +112,6 @@ export function useUpstreamHistory(
         window,
         name: limitName(provider, window),
         points: visible,
-        resets: resets.filter((reset) => reset >= start && reset <= end),
-        ...(limit?.usedPct != null && limit.observedAt != null
-          ? { now: { usedPct: limit.usedPct, at: limit.observedAt } }
-          : {}),
-        ...(limit?.source ? { source: limit.source } : {}),
-        ...(cut == null ? {} : { note: limit?.verdict.title ?? '' }),
       });
     }
     return {
@@ -125,7 +123,17 @@ export function useUpstreamHistory(
       error,
       refetch: () => void refetch(),
     };
-  }, [data, enabled, error, isError, limits, provider, rangeSecs, refetch]);
+  }, [
+    data,
+    enabled,
+    error,
+    isError,
+    limits,
+    provider,
+    rangeSecs,
+    refetch,
+    windows,
+  ]);
 }
 
 export interface PoolLimit {
@@ -136,12 +144,14 @@ export interface PoolLimit {
   pacePct: number | null;
   /** Soonest reset of any account in the pool. */
   nextResetAt: number | null;
+  /** Upstreams the figure leaves out or counts with an old reading. */
+  note?: string | undefined;
+  /** Set for a reported group's limit that has no figure of its own. */
+  status?: string;
 }
 
 export interface PoolHistory extends HistoryData {
   provider: ProviderFamily;
-  /** The limit that speaks for the pool. */
-  limiting: PoolLimit | null;
   /** Every pool window now, in reading order. */
   current: PoolLimit[];
   weighting: 'plan' | 'equal' | null;
@@ -162,34 +172,6 @@ function coverageNote(current: PoolHistoryCurrent | null | undefined) {
   return notes.length > 0 ? notes.join(', ') : undefined;
 }
 
-/** How far past even pace, where the page starts to call it that. */
-function pressure({ usedPct, pacePct }: PoolLimit): number {
-  if (usedPct == null) return 0;
-  if (usedPct >= 100) return Number.POSITIVE_INFINITY;
-  const gap = pacePct == null ? 0 : Math.round(usedPct - pacePct);
-  return gap >= QUOTA_PACE_WARN_GAP ? gap : 0;
-}
-
-/**
- * The limit that speaks for a pool: the furthest above even pace, else simply
- * the fullest, so that calm pools are compared by one measure.
- */
-export function limitingPoolLimit(
-  limits: readonly PoolLimit[],
-): PoolLimit | null {
-  let worst: PoolLimit | null = null;
-  for (const limit of limits) {
-    if (limit.usedPct == null) continue;
-    const lead =
-      worst === null
-        ? 1
-        : pressure(limit) - pressure(worst) ||
-          limit.usedPct - (worst.usedPct ?? 0);
-    if (lead > 0) worst = limit;
-  }
-  return worst;
-}
-
 function useProviderPool(
   provider: ProviderFamily,
   range: TimePreset,
@@ -206,14 +188,32 @@ function useProviderPool(
   return useMemo(() => {
     const end = data?.now_unix_secs ?? Math.floor(Date.now() / 1000);
     const start = end - (data?.range_secs ?? rangeSecs);
-    const windows = poolQuotaWindowsPresent(
+    const keys = POOL_WINDOWS[provider].split(',');
+    const windows = poolQuotaWindowsPresent(data?.windows, keys, false);
+    // A Gemini model group reports two limits; one without a figure says so
+    // instead of leaving the list.
+    const placeholders = poolGroupPlaceholders(
+      keys,
+      windows,
       data?.windows,
-      POOL_WINDOWS[provider].split(','),
-      false,
+      data === undefined,
     );
     const series: HistorySeries[] = [];
     const current: PoolLimit[] = [];
-    for (const window of windows) {
+    for (const window of keys) {
+      const placeholder = placeholders[window];
+      if (placeholder !== undefined) {
+        current.push({
+          window,
+          name: limitName(provider, window),
+          usedPct: null,
+          pacePct: null,
+          nextResetAt: null,
+          status: GEMINI_GROUP_PLACEHOLDER_TEXT[placeholder],
+        });
+        continue;
+      }
+      if (!windows.includes(window)) continue;
       const live = data?.windows.find(
         (entry) => entry.window === window,
       )?.current;
@@ -227,6 +227,7 @@ function useProviderPool(
             ? null
             : live.pool_pace_fraction * 100,
         nextResetAt: live?.next_reset_unix_secs ?? null,
+        note: coverageNote(live),
       });
       const points = buildPoolQuotaChartData(data?.windows, {
         windows: [window],
@@ -234,30 +235,13 @@ function useProviderPool(
         rangeEndUnix: end,
       }).map((row) => ({ at: row.unix, usedPct: row[window] ?? null }));
       if (!hasReading(points)) continue;
-      const note = coverageNote(live);
-      // Accounts reset at different times and the API keeps no pool resets.
-      series.push({
-        window,
-        name,
-        points,
-        resets: [],
-        ...(live?.utilization_percent != null
-          ? {
-              now: {
-                usedPct: live.utilization_percent,
-                at: live.snapshot_at_unix_secs,
-              },
-            }
-          : {}),
-        ...(note ? { note } : {}),
-      });
+      series.push({ window, name, points });
     }
     return {
       provider,
       start,
       end,
       series,
-      limiting: limitingPoolLimit(current),
       current,
       weighting: data?.weighting ?? null,
       isPending: enabled && data === undefined && !isError,

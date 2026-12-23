@@ -153,7 +153,7 @@ export function PrincipalsPage() {
       search: (previous) => ({
         ...previous,
         selectedId: id,
-        view: id === undefined ? 'usage' : nextView,
+        view: id === undefined ? 'policy' : nextView,
       }),
       resetScroll: false,
     });

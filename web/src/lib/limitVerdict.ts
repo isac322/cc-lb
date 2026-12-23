@@ -28,8 +28,6 @@ export interface LimitVerdict {
   pacePct: number | null;
   /** Estimated moment of 100 %, only for `projected`. */
   fullAtUnixSecs: number | null;
-  /** For a sentence, e.g. "full in 2h 46m"; the time never breaks off. */
-  fullWords: string | null;
   /** How long it stops requests once full; Infinity without a known reset. */
   blockedSecs: number;
   /** Full, projected full before reset, or filling fast. */
@@ -66,10 +64,6 @@ export interface VerdictOptions {
   /** Writes the reset time in the operator's locale and timezone. */
   formatMoment?: ((unixSecs: number) => string) | undefined;
 }
-
-export const VERDICT_COLUMN_LABEL = 'At this pace';
-export const VERDICT_HELP =
-  "Estimate from this window's average and recent use. Even pace is where use would be if spread evenly over the window.";
 
 const MIN_ELAPSED_FRACTION = 0.05;
 const RECENT_FRACTION = 0.1;
@@ -129,7 +123,6 @@ export function limitVerdict(
     caption: '',
     pacePct: null,
     fullAtUnixSecs: null,
-    fullWords: null,
     blockedSecs: 0,
     nearLimit: false,
     ...rest,
@@ -188,10 +181,6 @@ export function limitVerdict(
         tone: 'bad',
         pacePct,
         nearLimit: true,
-        fullWords:
-          until === null
-            ? 'full, reset unknown'
-            : `full until\u00a0${until.replaceAll(' ', '\u00a0')}`,
         blockedSecs: resetsAt == null ? Infinity : resetsAt - nowUnixSecs,
       },
     );
@@ -256,9 +245,6 @@ export function limitVerdict(
       pacePct,
       fullAtUnixSecs: fullAt,
       blockedSecs: resetsAt - Math.max(fullAt, nowUnixSecs),
-      fullWords: passed
-        ? 'estimated to be full by now'
-        : `full in\u00a0${left}`,
       nearLimit: true,
     });
   }
@@ -337,45 +323,4 @@ export function closestLimit<T extends RankableLimit>(
   limits: readonly T[],
 ): T | null {
   return rankLimits(limits)[0] ?? null;
-}
-
-/** The limit that fills first, when that is before the one shown. */
-function soonerLimit<T extends RankableLimit>(
-  limits: readonly T[],
-  shown: T | null,
-): T | null {
-  if (!shown || RANK[shown.verdict.kind] !== 1) return null;
-  let first = shown;
-  for (const limit of limits) {
-    if (
-      (limit.verdict.fullAtUnixSecs ?? Infinity) <
-      (first.verdict.fullAtUnixSecs ?? Infinity)
-    ) {
-      first = limit;
-    }
-  }
-  return first === shown ? null : first;
-}
-
-/**
- * The one other limit worth naming beside the one shown, with the words that
- * follow its name: one that stops requests for longer, else one that fills
- * sooner.
- */
-export function secondLimit<T extends RankableLimit>(
-  limits: readonly T[],
-  shown: T | null,
-): { limit: T; words: string } | null {
-  if (!shown) return null;
-  let longest = shown;
-  for (const limit of limits) {
-    if (limit.verdict.blockedSecs > longest.verdict.blockedSecs) {
-      longest = limit;
-    }
-  }
-  if (longest !== shown) {
-    return { limit: longest, words: `also ${longest.verdict.fullWords}` };
-  }
-  const sooner = soonerLimit(limits, shown);
-  return sooner && { limit: sooner, words: sooner.verdict.fullWords ?? '' };
 }

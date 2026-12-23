@@ -1,3 +1,4 @@
+import { TriangleAlert } from 'lucide-react';
 import type { ReactNode } from 'react';
 import type {
   CouponEffectRow,
@@ -9,7 +10,9 @@ import type { ProviderFamily } from '../../lib/providers';
 import { formatQuotaPercent } from '../../lib/quotaSeverity';
 import type { LimitView } from '../../lib/upstreamState';
 import { Lane } from '../ui/Lane';
+import { cx } from '../ui/primitives';
 import { ResetCountdown } from '../ui/RelativeTime';
+import { WindowSwatch } from '../ui/WindowSwatch';
 
 const ROW_CLASS =
   'grid grid-cols-2 gap-x-6 gap-y-1.5 @md:grid-cols-[8.5rem_minmax(0,1fr)_minmax(0,1fr)]';
@@ -19,7 +22,7 @@ export function couponRowName(
   row: CouponEffectRow,
   provider: ProviderFamily,
 ): string {
-  const window = row.window === '7d_overage_included' ? '7d_fable' : row.window;
+  const window = windowOf(row);
   const { full } = limitName(provider, window);
   return full === window ? row.label : full;
 }
@@ -37,11 +40,16 @@ function resetNote(row: CouponEffectRow): ReactNode {
   return 'New reset time known after use';
 }
 
+/** The provider's other key for the Fable week, as the console names it. */
+function windowOf(row: CouponEffectRow): string {
+  return row.window === '7d_overage_included' ? '7d_fable' : row.window;
+}
+
 function pageLimit(
   row: CouponEffectRow,
   limits: readonly LimitView[] | undefined,
 ): LimitView | undefined {
-  const window = row.window === '7d_overage_included' ? '7d_fable' : row.window;
+  const window = windowOf(row);
   return limits?.find(
     (limit) =>
       limit.window === window &&
@@ -78,17 +86,25 @@ export function withPageReadings(
   };
 }
 
+const TONE_TEXT = {
+  neutral: 'text-text-muted',
+  warn: 'text-warn-text',
+  bad: 'text-danger-text',
+} as const;
+
 function LaneCell({
   heading,
+  window,
   label,
   usedPct,
   pacePct,
-  tone,
+  tone = 'neutral',
   words,
   note,
   strong = false,
 }: {
   heading: string;
+  window: string;
   label: string;
   usedPct: number | null;
   pacePct?: number | null;
@@ -107,16 +123,22 @@ function LaneCell({
         label={`${label}, ${heading.toLowerCase()}`}
         usedPct={usedPct}
         pacePct={pacePct}
-        tone={tone}
+        window={window}
         valueText={words}
       />
       <span
-        className={
-          strong
-            ? 'text-body font-medium text-text'
-            : 'text-body text-text-muted'
-        }
+        className={cx(
+          'inline-flex items-center gap-1 text-body',
+          strong ? 'font-medium text-text' : TONE_TEXT[tone],
+        )}
       >
+        {!strong && tone !== 'neutral' ? (
+          <TriangleAlert
+            aria-hidden="true"
+            className="size-3.5 shrink-0"
+            strokeWidth={1.75}
+          />
+        ) : null}
         {words}
       </span>
       {note ? (
@@ -178,11 +200,13 @@ export function CouponEffects({
               : { usedPct: null, words: 'Fable share given back' };
           return (
             <li key={row.window} className={`${ROW_CLASS} py-3`}>
-              <span className="col-span-2 text-body font-medium text-text @md:col-span-1">
-                {name}
+              <span className="col-span-2 flex items-baseline gap-2 text-body font-medium text-text @md:col-span-1">
+                <WindowSwatch window={windowOf(row)} />
+                <span className="min-w-0">{name}</span>
               </span>
               <LaneCell
                 heading="Now"
+                window={windowOf(row)}
                 label={name}
                 usedPct={used}
                 pacePct={same?.verdict.pacePct}
@@ -191,6 +215,7 @@ export function CouponEffects({
               />
               <LaneCell
                 heading="After the reset"
+                window={windowOf(row)}
                 label={name}
                 usedPct={after.usedPct}
                 words={after.words}
@@ -208,13 +233,24 @@ export function CouponEffects({
           );
         })}
       </ul>
-      {unchanged.length > 0 || effects.otherLimitsUnchanged ? (
+      {unchanged.length > 0 ? (
+        <div className="border-t border-subtle pt-3 text-body-sm">
+          <p className="text-text-muted">Stays as it is</p>
+          <ul className="mt-1.5 flex flex-col gap-1.5">
+            {unchanged.map((row) => (
+              <li key={row.window} className="flex items-baseline gap-2">
+                <WindowSwatch window={windowOf(row)} />
+                <span className="min-w-0 flex-1 text-text">{nameOf(row)}</span>
+                <span className="shrink-0 text-text-muted tabular-nums">
+                  {nowWords(row)}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : effects.otherLimitsUnchanged ? (
         <p className="border-t border-subtle pt-3 text-body-sm text-text-muted">
-          {unchanged.length > 0
-            ? `Stays as it is: ${unchanged
-                .map((row) => `${nameOf(row)} (${nowWords(row)})`)
-                .join('; ')}.`
-            : 'Other model and feature limits stay as they are.'}
+          Other model and feature limits stay as they are.
         </p>
       ) : null}
     </div>

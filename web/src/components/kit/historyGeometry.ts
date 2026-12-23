@@ -91,6 +91,21 @@ export function linePath(
   return path;
 }
 
+/** The area between a `linePath` and `base`, one shape per unbroken run. */
+export function areaPath(line: string, base: number): string {
+  return line
+    .split('M')
+    .slice(1)
+    .map((run) => {
+      const from = Number.parseFloat(run);
+      const across = [...run.matchAll(/[LH](-?[\d.]+)/g)].at(-1);
+      return across === undefined
+        ? ''
+        : `M${run}L${across[1]} ${base}H${from}Z`;
+    })
+    .join('');
+}
+
 /** True when a stretch of at least `shortest` seconds before `end` is blank. */
 export function hasGap(
   points: readonly PlotPoint[],

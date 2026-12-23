@@ -62,43 +62,42 @@ html {
   line-height: 1.333;
 }
 
-/* Top-bar navigation has no rail to lean on, so a page narrower than the
-   sheet sits in its middle, with the title on the same left edge. Tabbed pages
-   keep one measure, so the tabs do not jump when their content narrows. */
-[data-shell="bar"] {
-  --shell-page: 100%;
+/* One frame for every page: the same left edge and the same widest content,
+   centred in the sheet. Only Logs fills the sheet, because its table gains
+   columns with width. `data-page-width="fill"` lets every page fill it. */
+:root {
+  --page-pad: 1rem;
+  --page-content: 90rem;
 }
-[data-shell="bar"]:has([data-frame="document"]) {
-  --shell-page: 81rem;
-  --shell-page-padding: 3.5rem;
+@media (min-width: 48rem) {
+  :root {
+    --page-pad: 1.5rem;
+  }
 }
-[data-shell="bar"]:has([data-width="reading"]) {
-  --shell-page: 57.25rem;
+@media (min-width: 64rem) {
+  :root {
+    --page-pad: 1.75rem;
+  }
 }
-[data-shell="bar"]:has([data-width="reading"] > [data-slot="page-tabs"]) {
-  --shell-page: 81rem;
+[data-page-width="fill"],
+[data-shell]:has([data-frame][data-width="full"]) {
+  --page-content: 999rem;
 }
-[data-shell="bar"]:has([data-width="full"]) {
-  --shell-page: 100%;
-  --shell-page-padding: 0px;
-}
-/* Lists that fill the sheet are padded 24px, documents 28px. */
-[data-shell="bar"]:has([data-frame="split"]) .shell-title-column {
-  margin-left: -0.25rem;
-}
-[data-shell="bar"] [data-frame="document"] {
+.page-frame {
+  width: 100%;
+  max-width: calc(var(--page-content) + 2 * var(--page-pad));
   margin-inline: auto;
-  max-width: var(--shell-page);
 }
-[data-shell="bar"]
-  [data-width="reading"]
-  > [data-slot="page-tabs"]
-  ~ [role="tabpanel"] {
+[data-page-width="frame"] .page-reading {
   max-width: 53.75rem;
 }
-[data-shell="bar"] .shell-title-column {
-  margin-inline: auto;
-  max-width: calc(var(--shell-page) - var(--shell-page-padding, 0px));
+/* The title starts on the frame's left edge, while the tools beside it stay in
+   the sheet's corner on every page. */
+.page-title-row {
+  padding-left: max(
+    var(--page-pad),
+    (100% - var(--page-content)) / 2
+  );
 }
 
 /* Names appear when the rail opens; the width itself snaps, because animating

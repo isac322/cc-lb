@@ -4,8 +4,7 @@
 
 import { Button as SdkButton } from '@ui-sdk/react/button';
 import { Input } from '@ui-sdk/react/input';
-import { KeyRound } from 'lucide-react';
-import { type ReactNode, useId, useState } from 'react';
+import { type ReactNode, useState } from 'react';
 import { toast } from 'sonner';
 import {
   ApiError,
@@ -24,7 +23,13 @@ import { DirtyGuardDialog, useDirtyGuard } from '../kit/DirtyGuard';
 import { undoToast } from '../kit/undoToast';
 import { ValueRow } from '../kit/ValueRow';
 import { DetailSection } from '../ui/DetailPane';
-import { Button, cx, INPUT_SM_CLASS, Notice } from '../ui/primitives';
+import {
+  Button,
+  cx,
+  INPUT_SM_CLASS,
+  Notice,
+  StatusBadge,
+} from '../ui/primitives';
 import { RelativeTime } from '../ui/RelativeTime';
 import { Select } from '../ui/Select';
 import { apiKeyNoticeOf, apiKeyUsable } from './ApiKeyNotice';
@@ -74,7 +79,7 @@ export function ApiKeyAccessSection({
   onReplace: () => void;
   /** Switches a stored-secret upstream to two-stage WIF in place. */
   onSwitchToWif?: () => void;
-  /** When set, `Switch to WIF` renders disabled with this prerequisite hint. */
+  /** Why workload identity is not available; replaces the switch button. */
   wifSwitchDisabledHint?: string;
   /** Opens the unified OpenAI reporting drawer from Access rows (RPT-3 A). */
   onOpenOpenaiReporting?: () => void;
@@ -106,7 +111,6 @@ export function ApiKeyAccessSection({
               ? 'xAI'
               : 'Google';
   const recheck = useRecheckApiKey();
-  const switchReasonId = useId();
   const [ownEditing, setOwnEditing] = useState(false);
   const editing = canChangeWorkspace && (workspaceEditing ?? ownEditing);
   const setEditing = (next: boolean) => {
@@ -134,12 +138,12 @@ export function ApiKeyAccessSection({
   // No key is saved at all: there is nothing to replace or check.
   const missing = isMissingCredentialError(upstream.status.last_apply_error);
   const status = missing
-    ? { className: 'text-danger-text', label: 'None saved' }
+    ? ({ tone: 'danger', label: 'No key saved' } as const)
     : access.inference === 'denied'
-      ? { className: 'text-danger-text', label: `Rejected by ${vendor}` }
+      ? ({ tone: 'danger', label: `Rejected by ${vendor}` } as const)
       : access.verified && access.inference === 'ok'
-        ? { className: undefined, label: `Accepted by ${vendor}` }
-        : { className: 'text-warn-text', label: 'Not verified' };
+        ? ({ tone: 'ok', label: `Accepted by ${vendor}` } as const)
+        : ({ tone: 'warn', label: 'Not verified' } as const);
   const checkedAt = access.checked_at_unix_secs;
   const kindLabel = anthropic ? keyKindLabel(access) : null;
 
@@ -208,26 +212,36 @@ export function ApiKeyAccessSection({
     anthropic && keyUsable && orgScoped && ws.mode === 'required' && !editing;
   const shortId = ws.id ? shortWorkspaceId(ws.id) : null;
   const showRecheck = !missing && !noticeOwnsRecheck && canRecheck;
-  const showReplace =
-    (canReplace || canEditVertexTarget) &&
-    !(anthropic && notice === 'rejected');
   const showSwitch = onSwitchToWif !== undefined && canReplace;
 
   return (
     <DetailSection
       title="Connection"
+      titleAddon={
+        <span role="status">
+          <StatusBadge tone={status.tone} label={status.label} />
+        </span>
+      }
+      description={
+        missing ? undefined : (
+          <>
+            {kindLabel ? `${kindLabel}, ` : null}
+            {checkedAt === null ? (
+              'never checked'
+            ) : (
+              <>
+                {access.verified ? 'checked ' : 'last tried '}
+                <RelativeTime ts={checkedAt * 1000} />
+              </>
+            )}
+          </>
+        )
+      }
       data-testid="api-key-access"
       action={
         <>
-          {showSwitch ? (
-            <Button
-              variant="ghost"
-              disabled={wifSwitchDisabledHint !== undefined}
-              aria-describedby={
-                wifSwitchDisabledHint ? switchReasonId : undefined
-              }
-              onClick={onSwitchToWif}
-            >
+          {showSwitch && !wifSwitchDisabledHint ? (
+            <Button variant="ghost" onClick={onSwitchToWif}>
               Switch to workload identity
             </Button>
           ) : null}
@@ -236,26 +250,9 @@ export function ApiKeyAccessSection({
               {recheck.isPending ? 'Checking…' : 'Re-check'}
             </Button>
           ) : null}
-          {showReplace ? (
-            <Button
-              iconLeft={canReplace ? <KeyRound /> : undefined}
-              onClick={onReplace}
-            >
-              {!canReplace
-                ? 'Edit project and location'
-                : missing
-                  ? 'Add key'
-                  : 'Replace key'}
-            </Button>
-          ) : null}
         </>
       }
     >
-      {showSwitch && wifSwitchDisabledHint ? (
-        <p id={switchReasonId} className="text-body-sm text-text-faint">
-          Workload identity is not available: {wifSwitchDisabledHint}
-        </p>
-      ) : null}
       {recheck.error ? (
         <Notice tone="danger" role="alert" title="The check did not run">
           {errorMessage(recheck.error)}
@@ -276,30 +273,6 @@ export function ApiKeyAccessSection({
         </Notice>
       ) : null}
       <div>
-        <ValueRow
-          label="API key"
-          editLabel="API key"
-          value={
-            <span role="status" className={status.className}>
-              {status.label}
-            </span>
-          }
-          note={
-            missing ? undefined : (
-              <>
-                {kindLabel ? `${kindLabel}, ` : null}
-                {checkedAt === null ? (
-                  'never checked'
-                ) : (
-                  <>
-                    {access.verified ? 'checked ' : 'last tried '}
-                    <RelativeTime ts={checkedAt * 1000} />
-                  </>
-                )}
-              </>
-            )
-          }
-        />
         <EndpointRow
           upstream={upstream}
           kind="api_key"
@@ -319,6 +292,11 @@ export function ApiKeyAccessSection({
                   : 'gemini'
             }
             vertex={vertex ? upstream.vertex : null}
+            onEditTarget={
+              vertex && (canReplace || canEditVertexTarget)
+                ? onReplace
+                : undefined
+            }
             onOpenOpenaiReporting={onOpenOpenaiReporting}
           />
         ) : keyUsable ? (
@@ -364,6 +342,13 @@ export function ApiKeyAccessSection({
             </UsageRow>
           </>
         ) : null}
+        {showSwitch && wifSwitchDisabledHint ? (
+          <ValueRow
+            label="Workload identity"
+            value="Not available"
+            note={wifSwitchDisabledHint}
+          />
+        ) : null}
       </div>
     </DetailSection>
   );
@@ -386,11 +371,14 @@ function ProviderAccessRows({
   access,
   provider,
   vertex,
+  onEditTarget,
   onOpenOpenaiReporting,
 }: {
   access: ApiKeyAccess;
   provider: 'openai' | 'gemini' | 'vertex';
   vertex: Upstream['vertex'];
+  /** Opens the dialog that holds a Vertex key's project and location. */
+  onEditTarget?: () => void;
   onOpenOpenaiReporting?: () => void;
 }) {
   const state = access.provider_report_state;
@@ -436,24 +424,22 @@ function ProviderAccessRows({
   return (
     <>
       <ValueRow
-        label="Project"
-        editLabel="Project"
+        label={vertex ? 'Project and location' : 'Project'}
+        editLabel="Edit project and location"
         value={
           vertex?.express ? 'Express, no project' : (projectId ?? 'Unknown')
         }
-        note={vertex?.express ? undefined : projectNote}
+        note={
+          vertex?.express
+            ? undefined
+            : [vertex?.location, projectNote].filter(Boolean).join(', ') ||
+              undefined
+        }
+        onEdit={vertex?.express ? undefined : onEditTarget}
       />
-      {vertex?.location ? (
-        <ValueRow
-          label="Location"
-          editLabel="Location"
-          value={vertex.location}
-        />
-      ) : null}
       {provider === 'vertex' ? (
         <ValueRow
           label="What this key can do"
-          editLabel="What this key can do"
           value="Generate, stream and count tokens"
           note="Caching, the model list and Live need a Google credential."
         />

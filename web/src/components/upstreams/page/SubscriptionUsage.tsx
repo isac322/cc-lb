@@ -1,7 +1,7 @@
 import { useMemo } from 'react';
 import {
   isPermissionDenied,
-  type UpstreamLatestSnapshots,
+  type QuotaSnapshot,
   type XaiCreditBalances,
 } from '../../../lib/api';
 import {
@@ -16,50 +16,75 @@ import { ago } from '../../../lib/numbers';
 import { capabilitiesOf } from '../../../lib/providers';
 import {
   useCreditHistory,
-  useUpstreamOAuthStatus,
   useUpstreamSubscriptionMetadata,
 } from '../../../lib/queries';
 import {
   TIME_PRESET_OPTIONS,
   TIME_PRESET_SECONDS,
 } from '../../../lib/timePresets';
-import type { UpstreamState } from '../../../lib/upstreamState';
-import { HistoryStrips, HistoryStripsSkeleton } from '../../kit/HistoryStrips';
-import { LimitList } from '../../kit/LimitsTable';
+import type { LimitView, UpstreamState } from '../../../lib/upstreamState';
+import {
+  type LimitRowData,
+  LimitRows,
+  LimitRowsSkeleton,
+  limitRowOf,
+  limitSeverity,
+} from '../../kit/LimitRows';
+import { CreditChart, QuotaChartSkeleton } from '../../kit/QuotaChart';
+import { QuotaPanel } from '../../kit/QuotaPanel';
 import { RangeControl } from '../../kit/RangeControl';
 import { ValueRow } from '../../kit/ValueRow';
 import { DetailSection } from '../../ui/DetailPane';
 import { HelpIcon } from '../../ui/HelpIcon';
-import { Lane, LaneKey } from '../../ui/Lane';
+import { Lane } from '../../ui/Lane';
 import { PermissionState } from '../../ui/PermissionState';
-import { Button, EmptyState, Notice, Skeleton } from '../../ui/primitives';
-import { ResetCountdown } from '../../ui/RelativeTime';
+import { EmptyState, Notice } from '../../ui/primitives';
 import {
-  CodexCreditSummary,
+  type CodexCreditFacts,
   reportsNoCredits,
   selectCodexCredits,
 } from '../codexCredits';
-import { LimitResetAction } from '../LimitResetAction';
 import {
   isOverageActive,
   selectQuotaDetailState,
 } from '../quotaWindowVisibility';
 import { formatMinorUnits } from './money';
-import { NoticeDetails } from './NoticeDetails';
 import { useUpstreamsRange } from './search';
-import { TopPrincipals } from './TopPrincipals';
 import { useQuotaLatest } from './useQuotaLatest';
 
-function LimitsSection({
-  state,
-  reading,
-}: {
-  state: UpstreamState;
-  reading: UpstreamLatestSnapshots | undefined;
-}) {
-  const { upstream, limits, provider } = state;
-  const { limitsPending, limitsError, limitsDenied } = useUpstreamStates();
-  const oauth = useUpstreamOAuthStatus(upstream.id);
+/** Paid use on top of the plan, as one more row of the same panel. */
+function extraUsageRow(windows: readonly QuotaSnapshot[]): LimitRowData | null {
+  const extra = windows.find((snap) => snap.window === 'overage');
+  const cap = extra?.extra_usage_monthly_limit;
+  const used = extra?.extra_usage_used_credits;
+  if (!extra || !isOverageActive(extra) || cap == null || cap <= 0) return null;
+  return {
+    window: 'overage',
+    label: 'Extra usage',
+    name: 'Extra usage this month, paid on top of the plan',
+    usedPct: used == null ? null : (used / cap) * 100,
+    pacePct: null,
+    severity: limitSeverity(used == null ? null : (used / cap) * 100, null),
+    resetsAt: extra.resets_at_unix_secs,
+    ...(used == null
+      ? { status: `No reading, ${formatMinorUnits(cap)} cap` }
+      : { note: `${formatMinorUnits(used)} of ${formatMinorUnits(cap)}` }),
+  };
+}
+
+function creditRow({ balance, balanceStale, status }: CodexCreditFacts) {
+  const known = balance !== null && !balanceStale;
+  return {
+    balance: known ? formatCreditInteger(balance) : status,
+    note:
+      balance !== null && balanceStale
+        ? `Last known balance: ${formatCreditInteger(balance)}`
+        : null,
+  };
+}
+
+/** "read 2 min ago from the usage API" */
+function readingWords(limits: readonly LimitView[]): string | undefined {
   // The oldest current reading: every figure is at least this fresh.
   const readAt = limits.reduce<number | null>(
     (oldest, limit) =>
@@ -68,18 +93,74 @@ function LimitsSection({
         : Math.min(oldest ?? limit.observedAt, limit.observedAt),
     null,
   );
+  if (readAt === null) return undefined;
   const sources = new Set(
     limits
       .filter((limit) => limit.usedPct !== null)
       .map((limit) => limit.source),
   );
   const [source] = sources;
+  return [
+    `read ${ago(Date.now() / 1000 - readAt)}`,
+    // Mixed sources are listed one by one in Technical details.
+    sources.size === 1 && source ? sourceWords(source) : null,
+  ]
+    .filter(Boolean)
+    .join(' ');
+}
+
+/** Every limit of a subscription and how it got there, in one panel. */
+export function SubscriptionUsage({ state }: { state: UpstreamState }) {
+  const { upstream, limits, provider } = state;
+  const { limitsPending, limitsError, limitsDenied } = useUpstreamStates();
+  const { byId, maxStalenessSecs, clockOffsetMillis } = useQuotaLatest();
+  const reading = byId.get(upstream.id);
+  const windows = reading?.windows ?? [];
+  const { range, setRange } = useUpstreamsRange();
+  const charted = capabilitiesOf(upstream.kind).quotaHistory;
+  const history = useUpstreamHistory(upstream.id, range);
+  const xai = useUpstreamSubscriptionMetadata(
+    provider === 'xai' ? upstream.id : null,
+  ).data?.xai_credit_balances;
+
+  const isCodex = upstream.kind === 'openai_oauth';
+  const now = Date.now() + clockOffsetMillis;
+  const codex = isCodex
+    ? selectCodexCredits(windows, maxStalenessSecs, now)
+    : null;
+  const creditQ = useCreditHistory(
+    isCodex ? [upstream.id] : [],
+    TIME_PRESET_SECONDS[range],
+  );
+  // An account that says it has no credits has no balance to chart. Missing
+  // data is not that statement, so recorded history then stays.
+  const noCredits =
+    !isCodex || reportsNoCredits(windows, maxStalenessSecs, now);
+  const creditHistory = useMemo(() => {
+    if (noCredits) return null;
+    const points = (
+      creditMiniData(creditQ.data).get(upstream.id)?.history.series ?? []
+    ).map((point) => ({
+      at: point.at_unix_millis / 1000,
+      value: creditChartCoordinate(point.balance),
+      text: point.balance == null ? null : formatCreditInteger(point.balance),
+    }));
+    return points.some((point) => point.value !== null)
+      ? { label: 'Credits', points }
+      : null;
+  }, [creditQ.data, noCredits, upstream.id]);
+
+  const extra = extraUsageRow(windows);
+  const rows = limits.map(limitRowOf);
+  if (extra) rows.push(extra);
+  const xaiRows = xai ? xaiCreditRows(xai) : [];
   const empty = selectQuotaDetailState({
     latestWindows: reading?.windows,
     cards: [],
     rawMeters: [],
     provider,
   });
+  const credits = codex ? creditRow(codex) : null;
   return (
     <DetailSection
       title="Limits"
@@ -91,51 +172,28 @@ function LimitsSection({
           />
         ) : undefined
       }
-      description={
-        readAt === null
-          ? undefined
-          : [
-              `read ${ago(Date.now() / 1000 - readAt)}`,
-              // Mixed sources are listed one by one in Technical details.
-              sources.size === 1 && source ? sourceWords(source) : null,
-            ]
-              .filter(Boolean)
-              .join(' ')
-      }
+      description={readingWords(limits)}
       action={
-        <>
-          {limits.some((limit) => limit.verdict.pacePct !== null) ? (
-            <LaneKey
-              className={
-                capabilitiesOf(upstream.kind).limitReset ? 'mr-2' : undefined
-              }
+        charted ? (
+          <div data-testid="quota-history-range-control">
+            <RangeControl
+              ariaLabel="Chart range"
+              value={range}
+              onChange={(next) => {
+                if (typeof next === 'string') setRange(next);
+              }}
+              presets={TIME_PRESET_OPTIONS}
             />
-          ) : null}
-          {capabilitiesOf(upstream.kind).limitReset ? (
-            <LimitResetAction
-              key={upstream.id}
-              upstream={upstream}
-              credentialsStored={oauth.data?.has_credentials}
-              quotaWindows={limitsError ? [] : (reading?.windows ?? [])}
-            />
-          ) : null}
-        </>
+          </div>
+        ) : undefined
       }
     >
-      {limitsDenied ? (
+      {limitsDenied || isPermissionDenied(history.error) ? (
         <PermissionState headingLevel={4} />
       ) : limitsPending ? (
-        <div data-testid="quota-snapshot-grid" aria-hidden="true">
-          {Array.from({ length: provider === 'anthropic' ? 3 : 2 }, (_, i) => (
-            <div
-              key={i}
-              className="flex h-12 items-center gap-6 border-b border-row"
-            >
-              <Skeleton className="h-4 w-28" />
-              <Skeleton className="h-1.5 flex-1" />
-              <Skeleton className="h-4 w-24" />
-            </div>
-          ))}
+        <div data-testid="quota-snapshot-grid" className="flex flex-col gap-4">
+          <LimitRowsSkeleton count={provider === 'anthropic' ? 3 : 2} />
+          {charted ? <QuotaChartSkeleton /> : null}
         </div>
       ) : (
         <>
@@ -153,11 +211,7 @@ function LimitsSection({
                 : 'Trying again automatically.'}
             </Notice>
           ) : null}
-          {limits.length > 0 ? (
-            <div data-testid="quota-snapshot-grid">
-              <LimitList limits={limits} label={`Limits of ${upstream.name}`} />
-            </div>
-          ) : limitsError ? null : (
+          {limits.length === 0 && !limitsError ? (
             <EmptyState
               headingLevel={4}
               title={
@@ -171,73 +225,34 @@ function LimitsSection({
                   : 'Readings arrive with the first request or the next scheduled check.'
               }
             />
-          )}
+          ) : null}
+          {charted && (rows.length > 0 || history.series.length > 0) ? (
+            <div data-testid="quota-snapshot-grid">
+              <QuotaPanel
+                limits={rows}
+                credits={credits}
+                history={history}
+                ariaLabel={`Limit history of ${upstream.name}`}
+              />
+            </div>
+          ) : rows.length > 0 || credits ? (
+            <LimitRows limits={rows} credits={credits} />
+          ) : null}
+          {creditHistory ? (
+            <div>
+              <h4 className="mb-1.5 text-body-sm text-text-muted">
+                Credit balance
+              </h4>
+              <CreditChart
+                credits={creditHistory}
+                range={history}
+                ariaLabel={`Credit history of ${upstream.name}`}
+              />
+            </div>
+          ) : null}
+          {xaiRows.length > 0 ? <div>{xaiRows}</div> : null}
         </>
       )}
-    </DetailSection>
-  );
-}
-
-/** What is paid for beyond the plan. Nothing here is a limit of the plan. */
-function CreditsSection({
-  state,
-  reading,
-  maxStalenessSecs,
-  clockOffsetMillis,
-}: {
-  state: UpstreamState;
-  reading: UpstreamLatestSnapshots | undefined;
-  maxStalenessSecs: number | undefined;
-  clockOffsetMillis: number;
-}) {
-  const { upstream } = state;
-  const metadata = useUpstreamSubscriptionMetadata(upstream.id);
-  const windows = reading?.windows ?? [];
-  const extra = windows.find((snap) => snap.window === 'overage');
-  const cap = extra?.extra_usage_monthly_limit;
-  const used = extra?.extra_usage_used_credits;
-  const credits =
-    upstream.kind === 'openai_oauth'
-      ? selectCodexCredits(
-          windows,
-          maxStalenessSecs,
-          Date.now() + clockOffsetMillis,
-        )
-      : null;
-  const xai =
-    state.provider === 'xai' ? metadata.data?.xai_credit_balances : null;
-  const showExtra = extra != null && isOverageActive(extra);
-  const xaiRows = xai ? xaiCreditRows(xai) : [];
-  if (!showExtra && !credits && xaiRows.length === 0) return null;
-  return (
-    <DetailSection title="Credits" description="paid on top of the plan">
-      <div>
-        {showExtra && cap != null ? (
-          <ValueRow
-            label="Extra usage this month"
-            value={
-              used == null ? (
-                'No reading'
-              ) : (
-                <MoneyLane label="Extra usage" used={used} cap={cap} />
-              )
-            }
-            note={
-              extra.resets_at_unix_secs != null ? (
-                <ResetCountdown ts={extra.resets_at_unix_secs * 1000} />
-              ) : undefined
-            }
-          />
-        ) : null}
-        {credits ? (
-          <ValueRow
-            label="Codex credits"
-            value={<CodexCreditSummary facts={credits} />}
-            note={credits.balanceStale ? 'from an older reading' : undefined}
-          />
-        ) : null}
-        {xaiRows}
-      </div>
     </DetailSection>
   );
 }
@@ -299,121 +314,4 @@ function xaiCreditRows(balances: XaiCreditBalances) {
     );
   }
   return rows;
-}
-
-function HistorySection({
-  state,
-  reading,
-  maxStalenessSecs,
-  clockOffsetMillis,
-}: {
-  state: UpstreamState;
-  reading: UpstreamLatestSnapshots | undefined;
-  maxStalenessSecs: number | undefined;
-  clockOffsetMillis: number;
-}) {
-  const { upstream } = state;
-  const { range, setRange } = useUpstreamsRange();
-  const { limitsPending } = useUpstreamStates();
-  const history = useUpstreamHistory(upstream.id, range);
-  const isCodex = upstream.kind === 'openai_oauth';
-  const creditQ = useCreditHistory(
-    isCodex ? [upstream.id] : [],
-    TIME_PRESET_SECONDS[range],
-  );
-  // An account that says it has no credits has no balance to chart. Missing
-  // data is not that statement, so recorded history then stays.
-  const hidden =
-    !isCodex ||
-    reportsNoCredits(
-      reading?.windows ?? [],
-      maxStalenessSecs,
-      Date.now() + clockOffsetMillis,
-    );
-  const credits = useMemo(() => {
-    if (hidden) return null;
-    const points = (
-      creditMiniData(creditQ.data).get(upstream.id)?.history.series ?? []
-    ).map((point) => ({
-      at: point.at_unix_millis / 1000,
-      value: creditChartCoordinate(point.balance),
-      text: point.balance == null ? null : formatCreditInteger(point.balance),
-    }));
-    return points.some((point) => point.value !== null)
-      ? { label: 'Credit balance', points }
-      : null;
-  }, [creditQ.data, hidden, upstream.id]);
-  const plot = useMemo(
-    () => ({ start: history.start, end: history.end }),
-    [history.start, history.end],
-  );
-  return (
-    <DetailSection
-      title="History"
-      description="how much of each limit was used"
-      action={
-        <div data-testid="quota-history-range-control">
-          <RangeControl
-            ariaLabel="History range"
-            value={range}
-            onChange={(next) => {
-              if (typeof next === 'string') setRange(next);
-            }}
-            presets={TIME_PRESET_OPTIONS}
-          />
-        </div>
-      }
-    >
-      {isPermissionDenied(history.error) ? (
-        <PermissionState headingLevel={4} />
-      ) : history.isPending || limitsPending ? (
-        <HistoryStripsSkeleton count={Math.max(2, state.limits.length)} />
-      ) : (
-        <>
-          {history.isError ? (
-            <Notice
-              tone={history.series.length > 0 ? 'warning' : 'danger'}
-              title={
-                history.series.length > 0
-                  ? 'Could not refresh history'
-                  : 'Could not load history'
-              }
-              action={<Button onClick={history.refetch}>Retry</Button>}
-            >
-              <NoticeDetails code={history.error?.message} />
-            </Notice>
-          ) : null}
-          {history.isError && history.series.length === 0 ? null : (
-            <HistoryStrips
-              series={history.series}
-              range={plot}
-              credits={credits}
-              ariaLabel={`Limit history of ${upstream.name}`}
-            />
-          )}
-        </>
-      )}
-    </DetailSection>
-  );
-}
-
-/** The Usage tab of a subscription. */
-export function SubscriptionUsage({ state }: { state: UpstreamState }) {
-  const { byId, maxStalenessSecs, clockOffsetMillis } = useQuotaLatest();
-  const shared = {
-    state,
-    reading: byId.get(state.upstream.id),
-    maxStalenessSecs,
-    clockOffsetMillis,
-  };
-  return (
-    <>
-      <LimitsSection state={state} reading={shared.reading} />
-      <CreditsSection {...shared} />
-      <TopPrincipals state={state} />
-      {capabilitiesOf(state.upstream.kind).quotaHistory ? (
-        <HistorySection {...shared} />
-      ) : null}
-    </>
-  );
 }

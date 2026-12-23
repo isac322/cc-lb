@@ -1,28 +1,79 @@
 import { Link } from '@tanstack/react-router';
 import { PanelLeft } from 'lucide-react';
-import { useId } from 'react';
+import { type ReactNode, useId } from 'react';
 import {
   type PageAccess,
   useDesignNavigation,
   usePageAccess,
 } from '../../designs/registry';
-import type { NavItem } from '../../designs/types';
+import type { NavItem, ProviderFamily } from '../../designs/types';
+import { PROVIDER_LABELS } from '../../lib/providers';
+import { ProviderLogo } from '../ui/ProviderLogo';
 import { cx, Hint, IconButton } from '../ui/primitives';
 import { BrandMark } from './BrandMark';
 import { ACCESS_WORDS, NavMark } from './NavMark';
 import { StarOnGitHub, VersionLine } from './ProjectLinks';
 import { modShortcut } from './shortcuts';
 
+function railRow(isCurrent: boolean, collapsed: boolean) {
+  return cx(
+    'gate relative flex items-center gap-2.5 rounded-sm text-body font-medium transition-colors hover:text-text',
+    'focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2',
+    isCurrent ? 'text-text' : 'text-text-muted hover:bg-overlay-5',
+    collapsed && 'justify-center',
+  );
+}
+
+/** One provider's page, one step in from Overview. */
+function RailProviderLink({
+  provider,
+  collapsed,
+  isCurrent,
+}: {
+  provider: ProviderFamily;
+  collapsed: boolean;
+  isCurrent: boolean;
+}) {
+  const label = PROVIDER_LABELS[provider];
+  const link = (
+    <Link
+      to="/providers/$provider"
+      params={{ provider }}
+      aria-current={isCurrent ? 'page' : undefined}
+      className={cx(railRow(isCurrent, collapsed), 'h-8', !collapsed && 'px-3')}
+    >
+      <ProviderLogo provider={provider} size={16} className="size-4 shrink-0" />
+      <span className={collapsed ? 'sr-only' : 'shell-label truncate'}>
+        {label}
+      </span>
+    </Link>
+  );
+  return (
+    <li className={collapsed ? undefined : 'ml-[1.625rem]'}>
+      {collapsed ? (
+        <Hint label={label} side="right" stopClickPropagation={false}>
+          {link}
+        </Hint>
+      ) : (
+        link
+      )}
+    </li>
+  );
+}
+
 function RailLink({
   item,
   collapsed,
   isCurrent,
   access,
+  children,
 }: {
   item: NavItem;
   collapsed: boolean;
   isCurrent: boolean;
   access: PageAccess;
+  /** Pages nested under this one. */
+  children?: ReactNode;
 }) {
   const { path, label, Icon, search } = item;
   const link = (
@@ -31,10 +82,9 @@ function RailLink({
       search={search}
       aria-current={isCurrent ? 'page' : undefined}
       className={cx(
-        'gate relative flex h-[2.125rem] items-center gap-2.5 rounded-sm text-body font-medium transition-colors hover:text-text',
-        'focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2',
-        isCurrent ? 'text-text' : 'text-text-muted hover:bg-overlay-5',
-        collapsed ? 'justify-center' : 'px-3',
+        railRow(isCurrent, collapsed),
+        'h-[2.125rem]',
+        !collapsed && 'px-3',
       )}
     >
       <Icon className="size-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
@@ -59,6 +109,7 @@ function RailLink({
       ) : (
         link
       )}
+      {children}
     </li>
   );
 }
@@ -73,7 +124,7 @@ export function NavRail({
   onToggleCollapsed: () => void;
   version: string | null;
 }) {
-  const { groups, current } = useDesignNavigation();
+  const { groups, current, providers, provider } = useDesignNavigation();
   const accessOf = usePageAccess();
   const headingId = useId();
   return (
@@ -151,9 +202,22 @@ export function NavRail({
                   key={item.path}
                   item={item}
                   collapsed={collapsed}
-                  isCurrent={item === current}
+                  isCurrent={item === current && provider === undefined}
                   access={accessOf(item)}
-                />
+                >
+                  {item.path === '/' && providers.length > 0 ? (
+                    <ul aria-label="Providers" className="mt-0.5 space-y-0.5">
+                      {providers.map((id) => (
+                        <RailProviderLink
+                          key={id}
+                          provider={id}
+                          collapsed={collapsed}
+                          isCurrent={id === provider}
+                        />
+                      ))}
+                    </ul>
+                  ) : null}
+                </RailLink>
               ))}
             </ul>
           </div>

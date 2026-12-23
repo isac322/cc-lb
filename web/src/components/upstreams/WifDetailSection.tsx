@@ -21,7 +21,7 @@ import { useCopyButton } from '../../lib/useCopyButton';
 import { CopyField } from '../kit/CopyField';
 import { DirtyGuardDialog, useDirtyGuard } from '../kit/DirtyGuard';
 import { ValueRow } from '../kit/ValueRow';
-import { DetailSection } from '../ui/DetailPane';
+import { DetailFacts, DetailSection } from '../ui/DetailPane';
 import { HelpIcon } from '../ui/HelpIcon';
 import {
   Button,
@@ -30,14 +30,16 @@ import {
   IconButton,
   INPUT_CLASS,
   Notice,
+  StatusBadge,
 } from '../ui/primitives';
 import { shortWorkspaceId } from './connect/apiKeyCopy';
 import { ANCHOR_CLASS } from './connect/parts';
 import { EndpointRow } from './EndpointRow';
+import { Fact } from './Fact';
 import { isStaleRevision, STALE_EDITOR_MESSAGE } from './staleRevision';
 
 /** A named object with its machine ID one click from the clipboard. */
-function IdRow({
+function IdFact({
   label,
   copyLabel,
   name,
@@ -51,9 +53,8 @@ function IdRow({
   const { copied, copy } = useCopyButton();
   const Icon = copied ? Check : Copy;
   return (
-    <ValueRow
+    <Fact
       label={label}
-      editLabel={label}
       value={
         name ?? (
           <span className="font-mono text-[0.8125rem] font-normal">
@@ -184,25 +185,21 @@ function exchangeSummary(wif: WifConfig): {
 
 export function WifDetailSection({
   upstream,
-  canEdit,
   canRecheck = false,
   canSwitchToStoredSecret = false,
   applyErrorOverride,
   endpointEditing,
   onEndpointEditingChange,
-  onEditWif,
   onSwitchToStoredSecret,
   onLinkUsageReports,
   onOpenOpenaiReporting,
 }: {
   upstream: Upstream;
-  canEdit: boolean;
   canRecheck?: boolean;
   canSwitchToStoredSecret?: boolean;
   applyErrorOverride?: string | null;
   endpointEditing: boolean;
   onEndpointEditingChange: (editing: boolean) => void;
-  onEditWif: () => void;
   onSwitchToStoredSecret?: () => void;
   /** Anthropic WIF without `org:admin`: opens the report-link guide. */
   onLinkUsageReports?: () => void;
@@ -352,24 +349,39 @@ export function WifDetailSection({
     searchKeys: ['selectedId', 'view'],
   });
   const status = missingCred
-    ? { className: 'text-warn-text', label: 'Not set up' }
+    ? ({ tone: 'warn', label: 'Not set up' } as const)
     : authBlocked
-      ? { className: 'text-danger-text', label: 'Needs new settings' }
+      ? ({ tone: 'danger', label: 'Needs new settings' } as const)
       : applyError
-        ? { className: 'text-danger-text', label: 'Last check failed' }
+        ? ({ tone: 'danger', label: 'Last check failed' } as const)
         : isVerified
-          ? { className: undefined, label: 'Verified' }
-          : { className: 'text-warn-text', label: 'Not verified yet' };
+          ? ({ tone: 'ok', label: 'Verified' } as const)
+          : ({ tone: 'warn', label: 'Not verified yet' } as const);
+  const statusNote = authBlocked
+    ? 'The provider refused the exchange. Edit the settings, then re-check.'
+    : applyError
+      ? applyError
+      : !isVerified && !missingCred
+        ? canRecheck
+          ? 'Re-check to verify it.'
+          : 'Someone with re-check access can verify it.'
+        : undefined;
 
   return (
     <DetailSection
       title="Connection"
       titleAddon={
-        <HelpIcon
-          label="Workload identity"
-          text="cc-lb proves who it is with an identity of the server it runs on and gets a short-lived token from the provider. No secret is stored."
-        />
+        <>
+          <span role="status">
+            <StatusBadge tone={status.tone} label={status.label} />
+          </span>
+          <HelpIcon
+            label="Workload identity"
+            text="cc-lb proves who it is with an identity of the server it runs on and gets a short-lived token from the provider. No secret is stored."
+          />
+        </>
       }
+      description={statusNote}
       action={
         <>
           {canSwitchToStoredSecret && onSwitchToStoredSecret ? (
@@ -386,9 +398,6 @@ export function WifDetailSection({
             >
               {recheck.isPending ? 'Checking…' : 'Re-check'}
             </Button>
-          ) : null}
-          {canEdit ? (
-            <Button onClick={onEditWif}>Edit workload identity</Button>
           ) : null}
         </>
       }
@@ -407,115 +416,88 @@ export function WifDetailSection({
         </p>
       )}
       <div>
-        <ValueRow
-          label="Workload identity"
-          editLabel="Workload identity"
-          value={
-            <span role="status" className={status.className}>
-              {status.label}
-            </span>
-          }
-          note={
-            authBlocked
-              ? 'The provider refused the exchange. Edit the settings, then re-check.'
-              : applyError
-                ? applyError
-                : !isVerified && !missingCred
-                  ? canRecheck
-                    ? 'Re-check to verify it.'
-                    : 'Someone with re-check access can verify it.'
-                  : undefined
-          }
-        />
-        <ValueRow
-          label="Identity"
-          editLabel="Identity"
-          value={
-            wif?.identity_id ? (
-              <span className="font-mono text-[0.8125rem] font-normal">
-                {wif.identity_id}
-              </span>
-            ) : legacyStage1 ? (
-              legacyStage1.detail
-            ) : (
-              'Not set'
-            )
-          }
-          note={
-            matchedIdentity ? (
-              matchedIdentity.label
-            ) : identityMissing && catalogQ?.data ? (
-              <span className="text-warn-text">missing from the server</span>
-            ) : undefined
-          }
-        />
-        {principal?.organization ? (
-          <ValueRow
-            label="Organization"
-            editLabel="Organization"
-            value={principal.organization.name}
-          />
-        ) : null}
-        {principal?.service_account ? (
-          <ValueRow
-            label="Service account"
-            editLabel="Service account"
-            value={principal.service_account.name}
-            note={
-              principal.service_account.organization_role
-                ? `role ${principal.service_account.organization_role}`
-                : undefined
-            }
-          />
-        ) : null}
-        {upstream.kind === 'vertex_credential' && upstream.vertex ? (
-          <>
-            <ValueRow
-              label="Google Cloud project"
-              editLabel="Google Cloud project"
-              value={upstream.vertex.project_id ?? 'Not set'}
-            />
-            <ValueRow
-              label="Location"
-              editLabel="Location"
-              value={upstream.vertex.location ?? 'global'}
-            />
-          </>
-        ) : null}
-        {workspaceIdValue ? (
-          <IdRow
-            label="Workspace"
-            copyLabel="Workspace ID"
-            name={principal?.workspace?.name}
-            id={workspaceIdValue}
-          />
-        ) : null}
-        {principal ? (
-          <ValueRow
-            label="Granted scopes"
-            editLabel="Granted scopes"
+        <DetailFacts className="pb-4">
+          <Fact
+            label="Identity"
             value={
-              principal.scopes.length ? (
+              wif?.identity_id ? (
                 <span className="font-mono text-[0.8125rem] font-normal">
-                  {principal.scopes.join(', ')}
+                  {wif.identity_id}
                 </span>
+              ) : legacyStage1 ? (
+                legacyStage1.detail
               ) : (
-                'None'
+                'Not set'
               )
             }
             note={
-              onLinkUsageReports ? (
-                <SdkButton
-                  type="button"
-                  className={cx(ANCHOR_CLASS, 'rounded-xs')}
-                  onClick={onLinkUsageReports}
-                >
-                  Finish report setup
-                </SdkButton>
+              matchedIdentity ? (
+                matchedIdentity.label
+              ) : identityMissing && catalogQ?.data ? (
+                <span className="text-warn-text">missing from the server</span>
               ) : undefined
             }
           />
-        ) : null}
+          {principal?.organization ? (
+            <Fact label="Organization" value={principal.organization.name} />
+          ) : null}
+          {principal?.service_account ? (
+            <Fact
+              label="Service account"
+              value={principal.service_account.name}
+              note={
+                principal.service_account.organization_role
+                  ? `role ${principal.service_account.organization_role}`
+                  : undefined
+              }
+            />
+          ) : null}
+          {upstream.kind === 'vertex_credential' && upstream.vertex ? (
+            <>
+              <Fact
+                label="Google Cloud project"
+                value={upstream.vertex.project_id ?? 'Not set'}
+              />
+              <Fact
+                label="Location"
+                value={upstream.vertex.location ?? 'global'}
+              />
+            </>
+          ) : null}
+          {principal ? (
+            <Fact
+              label="Granted scopes"
+              value={
+                principal.scopes.length ? (
+                  <span className="font-mono text-[0.8125rem] font-normal">
+                    {principal.scopes.join(', ')}
+                  </span>
+                ) : (
+                  'None'
+                )
+              }
+              note={
+                onLinkUsageReports ? (
+                  <SdkButton
+                    type="button"
+                    className={cx(ANCHOR_CLASS, 'rounded-xs')}
+                    onClick={onLinkUsageReports}
+                  >
+                    Finish report setup
+                  </SdkButton>
+                ) : undefined
+              }
+            />
+          ) : null}
+          {workspaceIdValue ? (
+            <IdFact
+              label="Workspace"
+              copyLabel="Workspace ID"
+              name={principal?.workspace?.name}
+              id={workspaceIdValue}
+            />
+          ) : null}
+        </DetailFacts>
         {upstream.kind === 'openai_api_key' ? (
           <ValueRow
             label="Usage reports cover"

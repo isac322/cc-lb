@@ -58,13 +58,14 @@ import {
 import { type DetailTabItem, DetailTabs } from '../../ui/DetailTabs';
 import { PermissionState } from '../../ui/PermissionState';
 import { ProviderLogo } from '../../ui/ProviderLogo';
-import { Skeleton } from '../../ui/primitives';
+import { Button, Skeleton } from '../../ui/primitives';
 import { ApiKeyAccessSection } from '../ApiKeyAccessSection';
 import { apiKeyNoticeOf, apiKeyUsable } from '../ApiKeyNotice';
 import { ApiUsageCard } from '../ApiUsageCard';
 import { UpstreamConnectDialog } from '../connect/UpstreamConnectDialog';
 import { errorMessage } from '../connect/useOAuthConnectSession';
 import { InlineNameEditor } from '../InlineNameEditor';
+import { LimitResetAction } from '../LimitResetAction';
 import { OpenAiReportingDrawer } from '../OpenAiReportingDrawer';
 import { UpstreamLinksSection } from '../UpstreamLinksSection';
 import {
@@ -87,54 +88,34 @@ import {
 } from './UpstreamImpactDialogs';
 import { useUpstreamNotices } from './UpstreamNotices';
 import { useRetryUsage } from './useRetryUsage';
-import { fiveHourWindowStart, useTopPrincipals } from './useTopPrincipals';
 import { VertexConnection } from './VertexConnection';
 
 const TITLE_ID = 'upstream-detail-title';
 
 type ConnectChange = 'replace' | 'to-wif' | 'from-wif';
 
+/** Said only when something is wrong or unknown; the limits speak below. */
 function useStatusParts(state: UpstreamState): StatusPart[] {
-  const openedAt = fiveHourWindowStart(state);
-  const { data } = useTopPrincipals(state.upstream.id, openedAt);
   const { billing } = useUpstreamStates();
+  if (state.off) return upstreamStatusParts(state);
   const isThis = ({ id }: Upstream) => id === state.upstream.id;
   const billingUnknown: StatusPart[] = billing.failed.some(isThis)
     ? [{ text: 'Billing status could not be checked.', tone: 'warn' }]
     : billing.denied.some(isThis)
       ? [{ text: 'Billing status is not shown.' }]
       : [];
+  if (state.faults.length === 0) return billingUnknown;
   // The notice explains a fault; this line only says what it does to traffic.
-  if (!state.off && state.faults.length > 0) {
-    const fault =
-      state.faults.find(({ serving }) => serving === false) ??
-      state.faults.find(({ serving }) => serving === null) ??
-      state.faults[0];
-    return [
-      {
-        text: `${fault?.effect ?? 'It is not known whether requests still get through'}.`,
-        tone: fault?.severity,
-      },
-      ...(fault?.serving === false ? [] : billingUnknown),
-    ];
-  }
-  const parts = upstreamStatusParts(state);
-  if (state.off) return parts;
-  if (!data) return [...parts, ...billingUnknown];
-  const count = `${data.length} ${data.length === 1 ? 'principal' : 'principals'}`;
+  const fault =
+    state.faults.find(({ serving }) => serving === false) ??
+    state.faults.find(({ serving }) => serving === null) ??
+    state.faults[0];
   return [
     {
-      text:
-        data.length === 0
-          ? openedAt === null
-            ? 'No requests in the last 7 days.'
-            : 'No requests in this 5-hour window.'
-          : openedAt === null
-            ? `Used by ${count} in the last 7 days.`
-            : `Serving ${count} in this 5-hour window.`,
+      text: `${fault?.effect ?? 'It is not known whether requests still get through'}.`,
+      tone: fault?.severity,
     },
-    ...parts,
-    ...billingUnknown,
+    ...(fault?.serving === false ? [] : billingUnknown),
   ];
 }
 
@@ -203,9 +184,9 @@ function useWifAvailability(upstream: Upstream) {
     disabledHint: !runtime
       ? undefined
       : !runtime.enabled
-        ? 'it is turned off in the server settings.'
+        ? 'turned off in the server settings'
         : !compatible
-          ? 'no identity on this server fits this provider. Add one in Settings, Provider credentials.'
+          ? 'no identity on this server fits this provider; add one in Settings, Provider credentials'
           : undefined,
   };
 }
@@ -247,7 +228,7 @@ export function DetailView({
   const isVertexCredential = authMode === 'google_credential' && !isWif;
   const mayEditTarget = canEdit && upstream.vertex?.express === false;
 
-  const { byId } = useUpstreamStates();
+  const { byId, limitsError } = useUpstreamStates();
   const state = useMemo(
     () => byId.get(upstream.id) ?? upstreamState(upstream, [], []),
     [byId, upstream],
@@ -461,16 +442,18 @@ export function DetailView({
   );
   const [creditSource] = creditSources;
 
+  const credentialMissing = isMissingCredentialError(applyError);
+  const keyNotice =
+    isSubscription || isWif || isVertexCredential
+      ? null
+      : apiKeyNoticeOf(access);
   const notices = useUpstreamNotices({
     upstream,
     ask: state.faults.find((fault) => fault.ask)?.ask ?? null,
     nudge,
     applyError,
-    credentialMissing: isMissingCredentialError(applyError),
-    keyNotice:
-      isSubscription || isWif || isVertexCredential
-        ? null
-        : apiKeyNoticeOf(access),
+    credentialMissing,
+    keyNotice,
     keyError: access?.last_error ?? null,
     billingStop: usageQ.data?.month?.billing_stop ?? null,
     billingResumesAt: usageQ.data?.month?.end_unix_secs,
@@ -571,7 +554,6 @@ export function DetailView({
           }
         />
       )}
-      <TopPrincipals state={state} />
     </>
   );
 
@@ -586,19 +568,10 @@ export function DetailView({
   const setup = (
     <>
       {isSubscription ? (
-        <>
-          <OAuthConnection
-            upstream={upstream}
-            nudge={nudge}
-            onConnect={onConnect}
-            {...endpoint}
-          />
-          <AccountSection upstream={upstream} onConnect={onConnect} />
-        </>
+        <OAuthConnection upstream={upstream} nudge={nudge} {...endpoint} />
       ) : isWif ? (
         <WifDetailSection
           upstream={upstream}
-          canEdit={canReplace}
           canRecheck={canRecheck}
           canSwitchToStoredSecret={canReplace}
           applyErrorOverride={
@@ -606,7 +579,6 @@ export function DetailView({
               ? undefined
               : runtime?.last_apply_error
           }
-          onEditWif={replace}
           onSwitchToStoredSecret={() => setChange('from-wif')}
           onLinkUsageReports={
             scopeMissing ? () => setUsageGuideOpen(true) : undefined
@@ -660,18 +632,71 @@ export function DetailView({
           credentialNoticeShown={nudge !== null}
         />
       ) : null}
+      {isSubscription ? (
+        <AccountSection upstream={upstream} onConnect={onConnect} />
+      ) : null}
       <TechnicalDetails state={state} applyError={applyError} />
     </>
   );
 
+  // The notice under the header carries the fix while the credential is broken.
+  const noticeHasFix =
+    nudge !== null ||
+    credentialMissing ||
+    keyNotice === 'rejected' ||
+    applyError === WIF_RECONFIGURATION_REQUIRED;
+  const credentialLabel = isSubscription
+    ? 'Reconnect'
+    : isWif
+      ? 'Edit workload identity'
+      : isVertexCredential
+        ? 'Replace credential'
+        : 'Replace key';
+  const headerActions =
+    !noticeHasFix || capabilities.limitReset ? (
+      <>
+        {capabilities.limitReset ? (
+          <LimitResetAction
+            key={upstream.id}
+            upstream={upstream}
+            credentialsStored={oauth.data?.has_credentials}
+            quotaWindows={limitsError ? [] : state.windows}
+          />
+        ) : null}
+        {noticeHasFix ? null : (
+          <Button
+            iconLeft={<KeyRound />}
+            disabled={!canReplace}
+            title={
+              canReplace
+                ? undefined
+                : 'Your role cannot change upstream credentials'
+            }
+            onClick={isSubscription ? onConnect : replace}
+          >
+            {credentialLabel}
+          </Button>
+        )}
+      </>
+    ) : undefined;
+
   const tabs: DetailTabItem<UpstreamView>[] = [
-    { id: 'usage', label: 'Usage', content: usage },
+    {
+      id: 'usage',
+      label: capabilities.subscriptionQuota ? 'Limits' : 'Usage',
+      content: usage,
+    },
+    { id: 'setup', label: 'Settings', content: setup },
     {
       id: 'requests',
       label: 'Requests',
-      content: <RequestsTab state={state} />,
+      content: (
+        <>
+          <RequestsTab state={state} />
+          <TopPrincipals state={state} />
+        </>
+      ),
     },
-    { id: 'setup', label: 'Setup', content: setup },
   ];
 
   return (
@@ -686,7 +711,11 @@ export function DetailView({
             title={<InlineNameEditor upstream={upstream} />}
             titleId={TITLE_ID}
             kind={identity.plan}
-            statusSentence={<StatusSentence parts={statusParts} />}
+            statusSentence={
+              statusParts.length > 0 ? (
+                <StatusSentence parts={statusParts} />
+              ) : undefined
+            }
             meta={[
               ...identity.facts,
               creditSource ? (
@@ -717,6 +746,7 @@ export function DetailView({
                   : 'Turning off...'
                 : null
             }
+            actions={headerActions}
             menu={
               <OverflowMenu
                 label={`More actions for ${upstream.name}`}

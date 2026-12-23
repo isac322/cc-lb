@@ -7,10 +7,18 @@ import {
   DialogContent,
   DialogTitle,
 } from '@ui-sdk/react/dialog';
-import { ChevronRight, HelpCircle, MoreHorizontal, X } from 'lucide-react';
+import {
+  ChevronRight,
+  HelpCircle,
+  LayoutDashboard,
+  MoreHorizontal,
+  X,
+} from 'lucide-react';
 import { type Ref, useState } from 'react';
 import { useDesignNavigation, usePageAccess } from '../../designs/registry';
 import { PreviewControls } from '../../lib/previewControls';
+import { PROVIDER_LABELS } from '../../lib/providers';
+import { ProviderLogo } from '../ui/ProviderLogo';
 import { cx } from '../ui/primitives';
 import { useConnection } from './connection';
 import { HelpContent } from './HelpMenu';
@@ -33,7 +41,7 @@ const SHEET_ROW =
  * from the top on every width.
  */
 export function PhoneBar({ ref }: { ref: Ref<HTMLElement> }) {
-  const { groups, current } = useDesignNavigation();
+  const { groups, current, providers, provider } = useDesignNavigation();
   const accessOf = usePageAccess();
   const { version } = useConnection();
   const [open, setOpen] = useState(false);
@@ -43,6 +51,10 @@ export function PhoneBar({ ref }: { ref: Ref<HTMLElement> }) {
   const inMore =
     current !== undefined &&
     rest.some((group) => group.items.includes(current));
+  const leave = () => {
+    setLeaving(true);
+    setOpen(false);
+  };
   return (
     <>
       <nav ref={ref} aria-label="Main" className="shell-tabs bg-ground">
@@ -55,7 +67,9 @@ export function PhoneBar({ ref }: { ref: Ref<HTMLElement> }) {
                 key={path}
                 to={path}
                 search={search}
-                aria-current={isCurrent ? 'page' : undefined}
+                aria-current={
+                  isCurrent ? (provider ? true : 'page') : undefined
+                }
                 className={cx(TAB, isCurrent ? 'text-text' : 'text-text-muted')}
               >
                 <Icon
@@ -111,6 +125,46 @@ export function PhoneBar({ ref }: { ref: Ref<HTMLElement> }) {
               aria-label="More pages"
               className="grid gap-x-3 sm:grid-cols-2"
             >
+              {providers.length > 0 ? (
+                <ul className="sm:col-span-2">
+                  <li>
+                    <Link
+                      to="/"
+                      aria-current={
+                        current?.path === '/' && !provider ? 'page' : undefined
+                      }
+                      onClick={leave}
+                      className={SHEET_ROW}
+                    >
+                      <LayoutDashboard
+                        className="size-5 shrink-0 text-text-muted"
+                        strokeWidth={1.75}
+                        aria-hidden="true"
+                      />
+                      Overview
+                    </Link>
+                    <ul
+                      aria-label="Providers"
+                      className="ml-8 grid grid-cols-2 gap-x-3 sm:grid-cols-4"
+                    >
+                      {providers.map((id) => (
+                        <li key={id}>
+                          <Link
+                            to="/providers/$provider"
+                            params={{ provider: id }}
+                            aria-current={id === provider ? 'page' : undefined}
+                            onClick={leave}
+                            className={SHEET_ROW}
+                          >
+                            <ProviderLogo provider={id} size={16} />
+                            {PROVIDER_LABELS[id]}
+                          </Link>
+                        </li>
+                      ))}
+                    </ul>
+                  </li>
+                </ul>
+              ) : null}
               {rest.map((group) => (
                 <ul key={group.id} aria-label={group.label ?? undefined}>
                   {group.items.map((item) => (
@@ -119,10 +173,7 @@ export function PhoneBar({ ref }: { ref: Ref<HTMLElement> }) {
                         to={item.path}
                         search={item.search}
                         aria-current={item === current ? 'page' : undefined}
-                        onClick={() => {
-                          setLeaving(true);
-                          setOpen(false);
-                        }}
+                        onClick={leave}
                         className={SHEET_ROW}
                       >
                         <item.Icon

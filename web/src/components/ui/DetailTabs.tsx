@@ -9,7 +9,7 @@ import {
 } from 'react';
 import { usePreviewVariant } from '../../lib/previewVariants';
 import { cx } from './primitives';
-import { TAB_CLASS, Tabs, tabPanelProps } from './Tabs';
+import { Tabs, tabPanelProps } from './Tabs';
 
 export interface DetailTabItem<T extends string = string> {
   id: T;
@@ -26,9 +26,8 @@ interface DetailTabsProps<T extends string> {
 }
 
 /**
- * The parts of one object. By default a tab bar over the chosen part; with the
- * `detail` variant set to `page`, every part in one scroll under a sticky
- * index of the same places.
+ * The parts of one object: every part in one scroll under a sticky row of jump
+ * links, or, with the `detail` variant set to `tabs`, one part at a time.
  */
 export function DetailTabs<T extends string>(props: DetailTabsProps<T>) {
   const variant = usePreviewVariant('detail');
@@ -71,6 +70,9 @@ function DetailTabBar<T extends string>({
   );
 }
 
+// How long a chosen section is held in place while content above it loads.
+const HOLD_MS = 8_000;
+
 function DetailIndex<T extends string>({
   ariaLabel,
   items,
@@ -84,10 +86,13 @@ function DetailIndex<T extends string>({
   // the top, so it stays current while the page is at its end.
   const requested = useRef<T | null>(null);
   const [active, setActive] = useState(value);
+  // Set while late content may still push the chosen section away.
+  const held = useRef<{ id: T; until: number } | null>(null);
+  const bodyRef = useRef<HTMLDivElement>(null);
 
   const updateActive = useCallback(() => {
     const index = indexRef.current;
-    if (!index) return;
+    if (!index || held.current) return;
     const line = index.getBoundingClientRect().bottom + 32;
     let reached: T | undefined;
     for (const [id, section] of sections.current) {
@@ -114,6 +119,7 @@ function DetailIndex<T extends string>({
     const section = sections.current.get(id);
     if (!section) return;
     requested.current = id;
+    held.current = { id, until: performance.now() + HOLD_MS };
     setActive(id);
     section.scrollIntoView({ block: 'start' });
     if (focus) section.focus({ preventScroll: true });
@@ -129,6 +135,41 @@ function DetailIndex<T extends string>({
   }, [value, goTo]);
 
   useEffect(() => {
+    const body = bodyRef.current;
+    if (!body || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => {
+      // Large text drops the sticky row, so a section may then start at the top.
+      const index = indexRef.current;
+      const covered =
+        index && getComputedStyle(index).position === 'sticky'
+          ? index.offsetHeight
+          : 0;
+      body.style.setProperty('--detail-index', `${covered}px`);
+      if (!held.current) return;
+      if (performance.now() > held.current.until) {
+        held.current = null;
+        return;
+      }
+      sections.current.get(held.current.id)?.scrollIntoView({ block: 'start' });
+    });
+    observer.observe(body);
+    // The reader takes over with the first scroll, tap or key.
+    const release = () => {
+      held.current = null;
+    };
+    const inputs = ['wheel', 'touchstart', 'pointerdown', 'keydown'] as const;
+    for (const input of inputs) {
+      window.addEventListener(input, release, { capture: true, passive: true });
+    }
+    return () => {
+      observer.disconnect();
+      for (const input of inputs) {
+        window.removeEventListener(input, release, { capture: true });
+      }
+    };
+  }, []);
+
+  useEffect(() => {
     // Capture hears the pane's scroll as well as the page's.
     const options = { capture: true, passive: true } as const;
     window.addEventListener('scroll', updateActive, options);
@@ -136,18 +177,24 @@ function DetailIndex<T extends string>({
   }, [updateActive]);
 
   return (
-    <div className="min-w-0" data-detail-tabs="page">
+    <div ref={bodyRef} className="min-w-0" data-detail-tabs="page">
       <nav
         ref={indexRef}
         aria-label={ariaLabel}
-        className="sticky top-0 z-10 flex flex-wrap items-center gap-1 border-b border-subtle bg-bg py-2.5"
+        className="top-0 z-10 flex @min-[20rem]:sticky flex-wrap items-center gap-x-6 gap-y-3 border-b border-subtle bg-bg py-3"
       >
         {items.map((item) => (
           <button
             key={item.id}
             type="button"
             aria-current={item.id === active ? 'location' : undefined}
-            className={TAB_CLASS}
+            className={cx(
+              'touch-target inline-flex min-h-6 items-center gap-1.5 rounded-xs text-body font-medium transition-colors',
+              'focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2',
+              item.id === active
+                ? 'text-text'
+                : 'text-text-faint hover:text-text',
+            )}
             onClick={() => {
               shown.current = item.id;
               goTo(item.id, true);
@@ -164,8 +211,12 @@ function DetailIndex<T extends string>({
         ))}
       </nav>
       {items.map((item, index) => (
-        <section
+        // Named for the focus a jump link moves here; not a landmark, because the
+        // sections inside already are.
+        // biome-ignore lint/a11y/useSemanticElements: a fieldset is for form controls.
+        <div
           key={item.id}
+          role="group"
           id={`${idPrefix}-${item.id}`}
           ref={(node) => {
             if (!node) return;
@@ -177,12 +228,12 @@ function DetailIndex<T extends string>({
           aria-label={item.label}
           tabIndex={-1}
           className={cx(
-            'flex min-w-0 scroll-mt-16 flex-col gap-10 pt-6 outline-none',
+            'flex min-w-0 scroll-mt-[calc(var(--detail-index,3rem)+0.75rem)] flex-col gap-10 pt-6 outline-none',
             index > 0 && 'mt-10 border-t border-subtle',
           )}
         >
           {item.content}
-        </section>
+        </div>
       ))}
     </div>
   );
