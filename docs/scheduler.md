@@ -135,6 +135,24 @@ which share the engine dispatcher.
 Timeout outcomes are reported as `renewal timed out after {n}s`, distinct from
 other dispatch errors.
 
+### Keep-alive snapshot storage
+
+After an eligible response, cc-lb updates the `cache_keepalive_sessions` row
+at once but keeps the encrypted request snapshot in memory. It stores the
+snapshot and schedules the renewal after `scheduler.keepalive_snapshot_hold_secs`
+(default `120`) or half the time left until the renewal, whichever is shorter.
+If the session sends another request first, the snapshot is never written.
+
+- The session row decides which snapshot is current, so a request handled by
+  another replica also invalidates a held snapshot.
+- Each replica holds up to 64 MiB of snapshots, then stores the oldest early.
+- A snapshot whose cache has already expired is dropped.
+- A graceful shutdown starts storing held snapshots at once. If its 10-second
+  deadline passes first, cc-lb logs a warning and the rest are lost.
+- A crash loses held snapshots. Requests are unaffected, but those sessions
+  stop renewing until their next request. Set the value to `0` to store every
+  snapshot immediately.
+
 ## 3. DB Pool Isolation
 
 Each PostgreSQL scheduler checks its three queues together once per second

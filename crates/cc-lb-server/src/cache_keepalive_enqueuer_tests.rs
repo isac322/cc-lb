@@ -36,6 +36,8 @@ async fn enqueue_persists_session_payload_and_apalis_job() {
         aead: fixture.aead.clone(),
         clock: Arc::new(SystemClock),
         request_timeout: std::time::Duration::from_secs(120),
+        max_payload_hold: std::time::Duration::ZERO,
+        shutdown: CancellationToken::new(),
     });
 
     enqueuer
@@ -97,6 +99,8 @@ async fn enqueue_preserves_anchor_adjusted_initial_delay_for_both_ttls_and_satur
             aead: fixture.aead.clone(),
             clock: Arc::new(SystemClock),
             request_timeout: std::time::Duration::from_secs(120),
+            max_payload_hold: std::time::Duration::ZERO,
+            shutdown: CancellationToken::new(),
         });
         let mut request = enqueue_request();
         let config = cc_lb_storage_api::CacheKeepaliveConfig {
@@ -158,6 +162,8 @@ async fn enqueue_failure_terminalizes_committed_pending_session() {
         aead: fixture.aead.clone(),
         clock: Arc::new(SystemClock),
         request_timeout: std::time::Duration::from_secs(120),
+        max_payload_hold: std::time::Duration::ZERO,
+        shutdown: CancellationToken::new(),
     });
 
     let result = enqueuer.enqueue_cache_keepalive(enqueue_request()).await;
@@ -202,6 +208,8 @@ async fn cancel_terminalizes_active_session_without_deleting_pending_job() {
         aead: fixture.aead.clone(),
         clock: Arc::new(SystemClock),
         request_timeout: std::time::Duration::from_secs(120),
+        max_payload_hold: std::time::Duration::ZERO,
+        shutdown: CancellationToken::new(),
     });
     enqueuer
         .enqueue_cache_keepalive(enqueue_request())
@@ -255,6 +263,8 @@ async fn not_tracked_writes_a_decision_projection_without_a_renewal_turn() {
         aead: fixture.aead.clone(),
         clock: Arc::new(SystemClock),
         request_timeout: std::time::Duration::from_secs(120),
+        max_payload_hold: std::time::Duration::ZERO,
+        shutdown: CancellationToken::new(),
     });
     let request = enqueue_request();
 
@@ -426,6 +436,8 @@ async fn shape_injected_forced_tool_choice_is_durably_not_tracked_without_sessio
             aead: fixture.aead.clone(),
             clock: Arc::new(SystemClock),
             request_timeout: std::time::Duration::from_secs(120),
+            max_payload_hold: std::time::Duration::ZERO,
+            shutdown: CancellationToken::new(),
         },
     )));
     let request = http::Request::builder()
@@ -670,6 +682,8 @@ async fn multi_replica_stale_enqueue_and_cancel_do_not_overwrite_newer_session_s
         aead: fixture.aead.clone(),
         clock: Arc::new(SystemClock),
         request_timeout: std::time::Duration::from_secs(120),
+        max_payload_hold: std::time::Duration::ZERO,
+        shutdown: CancellationToken::new(),
     });
     let replica_b = ServerCacheKeepaliveEnqueuer::new(ServerCacheKeepaliveEnqueuerDeps {
         storage: fixture.storage.clone(),
@@ -677,6 +691,8 @@ async fn multi_replica_stale_enqueue_and_cancel_do_not_overwrite_newer_session_s
         aead: fixture.aead.clone(),
         clock: Arc::new(SystemClock),
         request_timeout: std::time::Duration::from_secs(120),
+        max_payload_hold: std::time::Duration::ZERO,
+        shutdown: CancellationToken::new(),
     });
 
     replica_a
@@ -904,6 +920,8 @@ async fn every_real_request_cancel_cause_survives_the_enqueue_boundary() {
             aead: fixture.aead.clone(),
             clock: Arc::new(SystemClock),
             request_timeout: std::time::Duration::from_secs(120),
+            max_payload_hold: std::time::Duration::ZERO,
+            shutdown: CancellationToken::new(),
         });
         enqueuer
             .enqueue_cache_keepalive(enqueue_request())
@@ -963,6 +981,8 @@ async fn request_fence_is_provisional_until_the_real_completion_resolves_it() {
             aead: fixture.aead.clone(),
             clock: Arc::new(SystemClock),
             request_timeout: std::time::Duration::from_secs(47),
+            max_payload_hold: std::time::Duration::ZERO,
+            shutdown: CancellationToken::new(),
         });
         enqueuer
             .enqueue_cache_keepalive(enqueue_request())
@@ -1043,6 +1063,8 @@ async fn agent_in_turn_completion_reactivates_a_provisional_request_fence() {
         aead: fixture.aead.clone(),
         clock: Arc::new(SystemClock),
         request_timeout: std::time::Duration::from_secs(47),
+        max_payload_hold: std::time::Duration::ZERO,
+        shutdown: CancellationToken::new(),
     });
     enqueuer
         .enqueue_cache_keepalive(enqueue_request())
@@ -1106,6 +1128,8 @@ async fn request_ticket_protection_uses_configured_timeout_and_completion_preser
         aead: fixture.aead.clone(),
         clock: clock.clone(),
         request_timeout: std::time::Duration::from_secs(47),
+        max_payload_hold: std::time::Duration::ZERO,
+        shutdown: CancellationToken::new(),
     });
     enqueuer
         .enqueue_cache_keepalive(enqueue_request())
@@ -1194,6 +1218,8 @@ async fn request_ticket_deadline_is_inclusive_and_newer_lease_cannot_extend_it()
             aead: fixture.aead.clone(),
             clock: clock.clone(),
             request_timeout: std::time::Duration::from_secs(47),
+            max_payload_hold: std::time::Duration::ZERO,
+            shutdown: CancellationToken::new(),
         });
         enqueuer
             .enqueue_cache_keepalive(enqueue_request())
@@ -1264,6 +1290,8 @@ async fn request_ticket_rejects_wrong_epoch_and_superseded_owner() {
         aead: fixture.aead.clone(),
         clock: clock.clone(),
         request_timeout: std::time::Duration::from_secs(47),
+        max_payload_hold: std::time::Duration::ZERO,
+        shutdown: CancellationToken::new(),
     });
     enqueuer
         .enqueue_cache_keepalive(enqueue_request())
@@ -1327,4 +1355,208 @@ async fn request_ticket_rejects_wrong_epoch_and_superseded_owner() {
         .expect("current owner completes");
     assert_eq!(fixture.order_meta().await, before);
     assert_eq!(pusher.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// Accepts every task and reports it to the test.
+struct ReportingPusher(tokio::sync::mpsc::UnboundedSender<SchedulerPushTask<AdaptiveJob>>);
+
+#[async_trait]
+impl CacheKeepaliveTaskPusher for ReportingPusher {
+    async fn push_cache_keepalive_task(
+        &self,
+        task: SchedulerPushTask<AdaptiveJob>,
+    ) -> SchedulerResult<()> {
+        let _ = self.0.send(task);
+        Ok(())
+    }
+}
+
+type PushedTasks = tokio::sync::mpsc::UnboundedReceiver<SchedulerPushTask<AdaptiveJob>>;
+
+fn holding_enqueuer(
+    fixture: &Fixture,
+    max_payload_hold: std::time::Duration,
+) -> (ServerCacheKeepaliveEnqueuer, CancellationToken, PushedTasks) {
+    let (sender, pushed) = tokio::sync::mpsc::unbounded_channel();
+    let shutdown = CancellationToken::new();
+    let enqueuer = ServerCacheKeepaliveEnqueuer::new(ServerCacheKeepaliveEnqueuerDeps {
+        storage: fixture.storage.clone(),
+        pusher: Arc::new(ReportingPusher(sender)),
+        aead: fixture.aead.clone(),
+        clock: Arc::new(SystemClock),
+        request_timeout: std::time::Duration::from_secs(120),
+        max_payload_hold,
+        shutdown: shutdown.clone(),
+    });
+    (enqueuer, shutdown, pushed)
+}
+
+const LONG_HOLD: std::time::Duration = std::time::Duration::from_secs(120);
+const FINISH_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+
+async fn stored_session(fixture: &Fixture) -> cc_lb_storage_api::CacheKeepaliveSessionRecord {
+    fixture
+        .storage
+        .get_cache_keepalive_session("session-hash")
+        .await
+        .expect("load session")
+        .expect("session exists")
+}
+
+#[tokio::test]
+async fn a_held_payload_is_stored_when_its_hold_ends() {
+    let fixture = Fixture::new().await;
+    let (enqueuer, _shutdown, mut pushed) =
+        holding_enqueuer(&fixture, std::time::Duration::from_millis(300));
+
+    enqueuer
+        .enqueue_cache_keepalive(enqueue_request())
+        .await
+        .expect("enqueue");
+    let held = stored_session(&fixture).await;
+    assert_eq!(held.status, CacheKeepaliveSessionStatus::Active);
+    assert_eq!(held.enqueue_state, CacheKeepaliveEnqueueState::Pending);
+    assert!(held.encrypted_payload.is_empty());
+
+    let task = tokio::time::timeout(FINISH_BUDGET, pushed.recv())
+        .await
+        .expect("renewal scheduled after the hold")
+        .expect("pusher alive");
+    assert_eq!(task.run_at_unix_secs, Some(held.run_at_unix_secs));
+    assert!(!stored_session(&fixture).await.encrypted_payload.is_empty());
+}
+
+#[tokio::test]
+async fn shutdown_stores_held_payloads_and_stops_holding_new_ones() {
+    let fixture = Fixture::new().await;
+    let (enqueuer, shutdown, mut pushed) = holding_enqueuer(&fixture, LONG_HOLD);
+    enqueuer
+        .enqueue_cache_keepalive(enqueue_request())
+        .await
+        .expect("enqueue");
+    assert!(pushed.try_recv().is_err());
+
+    shutdown.cancel();
+    enqueuer.finish_payload_writes(FINISH_BUDGET).await;
+    assert!(pushed.try_recv().is_ok());
+    let stored = stored_session(&fixture).await;
+    assert!(!stored.encrypted_payload.is_empty());
+    assert_eq!(stored.enqueue_state, CacheKeepaliveEnqueueState::Enqueued);
+
+    // A response that completes while requests drain.
+    let mut late = enqueue_request();
+    late.session_key_hash = "late-session".to_owned();
+    enqueuer
+        .enqueue_cache_keepalive(late)
+        .await
+        .expect("late enqueue");
+    assert!(pushed.try_recv().is_ok());
+}
+
+#[tokio::test]
+async fn only_the_newest_held_payload_of_a_session_is_stored() {
+    let fixture = Fixture::new().await;
+    let (enqueuer, shutdown, mut pushed) = holding_enqueuer(&fixture, LONG_HOLD);
+    for _ in 0..3 {
+        let mut request = enqueue_request();
+        request.cache_anchor_age = std::time::Duration::ZERO;
+        request.expected_generation = enqueuer
+            .observe_session_generation("session-hash")
+            .await
+            .expect("ticket");
+        enqueuer
+            .enqueue_cache_keepalive(request)
+            .await
+            .expect("enqueue");
+    }
+    let newest = stored_session(&fixture).await.generation;
+    assert_eq!(newest, 3);
+
+    shutdown.cancel();
+    enqueuer.finish_payload_writes(FINISH_BUDGET).await;
+
+    let AdaptiveJob::CacheKeepalive(job) = pushed.try_recv().expect("one renewal").args else {
+        panic!("expected a cache keepalive job");
+    };
+    assert_eq!(job.generation, newest);
+    assert!(pushed.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn a_request_on_any_replica_invalidates_the_held_payload() {
+    for same_replica in [true, false] {
+        let fixture = Fixture::new().await;
+        let (holder, shutdown, mut pushed) = holding_enqueuer(&fixture, LONG_HOLD);
+        let (peer, _peer_shutdown, _peer_pushed) = holding_enqueuer(&fixture, LONG_HOLD);
+        holder
+            .enqueue_cache_keepalive(enqueue_request())
+            .await
+            .expect("enqueue");
+
+        let next_request = if same_replica { &holder } else { &peer };
+        let ticket = next_request
+            .observe_session_generation("session-hash")
+            .await
+            .expect("ticket");
+        next_request
+            .cancel_cache_keepalive(CacheKeepaliveCancelRequest {
+                session_key_hash: "session-hash".to_owned(),
+                reason: CancelReason::NewRequest,
+                expected_generation: ticket,
+                cache_anchor_age: std::time::Duration::ZERO,
+            })
+            .await
+            .expect("request fence");
+
+        shutdown.cancel();
+        holder.finish_payload_writes(FINISH_BUDGET).await;
+        assert!(pushed.try_recv().is_err(), "same_replica={same_replica}");
+        assert!(stored_session(&fixture).await.encrypted_payload.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_rejected_cancellation_keeps_the_held_payload() {
+    let fixture = Fixture::new().await;
+    let (enqueuer, shutdown, mut pushed) = holding_enqueuer(&fixture, LONG_HOLD);
+    let stale = enqueuer
+        .observe_session_generation("session-hash")
+        .await
+        .expect("stale ticket");
+    let mut request = enqueue_request();
+    request.expected_generation = enqueuer
+        .observe_session_generation("session-hash")
+        .await
+        .expect("newer ticket");
+    enqueuer
+        .enqueue_cache_keepalive(request)
+        .await
+        .expect("enqueue");
+
+    enqueuer
+        .cancel_cache_keepalive(CacheKeepaliveCancelRequest {
+            session_key_hash: "session-hash".to_owned(),
+            reason: CancelReason::UserTurnDetected,
+            expected_generation: stale,
+            cache_anchor_age: std::time::Duration::ZERO,
+        })
+        .await
+        .expect("stale cancellation is ignored");
+
+    shutdown.cancel();
+    enqueuer.finish_payload_writes(FINISH_BUDGET).await;
+    assert!(pushed.try_recv().is_ok());
+}
+
+#[tokio::test]
+async fn a_renewal_due_soon_is_stored_without_holding() {
+    let fixture = Fixture::new().await;
+    let (enqueuer, _shutdown, mut pushed) = holding_enqueuer(&fixture, LONG_HOLD);
+    let mut request = enqueue_request();
+    request.params.delay = std::time::Duration::from_secs(1);
+    enqueuer
+        .enqueue_cache_keepalive(request)
+        .await
+        .expect("enqueue");
+    assert!(pushed.try_recv().is_ok());
 }

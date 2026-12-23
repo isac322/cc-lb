@@ -202,6 +202,8 @@ Code: `crates/cc-lb-scheduler/src/worker/backend_api.rs`, `crates/cc-lb-schedule
 
 A duplicate idempotency key returns `Conflict`, which handlers treat as already queued. Any other enqueue error returns an error response, but the domain write is already committed. `from-oauth-draft` is the exception: it attempts to delete the new upstream. After a 2xx, the job row exists (or an earlier row with the same idempotency key does). The row is not guaranteed to still be `Pending` when the client sees the response. Bootstrap jobs are enqueued with a run time of now, and the workers run concurrently with the request, so a worker can claim or even finish the job first.
 
+Cache keep-alive renewals that follow a proxied response are **async best-effort** instead. The session row commits first, while the encrypted snapshot and its job stay in the serving replica's memory for up to `scheduler.keepalive_snapshot_hold_secs`. Graceful shutdown stores them within a 10 s deadline. A crash or a missed deadline loses them, and those sessions stop renewing until their next request.
+
 Execution happens later on whichever replica's worker claims the row:
 
 - Each job has a 60 s execution timeout (`ENTITY_TIMEOUT`, `SINGLETON_TIMEOUT`).
@@ -264,7 +266,7 @@ Code: `crates/cc-lb-control/src/event_bus.rs`, `crates/cc-lb-event-pipeline/src/
 - In-flight partials use a 300 s sliding idle TTL (refreshed at most once every 60 s by `RequestActivity` across active frames, pings, and silent-wait timers, while also touching the `LimitEngine` reservation directly and renewing live Postgres concurrency holds every 30 s within the 90 s crash-leftover bound) capped by a hard max TTL (default 3600 s, or `max(3600 s, upstream_total_secs, limit_reservation_ttl.ttl_secs)`).
 - After `RequestTerminated`, the assembler holds the row for up to 200 ms (`FINALIZATION_GRACE`) for late pricing and cache events, then inserts it.
 - A failed insert is retried twice, after 50 ms and 200 ms. After three consecutive failures a circuit breaker opens and later rows get one attempt each. Rows still failing are dropped, logged, and counted as `lifecycle_assembler_storage_error`.
-- On shutdown, the assembler drains the bounded overflow queue and channel for up to 2 s (rechecking `rx.try_recv()` once the overflow queue empties), then flushes held rows. The serve process waits for `hooks_started` across the configured proxy/WebSocket drain and force-close window before applying the 25 s `SHUTDOWN_HOOKS_TIMEOUT` for every shutdown hook (scheduler intake stop & join, pricing flush before assembler/logger, diagnostics drain, and usage flush) to finish; past `SHUTDOWN_HOOKS_TIMEOUT` it logs a warning and exits, and anything still unwritten is lost.
+- On shutdown, the assembler drains the bounded overflow queue and channel for up to 2 s (rechecking `rx.try_recv()` once the overflow queue empties), then flushes held rows. The serve process waits for `hooks_started` across the configured proxy/WebSocket drain and force-close window before applying the 25 s `SHUTDOWN_HOOKS_TIMEOUT` for every shutdown hook (scheduler intake stop & join together with held keep-alive snapshot writes, pricing flush before assembler/logger, diagnostics drain, and usage flush) to finish; past `SHUTDOWN_HOOKS_TIMEOUT` it logs a warning and exits, and anything still unwritten is lost.
 
 Once the insert commits, the assembler publishes `RequestEventUpdate::Final` on the bus.
 

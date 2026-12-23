@@ -76,5 +76,6 @@ expression: "SchedulerConfig::default()"
   "entity_concurrency": 8,
   "singleton_concurrency": 2,
   "keepalive_concurrency": 4,
-  "keepalive_dispatch_timeout_secs": 30
+  "keepalive_dispatch_timeout_secs": 30,
+  "keepalive_snapshot_hold_secs": 120
 }
