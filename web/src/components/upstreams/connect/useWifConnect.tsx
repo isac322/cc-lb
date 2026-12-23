@@ -38,6 +38,10 @@ import {
 } from '../../../lib/queries';
 import { useCopyButton } from '../../../lib/useCopyButton';
 import {
+  formatLocationList,
+  parseLocationList,
+} from '../../../lib/vertexLocations';
+import {
   buildWifAgentPrompt,
   type ParsedWifHandoff,
   validateWifHandoffPaste,
@@ -58,6 +62,7 @@ import {
   ToggleSwitch,
 } from '../../ui/primitives';
 import { Select } from '../../ui/Select';
+import { FallbackLocationsField } from '../FallbackLocations';
 import { isStaleRevision, STALE_EDITOR_MESSAGE } from '../staleRevision';
 import {
   buildWifConfig,
@@ -398,6 +403,9 @@ export function useWifConnect({
   const [location, setLocation] = useState(
     replace?.vertex?.location ?? 'global',
   );
+  const [fallbacks, setFallbacks] = useState(() =>
+    formatLocationList(replace?.vertex?.fallback_locations),
+  );
   const [draft, setDraft] = useState<WifFormDraft>(() => {
     const base = initialWifDraft(
       effectiveKind,
@@ -595,10 +603,11 @@ export function useWifConnect({
         draft,
         projectId,
         location,
+        fallbacks,
         geminiTargetKind,
         setupMode,
       }),
-    [name, draft, projectId, location, geminiTargetKind, setupMode],
+    [name, draft, projectId, location, fallbacks, geminiTargetKind, setupMode],
   );
   const prevFingerprintRef = useRef(inputFingerprint);
   useEffect(() => {
@@ -995,6 +1004,7 @@ export function useWifConnect({
     const trimmedBaseUrl = draft.baseUrl.trim();
     const trimmedOpenaiOrg = draft.openaiOrgId.trim();
     const trimmedOpenaiProject = draft.openaiProjectId.trim();
+    const fallbackLocations = parseLocationList(fallbacks);
     try {
       if (isReplace && replace) {
         const rev = openedSpecRevision ?? replace.spec_revision;
@@ -1002,6 +1012,10 @@ export function useWifConnect({
           effectiveKind === 'vertex_credential' &&
           (projectId.trim() !== (replace.vertex?.project_id ?? '') ||
             location.trim() !== (replace.vertex?.location ?? ''));
+        const fallbacksChanged =
+          effectiveKind === 'vertex_credential' &&
+          formatLocationList(fallbackLocations) !==
+            formatLocationList(replace.vertex?.fallback_locations);
         const updated = await installWif.mutateAsync({
           id: replace.id,
           spec_revision: rev,
@@ -1012,6 +1026,9 @@ export function useWifConnect({
                   vertex_project_id: projectId.trim(),
                   vertex_location: location.trim() || 'global',
                 }
+              : {}),
+            ...(fallbacksChanged
+              ? { fallback_locations: fallbackLocations }
               : {}),
             ...(draft.baseUrlOpen && trimmedBaseUrl
               ? { base_url: trimmedBaseUrl }
@@ -1055,6 +1072,9 @@ export function useWifConnect({
               project_id: projectId.trim(),
               location: location.trim() || 'global',
               express: false,
+              ...(fallbackLocations.length > 0
+                ? { fallback_locations: fallbackLocations }
+                : {}),
             }
           : {}),
         ...(effectiveKind === 'openai_api_key'
@@ -1204,6 +1224,42 @@ export function useWifConnect({
       </Notice>
     ) : undefined;
 
+  const vertexTargetFields =
+    effectiveKind === 'vertex_credential' ? (
+      <div className="flex flex-col gap-3">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <Field label="Project ID">
+            <Input
+              aria-label="Project ID"
+              className={INPUT_CLASS}
+              value={projectId}
+              placeholder="my-gcp-project"
+              spellCheck={false}
+              disabled={busy}
+              onChange={(e) => setProjectId(e.target.value)}
+            />
+          </Field>
+          <Field label="Location">
+            <Input
+              aria-label="Location"
+              className={INPUT_CLASS}
+              value={location}
+              placeholder="global"
+              spellCheck={false}
+              disabled={busy}
+              onChange={(e) => setLocation(e.target.value)}
+            />
+          </Field>
+        </div>
+        <FallbackLocationsField
+          value={fallbacks}
+          onChange={setFallbacks}
+          customBaseUrl={draft.baseUrlOpen && draft.baseUrl.trim() !== ''}
+          disabled={busy}
+        />
+      </div>
+    ) : null;
+
   const googleTargetAndLocationFields = (
     <>
       {!isReplace && provider === 'gemini' ? (
@@ -1271,32 +1327,7 @@ export function useWifConnect({
         </div>
       ) : null}
 
-      {effectiveKind === 'vertex_credential' ? (
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <Field label="Project ID">
-            <Input
-              aria-label="Project ID"
-              className={INPUT_CLASS}
-              value={projectId}
-              placeholder="my-gcp-project"
-              spellCheck={false}
-              disabled={busy}
-              onChange={(e) => setProjectId(e.target.value)}
-            />
-          </Field>
-          <Field label="Location">
-            <Input
-              aria-label="Location"
-              className={INPUT_CLASS}
-              value={location}
-              placeholder="global"
-              spellCheck={false}
-              disabled={busy}
-              onChange={(e) => setLocation(e.target.value)}
-            />
-          </Field>
-        </div>
-      ) : null}
+      {vertexTargetFields}
     </>
   );
 
@@ -1547,32 +1578,7 @@ export function useWifConnect({
             </span>
           </div>
         ) : null}
-        {effectiveKind === 'vertex_credential' ? (
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <Field label="Project ID">
-              <Input
-                aria-label="Project ID"
-                className={INPUT_CLASS}
-                value={projectId}
-                placeholder="my-gcp-project"
-                spellCheck={false}
-                disabled={busy}
-                onChange={(e) => setProjectId(e.target.value)}
-              />
-            </Field>
-            <Field label="Location">
-              <Input
-                aria-label="Location"
-                className={INPUT_CLASS}
-                value={location}
-                placeholder="global"
-                spellCheck={false}
-                disabled={busy}
-                onChange={(e) => setLocation(e.target.value)}
-              />
-            </Field>
-          </div>
-        ) : null}
+        {vertexTargetFields}
         {effectiveProvider === 'gemini' ? googleExchangeField : null}
         <WifConfigForm
           kind={effectiveKind}
@@ -2102,32 +2108,7 @@ export function useWifConnect({
 
               {reviewFieldsOpen ? (
                 <div className="well flex flex-col gap-3 p-3">
-                  {effectiveKind === 'vertex_credential' ? (
-                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                      <Field label="Project ID">
-                        <Input
-                          aria-label="Project ID"
-                          className={INPUT_CLASS}
-                          value={projectId}
-                          placeholder="my-gcp-project"
-                          spellCheck={false}
-                          disabled={busy}
-                          onChange={(e) => setProjectId(e.target.value)}
-                        />
-                      </Field>
-                      <Field label="Location">
-                        <Input
-                          aria-label="Location"
-                          className={INPUT_CLASS}
-                          value={location}
-                          placeholder="global"
-                          spellCheck={false}
-                          disabled={busy}
-                          onChange={(e) => setLocation(e.target.value)}
-                        />
-                      </Field>
-                    </div>
-                  ) : null}
+                  {vertexTargetFields}
                   <WifConfigForm
                     kind={effectiveKind}
                     draft={draft}

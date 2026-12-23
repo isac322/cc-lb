@@ -28,6 +28,7 @@ import { HelpIcon } from '../ui/HelpIcon';
 import { Badge, Button, INPUT_SM_CLASS, StatusBadge } from '../ui/primitives';
 import { shortWorkspaceId } from './connect/apiKeyCopy';
 import { EndpointRow } from './EndpointRow';
+import { FallbackLocationsFact } from './FallbackLocations';
 import { isStaleRevision, STALE_EDITOR_MESSAGE } from './staleRevision';
 import { WIF_AUTH_BLOCKED_LABEL } from './upstreamHealth';
 
@@ -444,6 +445,7 @@ export function WifDetailSection({
                 {upstream.vertex.location ?? '—'}
               </span>
             </DetailFact>
+            <FallbackLocationsFact vertex={upstream.vertex} />
           </>
         ) : null}
         {applyError && !authBlocked ? (

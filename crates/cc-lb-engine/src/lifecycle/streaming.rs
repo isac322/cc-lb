@@ -980,6 +980,25 @@ async fn collect_xai_error_matching(
     }
 }
 
+/// Collects a 404 that names `model` as the publisher model Vertex cannot
+/// serve. Any other response is left readable as it arrived.
+pub(super) async fn collect_vertex_model_rejection(
+    response: &mut Response<Body>,
+    model: &str,
+) -> Option<CollectedResponse> {
+    if response.status() != StatusCode::NOT_FOUND {
+        return None;
+    }
+    match collect_error_classified(response, false, |body| {
+        vertex_location::is_model_rejection(body, model).then_some(())
+    })
+    .await
+    {
+        ErrorInspection::Matched((), collected) => Some(collected),
+        _ => None,
+    }
+}
+
 /// Collects a Muse 403 that rejects the calling client rather than the key.
 pub(super) async fn collect_muse_attestation_denial(
     response: &mut Response<Body>,

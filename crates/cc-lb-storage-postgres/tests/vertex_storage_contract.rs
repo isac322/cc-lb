@@ -54,6 +54,7 @@ async fn create_vertex(storage: &PostgresStorage, name: &str) -> TestResult<Upst
                     location: "us-central1".into(),
                 },
                 api_version: cc_lb_domain::VertexApiVersion::V1Beta1,
+                fallback_locations: Vec::new(),
             }),
             vertex_credential_type: Some(cc_lb_domain::VertexCredentialType::ServiceAccount),
             vertex_quota_project_id: Some("quota-project-123".to_owned()),
@@ -140,6 +141,7 @@ async fn qa_sto_3_postgres_vertex_check_rejects_invalid_rows_and_accepts_positiv
                 vertex: Some(cc_lb_domain::VertexUpstreamConfig {
                     target: cc_lb_domain::VertexTarget::Regional { project_id: "project-12345".into(), location: location.into() },
                     api_version: cc_lb_domain::VertexApiVersion::V1Beta1,
+                    fallback_locations: Vec::new(),
                 }), vertex_credential_type: None, vertex_quota_project_id: None, api_key_access: None,
             }).await?;
             assert_eq!(record.kind, UpstreamKind::VertexApiKey);
@@ -172,6 +174,54 @@ async fn qa_sto_3_postgres_vertex_check_rejects_invalid_rows_and_accepts_positiv
 
 #[tokio::test]
 #[ignore = "requires CI_POSTGRES_URL; run with --ignored"]
+async fn postgres_0207_reads_existing_vertex_rows_without_fallback_locations() -> TestResult {
+    let Some(fixture) = Fixture::create().await? else {
+        return Ok(());
+    };
+    let result: TestResult = async {
+        let pool = fixture.pool(4).await?;
+        let mut connection = sqlx::PgConnection::connect_with(&fixture.options).await?;
+        sqlx::migrate!("./migrations")
+            .run_direct(Some(206), &mut connection, false)
+            .await?;
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO upstream_spec_v1
+             (id,name,kind,base_url,enabled,spec_revision,created_at,updated_at,vertex_project_id,vertex_location,vertex_api_version,vertex_express)
+             VALUES ($1,'existing','vertex_api_key','https://vertex.example.test/',TRUE,1,NOW(),NOW(),'project-12345','global','v1',FALSE)",
+        )
+        .bind(id)
+        .execute(&pool)
+        .await?;
+        sqlx::migrate!("./migrations")
+            .run_direct(None, &mut connection, false)
+            .await?;
+        connection.close().await?;
+
+        let storage = PostgresStorage::new(pool.clone(), Arc::new(cc_lb_clock::SystemClock));
+        let record = storage.get_by_id(id).await?.expect("existing row");
+        assert_eq!(
+            record.vertex,
+            Some(cc_lb_domain::VertexUpstreamConfig {
+                target: cc_lb_domain::VertexTarget::Regional {
+                    project_id: "project-12345".into(),
+                    location: "global".into(),
+                },
+                api_version: cc_lb_domain::VertexApiVersion::V1,
+                fallback_locations: Vec::new(),
+            })
+        );
+        pool.close().await;
+        Ok(())
+    }
+    .await;
+    let teardown = fixture.drop().await;
+    result?;
+    teardown
+}
+
+#[tokio::test]
+#[ignore = "requires CI_POSTGRES_URL; run with --ignored"]
 async fn qa_sto_4_postgres_vertex_record_round_trips_without_configuration_loss() -> TestResult {
     let Some(fixture) = Fixture::create().await? else {
         return Ok(());
@@ -197,6 +247,7 @@ async fn qa_sto_4_postgres_vertex_record_round_trips_without_configuration_loss(
                         location: "us-central1".into(),
                     },
                     api_version: cc_lb_domain::VertexApiVersion::V1,
+                    fallback_locations: Vec::new(),
                 }),
                 vertex_credential_type: Some(cc_lb_domain::VertexCredentialType::AuthorizedUser),
                 vertex_quota_project_id: Some("quota-project-123".to_owned()),
@@ -257,6 +308,7 @@ async fn qa_sto_5_through_8_postgres_epochs_status_latch_rebuild_and_peer_materi
                             location: "us-central1".into(),
                         },
                         api_version: cc_lb_domain::VertexApiVersion::V1,
+                        fallback_locations: Vec::new(),
                     })),
                     ..UpstreamUpdate::default()
                 },
@@ -348,6 +400,7 @@ async fn qa_sec_5_postgres_database_dump_contains_no_vertex_secret_plaintext() -
                         location: "us-central1".into(),
                     },
                     api_version: cc_lb_domain::VertexApiVersion::V1Beta1,
+                    fallback_locations: Vec::new(),
                 }),
                 vertex_credential_type: Some(cc_lb_domain::VertexCredentialType::ServiceAccount),
                 vertex_quota_project_id: None,

@@ -97,6 +97,7 @@ Provider-owned state referenced inside a supported HTTP generation request is fo
 - The stripping and `compaction` rejection described above apply when the owner or the replacement is not an `openai_oauth` upstream. Between ChatGPT-subscription (`openai_oauth`) upstreams, encrypted conversation state is portable. In a December 2026 test, two ChatGPT Pro accounts accepted each other's `reasoning`, `compaction`, and `compaction_summary` items, and one account answered from a transcript the other had compacted. When the owner and the replacement are both `openai_oauth`, cc-lb therefore forwards these items unchanged instead of stripping them, `compaction` and `compaction_summary` no longer block the failover, mixed OAuth history goes to the latest healthy owner with every item kept, and `hybrid` sends unknown reasoning unchanged when every candidate is `openai_oauth`. If the replacement rejects the state with `400 invalid_encrypted_content`, cc-lb retries once with removable reasoning items stripped and otherwise relays the provider error. API-key destinations, explicit `store: true`, `previous_response_id`, `conversation`, account-owned references, and `fail_closed` keep the rules above. Accounts in different ChatGPT organizations were not tested.
 - Gemini generateContent / countTokens: `cachedContent` references (including nested `generateContentRequest.cachedContent`), and `extra_body.google.cached_content` on the OpenAI-compatible chat completions route. `thoughtSignature` is forwarded but is not treated as affinity state.
 
+- Gemini Live: `sessionResumption` handles. When the setup asks for session resumption, cc-lb binds each handle to the upstream and Vertex location that issued it before delivering the handle. A resumed session goes only there. If that upstream is unavailable or its identity changed, the session ends with `409 upstream_affinity_unavailable`. If the binding cannot be stored or read, the session ends with a `503` error. A handle that cc-lb has no binding for follows normal routing. Bindings expire after 25 hours.
 - Gemini cachedContents creation: the exact `POST /gemini/v1beta/cachedContents` operation is available only with Gemini API-key and regional `vertex_credential` upstreams and explicit-caching Gemini 2.5 and Gemini 3 family models. Gemini 4+ explicit caching, other models, and non-create `cachedContents` API surfaces remain HTTP `404 operation_not_supported`. cc-lb forwards the request body unchanged and binds a successful canonical response `name` in the form `cachedContents/<id>` to the selected upstream before returning success; later `generateContent` and `countTokens` requests that reference that name remain pinned to its owner.
 
   Provider `4xx` and `5xx` responses retain their original status and create no owner binding. An unbound reference returns HTTP `409` with `api_error`; an unavailable owner returns HTTP `409 upstream_affinity_unavailable`, without cross-credential failover. Each cached-content binding is checked against its owner upstream's identity epoch. Replacing the API key or changing the base URL or project invalidates it; re-saving the same URL or project and refreshing access metadata preserve it. API-key replacement conservatively invalidates bindings even when the same key is entered again. Later reuse of an invalidated binding fails closed with HTTP `409` until a new resource is created, and a stale create response cannot rebind after an owner identity change. Affinity storage read/persistence failures (as well as malformed, non-JSON, or noncanonical create responses, and missing, invalid, or expired `expireTime`) return HTTP `503` without a success body.
@@ -205,7 +206,7 @@ Realtime and Live routing filters receive the parsed, bounded header session ide
 
 Successful provider upgrades publish a provider-neutral response-started milestone. Active sessions publish cumulative usage snapshots from the provider usage frames, and final settlement uses the terminal cumulative usage without adding earlier snapshots again. Gemini Live snapshots retain reported thinking and tool-use prompt counts and distinguish absent, zero, positive, and invalid cache evidence. These observations do not reinterpret WebSocket frames as Anthropic SSE events or buffer the full media session.
 
-Terminal observations retain bounded, redacted native close code/reason and available relay I/O details, along with the provider handshake request ID from `x-request-id`, `request-id`, or `x-goog-request-id`. Close frames still reach the peer unchanged. Upgraded connections retain status `101`, including downstream cancellations; native diagnostics do not synthesize HTTP/2 fields or a new HTTP response. The connection emits one terminal completion.
+Terminal observations retain bounded, redacted native close code/reason and available relay I/O details, along with the provider handshake request ID from `x-request-id`, `request-id`, or `x-goog-request-id`. Close frames still reach the peer unchanged. When a session ends, cc-lb sends the client any error and the close frame, then discards further client frames until the client closes, for at most one second. A client that is still streaming can therefore read why the session ended. Upgraded connections retain status `101`, including downstream cancellations; native diagnostics do not synthesize HTTP/2 fields or a new HTTP response. The connection emits one terminal completion.
 
 With OpenTelemetry tracing enabled, Realtime and Live provider handshakes receive the current proxy child span's W3C trace context after signing, without replacing host-owned credentials or destination details.
 
@@ -863,13 +864,30 @@ For regional Vertex, specify `project_id` and `location`. `api_version` is `v1` 
 }
 ```
 
+To also serve models that the primary `location` does not offer, set `fallback_locations` to an ordered list such as `["us", "eu"]`.
+
+#### Vertex fallback locations
+
+Vertex offers different models in different locations. `fallback_locations` lists the locations cc-lb may use, in order, when the primary `location` does not serve the requested model. The list is empty by default, which keeps every request in the primary location. cc-lb never adds a location itself. Google may process requests in any location you list, so include only locations that meet your data-residency requirements.
+
+- List up to eight distinct locations, without the primary. Express targets and upstreams with a custom `base_url` do not accept a non-empty list. Clear the list before you set a custom `base_url`.
+- cc-lb moves a request only when Google reports that the location does not serve the model: an HTTP `404` that names the model, or a Live close with code `1008` before `setupComplete`. Permission, quota, and server errors do not change the location. cc-lb remembers the refusal for a while, so later requests for that model skip the location.
+- If no listed location serves the model, the client receives the error from the first location cc-lb tried.
+- Creating explicit `cachedContents` and using them always happens in the primary location. Pick a primary that serves the models you use with this feature.
+- A Live session resumed with a `sessionResumption` handle returns to the location that issued the handle. If you remove that location from the list, resuming returns `409 upstream_affinity_unavailable`.
+- Cost estimates follow the location that served the request.
+- With a `vertex_credential` upstream, `GET /gemini/v1beta/models` combines the model lists of all allowed locations. cc-lb drops a model from the list only when Google refuses its metadata, or both generation and Live, in every listed location that offers it. A model on the list can still be unavailable to your project.
+- Preflight checks only the primary location. Changing the list keeps existing cached-content bindings; changing the primary invalidates them.
+
+Upgrade every replica before you set `fallback_locations`. Older replicas ignore the list and send every request to the primary location. Clear the list before a downgrade.
+
 #### Install or replace upstream credentials
 
 Credential writers require a current `If-Match` and map to `upstream_credentials:update` in RBAC. The ordinary create, PUT, and PATCH endpoints reject credential and destination fields (`base_url`, `clear_base_url`) with `400 invalid_input`, even when their values are `null`.
 
 - `PUT /admin/v1/upstreams/{id}/api-key`: send `{"api_key_value":"<PROVIDER_API_KEY>"}` for Anthropic, OpenAI, Gemini, xAI, Muse, or Vertex API-key upstreams. On Anthropic, also send `workspace_id` to use an org-scoped key in a `wrkspc_…` workspace. Use `clear_workspace_id: true` to remove the previous selection; do not send both fields. cc-lb sends the selection as `anthropic-workspace-id` on proxied requests. A key bound to one workspace rejects an explicit selection.
 - `PUT /admin/v1/upstreams/{id}/google-credential`: send `google_credential` as a JSON string and `vertex_credential_type` matching the supplied credential. This route only accepts `vertex_credential` upstreams. It can change the stored type and credential in one write.
-- `PUT /admin/v1/upstreams/{id}/wif-credential`: send `{"wif_config":...}` to bind or update workload identity federation (atomically replacing any stored secret, clearing stale `vertex.credential_type`, and syncing `vertex.quota_project_id` on Vertex upstreams).
+- `PUT /admin/v1/upstreams/{id}/wif-credential`: send `{"wif_config":...}` to bind or update workload identity federation (atomically replacing any stored secret, clearing stale `vertex.credential_type`, and syncing `vertex.quota_project_id` on Vertex upstreams). On `vertex_credential` upstreams, optional `vertex_project_id`, `vertex_location`, and `fallback_locations` update the target in the same write.
 - `PUT /admin/v1/upstreams/{id}/oauth-credential`: send the [OAuth bundle import body](#cliapi-oauth-bundle-import) for an OpenAI, Gemini, xAI, or Muse OAuth upstream.
 
 All four install routes accept optional `base_url` to set a custom destination or `clear_base_url: true` to switch to the provider default. Omit both to keep the current destination. cc-lb checks the proposed credential against the requested destination before committing both in one write. An OAuth import without a destination change retains its existing local bundle validation. The API-key, Google, and WIF writers accept `skip_preflight: true` to store a locally valid configuration without a provider check.
@@ -892,6 +910,8 @@ For an upstream with a credential, cc-lb preflights a changed destination with t
 ```
 
 Every field is optional, and `PUT`/`PATCH` require `If-Match`. A missing or `null` `workspace_id` keeps the stored value, and `clear_workspace_id: true` removes it. Sending a non-null workspace and the clear flag together returns `400 invalid_input` with `field: "workspace_id"`.
+
+On regional Vertex upstreams, a missing or `null` `fallback_locations` keeps the stored list, and an empty array clears it. Changing only this list does not recheck the credential.
 
 Workspace, project, and Vertex location or API-version changes can recheck the stored credential against the already authorized destination. Set `skip_preflight: true` to skip that check, for example before a separate credential replacement that checks the new key. Successful create and update responses for an API-key upstream carry `Cache-Control: no-store`, like preflight.
 
@@ -933,6 +953,7 @@ For Vertex responses, `vertex` is present for `vertex_api_key` and
 "vertex": {
   "project_id": "my-project",
   "location": "us-central1",
+  "fallback_locations": ["us"],
   "api_version": "v1",
   "express": false,
   "credential_type": "service_account",

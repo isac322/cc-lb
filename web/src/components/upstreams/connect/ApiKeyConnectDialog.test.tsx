@@ -1990,6 +1990,101 @@ test.each(['vertex_credential', 'vertex_api_key'] as const)(
   },
 );
 
+test('creates a Vertex upstream with ordered fallback locations', async () => {
+  const created = upstream({ id: 'vertex-created', name: 'Vertex' });
+  route = (call) => {
+    if (call.path === PREFLIGHT) return { status: 200, body: BOUND };
+    if (call.path === UPSTREAMS) return { status: 201, body: created };
+    return { status: 200, body: { ...created, spec_revision: 8 } };
+  };
+  const { dialog, onCreated } = renderDialog({ mode: 'create' });
+  await user.click(within(dialog).getByRole('button', { name: /Gemini/ }));
+  await user.click(
+    within(dialog).getByRole('button', { name: /Google Cloud/ }),
+  );
+  await user.click(
+    within(dialog).getByRole('button', { name: /Cloud API key/ }),
+  );
+  await fillField(within(dialog).getByLabelText('API key'), 'AIza-cloud-key');
+  await fillField(within(dialog).getByLabelText('Project ID'), 'runbear');
+  expect(
+    within(dialog).getByText(/may process requests in these locations/),
+  ).toBeTruthy();
+  await fillField(
+    within(dialog).getByLabelText('Fallback locations'),
+    ' us ,eu ',
+  );
+  await user.click(within(dialog).getByRole('button', { name: 'Continue' }));
+  await user.click(
+    await within(dialog).findByRole('button', { name: 'Add upstream' }),
+  );
+  await vi.waitFor(() => expect(onCreated).toHaveBeenCalledTimes(1));
+  // Preflight checks only the primary location.
+  expect(preflightCalls()[0]?.body).not.toHaveProperty('fallback_locations');
+  expect(calls.find((call) => call.path === UPSTREAMS)?.body).toMatchObject({
+    location: 'global',
+    fallback_locations: ['us', 'eu'],
+  });
+});
+
+test.each([
+  ['eu, us', ['eu', 'us']],
+  ['', []],
+] as const)(
+  'saves fallback locations "%s" without touching the primary target',
+  async (text, expected) => {
+    const existing = upstream({
+      kind: 'vertex_api_key',
+      vertex: {
+        credential_type: null,
+        express: false,
+        location: 'global',
+        fallback_locations: ['us', 'eu'],
+        project_id: 'fixture-project',
+        quota_project_id: null,
+      },
+    });
+    route = () => ({ status: 200, body: { ...existing, spec_revision: 8 } });
+    const { dialog, onClose } = renderDialog({
+      mode: 'replace',
+      upstream: existing,
+    });
+    const field =
+      within(dialog).getByLabelText<HTMLInputElement>('Fallback locations');
+    expect(field.value).toBe('us, eu');
+    await fillField(field, text);
+    await user.click(within(dialog).getByRole('button', { name: 'Continue' }));
+    await user.click(
+      within(dialog).getByRole('button', { name: 'Save settings' }),
+    );
+    await vi.waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(
+      calls.filter((call) => call.method !== 'GET').map((call) => call.body),
+    ).toEqual([{ fallback_locations: expected }]);
+  },
+);
+
+test('a custom base URL disables adding Vertex fallback locations', () => {
+  const { dialog } = renderDialog({
+    mode: 'replace',
+    upstream: upstream({
+      kind: 'vertex_api_key',
+      base_url: 'https://vertex.example.test/',
+      vertex: {
+        credential_type: null,
+        express: false,
+        location: 'global',
+        project_id: 'fixture-project',
+        quota_project_id: null,
+      },
+    }),
+  });
+  expect(
+    within(dialog).getByLabelText<HTMLInputElement>('Fallback locations')
+      .disabled,
+  ).toBe(true);
+});
+
 test.each(['vertex_credential', 'vertex_api_key'] as const)(
   'changing a Vertex target and %s credential probes only the replacement and retries only its install',
   async (kind) => {
@@ -2927,6 +3022,7 @@ test('Switch to WIF (wif-replace) for Vertex sends flat preflight DTO, preserves
         .textContent,
     ).toContain('GCP Metadata direct access token');
   });
+  await fillField(within(dialog).getByLabelText('Fallback locations'), 'us');
   const quotaInput = within(dialog).getByRole('textbox', {
     name: 'Quota project ID',
   });
@@ -2958,6 +3054,7 @@ test('Switch to WIF (wif-replace) for Vertex sends flat preflight DTO, preserves
         scopes: ['https://www.googleapis.com/auth/cloud-platform'],
       },
     },
+    fallback_locations: ['us'],
     skip_preflight: false,
     allow_unverified: false,
   });

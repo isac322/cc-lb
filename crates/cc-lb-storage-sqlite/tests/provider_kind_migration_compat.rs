@@ -510,9 +510,11 @@ const MUSE_MIGRATION_TABLES: [&str; 16] = [
     "upstream_subscription_quota_checkpoints_v1",
 ];
 
+/// Every column except the one that a later migration adds.
 async fn dump_table(storage: &SqliteStorage, table: &str) -> TestResult<Vec<String>> {
     let columns: String = sqlx::query_scalar(
-        "SELECT group_concat('quote(\"' || name || '\")', ' || ''|'' || ') FROM pragma_table_info(?)",
+        "SELECT group_concat('quote(\"' || name || '\")', ' || ''|'' || ') FROM pragma_table_info(?)
+         WHERE name <> 'vertex_fallback_locations'",
     )
     .bind(table)
     .fetch_one(storage.pool())
@@ -533,18 +535,59 @@ async fn indexes_and_triggers(storage: &SqliteStorage) -> TestResult<Vec<(String
     .await?)
 }
 
-async fn open_with_pre_muse_rows() -> TestResult<SqliteStorage> {
+async fn open_at(version: i64) -> TestResult<SqliteStorage> {
     let storage = open("sqlite::memory:").await?;
-    let pre_muse = sqlx::migrate!("./migrations")
+    let migrations = sqlx::migrate!("./migrations")
         .iter()
-        .filter(|migration| migration.version <= PRE_MUSE_VERSION)
+        .filter(|migration| migration.version <= version)
         .cloned()
         .collect();
-    Migrator::with_migrations(pre_muse)
+    Migrator::with_migrations(migrations)
         .run(storage.pool())
         .await?;
+    Ok(storage)
+}
+
+async fn open_with_pre_muse_rows() -> TestResult<SqliteStorage> {
+    let storage = open_at(PRE_MUSE_VERSION).await?;
     sqlx::raw_sql(PRE_MUSE_ROWS).execute(storage.pool()).await?;
     Ok(storage)
+}
+
+/// The Vertex location and Live handle migrations follow the Muse rebuild.
+#[tokio::test]
+async fn upgrade_from_the_muse_schema_keeps_every_row() -> TestResult {
+    let storage = open_at(PRE_MUSE_VERSION + 1).await?;
+    for rows in [PRE_MUSE_ROWS, MUSE_ROWS] {
+        sqlx::raw_sql(rows).execute(storage.pool()).await?;
+    }
+    let mut before = Vec::new();
+    for table in MUSE_MIGRATION_TABLES {
+        before.push((table, dump_table(&storage, table).await?));
+    }
+    let objects = indexes_and_triggers(&storage).await?;
+
+    storage.initialize().await?;
+
+    for (table, rows) in before {
+        assert_eq!(dump_table(&storage, table).await?, rows, "{table}");
+    }
+    assert_eq!(indexes_and_triggers(&storage).await?, objects);
+    assert_foreign_keys(&storage).await?;
+    let with_fallbacks: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM upstream_spec_v1 WHERE vertex_fallback_locations <> '[]'",
+    )
+    .fetch_one(storage.pool())
+    .await?;
+    assert_eq!(with_fallbacks, 0);
+    sqlx::raw_sql(
+        "UPDATE upstream_spec_v1 SET vertex_fallback_locations = '[\"eu\"]' WHERE id = 'v-cred';
+         INSERT INTO upstream_affinity_v1 (principal_id, provider, kind, value_sha256, upstream_id, observed_at_unix_secs)
+         VALUES ('p', 'gemini', 'gemini_live_handle', zeroblob(32), 'v-cred', 1);",
+    )
+    .execute(storage.pool())
+    .await?;
+    Ok(())
 }
 
 #[tokio::test]

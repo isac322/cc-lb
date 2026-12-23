@@ -71,12 +71,65 @@ const TABLES: [&str; 8] = [
     "pool_subscription_quota_history_v2",
 ];
 
+/// Every column except the one that a later migration adds.
 async fn dump(conn: &mut PgConnection, table: &str) -> Result<Vec<String>> {
     Ok(sqlx::query_scalar(AssertSqlSafe(format!(
-        "SELECT to_jsonb(t)::text FROM {table} t ORDER BY 1"
+        "SELECT (to_jsonb(t) - 'vertex_fallback_locations')::text FROM {table} t ORDER BY 1"
     )))
     .fetch_all(conn)
     .await?)
+}
+
+/// The Vertex location and Live handle migrations follow the Muse one.
+#[tokio::test]
+async fn upgrade_from_the_muse_schema_keeps_every_row() -> Result<()> {
+    let Some(url) = std::env::var("CI_POSTGRES_URL")
+        .ok()
+        .or_else(|| std::env::var("PG_URL").ok())
+    else {
+        eprintln!("skip: CI_POSTGRES_URL or PG_URL not set");
+        return Ok(());
+    };
+    let isolated = crate::pg_test_support::IsolatedPg::create_empty(&url).await?;
+    let result: Result<()> = async {
+        let pool = isolated.pool(1).await?;
+        let mut conn = pool.acquire().await?;
+        let migrator = sqlx::migrate!("./migrations");
+        migrator
+            .run_direct(Some(PRE_MUSE_VERSION + 1), &mut *conn, false)
+            .await?;
+        for rows in [PRE_MUSE_ROWS, MUSE_ROWS] {
+            sqlx::raw_sql(rows).execute(&mut *conn).await?;
+        }
+        let mut before = Vec::new();
+        for table in TABLES {
+            before.push((table, dump(&mut conn, table).await?));
+        }
+
+        migrator.run_direct(None, &mut *conn, false).await?;
+
+        for (table, rows) in before {
+            assert_eq!(dump(&mut conn, table).await?, rows, "{table}");
+        }
+        let with_fallbacks: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM upstream_spec_v1 WHERE cardinality(vertex_fallback_locations) > 0",
+        )
+        .fetch_one(&mut *conn)
+        .await?;
+        assert_eq!(with_fallbacks, 0);
+        sqlx::raw_sql(
+            "UPDATE upstream_spec_v1 SET vertex_fallback_locations = ARRAY['eu'] WHERE name = 'v-cred';
+             UPDATE upstream_affinity_v1 SET observed_at_unix_secs = 2;
+             INSERT INTO upstream_affinity_v1 (principal_id, provider, kind, value_sha256, upstream_id, observed_at_unix_secs)
+             SELECT 'p', 'gemini', 'gemini_live_handle', sha256('v'), id, 1 FROM upstream_spec_v1 WHERE name = 'v-cred';",
+        )
+        .execute(&mut *conn)
+        .await?;
+        Ok(())
+    }
+    .await;
+    isolated.drop().await?;
+    result
 }
 
 #[tokio::test]

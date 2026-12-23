@@ -299,6 +299,10 @@ impl cc_lb_engine::LimitCostEstimator for PricingLimitCostEstimator {
             .map(|cost| cost.try_into().unwrap_or(i64::MAX))
     }
 
+    fn with_vertex_regional_uplift(&self, model: &str, cost_micros: i64) -> i64 {
+        cc_lb_pricing::with_vertex_regional_uplift(model, cost_micros)
+    }
+
     fn estimate_xai_image_generation(
         &self,
         model: &str,

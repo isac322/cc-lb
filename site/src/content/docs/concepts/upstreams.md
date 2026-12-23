@@ -131,6 +131,13 @@ its JSON credential through `PUT /admin/v1/upstreams/{id}/google-credential`
 with the credential's type and the current `ETag` in `If-Match`. The write
 can change the stored credential type. See the [Vertex admin fields](/docs/reference/admin-api/#upstream-vertex-fields).
 
+Vertex offers different models in different locations. A regional upstream can
+list `fallback_locations` that cc-lb may use when its primary location does not
+serve the requested model. Requests may be processed in any location you list.
+Explicit cached content stays in the primary location. A resumed Live session
+returns to the location that issued its handle.
+See [Vertex fallback locations](/docs/reference/source/runtime-management/#vertex-fallback-locations).
+
 ## OAuth upstreams
 
 For an Anthropic, OpenAI, Gemini, xAI (`xai_oauth`), or Muse (`muse_oauth`) OAuth upstream, use the authenticated [interactive provider OAuth flow](/docs/reference/admin-api/#oauth-flow): start the provider-specific draft, open the returned authorization or verification URL (follow the device-code instructions for OpenAI device mode, Grok/xAI, or Muse), then complete it with the returned state token (and code where required).

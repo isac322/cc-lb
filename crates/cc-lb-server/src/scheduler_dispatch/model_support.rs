@@ -8,6 +8,7 @@ use cc_lb_aead::OAuthTokenBundle;
 use cc_lb_clock::unix_secs;
 use cc_lb_config::Config;
 use cc_lb_control::DynamicView;
+use cc_lb_control::model_support::{ListedModel, parse_vertex_catalog};
 use cc_lb_domain::{CredentialKind, CredentialMode, Principal, PrincipalKind, Upstream};
 use cc_lb_oauth_protocol::{GeminiOAuthOperation, GeminiOAuthProfile, resolve_gemini_oauth_target};
 use cc_lb_storage_api::{UpstreamKind, UpstreamRecord, UpstreamStore};
@@ -28,6 +29,8 @@ use super::http::{UsageFetchResponse, decrypt_bundle, fetch_model_evidence, upst
 // Allow the default 300-second API-key cadence to absorb its scheduling jitter.
 const MIN_REFRESH_INTERVAL_SECS: u64 = 240;
 const MAX_CATALOG_PAGES: usize = 4;
+// Publisher model entries are large, so Vertex is read in smaller pages.
+const MAX_VERTEX_CATALOG_PAGES: usize = 16;
 const MAX_CATALOG_CURSOR_BYTES: usize = 2048;
 const MAX_CONCURRENT_PROBES: usize = 4;
 const CANDIDATE_TIMEOUT: Duration = Duration::from_secs(12);
@@ -123,7 +126,11 @@ impl SchedulerDispatch {
         while running.next().await.is_some() {}
     }
 
-    async fn refresh_upstream_model_support(&self, view: &DynamicView, upstream: &UpstreamRecord) {
+    pub(super) async fn refresh_upstream_model_support(
+        &self,
+        view: &DynamicView,
+        upstream: &UpstreamRecord,
+    ) {
         let base = || upstream_base_url(upstream).ok().filter(valid_catalog_url);
         if upstream.kind.credential_kind() == CredentialKind::Oauth {
             if !self.model_support_target_is_current(upstream).await {
@@ -180,6 +187,10 @@ impl SchedulerDispatch {
                 self.observe_model_support(view, upstream, &body, EvidenceKind::Catalog)
                     .await;
             }
+            return;
+        }
+        if upstream.kind == UpstreamKind::VertexCredential {
+            self.refresh_vertex_location_catalogs(view, upstream).await;
             return;
         }
         let Some(base) = base() else {
@@ -309,6 +320,78 @@ impl SchedulerDispatch {
         }
     }
 
+    /// Reads the publisher catalog of every allowed location. A location that
+    /// fails keeps its previous evidence and does not affect the others.
+    async fn refresh_vertex_location_catalogs(
+        &self,
+        view: &DynamicView,
+        upstream: &UpstreamRecord,
+    ) {
+        let mut locations = view.vertex_location_records(upstream.id).iter();
+        let mut running = FuturesUnordered::new();
+        loop {
+            while running.len() < MAX_CONCURRENT_PROBES
+                && let Some(record) = locations.next()
+            {
+                running.push(self.fetch_vertex_location_catalog(view, record));
+            }
+            let Some(catalog) = running.next().await else {
+                return;
+            };
+            let Some((location, models)) = catalog else {
+                continue;
+            };
+            if !self.model_support_target_is_current(upstream).await {
+                return;
+            }
+            view.model_support.observe_location_catalog(
+                upstream,
+                location,
+                models,
+                unix_secs(self.clock.now()),
+            );
+            self.persist_model_support(view, upstream).await;
+        }
+    }
+
+    async fn fetch_vertex_location_catalog<'v>(
+        &self,
+        view: &DynamicView,
+        record: &'v UpstreamRecord,
+    ) -> Option<(&'v str, Vec<ListedModel>)> {
+        const PATH: &str = "/v1beta/models";
+        let config = record.vertex.as_ref()?;
+        let location = config.locations().next()?;
+        let base = match &record.base_url {
+            Some(base) => base.clone(),
+            None => Url::parse(&cc_lb_domain::vertex::origin(&config.target)).ok()?,
+        };
+        let base = &base;
+        let direct = &Upstream::GeminiDirect {
+            base_url: Some(base.clone()),
+        };
+        let signer = view
+            .signer_factory
+            .with_router_choice(record.name.clone())
+            .build_for_vertex_location(direct, location)
+            .await
+            .ok()?;
+        let signer = signer.as_ref();
+        let (_, body) = fetch_complete_catalog(record.kind, move |query| async move {
+            if !self.model_support_target_is_current(record).await {
+                return None;
+            }
+            let request =
+                signed_catalog_get(signer, direct, record, base, PATH, query.as_deref(), || {
+                    true
+                })
+                .await?;
+            fetch_model_evidence(&self.http, request, &self.cancel).await
+        })
+        .await?;
+        Some((location, parse_vertex_catalog(&body?)?))
+    }
+
     fn model_catalog_scope_denied(&self, upstream: &UpstreamRecord, path: &str) -> bool {
         upstream.credential_mode == CredentialMode::Wif
             && self.dynamic_view.load().model_support.scope_denies(
@@ -370,6 +453,7 @@ enum EvidenceKind {
 enum Pagination {
     Anthropic,
     Gemini,
+    Vertex,
 }
 
 impl Pagination {
@@ -377,11 +461,11 @@ impl Pagination {
         match kind {
             UpstreamKind::AnthropicApiKey | UpstreamKind::AnthropicOauth => Some(Self::Anthropic),
             UpstreamKind::GeminiApiKey => Some(Self::Gemini),
+            UpstreamKind::VertexCredential => Some(Self::Vertex),
             UpstreamKind::OpenaiApiKey
             | UpstreamKind::OpenaiOauth
             | UpstreamKind::GeminiOauth
             | UpstreamKind::VertexApiKey
-            | UpstreamKind::VertexCredential
             | UpstreamKind::XaiApiKey
             | UpstreamKind::XaiOauth
             | UpstreamKind::MuseApiKey
@@ -390,12 +474,13 @@ impl Pagination {
     }
 
     fn query(self, cursor: Option<&str>) -> String {
-        let (size, name) = match self {
-            Self::Anthropic => ("limit", "after_id"),
-            Self::Gemini => ("pageSize", "pageToken"),
+        let (size, limit, name) = match self {
+            Self::Anthropic => ("limit", "1000", "after_id"),
+            Self::Gemini => ("pageSize", "1000", "pageToken"),
+            Self::Vertex => ("pageSize", "100", "pageToken"),
         };
         let mut query = url::form_urlencoded::Serializer::new(String::new());
-        query.append_pair(size, "1000");
+        query.append_pair(size, limit);
         if let Some(cursor) = cursor {
             query.append_pair(name, cursor);
         }
@@ -406,6 +491,14 @@ impl Pagination {
         match self {
             Self::Anthropic => "data",
             Self::Gemini => "models",
+            Self::Vertex => "publisherModels",
+        }
+    }
+
+    fn max_pages(self) -> usize {
+        match self {
+            Self::Anthropic | Self::Gemini => MAX_CATALOG_PAGES,
+            Self::Vertex => MAX_VERTEX_CATALOG_PAGES,
         }
     }
 }
@@ -424,7 +517,7 @@ fn catalog_cursor(pagination: Option<Pagination>, body: &Value) -> Result<Option
         (Some(Pagination::Anthropic), true, true) => {
             body.get("last_id").and_then(Value::as_str).ok_or(())?
         }
-        (Some(Pagination::Gemini), false, false) => google,
+        (Some(Pagination::Gemini | Pagination::Vertex), false, false) => google,
         _ => return Err(()),
     };
     if cursor.trim().is_empty() || cursor.len() > MAX_CATALOG_CURSOR_BYTES {
@@ -446,7 +539,7 @@ where
     let mut query = pagination.map(|paging| paging.query(None));
     let mut seen = Vec::new();
     let mut catalog: Option<Value> = None;
-    for _ in 0..MAX_CATALOG_PAGES {
+    for _ in 0..pagination.map_or(1, Pagination::max_pages) {
         let response = fetch(query.take()).await?;
         if !response.status.is_success() {
             return catalog.is_none().then_some((response.status, None));
@@ -493,10 +586,18 @@ fn eligible(view: &DynamicView, upstream: &UpstreamRecord) -> bool {
             upstream.last_apply_error.as_deref(),
         )
         && match upstream.kind {
-            // Codex has its own catalog refresh. Vertex has no credential-scoped listing here.
-            UpstreamKind::OpenaiOauth
-            | UpstreamKind::VertexApiKey
-            | UpstreamKind::VertexCredential => false,
+            // Codex has its own catalog refresh. Google rejects catalog reads
+            // that carry an API key.
+            UpstreamKind::OpenaiOauth | UpstreamKind::VertexApiKey => false,
+            // Only a choice between locations needs the catalog.
+            UpstreamKind::VertexCredential => {
+                (upstream.credential_mode == CredentialMode::Wif
+                    || upstream.api_key_ciphertext.is_some())
+                    && upstream
+                        .vertex
+                        .as_ref()
+                        .is_some_and(|config| !config.fallback_locations.is_empty())
+            }
             UpstreamKind::AnthropicOauth
             | UpstreamKind::GeminiOauth
             | UpstreamKind::XaiOauth
@@ -706,6 +807,18 @@ async fn signed_catalog_get(
     }
     let mut url = upstream_request_url(base, path, query);
     url.set_fragment(None);
+    // The Vertex signer translates the public path to its location's resource.
+    let expected = match (upstream.kind, upstream.vertex.as_ref()) {
+        (UpstreamKind::VertexCredential, Some(config)) => cc_lb_vertex_rewrite::build_url(
+            config,
+            upstream.base_url.as_ref(),
+            cc_lb_vertex_rewrite::VertexRoute::Models,
+            None,
+            query.unwrap_or_default(),
+        )
+        .ok()?,
+        _ => url.clone(),
+    };
     let dialect = CatalogGet {
         url,
         upstream_id: upstream.id,
@@ -730,7 +843,7 @@ async fn signed_catalog_get(
     .ok()?;
     let (url, method, headers, body) = sign_request(signer, shaped).await.ok()?.into_parts();
     // A catalog probe must never become an inference request or change origin.
-    if !allowed() || url != dialect.url || method != Method::GET || !body.is_empty() {
+    if !allowed() || url != expected || method != Method::GET || !body.is_empty() {
         return None;
     }
     let mut request = Request::builder()

@@ -3,7 +3,8 @@
 //! The client authenticates to cc-lb with HTTP headers before the upgrade. The
 //! first frame then selects the model, and cc-lb writes the upstream key into it.
 use super::realtime_websocket::{
-    connect_realtime_provider_with_retry, relay_realtime_websocket, transform_realtime_message,
+    LiveEnd, RelayStart, close_live_downstream, connect_realtime_provider_with_retry,
+    relay_realtime_websocket, transform_realtime_message,
 };
 use super::*;
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
@@ -14,8 +15,6 @@ use cc_lb_engine::muse_websocket::{
 };
 use cc_lb_engine::realtime_websocket::RealtimeWebSocketDiagnostics;
 use tracing::instrument::WithSubscriber as _;
-
-const CLOSE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(1);
 
 fn draining() -> WebSocketError {
     WebSocketError::new(503, "server_shutting_down", "server is draining")
@@ -74,32 +73,19 @@ fn parse_handshake(
     .map_err(HandshakeFailure::Rejected)
 }
 
-/// Sends the socket's native error event, then the matching close code.
-pub(super) async fn send_error_close(
-    downstream: &mut WebSocket,
+/// The socket's native error event with the matching close code.
+pub(super) fn error_end(
     kind: RealtimeWebSocketKind,
     session_id: Option<&str>,
     error: &WebSocketError,
-) {
-    let frame = error_frame(kind, session_id, error);
-    if downstream.send(Message::Text(frame.into())).await.is_err() {
-        return;
-    }
-    let _ = downstream
-        .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+) -> LiveEnd {
+    LiveEnd {
+        error: Some(Message::Text(error_frame(kind, session_id, error).into())),
+        close: Some(axum::extract::ws::CloseFrame {
             code: close_code(error.status),
             reason: error.code.into(),
-        })))
-        .await;
-}
-
-/// Reads until the client answers the close. Dropping a socket with unread
-/// audio resets the connection, and the client would lose the close code.
-pub(super) async fn await_client_close(downstream: &mut WebSocket) {
-    let _ = tokio::time::timeout(CLOSE_HANDSHAKE_TIMEOUT, async {
-        while let Some(Ok(_)) = downstream.next().await {}
-    })
-    .await;
+        }),
+    }
 }
 
 async fn close_with_error(
@@ -108,8 +94,7 @@ async fn close_with_error(
     session_id: Option<&str>,
     error: &WebSocketError,
 ) {
-    send_error_close(downstream, kind, session_id, error).await;
-    await_client_close(downstream).await;
+    close_live_downstream(downstream, error_end(kind, session_id, error)).await;
 }
 
 pub(super) async fn muse_websocket_handler(
@@ -163,7 +148,7 @@ pub(super) async fn muse_websocket_handler(
         .max_frame_size(state.body_caps.messages)
         .on_upgrade(move |mut downstream| {
             async move {
-                let _guard = guard;
+                let guard = guard;
                 let session_id = uri.query().and_then(|query| {
                     url::form_urlencoded::parse(query.as_bytes())
                         .find(|(key, _)| key == "sessionId")
@@ -236,7 +221,7 @@ pub(super) async fn muse_websocket_handler(
                     }
                     result = connect_realtime_provider_with_retry(&state, &mut session) => result,
                 };
-                let (mut upstream, response_headers, _bulkhead, connect_timings) = match connected {
+                let (mut upstream, response_headers, bulkhead, connect_timings) = match connected {
                     Ok(connection) => connection,
                     Err(error) => {
                         session.finish_handshake(
@@ -312,7 +297,18 @@ pub(super) async fn muse_websocket_handler(
                         return;
                     }
                 }
-                relay_realtime_websocket(&auth, downstream, upstream, &state, session, kind).await;
+                let end = relay_realtime_websocket(
+                    &auth,
+                    &mut downstream,
+                    upstream,
+                    &state,
+                    session,
+                    kind,
+                    RelayStart::default(),
+                )
+                .await;
+                drop((guard, bulkhead));
+                close_live_downstream(&mut downstream, end).await;
             }
             .instrument(request_span)
             .with_subscriber(request_dispatch)

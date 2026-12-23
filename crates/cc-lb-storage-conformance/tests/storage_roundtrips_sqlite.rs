@@ -839,6 +839,14 @@ fn wif_vertex_target_parity_sqlite() {
 }
 
 #[test]
+fn vertex_fallback_locations_sqlite() {
+    run_sqlite_scenario(
+        "vertex_fallback_locations",
+        cc_lb_storage_conformance::scenarios::wif_identity_fences::vertex_fallback_locations,
+    );
+}
+
+#[test]
 fn wif_verified_recovery_sqlite() {
     run_sqlite_scenario(
         "wif_verified_recovery",

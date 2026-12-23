@@ -111,6 +111,7 @@ import {
 } from '../components/upstreams/connect/UpstreamConnectDialog';
 import { errorMessage } from '../components/upstreams/connect/useOAuthConnectSession';
 import { EndpointRow } from '../components/upstreams/EndpointRow';
+import { FallbackLocationsFact } from '../components/upstreams/FallbackLocations';
 import { InlineNameEditor } from '../components/upstreams/InlineNameEditor';
 import { LimitResetAction } from '../components/upstreams/LimitResetAction';
 import { OAuthReconnectNotice } from '../components/upstreams/OAuthReconnectNotice';
@@ -3825,6 +3826,7 @@ export function DetailView({
                     <span>Not set</span>
                   )}
                 </DetailFact>
+                <FallbackLocationsFact vertex={upstream.vertex} />
                 <DetailFact label="Last error">
                   {apiKeyRemediationMessage(keyAccess?.last_error) ??
                     vertexCredentialError ??

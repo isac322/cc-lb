@@ -176,6 +176,7 @@ scenario!(
         let mut config = VertexUpstreamConfig {
             target: VertexTarget::Express,
             api_version: VertexApiVersion::V1,
+            fallback_locations: Vec::new(),
         };
         let mut key = UpstreamStore::create(
             store,

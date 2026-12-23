@@ -6047,6 +6047,7 @@ fn wif_upstream(id: u128, name: &str, kind: UpstreamKind) -> TestUpstream {
                 location: "us-central1".to_owned().into(),
             },
             api_version: Default::default(),
+            fallback_locations: Vec::new(),
         });
     }
     upstream

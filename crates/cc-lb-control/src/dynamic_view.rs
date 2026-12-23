@@ -39,6 +39,7 @@ pub struct DynamicView {
     pub generation: u64,
     upstream_records: Vec<UpstreamRecord>,
     upstream_index: HashMap<Uuid, usize>,
+    vertex_location_records: HashMap<Uuid, Box<[UpstreamRecord]>>,
     readiness_summary: OnceLock<UpstreamReadinessSummary>,
     has_retryable_plugin_failure: bool,
 }
@@ -60,6 +61,14 @@ impl DynamicView {
         &self.upstream_records
     }
 
+    /// Copies of a Vertex upstream narrowed to each allowed location, primary
+    /// first. Empty when the upstream allows only its primary location.
+    pub fn vertex_location_records(&self, id: Uuid) -> &[UpstreamRecord] {
+        self.vertex_location_records
+            .get(&id)
+            .map_or(&[], AsRef::as_ref)
+    }
+
     pub fn prompt_cache_observation_store_opt(
         &self,
     ) -> Option<&Arc<dyn PromptCacheObservationStore>> {
@@ -76,6 +85,24 @@ impl DynamicView {
     pub fn has_retryable_plugin_failure(&self) -> bool {
         self.has_retryable_plugin_failure
     }
+}
+
+fn vertex_location_records(record: &UpstreamRecord) -> Option<Box<[UpstreamRecord]>> {
+    let config = record
+        .vertex
+        .as_ref()
+        .filter(|config| !config.fallback_locations.is_empty())?;
+    Some(
+        config
+            .locations()
+            .filter_map(|location| {
+                Some(UpstreamRecord {
+                    vertex: Some(config.at(location)?),
+                    ..record.clone()
+                })
+            })
+            .collect(),
+    )
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -495,6 +522,11 @@ impl DynamicViewBuilder {
                 .iter()
                 .enumerate()
                 .map(|(i, r)| (r.id, i))
+                .collect(),
+            vertex_location_records: self
+                .upstream_records
+                .iter()
+                .filter_map(|record| Some((record.id, vertex_location_records(record)?)))
                 .collect(),
             upstream_records: self.upstream_records,
             readiness_summary,

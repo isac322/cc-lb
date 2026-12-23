@@ -142,7 +142,7 @@ fn spawn_realtime_usage_worker(
 
 async fn connect_realtime_provider(
     state: &ProxyState,
-    session: &RealtimeWebSocketSession,
+    session: &mut RealtimeWebSocketSession,
 ) -> Result<
     (
         RealtimeProvider,
@@ -189,12 +189,19 @@ async fn connect_realtime_provider(
                 )
             })?;
         session.inject_trace_context(request.headers_mut());
+        let probe_guard = responses_websocket::acquire_websocket_availability_permit(
+            state,
+            session.candidate.upstream_id,
+        )?;
+        session.announce_handshake();
+        let session = &*session;
         let record_rejection = |status: u16, body: &[u8]| {
             session.record_handshake_rejection(&state.lifecycle, status, body)
         };
         let (upstream, headers, guard, connect_timings) = connect_provider_websocket(
             state,
             session.candidate.upstream_id,
+            probe_guard,
             request,
             guard,
             &record_rejection,
@@ -505,22 +512,26 @@ async fn openai_realtime_websocket_for_target(
         .max_frame_size(state.body_caps.messages)
         .on_upgrade(move |mut downstream| {
             async move {
-                let (_guard, _bulkhead) = (guard, bulkhead);
-                if state.drain_controller.is_draining() {
-                    let _ = upstream.send(UpstreamMessage::Close(None)).now_or_never();
-                    let _ = downstream.send(Message::Close(None)).now_or_never();
-                    session.finish_draining(StatusCode::SWITCHING_PROTOCOLS);
-                    return;
+                let end = async {
+                    let (_guard, _bulkhead) = (guard, bulkhead);
+                    if state.drain_controller.is_draining() {
+                        let _ = upstream.send(UpstreamMessage::Close(None)).now_or_never();
+                        session.finish_draining(StatusCode::SWITCHING_PROTOCOLS);
+                        return LiveEnd::default();
+                    }
+                    relay_realtime_websocket(
+                        &auth,
+                        &mut downstream,
+                        upstream,
+                        &state,
+                        session,
+                        RealtimeWebSocketKind::Openai,
+                        RelayStart::default(),
+                    )
+                    .await
                 }
-                relay_realtime_websocket(
-                    &auth,
-                    downstream,
-                    upstream,
-                    &state,
-                    session,
-                    RealtimeWebSocketKind::Openai,
-                )
                 .await;
+                close_live_downstream(&mut downstream, end).await;
             }
             .with_subscriber(request_dispatch)
         })
@@ -588,6 +599,7 @@ pub(super) async fn gemini_live_websocket_handler(
         .max_frame_size(state.body_caps.messages)
         .on_upgrade(move |mut downstream| {
             async move {
+                let end = async {
                 let _guard = guard;
                 let first = async {
                     loop {
@@ -615,8 +627,7 @@ pub(super) async fn gemini_live_websocket_handler(
                     _ = state.drain_controller.wait_for_draining() => {
                         observation.record_setup_frame_wait(None);
                         observation.finish_draining();
-                        let _ = downstream.send(Message::Close(None)).now_or_never();
-                        return;
+                        return LiveEnd::default();
                     }
                 };
                 let Some(first) = first else {
@@ -625,8 +636,7 @@ pub(super) async fn gemini_live_websocket_handler(
                     // completed, but no provider setup was received. Record this
                     // as a client cancellation rather than a successful upgrade.
                     observation.finish_client_closed();
-                    let _ = downstream.send(Message::Close(None)).now_or_never();
-                    return;
+                    return LiveEnd::default();
                 };
                 let setup = match &first {
                     UpstreamMessage::Text(frame) => Bytes::from(frame.clone()),
@@ -639,8 +649,7 @@ pub(super) async fn gemini_live_websocket_handler(
                     biased;
                     _ = state.drain_controller.wait_for_draining() => {
                         drain_observation.finish_draining();
-                        let _ = downstream.send(Message::Close(None)).now_or_never();
-                        return;
+                        return LiveEnd::default();
                     }
                     result = state.lifecycle.prepare_realtime_websocket(
                         &auth,
@@ -659,43 +668,36 @@ pub(super) async fn gemini_live_websocket_handler(
                 let mut session = match prepare_result {
                     Ok(session) => session,
                     Err(error) => {
-                        let _ = downstream.send(websocket_error_message(&error)).await;
-                        let _ = downstream.send(Message::Close(None)).now_or_never();
-                        return;
+                        return LiveEnd::error(&error);
                     }
                 };
                 if state.drain_controller.is_draining() {
-                    let _ = downstream.send(Message::Close(None)).now_or_never();
                     session.finish_draining(StatusCode::SWITCHING_PROTOCOLS);
-                    return;
+                    return LiveEnd::default();
                 }
                 let connect_result = tokio::select! {
                     biased;
                     _ = state.drain_controller.wait_for_draining() => {
-                        let _ = downstream.send(Message::Close(None)).now_or_never();
                         session.finish_draining(StatusCode::SWITCHING_PROTOCOLS);
-                        return;
+                        return LiveEnd::default();
                     }
                     result = connect_realtime_provider_with_retry(&state, &mut session) => result,
                 };
-                let (mut upstream, response_headers, _bulkhead, connect_timings) =
+                let (mut upstream, response_headers, mut bulkhead, connect_timings) =
                     match connect_result {
                         Ok(connection) => connection,
                         Err(error) => {
                             let status = StatusCode::from_u16(error.status)
                                 .unwrap_or(StatusCode::BAD_GATEWAY);
                             session.finish_handshake(status);
-                            let _ = downstream.send(websocket_error_message(&error)).await;
-                            let _ = downstream.send(Message::Close(None)).now_or_never();
-                            return;
+                        return LiveEnd::error(&error);
                         }
                     };
                 session.connected_with_timings(&response_headers, connect_timings);
                 if state.drain_controller.is_draining() {
                     let _ = upstream.send(UpstreamMessage::Close(None)).now_or_never();
-                    let _ = downstream.send(Message::Close(None)).now_or_never();
                     session.finish_draining(StatusCode::SWITCHING_PROTOCOLS);
-                    return;
+                    return LiveEnd::default();
                 }
                 let first = match transform_realtime_message(
                     &session,
@@ -711,10 +713,14 @@ pub(super) async fn gemini_live_websocket_handler(
                             cc_lb_engine::realtime_websocket::RealtimeWebSocketDiagnostics::default(
                             ),
                         );
-                        let _ = downstream.send(Message::Close(None)).now_or_never();
-                        return;
+                        return LiveEnd::default();
                     }
                 };
+                // A move to another location rewrites the client's setup again.
+                let setup = state
+                    .lifecycle
+                    .live_fallback_available(&session)
+                    .then(|| first.clone());
                 let first = if let Some(cfg) = session.vertex_config() {
                     match rewrite_vertex_live_setup_message(first, cfg) {
                         Ok(first) => first,
@@ -725,8 +731,7 @@ pub(super) async fn gemini_live_websocket_handler(
                                 RealtimeWebSocketTermination::ProxyRelayError,
                                 cc_lb_engine::realtime_websocket::RealtimeWebSocketDiagnostics::default(),
                             );
-                            let _ = downstream.send(Message::Close(None)).now_or_never();
-                            return;
+                            return LiveEnd::default();
                         }
                     }
                 } else {
@@ -747,44 +752,384 @@ pub(super) async fn gemini_live_websocket_handler(
                         cc_lb_engine::realtime_websocket::RealtimeWebSocketDiagnostics::default()
                             .with_relay_error(&error),
                     );
-                        return;
+                        return LiveEnd::default();
                     }
                     None => {
                         let _ = upstream.send(UpstreamMessage::Close(None)).now_or_never();
-                        let _ = downstream.send(Message::Close(None)).now_or_never();
                         session.finish_draining(StatusCode::SWITCHING_PROTOCOLS);
-                        return;
+                        return LiveEnd::default();
                     }
                 }
                 if state.drain_controller.is_draining() {
                     let _ = upstream.send(UpstreamMessage::Close(None)).now_or_never();
-                    let _ = downstream.send(Message::Close(None)).now_or_never();
                     session.finish_draining(StatusCode::SWITCHING_PROTOCOLS);
-                    return;
+                    return LiveEnd::default();
                 }
+                let mut start = RelayStart::default();
+                if let Some(setup) = setup {
+                    let settled = settle_live_location(
+                        &auth,
+                        &state,
+                        &mut downstream,
+                        LiveConnection { upstream, bulkhead },
+                        &mut session,
+                        &setup,
+                    )
+                    .await;
+                    match settled {
+                        Ok((connection, relay_start)) => {
+                            LiveConnection { upstream, bulkhead } = connection;
+                            start = relay_start;
+                        }
+                        Err(end) => {
+                            return end.finish(session);
+                        }
+                    }
+                }
+                let _bulkhead = bulkhead;
                 relay_realtime_websocket(
                     &auth,
-                    downstream,
+                    &mut downstream,
                     upstream,
                     &state,
                     session,
                     RealtimeWebSocketKind::Gemini,
+                    start,
                 )
+                .await
+                }
                 .await;
+                close_live_downstream(&mut downstream, end).await;
             }
             .instrument(request_span)
             .with_subscriber(request_dispatch)
         })
 }
 
-pub(super) async fn relay_realtime_websocket(
+/// How long client frames wait for the provider to answer a setup. A provider
+/// that stays silent longer gets them anyway, and the session can no longer
+/// move.
+pub(crate) const LIVE_SETUP_HOLD: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Frames that were read before the relay started, in arrival order.
+#[derive(Default)]
+pub(super) struct RelayStart {
+    client: std::collections::VecDeque<Message>,
+    provider: Option<Option<Result<UpstreamMessage, tokio_tungstenite::tungstenite::Error>>>,
+}
+
+struct LiveConnection {
+    upstream: RealtimeProvider,
+    bulkhead: cc_lb_engine::OwnedBulkheadGuard,
+}
+
+/// What a client still has to learn when its Realtime or Live socket ends.
+#[derive(Default)]
+pub(super) struct LiveEnd {
+    pub(super) error: Option<Message>,
+    pub(super) close: Option<axum::extract::ws::CloseFrame>,
+}
+
+impl LiveEnd {
+    fn error(error: &WebSocketError) -> Self {
+        Self {
+            error: Some(websocket_error_message(error)),
+            close: None,
+        }
+    }
+}
+
+/// Ends a Realtime, Live or Muse client connection so that the client can read why.
+///
+/// A client streams media until it sees the close. Dropping the socket with its
+/// frames unread makes the kernel reset the connection, and the reset can
+/// destroy an error or close frame the client has not read. This sends both and
+/// then discards client frames until the client closes, for one second at most.
+/// Call it after releasing the session's permits and in-flight guard.
+pub(super) async fn close_live_downstream(downstream: &mut WebSocket, end: LiveEnd) {
+    let closing = async {
+        if let Some(error) = end.error {
+            let _ = downstream.send(error).await;
+        }
+        // After a client close this fails, and flushing sends the queued reply.
+        let _ = downstream.send(Message::Close(end.close)).await;
+        let _ = downstream.flush().await;
+        while let Some(Ok(_)) = downstream.next().await {}
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(1), closing).await;
+}
+
+/// Why a Live session ended before its relay started.
+enum LiveSetupEnd {
+    Draining,
+    Refused(WebSocketError),
+    Handshake(WebSocketError),
+    Closed(
+        RealtimeWebSocketTermination,
+        Box<cc_lb_engine::realtime_websocket::RealtimeWebSocketDiagnostics>,
+        Option<axum::extract::ws::CloseFrame>,
+    ),
+}
+
+impl LiveSetupEnd {
+    fn closed(
+        termination: RealtimeWebSocketTermination,
+        diagnostics: cc_lb_engine::realtime_websocket::RealtimeWebSocketDiagnostics,
+        frame: Option<axum::extract::ws::CloseFrame>,
+    ) -> Self {
+        Self::Closed(termination, Box::new(diagnostics), frame)
+    }
+
+    fn finish(self, session: RealtimeWebSocketSession) -> LiveEnd {
+        match self {
+            Self::Draining => {
+                session.finish_draining(StatusCode::SWITCHING_PROTOCOLS);
+                LiveEnd::default()
+            }
+            Self::Refused(error) => {
+                session.finish_setup_failure(&error);
+                LiveEnd::error(&error)
+            }
+            Self::Handshake(error) => {
+                session.finish_handshake(
+                    StatusCode::from_u16(error.status).unwrap_or(StatusCode::BAD_GATEWAY),
+                );
+                LiveEnd::error(&error)
+            }
+            Self::Closed(termination, diagnostics, close) => {
+                session.finish(
+                    RealtimeUsage::default(),
+                    RealtimeStreamMetrics::new(),
+                    termination,
+                    *diagnostics,
+                );
+                LiveEnd { error: None, close }
+            }
+        }
+    }
+}
+
+/// Holds client frames until the provider answers the setup, moving the
+/// session to the next allowed Vertex location when the current one rejects
+/// the model. The first provider frame, or any other close, ends the hold and
+/// is handed to the relay unread.
+async fn settle_live_location(
+    auth: &cc_lb_engine::Authenticated,
+    state: &ProxyState,
+    downstream: &mut WebSocket,
+    mut connection: LiveConnection,
+    session: &mut RealtimeWebSocketSession,
+    setup: &UpstreamMessage,
+) -> Result<(LiveConnection, RelayStart), LiveSetupEnd> {
+    use cc_lb_engine::lifecycle::LiveRejection;
+    let mut client = std::collections::VecDeque::new();
+    let mut held_bytes = 0usize;
+    while state.lifecycle.live_fallback_available(session) {
+        let hold = hold_client_frames(
+            auth,
+            state,
+            downstream,
+            &mut connection.upstream,
+            &mut client,
+            &mut held_bytes,
+        );
+        let provider = match tokio::time::timeout(LIVE_SETUP_HOLD, hold).await {
+            Ok(provider) => provider?,
+            Err(_) => break,
+        };
+        let rejected = match &provider {
+            Some(Ok(UpstreamMessage::Close(Some(close)))) => matches!(
+                state.lifecycle.observe_live_setup_close(
+                    session,
+                    close.code.into(),
+                    close.reason.as_ref(),
+                ),
+                LiveRejection::Retry
+            ),
+            _ => false,
+        };
+        if !rejected {
+            return Ok((
+                connection,
+                RelayStart {
+                    client,
+                    provider: Some(provider),
+                },
+            ));
+        }
+        // The connection budget may allow a single socket per upstream.
+        let _ = connection.upstream.flush().now_or_never();
+        drop(connection);
+        let reconnect = async {
+            state
+                .lifecycle
+                .move_live_session(auth, session)
+                .await
+                .map_err(LiveSetupEnd::Refused)?;
+            let (mut upstream, headers, bulkhead, timings) =
+                connect_realtime_provider_with_retry(state, session)
+                    .await
+                    .map_err(LiveSetupEnd::Handshake)?;
+            session.connected_with_timings(&headers, timings);
+            let relay_failed = |diagnostics| {
+                LiveSetupEnd::closed(
+                    RealtimeWebSocketTermination::ProxyRelayError,
+                    diagnostics,
+                    None,
+                )
+            };
+            let first = session
+                .vertex_config()
+                .ok_or(())
+                .and_then(|cfg| rewrite_vertex_live_setup_message(setup.clone(), cfg))
+                .map_err(|()| relay_failed(Default::default()))?;
+            upstream.send(first).await.map_err(|error| {
+                relay_failed(
+                    cc_lb_engine::realtime_websocket::RealtimeWebSocketDiagnostics::default()
+                        .with_relay_error(&error),
+                )
+            })?;
+            Ok(LiveConnection { upstream, bulkhead })
+        };
+        connection = tokio::select! {
+            biased;
+            _ = state.drain_controller.wait_for_draining() => return Err(LiveSetupEnd::Draining),
+            end = watch_client(auth, state, downstream, &mut client, &mut held_bytes) => {
+                return Err(end);
+            }
+            connection = reconnect => connection?,
+        };
+    }
+    Ok((
+        connection,
+        RelayStart {
+            client,
+            provider: None,
+        },
+    ))
+}
+
+/// Buffers client frames until the provider sends something other than a
+/// control frame.
+async fn hold_client_frames(
+    auth: &cc_lb_engine::Authenticated,
+    state: &ProxyState,
+    downstream: &mut WebSocket,
+    upstream: &mut RealtimeProvider,
+    client: &mut std::collections::VecDeque<Message>,
+    held_bytes: &mut usize,
+) -> Result<Option<Result<UpstreamMessage, tokio_tungstenite::tungstenite::Error>>, LiveSetupEnd> {
+    let provider = async {
+        loop {
+            match upstream.next().await {
+                // Reading a ping queues its pong; nothing else writes here.
+                Some(Ok(UpstreamMessage::Ping(_))) => {
+                    let _ = upstream.flush().await;
+                }
+                Some(Ok(UpstreamMessage::Pong(_) | UpstreamMessage::Frame(_))) => {}
+                other => break other,
+            }
+        }
+    };
+    let ended = tokio::select! {
+        biased;
+        provider = provider => return Ok(provider),
+        end = watch_client(auth, state, downstream, client, held_bytes) => end,
+        _ = state.drain_controller.wait_for_force_close() => LiveSetupEnd::closed(
+            RealtimeWebSocketTermination::DownstreamCancelled,
+            Default::default(),
+            None,
+        ),
+    };
+    let _ = upstream.send(UpstreamMessage::Close(None)).now_or_never();
+    Err(ended)
+}
+
+/// Buffers client data in order and answers pings. Resolves only when the
+/// client leaves or sends more than one message body may hold.
+async fn watch_client(
     _auth: &cc_lb_engine::Authenticated,
-    mut downstream: WebSocket,
+    state: &ProxyState,
+    downstream: &mut WebSocket,
+    client: &mut std::collections::VecDeque<Message>,
+    held_bytes: &mut usize,
+) -> LiveSetupEnd {
+    let diagnostics = cc_lb_engine::realtime_websocket::RealtimeWebSocketDiagnostics::default;
+    loop {
+        let message = match downstream.next().await {
+            Some(Ok(Message::Ping(frame))) => {
+                if downstream.send(Message::Pong(frame)).await.is_err() {
+                    return LiveSetupEnd::closed(
+                        RealtimeWebSocketTermination::DownstreamCancelled,
+                        diagnostics(),
+                        None,
+                    );
+                }
+                continue;
+            }
+            Some(Ok(Message::Pong(_))) => continue,
+            Some(Ok(Message::Close(frame))) => {
+                // Reading the close queued its acknowledgement.
+                let _ = downstream.flush().await;
+                let mut diagnostics = diagnostics();
+                if let Some(close) = frame.as_ref() {
+                    diagnostics = diagnostics.with_close(close.code, close.reason.as_str());
+                }
+                return LiveSetupEnd::closed(
+                    downstream_close_termination(frame.as_ref()),
+                    diagnostics,
+                    None,
+                );
+            }
+            Some(Err(error)) => {
+                return LiveSetupEnd::closed(
+                    RealtimeWebSocketTermination::DownstreamCancelled,
+                    diagnostics().with_relay_error(&error),
+                    None,
+                );
+            }
+            None => {
+                return LiveSetupEnd::closed(
+                    RealtimeWebSocketTermination::DownstreamCancelled,
+                    diagnostics(),
+                    None,
+                );
+            }
+            Some(Ok(message)) => message,
+        };
+        let bytes = match &message {
+            Message::Text(frame) => frame.len(),
+            Message::Binary(frame) => frame.len(),
+            _ => 0,
+        };
+        *held_bytes = held_bytes
+            .saturating_add(bytes)
+            .saturating_add(std::mem::size_of::<Message>());
+        if *held_bytes > state.body_caps.messages {
+            const REASON: &str = "too much data before the session setup completed";
+            return LiveSetupEnd::closed(
+                RealtimeWebSocketTermination::ProxyRelayError,
+                diagnostics().with_close(axum::extract::ws::close_code::SIZE, REASON),
+                Some(axum::extract::ws::CloseFrame {
+                    code: axum::extract::ws::close_code::SIZE,
+                    reason: REASON.into(),
+                }),
+            );
+        }
+        client.push_back(message);
+    }
+}
+
+pub(super) async fn relay_realtime_websocket(
+    auth: &cc_lb_engine::Authenticated,
+    downstream: &mut WebSocket,
     mut upstream: RealtimeProvider,
     state: &ProxyState,
     mut session: RealtimeWebSocketSession,
     kind: RealtimeWebSocketKind,
-) {
+    mut start: RelayStart,
+) -> LiveEnd {
+    let mut end = LiveEnd::default();
     // Usage frames are already marker-filtered, so an unbounded handoff keeps
     // accounting lossless without ever blocking the media relay task.
     let (usage_tx, usage_worker) =
@@ -808,7 +1153,14 @@ pub(super) async fn relay_realtime_websocket(
                         session.emit_request_activity();
                     }
                 }
-                message = downstream.next() => {
+                // The captured provider answer comes first: writing client
+                // frames to a connection it closed would hide its reason.
+                message = async {
+                    match start.client.pop_front() {
+                        Some(held) => Some(Ok(held)),
+                        None => downstream.next().await,
+                    }
+                }, if start.provider.is_none() => {
                     let message = match message {
                         Some(Ok(Message::Text(frame)))
                             if is_muse
@@ -821,13 +1173,7 @@ pub(super) async fn relay_realtime_websocket(
                                 "authorization_not_allowed",
                                 "authorization is accepted only in the first frame",
                             );
-                            super::muse_websocket::send_error_close(
-                                &mut downstream,
-                                kind,
-                                None,
-                                &error,
-                            )
-                            .await;
+                            end = super::muse_websocket::error_end(kind, None, &error);
                             diagnostics = diagnostics.with_close(
                                 cc_lb_engine::muse_websocket::POLICY_VIOLATION_CLOSE_CODE,
                                 error.code,
@@ -896,7 +1242,12 @@ pub(super) async fn relay_realtime_websocket(
                         }
                     }
                 }
-                message = upstream.next() => {
+                message = async {
+                    match start.provider.take() {
+                        Some(answer) => answer,
+                        None => upstream.next().await,
+                    }
+                } => {
                     let message = match message {
                         Some(Ok(message @ UpstreamMessage::Text(_))) => {
                             if let UpstreamMessage::Text(frame) = &message {
@@ -963,9 +1314,33 @@ pub(super) async fn relay_realtime_websocket(
                                     close.reason.as_ref(),
                                 );
                             }
-                            let frame = frame.map(upstream_close_frame);
-                            let _ = downstream.send(Message::Close(frame)).await;
-                            let _ = upstream.flush().await;
+                            let rejection = frame.as_ref().map(|close| {
+                                state.lifecycle.observe_live_setup_close(
+                                    &mut session,
+                                    close.code.into(),
+                                    close.reason.as_ref(),
+                                )
+                            });
+                            let frame = match rejection {
+                                // Every location rejected the model: answer
+                                // as the first one did.
+                                Some(cc_lb_engine::lifecycle::LiveRejection::Exhausted {
+                                    code,
+                                    reason,
+                                }) => Some(axum::extract::ws::CloseFrame {
+                                    code,
+                                    reason: reason.into(),
+                                }),
+                                _ => frame.map(upstream_close_frame),
+                            };
+                            end.close = frame;
+                            // A provider that stopped reading must not hold
+                            // back the client's close.
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(1),
+                                upstream.flush(),
+                            )
+                            .await;
                             return (RealtimeWebSocketTermination::ProviderClosed, diagnostics);
                         }
                         Some(Ok(UpstreamMessage::Frame(_))) => continue,
@@ -984,6 +1359,31 @@ pub(super) async fn relay_realtime_websocket(
                         Ok(None) => continue,
                         Err(()) => return (RealtimeWebSocketTermination::ProxyRelayError, diagnostics),
                     };
+                    // A client may resume with a handle as soon as it has it.
+                    let bound = match &message {
+                        UpstreamMessage::Text(frame) => {
+                            state.lifecycle.bind_live_handle(auth, &session, frame.as_bytes()).await
+                        }
+                        UpstreamMessage::Binary(frame) => {
+                            state.lifecycle.bind_live_handle(auth, &session, frame).await
+                        }
+                        _ => Ok(()),
+                    };
+                    if let Err(error) = bound {
+                        const REASON: &str = "session resumption is unavailable";
+                        let code = axum::extract::ws::close_code::ERROR;
+                        end = LiveEnd {
+                            error: Some(websocket_error_message(&error)),
+                            close: Some(axum::extract::ws::CloseFrame {
+                                code,
+                                reason: REASON.into(),
+                            }),
+                        };
+                        return (
+                            RealtimeWebSocketTermination::ProxyRelayError,
+                            diagnostics.with_close(code, REASON),
+                        );
+                    }
                     let message = match message {
                         UpstreamMessage::Text(frame) => {
                             Message::Text(Bytes::from(frame).try_into().expect("valid provider text"))
@@ -1009,13 +1409,10 @@ pub(super) async fn relay_realtime_websocket(
         ),
     };
     let _ = upstream.send(UpstreamMessage::Close(None)).now_or_never();
-    let _ = downstream.send(Message::Close(None)).now_or_never();
     drop(usage_tx);
     let usage = usage_worker.await.unwrap_or_default();
     session.finish(usage, metrics, termination, diagnostics);
-    if is_muse {
-        super::muse_websocket::await_client_close(&mut downstream).await;
-    }
+    end
 }
 
 #[cfg(test)]

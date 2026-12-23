@@ -2,6 +2,8 @@ use super::*;
 
 #[path = "scheduler_dispatch_tests/support.rs"]
 mod support;
+#[path = "scheduler_dispatch_tests/vertex_catalogs.rs"]
+mod vertex_catalogs;
 #[path = "scheduler_dispatch_tests/warmup_lanes.rs"]
 mod warmup_lanes;
 #[path = "scheduler_dispatch_tests/warmup_reconcile.rs"]

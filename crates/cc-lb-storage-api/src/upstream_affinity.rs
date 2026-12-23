@@ -15,6 +15,8 @@ pub enum UpstreamAffinityKind {
     OpenaiConversationId,
     OpenaiRealtimeCall,
     GeminiCachedContent,
+    /// A Live session resumption handle together with the location that issued it.
+    GeminiLiveHandle,
     XaiVideoRequest,
     MuseFileId,
     MuseContainerId,
@@ -31,7 +33,7 @@ impl UpstreamAffinityKey {
 }
 
 impl UpstreamAffinityKind {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::AnthropicWebSearchEncryptedContent,
         Self::AnthropicFileId,
         Self::AnthropicContainerId,
@@ -39,6 +41,7 @@ impl UpstreamAffinityKind {
         Self::OpenaiConversationId,
         Self::OpenaiRealtimeCall,
         Self::GeminiCachedContent,
+        Self::GeminiLiveHandle,
         Self::XaiVideoRequest,
         Self::MuseFileId,
         Self::MuseContainerId,
@@ -55,6 +58,7 @@ impl UpstreamAffinityKind {
             Self::OpenaiConversationId => "openai_conversation_id",
             Self::OpenaiRealtimeCall => "openai_realtime_call",
             Self::GeminiCachedContent => "gemini_cached_content",
+            Self::GeminiLiveHandle => "gemini_live_handle",
             Self::XaiVideoRequest => "xai_video_request",
             Self::MuseFileId => "muse_file_id",
             Self::MuseContainerId => "muse_container_id",

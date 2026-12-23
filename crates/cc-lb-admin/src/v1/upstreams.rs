@@ -62,8 +62,9 @@ use super::add_dynamic_rebind_headers;
 use super::api_key::access::{ApiKeyAccessResponse, api_key_access_response};
 use super::api_key::preflight::{
     ApiKeyUpdateRequest, KeyCheck, PREFLIGHT_ROUTE, PreparedApiKeyUpdate, configured_project_id,
-    gate_key, no_store, normalize_key_input, prepare_api_key_update, validate_base_url_input,
-    validate_workspace_input, vertex_api_key_preflight, vertex_config, vertex_credential_preflight,
+    gate_key, no_store, normalize_key_input, prepare_api_key_update,
+    reject_fallbacks_with_custom_base_url, validate_base_url_input, validate_workspace_input,
+    vertex_api_key_preflight, vertex_config, vertex_credential_preflight,
 };
 use super::oauth::{
     OAuthReconnectProjection, oauth_inventory_credential, provider_account_identity_from_bootstrap,
@@ -330,6 +331,7 @@ struct UpstreamCreateBody {
     location: Option<String>,
     express: Option<bool>,
     api_version: Option<VertexApiVersion>,
+    fallback_locations: Option<Vec<Box<str>>>,
     vertex_credential_type: Option<VertexCredentialType>,
     project_id: Option<String>,
     warmup_enabled: Option<bool>,
@@ -353,6 +355,8 @@ struct UpstreamUpdateBody {
     location: Option<String>,
     express: Option<bool>,
     api_version: Option<VertexApiVersion>,
+    /// Missing or explicit `null` preserves the list; an empty list clears it.
+    fallback_locations: Option<Vec<Box<str>>>,
     project_id: Option<String>,
     enabled: Option<bool>,
     warmup_enabled: Option<bool>,
@@ -466,6 +470,7 @@ struct VertexResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     api_version: Option<VertexApiVersion>,
     express: bool,
+    fallback_locations: Vec<Box<str>>,
     credential_type: Option<VertexCredentialType>,
     quota_project_id: Option<String>,
 }
@@ -1031,8 +1036,12 @@ fn validate_vertex_fields(
     location: Option<&str>,
     express: Option<bool>,
     api_version: Option<VertexApiVersion>,
+    fallback_locations: Option<Vec<Box<str>>>,
 ) -> Result<Option<VertexUpstreamConfig>, UpstreamError> {
-    let has_vertex_fields = location.is_some() || express.is_some() || api_version.is_some();
+    let has_vertex_fields = location.is_some()
+        || express.is_some()
+        || api_version.is_some()
+        || fallback_locations.is_some();
     if !matches!(
         kind,
         UpstreamKind::VertexApiKey | UpstreamKind::VertexCredential
@@ -1045,7 +1054,15 @@ fn validate_vertex_fields(
         }
         return Ok(None);
     }
-    vertex_config(kind, project_id, location, express, api_version).map(Some)
+    vertex_config(
+        kind,
+        project_id,
+        location,
+        express,
+        api_version,
+        fallback_locations.unwrap_or_default(),
+    )
+    .map(Some)
 }
 
 async fn validate_warmup_plugin(
@@ -1146,6 +1163,7 @@ async fn create_upstream(
         body.location.as_deref(),
         body.express,
         body.api_version,
+        body.fallback_locations,
     )?;
     validate_workspace_fields(kind, body.workspace_id.as_deref(), false)?;
     let openai_org_id = match body.openai_org_id.as_deref().map(str::trim) {
@@ -2930,6 +2948,9 @@ async fn update_upstream(
             body.location.as_deref().or(location),
             Some(current_express),
             body.api_version.or(Some(config.api_version)),
+            body.fallback_locations
+                .clone()
+                .unwrap_or_else(|| config.fallback_locations.clone()),
         )?)
     } else {
         validate_vertex_fields(
@@ -2938,8 +2959,10 @@ async fn update_upstream(
             body.location.as_deref(),
             body.express,
             body.api_version,
+            body.fallback_locations.clone(),
         )?
     };
+    reject_fallbacks_with_custom_base_url(vertex.as_ref(), current.base_url.as_ref())?;
     let supports_warmup = !WarmupLane::lanes_for_kind(current.kind).is_empty();
     if !supports_warmup
         && (body.warmup_enabled == Some(true) || body.warmup_dialect_plugin.is_some())
@@ -3142,6 +3165,7 @@ async fn update_upstream_destination(
             field: "base_url".to_owned(),
             reason: "provide base_url or clear_base_url: true".to_owned(),
         })?;
+    reject_fallbacks_with_custom_base_url(current.vertex.as_ref(), base_url.as_ref())?;
     let mut reset_api_key_poll_state = false;
     let check = if base_url == current.base_url {
         None
@@ -3299,6 +3323,7 @@ async fn install_upstream_api_key(
     let current = upstream_for_write(&state, id, headers).await?;
     let base_url = destination_update(current.kind, body.base_url.as_deref(), body.clear_base_url)?;
     let target = base_url.as_ref().unwrap_or(&current.base_url).as_ref();
+    reject_fallbacks_with_custom_base_url(current.vertex.as_ref(), target)?;
     validate_workspace_fields(
         current.kind,
         body.workspace_id.as_deref(),
@@ -3439,6 +3464,7 @@ async fn install_upstream_google_credential(
     let base_url = destination_update(current.kind, body.base_url.as_deref(), body.clear_base_url)?;
     let target = base_url.as_ref().unwrap_or(&current.base_url).as_ref();
     let config = vertex_config_for_write(&current)?;
+    reject_fallbacks_with_custom_base_url(Some(config), target)?;
     let check = if body.skip_preflight {
         let project_id = match &config.target {
             VertexTarget::Regional { project_id, .. } => Some(project_id.as_ref()),
@@ -4633,6 +4659,7 @@ pub(super) fn upstream_response(
             location,
             api_version: Some(config.api_version),
             express,
+            fallback_locations: config.fallback_locations.clone(),
             credential_type: record.vertex_credential_type,
             quota_project_id: record.vertex_quota_project_id.clone(),
         }
@@ -4974,6 +5001,9 @@ fn changed_fields(body: &UpstreamUpdateBody) -> Vec<&'static str> {
     }
     if body.api_version.is_some() {
         fields.push("api_version");
+    }
+    if body.fallback_locations.is_some() {
+        fields.push("fallback_locations");
     }
     if body.project_id.is_some() {
         fields.push("project_id");

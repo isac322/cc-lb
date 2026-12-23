@@ -868,6 +868,13 @@ pub trait LimitCostEstimator: Send + Sync {
         )
     }
 
+    /// Raises an estimate by the model's Vertex regional-endpoint surcharge.
+    /// Implementations without a catalog leave it unchanged.
+    fn with_vertex_regional_uplift(&self, model: &str, cost_micros: i64) -> i64 {
+        let _ = model;
+        cost_micros
+    }
+
     /// Estimates admission cost for synchronous xAI image generation (`n * unit_price`).
     fn estimate_xai_image_generation(
         &self,

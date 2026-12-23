@@ -492,6 +492,8 @@ pub(super) struct ActiveLimit {
     pub(super) fanout_multiplier: i64,
     pub(super) service_tier: Option<String>,
     pub(super) pricing_context: cc_lb_pricing::PricingContext,
+    /// Whether the estimate includes the Vertex regional-endpoint uplift.
+    pub(super) regional_price: bool,
     pub(super) reservation: Option<LimitReservation>,
 }
 pub(super) fn attach_limit_headers_from_engine(

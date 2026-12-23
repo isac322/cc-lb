@@ -1,0 +1,1421 @@
+use super::*;
+use std::sync::atomic::AtomicBool;
+
+const MODEL: &str = "gemini-transcribe-live-1";
+
+/// Records the location of every signed handshake.
+#[derive(Clone, Default)]
+struct LocationSigners(Arc<Mutex<Vec<String>>>);
+
+impl ApiKeyAwareSignerFactory for LocationSigners {
+    fn with_router_choice(&self, _name: String) -> Arc<dyn SignerFactory> {
+        Arc::new(self.clone())
+    }
+}
+
+struct LocationSigner;
+
+#[async_trait]
+impl Signer for LocationSigner {
+    async fn sign(
+        &self,
+        shaped: ShapedRequest,
+        capability: &mut SigningCapability,
+    ) -> Result<SignedRequest, SignerError> {
+        Ok(SignedRequest::from_shaped(shaped, capability))
+    }
+
+    async fn on_unauthorized(&self, _error: &UpstreamError) -> RetryDecision {
+        RetryDecision::Refresh {
+            new_signer: Arc::new(Self),
+        }
+    }
+}
+
+#[async_trait]
+impl SignerFactory for LocationSigners {
+    async fn build(
+        &self,
+        _upstream: &cc_lb_domain::Upstream,
+    ) -> Result<Arc<dyn Signer>, SignerError> {
+        self.0.lock().unwrap().push("primary-only".to_owned());
+        Ok(Arc::new(LocationSigner))
+    }
+
+    async fn build_for_vertex_location(
+        &self,
+        _upstream: &cc_lb_domain::Upstream,
+        location: &str,
+    ) -> Result<Arc<dyn Signer>, SignerError> {
+        self.0.lock().unwrap().push(location.to_owned());
+        if location == "us" {
+            work(STAGE_WORK);
+        }
+        Ok(Arc::new(LocationSigner))
+    }
+}
+
+type ProviderSocket =
+    tokio_tungstenite::WebSocketStream<tokio_rustls::server::TlsStream<tokio::net::TcpStream>>;
+
+/// Speaks the TLS that Vertex Live requires on a loopback socket.
+struct LiveProvider {
+    listener: TcpListener,
+    tls: tokio_rustls::TlsAcceptor,
+}
+
+impl LiveProvider {
+    async fn bind() -> Self {
+        Self {
+            listener: TcpListener::bind("127.0.0.1:0").await.unwrap(),
+            tls: loopback_tls::acceptor(),
+        }
+    }
+
+    fn base_url(&self) -> Url {
+        Url::parse(&format!("https://{}/", self.listener.local_addr().unwrap())).unwrap()
+    }
+
+    async fn tls_stream(&self) -> tokio_rustls::server::TlsStream<tokio::net::TcpStream> {
+        let (stream, _) = tokio::time::timeout(Duration::from_secs(5), self.listener.accept())
+            .await
+            .expect("the proxy dials the provider")
+            .unwrap();
+        self.tls.accept(stream).await.unwrap()
+    }
+
+    /// Accepts one connection and returns it with the location in its setup.
+    async fn accept(&self) -> (ProviderSocket, String, UpstreamMessage) {
+        let (socket, location, setup, _) = self.accept_with_headers().await;
+        (socket, location, setup)
+    }
+
+    async fn accept_with_headers(&self) -> (ProviderSocket, String, UpstreamMessage, HeaderMap) {
+        let mut headers = HeaderMap::new();
+        #[allow(clippy::result_large_err)]
+        let capture = |request: &ServerHandshakeRequest, response: ServerHandshakeResponse| {
+            headers.clone_from(request.headers());
+            Ok::<_, ServerHandshakeErrorResponse>(response)
+        };
+        let mut socket = tokio_tungstenite::accept_hdr_async(self.tls_stream().await, capture)
+            .await
+            .unwrap();
+        let setup = next(&mut socket).await;
+        let value: Value = serde_json::from_slice(&setup.clone().into_data()).unwrap();
+        let model = value["setup"]["model"].as_str().unwrap();
+        if model == format!("models/{MODEL}") {
+            return (socket, String::new(), setup, headers);
+        }
+        let location = model
+            .strip_prefix("projects/project-123/locations/")
+            .and_then(|rest| rest.strip_suffix(&format!("/publishers/google/models/{MODEL}")))
+            .unwrap_or_else(|| panic!("unexpected setup model {model}"))
+            .to_owned();
+        (socket, location, setup, headers)
+    }
+
+    /// Answers one handshake with an HTTP error instead of an upgrade.
+    async fn refuse(&self, status: &str) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let mut stream = self.tls_stream().await;
+        let mut request = [0; 4096];
+        let _ = stream.read(&mut request).await.unwrap();
+        let response =
+            format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+        stream.write_all(response.as_bytes()).await.unwrap();
+        stream.shutdown().await.unwrap();
+    }
+
+    fn assert_no_pending_connection(&self) {
+        assert!(
+            self.listener.accept().now_or_never().is_none(),
+            "the session must not contact another location"
+        );
+    }
+}
+
+async fn next<S>(socket: &mut tokio_tungstenite::WebSocketStream<S>) -> UpstreamMessage
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    tokio::time::timeout(Duration::from_secs(5), socket.next())
+        .await
+        .expect("a frame arrives")
+        .expect("the socket is open")
+        .expect("the frame is valid")
+}
+
+async fn next_close<S>(socket: &mut tokio_tungstenite::WebSocketStream<S>) -> (u16, String)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    match next(socket).await {
+        UpstreamMessage::Close(Some(close)) => (close.code.into(), close.reason.to_string()),
+        other => panic!("close frame expected, got {other:?}"),
+    }
+}
+
+fn rejection(location: &str) -> String {
+    let mut reason = format!(
+        "Publisher model `projects/project-123/locations/{location}/publishers/google/models/{MODEL}` was not found or is not available"
+    );
+    reason.truncate(123);
+    reason
+}
+
+fn close(code: u16, reason: &str) -> UpstreamMessage {
+    UpstreamMessage::Close(Some(tokio_tungstenite::tungstenite::protocol::CloseFrame {
+        code: code.into(),
+        reason: reason.to_owned().into(),
+    }))
+}
+
+fn setup_complete() -> UpstreamMessage {
+    UpstreamMessage::Binary(Bytes::from_static(br#"{"setupComplete":{}}"#))
+}
+
+fn setup() -> UpstreamMessage {
+    UpstreamMessage::Text(format!(r#"{{"setup":{{"model":"models/{MODEL}"}}}}"#).into())
+}
+
+fn upstream(base_url: Url, fallbacks: &[&str]) -> UpstreamRecord {
+    let mut record = websocket_upstream(1, "vertex-live", base_url);
+    record.kind = UpstreamKind::VertexCredential;
+    record.vertex = Some(cc_lb_domain::VertexUpstreamConfig {
+        target: cc_lb_domain::VertexTarget::Regional {
+            project_id: "project-123".into(),
+            location: "global".into(),
+        },
+        api_version: cc_lb_domain::VertexApiVersion::V1Beta1,
+        fallback_locations: fallbacks.iter().map(|name| Box::from(*name)).collect(),
+    });
+    record
+}
+
+struct LiveProxy {
+    address: SocketAddr,
+    task: JoinHandle<()>,
+    signers: LocationSigners,
+    drain: DrainController,
+    events: tokio::sync::broadcast::Receiver<LifecycleEvent>,
+}
+
+impl Drop for LiveProxy {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+type ClientSocket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+impl LiveProxy {
+    async fn start(record: UpstreamRecord, adjust: impl FnOnce(&mut ProxyState)) -> Self {
+        Self::start_with(record, |lifecycle| lifecycle, adjust).await
+    }
+
+    async fn start_with(
+        record: UpstreamRecord,
+        configure: impl FnOnce(Lifecycle) -> Lifecycle,
+        adjust: impl FnOnce(&mut ProxyState),
+    ) -> Self {
+        Self::start_full(vec![record], Arc::new(FixtureKeyStore), configure, adjust).await
+    }
+
+    async fn start_full(
+        records: Vec<UpstreamRecord>,
+        keys: Arc<dyn ManagedKeyStore>,
+        configure: impl FnOnce(Lifecycle) -> Lifecycle,
+        adjust: impl FnOnce(&mut ProxyState),
+    ) -> Self {
+        let signers = LocationSigners::default();
+        let drain = DrainController::new();
+        let mut state = websocket_test_state(
+            records,
+            TerminalStrategy::FirstPick,
+            drain.clone(),
+            Arc::new(signers.clone()),
+            keys,
+            vec!["*".to_owned()],
+        )
+        .await;
+        let bus = Arc::new(cc_lb_control::InMemoryBus::new());
+        let events = bus.subscribe_lifecycle();
+        let lifecycle = Arc::try_unwrap(state.lifecycle)
+            .unwrap_or_else(|_| panic!("private fixture lifecycle has one owner"));
+        state.lifecycle = Arc::new(configure(lifecycle).with_event_bus(bus));
+        // One permit proves that a move releases the previous connection.
+        state.websocket_bulkhead_config = BulkheadRuntimeConfig {
+            max_conns_per_upstream: 1,
+            semaphore_permits: 1,
+            acquire_timeout: Duration::from_secs(1),
+        };
+        adjust(&mut state);
+        let (address, task) = spawn_proxy_router(proxy_router(state, 30)).await;
+        Self {
+            address,
+            task,
+            signers,
+            drain,
+            events,
+        }
+    }
+
+    async fn connect(&self) -> ClientSocket {
+        let mut request = websocket_request(self.address);
+        *request.uri_mut() = format!(
+            "ws://{}/gemini/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
+            self.address
+        )
+        .parse()
+        .unwrap();
+        connect_async(request).await.unwrap().0
+    }
+
+    fn signed_locations(&self) -> Vec<String> {
+        self.signers.0.lock().unwrap().clone()
+    }
+
+    /// Attempts and the regional flag of each announced route, in order.
+    async fn finished_events(&mut self) -> (Vec<u32>, Vec<bool>) {
+        let mut attempts = Vec::new();
+        let mut regional = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match self.events.recv().await.unwrap() {
+                    LifecycleEvent::UpstreamAttempt { attempt_num, .. } => {
+                        attempts.push(attempt_num);
+                    }
+                    LifecycleEvent::RouteCompleted { result, .. } => {
+                        regional.push(result.unwrap().vertex_regional_endpoint);
+                    }
+                    LifecycleEvent::RequestTerminated { .. } => break,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("the session terminates");
+        (attempts, regional)
+    }
+}
+
+impl LiveProxy {
+    /// Every interval of a session that moved once is attributed once.
+    async fn assert_move_timings(&mut self) {
+        let mut reserve_ms = Vec::new();
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(5), self.events.recv())
+                .await
+                .expect("the session terminates")
+                .unwrap();
+            match event {
+                LifecycleEvent::LimitDecision {
+                    decision:
+                        cc_lb_lifecycle::LimitDecisionKind::Reserved {
+                            limit_reserve_ms, ..
+                        },
+                    ..
+                } => reserve_ms.push(limit_reserve_ms.unwrap()),
+                LifecycleEvent::RequestTerminated {
+                    duration_ms,
+                    proxy_setup_ms,
+                    setup_timings,
+                    io_timings,
+                    attempt_timings,
+                    upstream_body_ms,
+                    ..
+                } => {
+                    let work_ms = STAGE_WORK.as_secs_f64() * 1_000.0;
+                    let setup_ms = proxy_setup_ms.unwrap();
+                    assert_eq!(reserve_ms.len(), 2);
+                    assert!(
+                        reserve_ms.iter().all(|ms| *ms <= setup_ms + 1),
+                        "{reserve_ms:?} > {setup_ms}"
+                    );
+                    assert!(
+                        setup_timings.prepare_signer_ms.unwrap() <= (setup_ms + 1) as f64,
+                        "{setup_timings:?} > {setup_ms}"
+                    );
+                    // The rejected connection, its replacement's admission and
+                    // its replacement's credentials.
+                    let overhead_ms = io_timings.retry_overhead_ms.unwrap();
+                    assert!(overhead_ms >= 3.0 * work_ms, "{overhead_ms}");
+                    let session_ms = upstream_body_ms.unwrap() as f64;
+                    let wait_ms = io_timings.response_body_wait_ms.unwrap();
+                    assert!(
+                        wait_ms >= work_ms.min(session_ms) && wait_ms <= session_ms,
+                        "{wait_ms} of {session_ms}"
+                    );
+                    let before = setup_ms as f64 + overhead_ms;
+                    let total = (duration_ms + 1) as f64;
+                    let ttfb_ms = attempt_timings.upstream_ttfb_ms.unwrap() as f64;
+                    assert!(before + session_ms <= total, "{session_ms} in {total}");
+                    assert!(before + ttfb_ms <= total, "{ttfb_ms} in {total}");
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Work that makes a timed stage measurable.
+const STAGE_WORK: Duration = Duration::from_millis(20);
+
+fn work(duration: Duration) {
+    let started = std::time::Instant::now();
+    while started.elapsed() < duration {
+        std::hint::spin_loop();
+    }
+}
+
+struct RegionalEstimator;
+
+impl cc_lb_engine::LimitCostEstimator for RegionalEstimator {
+    fn estimate_max(&self, _: &str, _: u64, _: u64, _: Option<&str>) -> Option<i64> {
+        Some(100)
+    }
+
+    fn estimate_max_with_local_cache(
+        &self,
+        _: &str,
+        _: cc_lb_pricing::LocalCacheInputEstimate,
+        _: u64,
+        _: Option<&str>,
+    ) -> Option<i64> {
+        Some(100)
+    }
+
+    fn with_vertex_regional_uplift(&self, _: &str, cost_micros: i64) -> i64 {
+        work(STAGE_WORK);
+        cost_micros + 10
+    }
+}
+
+#[tokio::test]
+async fn qa_loc_live_move_replaces_the_reservation_with_the_regional_estimate() {
+    for (cap, admitted) in [(110, true), (105, false)] {
+        let provider = LiveProvider::bind().await;
+        let mut proxy = LiveProxy::start_with(
+            upstream(provider.base_url(), &["us"]),
+            |lifecycle| {
+                with_static_limit_subject(
+                    lifecycle,
+                    LimitEngine::new(
+                        Arc::new(KeyConcurrencyManager::new()),
+                        Arc::new(cc_lb_clock::SystemClock),
+                    ),
+                    TEST_PRINCIPAL.to_owned(),
+                    TEST_KEY.key_id.clone(),
+                    TEST_KEY.record.clone(),
+                )
+                .with_limit_cost_estimator(Arc::new(RegionalEstimator))
+            },
+            |state| {
+                let view = state.dynamic_view.load();
+                let limits = vec![cc_lb_storage_api::principal::Limit {
+                    kind: cc_lb_storage_api::principal::LimitKind::CostUsd,
+                    window_secs: 3600,
+                    cap_micros: cap,
+                }];
+                let principal_view = PrincipalView::for_tests(
+                    TEST_PRINCIPAL,
+                    true,
+                    vec!["*".to_owned()],
+                    limits,
+                    HashMap::new(),
+                );
+                state.dynamic_view.store(
+                    cc_lb_control::DynamicViewBuilder::from_view(&view)
+                        .principal_view(Arc::new(principal_view))
+                        .build(),
+                );
+            },
+        )
+        .await;
+        let mut client = proxy.connect().await;
+        client.send(setup()).await.unwrap();
+        let turn = UpstreamMessage::Text(r#"{"clientContent":{"turnComplete":true}}"#.into());
+        client.send(turn.clone()).await.unwrap();
+        let (mut socket, _, _) = provider.accept().await;
+        work(STAGE_WORK);
+        socket.send(close(1008, &rejection("global"))).await.unwrap();
+        if admitted {
+            // Both estimates together would exceed the cap.
+            let (mut serving, location, _) = provider.accept().await;
+            assert_eq!(location, "us");
+            serving.send(setup_complete()).await.unwrap();
+            assert_eq!(next(&mut client).await, setup_complete());
+            assert_eq!(next(&mut serving).await, turn);
+            work(STAGE_WORK);
+            let answer = UpstreamMessage::Text(r#"{"serverContent":{"turnComplete":true}}"#.into());
+            serving.send(answer.clone()).await.unwrap();
+            assert_eq!(next(&mut client).await, answer);
+            client.close(None).await.unwrap();
+            while serving.next().await.is_some() {}
+            proxy.assert_move_timings().await;
+        } else {
+            let error: Value =
+                serde_json::from_str(next(&mut client).await.to_text().unwrap()).unwrap();
+            assert_eq!(error["status"], 429);
+            assert!(matches!(next(&mut client).await, UpstreamMessage::Close(_)));
+            let (attempts, regional) = proxy.finished_events().await;
+            assert_eq!(attempts, [1], "the refused move never dialed");
+            assert_eq!(regional, [false, true]);
+            provider.assert_no_pending_connection();
+        }
+    }
+}
+
+/// Hands out one Google access token and counts the exchanges.
+#[derive(Debug, Default)]
+struct GoogleExchange(AtomicU64);
+
+#[async_trait]
+impl cc_lb_wif::Stage2Transport for GoogleExchange {
+    async fn post(
+        &self,
+        _request: cc_lb_wif::Stage2Request,
+    ) -> Result<cc_lb_wif::Stage2Response, cc_lb_credential_runtime::TransportError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(cc_lb_wif::Stage2Response {
+            status: 200,
+            headers: vec![],
+            body: br#"{"access_token":"wif-token","issued_token_type":"urn:ietf:params:oauth:token-type:access_token","token_type":"Bearer","expires_in":3600}"#.to_vec(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn qa_loc_wif_credential_serves_the_model_from_a_fallback_location() {
+    use base64::Engine as _;
+    let provider = LiveProvider::bind().await;
+    let dir = tempfile::tempdir().unwrap();
+    // The runtime resolves the subject path before comparing it to its roots.
+    let root = dir.path().canonicalize().unwrap();
+    let subject = root.join("subject.jwt");
+    let encode = |part: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(part);
+    let jwt = format!(
+        "{}.{}.sig",
+        encode(r#"{"alg":"RS256"}"#),
+        encode(r#"{"aud":"api://cc-lb-test","exp":4102444800}"#)
+    );
+    std::fs::write(&subject, jwt).unwrap();
+
+    let mut signed = upstream(provider.base_url(), &["us"]);
+    signed.base_url = None;
+    signed.credential_mode = cc_lb_domain::CredentialMode::Wif;
+    signed.wif_config = Some(cc_lb_domain::WifConfig::inline(
+        cc_lb_domain::WifSubjectSource::File {
+            path: subject.to_str().unwrap().to_owned(),
+        },
+        cc_lb_domain::WifExchangeConfig::GoogleSts {
+            workload_identity_provider: "//iam.googleapis.com/projects/123456789012/locations/global/workloadIdentityPools/pool/providers/provider".to_owned(),
+            expected_audience: Some("api://cc-lb-test".to_owned()),
+            service_account_email: None,
+            quota_project_id: Some("quota-project".to_owned()),
+            scopes: Vec::new(),
+        },
+    ));
+    let store = Arc::new(
+        cc_lb_storage_sqlite::open_sqlite("sqlite::memory:", Arc::new(cc_lb_clock::SystemClock))
+            .await
+            .unwrap(),
+    );
+    let exchange = Arc::new(GoogleExchange::default());
+    let factory = crate::dynamic_view_builder::wif_signer_factory(
+        signed.clone(),
+        store,
+        root,
+        exchange.clone(),
+    );
+    // Only the served copy points at the loopback provider.
+    let mut served = signed;
+    served.base_url = Some(provider.base_url());
+    let mut proxy = LiveProxy::start(served, |state| {
+        let view = state.dynamic_view.load();
+        state.dynamic_view.store(
+            cc_lb_control::DynamicViewBuilder::from_view(&view)
+                .signer_factory(factory)
+                .build(),
+        );
+    })
+    .await;
+
+    let mut client = proxy.connect().await;
+    client.send(setup()).await.unwrap();
+    for (expected, answer) in [
+        ("global", close(1008, &rejection("global"))),
+        ("us", setup_complete()),
+    ] {
+        let (mut socket, location, _, headers) = provider.accept_with_headers().await;
+        assert_eq!(location, expected);
+        assert_eq!(headers["authorization"], "Bearer wif-token");
+        assert_eq!(headers["x-goog-user-project"], "quota-project");
+        socket.send(answer).await.unwrap();
+        if expected == "us" {
+            assert_eq!(next(&mut client).await, setup_complete());
+            client.close(None).await.unwrap();
+            while socket.next().await.is_some() {}
+        }
+    }
+    assert_eq!(proxy.finished_events().await, (vec![1, 2], vec![false, true]));
+    assert_eq!(exchange.0.load(Ordering::SeqCst), 1, "one shared token");
+}
+
+#[tokio::test]
+async fn qa_loc_live_unrelated_rejection_survives_queued_client_data() {
+    const REASON: &str = "Request contains an invalid argument.";
+    // The defect was a coin flip per relayed frame.
+    for _ in 0..20 {
+        let provider = LiveProvider::bind().await;
+        let proxy = LiveProxy::start(upstream(provider.base_url(), &["us"]), |_| {}).await;
+        let mut client = proxy.connect().await;
+        client.send(setup()).await.unwrap();
+        for index in 0..8 {
+            client
+                .send(UpstreamMessage::Text(format!("audio-{index}").into()))
+                .await
+                .unwrap();
+        }
+        let (mut socket, _, _) = provider.accept().await;
+        sync(&mut client).await;
+        socket.send(close(1008, REASON)).await.unwrap();
+        assert_eq!(next_close(&mut client).await, (1008, REASON.to_owned()));
+        provider.assert_no_pending_connection();
+    }
+}
+
+#[tokio::test]
+async fn qa_loc_live_client_close_during_hold_is_acknowledged() {
+    let provider = LiveProvider::bind().await;
+    let mut proxy = LiveProxy::start(upstream(provider.base_url(), &["us"]), |_| {}).await;
+    let mut client = proxy.connect().await;
+    client.send(setup()).await.unwrap();
+    let (_socket, _, _) = provider.accept().await;
+    sync(&mut client).await;
+    client.send(close(1000, "done")).await.unwrap();
+    assert_eq!(next_close(&mut client).await, (1000, "done".to_owned()));
+    let end = tokio::time::timeout(Duration::from_secs(5), client.next())
+        .await
+        .unwrap();
+    assert!(end.is_none(), "the closing handshake completes: {end:?}");
+    proxy.finished_events().await;
+}
+
+#[tokio::test]
+async fn qa_loc_live_every_physical_handshake_is_one_attempt() {
+    // `refused` handshakes answer 401 before the one that upgrades.
+    for (refused, expected) in [([true, false], [1, 2, 3]), ([false, true], [1, 2, 3])] {
+        let provider = LiveProvider::bind().await;
+        let mut proxy = LiveProxy::start(upstream(provider.base_url(), &["us"]), |_| {}).await;
+        let mut client = proxy.connect().await;
+        client.send(setup()).await.unwrap();
+        if refused[0] {
+            provider.refuse("401 Unauthorized").await;
+        }
+        let (mut socket, _, _) = provider.accept().await;
+        socket.send(close(1008, &rejection("global"))).await.unwrap();
+        if refused[1] {
+            provider.refuse("401 Unauthorized").await;
+        }
+        let (mut serving, location, _) = provider.accept().await;
+        assert_eq!(location, "us");
+        serving.send(setup_complete()).await.unwrap();
+        assert_eq!(next(&mut client).await, setup_complete());
+        client.close(None).await.unwrap();
+        while serving.next().await.is_some() {}
+        assert_eq!(proxy.finished_events().await.0, expected);
+    }
+}
+
+/// Returns once the proxy has read every frame the client sent before.
+async fn sync(client: &mut ClientSocket) {
+    client
+        .send(UpstreamMessage::Ping(Bytes::from_static(b"sync")))
+        .await
+        .unwrap();
+    loop {
+        match next(client).await {
+            UpstreamMessage::Pong(payload) if payload.as_ref() == b"sync" => return,
+            UpstreamMessage::Pong(_) => {}
+            other => panic!("only a pong may arrive before setup completes, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn qa_loc_live_rejected_model_moves_once_and_replays_early_frames_in_order() {
+    for binary in [false, true] {
+        let provider = LiveProvider::bind().await;
+        let mut proxy = LiveProxy::start(upstream(provider.base_url(), &["us"]), |_| {}).await;
+        let mut client = proxy.connect().await;
+        let first = if binary {
+            UpstreamMessage::Binary(setup().into_data())
+        } else {
+            setup()
+        };
+        client.send(first).await.unwrap();
+        for index in 0..3 {
+            client
+                .send(UpstreamMessage::Text(format!("audio-{index}").into()))
+                .await
+                .unwrap();
+        }
+
+        let (mut rejected, location, _) = provider.accept().await;
+        assert_eq!(location, "global");
+        sync(&mut client).await;
+        rejected.send(close(1008, &rejection("global"))).await.unwrap();
+
+        let (mut serving, location, sent_setup) = provider.accept().await;
+        assert_eq!(location, "us");
+        assert_eq!(sent_setup.is_binary(), binary, "the setup keeps its opcode");
+        client
+            .send(UpstreamMessage::Text("audio-3".into()))
+            .await
+            .unwrap();
+        serving.send(setup_complete()).await.unwrap();
+        for index in 0..4 {
+            assert_eq!(
+                next(&mut serving).await,
+                UpstreamMessage::Text(format!("audio-{index}").into())
+            );
+        }
+        serving
+            .send(UpstreamMessage::Text("transcript".into()))
+            .await
+            .unwrap();
+        assert_eq!(next(&mut client).await, setup_complete());
+        assert_eq!(
+            next(&mut client).await,
+            UpstreamMessage::Text("transcript".into()),
+            "setup completes exactly once"
+        );
+        client.close(None).await.unwrap();
+        while serving.next().await.is_some() {}
+
+        let (attempts, regional) = proxy.finished_events().await;
+        assert_eq!(attempts, [1, 2]);
+        assert_eq!(regional, [false, true]);
+
+        // The next session starts where the model is served.
+        let mut client = proxy.connect().await;
+        client.send(setup()).await.unwrap();
+        let (_serving, location, _) = provider.accept().await;
+        assert_eq!(location, "us");
+        assert_eq!(proxy.signed_locations(), ["global", "us", "us"]);
+    }
+}
+
+#[tokio::test]
+async fn qa_loc_live_other_closes_never_move_the_session() {
+    let other_model = "Publisher model `projects/project-123/locations/global/publishers/google/models/other` was not found";
+    for (complete, code, reason) in [
+        (true, 1008, rejection("global")),
+        (false, 1008, "Request contains an invalid argument.".to_owned()),
+        (false, 1008, other_model.to_owned()),
+        (false, 1011, rejection("global")),
+    ] {
+        let provider = LiveProvider::bind().await;
+        let proxy = LiveProxy::start(upstream(provider.base_url(), &["us"]), |_| {}).await;
+        let mut client = proxy.connect().await;
+        client.send(setup()).await.unwrap();
+        let (mut socket, _, _) = provider.accept().await;
+        if complete {
+            socket.send(setup_complete()).await.unwrap();
+            assert_eq!(next(&mut client).await, setup_complete());
+        }
+        socket.send(close(code, &reason)).await.unwrap();
+        assert_eq!(next_close(&mut client).await, (code, reason));
+        provider.assert_no_pending_connection();
+        assert_eq!(proxy.signed_locations(), ["global"]);
+
+        // Nothing was learned, so the next session uses the primary again.
+        let mut client = proxy.connect().await;
+        client.send(setup()).await.unwrap();
+        assert_eq!(provider.accept().await.1, "global");
+    }
+}
+
+#[tokio::test]
+async fn qa_loc_live_returns_the_first_rejection_when_no_location_serves_the_model() {
+    let provider = LiveProvider::bind().await;
+    let mut proxy = LiveProxy::start(upstream(provider.base_url(), &["us", "eu"]), |_| {}).await;
+    let mut client = proxy.connect().await;
+    client.send(setup()).await.unwrap();
+    for expected in ["global", "us", "eu"] {
+        let (mut socket, location, _) = provider.accept().await;
+        assert_eq!(location, expected);
+        socket.send(close(1008, &rejection(expected))).await.unwrap();
+    }
+    assert_eq!(next_close(&mut client).await, (1008, rejection("global")));
+    assert_eq!(proxy.finished_events().await.0, [1, 2, 3]);
+
+    // Known rejections cost one attempt at the primary, not another sweep.
+    let mut client = proxy.connect().await;
+    client.send(setup()).await.unwrap();
+    let (mut socket, location, _) = provider.accept().await;
+    assert_eq!(location, "global");
+    socket.send(close(1008, &rejection("global"))).await.unwrap();
+    assert_eq!(next_close(&mut client).await, (1008, rejection("global")));
+    provider.assert_no_pending_connection();
+}
+
+/// The affinity store of a deployment, shared by its replicas.
+struct OwnerStore {
+    inner: cc_lb_storage_sqlite::SqliteStorage,
+    fail_binds: AtomicBool,
+    fail_lookups: AtomicBool,
+    calls: AtomicU64,
+}
+
+impl OwnerStore {
+    async fn new() -> Arc<Self> {
+        let inner =
+            cc_lb_storage_sqlite::open_sqlite("sqlite::memory:", Arc::new(cc_lb_clock::SystemClock))
+                .await
+                .unwrap();
+        inner.initialize().await.unwrap();
+        Arc::new(Self {
+            inner,
+            fail_binds: AtomicBool::new(false),
+            fail_lookups: AtomicBool::new(false),
+            calls: AtomicU64::new(0),
+        })
+    }
+
+    /// Stores `record`, returning the copy that a proxy serves.
+    async fn add(&self, mut record: UpstreamRecord) -> UpstreamRecord {
+        let created = cc_lb_storage_api::UpstreamStore::create(
+            &self.inner,
+            cc_lb_storage_api::UpstreamCreate {
+                id: record.id,
+                name: record.name.clone(),
+                kind: record.kind,
+                // Storage forbids a custom origin next to fallbacks.
+                base_url: None,
+                api_key_ciphertext: Some(vec![1]),
+                oauth_tokens: None,
+                warmup_enabled: false,
+                warmup_dialect_plugin: None,
+                workspace_id: None,
+                vertex: record.vertex.clone(),
+                vertex_credential_type: record
+                    .vertex
+                    .is_some()
+                    .then_some(cc_lb_domain::VertexCredentialType::ServiceAccount),
+                vertex_quota_project_id: None,
+                api_key_access: None,
+            },
+        )
+        .await
+        .unwrap();
+        record.revision = created.revision;
+        record
+    }
+
+    async fn replica(self: &Arc<Self>, records: &[UpstreamRecord]) -> LiveProxy {
+        let store = Arc::clone(self);
+        LiveProxy::start_full(
+            records.to_vec(),
+            Arc::new(FixtureKeyStore),
+            |lifecycle| lifecycle.with_upstream_affinity_store(store),
+            |_| {},
+        )
+        .await
+    }
+}
+
+fn storage_down() -> cc_lb_storage_api::StorageError {
+    cc_lb_storage_api::StorageError::Conflict {
+        message: "storage is down".to_owned(),
+    }
+}
+
+#[async_trait]
+impl cc_lb_storage_api::UpstreamAffinityStore for OwnerStore {
+    async fn read_upstream_owner_epoch(
+        &self,
+        upstream_id: Uuid,
+        expected_spec_revision: u64,
+    ) -> StorageResult<Option<u64>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.inner
+            .read_upstream_owner_epoch(upstream_id, expected_spec_revision)
+            .await
+    }
+
+    async fn resolve_upstream_affinities(
+        &self,
+        keys: &[cc_lb_storage_api::UpstreamAffinityKey],
+        now_unix_secs: u64,
+        ttl_secs: u64,
+    ) -> StorageResult<Vec<cc_lb_storage_api::UpstreamAffinityBinding>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail_lookups.load(Ordering::SeqCst) {
+            return Err(storage_down());
+        }
+        self.inner
+            .resolve_upstream_affinities(keys, now_unix_secs, ttl_secs)
+            .await
+    }
+
+    async fn bind_upstream_affinities(
+        &self,
+        bindings: &[cc_lb_storage_api::UpstreamAffinityBinding],
+        now_unix_secs: u64,
+        ttl_secs: u64,
+    ) -> StorageResult<()> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail_binds.load(Ordering::SeqCst) {
+            return Err(storage_down());
+        }
+        self.inner
+            .bind_upstream_affinities(bindings, now_unix_secs, ttl_secs)
+            .await
+    }
+
+    async fn purge_expired_upstream_affinities(
+        &self,
+        now_unix_secs: u64,
+        ttl_secs: u64,
+        batch_size: usize,
+    ) -> StorageResult<u64> {
+        self.inner
+            .purge_expired_upstream_affinities(now_unix_secs, ttl_secs, batch_size)
+            .await
+    }
+}
+
+fn resumption_setup(field: &str) -> UpstreamMessage {
+    UpstreamMessage::Text(format!(r#"{{"setup":{{"model":"models/{MODEL}",{field}}}}}"#).into())
+}
+
+fn resume(handle: &str) -> UpstreamMessage {
+    resumption_setup(&format!(r#""sessionResumption":{{"handle":"{handle}"}}"#))
+}
+
+fn handle_update(handle: &str) -> UpstreamMessage {
+    UpstreamMessage::Binary(
+        format!(r#"{{"sessionResumptionUpdate":{{"newHandle":"{handle}","resumable":true}}}}"#)
+            .into(),
+    )
+}
+
+/// Runs a session on the location that accepts it until the client holds every
+/// handle in `updates`.
+async fn issue_handles(
+    client: &mut ClientSocket,
+    serving: &mut ProviderSocket,
+    updates: &[UpstreamMessage],
+) {
+    serving.send(setup_complete()).await.unwrap();
+    assert_eq!(next(client).await, setup_complete());
+    for update in updates {
+        serving.send(update.clone()).await.unwrap();
+        assert_eq!(&next(client).await, update);
+    }
+    client.close(None).await.unwrap();
+    while serving.next().await.is_some() {}
+}
+
+async fn refused_status(client: &mut ClientSocket) -> u64 {
+    let error: Value = serde_json::from_str(next(client).await.to_text().unwrap()).unwrap();
+    assert!(matches!(next(client).await, UpstreamMessage::Close(_)));
+    error["status"].as_u64().unwrap()
+}
+
+#[tokio::test]
+async fn qa_loc_live_handle_resumes_at_the_location_that_issued_it() {
+    let store = OwnerStore::new().await;
+    let provider = LiveProvider::bind().await;
+    let record = store.add(upstream(provider.base_url(), &["us"])).await;
+    let proxy = store.replica(std::slice::from_ref(&record)).await;
+    let mut client = proxy.connect().await;
+    client
+        .send(resumption_setup(r#""sessionResumption":{}"#))
+        .await
+        .unwrap();
+    let (mut socket, _, _) = provider.accept().await;
+    socket.send(close(1008, &rejection("global"))).await.unwrap();
+    let (mut serving, location, _) = provider.accept().await;
+    assert_eq!(location, "us");
+    issue_handles(
+        &mut client,
+        &mut serving,
+        &[
+            handle_update("binary"),
+            UpstreamMessage::Text(
+                r#"{"session_resumption_update":{"new_handle":"text","resumable":true}}"#.into(),
+            ),
+            UpstreamMessage::Text(r#"{"sessionResumptionUpdate":{"resumable":false}}"#.into()),
+        ],
+    )
+    .await;
+
+    for setup in [
+        resume("binary"),
+        resumption_setup(r#""session_resumption":{"handle":"text"}"#),
+    ] {
+        // Another replica has not learned that global refuses the model.
+        let proxy = store.replica(std::slice::from_ref(&record)).await;
+        let mut client = proxy.connect().await;
+        client.send(setup).await.unwrap();
+        let (mut socket, location, _) = provider.accept().await;
+        assert_eq!(location, "us", "the first dial reaches the session");
+        socket.send(close(1008, &rejection("us"))).await.unwrap();
+        assert_eq!(next_close(&mut client).await, (1008, rejection("us")));
+        provider.assert_no_pending_connection();
+    }
+}
+
+#[tokio::test]
+async fn qa_loc_live_handle_stays_with_the_upstream_that_issued_it() {
+    for kind in [UpstreamKind::VertexCredential, UpstreamKind::GeminiApiKey] {
+        let store = OwnerStore::new().await;
+        let first = LiveProvider::bind().await;
+        let issuer = LiveProvider::bind().await;
+        let mut records = Vec::new();
+        for (id, provider) in [(1, &first), (2, &issuer)] {
+            let mut record = upstream(provider.base_url(), &[]);
+            record.id = Uuid::from_u128(id);
+            record.name = format!("live-{id}");
+            record.kind = kind;
+            if kind == UpstreamKind::GeminiApiKey {
+                record.vertex = None;
+            }
+            records.push(store.add(record).await);
+        }
+        {
+            let proxy = store.replica(&records[1..]).await;
+            let mut client = proxy.connect().await;
+            client
+                .send(resumption_setup(r#""sessionResumption":{}"#))
+                .await
+                .unwrap();
+            let (mut serving, _, _) = issuer.accept().await;
+            issue_handles(&mut client, &mut serving, &[handle_update("handle-1")]).await;
+        }
+        let proxy = store.replica(&records).await;
+        let mut client = proxy.connect().await;
+        client.send(resume("handle-1")).await.unwrap();
+        let (mut serving, _, _) = issuer.accept().await;
+        serving.send(setup_complete()).await.unwrap();
+        assert_eq!(next(&mut client).await, setup_complete());
+        first.assert_no_pending_connection();
+
+        // An unavailable owner is an error, never another upstream.
+        records[1].enabled = false;
+        let proxy = store.replica(&records).await;
+        let mut client = proxy.connect().await;
+        client.send(resume("handle-1")).await.unwrap();
+        assert_eq!(refused_status(&mut client).await, 409);
+        first.assert_no_pending_connection();
+        issuer.assert_no_pending_connection();
+    }
+}
+
+/// Resolves the fixture key to another principal.
+struct OtherPrincipalKeys;
+
+const OTHER_PRINCIPAL: &str = "principal-other";
+
+#[async_trait]
+impl ManagedKeyStore for OtherPrincipalKeys {
+    async fn issue(
+        &self,
+        principal_id: &str,
+        key_id: &str,
+        params: IssueParams,
+    ) -> StorageResult<StoredApiKeyRecord> {
+        FixtureKeyStore.issue(principal_id, key_id, params).await
+    }
+
+    async fn get(
+        &self,
+        _principal_id: &str,
+        key_id: &str,
+    ) -> StorageResult<Option<StoredApiKeyRecord>> {
+        FixtureKeyStore.get(TEST_PRINCIPAL, key_id).await
+    }
+
+    async fn lookup_by_index_hash(
+        &self,
+        index_hash: &[u8; 32],
+    ) -> StorageResult<Option<(String, String, StoredApiKeyRecord)>> {
+        let found = FixtureKeyStore.lookup_by_index_hash(index_hash).await?;
+        Ok(found.map(|(_, key_id, record)| (OTHER_PRINCIPAL.to_owned(), key_id, record)))
+    }
+
+    async fn list_by_principal(
+        &self,
+        _principal_id: &str,
+    ) -> StorageResult<Vec<StoredApiKeyRecord>> {
+        FixtureKeyStore.list_by_principal(TEST_PRINCIPAL).await
+    }
+
+    async fn list_all(&self) -> StorageResult<Vec<(String, String, StoredApiKeyRecord)>> {
+        FixtureKeyStore.list_all().await
+    }
+
+    async fn update(
+        &self,
+        principal_id: &str,
+        key_id: &str,
+        mutation: ApiKeyMutation,
+    ) -> StorageResult<()> {
+        FixtureKeyStore.update(principal_id, key_id, mutation).await
+    }
+
+    async fn revoke_zero_secrets(&self, principal_id: &str, key_id: &str) -> StorageResult<()> {
+        FixtureKeyStore
+            .revoke_zero_secrets(principal_id, key_id)
+            .await
+    }
+}
+
+#[tokio::test]
+async fn qa_loc_live_handle_binding_belongs_to_its_principal_and_owner_identity() {
+    let store = OwnerStore::new().await;
+    let provider = LiveProvider::bind().await;
+    let mut record = store.add(upstream(provider.base_url(), &["us"])).await;
+    let proxy = store.replica(std::slice::from_ref(&record)).await;
+    let mut client = proxy.connect().await;
+    client
+        .send(resumption_setup(r#""sessionResumption":{}"#))
+        .await
+        .unwrap();
+    let (mut socket, _, _) = provider.accept().await;
+    socket.send(close(1008, &rejection("global"))).await.unwrap();
+    let (mut serving, _, _) = provider.accept().await;
+    issue_handles(&mut client, &mut serving, &[handle_update("handle-1")]).await;
+
+    // The binding reveals nothing to another principal: ordinary selection.
+    let affinity = Arc::clone(&store);
+    let proxy = LiveProxy::start_full(
+        vec![record.clone()],
+        Arc::new(OtherPrincipalKeys),
+        |lifecycle| lifecycle.with_upstream_affinity_store(affinity),
+        |state| {
+            let view = state.dynamic_view.load();
+            let principals = PrincipalView::for_tests(
+                OTHER_PRINCIPAL,
+                true,
+                vec!["*".to_owned()],
+                Vec::new(),
+                HashMap::new(),
+            );
+            state.dynamic_view.store(
+                cc_lb_control::DynamicViewBuilder::from_view(&view)
+                    .principal_view(Arc::new(principals))
+                    .build(),
+            );
+        },
+    )
+    .await;
+    let mut client = proxy.connect().await;
+    client.send(resume("handle-1")).await.unwrap();
+    let (_socket, location, _) = provider.accept().await;
+    assert_eq!(location, "global");
+
+    // The same upstream now names another project.
+    let config = record.vertex.as_mut().unwrap();
+    config.target = cc_lb_domain::VertexTarget::Regional {
+        project_id: "project-456".into(),
+        location: "global".into(),
+    };
+    record.revision = cc_lb_storage_api::UpstreamStore::update(
+        &store.inner,
+        record.id,
+        record.revision,
+        cc_lb_storage_api::UpstreamUpdate {
+            vertex: Some(record.vertex.clone()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap()
+    .revision;
+    let proxy = store.replica(&[record]).await;
+    let mut client = proxy.connect().await;
+    client.send(resume("handle-1")).await.unwrap();
+    assert_eq!(refused_status(&mut client).await, 409);
+    provider.assert_no_pending_connection();
+}
+
+#[tokio::test]
+async fn qa_loc_live_handle_of_a_removed_location_is_refused() {
+    let store = OwnerStore::new().await;
+    let provider = LiveProvider::bind().await;
+    let mut record = store.add(upstream(provider.base_url(), &["us"])).await;
+    let proxy = store.replica(std::slice::from_ref(&record)).await;
+    let mut client = proxy.connect().await;
+    client
+        .send(resumption_setup(r#""sessionResumption":{}"#))
+        .await
+        .unwrap();
+    let (mut socket, _, _) = provider.accept().await;
+    socket.send(close(1008, &rejection("global"))).await.unwrap();
+    let (mut serving, _, _) = provider.accept().await;
+    issue_handles(&mut client, &mut serving, &[handle_update("handle-1")]).await;
+
+    record.vertex.as_mut().unwrap().fallback_locations.clear();
+    record.revision = cc_lb_storage_api::UpstreamStore::update(
+        &store.inner,
+        record.id,
+        record.revision,
+        cc_lb_storage_api::UpstreamUpdate {
+            vertex: Some(record.vertex.clone()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap()
+    .revision;
+    let proxy = store.replica(&[record]).await;
+    let mut client = proxy.connect().await;
+    client.send(resume("handle-1")).await.unwrap();
+    assert_eq!(refused_status(&mut client).await, 409);
+    provider.assert_no_pending_connection();
+}
+
+#[tokio::test]
+async fn qa_loc_live_unknown_handle_moves_past_a_location_that_refuses_the_model() {
+    for key in ["sessionResumption", "session_resumption"] {
+        let store = OwnerStore::new().await;
+        let provider = LiveProvider::bind().await;
+        let record = store.add(upstream(provider.base_url(), &["us"])).await;
+        let proxy = store.replica(&[record]).await;
+        let mut client = proxy.connect().await;
+        client
+            .send(resumption_setup(&format!(
+                r#""{key}":{{"handle":"issued-elsewhere"}}"#
+            )))
+            .await
+            .unwrap();
+        let (mut socket, location, _) = provider.accept().await;
+        assert_eq!(location, "global");
+        socket.send(close(1008, &rejection("global"))).await.unwrap();
+        let (mut serving, location, sent) = provider.accept().await;
+        assert_eq!(location, "us");
+        let sent: Value = serde_json::from_slice(&sent.into_data()).unwrap();
+        assert_eq!(sent["setup"][key]["handle"], "issued-elsewhere");
+        serving.send(setup_complete()).await.unwrap();
+        assert_eq!(next(&mut client).await, setup_complete());
+    }
+}
+
+#[tokio::test]
+async fn qa_loc_live_handle_is_never_delivered_without_its_binding() {
+    let store = OwnerStore::new().await;
+    let provider = LiveProvider::bind().await;
+    let record = store.add(upstream(provider.base_url(), &["us"])).await;
+    let proxy = store.replica(&[record]).await;
+
+    // A session that did not ask for resumption costs no storage work.
+    let mut client = proxy.connect().await;
+    client.send(setup()).await.unwrap();
+    let (mut serving, _, _) = provider.accept().await;
+    issue_handles(&mut client, &mut serving, &[handle_update("unasked")]).await;
+    assert_eq!(store.calls.load(Ordering::SeqCst), 0);
+
+    store.fail_binds.store(true, Ordering::SeqCst);
+    let mut client = proxy.connect().await;
+    client
+        .send(resumption_setup(r#""sessionResumption":{}"#))
+        .await
+        .unwrap();
+    let (mut serving, _, _) = provider.accept().await;
+    serving.send(setup_complete()).await.unwrap();
+    assert_eq!(next(&mut client).await, setup_complete());
+    serving.send(handle_update("lost")).await.unwrap();
+    assert_eq!(refused_status(&mut client).await, 503);
+    while serving.next().await.is_some() {}
+
+    store.fail_lookups.store(true, Ordering::SeqCst);
+    let mut client = proxy.connect().await;
+    client.send(resume("handle-1")).await.unwrap();
+    assert_eq!(refused_status(&mut client).await, 503);
+    provider.assert_no_pending_connection();
+}
+
+#[tokio::test]
+async fn qa_loc_live_without_fallbacks_relays_the_rejection_and_early_frames_unheld() {
+    let provider = LiveProvider::bind().await;
+    let proxy = LiveProxy::start(upstream(provider.base_url(), &[]), |_| {}).await;
+    let mut client = proxy.connect().await;
+    client.send(setup()).await.unwrap();
+    client
+        .send(UpstreamMessage::Text("early".into()))
+        .await
+        .unwrap();
+    let (mut socket, location, _) = provider.accept().await;
+    assert_eq!(location, "global");
+    assert_eq!(next(&mut socket).await, UpstreamMessage::Text("early".into()));
+    socket.send(close(1008, &rejection("global"))).await.unwrap();
+    assert_eq!(next_close(&mut client).await, (1008, rejection("global")));
+    provider.assert_no_pending_connection();
+    assert_eq!(proxy.signed_locations(), ["primary-only"]);
+}
+
+#[tokio::test]
+async fn qa_loc_live_held_frames_are_bounded() {
+    let provider = LiveProvider::bind().await;
+    let proxy = LiveProxy::start(upstream(provider.base_url(), &["us"]), |state| {
+        state.body_caps.messages = 4096;
+    })
+    .await;
+    let mut client = proxy.connect().await;
+    client.send(setup()).await.unwrap();
+    let (mut socket, _, _) = provider.accept().await;
+    for _ in 0..3 {
+        client
+            .send(UpstreamMessage::Binary(vec![0; 2000].into()))
+            .await
+            .unwrap();
+    }
+    assert_eq!(next_close(&mut client).await.0, 1009);
+    assert!(matches!(next(&mut socket).await, UpstreamMessage::Close(_)));
+    provider.assert_no_pending_connection();
+}
+
+#[tokio::test]
+async fn qa_loc_live_client_close_or_drain_during_hold_never_reconnects() {
+    for drain in [false, true] {
+        let provider = LiveProvider::bind().await;
+        let mut proxy = LiveProxy::start(upstream(provider.base_url(), &["us"]), |_| {}).await;
+        let mut client = proxy.connect().await;
+        client.send(setup()).await.unwrap();
+        let (mut socket, _, _) = provider.accept().await;
+        sync(&mut client).await;
+        if drain {
+            proxy.drain.trigger();
+            socket.send(close(1008, &rejection("global"))).await.unwrap();
+            assert!(matches!(next(&mut client).await, UpstreamMessage::Close(_)));
+        } else {
+            client.close(None).await.unwrap();
+            assert!(matches!(next(&mut socket).await, UpstreamMessage::Close(_)));
+        }
+        proxy.finished_events().await;
+        provider.assert_no_pending_connection();
+    }
+}
+
+#[tokio::test]
+async fn qa_loc_live_silent_provider_receives_held_frames_after_the_hold() {
+    let provider = LiveProvider::bind().await;
+    let proxy = LiveProxy::start(upstream(provider.base_url(), &["us"]), |_| {}).await;
+    let mut client = proxy.connect().await;
+    client.send(setup()).await.unwrap();
+    client
+        .send(UpstreamMessage::Text("early".into()))
+        .await
+        .unwrap();
+    let (mut socket, _, _) = provider.accept().await;
+    sync(&mut client).await;
+    assert!(socket.next().now_or_never().is_none(), "the frame is held");
+    tokio::time::pause();
+    tokio::time::advance(crate::app::realtime_websocket::LIVE_SETUP_HOLD).await;
+    tokio::time::resume();
+    assert_eq!(next(&mut socket).await, UpstreamMessage::Text("early".into()));
+    socket.send(setup_complete()).await.unwrap();
+    assert_eq!(next(&mut client).await, setup_complete());
+}
+
+#[tokio::test]
+async fn qa_loc_live_failed_second_handshake_reports_its_status() {
+    let provider = LiveProvider::bind().await;
+    let mut proxy = LiveProxy::start(upstream(provider.base_url(), &["us", "eu"]), |_| {}).await;
+    let mut client = proxy.connect().await;
+    client.send(setup()).await.unwrap();
+    let (mut socket, _, _) = provider.accept().await;
+    socket.send(close(1008, &rejection("global"))).await.unwrap();
+
+    provider.refuse("429 Too Many Requests").await;
+
+    let error: Value = serde_json::from_str(next(&mut client).await.to_text().unwrap()).unwrap();
+    assert_eq!(error["status"], 429);
+    assert!(matches!(next(&mut client).await, UpstreamMessage::Close(_)));
+    assert_eq!(proxy.finished_events().await.0, [1, 2]);
+    provider.assert_no_pending_connection();
+    assert_eq!(proxy.signed_locations(), ["global", "us"]);
+}
+
+/// Every ending reaches a client that is still streaming, even when the client
+/// reads only after the session is over.
+#[tokio::test]
+async fn qa_loc_live_ending_survives_unread_client_frames() {
+    #[derive(Debug, Clone, Copy)]
+    enum Ending {
+        InvalidSetup,
+        RefusedHandshake,
+        RefusedSecondHandshake,
+        ProviderClose,
+    }
+    for ending in [
+        Ending::InvalidSetup,
+        Ending::RefusedHandshake,
+        Ending::RefusedSecondHandshake,
+        Ending::ProviderClose,
+    ] {
+        for _ in 0..10 {
+            let provider = LiveProvider::bind().await;
+            let fallbacks: &[&str] = match ending {
+                Ending::RefusedSecondHandshake => &["us"],
+                _ => &[],
+            };
+            let mut proxy =
+                LiveProxy::start(upstream(provider.base_url(), fallbacks), |_| {}).await;
+            let mut client = proxy.connect().await;
+            client
+                .feed(match ending {
+                    Ending::InvalidSetup => UpstreamMessage::Text(r#"{"setup":{}}"#.into()),
+                    _ => setup(),
+                })
+                .await
+                .unwrap();
+            for _ in 0..64 {
+                client
+                    .feed(UpstreamMessage::Binary(vec![b'a'; 1024].into()))
+                    .await
+                    .unwrap();
+            }
+            client.flush().await.unwrap();
+
+            match ending {
+                Ending::InvalidSetup => {}
+                Ending::RefusedHandshake => provider.refuse("403 Forbidden").await,
+                Ending::RefusedSecondHandshake => {
+                    let (mut socket, _, _) = provider.accept().await;
+                    socket.send(close(1008, &rejection("global"))).await.unwrap();
+                    provider.refuse("403 Forbidden").await;
+                }
+                Ending::ProviderClose => {
+                    let (mut socket, _, _) = provider.accept().await;
+                    socket.send(close(1011, "session ended")).await.unwrap();
+                }
+            }
+            proxy.finished_events().await;
+
+            let expected = match ending {
+                Ending::ProviderClose => {
+                    assert_eq!(
+                        next_close(&mut client).await,
+                        (1011, "session ended".to_owned())
+                    );
+                    continue;
+                }
+                Ending::InvalidSetup => 400,
+                _ => 403,
+            };
+            let error: Value =
+                serde_json::from_str(next(&mut client).await.to_text().unwrap()).unwrap();
+            assert_eq!(error["status"], expected, "{ending:?}");
+            // The client has not closed yet, but nothing waits for it.
+            assert_eq!(proxy.drain.in_flight(), 0, "{ending:?}");
+            assert!(matches!(next(&mut client).await, UpstreamMessage::Close(_)));
+        }
+    }
+}
