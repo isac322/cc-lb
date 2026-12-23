@@ -890,11 +890,14 @@ pub(super) fn gemini_cooldown_key(
     Some(ModelCooldownKey(Uuid::from_bytes(key)))
 }
 
-/// Milliseconds left on the requested model's cooldown for each cooling candidate.
+/// Milliseconds left on the requested model's cooldown for each cooling candidate,
+/// at the Vertex location that would serve it.
 /// Empty for other providers and whenever no model is cooling down.
-pub(super) fn gemini_cooldowns(
+pub(super) fn gemini_cooldowns<'v>(
     availability: &UpstreamAvailability,
-    view: &DynamicView,
+    view: &'v DynamicView,
+    locations: &mut vertex_location::VertexLocations<'v>,
+    now_unix_secs: u64,
     request_kind: RequestKind,
     ctx: &RequestContext,
     candidates: &[UpstreamCandidate],
@@ -910,6 +913,7 @@ pub(super) fn gemini_cooldowns(
                 .any(|candidate| candidate.upstream_id == record.id)
         })
         .filter_map(|record| {
+            let record = locations.effective(record, now_unix_secs).unwrap_or(record);
             let left = |kind| {
                 gemini_cooldown_key(record, kind, ctx)
                     .map_or(0, |key| availability.model_cooldown_remaining_ms(key))
@@ -1043,6 +1047,8 @@ impl<'v, 'a> FailoverRouter<'v, 'a> {
         let model_cooldowns = gemini_cooldowns(
             &lifecycle.availability,
             self.view,
+            &mut self.locations,
+            now_unix_secs,
             self.request_kind,
             ctx,
             &candidates,

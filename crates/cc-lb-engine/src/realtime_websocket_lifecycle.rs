@@ -604,6 +604,7 @@ impl Lifecycle {
                     .with_origin(info.ws_origin));
                 }
             };
+            let limit_reserve_ms = duration_to_ms(reserve_started.elapsed());
             let reservation_id = limit
                 .as_ref()
                 .and_then(|limit| limit.reservation.as_ref())
@@ -622,7 +623,7 @@ impl Lifecycle {
                         amount: limit.as_ref().map_or(0, |limit| {
                             limit.request.max_tokens.unwrap_or(0).max(0) as u64
                         }),
-                        limit_reserve_ms: Some(duration_to_ms(reserve_started.elapsed())),
+                        limit_reserve_ms: Some(limit_reserve_ms),
                     },
                 });
             }
@@ -649,6 +650,7 @@ impl Lifecycle {
                     vertex_location::LiveAdmission {
                         ctx: ctx.clone(),
                         request: limit.as_ref().map(|limit| limit.request.clone()),
+                        limit_reserve_ms,
                         regional_price,
                         route,
                     },
@@ -825,7 +827,6 @@ impl Lifecycle {
             if let Some(observer) = session.observer.as_ref() {
                 observer.clear_limit_reservation();
             }
-            let reserve_started = Instant::now();
             let mut limit = self
                 .reserve_limit(
                     &view.principal_view,
@@ -858,7 +859,8 @@ impl Lifecycle {
                         amount: limit.as_ref().map_or(0, |limit| {
                             limit.request.max_tokens.unwrap_or(0).max(0) as u64
                         }),
-                        limit_reserve_ms: Some(duration_to_ms(reserve_started.elapsed())),
+                        // The time of this replacement is retry overhead.
+                        limit_reserve_ms: Some(admission.limit_reserve_ms),
                     },
                 });
             }
@@ -877,12 +879,9 @@ impl Lifecycle {
             false,
         )
         .map_err(|_| signing_failed("could not shape provider WebSocket request"))?;
-        let signer_started = Instant::now();
         let signer = vertex_location::build_signer(&view, record, &upstream)
             .await
             .map_err(|_| signing_failed("could not load provider credentials"))?;
-        session.setup_timings.prepare_signer_ms =
-            Some(signer_started.elapsed().as_secs_f64() * 1_000.0);
         let sign_started = Instant::now();
         let signed = sign_request(signer.as_ref(), shaped.clone())
             .await

@@ -760,6 +760,7 @@ fn gemini_cooldown_key_follows_googles_quota_scope() {
                 location: location.to_owned().into(),
             },
             api_version: Default::default(),
+            fallback_locations: Vec::new(),
         });
         record
     };

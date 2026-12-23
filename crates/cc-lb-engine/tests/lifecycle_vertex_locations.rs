@@ -3,6 +3,7 @@
 //! are the ones Google would receive.
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use axum::body::Body;
@@ -40,6 +41,16 @@ use crate::common::{TestAuthn, TestState, collect_body, managed_api_key};
 const MODEL: &str = "gemini-2.5-flash";
 const GENERATE: &str = "/v1beta/models/gemini-2.5-flash:generateContent";
 const EVIDENCE_TTL_SECS: u64 = 15 * 60;
+/// Work that preparing a fallback location costs, once to load its credentials
+/// and once to admit it.
+const FALLBACK_WORK: Duration = Duration::from_millis(20);
+
+fn work(duration: Duration) {
+    let started = Instant::now();
+    while started.elapsed() < duration {
+        std::hint::spin_loop();
+    }
+}
 
 #[derive(Clone)]
 struct Signers {
@@ -93,6 +104,9 @@ impl SignerFactory for Signers {
         _upstream: &cc_lb_domain::Upstream,
         location: &str,
     ) -> Result<Arc<dyn Signer>, SignerError> {
+        if location == "us" {
+            work(FALLBACK_WORK);
+        }
         Ok(self.sign_with(Some(location)))
     }
 }
@@ -799,6 +813,46 @@ async fn qa_loc_failover_budget_and_cooldown_use_the_actual_location() {
     );
 }
 
+#[tokio::test]
+async fn qa_loc_next_request_avoids_the_location_that_is_cooling_down() {
+    let limited = record(1, "project-1", "global", &["us"]);
+    let healthy = record(2, "project-2", "global", &[]);
+    let proxy = Proxy::new(vec![limited.clone(), healthy.clone()]);
+    proxy
+        .google
+        .reply("project-1", "global", 404, missing_model("global"));
+    proxy
+        .google
+        .reply("project-1", "us", 429, error(429, "Resource exhausted."));
+    assert_eq!(proxy.generate().await.0, StatusCode::OK);
+    assert_eq!(
+        proxy.google.take_calls(),
+        ["project-1/global", "project-1/us", "project-2/global"]
+    );
+
+    // First choice of an independent request.
+    assert_eq!(proxy.generate().await.0, StatusCode::OK);
+    assert_eq!(proxy.google.take_calls(), ["project-2/global"]);
+
+    // Choice after another upstream failed.
+    proxy.replace(vec![
+        record(0, "project-0", "global", &[]),
+        limited,
+        healthy,
+    ]);
+    proxy.google.reply(
+        "project-0",
+        "global",
+        429,
+        error(429, "Resource exhausted."),
+    );
+    assert_eq!(proxy.generate().await.0, StatusCode::OK);
+    assert_eq!(
+        proxy.google.take_calls(),
+        ["project-0/global", "project-2/global"]
+    );
+}
+
 struct RegionalEstimator;
 
 impl LimitCostEstimator for RegionalEstimator {
@@ -817,6 +871,7 @@ impl LimitCostEstimator for RegionalEstimator {
     }
 
     fn with_vertex_regional_uplift(&self, _: &str, cost_micros: i64) -> i64 {
+        work(FALLBACK_WORK);
         cost_micros + 10
     }
 }
@@ -870,7 +925,25 @@ async fn qa_loc_admission_is_checked_for_the_location_that_will_be_charged() {
         assert_eq!(status, expected, "{body}");
         assert_eq!(proxy.google.take_calls().len(), calls);
         let mut order = Vec::new();
+        let mut reserve_ms = Vec::new();
+        let mut terminal = None;
         while let Ok(event) = events.try_recv() {
+            match &event {
+                LifecycleEvent::LimitDecision {
+                    decision:
+                        LimitDecisionKind::Reserved {
+                            limit_reserve_ms, ..
+                        },
+                    ..
+                } => reserve_ms.push(limit_reserve_ms.unwrap()),
+                LifecycleEvent::RequestTerminated {
+                    proxy_setup_ms,
+                    setup_timings,
+                    io_timings,
+                    ..
+                } => terminal = Some((*proxy_setup_ms, *setup_timings, *io_timings)),
+                _ => {}
+            }
             order.push(match event {
                 LifecycleEvent::RouteCompleted {
                     result: Ok(info), ..
@@ -892,6 +965,21 @@ async fn qa_loc_admission_is_checked_for_the_location_that_will_be_charged() {
             wanted.push("rejected");
         }
         assert_eq!(order, wanted, "an attempt is a physical dispatch");
+
+        // Setup stages describe the first attempt, so they fit in its setup.
+        let (setup_ms, stages, io) = terminal.expect("the request terminates");
+        let setup_ms = setup_ms.unwrap() + 1;
+        assert!(
+            reserve_ms.iter().all(|ms| *ms <= setup_ms),
+            "{reserve_ms:?} > {setup_ms}"
+        );
+        assert!(
+            stages.prepare_signer_ms.unwrap() <= setup_ms as f64,
+            "{stages:?} > {setup_ms}"
+        );
+        if expected == StatusCode::OK {
+            assert!(io.retry_overhead_ms.unwrap() >= 40.0, "{io:?}");
+        }
     }
 }
 

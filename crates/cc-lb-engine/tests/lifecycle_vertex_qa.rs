@@ -689,6 +689,7 @@ async fn vertex_429_cools_one_model_across_the_projects_credentials() {
                 location: location.to_owned().into(),
             },
             api_version: Default::default(),
+            fallback_locations: Vec::new(),
         });
         upstream
     };

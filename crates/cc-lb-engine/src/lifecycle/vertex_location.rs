@@ -259,6 +259,8 @@ pub(crate) struct LiveLocations {
 pub(super) struct LiveAdmission {
     pub(super) ctx: RequestContext,
     pub(super) request: Option<LimitRequest>,
+    /// How long the session's setup took to reserve its limits.
+    pub(super) limit_reserve_ms: u64,
     pub(super) regional_price: bool,
     pub(super) route: cc_lb_lifecycle::RouteInfo,
 }

@@ -6543,6 +6543,8 @@ impl Lifecycle {
             let model_cooldowns = routing::gemini_cooldowns(
                 &self.availability,
                 &view,
+                &mut vertex_locations,
+                now_unix_secs,
                 request_kind,
                 &ctx,
                 &candidates,
@@ -7169,6 +7171,7 @@ impl Lifecycle {
         let mut hybrid_unknown_retried = false;
         let mut same_upstream_hybrid_retry = false;
         let mut location_retry = false;
+        let mut limit_reserve_ms = None;
         let mut reuse_signer: Option<Arc<dyn Signer>> = None;
         let mut precomputed_usage: Option<UsageCounts> = None;
         let mut overload_already_recorded;
@@ -7401,7 +7404,10 @@ impl Lifecycle {
                         return Ok(response);
                     }
                 };
-                let limit_reserve_ms = duration_to_ms(limit_reserve_start.elapsed());
+                // A location retry is retry overhead, not request setup.
+                if !is_location_retry {
+                    limit_reserve_ms = Some(duration_to_ms(limit_reserve_start.elapsed()));
+                }
                 let reservation_id = active_limit
                     .as_ref()
                     .and_then(|limit| limit.reservation.as_ref())
@@ -7420,7 +7426,7 @@ impl Lifecycle {
                             amount: active_limit.as_ref().map_or(0, |limit| {
                                 limit.request.max_tokens.unwrap_or(0).max(0) as u64
                             }),
-                            limit_reserve_ms: Some(limit_reserve_ms),
+                            limit_reserve_ms,
                         },
                     });
                 }
@@ -7439,9 +7445,11 @@ impl Lifecycle {
                     vertex_location::build_signer(&view, routed.record, &routed.route.upstream)
                         .instrument(tracing::info_span!("proxy.prepare_signer"))
                         .await;
-                setup_timings.prepare_signer_ms =
-                    Some(prepare_signer_started.elapsed().as_secs_f64() * 1_000.0);
-                store_setup_timings(observer.as_ref(), setup_timings);
+                if !is_location_retry {
+                    setup_timings.prepare_signer_ms =
+                        Some(prepare_signer_started.elapsed().as_secs_f64() * 1_000.0);
+                    store_setup_timings(observer.as_ref(), setup_timings);
+                }
                 match signer_result {
                     Ok(signer) => signer,
                     Err(source) => {

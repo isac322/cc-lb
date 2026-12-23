@@ -47,6 +47,9 @@ impl SignerFactory for LocationSigners {
         location: &str,
     ) -> Result<Arc<dyn Signer>, SignerError> {
         self.0.lock().unwrap().push(location.to_owned());
+        if location == "us" {
+            work(STAGE_WORK);
+        }
         Ok(Arc::new(LocationSigner))
     }
 }
@@ -287,6 +290,76 @@ impl LiveProxy {
     }
 }
 
+impl LiveProxy {
+    /// Every interval of a session that moved once is attributed once.
+    async fn assert_move_timings(&mut self) {
+        let mut reserve_ms = Vec::new();
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(5), self.events.recv())
+                .await
+                .expect("the session terminates")
+                .unwrap();
+            match event {
+                LifecycleEvent::LimitDecision {
+                    decision:
+                        cc_lb_lifecycle::LimitDecisionKind::Reserved {
+                            limit_reserve_ms, ..
+                        },
+                    ..
+                } => reserve_ms.push(limit_reserve_ms.unwrap()),
+                LifecycleEvent::RequestTerminated {
+                    duration_ms,
+                    proxy_setup_ms,
+                    setup_timings,
+                    io_timings,
+                    attempt_timings,
+                    upstream_body_ms,
+                    ..
+                } => {
+                    let work_ms = STAGE_WORK.as_secs_f64() * 1_000.0;
+                    let setup_ms = proxy_setup_ms.unwrap();
+                    assert_eq!(reserve_ms.len(), 2);
+                    assert!(
+                        reserve_ms.iter().all(|ms| *ms <= setup_ms + 1),
+                        "{reserve_ms:?} > {setup_ms}"
+                    );
+                    assert!(
+                        setup_timings.prepare_signer_ms.unwrap() <= (setup_ms + 1) as f64,
+                        "{setup_timings:?} > {setup_ms}"
+                    );
+                    // The rejected connection, its replacement's admission and
+                    // its replacement's credentials.
+                    let overhead_ms = io_timings.retry_overhead_ms.unwrap();
+                    assert!(overhead_ms >= 3.0 * work_ms, "{overhead_ms}");
+                    let session_ms = upstream_body_ms.unwrap() as f64;
+                    let wait_ms = io_timings.response_body_wait_ms.unwrap();
+                    assert!(
+                        wait_ms >= work_ms.min(session_ms) && wait_ms <= session_ms,
+                        "{wait_ms} of {session_ms}"
+                    );
+                    let before = setup_ms as f64 + overhead_ms;
+                    let total = (duration_ms + 1) as f64;
+                    let ttfb_ms = attempt_timings.upstream_ttfb_ms.unwrap() as f64;
+                    assert!(before + session_ms <= total, "{session_ms} in {total}");
+                    assert!(before + ttfb_ms <= total, "{ttfb_ms} in {total}");
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Work that makes a timed stage measurable.
+const STAGE_WORK: Duration = Duration::from_millis(20);
+
+fn work(duration: Duration) {
+    let started = std::time::Instant::now();
+    while started.elapsed() < duration {
+        std::hint::spin_loop();
+    }
+}
+
 struct RegionalEstimator;
 
 impl cc_lb_engine::LimitCostEstimator for RegionalEstimator {
@@ -305,6 +378,7 @@ impl cc_lb_engine::LimitCostEstimator for RegionalEstimator {
     }
 
     fn with_vertex_regional_uplift(&self, _: &str, cost_micros: i64) -> i64 {
+        work(STAGE_WORK);
         cost_micros + 10
     }
 }
@@ -352,7 +426,10 @@ async fn qa_loc_live_move_replaces_the_reservation_with_the_regional_estimate() 
         .await;
         let mut client = proxy.connect().await;
         client.send(setup()).await.unwrap();
+        let turn = UpstreamMessage::Text(r#"{"clientContent":{"turnComplete":true}}"#.into());
+        client.send(turn.clone()).await.unwrap();
         let (mut socket, _, _) = provider.accept().await;
+        work(STAGE_WORK);
         socket.send(close(1008, &rejection("global"))).await.unwrap();
         if admitted {
             // Both estimates together would exceed the cap.
@@ -360,6 +437,14 @@ async fn qa_loc_live_move_replaces_the_reservation_with_the_regional_estimate() 
             assert_eq!(location, "us");
             serving.send(setup_complete()).await.unwrap();
             assert_eq!(next(&mut client).await, setup_complete());
+            assert_eq!(next(&mut serving).await, turn);
+            work(STAGE_WORK);
+            let answer = UpstreamMessage::Text(r#"{"serverContent":{"turnComplete":true}}"#.into());
+            serving.send(answer.clone()).await.unwrap();
+            assert_eq!(next(&mut client).await, answer);
+            client.close(None).await.unwrap();
+            while serving.next().await.is_some() {}
+            proxy.assert_move_timings().await;
         } else {
             let error: Value =
                 serde_json::from_str(next(&mut client).await.to_text().unwrap()).unwrap();
