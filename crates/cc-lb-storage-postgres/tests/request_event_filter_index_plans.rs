@@ -27,7 +27,10 @@ use cc_lb_storage_api::{
 };
 use cc_lb_storage_postgres::{
     PostgresStorage,
-    adapter::request_events::{explain_request_event_histogram, explain_request_event_list},
+    adapter::{
+        error_index,
+        request_events::{explain_request_event_histogram, explain_request_event_list},
+    },
 };
 use serde_json::Value;
 use sqlx::{AssertSqlSafe, PgPool};
@@ -127,6 +130,7 @@ async fn error_filters_use_the_error_order_index() -> Result<()> {
 async fn check_error_filters(pool: &PgPool) -> Result<()> {
     let storage = PostgresStorage::new(pool.clone(), Arc::new(cc_lb_clock::SystemClock));
     storage.initialize().await?;
+    ensure!(error_index::build(&pool.connect_options()).await?);
     sqlx::query(
         "INSERT INTO request_events_v1 \
          (ts, event_id, list_ts_ms, list_event_key, list_status, error_code, event_kind) \
