@@ -719,6 +719,27 @@ pub async fn request_event_kind_sets_filter_before_pagination<B: ConformanceBack
                 "{name}: list exhausted"
             );
 
+            // Two windows that meet at a millisecond return each row once.
+            if let Some(&middle) = expected.get(expected.len() / 2) {
+                let split = cursor_event(middle).ts_ms.expect("kind-set fixture time");
+                let mut newer = list_query(filters.clone(), source_kind, ROW_COUNT, None, None);
+                newer.since_ts_ms = Some(split);
+                newer.time_limit = Some(std::time::Duration::from_secs(20));
+                let older = list_query(filters.clone(), source_kind, ROW_COUNT, Some(split), None);
+                let mut rows = storage.list_request_events(&newer).await?;
+                assert!(rows.iter().all(|row| row.ts_ms >= Some(split)));
+                rows.extend(storage.list_request_events(&older).await?);
+                let ids: Vec<_> = rows
+                    .iter()
+                    .filter_map(|row| row.event_id.as_deref())
+                    .collect();
+                let expected_ids: Vec<_> = expected
+                    .iter()
+                    .map(|&index| expected_rows[index].1.as_str())
+                    .collect();
+                assert_eq!(ids, expected_ids, "{name}: split windows");
+            }
+
             let buckets = storage
                 .request_event_histogram(&RequestEventHistogramQuery {
                     since_unix_secs: 1_998_000,
@@ -1318,6 +1339,7 @@ fn list_query(
         limit,
         filters,
         source_kind: source_kind.map(str::to_owned),
+        ..Default::default()
     }
 }
 

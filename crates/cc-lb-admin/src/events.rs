@@ -1,6 +1,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 use crate::dashboard::parse_provider_families;
+use crate::event_search::{EventSearch, search_events};
 use cc_lb_request_log::{HarnessIdentity, RequestEventKind};
 use cc_lb_storage_api::{
     RequestEvent, RequestEventHistogramBucket, RequestEventHistogramQuery, RequestEventListItem,
@@ -109,6 +110,9 @@ pub struct RecentEventsPayload {
     /// that seeds its live tail with it cannot miss rows committed between the
     /// history request and the stream connect. Overlap is deduped by event id.
     pub cursor: u64,
+    /// Set when the search ran out of time: every match at or after this time
+    /// is in `events`. Send it back as `until_ts_ms` to search older events.
+    pub searched_to_ts_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -457,9 +461,16 @@ pub fn apply_filters_to_event(event: &RequestEvent, filters: &StreamFilters) -> 
 pub async fn build_recent_events_payload(
     storage: &dyn Storage,
     params: &RecentEventsParams,
+    now_unix_ms: u64,
 ) -> Result<RecentEventsPayload, EventsError> {
     let cursor = storage.current_request_event_cursor().await?;
-    let events = storage.list_request_events(&params.list_query()).await?;
+    let EventSearch {
+        events,
+        searched_to_ts_ms,
+    } = search_events(params.list_query(), now_unix_ms, |query| async move {
+        storage.list_request_events(&query).await
+    })
+    .await?;
     let count = events.len();
     let observed = !events.is_empty();
     Ok(RecentEventsPayload {
@@ -468,6 +479,7 @@ pub async fn build_recent_events_payload(
         count,
         limit: params.limit,
         cursor,
+        searched_to_ts_ms,
     })
 }
 
@@ -521,6 +533,7 @@ impl RecentEventsParams {
             limit: self.limit,
             filters: self.stream_filters().into_storage_filters(),
             source_kind: self.source_kind.clone(),
+            ..Default::default()
         }
     }
 }

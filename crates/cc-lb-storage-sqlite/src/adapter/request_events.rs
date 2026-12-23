@@ -315,7 +315,7 @@ async fn request_event_key_last_used(
 /// writer ever sets `ts` and `ts_ms` from separate clock reads.
 ///
 /// Do not tighten this to the exact window.
-const HISTOGRAM_INDEX_HINT_SLACK_MS: u64 = 60_000;
+pub(super) const HISTOGRAM_INDEX_HINT_SLACK_MS: u64 = 60_000;
 
 const HISTOGRAM_SQL_HEAD: &str = "SELECT MIN(MAX((list_ts_ms - ?1) / ?2, 0), ?3) AS bucket_index, \
         COUNT(*) AS total_count, \

@@ -7,6 +7,8 @@ export interface LogsPaginationProps {
   readonly totalRows: number;
   readonly pageSize: number;
   readonly hasMore: boolean;
+  /** Older requests are not searched yet, so the total can still grow. */
+  readonly partial?: boolean;
   readonly loadingNext?: boolean;
   readonly onPrev: () => void;
   readonly onNext: () => void;
@@ -19,6 +21,7 @@ export function LogsPagination({
   totalRows,
   pageSize,
   hasMore,
+  partial = false,
   loadingNext = false,
   onPrev,
   onNext,
@@ -26,7 +29,8 @@ export function LogsPagination({
 }: LogsPaginationProps) {
   const startRow = totalRows === 0 ? 0 : page * pageSize + 1;
   const endRow = Math.min((page + 1) * pageSize, totalRows);
-  const totalLabel = hasMore ? `${totalRows}+` : String(totalRows);
+  const totalLabel =
+    hasMore || (partial && totalRows > 0) ? `${totalRows}+` : String(totalRows);
   const showNextPending = !loading && loadingNext;
   return (
     <nav
