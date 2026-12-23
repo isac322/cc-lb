@@ -634,6 +634,43 @@ async fn qa_loc_6_cached_content_uses_only_the_primary_location() {
     assert_eq!(proxy.google.take_calls(), ["project-1/us"]);
 }
 
+/// Google serves custom voices at `global` only.
+#[tokio::test]
+async fn custom_voices_prefer_the_global_location() {
+    let speak = |voice: &str| {
+        json!({
+            "contents": [],
+            "generationConfig": {"speechConfig": {"voiceConfig": {"voice": voice}}},
+        })
+        .to_string()
+    };
+    let proxy = Proxy::new(vec![record(1, "project-1", "us", &["global"])]);
+    for (voice, location) in [("voice_mine", "project-1/global"), ("Kore", "project-1/us")] {
+        proxy.send(Method::POST, GENERATE, &speak(voice)).await;
+        assert_eq!(proxy.google.take_calls(), [location], "{voice}");
+    }
+
+    // A location that does not serve the model cannot serve the voice either.
+    proxy
+        .google
+        .reply("project-1", "global", 404, missing_model("global"));
+    for calls in [
+        ["project-1/global", "project-1/us"].as_slice(),
+        &["project-1/us"],
+    ] {
+        proxy
+            .send(Method::POST, GENERATE, &speak("voice_mine"))
+            .await;
+        assert_eq!(proxy.google.take_calls(), calls);
+    }
+
+    let proxy = Proxy::new(vec![record(1, "project-1", "us", &["eu"])]);
+    proxy
+        .send(Method::POST, GENERATE, &speak("voice_mine"))
+        .await;
+    assert_eq!(proxy.google.take_calls(), ["project-1/us"]);
+}
+
 #[derive(Default)]
 struct CacheSink(GeminiIndex);
 

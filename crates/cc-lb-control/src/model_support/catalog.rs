@@ -688,8 +688,12 @@ fn gemini_method(operation: &str) -> Option<&str> {
     if operation == "/v1beta/cachedContents" {
         return Some("createCachedContent");
     }
-    if operation == "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
-    {
+    if matches!(
+        operation,
+        "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+            | "/ws/google.cloud.aiplatform.v1.LlmBidiService/BidiGenerateContent"
+            | "/ws/google.cloud.aiplatform.v1beta1.LlmBidiService/BidiGenerateContent"
+    ) {
         return Some("bidiGenerateContent");
     }
     let (model, method) = operation

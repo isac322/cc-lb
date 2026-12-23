@@ -7,6 +7,7 @@ mod protocol_codec;
 pub(crate) use compat_request::CompatResponsePlan;
 #[path = "realtime_websocket_lifecycle.rs"]
 mod realtime_websocket_lifecycle;
+pub(crate) use realtime_websocket_lifecycle::LiveReadmission;
 pub use realtime_websocket_lifecycle::live_eligible;
 mod cache;
 pub(crate) mod identity;
@@ -92,15 +93,16 @@ pub(crate) use self::streaming::{
 pub(crate) use self::types::to_usage_snapshot;
 use self::types::{
     AttemptFailure, AttemptRateLimit, AttemptResponse, ConcurrentAttemptFuture,
-    ConcurrentAttemptInputs, FanoutAttemptResponse, LimitRejectionErr, LimitRejectionInfo,
-    MultiOwnerAffinityMatch, RawPassthroughDialect, RequestAffinityFailure, RequestAffinityOutcome,
-    RequestAffinityResolution, RequestBodyView, ResponseAffinityContext, ResponseBodyFuture,
-    StreamItemWrites, aggregate_fanout_usage_counts, apply_prompt_cache_timings,
-    bind_upstream_affinity_keys, body_cap_for_path, canonical_model_for_capability,
-    db_principal_kind_as_str, duration_to_ms, gemini_model_from_path, header_snapshot_from,
-    header_to_string, lifecycle_request_model, merge_fanout_directives, multipart_request_model,
-    multipart_xai_image_body_value, next_request_id, principal_kind_lite, push_buffered_data,
-    raw_passthrough_request, record_shape_internal_error, reduce_fanout, resolve_fanout_call_usage,
+    ConcurrentAttemptInputs, FanoutAttemptResponse, GeminiOwner, LimitRejectionErr,
+    LimitRejectionInfo, MultiOwnerAffinityMatch, RawPassthroughDialect, RequestAffinityFailure,
+    RequestAffinityOutcome, RequestAffinityResolution, RequestBodyView, ResponseAffinityContext,
+    ResponseBodyFuture, StreamItemWrites, aggregate_fanout_usage_counts,
+    apply_prompt_cache_timings, bind_upstream_affinity_keys, body_cap_for_path,
+    canonical_model_for_capability, db_principal_kind_as_str, duration_to_ms,
+    gemini_model_from_path, header_snapshot_from, header_to_string, lifecycle_request_model,
+    merge_fanout_directives, multipart_request_model, multipart_xai_image_body_value,
+    next_request_id, principal_kind_lite, push_buffered_data, raw_passthrough_request,
+    record_shape_internal_error, reduce_fanout, resolve_fanout_call_usage,
     response_start_unix_secs, responses_usage_value_to_counts, rewrite_json_request_body_headers,
     signer_error_kind, store_setup_timings, system_time_to_unix_millis, unix_now_ms,
     unsupported_operation_response,
@@ -247,10 +249,10 @@ use crate::upstream_affinity::{
     extract_response_affinity_keys_from_sse_event, extract_websocket_response_affinity_keys,
     gemini_cached_content_expiry, is_openai_codex_ws_previous_response_failover_eligible,
     is_openai_invalid_encrypted_content_http_error, is_openai_reasoning_owner_failover_eligible,
-    is_openai_unknown_reasoning_only, openai_encrypted_state_digests_by_last_occurrence,
-    openai_reasoning_owner_failover_mode, path_affinity_key, realtime_call_affinity_key,
-    request_observes_response_affinity, required_previous_response_key,
-    strip_openai_reasoning_encrypted_items,
+    is_openai_unknown_reasoning_only, live_frame_file_keys, names_custom_voice,
+    openai_encrypted_state_digests_by_last_occurrence, openai_reasoning_owner_failover_mode,
+    path_affinity_key, realtime_call_affinity_key, request_observes_response_affinity,
+    required_previous_response_key, strip_openai_reasoning_encrypted_items,
 };
 use crate::usage_decoder::{UsageDecoder, decode_full_body};
 #[cfg(test)]
@@ -1132,7 +1134,6 @@ impl Lifecycle {
         let mut first_upstream_id = None;
         let mut multiple_owners = false;
         let mut owner_epoch = None;
-        let mut gemini_epoch_conflict = false;
         let mut xai_pin_only = false;
         let mut verified_xai_epoch = None;
         for key in keys {
@@ -1173,11 +1174,6 @@ impl Lifecycle {
                 Some(_) => {}
                 None => first_upstream_id = Some(binding.upstream_id),
             }
-            if binding.key.provider == "gemini"
-                && owner_epoch.is_some_and(|epoch| epoch != binding.owner_epoch)
-            {
-                gemini_epoch_conflict = true;
-            }
             owner_epoch = Some(binding.owner_epoch);
         }
         let target_upstream_id = first_upstream_id.ok_or_else(not_established)?;
@@ -1192,13 +1188,6 @@ impl Lifecycle {
                 },
             ));
         }
-        if gemini_epoch_conflict {
-            return Err(RequestAffinityFailure {
-                status: StatusCode::CONFLICT,
-                error_type: "api_error",
-                message: UPSTREAM_AFFINITY_UNAVAILABLE_MESSAGE,
-            });
-        }
         Ok(RequestAffinityOutcome::Single(RequestAffinityResolution {
             target_upstream_id,
             owner_epoch: if xai_pin_only {
@@ -1210,6 +1199,68 @@ impl Lifecycle {
             },
             pending_keys,
         }))
+    }
+
+    /// Finds the upstream that owns the Gemini resources in `keys`. `None`
+    /// leaves routing free: nothing is named, or only files and voices whose
+    /// owner is unknown.
+    async fn resolve_gemini_owner(
+        &self,
+        _auth: &crate::Authenticated,
+        keys: &[UpstreamAffinityKey],
+    ) -> Result<Option<GeminiOwner>, RequestAffinityFailure> {
+        gemini_owner(
+            self.upstream_affinity_store.as_deref(),
+            keys,
+            unix_secs(self.clock.now()),
+            self.config.upstream_affinity_ttl.as_secs(),
+        )
+        .await
+    }
+
+    /// Work that checks the files in a Live client frame against the upstream
+    /// of `session`, or `None` when the frame names no file. Finish it before
+    /// sending the frame. It borrows nothing, so the relay can serve the rest
+    /// of the session meanwhile.
+    pub fn resolve_live_frame_owner(
+        &self,
+        auth: &crate::Authenticated,
+        session: &crate::realtime_websocket::RealtimeWebSocketSession,
+        frame: &[u8],
+    ) -> Option<impl Future<Output = Result<(), WebSocketError>> + Send + use<>> {
+        let keys = live_frame_file_keys(frame, auth.principal_id());
+        if keys.as_ref().is_ok_and(Vec::is_empty) {
+            return None;
+        }
+        let store = self.upstream_affinity_store.clone();
+        let now_unix_secs = unix_secs(self.clock.now());
+        let ttl_secs = self.config.upstream_affinity_ttl.as_secs();
+        let upstream_id = session.candidate.upstream_id;
+        let session_epoch = session.resumption_owner_epoch;
+        Some(async move {
+            let keys = keys.map_err(|_| {
+                WebSocketError::new(
+                    400,
+                    "invalid_request_error",
+                    UPSTREAM_AFFINITY_KEY_LIMIT_MESSAGE,
+                )
+            })?;
+            let owner = gemini_owner(store.as_deref(), &keys, now_unix_secs, ttl_secs)
+                .await
+                .map_err(|failure| failure.websocket_error())?;
+            let owned_elsewhere = owner.is_some_and(|owner| {
+                owner.upstream_id != upstream_id
+                    || session_epoch.is_some_and(|epoch| epoch != owner.owner_epoch)
+            });
+            if owned_elsewhere {
+                return Err(WebSocketError::new(
+                    409,
+                    error_codes::UPSTREAM_AFFINITY_UNAVAILABLE,
+                    UPSTREAM_AFFINITY_TARGET_INELIGIBLE_MESSAGE,
+                ));
+            }
+            Ok(())
+        })
     }
 
     async fn resolve_request_affinities(
@@ -5612,8 +5663,20 @@ impl Lifecycle {
         } else {
             None
         };
-        let resolved_affinity_outcome = match self
-            .resolve_request_affinities_detailed(
+        let affinity_outcome = if request_capability.provider() == Provider::Gemini {
+            self.resolve_gemini_owner(auth, &request_affinity_keys)
+                .await
+                .map(|owner| match owner {
+                    Some(owner) => RequestAffinityOutcome::Single(RequestAffinityResolution {
+                        target_upstream_id: owner.upstream_id,
+                        owner_epoch: owner.owner_epoch,
+                        // Naming a resource never makes the caller its owner.
+                        pending_keys: Vec::new(),
+                    }),
+                    None => RequestAffinityOutcome::None,
+                })
+        } else {
+            self.resolve_request_affinities_detailed(
                 &request_affinity_keys,
                 required_previous_response_key(
                     request_capability,
@@ -5623,7 +5686,8 @@ impl Lifecycle {
                 &view,
             )
             .await
-        {
+        };
+        let resolved_affinity_outcome = match affinity_outcome {
             Ok(RequestAffinityOutcome::None) => Ok(None),
             Ok(RequestAffinityOutcome::Single(resolved)) => {
                 if self.config.unknown_openai_reasoning
@@ -9354,8 +9418,20 @@ impl Lifecycle {
             })
         };
         let cost_estimate = match (cost_estimate, self.limit_cost_estimator.as_ref()) {
-            (Some(cost), Some(estimator)) if regional_price => {
-                Some(estimator.with_vertex_regional_uplift(&limit_request.model, cost))
+            (Some(tokens), Some(estimator)) => {
+                let model = &limit_request.model;
+                let tokens = if regional_price {
+                    estimator.with_vertex_regional_uplift(model, tokens)
+                } else {
+                    tokens
+                };
+                // The regional surcharge covers tokens, not searches.
+                let search = if limit_request.may_search {
+                    estimator.gemini_search_micros(model, pricing_context)
+                } else {
+                    0
+                };
+                Some(tokens.saturating_add(search))
             }
             (cost, _) => cost,
         };
@@ -15617,6 +15693,70 @@ fn gemini_http_error(collected: &types::CollectedResponse) -> Option<Value> {
     )
     .ok()??;
     sonic_rs::from_slice(&body).ok()
+}
+
+/// The single identity that owns every known Gemini resource in `keys`.
+///
+/// A cache must have a known owner. The owner of a file or voice may be
+/// unknown, because clients also create them outside cc-lb.
+async fn gemini_owner(
+    store: Option<&dyn UpstreamAffinityStore>,
+    keys: &[UpstreamAffinityKey],
+    now_unix_secs: u64,
+    ttl_secs: u64,
+) -> Result<Option<GeminiOwner>, RequestAffinityFailure> {
+    if keys.is_empty() {
+        return Ok(None);
+    }
+    let failure = |status, message| RequestAffinityFailure {
+        status,
+        error_type: "api_error",
+        message,
+    };
+    let unavailable = || {
+        failure(
+            StatusCode::SERVICE_UNAVAILABLE,
+            UPSTREAM_AFFINITY_UNAVAILABLE_MESSAGE,
+        )
+    };
+    let is_cache =
+        |key: &&UpstreamAffinityKey| key.kind == UpstreamAffinityKind::GeminiCachedContent;
+    let caches = keys.iter().filter(is_cache).count();
+    let Some(store) = store else {
+        return if caches == 0 {
+            Ok(None)
+        } else {
+            Err(unavailable())
+        };
+    };
+    let bindings = store
+        .resolve_upstream_affinities(keys, now_unix_secs, ttl_secs)
+        .await
+        .map_err(|_| unavailable())?;
+    // The keys are distinct, so a missing binding is a missing cache.
+    let known_caches = bindings
+        .iter()
+        .map(|binding| &binding.key)
+        .filter(is_cache)
+        .count();
+    if known_caches < caches {
+        return Err(failure(
+            StatusCode::CONFLICT,
+            UPSTREAM_AFFINITY_NOT_ESTABLISHED_MESSAGE,
+        ));
+    }
+    let mut owners = bindings.iter().map(|binding| GeminiOwner {
+        upstream_id: binding.upstream_id,
+        owner_epoch: binding.owner_epoch,
+    });
+    let owner = owners.next();
+    if owners.any(|other| Some(other) != owner) {
+        return Err(failure(
+            StatusCode::CONFLICT,
+            MULTIPLE_UPSTREAMS_AFFINITY_MESSAGE,
+        ));
+    }
+    Ok(owner)
 }
 
 /// Muse operations read only objects the caller created on one upstream.

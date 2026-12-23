@@ -115,7 +115,9 @@ impl RequestEventKind {
             }
             p if p.starts_with("/v1/live/") => Self::OpenaiResponses,
             "/v1/realtime/calls" => Self::Other,
-            "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent" => {
+            "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+            | "/ws/google.cloud.aiplatform.v1.LlmBidiService/BidiGenerateContent"
+            | "/ws/google.cloud.aiplatform.v1beta1.LlmBidiService/BidiGenerateContent" => {
                 Self::GeminiGenerateContent
             }
             "/v1/chat/completions" | "/v1beta/openai/chat/completions" => Self::ChatCompletions,
@@ -277,6 +279,14 @@ mod tests {
                 RequestEventKind::GeminiGenerateContent,
             ),
             (
+                "/ws/google.cloud.aiplatform.v1.LlmBidiService/BidiGenerateContent",
+                RequestEventKind::GeminiGenerateContent,
+            ),
+            (
+                "/gemini/ws/google.cloud.aiplatform.v1beta1.LlmBidiService/BidiGenerateContent",
+                RequestEventKind::GeminiGenerateContent,
+            ),
+            (
                 "/v1beta/models/gemini-2.5-pro:generateContent",
                 RequestEventKind::GeminiGenerateContent,
             ),
@@ -406,6 +416,8 @@ mod tests {
             "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent/",
             "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent/extra",
             "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContents",
+            "/ws/google.cloud.aiplatform.v1alpha.LlmBidiService/BidiGenerateContent",
+            "/ws/google.cloud.aiplatform.v1.LlmBidiService/BidiGenerateContent/",
             "/openai/v1/realtime?model=gpt-realtime",
             "/gemini/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?alt=json",
             "/v1/realtime/calls",

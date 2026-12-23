@@ -1,3 +1,5 @@
+mod gemini;
+
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 
@@ -8,6 +10,8 @@ use cc_lb_storage_api::{UpstreamAffinityKey, UpstreamAffinityKind};
 use http::{HeaderMap, StatusCode};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
+
+pub(crate) use gemini::{live_frame_file_keys, names_custom_voice};
 
 const ANTHROPIC_PROVIDER: &str = "anthropic";
 const OPENAI_PROVIDER: &str = "openai";
@@ -22,6 +26,8 @@ const ANTHROPIC_CONTAINER_UPLOAD: &str = "container_upload";
 const OPENAI_RESPONSE_EVENT_PREFIX: &str = "response.";
 
 pub(crate) const MAX_UPSTREAM_AFFINITY_KEYS_PER_REQUEST: usize = 1024;
+/// Google accepts 3,600 files in one request, and most have no known owner.
+const MAX_GEMINI_AFFINITY_KEYS_PER_REQUEST: usize = 4096;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum UpstreamAffinityExtractionError {
@@ -143,8 +149,11 @@ pub(crate) fn extract_request_affinity_keys_with_scope(
                 collector.openai_reasoning_tree(object.get("input"))?;
             }
         }
-        ProviderCapability::GeminiGenerateContent | ProviderCapability::GeminiCountTokens => {
-            extract_gemini_cached_content(value, &mut collector)?;
+        ProviderCapability::GeminiGenerateContent
+        | ProviderCapability::GeminiCountTokens
+        | ProviderCapability::GeminiEmbedContent
+        | ProviderCapability::GeminiCachedContentsCreate => {
+            collector.gemini_references(capability, value)?;
         }
         ProviderCapability::GeminiOpenaiChatCompletions => {
             collector.reference(
@@ -605,22 +614,6 @@ struct KeyCollector<'a> {
     item_keys: Vec<UpstreamAffinityKey>,
 }
 
-fn extract_gemini_cached_content(
-    value: &Value,
-    collector: &mut KeyCollector<'_>,
-) -> Result<(), UpstreamAffinityExtractionError> {
-    collector.reference(
-        UpstreamAffinityKind::GeminiCachedContent,
-        value.get("cachedContent"),
-    )?;
-    collector.reference(
-        UpstreamAffinityKind::GeminiCachedContent,
-        value
-            .get("generateContentRequest")
-            .and_then(|request| request.get("cachedContent")),
-    )
-}
-
 impl<'a> KeyCollector<'a> {
     fn new(capability: ProviderCapability, principal_id: &'a str) -> Self {
         Self {
@@ -659,7 +652,12 @@ impl<'a> KeyCollector<'a> {
         digest: [u8; 32],
     ) -> Result<(), UpstreamAffinityExtractionError> {
         if self.seen.insert((kind, digest)) {
-            if self.keys.len() == MAX_UPSTREAM_AFFINITY_KEYS_PER_REQUEST {
+            let limit = if self.provider == GEMINI_PROVIDER {
+                MAX_GEMINI_AFFINITY_KEYS_PER_REQUEST
+            } else {
+                MAX_UPSTREAM_AFFINITY_KEYS_PER_REQUEST
+            };
+            if self.keys.len() == limit {
                 return Err(UpstreamAffinityExtractionError::TooManyKeys);
             }
             self.keys.push(UpstreamAffinityKey {

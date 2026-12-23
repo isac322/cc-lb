@@ -1,6 +1,10 @@
 mod common;
+#[path = "gemini_live_limits.rs"]
+mod gemini_live_limits;
 #[path = "gemini_oauth_catalog.rs"]
 mod gemini_oauth_catalog;
+#[path = "gemini_search_limits.rs"]
+mod gemini_search_limits;
 #[path = "lifecycle_vertex_locations.rs"]
 mod lifecycle_vertex_locations;
 #[path = "lifecycle_vertex_qa.rs"]

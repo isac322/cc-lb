@@ -43,6 +43,8 @@ pub mod lifecycle;
 #[cfg(not(loom))]
 mod limit_input_estimate;
 #[cfg(not(loom))]
+mod live_budget;
+#[cfg(not(loom))]
 pub use cc_lb_routing_eval::model_resolution;
 #[cfg(not(loom))]
 pub mod muse;

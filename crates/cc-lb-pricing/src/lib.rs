@@ -517,6 +517,50 @@ pub fn with_vertex_regional_uplift(model: &str, cost_micros: i64) -> i64 {
         })
 }
 
+/// Google Search charge of one grounded turn.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GeminiSearchCharge {
+    pub micros: i64,
+    /// False when `micros` is only a lower bound. The provider bills per query
+    /// and did not report how many it ran, which counts as at least one, or the
+    /// catalog has no search rate, which counts as zero.
+    pub known: bool,
+}
+
+/// Prices the `server_side_tool_usage` of one Gemini turn, so that a turn with
+/// an unknown query count does not hide the cost of the others.
+pub fn gemini_search_charge(
+    model: &str,
+    pricing_context: PricingContext,
+    turn: &BTreeMap<String, u64>,
+) -> GeminiSearchCharge {
+    gemini_search_charge_in_catalog(global_catalog(), model, pricing_context, turn)
+}
+
+fn gemini_search_charge_in_catalog(
+    catalog: &PriceCatalog,
+    model: &str,
+    pricing_context: PricingContext,
+    turn: &BTreeMap<String, u64>,
+) -> GeminiSearchCharge {
+    let installed = catalog.active();
+    let rates = if matches!(
+        pricing_context,
+        PricingContext::Gemini | PricingContext::Vertex
+    ) {
+        installed
+            .catalog
+            .resolve_model_entry_for_context(model, pricing_context)
+            .and_then(|entry| installed.gemini_rates.get(entry.model_key.as_ref()))
+    } else {
+        None
+    };
+    cost::gemini_search_charge(turn, rates).unwrap_or(GeminiSearchCharge {
+        micros: 0,
+        known: false,
+    })
+}
+
 /// Highest catalog threshold that a prompt of `gross_input_tokens` exceeds
 /// under any rate of `model`, 0 when none. Turns with the same floor are priced
 /// at the same rates, so a session can sum them into one
@@ -2130,6 +2174,18 @@ impl PriceCatalog {
         };
         let total = input / 1_000_000 + output / 1_000_000;
         Some(u64::try_from(total).unwrap_or(u64::MAX))
+    }
+
+    /// Admission price of one Google Search, without a regional surcharge.
+    /// Zero when the catalog states no search rate, so that a missing rate does
+    /// not refuse a request whose tokens are priced.
+    pub fn gemini_search_micros(&self, model: &str, pricing_context: PricingContext) -> i64 {
+        let one_query = BTreeMap::from([("web_search".to_owned(), 1)]);
+        let charge = gemini_search_charge_in_catalog(self, model, pricing_context, &one_query);
+        if !charge.known {
+            record_missing_price_field(&normalize_model_id(model), "search_context_cost_per_query");
+        }
+        charge.micros
     }
 
     pub fn estimate_max_with_local_cache(

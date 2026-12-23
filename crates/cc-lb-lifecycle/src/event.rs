@@ -12,8 +12,10 @@ use crate::{
 pub const DEFAULT_LIFECYCLE_IDLE_TTL: Duration = Duration::from_secs(300);
 
 /// Default hard upper bound on how long an active partial or reservation may
-/// stay live via [`LifecycleEvent::RequestActivity`] heartbeats.
-pub const DEFAULT_LIFECYCLE_MAX_TTL: Duration = Duration::from_secs(3600);
+/// stay live via [`LifecycleEvent::RequestActivity`] heartbeats. Covers the
+/// longest Gemini Live connection, 60 minutes, plus 10 minutes to open and
+/// settle it.
+pub const DEFAULT_LIFECYCLE_MAX_TTL: Duration = Duration::from_secs(4200);
 
 /// Default minimum interval between throttled [`LifecycleEvent::RequestActivity`]
 /// emissions on an active stream.

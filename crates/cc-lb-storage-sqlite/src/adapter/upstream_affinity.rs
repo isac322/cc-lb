@@ -65,7 +65,7 @@ impl UpstreamAffinityStore for SqliteStorage {
                     "SELECT affinity.principal_id, affinity.provider, affinity.kind, affinity.value_sha256, affinity.upstream_id, affinity.owner_epoch, affinity.observed_at_unix_secs, affinity.expires_at_unix_secs \
                      FROM upstream_affinity_v1 affinity \
                      JOIN upstream_spec_v1 spec ON spec.id = affinity.upstream_id \
-                     WHERE ((affinity.kind <> 'gemini_cached_content' AND affinity.provider <> 'muse') \
+                     WHERE ((affinity.kind NOT IN ('gemini_cached_content','gemini_file_id','gemini_voice') AND affinity.provider <> 'muse') \
                             OR (spec.deleted_at IS NULL AND affinity.owner_epoch = spec.owner_epoch)) \
                        AND CASE WHEN affinity.expires_at_unix_secs IS NULL THEN (",
                 );
