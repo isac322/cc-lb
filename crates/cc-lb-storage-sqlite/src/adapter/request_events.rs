@@ -537,6 +537,14 @@ async fn insert_request_event_in_tx(
         .map_err(|error| StorageError::Corrupted {
             message: format!("failed to serialize request event server_side_tool_usage: {error}"),
         })?;
+    let media_usage_json = event
+        .media_usage
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|error| StorageError::Corrupted {
+            message: format!("failed to serialize request event media_usage: {error}"),
+        })?;
     let identity = event.harness_identity.as_ref();
     sqlx::query_scalar::<_, i64>(concat!(
         "INSERT INTO request_events_v1 (",
@@ -574,7 +582,8 @@ async fn insert_request_event_in_tx(
         "upstream_stream_warning_type, upstream_stream_warning_message, thinking_level, funding, protocol, cost_source, server_side_tool_usage_json, ",
         "harness_detection, harness, harness_version, harness_source, harness_session_id, ",
         "harness_thread_id, harness_parent_thread_id, harness_api_session_id, ",
-        "harness_session_role, harness_kind, harness_kind_source, ",
+        "harness_session_role, harness_kind, harness_kind_source, media_usage_json, ",
+        "ingress_provider, ",
         "audio_activity, input_audio_tokens, cache_read_audio_tokens, ",
         "tool_use_prompt_audio_tokens, output_audio_tokens, first_meaningful_output_ms",
         ") VALUES (",
@@ -587,7 +596,7 @@ async fn insert_request_event_in_tx(
         "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ",
         "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ",
         "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ",
-        "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ",
+        "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ",
         "?, ?, ?, ?, ?, ?",
         ") ON CONFLICT(event_id) WHERE event_id IS NOT NULL DO NOTHING ",
         "RETURNING id",
@@ -856,6 +865,8 @@ async fn insert_request_event_in_tx(
     .bind(identity.and_then(|value| value.session_role.as_deref()))
     .bind(identity.and_then(|value| value.kind.as_deref()))
     .bind(identity.and_then(|value| value.kind_source.as_deref()))
+    .bind(media_usage_json)
+    .bind(event.ingress_provider.map(|provider| provider.as_str()))
     .bind(event.audio_activity.map(|value| value.as_str()))
     .bind(option_u64_to_i64(
         event.input_audio_tokens,

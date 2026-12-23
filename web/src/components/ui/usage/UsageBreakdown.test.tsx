@@ -51,6 +51,23 @@ describe('CostBreakdown recorded amounts', () => {
     expect(screen.getByText('Provider-reported total')).toBeDefined();
     expect(screen.queryByText('Per-category cost not recorded')).toBeNull();
   });
+  it('splits unit-billed cost from token cost', () => {
+    render(
+      <CostBreakdown
+        event={{
+          ...event,
+          cost_usd_micros: 35_000,
+          cost_input_micros: 10_000,
+          cost_output_micros: 15_000,
+          cost_source: 'catalog',
+          media_usage: { web_search_queries: 2 },
+        }}
+      />,
+    );
+    const row = screen.getByText('Media and tools').closest('tr');
+    expect(row?.textContent).toContain('$0.0100');
+    expect(screen.getByText('$0.0350')).toBeDefined();
+  });
   it('preserves priced category and total rows', () => {
     render(
       <CostBreakdown

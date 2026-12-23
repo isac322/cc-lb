@@ -25,6 +25,7 @@ Each operation is described with one of three classes, or with a hybrid that nam
 | OAuth token refresh | Lazy refresh on the proxy path | Strict sync for the token; best-effort audit | New token ciphertext and bumped token generation | Peers rebuild through `NOTIFY` or reconcile |
 | Price catalog | Catalog fetch and install | Async guaranteed fetch; async best-effort install | Snapshot in storage and the disk cache (fetch job only) | Each replica's 60 s local installer |
 | Request events | Proxy request rows | Async best-effort | Nothing at proxy response time | Lifecycle assembler insert with bounded retries |
+| Asynchronous Muse jobs | Cost of videos and background Responses | Async best-effort, recorded at most once | Nothing at proxy response time | A later request that observes the job's final usage |
 | Dashboards | Summary and usage reads | Read of a materialized rollup | Not applicable | Usage rollup job every 30 s (3 s jitter); 2 s response cache |
 | Subscription quotas | Observations from upstream headers | Async best-effort for the serving replica's cache and for persistence | Nothing at proxy response time | Lifecycle subscriber updates the cache; batched writer (256 rows or 100 ms); Postgres peers hydrate on a single best-effort `NOTIFY`; every reconcile pass also attempts a hydrate from storage, independent of the view hash |
 | Upstream availability | Overload isolation (503/529, connect, bulkhead, in-band overload) & cooldowns | Serving replica memory-first (zero DB I/O on proxy path); async best-effort persistence & cluster fanout | In-memory state on the handling replica | `UpstreamHealthSync` coalesced store write + compact `cclb_upstream_health_changed` `pg_notify`; Postgres `try_acquire_upstream_probe_lease` coordinates single-probe Half-Open recovery across replicas |
@@ -36,7 +37,7 @@ The serving replica excludes an invalid or unfunded API key in memory before sel
 
 A recovery check claims a database lease for a billing stop. The result applies only to the same stop, lease and upstream revision. A late client success cannot clear the stop. Replacing the key clears its stored stop in the credential transaction. A successful manual authentication check can clear an invalid key or schedule an earlier billing check. Routing observes these changes through the shared cache after publication.
 
-A billing stop follows the billing target across renames, enablement changes and token renewal. A delayed rejection can still take effect after those edits. Changing the billing target discards evidence from its predecessor. WIF usage reads reflect the committed stop even when disabled. A successful metered probe clears it. A definitive exchange configuration rejection releases the billing lease and suspends automatic checks until credential repair. A verified repair can bring the next billing check forward. Workers cannot apply results from a superseded configuration or lease.
+A billing stop follows the billing target across renames, enablement changes and token renewal. A delayed rejection can still take effect after those edits. Changing the billing target discards evidence from its predecessor. WIF usage reads reflect the committed stop even when disabled. A successful metered probe clears it. For Muse API keys, a valid model list clears the stop instead, because cc-lb sends no Muse inference of its own; the next client `402` restores it. A definitive exchange configuration rejection releases the billing lease and suspends automatic checks until credential repair. A verified repair can bring the next billing check forward. Workers cannot apply results from a superseded configuration or lease.
 
 ## Admin mutations and audit records
 
@@ -305,6 +306,37 @@ comma-separated `providers` filter. The `providers` object contains either
 appear as a zero-cost result. Summary error counts still exclude the
 configured overview error categories.
 
+### Asynchronous Muse jobs
+
+**Async best-effort, at most once.** Muse videos and background Responses finish
+after the request that creates them. The create request records the job, not a
+cost. The first `GET`, resumed stream or cancellation that observes final usage
+claims the settlement and records the cost. A creating stream that stays open
+until the final usage claims it the same way. The cost belongs to the principal
+that created the job, even when a later request carries it.
+
+- The claim is atomic in the shared database. Concurrent polls on several
+  replicas settle a job once, and later polls add no cost.
+- Storage work does not delay the proxied response. A successful create or poll
+  response does not prove that the job or its cost has been stored.
+- A job that nobody polls keeps its cost unrecorded. cc-lb does not poll Meta
+  for it.
+- The creating key's limits keep the admission estimate, whether or not anyone
+  polls. A poll records usage without charging the polling key's limits. If the
+  creating request itself reports the final usage, that usage replaces the
+  estimate, even when a poll logged the cost first. If it reports that the job
+  failed or was cancelled, the estimate is refunded.
+- A background Response that the key's token or cost limits cannot bound is
+  rejected before dispatch. Inline text counts one token per byte; input whose
+  bytes do not bound its tokens counts as a full context window. [ADR 0020](adr/0020-muse-provider.md#consequences) lists the rules.
+- `UsagePruneJob` deletes job records 37 days after creation, settled or not and
+  regardless of request-log retention. A poll after that records no cost.
+- Losing the create record, or stopping cc-lb after the claim and before the
+  request event is stored, loses the cost. cc-lb never compensates by recording
+  it twice.
+- Final usage without the values needed for a price leaves the cost unknown,
+  not zero. Reading a synchronous Response later records no cost.
+
 ### Rollup pricing completeness
 
 Local rollups retain three additive event counters: `priced_event_count`,
@@ -459,8 +491,8 @@ before checking persisted display metadata, as the test-scoped
 ### Pool quota history
 
 Pool utilization comes from provider observations. Anthropic weights readings
-by plan, using the Pro ratio when plan metadata is missing. OpenAI, Gemini
-and xAI use the mean of available readings. The aggregate API no longer
+by plan, using the Pro ratio when plan metadata is missing. OpenAI, Gemini,
+xAI and Muse use the mean of available readings. The aggregate API no longer
 returns local token totals or token-based capacity estimates. Use dashboard
 usage for recorded tokens. The client OAuth usage response keeps its
 provider-specific fields.

@@ -276,7 +276,8 @@ export function MultiProviderOverview() {
         upstream.kind.endsWith('_oauth'),
     );
   const poolProviders = providers.filter(
-    (provider) => provider !== 'xai' || hasSubscription(provider),
+    (provider) =>
+      (provider !== 'xai' && provider !== 'muse') || hasSubscription(provider),
   );
   const selectRange = (next: TimePreset) => {
     shared.setRange(next);

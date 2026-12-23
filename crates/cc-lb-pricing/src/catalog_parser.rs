@@ -639,6 +639,7 @@ fn native_provider(object: &Map<String, Value>) -> Option<NativePricingProvider>
             Some(NativePricingProvider::Gemini)
         }
         Some("xai") => Some(NativePricingProvider::Xai),
+        Some("meta") => Some(NativePricingProvider::Muse),
         _ => None,
     }
 }
@@ -669,7 +670,10 @@ fn parse_native_pricing(
     native.ordinary_input = NativePricingRate::known(ordinary_input);
     if matches!(
         provider,
-        NativePricingProvider::OpenAi | NativePricingProvider::Gemini | NativePricingProvider::Xai
+        NativePricingProvider::OpenAi
+            | NativePricingProvider::Gemini
+            | NativePricingProvider::Xai
+            | NativePricingProvider::Muse
     ) {
         native.cached_input_read = native_rate(model, object, "cache_read_input_token_cost")?;
         native.cached_input_read_by_tier =

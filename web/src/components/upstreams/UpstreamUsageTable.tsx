@@ -27,6 +27,7 @@ import type {
 import {
   isPermissionDenied,
   isXaiQuotaWindow,
+  MUSE_QUOTA_WINDOWS,
   WIF_RECONFIGURATION_REQUIRED,
   windowLabel,
   XAI_QUOTA_WINDOWS,
@@ -107,6 +108,7 @@ const USAGE_WINDOWS_BY_PROVIDER: Record<
   openai: ['5h', '7d', 'unified'],
   gemini: ['gemini_5h', 'gemini_7d', 'third_party_5h', 'third_party_7d'],
   xai: XAI_QUOTA_WINDOWS,
+  muse: MUSE_QUOTA_WINDOWS,
 };
 type UsageWindow = SubscriptionQuotaWindow;
 
@@ -120,6 +122,8 @@ const PEAK_USAGE_WINDOWS: Record<string, true> = {
   third_party_7d: true,
   xai_weekly: true,
   xai_monthly: true,
+  muse_5h: true,
+  muse_7d: true,
   '7d_fable': true,
   '7d_sonnet': true,
   '7d_opus': true,
@@ -137,6 +141,7 @@ export const UPSTREAM_LATEST_WINDOWS_BY_PROVIDER: Record<
   openai: '5h,7d,overage,unified',
   gemini: USAGE_WINDOWS_BY_PROVIDER.gemini.join(','),
   xai: XAI_QUOTA_WINDOWS.join(','),
+  muse: MUSE_QUOTA_WINDOWS.join(','),
 };
 
 /**
@@ -297,7 +302,7 @@ export function useUpstreamUsageData(
   const upstreamIds = useMemo(
     () =>
       upstreams
-        .filter((u) => u.kind !== 'xai_api_key')
+        .filter((u) => u.kind !== 'xai_api_key' && u.kind !== 'muse_api_key')
         .map((u) => u.id)
         .join(','),
     [upstreams],
@@ -311,7 +316,8 @@ export function useUpstreamUsageData(
     windows: quotaWindows,
     source: 'merged',
     enabled:
-      upstreamIds !== '' || (provider !== 'xai' && upstreams.length === 0),
+      upstreamIds !== '' ||
+      (provider !== 'xai' && provider !== 'muse' && upstreams.length === 0),
     refetchInterval: 5_000,
   });
   const statusQ = useStatus();

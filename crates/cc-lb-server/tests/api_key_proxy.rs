@@ -162,6 +162,7 @@ impl ProxyHarness {
                 refresh_token_expires_at_unix_secs: None,
                 scopes: vec!["messages".to_owned()],
                 never_refresh: false,
+                muse: None,
             },
             record.id.as_bytes(),
         )

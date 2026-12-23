@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use cc_lb_request_log::MediaUsage;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
@@ -44,7 +45,7 @@ pub struct ModalityUsage {
 /// Normalized billable counters and service tier for a single upstream call
 /// when one proxy request aggregates multiple calls (such as OpenAI `n > 1`
 /// chat fan-out).
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct UsagePricingSlice {
     pub input_tokens: u64,
     pub output_tokens: u64,
@@ -95,6 +96,13 @@ pub struct UsagePricingSlice {
     /// Per-tool server-side invocation counts (`server_side_tool_usage`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_side_tool_usage: Option<BTreeMap<String, u64>>,
+    /// Usage billed in images, seconds, frames or queries rather than tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_usage: Option<MediaUsage>,
+    /// True when the counters cover only the new turn of a response that
+    /// continues stored history, so the full prompt size is unknown.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub input_history_unreported: bool,
     /// True when usage came from an operation priced via provider ticks rather
     /// than catalog text token rates (such as xAI `/v1/images/generations`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -178,6 +186,13 @@ pub struct UsageSnapshot {
     /// Per-tool server-side invocation counts (`server_side_tool_usage`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_side_tool_usage: Option<BTreeMap<String, u64>>,
+    /// Usage billed in images, seconds, frames or queries rather than tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_usage: Option<MediaUsage>,
+    /// True when the counters cover only the new turn of a response that
+    /// continues stored history, so the full prompt size is unknown.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub input_history_unreported: bool,
     /// True when usage came from an operation priced via provider ticks rather
     /// than catalog text token rates (such as xAI `/v1/images/generations`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

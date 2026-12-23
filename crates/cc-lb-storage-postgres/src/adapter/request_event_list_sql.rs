@@ -1,7 +1,7 @@
 use cc_lb_storage_api::{
-    AudioActivity, RequestEvent, RequestEventKind, RequestEventListItem, RequestEventListQuery,
-    RequestEventStreamFilters, RequestProtocol, StatusClass, StorageError, StorageResult,
-    model_filter_like_patterns, selects_audio_activity,
+    AudioActivity, Provider, RequestEvent, RequestEventKind, RequestEventListItem,
+    RequestEventListQuery, RequestEventStreamFilters, RequestProtocol, StatusClass, StorageError,
+    StorageResult, model_filter_like_patterns, selects_audio_activity,
 };
 use chrono::{DateTime, Utc};
 use sqlx::{FromRow, Postgres, QueryBuilder};
@@ -104,7 +104,9 @@ SELECT \
     r.cache_write_input_tokens_30m, \
     r.cache_write_input_tokens_12h, \
     r.cost_source, \
-    r.server_side_tool_usage_json ";
+    r.server_side_tool_usage_json, \
+    r.media_usage_json, \
+    r.ingress_provider ";
 
 const LIST_ORDER: &str = " ORDER BY r.list_ts_ms DESC, r.list_event_key DESC LIMIT ";
 // Keep planning bounded for large fleets. Those scopes use one array bind and
@@ -164,6 +166,7 @@ pub(super) struct ListRow {
     pub(super) event_id: Option<String>,
     pub(super) source_kind: Option<String>,
     pub(super) event_kind: Option<String>,
+    pub(super) ingress_provider: Option<String>,
     pub(super) protocol: Option<String>,
     pub(super) principal_id: Option<String>,
     pub(super) upstream_id: Option<uuid::Uuid>,
@@ -207,6 +210,7 @@ pub(super) struct ListRow {
     pub(super) cache_write_input_tokens_12h: Option<i64>,
     pub(super) cost_source: Option<String>,
     pub(super) server_side_tool_usage_json: Option<String>,
+    pub(super) media_usage_json: Option<String>,
 }
 
 pub(super) async fn list_request_events(
@@ -262,15 +266,11 @@ pub(super) fn push_provider_event_filter(
     let Some(upstream_ids) = filters.provider_upstream_ids.as_deref() else {
         return true;
     };
-    let unrouted_kinds = filters
-        .provider_unrouted_event_kinds
-        .as_deref()
-        .unwrap_or_default();
-    if upstream_ids.is_empty() && unrouted_kinds.is_empty() {
+    let has_unrouted = has_unrouted_scope(filters);
+    if upstream_ids.is_empty() && !has_unrouted {
         return false;
     }
-
-    let both = !upstream_ids.is_empty() && !unrouted_kinds.is_empty();
+    let both = !upstream_ids.is_empty() && has_unrouted;
     builder.push(if both { " AND (" } else { " AND " });
     if upstream_ids.len() > MAX_ORDERED_MERGE_UPSTREAMS {
         builder
@@ -286,21 +286,13 @@ pub(super) fn push_provider_event_filter(
         }
         separated.push_unseparated(")");
     }
-    if !unrouted_kinds.is_empty() {
+    if has_unrouted {
         if both {
             builder.push(" OR ");
         }
-        builder
-            .push("(")
-            .push(column_prefix)
-            .push("upstream_id IS NULL AND ")
-            .push(column_prefix)
-            .push("event_kind IN (");
-        let mut separated = builder.separated(", ");
-        for kind in unrouted_kinds {
-            separated.push_bind(kind.as_str());
-        }
-        separated.push_unseparated("))");
+        builder.push("(");
+        push_unrouted_match(builder, filters, column_prefix);
+        builder.push(")");
     }
     if both {
         builder.push(")");
@@ -340,6 +332,46 @@ pub(super) fn push_event_kind_filter(
         push_kinds(builder, &AudioActivity::CARRIER_KINDS);
         builder.push("))");
     }
+}
+
+fn has_unrouted_scope(filters: &RequestEventStreamFilters) -> bool {
+    !filters.ingress_providers.is_empty()
+        || filters
+            .provider_unrouted_event_kinds
+            .as_ref()
+            .is_some_and(|kinds| !kinds.is_empty())
+}
+
+fn provider_names(providers: &[Provider]) -> Vec<&'static str> {
+    providers.iter().map(|provider| provider.as_str()).collect()
+}
+
+/// Rows without an upstream belong to their recorded ingress provider. Older
+/// rows have none, so their endpoint kind decides.
+fn push_unrouted_match(
+    builder: &mut QueryBuilder<Postgres>,
+    filters: &RequestEventStreamFilters,
+    prefix: &'static str,
+) {
+    let kinds: Vec<&'static str> = filters
+        .provider_unrouted_event_kinds
+        .iter()
+        .flatten()
+        .map(|kind| kind.as_str())
+        .collect();
+    builder
+        .push(prefix)
+        .push("upstream_id IS NULL AND ((")
+        .push(prefix)
+        .push("ingress_provider IS NULL AND ")
+        .push(prefix)
+        .push("event_kind = ANY(")
+        .push_bind(kinds)
+        .push(")) OR ")
+        .push(prefix)
+        .push("ingress_provider = ANY(")
+        .push_bind(provider_names(&filters.ingress_providers))
+        .push("))");
 }
 
 pub(super) fn push_harness_filters(
@@ -402,7 +434,7 @@ pub(super) fn push_harness_filters(
 enum ProviderProbe {
     Routed(uuid::Uuid),
     Unrouted(RequestEventKind),
-    UnroutedForPrincipal(Vec<&'static str>),
+    UnroutedForPrincipal,
 }
 
 fn provider_probes<'a>(
@@ -414,20 +446,20 @@ fn provider_probes<'a>(
         .enumerate()
         .filter(|(i, id)| !ids[..*i].contains(id))
         .map(|(_, id)| ProviderProbe::Routed(*id));
-    let kinds = filters
+    let legacy_kinds = filters
         .provider_unrouted_event_kinds
         .as_deref()
         .unwrap_or_default();
     // Principal-scoped reads already have a selective ordered index.
-    let principal = (filters.principal_id.is_some() && !kinds.is_empty()).then(|| {
-        ProviderProbe::UnroutedForPrincipal(kinds.iter().map(|kind| kind.as_str()).collect())
-    });
-    let unrouted = kinds
-        .iter()
-        .enumerate()
-        .filter(move |(i, kind)| {
+    let principal = (filters.principal_id.is_some() && has_unrouted_scope(filters))
+        .then_some(ProviderProbe::UnroutedForPrincipal);
+    // A recorded ingress provider can carry any kind. Probe each kind so every
+    // arm keeps the kind-ordered index.
+    let unrouted = RequestEventKind::ALL
+        .into_iter()
+        .filter(move |kind| {
             filters.principal_id.is_none()
-                && !kinds[..*i].contains(kind)
+                && (!filters.ingress_providers.is_empty() || legacy_kinds.contains(kind))
                 && filters.event_kinds.as_ref().is_none_or(|requested| {
                     // The provider matches the raw kind. Renewals override it
                     // only for the effective-kind filter in push_list_filters.
@@ -437,8 +469,32 @@ fn provider_probes<'a>(
                             && AudioActivity::CARRIER_KINDS.contains(kind))
                 })
         })
-        .map(|(_, kind)| ProviderProbe::Unrouted(*kind));
+        .map(ProviderProbe::Unrouted);
     routed.chain(principal).chain(unrouted)
+}
+
+/// Restricts a single-kind probe to the ingress providers in scope.
+fn push_kind_ingress_match(
+    builder: &mut QueryBuilder<Postgres>,
+    filters: &RequestEventStreamFilters,
+    kind: RequestEventKind,
+) {
+    let is_legacy_kind = filters
+        .provider_unrouted_event_kinds
+        .as_ref()
+        .is_some_and(|kinds| kinds.contains(&kind));
+    if filters.ingress_providers.is_empty() {
+        builder.push(" AND r.ingress_provider IS NULL");
+        return;
+    }
+    builder
+        .push(if is_legacy_kind {
+            " AND (r.ingress_provider IS NULL OR r.ingress_provider = ANY("
+        } else {
+            " AND (r.ingress_provider = ANY("
+        })
+        .push_bind(provider_names(&filters.ingress_providers))
+        .push("))");
 }
 
 /// Builds the list statement behind `prefix` (empty for execution,
@@ -511,13 +567,16 @@ pub(super) fn list_request_events_query(
                 ProviderProbe::Unrouted(kind) => {
                     builder
                         .push(" AND r.upstream_id IS NULL AND r.event_kind = ")
-                        .push_bind(kind.as_str())
-                        .push(LIST_ORDER);
+                        .push_bind(kind.as_str());
+                    push_kind_ingress_match(&mut builder, &query.filters, kind);
+                    builder.push(LIST_ORDER);
                 }
-                ProviderProbe::UnroutedForPrincipal(kinds) => {
-                    builder.push(" AND r.upstream_id IS NULL AND r.event_kind = ANY(")
-                        .push_bind(kinds)
-                        .push(") ORDER BY r.upstream_id, r.list_ts_ms DESC, r.list_event_key DESC LIMIT ");
+                ProviderProbe::UnroutedForPrincipal => {
+                    builder.push(" AND ");
+                    push_unrouted_match(&mut builder, &query.filters, "r.");
+                    builder.push(
+                        " ORDER BY r.upstream_id, r.list_ts_ms DESC, r.list_event_key DESC LIMIT ",
+                    );
                 }
             }
             builder.push_bind(limit).push(")");
@@ -569,10 +628,11 @@ fn push_list_filters(
     push_harness_filters(builder, &query.filters, "r.");
     if let Some(status_class) = query.filters.status_class {
         let (status_min, status_max) = status_class_range(status_class);
-        builder.push(" AND r.list_status BETWEEN ");
-        builder.push_bind(status_min);
-        builder.push(" AND ");
-        builder.push_bind(status_max);
+        // Literals, not binds: a generic plan could not otherwise prove that the
+        // partial error index covers these statuses.
+        builder.push(format_args!(
+            " AND r.list_status BETWEEN {status_min} AND {status_max}"
+        ));
     }
     if query.filters.errors_only {
         builder.push(" AND (r.list_status >= 400 OR r.error_code IS NOT NULL)");
@@ -667,6 +727,12 @@ pub(super) fn parse_event_kind(value: &str) -> StorageResult<RequestEventKind> {
 pub(super) fn parse_audio_activity(value: &str) -> StorageResult<AudioActivity> {
     value.parse().map_err(|_| StorageError::Corrupted {
         message: format!("request event unknown audio_activity value: {value}"),
+    })
+}
+
+pub(super) fn parse_ingress_provider(value: &str) -> StorageResult<Provider> {
+    super::upstream_api_key::parse_provider(value).ok_or_else(|| StorageError::Corrupted {
+        message: format!("request event unknown ingress_provider value: {value}"),
     })
 }
 

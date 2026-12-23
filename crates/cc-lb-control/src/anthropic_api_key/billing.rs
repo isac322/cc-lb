@@ -25,6 +25,8 @@ pub enum BillingStopKind {
     GeminiFailedPrecondition,
     XaiSpendingLimit,
     XaiZeroRpm,
+    /// Muse 402 `billing_error` / `billing_not_configured`.
+    MuseBillingError,
 }
 
 impl BillingStopKind {
@@ -49,6 +51,7 @@ impl BillingStopKind {
             Self::GeminiFailedPrecondition => "gemini_failed_precondition",
             Self::XaiSpendingLimit => "xai_spending_limit",
             Self::XaiZeroRpm => "xai_zero_rpm",
+            Self::MuseBillingError => "muse_billing_error",
         }
     }
 }
@@ -125,6 +128,11 @@ pub fn classify_billing_stop(
                 _ => None,
             }
         }
+        cc_lb_storage_api::Provider::Muse => http::StatusCode::from_u16(status)
+            .is_ok_and(|status| {
+                cc_lb_provider_muse::error::is_muse_billing_error(status, error_type, error_code)
+            })
+            .then_some(BillingStopKind::MuseBillingError),
     }
 }
 

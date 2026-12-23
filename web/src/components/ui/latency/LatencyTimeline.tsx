@@ -158,6 +158,9 @@ function stageDescription(
     if (provider === 'xai') {
       return 'Run the shape plugin: adapt the request dialect and shape the outbound body for xAI.';
     }
+    if (provider === 'muse') {
+      return 'Run the shape plugin: adapt the request dialect and shape the outbound body for Muse.';
+    }
   }
   if (protocol === 'websocket') {
     if (key === 'upstream_wait') {

@@ -192,6 +192,7 @@ async fn readyz_with_oauth(
             project_id: None,
             scopes: vec!["messages".to_owned()],
             never_refresh: false,
+            muse: None,
         },
         oauth_upstream.id.as_bytes(),
     )?;

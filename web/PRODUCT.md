@@ -15,7 +15,7 @@ Two audiences share one admin-first console without splitting the product into s
 
 ## Product Purpose
 
-cc-lb is a self-hosted reverse proxy and load balancer for pooling API-key and subscription credentials across Anthropic, OpenAI (including Codex), Gemini (including Vertex), and xAI. See `../PRODUCT.md` and `../positioning.yml` for the authoritative provider capability matrix and native protocol boundaries.
+cc-lb is a self-hosted reverse proxy and load balancer for pooling API-key and subscription credentials across Anthropic, OpenAI (including Codex), Gemini (including Vertex), xAI, and Muse (Meta). See `../PRODUCT.md` and `../positioning.yml` for the authoritative provider capability matrix and native protocol boundaries.
 
 The embedded admin web is where operators verify pool health, inspect quota movement and cache efficiency, configure routing/federation/plugins, and onboard clients cleanly. Success means an operator can tell within seconds whether anything is degraded or nearing a limit, who is consuming quota, and whether subscription capacity is being spent efficiently.
 
@@ -25,6 +25,7 @@ The embedded admin web is where operators verify pool health, inspect quota move
   1. Quota and usage monitoring: provider subscription windows (`5h`, `7d`, `7d_fable`, `1mo`), pool quota, credits, and per-upstream / per-principal consumption.
   2. Configuration management: upstreams, principals and their proxy keys, client onboarding (`/connect`), federation (`/federation`), plugins, admin access, and startup settings.
   3. Cost optimization: pace-relative subscription urgency, prompt-cache efficiency, and cache keepalive.
+  4. Provider limits: a Muse Code subscription serves Muse Code requests only. Say so where operators connect it, and point other clients to a Muse API key.
 - Incident diagnosis through live request logs and audit trails supports the jobs above. Operators can filter by harness, follow logical sessions by color, and inspect the original thread and client details in the request drawer.
 - Desktop (`1440px`), tablet (`768px`), and mobile (`390px`) are first-class; mobile status checking shows the same truth in a stacked layout (desktop-only setup stays centered in `/connect`, not mobile bottom tabs).
 - Routes:

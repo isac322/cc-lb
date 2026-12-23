@@ -73,6 +73,8 @@ WebSocket connections use the same parent stages:
 
 If the provider reports that it has nothing to answer (`ACTIVITY_END`, or an `error` event) and no output follows, the wait ends at that report. A client that relies on automatic speech detection sends no end of input. Gemini then reports the end of speech only together with the transcript, so the wait before the first output stays in session time.
 
+Muse transcription and voice sockets leave `response_body_wait_ms` missing, because their events are not known to say when an answer is owed. Their whole response-body parent is session time.
+
 The terminal lifecycle context merges completed I/O snapshots field by field: a missing value in a later ingress, response, cancellation, or retry snapshot does not erase an earlier observation. Normal completion and terminal error/cancellation paths publish the values available at termination.
 
 ## Setup residual and parent chronology

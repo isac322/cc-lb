@@ -1,5 +1,6 @@
 import { Fragment } from 'react';
 import { fmtN, formatCostMicros } from '../../../lib/format';
+import { hasMediaUnits } from '../../../lib/mediaUsage';
 import type { RequestEventWithPhase } from '../../../lib/RequestEventTypes';
 import { StackedBar } from '../StackedBar';
 import { USAGE_CATEGORIES, type UsageCategoryKey } from './sliceColors';
@@ -196,6 +197,21 @@ export function CostBreakdown({ event }: { event: RequestEventWithPhase }) {
   }
   const totalMicros =
     event.cost_usd_micros ?? rows.reduce((sum, row) => sum + row.value, 0);
+  const billedByUnit = hasMediaUnits(event.media_usage);
+  if (billedByUnit && rows.length > 0) {
+    // Images, media seconds and searches are priced outside the token rows.
+    const unitMicros =
+      totalMicros - rows.reduce((sum, row) => sum + row.value, 0);
+    if (unitMicros > 0) {
+      rows.push({
+        key: 'media_units',
+        label: 'Media and tools',
+        value: unitMicros,
+        color: 'var(--color-neutral)',
+        formatted: formatCostMicros(unitMicros),
+      });
+    }
+  }
   if (rows.length === 0) {
     if (event.cost_usd_micros == null) {
       return (
@@ -220,7 +236,9 @@ export function CostBreakdown({ event }: { event: RequestEventWithPhase }) {
         <p className="text-body-sm text-text-muted">
           {event.cost_source === 'provider_total'
             ? 'Provider-reported total'
-            : 'Per-category cost not recorded'}
+            : billedByUnit
+              ? 'Billed by unit, not by token'
+              : 'Per-category cost not recorded'}
         </p>
       </div>
     );

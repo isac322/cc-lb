@@ -444,6 +444,7 @@ scenario!(
             ApiKeyInference::Ok,
             ApiKeyInference::Denied,
             ApiKeyInference::Unverified,
+            ApiKeyInference::SubscriptionOnly,
         ];
         let modes = [
             ApiKeyWorkspaceMode::Bound,

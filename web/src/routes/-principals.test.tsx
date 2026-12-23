@@ -581,7 +581,13 @@ function mockProviderScope(providers: readonly ProviderFamily[] | undefined) {
   });
 }
 
-for (const provider of ['anthropic', 'openai', 'gemini', 'xai'] as const) {
+for (const provider of [
+  'anthropic',
+  'openai',
+  'gemini',
+  'xai',
+  'muse',
+] as const) {
   test.each([{ providers: undefined }, { providers: [provider] }])(
     `${provider} OAuth exposes subscription preference in scope %j`,
     ({ providers }) => {

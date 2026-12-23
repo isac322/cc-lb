@@ -270,6 +270,7 @@ impl SchedulerDispatch {
             Provider::Openai,
             Provider::Gemini,
             Provider::Xai,
+            Provider::Muse,
         ] {
             if let Err(error) = record_provider_pool_quota_snapshots_now(
                 self.storage.as_ref(),

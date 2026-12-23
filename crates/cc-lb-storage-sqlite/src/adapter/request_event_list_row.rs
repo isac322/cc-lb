@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 
 use cc_lb_storage_api::{
-    RequestEventKind, RequestEventListItem, RequestProtocol, StorageError, StorageResult,
+    MediaUsage, Provider, RequestEventKind, RequestEventListItem, RequestProtocol, StorageError,
+    StorageResult,
 };
 use uuid::Uuid;
 
@@ -23,6 +24,11 @@ pub(super) fn list_row_to_item(row: ListRow) -> StorageResult<RequestEventListIt
             .event_kind
             .as_deref()
             .map(parse_event_kind)
+            .transpose()?,
+        ingress_provider: row
+            .ingress_provider
+            .as_deref()
+            .map(parse_ingress_provider)
             .transpose()?,
         protocol: row.protocol.as_deref().map(parse_protocol).transpose()?,
         principal_id: row.principal_id,
@@ -247,6 +253,20 @@ pub(super) fn list_row_to_item(row: ListRow) -> StorageResult<RequestEventListIt
                 })
             })
             .transpose()?,
+        media_usage: row
+            .media_usage_json
+            .map(|json| {
+                serde_json::from_str::<MediaUsage>(&json).map_err(|error| StorageError::Corrupted {
+                    message: format!("request event list invalid media_usage_json: {error}"),
+                })
+            })
+            .transpose()?,
+    })
+}
+
+pub(super) fn parse_ingress_provider(value: &str) -> StorageResult<Provider> {
+    super::upstream_api_key::parse_provider(value).ok_or_else(|| StorageError::Corrupted {
+        message: format!("request event unknown ingress_provider value: {value}"),
     })
 }
 

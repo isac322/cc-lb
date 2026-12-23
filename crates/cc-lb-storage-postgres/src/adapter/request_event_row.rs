@@ -1,16 +1,16 @@
 use std::collections::BTreeMap;
 
-use cc_lb_storage_api::{HarnessIdentity, RequestEvent, StorageError, StorageResult};
+use cc_lb_storage_api::{HarnessIdentity, MediaUsage, RequestEvent, StorageError, StorageResult};
 use sqlx::{FromRow, Row, postgres::PgRow};
 
-use super::{parse_audio_activity, parse_event_kind, parse_protocol};
+use super::{parse_audio_activity, parse_event_kind, parse_ingress_provider, parse_protocol};
 use crate::{adapter::i64_to_u64, error_map::map_sqlx_error};
 
 macro_rules! event_select {
-    () => { "SELECT seq, EXTRACT(EPOCH FROM ts)::bigint AS ts_secs, request_id, source_kind, source_ref_id, event_kind, protocol, list_ts_ms, principal_id, key_id, principal_kind, upstream_id, upstream_name, model, list_status, input_tokens, output_tokens, cache_creation_input_tokens, cache_creation_input_tokens_5m, cache_creation_input_tokens_1h, cache_read_input_tokens, cache_write_input_tokens, cache_write_input_tokens_30m, cache_write_input_tokens_12h, thread_id, observed_session_id, request_kind, claude_agent_id, claude_parent_agent_id, parent_session_id, client_app, session_id_source, thinking_budget_tokens, reasoning_effort, thinking_level, token_estimate_source, list_cost_usd_micros, list_cost_input_micros, list_cost_output_micros, list_cost_cache_creation_5m_micros, list_cost_cache_creation_1h_micros, list_cost_cache_read_micros, list_cost_cache_write_micros, list_cost_cache_write_30m_micros, list_cost_cache_write_12h_micros, auth_ms, route_ms, limit_reserve_ms, json_parse_ms, cache_structure_ms, cache_token_key_ms, cache_count_lookup_ms, cache_tokenizer_queue_ms, cache_serialize_ms, cache_tokenize_ms, prepare_signer_ms, bulkhead_wait_ms, dns_ms, connect_ms, connection_reused, request_body_read_ms, request_body_first_chunk_ms, request_body_receive_ms, request_body_wait_ms, request_body_process_ms, request_body_chunk_count, request_body_bytes, duration_ms, proxy_setup_ms, shape_ms, sign_ms, upstream_ttfb_ms, upstream_body_ms, response_body_wait_ms, response_body_process_ms, response_body_downstream_poll_gap_ms, retry_overhead_ms, finalize_ms, body_chunk_count, body_bytes, stream_message_start_ms, stream_content_block_start_ms, stream_first_content_delta_ms, stream_last_content_delta_ms, stream_message_stop_ms, stream_first_output_ms, stream_last_chunk_ms, stream_total_ms, sse_event_count, content_delta_count, ping_count, stream_inter_output_avg_ms, provider_session_id, provider_connection_id, inter_token_avg_ms, error_code, event_id, thinking_tokens, tool_use_prompt_tokens, service_tier, upstream_error_type, upstream_error_message, upstream_error_code, upstream_http_version, upstream_request_id, upstream_content_encoding, upstream_content_length, upstream_body_bytes, upstream_body_end, upstream_body_error_cause, upstream_body_error_io_kind, upstream_body_error_h2_reason, upstream_stream_warning_type, upstream_stream_warning_message, funding, cost_source, server_side_tool_usage_json, \
+    () => { "SELECT seq, EXTRACT(EPOCH FROM ts)::bigint AS ts_secs, request_id, source_kind, source_ref_id, event_kind, protocol, list_ts_ms, principal_id, key_id, principal_kind, upstream_id, upstream_name, model, list_status, input_tokens, output_tokens, cache_creation_input_tokens, cache_creation_input_tokens_5m, cache_creation_input_tokens_1h, cache_read_input_tokens, cache_write_input_tokens, cache_write_input_tokens_30m, cache_write_input_tokens_12h, thread_id, observed_session_id, request_kind, claude_agent_id, claude_parent_agent_id, parent_session_id, client_app, session_id_source, thinking_budget_tokens, reasoning_effort, thinking_level, token_estimate_source, list_cost_usd_micros, list_cost_input_micros, list_cost_output_micros, list_cost_cache_creation_5m_micros, list_cost_cache_creation_1h_micros, list_cost_cache_read_micros, list_cost_cache_write_micros, list_cost_cache_write_30m_micros, list_cost_cache_write_12h_micros, auth_ms, route_ms, limit_reserve_ms, json_parse_ms, cache_structure_ms, cache_token_key_ms, cache_count_lookup_ms, cache_tokenizer_queue_ms, cache_serialize_ms, cache_tokenize_ms, prepare_signer_ms, bulkhead_wait_ms, dns_ms, connect_ms, connection_reused, request_body_read_ms, request_body_first_chunk_ms, request_body_receive_ms, request_body_wait_ms, request_body_process_ms, request_body_chunk_count, request_body_bytes, duration_ms, proxy_setup_ms, shape_ms, sign_ms, upstream_ttfb_ms, upstream_body_ms, response_body_wait_ms, response_body_process_ms, response_body_downstream_poll_gap_ms, retry_overhead_ms, finalize_ms, body_chunk_count, body_bytes, stream_message_start_ms, stream_content_block_start_ms, stream_first_content_delta_ms, stream_last_content_delta_ms, stream_message_stop_ms, stream_first_output_ms, stream_last_chunk_ms, stream_total_ms, sse_event_count, content_delta_count, ping_count, stream_inter_output_avg_ms, provider_session_id, provider_connection_id, inter_token_avg_ms, error_code, event_id, thinking_tokens, tool_use_prompt_tokens, service_tier, upstream_error_type, upstream_error_message, upstream_error_code, upstream_http_version, upstream_request_id, upstream_content_encoding, upstream_content_length, upstream_body_bytes, upstream_body_end, upstream_body_error_cause, upstream_body_error_io_kind, upstream_body_error_h2_reason, upstream_stream_warning_type, upstream_stream_warning_message, funding, cost_source, server_side_tool_usage_json, media_usage_json, \
         harness_detection, harness, harness_version, harness_source, harness_session_id, \
         harness_thread_id, harness_parent_thread_id, harness_api_session_id, \
-        harness_session_role, harness_kind, harness_kind_source, \
+        harness_session_role, harness_kind, harness_kind_source, ingress_provider, \
         audio_activity, input_audio_tokens, cache_read_audio_tokens, \
         tool_use_prompt_audio_tokens, output_audio_tokens, first_meaningful_output_ms \
         FROM request_events_v1 " };
@@ -79,6 +79,12 @@ pub(crate) fn from_row(row: &PgRow) -> StorageResult<RequestEvent> {
             .map_err(map_sqlx_error)?
             .as_deref()
             .map(parse_audio_activity)
+            .transpose()?,
+        ingress_provider: row
+            .try_get::<Option<String>, _>("ingress_provider")
+            .map_err(map_sqlx_error)?
+            .as_deref()
+            .map(parse_ingress_provider)
             .transpose()?,
         protocol: row
             .try_get::<Option<String>, _>("protocol")
@@ -213,6 +219,15 @@ pub(crate) fn from_row(row: &PgRow) -> StorageResult<RequestEvent> {
                             "request event invalid server_side_tool_usage_json: {error}"
                         ),
                     }
+                })
+            })
+            .transpose()?,
+        media_usage: row
+            .try_get::<Option<String>, _>("media_usage_json")
+            .map_err(map_sqlx_error)?
+            .map(|json| {
+                serde_json::from_str::<MediaUsage>(&json).map_err(|error| StorageError::Corrupted {
+                    message: format!("request event invalid media_usage_json: {error}"),
                 })
             })
             .transpose()?,

@@ -28,12 +28,12 @@ selects the OpenAI request-shaping entrypoint.
 The provider selects exports such as `cc_lb_shape_openai`; the Rust function
 name remains author-controlled.
 
-Supported providers are `anthropic`, `openai`, `gemini`, and `xai`. Duplicate
+Supported providers are `anthropic`, `openai`, `gemini`, `xai`, and `muse`. Duplicate
 `(hook, provider)` entries are rejected.
 
 Supported hook kinds and wire versions:
 
-- `filter`: accepts `wire = 3` (`v3::FilterRequest` -> `v2::FilterResponse`) or `wire = 4` (`v4::FilterRequest` -> `v2::FilterResponse`, adding `NativeCachePricingProvider::Xai` and the host-supplied `now_unix_millis`).
+- `filter`: accepts `wire = 3` (`v3::FilterRequest` -> `v2::FilterResponse`), `wire = 4` (`v4::FilterRequest` -> `v2::FilterResponse`, adding `NativeCachePricingProvider::Xai` and the host-supplied `now_unix_millis`), or `wire = 5` (`v5::FilterRequest` -> `v2::FilterResponse`, adding `NativeCachePricingProvider::Muse`).
 - `shape`: accepts `wire = 2` (`v2::ShapeRequest` -> `v2::ShapeResponse`) or `wire = 3` (`v3::ShapeRequest` -> `v3::ShapeResponse` with `Passthrough`, optional outbound request body replacement where `None` reuses inbound request bytes, and `ResponseTransformDirective::Bypass`).
 - `transform_response`, `transform_sse_event`, `transform_realtime_frame`: require `wire = 2`.
 - `shape_envelope_gemini`: requires `provider = "gemini"` and `wire = 2`.

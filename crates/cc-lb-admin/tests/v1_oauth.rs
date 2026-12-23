@@ -425,6 +425,7 @@ impl Fixture {
                 project_id: None,
                 scopes: vec!["org:profile".to_owned()],
                 never_refresh: false,
+                muse: None,
             },
         )
         .await
@@ -513,6 +514,7 @@ async fn xai_reconnect_start_rejects_missing_or_unrecoverable_saved_subject() {
                 oauth_profile: Default::default(),
                 scopes: Vec::new(),
                 never_refresh: false,
+                muse: None,
             },
         )
         .await;
@@ -1092,6 +1094,7 @@ async fn oauth_draft_bootstrap_matrix(kind: UpstreamKind) {
             oauth_profile: Default::default(),
             scopes: vec!["openid".to_owned()],
             never_refresh,
+            muse: None,
         };
         let aead = AeadService::from_master_key(MASTER_KEY);
         let tokens = AeadEncryptedField::encrypt(&aead, &bundle, Uuid::nil().as_bytes()).unwrap();
@@ -1636,6 +1639,7 @@ async fn oauth_status_reports_refreshing_mode_and_refresh_token_expiry() {
                 project_id: None,
                 scopes: vec!["org:profile".to_owned()],
                 never_refresh: false,
+                muse: None,
             },
         )
         .await;
@@ -1675,6 +1679,7 @@ async fn oauth_status_supports_openai_and_gemini_oauth_modes() {
                         .then(|| "test-project".to_owned()),
                     scopes: vec!["user:profile".to_owned()],
                     never_refresh: false,
+                    muse: None,
                 },
             )
             .await;
@@ -1704,6 +1709,7 @@ async fn oauth_status_supports_openai_and_gemini_oauth_modes() {
                         .then(|| "test-project".to_owned()),
                     scopes: vec!["user:profile".to_owned()],
                     never_refresh: true,
+                    muse: None,
                 },
             )
             .await;
@@ -2259,6 +2265,29 @@ async fn oauth_import_rejects_wrong_kinds_and_invalid_credentials_without_mutati
         assert_eq!(body["error"], error);
         assert!(!body.to_string().contains("fixture-"));
     }
+    // A JSON value cannot hold a repeated field, so send the body as text.
+    let expires_at = TEST_NOW_UNIX_SECS + 3600;
+    let response = fixture
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(&uri)
+                .header("Authorization", "Bearer test-token")
+                .header("Content-Type", "application/json")
+                .header("If-Match", format!("W/\"{}\"", shell.revision))
+                .body(Body::from(format!(
+                    r#"{{"project_id":"project-first","oauth_tokens":{{"access_token":"fixture-first","access_token":"fixture-second","refresh_token":"fixture-refresh","expires_at_unix_secs":{expires_at}}}}}"#
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (status, body) = json_response(response).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"], "invalid_oauth_credential_request");
+    assert!(!body.to_string().contains("fixture-"));
 
     assert_eq!(
         fixture.storage.get_by_id(shell.id).await.unwrap().unwrap(),

@@ -4,7 +4,9 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use crate::storage_types_common::RequestEventStreamFilters;
-use cc_lb_request_log::{AudioActivity, HarnessIdentity, RequestEventKind, RequestProtocol};
+use cc_lb_request_log::{
+    AudioActivity, HarnessIdentity, MediaUsage, RequestEventKind, RequestProtocol,
+};
 
 /// Slim projection of a [`cc_lb_request_log::RequestEvent`] limited to the
 /// fields the admin request-event LIST view displays. Backends may populate
@@ -24,6 +26,9 @@ pub struct RequestEventListItem {
     /// What a Gemini request used audio for; `None` when no audio was observed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audio_activity: Option<AudioActivity>,
+    /// Provider that owns the ingress route; `None` on older rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ingress_provider: Option<cc_lb_domain::Provider>,
     /// Transport/framing protocol (`http`, `http_sse`, `http_stream`, or `websocket`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol: Option<RequestProtocol>,
@@ -137,6 +142,8 @@ pub struct RequestEventListItem {
     pub cost_source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_side_tool_usage: Option<BTreeMap<String, u64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_usage: Option<MediaUsage>,
 }
 
 /// Cursor + limit + filter parameters for a request-event list page,
@@ -227,6 +234,7 @@ mod tests {
             source_kind: None,
             event_kind: None,
             audio_activity: None,
+            ingress_provider: None,
             protocol: None,
             principal_id: None,
             upstream_id: None,
@@ -313,6 +321,7 @@ mod tests {
             cost_cache_write_12h_micros: None,
             cost_source: None,
             server_side_tool_usage: None,
+            media_usage: None,
         }
     }
 

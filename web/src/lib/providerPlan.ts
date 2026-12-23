@@ -64,6 +64,8 @@ export function providerPlanLabel(
     return type || tier ? readablePlan(type || tier) : null;
   }
 
+  // Muse's `plan` is an opaque tier number, so only its name is shown.
+  if (provider === 'muse') return metadata?.plan_name?.trim() || null;
   const plan = metadata?.plan?.trim();
   if (provider === 'gemini' || provider === 'xai') {
     return metadata?.plan_name?.trim() || (plan ? readablePlan(plan) : null);

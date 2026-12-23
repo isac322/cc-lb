@@ -61,7 +61,7 @@ The table below lists every job type registered in the scheduler. This list is d
 | **MetadataRefreshJob** | Entity | `entity:metadata_refresh:<upstream_id>:<generation>` | Entity | Enqueued after OAuth refresh completes | `metadata_refresh_claims` | 10s |
 | **CacheKeepaliveJob** | Entity | `cache_keepalive:<session_key_hash>:<generation>` | Maintenance (SQL `max_attempts = 1`, no retries) | Enqueued after an eligible Anthropic response begins at `message_start` / first response event | `cache_keepalive_sessions` generation fence + `apalis.jobs` idempotency key | TTL lead time |
 | **UsageRollupJob** | Singleton | `singleton:usage_rollup` | Maintenance | Every 30s (with jitter) | `usage_rollups` | 5s |
-| **UsagePruneJob** | Singleton | `singleton:usage_prune` | Maintenance | Every 24h (86,400s) | `request_events`, `audit_log`, `upstream_api_usage_v1` | 60s |
+| **UsagePruneJob** | Singleton | `singleton:usage_prune` | Maintenance | Every 24h (86,400s) | `request_events`, `audit_log`, `upstream_api_usage_v1`, `async_job_settlements_v1` | 60s |
 | **PromptCacheObservationPurgeJob** | Singleton | `singleton:prompt_cache_purge` | Maintenance | Every 10m (600s) | `prompt_cache_observations` | 10s |
 | **UpstreamAffinityPurgeJob** | Singleton | `cron:upstream_affinity_purge:<tick_unix_secs>` | Maintenance (1 retry, up to 60s delay) | Every 10m (600s) plus up to 30s jitter | `upstream_affinity_v1` | Bounded to 1,000 rows/batch and 1,024 batches/run |
 | **PriceCatalogRefreshJob** | Singleton | `singleton:price_catalog_refresh` | Maintenance | Every 1h (3600s) | `price_catalog` | 10s |
@@ -99,7 +99,7 @@ A claim submits one provider POST for the selected grant or credit and is never 
 
 ### Upstream-affinity retention
 
-`[upstream_affinity] ttl_days = 7` sets the retention policy (default `7` days), independently of request-log retention. Anthropic code-execution containers, stored OpenAI and xAI response IDs, and OpenAI conversations stay bound for at least 30 days, the providers' documented retention, even when `ttl_days` is shorter. Gemini `cachedContent` bindings follow the provider `expireTime`, and Gemini Live resumption handles stay bound for 25 hours. Values must be positive; `CC_LB_UPSTREAM_AFFINITY__TTL_DAYS` is the environment override. Restart the server after changing the TTL so the proxy and cleanup worker use the same startup policy.
+`[upstream_affinity] ttl_days = 7` sets the retention policy (default `7` days), independently of request-log retention. Anthropic code-execution containers, stored OpenAI and xAI response IDs, and OpenAI conversations stay bound for at least 30 days, the providers' documented retention, even when `ttl_days` is shorter. Gemini `cachedContent` bindings follow the provider `expireTime`, and Gemini Live resumption handles stay bound for 25 hours. Stored Muse response IDs also stay bound for at least 30 days. Muse videos stay bound for 30 days after completion and containers for 12 hours. Muse file bindings follow `expires_after`; without it they do not expire. Muse 3D bindings do not expire while the job exists. Values must be positive; `CC_LB_UPSTREAM_AFFINITY__TTL_DAYS` is the environment override. Restart the server after changing the TTL so the proxy and cleanup worker use the same startup policy.
 
 Rows expire when their last successful binding observation is at least the configured number of days old, or their explicit expiry has passed. Existing NULL-expiry rows also age out. Ordinary replay reads do not refresh the timestamp, so lowering the TTL causes existing bindings older than the new TTL to fail closed with a local 503 immediately after upgrade even before the purge runs.
 
@@ -281,8 +281,8 @@ Cache keepalive-specific operator notes:
 - `cclb_scheduler_lazy_refresh_timeout_total` (Counter): Tracks timed-out lazy OAuth refresh waits.
   - Cardinality: 1
 - `cclb_scheduler_prune_rows_removed_total` (Counter): Tracks pruned rows.
-  - Labels: `table` (request_events, audit_log, upstream_affinity, upstream_api_usage)
-  - Cardinality: 4
+  - Labels: `table` (request_events, audit_log, upstream_affinity, upstream_api_usage, api_key_usage_buckets, async_job_settlements)
+  - Cardinality: 6
 - `cclb_scheduler_price_catalog_status_total` (Counter): Tracks price catalog refresh outcomes.
   - Labels: `status` (applied, noop)
   - Cardinality: 2

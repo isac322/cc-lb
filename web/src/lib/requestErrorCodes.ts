@@ -201,6 +201,13 @@ const KNOWN: Record<string, ErrorCodeCopy> = {
       'Retry shortly; if it persists, check pricing catalog or limit storage health.',
     target: null,
   },
+  muse_subscription_requires_muse_code: {
+    summary:
+      'Only Muse Code subscriptions matched, and Meta limits those to requests from Muse Code.',
+    nextStep:
+      'Add a pay-as-you-go Muse API key upstream for other clients, or send the request from Muse Code.',
+    target: null,
+  },
 };
 
 export const REQUEST_ERROR_CODES = Object.keys(KNOWN);

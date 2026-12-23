@@ -4,9 +4,9 @@ use crate::dashboard::parse_provider_families;
 use crate::event_search::{EventSearch, search_events};
 use cc_lb_request_log::{HarnessIdentity, RequestEventKind, matches_event_kinds};
 use cc_lb_storage_api::{
-    RequestEvent, RequestEventHistogramBucket, RequestEventHistogramQuery, RequestEventListItem,
-    RequestEventListQuery, RequestEventStreamFilters, StatusClass, Storage, StorageError,
-    model_filter_matches,
+    Provider, RequestEvent, RequestEventHistogramBucket, RequestEventHistogramQuery,
+    RequestEventListItem, RequestEventListQuery, RequestEventStreamFilters, StatusClass, Storage,
+    StorageError, model_filter_matches,
 };
 use serde::Serialize;
 use tokio::sync::broadcast;
@@ -56,6 +56,7 @@ pub struct RecentEventsParams {
     pub upstream_id: Option<Uuid>,
     pub provider_upstream_ids: Option<Vec<Uuid>>,
     pub provider_unrouted_event_kinds: Option<Vec<RequestEventKind>>,
+    pub ingress_providers: Vec<Provider>,
     pub status_class: Option<StatusClass>,
     pub errors_only: bool,
     pub source_kind: Option<String>,
@@ -74,6 +75,7 @@ pub struct StreamFilters {
     pub upstream_id: Option<Uuid>,
     pub provider_upstream_ids: Option<Vec<Uuid>>,
     pub provider_unrouted_event_kinds: Option<Vec<RequestEventKind>>,
+    pub ingress_providers: Vec<Provider>,
     pub status_class: Option<StatusClass>,
     pub errors_only: bool,
     pub source_kind: Option<String>,
@@ -205,6 +207,7 @@ pub fn parse_recent_params(
         upstream_id: filters.upstream_id,
         provider_upstream_ids: filters.provider_upstream_ids,
         provider_unrouted_event_kinds: filters.provider_unrouted_event_kinds,
+        ingress_providers: filters.ingress_providers,
         status_class: filters.status_class,
         errors_only: filters.errors_only,
         source_kind: filters.source_kind,
@@ -365,6 +368,7 @@ pub fn parse_stream_filters(map: &HashMap<String, String>) -> Result<StreamFilte
         },
         provider_upstream_ids: None,
         provider_unrouted_event_kinds: None,
+        ingress_providers: Vec::new(),
         status_class: match map.get("status_class") {
             Some(value) if value == "errors" => None,
             Some(value) => Some(parse_status_class(value)?),
@@ -423,10 +427,15 @@ pub fn apply_filters_to_event(event: &RequestEvent, filters: &StreamFilters) -> 
     if let Some(ids) = filters.provider_upstream_ids.as_deref() {
         let matches = match event.upstream_id {
             Some(id) => ids.contains(&id),
-            None => filters
-                .provider_unrouted_event_kinds
-                .as_deref()
-                .is_some_and(|kinds| event.event_kind.is_some_and(|kind| kinds.contains(&kind))),
+            None => match event.ingress_provider {
+                Some(provider) => filters.ingress_providers.contains(&provider),
+                None => filters
+                    .provider_unrouted_event_kinds
+                    .as_deref()
+                    .is_some_and(|kinds| {
+                        event.event_kind.is_some_and(|kind| kinds.contains(&kind))
+                    }),
+            },
         };
         if !matches {
             return false;
@@ -519,6 +528,7 @@ impl RecentEventsParams {
             upstream_id: self.upstream_id,
             provider_upstream_ids: self.provider_upstream_ids.clone(),
             provider_unrouted_event_kinds: self.provider_unrouted_event_kinds.clone(),
+            ingress_providers: self.ingress_providers.clone(),
             status_class: self.status_class,
             errors_only: self.errors_only,
             source_kind: self.source_kind.clone(),
@@ -619,6 +629,7 @@ impl StreamFilters {
             upstream_id: self.upstream_id,
             provider_upstream_ids: self.provider_upstream_ids,
             provider_unrouted_event_kinds: self.provider_unrouted_event_kinds,
+            ingress_providers: self.ingress_providers,
             status_class: self.status_class,
             errors_only: self.errors_only,
             event_kinds: self.event_kinds,

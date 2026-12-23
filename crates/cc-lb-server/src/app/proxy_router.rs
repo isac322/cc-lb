@@ -33,6 +33,18 @@ pub(super) fn proxy_route_template(path: &str) -> Option<&'static str> {
         "/v1/image-generation-models" => Some("/v1/image-generation-models"),
         "/v1/videos/generations" => Some("/v1/videos/generations"),
         "/v1/tts" => Some("/v1/tts"),
+        "/v1/videos" => Some("/v1/videos"),
+        "/v1/responses/input_tokens" => Some("/v1/responses/input_tokens"),
+        "/v1/containers" => Some("/v1/containers"),
+        "/v1/status" => Some("/v1/status"),
+        "/v1/asr/transcribe" => Some("/v1/asr/transcribe"),
+        "/v1/asr/realtime" => Some("/v1/asr/realtime"),
+        "/v1/voice/realtime" => Some("/v1/voice/realtime"),
+        "/v1/3d" => Some("/v1/3d"),
+        "/v1/3d/generation" => Some("/v1/3d/generation"),
+        "/muse-code/models" => Some("/muse-code/models"),
+        "/muse-code/search" => Some("/muse-code/search"),
+        "/muse-code/browser_open" => Some("/muse-code/browser_open"),
         "/v1/models" => Some("/v1/models"),
         "/v1/files" => Some("/v1/files"),
         _ if path.starts_with("/v1/models/") && path.ends_with(":generateContent") => {
@@ -48,6 +60,36 @@ pub(super) fn proxy_route_template(path: &str) -> Option<&'static str> {
         _ if path.starts_with("/v1/image-generation-models/") => {
             Some("/v1/image-generation-models/{id}")
         }
+        _ if path.starts_with("/v1/videos/") && path.ends_with("/content") => {
+            Some("/v1/videos/{id}/content")
+        }
+        _ if path.starts_with("/v1/responses/") && path.ends_with("/cancel") => {
+            Some("/v1/responses/{id}/cancel")
+        }
+        _ if path.starts_with("/v1/responses/") => Some("/v1/responses/{id}"),
+        _ if path.starts_with("/v1/containers/") => {
+            let mut rest = path["/v1/containers/".len()..].split('/').skip(1);
+            match (rest.next(), rest.next(), rest.next()) {
+                (None, _, _) => Some("/v1/containers/{id}"),
+                (Some("files"), None, _) => Some("/v1/containers/{id}/files"),
+                (Some("files"), Some(_), None) => Some("/v1/containers/{id}/files/{file_id}"),
+                (Some("files"), Some(_), Some("content")) => {
+                    Some("/v1/containers/{id}/files/{file_id}/content")
+                }
+                _ => Some("/v1/{*path}"),
+            }
+        }
+        _ if path.starts_with("/v1/3d/") => {
+            let mut rest = path["/v1/3d/".len()..].split('/').skip(1);
+            match (rest.next(), rest.next(), rest.next(), rest.next()) {
+                (None, _, _, _) => Some("/v1/3d/{id}"),
+                (Some("artifacts"), Some(_), Some("content"), None) => {
+                    Some("/v1/3d/{id}/artifacts/{artifact_id}/content")
+                }
+                _ => Some("/v1/{*path}"),
+            }
+        }
+        _ if path.starts_with("/muse-code/") => Some("/muse-code/{*path}"),
         _ if path.starts_with("/v1/videos/") => Some("/v1/videos/{id}"),
         _ if path.starts_with("/v1/files/") && path.ends_with("/content") => {
             Some("/v1/files/{id}/content")
@@ -97,6 +139,25 @@ async fn rewrite_codex_backend_request(mut request: Request<Body>, next: Next) -
     request
         .extensions_mut()
         .insert(cc_lb_engine::CodexBackendSurface);
+    next.run(request).await
+}
+
+/// Muse Code calls `/muse-code/*` at the origin root even when its base URL has
+/// a path prefix. Nesting strips the prefix the operation is classified by.
+async fn restore_muse_code_prefix(mut request: Request<Body>, next: Next) -> Response<Body> {
+    let path_and_query = request
+        .uri()
+        .path_and_query()
+        .map_or("/", |path_and_query| path_and_query.as_str());
+    let Ok(uri) = format!("/muse-code{path_and_query}").parse::<Uri>() else {
+        return provider_scope_error_response(
+            cc_lb_domain::Provider::Muse,
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "invalid Muse Code API path",
+        );
+    };
+    *request.uri_mut() = uri;
     next.run(request).await
 }
 
@@ -173,6 +234,14 @@ pub(super) fn proxy_router_with_live_setups(
     let request_id_state = RequestIdState::uuid_v7("req_server_");
     let responses_ws_route = || {
         get(responses_websocket_handler).layer(cc_lb_observability::trace_layer().make_span_with(
+            cc_lb_observability::ProxyMakeSpan::with_route_and_scope_template(
+                proxy_route_template,
+                provider_scope_label,
+            ),
+        ))
+    };
+    let muse_ws_route = || {
+        get(muse_websocket_handler).layer(cc_lb_observability::trace_layer().make_span_with(
             cc_lb_observability::ProxyMakeSpan::with_route_and_scope_template(
                 proxy_route_template,
                 provider_scope_label,
@@ -270,6 +339,13 @@ pub(super) fn proxy_router_with_live_setups(
                 .layer(Extension(ProviderScope(cc_lb_domain::Provider::Xai))),
         )
         .nest(
+            "/muse",
+            Router::new()
+                .route("/v1/asr/realtime", muse_ws_route())
+                .route("/v1/voice/realtime", muse_ws_route())
+                .layer(Extension(ProviderScope(cc_lb_domain::Provider::Muse))),
+        )
+        .nest(
             "/gemini",
             Router::new()
                 .route(
@@ -325,6 +401,30 @@ pub(super) fn proxy_router_with_live_setups(
             ),
         )
         .nest(
+            "/muse",
+            scoped_proxy_routes(
+                state.clone(),
+                request_id_state.clone(),
+                timeout_secs,
+                Some(cc_lb_domain::Provider::Muse),
+                false,
+            ),
+        )
+        .nest(
+            "/muse-code",
+            wrap_scoped_proxy_routes(
+                Router::new()
+                    .route("/", any(lifecycle_handler))
+                    .route("/{*path}", any(lifecycle_handler))
+                    .with_state(state.clone()),
+                state.clone(),
+                request_id_state.clone(),
+                timeout_secs,
+                Some(cc_lb_domain::Provider::Muse),
+            )
+            .layer(middleware::from_fn(restore_muse_code_prefix)),
+        )
+        .nest(
             "/openai/backend-api/codex",
             codex_backend_http_routes(state.clone(), request_id_state.clone(), timeout_secs),
         )
@@ -370,6 +470,22 @@ fn scoped_proxy_routes(
                     .head(lifecycle_handler)
                     .fallback(lifecycle_handler),
             )
+            .route("/{*path}", any(lifecycle_handler))
+            .with_state(state.clone());
+        return wrap_scoped_proxy_routes(routes, state, request_id_state, timeout_secs, provider);
+    }
+    if provider == Some(cc_lb_domain::Provider::Muse) {
+        // The WebSocket router owns GET on the socket paths; every other method
+        // reaches the handler for an authenticated 404.
+        let socket_route = || {
+            post(lifecycle_handler)
+                .head(lifecycle_handler)
+                .fallback(lifecycle_handler)
+        };
+        let routes = Router::new()
+            .route("/", any(lifecycle_handler))
+            .route("/v1/asr/realtime", socket_route())
+            .route("/v1/voice/realtime", socket_route())
             .route("/{*path}", any(lifecycle_handler))
             .with_state(state.clone());
         return wrap_scoped_proxy_routes(routes, state, request_id_state, timeout_secs, provider);
@@ -469,8 +585,9 @@ async fn proxy_not_found(request: Request<Body>) -> Response<Body> {
         .get::<ProviderScope>()
         .map(|scope| scope.0)
     {
-        Some(provider) => provider_scope_error_response(
+        Some(provider) => provider_route_error_response(
             provider,
+            request.uri().path(),
             StatusCode::NOT_FOUND,
             "not_found",
             "requested proxy path was not found",
@@ -493,8 +610,9 @@ async fn proxy_method_not_allowed(request: Request<Body>) -> Response<Body> {
         .get::<ProviderScope>()
         .map(|scope| scope.0)
     {
-        Some(provider) => provider_scope_error_response(
+        Some(provider) => provider_route_error_response(
             provider,
+            request.uri().path(),
             StatusCode::METHOD_NOT_ALLOWED,
             "not_found",
             "method is not allowed for this proxy path",
@@ -611,6 +729,7 @@ pub(crate) fn compute_upstream_readiness_summary(
             | UpstreamKind::OpenaiApiKey
             | UpstreamKind::GeminiApiKey
             | UpstreamKind::XaiApiKey
+            | UpstreamKind::MuseApiKey
             | UpstreamKind::VertexApiKey => {
                 if applied {
                     has_usable_upstream = true;
@@ -619,7 +738,8 @@ pub(crate) fn compute_upstream_readiness_summary(
             UpstreamKind::AnthropicOauth
             | UpstreamKind::OpenaiOauth
             | UpstreamKind::GeminiOauth
-            | UpstreamKind::XaiOauth => {
+            | UpstreamKind::XaiOauth
+            | UpstreamKind::MuseOauth => {
                 let decryptable = oauth_credentials_decryptable(aead, upstream);
                 if !decryptable {
                     oauth_credentials_broken = true;
@@ -672,7 +792,11 @@ pub(super) async fn proxy_timeout_middleware(
     next: Next,
 ) -> Response<Body> {
     let native_error_provider = match timeout_state.provider {
-        provider @ Some(cc_lb_domain::Provider::Gemini | cc_lb_domain::Provider::Xai) => provider,
+        provider @ Some(
+            cc_lb_domain::Provider::Gemini
+            | cc_lb_domain::Provider::Xai
+            | cc_lb_domain::Provider::Muse,
+        ) => provider,
         None if cc_lb_engine::is_unscoped_gemini_http_route(
             request.method(),
             request.uri().path(),
@@ -682,12 +806,16 @@ pub(super) async fn proxy_timeout_middleware(
         }
         _ => None,
     };
+    let messages_path = (native_error_provider == Some(cc_lb_domain::Provider::Muse)
+        && cc_lb_engine::muse::is_messages_path(request.uri().path()))
+    .then_some("/v1/messages");
     match tokio::time::timeout(timeout_state.timeout, next.run(request)).await {
         Ok(response) => response,
         Err(_) => {
             let mut response = if let Some(provider) = native_error_provider {
-                provider_scope_error_response(
+                provider_route_error_response(
                     provider,
+                    messages_path.unwrap_or_default(),
                     StatusCode::GATEWAY_TIMEOUT,
                     "timeout_error",
                     "request timed out",
@@ -730,6 +858,12 @@ mod tests {
             ("/v1/videos/generations", "/v1/videos/generations"),
             ("/v1/videos/req_12345", "/v1/videos/{id}"),
             ("/v1/tts", "/v1/tts"),
+            ("/v1/3d/3d_12345", "/v1/3d/{id}"),
+            (
+                "/v1/3d/3d_12345/artifacts/art_1/content",
+                "/v1/3d/{id}/artifacts/{artifact_id}/content",
+            ),
+            ("/v1/3d/3d_12345/content", "/v1/{*path}"),
             ("/v1/unknown/endpoint", "/v1/{*path}"),
         ] {
             assert_eq!(proxy_route_template(path), Some(expected), "path={path}");

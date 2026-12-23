@@ -144,7 +144,7 @@ for (const theme of ['light', 'dark']) {
       await page.getByRole('button', { name: /^Filters/ }).click();
       await expect(page.getByRole('combobox', { name: /Logical session|Raw thread|Request kind|Missing identity|Endpoint kind/ })).toHaveCount(0);
       await page.getByRole('combobox', { name: 'Harness', exact: true }).click();
-      const names = ['Claude Code', 'Codex', 'OMP', 'OpenCode', 'Hermes', 'Aside', 'Senpi'];
+      const names = ['Claude Code', 'Codex', 'OMP', 'OpenCode', 'Hermes', 'Aside', 'Senpi', 'Muse Code'];
       for (const name of names) {
         const option = page.getByRole('option', { name, exact: true });
         const mark = option.locator('img');

@@ -1,4 +1,4 @@
-# ADR 0020: Vertex fallback locations
+# ADR 0021: Vertex fallback locations
 
 - Status: Accepted
 - Date: 2026-12-23

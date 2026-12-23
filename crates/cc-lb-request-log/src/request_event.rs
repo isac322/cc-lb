@@ -4,7 +4,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use uuid::Uuid;
 
-use crate::{RequestCacheBreakpoint, RequestEventKind, RequestProtocol, cache::is_zero};
+use crate::{
+    MediaUsage, RequestCacheBreakpoint, RequestEventKind, RequestProtocol, cache::is_zero,
+};
 
 /// Harness metadata observed for the admin request log, independent of routing policy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,6 +79,11 @@ pub struct RequestEvent {
     /// What a Gemini request used audio for; absent when no audio was observed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_activity: Option<crate::AudioActivity>,
+    /// Provider that owns the ingress route, known before any upstream is
+    /// selected. Absent on rows persisted before this field existed and when
+    /// the path belongs to no single provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ingress_provider: Option<cc_lb_domain::Provider>,
     /// Transport/framing protocol observed for this request (`http`, `http_sse`,
     /// `http_stream`, or `websocket`). `None` on historical rows persisted before
     /// the column existed.
@@ -184,6 +191,9 @@ pub struct RequestEvent {
     /// Per-tool server-side invocation counts reported by the provider (e.g. xAI).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_side_tool_usage: Option<BTreeMap<String, u64>>,
+    /// Usage billed in images, seconds, frames or queries rather than tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_usage: Option<MediaUsage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

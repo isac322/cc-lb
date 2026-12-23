@@ -7266,6 +7266,7 @@ fn transform_websocket_event(
         cc_lb_domain::Upstream::OpenaiDirect { .. } => cc_lb_domain::Provider::Openai,
         cc_lb_domain::Upstream::GeminiDirect { .. } => cc_lb_domain::Provider::Gemini,
         cc_lb_domain::Upstream::XaiDirect { .. } => cc_lb_domain::Provider::Xai,
+        cc_lb_domain::Upstream::MuseDirect { .. } => cc_lb_domain::Provider::Muse,
     };
     let error = |message: String| WebSocketError::new(502, "response_transform_error", message);
     let typeless_xai_error = provider == cc_lb_domain::Provider::Xai
@@ -7557,6 +7558,8 @@ fn usage_snapshot(usage: UsageCounts) -> UsageSnapshot {
         num_sources_used: usage.num_sources_used,
         server_side_tool_usage: usage.server_side_tool_usage,
         prefer_provider_cost_when_zero_token: usage.prefer_provider_cost_when_zero_token,
+        media_usage: usage.media_usage,
+        input_history_unreported: usage.input_history_unreported,
     }
 }
 

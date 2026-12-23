@@ -19,6 +19,10 @@ ALTER TABLE upstream_affinity_v1
             'openai_realtime_call',
             'gemini_cached_content',
             'gemini_live_handle',
-            'xai_video_request'
+            'xai_video_request',
+            'muse_file_id',
+            'muse_container_id',
+            'muse_video_id',
+            'muse_3d_job_id'
         )
     ) NOT VALID;

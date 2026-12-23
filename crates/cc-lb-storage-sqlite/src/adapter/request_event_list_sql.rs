@@ -1,7 +1,7 @@
 use std::{fmt, sync::OnceLock};
 
 use cc_lb_storage_api::{
-    RequestEvent, RequestEventKind, RequestEventListItem, RequestEventListQuery,
+    Provider, RequestEvent, RequestEventKind, RequestEventListItem, RequestEventListQuery,
     RequestEventStreamFilters, StatusClass, StorageError, StorageResult,
     model_filter_like_patterns, selects_audio_activity,
 };
@@ -109,7 +109,9 @@ SELECT \
     list_cost_cache_write_30m_micros AS cost_cache_write_30m_micros, \
     list_cost_cache_write_12h_micros AS cost_cache_write_12h_micros, \
     cost_source, \
-    server_side_tool_usage_json \
+    server_side_tool_usage_json, \
+    media_usage_json, \
+    ingress_provider \
 FROM request_events_v1 \
 WHERE ";
 
@@ -198,6 +200,7 @@ LIMIT ?10";
 pub(super) struct ProviderEventFilter<'a> {
     upstream_ids: &'a [Uuid],
     unrouted_kinds: &'a [RequestEventKind],
+    ingress_providers: &'a [Provider],
 }
 
 impl<'a> ProviderEventFilter<'a> {
@@ -207,22 +210,32 @@ impl<'a> ProviderEventFilter<'a> {
             return Some(Self {
                 upstream_ids: &[],
                 unrouted_kinds: &[],
+                ingress_providers: &[],
             });
         };
         let unrouted_kinds = filters
             .provider_unrouted_event_kinds
             .as_deref()
             .unwrap_or_default();
-        (!upstream_ids.is_empty() || !unrouted_kinds.is_empty()).then_some(Self {
+        let filter = Self {
             upstream_ids,
             unrouted_kinds,
-        })
+            ingress_providers: &filters.ingress_providers,
+        };
+        (!upstream_ids.is_empty() || filter.has_unrouted()).then_some(filter)
+    }
+
+    fn has_unrouted(&self) -> bool {
+        !self.unrouted_kinds.is_empty() || !self.ingress_providers.is_empty()
     }
 
     pub(super) fn json_binds(&self) -> impl Iterator<Item = StorageResult<String>> {
         [
             (!self.upstream_ids.is_empty()).then(|| serde_json::to_string(self.upstream_ids)),
-            (!self.unrouted_kinds.is_empty()).then(|| serde_json::to_string(self.unrouted_kinds)),
+            self.has_unrouted()
+                .then(|| serde_json::to_string(self.unrouted_kinds)),
+            self.has_unrouted()
+                .then(|| serde_json::to_string(self.ingress_providers)),
         ]
         .into_iter()
         .flatten()
@@ -249,7 +262,18 @@ impl ProviderEventSql {
         build: impl FnOnce(fmt::Arguments<'_>) -> String,
     ) -> &str {
         let [unscoped, routed, unrouted, both] = &self.0;
-        match (filter.upstream_ids.is_empty(), filter.unrouted_kinds.is_empty()) {
+        // Rows without an upstream belong to their recorded ingress provider.
+        // Older rows have none, so their endpoint kind decides.
+        let unrouted_predicate = |kind_param: usize| {
+            let provider_param = kind_param + 1;
+            format!(
+                "(upstream_id IS NULL AND ( \
+                 (ingress_provider IS NULL AND event_kind IN \
+                 (SELECT value FROM json_each(?{kind_param}))) \
+                 OR ingress_provider IN (SELECT value FROM json_each(?{provider_param}))))"
+            )
+        };
+        match (filter.upstream_ids.is_empty(), !filter.has_unrouted()) {
             (true, true) => unscoped.get_or_init(|| build(format_args!(""))),
             (false, true) => routed.get_or_init(|| {
                 build(format_args!(
@@ -257,17 +281,13 @@ impl ProviderEventSql {
                 ))
             }),
             (true, false) => unrouted.get_or_init(|| {
-                build(format_args!(
-                    " AND (upstream_id IS NULL AND event_kind IN \
-                           (SELECT value FROM json_each(?{first_param})))"
-                ))
+                build(format_args!(" AND {}", unrouted_predicate(first_param)))
             }),
             (false, false) => both.get_or_init(|| {
-                let kind_param = first_param + 1;
                 build(format_args!(
                     " AND (upstream_id IN (SELECT CAST(value AS TEXT) FROM json_each(?{first_param})) \
-                           OR (upstream_id IS NULL AND event_kind IN \
-                              (SELECT value FROM json_each(?{kind_param}))))"
+                     OR {})",
+                    unrouted_predicate(first_param + 1)
                 ))
             }),
         }
@@ -283,6 +303,7 @@ pub(super) struct ListRow {
     pub(super) event_id: Option<String>,
     pub(super) source_kind: Option<String>,
     pub(super) event_kind: Option<String>,
+    pub(super) ingress_provider: Option<String>,
     pub(super) protocol: Option<String>,
     pub(super) principal_id: Option<String>,
     pub(super) upstream_id: Option<String>,
@@ -371,6 +392,7 @@ pub(super) struct ListRow {
     pub(super) cost_cache_write_12h_micros: Option<i64>,
     pub(super) cost_source: Option<String>,
     pub(super) server_side_tool_usage_json: Option<String>,
+    pub(super) media_usage_json: Option<String>,
 }
 
 pub(super) async fn list_request_events(

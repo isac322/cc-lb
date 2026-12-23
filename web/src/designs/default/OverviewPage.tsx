@@ -93,6 +93,7 @@ import {
 import {
   type CreditPoolHistory,
   isPermissionDenied,
+  MUSE_QUOTA_WINDOWS,
   type PoolHistoryWindowResponse,
   type RequestEventKind,
   windowLabel,
@@ -190,6 +191,7 @@ const providerPoolWindows = (provider: ProviderFamily | undefined): string => {
   if (provider === 'openai') return '5h,7d';
   if (provider === 'gemini') return GEMINI_POOL_CHART_WINDOWS.join(',');
   if (provider === 'xai') return XAI_QUOTA_WINDOWS.join(',');
+  if (provider === 'muse') return MUSE_QUOTA_WINDOWS.join(',');
   return POOL_QUOTA_WINDOWS.join(',');
 };
 const OPENAI_POOL_CHART_WINDOWS = ['5h', '7d'] as const;
@@ -1270,7 +1272,9 @@ const POOL_QUOTA_WINDOWS_DRAW_ORDER: readonly PoolQuotaWindow[] = [
   '7d',
   '7d_fable',
   'xai_weekly',
+  'muse_7d',
   '5h',
+  'muse_5h',
 ];
 
 /** Filled square chip in a quota window's color: its legend identity. */
@@ -2058,8 +2062,10 @@ export function ProviderOverviewPage({
   const principalCount = principalConfig.data?.principals.length;
   const poolUpstreamUsage = useUpstreamUsageData(scopedProvider);
   const showPoolQuota =
-    scopedProvider !== 'xai' ||
-    poolUpstreamUsage.rows.some((row) => row.upstream.kind === 'xai_oauth');
+    (scopedProvider !== 'xai' && scopedProvider !== 'muse') ||
+    poolUpstreamUsage.rows.some(
+      (row) => row.upstream.kind === `${scopedProvider}_oauth`,
+    );
   const poolWindows = providerPoolWindows(scopedProvider);
   const poolWindowLabels =
     scopedProvider === 'gemini' ? GEMINI_POOL_WINDOW_LABELS : undefined;
@@ -2070,7 +2076,9 @@ export function ProviderOverviewPage({
         ? GEMINI_POOL_CHART_WINDOWS
         : scopedProvider === 'xai'
           ? XAI_QUOTA_WINDOWS
-          : OPENAI_POOL_CHART_WINDOWS;
+          : scopedProvider === 'muse'
+            ? MUSE_QUOTA_WINDOWS
+            : OPENAI_POOL_CHART_WINDOWS;
 
   const seriesRangeSecs = RANGE_SECONDS[range];
   const quotaPoolHistory = useSubscriptionQuotaPoolHistory({

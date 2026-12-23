@@ -29,6 +29,8 @@ const DEFAULT_LABELS = {
   gemini_oauth: 'Gemini',
   xai_api_key: 'xAI (Grok)',
   xai_oauth: 'xAI (Grok)',
+  muse_api_key: 'Muse (Meta)',
+  muse_oauth: 'Muse (Meta)',
 } satisfies Record<
   Exclude<Upstream['kind'], 'vertex_api_key' | 'vertex_credential'>,
   string

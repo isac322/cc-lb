@@ -46,6 +46,24 @@ pub(crate) enum ProviderCapability {
     XaiTts,
     XaiModels,
     XaiImageModels,
+    MuseMessages,
+    MuseCountTokens,
+    MuseResponses,
+    MuseResponsesInputTokens,
+    MuseStoredResponse,
+    MuseChatCompletions,
+    MuseImages,
+    MuseVideos,
+    MuseVideoResource,
+    MuseFiles,
+    MuseContainers,
+    MuseModels,
+    MuseStatus,
+    MuseTranscribe,
+    MuseClientModels,
+    MuseClientTools,
+    Muse3dGeneration,
+    Muse3dJob,
 }
 
 /// Wire-level request/response schema family, independent of provider identity.
@@ -73,6 +91,12 @@ pub(crate) enum UsageShape {
     OpenaiAudio,
     OpenaiImages,
     XaiImages,
+    /// Anthropic field names, but cache reads are a subset of input tokens.
+    MuseMessages,
+    MuseResponses,
+    MuseImages,
+    MuseVideo,
+    MuseTranscribe,
     GeminiGenerateContent,
     GeminiEmbed,
     None,
@@ -120,26 +144,53 @@ impl ProviderCapability {
             | Self::XaiTts
             | Self::XaiModels
             | Self::XaiImageModels => Provider::Xai,
+            Self::MuseMessages
+            | Self::MuseCountTokens
+            | Self::MuseResponses
+            | Self::MuseResponsesInputTokens
+            | Self::MuseStoredResponse
+            | Self::MuseChatCompletions
+            | Self::MuseImages
+            | Self::MuseVideos
+            | Self::MuseVideoResource
+            | Self::MuseFiles
+            | Self::MuseContainers
+            | Self::MuseModels
+            | Self::MuseStatus
+            | Self::MuseTranscribe
+            | Self::MuseClientModels
+            | Self::MuseClientTools
+            | Self::Muse3dGeneration
+            | Self::Muse3dJob => Provider::Muse,
         }
     }
 
     pub(crate) const fn is_chat_completions_wire(self) -> bool {
-        matches!(self, Self::OpenaiChatCompletions | Self::XaiChatCompletions)
+        matches!(
+            self,
+            Self::OpenaiChatCompletions | Self::XaiChatCompletions | Self::MuseChatCompletions
+        )
     }
 
     #[deny(clippy::wildcard_enum_match_arm)]
     pub(crate) const fn wire(self) -> WireFamily {
         match self {
-            Self::AnthropicMessages | Self::AnthropicCountTokens => WireFamily::AnthropicMessages,
+            Self::AnthropicMessages
+            | Self::AnthropicCountTokens
+            | Self::MuseMessages
+            | Self::MuseCountTokens => WireFamily::AnthropicMessages,
             Self::AnthropicComplete => WireFamily::AnthropicLegacy,
             Self::OpenaiResponses
             | Self::OpenaiResponsesInputTokens
             | Self::OpenaiResponsesCompact
             | Self::XaiResponses
-            | Self::XaiResponsesCompact => WireFamily::Responses,
+            | Self::XaiResponsesCompact
+            | Self::MuseResponses
+            | Self::MuseResponsesInputTokens => WireFamily::Responses,
             Self::OpenaiChatCompletions
             | Self::GeminiOpenaiChatCompletions
-            | Self::XaiChatCompletions => WireFamily::ChatCompletions,
+            | Self::XaiChatCompletions
+            | Self::MuseChatCompletions => WireFamily::ChatCompletions,
             Self::OpenaiCompletions
             | Self::OpenaiEmbeddings
             | Self::OpenaiModerations
@@ -156,7 +207,17 @@ impl ProviderCapability {
             | Self::XaiImages
             | Self::XaiVideos
             | Self::XaiVideoPoll
-            | Self::XaiTts => WireFamily::OpenaiLegacy,
+            | Self::XaiTts
+            | Self::MuseStoredResponse
+            | Self::MuseImages
+            | Self::MuseVideos
+            | Self::MuseVideoResource
+            | Self::MuseFiles
+            | Self::MuseContainers
+            | Self::MuseTranscribe
+            | Self::MuseClientTools
+            | Self::Muse3dGeneration
+            | Self::Muse3dJob => WireFamily::OpenaiLegacy,
             Self::GeminiGenerateContent
             | Self::GeminiCountTokens
             | Self::GeminiCachedContentsCreate
@@ -167,7 +228,10 @@ impl ProviderCapability {
             | Self::GeminiModels
             | Self::GeminiOpenaiModels
             | Self::XaiModels
-            | Self::XaiImageModels => WireFamily::None,
+            | Self::XaiImageModels
+            | Self::MuseModels
+            | Self::MuseStatus
+            | Self::MuseClientModels => WireFamily::None,
         }
     }
 
@@ -211,7 +275,25 @@ impl ProviderCapability {
             | Self::XaiVideoPoll
             | Self::XaiTts
             | Self::XaiModels
-            | Self::XaiImageModels => false,
+            | Self::XaiImageModels
+            | Self::MuseMessages
+            | Self::MuseCountTokens
+            | Self::MuseResponses
+            | Self::MuseResponsesInputTokens
+            | Self::MuseStoredResponse
+            | Self::MuseChatCompletions
+            | Self::MuseImages
+            | Self::MuseVideos
+            | Self::MuseVideoResource
+            | Self::MuseFiles
+            | Self::MuseContainers
+            | Self::MuseModels
+            | Self::MuseStatus
+            | Self::MuseTranscribe
+            | Self::MuseClientModels
+            | Self::MuseClientTools
+            | Self::Muse3dGeneration
+            | Self::Muse3dJob => false,
         }
     }
 
@@ -246,7 +328,14 @@ impl ProviderCapability {
             | Self::XaiChatCompletions
             | Self::XaiImages
             | Self::XaiVideos
-            | Self::XaiTts => true,
+            | Self::XaiTts
+            | Self::MuseMessages
+            | Self::MuseResponses
+            | Self::MuseChatCompletions
+            | Self::MuseImages
+            | Self::MuseVideos
+            | Self::MuseTranscribe
+            | Self::Muse3dGeneration => true,
             Self::AnthropicCountTokens
             | Self::AnthropicModels
             | Self::OpenaiResponsesInputTokens
@@ -261,7 +350,18 @@ impl ProviderCapability {
             | Self::GeminiOpenaiModels
             | Self::XaiVideoPoll
             | Self::XaiModels
-            | Self::XaiImageModels => false,
+            | Self::XaiImageModels
+            | Self::MuseCountTokens
+            | Self::MuseResponsesInputTokens
+            | Self::MuseStoredResponse
+            | Self::MuseVideoResource
+            | Self::MuseFiles
+            | Self::MuseContainers
+            | Self::MuseModels
+            | Self::MuseStatus
+            | Self::MuseClientModels
+            | Self::MuseClientTools
+            | Self::Muse3dJob => false,
         }
     }
 
@@ -270,9 +370,14 @@ impl ProviderCapability {
             Self::AnthropicMessages => UsageShape::AnthropicMessages,
             Self::OpenaiResponses | Self::OpenaiResponsesCompact => UsageShape::OpenaiResponses,
             Self::XaiResponses | Self::XaiResponsesCompact => UsageShape::XaiResponses,
-            Self::OpenaiChatCompletions | Self::GeminiOpenaiChatCompletions => {
-                UsageShape::OpenaiChatCompletions
-            }
+            Self::OpenaiChatCompletions
+            | Self::GeminiOpenaiChatCompletions
+            | Self::MuseChatCompletions => UsageShape::OpenaiChatCompletions,
+            Self::MuseMessages => UsageShape::MuseMessages,
+            Self::MuseResponses | Self::MuseStoredResponse => UsageShape::MuseResponses,
+            Self::MuseImages => UsageShape::MuseImages,
+            Self::MuseVideoResource => UsageShape::MuseVideo,
+            Self::MuseTranscribe => UsageShape::MuseTranscribe,
             Self::XaiChatCompletions => UsageShape::XaiChatCompletions,
             Self::OpenaiCompletions => UsageShape::OpenaiCompletions,
             Self::OpenaiEmbeddings | Self::GeminiOpenaiEmbeddings => UsageShape::OpenaiEmbeddings,
@@ -302,7 +407,18 @@ impl ProviderCapability {
             | Self::XaiVideoPoll
             | Self::XaiTts
             | Self::XaiModels
-            | Self::XaiImageModels => UsageShape::None,
+            | Self::XaiImageModels
+            | Self::MuseCountTokens
+            | Self::MuseResponsesInputTokens
+            | Self::MuseVideos
+            | Self::MuseFiles
+            | Self::MuseContainers
+            | Self::MuseModels
+            | Self::MuseStatus
+            | Self::MuseClientModels
+            | Self::MuseClientTools
+            | Self::Muse3dGeneration
+            | Self::Muse3dJob => UsageShape::None,
         }
     }
 }
@@ -315,6 +431,11 @@ pub(crate) fn classify(
     scope: Option<Provider>,
 ) -> Option<ProviderCapability> {
     use ProviderCapability as C;
+    // Muse shares path names with both legacy protocols but is a separate
+    // provider, so its scope is decided first.
+    if scope == Some(Provider::Muse) {
+        return classify_muse(method, path);
+    }
     let legacy = if method == Method::POST {
         match path {
             "/v1/responses" => Some(if scope == Some(Provider::Xai) {
@@ -341,6 +462,7 @@ pub(crate) fn classify(
             .then_some(capability);
     }
     match scope? {
+        Provider::Muse => classify_muse(method, path),
         Provider::Xai => match (method, path) {
             (&Method::POST, "/v1/responses/compact") => Some(C::XaiResponsesCompact),
             (&Method::POST, "/v1/chat/completions") => Some(C::XaiChatCompletions),
@@ -441,6 +563,48 @@ pub(crate) fn classify(
     }
 }
 
+fn classify_muse(method: &Method, path: &str) -> Option<ProviderCapability> {
+    use ProviderCapability as C;
+    if !safe_openai_resource_path(path) {
+        return None;
+    }
+    let segments = path.strip_prefix('/')?.split('/').collect::<Vec<_>>();
+    let capability = match (method.as_str(), segments.as_slice()) {
+        ("POST", ["v1", "messages"]) => C::MuseMessages,
+        ("POST", ["v1", "messages", "count_tokens"]) => C::MuseCountTokens,
+        ("POST", ["v1", "responses"]) => C::MuseResponses,
+        ("POST", ["v1", "responses", "input_tokens"]) => C::MuseResponsesInputTokens,
+        (_, ["v1", "responses", "input_tokens" | "compact", ..]) => return None,
+        ("GET" | "DELETE", ["v1", "responses", _]) | ("POST", ["v1", "responses", _, "cancel"]) => {
+            C::MuseStoredResponse
+        }
+        ("POST", ["v1", "chat", "completions"]) => C::MuseChatCompletions,
+        ("POST", ["v1", "images", "generations" | "edits"]) => C::MuseImages,
+        ("POST", ["v1", "videos"]) => C::MuseVideos,
+        ("GET", ["v1", "videos"] | ["v1", "videos", _] | ["v1", "videos", _, "content"]) => {
+            C::MuseVideoResource
+        }
+        ("GET" | "POST", ["v1", "files"])
+        | ("GET" | "DELETE", ["v1", "files", _])
+        | ("GET", ["v1", "files", _, "content"]) => C::MuseFiles,
+        ("GET", ["v1", "containers"] | ["v1", "containers", _])
+        | ("GET" | "POST", ["v1", "containers", _, "files"])
+        | ("GET" | "DELETE", ["v1", "containers", _, "files", _])
+        | ("GET", ["v1", "containers", _, "files", _, "content"]) => C::MuseContainers,
+        ("GET", ["v1", "models"] | ["v1", "models", _]) => C::MuseModels,
+        ("GET", ["v1", "status"]) => C::MuseStatus,
+        ("POST", ["v1", "asr", "transcribe"]) => C::MuseTranscribe,
+        ("POST", ["v1", "3d", "generation"]) => C::Muse3dGeneration,
+        (_, ["v1", "3d", "generation", ..]) => return None,
+        ("GET", ["v1", "3d"] | ["v1", "3d", _])
+        | ("GET", ["v1", "3d", _, "artifacts", _, "content"]) => C::Muse3dJob,
+        ("GET", ["muse-code", "models"]) => C::MuseClientModels,
+        ("POST", ["muse-code", "search" | "browser_open"]) => C::MuseClientTools,
+        _ => return None,
+    };
+    Some(capability)
+}
+
 /// Validates resource paths before they participate in capability or affinity
 /// routing: every segment after the leading `/` is non-empty, not a
 /// dot-segment, and limited to `[A-Za-z0-9_.:-]`, so URL normalization can never
@@ -466,6 +630,151 @@ pub fn is_unscoped_gemini_http_route(method: &Method, path: &str) -> bool {
 /// Returns whether a path relative to the `/xai` scope supports this method.
 pub fn is_xai_http_route(method: &Method, path: &str) -> bool {
     classify(method, path, Some(Provider::Xai)).is_some()
+}
+
+#[cfg(test)]
+#[test]
+fn muse_scope_classifies_only_muse_operations() {
+    use ProviderCapability as C;
+    let routes = [
+        (Method::POST, "/v1/messages", C::MuseMessages),
+        (
+            Method::POST,
+            "/v1/messages/count_tokens",
+            C::MuseCountTokens,
+        ),
+        (Method::POST, "/v1/responses", C::MuseResponses),
+        (
+            Method::POST,
+            "/v1/responses/input_tokens",
+            C::MuseResponsesInputTokens,
+        ),
+        (Method::GET, "/v1/responses/resp_1", C::MuseStoredResponse),
+        (
+            Method::DELETE,
+            "/v1/responses/resp_1",
+            C::MuseStoredResponse,
+        ),
+        (
+            Method::POST,
+            "/v1/responses/resp_1/cancel",
+            C::MuseStoredResponse,
+        ),
+        (Method::POST, "/v1/chat/completions", C::MuseChatCompletions),
+        (Method::POST, "/v1/images/generations", C::MuseImages),
+        (Method::POST, "/v1/images/edits", C::MuseImages),
+        (Method::POST, "/v1/videos", C::MuseVideos),
+        (Method::GET, "/v1/videos", C::MuseVideoResource),
+        (Method::GET, "/v1/videos/video_1", C::MuseVideoResource),
+        (
+            Method::GET,
+            "/v1/videos/video_1/content",
+            C::MuseVideoResource,
+        ),
+        (Method::POST, "/v1/files", C::MuseFiles),
+        (Method::GET, "/v1/files", C::MuseFiles),
+        (Method::GET, "/v1/files/file-1", C::MuseFiles),
+        (Method::DELETE, "/v1/files/file-1", C::MuseFiles),
+        (Method::GET, "/v1/files/file-1/content", C::MuseFiles),
+        (Method::GET, "/v1/containers", C::MuseContainers),
+        (Method::GET, "/v1/containers/cntr_1", C::MuseContainers),
+        (
+            Method::GET,
+            "/v1/containers/cntr_1/files",
+            C::MuseContainers,
+        ),
+        (
+            Method::POST,
+            "/v1/containers/cntr_1/files",
+            C::MuseContainers,
+        ),
+        (
+            Method::GET,
+            "/v1/containers/cntr_1/files/cfile_1",
+            C::MuseContainers,
+        ),
+        (
+            Method::DELETE,
+            "/v1/containers/cntr_1/files/cfile_1",
+            C::MuseContainers,
+        ),
+        (
+            Method::GET,
+            "/v1/containers/cntr_1/files/cfile_1/content",
+            C::MuseContainers,
+        ),
+        (Method::GET, "/v1/models", C::MuseModels),
+        (Method::GET, "/v1/models/muse-spark-1.3", C::MuseModels),
+        (Method::GET, "/v1/status", C::MuseStatus),
+        (Method::POST, "/v1/asr/transcribe", C::MuseTranscribe),
+        (Method::POST, "/v1/3d/generation", C::Muse3dGeneration),
+        (Method::GET, "/v1/3d", C::Muse3dJob),
+        (Method::GET, "/v1/3d/job_1", C::Muse3dJob),
+        (
+            Method::GET,
+            "/v1/3d/job_1/artifacts/art_1/content",
+            C::Muse3dJob,
+        ),
+        (Method::GET, "/muse-code/models", C::MuseClientModels),
+        (Method::POST, "/muse-code/search", C::MuseClientTools),
+        (Method::POST, "/muse-code/browser_open", C::MuseClientTools),
+    ];
+    for (method, path, expected) in &routes {
+        let capability = classify(method, path, Some(Provider::Muse));
+        assert_eq!(capability, Some(*expected), "{method} {path}");
+        assert_eq!(expected.provider(), Provider::Muse);
+    }
+    for method in [
+        Method::GET,
+        Method::POST,
+        Method::PUT,
+        Method::PATCH,
+        Method::DELETE,
+        Method::HEAD,
+    ] {
+        for (_, path, _) in &routes {
+            let listed = routes
+                .iter()
+                .any(|(allowed, route, _)| allowed == method && route == path);
+            assert_eq!(
+                classify(&method, path, Some(Provider::Muse)).is_some(),
+                listed,
+                "{method} {path}"
+            );
+        }
+        for path in [
+            "/",
+            "/v1/responses/compact",
+            "/v1/responses/resp_1/input_items",
+            "/v1/complete",
+            "/v1/embeddings",
+            "/v1/videos/generations/extra",
+            "/v1/files/..",
+            "/v1/files//content",
+            "/v1/3d/generation/job_1",
+            "/v1/3d/job_1/content",
+            "/v1/3d/job_1/artifacts/art_1",
+            "/muse-code/key",
+            "/muse-code/logout",
+            "/api/oauth/usage",
+            "/v1/oauth/token",
+        ] {
+            assert_eq!(
+                classify(&method, path, Some(Provider::Muse)),
+                None,
+                "{method} {path}"
+            );
+        }
+    }
+    assert_eq!(classify(&Method::GET, "/muse-code/models", None), None);
+    assert_eq!(
+        classify(&Method::POST, "/v1/messages", None),
+        Some(C::AnthropicMessages)
+    );
+    assert_eq!(
+        classify(&Method::POST, "/v1/responses", None),
+        Some(C::OpenaiResponses)
+    );
 }
 
 #[cfg(test)]

@@ -5,14 +5,17 @@ fn root_schema_exports_describe_supported_hooks() {
     assert_eq!(WireVersion::V2.as_u8(), 2);
     assert_eq!(WireVersion::V3.as_u8(), 3);
     assert_eq!(WireVersion::V4.as_u8(), 4);
+    assert_eq!(WireVersion::V5.as_u8(), 5);
     assert_eq!(WireVersion::from_u8(1), None);
     assert_eq!(WireVersion::from_u8(2), Some(WireVersion::V2));
     assert_eq!(WireVersion::from_u8(3), Some(WireVersion::V3));
     assert_eq!(WireVersion::from_u8(4), Some(WireVersion::V4));
-    assert_eq!(WireVersion::from_u8(5), None);
+    assert_eq!(WireVersion::from_u8(5), Some(WireVersion::V5));
+    assert_eq!(WireVersion::from_u8(6), None);
     assert_eq!(WireVersion::V2.as_str(), "v2");
     assert_eq!(WireVersion::V3.as_str(), "v3");
     assert_eq!(WireVersion::V4.as_str(), "v4");
+    assert_eq!(WireVersion::V5.as_str(), "v5");
 
     assert_eq!(HookKind::Filter.as_str(), "filter");
     assert_eq!(
@@ -214,6 +217,7 @@ fn provider_entrypoints_cover_every_hook_without_changing_wire_sections() {
             schema::ProviderFamily::Openai,
             schema::ProviderFamily::Gemini,
             schema::ProviderFamily::Xai,
+            schema::ProviderFamily::Muse,
         ] {
             let key = format!("{}_{}", hook.as_str(), provider.as_str());
             assert_eq!(HookKind::parse_entrypoint(&key), Some((*hook, provider)));
@@ -228,6 +232,7 @@ fn provider_entrypoints_cover_every_hook_without_changing_wire_sections() {
         "shape",
         "shape_envelope_gemini_openai",
         "shape_envelope_gemini_xai",
+        "shape_envelope_gemini_muse",
         "shape_unknown",
         "shape_openai_extra",
         "filter_OpenAI",

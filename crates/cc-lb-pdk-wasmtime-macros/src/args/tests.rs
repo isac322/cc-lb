@@ -67,8 +67,57 @@ fn filter_handler_accepts_wire_three_and_four() {
 }
 
 #[test]
-fn filter_handler_rejects_wire_one_two_and_five() {
-    for wire in [1u8, 2, 5] {
+fn filter_handler_accepts_wire_five() {
+    let args = syn::parse2::<HandlerArgs>(quote::quote!(
+        filter,
+        provider = "muse",
+        wire = 5,
+        description = "Muse V5 filter",
+        usage = "Test only"
+    ))
+    .expect("provider-qualified wire 5 filter parses");
+
+    assert_eq!(args.provider, super::ProviderFamily::Muse);
+    assert_eq!(args.wire_version, 5);
+    assert_eq!(args.kind.dispatch_helper(5, false), Some("run_filter_v5"));
+    assert_eq!(
+        args.kind.dispatch_helper(5, true),
+        Some("run_filter_v5_view")
+    );
+    assert!(
+        args.kind
+            .fingerprint_type(5)
+            .expect("V5 fingerprint type")
+            .to_string()
+            .contains("v5 :: FilterRequest")
+    );
+}
+
+#[test]
+fn muse_non_filter_hooks_reject_filter_only_wire_versions() {
+    for (kind, accepted) in [
+        ("shape", &[2u8, 3][..]),
+        ("transform_response", &[2][..]),
+        ("transform_sse_event", &[2][..]),
+        ("transform_realtime_frame", &[2][..]),
+    ] {
+        let kind = quote::format_ident!("{}", kind);
+        for wire in 1u8..=6 {
+            let result = syn::parse2::<HandlerArgs>(quote::quote!(
+                #kind,
+                provider = "muse",
+                wire = #wire,
+                description = "Muse hook",
+                usage = "Test only"
+            ));
+            assert_eq!(result.is_ok(), accepted.contains(&wire), "{kind} {wire}");
+        }
+    }
+}
+
+#[test]
+fn filter_handler_rejects_wire_one_two_and_six() {
+    for wire in [1u8, 2, 6] {
         let result = syn::parse2::<HandlerArgs>(quote::quote!(
             filter,
             provider = "openai",
@@ -166,6 +215,7 @@ fn all_handler_exports_match_the_provider_contract() {
             ProviderFamily::Openai,
             ProviderFamily::Gemini,
             ProviderFamily::Xai,
+            ProviderFamily::Muse,
         ] {
             assert_eq!(
                 kind.export_name(provider),

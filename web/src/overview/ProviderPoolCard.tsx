@@ -13,7 +13,11 @@ import {
   PoolQuotaThemedChart,
   poolWindowCaveats,
 } from '../designs/default/OverviewPage';
-import { isPermissionDenied, XAI_QUOTA_WINDOWS } from '../lib/api';
+import {
+  isPermissionDenied,
+  MUSE_QUOTA_WINDOWS,
+  XAI_QUOTA_WINDOWS,
+} from '../lib/api';
 import { useTimezone } from '../lib/locale';
 import { PROVIDER_LABELS, type ProviderFamily } from '../lib/providers';
 import { useSubscriptionQuotaPoolHistory } from '../lib/queries';
@@ -35,6 +39,7 @@ const PROVIDER_WINDOW_KEYS: Record<ProviderFamily, readonly PoolQuotaWindow[]> =
     openai: ['5h', '7d'],
     gemini: ['gemini_5h', 'gemini_7d', 'third_party_5h', 'third_party_7d'],
     xai: XAI_QUOTA_WINDOWS,
+    muse: MUSE_QUOTA_WINDOWS,
   };
 
 function providerMetricHeadline(

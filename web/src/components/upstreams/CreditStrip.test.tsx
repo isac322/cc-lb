@@ -122,7 +122,7 @@ describe('CreditStrip', () => {
       string,
       string,
       string | null,
-      'openai' | 'gemini' | 'xai' | undefined,
+      'openai' | 'gemini' | 'xai' | 'muse' | undefined,
     ]
   >([
     [
@@ -214,6 +214,14 @@ describe('CreditStrip', () => {
       'xai',
     ],
     [
+      'muse_billing_error',
+      'Billing issue',
+      'Seen',
+      'Fix billing in the Meta Model API dashboard to resume requests.',
+      'https://dev.meta.ai/billing',
+      'muse',
+    ],
+    [
       'xai_zero_rpm',
       'Account not funded (0 RPM)',
       'Seen',
@@ -244,7 +252,9 @@ describe('CreditStrip', () => {
           name:
             provider === 'openai'
               ? /OpenAI error codes/i
-              : /Gemini API errors/i,
+              : provider === 'muse'
+                ? 'Meta billing'
+                : /Gemini API errors/i,
         });
         expect(link.getAttribute('href')).toBe(href);
       }

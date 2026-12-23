@@ -174,7 +174,7 @@ async fn qa_sto_3_postgres_vertex_check_rejects_invalid_rows_and_accepts_positiv
 
 #[tokio::test]
 #[ignore = "requires CI_POSTGRES_URL; run with --ignored"]
-async fn postgres_0206_reads_existing_vertex_rows_without_fallback_locations() -> TestResult {
+async fn postgres_0207_reads_existing_vertex_rows_without_fallback_locations() -> TestResult {
     let Some(fixture) = Fixture::create().await? else {
         return Ok(());
     };
@@ -182,7 +182,7 @@ async fn postgres_0206_reads_existing_vertex_rows_without_fallback_locations() -
         let pool = fixture.pool(4).await?;
         let mut connection = sqlx::PgConnection::connect_with(&fixture.options).await?;
         sqlx::migrate!("./migrations")
-            .run_direct(Some(205), &mut connection, false)
+            .run_direct(Some(206), &mut connection, false)
             .await?;
         let id = Uuid::new_v4();
         sqlx::query(

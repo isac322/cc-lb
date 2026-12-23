@@ -642,6 +642,7 @@ fn assemble(parts: Assembly) -> PreflightOutcome {
         WireInference::Ok | WireInference::OkLimited => ApiKeyInference::Ok,
         WireInference::Denied => ApiKeyInference::Denied,
         WireInference::Unverified => ApiKeyInference::Unverified,
+        WireInference::SubscriptionOnly => ApiKeyInference::SubscriptionOnly,
     };
 
     let wire = PreflightWireResponse {

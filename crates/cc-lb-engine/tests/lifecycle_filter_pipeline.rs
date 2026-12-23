@@ -602,6 +602,7 @@ fn principal_view_with_provider_filters(
             openai,
             gemini,
             xai: Vec::new(),
+            muse: Vec::new(),
         }),
     });
     let mut chains = HashMap::new();

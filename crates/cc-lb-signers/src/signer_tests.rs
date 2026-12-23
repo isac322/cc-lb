@@ -660,6 +660,46 @@ async fn xai_oauth_defaults_client_version_and_preserves_explicit_versions() {
 }
 
 #[tokio::test]
+async fn muse_signer_replaces_the_credential_and_never_touches_client_identity() {
+    let identity = [
+        ("user-agent", "muse-build/1.5.1"),
+        ("x-client-id", "tbh:exec"),
+        ("x-tbh-root-session-id", "session"),
+        ("x-meta-ai-gateway-session-id", "gateway"),
+    ];
+    let signer = ProviderKeySigner::new(ProviderKeyKind::Muse, "LLM_1_test").expect("valid signer");
+    for present in [true, false] {
+        let mut shaped = shaped_request();
+        shaped
+            .headers_mut()
+            .insert("x-api-key", HeaderValue::from_static("downstream"));
+        for (name, value) in identity {
+            shaped.headers_mut().remove(name);
+            if present {
+                shaped
+                    .headers_mut()
+                    .insert(name, HeaderValue::from_static(value));
+            }
+        }
+        let body = shaped.body().clone();
+        let signed = sign_request(&signer, shaped).await.expect("valid request");
+        assert_eq!(signed.body(), &body);
+        assert_eq!(
+            signed.headers().get(AUTHORIZATION),
+            Some(&HeaderValue::from_static("Bearer LLM_1_test"))
+        );
+        assert!(!signed.headers().contains_key("x-api-key"));
+        for (name, value) in identity {
+            assert_eq!(
+                signed.headers().get(name).map(|v| v.to_str().unwrap()),
+                present.then_some(value),
+                "{name}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn provider_signers_replace_only_credential_headers_and_preserve_body() {
     let mut shaped = shaped_request();
     shaped

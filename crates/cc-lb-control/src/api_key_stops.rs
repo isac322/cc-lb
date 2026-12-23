@@ -30,6 +30,9 @@ fn matches_upstream(upstream: &UpstreamRecord, stop: &ApiKeyStop) -> bool {
 pub struct ApiKeyStops {
     blocked: ArcSwap<HashMap<Uuid, ApiKeyStop>>,
     pending: Mutex<HashMap<Uuid, ApiKeyStop>>,
+    // Spec revision whose key the provider restricted to its own client, and
+    // whether that fact still has to be stored.
+    subscription_only: Mutex<HashMap<Uuid, (u64, bool)>>,
     wake: Notify,
     store: Option<Arc<dyn UpstreamHealthStateStore>>,
     reload: tokio::sync::Mutex<()>,
@@ -104,6 +107,42 @@ impl ApiKeyStops {
         self.wake.notify_one();
     }
 
+    /// Remembers that the provider accepted this key but refused the calling
+    /// client. This is an access fact for operators, never a routing stop.
+    pub fn observe_subscription_only(&self, upstream: &UpstreamRecord) {
+        if upstream.kind != cc_lb_storage_api::UpstreamKind::MuseApiKey {
+            return;
+        }
+        let mut observed = self.subscription_only.lock();
+        if observed
+            .get(&upstream.id)
+            .is_some_and(|(revision, _)| *revision >= upstream.revision)
+        {
+            return;
+        }
+        observed.insert(upstream.id, (upstream.revision, true));
+        drop(observed);
+        self.wake.notify_one();
+    }
+
+    /// Upstream ids and spec revisions whose restriction is not stored yet.
+    pub fn pending_subscription_only(&self) -> Vec<(Uuid, u64)> {
+        self.subscription_only
+            .lock()
+            .iter()
+            .filter(|(_, (_, pending))| *pending)
+            .map(|(id, (revision, _))| (*id, *revision))
+            .collect()
+    }
+
+    pub fn acknowledge_subscription_only(&self, upstream_id: Uuid, revision: u64) {
+        if let Some((observed, pending)) = self.subscription_only.lock().get_mut(&upstream_id)
+            && *observed == revision
+        {
+            *pending = false;
+        }
+    }
+
     pub async fn changed(&self) {
         self.wake.notified().await;
     }
@@ -147,6 +186,37 @@ mod tests {
 
     const BILLING: ApiKeyStopEvidence =
         ApiKeyStopEvidence::Billing(BillingStopKind::CreditsExhausted);
+
+    #[test]
+    fn subscription_only_is_reported_once_per_revision_and_never_blocks() {
+        let stops = ApiKeyStops::default();
+        let mut key = UpstreamRecord {
+            kind: cc_lb_storage_api::UpstreamKind::MuseApiKey,
+            revision: 3,
+            ..Default::default()
+        };
+        stops.observe_subscription_only(&key);
+        stops.observe_subscription_only(&key);
+        assert_eq!(stops.pending_subscription_only(), [(key.id, 3)]);
+        assert!(!stops.is_blocked(&key));
+        assert!(stops.pending().is_empty());
+        stops.acknowledge_subscription_only(key.id, 3);
+        stops.observe_subscription_only(&key);
+        assert!(stops.pending_subscription_only().is_empty());
+
+        key.revision = 4;
+        stops.observe_subscription_only(&key);
+        assert_eq!(stops.pending_subscription_only(), [(key.id, 4)]);
+
+        let other = UpstreamRecord {
+            kind: cc_lb_storage_api::UpstreamKind::OpenaiApiKey,
+            id: Uuid::from_u128(9),
+            revision: 1,
+            ..Default::default()
+        };
+        stops.observe_subscription_only(&other);
+        assert_eq!(stops.pending_subscription_only().len(), 1);
+    }
 
     #[test]
     fn wif_billing_blocks_but_invalid_key_does_not() {

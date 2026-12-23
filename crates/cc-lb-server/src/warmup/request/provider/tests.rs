@@ -159,6 +159,7 @@ fn upstream(
         oauth_profile: profile,
         scopes: Vec::new(),
         never_refresh: false,
+        muse: None,
     };
     UpstreamRecord {
         id,

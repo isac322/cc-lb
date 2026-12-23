@@ -213,6 +213,8 @@ fn usage(profile: Profile) -> UsageSnapshot {
         num_server_side_tools_used: None,
         num_sources_used: None,
         server_side_tool_usage: None,
+        media_usage: None,
+        input_history_unreported: false,
         prefer_provider_cost_when_zero_token: false,
     }
 }
@@ -227,6 +229,7 @@ fn lifecycle_event(profile: Profile, op: EventOp) -> LifecycleEvent {
             stream: true,
             source_kind: None,
             source_ref_id: None,
+            ingress_provider: None,
             event_kind: None,
             protocol: None,
         },
@@ -317,6 +320,7 @@ fn lifecycle_event(profile: Profile, op: EventOp) -> LifecycleEvent {
             setup_timings: Default::default(),
             io_timings: Default::default(),
             upstream_body_ms: Some(profile.token_base() + 10),
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,

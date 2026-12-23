@@ -54,7 +54,7 @@ export type IdentityVerdict =
 
 export interface ConnectOutcome {
   provider: OAuthProvider;
-  mode: OAuthTokenMode;
+  mode: OAuthTokenMode | null;
   longLivedFallback: boolean;
   fallbackReason: OAuthFallbackReason | null;
   grantedExpiresInSecs: number | null;
@@ -177,7 +177,9 @@ export function oauthCompleteErrorMessage(
         ? 'ChatGPT'
         : provider === 'xai'
           ? 'Grok'
-          : 'Anthropic';
+          : provider === 'muse'
+            ? 'Meta'
+            : 'Anthropic';
   if (provider === 'gemini' && error.code === 'missing_project_id') {
     return `This Google account has no Gemini Code Assist project${
       detail ? `: ${detail}` : ''
@@ -319,7 +321,9 @@ export function useOAuthConnectSession(
         let res: OAuthStartResponse;
         try {
           res = await requestStart(
-            provider === 'xai' ? 'device_code' : requestedFlow,
+            provider === 'xai' || provider === 'muse'
+              ? 'device_code'
+              : requestedFlow,
           );
         } catch (error) {
           if (
@@ -477,10 +481,11 @@ export function useOAuthConnectSession(
         setPolling(false);
         const errorCode = error instanceof ApiError ? error.code : null;
         const terminalDeviceError =
-          provider === 'xai' &&
+          (provider === 'xai' || provider === 'muse') &&
           (errorCode === 'missing_existing_identity' ||
             errorCode === 'missing_account_identity' ||
             errorCode === 'account_mismatch' ||
+            errorCode === 'origin_changed' ||
             errorCode === 'invalid_state');
         if (
           terminalDeviceError ||

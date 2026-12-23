@@ -8,9 +8,9 @@ use chrono::{DateTime, Utc};
 use anyhow::{Context, Result, ensure};
 
 use cc_lb_storage_api::{
-    MetaStore, RequestEvent, RequestEventHistogramQuery, RequestEventKeyLastUsedQuery,
-    RequestEventKind, RequestEventListQuery, RequestEventStore, RequestEventStreamFilters,
-    StorageError,
+    AudioActivity, MetaStore, Provider, RequestEvent, RequestEventHistogramQuery,
+    RequestEventKeyLastUsedQuery, RequestEventKind, RequestEventListQuery, RequestEventStore,
+    RequestEventStreamFilters, StorageError,
 };
 use cc_lb_storage_postgres::PostgresStorage;
 use sqlx::{AssertSqlSafe, PgPool};
@@ -52,7 +52,7 @@ async fn request_event_harness_migration_preserves_legacy_rows() -> Result<()> {
         .execute(&mut *connection)
         .await?;
         migrator.run_direct(Some(194), &mut *connection, false).await?;
-        // The current reader selects columns added after 0194.
+        // The reader selects every current column, so finish the upgrade first.
         migrator.run_direct(None, &mut *connection, false).await?;
         drop(connection);
 
@@ -66,6 +66,99 @@ async fn request_event_harness_migration_preserves_legacy_rows() -> Result<()> {
         assert_eq!(detail.request_kind.as_deref(), Some("legacy-kind"));
         assert_eq!(detail.audio_activity, None);
         assert_eq!(detail.input_audio_tokens, None);
+        Ok(())
+    }
+    .await;
+    isolated.drop().await?;
+    result
+}
+
+/// 0207 is the newest migration released before the audio columns.
+#[tokio::test]
+async fn audio_columns_upgrade_a_populated_0207_database() -> Result<()> {
+    let Some(url) = postgres_url() else {
+        eprintln!(
+            "skip: CI_POSTGRES_URL or PG_URL not set; requires isolated local/test postgres DSN"
+        );
+        return Ok(());
+    };
+    let isolated = crate::pg_test_support::IsolatedPg::create_empty(&url).await?;
+    let result: Result<()> = async {
+        let pool = isolated.pool(2).await?;
+        let migrator = sqlx::migrate!("./migrations");
+        let mut connection = pool.acquire().await?;
+        migrator
+            .run_direct(Some(207), &mut *connection, false)
+            .await?;
+        sqlx::query(
+            "INSERT INTO request_events_v1 \
+             (request_id, event_id, ts, list_ts_ms, list_event_key, list_status, duration_ms, \
+              event_kind, ingress_provider, media_usage_json, input_tokens, list_cost_usd_micros) \
+             VALUES ('muse-request', 'muse-event', to_timestamp(1800000000), 1800000000000, \
+                     'muse-event', 200, 1, 'images', 'muse', '{\"images\":2}', 7, 120)",
+        )
+        .execute(&mut *connection)
+        .await?;
+        drop(connection);
+
+        let storage = PostgresStorage::new(pool, Arc::new(cc_lb_clock::SystemClock));
+        storage.initialize().await?;
+        let kept = storage
+            .get_request_event("muse-event")
+            .await?
+            .ok_or_else(|| std::io::Error::other("request event was lost in the upgrade"))?;
+        assert_eq!(kept.ingress_provider, Some(Provider::Muse));
+        assert_eq!(
+            kept.media_usage.as_ref().and_then(|usage| usage.images),
+            Some(2)
+        );
+        assert_eq!(kept.input_tokens, Some(7));
+        assert_eq!(kept.cost_usd_micros, Some(120));
+        // Rows from before the columns existed say "not reported", never zero.
+        assert_eq!(kept.audio_activity, None);
+        assert_eq!(kept.input_audio_tokens, None);
+        assert_eq!(kept.output_audio_tokens, None);
+        assert_eq!(kept.first_meaningful_output_ms, None);
+
+        let audio = RequestEvent {
+            ts: 1_800_000_001,
+            ts_ms: Some(1_800_000_001_000),
+            request_id: "audio-request".to_owned(),
+            event_id: Some("audio-event".to_owned()),
+            status: 200,
+            event_kind: Some(RequestEventKind::GeminiGenerateContent),
+            ingress_provider: Some(Provider::Gemini),
+            audio_activity: Some(AudioActivity::Live),
+            input_tokens: Some(110),
+            input_audio_tokens: Some(107),
+            ..Default::default()
+        };
+        storage.append_request_event(&audio).await?;
+        let page = storage
+            .list_request_events(&RequestEventListQuery {
+                until_unix_secs: u64::MAX,
+                limit: 10,
+                ..Default::default()
+            })
+            .await?;
+        let rows: Vec<_> = page
+            .iter()
+            .map(|row| {
+                (
+                    row.event_id.as_deref(),
+                    row.ingress_provider,
+                    row.media_usage.as_ref().and_then(|usage| usage.images),
+                    row.input_audio_tokens,
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (Some("audio-event"), Some(Provider::Gemini), None, Some(107)),
+                (Some("muse-event"), Some(Provider::Muse), Some(2), None),
+            ]
+        );
         Ok(())
     }
     .await;
@@ -504,6 +597,7 @@ async fn assert_materialized_schema(pool: &PgPool) -> Result<()> {
         ("list_event_key", "text", "NO", true),
         ("list_status", "integer", "YES", false),
         ("event_kind", "text", "YES", false),
+        ("ingress_provider", "text", "YES", false),
     ];
     for (name, expected_type, expected_nullable, expects_default) in expected_columns {
         let Some((data_type, nullable, default)) = columns.get(name) else {
