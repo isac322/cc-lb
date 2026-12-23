@@ -541,7 +541,10 @@ mod postgres_multi_replica {
         // Cleared before the sender task runs, so peers must never hear about it.
         a.record_model_rate_limit(y, Duration::from_secs(40));
         a.record_model_success(y, a.current_rate_limit_epoch());
-        let epoch = a.record_model_rate_limit(x, Duration::from_secs(40));
+        // Peers get the delay from the error body, never the longer guess before it.
+        let guess = a.record_model_fallback(x, Duration::from_secs(60));
+        a.settle_model_fallback(x, guess, Some(Duration::from_secs(40)));
+        let epoch = a.current_rate_limit_epoch();
         arrives(&b, x).await;
         assert!((30_000..=40_000).contains(&b.model_cooldown_remaining_ms(x)));
         assert_eq!(b.model_cooldown_remaining_ms(y), 0);
