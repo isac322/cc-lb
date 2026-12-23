@@ -330,8 +330,6 @@ struct Turns {
     /// All realtime audio that a transcription received. The provider places the
     /// end of speech in it.
     heard: u64,
-    /// The last speech ended at an unknown place, so `current` may hold silence.
-    end_unknown: bool,
     /// Turns that ended without a report.
     unreported: Tokens,
     /// Generation of the current turn was requested or has started.
@@ -382,27 +380,22 @@ impl Turns {
         };
         let silence = std::mem::take(&mut self.silence);
         self.current.input[AUDIO] = self.current.input[AUDIO].saturating_add(silence);
-        self.end_unknown = false;
     }
 
     /// Ends the speech where the provider places it. The provider says so late,
-    /// so audio that it already received after that place was silence.
+    /// so audio that it already received after that place was silence. At an
+    /// unknown place, that audio stays exposed until reports cover it.
     fn end_speech_at(&mut self, millis: Option<u64>, plan: &LiveBudgetPlan) {
         let open = std::mem::take(&mut self.speech) != Speech::None;
         if !open || !plan.sets_silence_aside() {
             return;
         }
         let end = millis.map(|millis| plan.audio(millis.saturating_mul(1_000)));
-        match end.and_then(|end| self.heard.checked_sub(end)) {
-            Some(after) => self.set_audio_aside(after),
-            None => self.end_unknown = true,
+        if let Some(after) = end.and_then(|end| self.heard.checked_sub(end)) {
+            let silence = after.min(self.current.input[AUDIO]);
+            self.current.input[AUDIO] -= silence;
+            self.silence = self.silence.saturating_add(silence);
         }
-    }
-
-    fn set_audio_aside(&mut self, audio: u64) {
-        let audio = audio.min(self.current.input[AUDIO]);
-        self.current.input[AUDIO] -= audio;
-        self.silence = self.silence.saturating_add(audio);
     }
 
     fn request_turn(&mut self) {
@@ -537,9 +530,6 @@ impl Turns {
             self.silence = self.silence.min(left.input[AUDIO]);
             left.input[AUDIO] -= self.silence;
             self.current = left;
-            if std::mem::take(&mut self.end_unknown) {
-                self.set_audio_aside(u64::MAX);
-            }
             self.searched = false;
         } else {
             self.unreported = Tokens::default();

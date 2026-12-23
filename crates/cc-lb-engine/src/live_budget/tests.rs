@@ -892,7 +892,7 @@ fn long_silence_after_a_mid_speech_report_adds_nothing() {
 }
 
 #[test]
-fn an_end_without_a_usable_offset_keeps_the_audio_until_the_next_report() {
+fn an_end_without_a_usable_offset_keeps_the_audio_until_reports_cover_it() {
     let ends = [
         speech_ends(),
         speech_ends_at(Value::Null),
@@ -913,10 +913,41 @@ fn an_end_without_a_usable_offset_keeps_the_audio_until_the_next_report() {
         live.sent(audio(1_000));
         assert_eq!(live.exposed(), (40, 0), "{end}");
         live.receive(usage(30, 5));
-        assert_eq!(live.exposed(), (0, 0), "{end}");
+        assert_eq!(live.exposed(), (10, 0), "{end}");
         live.receive(speech_starts());
         assert_eq!(live.exposed(), (10 + 25, 0), "{end}");
+        live.receive(usage(35, 5));
+        assert_eq!(live.exposed(), (0, 0), "{end}");
     }
+}
+
+#[test]
+fn a_partial_report_after_an_unknown_end_keeps_the_rest_charged() {
+    let key = Key::new(&[(LimitKind::InputTokens, PLENTY)]);
+    let mut live = transcriber(&key);
+    live.receive(speech_starts());
+    live.sent(audio(4_000));
+    live.receive(speech_ends());
+    live.receive(usage(50, 5));
+    drop(live);
+    assert_eq!(key.total(LimitKind::InputTokens), 100, "all four seconds");
+}
+
+#[test]
+fn long_silence_after_an_unknown_end_adds_nothing() {
+    let key = Key::new(&[(LimitKind::InputTokens, 200)]);
+    let mut live = transcriber(&key);
+    let mut sent = 0;
+    live.receive(speech_starts());
+    stream_audio(&mut live, &mut sent, 4_000);
+    live.receive(speech_ends());
+    stream_audio(&mut live, &mut sent, 300_000);
+    assert_eq!((live.exposed(), live.ended()), ((100, 0), None));
+    live.receive(usage(50, 5));
+    stream_audio(&mut live, &mut sent, 600_000);
+    assert_eq!((live.exposed(), live.ended()), ((50, 0), None));
+    drop(live);
+    assert_eq!(key.total(LimitKind::InputTokens), 100);
 }
 
 #[test]
