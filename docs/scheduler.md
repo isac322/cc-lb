@@ -146,6 +146,8 @@ If the session sends another request first, the snapshot is never written.
 - The session row decides which snapshot is current, so a request handled by
   another replica also invalidates a held snapshot.
 - Each replica holds up to 64 MiB of snapshots, then stores the oldest early.
+  If storage stalls and unwritten snapshots reach 128 MiB, it drops new ones
+  and ends those sessions with `dispatch_error`.
 - A snapshot whose cache has already expired is dropped.
 - A graceful shutdown starts storing held snapshots at once. If its 10-second
   deadline passes first, cc-lb logs a warning and the rest are lost.

@@ -16,7 +16,7 @@ use cc_lb_scheduler::error::SchedulerError;
 use cc_lb_scheduler::jobs::cache_keepalive::CacheKeepaliveJob;
 use cc_lb_scheduler::worker::{AdaptiveJob, SchedulerPushTask};
 use cc_lb_storage_api::{CacheKeepaliveSessionStore, CacheKeepaliveTerminalReason, Storage};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tokio_util::task::task_tracker::TaskTrackerToken;
@@ -25,6 +25,10 @@ use crate::cache_keepalive_enqueuer::{CacheKeepaliveTaskPusher, cache_keepalive_
 
 /// Memory held payloads may use before the oldest are stored early.
 const MAX_HELD_BYTES: usize = 64 << 20;
+/// Memory for every payload not yet stored: held, waiting for a write slot, or
+/// being written. Payloads beyond it are dropped, so stalled storage cannot
+/// exhaust the replica's memory.
+const MAX_PENDING_BYTES: usize = 128 << 20;
 /// Bounds the connections used when many held payloads fall due together, as
 /// they do at shutdown.
 const MAX_CONCURRENT_HELD_WRITES: usize = 4;
@@ -36,51 +40,83 @@ pub(crate) struct PayloadWrite {
 }
 
 impl PayloadWrite {
-    fn held_bytes(&self) -> usize {
-        self.encrypted_payload.capacity() + size_of::<Self>()
+    fn bytes(&self) -> usize {
+        self.encrypted_payload.capacity() + size_of::<HeldPayload>()
     }
+}
+
+struct HeldPayload {
+    id: u64,
+    write: PayloadWrite,
+    reservation: OwnedSemaphorePermit,
+    /// Ends the hold early.
+    release: CancellationToken,
+    released: bool,
 }
 
 /// At most one payload per session. IDs increase, so the lowest is the oldest.
 #[derive(Default)]
 struct HeldPayloads {
-    by_session: HashMap<String, (u64, PayloadWrite)>,
-    bytes: usize,
+    by_session: HashMap<String, HeldPayload>,
+    /// Bytes of the payloads not yet released.
+    unreleased_bytes: usize,
     next_id: u64,
 }
 
 impl HeldPayloads {
-    fn insert(&mut self, write: PayloadWrite) -> u64 {
+    /// Releases the oldest payloads when the rest exceed `MAX_HELD_BYTES`.
+    fn insert(
+        &mut self,
+        write: PayloadWrite,
+        reservation: OwnedSemaphorePermit,
+        release: CancellationToken,
+    ) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
-        self.bytes += write.held_bytes();
         let session = write.job.session_key_hash.clone();
-        if let Some((_, replaced)) = self.by_session.insert(session, (id, write)) {
-            self.bytes -= replaced.held_bytes();
+        if let Some(superseded) = self.id(&session) {
+            self.take(&session, superseded);
+        }
+        self.unreleased_bytes += write.bytes();
+        self.by_session.insert(
+            session,
+            HeldPayload {
+                id,
+                write,
+                reservation,
+                release,
+                released: false,
+            },
+        );
+        while self.unreleased_bytes > MAX_HELD_BYTES {
+            let Some(oldest) = self
+                .by_session
+                .values_mut()
+                .filter(|held| !held.released)
+                .min_by_key(|held| held.id)
+            else {
+                break;
+            };
+            oldest.released = true;
+            oldest.release.cancel();
+            self.unreleased_bytes -= oldest.write.bytes();
         }
         id
     }
 
     fn id(&self, session_key_hash: &str) -> Option<u64> {
-        self.by_session.get(session_key_hash).map(|(id, _)| *id)
+        self.by_session.get(session_key_hash).map(|held| held.id)
     }
 
-    fn take(&mut self, session_key_hash: &str, id: u64) -> Option<PayloadWrite> {
+    fn take(&mut self, session_key_hash: &str, id: u64) -> Option<HeldPayload> {
         if self.id(session_key_hash)? != id {
             return None;
         }
-        let (_, write) = self.by_session.remove(session_key_hash)?;
-        self.bytes -= write.held_bytes();
-        Some(write)
-    }
-
-    fn take_oldest(&mut self) -> Option<PayloadWrite> {
-        let (session, id) = self
-            .by_session
-            .iter()
-            .min_by_key(|(_, (id, _))| *id)
-            .map(|(session, (id, _))| (session.clone(), *id))?;
-        self.take(&session, id)
+        let held = self.by_session.remove(session_key_hash)?;
+        if !held.released {
+            self.unreleased_bytes -= held.write.bytes();
+        }
+        Some(held)
     }
 }
 
@@ -91,6 +127,7 @@ pub(crate) struct PayloadWriter {
     max_hold: Duration,
     shutdown: CancellationToken,
     held: Mutex<HeldPayloads>,
+    pending_bytes: Arc<Semaphore>,
     held_writes: Semaphore,
     tasks: TaskTracker,
 }
@@ -110,6 +147,7 @@ impl PayloadWriter {
             max_hold,
             shutdown,
             held: Mutex::default(),
+            pending_bytes: Arc::new(Semaphore::new(MAX_PENDING_BYTES)),
             held_writes: Semaphore::new(MAX_CONCURRENT_HELD_WRITES),
             tasks: TaskTracker::new(),
         }
@@ -121,19 +159,28 @@ impl PayloadWriter {
     }
 
     /// Stores the payload now or after a hold of at most half the time left
-    /// until its renewal. During shutdown nothing is held.
+    /// until its renewal. During shutdown nothing is held. Never waits for the
+    /// storage of other payloads.
     ///
-    /// Callers must submit one session's generations in order.
+    /// Callers must submit one session's generations in order. The engine holds
+    /// the session's shard lock from replacing the session row to this call.
     pub(crate) async fn submit(
         self: &Arc<Self>,
         write: PayloadWrite,
     ) -> Result<(), CacheKeepaliveEnqueueError> {
+        let session_key_hash = write.job.session_key_hash.clone();
+        if let Some(superseded) = self.held_id(&session_key_hash) {
+            self.discard(&session_key_hash, superseded);
+        }
+        let Some(reservation) = self.reserve(write.bytes()) else {
+            return self.drop_over_limit(write).await;
+        };
         let remaining = write
             .run_at_unix_secs
             .saturating_sub(unix_secs(self.clock.now()));
         let hold = self.max_hold.min(Duration::from_secs(remaining / 2));
-        if hold.is_zero() || self.shutdown.is_cancelled() || write.held_bytes() > MAX_HELD_BYTES {
-            return if self.store(write).await? {
+        if hold.is_zero() || self.shutdown.is_cancelled() {
+            return if self.store(write, reservation).await? {
                 Ok(())
             } else {
                 Err(cache_keepalive_enqueue_error(
@@ -142,42 +189,43 @@ impl PayloadWriter {
             };
         }
 
-        let session_key_hash = write.job.session_key_hash.clone();
-        let id = self.insert_with_room(write).await;
+        let release = self.shutdown.child_token();
+        let id = self.held().insert(write, reservation, release.clone());
         let this = Arc::clone(self);
         self.tasks.spawn(async move {
             tokio::select! {
                 () = tokio::time::sleep(hold) => {}
-                () = this.shutdown.cancelled() => {}
+                () = release.cancelled() => {}
             }
-            this.store_held(|held| held.take(&session_key_hash, id))
-                .await;
+            this.store_held(&session_key_hash, id).await;
         });
         Ok(())
     }
 
-    /// Stores the oldest payloads until the new one fits, so callers wait when
-    /// storage cannot keep up.
-    async fn insert_with_room(&self, write: PayloadWrite) -> u64 {
-        let session_key_hash = write.job.session_key_hash.clone();
-        let bytes = write.held_bytes();
-        if let Some(superseded) = self.held_id(&session_key_hash) {
-            self.discard(&session_key_hash, superseded);
-        }
-        loop {
-            {
-                let mut held = self.held();
-                if held.bytes + bytes <= MAX_HELD_BYTES {
-                    return held.insert(write);
-                }
-            }
-            self.store_held(|held| {
-                (held.bytes + bytes > MAX_HELD_BYTES)
-                    .then(|| held.take_oldest())
-                    .flatten()
-            })
-            .await;
-        }
+    /// A payload larger than the whole limit is accepted only on its own.
+    fn reserve(&self, bytes: usize) -> Option<OwnedSemaphorePermit> {
+        let permits = u32::try_from(bytes.min(MAX_PENDING_BYTES)).ok()?;
+        Arc::clone(&self.pending_bytes)
+            .try_acquire_many_owned(permits)
+            .ok()
+    }
+
+    /// Ends the session's renewals instead of leaving a row without a job.
+    async fn drop_over_limit(&self, write: PayloadWrite) -> Result<(), CacheKeepaliveEnqueueError> {
+        const REASON: &str = "cache keepalive payload dropped: storage is too slow and the replica's pending payload limit is reached";
+        let job = write.job;
+        drop(write.encrypted_payload);
+        CacheKeepaliveSessionStore::mark_cache_keepalive_terminal(
+            self.storage.as_ref(),
+            &job.session_key_hash,
+            job.generation,
+            CacheKeepaliveTerminalReason::DispatchError,
+            Some(REASON),
+            unix_secs(self.clock.now()),
+        )
+        .await
+        .map_err(cache_keepalive_enqueue_error)?;
+        Err(cache_keepalive_enqueue_error(REASON))
     }
 
     /// Identifies the payload currently held for a session. Read it before a
@@ -211,12 +259,15 @@ impl PayloadWriter {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Takes a payload only once it can be written. Until then it counts
-    /// toward the memory cap and a newer request can still discard it.
-    async fn store_held(&self, take: impl FnOnce(&mut HeldPayloads) -> Option<PayloadWrite>) {
+    /// Takes the payload only once it can be written, so a newer request can
+    /// still discard it while it waits.
+    async fn store_held(&self, session_key_hash: &str, id: u64) {
         let _permit = self.held_writes.acquire().await;
-        let write = take(&mut self.held());
-        let Some(write) = write else {
+        let held = self.held().take(session_key_hash, id);
+        let Some(HeldPayload {
+            write, reservation, ..
+        }) = held
+        else {
             return;
         };
         // An expired session row can be deleted and recreated with the same
@@ -224,19 +275,18 @@ impl PayloadWriter {
         if unix_secs(self.clock.now()) >= write.job.expires_at_unix_secs {
             return;
         }
-        let session_key_hash = write.job.session_key_hash.clone();
         let generation = write.job.generation;
-        match self.store(write).await {
+        match self.store(write, reservation).await {
             Ok(true) => {}
             Ok(false) => tracing::debug!(
                 target: "cache_keepalive",
-                %session_key_hash,
+                session_key_hash,
                 generation,
                 "held cache keepalive payload was superseded"
             ),
             Err(error) => tracing::warn!(
                 target: "cache_keepalive",
-                %session_key_hash,
+                session_key_hash,
                 generation,
                 %error,
                 "storing a held cache keepalive payload failed"
@@ -246,7 +296,11 @@ impl PayloadWriter {
 
     /// Stores the payload and schedules its renewal. Returns `false` when the
     /// generation is no longer waiting for a payload.
-    async fn store(&self, write: PayloadWrite) -> Result<bool, CacheKeepaliveEnqueueError> {
+    async fn store(
+        &self,
+        write: PayloadWrite,
+        reservation: OwnedSemaphorePermit,
+    ) -> Result<bool, CacheKeepaliveEnqueueError> {
         let PayloadWrite {
             encrypted_payload,
             job,
@@ -268,6 +322,7 @@ impl PayloadWriter {
             return Ok(false);
         }
         drop(encrypted_payload);
+        drop(reservation);
         let idempotency_key = job.idempotency_key();
         let task = SchedulerPushTask {
             args: AdaptiveJob::CacheKeepalive(job),
@@ -338,23 +393,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn accounting_follows_replacement_and_removal() {
-        let mut held = HeldPayloads::default();
-        let first = held.insert(write("a", 1, 10_000));
-        let second = held.insert(write("a", 2, 100));
-
-        assert_eq!(held.bytes, write("a", 2, 100).held_bytes());
-        assert!(held.take("a", first).is_none(), "a stale ID takes nothing");
-        assert_eq!(held.take("a", second).unwrap().job.generation, 2);
-        assert_eq!(held.bytes, 0);
-    }
-
-    /// Accepts payloads only when the test releases them.
-    struct GatedPusher(Semaphore, tokio::sync::mpsc::UnboundedSender<String>);
+    struct ReportingPusher(tokio::sync::mpsc::UnboundedSender<String>);
 
     #[async_trait::async_trait]
-    impl CacheKeepaliveTaskPusher for GatedPusher {
+    impl CacheKeepaliveTaskPusher for ReportingPusher {
         async fn push_cache_keepalive_task(
             &self,
             task: SchedulerPushTask<AdaptiveJob>,
@@ -362,8 +404,7 @@ mod tests {
             let AdaptiveJob::CacheKeepalive(job) = task.args else {
                 panic!("expected a cache keepalive job");
             };
-            let _ = self.1.send(job.session_key_hash);
-            self.0.acquire().await.unwrap().forget();
+            let _ = self.0.send(job.session_key_hash);
             Ok(())
         }
     }
@@ -403,7 +444,6 @@ mod tests {
         _dir: tempfile::TempDir,
         storage: Arc<dyn Storage>,
         clock: Arc<cc_lb_clock::TestClock>,
-        pusher: Arc<GatedPusher>,
         pushed: tokio::sync::mpsc::UnboundedReceiver<String>,
         shutdown: CancellationToken,
         writer: Arc<PayloadWriter>,
@@ -419,11 +459,10 @@ mod tests {
         let storage: Arc<dyn Storage> = Arc::new(storage);
         storage.initialize().await.unwrap();
         let (sender, pushed) = tokio::sync::mpsc::unbounded_channel();
-        let pusher = Arc::new(GatedPusher(Semaphore::new(0), sender));
         let shutdown = CancellationToken::new();
         let writer = Arc::new(PayloadWriter::new(
             Arc::clone(&storage),
-            pusher.clone(),
+            Arc::new(ReportingPusher(sender)),
             clock.clone(),
             Duration::from_secs(120),
             shutdown.clone(),
@@ -432,44 +471,78 @@ mod tests {
             _dir: dir,
             storage,
             clock,
-            pusher,
             pushed,
             shutdown,
             writer,
         }
     }
 
+    async fn pushed(fixture: &mut WriterFixture) -> Option<String> {
+        tokio::time::timeout(Duration::from_secs(10), fixture.pushed.recv())
+            .await
+            .expect("a renewal is scheduled")
+    }
+
     #[tokio::test]
-    async fn payloads_waiting_for_slow_storage_stay_within_the_memory_cap() {
+    async fn a_replaced_or_discarded_payload_frees_its_memory() {
+        let fixture = fixture().await;
+        for generation in 1..=2 {
+            let write = write("a", generation, 1 << 20);
+            fixture.writer.submit(write).await.unwrap();
+        }
+        let id = fixture.writer.held_id("a").unwrap();
+        assert_eq!(
+            fixture.writer.pending_bytes.available_permits(),
+            MAX_PENDING_BYTES - write("a", 2, 1 << 20).bytes()
+        );
+
+        fixture.writer.discard("a", id);
+
+        assert_eq!(fixture.writer.held().unreleased_bytes, 0);
+        assert_eq!(
+            fixture.writer.pending_bytes.available_permits(),
+            MAX_PENDING_BYTES
+        );
+    }
+
+    #[tokio::test]
+    async fn stalled_storage_neither_blocks_callers_nor_exceeds_the_limit() {
         let mut fixture = fixture().await;
-        let bytes = MAX_HELD_BYTES / 4;
-        for name in ["a", "b", "c", "d"] {
+        // Two of these fit in the held limit and four in the pending limit.
+        let bytes = (MAX_HELD_BYTES / 2) - 1_024;
+        for name in ["a", "b", "c", "d", "e"] {
             session(fixture.storage.as_ref(), name).await;
         }
-        for name in ["a", "b", "c"] {
+        let stalled = fixture
+            .writer
+            .held_writes
+            .acquire_many(MAX_CONCURRENT_HELD_WRITES as u32)
+            .await
+            .unwrap();
+        for name in ["a", "b", "c", "d"] {
             fixture.writer.submit(write(name, 1, bytes)).await.unwrap();
         }
+        assert!(fixture.writer.submit(write("e", 1, bytes)).await.is_err());
+        let dropped = fixture.storage.get_cache_keepalive_session("e").await;
+        assert_eq!(
+            dropped.unwrap().unwrap().terminal_reason,
+            Some(CacheKeepaliveTerminalReason::DispatchError)
+        );
+        assert!(fixture.pushed.try_recv().is_err());
 
-        // The fourth payload does not fit until the oldest one is stored.
-        let submit = tokio::spawn({
-            let writer = Arc::clone(&fixture.writer);
-            async move { writer.submit(write("d", 1, bytes)).await }
-        });
-        assert_eq!(fixture.pushed.recv().await.as_deref(), Some("a"));
-        assert!(!submit.is_finished(), "the submitter waits for storage");
-        assert!(fixture.writer.held().bytes <= MAX_HELD_BYTES);
-
-        fixture.pusher.0.add_permits(4);
-        submit.await.unwrap().unwrap();
-        assert!(fixture.writer.held().bytes <= MAX_HELD_BYTES);
-        assert_eq!(fixture.writer.held().by_session.len(), 3);
+        // Once storage recovers, only the oldest are stored early.
+        drop(stalled);
+        let mut stored = [pushed(&mut fixture).await, pushed(&mut fixture).await];
+        stored.sort();
+        assert_eq!(stored, [Some("a".to_owned()), Some("b".to_owned())]);
+        assert!(fixture.writer.held_id("c").is_some());
+        assert!(fixture.writer.held_id("d").is_some());
     }
 
     #[tokio::test]
     async fn an_expired_payload_is_not_stored() {
         let mut fixture = fixture().await;
         session(fixture.storage.as_ref(), "a").await;
-        fixture.pusher.0.add_permits(1);
         fixture.writer.submit(write("a", 1, 10)).await.unwrap();
 
         fixture.clock.set_unix_secs(300);
@@ -477,6 +550,6 @@ mod tests {
         fixture.writer.finish(Duration::from_secs(10)).await;
 
         assert!(fixture.pushed.try_recv().is_err());
-        assert_eq!(fixture.writer.held().bytes, 0);
+        assert!(fixture.writer.held_id("a").is_none());
     }
 }

@@ -65,7 +65,9 @@ before a renewal is due, so storing each snapshot at once wrote payloads that no
 read. The fence row still commits immediately and remains the authority: storing a
 held snapshot requires its generation to be active and pending. The hold lasts at most
 `scheduler.keepalive_snapshot_hold_secs` (default 120) and at most half the time left
-until the renewal, and each replica holds at most 64 MiB. Graceful shutdown stores
+until the renewal, and each replica holds at most 64 MiB
+before storing the oldest early. Snapshots not yet written are limited to 128 MiB; beyond
+that, new ones are dropped so stalled storage cannot exhaust memory. Graceful shutdown stores
 held snapshots within its shutdown deadline. This `tokio` timer only delays a write; Apalis remains the only
 renewal timer. A crash loses held snapshots, and because only a successful renewal
 schedules the next one, those sessions stop renewing until their next real request.
