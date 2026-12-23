@@ -492,3 +492,58 @@ describe('computeLatencyAttribution', () => {
     ]);
   });
 });
+
+describe('live session attribution', () => {
+  const live = {
+    event_id: 'evt-live',
+    request_id: 'req-live',
+    ts: 1,
+    ts_ms: 1000,
+    source_kind: 'proxy',
+    status: 101,
+    protocol: 'websocket',
+    event_kind: 'gemini_generate_content',
+    duration_ms: 10100,
+    request_body_read_ms: 200,
+    request_body_wait_ms: 200,
+    upstream_ttfb_ms: 150,
+    upstream_body_ms: 9750,
+    _phase: 'final',
+  } satisfies RequestEventWithPhase;
+
+  it('separates the provider wait from open connection time', () => {
+    const result = computeLatencyAttribution({
+      ...live,
+      response_body_wait_ms: 500,
+    });
+    expect(result.upstreamWaitMs).toBe(650);
+    expect(result.liveSessionMs).toBe(9250);
+    expect(result.unattributedMs).toBe(0);
+  });
+
+  it('shows Gemini Live rows stored without a wait as session time', () => {
+    const result = computeLatencyAttribution(live);
+    expect(result.liveSessionMs).toBe(9750);
+    expect(result.unattributedMs).toBe(0);
+  });
+
+  it('recognizes OpenAI Realtime but not a Responses turn', () => {
+    const openai = {
+      ...live,
+      event_kind: 'openai_responses',
+      response_body_wait_ms: 500,
+    } satisfies RequestEventWithPhase;
+    expect(computeLatencyAttribution(openai).liveSessionMs).toBe(9250);
+    const turn = computeLatencyAttribution({
+      ...openai,
+      response_body_process_ms: 50,
+    });
+    expect(turn.liveSessionMs).toBe(0);
+    expect(turn.unattributedMs).toBe(9200);
+    const legacy = computeLatencyAttribution({
+      ...openai,
+      response_body_wait_ms: null,
+    });
+    expect(legacy.liveSessionMs).toBe(0);
+  });
+});

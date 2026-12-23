@@ -30,7 +30,7 @@ These fields are observations at the proxy's visible boundaries. They do not mea
 | `request_body_wait_ms` | Sum of time awaiting request-body frames. It combines client pacing, downstream transit, and runtime scheduling visible after handler entry. It is not local processing and is not an RTT measurement. |
 | `request_body_process_ms` | Elapsed synchronous work between frame awaits, including frame handling, copying, and validation. It is disjoint from `request_body_wait_ms`, but it is elapsed local work rather than CPU-cycle time. |
 | `request_body_chunk_count` | Count of non-empty request DATA frames collected. A measured `0` is distinct from a missing observation. |
-| `response_body_wait_ms` | Sum of time awaiting upstream response-body frames. It combines provider generation, upstream transit, and runtime scheduling; it cannot be assigned wholly to provider processing or network transit. |
+| `response_body_wait_ms` | Sum of time awaiting upstream response-body frames. On a realtime or Live connection, only the time in which the provider owed an answer. It combines provider generation, upstream transit, and runtime scheduling; it cannot be assigned wholly to provider processing or network transit. |
 | `response_body_process_ms` | Elapsed local relay or buffered-body work inside the existing response-body parent. Work that begins after that parent, including later finalization or decode work, is not added to this field. |
 | `response_body_downstream_poll_gap_ms` | For streamed responses, the observed gaps from yielding an item until the downstream consumer polls for the next item. It combines consumer pacing, backpressure, and runtime scheduling. It is not a TCP acknowledgement, wire-delivery time, or RTT. Buffered non-stream responses leave it missing because delivery after finalization is not observed. |
 | `retry_overhead_ms` | Recorded only when a retry actually starts, including a truncation-emulation retry whose response headers arrive. Runs from the first dispatch until the reported attempt starts shaping its request, so it includes choosing and preparing a replacement upstream. It covers the earlier attempt path from its dispatch start through the retry boundary and is disjoint from the final attempt's reset stage timings. It is a mixed cc-lb/upstream interval, not a pure local or provider value. |
@@ -39,7 +39,7 @@ The existing `request_body_read_ms` remains the parent from handler-side body-re
 
 The response-body parent starts when the upstream response headers arrive, the same instant that ends `upstream_ttfb_ms`. It therefore includes every read cc-lb makes before it starts relaying: holding a translated Chat stream until its first output, scanning for a pre-output overload, collecting fan-out branches, or reading an error body. The upstream body records its own reads, so these steps are measured without separate timers. Concurrent Chat fan-out (`n > 1`) is one interval that starts at the last branch's headers and counts as wait while any branch is still waiting. If such a request ends while a branch still waits for headers, the interval starts at the latest headers received. If the request ends before the relay starts, the terminal event keeps the partial interval in `upstream_body_ms`.
 
-The selected response-body parent remains `stream_total_ms` for a completed stream, `upstream_body_ms` for a buffered response, or the partial `upstream_body_ms` for a client-cancelled `499`. Response wait, local process, and downstream poll-gap values are children of that parent. Any positive parent remainder stays unattributed rather than being assigned to provider or network time.
+The selected response-body parent remains `stream_total_ms` for a completed stream, `upstream_body_ms` for a buffered response, or the partial `upstream_body_ms` for a client-cancelled `499`. Response wait, local process, and downstream poll-gap values are children of that parent. Any positive parent remainder stays unattributed rather than being assigned to provider or network time, except on a realtime or Live connection, where it is session time.
 
 ## Setup execution order
 
@@ -64,7 +64,14 @@ WebSocket connections use the same parent stages:
 - Replacing a failed attempt, including a failed connection, starts a new attempt. The time from the first attempt until the reported one is `retry_overhead_ms`.
 - A Gemini Live connection waits for the client's setup frame before it can be routed. That wait is `request_body_read_ms`, and all of it is `request_body_wait_ms`.
 - If a turn or connection ends before a provider frame arrives, `upstream_ttfb_ms` holds the wait so far and there is no response-body parent. For a connection still being made, this also covers preparing its credentials.
-- A realtime or Live connection does not split its relay time into wait and process, because either side can pace it. That time stays in the response-body parent.
+- Either side can pace a realtime or Live connection, so silence does not show who is slow. `response_body_wait_ms` counts only the time in which the provider owed an answer. The rest of the response-body parent is session time. `response_body_process_ms` stays missing, because relay time is not separated.
+
+| Connection | The wait starts at | The wait ends at |
+| --- | --- | --- |
+| Gemini Live | The client's `activityEnd`, `audioStreamEnd` after detected speech, `clientContent.turnComplete`, or a `toolResponse` that is not `SILENT`; otherwise the first `modelTurn` | `generationComplete`, `turnComplete`, `interrupted`, `waitingForInput`, or `toolCall` |
+| OpenAI Realtime | The client's `response.create`, or `input_audio_buffer.speech_stopped` or `timeout_triggered` when a response follows; otherwise `response.created` | `response.done` |
+
+If the provider reports that it has nothing to answer (`ACTIVITY_END`, or an `error` event) and no output follows, the wait ends at that report. A client that relies on automatic speech detection sends no end of input. Gemini then reports the end of speech only together with the transcript, so the wait before the first output stays in session time.
 
 The terminal lifecycle context merges completed I/O snapshots field by field: a missing value in a later ingress, response, cancellation, or retry snapshot does not erase an earlier observation. Normal completion and terminal error/cancellation paths publish the values available at termination.
 
@@ -121,7 +128,7 @@ The final attempt's shape, sign, and upstream timings are reset before retry dis
 
 ## Responsibility-based UI attribution
 
-The Logs latency cell and Request Detail Sheet use one shared calculation and present five responsibility groups:
+The Logs latency cell and Request Detail Sheet use one shared calculation and present five responsibility groups, plus **Live session** for realtime and Live connections:
 
 | Group | Included measured values | Important limitation |
 | --- | --- | --- |
@@ -129,6 +136,7 @@ The Logs latency cell and Request Detail Sheet use one shared calculation and pr
 | **cc-lb** | `auth_ms`, the setup parent (or measured setup children if the parent is absent), `shape_ms`, `sign_ms`, `bulkhead_wait_ms`, request/response local process observations, and the finalize parent. | This is elapsed local work and local waiting, not CPU time. Parent values replace their children when both exist. |
 | **Upstream net** | Recorded `dns_ms` plus `connect_ms`. | `connect_ms` combines TCP and TLS connection work. A reused connection can legitimately show zero with a `Warm pool` marker. |
 | **Upstream wait** | The non-negative header residual `upstream_ttfb_ms - bulkhead_wait_ms - dns_ms - connect_ms`, plus measured `response_body_wait_ms`. | These waits combine provider generation, upstream transit, and runtime scheduling. The available timestamps cannot separate those components. |
+| **Live session** | The response-body remainder of a realtime or Live connection. Shown only for those connections. | The connection was open and the provider owed no answer. It includes relay time. Gemini Live rows stored without `response_body_wait_ms` show their whole response body here. |
 | **Unattributed** | `retry_overhead_ms`, request/response parent remainders, and positive time outside the additive parent accounting. | Retry overhead is one aggregate for completed prior attempts, so its cc-lb, network, and upstream portions cannot be reconstructed. Other residuals have no finer timing witness. |
 
 The compact Logs popover keeps the original section layout. The Request Detail Sheet shows the same responsibility totals and distribution above the existing chronological request timeline. The chronology, SSE markers, and detailed stage rows remain separate because responsibility attribution is not a wall-clock sequence.

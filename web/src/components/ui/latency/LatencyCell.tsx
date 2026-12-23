@@ -144,6 +144,7 @@ export function LatencyCell({
     ccLbMs: ccLbTotal,
     upstreamNetMs: upstreamNetTotal,
     upstreamWaitMs: upstreamWaitTotal,
+    liveSessionMs: liveSessionTotal,
     unattributedMs: unattributedTotal,
     isCancelledPartial,
     hasRequestBodyBreakdown,
@@ -351,6 +352,16 @@ export function LatencyCell({
         showZero={e.upstream_ttfb_ms != null || e.response_body_wait_ms != null}
       />
 
+      {liveSessionTotal > 0 ? (
+        <Section
+          title={LATENCY_RESPONSIBILITY_META['live-session'].label}
+          color={LATENCY_RESPONSIBILITY_META['live-session'].color}
+          description={LATENCY_RESPONSIBILITY_META['live-session'].description}
+          total={liveSessionTotal}
+          duration={duration}
+          items={[]}
+        />
+      ) : null}
       <Section
         title={LATENCY_RESPONSIBILITY_META.unattributed.label}
         color={LATENCY_RESPONSIBILITY_META.unattributed.color}
