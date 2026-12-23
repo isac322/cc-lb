@@ -109,6 +109,9 @@ pub(super) struct LimitRequest {
     pub(super) model: String,
     pub(super) max_tokens: Option<i64>,
     pub(super) input_tokens_estimate: i64,
+    /// Set when a Gemini request carries audio or may return it, so that the cost
+    /// reservation can price each modality.
+    pub(super) modality_estimate: Option<cc_lb_pricing::ModalityAdmissionEstimate>,
     pub(super) local_cache_input: Option<cc_lb_pricing::LocalCacheInputEstimate>,
     pub(super) estimated_cache_tokens: u64,
     pub(super) can_cross_cache_cliff: bool,
@@ -180,7 +183,35 @@ pub(super) fn extract_requested_max_tokens(
     }
 }
 
+/// Whether the response may contain audio, by request or by the model's default.
+fn gemini_output_may_be_audio(
+    value: &Value,
+    model: &str,
+    capability: Option<ProviderCapability>,
+) -> bool {
+    let modalities = match capability {
+        Some(ProviderCapability::GeminiGenerateContent) => gemini_generation_config(value)
+            .and_then(|config| {
+                config
+                    .get("responseModalities")
+                    .or_else(|| config.get("response_modalities"))
+            }),
+        Some(ProviderCapability::GeminiOpenaiChatCompletions) => value.get("modalities"),
+        _ => return false,
+    };
+    match modalities.and_then(Value::as_array) {
+        Some(modalities) if !modalities.is_empty() => modalities
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|modality| modality.eq_ignore_ascii_case("audio")),
+        _ => crate::provider_capability::gemini_model_family(model)
+            .split('-')
+            .any(|word| word == "tts"),
+    }
+}
+
 impl LimitRequest {
+    /// Estimates a request before its upstream is known.
     pub(super) fn from_value(
         value: Option<&Value>,
         fallback_model: &str,
@@ -188,13 +219,45 @@ impl LimitRequest {
         breakpoints: &[CacheBreakpoint],
         use_image_rates: bool,
     ) -> Self {
+        Self::for_upstream(
+            value,
+            fallback_model,
+            capability,
+            breakpoints,
+            use_image_rates,
+            None,
+        )
+    }
+
+    /// The Developer API and Vertex count audio at different rates.
+    pub(super) fn for_upstream(
+        value: Option<&Value>,
+        fallback_model: &str,
+        capability: Option<ProviderCapability>,
+        breakpoints: &[CacheBreakpoint],
+        use_image_rates: bool,
+        upstream: Option<StorageUpstreamKind>,
+    ) -> Self {
         let anthropic_input = value
             .filter(|_| capability == Some(ProviderCapability::AnthropicMessages))
             .map(|value| estimate_anthropic_input(value, breakpoints));
         let model = admission_model_for_request(value, fallback_model, capability);
         let max_tokens = extract_requested_max_tokens(value, capability);
         let fanout_multiplier = match capability {
-            Some(capability) if capability.is_chat_completions_wire() => {
+            // Google bounds output per candidate and bills the input once.
+            Some(ProviderCapability::GeminiGenerateContent) => value
+                .and_then(gemini_generation_config)
+                .and_then(|config| {
+                    config
+                        .get("candidateCount")
+                        .or_else(|| config.get("candidate_count"))
+                })
+                .and_then(Value::as_u64)
+                .map_or(1, |count| i64::try_from(count).unwrap_or(i64::MAX).max(1)),
+            Some(capability)
+                if capability.is_chat_completions_wire()
+                    || capability == ProviderCapability::GeminiOpenaiChatCompletions =>
+            {
                 // xAI receives `n` unchanged and is not subject to Codex fanout limits.
                 let max_fanout = if capability == ProviderCapability::OpenaiChatCompletions {
                     8
@@ -211,6 +274,9 @@ impl LimitRequest {
             _ => 1,
         };
         let max_tokens = max_tokens.map(|tokens| tokens.saturating_mul(fanout_multiplier));
+        let provider_input = value
+            .filter(|_| anthropic_input.is_none())
+            .and_then(|value| estimate_provider_input(value, model.as_ref(), capability, upstream));
         let input_tokens_estimate = anthropic_input
             .map(|input| {
                 let whole = input
@@ -219,9 +285,7 @@ impl LimitRequest {
                     .saturating_add(input.cache_prefix_1h_tokens);
                 i64::try_from(whole).unwrap_or(i64::MAX)
             })
-            .or_else(|| {
-                value.and_then(|value| estimate_provider_input(value, model.as_ref(), capability))
-            })
+            .or(provider_input.map(|input| input.tokens))
             .or_else(|| value.map(estimate_input_tokens))
             .unwrap_or_else(|| {
                 if admission_model_is_optional(capability) {
@@ -246,16 +310,41 @@ impl LimitRequest {
         let body_bounded_cache_hint = breakpoints.is_empty()
             && !can_cross_cache_cliff
             && value.is_some_and(request_has_body_bounded_cache_hint);
+        let estimated_cache_tokens = breakpoints
+            .iter()
+            .map(|bp| bp.prefix_bytes.as_token_estimate())
+            .max()
+            .unwrap_or(0);
+        let output_may_be_audio =
+            value.is_some_and(|value| gemini_output_may_be_audio(value, &model, capability));
+        let media = provider_input.unwrap_or_default();
+        let modality_estimate = (media.audio > 0 || output_may_be_audio).then(|| {
+            // The request floor's surplus counts as text.
+            let text = (input_tokens_estimate.max(0) as u64)
+                .saturating_sub(media.audio)
+                .saturating_sub(media.images);
+            cc_lb_pricing::ModalityAdmissionEstimate {
+                input: cc_lb_lifecycle::ModalityCounts {
+                    text: Some(text),
+                    audio: Some(media.audio),
+                    image: Some(media.images),
+                    ..Default::default()
+                },
+                unattributed_input_tokens: 0,
+                estimated_cache_tokens,
+                can_cross_cache_cliff,
+                max_output_tokens: max_tokens.unwrap_or(0).max(0) as u64,
+                output_may_be_audio,
+                use_image_rates,
+            }
+        });
         Self {
             model: model.into_owned(),
             max_tokens,
             input_tokens_estimate,
+            modality_estimate,
             local_cache_input,
-            estimated_cache_tokens: breakpoints
-                .iter()
-                .map(|bp| bp.prefix_bytes.as_token_estimate())
-                .max()
-                .unwrap_or(0),
+            estimated_cache_tokens,
             can_cross_cache_cliff,
             body_bounded_cache_hint,
             use_image_rates,
@@ -304,8 +393,8 @@ pub(super) fn estimate_routing_gross_prompt_tokens(
                 .saturating_add(input.cache_prefix_1h_tokens),
         );
     }
-    let estimated = estimate_provider_input(value, model, capability)
-        .unwrap_or_else(|| estimate_input_tokens(value))
+    let estimated = estimate_provider_input(value, model, capability, None)
+        .map_or_else(|| estimate_input_tokens(value), |input| input.tokens)
         .max(0) as u64;
     Some(estimated)
 }
@@ -1098,6 +1187,87 @@ mod limit_request_estimate_tests {
         );
         assert_eq!(cached.model, "gemini-2.5-flash");
     }
+    #[test]
+    fn gemini_candidates_scale_output_not_input_estimates() {
+        let native = Some(ProviderCapability::GeminiGenerateContent);
+        let chat = Some(ProviderCapability::GeminiOpenaiChatCompletions);
+        let limit = |body: serde_json::Value, capability| {
+            LimitRequest::from_value(Some(&body), "gemini-helium", capability, &[], false)
+        };
+        let single = limit(json!({"generationConfig":{"maxOutputTokens":512}}), native);
+        assert_eq!(single.max_tokens, Some(512));
+        for (body, capability) in [
+            (
+                json!({"generationConfig":{"maxOutputTokens":512,"candidateCount":3}}),
+                native,
+            ),
+            (
+                json!({"generation_config":{"max_output_tokens":512,"candidate_count":3}}),
+                native,
+            ),
+            (json!({"max_completion_tokens":512,"n":3}), chat),
+        ] {
+            let fanout = limit(body, capability);
+            assert_eq!(fanout.max_tokens, Some(1_536));
+            assert_eq!(fanout.input_tokens_estimate, single.input_tokens_estimate);
+        }
+        let unbounded = limit(json!({"generationConfig":{"candidateCount":3}}), native);
+        assert_eq!(unbounded.max_tokens, None);
+    }
+
+    #[test]
+    fn audio_requests_split_the_reservation_by_modality() {
+        let capability = Some(ProviderCapability::GeminiGenerateContent);
+        let limit = |body: &serde_json::Value, model, upstream| {
+            LimitRequest::for_upstream(Some(body), model, capability, &[], false, upstream)
+        };
+        let minute = "A".repeat(60 * 32_000 / 3 * 4);
+        let body = json!({
+            "contents":[{"parts":[{"text":"x".repeat(20_000)},
+                {"inlineData":{"mimeType":"image/heic","data":"AAAA"}},
+                {"inlineData":{"mimeType":"audio/pcm","data":minute}}]}],
+            "generationConfig":{"maxOutputTokens":100,"candidateCount":2,
+                "responseModalities":["TEXT"]}
+        });
+        for (kind, audio) in [
+            (StorageUpstreamKind::VertexCredential, 1_500),
+            (StorageUpstreamKind::GeminiApiKey, 1_920),
+        ] {
+            let request = limit(&body, "gemini-4-neon", Some(kind));
+            let split = request.modality_estimate.unwrap();
+            assert_eq!(split.input.audio, Some(audio));
+            assert_eq!(split.input.image, Some(1_120));
+            assert_eq!(
+                split.input.text.unwrap() + audio + 1_120,
+                request.input_tokens_estimate as u64
+            );
+            assert_eq!(split.max_output_tokens, 200);
+            assert!(!split.output_may_be_audio);
+        }
+
+        // The model default, an explicit request and a mixed response may all be audio.
+        let speech = json!({"contents":[{"parts":[{"text":"Say hello."}]}]});
+        let split = limit(&speech, "gemini-3.8-flash-tts", None)
+            .modality_estimate
+            .unwrap();
+        assert_eq!(split.input.text, Some(4_000));
+        assert_eq!(split.input.audio, Some(0));
+        assert!(split.output_may_be_audio);
+        for modalities in [json!(["AUDIO"]), json!(["TEXT", "AUDIO"])] {
+            let body = json!({"generationConfig":{"responseModalities":modalities}});
+            let split = limit(&body, "gemini-3.8-live", None).modality_estimate;
+            assert!(split.unwrap().output_may_be_audio);
+        }
+
+        // Text and image requests keep the existing reservation.
+        let vision = json!({"contents":[{"parts":[{"text":"hi"},
+            {"inlineData":{"mimeType":"image/heic","data":"AAAA"}}]}]});
+        assert_eq!(
+            limit(&vision, "gemini-helium", None).modality_estimate,
+            None
+        );
+    }
+
     #[test]
     fn chat_fanout_reservation_scales_output_not_input_estimates() {
         let single_body = json!({

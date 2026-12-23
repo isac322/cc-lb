@@ -982,10 +982,32 @@ mod canonical_model_tests {
     }
 }
 
+/// The model's own name, without any resource prefix.
+pub(crate) fn gemini_model_family(model: &str) -> &str {
+    model.rsplit('/').next().unwrap_or(model)
+}
+
+/// Speech synthesis, transcription, translation and Live models whose model cards rule
+/// out context caching. Gemini Live 1 caches its own session, but not HTTP requests.
+pub(crate) fn gemini_context_caching_unsupported(model: &str) -> bool {
+    let mut words = gemini_model_family(model).split('-');
+    words
+        .next()
+        .is_some_and(|word| word.eq_ignore_ascii_case("gemini"))
+        && words.any(|word| {
+            ["tts", "transcribe", "translate", "live"]
+                .iter()
+                .any(|kind| word.eq_ignore_ascii_case(kind))
+        })
+}
+
 fn gemini_cached_contents_model_supported(model: &str) -> bool {
     let Some(model) = model.strip_prefix("models/") else {
         return false;
     };
+    if gemini_context_caching_unsupported(model) {
+        return false;
+    }
     if let Some(suffix) = model.strip_prefix("gemini-2.5-") {
         return !suffix.is_empty() && !suffix.contains('/');
     }
@@ -1558,6 +1580,11 @@ mod tests {
             "models/claude-3",
             "models/gemini-2.5-flash/nested",
             "models/gemini-3x",
+            "models/gemini-3.8-flash-tts",
+            "models/gemini-2.5-pro-preview-tts",
+            "models/gemini-3.5-transcribe",
+            "models/gemini-3.8-live",
+            "models/gemini-3.5-live-translate-preview",
         ] {
             assert!(!body_is_consistency_safe(
                 ProviderCapability::GeminiCachedContentsCreate,

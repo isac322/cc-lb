@@ -1,7 +1,7 @@
 use cc_lb_storage_api::{
-    Provider, RequestEvent, RequestEventKind, RequestEventListItem, RequestEventListQuery,
-    RequestEventStreamFilters, RequestProtocol, StatusClass, StorageError, StorageResult,
-    model_filter_like_patterns,
+    AudioActivity, Provider, RequestEvent, RequestEventKind, RequestEventListItem,
+    RequestEventListQuery, RequestEventStreamFilters, RequestProtocol, StatusClass, StorageError,
+    StorageResult, model_filter_like_patterns, selects_audio_activity,
 };
 use chrono::{DateTime, Utc};
 use sqlx::{FromRow, Postgres, QueryBuilder};
@@ -65,6 +65,8 @@ SELECT \
     r.event_id, \
     r.source_kind, \
     r.event_kind, \
+    r.audio_activity, r.input_audio_tokens, r.cache_read_audio_tokens, \
+    r.tool_use_prompt_audio_tokens, r.output_audio_tokens, r.first_meaningful_output_ms, \
     r.protocol, \
     r.principal_id, \
     r.upstream_id, \
@@ -184,6 +186,12 @@ pub(super) struct ListRow {
     pub(super) thinking_level: Option<String>,
     pub(super) thinking_budget_tokens: Option<i64>,
     pub(super) thinking_tokens: Option<i64>,
+    pub(super) audio_activity: Option<String>,
+    pub(super) input_audio_tokens: Option<i64>,
+    pub(super) cache_read_audio_tokens: Option<i64>,
+    pub(super) tool_use_prompt_audio_tokens: Option<i64>,
+    pub(super) output_audio_tokens: Option<i64>,
+    pub(super) first_meaningful_output_ms: Option<i64>,
     pub(super) service_tier: Option<String>,
     pub(super) status: Option<i32>,
     pub(super) error_code: Option<String>,
@@ -290,6 +298,40 @@ pub(super) fn push_provider_event_filter(
         builder.push(")");
     }
     true
+}
+
+/// Appends the effective-kind predicate for a nonempty `kinds`. An `audio`
+/// filter also selects rows with an audio activity; naming their carrier kinds
+/// keeps that arm on the effective-kind index.
+pub(super) fn push_event_kind_filter(
+    builder: &mut QueryBuilder<Postgres>,
+    kinds: &[RequestEventKind],
+    prefix: &str,
+) {
+    let push_kinds = |builder: &mut QueryBuilder<Postgres>, kinds: &[RequestEventKind]| {
+        builder
+            .push("CASE WHEN ")
+            .push(prefix)
+            .push("source_kind = 'renewal' THEN 'renewal' ELSE COALESCE(")
+            .push(prefix)
+            .push("event_kind, 'unclassified') END IN (");
+        let mut separated = builder.separated(", ");
+        for kind in kinds {
+            separated.push_bind(kind.as_str());
+        }
+        separated.push_unseparated(")");
+    };
+    let audio = selects_audio_activity(kinds);
+    builder.push(if audio { " AND (" } else { " AND " });
+    push_kinds(builder, kinds);
+    if audio {
+        builder
+            .push(" OR (")
+            .push(prefix)
+            .push("audio_activity IS NOT NULL AND ");
+        push_kinds(builder, &AudioActivity::CARRIER_KINDS);
+        builder.push("))");
+    }
 }
 
 fn has_unrouted_scope(filters: &RequestEventStreamFilters) -> bool {
@@ -421,7 +463,10 @@ fn provider_probes<'a>(
                 && filters.event_kinds.as_ref().is_none_or(|requested| {
                     // The provider matches the raw kind. Renewals override it
                     // only for the effective-kind filter in push_list_filters.
-                    requested.contains(kind) || requested.contains(&RequestEventKind::Renewal)
+                    requested.contains(kind)
+                        || requested.contains(&RequestEventKind::Renewal)
+                        || (requested.contains(&RequestEventKind::Audio)
+                            && AudioActivity::CARRIER_KINDS.contains(kind))
                 })
         })
         .map(ProviderProbe::Unrouted);
@@ -610,25 +655,10 @@ fn push_list_filters(
     // The pinned renewal source already determines the effective kind. A
     // duplicate predicate makes the planner underestimate the matching rows.
     if let Some(event_kinds) = query.filters.event_kinds.as_ref() {
-        if let [event_kind] = event_kinds.as_slice()
-            && !(query.source_kind.as_deref() == Some("renewal")
-                && *event_kind == RequestEventKind::Renewal)
-        {
-            builder.push(
-                " AND CASE WHEN r.source_kind = 'renewal' THEN 'renewal' \
-                 ELSE COALESCE(r.event_kind, 'unclassified') END = ",
-            );
-            builder.push_bind(event_kind.as_str());
-        } else if event_kinds.len() > 1 {
-            builder.push(
-                " AND CASE WHEN r.source_kind = 'renewal' THEN 'renewal' \
-                 ELSE COALESCE(r.event_kind, 'unclassified') END IN (",
-            );
-            let mut separated = builder.separated(", ");
-            for event_kind in event_kinds {
-                separated.push_bind(event_kind.as_str());
-            }
-            separated.push_unseparated(")");
+        let pinned_renewal = query.source_kind.as_deref() == Some("renewal")
+            && event_kinds.as_slice() == [RequestEventKind::Renewal];
+        if !pinned_renewal {
+            push_event_kind_filter(builder, event_kinds, "r.");
         }
     }
 
@@ -691,6 +721,12 @@ pub(super) fn status_class_range(class: StatusClass) -> (i32, i32) {
 pub(super) fn parse_event_kind(value: &str) -> StorageResult<RequestEventKind> {
     value.parse().map_err(|_| StorageError::Corrupted {
         message: format!("request event unknown event_kind value: {value}"),
+    })
+}
+
+pub(super) fn parse_audio_activity(value: &str) -> StorageResult<AudioActivity> {
+    value.parse().map_err(|_| StorageError::Corrupted {
+        message: format!("request event unknown audio_activity value: {value}"),
     })
 }
 

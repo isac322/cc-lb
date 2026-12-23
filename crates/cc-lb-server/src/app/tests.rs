@@ -1258,6 +1258,58 @@ fn pricing_limit_cost_estimator_uses_batch_fallback() {
 }
 
 #[test]
+fn pricing_limit_cost_estimator_reserves_audio_at_audio_rates() {
+    const MODEL: &str = "gemini/gemini-audio-test";
+    let mut snapshot = cc_lb_pricing::CatalogSnapshot::empty_cost_disabled();
+    snapshot.status = cc_lb_pricing::CatalogStatus::Ok;
+    snapshot.raw_json = serde_json::to_vec(&serde_json::json!({MODEL: {
+        "litellm_provider": "gemini",
+        "input_cost_per_token": 1e-6,
+        "output_cost_per_token": 2e-6,
+        "input_cost_per_audio_token": 3e-6,
+        "output_cost_per_audio_token": 12e-6,
+    }}))
+    .unwrap();
+    snapshot.models.insert(
+        MODEL.to_owned(),
+        cc_lb_pricing::Pricing {
+            native: None,
+            model: MODEL.to_owned(),
+            input_per_million_usd: cc_lb_pricing::UsdPerMillion::from_whole_usd(1),
+            output_per_million_usd: cc_lb_pricing::UsdPerMillion::from_whole_usd(2),
+            input_image_per_million_usd: None,
+            output_image_per_million_usd: None,
+            image_price_micros_usd: None,
+            by_tier: BTreeMap::new(),
+        },
+    );
+    let catalog = cc_lb_pricing::PriceCatalog::new_empty();
+    catalog.install_snapshot(snapshot);
+    let estimator = PricingLimitCostEstimator { catalog };
+
+    let cost = |output_may_be_audio| {
+        cc_lb_engine::LimitCostEstimator::estimate_max_with_modalities_for_context(
+            &estimator,
+            "gemini-audio-test",
+            cc_lb_pricing::ModalityAdmissionEstimate {
+                input: cc_lb_lifecycle::ModalityCounts {
+                    text: Some(1_000_000),
+                    audio: Some(1_000_000),
+                    ..Default::default()
+                },
+                max_output_tokens: 1_000_000,
+                output_may_be_audio,
+                ..Default::default()
+            },
+            None,
+            cc_lb_pricing::PricingContext::Gemini,
+        )
+    };
+    assert_eq!(cost(false), Some(6_000_000));
+    assert_eq!(cost(true), Some(16_000_000));
+}
+
+#[test]
 fn default_fallback_contains_current_anthropic_pricing() {
     let catalog = cc_lb_pricing::PriceCatalog::new_empty();
     let clock = cc_lb_clock::SystemClock;

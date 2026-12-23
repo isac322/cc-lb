@@ -97,7 +97,7 @@ Provider-owned state referenced inside a supported HTTP generation request is fo
 - Gemini generateContent / countTokens: `cachedContent` references (including nested `generateContentRequest.cachedContent`), and `extra_body.google.cached_content` on the OpenAI-compatible chat completions route. `thoughtSignature` is forwarded but is not treated as affinity state.
 
 - Gemini Live: `sessionResumption` handles. When the setup asks for session resumption, cc-lb binds each handle to the upstream and Vertex location that issued it before delivering the handle. A resumed session goes only there. If that upstream is unavailable or its identity changed, the session ends with `409 upstream_affinity_unavailable`. If the binding cannot be stored or read, the session ends with a `503` error. A handle that cc-lb has no binding for follows normal routing. Bindings expire after 25 hours.
-- Gemini cachedContents creation: the exact `POST /gemini/v1beta/cachedContents` operation is available only with Gemini API-key and regional `vertex_credential` upstreams and explicit-caching Gemini 2.5 and Gemini 3 family models. Gemini 4+ explicit caching, other models, and non-create `cachedContents` API surfaces remain HTTP `404 operation_not_supported`. cc-lb forwards the request body unchanged and binds a successful canonical response `name` in the form `cachedContents/<id>` to the selected upstream before returning success; later `generateContent` and `countTokens` requests that reference that name remain pinned to its owner.
+- Gemini cachedContents creation: the exact `POST /gemini/v1beta/cachedContents` operation is available only with Gemini API-key and regional `vertex_credential` upstreams and explicit-caching Gemini 2.5 and Gemini 3 family models. Speech, transcription, translation, and Live models are excluded. Gemini 4+ explicit caching, other models, and non-create `cachedContents` API surfaces remain HTTP `404 operation_not_supported`. cc-lb forwards the request body unchanged and binds a successful canonical response `name` in the form `cachedContents/<id>` to the selected upstream before returning success; later `generateContent` and `countTokens` requests that reference that name remain pinned to its owner.
 
   Provider `4xx` and `5xx` responses retain their original status and create no owner binding. An unbound reference returns HTTP `409` with `api_error`; an unavailable owner returns HTTP `409 upstream_affinity_unavailable`, without cross-credential failover. Each cached-content binding is checked against its owner upstream's identity epoch. Replacing the API key or changing the base URL or project invalidates it; re-saving the same URL or project and refreshing access metadata preserve it. API-key replacement conservatively invalidates bindings even when the same key is entered again. Later reuse of an invalidated binding fails closed with HTTP `409` until a new resource is created, and a stale create response cannot rebind after an owner identity change. Affinity storage read/persistence failures (as well as malformed, non-JSON, or noncanonical create responses, and missing, invalid, or expired `expireTime`) return HTTP `503` without a success body.
 - Muse: response, file, container, video and 3D job IDs in supported request fields, including token-count requests. See the [Muse endpoint reference](#muse-endpoint-reference).
@@ -196,20 +196,24 @@ For the JSON/SSE mismatch described above and incomplete Gemini generation SSE e
 
 On proxy request timeout, Gemini HTTP routes return HTTP `504` with a Gemini `DEADLINE_EXCEEDED` JSON error. Other HTTP routes return plain `request timed out`.
 
-Realtime and Live WebSockets authenticate the proxy client before upgrade and select one eligible API-key upstream for the connection lifetime; OAuth subscriptions are not eligible. A connection never reconnects or fails over to another credential. Text, binary, ping, and pong frames retain their payloads; client/provider close frames retain their explicit code and reason while propagating tunnel shutdown. A later connection failure closes the tunnel rather than returning a new HTTP response.
-Realtime and Live WebSocket admission uses an upstream-scoped circuit breaker keyed by the stable upstream UUID, independent of HTTP's upstream-scoped breaker. Provider `5xx` responses, transport failures, and timeouts count toward that WebSocket breaker; `4xx` and other non-`5xx` handshake responses do not. Handshake errors use a generic `upstream_unavailable` error code while preserving the provider HTTP status. Before upgrade, that status and safe allowlisted `Retry-After`, `x-ratelimit-*`, `anthropic-ratelimit-*`, and `ratelimit-*` headers are returned as HTTP response status and headers; after upgrade, the status is preserved in the WebSocket error, with any non-empty allowlisted headers under a top-level JSON `headers` object. An open local breaker returns a generic `502 upstream_unavailable` error. Once a provider connection owns a WebSocket, failures close it without reconnecting or failing over.
+Realtime and Live WebSockets authenticate the proxy client before upgrade and select one eligible API-key upstream for the connection lifetime; OAuth subscriptions are not eligible. A connection never reconnects or fails over to another credential. Text, binary, ping, and pong frames retain their payloads, except that Gemini Live sessions served by Vertex AI rename `usageMetadata.candidatesTokenCount` and `candidatesTokensDetails` to the Developer API names `responseTokenCount` and `responseTokensDetails`. Client/provider close frames retain their explicit code and reason while propagating tunnel shutdown. A later connection failure closes the tunnel rather than returning a new HTTP response.
+Realtime and Live WebSocket admission uses an upstream-scoped circuit breaker keyed by the stable upstream UUID, independent of HTTP's upstream-scoped breaker. Provider `5xx` responses, transport failures, and timeouts count toward that WebSocket breaker; `4xx` and other non-`5xx` handshake responses do not. Handshake errors use a generic `upstream_unavailable` error code while preserving the provider HTTP status. Before upgrade, that status and safe allowlisted `Retry-After`, `x-ratelimit-*`, `anthropic-ratelimit-*`, and `ratelimit-*` headers are returned as HTTP response status and headers; after upgrade, the status is preserved in the WebSocket error of every socket except Gemini Live, with any non-empty allowlisted headers under a top-level JSON `headers` object. An open local breaker returns a generic `502 upstream_unavailable` error. Once a provider connection owns a WebSocket, failures close it without reconnecting or failing over.
+
+Gemini Live sends no JSON error message after the upgrade, because Google's SDKs do not treat one as a failure. cc-lb closes with a short reason and Google's documented code: `1007` for `400`, `1008` for other `4xx` and `501`, and `1011` for `429` and other `5xx`. The request log keeps status `101` and the error code. The setup message must arrive within 30 seconds, and a principal can have at most 256 connections waiting for setup; further ones get HTTP `429`.
+
+Gemini Live clients can authenticate with a header or with the `key` query parameter that Google's JavaScript SDK uses. Conflicting keys return `401`. cc-lb removes `key`, `api_key`, `access_token`, and `auth_token` before plugins and the provider see the request.
 
 Gemini Live rejects the handshake with HTTP `503` and a Gemini `UNAVAILABLE` JSON error when the principal has no eligible Gemini API-key upstream, before receiving a setup frame. This rejection records one `route_no_upstream_after_filter` request event. With an eligible key, model-specific routing still runs after the setup frame supplies the model.
 
 Realtime and Live routing filters receive the parsed, bounded header session identity as `RequestContext.thread_id`, using the existing header precedence. No setup-frame metadata fallback or Claude ancestry fields are added. Principal-limit denials publish one rejected limit decision through the shared audit and metrics path before returning the existing protocol-appropriate error; rejected sessions do not contact the provider.
 
-Successful provider upgrades publish a provider-neutral response-started milestone. Active sessions publish cumulative usage snapshots from the provider usage frames, and final settlement uses the terminal cumulative usage without adding earlier snapshots again. Gemini Live snapshots retain reported thinking and tool-use prompt counts and distinguish absent, zero, positive, and invalid cache evidence. These observations do not reinterpret WebSocket frames as Anthropic SSE events or buffer the full media session.
+Successful provider upgrades publish a provider-neutral response-started milestone. Active sessions publish cumulative usage snapshots from the provider usage frames. Gemini Live reports are increments: cc-lb adds them up and prices each turn in its own context band. Google charges every turn for the whole session context, so input grows with each turn. On completion, final settlement uses the terminal cumulative usage without adding earlier snapshots again. Gemini Live snapshots retain reported thinking and tool-use prompt counts and distinguish absent, zero, positive, and invalid cache evidence. These observations do not reinterpret WebSocket frames as Anthropic SSE events or buffer the full media session.
 
 Terminal observations retain bounded, redacted native close code/reason and available relay I/O details, along with the provider handshake request ID from `x-request-id`, `request-id`, or `x-goog-request-id`. Close frames still reach the peer unchanged. When a session ends, cc-lb sends the client any error and the close frame, then discards further client frames until the client closes, for at most one second. A client that is still streaming can therefore read why the session ended. Upgraded connections retain status `101`, including downstream cancellations; native diagnostics do not synthesize HTTP/2 fields or a new HTTP response. The connection emits one terminal completion.
 
 With OpenTelemetry tracing enabled, Realtime and Live provider handshakes receive the current proxy child span's W3C trace context after signing, without replacing host-owned credentials or destination details.
 
-OpenAI's `OpenAI-Beta` header is passed through. Gemini client-supplied `key=` query credentials are removed before the configured upstream key is applied. Usage accounting observes only provider usage frames: OpenAI `response.done` and Gemini frames containing `usageMetadata`.
+OpenAI's `OpenAI-Beta` header is passed through. Gemini client-supplied `key=` query credentials are removed before the configured upstream key is applied. Usage accounting observes only provider usage frames: OpenAI `response.done` and Gemini frames containing `usageMetadata` or `groundingMetadata`.
 
 New tunnel handshakes during server drain receive HTTP `503` without upgrading. Existing tunnels stop relaying and send best-effort close frames, without an explicit close code or reason, to both peers. Idle Gemini connections waiting for a setup frame also close on drain and record status `101` with `drain_rejected`. After an upgrade, drain cannot produce a new HTTP response.
 
@@ -468,6 +472,8 @@ event_kind=messages,openai_responses
 event_kind=messages&event_kind=openai_responses
 ```
 
+`event_kind=audio` also selects `gemini_generate_content` and Gemini-served `chat_completions` and `embeddings` rows that carry `audio_activity` (`live`, `transcription`, `translation`, `speech_synthesis`, or `understanding`). `input_audio_tokens`, `cache_read_audio_tokens`, `tool_use_prompt_audio_tokens`, and `output_audio_tokens` are subsets of the matching totals. An absent field was not reported; `0` was reported as zero. `first_meaningful_output_ms` measures a Live session from the first client content to the first model text, speech, or transcript.
+
 The filter applies to retained rows, histogram buckets, SSE backfill, and live partial and final updates. A repeated or comma-separated value with any unknown or empty entry returns `400 {"error":"invalid_event_kind"}`. An omitted `event_kind` keeps the default that excludes cache-keepalive renewal events. Supplying `event_kind` makes renewal an explicit effective kind, while `source_kind` remains conjunctive when both filters are present.
 
 `providers` selects events by the upstream's provider. An event with no selected upstream uses `ingress_provider`, the provider that owns the requested route. Older events have no `ingress_provider`, so cc-lb infers the provider from `event_kind`.
@@ -581,6 +587,21 @@ they do not fall back to Anthropic cache rates. Positive cached usage without
 an applicable rate leaves actual request costs unknown. A published zero rate
 remains a known zero, and a request with no cached usage does not require a
 cached-read rate.
+
+Gemini audio input, cached audio, and audio output use their own catalog rates.
+When those rates differ from the text rates and the provider did not report a
+modality split, the cost is unknown, not zero.
+
+Requests use the serving platform's own catalog row first, and the other
+platform's row only when there is none. The catalog's unqualified row for the
+model can fill a missing rate on either platform. A stated rate is never
+replaced. If the platform's own rates do not cover the request's service tier,
+cc-lb uses the standard rate, or half of it for batch, even when the other
+platform publishes a tier rate. The cost can then be too high, for example
+Vertex flex on Gemini 4, or too low, for example Vertex priority on Gemini 3.8
+Flash TTS. The regional surcharge applies only to Vertex. A scheduled price
+change applies by the time a request or Live session ends: all of its usage is
+priced at the rates in effect at that moment.
 
 Requests and cache keep-alive renewals routed to an `openai_oauth` upstream
 still read shared Standard (`1x`) and matching rates from the catalog, but
@@ -699,7 +720,8 @@ Native OpenAI Responses `input_image`, Chat Completions `image_url`, and Gemini
 image `inlineData`/`fileData` parts use provider-specific image quantities
 independent of payload or reference length. Gemini OpenAI-compatible Chat uses
 Gemini quantities. Recognition follows native content positions; arbitrary
-tool arguments and non-image MIME parts keep their existing estimates. Only the
+tool arguments and MIME parts other than images and Gemini audio keep their
+existing estimates. Only the
 recognized image's payload/reference strings are excluded; sibling metadata
 still counts.
 
@@ -708,6 +730,15 @@ read positive PNG, JPEG, GIF, or WebP dimensions. It does not decode pixels,
 fetch URLs or files, or make a provider call. Unsupported formats, malformed or
 truncated headers, and remote/file references use the unavailable-dimensions
 policy below. An image remains an image even when its dimensions are unavailable.
+
+Gemini audio parts are estimated by duration, not payload length. The rate is 25
+tokens per second for transcription and translation models, and for Gemini 4 and
+3.8 models on Vertex; otherwise it is 32. cc-lb reads only headers of PCM, WAV,
+FLAC, AIFF, Ogg, MP4 and MP3 data. Other inline audio counts as the longest
+duration its size allows at 6 kbit/s. A file reference has no readable duration,
+so a request with any such file reserves 1,048,576 tokens once. Embedding
+requests use the 180-second model limit instead. `audioMetadata` offsets lower
+the estimate only on models that document clipping, and never for `countTokens`.
 
 OpenAI quantities follow the model-specific rules in
 [Images and vision](https://developers.openai.com/api/docs/guides/images-vision#calculating-costs):

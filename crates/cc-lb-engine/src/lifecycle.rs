@@ -7465,11 +7465,12 @@ impl Lifecycle {
             let replacement_request = active_limit.as_ref().and_then(|limit| {
                 let capability =
                     classify_provider_capability(&ctx.method, &ctx.path, ctx.provider_scope);
-                let request = body_view.limit_request(
+                let request = body_view.limit_request_for_upstream(
                     &ctx.canonical_model_id,
                     capability,
                     &routed.cache_bundle.cache_breakpoints,
                     use_image_rates_for_admission(capability, &ctx.path),
+                    routed.record.kind,
                 );
                 let multiplier = admission_fanout_multiplier(
                     routed.record.kind,
@@ -7518,7 +7519,7 @@ impl Lifecycle {
                         verified_admission_model.as_deref(),
                         || {
                             replacement_request.unwrap_or_else(|| {
-                                body_view.limit_request(
+                                body_view.limit_request_for_upstream(
                                     &ctx.canonical_model_id,
                                     classify_provider_capability(
                                         &ctx.method,
@@ -7534,6 +7535,7 @@ impl Lifecycle {
                                         ),
                                         &ctx.path,
                                     ),
+                                    routed.record.kind,
                                 )
                             })
                         },
@@ -9312,7 +9314,14 @@ impl Lifecycle {
             None
         } else {
             self.limit_cost_estimator.as_ref().and_then(|estimator| {
-                if local_cache_input.is_none() && limit_request.body_bounded_cache_hint {
+                if let Some(estimate) = limit_request.modality_estimate {
+                    estimator.estimate_max_with_modalities_for_context(
+                        &limit_request.model,
+                        estimate,
+                        sent_service_tier.as_deref(),
+                        pricing_context,
+                    )
+                } else if local_cache_input.is_none() && limit_request.body_bounded_cache_hint {
                     estimator.estimate_max_body_bounded_cache_for_context(
                         &limit_request.model,
                         priced_input.max(0) as u64,
@@ -15189,6 +15198,7 @@ impl Lifecycle {
                             provider_session_id: None,
                             provider_connection_id: None,
                             inter_token_avg_ms,
+                            first_meaningful_output_ms: None,
                         }),
                     });
                 }

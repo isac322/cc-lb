@@ -45,6 +45,38 @@ describe('RequestEventDrawer', () => {
     vi.unstubAllGlobals();
   });
 
+  it('shows the first response of a running Live session', () => {
+    const live = {
+      event_id: 'evt_live',
+      request_id: 'req_live',
+      ts: 1718553120,
+      ts_ms: 1718553120000,
+      elapsed_ms: 5_000,
+      event_kind: 'gemini_generate_content',
+      protocol: 'websocket',
+      _phase: 'partial',
+    } satisfies RequestEventWithPhase;
+    const { rerender } = render(
+      <RequestEventDrawer
+        event={live}
+        principalName={null}
+        onClose={() => {}}
+      />,
+    );
+    expect(screen.queryByText('First response')).toBeNull();
+
+    rerender(
+      <RequestEventDrawer
+        event={{ ...live, first_meaningful_output_ms: 640 }}
+        principalName={null}
+        onClose={() => {}}
+      />,
+    );
+    expect(
+      screen.getByText('First response').parentElement?.textContent,
+    ).toContain('640 ms');
+  });
+
   it('updates terminal-only sections when transitioning from partial to final', () => {
     const partialEvent = {
       event_id: 'evt_1',

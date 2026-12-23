@@ -804,6 +804,10 @@ impl Lifecycle {
                 model: model.unwrap_or_default().to_owned(),
                 principal: principal.clone(),
                 vertex_config: record.vertex.clone(),
+                vertex_regional_endpoint: routing::is_vertex_regional_endpoint(record),
+                continuous_output: gemini_setup
+                    .as_ref()
+                    .is_some_and(|setup| gemini_translates_continuously(setup, model)),
                 upstream: routed.route.upstream.clone(),
                 path: path.to_owned(),
                 dialect: routed.route.dialect.clone(),
@@ -839,7 +843,15 @@ impl Lifecycle {
                 None,
             );
             observer.terminate_failure(InternalFailure {
-                status: StatusCode::from_u16(error.status).unwrap_or(StatusCode::BAD_GATEWAY),
+                // A Live client is upgraded before its setup names the model.
+                status: match kind {
+                    RealtimeWebSocketKind::Gemini => StatusCode::SWITCHING_PROTOCOLS,
+                    RealtimeWebSocketKind::Openai
+                    | RealtimeWebSocketKind::MuseAsr
+                    | RealtimeWebSocketKind::MuseVoice => {
+                        StatusCode::from_u16(error.status).unwrap_or(StatusCode::BAD_GATEWAY)
+                    }
+                },
                 error_code: error.code,
                 error: InternalError {
                     stage: InternalErrorStage::Router,
@@ -850,6 +862,19 @@ impl Lifecycle {
         }
         result
     }
+}
+
+/// Live translation streams until the connection closes and has no turns.
+fn gemini_translates_continuously(setup: &Value, model: Option<&str>) -> bool {
+    let configured = ["generationConfig", "generation_config"]
+        .iter()
+        .filter_map(|name| setup.get(name))
+        .any(|config| {
+            ["translationConfig", "translation_config"]
+                .iter()
+                .any(|name| config.get(name).is_some_and(Value::is_object))
+        });
+    configured || model.is_some_and(|model| model.contains("live-translate"))
 }
 
 /// Where the session of a resumption handle lives.
@@ -942,23 +967,21 @@ impl Lifecycle {
         Ok(epoch)
     }
 
-    /// Binds the resumption handle in a provider frame, if any, to the upstream
-    /// and location that issued it. Call it before delivering the frame.
-    pub async fn bind_live_handle(
+    /// Work that binds the resumption handle in a provider frame to the upstream
+    /// and location that issued it, or `None` when the frame has no handle to
+    /// bind. Finish it before delivering the frame. It borrows nothing, so the
+    /// relay can serve the rest of the session meanwhile.
+    pub fn bind_live_handle(
         &self,
         _auth: &crate::Authenticated,
         session: &RealtimeWebSocketSession,
         frame: &[u8],
-    ) -> Result<(), WebSocketError> {
+    ) -> Option<impl Future<Output = Result<(), WebSocketError>> + Send + use<>> {
         // Google keeps a handle for up to 24 hours of an active session and an
         // hour after its connection ends.
         const LIVE_HANDLE_RETENTION_SECS: u64 = 25 * 3_600;
-        let Some(owner_epoch) = session.resumption_owner_epoch else {
-            return Ok(());
-        };
-        let Some(handle) = gemini_issued_handle(frame) else {
-            return Ok(());
-        };
+        let owner_epoch = session.resumption_owner_epoch?;
+        let handle = gemini_issued_handle(frame)?;
         let location = match session.vertex_config().map(|config| &config.target) {
             Some(cc_lb_domain::VertexTarget::Regional { location, .. }) => location,
             Some(cc_lb_domain::VertexTarget::Express) | None => "",
@@ -971,24 +994,22 @@ impl Lifecycle {
             observed_at_unix_secs: now_unix_secs,
             expires_at_unix_secs: Some(now_unix_secs.saturating_add(LIVE_HANDLE_RETENTION_SECS)),
         });
-        let store = self
-            .upstream_affinity_store
-            .as_ref()
-            .ok_or_else(live_affinity_failed)?;
-        store
-            .bind_upstream_affinities(
-                &bindings,
-                now_unix_secs,
-                self.config.upstream_affinity_ttl.as_secs(),
-            )
-            .await
-            .map_err(|_| {
-                tracing::warn!(
-                    upstream_id = %session.candidate.upstream_id,
-                    "failed to bind a Live resumption handle before delivering it"
-                );
-                live_affinity_failed()
-            })
+        let store = self.upstream_affinity_store.clone();
+        let ttl_secs = self.config.upstream_affinity_ttl.as_secs();
+        let upstream_id = session.candidate.upstream_id;
+        Some(async move {
+            store
+                .ok_or_else(live_affinity_failed)?
+                .bind_upstream_affinities(&bindings, now_unix_secs, ttl_secs)
+                .await
+                .map_err(|_| {
+                    tracing::warn!(
+                        %upstream_id,
+                        "failed to bind a Live resumption handle before delivering it"
+                    );
+                    live_affinity_failed()
+                })
+        })
     }
 
     /// Whether a rejection of this session's setup could move it to another
@@ -1122,6 +1143,7 @@ impl Lifecycle {
         session.headers = headers;
         session.url = vertex_live_url(record)?;
         session.vertex_config = record.vertex.clone();
+        session.vertex_regional_endpoint = routing::is_vertex_regional_endpoint(record);
         session.upstream = upstream;
         session.resign = Some(crate::realtime_websocket::RealtimeResignContext {
             signer,
@@ -1237,6 +1259,33 @@ mod tests {
             "thinkingBudget": -1
         }});
         assert_eq!(gemini_live_thinking_metadata(&setup), (None, None));
+    }
+
+    #[test]
+    fn only_translation_sessions_stream_without_turns() {
+        let plain = serde_json::json!({"generationConfig": {"responseModalities": ["AUDIO"]}});
+        for (setup, model, expected) in [
+            (&plain, "gemini-4-live-translate", true),
+            (&plain, "gemini-3.5-live-translate-preview", true),
+            (&plain, "gemini-3.5-transcribe-live", false),
+            (&plain, "gemini-3.8-live", false),
+            (
+                &serde_json::json!({"generationConfig": {"translationConfig": {"targetLanguageCode": "ko"}}}),
+                "tuned-model",
+                true,
+            ),
+            (
+                &serde_json::json!({"generation_config": {"translation_config": {}}}),
+                "tuned-model",
+                true,
+            ),
+        ] {
+            assert_eq!(
+                gemini_translates_continuously(setup, Some(model)),
+                expected,
+                "{model}"
+            );
+        }
     }
 
     #[test]

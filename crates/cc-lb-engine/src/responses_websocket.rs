@@ -5987,6 +5987,7 @@ impl ResponsesWebSocketGateway {
                             inter_token_avg_ms: latency.inter_token_avg_ms,
                             provider_session_id: latency.provider_session_id.clone(),
                             provider_connection_id: latency.provider_connection_id.clone(),
+                            first_meaningful_output_ms: None,
                         })
                     } else {
                         Err(cc_lb_lifecycle::StreamError {
@@ -7498,6 +7499,7 @@ fn terminate_error(observer: &LifecycleContext, error: &WebSocketError) {
 
 fn usage_snapshot(usage: UsageCounts) -> UsageSnapshot {
     UsageSnapshot {
+        modalities: usage.modalities,
         input_tokens: usage.input_tokens,
         output_tokens: usage.output_tokens,
         input_image_tokens: usage.input_image_tokens,
@@ -7521,6 +7523,7 @@ fn usage_snapshot(usage: UsageCounts) -> UsageSnapshot {
         },
         cache_write_input_tokens_30m: usage.cache_write_input_tokens_30m,
         cache_write_input_tokens_12h: usage.cache_write_input_tokens_12h,
+        first_meaningful_output_ms: None,
         cache_read_evidence: match usage.cache_read_evidence {
             crate::usage_parser::CacheTokenEvidence::Unreported => None,
             crate::usage_parser::CacheTokenEvidence::Zero => {

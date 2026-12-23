@@ -19,6 +19,7 @@ import {
   logicalSessionScope,
 } from '../../lib/harnessIdentity';
 import { formatAbsolute, useLocale, useTimezone } from '../../lib/locale';
+import { AUDIO_ACTIVITY_LABELS } from '../../lib/logRows';
 import type { ProviderFamily } from '../../lib/providers';
 import type { RequestEventWithPhase } from '../../lib/RequestEventTypes';
 import {
@@ -317,6 +318,12 @@ export function RequestEventIdentity({
           }
           value={<RequestKindBadge requestKind={requestKind} />}
         />
+        {event.audio_activity != null ? (
+          <KvRow
+            label="Audio use"
+            value={AUDIO_ACTIVITY_LABELS[event.audio_activity]}
+          />
+        ) : null}
         {identity?.kind_source
           ? sourceRow('Request kind source', identity.kind_source)
           : null}

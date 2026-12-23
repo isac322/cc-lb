@@ -10,7 +10,7 @@ use axum::{
         sse::{Event, Sse},
     },
 };
-use cc_lb_request_log::{RequestEventKind, RequestEventPartial, RequestEventUpdate};
+use cc_lb_request_log::{RequestEventPartial, RequestEventUpdate, matches_event_kinds};
 use cc_lb_storage_api::{RequestEvent, model_filter_matches};
 use serde_json::json;
 use tokio::{
@@ -641,10 +641,12 @@ fn apply_filters_to_partial(partial: &RequestEventPartial, filters: &StreamFilte
         return false;
     }
     if let Some(event_kinds) = filters.event_kinds.as_ref()
-        && !event_kinds.contains(&RequestEventKind::effective(
+        && !matches_event_kinds(
+            event_kinds,
             partial.source_kind.as_deref(),
             partial.event_kind,
-        ))
+            partial.audio_activity,
+        )
     {
         return false;
     }
@@ -725,6 +727,7 @@ fn internal_error(error: &str) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cc_lb_request_log::RequestEventKind;
 
     #[test]
     fn live_tail_matches_observed_identity_separately_from_raw_fields() {
@@ -918,6 +921,40 @@ mod tests {
                         "filters={filters:?}, update={update:?}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn audio_filter_passes_live_gemini_audio_updates() {
+        let audio = StreamFilters {
+            event_kinds: Some(vec![RequestEventKind::Audio]),
+            ..Default::default()
+        };
+        for (audio_activity, expected) in [
+            (Some(cc_lb_request_log::AudioActivity::Live), true),
+            (None, false),
+        ] {
+            let event_kind = Some(RequestEventKind::GeminiGenerateContent);
+            let partial = RequestEventUpdate::Partial(RequestEventPartial {
+                event_kind,
+                audio_activity,
+                ..Default::default()
+            });
+            let finished = RequestEventUpdate::final_(
+                RequestEvent {
+                    event_kind,
+                    audio_activity,
+                    ..Default::default()
+                },
+                1,
+            );
+            for update in [partial, finished] {
+                assert_eq!(
+                    apply_filters_to_update(&update, &audio),
+                    expected,
+                    "{update:?}"
+                );
             }
         }
     }

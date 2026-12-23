@@ -1,7 +1,7 @@
 import { cleanup, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { RequestEventWithPhase } from '../../../lib/RequestEventTypes';
-import { CostBreakdown } from './UsageBreakdown';
+import { CostBreakdown, TokenBreakdown } from './UsageBreakdown';
 
 const event = {
   request_id: 'cost-test',
@@ -100,5 +100,64 @@ describe('CostBreakdown recorded amounts', () => {
     );
     expect(screen.getByText('<$0.0001')).toBeDefined();
     expect(screen.queryByText('$0.0000')).toBeNull();
+  });
+});
+
+describe('CostBreakdown without a recorded total', () => {
+  it('says an in-flight cost is not known yet', () => {
+    render(
+      <CostBreakdown
+        event={{
+          ...event,
+          event_id: 'cost-test',
+          ts_ms: 1_000,
+          _phase: 'partial',
+        }}
+      />,
+    );
+    expect(screen.getByText('Cost not known yet')).toBeDefined();
+  });
+
+  it('marks known components as a lower bound', () => {
+    render(
+      <CostBreakdown event={{ ...event, cost_input_micros: 1_000_000 }} />,
+    );
+    expect(screen.getByText('Partly priced')).toBeDefined();
+    expect(screen.getByText('+$1.0000')).toBeDefined();
+  });
+});
+
+describe('TokenBreakdown audio subsets', () => {
+  it('shows 107 audio tokens inside a 110-token input without adding them', () => {
+    render(
+      <TokenBreakdown
+        event={{
+          ...event,
+          input_tokens: 110,
+          input_audio_tokens: 107,
+          output_tokens: 39,
+          output_audio_tokens: 0,
+        }}
+      />,
+    );
+    const rows = screen
+      .getAllByRole('row')
+      .map((row) => [...row.querySelectorAll('td')].map((c) => c.textContent));
+    expect(rows).toEqual([
+      ['Input', '110', '74%'],
+      ['of which audio', '107', ''],
+      ['Output', '39', '26%'],
+      ['of which audio', '0', ''],
+      ['Total', '149', ''],
+    ]);
+  });
+
+  it('leaves unreported audio out', () => {
+    render(
+      <TokenBreakdown
+        event={{ ...event, input_tokens: 110, input_audio_tokens: null }}
+      />,
+    );
+    expect(screen.queryByText('of which audio')).toBeNull();
   });
 });

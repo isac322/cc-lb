@@ -264,6 +264,7 @@ Terminal metrics, recorded once per request by the lifecycle event logger from t
 - `cc_lb_request_completion_duration_seconds{source_kind,upstream,model,status,terminal_outcome}` records terminal duration. It deliberately omits `principal`: per-principal latency would multiply the histogram buckets past a safe series budget; per-principal detail lives on `cclb_api_key_*`.
 - `cc_lb_request_decisions_total{stage,outcome}` records only observed `route` and `limit` decisions; route and limit outcomes use fixed vocabularies.
 - `cc_lb_request_retry_attempts{source_kind,terminal_outcome}` records `max_attempt_num - 1` from the terminal request aggregate, including an observed zero-retry value.
+- `cc_lb_audio_tokens_total{principal,upstream,model,direction}` counts audio tokens once per finished request. `direction` is `input`, `cache_read`, `tool_input` or `output`. It is a subset of `cc_lb_tokens_total` and has no series when the provider reports no audio.
 - `cc_lb_request_body_size_bytes{source_kind,outcome}` records the request body size of terminal requests that carried one.
 - `cc_lb_request_unaccounted_duration_seconds{source_kind,outcome}` records proxy request time not covered by the accounted parent stages, only for proxy requests with complete parent timing.
 

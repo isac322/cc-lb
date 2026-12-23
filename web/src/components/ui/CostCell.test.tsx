@@ -173,6 +173,48 @@ describe('CostCell breakdown', () => {
   });
 });
 
+describe('CostCell without a recorded total', () => {
+  function renderPartial(event: Partial<RequestEventWithPhase> = {}) {
+    render(
+      <table>
+        <tbody>
+          <tr>
+            <CostCell
+              event={{ ...baseEvent, ...event } as RequestEventWithPhase}
+              isPartial
+            />
+          </tr>
+        </tbody>
+      </table>,
+    );
+    fireEvent.click(screen.getByRole('button', { name: /show breakdown/ }));
+  }
+
+  it('does not call a pending cost free', () => {
+    renderPartial();
+    expect(screen.getByText('Cost not known yet')).toBeDefined();
+    expect(screen.queryByText('No billable cost')).toBeNull();
+  });
+
+  it('does not show unpriced usage as a zero cost', () => {
+    const { container } = renderCostCell({
+      ...baseEvent,
+      cost_usd_micros: null,
+      cost_input_micros: 0,
+      cost_output_micros: 0,
+    });
+    expect(container.querySelector('td')?.textContent).toBe('—');
+  });
+
+  it('marks a known component as a lower bound', () => {
+    renderCost({ ...baseEvent, cost_input_micros: 4_000 });
+    expect(
+      screen.getByRole('button', { name: 'Cost +$0.0040, show breakdown' }),
+    ).toBeDefined();
+    expect(screen.getByText('Partly priced')).toBeDefined();
+  });
+});
+
 describe('CostCell alignment', () => {
   it('forwards caller padding classes without forcing *:pr-0!', () => {
     const { container } = renderCostCell({

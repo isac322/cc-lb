@@ -533,6 +533,8 @@ mod tests {
             "muse-spark-1.3",
             &[slice.clone(), slice],
             PricingContext::Muse,
+            None,
+            false,
         );
         assert_eq!(known(cost), Some(2_510_000));
     }

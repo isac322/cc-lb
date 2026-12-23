@@ -19,7 +19,8 @@ pub use stage_route_limit::{
     LimitDecisionKind, LimitRequestSummary, LimitSubject, RouteFailure, RouteInfo, RouteSummary,
 };
 pub use stage_usage_stream::{
-    StreamError, StreamSuccess, UsagePricingSlice, UsageSnapshot, UsageSource,
+    ModalityCounts, ModalityUsage, StreamError, StreamSuccess, UsagePricingSlice, UsageSnapshot,
+    UsageSource,
 };
 pub use termination::TerminationReason;
 

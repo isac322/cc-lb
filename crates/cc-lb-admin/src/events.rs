@@ -2,7 +2,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use crate::dashboard::parse_provider_families;
 use crate::event_search::{EventSearch, search_events};
-use cc_lb_request_log::{HarnessIdentity, RequestEventKind};
+use cc_lb_request_log::{HarnessIdentity, RequestEventKind, matches_event_kinds};
 use cc_lb_storage_api::{
     Provider, RequestEvent, RequestEventHistogramBucket, RequestEventHistogramQuery,
     RequestEventListItem, RequestEventListQuery, RequestEventStreamFilters, StatusClass, Storage,
@@ -450,10 +450,12 @@ pub fn apply_filters_to_event(event: &RequestEvent, filters: &StreamFilters) -> 
         return false;
     }
     if let Some(event_kinds) = filters.event_kinds.as_ref()
-        && !event_kinds.contains(&RequestEventKind::effective(
+        && !matches_event_kinds(
+            event_kinds,
             event.source_kind.as_deref(),
             event.event_kind,
-        ))
+            event.audio_activity,
+        )
     {
         return false;
     }

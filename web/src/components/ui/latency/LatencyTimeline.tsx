@@ -471,6 +471,8 @@ export function buildSseMarkers(e: RequestEventWithPhase): SseMarker[] {
 
   const protocol = resolveRequestProtocol(e);
   const isWebsocket = protocol === 'websocket';
+  const isGeminiLive =
+    isWebsocket && e.event_kind === 'gemini_generate_content';
   const isLegacyWebsocketStream =
     isWebsocket &&
     e._phase === 'final' &&
@@ -524,10 +526,11 @@ export function buildSseMarkers(e: RequestEventWithPhase): SseMarker[] {
       ? [
           {
             key: 'first_output',
-            label: 'First output frame',
+            // Gemini Live opens with a setup acknowledgement, not output.
+            label: isGeminiLive ? 'First frame' : 'First output frame',
             ms: e.stream_first_output_ms,
-            color: 'text-text',
-            starred: true,
+            color: isGeminiLive ? 'text-text-muted' : 'text-text',
+            starred: !isGeminiLive,
           },
         ]
       : []),

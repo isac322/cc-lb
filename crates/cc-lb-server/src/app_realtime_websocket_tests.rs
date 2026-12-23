@@ -461,7 +461,9 @@ async fn realtime_and_live_reject_authentication_before_upgrade_or_connect() {
                 assert!(body["error"]["code"].is_u64());
                 assert!(body["error"]["status"].is_string());
             }
-            cc_lb_domain::Provider::Anthropic | cc_lb_domain::Provider::Xai | cc_lb_domain::Provider::Muse => unreachable!("fixture covers both routes"),
+            cc_lb_domain::Provider::Anthropic
+                | cc_lb_domain::Provider::Xai
+                | cc_lb_domain::Provider::Muse => unreachable!("fixture covers both routes"),
         }
         assert!(
             listener.accept().now_or_never().is_none(),
@@ -1090,11 +1092,7 @@ async fn openai_rejection_attempt(
     response
 }
 
-async fn gemini_rejection_attempt(
-    proxy: SocketAddr,
-    expected_status: StatusCode,
-    expect_headers: bool,
-) {
+async fn gemini_rejection_attempt(proxy: SocketAddr, expected_status: StatusCode) {
     let (mut client, response) = tokio::time::timeout(
         Duration::from_secs(5),
         connect_async(realtime_request(
@@ -1117,15 +1115,20 @@ async fn gemini_rejection_attempt(
         .expect("Gemini rejection arrives")
         .expect("Gemini rejection message exists")
         .expect("Gemini rejection message decodes");
-    let UpstreamMessage::Text(message) = message else {
-        panic!("Gemini provider rejection must be a JSON text message");
+    let UpstreamMessage::Close(Some(close)) = message else {
+        panic!("a Live rejection must be a close frame, got {message:?}");
     };
-    let value: serde_json::Value =
-        serde_json::from_slice(message.as_bytes()).expect("Gemini rejection is JSON");
-    if expected_status == StatusCode::UNAUTHORIZED {
-        assert_ne!(value["error"]["code"], "authentication_error");
-    }
-    assert_safe_json_rejection(&value, expected_status, expect_headers);
+    let expected_code = if expected_status == StatusCode::UNAUTHORIZED {
+        1008
+    } else {
+        1011
+    };
+    assert_eq!(u16::from(close.code), expected_code, "{expected_status}");
+    assert!(!close.reason.is_empty());
+    assert!(
+        !close.reason.contains(PROVIDER_BODY_SENTINEL),
+        "provider body must not escape the proxy"
+    );
 }
 
 #[tokio::test]
@@ -1146,7 +1149,7 @@ async fn gemini_live_provider_503_persists_upstream_error_classification() {
         Arc::new(cc_lb_observability::NoopMetricsHook),
     );
     let (proxy, task) = spawn_proxy_router(proxy_router(state, 30)).await;
-    gemini_rejection_attempt(proxy, StatusCode::SERVICE_UNAVAILABLE, true).await;
+    gemini_rejection_attempt(proxy, StatusCode::SERVICE_UNAVAILABLE).await;
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if let RequestEventUpdate::Final(_) = updates.recv().await.unwrap() {
@@ -1163,7 +1166,8 @@ async fn gemini_live_provider_503_persists_upstream_error_classification() {
         .await
         .unwrap();
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].1.status, 503);
+    // The client was already upgraded when the provider refused.
+    assert_eq!(rows[0].1.status, 101);
     assert_eq!(rows[0].1.error_code.as_deref(), Some("upstream_5xx"));
     assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
     task.abort();
@@ -1230,9 +1234,9 @@ async fn websocket_handshake_gemini_provider_500_opens_local_breaker() {
     let (proxy, task) = spawn_proxy_router(router).await;
 
     for _ in 0..3 {
-        gemini_rejection_attempt(proxy, StatusCode::INTERNAL_SERVER_ERROR, true).await;
+        gemini_rejection_attempt(proxy, StatusCode::INTERNAL_SERVER_ERROR).await;
     }
-    gemini_rejection_attempt(proxy, StatusCode::BAD_GATEWAY, false).await;
+    gemini_rejection_attempt(proxy, StatusCode::BAD_GATEWAY).await;
     assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
     task.abort();
     provider_task.abort();
@@ -1272,7 +1276,7 @@ async fn websocket_handshake_realtime_and_gemini_same_host_breakers_are_scoped_t
 
         for _ in 0..3 {
             if gemini {
-                gemini_rejection_attempt(proxy, StatusCode::INTERNAL_SERVER_ERROR, true).await;
+                gemini_rejection_attempt(proxy, StatusCode::INTERNAL_SERVER_ERROR).await;
             } else {
                 openai_rejection_attempt(proxy, StatusCode::INTERNAL_SERVER_ERROR).await;
             }
@@ -1383,7 +1387,7 @@ async fn websocket_handshake_gemini_provider_401_and_429_preserve_status() {
         let (proxy, task) = spawn_proxy_router(router).await;
 
         for _ in 0..7 {
-            gemini_rejection_attempt(proxy, status, true).await;
+            gemini_rejection_attempt(proxy, status).await;
         }
         assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 7);
         task.abort();
@@ -1563,11 +1567,11 @@ async fn realtime_and_live_principal_concurrent_limit_rejects_without_second_pro
                 .unwrap();
             let message = tokio::time::timeout(Duration::from_secs(5), second.next())
                 .await.unwrap().unwrap().unwrap();
-            let value: serde_json::Value =
-                serde_json::from_str(message.to_text().unwrap()).unwrap();
-            assert_eq!(value["status"], 429);
-            assert_eq!(value["error"]["type"], "rate_limit_error");
-            assert_eq!(value["error"]["code"], "limit_rejected");
+            let UpstreamMessage::Close(Some(close)) = message else {
+                panic!("close frame expected, got {message:?}");
+            };
+            assert_eq!(u16::from(close.code), 1011);
+            assert!(!close.reason.is_empty());
         } else {
             let error = connect_async(realtime_request(proxy, native_websocket_path(false)))
                 .await
@@ -1581,13 +1585,16 @@ async fn realtime_and_live_principal_concurrent_limit_rejects_without_second_pro
             assert_eq!(value["error"]["type"], "rate_limit_error");
             assert_eq!(value["error"]["code"], "limit_rejected");
         }
+        // A Live client is upgraded before its setup can be admitted.
+        let rejected_status = if gemini { 101 } else { 429 };
         let mut observed = Vec::new();
         let rejected_id = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let event = events.recv().await.unwrap();
                 let rejected = matches!(
                     event,
-                    LifecycleEvent::RequestTerminated { client_status: 429, .. }
+                    LifecycleEvent::RequestTerminated { client_status, .. }
+                        if client_status == rejected_status
                 );
                 let event_id = event.event_id().clone();
                 observed.push(event);
@@ -1780,7 +1787,11 @@ async fn realtime_and_live_publish_active_cumulative_usage_then_preserve_provide
             ]
         };
         let mut observed_before_close = Vec::new();
-        for (frame, input, output) in [(frames[0], 10, 3), (frames[1], 20, 7)] {
+        // Each Live report covers one turn, like OpenAI's `response.done`.
+        let totals = if gemini { (30, 10) } else { (20, 7) };
+        for (frame, input, output) in
+            [(frames[0], 10, 3), (frames[1], totals.0, totals.1)]
+        {
             frame_tx.send(UpstreamMessage::Text(frame.into())).await.unwrap();
             assert_eq!(
                 tokio::time::timeout(Duration::from_secs(5), client.next())
@@ -1854,7 +1865,10 @@ async fn realtime_and_live_publish_active_cumulative_usage_then_preserve_provide
                 }
             }
         }).await.expect("closed session produces a durable final row");
-        assert_eq!((final_row.input_tokens, final_row.output_tokens), (Some(20), Some(7)));
+        assert_eq!(
+            (final_row.input_tokens, final_row.output_tokens),
+            (Some(totals.0), Some(totals.1))
+        );
         assert_eq!(final_row.status, 101);
         let mut response_started = 0;
         let mut usage_snapshots = Vec::new();
@@ -1884,7 +1898,7 @@ async fn realtime_and_live_publish_active_cumulative_usage_then_preserve_provide
         }
         assert_eq!(response_started, 1, "the close must not re-emit the handshake");
         assert!(usage_snapshots.contains(&(10, 3)));
-        assert_eq!(usage_snapshots.last(), Some(&(20, 7)));
+        assert_eq!(usage_snapshots.last(), Some(&totals));
         assert_eq!(stream_completed, 1, "one provider close completes the stream once");
         assert_eq!(request_terminated, 1, "one provider close terminates the request once");
         assembler.shutdown().await;
@@ -1894,7 +1908,10 @@ async fn realtime_and_live_publish_active_cumulative_usage_then_preserve_provide
         ).await.unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].1.event_id.as_deref(), Some(event_id.as_str()));
-        assert_eq!((rows[0].1.input_tokens, rows[0].1.output_tokens), (Some(20), Some(7)));
+        assert_eq!(
+            (rows[0].1.input_tokens, rows[0].1.output_tokens),
+            (Some(totals.0), Some(totals.1))
+        );
         let stored = &rows[0].1;
         assert_eq!(stored.status, 101);
         assert_eq!(
@@ -1919,7 +1936,7 @@ async fn realtime_and_live_publish_active_cumulative_usage_then_preserve_provide
         );
         if gemini {
             assert_eq!(stored.tool_use_prompt_tokens, Some(9));
-            assert_eq!(stored.thinking_tokens, Some(2));
+            assert_eq!(stored.thinking_tokens, Some(3));
             assert_eq!(stored.cache_read_input_tokens, Some(5));
         }
         assert_eq!(stored.upstream_request_id.as_deref(), Some("native-provider-request-id"));
@@ -3348,6 +3365,382 @@ async fn realtime_websocket_handshake_401_refreshes_once_and_second_401_notifies
     assert_eq!(on_retry_fail.load(Ordering::SeqCst), 1);
     proxy_task_fail.abort();
     srv_fail.abort();
+}
+
+/// A Live request that carries only the given credentials.
+fn live_request(
+    proxy: SocketAddr,
+    query: &str,
+    headers: &[(&'static str, String)],
+) -> http::Request<()> {
+    let mut request = realtime_request(proxy, &format!("{}{query}", native_websocket_path(true)));
+    request.headers_mut().remove("x-api-key");
+    for (name, value) in headers {
+        request
+            .headers_mut()
+            .append(*name, HeaderValue::from_str(value).unwrap());
+    }
+    request
+}
+
+#[derive(Clone, Default)]
+struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+impl io::Write for LogBuffer {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn live_query_key_authenticates_and_stays_inside_the_proxy() {
+    run_live_key_sessions().await;
+}
+
+#[tokio::test]
+async fn live_query_key_never_reaches_logs() {
+    use tracing_subscriber::layer::{Layer as _, SubscriberExt as _};
+
+    // Tracing caches callsite interest process-wide. With a scoped subscriber,
+    // another test thread can register a callsite as disabled first.
+    const CHILD: &str = "CC_LB_LIVE_KEY_LOG_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let (_, module) = module_path!().split_once("::").expect("module in a crate");
+        let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                &format!("{module}::live_query_key_never_reaches_logs"),
+            ])
+            .env(CHILD, "1")
+            .output()
+            .expect("spawn the log capture child");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "log capture child failed: {}\n{stdout}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let logs = LogBuffer::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::registry().with(
+        tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .with_span_events(tracing_subscriber::fmt::format::FmtSpan::FULL)
+            .with_writer(move || writer.clone())
+            .with_filter(
+                tracing_subscriber::filter::Targets::new()
+                    .with_target("cc_lb", tracing::Level::TRACE),
+            ),
+    );
+    tracing::subscriber::set_global_default(subscriber).expect("install the child subscriber");
+    run_live_key_sessions().await;
+
+    let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    assert!(logs.contains("cc_lb"), "the capture saw proxy logs");
+    assert!(
+        logs.contains("request_started"),
+        "the capture saw the Live handshake"
+    );
+    assert!(!logs.contains(TEST_KEY.plaintext.as_str()) && !logs.contains("aux-secret"));
+}
+
+/// Live sessions that authenticate with each way of sending the key. Checks
+/// what the provider and the lifecycle events receive.
+async fn run_live_key_sessions() {
+    let key = TEST_KEY.plaintext.as_str();
+    let cases = [
+        // The JavaScript SDK.
+        (format!("?key={key}"), vec![], ""),
+        (
+            format!(
+                "?alt=json&%6Bey={key}&access_token=aux-secret&%61uth_token=aux-secret&AUTH_TOKEN=aux-secret&auth_token=aux-secret"
+            ),
+            vec![],
+            "?alt=json",
+        ),
+        // The same key twice names one credential.
+        (
+            format!("?key={key}"),
+            vec![("x-goog-api-key", key.to_owned())],
+            "",
+        ),
+        // The Python SDK.
+        (
+            String::new(),
+            vec![("x-goog-api-key", key.to_owned())],
+            "",
+        ),
+    ];
+    for (query, headers, forwarded_query) in cases {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (sender, handshake) = tokio::sync::oneshot::channel();
+        let provider = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_hdr_async(
+                stream,
+                HandshakeCapture {
+                    sender: Some(sender),
+                },
+            )
+            .await
+            .unwrap();
+            while socket.next().await.is_some_and(|frame| frame.is_ok()) {}
+        });
+        let bus = Arc::new(cc_lb_control::InMemoryBus::new());
+        let mut events = bus.subscribe_lifecycle();
+        let state = native_websocket_observed_state(address, true, bus, None).await;
+        let (proxy, task) = spawn_proxy_router(proxy_router(state, 30)).await;
+        let (mut client, _) = connect_async(live_request(proxy, &query, &headers))
+            .await
+            .expect("the key authenticates");
+        client
+            .send(UpstreamMessage::Text(
+                r#"{"setup":{"model":"models/gemini-live"}}"#.into(),
+            ))
+            .await
+            .unwrap();
+        let (uri, upstream_headers) = tokio::time::timeout(Duration::from_secs(5), handshake)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            uri.strip_prefix(native_websocket_path(true).strip_prefix("/gemini").unwrap()),
+            Some(forwarded_query)
+        );
+        assert_eq!(
+            upstream_headers["x-goog-api-key"],
+            "provider-test-credential"
+        );
+        let upstream_headers = format!("{upstream_headers:?}");
+        assert!(!upstream_headers.contains(key) && !upstream_headers.contains("aux-secret"));
+        client.close(None).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let event = events.recv().await.unwrap();
+                let text = format!("{event:?}");
+                assert!(!text.contains(key) && !text.contains("aux-secret"));
+                if matches!(event, LifecycleEvent::RequestTerminated { .. }) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the session terminates");
+        provider.await.unwrap();
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn live_ambiguous_or_invalid_query_keys_are_rejected_once() {
+    let key = TEST_KEY.plaintext.as_str();
+    let other = "cclb_other_key".to_owned();
+    let cases = [
+        (format!("?key={key}&key={other}"), vec![]),
+        (format!("?key={other}&%6bey={key}"), vec![]),
+        (
+            format!("?key={other}"),
+            vec![("x-goog-api-key", key.to_owned())],
+        ),
+        (format!("?key={other}"), vec![("x-api-key", key.to_owned())]),
+        (
+            format!("?key={key}"),
+            vec![("authorization", format!("Bearer {other}"))],
+        ),
+        (format!("?key={other}"), vec![]),
+        (format!("?key={key}%0A"), vec![]),
+        ("?key=".to_owned(), vec![]),
+        // Only `key` names a proxy credential.
+        (format!("?access_token={key}"), vec![]),
+        (format!("?api_key={key}"), vec![]),
+        (String::new(), vec![]),
+    ];
+    for (query, headers) in cases {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bus = Arc::new(cc_lb_control::InMemoryBus::new());
+        let mut events = bus.subscribe_lifecycle();
+        let state =
+            native_websocket_observed_state(listener.local_addr().unwrap(), true, bus, None).await;
+        let (proxy, task) = spawn_proxy_router(proxy_router(state, 30)).await;
+        let error = connect_async(live_request(proxy, &query, &headers))
+            .await
+            .expect_err("the credentials must be rejected");
+        let tokio_tungstenite::tungstenite::Error::Http(response) = error else {
+            panic!("HTTP auth rejection expected");
+        };
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{query}");
+        let body = String::from_utf8(response.body().clone().unwrap()).unwrap();
+        assert!(!body.contains(key) && !body.contains(&other), "{body}");
+
+        let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        let count = |predicate: fn(&LifecycleEvent) -> bool| {
+            events.iter().filter(|event| predicate(event)).count()
+        };
+        assert_eq!(
+            count(|event| matches!(event, LifecycleEvent::AuthCompleted { result: Err(_), .. })),
+            1
+        );
+        assert_eq!(
+            count(|event| matches!(
+                event,
+                LifecycleEvent::RequestTerminated {
+                    client_status: 401,
+                    ..
+                }
+            )),
+            1
+        );
+        assert!(listener.accept().now_or_never().is_none());
+        task.abort();
+    }
+}
+
+/// Records the request that a native routing filter sees.
+#[derive(Default)]
+struct RecordingFilter(Mutex<Vec<(Option<String>, HeaderMap)>>);
+
+impl cc_lb_routing::FilterPlugin for RecordingFilter {
+    fn filter(
+        &self,
+        ctx: &cc_lb_routing::RoutingContext,
+        _principal: &cc_lb_domain::Principal,
+        candidates: &[cc_lb_domain::UpstreamCandidate],
+    ) -> Result<cc_lb_routing::FilterOutput, cc_lb_routing::FilterError> {
+        self.0
+            .lock()
+            .unwrap()
+            .push((ctx.query.clone(), ctx.downstream_headers.clone()));
+        Ok(cc_lb_routing::FilterOutput {
+            kept_upstream_ids: candidates
+                .iter()
+                .map(|candidate| candidate.upstream_id)
+                .collect(),
+            reason: "recorded".to_owned(),
+            per_candidate_reasons: Vec::new(),
+            subscription_preference: None,
+        })
+    }
+
+    fn plugin_id(&self) -> Uuid {
+        Uuid::from_u128(0x11FE)
+    }
+
+    fn plugin_name(&self) -> &str {
+        "recording-filter"
+    }
+}
+
+#[tokio::test]
+async fn live_client_credentials_never_reach_routing_filters() {
+    let key = TEST_KEY.plaintext.as_str();
+    let bearer = format!("Bearer {key}");
+    let cases: Vec<(String, Vec<(&'static str, String)>)> = vec![
+        (format!("?key={key}&alt=json"), vec![]),
+        ("?alt=json".to_owned(), vec![("x-goog-api-key", key.to_owned())]),
+        ("?alt=json".to_owned(), vec![("x-api-key", key.to_owned())]),
+        ("?alt=json".to_owned(), vec![("authorization", bearer.clone())]),
+        (
+            format!("?key={key}&alt=json"),
+            vec![
+                ("x-goog-api-key", key.to_owned()),
+                ("x-api-key", key.to_owned()),
+                ("authorization", bearer),
+                ("api-key", key.to_owned()),
+                ("x-openai-actor-authorization", key.to_owned()),
+            ],
+        ),
+    ];
+    for (query, mut headers) in cases {
+        headers.push(("x-client-note", "kept".to_owned()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (sender, handshake) = tokio::sync::oneshot::channel();
+        let provider = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_hdr_async(
+                stream,
+                HandshakeCapture {
+                    sender: Some(sender),
+                },
+            )
+            .await
+            .unwrap();
+            while socket.next().await.is_some_and(|frame| frame.is_ok()) {}
+        });
+        let bus = Arc::new(cc_lb_control::InMemoryBus::new());
+        let state = native_websocket_observed_state(address, true, bus, None).await;
+        let filter = Arc::new(RecordingFilter::default());
+        let view = state.dynamic_view.load();
+        let principals = PrincipalView::for_tests(
+            TEST_PRINCIPAL,
+            true,
+            vec!["*".to_owned()],
+            Vec::new(),
+            HashMap::from([(
+                TEST_PRINCIPAL.to_owned(),
+                (
+                    Some(Arc::new(RouterPipelineCache {
+                        user_filters: vec![filter.clone()],
+                        terminal: TerminalStrategy::FirstPick,
+                        instantiation_error: None,
+                        provider_filters: None,
+                    })),
+                    DialectCache::Inherit,
+                ),
+            )]),
+        );
+        state.dynamic_view.store(
+            cc_lb_control::DynamicViewBuilder::from_view(&view)
+                .principal_view(Arc::new(principals))
+                .build(),
+        );
+        let (proxy, task) = spawn_proxy_router(proxy_router(state, 30)).await;
+        let (mut client, _) = connect_async(live_request(proxy, &query, &headers))
+            .await
+            .expect("the key authenticates");
+        client
+            .send(UpstreamMessage::Text(
+                r#"{"setup":{"model":"models/gemini-live"}}"#.into(),
+            ))
+            .await
+            .unwrap();
+        let (_, upstream_headers) = tokio::time::timeout(Duration::from_secs(5), handshake)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            upstream_headers["x-goog-api-key"],
+            "provider-test-credential"
+        );
+
+        let seen = std::mem::take(&mut *filter.0.lock().unwrap());
+        assert!(!seen.is_empty(), "the filter ran");
+        for (seen_query, seen_headers) in seen {
+            assert_eq!(seen_query.as_deref(), Some("alt=json"));
+            assert_eq!(seen_headers["x-client-note"], "kept");
+            // Values, not `Debug`: a sensitive value is readable by a plugin.
+            for (name, value) in &seen_headers {
+                assert!(
+                    !String::from_utf8_lossy(value.as_bytes()).contains(key),
+                    "{name} reached a filter for {:?}",
+                    headers.iter().map(|(name, _)| *name).collect::<Vec<_>>()
+                );
+            }
+        }
+        client.close(None).await.unwrap();
+        provider.await.unwrap();
+        task.abort();
+    }
 }
 
 const MUSE_ASR: &str = "/muse/v1/asr/realtime";

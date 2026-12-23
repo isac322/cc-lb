@@ -11689,3 +11689,168 @@ async fn chat_stream_malformed_event_before_response_created_fails_closed() {
         "transform failure must terminate with an error: {reason:?}; body={body}"
     );
 }
+
+#[test]
+fn gemini_audio_parts_are_semantic_content_only_when_they_carry_bytes() {
+    for (payload, expected) in [
+        (
+            r#"{"candidates":[{"content":{"parts":[{"inlineData":{"mimeType":"audio/l16; rate=24000","data":"AAAA"}}]}}]}"#,
+            true,
+        ),
+        (
+            r#"{"response":{"candidates":[{"content":{"parts":[{"inline_data":{"mime_type":"audio/wav","data":"AAAA"}}]}}]}}"#,
+            true,
+        ),
+        (
+            r#"{"candidates":[{"content":{"parts":[{"inlineData":{"mimeType":"audio/l16","data":""}}]}}]}"#,
+            false,
+        ),
+        (
+            r#"{"candidates":[{"content":{"parts":[{"inlineData":{"mimeType":"image/png","data":"AAAA"}}]}}]}"#,
+            false,
+        ),
+        (
+            r#"{"candidates":[{"content":{"parts":[{"text":""}]},"finishReason":"STOP"}]}"#,
+            false,
+        ),
+    ] {
+        let event = parse_sse_event(format!("data: {payload}\n\n").as_bytes());
+        assert_eq!(
+            is_semantic_content_frame(ProviderCapability::GeminiGenerateContent, &event),
+            expected,
+            "{payload}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn http_admission_prices_audio_at_the_selected_platform_rate() {
+    use cc_lb_control::api_keys::concurrent_guard::KeyConcurrencyManager;
+    use cc_lb_control::api_keys::limit_engine::LimitEngine;
+    use cc_lb_storage_api::principal::{Limit, LimitKind};
+
+    /// Costs one micro-dollar per audio token and cannot price anything else.
+    struct AudioTokenEstimator;
+    impl LimitCostEstimator for AudioTokenEstimator {
+        fn estimate_max(&self, _: &str, _: u64, _: u64, _: Option<&str>) -> Option<i64> {
+            None
+        }
+
+        fn estimate_max_with_local_cache(
+            &self,
+            _: &str,
+            _: cc_lb_pricing::LocalCacheInputEstimate,
+            _: u64,
+            _: Option<&str>,
+        ) -> Option<i64> {
+            None
+        }
+
+        fn estimate_max_with_modalities_for_context(
+            &self,
+            _: &str,
+            estimate: cc_lb_pricing::ModalityAdmissionEstimate,
+            _: Option<&str>,
+            _: cc_lb_pricing::PricingContext,
+        ) -> Option<i64> {
+            estimate.input.audio.map(|tokens| tokens as i64)
+        }
+    }
+
+    struct FixtureSubject;
+    #[async_trait]
+    impl LimitSubjectProvider for FixtureSubject {
+        async fn limit_subject(
+            &self,
+            _: &RequestContext,
+            _: &Principal,
+            _: &AuthnSuccess,
+        ) -> Option<AuthLimitSubject> {
+            let fixture = failure_key_fixture();
+            Some(AuthLimitSubject {
+                principal_id: "principal-test".to_owned(),
+                key_id: fixture.key_id.clone(),
+                record: fixture.record.clone(),
+            })
+        }
+
+        async fn revalidate_limit_subject(
+            &self,
+            subject: &AuthLimitSubject,
+            _: &Principal,
+            _: &AuthnSuccess,
+        ) -> Option<AuthLimitSubject> {
+            Some(subject.clone())
+        }
+    }
+
+    // One minute of 16 kHz PCM16: 1,500 tokens on Vertex, 1,920 on the Developer API.
+    let body = serde_json::json!({"contents": [{"role": "user", "parts": [{"inlineData": {
+        "mimeType": "audio/pcm;rate=16000", "data": "A".repeat(60 * 32_000 / 3 * 4)}}]}]});
+    for (kind, expected) in [
+        (StorageRecordKind::VertexCredential, StatusCode::OK),
+        (
+            StorageRecordKind::GeminiApiKey,
+            StatusCode::TOO_MANY_REQUESTS,
+        ),
+    ] {
+        let mut upstream = upstream_record_with_kind(kind);
+        if kind == StorageRecordKind::VertexCredential {
+            upstream.vertex = Some(cc_lb_domain::VertexUpstreamConfig {
+                target: cc_lb_domain::VertexTarget::Regional {
+                    project_id: "project-1".into(),
+                    location: "global".into(),
+                },
+                api_version: Default::default(),
+                fallback_locations: Vec::new(),
+            });
+        }
+        let limit = Limit {
+            kind: LimitKind::CostUsd,
+            window_secs: 60,
+            cap_micros: 1_700,
+        };
+        let view = provenance_view(
+            limited_failure_principal_view(limit),
+            Arc::new(TestSignerFactory),
+            vec![upstream],
+        );
+        let dispatcher = Arc::new(QueueDispatch::new(vec![Ok(Response::builder()
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from("{}"))
+            .unwrap())]));
+        let bus = Arc::new(cc_lb_control::event_bus::InMemoryBus::new());
+        let lifecycle = provenance_lifecycle(view, dispatcher.clone(), &bus)
+            .with_limit_engine(
+                LimitEngine::new(
+                    Arc::new(KeyConcurrencyManager::new()),
+                    Arc::new(cc_lb_clock::SystemClock),
+                ),
+                Arc::new(FixtureSubject),
+            )
+            .with_limit_cost_estimator(Arc::new(AudioTokenEstimator));
+        let mut request = failure_request(Bytes::from(body.to_string()));
+        *request.uri_mut() = "/v1beta/models/gemini-3.8-flash:generateContent"
+            .parse()
+            .unwrap();
+        request
+            .headers_mut()
+            .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        request
+            .extensions_mut()
+            .insert(crate::request_context::ProviderScope(
+                cc_lb_domain::Provider::Gemini,
+            ));
+        let auth = lifecycle.authenticate(request.headers()).await.unwrap();
+        let response = lifecycle.handle(request, &auth).await.unwrap();
+        let (status, body) = collect_response_body(response).await;
+        assert_eq!(
+            status,
+            expected,
+            "{kind:?} {}",
+            String::from_utf8_lossy(&body)
+        );
+        let dispatched = usize::from(expected == StatusCode::OK);
+        assert_eq!(dispatcher.call_count(), dispatched, "{kind:?}");
+    }
+}

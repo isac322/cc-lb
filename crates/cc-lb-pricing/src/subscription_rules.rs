@@ -48,11 +48,10 @@ pub enum PricingContext {
     #[default]
     Api,
     /// Gemini Developer API or Gemini OAuth upstream (`gemini_api_key`, `gemini_oauth`):
-    /// prefers `gemini/<model>` catalog entries when unqualified model keys are absent.
+    /// prefers the Developer API's catalog entry and falls back to Vertex's.
     Gemini,
     /// Vertex AI upstream (`vertex_api_key`, `vertex_credential`):
-    /// prefers `vertex_ai/<model>` catalog entries (falling back to `gemini/<model>`
-    /// and bare `<model>`).
+    /// prefers Vertex's catalog entry and falls back to the Developer API's.
     Vertex,
     /// xAI upstream (`xai_api_key` or `xai_oauth`): uses dynamic catalog rates
     /// with unqualified `xai/<model>` lookup, strict missing-cache-read handling,

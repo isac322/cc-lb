@@ -10,9 +10,9 @@ use cc_lb_lifecycle::{
 };
 use cc_lb_observability::EngineMetricsHook;
 use cc_lb_request_log::{
-    CostBreakdown as LifecycleCostBreakdown, HarnessIdentity, RequestCacheBreakpoint,
-    RequestDiagnostics, RequestDiagnosticsRecord, RequestDiagnosticsSource, RequestEventKind,
-    RequestEventPartial, RequestEventUpdate, RequestProtocol,
+    AudioActivity, AudioEvidence, CostBreakdown as LifecycleCostBreakdown, HarnessIdentity,
+    RequestCacheBreakpoint, RequestDiagnostics, RequestDiagnosticsRecord, RequestDiagnosticsSource,
+    RequestEventKind, RequestEventPartial, RequestEventUpdate, RequestProtocol,
 };
 use cc_lb_routing_trace::RoutingTrace;
 use cc_lb_storage_api::{CacheKeepaliveEvidenceRow, RequestEvent, RequestEventStore};
@@ -267,6 +267,7 @@ struct Partial {
     stream_last_content_delta_ms: Option<u64>,
     stream_message_stop_ms: Option<u64>,
     stream_first_output_ms: Option<u64>,
+    first_meaningful_output_ms: Option<u64>,
     stream_last_chunk_ms: Option<u64>,
     stream_total_ms: Option<u64>,
     stream_content_delta_count: Option<u64>,
@@ -346,6 +347,7 @@ impl Partial {
             source_kind: self.source_kind.clone(),
             source_ref_id: self.source_ref_id.clone(),
             event_kind: self.event_kind,
+            audio_activity: self.audio_activity(),
             ingress_provider: self.ingress_provider,
             protocol: self.protocol,
             ts: ts_ms / 1_000,
@@ -421,6 +423,17 @@ impl Partial {
             cache_write_input_tokens: self.usage.cache_write_input_tokens,
             cache_write_input_tokens_30m: self.usage.cache_write_input_tokens_30m,
             cache_write_input_tokens_12h: self.usage.cache_write_input_tokens_12h,
+            input_audio_tokens: self.usage.modalities.and_then(|split| split.input.audio),
+            cache_read_audio_tokens: self
+                .usage
+                .modalities
+                .and_then(|split| split.cache_read.audio),
+            tool_use_prompt_audio_tokens: self
+                .usage
+                .modalities
+                .and_then(|split| split.tool_input.audio),
+            output_audio_tokens: self.usage.modalities.and_then(|split| split.output.audio),
+            first_meaningful_output_ms: self.first_meaningful_output_ms,
             thinking_tokens: (self.usage_seen && self.usage.thinking_tokens > 0)
                 .then_some(self.usage.thinking_tokens),
             service_tier: self.usage.service_tier.clone(),
@@ -490,6 +503,36 @@ impl Partial {
             .as_ref()
             .and_then(|route| route.model.as_deref())
             .or_else(|| self.parse.as_ref().and_then(|parse| parse.model.as_deref()))
+    }
+
+    fn audio_activity(&self) -> Option<AudioActivity> {
+        // Gemini's generation endpoint names its provider. Chat and embedding
+        // kinds are shared with other providers, so the route decides.
+        let gemini = match self.event_kind? {
+            RequestEventKind::GeminiGenerateContent => true,
+            RequestEventKind::ChatCompletions | RequestEventKind::Embeddings => self
+                .route
+                .as_ref()
+                .and_then(|route| route.upstream_kind.as_deref())
+                .is_some_and(|kind| kind.starts_with("gemini_") || kind.starts_with("vertex_")),
+            _ => false,
+        };
+        if !gemini || self.source_kind.as_deref() == Some("renewal") {
+            return None;
+        }
+        let split = self.usage.modalities.unwrap_or_default();
+        let reported = |tokens: Option<u64>| tokens.is_some_and(|tokens| tokens > 0);
+        AudioActivity::classify(AudioEvidence {
+            model: self.model(),
+            live: self
+                .parse
+                .as_ref()
+                .is_some_and(|parse| parse.request_kind.as_deref() == Some("live")),
+            consumed_audio: reported(split.input.audio)
+                || reported(split.cache_read.audio)
+                || reported(split.tool_input.audio),
+            produced_audio: reported(split.output.audio),
+        })
     }
 
     fn cost_options(&self) -> CostBreakdownOptions {
@@ -687,8 +730,10 @@ fn publish_usage_partial(
     partial: &mut Partial,
     now: Instant,
     now_ms: u64,
+    first_response: bool,
 ) {
-    if partial.usage_partial_due_at(now) {
+    // The first response time appears once; no later report would repeat it soon.
+    if first_response || partial.usage_partial_due_at(now) {
         if bus.is_some() {
             partial.record_usage_partial_emit_at(now);
         }
@@ -1454,11 +1499,14 @@ async fn handle_event(
             .entry(event_id.clone())
             .or_insert_with(|| Partial::new(now, event_id.clone()));
         partial.touch(now);
+        let had_first_response = partial.first_meaningful_output_ms.is_some();
         merge(partial, event);
 
         if let Some(trigger) = trigger {
             if trigger == PartialTrigger::UsageObserved {
-                publish_usage_partial(bus, partial, now, now_ms);
+                let first_response =
+                    !had_first_response && partial.first_meaningful_output_ms.is_some();
+                publish_usage_partial(bus, partial, now, now_ms, first_response);
             } else {
                 publish_partial(bus, partial, trigger, now_ms);
             }
@@ -1693,6 +1741,9 @@ fn merge(partial: &mut Partial, event: LifecycleEvent) {
             source: _source,
             ..
         } => {
+            partial.first_meaningful_output_ms = partial
+                .first_meaningful_output_ms
+                .or(usage.first_meaningful_output_ms);
             let prior_tool_use_prompt_tokens = partial.usage.tool_use_prompt_tokens;
             let incoming_tool_use_prompt_tokens = usage.tool_use_prompt_tokens;
             let prior_server_side_tool_usage = partial
@@ -1753,6 +1804,9 @@ fn merge(partial: &mut Partial, event: LifecycleEvent) {
                 partial.stream_last_content_delta_ms = success.stream_last_content_delta_ms;
                 partial.stream_message_stop_ms = success.stream_message_stop_ms;
                 partial.stream_first_output_ms = success.first_body_chunk_ms;
+                partial.first_meaningful_output_ms = success
+                    .first_meaningful_output_ms
+                    .or(partial.first_meaningful_output_ms);
                 partial.stream_last_chunk_ms = success.stream_last_chunk_ms;
                 partial.stream_total_ms = success.stream_total_ms;
                 partial.stream_content_delta_count = success.content_delta_count;
@@ -1773,6 +1827,9 @@ fn merge(partial: &mut Partial, event: LifecycleEvent) {
                     partial.stream_body_chunk_count.or(error.body_chunk_count);
                 partial.stream_first_output_ms =
                     partial.stream_first_output_ms.or(error.first_body_chunk_ms);
+                partial.first_meaningful_output_ms = error
+                    .first_meaningful_output_ms
+                    .or(partial.first_meaningful_output_ms);
                 partial.stream_last_chunk_ms =
                     partial.stream_last_chunk_ms.or(error.stream_last_chunk_ms);
                 partial.stream_total_ms = partial.stream_total_ms.or(error.stream_total_ms);
@@ -1951,6 +2008,7 @@ fn finalize_base(
         request_id,
         source_kind: partial.source_kind.clone(),
         event_kind: partial.event_kind,
+        audio_activity: partial.audio_activity(),
         ingress_provider: partial.ingress_provider,
         protocol,
         source_ref_id: partial.source_ref_id.clone(),
@@ -1999,6 +2057,19 @@ fn finalize_base(
         cache_write_input_tokens: partial.usage.cache_write_input_tokens,
         cache_write_input_tokens_30m: partial.usage.cache_write_input_tokens_30m,
         cache_write_input_tokens_12h: partial.usage.cache_write_input_tokens_12h,
+        input_audio_tokens: partial.usage.modalities.and_then(|split| split.input.audio),
+        cache_read_audio_tokens: partial
+            .usage
+            .modalities
+            .and_then(|split| split.cache_read.audio),
+        tool_use_prompt_audio_tokens: partial
+            .usage
+            .modalities
+            .and_then(|split| split.tool_input.audio),
+        output_audio_tokens: partial
+            .usage
+            .modalities
+            .and_then(|split| split.output.audio),
         thinking_budget_tokens: partial.thinking_budget_tokens,
         reasoning_effort: partial.reasoning_effort.clone(),
         thinking_level: partial.thinking_level.clone(),
@@ -2086,6 +2157,7 @@ fn finalize_base(
             .stream_message_stop_ms
             .or_else(|| diagnostics.and_then(|d| d.message_stop_ms)),
         stream_first_output_ms: partial.stream_first_output_ms,
+        first_meaningful_output_ms: partial.first_meaningful_output_ms,
         stream_last_chunk_ms: partial.stream_last_chunk_ms,
         stream_total_ms: partial.stream_total_ms,
         content_delta_count: partial.stream_content_delta_count,
@@ -3328,6 +3400,7 @@ mod tests {
                     stream_inter_output_avg_ms: Some(11),
                     provider_session_id: Some("session-before-cancel".to_owned()),
                     provider_connection_id: Some("connection-before-cancel".to_owned()),
+                    first_meaningful_output_ms: Some(29),
                 }),
             },
         );
@@ -3365,6 +3438,7 @@ mod tests {
         assert_eq!(event.body_bytes, Some(123));
         assert_eq!(event.body_chunk_count, Some(7));
         assert_eq!(event.stream_first_output_ms, Some(12));
+        assert_eq!(event.first_meaningful_output_ms, Some(29));
         assert_eq!(event.stream_last_chunk_ms, Some(34));
         assert_eq!(event.stream_total_ms, Some(56));
         assert_eq!(event.ping_count, Some(2));
@@ -3780,6 +3854,158 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].source_kind.as_deref(), Some("proxy"));
         assert_eq!(rows[0].source_ref_id.as_deref(), Some("ingress-123"));
+    }
+
+    #[tokio::test]
+    async fn the_first_response_time_is_published_once_despite_the_throttle() {
+        use cc_lb_control::event_bus::InMemoryBus;
+
+        let bus = InMemoryBus::new();
+        let mut updates = bus.subscribe();
+        let event_id = eid("live-first-response-throttle");
+        let mut partials = HashMap::from([(event_id.clone(), Partial::orphan(event_id.clone()))]);
+        let store = CapturingStore::default();
+        let metrics = noop_metrics();
+        let mut writer = RowWriter::default();
+        for (input_tokens, first_meaningful_output_ms) in
+            [(1, None), (2, Some(640)), (3, Some(640))]
+        {
+            // Keep the throttle closed however slowly the test runs.
+            partials
+                .get_mut(&event_id)
+                .expect("active partial")
+                .record_usage_partial_emit_at(Instant::now() + Duration::from_secs(3_600));
+            handle_event(
+                &store,
+                Some(&bus),
+                metrics.as_ref(),
+                &mut writer,
+                &mut partials,
+                8,
+                LifecycleEvent::UsageObserved {
+                    event_id: event_id.clone(),
+                    usage: UsageSnapshot {
+                        input_tokens,
+                        first_meaningful_output_ms,
+                        ..Default::default()
+                    },
+                    source: UsageSource::NonStreamBody,
+                },
+            )
+            .await;
+        }
+        let mut published = Vec::new();
+        while let Ok(update) = updates.try_recv() {
+            if let RequestEventUpdate::Partial(partial) = update {
+                published.push((partial.input_tokens, partial.first_meaningful_output_ms));
+            }
+        }
+        assert_eq!(published, [(Some(2), Some(640))]);
+    }
+
+    #[test]
+    fn live_first_response_reaches_the_active_row_and_the_terminal_value_wins() {
+        let event_id = eid("live-first-response");
+        let mut partial = Partial::orphan(event_id.clone());
+        let observe = |first_meaningful_output_ms| LifecycleEvent::UsageObserved {
+            event_id: event_id.clone(),
+            usage: UsageSnapshot {
+                first_meaningful_output_ms,
+                ..Default::default()
+            },
+            source: UsageSource::MessageDelta,
+        };
+        let complete = |first_meaningful_output_ms| LifecycleEvent::StreamCompleted {
+            event_id: event_id.clone(),
+            result: Ok(StreamSuccess {
+                first_meaningful_output_ms,
+                ..Default::default()
+            }),
+        };
+        merge(&mut partial, observe(None));
+        assert_eq!(partial.snapshot_partial(0).first_meaningful_output_ms, None);
+        merge(&mut partial, observe(Some(640)));
+        // Later reports that omit the time do not erase it.
+        merge(&mut partial, observe(None));
+        merge(&mut partial, complete(None));
+        assert_eq!(
+            partial.snapshot_partial(0).first_meaningful_output_ms,
+            Some(640)
+        );
+        merge(&mut partial, complete(Some(641)));
+        let finished = finalize_base(&partial, &TerminationReason::Success, 101, 1, false);
+        assert_eq!(finished.first_meaningful_output_ms, Some(641));
+    }
+
+    #[test]
+    fn gemini_audio_input_is_a_classified_subset_in_active_and_final_rows() {
+        // Measured: gemini-3.8-flash with a spoken prompt, 107 of 110 tokens.
+        let partial = Partial {
+            event_kind: Some(RequestEventKind::GeminiGenerateContent),
+            usage_seen: true,
+            usage: UsageSnapshot {
+                input_tokens: 110,
+                output_tokens: 39,
+                thinking_tokens: 25,
+                modalities: Some(cc_lb_lifecycle::ModalityUsage {
+                    input: cc_lb_lifecycle::ModalityCounts {
+                        text: Some(3),
+                        audio: Some(107),
+                        ..Default::default()
+                    },
+                    cache_read: cc_lb_lifecycle::ModalityCounts {
+                        audio: Some(0),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let active = partial.snapshot_partial(0);
+        let finished = finalize_base(&partial, &TerminationReason::Success, 200, 1, false);
+        assert_eq!(active.input_tokens, Some(110));
+        assert_eq!(active.input_audio_tokens, Some(107));
+        assert_eq!(active.audio_activity, Some(AudioActivity::Understanding));
+        assert_eq!(
+            finished.event_kind,
+            Some(RequestEventKind::GeminiGenerateContent)
+        );
+        assert_eq!(finished.input_tokens, Some(110));
+        assert_eq!(finished.input_audio_tokens, Some(107));
+        assert_eq!(finished.cache_read_audio_tokens, Some(0));
+        assert_eq!(finished.output_audio_tokens, None);
+        assert_eq!(finished.audio_activity, active.audio_activity);
+
+        // Embedding paths are shared, so the served upstream decides.
+        for (upstream_kind, expected) in [
+            ("vertex_credential", Some(AudioActivity::Understanding)),
+            ("openai_api_key", None),
+        ] {
+            let embedding = Partial {
+                event_kind: Some(RequestEventKind::Embeddings),
+                usage_seen: true,
+                usage: partial.usage.clone(),
+                route: Some(
+                    serde_json::from_value(serde_json::json!({
+                        "upstream_id": Uuid::nil(),
+                        "upstream_name": "embedding",
+                        "upstream_kind": upstream_kind,
+                    }))
+                    .expect("route info"),
+                ),
+                ..Default::default()
+            };
+            assert_eq!(embedding.snapshot_partial(0).audio_activity, expected);
+        }
+
+        // The same evidence from another provider's endpoint stays unclassified.
+        let responses = Partial {
+            event_kind: Some(RequestEventKind::OpenaiResponses),
+            ..partial
+        };
+        assert_eq!(responses.snapshot_partial(0).audio_activity, None);
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -611,7 +611,10 @@ async fn gemini_http_timeouts_emit_deadline_exceeded_json_while_controls_hold() 
 async fn gemini_live_unsupported_uri_persists_operation_not_supported_row() -> TestResult<()> {
     let harness = Harness::new(ProviderMode::Fast).await?;
     let response = harness
-        .reject_websocket(&format!("/gemini/ws/unsupported?key={QUERY_SECRET}"), true)
+        .reject_websocket(
+            &format!("/gemini/ws/unsupported?access_token={QUERY_SECRET}"),
+            true,
+        )
         .await?;
     assert_eq!(response.status, StatusCode::NOT_FOUND);
     // Check the missing-row defect before the secondary canonical-path message contract.
@@ -643,7 +646,7 @@ async fn gemini_live_without_eligible_key_returns_gemini_503_and_local_route_err
     let harness = Harness::new(ProviderMode::Fast).await?;
     harness.disable_gemini().await?;
     let response = harness
-        .reject_websocket(&format!("{GEMINI_LIVE}?key={QUERY_SECRET}"), true)
+        .reject_websocket(&format!("{GEMINI_LIVE}?access_token={QUERY_SECRET}"), true)
         .await?;
     assert_eq!(response.status, StatusCode::SERVICE_UNAVAILABLE);
     assert!(
@@ -773,15 +776,18 @@ async fn gemini_live_provider_503_and_healthy_upgrade_controls_hold() -> TestRes
         .await?;
     let message = timeout(WAIT, client.next())
         .await?
-        .expect("provider error frame")?;
-    let Message::Text(message) = message else {
-        panic!("provider rejection must be a JSON frame");
+        .expect("provider rejection closes the session")?;
+    let Message::Close(Some(close)) = message else {
+        panic!("provider rejection must be a close frame, got {message:?}");
     };
-    let body: Value = sonic_rs::from_slice(message.as_bytes())?;
-    assert_eq!(body["status"], 503);
-    // Live upgrades downstream first; finish_handshake records the provider's later 503.
+    assert_eq!(u16::from(close.code), 1011);
+    assert_eq!(
+        close.reason.as_str(),
+        "provider WebSocket handshake rejected"
+    );
+    // The client was already upgraded when the provider refused.
     let rows = wait_for_row_count(&rejecting, 1).await?;
-    assert_eq!(rows[0].status, 503);
+    assert_eq!(rows[0].status, 101);
     assert_eq!(rows[0].error_code.as_deref(), Some("upstream_5xx"));
     assert_eq!(rejecting.upstream_accepts.load(Ordering::SeqCst), 1);
 

@@ -89,7 +89,8 @@ use bootstrap::*;
 use muse_websocket::muse_websocket_handler;
 use proxy_router::*;
 use realtime_websocket::{
-    codex_backend_root_handler, gemini_live_websocket_handler, openai_live_call_websocket_handler,
+    MAX_PENDING_LIVE_SETUPS, PendingLiveSetups, codex_backend_root_handler,
+    gemini_live_websocket_handler, openai_live_call_websocket_handler,
     openai_live_websocket_handler, openai_realtime_websocket_handler,
 };
 use responses_websocket::*;

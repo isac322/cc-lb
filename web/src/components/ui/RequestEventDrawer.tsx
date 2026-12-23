@@ -14,6 +14,7 @@ import {
 import { useRequestEventDetail } from '../../lib/queries';
 import type { RequestEventWithPhase } from '../../lib/RequestEventTypes';
 import { useCopyButton } from '../../lib/useCopyButton';
+import { HelpIcon } from './HelpIcon';
 import { LatencyTimeline } from './latency/LatencyTimeline';
 import { PermissionState } from './PermissionState';
 import { Badge, Drawer, Skeleton } from './primitives';
@@ -331,6 +332,20 @@ function RequestDetail({
                 </span>
               }
             />
+            {merged.first_meaningful_output_ms != null ? (
+              <KvRow
+                label="First response"
+                value={
+                  <span className="inline-flex items-center gap-1 tabular-nums">
+                    {fmtMs(merged.first_meaningful_output_ms)}
+                    <HelpIcon
+                      label="About first response"
+                      text="Time from the first input to the first text, speech or transcript. Connection setup frames do not count."
+                    />
+                  </span>
+                }
+              />
+            ) : null}
             {merged._phase === 'final' &&
             (merged.body_bytes != null || isDetailPending) ? (
               <KvRow

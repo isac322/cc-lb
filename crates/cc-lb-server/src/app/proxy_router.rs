@@ -221,6 +221,15 @@ fn codex_backend_http_routes(
 }
 
 pub(super) fn proxy_router(state: ProxyState, timeout_secs: u64) -> Router {
+    let pending_live_setups = PendingLiveSetups::new(MAX_PENDING_LIVE_SETUPS);
+    proxy_router_with_live_setups(state, timeout_secs, pending_live_setups)
+}
+
+pub(super) fn proxy_router_with_live_setups(
+    state: ProxyState,
+    timeout_secs: u64,
+    pending_live_setups: PendingLiveSetups,
+) -> Router {
     let _ = cc_lb_providers::builtin_provider_registry();
     let request_id_state = RequestIdState::uuid_v7("req_server_");
     let responses_ws_route = || {
@@ -349,6 +358,7 @@ pub(super) fn proxy_router(state: ProxyState, timeout_secs: u64) -> Router {
                         ),
                     ),
                 )
+                .layer(Extension(pending_live_setups))
                 .layer(Extension(ProviderScope(cc_lb_domain::Provider::Gemini))),
         )
         .with_state(state.clone());

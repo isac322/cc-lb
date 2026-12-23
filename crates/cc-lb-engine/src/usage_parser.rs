@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::provider_capability::UsageShape;
 pub(crate) use crate::sse_frame::ParsedSseFrame;
-use cc_lb_lifecycle::MediaUsage;
+use cc_lb_lifecycle::{MediaUsage, ModalityCounts, ModalityUsage};
 use cc_lb_upstream::Signer;
 use serde_json::Value;
 
@@ -49,6 +49,11 @@ pub(crate) enum ServiceTierMergePolicy {
 /// SSE stream (or non-stream JSON body).
 #[derive(Default, Debug, Clone, PartialEq)]
 pub(crate) struct UsageCounts {
+    /// Modality split of the counters below, when reported.
+    pub(crate) modalities: Option<ModalityUsage>,
+    /// Raw splits behind `modalities`, kept so counters that arrive in
+    /// different frames can still be partitioned.
+    pub(crate) reported_modalities: Option<ReportedModalities>,
     /// Progress-aware presence, including lossy thinking estimates.
     pub(crate) present: bool,
     /// Provider usage object presence, suitable for billing and reconciliation.
@@ -124,6 +129,26 @@ pub(crate) struct UsageCounts {
     /// not make `billable_present` true.
     pub(crate) estimated_thinking_progress: u64,
 }
+
+/// One reported split and the aggregate it was reported against. A later frame
+/// that moves the aggregate without a new split makes the old one unusable.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ReportedSplit {
+    total: u64,
+    buckets: ModalityBuckets,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ReportedModalities {
+    /// Includes cached tokens, unlike `ModalityUsage::input`.
+    prompt: ReportedSplit,
+    cache: ReportedSplit,
+    tool: ReportedSplit,
+    output: ReportedSplit,
+}
+
+/// `ModalityCounts` in declaration order: text, audio, image, video, document.
+type ModalityBuckets = [Option<u64>; 5];
 
 /// Evidence from a complete cumulative cache-counter representation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -415,9 +440,11 @@ fn accumulate_sse_usage_value(
     if event_type == Some("message_start") {
         update.message_start_usage = true;
     }
-    usage.present = true;
-    usage.billable_present = true;
-    usage.thinking_progress_present = false;
+    if is_measured_usage(reported, shape) {
+        usage.present = true;
+        usage.billable_present = true;
+        usage.thinking_progress_present = false;
+    }
     merge_usage_value_for_shape_with_policy(usage, reported, shape, policy);
     if matches!(
         shape,
@@ -865,8 +892,10 @@ fn usage_from_value_for_shape_with_policy(
             else {
                 continue;
             };
-            usage.present = true;
-            usage.billable_present = true;
+            if is_measured_usage(usage_value, shape) {
+                usage.present = true;
+                usage.billable_present = true;
+            }
             merge_usage_value_for_shape_with_policy(&mut usage, usage_value, shape, policy);
             if let Some(tier) = service_tier_from_envelope_for_shape(element, shape) {
                 apply_service_tier_with_source(
@@ -901,9 +930,10 @@ fn usage_from_value_for_shape_with_policy(
         }
         return usage;
     };
+    let measured = is_measured_usage(usage_value, shape);
     let mut usage = UsageCounts {
-        present: true,
-        billable_present: true,
+        present: measured,
+        billable_present: measured,
         ..UsageCounts::default()
     };
     merge_usage_value_for_shape_with_policy(&mut usage, usage_value, shape, policy);
@@ -1128,10 +1158,6 @@ pub(crate) fn service_tier_from_envelope(value: &Value) -> Option<&str> {
 
 fn service_tier_from_envelope_for_shape(value: &Value, shape: Option<UsageShape>) -> Option<&str> {
     service_tier_from_envelope(value).map(|tier| service_tier_for_shape(tier, shape))
-}
-
-pub(crate) fn merge_usage_value(usage: &mut UsageCounts, reported: &Value) {
-    merge_usage_value_for_shape(usage, reported, None);
 }
 
 fn invalidate_native_cache_write(usage: &mut UsageCounts) {
@@ -1371,7 +1397,7 @@ pub(crate) fn merge_usage_value_for_shape_with_policy(
                 gemini_image_tokens(reported.get("cacheTokensDetails")).unwrap_or_default();
             usage.input_image_tokens = Some(tokens.saturating_sub(cached));
         }
-        if let Some(tokens) = gemini_image_tokens(reported.get("candidatesTokensDetails")) {
+        if let Some(tokens) = gemini_image_tokens(gemini_output_details(reported)) {
             usage.output_image_tokens = Some(tokens);
         }
     }
@@ -1484,7 +1510,7 @@ pub(crate) fn merge_usage_value_for_shape_with_policy(
         usage.tool_use_prompt_tokens = Some(tool_use_prompt_tokens);
     }
     if reported.get("output_tokens").is_none() {
-        let candidates_tokens = reported.get("candidatesTokenCount").and_then(Value::as_u64);
+        let candidates_tokens = gemini_output_count(reported);
         if let Some(candidates_tokens) = candidates_tokens {
             usage.last_candidates_tokens = candidates_tokens;
         }
@@ -1507,6 +1533,7 @@ pub(crate) fn merge_usage_value_for_shape_with_policy(
     {
         usage.thinking_tokens = thinking;
     }
+    merge_modality_usage(usage, reported, shape);
     let usage_tier = service_tier_from_object(reported)
         .map(|tier| service_tier_for_shape(tier, shape))
         .or_else(|| {
@@ -1562,6 +1589,304 @@ pub(crate) fn merge_usage_value_for_shape_with_policy(
     }
 }
 
+/// Whether a usage object measures its request. Gemini attaches
+/// `usageMetadata` holding only `trafficType` to every streamed chunk; that is
+/// not a measured zero. Neither is a zero for one part of the request: only
+/// input and output, or input and the total, prove that nothing was used. A
+/// positive total beside zero parts leaves tokens unexplained.
+fn is_measured_usage(reported: &Value, shape: Option<UsageShape>) -> bool {
+    const INPUT: [&str; 3] = ["promptTokenCount", "prompt_tokens", "input_tokens"];
+    const OUTPUT: [&str; 4] = [
+        "candidatesTokenCount",
+        "responseTokenCount",
+        "completion_tokens",
+        "output_tokens",
+    ];
+    const PARTS: [&str; 3] = [
+        "thoughtsTokenCount",
+        "cachedContentTokenCount",
+        "toolUsePromptTokenCount",
+    ];
+    let count = |name: &&str| reported.get(*name).and_then(Value::as_u64);
+    let embeds = match shape {
+        Some(UsageShape::GeminiGenerateContent) => false,
+        Some(UsageShape::GeminiEmbed) => true,
+        _ => return true,
+    };
+    let counted = INPUT
+        .iter()
+        .chain(&OUTPUT)
+        .chain(&PARTS)
+        .filter_map(count)
+        .any(|tokens| tokens > 0);
+    let total = count(&"totalTokenCount").or_else(|| count(&"total_tokens"));
+    counted
+        || (INPUT.iter().any(|name| count(name).is_some())
+            && match total {
+                Some(total) => total == 0,
+                None => embeds || OUTPUT.iter().any(|name| count(name).is_some()),
+            })
+}
+
+/// Normalize the `usageMetadata` of one Gemini message on its own.
+///
+/// `present` stays false when the object holds no token counter.
+pub(crate) fn gemini_message_usage(usage_metadata: &Value) -> UsageCounts {
+    let shape = Some(UsageShape::GeminiGenerateContent);
+    let measured = is_measured_usage(usage_metadata, shape);
+    let mut usage = UsageCounts {
+        present: measured,
+        billable_present: measured,
+        ..UsageCounts::default()
+    };
+    merge_usage_value_for_shape_with_policy(
+        &mut usage,
+        usage_metadata,
+        shape,
+        ServiceTierMergePolicy::Standard,
+    );
+    usage
+}
+
+/// Add one message's split to a running total. A modality stays `None` until
+/// some message reports it.
+pub(crate) fn add_modality_usage(total: &mut Option<ModalityUsage>, add: Option<ModalityUsage>) {
+    let Some(add) = add else {
+        return;
+    };
+    let total = total.get_or_insert_with(ModalityUsage::default);
+    for (total, add) in [
+        (&mut total.input, add.input),
+        (&mut total.cache_read, add.cache_read),
+        (&mut total.tool_input, add.tool_input),
+        (&mut total.output, add.output),
+    ] {
+        let mut sums = modality_buckets(*total);
+        for (sum, add) in sums.iter_mut().zip(modality_buckets(add)) {
+            if let Some(add) = add {
+                *sum = Some(sum.unwrap_or_default().saturating_add(add));
+            }
+        }
+        *total = modality_counts(sums);
+    }
+}
+
+fn modality_buckets(counts: ModalityCounts) -> ModalityBuckets {
+    [
+        counts.text,
+        counts.audio,
+        counts.image,
+        counts.video,
+        counts.document,
+    ]
+}
+
+fn modality_counts([text, audio, image, video, document]: ModalityBuckets) -> ModalityCounts {
+    ModalityCounts {
+        text,
+        audio,
+        image,
+        video,
+        document,
+    }
+}
+
+fn bucket_sum(buckets: &ModalityBuckets) -> u64 {
+    buckets
+        .iter()
+        .flatten()
+        .fold(0, |sum, count| sum.saturating_add(*count))
+}
+
+/// Generated tokens without thinking. HTTP and Vertex Live name the counter
+/// `candidatesTokenCount`, Developer Live `responseTokenCount`; a message
+/// carrying both reports the same tokens twice.
+fn gemini_output_count(reported: &Value) -> Option<u64> {
+    ["candidatesTokenCount", "responseTokenCount"]
+        .into_iter()
+        .find_map(|name| reported.get(name).and_then(Value::as_u64))
+}
+
+fn gemini_output_details(reported: &Value) -> Option<&Value> {
+    ["candidatesTokensDetails", "responseTokensDetails"]
+        .into_iter()
+        .find_map(|name| reported.get(name).filter(|details| details.is_array()))
+}
+
+fn gemini_modality_buckets(details: Option<&Value>) -> Option<ModalityBuckets> {
+    let mut buckets = ModalityBuckets::default();
+    for detail in details?.as_array()? {
+        let index = match detail.get("modality").and_then(Value::as_str) {
+            Some("TEXT") => 0,
+            Some("AUDIO") => 1,
+            Some("IMAGE") => 2,
+            Some("VIDEO") => 3,
+            Some("DOCUMENT") => 4,
+            _ => continue,
+        };
+        if let Some(count) = detail.get("tokenCount").and_then(Value::as_u64) {
+            let bucket: &mut Option<u64> = &mut buckets[index];
+            *bucket = Some(bucket.unwrap_or_default().saturating_add(count));
+        }
+    }
+    buckets.iter().any(Option::is_some).then_some(buckets)
+}
+
+fn openai_modality_buckets(details: Option<&Value>) -> Option<ModalityBuckets> {
+    let details = details?;
+    let count = |name: &str| details.get(name).and_then(Value::as_u64);
+    let buckets = [
+        count("text_tokens"),
+        count("audio_tokens"),
+        count("image_tokens"),
+        None,
+        None,
+    ];
+    buckets.iter().any(Option::is_some).then_some(buckets)
+}
+
+/// Refresh `usage.modalities` from one reported usage object. Runs after the
+/// aggregate counters are merged, because a split is only valid against them.
+fn merge_modality_usage(usage: &mut UsageCounts, reported: &Value, shape: Option<UsageShape>) {
+    let (prompt, cache, tool, output, output_total) = match shape {
+        Some(UsageShape::GeminiGenerateContent) => (
+            gemini_modality_buckets(reported.get("promptTokensDetails")),
+            gemini_modality_buckets(reported.get("cacheTokensDetails")),
+            gemini_modality_buckets(reported.get("toolUsePromptTokensDetails")),
+            gemini_modality_buckets(gemini_output_details(reported)),
+            usage.last_candidates_tokens,
+        ),
+        // The Developer API spells the embedding breakdown `promptTokenDetails`.
+        Some(UsageShape::GeminiEmbed) => (
+            gemini_modality_buckets(
+                reported
+                    .get("promptTokenDetails")
+                    .or_else(|| reported.get("promptTokensDetails")),
+            ),
+            None,
+            None,
+            None,
+            0,
+        ),
+        Some(UsageShape::OpenaiChatCompletions) => {
+            let prompt = openai_modality_buckets(reported.get("prompt_tokens_details"));
+            let output = openai_modality_buckets(reported.get("completion_tokens_details"));
+            // OpenAI sends `audio_tokens: 0` on every text request.
+            if usage.reported_modalities.is_none()
+                && ![prompt, output]
+                    .into_iter()
+                    .flatten()
+                    .any(|buckets| buckets[1].is_some_and(|audio| audio > 0))
+            {
+                return;
+            }
+            (prompt, None, None, output, usage.output_tokens)
+        }
+        _ => return,
+    };
+    if usage.reported_modalities.is_none()
+        && [prompt, cache, tool, output].iter().all(Option::is_none)
+    {
+        return;
+    }
+
+    let prompt_total = usage.gross_input_tokens.unwrap_or_default();
+    let cache_total = usage.cache_read_input_tokens;
+    let tool_total = usage.tool_use_prompt_tokens.unwrap_or_default();
+    let splits = usage.reported_modalities.get_or_insert_default();
+    let refresh = |split: &mut ReportedSplit, buckets: Option<ModalityBuckets>, total: u64| {
+        if let Some(buckets) = buckets {
+            *split = ReportedSplit { total, buckets };
+        }
+        if split.total == total {
+            split.buckets
+        } else {
+            ModalityBuckets::default()
+        }
+    };
+    let prompt = refresh(&mut splits.prompt, prompt, prompt_total);
+    let cache = refresh(&mut splits.cache, cache, cache_total);
+    let tool = refresh(&mut splits.tool, tool, tool_total);
+    let output = refresh(&mut splits.output, output, output_total);
+
+    let within = |buckets: ModalityBuckets, total: u64| {
+        if bucket_sum(&buckets) <= total {
+            buckets
+        } else {
+            ModalityBuckets::default()
+        }
+    };
+    // Cache writes also leave `input_tokens`, and an unreadable cache counter
+    // leaves the cached share unknown. Neither can be split by modality.
+    let partitionable = usage.cache_read_evidence != CacheTokenEvidence::Invalid
+        && prompt_total.checked_sub(cache_total) == Some(usage.input_tokens);
+    let (input, cache_read) = partitionable
+        .then(|| partition_prompt(prompt_total, prompt, cache_total, cache))
+        .flatten()
+        .unwrap_or_default();
+    let modalities = ModalityUsage {
+        input: modality_counts(input),
+        cache_read: modality_counts(cache_read),
+        tool_input: modality_counts(within(tool, tool_total)),
+        output: modality_counts(within(output, output_total)),
+    };
+    if shape == Some(UsageShape::GeminiGenerateContent) && modalities.input.image.is_some() {
+        usage.input_image_tokens = modalities.input.image;
+    }
+    usage.modalities = Some(modalities);
+}
+
+/// Split a gross prompt into uncached and cached tokens per modality.
+///
+/// Returns `None` when the reported numbers contradict each other. When the
+/// cached share could belong to more than one modality, the uncached split is
+/// left empty instead of guessed.
+fn partition_prompt(
+    prompt_total: u64,
+    prompt: ModalityBuckets,
+    cache_total: u64,
+    cache: ModalityBuckets,
+) -> Option<(ModalityBuckets, ModalityBuckets)> {
+    let prompt_sum = bucket_sum(&prompt);
+    if prompt_sum > prompt_total {
+        return None;
+    }
+    let complete = prompt_sum == prompt_total;
+    // Cached tokens the provider did not attribute to a modality.
+    let unattributed = cache_total.checked_sub(bucket_sum(&cache))?;
+
+    let mut uncached = prompt;
+    for (uncached, cached) in uncached.iter_mut().zip(cache) {
+        let cached = cached.unwrap_or_default();
+        match uncached {
+            Some(count) => *count = count.checked_sub(cached)?,
+            None if complete && cached > 0 => return None,
+            None => {}
+        }
+    }
+    if unattributed == 0 {
+        return Some((uncached, cache));
+    }
+
+    let candidates = uncached
+        .iter()
+        .flatten()
+        .filter(|count| **count > 0)
+        .count();
+    if !complete || (candidates != 1 && unattributed != bucket_sum(&uncached)) {
+        return Some((ModalityBuckets::default(), cache));
+    }
+    let mut cached = cache;
+    for (uncached, cached) in uncached.iter_mut().zip(cached.iter_mut()) {
+        if let Some(count) = uncached.as_mut().filter(|count| **count > 0) {
+            let moved = unattributed.min(*count);
+            *count -= moved;
+            *cached = Some(cached.unwrap_or_default().saturating_add(moved));
+        }
+    }
+    Some((uncached, cached))
+}
+
 fn gemini_image_tokens(details: Option<&Value>) -> Option<u64> {
     let mut tokens = None::<u64>;
     for detail in details?.as_array()? {
@@ -1614,13 +1939,24 @@ fn merge_gemini_grounding(usage: &mut UsageCounts, value: &Value) {
     usage.gemini_finished |= candidates
         .iter()
         .any(|candidate| candidate.get("finishReason").and_then(Value::as_str) == Some("STOP"));
+    gemini_grounding_usage(
+        candidates
+            .iter()
+            .filter_map(|candidate| candidate.get("groundingMetadata")),
+        usage,
+    );
+}
+
+/// Record Google Search use from `groundingMetadata` objects. Repeated queries
+/// count once per `usage`, so callers scope `usage` to one billed turn.
+pub(crate) fn gemini_grounding_usage<'a>(
+    metadata: impl Iterator<Item = &'a Value>,
+    usage: &mut UsageCounts,
+) {
     let prior_query_count = usage.gemini_search_query_digests.len();
     let mut query_list_present = false;
     let mut grounded = false;
-    for metadata in candidates
-        .iter()
-        .filter_map(|candidate| candidate.get("groundingMetadata"))
-    {
+    for metadata in metadata {
         if let Some(search_queries) = metadata.get("webSearchQueries").and_then(Value::as_array) {
             query_list_present = true;
             for query in search_queries
@@ -2440,9 +2776,10 @@ mod tests {
         ] {
             let body = format!(r#"{{"usage":{reported}}}"#);
             let mut usage = observe_non_stream_json_body(body.as_bytes()).usage;
-            merge_usage_value(
+            merge_usage_value_for_shape(
                 &mut usage,
                 &serde_json::json!({"cache_read_input_tokens": 2400}),
+                None,
             );
             assert_eq!(
                 usage.cache_creation_evidence, expected_evidence,
@@ -5648,6 +5985,393 @@ mod tests {
             UsageShape::OpenaiChatCompletions,
         );
         assert_eq!(openai_obs.usage.service_tier.as_deref(), Some("priority"));
+    }
+
+    fn split(
+        input: [Option<u64>; 5],
+        cache_read: [Option<u64>; 5],
+        output: [Option<u64>; 5],
+    ) -> Option<ModalityUsage> {
+        Some(ModalityUsage {
+            input: modality_counts(input),
+            cache_read: modality_counts(cache_read),
+            tool_input: ModalityCounts::default(),
+            output: modality_counts(output),
+        })
+    }
+
+    const NO_BUCKETS: [Option<u64>; 5] = [None; 5];
+
+    fn text(count: u64) -> [Option<u64>; 5] {
+        [Some(count), None, None, None, None]
+    }
+
+    fn audio(count: u64) -> [Option<u64>; 5] {
+        [None, Some(count), None, None, None]
+    }
+
+    #[test]
+    fn captured_gemini_audio_responses_keep_totals_and_modality_splits() {
+        for (name, body, totals, modalities) in [
+            (
+                "3.5 transcribe",
+                include_str!("../tests/fixtures/gemini_audio/transcribe.json"),
+                (107, 14, 0),
+                split(audio(107), NO_BUCKETS, text(14)),
+            ),
+            (
+                "3.8 flash audio input",
+                include_str!("../tests/fixtures/gemini_audio/audio-input.json"),
+                (110, 39, 25),
+                split([Some(3), Some(107), None, None, None], NO_BUCKETS, text(14)),
+            ),
+            (
+                "3.8 flash TTS",
+                include_str!("../tests/fixtures/gemini_audio/tts.json"),
+                (3, 27, 0),
+                split(text(3), NO_BUCKETS, audio(27)),
+            ),
+        ] {
+            let plain: Value = serde_json::from_str(body).expect("captured response is JSON");
+            let wrapped = serde_json::json!({"response": plain});
+            let array = serde_json::json!([plain]);
+            for value in [&plain, &wrapped, &array] {
+                let usage =
+                    usage_from_value_for_shape(value, Some(UsageShape::GeminiGenerateContent));
+                assert_eq!(
+                    (
+                        usage.input_tokens,
+                        usage.output_tokens,
+                        usage.thinking_tokens
+                    ),
+                    totals,
+                    "{name}"
+                );
+                assert_eq!(usage.modalities, modalities, "{name}");
+                assert!(usage.has_billable_usage(), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn captured_tts_stream_is_measured_only_by_its_final_frame() {
+        let stream = include_str!("../tests/fixtures/gemini_audio/tts-stream.sse");
+        let mut usage = UsageCounts::default();
+        let frames = stream.split_inclusive("\n\n").collect::<Vec<_>>();
+        assert_eq!(frames.len(), 16);
+        for (index, frame) in frames.iter().enumerate() {
+            accumulate_sse_usage_for_shape(
+                &parse_sse_event(frame.as_bytes()),
+                &mut usage,
+                UsageShape::GeminiGenerateContent,
+            );
+            assert_eq!(usage.has_billable_usage(), index == 15, "frame {index}");
+            assert_eq!(usage.present, index == 15, "frame {index}");
+            assert_eq!(usage.service_tier.as_deref(), Some("standard"));
+        }
+        assert_eq!((usage.input_tokens, usage.output_tokens), (3, 29));
+        assert_eq!(usage.modalities, split(text(3), NO_BUCKETS, audio(29)));
+    }
+
+    #[test]
+    fn gemini_metadata_must_prove_a_measured_zero() {
+        for metadata in [
+            serde_json::json!({}),
+            serde_json::json!({"trafficType": "ON_DEMAND"}),
+            serde_json::json!({"promptTokenCount": null, "candidatesTokenCount": "4"}),
+            serde_json::json!({"cachedContentTokenCount": 0}),
+            serde_json::json!({"candidatesTokenCount": 0, "thoughtsTokenCount": 0}),
+            serde_json::json!({"totalTokenCount": 0}),
+            serde_json::json!({"promptTokenCount": 0, "totalTokenCount": 9}),
+            serde_json::json!({"promptTokenCount": 0, "candidatesTokenCount": 0, "totalTokenCount": 9}),
+        ] {
+            for shape in [UsageShape::GeminiGenerateContent, UsageShape::GeminiEmbed] {
+                let usage = usage_from_value_for_shape(
+                    &serde_json::json!({"usageMetadata": metadata}),
+                    Some(shape),
+                );
+                assert!(!usage.present && !usage.has_billable_usage(), "{metadata}");
+            }
+            assert!(!gemini_message_usage(&metadata).has_billable_usage());
+        }
+        for metadata in [
+            serde_json::json!({"promptTokenCount": 0, "candidatesTokenCount": 0}),
+            serde_json::json!({"promptTokenCount": 0, "totalTokenCount": 0}),
+            serde_json::json!({"promptTokenCount": 7}),
+            serde_json::json!({"cachedContentTokenCount": 0, "responseTokenCount": 2}),
+        ] {
+            assert!(
+                gemini_message_usage(&metadata).has_billable_usage(),
+                "{metadata}"
+            );
+        }
+        // An embedding has no output to report.
+        let zero = usage_from_value_for_shape(
+            &serde_json::json!({"usageMetadata": {"promptTokenCount": 0}}),
+            Some(UsageShape::GeminiEmbed),
+        );
+        assert!(zero.has_billable_usage());
+
+        // A later metadata-only frame does not erase what was measured.
+        let mut usage = UsageCounts::default();
+        for payload in [
+            r#"{"usageMetadata":{"promptTokenCount":5,"promptTokensDetails":[{"modality":"AUDIO","tokenCount":5}]}}"#,
+            r#"{"usageMetadata":{"trafficType":"ON_DEMAND"}}"#,
+        ] {
+            accumulate_sse_usage_for_shape(
+                &parse_sse_event(&raw_event(payload)),
+                &mut usage,
+                UsageShape::GeminiGenerateContent,
+            );
+        }
+        assert!(usage.has_billable_usage());
+        assert_eq!(usage.modalities, split(audio(5), NO_BUCKETS, NO_BUCKETS));
+    }
+
+    #[test]
+    fn gemini_live_message_counts_either_output_field_once() {
+        let details = serde_json::json!([
+            {"modality": "TEXT", "tokenCount": 2},
+            {"modality": "AUDIO", "tokenCount": 5}
+        ]);
+        for metadata in [
+            serde_json::json!({"promptTokenCount": 9, "candidatesTokenCount": 7,
+                "candidatesTokensDetails": details, "thoughtsTokenCount": 3}),
+            serde_json::json!({"promptTokenCount": 9, "responseTokenCount": 7,
+                "responseTokensDetails": details, "thoughtsTokenCount": 3}),
+            serde_json::json!({"promptTokenCount": 9, "candidatesTokenCount": 7,
+                "responseTokenCount": 7, "candidatesTokensDetails": details,
+                "responseTokensDetails": details, "thoughtsTokenCount": 3}),
+        ] {
+            let usage = gemini_message_usage(&metadata);
+            assert_eq!(
+                (
+                    usage.input_tokens,
+                    usage.output_tokens,
+                    usage.thinking_tokens
+                ),
+                (9, 10, 3)
+            );
+            assert_eq!(
+                usage.modalities.expect("split reported").output,
+                modality_counts([Some(2), Some(5), None, None, None])
+            );
+        }
+        let zero = gemini_message_usage(&serde_json::json!({
+            "candidatesTokenCount": 0, "responseTokenCount": 8
+        }));
+        assert_eq!(zero.output_tokens, 0);
+    }
+
+    #[test]
+    fn gemini_cache_is_partitioned_by_modality_or_left_unknown() {
+        let usage = |prompt: Value, cached: u64, cache: Value| {
+            let total: u64 = prompt
+                .as_array()
+                .expect("prompt details")
+                .iter()
+                .filter_map(|detail| detail["tokenCount"].as_u64())
+                .sum();
+            let mut metadata = serde_json::json!({
+                "promptTokenCount": total,
+                "promptTokensDetails": prompt,
+                "cachedContentTokenCount": cached,
+            });
+            if !cache.is_null() {
+                metadata["cacheTokensDetails"] = cache;
+            }
+            gemini_message_usage(&metadata).modalities
+        };
+        let audio_100 = serde_json::json!([{"modality": "AUDIO", "tokenCount": 100}]);
+        let mixed = serde_json::json!([
+            {"modality": "TEXT", "tokenCount": 10},
+            {"modality": "AUDIO", "tokenCount": 90}
+        ]);
+
+        // Reported split, and the same split implied by a single modality.
+        let cached = serde_json::json!([{"modality": "AUDIO", "tokenCount": 40}]);
+        for cache in [cached, Value::Null] {
+            assert_eq!(
+                usage(audio_100.clone(), 40, cache),
+                split(audio(60), audio(40), NO_BUCKETS)
+            );
+        }
+        assert_eq!(
+            usage(
+                mixed.clone(),
+                40,
+                serde_json::json!([
+                    {"modality": "TEXT", "tokenCount": 4},
+                    {"modality": "AUDIO", "tokenCount": 36}
+                ])
+            ),
+            split(
+                [Some(6), Some(54), None, None, None],
+                [Some(4), Some(36), None, None, None],
+                NO_BUCKETS
+            )
+        );
+        // The whole prompt was cached, so no choice is left.
+        assert_eq!(
+            usage(mixed.clone(), 100, Value::Null),
+            split(
+                [Some(0), Some(0), None, None, None],
+                [Some(10), Some(90), None, None, None],
+                NO_BUCKETS
+            )
+        );
+        // Either modality could hold the cached tokens.
+        assert_eq!(
+            usage(mixed.clone(), 5, Value::Null),
+            split(NO_BUCKETS, NO_BUCKETS, NO_BUCKETS)
+        );
+        // More cached audio than audio, and more cached detail than cache.
+        for (cached, detail) in [(95, 95), (20, 30)] {
+            assert_eq!(
+                usage(
+                    mixed.clone(),
+                    cached,
+                    serde_json::json!([
+                        {"modality": "AUDIO", "tokenCount": detail}
+                    ])
+                ),
+                split(NO_BUCKETS, NO_BUCKETS, NO_BUCKETS)
+            );
+        }
+    }
+
+    #[test]
+    fn single_modality_cache_keeps_image_tokens_within_uncached_input() {
+        let usage = gemini_message_usage(&serde_json::json!({
+            "promptTokenCount": 100,
+            "promptTokensDetails": [{"modality": "IMAGE", "tokenCount": 100}],
+            "cachedContentTokenCount": 40
+        }));
+        assert_eq!(usage.input_tokens, 60);
+        assert_eq!(usage.input_image_tokens, Some(60));
+    }
+
+    #[test]
+    fn gemini_stream_splits_follow_the_counter_they_describe() {
+        let mut usage = UsageCounts::default();
+        let mut observe = |payload: &str| {
+            accumulate_sse_usage_for_shape(
+                &parse_sse_event(&raw_event(payload)),
+                &mut usage,
+                UsageShape::GeminiGenerateContent,
+            );
+            usage.modalities
+        };
+        assert_eq!(
+            observe(
+                r#"{"usageMetadata":{"promptTokenCount":100,"promptTokensDetails":[{"modality":"AUDIO","tokenCount":100}],"candidatesTokenCount":4,"candidatesTokensDetails":[{"modality":"AUDIO","tokenCount":4}]}}"#
+            ),
+            split(audio(100), NO_BUCKETS, audio(4))
+        );
+        // Cumulative replacement, with the cache counter arriving late.
+        assert_eq!(
+            observe(
+                r#"{"usageMetadata":{"cachedContentTokenCount":30,"candidatesTokenCount":9,"candidatesTokensDetails":[{"modality":"AUDIO","tokenCount":9}]}}"#
+            ),
+            split(audio(70), audio(30), audio(9))
+        );
+        // The total moved without a split, so the old split no longer describes it.
+        assert_eq!(
+            observe(r#"{"usageMetadata":{"candidatesTokenCount":12}}"#),
+            split(audio(70), audio(30), NO_BUCKETS)
+        );
+    }
+
+    #[test]
+    fn gemini_tool_input_split_stays_apart_from_the_prompt() {
+        let usage = gemini_message_usage(&serde_json::json!({
+            "promptTokenCount": 10,
+            "promptTokensDetails": [{"modality": "TEXT", "tokenCount": 10}],
+            "toolUsePromptTokenCount": 25,
+            "toolUsePromptTokensDetails": [{"modality": "AUDIO", "tokenCount": 25}]
+        }));
+        let modalities = usage.modalities.expect("split reported");
+        assert_eq!(usage.tool_use_prompt_tokens, Some(25));
+        assert_eq!(modalities.input, modality_counts(text(10)));
+        assert_eq!(modalities.tool_input, modality_counts(audio(25)));
+    }
+
+    #[test]
+    fn gemini_embedding_audio_is_input_only() {
+        for field in ["promptTokenDetails", "promptTokensDetails"] {
+            let usage = usage_from_value_for_shape(
+                &serde_json::json!({
+                    "embedding": {"values": [0.1]},
+                    "usageMetadata": {
+                        "promptTokenCount": 35,
+                        field: [
+                            {"modality": "TEXT", "tokenCount": 3},
+                            {"modality": "AUDIO", "tokenCount": 32}
+                        ]
+                    }
+                }),
+                Some(UsageShape::GeminiEmbed),
+            );
+            assert_eq!((usage.input_tokens, usage.output_tokens), (35, 0));
+            assert_eq!(
+                usage.modalities,
+                split(
+                    [Some(3), Some(32), None, None, None],
+                    NO_BUCKETS,
+                    NO_BUCKETS
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn openai_shaped_audio_details_are_kept_only_for_audio_requests() {
+        let observe = |usage: Value| {
+            usage_from_value_for_shape(
+                &serde_json::json!({"usage": usage}),
+                Some(UsageShape::OpenaiChatCompletions),
+            )
+            .modalities
+        };
+        assert_eq!(
+            observe(serde_json::json!({
+                "prompt_tokens": 110, "completion_tokens": 14,
+                "prompt_tokens_details": {"audio_tokens": 107},
+                "completion_tokens_details": {"audio_tokens": 0}
+            })),
+            split(audio(107), NO_BUCKETS, audio(0))
+        );
+        for usage in [
+            serde_json::json!({"prompt_tokens": 110, "completion_tokens": 14}),
+            serde_json::json!({
+                "prompt_tokens": 110, "completion_tokens": 14,
+                "prompt_tokens_details": {"audio_tokens": 0, "cached_tokens": 64},
+                "completion_tokens_details": {"audio_tokens": 0, "reasoning_tokens": 3}
+            }),
+        ] {
+            assert_eq!(observe(usage), None);
+        }
+    }
+
+    #[test]
+    fn modality_totals_add_without_turning_absent_into_zero() {
+        let mut total = None;
+        add_modality_usage(&mut total, None);
+        assert_eq!(total, None);
+        add_modality_usage(&mut total, split(audio(132), NO_BUCKETS, text(14)));
+        add_modality_usage(&mut total, split(audio(166), NO_BUCKETS, text(14)));
+        assert_eq!(total, split(audio(298), NO_BUCKETS, text(28)));
+    }
+
+    #[test]
+    fn grounding_queries_count_once_per_usage() {
+        let metadata = serde_json::json!({"webSearchQueries": ["a", "b", "a"]});
+        let mut usage = UsageCounts::default();
+        gemini_grounding_usage([&metadata, &metadata].into_iter(), &mut usage);
+        assert_eq!(
+            usage.server_side_tool_usage,
+            Some(BTreeMap::from([("web_search".to_owned(), 2)]))
+        );
     }
 
     fn observe_muse(value: &Value, shape: UsageShape) -> UsageCounts {

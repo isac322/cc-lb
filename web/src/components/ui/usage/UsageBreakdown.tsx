@@ -1,3 +1,4 @@
+import { Fragment } from 'react';
 import { fmtN, formatCostMicros } from '../../../lib/format';
 import { hasMediaUnits } from '../../../lib/mediaUsage';
 import type { RequestEventWithPhase } from '../../../lib/RequestEventTypes';
@@ -10,6 +11,8 @@ interface UsageRow {
   value: number;
   color: string;
   formatted: string;
+  /** Audio tokens already counted in `value`; absent when not reported. */
+  audio?: number | null;
 }
 
 /**
@@ -20,11 +23,13 @@ interface UsageRow {
 function UsageBreakdown({
   rows,
   total,
+  totalLabel = 'Total',
   ariaLabel,
   emptyMessage,
 }: {
   rows: UsageRow[];
   total: string;
+  totalLabel?: string;
   ariaLabel: string;
   emptyMessage: string;
 }) {
@@ -43,27 +48,40 @@ function UsageBreakdown({
       <table className="w-full text-body-sm tabular-nums">
         <tbody>
           {rows.map((row) => (
-            <tr key={row.key}>
-              <td className="py-0.5 pr-2">
-                <span className="flex min-w-0 items-center gap-2 text-text-muted">
-                  <span
-                    aria-hidden="true"
-                    className="h-2 w-2 shrink-0 rounded-xs"
-                    style={{ backgroundColor: row.color }}
-                  />
-                  <span className="truncate">{row.label}</span>
-                </span>
-              </td>
-              <td className="py-0.5 text-right text-text whitespace-nowrap">
-                {row.formatted}
-              </td>
-              <td className="w-10 py-0.5 text-right text-text-faint">
-                {Math.round((row.value / sum) * 100)}%
-              </td>
-            </tr>
+            <Fragment key={row.key}>
+              <tr>
+                <td className="py-0.5 pr-2">
+                  <span className="flex min-w-0 items-center gap-2 text-text-muted">
+                    <span
+                      aria-hidden="true"
+                      className="h-2 w-2 shrink-0 rounded-xs"
+                      style={{ backgroundColor: row.color }}
+                    />
+                    <span className="truncate">{row.label}</span>
+                  </span>
+                </td>
+                <td className="py-0.5 text-right text-text whitespace-nowrap">
+                  {row.formatted}
+                </td>
+                <td className="w-10 py-0.5 text-right text-text-faint">
+                  {Math.round((row.value / sum) * 100)}%
+                </td>
+              </tr>
+              {row.audio != null ? (
+                <tr>
+                  <td className="py-0.5 pr-2 pl-4 text-text-faint">
+                    of which audio
+                  </td>
+                  <td className="py-0.5 text-right text-text-muted whitespace-nowrap">
+                    {fmtN(row.audio)}
+                  </td>
+                  <td className="w-10" />
+                </tr>
+              ) : null}
+            </Fragment>
           ))}
           <tr className="border-t border-row">
-            <td className="pt-1.5 pr-2 text-text-muted">Total</td>
+            <td className="pt-1.5 pr-2 text-text-muted">{totalLabel}</td>
             <td className="pt-1.5 text-right font-medium text-text whitespace-nowrap">
               {total}
             </td>
@@ -91,11 +109,17 @@ export function TokenBreakdown({ event }: { event: RequestEventWithPhase }) {
       tokens.cache_write_30m -
       tokens.cache_write_12h,
   );
-  const rows = USAGE_CATEGORIES.map((category) => ({
+  const audio: Partial<Record<UsageCategoryKey, number | null>> = {
+    input: event.input_audio_tokens,
+    cache_read: event.cache_read_audio_tokens,
+    output: event.output_audio_tokens,
+  };
+  const rows: UsageRow[] = USAGE_CATEGORIES.map((category) => ({
     key: category.key as string,
     label: category.label as string,
     value: tokens[category.key],
     color: category.color as string,
+    audio: audio[category.key],
   }))
     .filter((row) => row.value > 0)
     .map((row) => ({ ...row, formatted: fmtN(row.value) }));
@@ -120,6 +144,7 @@ export function TokenBreakdown({ event }: { event: RequestEventWithPhase }) {
       color: 'var(--color-series-input)',
       value: toolPrompt,
       formatted: fmtN(toolPrompt),
+      audio: event.tool_use_prompt_audio_tokens,
     });
   }
   const totalTokens = rows.reduce((sum, row) => sum + row.value, 0);
@@ -190,7 +215,11 @@ export function CostBreakdown({ event }: { event: RequestEventWithPhase }) {
   if (rows.length === 0) {
     if (event.cost_usd_micros == null) {
       return (
-        <p className="text-body-sm text-text-muted">List price unavailable</p>
+        <p className="text-body-sm text-text-muted">
+          {event._phase === 'partial'
+            ? 'Cost not known yet'
+            : 'List price unavailable'}
+        </p>
       );
     }
     if (event.cost_usd_micros === 0) {
@@ -218,7 +247,8 @@ export function CostBreakdown({ event }: { event: RequestEventWithPhase }) {
   return (
     <UsageBreakdown
       rows={rows}
-      total={formatCostMicros(totalMicros)}
+      total={`${event.cost_usd_micros == null ? '+' : ''}${formatCostMicros(totalMicros)}`}
+      totalLabel={event.cost_usd_micros == null ? 'Partly priced' : 'Total'}
       ariaLabel="Cost breakdown"
       emptyMessage="No cost"
     />

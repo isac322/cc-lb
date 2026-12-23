@@ -3,7 +3,7 @@ use std::{fmt, sync::OnceLock};
 use cc_lb_storage_api::{
     Provider, RequestEvent, RequestEventKind, RequestEventListItem, RequestEventListQuery,
     RequestEventStreamFilters, StatusClass, StorageError, StorageResult,
-    model_filter_like_patterns,
+    model_filter_like_patterns, selects_audio_activity,
 };
 use sqlx::FromRow;
 use uuid::Uuid;
@@ -25,6 +25,8 @@ SELECT \
     event_id, \
     source_kind, \
     event_kind, \
+    audio_activity, input_audio_tokens, cache_read_audio_tokens, \
+    tool_use_prompt_audio_tokens, output_audio_tokens, first_meaningful_output_ms, \
     protocol, \
     principal_id, \
     upstream_id, \
@@ -160,6 +162,28 @@ const LIST_REQUEST_EVENTS_EVENT_KIND_FILTER: &str = " \
   AND CASE WHEN source_kind = 'renewal' THEN 'renewal' \
            ELSE COALESCE(event_kind, 'unclassified') END IN \
       (SELECT value FROM json_each(?14)) ";
+
+// Rows an `audio` filter adds to the ones whose own kind is `audio`. The kinds
+// are `AudioActivity::CARRIER_KINDS`, spelled as the indexed expression so
+// both arms of the OR can seek.
+macro_rules! audio_activity_sql {
+    () => {
+        "(audio_activity IS NOT NULL \
+          AND CASE WHEN source_kind = 'renewal' THEN 'renewal' \
+                   ELSE COALESCE(event_kind, 'unclassified') END IN \
+              ('gemini_generate_content', 'chat_completions', 'embeddings'))"
+    };
+}
+pub(super) use audio_activity_sql;
+
+const LIST_REQUEST_EVENTS_AUDIO_FILTER: &str = concat!(
+    " \
+  AND (CASE WHEN source_kind = 'renewal' THEN 'renewal' \
+            ELSE COALESCE(event_kind, 'unclassified') END IN \
+       (SELECT value FROM json_each(?14)) OR ",
+    audio_activity_sql!(),
+    ") "
+);
 
 const LIST_REQUEST_EVENTS_SQL_TAIL: &str = "\
   AND ( \
@@ -299,6 +323,12 @@ pub(super) struct ListRow {
     pub(super) thinking_level: Option<String>,
     pub(super) thinking_budget_tokens: Option<i64>,
     pub(super) thinking_tokens: Option<i64>,
+    pub(super) audio_activity: Option<String>,
+    pub(super) input_audio_tokens: Option<i64>,
+    pub(super) cache_read_audio_tokens: Option<i64>,
+    pub(super) tool_use_prompt_audio_tokens: Option<i64>,
+    pub(super) output_audio_tokens: Option<i64>,
+    pub(super) first_meaningful_output_ms: Option<i64>,
     pub(super) service_tier: Option<String>,
     pub(super) status: Option<i64>,
     pub(super) duration_ms: Option<i64>,
@@ -467,25 +497,28 @@ fn list_request_events_sql(
     query: &RequestEventListQuery,
     provider_filter: &ProviderEventFilter<'_>,
 ) -> &'static str {
-    static BOUNDED: [ProviderEventSql; 2] = [const { ProviderEventSql::new() }; 2];
-    static UNBOUNDED: [ProviderEventSql; 2] = [const { ProviderEventSql::new() }; 2];
-    static WINDOW: [ProviderEventSql; 2] = [const { ProviderEventSql::new() }; 2];
+    static BOUNDED: [ProviderEventSql; 3] = [const { ProviderEventSql::new() }; 3];
+    static UNBOUNDED: [ProviderEventSql; 3] = [const { ProviderEventSql::new() }; 3];
+    static WINDOW: [ProviderEventSql; 3] = [const { ProviderEventSql::new() }; 3];
 
     // With no effective time bound, a ts skip-scan can materialize and sort
     // the whole log instead of reading one ordered page. Bounded windows
     // keep ts indexable so narrow historical/future reads still seek.
     let unbounded = query.since_unix_secs == 0 && query.until_unix_secs >= i64::MAX as u64;
-    let ([all, with_kind], time_predicate, provider_param) = if query.since_ts_ms.is_some() {
-        (&WINDOW, LIST_REQUEST_EVENTS_SQL_WINDOW, 23)
-    } else if unbounded {
-        (&UNBOUNDED, LIST_REQUEST_EVENTS_SQL_UNBOUNDED_TIME, 21)
-    } else {
-        (&BOUNDED, LIST_REQUEST_EVENTS_SQL_BOUNDED_TIME, 21)
-    };
-    let (sql, event_kind_predicate) = if query.filters.event_kinds.is_some() {
-        (with_kind, LIST_REQUEST_EVENTS_EVENT_KIND_FILTER)
-    } else {
-        (all, "")
+    let ([all, with_kind, with_audio], time_predicate, provider_param) =
+        if query.since_ts_ms.is_some() {
+            (&WINDOW, LIST_REQUEST_EVENTS_SQL_WINDOW, 23)
+        } else if unbounded {
+            (&UNBOUNDED, LIST_REQUEST_EVENTS_SQL_UNBOUNDED_TIME, 21)
+        } else {
+            (&BOUNDED, LIST_REQUEST_EVENTS_SQL_BOUNDED_TIME, 21)
+        };
+    let (sql, event_kind_predicate) = match query.filters.event_kinds.as_deref() {
+        None => (all, ""),
+        Some(kinds) if selects_audio_activity(kinds) => {
+            (with_audio, LIST_REQUEST_EVENTS_AUDIO_FILTER)
+        }
+        Some(_) => (with_kind, LIST_REQUEST_EVENTS_EVENT_KIND_FILTER),
     };
     const HARNESS_FILTERS: &str = harness_filter_sql!("17", "18", "19", "20");
     sql.statement(provider_filter, provider_param, |provider_predicate| {
@@ -865,6 +898,12 @@ mod tests {
             ("window", None, None),
             ("window-continuation", None, Some(1_900_005_000_000)),
             ("window-kind", Some(RequestEventKind::Messages), None),
+            ("window-audio", Some(RequestEventKind::Audio), None),
+            (
+                "window-audio-continuation",
+                Some(RequestEventKind::Audio),
+                Some(1_900_005_000_000),
+            ),
         ] {
             let mut query = timed_list_query(
                 1_900_000_000,

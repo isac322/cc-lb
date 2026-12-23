@@ -548,6 +548,7 @@ pub(super) fn is_semantic_content_frame(
                                 parts.iter().any(|part| {
                                     non_empty_string(part.get("text"))
                                         || part.get("functionCall").is_some_and(Value::is_object)
+                                        || gemini_part_has_audio(part)
                                 })
                             })
                     })
@@ -555,6 +556,22 @@ pub(super) fn is_semantic_content_frame(
         }
         _ => false,
     }
+}
+
+/// Whether a Gemini content part carries audio bytes.
+fn gemini_part_has_audio(part: &Value) -> bool {
+    let Some(blob) = part.get("inlineData").or_else(|| part.get("inline_data")) else {
+        return false;
+    };
+    blob.get("mimeType")
+        .or_else(|| blob.get("mime_type"))
+        .and_then(Value::as_str)
+        .and_then(|mime| mime.get(..6))
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("audio/"))
+        && blob
+            .get("data")
+            .and_then(Value::as_str)
+            .is_some_and(|data| !data.is_empty())
 }
 
 /// Whether a successful SSE event is the provider's terminal success event,

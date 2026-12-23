@@ -401,6 +401,14 @@ fn request_event_list_model_filter_matches_case_insensitive_prefix_postgres() {
 }
 
 #[test]
+fn request_event_audio_round_trip_and_filter_postgres() {
+    run_postgres_scenario(
+        "request_event_audio_round_trip_and_filter",
+        request_event_list::request_event_audio_round_trip_and_filter,
+    );
+}
+
+#[test]
 fn request_event_unrouted_rows_follow_ingress_provider_postgres() {
     run_postgres_scenario(
         "request_event_unrouted_rows_follow_ingress_provider",

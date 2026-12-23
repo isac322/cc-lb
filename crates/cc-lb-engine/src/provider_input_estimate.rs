@@ -1,15 +1,32 @@
-//! Native vision admission quantities. Routing prefixes and observed usage are separate.
+//! Native media admission quantities. Routing prefixes and observed usage are separate.
 
+mod audio;
+
+use cc_lb_domain::UpstreamKind;
 use serde_json::Value;
 
 use crate::lifecycle::{
     DEFAULT_MAX_INPUT_ESTIMATE, INPUT_ESTIMATE_MAX_BYTES, INPUT_ESTIMATE_MAX_NODES,
 };
-use crate::provider_capability::ProviderCapability;
+use crate::provider_capability::{ProviderCapability, gemini_model_family};
 use crate::provider_image_tokens::{
     dimensions_base64, gemini_image_tokens, muse_image_tokens, openai_image_tokens,
     xai_image_tokens,
 };
+
+/// Google limits audio per prompt to about one million tokens, the input window.
+/// Audio of unknown length reserves this much once per request.
+const OPAQUE_AUDIO_TOKENS: u64 = cc_lb_pricing::OPAQUE_CACHE_WORST_CASE_INPUT_TOKENS;
+/// Gemini embedding models reject audio longer than 180 seconds.
+const EMBEDDING_AUDIO_MAX_MILLIS: u64 = 180_000;
+
+/// `tokens` includes `audio` and `images`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ProviderInputEstimate {
+    pub(crate) tokens: i64,
+    pub(crate) audio: u64,
+    pub(crate) images: u64,
+}
 
 #[derive(Clone, Copy)]
 enum Contract {
@@ -34,8 +51,11 @@ enum Position {
     GeminiContent,
     GeminiParts,
     GeminiPart,
+    GeminiFunctionResponse,
+    GeminiFunctionParts,
+    GeminiFunctionPart,
     ImageUrl,
-    GeminiImageSource,
+    GeminiMediaSource,
     Payload,
 }
 
@@ -46,15 +66,24 @@ struct Estimator<'a> {
     nodes: usize,
     bytes: usize,
     images: u64,
+    audio: u64,
+    opaque_audio: u64,
+    audio_tokens_per_second: u64,
+    audio_max_millis: Option<u64>,
+    audio_clips: bool,
 }
 
 /// Returns `None` for operations whose existing generic or Anthropic estimate applies.
+/// Without an `upstream`, audio counts at the higher rate of the two Gemini platforms.
 pub(crate) fn estimate_provider_input(
     value: &Value,
     model: &str,
     capability: Option<ProviderCapability>,
-) -> Option<i64> {
-    let (contract, responses, chat, gemini) = match capability? {
+    upstream: Option<UpstreamKind>,
+) -> Option<ProviderInputEstimate> {
+    let capability = capability?;
+    let embedding = capability == ProviderCapability::GeminiEmbedContent;
+    let (contract, responses, chat, gemini) = match capability {
         ProviderCapability::OpenaiResponses
         | ProviderCapability::OpenaiResponsesCompact
         | ProviderCapability::OpenaiResponsesInputTokens => (Contract::Openai, true, false, false),
@@ -86,7 +115,8 @@ pub(crate) fn estimate_provider_input(
         ProviderCapability::GeminiOpenaiChatCompletions => (Contract::Gemini, false, true, false),
         ProviderCapability::GeminiGenerateContent
         | ProviderCapability::GeminiCountTokens
-        | ProviderCapability::GeminiCachedContentsCreate => (Contract::Gemini, false, false, true),
+        | ProviderCapability::GeminiCachedContentsCreate
+        | ProviderCapability::GeminiEmbedContent => (Contract::Gemini, false, false, true),
         _ => return None,
     };
     let mut estimator = Estimator {
@@ -96,7 +126,19 @@ pub(crate) fn estimate_provider_input(
         nodes: 0,
         bytes: 0,
         images: 0,
+        audio: 0,
+        opaque_audio: 0,
+        audio_tokens_per_second: audio_tokens_per_second(model, upstream),
+        audio_max_millis: embedding.then_some(EMBEDDING_AUDIO_MAX_MILLIS),
+        // countTokens counts the whole file.
+        audio_clips: capability != ProviderCapability::GeminiCountTokens
+            && supports_audio_clips(model),
     };
+    if embedding {
+        estimator.walk_embedding(value);
+        // Requests without audio keep the generic estimate.
+        return (estimator.audio + estimator.opaque_audio > 0).then(|| estimator.finish());
+    }
     for key in ["tools", "system", "messages", "instructions", "input"] {
         let position = match key {
             "messages" if chat => Position::Messages,
@@ -115,15 +157,81 @@ pub(crate) fn estimate_provider_input(
         }
         estimator.walk_system_and_contents(request, gemini);
     }
-    let tokens = (estimator.bytes as u64 / 4).saturating_add(estimator.images);
-    Some(
-        i64::try_from(tokens)
-            .unwrap_or(i64::MAX)
-            .max(DEFAULT_MAX_INPUT_ESTIMATE),
-    )
+    Some(estimator.finish())
+}
+
+/// Google documents 32 tokens per second for the Developer API and 25 for Gemini 4 on
+/// Vertex. Vertex responses for Gemini 3.8 also measure 25. The dedicated speech models
+/// use 25 on both platforms. Other models use the higher rate.
+fn audio_tokens_per_second(model: &str, upstream: Option<UpstreamKind>) -> u64 {
+    let family = gemini_model_family(model);
+    let speech = family
+        .split('-')
+        .any(|word| matches!(word, "transcribe" | "translate"));
+    let vertex = matches!(
+        upstream,
+        Some(UpstreamKind::VertexApiKey | UpstreamKind::VertexCredential)
+    );
+    let fixed_rate = ["gemini-4", "gemini-helium", "gemini-3.8"]
+        .iter()
+        .any(|prefix| is_family(family, prefix));
+    if speech || (vertex && fixed_rate) {
+        25
+    } else {
+        32
+    }
+}
+
+/// Models that document `audioMetadata`. Others process the whole file.
+fn supports_audio_clips(model: &str) -> bool {
+    let family = gemini_model_family(model);
+    [
+        "gemini-4-carbon",
+        "gemini-4-hydrogen",
+        "gemini-4-neon",
+        "gemini-helium",
+    ]
+    .iter()
+    .any(|prefix| is_family(family, prefix))
+}
+
+fn is_family(model: &str, prefix: &str) -> bool {
+    model
+        .strip_prefix(prefix)
+        .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('-'))
 }
 
 impl Estimator<'_> {
+    fn finish(&self) -> ProviderInputEstimate {
+        let audio = self.audio.saturating_add(self.opaque_audio);
+        let tokens = (self.bytes as u64 / 4)
+            .saturating_add(self.images)
+            .saturating_add(audio);
+        ProviderInputEstimate {
+            tokens: i64::try_from(tokens)
+                .unwrap_or(i64::MAX)
+                .max(DEFAULT_MAX_INPUT_ESTIMATE),
+            audio,
+            images: self.images,
+        }
+    }
+
+    fn walk_embedding(&mut self, value: &Value) {
+        if let Some(content) = value.get("content") {
+            self.walk(content, Position::GeminiContent);
+        }
+        let requests = value.get("requests").and_then(Value::as_array);
+        for content in requests
+            .into_iter()
+            .flatten()
+            .filter_map(|r| r.get("content"))
+        {
+            if self.exhausted() {
+                break;
+            }
+            self.walk(content, Position::GeminiContent);
+        }
+    }
     fn walk_system_and_contents(&mut self, value: &Value, gemini: bool) {
         let system = value
             .get("systemInstruction")
@@ -164,12 +272,22 @@ fn part_resolution(value: &Value) -> Option<&Value> {
         .or_else(|| value.get("media_resolution"))
 }
 
-fn image_source(value: &Value) -> bool {
+fn source_mime(value: &Value) -> Option<&str> {
     value
         .get("mimeType")
         .or_else(|| value.get("mime_type"))
         .and_then(Value::as_str)
-        .is_some_and(|mime| mime.starts_with("image/") && mime.len() > "image/".len())
+}
+
+fn image_source(value: &Value) -> bool {
+    source_mime(value).is_some_and(|mime| mime.starts_with("image/") && mime.len() > "image/".len())
+}
+
+fn audio_mime(value: &Value) -> Option<&str> {
+    source_mime(value).filter(|mime| {
+        mime.get(..6)
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("audio/"))
+    })
 }
 
 /// A data URL's metadata is bounded too; an arbitrary URL is never scanned or fetched.
@@ -199,6 +317,28 @@ impl Estimator<'_> {
         self.images = self.images.saturating_add(tokens);
     }
 
+    /// `millis` is `None` when only the provider can read the duration.
+    fn add_audio(&mut self, millis: Option<u64>, clip: Option<&Value>) {
+        let millis = match clip.filter(|_| self.audio_clips) {
+            Some(clip) => audio::clipped_millis(millis, clip),
+            None => millis,
+        };
+        let tokens = |millis: u64| {
+            millis
+                .saturating_mul(self.audio_tokens_per_second)
+                .div_ceil(1_000)
+        };
+        match (millis, self.audio_max_millis) {
+            (Some(millis), max) => {
+                let millis = millis.min(max.unwrap_or(u64::MAX));
+                self.audio = self.audio.saturating_add(tokens(millis));
+            }
+            (None, Some(max)) => self.audio = self.audio.saturating_add(tokens(max)),
+            // The limit covers the whole prompt, so several files share it.
+            (None, None) => self.opaque_audio = OPAQUE_AUDIO_TOKENS,
+        }
+    }
+
     fn walk(&mut self, value: &Value, position: Position) {
         if self.exhausted() {
             return;
@@ -222,6 +362,7 @@ impl Estimator<'_> {
                     Position::ChatParts => Position::ChatPart,
                     Position::GeminiContents => Position::GeminiContent,
                     Position::GeminiParts => Position::GeminiPart,
+                    Position::GeminiFunctionParts => Position::GeminiFunctionPart,
                     _ => Position::Generic,
                 };
                 for item in items {
@@ -288,6 +429,44 @@ impl Estimator<'_> {
                             Position::GeminiParts
                         }
                         Position::GeminiPart
+                            if matches!(key.as_str(), "functionResponse" | "function_response") =>
+                        {
+                            Position::GeminiFunctionResponse
+                        }
+                        Position::GeminiFunctionResponse if key == "parts" && child.is_array() => {
+                            Position::GeminiFunctionParts
+                        }
+                        Position::GeminiPart | Position::GeminiFunctionPart
+                            if matches!(
+                                key.as_str(),
+                                "inlineData" | "inline_data" | "fileData" | "file_data"
+                            ) && audio_mime(child).is_some() =>
+                        {
+                            let millis = child
+                                .get("data")
+                                .and_then(Value::as_str)
+                                .zip(audio_mime(child))
+                                .map(|(data, mime)| audio::inline_millis(data, mime));
+                            let clip = value
+                                .get("audioMetadata")
+                                .or_else(|| value.get("audio_metadata"));
+                            self.add_audio(millis, clip);
+                            Position::GeminiMediaSource
+                        }
+                        Position::ChatPart
+                            if matches!(self.contract, Contract::Gemini)
+                                && native_type == Some("input_audio")
+                                && key == "input_audio" =>
+                        {
+                            // Chat accepts only `wav` and `mp3`; both identify themselves.
+                            let millis = child
+                                .get("data")
+                                .and_then(Value::as_str)
+                                .map(|data| audio::inline_millis(data, ""));
+                            self.add_audio(millis, None);
+                            Position::GeminiMediaSource
+                        }
+                        Position::GeminiPart
                             if matches!(
                                 key.as_str(),
                                 "inlineData" | "inline_data" | "fileData" | "file_data"
@@ -303,9 +482,9 @@ impl Estimator<'_> {
                                 None
                             };
                             self.add_image(part_resolution(value).or(self.resolution), dimensions);
-                            Position::GeminiImageSource
+                            Position::GeminiMediaSource
                         }
-                        Position::GeminiImageSource
+                        Position::GeminiMediaSource
                             if matches!(key.as_str(), "data" | "fileUri" | "file_uri") =>
                         {
                             Position::Payload
@@ -326,7 +505,119 @@ mod tests {
     use serde_json::json;
 
     fn estimate(value: &Value, model: &str, capability: ProviderCapability) -> i64 {
-        estimate_provider_input(value, model, Some(capability)).unwrap()
+        estimate_provider_input(value, model, Some(capability), None)
+            .unwrap()
+            .tokens
+    }
+
+    const MINUTE_OF_PCM16_MONO_16_KHZ: usize = 60 * 16_000 * 2;
+
+    fn audio(value: &Value, model: &str, upstream: Option<UpstreamKind>) -> u64 {
+        let capability = Some(ProviderCapability::GeminiGenerateContent);
+        estimate_provider_input(value, model, capability, upstream)
+            .unwrap()
+            .audio
+    }
+
+    fn silence(bytes: usize) -> String {
+        "A".repeat(bytes / 3 * 4)
+    }
+
+    #[test]
+    fn a_minute_of_pcm_counts_seconds_not_base64_text() {
+        let body = json!({"systemInstruction":{"parts":[{"text":"x".repeat(20_000)}]},
+            "contents":[{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=16000",
+                "data":silence(MINUTE_OF_PCM16_MONO_16_KHZ)}}]}]});
+        let vertex = Some(UpstreamKind::VertexCredential);
+        for (model, upstream, expected) in [
+            ("gemini-3.8-flash", vertex, 1_500),
+            ("gemini-helium", Some(UpstreamKind::VertexApiKey), 1_500),
+            ("gemini-2.5-flash", vertex, 1_920),
+            ("gemini-3.8-flash", Some(UpstreamKind::GeminiApiKey), 1_920),
+            ("gemini-3.8-flash", None, 1_920),
+            ("gemini-3.5-transcribe", None, 1_500),
+        ] {
+            assert_eq!(audio(&body, model, upstream), expected, "{model}");
+        }
+        // 20,000 text bytes, the MIME type and the audio.
+        let capability = ProviderCapability::GeminiGenerateContent;
+        assert_eq!(estimate(&body, "gemini-3.8-flash", capability), 6_925);
+    }
+
+    #[test]
+    fn measured_vertex_audio_matches_reported_usage() {
+        // 135,856 bytes of 16 kHz PCM16 were billed as 107 AUDIO tokens.
+        let data = format!("{}AA", silence(135_855));
+        let body = json!({"contents":[{"parts":[{"text":"Transcribe."},
+            {"inline_data":{"mime_type":"audio/pcm","data":data}}]}]});
+        let vertex = Some(UpstreamKind::VertexCredential);
+        assert_eq!(audio(&body, "gemini-3.8-flash", vertex), 107);
+        assert_eq!(audio(&body, "gemini-3.5-transcribe", vertex), 107);
+    }
+
+    #[test]
+    fn referenced_audio_reserves_the_prompt_limit_once_unless_clipped() {
+        let file = json!({"fileData":{"mimeType":"audio/mpeg","fileUri":"gs://b/eight-hours.mp3"}});
+        let body = json!({"contents":[{"parts":[file.clone(), file.clone()]}]});
+        assert_eq!(audio(&body, "gemini-helium", None), 1_048_576);
+
+        let mut clipped = file;
+        clipped["audioMetadata"] = json!({"startOffset":"60s","endOffset":"180s"});
+        let body = json!({"contents":[{"parts":[clipped]}]});
+        let vertex = Some(UpstreamKind::VertexCredential);
+        assert_eq!(audio(&body, "gemini-helium", vertex), 3_000);
+        // Gemini 3 and Argon do not slice, and countTokens ignores the clip.
+        for model in ["gemini-3.8-flash", "gemini-4-argon"] {
+            assert_eq!(audio(&body, model, vertex), 1_048_576, "{model}");
+        }
+        let counted = estimate(
+            &body,
+            "gemini-helium",
+            ProviderCapability::GeminiCountTokens,
+        );
+        assert!(counted >= 1_048_576);
+    }
+
+    #[test]
+    fn audio_counts_in_function_responses_chat_and_embeddings() {
+        let data = silence(MINUTE_OF_PCM16_MONO_16_KHZ);
+        for part in ["functionResponse", "function_response"] {
+            let body = json!({"contents":[{"parts":[{part:{"name":"play","response":{},
+                "parts":[{"inlineData":{"mimeType":"audio/l16","data":&data}}]}}]}]});
+            assert_eq!(audio(&body, "gemini-helium", None), 1_920);
+        }
+
+        // Tool arguments may use the same names for ordinary data.
+        let body = json!({"contents":[{"parts":[{"functionCall":{"args":{
+            "inlineData":{"mimeType":"audio/l16","data":"x".repeat(40_000)}}}}]}]});
+        assert_eq!(audio(&body, "gemini-helium", None), 0);
+
+        let chat = json!({"messages":[{"role":"user","content":[{"type":"input_audio",
+            "input_audio":{"format":"mp3","data":"x".repeat(100_000)}}]}]});
+        let gemini = estimate_provider_input(
+            &chat,
+            "gemini-helium",
+            Some(ProviderCapability::GeminiOpenaiChatCompletions),
+            None,
+        );
+        // 75,000 unreadable bytes at the 6 kbit/s floor.
+        assert_eq!(gemini.unwrap().audio, 3_200);
+        let openai = estimate(
+            &chat,
+            "gpt-4o-audio-preview",
+            ProviderCapability::OpenaiChatCompletions,
+        );
+        assert_eq!(openai, 25_004);
+
+        let embed = |body: Value| {
+            let capability = Some(ProviderCapability::GeminiEmbedContent);
+            estimate_provider_input(&body, "gemini-embedding-2", capability, None)
+        };
+        let content = json!({"parts":[{"fileData":{"mimeType":"audio/wav","fileUri":"files/a"}}]});
+        assert_eq!(embed(json!({"content":&content})).unwrap().audio, 5_760);
+        let batch = json!({"requests":[{"content":&content},{"content":&content}]});
+        assert_eq!(embed(batch).unwrap().audio, 11_520);
+        assert_eq!(embed(json!({"content":{"parts":[{"text":"hi"}]}})), None);
     }
 
     #[test]
@@ -415,12 +706,7 @@ mod tests {
                 65_538
             );
         }
-        for mime in [
-            "audio/wav",
-            "video/mp4",
-            "application/pdf",
-            "application/octet-stream",
-        ] {
+        for mime in ["video/mp4", "application/pdf", "application/octet-stream"] {
             let body = json!({"contents":[{"parts":[
                 {"inlineData":{"mimeType":mime,"data":"x".repeat(40_000)}}
             ]}]});
@@ -602,7 +888,8 @@ mod tests {
             estimate_provider_input(
                 &chat,
                 "muse-spark-1.3",
-                Some(ProviderCapability::MuseMessages)
+                Some(ProviderCapability::MuseMessages),
+                None
             ),
             None
         );

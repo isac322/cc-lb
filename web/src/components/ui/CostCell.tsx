@@ -13,11 +13,7 @@ import {
 type CostBreakdownT = {
   components: CostComponentMicros;
   residualCacheWrite: number;
-  available: Record<keyof CostComponentMicros, boolean> & {
-    cache_write: boolean;
-  };
   total: number;
-  hasComponents: boolean;
 };
 
 function costBreakdown(e: RequestEventWithPhase): CostBreakdownT {
@@ -36,20 +32,9 @@ function costBreakdown(e: RequestEventWithPhase): CostBreakdownT {
       components.cache_write_30m -
       components.cache_write_12h,
   );
-  const available = {
-    input: e.cost_input_micros != null,
-    output: e.cost_output_micros != null,
-    cache_create_5m: e.cost_cache_creation_5m_micros != null,
-    cache_create_1h: e.cost_cache_creation_1h_micros != null,
-    cache_read: e.cost_cache_read_micros != null,
-    cache_write_30m: e.cost_cache_write_30m_micros != null,
-    cache_write_12h: e.cost_cache_write_12h_micros != null,
-    cache_write: e.cost_cache_write_micros != null,
-  };
-  const hasComponents = Object.values(available).some(Boolean);
   const total =
     e.cost_usd_micros ?? sumCostMicros(components) + residualCacheWrite;
-  return { components, residualCacheWrite, available, total, hasComponents };
+  return { components, residualCacheWrite, total };
 }
 
 /**
@@ -91,9 +76,14 @@ export function CostCell({
     }
   }
 
-  if (!isPartial && event.cost_usd_micros == null && !c.hasComponents) {
+  // Without a recorded total, positive components are only a lower bound and
+  // zero ones prove nothing. Neither may read as the whole cost.
+  const totalKnown = event.cost_usd_micros != null;
+  if (!isPartial && !totalKnown && c.total === 0) {
     return <EmptyMetricCell className={className} />;
   }
+  const formatTotal = (micros: number) =>
+    `${totalKnown ? '' : '+'}${formatCostMicros(micros)}`;
 
   const popover = (
     <BreakdownPopover
@@ -107,21 +97,27 @@ export function CostCell({
       }))}
       note={
         segments.length === 0
-          ? c.total === 0
-            ? 'No billable cost'
-            : event.cost_source === 'provider_total'
-              ? 'Provider-reported total'
-              : hasMediaUnits(event.media_usage)
-                ? 'Billed by unit, not by token'
-                : 'Per-category cost not recorded'
+          ? !totalKnown
+            ? 'Cost not known yet'
+            : c.total === 0
+              ? 'No billable cost'
+              : event.cost_source === 'provider_total'
+                ? 'Provider-reported total'
+                : hasMediaUnits(event.media_usage)
+                  ? 'Billed by unit, not by token'
+                  : 'Per-category cost not recorded'
           : undefined
       }
-      footer={{ label: 'Total', value: c.total, fmt: formatCostMicros }}
+      footer={{
+        label: totalKnown ? 'Total' : 'Partly priced',
+        value: c.total,
+        fmt: formatTotal,
+      }}
     />
   );
   const text = isPartial
-    ? `Est. ${c.total > 0 ? formatCostMicros(c.total) : '—'}`
-    : formatCostMicros(c.total);
+    ? `Est. ${c.total > 0 ? formatTotal(c.total) : '—'}`
+    : formatTotal(c.total);
 
   return (
     <MetricCell

@@ -1,6 +1,9 @@
 use std::collections::{BTreeMap, HashMap};
 
+use cc_lb_lifecycle::ModalityUsage;
+
 use crate::catalog_parser::GeminiModelRates;
+use crate::modality::{GenericRate, ModalityPrices, RateScope};
 use crate::subscription_rules::{
     PricingContext, exempt_from_long_context_surcharge, has_separate_cache_write_surcharge,
     included_speed_multiplier, scale_price,
@@ -172,9 +175,9 @@ pub fn virtual_cost_micros_full_with_context_and_provider_writes_for_context(
     service_tier: Option<&str>,
     pricing_context: PricingContext,
 ) -> Option<ComputedCostBreakdown> {
-    let snapshot = global_catalog().current();
-    virtual_cost_micros_full_with_context_and_provider_writes_in_snapshot(
-        &snapshot,
+    let installed = global_catalog().active();
+    virtual_cost_with_gemini_rates(
+        &installed.catalog,
         model,
         input,
         output,
@@ -189,9 +192,14 @@ pub fn virtual_cost_micros_full_with_context_and_provider_writes_for_context(
         cache_write_12h_input,
         service_tier,
         pricing_context,
+        GeminiCostOptions {
+            model_rates: Some(&installed.gemini_rates),
+            ..GeminiCostOptions::default()
+        },
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn virtual_cost_micros_full_with_context_and_provider_writes_in_snapshot(
     snapshot: &CatalogSnapshot,
@@ -235,6 +243,49 @@ pub(crate) struct GeminiCostOptions<'a> {
     pub(crate) model_rates: Option<&'a HashMap<String, GeminiModelRates>>,
     pub(crate) regional_vertex: bool,
     pub(crate) tools: Option<&'a BTreeMap<String, u64>>,
+    pub(crate) modalities: Option<ModalityUsage>,
+    /// Part of `input`.
+    pub(crate) tool_input_tokens: u64,
+    /// Part of `output`.
+    pub(crate) thinking_tokens: u64,
+    /// Largest prompt of one billed turn, when the counters sum several turns.
+    pub(crate) context_tokens: Option<u64>,
+}
+
+/// Charges in millionths of a micro-USD.
+struct ModalityCharges {
+    input: u128,
+    cached: u128,
+    output: u128,
+}
+
+fn modality_charges(
+    prices: &ModalityPrices,
+    input: u64,
+    cached: u64,
+    output: u64,
+    gemini: &GeminiCostOptions<'_>,
+) -> Option<ModalityCharges> {
+    let split = gemini.modalities.unwrap_or_default();
+    let tool_input = gemini.tool_input_tokens.min(input);
+    let tool = &split.tool_input;
+    let attributed_tool_input = [tool.text, tool.audio, tool.image, tool.video, tool.document]
+        .into_iter()
+        .flatten()
+        .fold(0_u64, u64::saturating_add);
+    // Server-side tools return no audio, so unreported tool input is text.
+    let tool_charge = prices.input.charge(
+        tool_input,
+        tool,
+        tool_input.saturating_sub(attributed_tool_input),
+    )?;
+    Some(ModalityCharges {
+        input: prices.input.charge(input - tool_input, &split.input, 0)? + tool_charge,
+        cached: prices.cached.charge(cached, &split.cache_read, 0)?,
+        output: prices
+            .output
+            .charge(output, &split.output, gemini.thinking_tokens.min(output))?,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -344,6 +395,7 @@ pub(crate) fn virtual_cost_with_gemini_rates(
         .saturating_add(cache_read_input)
         .saturating_add(cache_creation_input_tokens)
         .saturating_add(write_total);
+    let gross_input_tokens = gemini.context_tokens.unwrap_or(gross_input_tokens);
     if !skip_long_context {
         apply_threshold_bands(
             resolved_entry.above_tokens_rates.as_deref(),
@@ -366,12 +418,60 @@ pub(crate) fn virtual_cost_with_gemini_rates(
             .then_some(rate.price_per_million_usd)
             .flatten();
     }
+    if gemini_rates.is_some() && cache_read_price.is_none() && input_price.as_micros_usd() == 0 {
+        // Cached input never costs more than input.
+        cache_read_price = Some(input_price);
+    }
     let price_multiplier = if pricing_context == PricingContext::Vertex && gemini.regional_vertex {
         gemini_rates
             .and_then(|rates| rates.regional_endpoint_uplift_ppm)
             .map(|ppm| (ppm, 1_000_000))
     } else {
         speed_override
+    };
+    let modality_prices = gemini_rates
+        .map(|rates| &rates.modalities)
+        .filter(|rates| gemini.modalities.is_some() || rates.requires_split(pricing))
+        .map(|rates| {
+            let scope = RateScope {
+                tier: effective_tier,
+                gross_input_tokens,
+                generic_band_floor: band_floor(
+                    resolved_entry.above_tokens_rates.as_deref(),
+                    gross_input_tokens,
+                ),
+            };
+            let cached_base = match native_pricing {
+                Some(native) => native.cached_input_read.price_per_million_usd,
+                None => resolved_entry.cache_read_per_million_usd,
+            };
+            let mut prices = rates.resolve(
+                pricing,
+                &scope,
+                input_price,
+                output_price,
+                GenericRate {
+                    base: cached_base,
+                    effective: cache_read_price,
+                },
+            );
+            if let Some((num, den)) = price_multiplier {
+                prices.input.scale(num, den);
+                prices.cached.scale(num, den);
+                prices.output.scale(num, den);
+            }
+            prices
+        });
+    let modality_charges = match modality_prices {
+        Some(prices) => {
+            let Some(charges) = modality_charges(&prices, input, cache_read_input, output, &gemini)
+            else {
+                record_missing_price_field(&normalized, "modality_rate_or_split");
+                return Some(ComputedCostBreakdown::unknown());
+            };
+            Some(charges)
+        }
+        None => None,
     };
     let (input_image_price, output_image_price) = if let Some((num, den)) = price_multiplier {
         input_price = scale_price(input_price, num, den);
@@ -397,14 +497,20 @@ pub(crate) fn virtual_cost_with_gemini_rates(
 
     let generic_creation = cache_creation_input_tokens
         .saturating_sub(cache_creation_5m_input.saturating_add(cache_creation_1h_input));
-    let input_micros = component_cost(input.saturating_sub(input_image_tokens), input_price)
-        .saturating_add(component_cost(input_image_tokens, input_image_price))
-        .saturating_add(component_cost(
-            generic_creation,
-            cache_creation_price.unwrap_or(input_price),
-        ));
-    let output_micros = component_cost(output.saturating_sub(output_image_tokens), output_price)
-        .saturating_add(component_cost(output_image_tokens, output_image_price));
+    let input_micros = match &modality_charges {
+        Some(charges) => charges.input / 1_000_000,
+        None => component_cost(input.saturating_sub(input_image_tokens), input_price)
+            .saturating_add(component_cost(input_image_tokens, input_image_price)),
+    }
+    .saturating_add(component_cost(
+        generic_creation,
+        cache_creation_price.unwrap_or(input_price),
+    ));
+    let output_micros = match &modality_charges {
+        Some(charges) => charges.output / 1_000_000,
+        None => component_cost(output.saturating_sub(output_image_tokens), output_price)
+            .saturating_add(component_cost(output_image_tokens, output_image_price)),
+    };
 
     let (cc_5m_micros, cc_1h_micros) = if let Some(price_5m) = cache_creation_price {
         let price_1h = resolved_cache_creation_1h_price(input_price);
@@ -422,22 +528,25 @@ pub(crate) fn virtual_cost_with_gemini_rates(
         || pricing_context == PricingContext::Muse
         || resolved_entry.model_key.starts_with("xai/")
         || model.starts_with("xai/");
-    if (native_pricing.is_some() || requires_cache_read_rate)
-        && cache_read_input > 0
-        && cache_read_price.is_none()
-    {
-        record_missing_price_field(&normalized, "cache_read_per_million_usd");
-        return Some(ComputedCostBreakdown::unknown());
-    }
-
-    let cr_micros = cache_read_price
-        .map(|price| component_cost(cache_read_input, price))
-        .unwrap_or_else(|| {
-            if cache_read_input > 0 {
-                record_missing_price_field(&normalized, "cache_read_per_million_usd");
-            }
-            0
-        });
+    let cr_micros = if let Some(charges) = &modality_charges {
+        charges.cached / 1_000_000
+    } else {
+        if (native_pricing.is_some() || requires_cache_read_rate || gemini_rates.is_some())
+            && cache_read_input > 0
+            && cache_read_price.is_none()
+        {
+            record_missing_price_field(&normalized, "cache_read_per_million_usd");
+            return Some(ComputedCostBreakdown::unknown());
+        }
+        cache_read_price
+            .map(|price| component_cost(cache_read_input, price))
+            .unwrap_or_else(|| {
+                if cache_read_input > 0 {
+                    record_missing_price_field(&normalized, "cache_read_per_million_usd");
+                }
+                0
+            })
+    };
 
     let (write_30m_price, write_12h_price) = if separate_write_surcharge {
         (
@@ -497,10 +606,17 @@ pub(crate) fn virtual_cost_with_gemini_rates(
 
     if let Some(tools) = gemini.tools {
         let queries = tools.get("web_search").copied().unwrap_or_default();
-        let grounded_request = tools
+        // Turns grounded without a query list; one HTTP request is one turn.
+        let unlisted_turns = tools
             .get("google_search_grounded_request")
-            .is_some_and(|&n| n > 0);
-        if queries > 0 || grounded_request {
+            .copied()
+            .unwrap_or_default();
+        // A Live session reports how many of its turns were grounded.
+        let grounded_turns = tools
+            .get("google_search_grounded_turns")
+            .copied()
+            .unwrap_or_default();
+        if queries > 0 || unlisted_turns > 0 || grounded_turns > 0 {
             let Some((rates, per_search_micros)) =
                 gemini_rates.and_then(|rates| Some((rates, rates.search_micros?)))
             else {
@@ -508,13 +624,13 @@ pub(crate) fn virtual_cost_with_gemini_rates(
                 return Some(ComputedCostBreakdown::unknown());
             };
             let units = if rates.search_per_query {
-                if queries == 0 && per_search_micros > 0 {
+                if (queries == 0 || unlisted_turns > 0) && per_search_micros > 0 {
                     record_missing_price_field(&normalized, "web_search_query_count");
                     return Some(ComputedCostBreakdown::unknown());
                 }
                 queries
             } else {
-                1
+                grounded_turns.max(1)
             };
             // Grounding contributes to the catalog total, not to a token component.
             let search_micros = to_i64(u128::from(units) * u128::from(per_search_micros));
@@ -538,7 +654,17 @@ pub(crate) fn virtual_cost_with_gemini_rates(
 }
 
 fn component_cost(tokens: u64, price: UsdPerMillion) -> u128 {
-    u128::from(tokens) * u128::from(price.as_micros_usd()) / 1_000_000
+    crate::modality::token_charge(tokens, price) / 1_000_000
+}
+
+/// Highest threshold `gross_input_tokens` exceeds, 0 when none.
+pub(crate) fn band_floor(
+    bands: Option<&BTreeMap<u64, crate::ThresholdBand>>,
+    gross_input_tokens: u64,
+) -> u64 {
+    bands
+        .and_then(|bands| bands.range(..gross_input_tokens).next_back())
+        .map_or(0, |(threshold, _)| *threshold)
 }
 
 pub(crate) fn record_missing_price_field(model: &str, field: &'static str) {

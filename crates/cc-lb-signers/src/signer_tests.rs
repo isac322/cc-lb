@@ -787,9 +787,11 @@ async fn gemini_openai_compat_uses_sensitive_bearer_without_rewriting_path_or_bo
         let mut shaped = hostile_shaped_request();
         let body = shaped.body().clone();
         shaped.set_url(
-            format!("https://generativelanguage.googleapis.com{path}?key=downstream&keep=1")
-                .parse()
-                .expect("URL"),
+            format!(
+                "https://generativelanguage.googleapis.com{path}?key=downstream&access_token=downstream&%61uth_token=downstream&keep=1&auth_token=downstream"
+            )
+            .parse()
+            .expect("URL"),
         );
         let signed = sign_request(&signer, shaped).await.expect("sign request");
         assert_eq!(signed.url().path(), path);
