@@ -29,6 +29,8 @@ struct Entry {
     confirmed_until_ms: u64,
     /// Guess that holds until the error body is read, with the epoch of its 429.
     fallback: Option<(u64, u64)>,
+    /// Epoch of the first 429 since the cooldown was last cleared.
+    started_epoch: u64,
     epoch: u64,
     published_until_ms: u64,
 }
@@ -82,8 +84,8 @@ impl UpstreamAvailability {
     }
 
     /// Replaces the guess recorded at `epoch` with the stated `cooldown`, or confirms
-    /// the guess without one. Does nothing if a success has cleared that guess or a
-    /// newer 429 has replaced it.
+    /// the guess without one. The longest stated deadline wins when responses overlap.
+    /// Does nothing once a success has cleared the cooldown that `epoch` belonged to.
     pub fn settle_model_fallback(
         &self,
         key: ModelCooldownKey,
@@ -93,14 +95,18 @@ impl UpstreamAvailability {
         let now_ms = self.now_ms();
         {
             let mut entries = self.lock_model_cooldowns();
-            let Some(entry) = entries.get_mut(&key) else {
+            let Some(entry) = entries
+                .get_mut(&key)
+                .filter(|entry| epoch >= entry.started_epoch)
+            else {
                 return;
             };
-            let Some((_, guess)) = entry.fallback.take_if(|(at, _)| *at == epoch) else {
+            let guess = entry.fallback.take_if(|(at, _)| *at == epoch);
+            let stated = cooldown.map(|cooldown| now_ms.saturating_add(clamp_ms(cooldown)));
+            // Without either, a newer 429 still covers this one.
+            let Some(until_ms) = stated.or(guess.map(|(_, until_ms)| until_ms)) else {
                 return;
             };
-            let until_ms =
-                cooldown.map_or(guess, |cooldown| now_ms.saturating_add(clamp_ms(cooldown)));
             entry.confirmed_until_ms = entry.confirmed_until_ms.max(until_ms);
             self.refresh_latest_model_cooldown(&entries);
         }
@@ -172,6 +178,7 @@ impl UpstreamAvailability {
         let entry = entries.entry(key).or_insert(Entry {
             confirmed_until_ms: 0,
             fallback: None,
+            started_epoch: epoch,
             epoch,
             published_until_ms: 0,
         });
@@ -298,8 +305,26 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_429s_keep_the_longest_stated_delay() {
+        for first_body_first in [true, false] {
+            let (_, availability, _) = fixture();
+            let first = availability.record_model_fallback(X, MINUTE);
+            let second = availability.record_model_fallback(X, MINUTE);
+            let mut bodies = [(first, 90), (second, 2)];
+            if !first_body_first {
+                bodies.reverse();
+            }
+            for (epoch, secs) in bodies {
+                availability.settle_model_fallback(X, epoch, Some(Duration::from_secs(secs)));
+            }
+            assert_eq!(availability.model_cooldown_remaining_ms(X), 90_000);
+            assert_eq!(availability.confirmed_model_cooldown_ms(X), 90_000);
+        }
+    }
+
+    #[test]
     fn a_late_body_cannot_revive_a_cooldown_or_settle_a_newer_guess() {
-        let (_, availability, published) = fixture();
+        let (_, availability, _) = fixture();
         let first = availability.record_model_fallback(X, MINUTE);
         let second = availability.record_model_fallback(X, MINUTE);
         availability.settle_model_fallback(X, first, Some(Duration::from_secs(2)));
@@ -308,7 +333,10 @@ mod tests {
         availability.record_model_success(X, second);
         availability.settle_model_fallback(X, second, Some(Duration::from_secs(90)));
         assert!(!availability.has_model_cooldowns());
-        assert!(published.0.lock().unwrap().is_empty());
+        // The same holds once another 429 has started a new cooldown.
+        availability.record_model_rate_limit(X, Duration::from_secs(5));
+        availability.settle_model_fallback(X, second, Some(Duration::from_secs(90)));
+        assert_eq!(availability.model_cooldown_remaining_ms(X), 5_000);
     }
 
     #[test]
