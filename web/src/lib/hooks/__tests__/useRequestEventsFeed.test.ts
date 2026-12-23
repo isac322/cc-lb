@@ -396,35 +396,44 @@ describe('useRequestEventsFeed', () => {
       expect(ids(result.current.pageRows)).toEqual(names(range(950, 10)));
     });
 
-    it('aborts an older search when the filters change', async () => {
-      mocks.recent.data = page([], 900);
-      const signals: AbortSignal[] = [];
-      mocks.recentEventsPageQueryOptions.mockImplementationOnce(
-        (filters, pageParam) => ({
-          queryKey: ['events', filters, pageParam],
-          queryFn: ({ signal }: { signal: AbortSignal }) => {
-            signals.push(signal);
-            return new Promise<never>(() => {});
+    it.each(['filter change', 'refresh', 'unmount'] as const)(
+      'aborts an older search on %s',
+      async (cause) => {
+        mocks.recent.data = page([], 900);
+        const signals: AbortSignal[] = [];
+        mocks.recentEventsPageQueryOptions.mockImplementationOnce(
+          (filters, pageParam) => ({
+            queryKey: ['events', filters, pageParam],
+            queryFn: ({ signal }: { signal: AbortSignal }) => {
+              signals.push(signal);
+              return new Promise<never>(() => {});
+            },
+          }),
+        );
+        const { result, rerender, unmount } = renderHook(
+          ({ model }) => useRequestEventsFeed({ filters: { model } }),
+          {
+            initialProps: { model: 'a' },
+            wrapper: makeWrapper(new QueryClient()),
           },
-        }),
-      );
-      const { result, rerender } = renderHook(
-        ({ model }) => useRequestEventsFeed({ filters: { model } }),
-        {
-          initialProps: { model: 'a' },
-          wrapper: makeWrapper(new QueryClient()),
-        },
-      );
-      act(() => {
-        void result.current.searchOlder();
-      });
-      expect(result.current.searchingOlder).toBe(true);
-      expect(signals[0].aborted).toBe(false);
-      await act(async () => rerender({ model: 'b' }));
-      expect(signals[0].aborted).toBe(true);
-      expect(result.current.searchingOlder).toBe(false);
-      expect(result.current.error).toBeNull();
-    });
+        );
+        act(() => {
+          void result.current.searchOlder();
+        });
+        expect(result.current.searchingOlder).toBe(true);
+        expect(signals[0].aborted).toBe(false);
+        mocks.recent.refetch.mockResolvedValueOnce({ data: undefined });
+        await act(async () => {
+          if (cause === 'filter change') rerender({ model: 'b' });
+          else if (cause === 'refresh') result.current.refresh();
+          else unmount();
+        });
+        expect(signals[0].aborted).toBe(true);
+        if (cause === 'unmount') return;
+        expect(result.current.searchingOlder).toBe(false);
+        expect(result.current.error).toBeNull();
+      },
+    );
 
     it('does not search by itself while an infinite feed scrolls', async () => {
       const { result } = setup(

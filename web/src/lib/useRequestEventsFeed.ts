@@ -762,8 +762,7 @@ export function useRequestEventsFeed(
       cached?.cursor.ts_ms === currentCursorTs &&
       cached.cursor.event_id === currentCursorEventId
     ) {
-      requestGenerationRef.current += 1;
-      loadInFlightRef.current = false;
+      abandonHistoryRequest();
       setSearchingOlder(false);
       setPage(nextPageIndex);
       return;
@@ -784,9 +783,8 @@ export function useRequestEventsFeed(
       return;
     }
     if (exhaustedCursorKeys.has(currentCursorKey)) return;
-    const requestGeneration = requestGenerationRef.current + 1;
-    requestGenerationRef.current = requestGeneration;
-    loadInFlightRef.current = false;
+    abandonHistoryRequest();
+    const requestGeneration = requestGenerationRef.current;
     setSearchingOlder(false);
     setLoadingNext(true);
     setNextError(null);
@@ -839,17 +837,17 @@ export function useRequestEventsFeed(
     pageSize,
     remainingHistoryEvents,
     fetchHistoryPage,
+    abandonHistoryRequest,
   ]);
 
   const previousPage = useCallback(() => {
     if (mode !== 'paged') return;
-    requestGenerationRef.current += 1;
-    loadInFlightRef.current = false;
+    abandonHistoryRequest();
     setSearchingOlder(false);
     setLoadingNext(false);
     setNextError(null);
     setPage((current) => Math.max(0, current - 1));
-  }, [mode]);
+  }, [mode, abandonHistoryRequest]);
 
   // -- resume a search that ran out of time -----------------------------------
   const hasMore = mode === 'paged' ? pagedHasMore : infiniteHasMore;
@@ -925,8 +923,7 @@ export function useRequestEventsFeed(
   }, [loadOlder, mode, nextPage]);
 
   const refresh = useCallback(() => {
-    requestGenerationRef.current += 1;
-    loadInFlightRef.current = false;
+    abandonHistoryRequest();
     setLoadingNext(false);
     setSearchingOlder(false);
     setNextError(null);
@@ -942,7 +939,7 @@ export function useRequestEventsFeed(
       setPage(0);
       setVisibleCount(pageSize);
     });
-  }, [pageSize, recent.refetch]);
+  }, [pageSize, recent.refetch, abandonHistoryRequest]);
   const flashStateRef = useRef<{
     filterKey: string | null;
     known: Set<string>;
