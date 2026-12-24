@@ -1,4 +1,4 @@
-use std::sync::{Arc, atomic::AtomicBool};
+use std::sync::{Arc, Mutex, atomic::AtomicBool};
 
 use cc_lb_clock::ClockHandle;
 use cc_lb_storage_api::{
@@ -18,6 +18,7 @@ pub mod cache_keepalive_session_reads;
 pub mod cache_keepalive_sessions;
 pub mod config_store;
 pub mod federation;
+mod live_cursor;
 pub mod managed_keys;
 pub mod meta;
 pub mod notifier;
@@ -59,6 +60,7 @@ pub struct PostgresStorage {
     pub(crate) notifier_running: Arc<AtomicBool>,
     /// The role may not read other sessions, so stop asking.
     pub(crate) foreign_xids_denied: Arc<AtomicBool>,
+    pub(crate) live_cursor: Arc<Mutex<live_cursor::LiveCursor>>,
     pub(crate) notifier_connection_state: Arc<NotifierConnectionState>,
 }
 
@@ -77,6 +79,7 @@ impl PostgresStorage {
             model_cooldown_tx: notifier::sender(),
             notifier_running: Arc::new(AtomicBool::new(false)),
             foreign_xids_denied: Arc::new(AtomicBool::new(false)),
+            live_cursor: Arc::default(),
             notifier_connection_state: Arc::new(NotifierConnectionState::new_disconnected()),
         }
     }

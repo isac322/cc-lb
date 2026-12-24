@@ -120,7 +120,7 @@ sequenceDiagram
     Note over Assembler,Storage: I3 Structural: Storage-first-write guarantees monotonic ordering
     Assembler->>Bus: RequestEventUpdate::Final { event, cursor }
     Bus->>Admin: RequestEventUpdate::Final
-    Admin->>Client: SSE frame (event: message, id: cursor)
+    Admin->>Client: SSE frame (event: message, id: last_finalized_cursor)
     Note over Client,Admin: Cursor advances only on finalized storage-tail delivery
 
     %% Cross-instance Final Delivery via Storage Tail
@@ -145,8 +145,9 @@ The server emits an `event: reset` frame to force the client to clear its local 
 
 ### Protocol Invariants
 
-- **Event ID Unification**: The `event_id` is a single, lifecycle-generated UUID v7 key that is threaded through the entire pipeline. It identifies the request from the initial partial update to the final database row and the SSE frame `id:`. This prevents duplicate rows and ensures consistent identity.
-- **Cursor Semantics**: The `last_finalized_cursor` advances only from ordered storage-tail delivery. Local bus events (both partial and final) are emitted immediately to minimize latency, but they do not advance the client's resume watermark. This is because local bus events can race with the storage tail. The client uses the cursor to resume the stream safely without missing durable final rows, as implemented in [`handle_events_stream`](../crates/cc-lb-admin/src/events_routes.rs#L84).
+- **Event ID Unification**: The `event_id` is a single, lifecycle-generated UUID v7 key that is threaded through the entire pipeline. It identifies the request from the initial partial update to the final database row and the SSE payload. The SSE frame `id:` is the cursor instead. This prevents duplicate rows and ensures consistent identity.
+- **Cursor Semantics**: The `last_finalized_cursor` advances only from ordered storage-tail delivery. Local bus events (both partial and final) are emitted immediately to minimize latency, but they do not advance the client's resume watermark. This is because local bus events can race with the storage tail. The client uses the cursor to resume the stream safely without missing durable final rows, as implemented in [`handle_events_stream`](../crates/cc-lb-admin/src/events_routes.rs#L84). Clients must bookmark the SSE frame `id`, not `payload.cursor`, which for a local bus event can sit above rows from other replicas. After moving to another replica a stream can repeat events, so clients deduplicate by `event_id`.
+- **PostgreSQL Cursor**: `seq` is assigned at insert but visible at commit, so a lower `seq` can appear after a higher one. The cursor advances to a visible `seq` only after every transaction that held a write lock on `request_events_v1` at that moment has finished. The first cursor after startup waits at most 5 s for them, so events of a slower writer can be missing from the live log.
 
 ## See Also
 

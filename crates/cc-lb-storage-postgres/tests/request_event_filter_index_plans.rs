@@ -662,7 +662,7 @@ async fn run_gate(pool: &PgPool) -> Result<()> {
         .await?;
 
     // Autocommitted batches: one long 200k-row transaction
-    // would hold back the tail cursor, delta reads and usage rollup of every
+    // would hold back the live cursor and usage rollup of every
     // test that shares this database.
     for batch_start in (1..=ROWS).step_by(usize::try_from(SEED_BATCH_ROWS)?) {
         let batch_end = (batch_start + SEED_BATCH_ROWS - 1).min(ROWS);

@@ -5531,7 +5531,7 @@ async fn assert_recreated_keepalive_cycle(fixture: &Fixture, storage: Arc<dyn St
         );
     }
     // Renewal dispatch awaits its atomic event/turn commit. Verify durable
-    // identity independently of the PostgreSQL tail cursor's xmin horizon.
+    // identity independently of the PostgreSQL live cursor.
     for source in &sources {
         let event = storage
             .get_request_event(&format!("renewal:{source}"))
@@ -5540,9 +5540,9 @@ async fn assert_recreated_keepalive_cycle(fixture: &Fixture, storage: Arc<dyn St
             .expect("every paid renewal must commit its request event");
         assert_eq!(event.source_ref_id.as_deref(), Some(source.as_str()));
     }
-    // A commit (and a Final bus update) does not advance the cluster-wide
-    // PostgreSQL xmin horizon. Use the storage's existing visibility barrier
-    // before checking cursor consumers; unrelated transactions may pin xmin.
+    // A commit (and a Final bus update) does not advance the
+    // PostgreSQL live cursor while other writers are open. Use the storage's
+    // existing visibility barrier before checking cursor consumers.
     let cursor = storage
         .request_event_stable_seq_ceiling(Duration::from_secs(30))
         .await

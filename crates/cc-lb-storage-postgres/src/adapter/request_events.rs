@@ -7,8 +7,11 @@ use cc_lb_storage_api::{
     StorageError, StorageResult, model_filter_like_patterns,
 };
 use chrono::{DateTime, Utc};
-use sqlx::{Arguments as _, Postgres, QueryBuilder, Row, postgres::PgArguments};
-use std::{sync::atomic::Ordering, time::Duration};
+use sqlx::{Postgres, QueryBuilder, Row};
+use std::{
+    sync::{PoisonError, atomic::Ordering},
+    time::Duration,
+};
 
 use super::request_event_list_sql::{
     self, parse_audio_activity, parse_event_kind, parse_ingress_provider, parse_protocol,
@@ -26,9 +29,13 @@ pub(super) mod row;
 
 const KEY_SEQUENCE_SCALE: u64 = 1_000_000;
 
-/// Poll interval while waiting for the event horizon to pass the
-/// stable-ceiling snapshot's xmax.
+/// Poll interval while older transactions finish, for the stable ceiling and the
+/// first live cursor.
 const STABLE_SEQ_CEILING_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+/// Longest wait for a first live cursor. Startup needs one, and serving requests
+/// matters more than a complete live log.
+const LIVE_CURSOR_START_WAIT: Duration = Duration::from_secs(5);
 
 /// Lowest transaction that may still commit a request event. Bind
 /// [`foreign_xids`] as `$1`.
@@ -163,38 +170,57 @@ impl RequestEventStore for PostgresStorage {
         Ok(result.rows_affected())
     }
 
-    /// Returns the highest `seq` that is safe to treat as "current" for a
-    /// subsequent `query_request_events_between_cursors` call.
+    /// Returns a `seq` that no event can still commit below, so a reader may
+    /// bookmark it. See [`super::live_cursor`] for the proof.
     ///
-    /// Uses the same event horizon as that query. A plain
-    /// `MAX(seq)` is unsound here: `BIGSERIAL` values are allocated by
-    /// `nextval()` before commit, so a transaction with a lower xid can
-    /// commit *after* one with a higher xid whose row already counts toward
-    /// `MAX(seq)`. If callers advance a "last seen" bookmark to that
-    /// uncapped `MAX(seq)`, the lower-xid row can still be behind
-    /// the event horizon at query time, be excluded by the between-cursors
-    /// filter, and then be permanently skipped once the bookmark moves past
-    /// it. Capping the max to rows already below the horizon keeps the
-    /// two queries consistent: anything counted here is guaranteed to be
-    /// returned by a between-cursors call using an equal-or-later snapshot,
-    /// because the horizon never decreases over time.
+    /// The value never decreases within a process. The first call waits up to
+    /// [`LIVE_CURSOR_START_WAIT`] for writers that were already open; events of
+    /// a writer that outlasts it can be missing from the live log.
     async fn current_request_event_cursor(&self) -> StorageResult<u64> {
-        let foreign = foreign_xids(self).await?;
-        let cursor = sqlx::query_scalar::<_, i64>(concat!(
-            "SELECT seq FROM request_events_v1 WHERE tx_id < ",
-            event_horizon!(),
-            " ORDER BY seq DESC LIMIT 1"
-        ))
-        .bind(foreign)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(map_sqlx_error)?
-        .unwrap_or(0);
-        i64_to_u64(cursor, "request event cursor")
+        let deadline = tokio::time::Instant::now() + LIVE_CURSOR_START_WAIT;
+        loop {
+            // Copied before the read; `observe` relies on that order.
+            let (known, checked) = {
+                let cursor = self
+                    .live_cursor
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                (cursor.settled().unwrap_or(0), cursor.pending())
+            };
+            let (newest, writers) =
+                sqlx::query_as::<_, (i64, Option<Vec<String>>)>(include_str!("live_cursor.sql"))
+                    .bind(u64_to_i64(known, "request event cursor")?)
+                    .fetch_one(&self.pool)
+                    .await
+                    .map_err(map_sqlx_error)?;
+            let newest = i64_to_u64(newest, "request event cursor")?;
+            {
+                let mut cursor = self
+                    .live_cursor
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                cursor.observe(checked, newest, writers);
+                if let Some(settled) = cursor.settled() {
+                    return Ok(settled);
+                }
+                if tokio::time::Instant::now() >= deadline
+                    && let Some(settled) = cursor.give_up()
+                {
+                    tracing::warn!(
+                        cursor = settled,
+                        "live log starts before older request-event writers finished; \
+                         their events may be missing from it"
+                    );
+                    return Ok(settled);
+                }
+            }
+            tokio::time::sleep(STABLE_SEQ_CEILING_POLL_INTERVAL).await;
+        }
     }
 
-    /// Query committed request events in cursor order without skipping rows whose
-    /// `BIGSERIAL` value was allocated by a transaction that has not become visible yet.
+    /// Query committed request events in cursor order. `until` must come from
+    /// `current_request_event_cursor` or `request_event_stable_seq_ceiling`:
+    /// below them no event can still commit.
     async fn query_request_events_between_cursors(
         &self,
         after: u64,
@@ -205,17 +231,10 @@ impl RequestEventStore for PostgresStorage {
         if limit == 0 || until <= after {
             return Ok(Vec::new());
         }
-        let mut arguments = PgArguments::default();
-        // Bound first: `event_horizon.sql` reads `$1`.
-        arguments
-            .add(foreign_xids(self).await?)
-            .map_err(sqlx::Error::Encode)
-            .map_err(map_sqlx_error)?;
-        let mut builder = QueryBuilder::with_arguments(row::CURSOR_SQL_PREFIX, arguments);
+        let mut builder = QueryBuilder::<Postgres>::new(row::CURSOR_SQL_PREFIX);
         builder.push_bind(u64_to_i64(after, "request event cursor after")?);
         builder.push(" AND seq <= ");
         builder.push_bind(u64_to_i64(until, "request event cursor until")?);
-        builder.push(concat!(" AND tx_id < ", event_horizon!()));
 
         if let Some(principal_id) = filters.principal_id.as_deref() {
             builder.push(" AND principal_id = ");
@@ -355,7 +374,7 @@ impl RequestEventStore for PostgresStorage {
     /// xid before `nextval()` (`insert_request_event_in_tx`), so a row with
     /// `seq <= MAX(seq)` not visible in `S` belonged to a transaction in
     /// flight at `S`. When the wait ends, every row at or below the returned
-    /// ceiling is final and lies below the export's horizon guard: paging
+    /// ceiling is final: paging
     /// `seq > after` up to this ceiling never steps past a lower seq that
     /// commits later.
     async fn request_event_stable_seq_ceiling(&self, max_wait: Duration) -> StorageResult<u64> {
