@@ -2781,6 +2781,21 @@ impl Lifecycle {
         if allowed_ids.is_empty() {
             return Vec::new();
         }
+        let native_cache = provider_cache::analyze(
+            ProviderCapability::OpenaiResponses,
+            body,
+            &canonical_model,
+            ingress.headers,
+        );
+        let native_cache_scores = fetch_provider_native_cache_scores(
+            &view,
+            &principal.id,
+            RequestKind::OpenaiResponses,
+            &canonical_model,
+            native_cache.as_ref(),
+            &*self.clock,
+        )
+        .await;
         let mut pool = build_candidates_with_native_cache_for_bundles(
             &view,
             auth.principal_id(),
@@ -2788,7 +2803,7 @@ impl Lifecycle {
             &[],
             &HashMap::new(),
             None,
-            &HashMap::new(),
+            &native_cache_scores,
             &*self.clock,
         )
         .0;
@@ -7373,6 +7388,7 @@ impl Lifecycle {
             warm_entries: &warm_entries,
             cache_bundles: &cache_metadata.bundles,
             gemini_prefixes: &cache_metadata.gemini_prefixes,
+            native_cache_scores,
             has_session_key: !session_hint_keys.is_empty(),
             request_kind,
             feature_pinned_api_key: (!ctx.compat_api_key_only_features.is_empty()
