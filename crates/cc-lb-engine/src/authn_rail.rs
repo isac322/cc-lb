@@ -32,7 +32,7 @@ use http::header::{CONTENT_TYPE, RETRY_AFTER};
 use http::{HeaderValue, Method, StatusCode};
 
 use crate::error_format::{provider_error_response, provider_error_response_with_retry_after};
-use crate::provider_capability::{ProviderCapability, classify};
+use crate::provider_capability::{ProviderCapability, classify_spelling};
 use crate::terminal_observer::{LifecycleContext, error_codes};
 
 fn auth_capability(provider: Option<Provider>) -> ProviderCapability {
@@ -63,7 +63,7 @@ fn auth_capability_for_route(
             // does not appear in the POST capability classifier.
             (method == Method::GET && path == "/v1/responses")
                 .then_some(ProviderCapability::OpenaiResponses)
-                .or_else(|| classify(method, path, None))
+                .or_else(|| classify_spelling(method, path, None))
         })
 }
 

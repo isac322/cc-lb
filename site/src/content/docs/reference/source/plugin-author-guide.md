@@ -26,7 +26,9 @@ reservation/guard/pool totals in the same section.
 By default, `runtime.wasmtime.shape_origin_policy` is
 `"selected_upstream_origin"`, which rejects any shaped URL whose origin
 differs from the selected upstream's `base_url` unless the operator
-explicitly opts into `"unrestricted"`. Both router filter and request
+explicitly opts into `"unrestricted"`. Within the allowed origin, the plugin
+chooses the upstream path and method; cc-lb does not check them against the
+client's operation, so install only plugins you trust. Both router filter and request
 shaping paths fail closed: plugin traps, epoch timeouts, runtime errors,
 or invalid filter outputs return HTTP `502` without dispatching upstream
 or falling back to raw passthrough, and Wasmtime store/instance pool

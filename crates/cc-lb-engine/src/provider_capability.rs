@@ -1,5 +1,6 @@
 use cc_lb_domain::Provider;
 use http::Method;
+use percent_encoding::{percent_decode, percent_decode_str};
 use serde_json::Value;
 
 /// Provider operations that may be routed across credentials and upstreams.
@@ -423,9 +424,20 @@ impl ProviderCapability {
     }
 }
 
+/// The operation cc-lb serves for `path`. Ambiguous paths have none.
+pub(crate) fn classify(
+    method: &Method,
+    path: &str,
+    scope: Option<Provider>,
+) -> Option<ProviderCapability> {
+    is_forwardable_path(path)
+        .then(|| classify_spelling(method, path, scope))
+        .flatten()
+}
+
 /// New operations require an explicit matching provider scope. Shared legacy
 /// routes retain their original operation set.
-pub(crate) fn classify(
+pub(crate) fn classify_spelling(
     method: &Method,
     path: &str,
     scope: Option<Provider>,
@@ -622,9 +634,42 @@ pub(crate) fn safe_openai_resource_path(path: &str) -> bool {
     })
 }
 
-/// Returns whether an HTTP route supports Gemini without an explicit provider scope.
+/// Returns whether an HTTP route names a Gemini operation without an explicit
+/// provider scope. Errors use this to pick the envelope, also for a path that
+/// is not served.
 pub fn is_unscoped_gemini_http_route(method: &Method, path: &str) -> bool {
-    classify(method, path, None).is_some_and(|capability| capability.provider() == Provider::Gemini)
+    classify_spelling(method, path, None)
+        .is_some_and(|capability| capability.provider() == Provider::Gemini)
+}
+
+/// Returns whether `path` is unambiguous. Routes that do not use [`classify`]
+/// check this themselves.
+pub fn is_forwardable_path(path: &str) -> bool {
+    is_plain_path(path) || (survives_url(path) && !has_relative_segment(path))
+}
+
+/// Whether one scan proves `path` unambiguous: URL building keeps each of its
+/// bytes, nothing in it is encoded, and no segment is relative. Other paths need
+/// the full check.
+fn is_plain_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix('/') else {
+        return false;
+    };
+    // Length of the current segment while it holds only dots.
+    let mut dots = Some(0_usize);
+    for byte in rest.bytes() {
+        match byte {
+            b'/' if matches!(dots, Some(1 | 2)) => return false,
+            b'/' => dots = Some(0),
+            b'.' => dots = dots.map(|count| count + 1),
+            b'"' | b'#' | b'%' | b'<' | b'>' | b'?' | b'\\' | b'^' | b'`' | b'{' | b'}' => {
+                return false;
+            }
+            b'!'..=b'~' => dots = None,
+            _ => return false,
+        }
+    }
+    !matches!(dots, Some(1 | 2))
 }
 
 /// Returns whether a path relative to the `/xai` scope supports this method.
@@ -1017,6 +1062,25 @@ fn gemini_cached_contents_model_supported(model: &str) -> bool {
         })
 }
 
+/// Whether an upstream URL holds `path` apart from percent-encoding.
+fn survives_url(path: &str) -> bool {
+    let Ok(mut url) = url::Url::parse("http://upstream") else {
+        return false;
+    };
+    url.set_path(path);
+    percent_decode_str(url.path()).eq(percent_decode_str(path))
+}
+
+/// Whether the decoded `path` has a relative segment. Encoded separators alone
+/// are valid in model names.
+fn has_relative_segment(path: &str) -> bool {
+    let once = percent_decode_str(path).collect::<Vec<u8>>();
+    let twice = percent_decode(&once).collect::<Vec<u8>>();
+    twice
+        .split(|byte| matches!(byte, b'/' | b'\\'))
+        .any(|segment| matches!(segment, b"." | b".."))
+}
+
 /// Strips the Gemini API model collection prefix. The public API serves model
 /// actions under both the stable `v1` and the `v1beta` version; current Google
 /// Gen AI SDKs default to `v1`.
@@ -1042,10 +1106,90 @@ fn legacy_gemini_action(path: &str, action: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        ProviderCapability, body_is_consistency_safe, classify, is_unscoped_gemini_http_route,
+        ProviderCapability, body_is_consistency_safe, classify, has_relative_segment,
+        is_forwardable_path, is_plain_path, is_unscoped_gemini_http_route, survives_url,
     };
     use http::Method;
     use serde_json::json;
+
+    #[test]
+    fn plain_paths_pass_the_full_check() {
+        let full = |path: &str| survives_url(path) && !has_relative_segment(path);
+        let mut plain = 0;
+        let mut check = |path: &str| {
+            assert!(!is_plain_path(path) || full(path), "{path:?}");
+            assert_eq!(is_forwardable_path(path), full(path), "{path:?}");
+            plain += usize::from(is_plain_path(path));
+        };
+        // Every ASCII character and some others, in each position of a segment.
+        for character in (0..=0x7f_u8).map(char::from).chain(['\u{e9}', '\u{2028}']) {
+            for (before, after) in [
+                ("/", ""),
+                ("/a", "b"),
+                ("/.", ""),
+                ("/a/", "/b"),
+                ("", "/a"),
+            ] {
+                check(&format!("{before}{character}{after}"));
+            }
+        }
+        // Every sequence of up to five of the parts that can form a relative segment.
+        let parts = ["/", ".", "a", "\\", "%2e", "%2F", "%252e", "\t"];
+        let mut paths = vec![String::new()];
+        for _ in 0..5 {
+            paths = paths
+                .iter()
+                .flat_map(|path| parts.iter().map(move |part| format!("{path}{part}")))
+                .collect();
+            for path in &paths {
+                check(path);
+                check(&format!("/{path}"));
+            }
+        }
+        assert!(plain > 0);
+
+        for path in [
+            "/v1/messages",
+            "/v1/models/ft:gpt-4.1:org::id",
+            "/v1/models/...",
+            "/v1/models/claude..x",
+            "/v1beta/models/team/group/model.v1:streamGenerateContent",
+        ] {
+            assert!(is_plain_path(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn ambiguous_paths_have_no_capability() {
+        use cc_lb_domain::Provider;
+        for (method, path, scope) in [
+            (Method::GET, r"/v1/models/..\files", Provider::Anthropic),
+            (Method::GET, "/v1/models/%2e%2E", Provider::Openai),
+            (Method::GET, "/v1/models/..%2Ffiles", Provider::Openai),
+            (
+                Method::GET,
+                "/v1/models/%252e%252e%255cfiles",
+                Provider::Openai,
+            ),
+            (Method::GET, r"/v1beta/models/x\y", Provider::Gemini),
+            (
+                Method::POST,
+                "/v1beta/models/a/.%2e/b:generateContent",
+                Provider::Gemini,
+            ),
+        ] {
+            assert_eq!(classify(&method, path, Some(scope)), None, "{path}");
+        }
+        for path in [
+            "/v1beta/models/team/group/m:generateContent",
+            "/v1beta/models/team%2Fm:generateContent",
+            "/v1beta/models/team%252F...%5Cm..x:generateContent",
+            "/v1beta/models/..m:generateContent",
+            "/v1beta/models/\u{e9}:generateContent",
+        ] {
+            assert!(classify(&Method::POST, path, None).is_some(), "{path}");
+        }
+    }
 
     #[test]
     fn unscoped_gemini_http_route_table() {

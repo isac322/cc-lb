@@ -146,6 +146,8 @@ mod tls_common;
 mod ulimit_low_warns;
 #[path = "upstream_health_multi_replica.rs"]
 mod upstream_health_multi_replica;
+#[path = "upstream_path_integrity.rs"]
+mod upstream_path_integrity;
 #[path = "upstream_rate_limit_persisted_end_to_end.rs"]
 mod upstream_rate_limit_persisted_end_to_end;
 #[path = "upstream_warmup_attempts_persist.rs"]

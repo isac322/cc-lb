@@ -5339,6 +5339,30 @@ impl Lifecycle {
                 None,
             ));
         }
+        if request_capability == ProviderCapability::GeminiGenerateContent
+            && let Ok(body) = body_view.parsed.as_mut()
+            && let Err(message) = gemini_native::unwrap_envelope(body, request_model.as_deref())
+        {
+            if let Some(o) = observer.as_ref() {
+                o.terminate_failure(InternalFailure {
+                    status: StatusCode::BAD_REQUEST,
+                    error_code: "invalid_request_error",
+                    error: InternalError {
+                        stage: InternalErrorStage::Ingress,
+                        kind: InternalErrorKind::InvalidInput,
+                        message: Some(message.to_owned()),
+                    },
+                });
+            }
+            return Ok(provider_error_response(
+                request_capability,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                message,
+                None,
+            ));
+        }
+
         if request_capability == ProviderCapability::XaiImages
             && crate::xai::request::inspect_xai_image_request(body_view.value()).deferred
         {

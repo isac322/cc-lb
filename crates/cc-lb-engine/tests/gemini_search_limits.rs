@@ -1,4 +1,5 @@
-//! A cost limit reserves one Google Search for a request that may search.
+//! A cost limit reserves one Google Search for a request that may search, and a
+//! wrapped request reserves what the request inside it does.
 
 use crate::common;
 
@@ -14,8 +15,8 @@ use cc_lb_control::api_keys::principal_view::PrincipalView;
 use cc_lb_control::{DynamicViewBuilder, DynamicViewHolder};
 use cc_lb_engine::{Lifecycle, LifecycleConfig, LimitCostEstimator, ProviderScope};
 use cc_lb_pricing::{
-    CatalogSnapshot, CatalogStatus, LocalCacheInputEstimate, PriceCatalog, Pricing, PricingContext,
-    UsdPerMillion,
+    CatalogSnapshot, CatalogStatus, LocalCacheInputEstimate, ModalityAdmissionEstimate,
+    PriceCatalog, Pricing, PricingContext, UsdPerMillion,
 };
 use cc_lb_storage_api::principal::{Limit, LimitKind};
 use cc_lb_storage_api::upstream::{UpstreamKind, UpstreamRecord};
@@ -66,6 +67,35 @@ impl LimitCostEstimator for CatalogEstimator {
                 context,
             )
             .map(|cost| cost as i64)
+    }
+
+    /// Adds 1,000 micro-USD when the response may be audio.
+    fn estimate_max_with_modalities_for_context(
+        &self,
+        model: &str,
+        estimate: ModalityAdmissionEstimate,
+        tier: Option<&str>,
+        context: PricingContext,
+    ) -> Option<i64> {
+        let input = estimate.input;
+        let tokens = [
+            input.text,
+            input.audio,
+            input.image,
+            input.video,
+            input.document,
+        ];
+        self.estimate_max_with_cache_and_images_for_context(
+            model,
+            tokens.into_iter().flatten().sum::<u64>() + estimate.unattributed_input_tokens,
+            estimate.max_output_tokens,
+            estimate.estimated_cache_tokens,
+            estimate.can_cross_cache_cliff,
+            estimate.use_image_rates,
+            tier,
+            context,
+        )
+        .map(|cost| cost + 1_000 * i64::from(estimate.output_may_be_audio))
     }
 
     fn with_vertex_regional_uplift(&self, _: &str, cost_micros: i64) -> i64 {
@@ -156,6 +186,16 @@ async fn send(model: &str, tools: Value, limit: Limit) -> StatusCode {
 
 /// Sends one request with an empty window and returns its status.
 async fn send_to(upstream: UpstreamRecord, model: &str, tools: Value, limit: Limit) -> StatusCode {
+    let body = json!({"contents": [{"role": "user", "parts": [{"text": "hi"}]}], "tools": tools});
+    send_body(upstream, model, &body, limit).await
+}
+
+async fn send_body(
+    upstream: UpstreamRecord,
+    model: &str,
+    body: &Value,
+    limit: Limit,
+) -> StatusCode {
     let state = TestState::default();
     let principal_view = Arc::new(PrincipalView::for_tests(
         "principal-test",
@@ -197,7 +237,6 @@ async fn send_to(upstream: UpstreamRecord, model: &str, tools: Value, limit: Lim
     )
     .with_limit_cost_estimator(Arc::new(CatalogEstimator(catalog())));
 
-    let body = json!({"contents": [{"role": "user", "parts": [{"text": "hi"}]}], "tools": tools});
     let mut request = messages_request(Bytes::from(body.to_string()));
     *request.uri_mut() = format!("/v1beta/models/{model}:generateContent")
         .parse()
@@ -298,4 +337,104 @@ async fn a_missing_search_price_does_not_refuse_a_request() {
             StatusCode::SERVICE_UNAVAILABLE
         );
     }
+}
+
+/// The smallest cap that admits `body` and the refusal just below it, or the
+/// status that refuses `body` at any cap.
+async fn reservation(kind: LimitKind, body: &Value) -> Result<(i64, StatusCode), StatusCode> {
+    let (mut refused, mut admitted) = (0, 1 << 40);
+    let mut refusal = StatusCode::OK;
+    let probe = |cap| {
+        send_body(
+            upstream(UpstreamKind::GeminiApiKey),
+            "gemini-search-test",
+            body,
+            window(kind, cap),
+        )
+    };
+    let status = probe(admitted).await;
+    if status != StatusCode::OK {
+        return Err(status);
+    }
+    while admitted - refused > 1 {
+        let cap = refused + (admitted - refused) / 2;
+        match probe(cap).await {
+            StatusCode::OK => admitted = cap,
+            status => (refused, refusal) = (cap, status),
+        }
+    }
+    Ok((admitted, refusal))
+}
+
+#[tokio::test]
+async fn a_wrapped_request_reserves_what_the_native_one_does() {
+    let text = |text: String| json!([{"role": "user", "parts": [{"text": text}]}]);
+    let requests = [
+        json!({"contents": text("hi".to_owned())}),
+        json!({"contents": text("word ".repeat(20_000)), "generationConfig": {"maxOutputTokens": 77}}),
+        json!({
+            "contents": text("hi".to_owned()),
+            "systemInstruction": {"parts": [{"text": "word ".repeat(20_000)}]},
+            "generation_config": {"max_output_tokens": 77, "candidateCount": 3},
+        }),
+        json!({
+            "contents": text("hi".to_owned()),
+            "tools": [{"googleSearch": {}}],
+            "generationConfig": {"maxOutputTokens": 77},
+        }),
+        json!({
+            "contents": [{"parts": [{"fileData": {"mimeType": "audio/mpeg", "fileUri": "files/a"}}]}],
+            "generationConfig": {"maxOutputTokens": 77},
+        }),
+        json!({
+            "contents": text("hi".to_owned()),
+            "generationConfig": {"maxOutputTokens": 5_000, "responseModalities": ["AUDIO"]},
+        }),
+        json!({
+            "contents": text("hi".to_owned()),
+            "cachedContent": "cachedContents/a",
+            "generationConfig": {"maxOutputTokens": 77},
+        }),
+    ];
+    let mut differences = Vec::new();
+    for request in &requests {
+        let wrapped = [
+            json!({"model": "gemini-search-test", "request": request}),
+            json!({"model": "models/gemini-search-test", "request": request, "requestId": "r-1"}),
+        ];
+        for kind in [
+            LimitKind::InputTokens,
+            LimitKind::OutputTokens,
+            LimitKind::TotalTokens,
+            LimitKind::CostUsd,
+        ] {
+            let native = reservation(kind, request).await;
+            for wrapped in &wrapped {
+                let reserved = reservation(kind, wrapped).await;
+                if reserved != native {
+                    differences.push(format!(
+                        "{kind:?}: native {native:?}, wrapped {reserved:?}: {:.120}",
+                        request.to_string()
+                    ));
+                }
+            }
+        }
+    }
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
+
+    let audio = json!({"model": "gemini-search-test", "request": requests[5]});
+    let native = reservation(LimitKind::CostUsd, &requests[5]).await.unwrap();
+    let text_only = json!({
+        "contents": text("hi".to_owned()),
+        "generationConfig": {"maxOutputTokens": 5_000},
+    });
+    let plain = reservation(LimitKind::CostUsd, &text_only).await.unwrap();
+    assert_eq!(native.0, plain.0 + 1_000);
+    assert_eq!(reservation(LimitKind::CostUsd, &audio).await, Ok(native));
+
+    let uncapped = json!({"model": "gemini-search-test", "request": requests[0]});
+    assert_eq!(
+        reservation(LimitKind::OutputTokens, &uncapped).await,
+        Err(StatusCode::BAD_REQUEST)
+    );
 }

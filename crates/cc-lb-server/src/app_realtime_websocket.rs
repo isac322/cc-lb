@@ -642,6 +642,12 @@ async fn openai_realtime_websocket_for_target(
                 );
         }
     };
+    if !cc_lb_engine::is_forwardable_path(uri.path()) {
+        return state
+            .lifecycle
+            .begin_realtime_websocket(&auth, auth_path)
+            .reject_unsupported_operation(cc_lb_domain::Provider::Openai, uri.path());
+    }
     let target_path = match target_path {
         Ok(path) => path,
         Err(error) => return websocket_http_error(&error),

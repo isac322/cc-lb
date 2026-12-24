@@ -1120,6 +1120,15 @@ async fn provider_native_preflight_inner(
     }
     let models = match provider_model_candidates(kind, &body) {
         ProviderModelDiscovery::Candidates(models) => models,
+        ProviderModelDiscovery::NoUsableModel => {
+            return provider_outcome_with_hint(
+                hint,
+                now_unix_secs,
+                kind,
+                project_id,
+                ProviderProbeResult::Unverified,
+            );
+        }
         ProviderModelDiscovery::EmptyCatalog => {
             let empty_probe_result = if matches!(
                 kind,
@@ -1555,6 +1564,8 @@ const MAX_PROVIDER_MODEL_CANDIDATES: usize = 3;
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ProviderModelDiscovery {
     Candidates(Vec<String>),
+    /// The catalog lists models, but none that a Gemini probe can name.
+    NoUsableModel,
     EmptyCatalog,
     InvalidPayload,
 }
@@ -1592,6 +1603,7 @@ fn provider_model_candidates(kind: UpstreamKind, body: &[u8]) -> ProviderModelDi
         };
         saw_model_entry = true;
         let compatible = !is_non_generating_model(name)
+            && (kind != UpstreamKind::GeminiApiKey || is_probeable_gemini_model(name))
             && (kind != UpstreamKind::OpenaiApiKey || !is_openai_chat_incompatible_model(name))
             && (kind != UpstreamKind::MuseApiKey || !is_muse_non_text_model(name));
         if compatible && !candidates.iter().any(|candidate| candidate == name) {
@@ -1623,7 +1635,8 @@ fn provider_model_candidates(kind: UpstreamKind, body: &[u8]) -> ProviderModelDi
         else {
             continue;
         };
-        if !candidates.iter().any(|candidate| candidate == name) {
+        if is_probeable_gemini_model(name) && !candidates.iter().any(|candidate| candidate == name)
+        {
             candidates.push(name.to_owned());
         }
         if candidates.len() >= MAX_PROVIDER_MODEL_CANDIDATES {
@@ -1633,11 +1646,24 @@ fn provider_model_candidates(kind: UpstreamKind, body: &[u8]) -> ProviderModelDi
     candidates.truncate(MAX_PROVIDER_MODEL_CANDIDATES);
     if !candidates.is_empty() {
         ProviderModelDiscovery::Candidates(candidates)
-    } else if models.is_empty() || saw_model_entry {
+    } else if saw_model_entry {
+        ProviderModelDiscovery::NoUsableModel
+    } else if models.is_empty() {
         ProviderModelDiscovery::EmptyCatalog
     } else {
         ProviderModelDiscovery::InvalidPayload
     }
+}
+
+/// Whether a catalog name can be placed in a probe path unchanged. Custom base
+/// URLs may list names with several segments or a tag.
+fn is_probeable_gemini_model(name: &str) -> bool {
+    name.split('/').all(|segment| {
+        !matches!(segment, "" | "." | "..")
+            && segment
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'@'))
+    })
 }
 
 fn is_non_generating_model(model: &str) -> bool {
@@ -3198,6 +3224,64 @@ mod tests {
             StatusCode::BAD_REQUEST,
             br#"{"code":"invalid-argument","error":"Model not found"}"#
         ));
+    }
+
+    #[tokio::test]
+    async fn gemini_preflight_probes_only_valid_model_names() {
+        use std::sync::{Arc, Mutex};
+
+        for (catalog, expected, inference) in [
+            (
+                r#"{"models":[{"name":"models/a/../b"},{"name":"models/..\\files"},{"name":"models/%2e%2e"},{"name":"models/gemini-2.5-flash"}]}"#,
+                vec![
+                    "/v1beta/models",
+                    "/v1beta/models/gemini-2.5-flash:generateContent",
+                    "/v1beta/models/gemini-2.5-flash:countTokens",
+                ],
+                WireInference::Ok,
+            ),
+            (
+                r#"{"models":[{"name":"models/team/model:tag"}]}"#,
+                vec![
+                    "/v1beta/models",
+                    "/v1beta/models/team/model:tag:generateContent",
+                    "/v1beta/models/team/model:tag:countTokens",
+                ],
+                WireInference::Ok,
+            ),
+            (
+                r#"{"models":[{"name":"models/a/../b"}]}"#,
+                vec!["/v1beta/models"],
+                WireInference::Unverified,
+            ),
+        ] {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let log = Arc::clone(&seen);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+                log.lock().unwrap().push(uri.path().to_owned());
+                async move { catalog }
+            });
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let state = crate::routes::tests::test_state_without_storage();
+            let base_url = Url::parse(&format!("http://{addr}")).unwrap();
+            let outcome = provider_native_preflight_inner(
+                &state,
+                None,
+                "test-key",
+                false,
+                None,
+                &base_url,
+                UpstreamKind::GeminiApiKey,
+                None,
+                42,
+            )
+            .await;
+            assert_eq!(*seen.lock().unwrap(), expected, "{catalog}");
+            assert_eq!(outcome.wire.capabilities.inference, inference, "{catalog}");
+            server.abort();
+        }
     }
 
     #[tokio::test]

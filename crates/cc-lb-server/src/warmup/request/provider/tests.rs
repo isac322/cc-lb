@@ -650,3 +650,41 @@ async fn provider_plugin_output_is_dispatched_before_oauth_signing_and_gemini_wr
         }
     }
 }
+
+#[tokio::test]
+async fn gemini_warmup_requires_an_unambiguous_model() {
+    let aead = AeadService::from_master_key([9; 32]);
+    let client = http_client();
+    for (model, sent) in [
+        ("gemini-2.5-flash", Some("gemini-2.5-flash")),
+        ("models/gemini-2.5-flash", Some("gemini-2.5-flash")),
+        ("team/model.v1", Some("team/model.v1")),
+        ("model:tag", Some("model:tag")),
+        ("a/../b", None),
+        (r"a\b", None),
+        ("a/%2e%2e/b", None),
+        ("..%2Fb", None),
+    ] {
+        let mut server = MockServer::start(StatusCode::OK, HeaderMap::new(), "{}", None).await;
+        let record = upstream(
+            UpstreamKind::GeminiOauth,
+            GeminiOAuthProfile::GeminiCli,
+            server.base_url.clone(),
+            &aead,
+        );
+        let mut config = Config::default();
+        config.warmup.gemini_model = model.to_owned();
+        let result =
+            dispatch_provider_warmup_attempt(params(&client, &record, &aead, &config)).await;
+        match sent {
+            Some(sent) => assert_eq!(server.request().await.body["model"], sent, "{model}"),
+            None => {
+                assert!(server.requests.try_recv().is_err(), "{model}: {result:?}");
+                assert!(
+                    format!("{result:?}").contains("warm-up model"),
+                    "{model}: {result:?}"
+                );
+            }
+        }
+    }
+}

@@ -983,6 +983,7 @@ dependencies = [
  "opentelemetry",
  "opentelemetry_sdk",
  "parking_lot 0.13.0",
+ "percent-encoding",
  "proptest",
  "rand 0.10.5",
  "rustls",
