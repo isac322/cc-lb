@@ -53,7 +53,7 @@ pub(crate) const UPSTREAM_ACCOUNT_READ: &str = "upstreams:read_account";
 #[derive(Clone, Copy)]
 pub(crate) struct GrantedProjection(pub &'static str);
 
-const ORDINARY_ROUTES: [Route; 117] = [
+const ORDINARY_ROUTES: [Route; 119] = [
     route!(GET "/auth/session", RouteRule::Session),
     route!(GET "/audit" => "audit_logs:read"),
     route!(GET "/config/editor" => "config:read"),
@@ -152,6 +152,8 @@ const ORDINARY_ROUTES: [Route; 117] = [
     route!(GET "/federation/issuers/{id}" => "federation_issuers:read"),
     route!(PATCH "/federation/issuers/{id}" => "federation_issuers:write"),
     route!(DELETE "/federation/issuers/{id}" => "federation_issuers:write"),
+    route!(GET "/federation/connect" => "federation_issuers:read"),
+    route!(PUT "/federation/connect" => "federation_issuers:write"),
     route!(GET "/federation/rules" => "federation_rules:read"),
     route!(POST "/federation/rules" => "federation_rules:write"),
     route!(GET "/federation/rules/{id}" => "federation_rules:read"),

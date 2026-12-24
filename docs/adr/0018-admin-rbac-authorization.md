@@ -129,8 +129,8 @@ Paths are relative to `/admin/v1`. The baseline has 99 routes: the session excep
 | `principal_keys:revoke` | `POST /principals/{id}/keys/{key_id}/revoke` |
 | `cache_keepalive:read` | `GET /principals/{principal_id}/cache-keepalive`, `GET /principals/{principal_id}/cache-keepalive/detail` |
 | `cache_keepalive:update` | **new** `PUT /principals/{id}/cache-keepalive` |
-| `federation_issuers:read` | `GET /federation/issuers`, `GET /federation/issuers/{id}` |
-| `federation_issuers:write` | `POST /federation/issuers`, `PATCH /federation/issuers/{id}`, `DELETE /federation/issuers/{id}` |
+| `federation_issuers:read` | `GET /federation/issuers`, `GET /federation/issuers/{id}`, `GET /federation/connect` |
+| `federation_issuers:write` | `POST /federation/issuers`, `PATCH /federation/issuers/{id}`, `DELETE /federation/issuers/{id}`, `PUT /federation/connect` |
 | `federation_rules:read` | `GET /federation/rules`, `GET /federation/rules/{id}` |
 | `federation_rules:write` | `POST /federation/rules`, `PATCH /federation/rules/{id}`, `DELETE /federation/rules/{id}` |
 | `federation_identities:read` | `GET /federation/identities` |

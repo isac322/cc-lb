@@ -27,7 +27,7 @@ the information is unavailable. For account details, use
 | Principals | `POST /admin/v1/principals`, `GET /admin/v1/principals`, `PATCH /admin/v1/principals/{id}`, `PUT /admin/v1/principals/{id}/cache-keepalive` |
 | Keys | `POST /admin/v1/principals/{id}/keys`, revoke through the key lifecycle endpoint |
 | Plugins | `GET /admin/v1/plugins/registry`, `POST /admin/v1/plugins/wasm` |
-| Federation | `GET`/`POST /admin/v1/federation/issuers`, `PATCH`/`DELETE /admin/v1/federation/issuers/{id}`, `GET`/`POST /admin/v1/federation/rules`, `PATCH`/`DELETE /admin/v1/federation/rules/{id}`, `GET /admin/v1/federation/identities`, `DELETE /admin/v1/federation/identities/{id}`, `GET /admin/v1/federation/signing-keys`, `POST /admin/v1/federation/signing-keys/rotate`, `POST /admin/v1/federation/signing-keys/{kid}/retire` |
+| Federation | `GET`/`POST /admin/v1/federation/issuers`, `PATCH`/`DELETE /admin/v1/federation/issuers/{id}`, `GET`/`PUT /admin/v1/federation/connect`, `GET`/`POST /admin/v1/federation/rules`, `PATCH`/`DELETE /admin/v1/federation/rules/{id}`, `GET /admin/v1/federation/identities`, `DELETE /admin/v1/federation/identities/{id}`, `GET /admin/v1/federation/signing-keys`, `POST /admin/v1/federation/signing-keys/rotate`, `POST /admin/v1/federation/signing-keys/{kid}/retire` |
 | Status | `GET /admin/v1/status`, `GET /admin/v1/export` |
 
 

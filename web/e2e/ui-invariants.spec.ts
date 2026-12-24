@@ -525,6 +525,9 @@ async function installMockAdminApi(page: Page) {
       return json({ mode: 'default', plugin_id: null });
     }
     if (p === '/admin/v1/federation/issuers') return json({ issuers });
+    if (p === '/admin/v1/federation/connect') {
+      return json({ default_issuer_id: null, hidden_issuer_ids: [], revision: 0 });
+    }
     if (p === '/admin/v1/federation/rules') return json({ rules });
     if (p === '/admin/v1/federation/identities') return json({ identities });
     if (p === '/admin/v1/federation/signing-keys') return json({ signing_keys: signingKeys });

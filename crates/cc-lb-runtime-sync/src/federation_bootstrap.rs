@@ -431,6 +431,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn restart_keeps_the_connect_choice() {
+        use cc_lb_storage_api::FederationConnectChoice;
+
+        let dir = tempfile::tempdir().unwrap();
+        let seeded = |id: &str| FederationIssuerBootstrapConfig {
+            id: Some(id.to_owned()),
+            name: id.to_owned(),
+            issuer_url: format!("https://{id}.example.com"),
+            jwks_uri: None,
+            inline_jwks: Some("{\"keys\":[]}".to_owned()),
+            proxy_header: None,
+            fallback_subject_claim: None,
+            audiences: vec!["cc-lb".to_owned()],
+            enabled: true,
+        };
+        let cfg = FederationConfig {
+            enabled: true,
+            token_issuer: "cc-lb".to_owned(),
+            allow_loopback_jwks_http: false,
+            issuers: vec![seeded("one"), seeded("two")],
+            rules: Vec::new(),
+        };
+        let storage = open_test_sqlite(&dir).await;
+        bootstrap_federation_config(&storage, &cfg, 1_700_000_000)
+            .await
+            .unwrap();
+        let choice = FederationConnectChoice {
+            default_issuer_id: Some("two".to_owned()),
+            hidden_issuer_ids: ["one".to_owned()].into(),
+        };
+        storage
+            .update_federation_connect(0, choice.clone())
+            .await
+            .unwrap();
+        storage.pool().close().await;
+
+        let reopened = open_test_sqlite(&dir).await;
+        bootstrap_federation_config(&reopened, &cfg, 1_700_000_010)
+            .await
+            .unwrap();
+        let kept = reopened.get_federation_connect().await.unwrap();
+        assert_eq!(kept.choice, choice);
+        assert_eq!(kept.revision, 1);
+    }
+
+    #[tokio::test]
     async fn bootstrap_rejects_ambiguous_issuer_name_and_persisted_id_aliases() {
         let dir = tempfile::tempdir().unwrap();
         let storage = open_test_sqlite(&dir).await;

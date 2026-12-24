@@ -6,6 +6,7 @@ import {
 } from '../../lib/api';
 import { resolveDefaultProxyOrigin } from '../../lib/proxyOrigin';
 import {
+  useFederationConnect,
   useFederationIssuers,
   useFederationRules,
   usePrincipals,
@@ -140,6 +141,8 @@ export function useConnectSetup({
   const status = useStatus();
   const issuersQuery = useFederationIssuers();
   const rulesQuery = useFederationRules();
+  // If it cannot be read, Connect works as if nobody had set it.
+  const connectQuery = useFederationConnect();
   const principalsQuery = usePrincipals();
 
   const [pickedAuth, setPickedAuth] = useState(auth);
@@ -171,9 +174,14 @@ export function useConnectSetup({
   const cfAppUrl = typedCfAppUrl ?? defaultOrigin;
 
   const keysDisabled = status.data?.proxy_keys_disabled === true;
+  const connect = connectQuery.data;
   const issuers = useMemo(
-    () => (issuersQuery.data?.issuers ?? []).filter((issuer) => issuer.enabled),
-    [issuersQuery.data],
+    () =>
+      (issuersQuery.data?.issuers ?? []).filter(
+        (issuer) =>
+          issuer.enabled && !connect?.hidden_issuer_ids.includes(issuer.id),
+      ),
+    [issuersQuery.data, connect],
   );
   const rules = useMemo(
     () => (rulesQuery.data?.rules ?? []).filter((rule) => rule.enabled),
@@ -181,11 +189,16 @@ export function useConnectSetup({
   );
   const federationError = Boolean(issuersQuery.isError || rulesQuery.isError);
   const federationPending =
-    !federationError && (issuersQuery.isPending || rulesQuery.isPending);
+    !federationError &&
+    (issuersQuery.isPending || rulesQuery.isPending || connectQuery.isPending);
+  // The admin's default counts only while somebody can sign in through it.
+  const working = issuers.filter((candidate) =>
+    rules.some((rule) => rule.issuer_id === candidate.id),
+  );
   const workingIssuer =
-    issuers.find((candidate) =>
-      rules.some((rule) => rule.issuer_id === candidate.id),
-    ) ?? null;
+    working.find((candidate) => candidate.id === connect?.default_issuer_id) ??
+    working[0] ??
+    null;
 
   const authKind =
     pickedAuth ??
@@ -296,6 +309,7 @@ export function useConnectSetup({
     retryFederation() {
       void issuersQuery.refetch();
       void rulesQuery.refetch();
+      void connectQuery.refetch();
     },
     input,
     errors,

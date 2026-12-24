@@ -21,6 +21,7 @@ import {
   SECTION_LINK_CLASS,
   Skeleton,
 } from '../../ui/primitives';
+import { ConnectChoice } from './ConnectChoice';
 import { errorText } from './errors';
 import type { EditorRequest } from './FederationPage';
 import { IdentityTable } from './IdentityTable';
@@ -224,6 +225,8 @@ export function IssuerDetail({
           />
         )}
       </DetailSection>
+
+      <ConnectChoice issuer={issuer} canEdit={canEditIssuers} />
 
       <DetailSection
         title="People and workloads that signed in"

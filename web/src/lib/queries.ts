@@ -46,8 +46,10 @@ import {
   deleteJson,
   type EventsHistogramPayload,
   type EventsHistogramRange,
+  type FederationConnectBody,
   fetchEventsHistogram,
   fetchWithAuth,
+  getFederationConnect,
   getJson,
   isPermissionDenied,
   type KeyListResponse,
@@ -88,6 +90,7 @@ import {
   type UpstreamLinkRelation,
   type UpstreamOAuthStatusResponse,
   type UpstreamWorkspacesResponse,
+  updateFederationConnect,
   updateFederationIssuer,
   updateFederationRule,
   updateUpstreamDestination,
@@ -458,6 +461,7 @@ export const qk = {
       rowFingerprint,
     ] as const,
   federationIssuers: ['federation', 'issuers'] as const,
+  federationConnect: ['federation', 'connect'] as const,
   federationRules: (issuerId?: string) =>
     ['federation', 'rules', issuerId ?? null] as const,
   federationIdentities: (principalId?: string) =>
@@ -3061,6 +3065,32 @@ export function useFederationIssuers() {
   });
 }
 
+export function useFederationConnect() {
+  return usePermittedQuery('federation_issuers:read', {
+    queryKey: qk.federationConnect,
+    queryFn: ({ signal }) => getFederationConnect({ signal }),
+  });
+}
+
+export function useUpdateFederationConnect() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      revision,
+      body,
+    }: {
+      revision: number;
+      body: FederationConnectBody;
+    }) => updateFederationConnect(revision, body),
+    meta: { inlineError: true },
+    onSuccess: async (saved) => {
+      // A read that began before the save would put the old choice back.
+      await qc.cancelQueries({ queryKey: qk.federationConnect });
+      qc.setQueryData(qk.federationConnect, saved);
+    },
+  });
+}
+
 export function useFederationRules(issuerId?: string) {
   return usePermittedQuery('federation_rules:read', {
     queryKey: qk.federationRules(issuerId),
@@ -3128,6 +3158,7 @@ export function useDeleteFederationIssuer() {
       Promise.all([
         qc.invalidateQueries({ queryKey: ['federation', 'issuers'] }),
         qc.invalidateQueries({ queryKey: ['federation', 'rules'] }),
+        qc.invalidateQueries({ queryKey: qk.federationConnect }),
       ]),
   });
 }

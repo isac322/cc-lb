@@ -9,7 +9,7 @@ import {
 } from '@tanstack/react-router';
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { Toaster } from 'sonner';
+import { Toaster, toast } from 'sonner';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import {
   buildAdminManualSnippets,
@@ -17,6 +17,7 @@ import {
 } from '../components/federation/setupGenerators';
 import type {
   AuthSession,
+  FederationConnect,
   FederationExternalIdentity,
   FederationIssuer,
   FederationRule,
@@ -114,6 +115,11 @@ type Answer = { status: number; body?: unknown } | 'never';
  */
 class FakeServer {
   issuers: FederationIssuer[] = [];
+  connect: FederationConnect = {
+    default_issuer_id: null,
+    hidden_issuer_ids: [],
+    revision: 0,
+  };
   rules: FederationRule[] = [];
   identities: FederationExternalIdentity[] = [];
   keys: FederationSigningKey[] = [];
@@ -169,6 +175,7 @@ class FakeServer {
     if (method === 'GET') {
       const lists: Record<string, unknown> = {
         'federation/issuers': { issuers: this.issuers },
+        'federation/connect': this.connect,
         'federation/rules': { rules: this.rules },
         'federation/identities': { identities: this.identities },
         'federation/signing-keys': { signing_keys: this.keys },
@@ -181,6 +188,16 @@ class FakeServer {
       return path in lists
         ? { status: 200, body: lists[path] }
         : { status: 200, body: { entries: [], revision: 1 } };
+    }
+    if (path === 'federation/connect') {
+      if (!ifMatch?.includes(`"${this.connect.revision}"`)) {
+        return { status: 409, body: { error: 'stale_revision' } };
+      }
+      this.connect = {
+        ...(body as unknown as FederationConnect),
+        revision: this.connect.revision + 1,
+      };
+      return { status: 200, body: this.connect };
     }
     const [, collection, id] = path.split('/');
     if (collection === 'signing-keys' || collection === 'identities') {
@@ -664,6 +681,106 @@ describe('adding by hand', () => {
     await waitFor(() => expect(server.issuers).toHaveLength(1));
     expect(server.issuers[0]?.enabled).toBe(false);
     expect(server.rules).toEqual([]);
+  });
+});
+
+describe('what Connect offers', () => {
+  // Toasts outlive the page that raised them.
+  afterEach(() => void toast.dismiss());
+  const control = () =>
+    screen.findByRole('combobox', { name: 'Google in Connect' });
+  async function pick(user: ReturnType<typeof userEvent.setup>, name: string) {
+    await user.click(await control());
+    await user.click(await screen.findByRole('option', { name }));
+  }
+  beforeEach(() => {
+    server.issuers = [
+      issuer(),
+      issuer({
+        id: 'fdis_okta',
+        name: 'Okta',
+        issuer_url: 'https://acme.okta.com',
+      }),
+    ];
+    server.connect = {
+      default_issuer_id: 'fdis_okta',
+      hidden_issuer_ids: ['fdis_1'],
+      revision: 4,
+    };
+  });
+
+  test('making one the default replaces it, and Undo puts both back', async () => {
+    const { user } = await open(PROVIDER);
+    await waitFor(async () =>
+      expect((await control()).textContent).toContain('Hidden'),
+    );
+    await pick(user, 'Default');
+    await waitFor(() =>
+      expect(server.connect).toEqual({
+        default_issuer_id: 'fdis_1',
+        hidden_issuer_ids: [],
+        revision: 5,
+      }),
+    );
+    expect(server.issuers.map(({ revision }) => revision)).toEqual([1, 1]);
+
+    await user.click(await button('Undo: Connect now starts with Google'));
+    await waitFor(() =>
+      expect(server.connect).toEqual({
+        default_issuer_id: 'fdis_okta',
+        hidden_issuer_ids: ['fdis_1'],
+        revision: 6,
+      }),
+    );
+  });
+
+  test('Undo leaves any later change alone', async () => {
+    const { user } = await open(PROVIDER);
+    await pick(user, 'Offered');
+    const undo = await button('Undo: Connect now offers Google');
+    const later = {
+      default_issuer_id: null,
+      hidden_issuer_ids: ['fdis_okta'],
+      revision: 6,
+    };
+    server.connect = later;
+    await user.click(undo);
+    expect(await screen.findByText(/^Not undone:/)).toBeDefined();
+    expect(server.connect).toEqual(later);
+  });
+
+  test('a choice on an old revision is refused and the latest is shown', async () => {
+    const { user } = await open(PROVIDER);
+    await control();
+    const later = {
+      default_issuer_id: 'fdis_1',
+      hidden_issuer_ids: [],
+      revision: 5,
+    };
+    server.connect = later;
+    await pick(user, 'Offered');
+    await waitFor(async () =>
+      expect((await control()).textContent).toContain('Default'),
+    );
+    expect(server.connect).toEqual(later);
+  });
+
+  test('is read-only without the permission to change providers', async () => {
+    await open(PROVIDER, ['federation_issuers:read']);
+    expect((await control()).hasAttribute('disabled')).toBe(true);
+  });
+
+  test('says when it cannot be read, and can try again', async () => {
+    let down = true;
+    server.answer = (_, path) =>
+      down && path === 'federation/connect'
+        ? { status: 400, body: { message: 'nope' } }
+        : undefined;
+    const { user } = await open(PROVIDER);
+    await screen.findByText('Could not load what Connect offers');
+    down = false;
+    await user.click(await button('Retry'));
+    expect((await control()).textContent).toContain('Hidden');
   });
 });
 

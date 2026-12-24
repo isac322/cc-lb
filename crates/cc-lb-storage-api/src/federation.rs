@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -84,6 +84,69 @@ pub struct FederationIssuerUpdate {
     pub audiences: Option<Vec<String>>,
     pub enabled: Option<bool>,
     pub seeded_by_config: Option<bool>,
+}
+
+/// Which issuers the Connect page starts with and leaves out. Authentication
+/// never reads it, so it lives apart from the issuers and their revisions.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct FederationConnectChoice {
+    pub default_issuer_id: Option<String>,
+    pub hidden_issuer_ids: BTreeSet<String>,
+}
+
+impl FederationConnectChoice {
+    pub fn validate(&self) -> StorageResult<()> {
+        for id in &self.hidden_issuer_ids {
+            validate_federation_id("hidden_issuer_ids", id)?;
+        }
+        let Some(default) = &self.default_issuer_id else {
+            return Ok(());
+        };
+        validate_federation_id("default_issuer_id", default)?;
+        if self.hidden_issuer_ids.contains(default) {
+            return Err(StorageError::InvalidInput {
+                field: "default_issuer_id".to_owned(),
+                reason: "the default issuer cannot be hidden".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    /// The refusal for a named issuer that does not exist.
+    pub fn unknown_issuer(&self, id: &str) -> StorageError {
+        let field = if self.default_issuer_id.as_deref() == Some(id) {
+            "default_issuer_id"
+        } else {
+            "hidden_issuer_ids"
+        };
+        StorageError::InvalidInput {
+            field: field.to_owned(),
+            reason: format!("federation issuer {id} does not exist"),
+        }
+    }
+
+    /// Every issuer the choice names.
+    pub fn issuer_ids(&self) -> Vec<&str> {
+        self.default_issuer_id
+            .iter()
+            .chain(&self.hidden_issuer_ids)
+            .map(String::as_str)
+            .collect()
+    }
+}
+
+/// The stored choice. The row always exists; `revision` starts at 0.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FederationConnectRecord {
+    #[serde(flatten)]
+    pub choice: FederationConnectChoice,
+    pub revision: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FederationConnectChange {
+    pub before: FederationConnectChoice,
+    pub after: FederationConnectRecord,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -724,11 +787,21 @@ pub trait FederationStore: Send + Sync {
         now_unix_secs: u64,
     ) -> StorageResult<Option<FederationIssuerRecord>>;
 
+    /// Also takes the issuer out of the Connect choice.
     async fn delete_federation_issuer(
         &self,
         id: &str,
         expected_revision: u64,
     ) -> StorageResult<bool>;
+
+    async fn get_federation_connect(&self) -> StorageResult<FederationConnectRecord>;
+
+    /// Replaces the whole choice. Never writes to an issuer.
+    async fn update_federation_connect(
+        &self,
+        expected_revision: u64,
+        choice: FederationConnectChoice,
+    ) -> StorageResult<FederationConnectChange>;
 
     async fn create_federation_rule(
         &self,

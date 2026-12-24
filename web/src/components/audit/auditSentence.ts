@@ -335,6 +335,8 @@ function predicate(
       return ['changed ', ...issuer];
     case 'federation_issuer_delete':
       return ['deleted ', ...issuer];
+    case 'federation_connect_update':
+      return ['changed which identity providers Connect offers'];
     case 'federation_rule_create':
     case 'federation_rule_update': {
       const verb = parsed.name.endsWith('create') ? 'added' : 'changed';

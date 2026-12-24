@@ -2,11 +2,11 @@ use std::sync::Arc;
 
 use anyhow::{Result, ensure};
 use cc_lb_storage_api::{
-    DefaultPrincipalPluginChainEntryInput, FederationIssuerCreate, FederationIssuerUpdate,
-    FederationJitTemplate, FederationMappingMode, FederationMatchClaims, FederationRuleCreate,
-    FederationRuleUpdate, FederationSigningKeyCreate, FederationStore, PluginRegistryStore,
-    PluginSlotKind, PrincipalCreate, PrincipalKind, PrincipalStore, SigningKeyStatus, StorageError,
-    WasmBlob, WasmRegistryEntryInput, sparse_order,
+    DefaultPrincipalPluginChainEntryInput, FederationConnectChoice, FederationIssuerCreate,
+    FederationIssuerUpdate, FederationJitTemplate, FederationMappingMode, FederationMatchClaims,
+    FederationRuleCreate, FederationRuleUpdate, FederationSigningKeyCreate, FederationStore,
+    PluginRegistryStore, PluginSlotKind, PrincipalCreate, PrincipalKind, PrincipalStore,
+    SigningKeyStatus, StorageError, WasmBlob, WasmRegistryEntryInput, sparse_order,
 };
 use serde_json::json;
 use tokio::task::JoinSet;
@@ -23,6 +23,7 @@ where
 {
     issuer_and_rule_crud_and_revision_conflicts(Arc::clone(&backend)).await?;
     delete_issuer_with_rules_is_restricted(Arc::clone(&backend)).await?;
+    connect_choice_is_revisioned_and_apart_from_issuers(Arc::clone(&backend)).await?;
     external_identity_cross_authority_isolation(Arc::clone(&backend)).await?;
     jit_identity_concurrent_race_and_non_resurrection(Arc::clone(&backend)).await?;
     jit_principal_inherits_default_plugin_chains(Arc::clone(&backend)).await?;
@@ -442,6 +443,143 @@ where
                 matches!(bad_issuer, Err(StorageError::InvalidInput { .. })),
                 "expected InvalidInput for non-URL-safe issuer id {bad_id:?}, got {bad_issuer:?}"
             );
+        }
+        Ok(())
+    })
+    .await
+}
+
+fn connect_choice(default: Option<&str>, hidden: &[&str]) -> FederationConnectChoice {
+    FederationConnectChoice {
+        default_issuer_id: default.map(str::to_owned),
+        hidden_issuer_ids: hidden.iter().map(|id| (*id).to_owned()).collect(),
+    }
+}
+
+async fn connect_choice_is_revisioned_and_apart_from_issuers<B>(backend: Arc<B>) -> Result<()>
+where
+    B: ConformanceBackend,
+    B::Storage: FederationStore + 'static,
+{
+    with_conformance_fixture(backend, |storage| async move {
+        let initial = storage.get_federation_connect().await?;
+        ensure!(initial.choice == connect_choice(None, &[]) && initial.revision == 0);
+        for id in ["a", "b", "c", "d"] {
+            storage
+                .create_federation_issuer(
+                    FederationIssuerCreate {
+                        id: Some(id.to_owned()),
+                        name: id.to_owned(),
+                        issuer_url: format!("https://{id}.example.test"),
+                        jwks_uri: None,
+                        inline_jwks: Some("{\"keys\":[]}".to_owned()),
+                        proxy_header: None,
+                        fallback_subject_claim: None,
+                        audiences: vec!["cc-lb".to_owned()],
+                        enabled: true,
+                        seeded_by_config: false,
+                    },
+                    BASE_TS,
+                )
+                .await?;
+        }
+        let issuers = storage.list_federation_issuers().await?;
+        let fingerprint = storage.federation_revision_fingerprint().await?;
+
+        let first = connect_choice(Some("a"), &["b", "c"]);
+        let change = storage.update_federation_connect(0, first.clone()).await?;
+        ensure!(change.before == initial.choice);
+        ensure!(change.after.choice == first && change.after.revision == 1);
+        ensure!(storage.get_federation_connect().await? == change.after);
+
+        let stale = storage
+            .update_federation_connect(0, connect_choice(Some("d"), &[]))
+            .await;
+        ensure!(matches!(stale, Err(StorageError::Conflict { .. })));
+        for (refused, field) in [
+            (connect_choice(Some("b"), &["b"]), "default_issuer_id"),
+            (connect_choice(Some("gone"), &[]), "default_issuer_id"),
+            (connect_choice(None, &["a", "gone"]), "hidden_issuer_ids"),
+            (connect_choice(None, &["a\0"]), "hidden_issuer_ids"),
+        ] {
+            let result = storage.update_federation_connect(1, refused).await;
+            ensure!(
+                matches!(&result, Err(StorageError::InvalidInput { field: at, .. }) if at == field),
+                "{result:?}"
+            );
+        }
+        ensure!(storage.get_federation_connect().await? == change.after);
+
+        // Of writers that saw the same revision one wins, whole.
+        let mut writers = JoinSet::new();
+        for id in ["a", "b", "c", "d", "a", "b", "c", "d"] {
+            let storage = Arc::clone(&storage);
+            let hidden = if id == "a" { "b" } else { "a" };
+            writers.spawn(async move {
+                storage
+                    .update_federation_connect(1, connect_choice(Some(id), &[hidden]))
+                    .await
+            });
+        }
+        let mut won = Vec::new();
+        while let Some(result) = writers.join_next().await {
+            match result? {
+                Ok(change) => won.push(change.after),
+                Err(StorageError::Conflict { .. }) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        ensure!(won.len() == 1 && won[0].revision == 2);
+        ensure!(storage.get_federation_connect().await? == won[0]);
+
+        // Nothing above was a change to an issuer or to sign-in.
+        ensure!(storage.list_federation_issuers().await? == issuers);
+        ensure!(storage.federation_revision_fingerprint().await? == fingerprint);
+
+        // A deleted issuer leaves the choice, which counts as a change of it.
+        storage.update_federation_connect(2, first).await?;
+        ensure!(storage.delete_federation_issuer("d", 0).await?);
+        ensure!(storage.get_federation_connect().await?.revision == 3);
+        ensure!(storage.delete_federation_issuer("b", 7).await.is_err());
+        ensure!(storage.get_federation_connect().await?.revision == 3);
+        ensure!(storage.delete_federation_issuer("b", 0).await?);
+        let left = storage.get_federation_connect().await?;
+        ensure!(left.choice == connect_choice(Some("a"), &["c"]) && left.revision == 4);
+        ensure!(storage.delete_federation_issuer("a", 0).await?);
+        let left = storage.get_federation_connect().await?;
+        ensure!(left.choice == connect_choice(None, &["c"]) && left.revision == 5);
+
+        // Deletes and writes that meet neither deadlock nor leave a stray id.
+        for round in 0..10 {
+            let id = format!("race-{round}");
+            storage
+                .create_federation_issuer(
+                    FederationIssuerCreate {
+                        id: Some(id.clone()),
+                        name: id.clone(),
+                        issuer_url: format!("https://{id}.example.test"),
+                        jwks_uri: None,
+                        inline_jwks: Some("{\"keys\":[]}".to_owned()),
+                        proxy_header: None,
+                        fallback_subject_claim: None,
+                        audiences: vec!["cc-lb".to_owned()],
+                        enabled: true,
+                        seeded_by_config: false,
+                    },
+                    BASE_TS,
+                )
+                .await?;
+            let revision = storage.get_federation_connect().await?.revision;
+            let (written, deleted) = tokio::join!(
+                storage.update_federation_connect(revision, connect_choice(Some(&id), &["c"])),
+                storage.delete_federation_issuer(&id, 0),
+            );
+            ensure!(deleted?);
+            ensure!(matches!(
+                written,
+                Ok(_) | Err(StorageError::InvalidInput { .. })
+            ));
+            ensure!(storage.get_federation_connect().await?.choice == connect_choice(None, &["c"]));
         }
         Ok(())
     })

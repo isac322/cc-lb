@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use axum::{
     Extension, Json,
     extract::{Path, Query, State},
@@ -8,7 +10,8 @@ use axum::{
 use cc_lb_oidc::FederatedSigningKeyPair;
 use cc_lb_runtime_sync::federation_bootstrap::encrypt_signing_key_pkcs8;
 use cc_lb_storage_api::{
-    FederationIssuerCreate, FederationIssuerRecord, FederationIssuerUpdate, FederationJitTemplate,
+    FederationConnectChoice, FederationConnectRecord, FederationIssuerCreate,
+    FederationIssuerRecord, FederationIssuerUpdate, FederationJitTemplate,
     FederationJitTemplatePatch, FederationMappingMode, FederationMatchClaims,
     FederationMatchClaimsPatch, FederationRuleCreate, FederationRuleRecord, FederationRuleUpdate,
     FederationSigningKeyCreate, FederationSigningKeyRecord, SigningKeyStatus, StorageError,
@@ -38,6 +41,10 @@ pub(crate) fn router() -> ProtectedRouter {
         .route(
             "/admin/v1/federation/issuers/{id}",
             get(get_issuer).patch(update_issuer).delete(delete_issuer),
+        )
+        .route(
+            "/admin/v1/federation/connect",
+            get(get_connect).put(put_connect),
         )
         .route(
             "/admin/v1/federation/rules",
@@ -108,6 +115,15 @@ struct UpdateIssuerBody {
     fallback_subject_claim: Option<Option<String>>,
     audiences: Option<Vec<String>>,
     enabled: Option<bool>,
+}
+
+/// A `PUT` states the whole choice, so leaving either list out is an error.
+#[derive(Debug, Deserialize)]
+struct PutConnectBody {
+    expected_revision: Option<u64>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    default_issuer_id: Option<String>,
+    hidden_issuer_ids: BTreeSet<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -363,6 +379,90 @@ async fn delete_issuer(
         }
         Ok(false) => not_found("federation_issuer_not_found"),
         Err(err) => storage_mutation_error(err),
+    }
+}
+
+async fn get_connect(State(state): State<AdminState>) -> axum::response::Response {
+    let Some(storage) = state.storage.as_deref() else {
+        return storage_unavailable();
+    };
+    match storage.get_federation_connect().await {
+        Ok(record) => connect_response_with_etag(record),
+        Err(err) => storage_error(err),
+    }
+}
+
+/// Unlike the other federation writes this rebuilds nothing: only the Connect
+/// page reads the choice.
+async fn put_connect(
+    State(state): State<AdminState>,
+    Extension(identity): Extension<AdminIdentity>,
+    headers: HeaderMap,
+    Json(body): Json<serde_json::Value>,
+) -> axum::response::Response {
+    let Some(storage) = state.storage.as_deref() else {
+        return storage_unavailable();
+    };
+    // Read by hand: the extractor answers a wrong type with 422. Going through
+    // a map refuses the array that serde would take as fields in order.
+    let body = serde_json::from_value::<serde_json::Map<_, _>>(body)
+        .and_then(|fields| serde_json::from_value(fields.into()));
+    let body: PutConnectBody = match body {
+        Ok(body) => body,
+        Err(err) => {
+            return storage_error(StorageError::InvalidInput {
+                field: "body".to_owned(),
+                reason: err.to_string(),
+            });
+        }
+    };
+    let expected_revision = match resolve_expected_revision(&headers, body.expected_revision) {
+        Ok(rev) => rev,
+        Err(err) => return err.into_response(),
+    };
+    let choice = FederationConnectChoice {
+        default_issuer_id: body.default_issuer_id,
+        hidden_issuer_ids: body.hidden_issuer_ids,
+    };
+    let change = match storage
+        .update_federation_connect(expected_revision, choice)
+        .await
+    {
+        Ok(change) => change,
+        Err(err) => return storage_mutation_error(err),
+    };
+    let post_commit_tracker = state.post_commit_tracker.clone();
+    let continuation = async move {
+        if let Err(error) = record_admin_audit(
+            &state,
+            AdminAuditEvent {
+                identity: Some(&identity),
+                system_component: None,
+                action: "federation_connect_update",
+                route: "/admin/v1/federation/connect",
+                target_principal_id: None,
+                target_upstream: None,
+                api_key_id: None,
+                status: StatusCode::OK.as_u16(),
+                payload: Some(json!({
+                    "revision": change.after.revision,
+                    "before": change.before,
+                    "after": change.after.choice,
+                })),
+            },
+        )
+        .await
+        {
+            tracing::error!(error = %error, "federation connect audit write failed");
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "audit_write_failed");
+        }
+        connect_response_with_etag(change.after)
+    };
+    match complete_after_commit(&post_commit_tracker, continuation).await {
+        Ok(response) => response,
+        Err(PostCommitAborted) => {
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "storage_error")
+        }
     }
 }
 
@@ -743,6 +843,16 @@ fn issuer_response_with_etag(
         &format!("W/\"{}\"", record.revision),
     );
     (status, headers, Json(record)).into_response()
+}
+
+fn connect_response_with_etag(record: FederationConnectRecord) -> axum::response::Response {
+    let mut headers = HeaderMap::new();
+    insert_header(
+        &mut headers,
+        header::ETAG,
+        &format!("W/\"{}\"", record.revision),
+    );
+    (headers, Json(record)).into_response()
 }
 
 fn rule_response_with_etag(

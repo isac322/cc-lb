@@ -57,6 +57,7 @@ vi.mock('../lib/queries', async () => {
   const actual = await vi.importActual<typeof queries>('../lib/queries');
   return {
     ...actual,
+    useFederationConnect: vi.fn(),
     useFederationIssuers: vi.fn(),
     useFederationRules: vi.fn(),
     usePrincipals: vi.fn(),
@@ -178,6 +179,21 @@ function mockFederation(issuers: FederationIssuer[], rules: FederationRule[]) {
   mockRules(loaded({ rules }));
 }
 
+function mockConnect(result: object) {
+  vi.mocked(queries.useFederationConnect).mockReturnValue({
+    refetch: vi.fn(),
+    ...result,
+  } as never);
+}
+
+function choice(defaultId: string | null, hidden: string[] = []) {
+  return loaded({
+    default_issuer_id: defaultId,
+    hidden_issuer_ids: hidden,
+    revision: 0,
+  });
+}
+
 function mockStatus(status: object) {
   vi.mocked(queries.useStatus).mockReturnValue(
     loaded({ uptime_secs: 120, ...status }) as never,
@@ -267,6 +283,7 @@ beforeEach(() => {
   writeText.mockResolvedValue(undefined);
   installClipboard();
   mockFederation([], []);
+  mockConnect(choice(null));
   mockPrincipals([{ id: 'p_1', name: 'default', enabled: true }]);
   mockStatus({ public_proxy_url: 'https://proxy.example.com/' });
 });
@@ -331,6 +348,69 @@ test('the first enabled issuer with an enabled rule is used, workloads too', () 
       defaults({ authMode: 'workload_file', issuer: github }),
     ),
   );
+});
+
+test('starts with the default issuer, unless nobody can sign in through it', () => {
+  mockConnect(choice(ACCESS_ISSUER.id));
+  const startsWith = (
+    issuer: FederationIssuer,
+    authMode: 'oidc' | 'cloudflare_access',
+  ) =>
+    expect(shownText()).toBe(
+      buildConnectAgentPrompt(defaults({ authMode, issuer })),
+    );
+  mockFederation([ISSUER, ACCESS_ISSUER], [RULE, ACCESS_RULE]);
+  const view = renderConnect();
+  startsWith(ACCESS_ISSUER, 'cloudflare_access');
+
+  mockFederation(
+    [ISSUER, { ...ACCESS_ISSUER, enabled: false }],
+    [RULE, ACCESS_RULE],
+  );
+  view.rerender(page());
+  startsWith(ISSUER, 'oidc');
+
+  mockFederation(
+    [ISSUER, ACCESS_ISSUER],
+    [RULE, { ...ACCESS_RULE, enabled: false }],
+  );
+  view.rerender(page());
+  startsWith(ISSUER, 'oidc');
+});
+
+test('waits for the default, and does without it when it cannot be read', () => {
+  mockFederation([ACCESS_ISSUER, ISSUER], [ACCESS_RULE, RULE]);
+  mockConnect(LOADING);
+  const view = renderConnect();
+  expect(screen.queryByRole('button', { name: 'Copy prompt' })).toBeNull();
+
+  mockConnect(failed(new Error('boom')));
+  view.rerender(page());
+  expect(shownText()).toBe(
+    buildConnectAgentPrompt(
+      defaults({ authMode: 'cloudflare_access', issuer: ACCESS_ISSUER }),
+    ),
+  );
+});
+
+test('a hidden issuer is neither picked nor listed', async () => {
+  const user = createUser();
+  mockConnect(choice(null, [ACCESS_ISSUER.id]));
+  mockFederation([ACCESS_ISSUER, ISSUER], [ACCESS_RULE, RULE]);
+  const view = renderConnect();
+  expect(shownText()).toBe(
+    buildConnectAgentPrompt(defaults({ issuer: ISSUER })),
+  );
+  openOptions();
+  await user.click(screen.getByRole('combobox', { name: 'Federation issuer' }));
+  await screen.findByRole('option', { name: 'google-corp' });
+  expect(screen.queryByRole('option', { name: 'cloudflare-warp' })).toBeNull();
+  view.unmount();
+
+  // All hidden is the same as no federation at all.
+  mockFederation([ACCESS_ISSUER], [ACCESS_RULE]);
+  renderConnect();
+  expect(shownText('Claude Code prompt')).toContain('.config/cc-lb/proxy-key');
 });
 
 test('without federation it sets up a proxy key, and Federation says what is missing', async () => {

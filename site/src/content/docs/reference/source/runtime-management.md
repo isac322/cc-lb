@@ -1377,11 +1377,12 @@ Admin Web `/federation` lists identity providers with their rules, sign-ins and 
 The federation REST endpoints are mounted under `/admin/v1/federation`:
 
 - `GET` / `POST /admin/v1/federation/issuers`, `GET` / `PATCH` / `DELETE /admin/v1/federation/issuers/{id}`
+- `GET` / `PUT /admin/v1/federation/connect` (which issuers the Connect page starts with and leaves out)
 - `GET` / `POST /admin/v1/federation/rules`, `GET` / `PATCH` / `DELETE /admin/v1/federation/rules/{id}`
 - `GET /admin/v1/federation/identities`, `DELETE /admin/v1/federation/identities/{id}`
 - `GET /admin/v1/federation/signing-keys`, `POST /admin/v1/federation/signing-keys/rotate`, `POST /admin/v1/federation/signing-keys/{kid}/retire`
 
-All mutating federation routes use `If-Match` / `expected_revision` optimistic concurrency where specified, persist synchronous audit rows, and rebuild the serving replica's dynamic view (`add_dynamic_rebind_headers`). Clients exchange IdP tokens at the unauthenticated `POST /v1/oauth/token` and `POST /anthropic/v1/oauth/token` endpoints, or authenticate directly on proxy routes when an enabled issuer specifies an IAP `proxy_header`; see [Federated Proxy Authentication](https://github.com/isac322/cc-lb/blob/master/docs/federation.md) and [Consistency Contract](https://github.com/isac322/cc-lb/blob/master/docs/consistency-contract.md).
+All mutating federation routes use `If-Match` / `expected_revision` optimistic concurrency where specified, persist synchronous audit rows, and rebuild the serving replica's dynamic view (`add_dynamic_rebind_headers`), except `PUT /admin/v1/federation/connect`, which rebuilds nothing. Clients exchange IdP tokens at the unauthenticated `POST /v1/oauth/token` and `POST /anthropic/v1/oauth/token` endpoints, or authenticate directly on proxy routes when an enabled issuer specifies an IAP `proxy_header`; see [Federated Proxy Authentication](https://github.com/isac322/cc-lb/blob/master/docs/federation.md) and [Consistency Contract](https://github.com/isac322/cc-lb/blob/master/docs/consistency-contract.md).
 
 ## Editing startup configuration
 

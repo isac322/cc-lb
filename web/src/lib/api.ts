@@ -2559,6 +2559,16 @@ export interface UpdateFederationIssuerInput {
   enabled?: boolean;
 }
 
+/** Which issuers the Connect page starts with and leaves out. */
+export interface FederationConnectBody {
+  default_issuer_id: string | null;
+  hidden_issuer_ids: string[];
+}
+
+export interface FederationConnect extends FederationConnectBody {
+  revision: number;
+}
+
 export interface FederationMatchClaims {
   sub_exact?: string | null;
   sub_prefix?: string | null;
@@ -2694,6 +2704,19 @@ export function deleteFederationIssuer(
   return deleteJson(`/admin/v1/federation/issuers/${encodeURIComponent(id)}`, {
     ifMatch: revision,
   });
+}
+
+export function getFederationConnect(options?: {
+  signal?: AbortSignal;
+}): Promise<FederationConnect> {
+  return getJson('/admin/v1/federation/connect', options);
+}
+
+export function updateFederationConnect(
+  revision: number,
+  body: FederationConnectBody,
+): Promise<FederationConnect> {
+  return putJson('/admin/v1/federation/connect', body, { ifMatch: revision });
 }
 
 export function listFederationRules(

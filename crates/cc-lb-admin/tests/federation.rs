@@ -431,6 +431,96 @@ async fn federation_admin_crud_conflicts_signing_keys_and_audit() {
 }
 
 #[tokio::test]
+async fn connect_choice_is_validated_revisioned_and_audited() {
+    const URI: &str = "/admin/v1/federation/connect";
+    let server = admin_test_common::spawn_admin_server().await;
+    for id in ["one", "two"] {
+        let (status, _, created) = server
+            .client
+            .post_json(
+                "/admin/v1/federation/issuers",
+                json!({
+                    "id": id,
+                    "name": id,
+                    "issuer_url": format!("https://{id}.example.com"),
+                    "inline_jwks": "{\"keys\":[]}",
+                    "audiences": ["cc-lb"]
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+    }
+    let put = async |if_match: Option<&str>, body: Value| {
+        let headers: Vec<_> = if_match.map(|tag| ("if-match", tag)).into_iter().collect();
+        server.client.json("PUT", URI, Some(body), &headers).await
+    };
+    let choice = |default: Value, hidden: Value| json!({ "default_issuer_id": default, "hidden_issuer_ids": hidden });
+
+    let (status, headers, body) = server.client.get(URI).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["etag"], "W/\"0\"");
+    assert_eq!(
+        body,
+        json!({ "default_issuer_id": null, "hidden_issuer_ids": [], "revision": 0 })
+    );
+
+    for refused in [
+        choice(json!(1), json!([])),
+        choice(json!(null), json!(null)),
+        choice(json!(null), json!("one")),
+        choice(json!(null), json!([1])),
+        choice(json!("gone"), json!([])),
+        choice(json!(null), json!(["gone"])),
+        choice(json!("one"), json!(["one"])),
+        json!({ "default_issuer_id": "one" }),
+        json!({ "hidden_issuer_ids": [] }),
+        json!([]),
+        json!([null, null, []]),
+        json!([null, [], null]),
+    ] {
+        let (status, _, body) = put(Some("W/\"0\""), refused.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}: {body}");
+        assert_eq!(body["error"], "invalid_input");
+    }
+
+    let wanted = choice(json!("one"), json!(["two", "two"]));
+    let (status, _, _) = put(None, wanted.clone()).await;
+    assert_eq!(status, StatusCode::PRECONDITION_REQUIRED);
+    let (status, headers, body) = put(Some("W/\"0\""), wanted.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(headers["etag"], "W/\"1\"");
+    let saved = json!({ "default_issuer_id": "one", "hidden_issuer_ids": ["two"], "revision": 1 });
+    assert_eq!(body, saved);
+    let (status, _, body) = put(Some("W/\"0\""), choice(json!(null), json!([]))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"], "stale_revision");
+    assert_eq!(body["current_revision"], 1);
+    assert_eq!(server.client.get(URI).await.2, saved);
+
+    let (_, _, issuer) = server.client.get("/admin/v1/federation/issuers/one").await;
+    assert_eq!(issuer["revision"], 0);
+
+    let audits = server
+        .storage
+        .query_recent_audit(AuditQueryScope::All, 0, u64::MAX, 50, true)
+        .await
+        .unwrap();
+    let payloads: Vec<_> = audits
+        .iter()
+        .filter(|entry| entry.admin_action.as_deref() == Some("federation_connect_update"))
+        .map(|entry| entry.payload.clone().unwrap())
+        .collect();
+    assert_eq!(
+        payloads,
+        [json!({
+            "revision": 1,
+            "before": choice(json!(null), json!([])),
+            "after": choice(json!("one"), json!(["two"])),
+        })]
+    );
+}
+
+#[tokio::test]
 async fn federation_admin_hardening_regression() {
     let server = admin_test_common::spawn_admin_server().await;
 
