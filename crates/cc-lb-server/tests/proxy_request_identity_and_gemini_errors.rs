@@ -18,9 +18,9 @@ use cc_lb_control::api_keys::key_store::{CreateParams, KeyStore};
 use cc_lb_server::App;
 use cc_lb_server::app::build_app_with_storage;
 use cc_lb_storage_api::{
-    MetaStore, PrincipalCreate, PrincipalKind, PrincipalStore, RequestEvent, RequestEventKind,
-    RequestEventStore, RequestEventStreamFilters, StorageResult, UpstreamCreate, UpstreamKind,
-    UpstreamStore, UpstreamUpdate,
+    Limit, LimitKind, MetaStore, PrincipalCreate, PrincipalKind, PrincipalStore, RequestEvent,
+    RequestEventKind, RequestEventStore, RequestEventStreamFilters, StorageResult, UpstreamCreate,
+    UpstreamKind, UpstreamStore, UpstreamUpdate,
 };
 use cc_lb_storage_sqlite::{SqliteStorage, open_sqlite};
 use futures_util::{SinkExt, StreamExt};
@@ -131,6 +131,14 @@ impl Drop for Harness {
 
 impl Harness {
     async fn new(mode: ProviderMode) -> TestResult<Self> {
+        Self::with_options(mode, 1, Vec::new()).await
+    }
+
+    async fn with_options(
+        mode: ProviderMode,
+        timeout_secs: u64,
+        default_limits: Vec<Limit>,
+    ) -> TestResult<Self> {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("storage.sqlite");
@@ -219,7 +227,7 @@ impl Harness {
                 kind: PrincipalKind::Machine,
                 allowed_models: Vec::new(),
                 allowed_upstreams: Vec::new(),
-                default_limits: Vec::new(),
+                default_limits,
                 cache_keepalive: None,
                 openai_oauth_compat: None,
             },
@@ -243,12 +251,15 @@ impl Harness {
             ..Config::default()
         };
         config.runtime.data_dir = Some(directory.path().to_path_buf());
+        // The five-minute API-key usage poll lists models on the mock upstreams.
+        // Crossing its tick adds connections and can take the held response.
+        config.scheduler.recurring_jobs.clear();
         config.aead.key_env = "__CC_LB_TEST_KEY__".to_owned();
         config.admin.auth.providers = vec![AdminAuthProviderConfig::StaticToken {
             id: "fixture".to_owned(),
             token_env: "CARGO_PKG_NAME".to_owned(),
         }];
-        config.timeouts.upstream_total_secs = 1;
+        config.timeouts.upstream_total_secs = timeout_secs;
         config.timeouts.upstream_connect_secs = 1;
         let app =
             build_app_with_storage(config, None, storage.clone(), storage.clone(), aead, clock)
@@ -608,7 +619,10 @@ async fn gemini_http_timeouts_emit_deadline_exceeded_json_while_controls_hold() 
 async fn gemini_live_unsupported_uri_persists_operation_not_supported_row() -> TestResult<()> {
     let harness = Harness::new(ProviderMode::Fast).await?;
     let response = harness
-        .reject_websocket(&format!("/gemini/ws/unsupported?key={QUERY_SECRET}"), true)
+        .reject_websocket(
+            &format!("/gemini/ws/unsupported?access_token={QUERY_SECRET}"),
+            true,
+        )
         .await?;
     assert_eq!(response.status, StatusCode::NOT_FOUND);
     // Check the missing-row defect before the secondary canonical-path message contract.
@@ -640,7 +654,7 @@ async fn gemini_live_without_eligible_key_returns_gemini_503_and_local_route_err
     let harness = Harness::new(ProviderMode::Fast).await?;
     harness.disable_gemini().await?;
     let response = harness
-        .reject_websocket(&format!("{GEMINI_LIVE}?key={QUERY_SECRET}"), true)
+        .reject_websocket(&format!("{GEMINI_LIVE}?access_token={QUERY_SECRET}"), true)
         .await?;
     assert_eq!(response.status, StatusCode::SERVICE_UNAVAILABLE);
     assert!(
@@ -770,15 +784,18 @@ async fn gemini_live_provider_503_and_healthy_upgrade_controls_hold() -> TestRes
         .await?;
     let message = timeout(WAIT, client.next())
         .await?
-        .expect("provider error frame")?;
-    let Message::Text(message) = message else {
-        panic!("provider rejection must be a JSON frame");
+        .expect("provider rejection closes the session")?;
+    let Message::Close(Some(close)) = message else {
+        panic!("provider rejection must be a close frame, got {message:?}");
     };
-    let body: Value = sonic_rs::from_slice(message.as_bytes())?;
-    assert_eq!(body["status"], 503);
-    // Live upgrades downstream first; finish_handshake records the provider's later 503.
+    assert_eq!(u16::from(close.code), 1011);
+    assert_eq!(
+        close.reason.as_str(),
+        "provider WebSocket handshake rejected"
+    );
+    // The client was already upgraded when the provider refused.
     let rows = wait_for_row_count(&rejecting, 1).await?;
-    assert_eq!(rows[0].status, 503);
+    assert_eq!(rows[0].status, 101);
     assert_eq!(rows[0].error_code.as_deref(), Some("upstream_5xx"));
     assert_eq!(rejecting.upstream_accepts.load(Ordering::SeqCst), 1);
 
@@ -791,5 +808,56 @@ async fn gemini_live_provider_503_and_healthy_upgrade_controls_hold() -> TestRes
     assert_eq!(rows[0].status, 101);
     assert_eq!(rows[0].error_code.as_deref(), Some("client_closed_request"));
     healthy.assert_no_upstream_accepts();
+    Ok(())
+}
+
+/// A client that leaves while the provider has not answered yet is recorded
+/// like one that leaves later, and its limits are still refunded in full.
+#[tokio::test]
+async fn client_that_leaves_before_the_response_is_recorded_and_refunded() -> TestResult<()> {
+    let one_request = Limit {
+        kind: LimitKind::Requests,
+        window_secs: 3_600,
+        cap_micros: 1,
+    };
+    let harness = Harness::with_options(ProviderMode::Held, 60, vec![one_request]).await?;
+    let body = r#"{"contents":[{"parts":[{"text":"hello"}]}]}"#;
+    let mut client = TcpStream::connect(harness.address).await?;
+    client
+        .write_all(
+            format!(
+                "POST {GEMINI_HTTP} HTTP/1.1\r\nhost: proxy\r\nx-goog-api-key: {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                harness.key,
+                body.len(),
+            )
+            .as_bytes(),
+        )
+        .await?;
+    let deadline = Instant::now() + WAIT;
+    while harness.upstream_accepts.load(Ordering::SeqCst) == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the provider never got a request"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    drop(client);
+
+    let rows = wait_for_row_count(&harness, 1).await?;
+    assert_eq!(rows[0].status, 499);
+    assert_eq!(rows[0].error_code.as_deref(), Some("client_closed_request"));
+    assert_eq!(rows[0].output_tokens, None);
+
+    if let Some(release) = &harness.release {
+        assert!(release.is_closed(), "the held request must be cancelled");
+    }
+    let response = harness.send(harness.post(GEMINI_HTTP, true)?).await?;
+    assert_eq!(
+        response.status,
+        StatusCode::OK,
+        "the abandoned request must not consume the limit"
+    );
+    let response = harness.send(harness.post(GEMINI_HTTP, true)?).await?;
+    assert_eq!(response.status, StatusCode::TOO_MANY_REQUESTS);
     Ok(())
 }

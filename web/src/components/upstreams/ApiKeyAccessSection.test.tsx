@@ -193,6 +193,31 @@ function renderAccess(
 }
 
 describe('ApiKeyAccessSection header', () => {
+  test('a Muse subscription key says which client can use it', () => {
+    render(
+      <ApiKeyAccessSection
+        upstream={{
+          ...upstreamWith({
+            ...FULL,
+            provider: 'muse',
+            inference: 'subscription_only',
+          }),
+          kind: 'muse_api_key',
+        }}
+        onReplace={onReplace}
+      />,
+    );
+    const section = screen.getByTestId('api-key-access');
+    expect(within(section).getByRole('status').textContent).toBe(
+      'Muse Code only',
+    );
+    expect(section.textContent).toContain(
+      'Meta rejects this subscription key from other clients.',
+    );
+    expect(within(section).queryByText('Usage figures')).toBeNull();
+    expect(within(section).queryByText('Workspace')).toBeNull();
+  });
+
   test('summarizes the key and offers Re-check and Replace key', () => {
     const section = renderAccess(FULL);
 

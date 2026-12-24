@@ -8,8 +8,13 @@ import type {
 import { type APIRequestContext, expect, type Page, test } from '../ui-sdk';
 import { e2eState } from './harness';
 
-const PROVIDERS = ['anthropic', 'openai', 'gemini', 'xai'] as const;
+const PROVIDERS = ['anthropic', 'openai', 'gemini', 'xai', 'muse'] as const;
 type Provider = (typeof PROVIDERS)[number];
+const GEMINI_NON_QUOTA_KINDS = [
+  'gemini_api_key',
+  'vertex_api_key',
+  'vertex_credential',
+] as const;
 const WIDTHS = [390, 768, 1440] as const;
 
 function adminUrl(path: string): string {
@@ -65,16 +70,22 @@ interface Scenario {
 // or require fake-anthropic. Cleanup is restricted to the records created here.
 async function withScenario(
   request: APIRequestContext,
-  provider: Provider,
+  kind: `${Provider}_oauth` | (typeof GEMINI_NON_QUOTA_KINDS)[number],
   run: (scenario: Scenario) => Promise<void>,
 ): Promise<void> {
-  const tag = `subscription-preference-${provider}-${randomUUID()}`;
+  const tag = `subscription-preference-${kind}-${randomUUID()}`;
   // Visibility depends on the allowed upstream kind, not its connection
   // status. Create only the spec so no provider credentials can be used.
   const upstream = await createJson<Upstream>(request, '/upstreams', {
     name: tag,
-    kind: `${provider}_oauth`,
+    kind,
     warmup_enabled: false,
+    ...(kind === 'vertex_api_key' && { express: true }),
+    ...(kind === 'vertex_credential' && {
+      project_id: 'project-12345',
+      location: 'us-central1',
+      vertex_credential_type: 'authorized_user',
+    }),
   });
   let createdPrincipalId: string | undefined;
   try {
@@ -175,17 +186,55 @@ test.beforeEach(async ({ page }) => {
   }, e2eState().adminToken);
 });
 
-for (const provider of PROVIDERS) {
+const CASES = [
+  ...PROVIDERS.map((provider) => ({
+    provider,
+    kind: `${provider}_oauth` as const,
+    action: 'Use subscriptions first',
+    phrase: /subscriptions first/i,
+    help: 'Ranks subscriptions by quota and cache cost',
+  })),
+  ...GEMINI_NON_QUOTA_KINDS.map((kind) => ({
+    provider: 'gemini' as const,
+    kind,
+    action: 'Reuse Gemini cache first',
+    phrase: /Gemini cache reuse first/,
+    help: 'likely to reuse a matching prompt prefix',
+  })),
+];
+
+for (const { provider, kind, action, phrase, help } of CASES) {
   for (const width of WIDTHS) {
-    test(`${provider}: subscriptions first is saved, kept and removed at ${width}px`, async ({
+    test(`${kind}: the router preference is saved, kept and removed at ${width}px`, async ({
       page,
       request,
-    }) => {
+    }, testInfo) => {
       await page.setViewportSize({ width, height: 1000 });
-      await withScenario(request, provider, async ({ principal, pluginId, chain }) => {
+      await withScenario(request, kind, async ({ principal, pluginId, chain }) => {
         let drawer = await openRouting(page, principal.id, provider);
         await expectNoHorizontalOverflow(page);
-        await drawer.getByRole('button', { name: 'Use subscriptions first' }).click();
+
+        await drawer.getByRole('button', { name: `${action} info` }).click();
+        const tooltip = page.getByRole('tooltip');
+        await expect(tooltip).toContainText(help);
+        await expect(tooltip).toContainText('only the final choice below decides');
+        await expect(tooltip).toContainText('stays with its owner');
+        await expectNoHorizontalOverflow(page);
+        const drawerOverflow = await page
+          .getByTestId('principal-policy-drawer')
+          .evaluate((element) => element.scrollWidth - element.clientWidth);
+        expect(drawerOverflow, 'drawer has no horizontal overflow').toBeLessThanOrEqual(1);
+        const { left, right } = await tooltip.evaluate((element) => {
+          const bounds = element.getBoundingClientRect();
+          return { left: bounds.left, right: bounds.right };
+        });
+        expect(left, 'help starts within the viewport').toBeGreaterThanOrEqual(0);
+        expect(right, 'help ends within the viewport').toBeLessThanOrEqual(width);
+        await page.screenshot({
+          path: testInfo.outputPath(`router-preference-help-${width}.png`),
+        });
+
+        await drawer.getByRole('button', { name: action, exact: true }).click();
         // A draft writes nothing until Save.
         expect(await chain()).toEqual([]);
         await drawer.getByRole('button', { name: /^Save/ }).click();
@@ -200,11 +249,11 @@ for (const provider of PROVIDERS) {
 
         await page.reload();
         await expect(
-          page.getByRole('main').getByText(/subscriptions first/i).first(),
+          page.getByRole('main').getByText(phrase).first(),
         ).toBeVisible();
         drawer = await openRouting(page, principal.id, provider);
         await expect(
-          drawer.getByRole('button', { name: 'Use subscriptions first' }),
+          drawer.getByRole('button', { name: action, exact: true }),
         ).toHaveCount(0);
         await drawer
           .getByRole('button', { name: 'Remove subscription-preference' })
@@ -221,7 +270,7 @@ test('a failed save keeps the stored chain and says so', async ({
   page,
   request,
 }) => {
-  await withScenario(request, 'gemini', async (scenario) => {
+  await withScenario(request, 'gemini_oauth', async (scenario) => {
     await createJson<PluginChainEntry>(
       request,
       `/principals/${scenario.principal.id}/plugin-chain`,

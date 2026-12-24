@@ -108,6 +108,7 @@ const PROVIDER_NAME: Record<ProviderFamily, string> = {
   openai: 'OpenAI',
   gemini: 'Google',
   xai: 'xAI',
+  muse: 'Meta',
 };
 
 type FireLaneChoice = 'both' | WarmupLane;

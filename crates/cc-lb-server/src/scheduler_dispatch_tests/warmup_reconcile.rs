@@ -45,6 +45,7 @@ async fn create_oauth_upstream(
         oauth_profile: profile,
         scopes: Vec::new(),
         never_refresh: false,
+        muse: None,
     };
     UpstreamStore::create(
         fixture.storage.as_ref(),

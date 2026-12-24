@@ -28,6 +28,10 @@ For `openai_api_key` upstreams, snapshots preserve client-supplied `OpenAI-Organ
 
 Background prompt-cache replay is unsupported. Gemini cache evidence is a separate behavior and is not treated as absent by this scheduler.
 
+### Muse (`muse_api_key`, `muse_oauth`)
+
+Keepalive is unavailable. A Muse Code subscription accepts only Muse Code traffic, and cc-lb does not create billable renewals on a Muse API key. Clients can still set `prompt_cache_key` and `prompt_cache_retention`; cc-lb forwards both unchanged.
+
 Keep-alive firing is provider-gated: direct Anthropic OAuth and eligible, opted-in OpenAI Responses sessions may fire; Anthropic API-key replay and Gemini background replay remain unsupported. Unsupported enabled upstream kinds terminate the session with `terminal_reason=unsupported_provider`.
 
 ## What the scheduler does

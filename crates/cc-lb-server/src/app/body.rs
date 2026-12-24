@@ -17,8 +17,14 @@ pub(super) struct RequestBodyCaps {
 }
 
 impl RequestBodyCaps {
-    pub(super) fn for_path(self, path: &str) -> usize {
-        if path.starts_with("/v1/files") || cc_lb_engine::lifecycle::is_multipart_operation(path) {
+    pub(super) fn for_path(self, path: &str, provider: Option<cc_lb_domain::Provider>) -> usize {
+        // Muse container uploads are as large as Files uploads.
+        let muse_container_upload =
+            provider == Some(cc_lb_domain::Provider::Muse) && path.starts_with("/v1/containers/");
+        if path.starts_with("/v1/files")
+            || muse_container_upload
+            || cc_lb_engine::lifecycle::is_multipart_operation(path)
+        {
             self.files
         } else {
             self.messages
@@ -293,6 +299,35 @@ impl cc_lb_engine::LimitCostEstimator for PricingLimitCostEstimator {
             .map(|cost| cost.try_into().unwrap_or(i64::MAX))
     }
 
+    fn estimate_max_with_modalities_for_context(
+        &self,
+        model: &str,
+        estimate: cc_lb_pricing::ModalityAdmissionEstimate,
+        service_tier: Option<&str>,
+        pricing_context: cc_lb_pricing::PricingContext,
+    ) -> Option<i64> {
+        self.catalog
+            .estimate_max_with_modalities_for_context(
+                model,
+                estimate,
+                service_tier,
+                pricing_context,
+            )
+            .map(|cost| cost.try_into().unwrap_or(i64::MAX))
+    }
+
+    fn with_vertex_regional_uplift(&self, model: &str, cost_micros: i64) -> i64 {
+        cc_lb_pricing::with_vertex_regional_uplift(model, cost_micros)
+    }
+
+    fn gemini_search_micros(
+        &self,
+        model: &str,
+        pricing_context: cc_lb_pricing::PricingContext,
+    ) -> i64 {
+        self.catalog.gemini_search_micros(model, pricing_context)
+    }
+
     fn estimate_xai_image_generation(
         &self,
         model: &str,
@@ -303,6 +338,11 @@ impl cc_lb_engine::LimitCostEstimator for PricingLimitCostEstimator {
     ) -> Option<i64> {
         self.catalog
             .estimate_xai_image_generation(model, image_count, quality, resolution, size)
+            .map(|cost| cost.try_into().unwrap_or(i64::MAX))
+    }
+
+    fn estimate_muse_media(&self, model: &str, usage: &cc_lb_lifecycle::MediaUsage) -> Option<i64> {
+        cc_lb_pricing::estimate_muse_media_cost(model, usage)
             .map(|cost| cost.try_into().unwrap_or(i64::MAX))
     }
 }
@@ -333,16 +373,29 @@ pub(super) async fn lifecycle_handler(
             );
         }
     };
-    if parts.extensions.get::<ProviderScope>().map(|scope| scope.0)
-        == Some(cc_lb_domain::Provider::Xai)
-        && !cc_lb_engine::is_xai_http_route(&parts.method, parts.uri.path())
-    {
+    let provider_scope = parts.extensions.get::<ProviderScope>().map(|scope| scope.0);
+    let unsupported_native_scope = match provider_scope {
+        Some(provider @ cc_lb_domain::Provider::Xai) => {
+            (!cc_lb_engine::is_xai_http_route(&parts.method, parts.uri.path())).then_some(provider)
+        }
+        Some(provider @ cc_lb_domain::Provider::Muse) => {
+            (!cc_lb_engine::is_muse_http_route(&parts.method, parts.uri.path())).then_some(provider)
+        }
+        Some(
+            cc_lb_domain::Provider::Anthropic
+            | cc_lb_domain::Provider::Openai
+            | cc_lb_domain::Provider::Gemini,
+        )
+        | None => None,
+    };
+    if let Some(provider) = unsupported_native_scope {
         if let Some(observer) = observer.as_ref() {
             state.lifecycle.record_local_auth_succeeded(&auth, observer);
             observer.terminate_local(TerminalClassification::OPERATION_NOT_SUPPORTED);
         }
-        return provider_scope_error_response(
-            cc_lb_domain::Provider::Xai,
+        return provider_route_error_response(
+            provider,
+            parts.uri.path(),
             StatusCode::NOT_FOUND,
             "operation_not_supported",
             "requested operation is not supported",
@@ -357,7 +410,7 @@ pub(super) async fn lifecycle_handler(
             .lifecycle
             .record_authentication_completed(&auth, observer);
     }
-    let cap = state.body_caps.for_path(parts.uri.path());
+    let cap = state.body_caps.for_path(parts.uri.path(), provider_scope);
     let body_read_started = Instant::now();
     let body_read_span = tracing::info_span!(
         "proxy.read_request_body",
@@ -400,12 +453,8 @@ pub(super) async fn lifecycle_handler(
                 observer.set_request_body_timing(body_read_ms, None);
                 observer.terminate_body_too_large(cap as u64);
             }
-            let provider = body_too_large_provider(
-                &parts.method,
-                parts.uri.path(),
-                parts.extensions.get::<ProviderScope>().map(|scope| scope.0),
-            );
-            return body_too_large_response(provider);
+            let provider = body_too_large_provider(&parts.method, parts.uri.path(), provider_scope);
+            return body_too_large_response(provider, parts.uri.path());
         }
         Err(RequestBodyReadError::Read(source)) => {
             body_read_span.record("outcome", "read_error");
@@ -413,11 +462,13 @@ pub(super) async fn lifecycle_handler(
             if let Some(observer) = observer.as_ref() {
                 observer.set_request_body_timing(body_read_ms, None);
             }
-            let mut response = if parts.extensions.get::<ProviderScope>().map(|scope| scope.0)
-                == Some(cc_lb_domain::Provider::Xai)
+            let mut response = if let Some(
+                provider @ (cc_lb_domain::Provider::Xai | cc_lb_domain::Provider::Muse),
+            ) = provider_scope
             {
-                provider_scope_error_response(
-                    cc_lb_domain::Provider::Xai,
+                provider_route_error_response(
+                    provider,
+                    parts.uri.path(),
                     StatusCode::BAD_REQUEST,
                     "invalid_request_error",
                     "request body could not be read",
@@ -575,9 +626,13 @@ pub(super) fn body_too_large_provider(
     })
 }
 
-pub(super) fn body_too_large_response(provider: cc_lb_domain::Provider) -> Response<Body> {
-    provider_scope_error_response(
+pub(super) fn body_too_large_response(
+    provider: cc_lb_domain::Provider,
+    path: &str,
+) -> Response<Body> {
+    provider_route_error_response(
         provider,
+        path,
         StatusCode::PAYLOAD_TOO_LARGE,
         "body_too_large",
         "request body exceeds configured cap",
@@ -878,6 +933,23 @@ pub(super) fn json_response(status: StatusCode, value: impl Serialize) -> Respon
     }
 }
 
+/// Recognizes a client that disconnects while its request is still handled: the
+/// server then drops the handler future instead of completing it.
+struct ClientLeftGuard {
+    observer: cc_lb_engine::LifecycleContext,
+    drain: cc_lb_engine::DrainController,
+    pending: bool,
+}
+
+impl Drop for ClientLeftGuard {
+    fn drop(&mut self) {
+        // A panic or a forced shutdown ends the future too.
+        if self.pending && !std::thread::panicking() && !self.drain.is_force_closed() {
+            self.observer.mark_client_left();
+        }
+    }
+}
+
 pub(super) async fn lifecycle_middleware(
     State(state): State<ProxyState>,
     mut request: Request<Body>,
@@ -889,6 +961,7 @@ pub(super) async fn lifecycle_middleware(
             cc_lb_domain::Provider::Openai => "openai",
             cc_lb_domain::Provider::Gemini => "gemini",
             cc_lb_domain::Provider::Xai => "xai",
+            cc_lb_domain::Provider::Muse => "muse",
         };
         tracing::Span::current().record("cc_lb.provider_scope", provider);
     }
@@ -900,15 +973,28 @@ pub(super) async fn lifecycle_middleware(
             .expect("request_id_middleware sets valid UTF-8 request-id")
             .to_owned();
         let context = cc_lb_engine::LifecycleContext::new(request_id, bus, &state.clock);
-        context.set_event_kind(cc_lb_request_log::RequestEventKind::from_path(
+        context.set_ingress(
+            request.method(),
             request.uri().path(),
-        ));
+            request
+                .extensions()
+                .get::<ProviderScope>()
+                .map(|scope| scope.0),
+        );
         context
     });
     if let Some(c) = ctx.as_ref() {
         request.extensions_mut().insert(c.clone());
     }
+    let mut client_left = ctx.clone().map(|observer| ClientLeftGuard {
+        observer,
+        drain: state.drain_controller.clone(),
+        pending: true,
+    });
     let mut response = next.run(request).await;
+    if let Some(guard) = client_left.as_mut() {
+        guard.pending = false;
+    }
     // Only a response carrying an explicit terminal marker is finalized here.
     // A streaming proxy response returns headers long before its body
     // finishes, so terminating unconditionally would finalize every stream at
@@ -972,7 +1058,7 @@ mod tests {
                 }),
             ),
         ] {
-            let response = body_too_large_response(provider);
+            let response = body_too_large_response(provider, "/v1/responses");
             assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
             assert_eq!(
                 response.headers()[axum::http::header::CONTENT_TYPE],
@@ -989,6 +1075,26 @@ mod tests {
                 expected,
                 "provider={provider:?}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn muse_413_envelope_follows_the_route() {
+        for (path, anthropic) in [
+            ("/v1/messages", true),
+            ("/v1/messages/count_tokens", true),
+            ("/v1/responses", false),
+            ("/v1/files", false),
+        ] {
+            let body = body_too_large_response(Provider::Muse, path)
+                .into_body()
+                .collect()
+                .await
+                .expect("error body should collect")
+                .to_bytes();
+            let body: Value = serde_json::from_slice(&body).expect("error body should be json");
+            assert_eq!(body.get("type").is_some(), anthropic, "{path}");
+            assert_eq!(body["error"]["type"], "body_too_large", "{path}");
         }
     }
 

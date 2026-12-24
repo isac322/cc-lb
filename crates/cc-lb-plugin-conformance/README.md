@@ -57,7 +57,7 @@ This is the static gate to run in CI whenever the plugin or host crates change.
 `run()` builds a live wasmtime runtime, registers the plugin, and exercises each
 provider-qualified hook boundary with a canonical sample payload:
 
-- `filter` uses Filter Wire V3 (`v3::FilterRequest`, with `service_tier = Some("priority")` and `NativeCachePricing`) or V4 (`v4::FilterRequest`, adding `NativeCachePricingProvider::Xai`).
+- `filter` uses Filter Wire V3 (`v3::FilterRequest`, with `service_tier = Some("priority")` and `NativeCachePricing`), V4 (`v4::FilterRequest`, adding `NativeCachePricingProvider::Xai` and a fixed `now_unix_millis`), or V5 (`v5::FilterRequest`, adding `NativeCachePricingProvider::Muse`).
 - `shape` dispatches Shape Wire V2 (`v2::*`) and V3 (`v3::ShapeRequest` -> `v3::ShapeResponse` with `Passthrough` and `ResponseTransformDirective::Bypass`) with `UpstreamIdentity`; `transform_response`, `transform_sse_event`, `transform_realtime_frame`, and `shape_envelope_gemini` use Shape Wire V2 (`v2::*`).
 
 It verifies allocator exports, hook exports, and rkyv encode/decode round-trips.
@@ -98,7 +98,7 @@ fn plugin_passes_boundary_smoke() {
 
 All hooks in `cc_lb.plugin.v2` are provider-qualified. Select
 `ProviderFamily::Anthropic` (the default for `for_filter`/`for_shape`),
-`ProviderFamily::Openai`, `ProviderFamily::Gemini`, or `ProviderFamily::Xai` on the suite builder
+`ProviderFamily::Openai`, `ProviderFamily::Gemini`, `ProviderFamily::Xai`, or `ProviderFamily::Muse` on the suite builder
 before running the admission check and boundary smoke. The selected provider
 resolves only its qualified exports.
 
@@ -122,8 +122,9 @@ response and SSE builders use the same provider-qualified names.
 
 Each hook uses its single active wire contract:
 
-- V3/V4 filter requests (`v3::FilterRequest` / `v4::FilterRequest`) carry provider-appropriate candidates,
-  subscription quotas, and `NativeCachePricing`.
+- V3/V4/V5 filter requests (`v3::FilterRequest` / `v4::FilterRequest` / `v5::FilterRequest`) carry provider-appropriate candidates,
+  subscription quotas, and `NativeCachePricing`. Set `now_unix_millis` on a V4 or V5
+  request to test a deadline or freshness boundary.
 - V2 shape, buffered-response, and SSE requests include a synthetic principal,
   `Upstream`, and matching `UpstreamIdentity`.
 - V2 Realtime/Live frame requests include the provider's WebSocket path,
@@ -147,6 +148,8 @@ Provider fixtures are network-free and use synthetic identities:
 - xAI covers Grok Responses HTTP request, response, and SSE shapes. Its
   realtime fixture exercises the wire boundary only; it does not imply a
   supported realtime transport.
+- Muse covers Responses HTTP request, response, and SSE shapes, plus a
+  synthetic `/v1/voice/realtime` frame.
 
 For a Gemini OAuth Code Assist shape plugin, the optional
 `shape_envelope_gemini` export is exercised with a `ShapeEnvelopeGeminiRequest`
@@ -159,7 +162,7 @@ boundary calls; it does not make provider API calls or assert plugin business
 semantics.
 
 The fixture builders and provider selectors are re-exported from
-`cc_lb_plugin_conformance::prelude` together with the V2/V3/V4 request and result
+`cc_lb_plugin_conformance::prelude` together with the V2/V3/V4/V5 request and result
 types used by semantic tests.
 
 ## Links

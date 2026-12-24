@@ -34,14 +34,18 @@ pub struct RequestEventStreamFilters {
     pub model: Option<String>,
     pub upstream_id: Option<Uuid>,
     pub provider_upstream_ids: Option<Vec<Uuid>>,
-    /// With a provider scope, also include rows with no upstream and one of
-    /// these stored event kinds.
+    /// With a provider scope, also include rows with no upstream, no recorded
+    /// ingress provider, and one of these stored event kinds.
     pub provider_unrouted_event_kinds: Option<Vec<cc_lb_request_log::RequestEventKind>>,
+    /// With a provider scope, also include rows with no upstream whose
+    /// recorded ingress provider is one of these.
+    pub ingress_providers: Vec<cc_lb_domain::Provider>,
     pub status_class: Option<StatusClass>,
     pub errors_only: bool,
     /// Endpoint classification filter. `Some(kinds)` matches rows whose
     /// effective kind (renewal via `source_kind` precedence, else stored
     /// `event_kind`, else `unclassified` for historical NULLs) is in `kinds`.
+    /// `audio` also matches Gemini rows with an `audio_activity`.
     /// When set, it bypasses the implicit `source_kind <> 'renewal'`
     /// exclusion on list/histogram queries unless `source_kind` is also
     /// explicitly supplied.
@@ -327,6 +331,13 @@ pub fn derive_pricing_completeness(input: PricingCompletenessInput) -> Option<Pr
     } else {
         Some(PricingCompleteness::Unknown)
     }
+}
+
+/// The one dimension a collapsed rollup read keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UsageRollupGrouping {
+    Bucket,
+    Upstream,
 }
 
 /// Upstream selection for a principal totals projection.

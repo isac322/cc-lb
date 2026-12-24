@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Dispatch Filter Wire V5 handlers (`types::v5::FilterRequest`), which identify Muse native cache pricing.
+
 ## [0.3.0](https://github.com/isac322/cc-lb/compare/cc-lb-pdk-wasmtime-v0.2.0...cc-lb-pdk-wasmtime-v0.3.0) - 2026-12-07
 
 ### Added

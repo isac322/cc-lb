@@ -5,6 +5,9 @@ mod cost;
 pub mod lifecycle_pricing_subscriber;
 pub mod loader;
 mod loader_cache;
+mod modality;
+mod muse;
+mod openai_audio;
 mod subscription_rules;
 mod tier_resolver;
 pub mod xai_catalog_parser;
@@ -15,6 +18,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use arc_swap::ArcSwap;
+use catalog_parser::PricingEpoch;
+use cc_lb_clock::ClockHandle;
 use serde::{Deserialize, Serialize};
 
 pub use cost::{
@@ -24,6 +29,8 @@ pub use cost::{
 use cost::{
     record_missing_price_field, resolved_cache_creation_1h_price, virtual_cost_with_gemini_rates,
 };
+pub use muse::estimate_muse_media_cost;
+pub use openai_audio::OpenaiAudioRates;
 pub use subscription_rules::PricingContext;
 use tier_resolver::{resolve_optional_price, resolve_tier_rate};
 
@@ -103,6 +110,8 @@ pub(crate) fn compute_usage_slices_cost_in_snapshot(
     model: &str,
     slices: &[cc_lb_lifecycle::UsagePricingSlice],
     pricing_context: PricingContext,
+    gemini_rates: Option<&HashMap<String, catalog_parser::GeminiModelRates>>,
+    vertex_regional_endpoint: bool,
 ) -> ComputedCostBreakdown {
     if slices.is_empty() {
         return ComputedCostBreakdown::unknown();
@@ -149,31 +158,55 @@ pub(crate) fn compute_usage_slices_cost_in_snapshot(
             PricingContext::Api
             | PricingContext::Gemini
             | PricingContext::Vertex
-            | PricingContext::Xai => pricing_context,
+            | PricingContext::Xai
+            | PricingContext::Muse => pricing_context,
             PricingContext::OpenaiSubscription { .. } => PricingContext::OpenaiSubscription {
                 funding: slice.funding,
             },
         };
-        let slice_cost = compute_usage_fields_cost_in_snapshot(
-            snapshot,
-            model,
-            slice.input_tokens,
-            slice.output_tokens,
-            slice.input_image_tokens,
-            slice.output_image_tokens,
-            slice.cache_creation_input_tokens,
-            slice.cache_creation_input_tokens_5m,
-            slice.cache_creation_input_tokens_1h,
-            slice.cache_read_input_tokens,
-            slice.cache_write_input_tokens,
-            slice.cache_write_input_tokens_30m,
-            slice.cache_write_input_tokens_12h,
-            slice.cache_write_evidence,
-            slice.service_tier.as_deref(),
-            true,
-            slice_context,
-            cost::GeminiCostOptions::default(),
-        );
+        let model = slice.model.as_deref().unwrap_or(model);
+        let slice_cost = if pricing_context == PricingContext::Muse {
+            muse_slice_cost(snapshot, model, slice, now_unix_secs())
+        } else {
+            let tool_input_tokens = slice.tool_use_prompt_tokens.unwrap_or_default();
+            openai_audio::openai_audio_cost(
+                snapshot,
+                model,
+                slice_context,
+                slice.media_usage.as_ref(),
+                slice.modalities.as_ref(),
+                || {
+                    compute_usage_fields_cost_in_snapshot(
+                        snapshot,
+                        model,
+                        slice.input_tokens.saturating_add(tool_input_tokens),
+                        slice.output_tokens,
+                        slice.input_image_tokens,
+                        slice.output_image_tokens,
+                        slice.cache_creation_input_tokens,
+                        slice.cache_creation_input_tokens_5m,
+                        slice.cache_creation_input_tokens_1h,
+                        slice.cache_read_input_tokens,
+                        slice.cache_write_input_tokens,
+                        slice.cache_write_input_tokens_30m,
+                        slice.cache_write_input_tokens_12h,
+                        slice.cache_write_evidence,
+                        slice.service_tier.as_deref(),
+                        true,
+                        slice_context,
+                        cost::GeminiCostOptions {
+                            model_rates: gemini_rates,
+                            regional_vertex: vertex_regional_endpoint,
+                            tools: slice.server_side_tool_usage.as_ref(),
+                            modalities: slice.modalities,
+                            tool_input_tokens,
+                            thinking_tokens: slice.thinking_tokens.unwrap_or_default(),
+                            context_tokens: slice.pricing_context_tokens,
+                        },
+                    )
+                },
+            )
+        };
         if slice_cost.pricing_status == PricingStatus::Unknown {
             all_slices_catalog_priced = false;
             if let Some(ticks) = slice.provider_cost_usd_ticks {
@@ -231,6 +264,109 @@ pub(crate) fn compute_usage_slices_cost_in_snapshot(
     }
 }
 
+fn now_unix_secs() -> u64 {
+    cc_lb_clock::unix_secs(cc_lb_clock::Clock::now(&cc_lb_clock::SystemClock))
+}
+
+fn muse_slice_cost(
+    snapshot: &CatalogSnapshot,
+    model: &str,
+    slice: &cc_lb_lifecycle::UsagePricingSlice,
+    now_unix_secs: u64,
+) -> ComputedCostBreakdown {
+    muse::muse_cost(
+        snapshot,
+        model,
+        muse::MuseUsage {
+            media: slice.media_usage.as_ref(),
+            tools: slice.server_side_tool_usage.as_ref(),
+            gross_input_tokens: slice
+                .input_tokens
+                .saturating_add(slice.cache_read_input_tokens)
+                .saturating_add(slice.cache_creation_input_tokens),
+            input_history_unreported: slice.input_history_unreported,
+        },
+        now_unix_secs,
+        || {
+            muse_token_cost(
+                snapshot,
+                model,
+                slice.input_tokens,
+                slice.output_tokens,
+                slice.cache_creation_input_tokens,
+                slice.cache_read_input_tokens,
+                slice.service_tier.as_deref(),
+            )
+        },
+    )
+}
+
+fn muse_snapshot_cost(
+    snapshot: &CatalogSnapshot,
+    model: &str,
+    usage: &cc_lb_lifecycle::UsageSnapshot,
+    now_unix_secs: u64,
+) -> ComputedCostBreakdown {
+    muse::muse_cost(
+        snapshot,
+        model,
+        muse::MuseUsage {
+            media: usage.media_usage.as_ref(),
+            tools: usage.server_side_tool_usage.as_ref(),
+            gross_input_tokens: usage
+                .input_tokens
+                .saturating_add(usage.cache_read_input_tokens)
+                .saturating_add(usage.cache_creation_input_tokens),
+            input_history_unreported: usage.input_history_unreported,
+        },
+        now_unix_secs,
+        || {
+            muse_token_cost(
+                snapshot,
+                model,
+                usage.input_tokens,
+                usage.output_tokens,
+                usage.cache_creation_input_tokens,
+                usage.cache_read_input_tokens,
+                usage.service_tier.as_deref(),
+            )
+        },
+    )
+}
+
+/// Muse has no cache-write price, so created cache tokens are passed without a
+/// lifetime and billed as ordinary input.
+fn muse_token_cost(
+    snapshot: &CatalogSnapshot,
+    model: &str,
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_creation_input_tokens: u64,
+    cache_read_input_tokens: u64,
+    service_tier: Option<&str>,
+) -> ComputedCostBreakdown {
+    compute_usage_fields_cost_in_snapshot(
+        snapshot,
+        model,
+        input_tokens,
+        output_tokens,
+        None,
+        None,
+        cache_creation_input_tokens,
+        0,
+        0,
+        cache_read_input_tokens,
+        None,
+        None,
+        None,
+        None,
+        service_tier,
+        true,
+        PricingContext::Muse,
+        cost::GeminiCostOptions::default(),
+    )
+}
+
 /// Prices each upstream call slice independently against a single catalog snapshot.
 #[cfg(test)]
 pub(crate) fn compute_usage_slices_cost(
@@ -241,8 +377,15 @@ pub(crate) fn compute_usage_slices_cost(
     if slices.is_empty() {
         return ComputedCostBreakdown::unknown();
     }
-    let snapshot = global_catalog().current();
-    compute_usage_slices_cost_in_snapshot(&snapshot, model, slices, pricing_context)
+    let installed = global_catalog().active();
+    compute_usage_slices_cost_in_snapshot(
+        &installed.catalog,
+        model,
+        slices,
+        pricing_context,
+        Some(&installed.gemini_rates),
+        false,
+    )
 }
 
 /// Prices a normalized usage snapshot without treating absent or invalid usage as free.
@@ -271,12 +414,30 @@ pub fn compute_usage_snapshot_cost_for_endpoint(
     pricing_context: PricingContext,
     vertex_regional_endpoint: bool,
 ) -> ComputedCostBreakdown {
+    compute_usage_snapshot_cost_in_catalog(
+        global_catalog(),
+        model,
+        usage,
+        usage_present,
+        pricing_context,
+        vertex_regional_endpoint,
+    )
+}
+
+fn compute_usage_snapshot_cost_in_catalog(
+    catalog: &PriceCatalog,
+    model: &str,
+    usage: &cc_lb_lifecycle::UsageSnapshot,
+    usage_present: bool,
+    pricing_context: PricingContext,
+    vertex_regional_endpoint: bool,
+) -> ComputedCostBreakdown {
     if !usage_present
         || usage.cache_write_evidence == Some(cc_lb_request_log::RequestCacheEvidence::Invalid)
     {
         return ComputedCostBreakdown::unknown();
     }
-    let installed = global_catalog().snapshot.load();
+    let installed = catalog.active();
     let snapshot = &installed.catalog;
     if !usage.pricing_slices.is_empty() {
         return compute_usage_slices_cost_in_snapshot(
@@ -284,6 +445,8 @@ pub fn compute_usage_snapshot_cost_for_endpoint(
             model,
             &usage.pricing_slices,
             pricing_context,
+            Some(&installed.gemini_rates),
+            vertex_regional_endpoint,
         );
     }
     if pricing_context == PricingContext::Xai
@@ -295,34 +458,51 @@ pub fn compute_usage_snapshot_cost_for_endpoint(
             .map(ComputedCostBreakdown::known_total_only)
             .unwrap_or_else(ComputedCostBreakdown::unknown);
     }
+    if pricing_context == PricingContext::Muse {
+        return muse_snapshot_cost(snapshot, model, usage, now_unix_secs());
+    }
     let is_derived_variant = snapshot.is_derived_xai_variant(model, pricing_context);
-    let breakdown = compute_usage_fields_cost_in_snapshot(
+    let token_cost = || {
+        compute_usage_fields_cost_in_snapshot(
+            snapshot,
+            model,
+            usage
+                .input_tokens
+                .saturating_add(usage.tool_use_prompt_tokens.unwrap_or_default()),
+            usage.output_tokens,
+            usage
+                .input_image_tokens
+                .map(|tokens| tokens.min(usage.input_tokens)),
+            usage.output_image_tokens,
+            usage.cache_creation_input_tokens,
+            usage.cache_creation_input_tokens_5m,
+            usage.cache_creation_input_tokens_1h,
+            usage.cache_read_input_tokens,
+            usage.cache_write_input_tokens,
+            usage.cache_write_input_tokens_30m,
+            usage.cache_write_input_tokens_12h,
+            usage.cache_write_evidence,
+            usage.service_tier.as_deref(),
+            true,
+            pricing_context,
+            cost::GeminiCostOptions {
+                model_rates: Some(&installed.gemini_rates),
+                regional_vertex: vertex_regional_endpoint,
+                tools: usage.server_side_tool_usage.as_ref(),
+                modalities: usage.modalities,
+                tool_input_tokens: usage.tool_use_prompt_tokens.unwrap_or_default(),
+                thinking_tokens: usage.thinking_tokens,
+                context_tokens: None,
+            },
+        )
+    };
+    let breakdown = openai_audio::openai_audio_cost(
         snapshot,
         model,
-        usage
-            .input_tokens
-            .saturating_add(usage.tool_use_prompt_tokens.unwrap_or_default()),
-        usage.output_tokens,
-        usage
-            .input_image_tokens
-            .map(|tokens| tokens.min(usage.input_tokens)),
-        usage.output_image_tokens,
-        usage.cache_creation_input_tokens,
-        usage.cache_creation_input_tokens_5m,
-        usage.cache_creation_input_tokens_1h,
-        usage.cache_read_input_tokens,
-        usage.cache_write_input_tokens,
-        usage.cache_write_input_tokens_30m,
-        usage.cache_write_input_tokens_12h,
-        usage.cache_write_evidence,
-        usage.service_tier.as_deref(),
-        usage_present,
         pricing_context,
-        cost::GeminiCostOptions {
-            model_rates: Some(&installed.gemini_rates),
-            regional_vertex: vertex_regional_endpoint,
-            tools: usage.server_side_tool_usage.as_ref(),
-        },
+        usage.media_usage.as_ref(),
+        usage.modalities.as_ref(),
+        token_cost,
     );
     if breakdown.pricing_status == PricingStatus::Known {
         if is_derived_variant && let Some(ticks) = usage.provider_cost_usd_ticks {
@@ -342,6 +522,118 @@ pub fn compute_usage_snapshot_cost_for_endpoint(
         .map(xai_ticks_to_micros_usd)
         .map(ComputedCostBreakdown::known_total_only)
         .unwrap_or_else(ComputedCostBreakdown::unknown)
+}
+
+/// Raises a Vertex admission estimate by the regional-endpoint surcharge of
+/// `model`, matching the final price of a regional request.
+pub fn with_vertex_regional_uplift(model: &str, cost_micros: i64) -> i64 {
+    let installed = global_catalog().active();
+    installed
+        .catalog
+        .resolve_model_entry_for_context(model, PricingContext::Vertex)
+        .and_then(|entry| installed.gemini_rates.get(entry.model_key.as_ref()))
+        .and_then(|rates| rates.regional_endpoint_uplift_ppm)
+        .map_or(cost_micros, |ppm| {
+            let raised = (i128::from(cost_micros) * i128::from(ppm) + 999_999) / 1_000_000;
+            i64::try_from(raised).unwrap_or(i64::MAX)
+        })
+}
+
+/// Google Search charge of one grounded turn.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GeminiSearchCharge {
+    pub micros: i64,
+    /// False when `micros` is only a lower bound. The provider bills per query
+    /// and did not report how many it ran, which counts as at least one, or the
+    /// catalog has no search rate, which counts as zero.
+    pub known: bool,
+}
+
+/// Prices the `server_side_tool_usage` of one Gemini turn, so that a turn with
+/// an unknown query count does not hide the cost of the others.
+pub fn gemini_search_charge(
+    model: &str,
+    pricing_context: PricingContext,
+    turn: &BTreeMap<String, u64>,
+) -> GeminiSearchCharge {
+    gemini_search_charge_in_catalog(global_catalog(), model, pricing_context, turn)
+}
+
+fn gemini_search_charge_in_catalog(
+    catalog: &PriceCatalog,
+    model: &str,
+    pricing_context: PricingContext,
+    turn: &BTreeMap<String, u64>,
+) -> GeminiSearchCharge {
+    let installed = catalog.active();
+    let rates = if matches!(
+        pricing_context,
+        PricingContext::Gemini | PricingContext::Vertex
+    ) {
+        installed
+            .catalog
+            .resolve_model_entry_for_context(model, pricing_context)
+            .and_then(|entry| installed.gemini_rates.get(entry.model_key.as_ref()))
+    } else {
+        None
+    };
+    cost::gemini_search_charge(turn, rates).unwrap_or(GeminiSearchCharge {
+        micros: 0,
+        known: false,
+    })
+}
+
+/// Highest catalog threshold that a prompt of `gross_input_tokens` exceeds
+/// under any rate of `model`, 0 when none. Turns with the same floor are priced
+/// at the same rates, so a session can sum them into one
+/// [`cc_lb_lifecycle::UsagePricingSlice`].
+pub fn pricing_band_floor(
+    model: &str,
+    pricing_context: PricingContext,
+    gross_input_tokens: u64,
+) -> u64 {
+    let installed = global_catalog().active();
+    let Some(entry) = installed
+        .catalog
+        .resolve_model_entry_for_context(model, pricing_context)
+    else {
+        return 0;
+    };
+    let generic = cost::band_floor(entry.above_tokens_rates.as_deref(), gross_input_tokens);
+    let cached = cost::band_floor(
+        entry
+            .pricing
+            .native
+            .as_ref()
+            .map(|native| &native.cached_input_read_above_tokens),
+        gross_input_tokens,
+    );
+    let modality = installed
+        .gemini_rates
+        .get(entry.model_key.as_ref())
+        .into_iter()
+        .flat_map(|rates| rates.modalities.thresholds())
+        .filter(|threshold| *threshold < gross_input_tokens)
+        .max()
+        .unwrap_or(0);
+    generic.max(cached).max(modality)
+}
+
+/// Admission quantities of a Gemini request, by modality.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ModalityAdmissionEstimate {
+    /// Uncached input tokens per modality; `None` counts as zero.
+    pub input: cc_lb_lifecycle::ModalityCounts,
+    /// Input tokens of uncertain modality, priced at the dearest input rate.
+    pub unattributed_input_tokens: u64,
+    /// Cached prefix tokens, not part of the input above.
+    pub estimated_cache_tokens: u64,
+    pub can_cross_cache_cliff: bool,
+    /// Output bound over every candidate.
+    pub max_output_tokens: u64,
+    /// True unless the output is known to be text only.
+    pub output_may_be_audio: bool,
+    pub use_image_rates: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -398,6 +690,7 @@ pub enum NativePricingProvider {
     OpenAi,
     Gemini,
     Xai,
+    Muse,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -672,6 +965,8 @@ pub struct CatalogSnapshot {
     pub above_tokens_rates: HashMap<String, BTreeMap<u64, ThresholdBand>>,
     #[serde(default)]
     pub xai_model_metadata: HashMap<String, XaiModelMetadata>,
+    #[serde(default)]
+    pub openai_audio_rates: HashMap<String, OpenaiAudioRates>,
     pub status: CatalogStatus,
 }
 
@@ -763,6 +1058,7 @@ impl CatalogSnapshot {
             cache_read_per_million_usd_by_tier: HashMap::new(),
             above_tokens_rates: HashMap::new(),
             xai_model_metadata: HashMap::new(),
+            openai_audio_rates: HashMap::new(),
             status: CatalogStatus::CostDisabled,
         }
     }
@@ -774,6 +1070,37 @@ impl CatalogSnapshot {
             let normalized = normalize_model_id(model);
             self.models.get_key_value(&normalized)
         })
+    }
+
+    /// Finds the row of the provider that serves the request; the other
+    /// provider's row stands in only when there is none.
+    fn google_model_entry<'a>(
+        &'a self,
+        model: &str,
+        own: &str,
+        other: &str,
+    ) -> Option<(&'a String, &'a Pricing)> {
+        let unqualified = self.lookup_model_entry(model);
+        let normalized = normalize_model_id(model);
+        if normalized.contains('/') {
+            return unqualified;
+        }
+        // Unqualified Vertex rows have a `vertex_ai-*-models` provider and thus
+        // no native pricing, so a native Gemini row is the Developer API's.
+        let is_own = |pricing: &Pricing| {
+            let developer = pricing
+                .native
+                .as_ref()
+                .is_some_and(|native| native.provider == NativePricingProvider::Gemini);
+            !normalized.starts_with("gemini-") || developer == (own == "gemini")
+        };
+        if let Some((key, pricing)) = unqualified
+            && is_own(pricing)
+        {
+            return Some((key, pricing));
+        }
+        let qualified = |prefix| self.models.get_key_value(&format!("{prefix}/{normalized}"));
+        qualified(own).or(unqualified).or_else(|| qualified(other))
     }
 
     pub(crate) fn lookup_model_entry_for_context<'a>(
@@ -793,43 +1120,19 @@ impl CatalogSnapshot {
                     return Some(found);
                 }
             }
+            // Resellers list Muse models under other prefixes at other rates.
+            PricingContext::Muse => {
+                return if model.contains('/') {
+                    self.models.get_key_value(model)
+                } else {
+                    self.models.get_key_value(&format!("meta/{model}"))
+                };
+            }
             PricingContext::Vertex => {
-                if let Some(found) = self.lookup_model_entry(model) {
-                    return Some(found);
-                }
-                let normalized = normalize_model_id(model);
-                if !normalized.contains('/') {
-                    if let Some(found) = self
-                        .models
-                        .get_key_value(&format!("vertex_ai/{normalized}"))
-                    {
-                        return Some(found);
-                    }
-                    if let Some(found) = self.models.get_key_value(&format!("gemini/{normalized}"))
-                    {
-                        return Some(found);
-                    }
-                }
-                return None;
+                return self.google_model_entry(model, "vertex_ai", "gemini");
             }
             PricingContext::Gemini => {
-                if let Some(found) = self.lookup_model_entry(model) {
-                    return Some(found);
-                }
-                let normalized = normalize_model_id(model);
-                if !normalized.contains('/') {
-                    if let Some(found) = self.models.get_key_value(&format!("gemini/{normalized}"))
-                    {
-                        return Some(found);
-                    }
-                    if let Some(found) = self
-                        .models
-                        .get_key_value(&format!("vertex_ai/{normalized}"))
-                    {
-                        return Some(found);
-                    }
-                }
-                return None;
+                return self.google_model_entry(model, "gemini", "vertex_ai");
             }
             PricingContext::Api => {
                 if let Some(found) = self.lookup_model_entry(model) {
@@ -853,7 +1156,7 @@ impl CatalogSnapshot {
                 }
                 return None;
             }
-            _ => {}
+            PricingContext::Xai | PricingContext::OpenaiSubscription { .. } => {}
         }
         self.lookup_model_entry(model)
     }
@@ -1418,23 +1721,20 @@ fn select_keepalive_write_and_read_rates(
     Some((write_per_million_usd, cache_read_per_million_usd?))
 }
 
-// Publish Gemini charges with the same generation as token pricing. Keep the
-// public catalog snapshot and its existing persisted schema unchanged.
-struct InstalledPricing {
-    catalog: Arc<CatalogSnapshot>,
-    gemini_rates: Arc<HashMap<String, catalog_parser::GeminiModelRates>>,
-}
-
 struct PriceCatalogLayers {
     base: Arc<CatalogSnapshot>,
-    gemini_rates: Arc<HashMap<String, catalog_parser::GeminiModelRates>>,
+    epochs: Vec<PricingEpoch>,
     overlay: Option<Arc<XaiCatalogOverlay>>,
     revision: u64,
 }
 
 pub struct PriceCatalog {
-    snapshot: ArcSwap<InstalledPricing>,
+    // Publish Gemini charges with the same generation as token pricing. Keep
+    // the public catalog snapshot and its existing persisted schema unchanged.
+    // Never empty, in `effective_at_ms` order.
+    epochs: ArcSwap<Vec<PricingEpoch>>,
     layers: Mutex<PriceCatalogLayers>,
+    clock: ClockHandle,
 }
 
 /// Policy-defined worst-case gross input token bound (1 MiB / 1,048,576 tokens) reserved
@@ -1444,56 +1744,78 @@ pub const OPAQUE_CACHE_WORST_CASE_INPUT_TOKENS: u64 = 1_048_576;
 
 impl PriceCatalog {
     pub fn new_empty() -> Arc<Self> {
+        Self::with_clock(Arc::new(cc_lb_clock::SystemClock))
+    }
+
+    /// Creates an empty catalog whose scheduled prices take effect by `clock`.
+    pub fn with_clock(clock: ClockHandle) -> Arc<Self> {
         let base = Arc::new(CatalogSnapshot::empty_cost_disabled());
-        let gemini_rates = Arc::new(HashMap::new());
+        let epochs = vec![PricingEpoch {
+            effective_at_ms: 0,
+            catalog: Arc::clone(&base),
+            gemini_rates: Arc::new(HashMap::new()),
+        }];
         Arc::new(Self {
-            snapshot: ArcSwap::from_pointee(InstalledPricing {
-                catalog: Arc::clone(&base),
-                gemini_rates: Arc::clone(&gemini_rates),
-            }),
+            epochs: ArcSwap::from_pointee(epochs.clone()),
             layers: Mutex::new(PriceCatalogLayers {
                 base,
-                gemini_rates,
+                epochs,
                 overlay: None,
                 revision: 0,
             }),
+            clock,
         })
     }
 
     pub fn install_snapshot(&self, snap: CatalogSnapshot) {
-        let gemini_rates = Arc::new(catalog_parser::parse_gemini_model_rates(&snap));
+        let epochs =
+            catalog_parser::compile_pricing_epochs(snap, catalog_parser::unix_millis(&*self.clock));
         let mut layers = self.layers.lock().expect("price catalog layers lock");
-        layers.base = Arc::new(snap);
-        layers.gemini_rates = gemini_rates;
-        layers.revision = layers.revision.saturating_add(1);
-        let merged = rebuild_merged_snapshot(&layers.base, layers.overlay.as_deref());
-        self.snapshot.store(Arc::new(InstalledPricing {
-            catalog: merged,
-            gemini_rates: Arc::clone(&layers.gemini_rates),
-        }));
+        layers.base = Arc::clone(&epochs[0].catalog);
+        layers.epochs = epochs;
+        self.publish(&mut layers);
     }
 
     pub fn install_xai_overlay(&self, overlay: XaiCatalogOverlay) {
         let mut layers = self.layers.lock().expect("price catalog layers lock");
         layers.overlay = Some(Arc::new(overlay));
+        self.publish(&mut layers);
+    }
+
+    fn publish(&self, layers: &mut PriceCatalogLayers) {
         layers.revision = layers.revision.saturating_add(1);
-        let merged = rebuild_merged_snapshot(&layers.base, layers.overlay.as_deref());
-        self.snapshot.store(Arc::new(InstalledPricing {
-            catalog: merged,
-            gemini_rates: Arc::clone(&layers.gemini_rates),
-        }));
+        let merged = layers
+            .epochs
+            .iter()
+            .map(|epoch| PricingEpoch {
+                catalog: rebuild_merged_snapshot(&epoch.catalog, layers.overlay.as_deref()),
+                ..epoch.clone()
+            })
+            .collect();
+        self.epochs.store(Arc::new(merged));
+    }
+
+    /// Rates in force now.
+    fn active(&self) -> PricingEpoch {
+        let epochs = self.epochs.load();
+        let (first, scheduled) = epochs.split_first().expect("a catalog always has an epoch");
+        if scheduled.is_empty() {
+            return first.clone();
+        }
+        let now_ms = catalog_parser::unix_millis(&*self.clock);
+        scheduled
+            .iter()
+            .rev()
+            .find(|epoch| epoch.effective_at_ms <= now_ms)
+            .unwrap_or(first)
+            .clone()
     }
 
     #[cfg(test)]
     pub(crate) fn clear_xai_overlay_for_test(&self) {
         let mut layers = self.layers.lock().expect("price catalog layers lock");
         layers.overlay = None;
-        layers.revision = layers.revision.saturating_add(1);
-        let merged = rebuild_merged_snapshot(&layers.base, None);
-        self.snapshot.store(Arc::new(InstalledPricing {
-            catalog: merged,
-            gemini_rates: Arc::clone(&layers.gemini_rates),
-        }));
+        self.publish(&mut layers);
     }
 
     pub fn base_snapshot(&self) -> Arc<CatalogSnapshot> {
@@ -1518,7 +1840,7 @@ impl PriceCatalog {
     }
 
     pub fn current(&self) -> Arc<CatalogSnapshot> {
-        Arc::clone(&self.snapshot.load().catalog)
+        self.active().catalog
     }
 
     pub fn lookup(&self, model: &str, service_tier: Option<&str>) -> Option<Pricing> {
@@ -1723,17 +2045,12 @@ impl PriceCatalog {
             pricing_context,
             use_image_rates,
             |bands| {
-                let effective_cache_tokens = if can_cross_cache_cliff {
-                    let max_threshold_bound = bands
-                        .and_then(|b| b.keys().next_back().copied())
-                        .map(|t| t.saturating_add(1))
-                        .unwrap_or(0);
-                    let worst_case_gross =
-                        OPAQUE_CACHE_WORST_CASE_INPUT_TOKENS.max(max_threshold_bound);
-                    estimated_cache_tokens.max(worst_case_gross.saturating_sub(max_input))
-                } else {
-                    estimated_cache_tokens
-                };
+                let effective_cache_tokens = effective_cache_tokens(
+                    bands,
+                    max_input,
+                    estimated_cache_tokens,
+                    can_cross_cache_cliff,
+                );
                 (
                     effective_cache_tokens,
                     max_input.saturating_add(effective_cache_tokens),
@@ -1763,6 +2080,137 @@ impl PriceCatalog {
             .saturating_add(cache_cost)
             .saturating_add(output_cost);
         Some(u64::try_from(total).unwrap_or(u64::MAX))
+    }
+
+    /// Admission estimate for a Gemini request whose input is split by
+    /// modality, in micro-USD without the Vertex regional surcharge (see
+    /// [`with_vertex_regional_uplift`]). `None` means the catalog states no
+    /// rate for a modality the request can use.
+    pub fn estimate_max_with_modalities_for_context(
+        &self,
+        model: &str,
+        estimate: ModalityAdmissionEstimate,
+        service_tier: Option<&str>,
+        pricing_context: PricingContext,
+    ) -> Option<u64> {
+        let installed = self.active();
+        let counts = &estimate.input;
+        let text = counts.text.unwrap_or_default();
+        let max_input = [counts.audio, counts.image, counts.video, counts.document]
+            .into_iter()
+            .flatten()
+            .chain([text, estimate.unattributed_input_tokens])
+            .fold(0_u64, u64::saturating_add);
+
+        let Some(entry) = installed
+            .catalog
+            .resolve_model_entry_for_context(model, pricing_context)
+        else {
+            record_missing_price_field(&normalize_model_id(model), "model");
+            return None;
+        };
+        let Some(rates) = installed.gemini_rates.get(entry.model_key.as_ref()) else {
+            return self.estimate_max_with_cache_and_images_for_context(
+                model,
+                max_input,
+                estimate.max_output_tokens,
+                estimate.estimated_cache_tokens,
+                estimate.can_cross_cache_cliff,
+                estimate.use_image_rates,
+                service_tier,
+                pricing_context,
+            );
+        };
+
+        let bands = entry.above_tokens_rates.as_deref();
+        let cache_tokens = effective_cache_tokens(
+            bands,
+            max_input,
+            estimate.estimated_cache_tokens,
+            estimate.can_cross_cache_cliff,
+        );
+        let gross_input_tokens = max_input.saturating_add(cache_tokens);
+        let tier = canonical_service_tier(service_tier);
+        let resolved = resolve_tier_rate(&entry.pricing, tier.as_deref());
+        let mut input_price = resolved.input_per_million_usd;
+        let mut output_price = resolved.output_per_million_usd;
+        tier_resolver::apply_threshold_bands(
+            bands,
+            gross_input_tokens,
+            tier.as_deref(),
+            &mut input_price,
+            &mut output_price,
+            None,
+            None,
+        );
+        let prices = rates.modalities.resolve(
+            &entry.pricing,
+            &modality::RateScope {
+                tier: tier.as_deref(),
+                gross_input_tokens,
+                generic_band_floor: cost::band_floor(bands, gross_input_tokens),
+            },
+            input_price,
+            output_price,
+            // Cached tokens are reserved at the ordinary rate.
+            modality::GenericRate {
+                base: None,
+                effective: None,
+            },
+        );
+
+        // Text is reserved at the audio rate on rows that only price audio.
+        let split = cc_lb_lifecycle::ModalityCounts {
+            text: None,
+            ..estimate.input
+        };
+        let uncertain = estimate
+            .unattributed_input_tokens
+            .saturating_add(cache_tokens);
+        let charge = || {
+            let mut input = prices.input.charge(
+                max_input - estimate.unattributed_input_tokens,
+                &split,
+                text,
+            )?;
+            if uncertain > 0 {
+                input += modality::token_charge(uncertain, prices.input.dearest()?);
+            }
+            if estimate.max_output_tokens == 0 {
+                return Some((input, 0));
+            }
+            let mut unit = if estimate.output_may_be_audio {
+                let audio = prices.output.audio?;
+                max_price(audio, prices.output.text)
+            } else {
+                prices.output.text_or_sole()?
+            };
+            if estimate.use_image_rates {
+                unit = max_price(unit, prices.output.image);
+            }
+            Some((
+                input,
+                modality::token_charge(estimate.max_output_tokens, unit),
+            ))
+        };
+        let Some((input, output)) = charge() else {
+            record_missing_price_field(&normalize_model_id(model), "modality_rate_or_split");
+            return None;
+        };
+        let total = input / 1_000_000 + output / 1_000_000;
+        Some(u64::try_from(total).unwrap_or(u64::MAX))
+    }
+
+    /// Admission price of one Google Search, without a regional surcharge.
+    /// Zero when the catalog states no search rate, so that a missing rate does
+    /// not refuse a request whose tokens are priced.
+    pub fn gemini_search_micros(&self, model: &str, pricing_context: PricingContext) -> i64 {
+        let one_query = BTreeMap::from([("web_search".to_owned(), 1)]);
+        let charge = gemini_search_charge_in_catalog(self, model, pricing_context, &one_query);
+        if !charge.known {
+            record_missing_price_field(&normalize_model_id(model), "search_context_cost_per_query");
+        }
+        charge.micros
     }
 
     pub fn estimate_max_with_local_cache(
@@ -1948,6 +2396,24 @@ impl PriceCatalog {
         let total = u128::from(unit_price).saturating_mul(u128::from(image_count));
         Some(u64::try_from(total).unwrap_or(u64::MAX))
     }
+}
+
+/// Cached tokens to reserve; an opaque reference may hide a prompt that
+/// crosses every threshold.
+fn effective_cache_tokens(
+    bands: Option<&BTreeMap<u64, ThresholdBand>>,
+    max_input: u64,
+    estimated_cache_tokens: u64,
+    can_cross_cache_cliff: bool,
+) -> u64 {
+    if !can_cross_cache_cliff {
+        return estimated_cache_tokens;
+    }
+    let max_threshold_bound = bands
+        .and_then(|bands| bands.keys().next_back().copied())
+        .map_or(0, |threshold| threshold.saturating_add(1));
+    let worst_case_gross = OPAQUE_CACHE_WORST_CASE_INPUT_TOKENS.max(max_threshold_bound);
+    estimated_cache_tokens.max(worst_case_gross.saturating_sub(max_input))
 }
 
 fn normalize_xai_image_option(value: Option<&str>) -> Option<String> {
@@ -2186,6 +2652,7 @@ mod tests {
             cache_creation_per_million_usd_by_tier: HashMap::new(),
             cache_read_per_million_usd_by_tier: HashMap::new(),
             above_tokens_rates: HashMap::new(),
+            openai_audio_rates: Default::default(),
             xai_model_metadata: HashMap::new(),
             status: CatalogStatus::Ok,
         }
@@ -2941,6 +3408,7 @@ mod tests {
             cache_creation_per_million_usd_by_tier: HashMap::new(),
             cache_read_per_million_usd_by_tier: HashMap::new(),
             above_tokens_rates: HashMap::new(),
+            openai_audio_rates: Default::default(),
             xai_model_metadata: HashMap::new(),
             status: CatalogStatus::Ok,
         };
@@ -3083,6 +3551,8 @@ mod tests {
                 "grok-4.7",
                 &[catalog_slice.clone(), tool_slice],
                 PricingContext::Xai,
+                None,
+                false,
             ),
             ComputedCostBreakdown::known_total_only(18_005_000)
         );
@@ -3098,6 +3568,8 @@ mod tests {
                 "grok-4.7",
                 &[catalog_slice, tool_slice_missing_ticks],
                 PricingContext::Xai,
+                None,
+                false,
             ),
             ComputedCostBreakdown::unknown()
         );
@@ -3198,6 +3670,7 @@ mod tests {
             cache_creation_per_million_usd_by_tier: HashMap::new(),
             cache_read_per_million_usd_by_tier: HashMap::new(),
             above_tokens_rates: HashMap::new(),
+            openai_audio_rates: Default::default(),
             xai_model_metadata,
             status: CatalogStatus::Ok,
         };
@@ -3782,3 +4255,6 @@ mod tests {
 
 #[cfg(test)]
 mod tier_tests;
+
+#[cfg(test)]
+mod gemini_audio_tests;

@@ -22,6 +22,7 @@ describe('source documentation policy', () => {
     expect(findBlockedTerm('OpenAI Responses', source)).toBeUndefined();
     expect(findBlockedTerm('Gemini generation', source)).toBeUndefined();
     expect(findBlockedTerm('Vertex AI Gemini generation', source)).toBeUndefined();
+  expect(findBlockedTerm('Muse Responses', source)).toBeUndefined();
   });
 
   test('qa_doc_2_synced_provider_sources_allow_vertex_only_in_approved_sources', () => {
@@ -37,6 +38,8 @@ describe('source documentation policy', () => {
   ])('keeps provider claims blocked outside provider reference sources: %s', (source) => {
     expect(findBlockedTerm('OpenAI Responses', source)).toBe('OpenAI');
     expect(findBlockedTerm('Gemini generation', source)).toBe('Gemini');
+  expect(findBlockedTerm('xAI Responses', source)).toBe('xAI');
+  expect(findBlockedTerm('Muse Responses', source)).toBe('Muse');
   });
 
   test.each([

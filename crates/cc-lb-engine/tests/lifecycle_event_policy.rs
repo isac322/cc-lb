@@ -176,6 +176,7 @@ fn lifecycle_event_assembler_matches_are_explicit_and_documented() {
             "ParseCompleted",
             "AuthCompleted",
             "AuthenticationCompleted",
+            "ModelResolved",
             "LimitDecision",
             "UpstreamAttempt",
             "RequestLogUpstreamErrorObserved",
@@ -196,7 +197,6 @@ fn lifecycle_event_assembler_matches_are_explicit_and_documented() {
             "LimitDecision",
             "RequestTerminated",
             "RequestActivity",
-            "AuthenticationCompleted",
         ],
     );
 }

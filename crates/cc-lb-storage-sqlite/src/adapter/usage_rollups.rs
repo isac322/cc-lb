@@ -124,7 +124,7 @@ impl RollupDelta {
         self.effective_cache_write_input_tokens = self
             .effective_cache_write_input_tokens
             .saturating_add(event_effective_writes);
-        if event.status >= 400 {
+        if event.is_error() {
             self.error_count = self.error_count.saturating_add(1);
         }
         self.latency_count = self.latency_count.saturating_add(1);
@@ -143,7 +143,9 @@ impl RollupDelta {
             self.sign_ms_count = self.sign_ms_count.saturating_add(1);
             self.sign_ms_sum = self.sign_ms_sum.saturating_add(value);
         }
-        if let Some(value) = event.upstream_ttfb_ms {
+        // Without a body interval the headers never arrived, and the value is
+        // the time spent waiting for them rather than a TTFB.
+        if let (Some(value), Some(_)) = (event.upstream_ttfb_ms, event.upstream_body_ms) {
             self.upstream_ttfb_ms_count = self.upstream_ttfb_ms_count.saturating_add(1);
             self.upstream_ttfb_ms_sum = self.upstream_ttfb_ms_sum.saturating_add(value);
         }

@@ -1,13 +1,30 @@
 use async_trait::async_trait;
 use cc_lb_storage_api::{
-    ApiKeyProbeOutcome, ApiKeyStop, ChangeChannel, ProbeLeaseResult, StorageError, StorageResult,
-    UpstreamHealthSnapshot, UpstreamHealthStateStore, UpstreamHealthUpsert, WifBillingBackfill,
-    WifBillingState, encode_upstream_health_notify_payload,
+    ApiKeyProbeOutcome, ApiKeyStop, ChangeChannel, ModelCooldownNotice, ProbeLeaseResult,
+    StorageError, StorageResult, UpstreamHealthSnapshot, UpstreamHealthStateStore,
+    UpstreamHealthUpsert, WifBillingBackfill, WifBillingState,
+    encode_upstream_health_notify_payload,
 };
 use sqlx::Row;
 use uuid::Uuid;
 
 use crate::{PostgresStorage, error_map::map_sqlx_error};
+
+pub(super) const MODEL_COOLDOWN_CHANNEL: &str = "cc_lb_gemini_cooldowns_v1";
+/// Sixteen notices stay far below PostgreSQL's 8000-byte payload limit.
+const MAX_MODEL_COOLDOWN_BATCH: usize = 16;
+
+fn valid_model_cooldowns(notices: &[ModelCooldownNotice]) -> bool {
+    (1..=MAX_MODEL_COOLDOWN_BATCH).contains(&notices.len())
+        && notices.iter().all(|notice| {
+            !notice.origin.is_nil() && !notice.key.is_nil() && notice.remaining_ms > 0
+        })
+}
+
+pub(super) fn decode_model_cooldowns(payload: &str) -> Option<Vec<ModelCooldownNotice>> {
+    let notices = serde_json::from_str::<Vec<ModelCooldownNotice>>(payload).ok()?;
+    valid_model_cooldowns(&notices).then_some(notices)
+}
 
 fn i64_nonneg(value: u64, field: &str) -> StorageResult<i64> {
     i64::try_from(value).map_err(|_| StorageError::InvalidInput {
@@ -69,6 +86,28 @@ async fn notify_health_snapshot(
 
 #[async_trait]
 impl UpstreamHealthStateStore for PostgresStorage {
+    fn subscribe_model_cooldowns(
+        &self,
+    ) -> Option<tokio::sync::broadcast::Receiver<ModelCooldownNotice>> {
+        Some(self.model_cooldown_tx.subscribe())
+    }
+
+    async fn publish_model_cooldowns(&self, notices: &[ModelCooldownNotice]) -> StorageResult<()> {
+        if !valid_model_cooldowns(notices) {
+            return Err(StorageError::InvalidInput {
+                field: "notices".to_owned(),
+                reason: "expected 1-16 valid model cooldowns".to_owned(),
+            });
+        }
+        sqlx::query("SELECT pg_notify($1, $2)")
+            .bind(MODEL_COOLDOWN_CHANNEL)
+            .bind(serde_json::to_string(notices)?)
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx_error)?;
+        Ok(())
+    }
+
     async fn upsert_upstream_health(
         &self,
         upsert: &UpstreamHealthUpsert,
@@ -327,6 +366,10 @@ impl UpstreamHealthStateStore for PostgresStorage {
 
     async fn wif_billing_history_since(&self, id: Uuid) -> StorageResult<u64> {
         super::upstream_api_key_stop::wif_billing_history_since(self, id).await
+    }
+
+    async fn api_key_stop_recorded_at(&self, stop: &ApiKeyStop) -> StorageResult<Option<u64>> {
+        super::upstream_api_key_stop::recorded_at(self, stop).await
     }
 
     async fn claim_api_key_probe(&self, token: Uuid) -> StorageResult<Option<ApiKeyStop>> {

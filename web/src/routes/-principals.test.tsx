@@ -163,6 +163,9 @@ function createServer() {
     if (method === 'GET') {
       if (at('principals')) return json({ principals: state.principals });
       if (at('upstreams')) return json({ upstreams: state.upstreams });
+      if (at('subscription-quotas/latest')) {
+        return json({ now_unix_secs: now(), upstreams: [] });
+      }
       if (at('federation/rules')) return json({ rules: state.rules });
       if (at('federation/issuers')) return json({ issuers: state.issuers });
       if (at('federation/identities')) {
@@ -819,6 +822,105 @@ describe('keepalive', () => {
     await openPage('/principals?selectedId=p-ada&provider=gemini');
     expect(await screen.findByTestId('keepalive-none')).toBeDefined();
     expect(block()).toBeNull();
+  });
+});
+
+describe('router preference', () => {
+  const SUBSCRIPTIONS = 'Use subscriptions first';
+  const GEMINI_CACHE = 'Reuse Gemini cache first';
+
+  /** The one preference the routing drawer offers, or null. */
+  async function offered(query = '') {
+    server.on('GET /admin/v1/plugins/registry', () =>
+      json({
+        entries: [
+          {
+            id: 'builtin-preference',
+            name: 'subscription-preference',
+            is_builtin: true,
+            metadata: null,
+            supported_slots: ['router'],
+          },
+        ],
+      }),
+    );
+    await openPage(`/principals?selectedId=p-ada${query}#principal-router`);
+    const drawer = within(
+      await screen.findByRole('dialog', { name: 'Routing' }),
+    );
+    await drawer.findByRole(
+      'button',
+      { name: 'Add a filter' },
+      { timeout: 4000 },
+    );
+    await waitFor(() => expect(queryClient.isFetching()).toBe(0));
+    const names = drawer
+      .queryAllByRole('button', { name: / first$/ })
+      .map((button) => button.textContent);
+    expect(names.length).toBeLessThan(2);
+    return names[0] ?? null;
+  }
+
+  for (const provider of [
+    'anthropic',
+    'openai',
+    'gemini',
+    'xai',
+    'muse',
+  ] as const) {
+    test.each(['', `&provider=${provider}`])(
+      `${provider} OAuth offers subscriptions first with "%s"`,
+      async (query) => {
+        server.state.upstreams = [upstreamOf({ kind: `${provider}_oauth` })];
+        expect(await offered(query)).toBe(SUBSCRIPTIONS);
+      },
+    );
+  }
+
+  test.each(['gemini_api_key', 'vertex_api_key', 'vertex_credential'] as const)(
+    '%s alone offers Gemini cache reuse',
+    async (kind) => {
+      server.state.upstreams = [upstreamOf({ kind })];
+      expect(await offered('&provider=gemini')).toBe(GEMINI_CACHE);
+    },
+  );
+
+  for (const provider of ['anthropic', 'openai', 'xai', 'muse'] as const) {
+    test.each(['', `&provider=${provider}`])(
+      `${provider} API key offers nothing with "%s"`,
+      async (query) => {
+        server.state.upstreams = [upstreamOf({ kind: `${provider}_api_key` })];
+        expect(await offered(query)).toBeNull();
+      },
+    );
+  }
+
+  test.each<{ scope?: string; allowed: string[]; label: string | null }>([
+    { allowed: [], label: SUBSCRIPTIONS },
+    { scope: 'openai', allowed: ['openai-oauth'], label: SUBSCRIPTIONS },
+    // The chain is shared, so subscriptions elsewhere still name it.
+    { scope: 'gemini', allowed: [], label: SUBSCRIPTIONS },
+    { scope: 'gemini', allowed: ['gemini-key'], label: GEMINI_CACHE },
+    { scope: 'gemini', allowed: ['anthropic-oauth'], label: null },
+    { scope: 'openai', allowed: ['anthropic-oauth'], label: null },
+    { scope: 'openai', allowed: ['gemini-key'], label: null },
+    { allowed: ['gemini-key'], label: GEMINI_CACHE },
+  ])(
+    'follows the chosen provider and the allowed upstreams: %j',
+    async ({ scope, allowed, label }) => {
+      server.state.upstreams = [
+        upstreamOf({ id: 'gemini-key', kind: 'gemini_api_key' }),
+        upstreamOf({ id: 'anthropic-oauth' }),
+        upstreamOf({ id: 'openai-oauth', kind: 'openai_oauth' }),
+      ];
+      server.state.principals = [principalOf({ allowed_upstreams: allowed })];
+      expect(await offered(scope ? `&provider=${scope}` : '')).toBe(label);
+    },
+  );
+
+  test('offers nothing without upstreams', async () => {
+    server.state.upstreams = [];
+    expect(await offered()).toBeNull();
   });
 });
 

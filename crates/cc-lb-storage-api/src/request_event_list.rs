@@ -4,7 +4,9 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use crate::storage_types_common::RequestEventStreamFilters;
-use cc_lb_request_log::{HarnessIdentity, RequestEventKind, RequestProtocol};
+use cc_lb_request_log::{
+    AudioActivity, HarnessIdentity, MediaUsage, RequestEventKind, RequestProtocol,
+};
 
 /// Slim projection of a [`cc_lb_request_log::RequestEvent`] limited to the
 /// fields the admin request-event LIST view displays. Backends may populate
@@ -21,6 +23,12 @@ pub struct RequestEventListItem {
     /// Endpoint classification; `None` on rows persisted before the
     /// `event_kind` column existed (historical `unclassified`).
     pub event_kind: Option<RequestEventKind>,
+    /// What a Gemini request used audio for; `None` when no audio was observed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_activity: Option<AudioActivity>,
+    /// Provider that owns the ingress route; `None` on older rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ingress_provider: Option<cc_lb_domain::Provider>,
     /// Transport/framing protocol (`http`, `http_sse`, `http_stream`, or `websocket`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol: Option<RequestProtocol>,
@@ -107,6 +115,17 @@ pub struct RequestEventListItem {
     pub cache_write_input_tokens_30m: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_input_tokens_12h: Option<u64>,
+    /// Audio subsets of the counters above; `None` means unreported.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_audio_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_read_audio_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_use_prompt_audio_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_audio_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_meaningful_output_ms: Option<u64>,
     pub cost_usd_micros: Option<i64>,
     pub cost_input_micros: Option<i64>,
     pub cost_output_micros: Option<i64>,
@@ -123,6 +142,8 @@ pub struct RequestEventListItem {
     pub cost_source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_side_tool_usage: Option<BTreeMap<String, u64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_usage: Option<MediaUsage>,
 }
 
 /// Cursor + limit + filter parameters for a request-event list page,
@@ -139,6 +160,11 @@ pub struct RequestEventListQuery {
     pub until_unix_secs: u64,
     pub until_ts_ms: Option<u64>,
     pub until_event_id: Option<String>,
+    /// Inclusive lower bound on `ts_ms`, in addition to `since_unix_secs`.
+    pub since_ts_ms: Option<u64>,
+    /// Ends the query with [`crate::StorageError::TimedOut`] after this long.
+    /// SQLite ignores it.
+    pub time_limit: Option<std::time::Duration>,
     pub limit: usize,
     pub filters: RequestEventStreamFilters,
     /// Source-kind filter for the list view:
@@ -207,6 +233,8 @@ mod tests {
             event_id: None,
             source_kind: None,
             event_kind: None,
+            audio_activity: None,
+            ingress_provider: None,
             protocol: None,
             principal_id: None,
             upstream_id: None,
@@ -277,6 +305,11 @@ mod tests {
             cache_write_input_tokens: None,
             cache_write_input_tokens_30m: None,
             cache_write_input_tokens_12h: None,
+            input_audio_tokens: None,
+            cache_read_audio_tokens: None,
+            tool_use_prompt_audio_tokens: None,
+            output_audio_tokens: None,
+            first_meaningful_output_ms: None,
             cost_usd_micros: None,
             cost_input_micros: None,
             cost_output_micros: None,
@@ -288,6 +321,7 @@ mod tests {
             cost_cache_write_12h_micros: None,
             cost_source: None,
             server_side_tool_usage: None,
+            media_usage: None,
         }
     }
 

@@ -10,7 +10,7 @@ The examples below use `http://127.0.0.1:9090` for the admin API and `http://127
 
 The walkthrough below uses a static proxy key for quick testing (or open `/connect` in the Admin Web UI for copy-paste workstation setup snippets and agent prompts covering both **Static proxy key** and **Federation**). For teams, SSO, or CI workloads that exchange short-lived OIDC/WIF tokens instead of static keys, see [Federated proxy authentication](/docs/operations/federation/).
 
-The complete Anthropic API-key flow is shown first; the same admin create endpoint also accepts OpenAI, Gemini, and xAI API-key kinds below.
+The complete Anthropic API-key flow is shown first; the same admin create endpoint also accepts OpenAI, Gemini, xAI, and Muse API-key kinds below.
 
 ## Create an Anthropic API-key upstream
 
@@ -56,7 +56,7 @@ provider rejects the key, the upstream remains and the key is not saved.
 For `workspace_required`, add the workspace to the credential request.
 Keep the file out of source control and remove it after installing the key.
 
-## Create an OpenAI, Gemini, or xAI API-key upstream
+## Create an OpenAI, Gemini, xAI, or Muse API-key upstream
 
 Use the same `POST /admin/v1/upstreams` request with the body for your provider.
 Omit `base_url` to use the listed default. OpenAI and Gemini accept an optional
@@ -67,6 +67,9 @@ non-empty `project_id`. None of these kinds use `workspace_id`.
 | OpenAI | `{"name":"openai-api-key","kind":"openai_api_key"}` | `https://api.openai.com/` |
 | Gemini | `{"name":"gemini-api-key","kind":"gemini_api_key"}` | `https://generativelanguage.googleapis.com/` |
 | xAI | `{"name":"xai-api-key","kind":"xai_api_key"}` | `https://api.x.ai/` |
+| Muse | `{"name":"muse-api-key","kind":"muse_api_key"}` | `https://api.meta.ai/` |
+
+For Muse, create a pay-as-you-go key in Meta's Model API dashboard. Do not copy the key that Muse Code uses for a subscription; Meta limits it to the Muse Code client.
 
 [Install the API key](#install-the-api-key) with the new upstream's ID and
 `ETag`, using the key for the selected provider.
@@ -84,13 +87,16 @@ string) and its `vertex_credential_type`.
 ## Connect an OAuth upstream
 
 For interactive setup, use the [provider OAuth flow](/docs/reference/admin-api/#oauth-flow).
-To import an OpenAI, Gemini, or xAI token bundle, create the upstream, then
+To import an OpenAI, Gemini, xAI, or Muse token bundle, create the upstream, then
 call `PUT /admin/v1/upstreams/{id}/oauth-credential`. The
 [CLI/API OAuth bundle guide](/docs/reference/source/runtime-management/#cliapi-oauth-bundle-import)
 covers the request body and CLI command.
 Gemini subscription sign-in requires operator-configured [Antigravity client
 credentials](/docs/reference/configuration/#subscription-oauth-providers) and
 carries the [Antigravity terms warning](/docs/reference/admin-api/#oauth-flow).
+
+A Muse Code subscription (`muse_oauth`) serves only the Muse Code client.
+Add a `muse_api_key` upstream for every other client.
 
 ## Create a principal and proxy key
 
@@ -108,9 +114,9 @@ curl -X POST http://127.0.0.1:9090/admin/v1/principals \
   }'
 ```
 
-The example selects an Anthropic model. For an OpenAI, Gemini, or xAI upstream, set `allowed_models` to a model that the selected provider supports (for example, a model returned by that provider's supported model catalog) and use that same model in the provider-native request. The principal only needs the proxy key; it does not need an Anthropic credential.
+The example selects an Anthropic model. For an OpenAI, Gemini, xAI, or Muse upstream, set `allowed_models` to a model that the selected provider supports (for example, a model returned by that provider's supported model catalog) and use that same model in the provider-native request. The principal only needs the proxy key; it does not need an Anthropic credential.
 
-When the proxy key is issued, use the provider-native route for the selected model (or open `/connect` in the Admin Web UI to generate ready-to-paste client configs and prompts): OpenAI Responses at `/openai/v1/responses`, Gemini generation at `/gemini/v1beta/models/{model}:generateContent`, or xAI Responses at `/xai/v1/responses`. The [runtime endpoint reference](/docs/reference/source/runtime-management/#proxy-capability-boundary) lists the request operations and credential eligibility.
+When the proxy key is issued, use the provider-native route for the selected model (or open `/connect` in the Admin Web UI to generate ready-to-paste client configs and prompts): OpenAI Responses at `/openai/v1/responses`, Gemini generation at `/gemini/v1beta/models/{model}:generateContent`, xAI Responses at `/xai/v1/responses`, or Muse Responses at `/muse/v1/responses`. The [runtime endpoint reference](/docs/reference/source/runtime-management/#proxy-capability-boundary) lists the request operations and credential eligibility.
 
 Issue a proxy key for that principal and save the returned plaintext key when it is shown. The server stores only the protected representation and does not rewrite local key files for you:
 

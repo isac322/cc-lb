@@ -197,6 +197,14 @@ describe('faults follow the router', () => {
     expect(serving(upstream('anthropic_oauth'))).toBe(true);
     expect(serving(upstream('anthropic_oauth', 'status_401'))).toBe(false);
     expect(serving(upstream('openai_api_key', 'boom'))).toBeNull();
+    // The router still tries a subscription without a plan when it is the last.
+    expect(
+      serving(upstream('muse_oauth'), {
+        windows: [
+          { window: 'muse_5h', disabled_reason: 'subscription_inactive' },
+        ],
+      }),
+    ).toBeNull();
     expect(serving(upstream('anthropic_oauth', null, { enabled: false }))).toBe(
       false,
     );

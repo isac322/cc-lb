@@ -23,6 +23,7 @@ import {
   ShapeChoice,
 } from '../../plugins/slots/ChainPath';
 import { supportsSlot } from '../../plugins/slots/model';
+import { HelpIcon } from '../../ui/HelpIcon';
 import {
   Button,
   Drawer,
@@ -37,6 +38,8 @@ import {
   configText,
   draftOf,
   isSubscriptionsFirst,
+  PREFERENCE_TEXT,
+  type RouterPreference,
   type RoutingDraft,
   type RoutingSnapshot,
   rebaseSteps,
@@ -56,12 +59,12 @@ interface Editing {
 /** How this principal's requests find an upstream, edited as one draft. */
 export function RoutingDrawer({
   principal,
-  showSubscriptionPreference,
+  preference,
   open,
   onOpenChange,
 }: {
   principal: Principal;
-  showSubscriptionPreference: boolean;
+  preference: RouterPreference;
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }) {
@@ -263,8 +266,16 @@ export function RoutingDrawer({
   const pluginOf = (id: string) => plugins.find((plugin) => plugin.id === id);
   const draft = editing?.draft;
   const subscriptionsFirst = plugins.find(isSubscriptionsFirst);
-  const suggestSubscriptions =
-    showSubscriptionPreference &&
+  const preferenceText =
+    preference === 'hidden' ? null : PREFERENCE_TEXT[preference];
+  const preferenceHelp = preferenceText ? (
+    <HelpIcon
+      label={`${preferenceText.action} info`}
+      text={preferenceText.help}
+    />
+  ) : null;
+  const suggestPreference =
+    preferenceText &&
     canChain &&
     subscriptionsFirst &&
     draft &&
@@ -399,6 +410,9 @@ export function RoutingDrawer({
                       onMove={(direction) => moveStep(index, direction)}
                       onRemove={() => removeStep(index)}
                       onOpen={() => setDetailId(step.pluginId)}
+                      help={
+                        isSubscriptionsFirst(plugin) ? preferenceHelp : null
+                      }
                     />
                   );
                 })}
@@ -415,14 +429,17 @@ export function RoutingDrawer({
                         onAdd={(plugin) => addStep(plugin)}
                         busy={locked}
                       />
-                      {suggestSubscriptions ? (
-                        <Button
-                          variant="ghost"
-                          disabled={locked}
-                          onClick={() => addStep(subscriptionsFirst, true)}
-                        >
-                          Use subscriptions first
-                        </Button>
+                      {suggestPreference ? (
+                        <span className="inline-flex items-center">
+                          <Button
+                            variant="ghost"
+                            disabled={locked}
+                            onClick={() => addStep(subscriptionsFirst, true)}
+                          >
+                            {preferenceText.action}
+                          </Button>
+                          {preferenceHelp}
+                        </span>
                       ) : null}
                     </div>
                   </ChainAdd>

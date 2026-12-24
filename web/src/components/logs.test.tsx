@@ -19,6 +19,7 @@ import {
   screen,
   waitFor,
 } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import {
   type ComponentProps,
   type ComponentType,
@@ -147,7 +148,7 @@ function makeRecentPage(
           return (
             eventTsMs < pageParam.ts_ms ||
             (eventTsMs === pageParam.ts_ms &&
-              event.request_id < pageParam.event_id)
+              event.request_id < (pageParam.event_id ?? ''))
           );
         });
   const pageStart = start < 0 ? filtered.length : start;
@@ -320,7 +321,7 @@ describe('LogsPage', () => {
         const { limit, until_ts_ms, until_event_id, ...filters } =
           Object.fromEntries(url.searchParams);
         const pageParam: queries.RecentEventsPageParam =
-          until_ts_ms === undefined || until_event_id === undefined
+          until_ts_ms === undefined
             ? { kind: 'initial', limit: Number(limit) }
             : {
                 kind: 'cursor',
@@ -493,6 +494,50 @@ describe('LogsPage', () => {
     await waitFor(() =>
       expect(rowIds(table)).toEqual(['live-sonnet', 'historical-sonnet']),
     );
+  });
+
+  it('searches older requests when the search ran out of time, also slowest first', async () => {
+    const until: unknown[] = [];
+    queryMocks.fetchRecentEventsPage.mockImplementation(
+      (_filters, pageParam) => {
+        const cursor = pageParam.kind === 'cursor' ? pageParam.ts_ms : null;
+        until.push(cursor);
+        const events =
+          cursor === 9_000
+            ? [{ ...mockEvents[0], request_id: 'older', ts_ms: 8_500 }]
+            : [];
+        return {
+          events,
+          observed: true,
+          count: events.length,
+          limit: pageParam.limit,
+          searched_to_ts_ms:
+            cursor === null ? 9_000 : cursor === 9_000 ? 8_000 : null,
+        };
+      },
+    );
+    await renderLogs({ event_kind: 'all' });
+    const user = userEvent.setup();
+    await screen.findByText(/^No matches since/);
+    expect(until).toEqual([null]);
+    await user.click(screen.getByRole('button', { name: 'Search older' }));
+    await screen.findByText(/^Searched back to/);
+    expect(rowIds(screen.getByRole('table'))).toEqual(['older']);
+    expect(
+      screen.getByRole('navigation', { name: 'Log pagination' }).textContent,
+    ).toContain('of 1+');
+
+    await user.click(
+      screen.getByRole('button', { name: 'More actions for logs' }),
+    );
+    await user.click(
+      await screen.findByRole('menuitem', { name: /Slowest first/ }),
+    );
+    expect(screen.queryByText('All loaded')).toBeNull();
+    await user.click(screen.getByRole('button', { name: 'Search older' }));
+    await screen.findByText('All loaded');
+    expect(until).toEqual([null, 9_000, 8_000]);
+    expect(screen.queryByRole('button', { name: 'Search older' })).toBeNull();
   });
 
   it('uses the visible Session and Harness filters for live and historical requests opened from older links', async () => {

@@ -2,7 +2,7 @@ use std::borrow::Cow;
 
 use cc_lb_domain::{Principal, PrincipalKind, UpstreamCandidate};
 use cc_lb_plugin_wire::schema::WireVersion;
-use cc_lb_plugin_wire::{v2, v3, v4};
+use cc_lb_plugin_wire::{v2, v3, v4, v5};
 use cc_lb_routing::RoutingContext;
 use rkyv::rancor::{Error as RkyvError, Source as _};
 
@@ -22,7 +22,10 @@ impl FilterWireRequest<'_> {
         wire_version: WireVersion,
         with_bytes: impl for<'a> FnOnce(&'a [u8]) -> R,
     ) -> Result<R, RkyvError> {
-        if !matches!(wire_version, WireVersion::V3 | WireVersion::V4) {
+        if !matches!(
+            wire_version,
+            WireVersion::V3 | WireVersion::V4 | WireVersion::V5
+        ) {
             return Err(RkyvError::new(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 format!(
@@ -155,7 +158,8 @@ impl FilterWireRequest<'_> {
             WireVersion::V3 => {
                 let native_provider = match domain_provider {
                     cc_lb_domain::NativeCachePricingProvider::Unknown
-                    | cc_lb_domain::NativeCachePricingProvider::Xai => {
+                    | cc_lb_domain::NativeCachePricingProvider::Xai
+                    | cc_lb_domain::NativeCachePricingProvider::Muse => {
                         v3::NativeCachePricingProvider::Unknown
                     }
                     cc_lb_domain::NativeCachePricingProvider::Anthropic => {
@@ -193,7 +197,8 @@ impl FilterWireRequest<'_> {
             }
             WireVersion::V4 => {
                 let native_provider = match domain_provider {
-                    cc_lb_domain::NativeCachePricingProvider::Unknown => {
+                    cc_lb_domain::NativeCachePricingProvider::Unknown
+                    | cc_lb_domain::NativeCachePricingProvider::Muse => {
                         v4::NativeCachePricingProvider::Unknown
                     }
                     cc_lb_domain::NativeCachePricingProvider::Anthropic => {
@@ -212,11 +217,57 @@ impl FilterWireRequest<'_> {
                 serialize_with_input_scratch(
                     &v4::FilterRequestRef {
                         request_id: self.ctx.request_id.as_str(),
+                        now_unix_millis: self.ctx.now_unix_millis,
                         thread_id,
                         service_tier,
                         canonical_model_id: self.ctx.canonical_model_id.as_str(),
                         cache_pricing,
                         native_pricing: v4::NativeCachePricingRef {
+                            version: native_version,
+                            provider: native_provider,
+                            rates: &native_rate_refs,
+                        },
+                        method: self.ctx.method.as_str(),
+                        path: self.ctx.path.as_str(),
+                        query,
+                        headers: &headers,
+                        body: self.ctx.body_bytes.as_ref(),
+                        principal,
+                        candidates: &candidates,
+                    },
+                    with_bytes,
+                )
+            }
+            WireVersion::V5 => {
+                let native_provider = match domain_provider {
+                    cc_lb_domain::NativeCachePricingProvider::Unknown => {
+                        v5::NativeCachePricingProvider::Unknown
+                    }
+                    cc_lb_domain::NativeCachePricingProvider::Anthropic => {
+                        v5::NativeCachePricingProvider::Anthropic
+                    }
+                    cc_lb_domain::NativeCachePricingProvider::OpenAi => {
+                        v5::NativeCachePricingProvider::OpenAi
+                    }
+                    cc_lb_domain::NativeCachePricingProvider::Gemini => {
+                        v5::NativeCachePricingProvider::Gemini
+                    }
+                    cc_lb_domain::NativeCachePricingProvider::Xai => {
+                        v5::NativeCachePricingProvider::Xai
+                    }
+                    cc_lb_domain::NativeCachePricingProvider::Muse => {
+                        v5::NativeCachePricingProvider::Muse
+                    }
+                };
+                serialize_with_input_scratch(
+                    &v5::FilterRequestRef {
+                        request_id: self.ctx.request_id.as_str(),
+                        now_unix_millis: self.ctx.now_unix_millis,
+                        thread_id,
+                        service_tier,
+                        canonical_model_id: self.ctx.canonical_model_id.as_str(),
+                        cache_pricing,
+                        native_pricing: v5::NativeCachePricingRef {
                             version: native_version,
                             provider: native_provider,
                             rates: &native_rate_refs,
@@ -419,6 +470,7 @@ mod security_tests {
         headers.insert("x-request-id", http::HeaderValue::from_static("request"));
         let context = RoutingContext {
             request_id: "req-filter".to_owned(),
+            now_unix_millis: 1_700_000_000_123,
             thread_id: None,
             requested_service_tier: None,
             downstream_headers: headers,
@@ -489,6 +541,7 @@ mod security_tests {
         ] {
             let context = RoutingContext {
                 request_id: "req-filter-query-shape".to_owned(),
+                now_unix_millis: 1_700_000_000_123,
                 thread_id: None,
                 requested_service_tier: None,
                 downstream_headers: http::HeaderMap::new(),
@@ -534,6 +587,7 @@ mod security_tests {
         );
         let context = RoutingContext {
             request_id: "req-filter-cookie".to_owned(),
+            now_unix_millis: 1_700_000_000_123,
             thread_id: None,
             requested_service_tier: None,
             downstream_headers: headers,

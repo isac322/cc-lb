@@ -323,6 +323,75 @@ describe('Overview', () => {
     });
   });
 
+  describe('Muse', () => {
+    const muse = upstreamOf('muse_oauth', 'muse-code');
+    const museKey = upstreamOf('muse_api_key', 'muse-key');
+
+    it('shows both limits of a subscription with pace and reset', async () => {
+      const server = overviewServer({
+        upstreams: [claude, muse],
+        pools: {
+          muse: pool([poolWindow('muse_5h', 40), poolWindow('muse_7d', 60)]),
+        },
+      });
+      await renderOverview();
+      const row = await poolRow('muse', 'muse_5h');
+      expect(row.textContent).toContain('5h');
+      expect(row.textContent).toContain('2h');
+      expect(
+        within(row).getByRole('meter').getAttribute('aria-valuetext'),
+      ).toBe('40% used, even pace 50%');
+      expect((await poolRow('muse', 'muse_7d')).textContent).toContain('60%');
+      const [query] = asked(server, 'subscription-quotas/pool-history').filter(
+        (candidate) => candidate.get('provider') === 'muse',
+      );
+      expect(query?.get('windows')).toBe('muse_5h,muse_7d');
+    });
+
+    it('shows request usage but no pool without a subscription', async () => {
+      const server = overviewServer({
+        upstreams: [claude, museKey],
+        principals: { p1: 'Ada' },
+        use: { muse: { p1: { request_count: 1, virtual_cost_micros: 1 } } },
+      });
+      await renderOverview();
+      expect(
+        await screen.findByRole('columnheader', { name: 'Muse (Meta)' }),
+      ).toBeDefined();
+      const card = within(screen.getByTestId('provider-pool-muse'));
+      expect(card.getByText('Billed per token')).toBeDefined();
+      expect(card.queryByRole('meter')).toBeNull();
+      expect(
+        asked(server, 'subscription-quotas/pool-history').some(
+          (query) => query.get('provider') === 'muse',
+        ),
+      ).toBe(false);
+    });
+
+    it('has a page of its own', async () => {
+      overviewServer({
+        upstreams: [claude, muse, museKey],
+        latest: {
+          'muse-code': [reading('muse_5h', 30), reading('muse_7d', 70)],
+        },
+        pools: { muse: pool([poolWindow('muse_7d', 70)]) },
+      });
+      const { router } = await renderOverview('/providers/muse');
+      const table = await screen.findByRole('table', {
+        name: 'Limits of each upstream',
+      });
+      expect(
+        within(table)
+          .getAllByRole('columnheader')
+          .map((head) => head.textContent),
+      ).toEqual(['Upstream', '5h', '7d']);
+      expect(
+        within(table).getByRole('link', { name: 'muse-key' }),
+      ).toBeDefined();
+      expect(router.state.location.pathname).toBe('/providers/muse');
+    });
+  });
+
   describe('time range', () => {
     const ranges = (server: Parameters<typeof asked>[0]) =>
       asked(server, 'dashboard/usage')

@@ -298,6 +298,21 @@ fn gemini_uses_native_methods_and_code_assist_input_flags_separately() {
         native.assess("off-page", "/v1/models/off-page:generateContent", None),
         Unknown
     );
+    let live = Catalog::parse(
+        GeminiApiKey,
+        &json!({"models": [
+            {"name": "models/live", "supportedGenerationMethods": ["bidiGenerateContent"]}
+        ]}),
+    )
+    .unwrap();
+    for path in [
+        "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
+        "/ws/google.cloud.aiplatform.v1.LlmBidiService/BidiGenerateContent",
+        "/ws/google.cloud.aiplatform.v1beta1.LlmBidiService/BidiGenerateContent",
+    ] {
+        assert_eq!(live.assess("live", path, None), Supported, "{path}");
+        assert_eq!(native.assess("native", path, None), Unsupported, "{path}");
+    }
     let thinking = json!({"generationConfig": {"thinkingConfig": {"thinkingBudget": -1}}});
     assert_eq!(
         native.assess(
@@ -395,4 +410,37 @@ fn persisted_catalog_keeps_only_typed_evidence() {
         decoded.assess("coding-model", "/v1/responses", Some(&request)),
         Unsupported
     );
+}
+
+#[test]
+fn muse_lists_ids_and_uses_client_modalities_only_as_evidence() {
+    let modalities = |input: Value, output: Value| json!({"muse-code": {"modalities": {"input": input, "output": output}}});
+    let body = json!({"object": "list", "data": [
+        {"id": "text-only", "metadata": modalities(json!(["text"]), json!(["text"]))},
+        {"id": "maker", "metadata": modalities(json!(["text", "image"]), json!(["image", "3d"]))},
+        {"id": "listed"},
+    ]});
+    let image = json!({"input": [{"type": "message", "content": [{"type": "input_image"}]}]});
+    let message = json!({"messages": [{"role": "user", "content": [{"type": "image"}]}]});
+    for kind in [MuseApiKey, MuseOauth] {
+        let catalog = Catalog::parse(kind, &body).unwrap();
+        for (model, path, request, expected) in [
+            ("text-only", "/muse/v1/responses", None, Supported),
+            ("text-only", "/v1/responses", Some(&image), Unsupported),
+            ("text-only", "/v1/messages", Some(&message), Unsupported),
+            ("text-only", "/v1/images/generations", None, Unsupported),
+            ("maker", "/v1/responses", Some(&image), Supported),
+            ("maker", "/muse/v1/images/generations", None, Supported),
+            ("maker", "/v1/3d/generation", None, Supported),
+            ("listed", "/v1/responses", None, Supported),
+            ("listed", "/v1/responses", Some(&image), Unknown),
+            ("unlisted", "/v1/responses", None, Unknown),
+        ] {
+            assert_eq!(
+                catalog.assess(model, path, request),
+                expected,
+                "{kind:?} {model} {path}"
+            );
+        }
+    }
 }

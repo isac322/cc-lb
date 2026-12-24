@@ -716,6 +716,76 @@ describe('limits', () => {
     expect(header().textContent).toContain('Sample Team');
   });
 
+  test('a Muse Code sign-in is healthy without a reported lifetime', async () => {
+    const muse = upstreamOf('muse_oauth', 'muse', {
+      oauth_reconnect: {
+        status: 'active',
+        has_credentials: true,
+        can_refresh: false,
+        mode: null,
+        expires_at_unix_secs: null,
+        refresh_token_present: false,
+        refresh_token_expires_at_unix_secs: null,
+      },
+    });
+    fakeServer({
+      upstreams: [muse],
+      latest: { muse: [reading('muse_5h', 14), reading('muse_7d', 32)] },
+    });
+    await renderUpstreams('?selectedId=id-muse');
+    await waitFor(() => {
+      const text = document.querySelector(
+        '[data-testid="quota-snapshot-grid"]',
+      )?.textContent;
+      expect(text).toContain('5-hour limit');
+      expect(text).toContain('14%');
+      expect(text).toContain('Weekly limit');
+      expect(text).toContain('32%');
+    });
+    expect(
+      screen.getByRole('button', { name: 'Muse Code subscription routing' }),
+    ).toBeDefined();
+    expect(screen.queryByRole('button', { name: /reset limits/i })).toBeNull();
+
+    fireEvent.click(screen.getByRole('tab', { name: 'Connection' }));
+    const connection = await section('Connection');
+    expect(await within(connection).findByText('Connected')).toBeDefined();
+    expect(
+      within(connection).getByRole('button', { name: 'Reconnect' }),
+    ).toBeDefined();
+    expect(within(connection).queryByText('Refresh token')).toBeNull();
+    expect(screen.queryByText('Warm-up')).toBeNull();
+  });
+
+  test('an inactive Muse plan is neither exhaustion nor a rejected sign-in', async () => {
+    const plan = (usedPct: number | null, disabled_reason: string | null) =>
+      (['muse_5h', 'muse_7d'] as const).map((window) =>
+        reading(window, usedPct, { state: 'fresh', disabled_reason }),
+      );
+    fakeServer({
+      upstreams: [
+        upstreamOf('muse_oauth', 'ended'),
+        upstreamOf('muse_oauth', 'full'),
+      ],
+      latest: {
+        ended: plan(null, 'subscription_inactive'),
+        full: plan(100, null),
+      },
+    });
+    await renderUpstreams('?selectedId=id-ended&view=setup');
+    await waitFor(async () =>
+      expect((await row('ended')).textContent).toContain('Plan inactive'),
+    );
+    expect((await row('full')).textContent).not.toContain('Plan inactive');
+    const connection = await section('Connection');
+    expect(await within(connection).findByText('Connected')).toBeDefined();
+
+    fireEvent.click(await headerLink('Plan inactive'));
+    expect(
+      await screen.findByText(/Meta reports no active Muse Code plan/),
+    ).toBeDefined();
+  });
+
   test('the chosen range is kept, shared and asked of the server', async () => {
     const server = fakeServer({
       upstreams: [upstreamOf('anthropic_oauth', 'main')],

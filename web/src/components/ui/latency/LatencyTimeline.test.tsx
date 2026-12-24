@@ -29,6 +29,30 @@ function ev(overrides: Partial<RequestEvent>): RequestEventWithPhase {
 }
 
 describe('buildStageDetails', () => {
+  it('places retry overhead before the reported attempt', () => {
+    const event = ev({
+      duration_ms: 1000,
+      auth_ms: 5,
+      proxy_setup_ms: 15,
+      route_ms: 15,
+      retry_overhead_ms: 500,
+      shape_ms: 10,
+      sign_ms: 20,
+      upstream_ttfb_ms: 100,
+      stream_total_ms: 350,
+      stream_message_start_ms: 7,
+    });
+    const keys = buildStageDetails(event).map((stage) => stage.key);
+    expect(keys.indexOf('retry_overhead')).toBeGreaterThan(
+      keys.indexOf('route'),
+    );
+    expect(keys.indexOf('retry_overhead')).toBeLessThan(keys.indexOf('shape'));
+    expect(
+      buildSseMarkers(event).find((marker) => marker.key === 'message_start')
+        ?.absMs,
+    ).toBe(657);
+  });
+
   it('indexes stages within a group and gives each a distinct shade', () => {
     const stages = buildStageDetails(
       ev({
@@ -151,6 +175,7 @@ describe('buildStageDetails', () => {
     );
 
     expect(internalPre.map((stage) => stage.key)).toEqual([
+      'auth',
       'json_parse_ms',
       'cache_tokenizer_queue_ms',
       'cache_structure_ms',
@@ -158,7 +183,6 @@ describe('buildStageDetails', () => {
       'cache_token_key_ms',
       'cache_count_lookup_ms',
       'cache_tokenize_ms',
-      'auth',
       'route',
       'limit_reserve',
       'prepare_signer_ms',
@@ -167,7 +191,7 @@ describe('buildStageDetails', () => {
     expect(stages.find((stage) => stage.key === 'cache_tokenize_ms')?.ms).toBe(
       0,
     );
-    expect(stages.find((stage) => stage.key === 'other_setup')?.ms).toBe(7.625);
+    expect(stages.find((stage) => stage.key === 'other_setup')?.ms).toBe(9.625);
     expect(stages.map((stage) => stage.key)).not.toContain('setup_overhead');
   });
 
@@ -381,7 +405,7 @@ describe('buildSseMarkers', () => {
       }),
     );
     const first = markers.find((marker) => marker.key === 'first_delta');
-    expect(first?.absMs).toBe(20 + 500 + 20);
+    expect(first?.absMs).toBe(2 + 20 + 500 + 20);
   });
 });
 
@@ -547,7 +571,7 @@ describe('LatencyTimeline', () => {
     });
     render(<LatencyTimeline event={event} />);
     expect(screen.getByText('Before sending')).toBeTruthy();
-    expect(screen.getByText('Queue and DNS')).toBeTruthy();
+    expect(screen.getByText('Retries, queue and DNS')).toBeTruthy();
     expect(screen.getByText('Provider')).toBeTruthy();
     expect(screen.getAllByText('Response body').length).toBeTruthy();
     expect(screen.getByText('SSE markers')).toBeTruthy();
@@ -571,7 +595,7 @@ describe('LatencyTimeline', () => {
           request_body_read_ms: 100,
           request_body_wait_ms: 30,
           request_body_process_ms: 20,
-          proxy_setup_ms: 200,
+          proxy_setup_ms: 150,
           auth_ms: 50,
           route_ms: 20,
           limit_reserve_ms: 10,
@@ -768,7 +792,7 @@ describe('LatencyTimeline', () => {
     expect(
       screen.getByTestId('latency-segment-prepare_signer_ms'),
     ).toBeTruthy();
-    expect(screen.getByText('20 ms · 2%')).toBeTruthy();
+    expect(screen.getByText('22 ms · 2%')).toBeTruthy();
   });
 
   it('keeps the latency region height reserved while detail hydrates', () => {
@@ -1078,6 +1102,27 @@ describe('LatencyTimeline', () => {
     render(<LatencyTimeline event={legacyWs} />);
     expect(screen.getAllByText('First output frame').length).toBeGreaterThan(0);
     expect(screen.queryByText('SSE:')).toBeNull();
+  });
+
+  it('does not call the first Gemini Live frame output', () => {
+    render(
+      <LatencyTimeline
+        event={ev({
+          source_kind: 'proxy',
+          event_kind: 'gemini_generate_content',
+          protocol: 'websocket',
+          status: 101,
+          duration_ms: 1000,
+          upstream_ttfb_ms: 90,
+          stream_first_output_ms: 5,
+          stream_last_chunk_ms: 900,
+          stream_total_ms: 900,
+          body_chunk_count: 6,
+        })}
+      />,
+    );
+    expect(screen.getAllByText('First frame').length).toBeGreaterThan(0);
+    expect(screen.queryByText('First output frame')).toBeNull();
   });
 
   it('adapts headings for http_stream and hides marker lane for plain http', () => {

@@ -165,5 +165,6 @@ pub(super) fn provider_key(provider: Provider) -> &'static str {
         Provider::Openai => "openai",
         Provider::Gemini => "gemini",
         Provider::Xai => "xai",
+        Provider::Muse => "muse",
     }
 }

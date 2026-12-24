@@ -2,9 +2,9 @@ use std::{collections::BTreeMap, future::Future, sync::Arc};
 
 use anyhow::Result;
 use cc_lb_storage_api::{
-    HarnessIdentity, RequestEvent, RequestEventHistogramQuery, RequestEventKind,
-    RequestEventListItem, RequestEventListQuery, RequestEventStore, RequestEventStreamFilters,
-    StatusClass,
+    AudioActivity, HarnessIdentity, MediaUsage, Provider, RequestEvent, RequestEventHistogramQuery,
+    RequestEventKind, RequestEventListItem, RequestEventListQuery, RequestEventStore,
+    RequestEventStreamFilters, StatusClass,
 };
 use uuid::Uuid;
 
@@ -563,6 +563,305 @@ pub async fn request_event_list_model_filter_matches_case_insensitive_prefix<
     .await
 }
 
+/// Audio counters keep "not reported" apart from a reported zero, and the
+/// `audio` filter finds Gemini audio rows in every read path.
+pub async fn request_event_audio_round_trip_and_filter<B: ConformanceBackend>(
+    backend: Arc<B>,
+) -> Result<()> {
+    with_fixture(Arc::clone(&backend), |storage| async move {
+        let gemini = RequestEvent {
+            event_kind: Some(RequestEventKind::GeminiGenerateContent),
+            ..cursor_event(0)
+        };
+        let events = [
+            RequestEvent {
+                audio_activity: Some(AudioActivity::Live),
+                input_tokens: Some(110),
+                input_audio_tokens: Some(107),
+                cache_read_audio_tokens: Some(0),
+                output_audio_tokens: Some(209),
+                first_meaningful_output_ms: Some(0),
+                ..gemini.clone()
+            },
+            RequestEvent {
+                input_audio_tokens: Some(0),
+                tool_use_prompt_audio_tokens: Some(0),
+                ..gemini.clone()
+            },
+            RequestEvent {
+                event_kind: Some(RequestEventKind::Audio),
+                ..gemini.clone()
+            },
+            RequestEvent {
+                event_kind: Some(RequestEventKind::ChatCompletions),
+                audio_activity: Some(AudioActivity::Understanding),
+                upstream_id: None,
+                tool_use_prompt_audio_tokens: Some(5),
+                ..gemini.clone()
+            },
+            RequestEvent {
+                source_kind: Some("renewal".to_owned()),
+                audio_activity: Some(AudioActivity::Live),
+                ..gemini.clone()
+            },
+            RequestEvent {
+                event_kind: Some(RequestEventKind::Embeddings),
+                audio_activity: Some(AudioActivity::Understanding),
+                input_audio_tokens: Some(64),
+                ..gemini.clone()
+            },
+            RequestEvent {
+                event_kind: Some(RequestEventKind::Embeddings),
+                ..gemini.clone()
+            },
+        ];
+        let mut rows = Vec::new();
+        for (index, event) in events.into_iter().enumerate() {
+            let event = RequestEvent {
+                event_id: Some(format!("audio-event-{index}")),
+                ts: 2_000_000 - index as u64,
+                ts_ms: Some((2_000_000 - index as u64) * 1_000),
+                ..event
+            };
+            let cursor = storage.append_request_event(&event).await?;
+            let id = event.event_id.clone().expect("audio event ID");
+            let stored = storage
+                .get_request_event(&id)
+                .await?
+                .expect("stored audio event");
+            assert_eq!(list_projection(&stored), list_projection(&event), "{id}");
+            rows.push((cursor, id));
+        }
+        let hi = rows.last().expect("audio high fence").0;
+        backend
+            .wait_for_events_visible_for_rollup(storage.as_ref())
+            .await?;
+
+        use RequestEventKind::{
+            Audio, ChatCompletions, Embeddings, GeminiGenerateContent, Messages,
+        };
+        let unrouted_gemini = RequestEventStreamFilters {
+            provider_upstream_ids: Some(Vec::new()),
+            provider_unrouted_event_kinds: Some(vec![GeminiGenerateContent, ChatCompletions]),
+            ..Default::default()
+        };
+        for (name, kinds, scope, expected) in [
+            ("audio", vec![Audio], None, vec![0, 2, 3, 5]),
+            (
+                "audio in a set",
+                vec![Messages, Audio],
+                None,
+                vec![0, 2, 3, 5],
+            ),
+            ("other kinds stay exact", vec![Messages], None, vec![]),
+            (
+                "every carrier kind",
+                vec![Audio, GeminiGenerateContent, ChatCompletions, Embeddings],
+                None,
+                vec![0, 1, 2, 3, 5, 6],
+            ),
+            (
+                "unrouted Gemini audio",
+                vec![Audio],
+                Some(unrouted_gemini),
+                vec![3],
+            ),
+        ] {
+            let filters = RequestEventStreamFilters {
+                event_kinds: Some(kinds),
+                ..scope.unwrap_or_default()
+            };
+            let listed = storage
+                .list_request_events(&list_query(filters.clone(), None, 500, None, None))
+                .await?;
+            assert_list_matches_details(storage.as_ref(), &listed).await?;
+            let listed = listed
+                .iter()
+                .map(|row| row.event_id.as_deref().expect("listed audio event ID"))
+                .collect::<Vec<_>>();
+            let ids = expected
+                .iter()
+                .map(|&index: &usize| rows[index].1.as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(listed, ids, "{name}: list");
+
+            // The admin search walks sparse filters in windows, newest first.
+            let mut windowed = Vec::new();
+            for start in (0..rows.len())
+                .rev()
+                .map(|age| (2_000_001 - rows.len() as u64 + age as u64) * 1_000)
+            {
+                let mut query = list_query(filters.clone(), None, 500, Some(start + 1_000), None);
+                query.since_ts_ms = Some(start);
+                query.time_limit = Some(std::time::Duration::from_secs(20));
+                windowed.extend(storage.list_request_events(&query).await?);
+            }
+            let windowed = windowed
+                .iter()
+                .map(|row| row.event_id.as_deref().expect("windowed audio event ID"))
+                .collect::<Vec<_>>();
+            assert_eq!(windowed, ids, "{name}: windows");
+
+            let buckets = storage
+                .request_event_histogram(&RequestEventHistogramQuery {
+                    since_unix_secs: 1_998_000,
+                    until_unix_secs: 2_000_000,
+                    bucket_ms: 2_001_000,
+                    bucket_count: 1,
+                    filters: filters.clone(),
+                    source_kind: None,
+                })
+                .await?;
+            assert_eq!(
+                buckets[0].total_count,
+                expected.len() as u64,
+                "{name}: histogram"
+            );
+
+            let backfill = storage
+                .query_request_events_between_cursors(0, hi, 500, &filters)
+                .await?;
+            assert_cursor_rows(&backfill, &rows, &expected, name);
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// Unrouted rows follow their recorded ingress provider. Rows without one fall
+/// back to their endpoint kind.
+pub async fn request_event_unrouted_rows_follow_ingress_provider<B: ConformanceBackend>(
+    backend: Arc<B>,
+) -> Result<()> {
+    with_fixture(backend, |storage| async move {
+        const TS: u64 = 1_800_000_000;
+        let upstream_id = Uuid::from_u128(1);
+        for (index, (event_id, upstream, provider, kind)) in [
+            (
+                "anthropic",
+                None,
+                Some(Provider::Anthropic),
+                RequestEventKind::Messages,
+            ),
+            (
+                "muse",
+                None,
+                Some(Provider::Muse),
+                RequestEventKind::Messages,
+            ),
+            // The provider decides even for a kind it does not normally serve.
+            (
+                "muse-embeddings",
+                None,
+                Some(Provider::Muse),
+                RequestEventKind::Embeddings,
+            ),
+            ("older", None, None, RequestEventKind::Messages),
+            // A selected upstream outranks the ingress provider.
+            (
+                "routed",
+                Some(upstream_id),
+                Some(Provider::Muse),
+                RequestEventKind::Messages,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let ts = TS - index as u64;
+            storage
+                .append_request_event(&RequestEvent {
+                    ts,
+                    ts_ms: Some(ts * 1_000),
+                    request_id: format!("request-{event_id}"),
+                    event_id: Some(event_id.to_owned()),
+                    principal_id: Some("owner".to_owned()),
+                    upstream_id: upstream,
+                    ingress_provider: provider,
+                    event_kind: Some(kind),
+                    status: 403,
+                    ..Default::default()
+                })
+                .await?;
+        }
+        let hi = storage
+            .request_event_stable_seq_ceiling(std::time::Duration::from_secs(30))
+            .await?;
+
+        let messages = vec![RequestEventKind::Messages];
+        // More upstreams than the ordered merge supports use another statement.
+        let many_ids: Vec<Uuid> = (100..140).map(Uuid::from_u128).collect();
+        for (providers, legacy_kinds, ids, expected) in [
+            (
+                vec![Provider::Anthropic],
+                messages.clone(),
+                Vec::new(),
+                vec!["anthropic", "older"],
+            ),
+            (
+                vec![Provider::Muse],
+                Vec::new(),
+                Vec::new(),
+                vec!["muse", "muse-embeddings"],
+            ),
+            (
+                vec![Provider::Muse],
+                Vec::new(),
+                vec![upstream_id],
+                vec!["muse", "muse-embeddings", "routed"],
+            ),
+            (
+                vec![Provider::Anthropic, Provider::Muse],
+                messages,
+                many_ids,
+                vec!["anthropic", "muse", "muse-embeddings", "older"],
+            ),
+        ] {
+            for principal_id in [None, Some("owner".to_owned())] {
+                let filters = RequestEventStreamFilters {
+                    principal_id,
+                    provider_upstream_ids: Some(ids.clone()),
+                    provider_unrouted_event_kinds: Some(legacy_kinds.clone()),
+                    ingress_providers: providers.clone(),
+                    ..Default::default()
+                };
+                let page = storage
+                    .list_request_events(&list_query(filters.clone(), None, 10, None, None))
+                    .await?;
+                assert_event_ids(&page, &expected);
+                assert_list_matches_details(storage.as_ref(), &page).await?;
+
+                let streamed = storage
+                    .query_request_events_between_cursors(0, hi, 10, &filters)
+                    .await?;
+                let streamed_ids: Vec<_> = streamed
+                    .iter()
+                    .map(|(_, event)| event.event_id.as_deref().unwrap_or_default())
+                    .collect();
+                assert_eq!(streamed_ids, expected, "cursor: {filters:?}");
+
+                let buckets = storage
+                    .request_event_histogram(&RequestEventHistogramQuery {
+                        since_unix_secs: TS - 60,
+                        until_unix_secs: TS,
+                        bucket_ms: 61_000,
+                        bucket_count: 1,
+                        filters: filters.clone(),
+                        source_kind: None,
+                    })
+                    .await?;
+                assert_eq!(
+                    buckets[0].total_count,
+                    expected.len() as u64,
+                    "histogram: {filters:?}"
+                );
+            }
+        }
+        Ok(())
+    })
+    .await
+}
+
 pub async fn request_event_kind_sets_filter_before_pagination<B: ConformanceBackend>(
     backend: Arc<B>,
 ) -> Result<()> {
@@ -718,6 +1017,27 @@ pub async fn request_event_kind_sets_filter_before_pagination<B: ConformanceBack
                 storage.list_request_events(&query).await?.is_empty(),
                 "{name}: list exhausted"
             );
+
+            // Two windows that meet at a millisecond return each row once.
+            if let Some(&middle) = expected.get(expected.len() / 2) {
+                let split = cursor_event(middle).ts_ms.expect("kind-set fixture time");
+                let mut newer = list_query(filters.clone(), source_kind, ROW_COUNT, None, None);
+                newer.since_ts_ms = Some(split);
+                newer.time_limit = Some(std::time::Duration::from_secs(20));
+                let older = list_query(filters.clone(), source_kind, ROW_COUNT, Some(split), None);
+                let mut rows = storage.list_request_events(&newer).await?;
+                assert!(rows.iter().all(|row| row.ts_ms >= Some(split)));
+                rows.extend(storage.list_request_events(&older).await?);
+                let ids: Vec<_> = rows
+                    .iter()
+                    .filter_map(|row| row.event_id.as_deref())
+                    .collect();
+                let expected_ids: Vec<_> = expected
+                    .iter()
+                    .map(|&index| expected_rows[index].1.as_str())
+                    .collect();
+                assert_eq!(ids, expected_ids, "{name}: split windows");
+            }
 
             let buckets = storage
                 .request_event_histogram(&RequestEventHistogramQuery {
@@ -1299,6 +1619,11 @@ fn request_event(
         cost_cache_write_12h_micros: Some(38),
         cost_source: Some("provider_total".to_owned()),
         server_side_tool_usage: Some(BTreeMap::from([("web_search".to_owned(), 2)])),
+        media_usage: Some(MediaUsage {
+            images: Some(0),
+            output_video_seconds: Some(5.5),
+            ..Default::default()
+        }),
         ..Default::default()
     }
 }
@@ -1318,6 +1643,7 @@ fn list_query(
         limit,
         filters,
         source_kind: source_kind.map(str::to_owned),
+        ..Default::default()
     }
 }
 
@@ -1380,6 +1706,13 @@ fn list_projection(event: &RequestEvent) -> RequestEventListItem {
         event_id: event.event_id.clone(),
         source_kind: event.source_kind.clone(),
         event_kind: event.event_kind,
+        audio_activity: event.audio_activity,
+        input_audio_tokens: event.input_audio_tokens,
+        cache_read_audio_tokens: event.cache_read_audio_tokens,
+        tool_use_prompt_audio_tokens: event.tool_use_prompt_audio_tokens,
+        output_audio_tokens: event.output_audio_tokens,
+        first_meaningful_output_ms: event.first_meaningful_output_ms,
+        ingress_provider: event.ingress_provider,
         protocol: event.protocol,
         principal_id: event.principal_id.clone(),
         upstream_id: event.upstream_id,
@@ -1461,6 +1794,7 @@ fn list_projection(event: &RequestEvent) -> RequestEventListItem {
         cost_cache_write_12h_micros: event.cost_cache_write_12h_micros,
         cost_source: event.cost_source.clone(),
         server_side_tool_usage: event.server_side_tool_usage.clone(),
+        media_usage: event.media_usage.clone(),
     }
 }
 

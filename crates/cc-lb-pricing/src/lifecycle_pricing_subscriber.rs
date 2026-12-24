@@ -96,6 +96,8 @@ struct Partial {
     output_tokens: u64,
     input_image_tokens: Option<u64>,
     output_image_tokens: Option<u64>,
+    modalities: Option<cc_lb_lifecycle::ModalityUsage>,
+    thinking_tokens: u64,
     cache_creation_input_tokens: u64,
     cache_creation_5m: u64,
     cache_creation_1h: u64,
@@ -109,6 +111,8 @@ struct Partial {
     num_server_side_tools_used: Option<u64>,
     num_sources_used: Option<u64>,
     server_side_tool_usage: Option<std::collections::BTreeMap<String, u64>>,
+    media_usage: Option<cc_lb_request_log::MediaUsage>,
+    input_history_unreported: bool,
     prefer_provider_cost_when_zero_token: bool,
     usage_seen: bool,
 }
@@ -275,6 +279,7 @@ fn merge(partial: &mut Partial, event: LifecycleEvent) {
                 partial.model = Some(model);
             }
         }
+        LifecycleEvent::ModelResolved { model, .. } => partial.model = Some(model),
         LifecycleEvent::UpstreamAttempt { attempt_num, .. } => {
             partial.funding_attempt = attempt_num;
             partial.funding = None;
@@ -345,6 +350,8 @@ fn merge(partial: &mut Partial, event: LifecycleEvent) {
             partial.output_tokens = usage.output_tokens;
             partial.input_image_tokens = usage.input_image_tokens;
             partial.output_image_tokens = usage.output_image_tokens;
+            partial.modalities = usage.modalities;
+            partial.thinking_tokens = usage.thinking_tokens;
             partial.cache_creation_input_tokens = usage.cache_creation_input_tokens;
             partial.cache_creation_5m = usage.cache_creation_input_tokens_5m;
             partial.cache_creation_1h = usage.cache_creation_input_tokens_1h;
@@ -361,6 +368,8 @@ fn merge(partial: &mut Partial, event: LifecycleEvent) {
             if let Some(tool_usage) = usage.server_side_tool_usage.filter(|map| !map.is_empty()) {
                 partial.server_side_tool_usage = Some(tool_usage);
             }
+            partial.media_usage = usage.media_usage.or(partial.media_usage.take());
+            partial.input_history_unreported |= usage.input_history_unreported;
             partial.prefer_provider_cost_when_zero_token =
                 usage.prefer_provider_cost_when_zero_token;
             partial.usage_seen = true;
@@ -377,6 +386,8 @@ fn merge(partial: &mut Partial, event: LifecycleEvent) {
                     partial.output_tokens = success.usage.output_tokens;
                     partial.input_image_tokens = success.usage.input_image_tokens;
                     partial.output_image_tokens = success.usage.output_image_tokens;
+                    partial.modalities = success.usage.modalities;
+                    partial.thinking_tokens = success.usage.thinking_tokens;
                     partial.cache_creation_input_tokens = success.usage.cache_creation_input_tokens;
                     partial.cache_creation_5m = success.usage.cache_creation_input_tokens_5m;
                     partial.cache_creation_1h = success.usage.cache_creation_input_tokens_1h;
@@ -397,6 +408,8 @@ fn merge(partial: &mut Partial, event: LifecycleEvent) {
                     {
                         partial.server_side_tool_usage = Some(tool_usage);
                     }
+                    partial.media_usage = success.usage.media_usage.or(partial.media_usage.take());
+                    partial.input_history_unreported |= success.usage.input_history_unreported;
                     partial.prefer_provider_cost_when_zero_token =
                         success.usage.prefer_provider_cost_when_zero_token;
                     partial.usage_seen = true;
@@ -439,6 +452,8 @@ fn compute_cost(partial: &Partial) -> Option<CostBreakdown> {
         output_tokens: partial.output_tokens,
         input_image_tokens: partial.input_image_tokens,
         output_image_tokens: partial.output_image_tokens,
+        modalities: partial.modalities,
+        thinking_tokens: partial.thinking_tokens,
         cache_creation_input_tokens: partial.cache_creation_input_tokens,
         cache_creation_input_tokens_5m: partial.cache_creation_5m,
         cache_creation_input_tokens_1h: partial.cache_creation_1h,
@@ -453,6 +468,8 @@ fn compute_cost(partial: &Partial) -> Option<CostBreakdown> {
         num_server_side_tools_used: partial.num_server_side_tools_used,
         num_sources_used: partial.num_sources_used,
         server_side_tool_usage: tool_usage.clone(),
+        media_usage: partial.media_usage.clone(),
+        input_history_unreported: partial.input_history_unreported,
         prefer_provider_cost_when_zero_token: partial.prefer_provider_cost_when_zero_token,
         ..cc_lb_lifecycle::UsageSnapshot::default()
     };
@@ -793,9 +810,6 @@ mod tests {
                 duration_ms: 100,
                 first_body_chunk_ms: None,
                 first_content_delta_ms: None,
-                dns_ms: None,
-                connect_ms: None,
-                connection_reused: None,
                 internal_errors: Vec::new(),
                 proxy_setup_ms: None,
                 request_body_read_ms: None,
@@ -804,13 +818,14 @@ mod tests {
                 setup_timings: Default::default(),
                 io_timings: Default::default(),
                 upstream_body_ms: None,
+                ingress_provider: None,
                 event_kind: None,
                 funding_attempt: None,
                 funding_ambiguous: false,
                 funding: None,
                 funding_response_id: None,
                 upstream_kind: None,
-                upstream_ttfb_ms: None,
+                attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
                 protocol: None,
             })
             .await
@@ -849,9 +864,6 @@ mod tests {
             duration_ms: 10,
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
             proxy_setup_ms: None,
             request_body_read_ms: None,
@@ -860,13 +872,14 @@ mod tests {
             setup_timings: Default::default(),
             io_timings: Default::default(),
             upstream_body_ms: None,
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         })
         .await
@@ -944,9 +957,6 @@ mod tests {
             duration_ms: 500,
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
             proxy_setup_ms: None,
             request_body_read_ms: None,
@@ -955,13 +965,14 @@ mod tests {
             setup_timings: Default::default(),
             io_timings: Default::default(),
             upstream_body_ms: None,
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         })
         .await
@@ -1068,9 +1079,6 @@ mod tests {
                             duration_ms: 1,
                             first_body_chunk_ms: None,
                             first_content_delta_ms: None,
-                            dns_ms: None,
-                            connect_ms: None,
-                            connection_reused: None,
                             internal_errors: Vec::new(),
                             proxy_setup_ms: None,
                             request_body_read_ms: None,
@@ -1079,6 +1087,7 @@ mod tests {
                             setup_timings: Default::default(),
                             io_timings: Default::default(),
                             upstream_body_ms: None,
+                            ingress_provider: None,
                             event_kind: None,
                             funding_attempt: None,
                             funding_ambiguous: false,
@@ -1092,7 +1101,7 @@ mod tests {
                                 }
                                 .to_owned(),
                             ),
-                            upstream_ttfb_ms: None,
+                            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
                             protocol: None,
                         },
                     );
@@ -1269,6 +1278,65 @@ mod tests {
     }
 
     #[test]
+    fn observed_and_completed_usage_keep_the_audio_split() {
+        let _guard = GLOBAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let catalog = crate::global_catalog();
+        let prior = catalog.base_snapshot();
+        catalog.install_snapshot(
+            parse_litellm_json(
+                br#"{"vertex_ai/gemini-live-test":{"litellm_provider":"vertex_ai","mode":"realtime",
+                    "input_cost_per_token":0.000001,"input_cost_per_audio_token":0.000003,
+                    "output_cost_per_token":0.000004,"output_cost_per_audio_token":0.000012}}"#,
+                &TestClock::new_at_secs(1_700_000_000),
+            )
+            .expect("catalog fixture"),
+        );
+        let audio = |tokens| cc_lb_lifecycle::ModalityCounts {
+            audio: Some(tokens),
+            ..cc_lb_lifecycle::ModalityCounts::default()
+        };
+        let usage = UsageSnapshot {
+            input_tokens: 1_000,
+            output_tokens: 1_500,
+            thinking_tokens: 500,
+            modalities: Some(cc_lb_lifecycle::ModalityUsage {
+                input: audio(1_000),
+                output: audio(1_000),
+                ..cc_lb_lifecycle::ModalityUsage::default()
+            }),
+            ..UsageSnapshot::default()
+        };
+        let costs = [
+            LifecycleEvent::UsageObserved {
+                event_id: eid("gemini-audio"),
+                source: UsageSource::NonStreamBody,
+                usage: usage.clone(),
+            },
+            LifecycleEvent::StreamCompleted {
+                event_id: eid("gemini-audio"),
+                result: Ok(StreamSuccess {
+                    usage_present: true,
+                    usage,
+                    ..StreamSuccess::default()
+                }),
+            },
+        ]
+        .map(|event| {
+            let mut partial = Partial {
+                model: Some("gemini-live-test".to_owned()),
+                upstream_kind: Some("vertex_credential".to_owned()),
+                ..Partial::default()
+            };
+            merge(&mut partial, event);
+            compute_cost(&partial).and_then(|cost| cost.total_micros)
+        });
+        catalog.install_snapshot((*prior).clone());
+        assert_eq!(costs, [Some(3_000 + 12_000 + 2_000); 2]);
+    }
+
+    #[test]
     fn gemini_pricing_counts_tool_input_for_context_and_prices_catalog_grounding() {
         let _guard = GLOBAL_TEST_LOCK
             .lock()
@@ -1350,6 +1418,17 @@ mod tests {
         assert_eq!(regional.input_micros, Some(880_000));
         assert_eq!(regional.output_micros, Some(13_200));
         assert_eq!(regional.cache_read_micros, Some(440));
+        // Admission applies the same surcharge, rounded against the caller.
+        for (model, estimate, admitted) in [
+            ("gemini-3-pricing-test", 1_000, 1_100),
+            ("gemini-3-pricing-test", 1, 2),
+            ("unknown-model", 1_000, 1_000),
+        ] {
+            assert_eq!(
+                crate::with_vertex_regional_uplift(model, estimate),
+                admitted
+            );
+        }
 
         let queries = std::collections::BTreeMap::from([("web_search".to_owned(), 3)]);
         partial.server_side_tool_usage = Some(queries.clone());
@@ -1374,6 +1453,44 @@ mod tests {
         }
 
         catalog.install_snapshot((*prior).clone());
+    }
+
+    #[test]
+    fn muse_media_usage_survives_later_usage_without_media() {
+        let event_id: EventId = "muse-image".to_owned();
+        let mut partial = Partial {
+            model: Some("muse-image-2.0".to_owned()),
+            upstream_kind: Some("muse_api_key".to_owned()),
+            ..Partial::default()
+        };
+        assert_eq!(compute_cost(&partial), None);
+        merge(
+            &mut partial,
+            LifecycleEvent::UsageObserved {
+                event_id: event_id.clone(),
+                source: cc_lb_lifecycle::UsageSource::MessageDelta,
+                usage: cc_lb_lifecycle::UsageSnapshot {
+                    media_usage: Some(cc_lb_request_log::MediaUsage {
+                        images: Some(2),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            },
+        );
+        merge(
+            &mut partial,
+            LifecycleEvent::StreamCompleted {
+                event_id,
+                result: Ok(cc_lb_lifecycle::StreamSuccess {
+                    usage_present: true,
+                    ..Default::default()
+                }),
+            },
+        );
+        let cost = compute_cost(&partial).expect("observed usage is priced");
+        assert_eq!(cost.total_micros, Some(20_000));
+        assert_eq!(cost.cost_source.as_deref(), Some("catalog"));
     }
 
     #[test]
@@ -1406,6 +1523,7 @@ mod tests {
             cache_creation_per_million_usd_by_tier: HashMap::new(),
             cache_read_per_million_usd_by_tier: HashMap::new(),
             above_tokens_rates: HashMap::new(),
+            openai_audio_rates: Default::default(),
             xai_model_metadata: HashMap::new(),
             status: crate::CatalogStatus::Ok,
         });

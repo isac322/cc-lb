@@ -9,6 +9,7 @@ use crate::{
     RequestEventProjections, RequestEventStreamFilters, RuntimeChangeNotifier, StorageError,
     StorageResult, StoredApiKeyRecord, UsageRollup, UsageRollupResolution, UsageRollupRun,
     anthropic_compatibility_kv::AnthropicCompatibilityKvStore,
+    async_job_settlement::AsyncJobSettlementStore,
     cache_keepalive_sessions::{CacheKeepaliveSessionReadStore, CacheKeepaliveSessionStore},
     oauth_pkce::OAuthPkceStore,
     organization_metadata::OrganizationMetadataStore,
@@ -109,9 +110,10 @@ pub trait RequestEventStore: Send + Sync {
 
     /// Returns at most `min(limit, 500)` matching rows in `(after, until]`,
     /// ordered by ascending durable cursor. Cursor filters apply before the
-    /// limit, so a shorter page exhausts the matching rows within that range
-    /// and the backend's durable cursor horizon. Default filters include every
-    /// source kind, including renewals.
+    /// limit, so a shorter page exhausts the matching rows within that range.
+    /// `until` must come from `current_request_event_cursor` or
+    /// `request_event_stable_seq_ceiling`. Default filters include every source
+    /// kind, including renewals.
     async fn query_request_events_between_cursors(
         &self,
         after: u64,
@@ -262,6 +264,21 @@ pub trait UsageRollupStore: Send + Sync {
                 && principal_id.is_none_or(|id| id == row.principal)
         });
         Ok(rows)
+    }
+
+    /// Optional read that sums the rows selected by the filtered read into one row
+    /// per `grouping` value. `None` uses that raw read instead.
+    /// Dimensions other than `grouping` are blank (`Upstream` rows carry their first
+    /// bucket start), and cost components are reported as unrecorded.
+    async fn query_collapsed_usage_rollups(
+        &self,
+        _resolution: UsageRollupResolution,
+        _window: (u64, u64),
+        _upstream_ids: Option<&[uuid::Uuid]>,
+        _principal_id: Option<&str>,
+        _grouping: crate::UsageRollupGrouping,
+    ) -> StorageResult<Option<Vec<UsageRollup>>> {
+        Ok(None)
     }
 
     /// Optional optimized projection of the same rows selected by the filtered read.
@@ -572,6 +589,7 @@ pub trait Storage:
     + crate::upstream::WifRecheckStore
     + crate::upstream_api_key::UpstreamApiKeyStore
     + UpstreamAffinityStore
+    + AsyncJobSettlementStore
     + UpstreamHealthStateStore
     + RequestEventStore
     + CacheKeepaliveProjectionStore
@@ -611,6 +629,7 @@ impl<T> Storage for T where
         + crate::upstream::WifRecheckStore
         + crate::upstream_api_key::UpstreamApiKeyStore
         + UpstreamAffinityStore
+        + AsyncJobSettlementStore
         + UpstreamHealthStateStore
         + RequestEventStore
         + CacheKeepaliveProjectionStore

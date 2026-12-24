@@ -7,6 +7,7 @@ import {
   logicalSessionScope,
 } from '../../lib/harnessIdentity';
 import { useUpstreamStates } from '../../lib/hooks/useUpstreamStates';
+import { mediaUnitRows } from '../../lib/mediaUsage';
 import { type Numbers, useNumbers } from '../../lib/numbers';
 import type { ProviderFamily } from '../../lib/providers';
 import { useRequestEventDetail } from '../../lib/queries';
@@ -19,6 +20,8 @@ import {
 import type { UpstreamState } from '../../lib/upstreamState';
 import { useCopyButton } from '../../lib/useCopyButton';
 import { Inspector, InspectorGroup } from '../kit/Inspector';
+import { knownCost } from './CostCell';
+import { HelpIcon } from './HelpIcon';
 import {
   computeLatencyAttribution,
   RESPONSE_BODY_LABEL,
@@ -47,6 +50,7 @@ import {
 } from './RequestEventIdentity';
 import type { OnRequestFilter, RequestFilterField } from './RequestEventsTable';
 import {
+  clientLeft,
   eventIdentity,
   hasProviderError,
   isProviderFailure,
@@ -242,7 +246,12 @@ function verdictText({
     case 'ok':
       return [];
     case 'cancelled':
-      return [`The client closed the connection after ${took}.`];
+      return [
+        (event._phase === 'final' &&
+          clientLeft(event) &&
+          event.upstream_error_message) ||
+          `The client closed the connection after ${took}.`,
+      ];
     case 'rate-limited': {
       const closest = state?.closest;
       const reading =
@@ -319,6 +328,7 @@ function tookNote(event: RequestEventWithPhase, who: string): string | null {
     'cc-lb': 'inside cc-lb',
     'upstream-net': `connecting to ${who}`,
     'upstream-wait': `waiting for ${who}`,
+    'live-session': 'in the open session',
     renewal: 'one renewal cycle',
     unattributed:
       top.label === RESPONSE_BODY_LABEL ? 'receiving the response' : null,
@@ -466,8 +476,10 @@ function RequestDetail({
   const tools = Object.entries(event.server_side_tool_usage ?? {}).filter(
     ([, count]) => Number.isFinite(count) && count > 0,
   );
-  const costText =
-    event.cost_usd_micros == null ? null : n.requestCost(event.cost_usd_micros);
+  const mediaUnits = mediaUnitRows(event.media_usage);
+  const delegated = event.media_usage?.delegated === true;
+  const hasMedia = mediaUnits.length > 0 || delegated;
+  const cost = knownCost(event);
   const bodySizes =
     event._phase === 'final'
       ? [
@@ -707,8 +719,32 @@ function RequestDetail({
             {isPartial && took != null ? ' so far' : null}
             {note ? <span className="text-text-muted">, {note}</span> : null}
           </Fact>
+          {event.first_meaningful_output_ms != null ? (
+            <Fact label="First response">
+              <span className="inline-flex items-center gap-1">
+                {n.latency(event.first_meaningful_output_ms)}
+                <HelpIcon
+                  label="About first response"
+                  text="From the first input to the first text, speech or transcript. Setup frames do not count."
+                />
+              </span>
+            </Fact>
+          ) : null}
           <Fact label={isPartial ? 'Estimated cost' : 'Cost'}>
-            {costText ?? 'Not recorded'}
+            {cost === null ? (
+              isPartial ? (
+                'Not known yet'
+              ) : (
+                'Not recorded'
+              )
+            ) : cost.partial ? (
+              <>
+                +{n.requestCost(cost.micros)}
+                <span className="text-text-muted">, partly priced</span>
+              </>
+            ) : (
+              n.requestCost(cost.micros)
+            )}
           </Fact>
           {errorCode && !hasProviderError(event) ? (
             <Fact label="Error code">
@@ -785,12 +821,33 @@ function RequestDetail({
                   ? []
                   : [`${n.share(tokens.cached)} cached`]),
               ].join(', ')
-            : 'No token usage'
+            : mediaUnits.length > 0
+              ? mediaUnits
+                  .map((unit) => `${unit.label} ${unit.formatted}`)
+                  .join(', ')
+              : 'No token usage'
         }
       >
         <div className="space-y-6">
-          <TokenBreakdown event={event} />
+          {hasTokens || !hasMedia ? <TokenBreakdown event={event} /> : null}
           <CostBreakdown event={event} />
+          {hasMedia ? (
+            <div data-testid="media-usage">
+              <h4 className="m-0 mb-2 text-body font-medium text-text">
+                Billed units
+              </h4>
+              <FactList>
+                {mediaUnits.map((unit) => (
+                  <Fact key={unit.key} label={unit.label}>
+                    <span className="tabular-nums">{unit.formatted}</span>
+                  </Fact>
+                ))}
+                {delegated ? (
+                  <Fact label="Delegated model usage">Not reported</Fact>
+                ) : null}
+              </FactList>
+            </div>
+          ) : null}
           {tools.length > 0 ? (
             <div data-testid="server-side-tool-usage">
               <h4 className="m-0 mb-2 text-body font-medium text-text">

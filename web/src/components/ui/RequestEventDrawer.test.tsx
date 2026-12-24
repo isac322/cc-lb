@@ -160,6 +160,57 @@ describe('RequestEventInspector', () => {
     });
   });
 
+  it('shows the first response of a running Live session', () => {
+    const live = {
+      event_id: 'evt_live',
+      request_id: 'req_live',
+      ts: TS,
+      ts_ms: TS * 1000,
+      elapsed_ms: 5_000,
+      event_kind: 'gemini_generate_content',
+      protocol: 'websocket',
+      _phase: 'partial',
+    } as RequestEventWithPhase;
+    const { show } = renderDetail(live);
+    expect(fact('First response')).toBeNull();
+    expect(fact('Estimated cost')).toBe('Not known yet');
+    show({ ...live, first_meaningful_output_ms: 640 });
+    expect(fact('First response')).toContain('640 ms');
+  });
+
+  it('explains a session the client ended without blaming the provider', () => {
+    const message =
+      'The client closed the session before the last transcript was final (close code 1000).';
+    renderDetail(
+      finalEvent({
+        status: 101,
+        protocol: 'websocket',
+        error_code: 'client_closed_request',
+        upstream_error_type: 'client_closed_request',
+        upstream_error_message: message,
+      }),
+    );
+    expect(title()).toBe('Session ended earlyWebSocket');
+    expect(screen.getByText(message)).toBeDefined();
+    expect(within(panel()).queryByRole('button', { name: /said/ })).toBeNull();
+    expect(fact('Error code')).toBe('client_closed_request');
+  });
+
+  it('does not count open session time as waiting for the provider', () => {
+    renderDetail(
+      finalEvent({
+        status: 101,
+        protocol: 'websocket',
+        event_kind: 'gemini_generate_content',
+        duration_ms: 10_000,
+        upstream_ttfb_ms: 200,
+        upstream_body_ms: 9_800,
+        response_body_wait_ms: 600,
+      }),
+    );
+    expect(fact('Took')).toMatch(/92% of it in the open session/);
+  });
+
   describe('what to do next', () => {
     it('links a routing failure to the routing of its principal', () => {
       renderDetail(
@@ -378,6 +429,51 @@ describe('RequestEventInspector', () => {
       expect(screen.getByText(note)).toBeDefined();
     });
 
+    it('marks known parts of a cost as a lower bound', () => {
+      renderDetail(finalEvent({ input_tokens: 9, cost_input_micros: 4_000 }));
+      expect(fact('Cost')).toBe('+$0.0040, partly priced');
+    });
+
+    it('shows media units and their cost without token usage', () => {
+      renderDetail(
+        finalEvent({
+          event_kind: 'other',
+          model: 'muse-video-2.0',
+          cost_usd_micros: 1_100_000,
+          cost_source: 'catalog',
+          media_usage: { output_video_seconds: 5.5, images: 0 },
+        }),
+      );
+      expect(fact('Cost')).toBe('$1.1000');
+      expect(group(/^Tokens and cost/).textContent).toContain(
+        'Video generated 5.5 s',
+      );
+      openGroup(/^Tokens and cost/);
+      expect(screen.queryByText('No token usage')).toBeNull();
+      expect(screen.getByText('Billed by unit, not by token')).toBeDefined();
+      const units = screen.getByTestId('media-usage');
+      expect(within(units).getByText('Video generated')).toBeDefined();
+      expect(within(units).getByText('5.5 s')).toBeDefined();
+      expect(within(units).queryByText('Images generated')).toBeNull();
+    });
+
+    it('keeps the cost unknown when a voice session delegated work', () => {
+      renderDetail(
+        finalEvent({
+          duration_ms: 90_000,
+          event_kind: 'audio',
+          model: 'muse-realtime-voice-1.0',
+          media_usage: { session_seconds: 90, delegated: true },
+        }),
+      );
+      expect(fact('Cost')).toBe('Not recorded');
+      openGroup(/^Tokens and cost/);
+      expect(screen.getByText('List price unavailable')).toBeDefined();
+      const units = screen.getByTestId('media-usage');
+      expect(within(units).getByText('90 s')).toBeDefined();
+      expect(fact('Delegated model usage')).toBe('Not reported');
+    });
+
     it('counts tool-use prompt tokens in the total', () => {
       renderDetail(finalEvent({ tool_use_prompt_tokens: 42 }));
       openGroup(/^Tokens and cost/);
@@ -448,6 +544,12 @@ describe('RequestEventInspector', () => {
       openGroup(/^Client(?!,)/);
       if (expected) expect(fact('Service tier')).toMatch(expected);
       else expect(fact('Service tier')).toBeNull();
+    });
+
+    it('names what a Gemini request used audio for', () => {
+      renderDetail(finalEvent({ audio_activity: 'live' }));
+      openGroup(/^Client(?!,)/);
+      expect(fact('Audio use')).toBe('Live conversation');
     });
 
     it('names the provider of the model', () => {

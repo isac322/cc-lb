@@ -6,6 +6,7 @@ import {
   installFixtures,
   NOW,
   pageFits,
+  usage,
 } from './overviewSharedQuotaColumnsFixture';
 import { expect, test, uiSdkFor } from './ui-sdk';
 
@@ -54,6 +55,11 @@ const POOLS: Record<string, PoolHistoryWindowResponse[]> = {
     pool('gemini_5h', null, [], { eligible_upstreams: 0 }),
     pool('gemini_7d', 100, [[NOW - DAY, 100]]),
   ],
+  xai: [pool('xai_weekly', 30, [[NOW - DAY, 25]])],
+  muse: [
+    pool('muse_5h', 15, [[NOW - DAY, 10]]),
+    pool('muse_7d', 97, [[NOW - 2 * DAY, 80]]),
+  ],
 };
 
 const replies = {
@@ -70,6 +76,7 @@ for (const width of [390, 768, 1440]) {
     for (const [name, path] of [
       ['overview', '/'],
       ['anthropic', '/providers/anthropic'],
+      ['muse', '/providers/muse'],
     ] as const) {
       test(`every limit of the pools fits on ${name} at ${width}px ${theme}`, async ({ page }, testInfo) => {
         await page.setViewportSize({ width, height: 900 });
@@ -79,7 +86,9 @@ for (const width of [390, 768, 1440]) {
           name === 'overview'
             ? page.getByTestId('provider-pool-anthropic')
             : page.getByTestId('provider-overview');
-        const weekly = scope.locator('li[data-window="7d"]').first();
+        const weekly = scope
+          .locator(`li[data-window="${name === 'muse' ? 'muse_7d' : '7d'}"]`)
+          .first();
         await expect(weekly).toContainText('97%');
         await expect(weekly).toContainText('nearly full');
         await expect(weekly).toContainText('2d 23h');
@@ -99,6 +108,79 @@ for (const width of [390, 768, 1440]) {
       });
     }
   }
+}
+
+/** One principal who used every provider asked for, at a cost that takes room. */
+function principalUsage(query: URLSearchParams) {
+  if (query.get('by_provider') !== 'true') return usage(query, []);
+  const bucket = {
+    bucket_start_unix_secs: NOW - 3600,
+    request_count: 1,
+    input_tokens: 100,
+    output_tokens: 20,
+    cache_creation_input_tokens: 0,
+    cache_read_input_tokens: 80,
+    error_count: 0,
+    virtual_cost_micros: 1_234_560_000,
+    latency_ms_sum: 0,
+    latency_count: 0,
+    priced_request_count: 1,
+    unpriced_request_count: 0,
+    unmetered_request_count: 0,
+  };
+  const data = usage(query, [
+    { key: 'shared-columns-principal', buckets: [bucket] },
+  ]);
+  const providers = (query.get('providers') ?? '').split(',');
+  return {
+    providers: Object.fromEntries(
+      providers.map((provider) => [provider, { data }]),
+    ),
+  };
+}
+
+for (const width of [390, 1024, 1440]) {
+  test(`five providers fit on Overview and in the navigation at ${width}px`, async ({ page }, testInfo) => {
+    const names = ['Anthropic', 'OpenAI', 'Gemini', 'xAI (Grok)', 'Muse (Meta)'];
+    await page.setViewportSize({ width, height: 900 });
+    await installFixtures(page, {
+      theme: 'dark',
+      replies: {
+        ...replies,
+        'dashboard/usage': principalUsage,
+      },
+    });
+    await page.goto('/');
+    const muse = page.getByTestId('provider-pool-muse');
+    await expect(muse.locator('li[data-window="muse_5h"]')).toContainText('15%');
+    await expect(muse.locator('li[data-window="muse_7d"]')).toContainText('97%');
+
+    const table = page.getByRole('region', { name: 'Principal usage by provider' });
+    for (const name of names) await expect(table.getByText(name).first()).toBeVisible();
+    // Every provider's figures are in view without scrolling the table either.
+    expect(
+      await table.evaluate((box) => box.scrollWidth <= box.clientWidth + 1),
+    ).toBe(true);
+    expect(await pageFits(page)).toBe(true);
+    await page.screenshot({
+      path: testInfo.outputPath(`five-providers-${width}.png`),
+      fullPage: true,
+    });
+
+    if (width < 1024) {
+      await page
+        .getByRole('navigation', { name: 'Main' })
+        .getByRole('button', { name: /^More/ })
+        .click();
+    }
+    const links = page.getByRole('list', { name: 'Providers' }).getByRole('link');
+    await expect(links).toHaveText(names);
+    await links.last().click();
+    await expect(page).toHaveURL(/\/providers\/muse/);
+    await expect(
+      page.getByRole('heading', { name: 'Muse (Meta)', level: 1 }),
+    ).toBeVisible();
+  });
 }
 
 test('says "Not reported" for a withheld 5-hour limit, beside a full week', async ({ page }, testInfo) => {

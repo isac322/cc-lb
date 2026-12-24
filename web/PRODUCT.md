@@ -15,7 +15,7 @@ Two audiences share one admin-first console without splitting the product into s
 
 ## Product Purpose
 
-cc-lb is a self-hosted reverse proxy and load balancer for pooling API-key and subscription credentials across Anthropic, OpenAI (including Codex), Gemini (including Vertex), and xAI. See `../PRODUCT.md` and `../positioning.yml` for the authoritative provider capability matrix and native protocol boundaries.
+cc-lb is a self-hosted reverse proxy and load balancer for pooling API-key and subscription credentials across Anthropic, OpenAI (including Codex), Gemini (including Vertex), xAI, and Muse (Meta). See `../PRODUCT.md` and `../positioning.yml` for the authoritative provider capability matrix and native protocol boundaries.
 
 The embedded admin web is where operators verify pool health, inspect quota movement and cache efficiency, configure routing/federation/plugins, and onboard clients cleanly. Success means an operator can tell within seconds whether the pool will keep serving, whether capacity is wasted, and who is using it; and that a person can connect their own tool with one copy.
 
@@ -28,6 +28,7 @@ The embedded admin web is where operators verify pool health, inspect quota move
   4. `/logs`: watch what flows, live.
   5. `/connect`: a person who is not an admin adds cc-lb to their own tool, fast.
   6. `/federation`: get sign-in working with the least input, by a prompt for their own coding agent.
+  7. Provider limits: a Muse Code subscription serves Muse Code requests only. Say so where operators connect it, and point other clients to a Muse API key.
 - Incident diagnosis through logs and audit supports these jobs. Operators can filter by harness, follow a session with its subagents, and open the thread and client details of one request.
 - Desktop (`1440px`), tablet (`768px`), and mobile (`390px`) are first-class; phones show the same facts in a stacked layout.
 - Routes:
@@ -51,6 +52,8 @@ The embedded admin web is where operators verify pool health, inspect quota move
 - Stack: React 19, TanStack Router and Query, Tailwind CSS 4, Vercel UI SDK, Recharts, Hanken Grotesk / Geist Mono.
 - OpenAI decides whether to redeem a selected Codex reset credit. Show quota and expiry to inform the operator without requiring a usage threshold or a current quota reading. Distinguish a confirmed rejection from an uncertain result, and never resubmit a claim automatically.
 - For workload identity (WIF), distinguish a current billing stop from a past rejection. Show the provider-specific remedy and whether automatic checks can run. Verifying an identity exchange does not verify that billing has recovered.
+- Audio tokens are part of the input and output counts, never an addition to them. Show them only when the provider reports them, and keep an unknown cost distinct from a free request.
+- A `global` Vertex upstream uses `us` and `eu` by itself for models that `global` does not serve. Any other location is a deliberate choice, so its fallback locations are opt-in. Say so where operators edit the list, and never prefill locations.
 - Terminology to keep: upstream, principal, proxy key (never "API key" for downstream client credentials), pool, window (`5h`, `7d`, `7d_fable`, `1mo`), plugin chain, router / shape slots, warm-up, keepalive, federation, workload identity (WIF).
 
 ## Evidence on Hand

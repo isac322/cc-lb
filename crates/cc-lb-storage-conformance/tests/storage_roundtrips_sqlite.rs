@@ -12,11 +12,12 @@ use cc_lb_storage_api::{BackendKind, MetaStore};
 use cc_lb_storage_conformance::{
     harness::ConformanceBackend,
     scenarios::{
-        anthropic_compatibility_kv_store, atomicity, cache_keepalive_session_reads, managed_keys,
-        organization_metadata_store, plan_tier_store, plugin_registry_store,
-        pool_quota_history_store, price_catalog, principal_store, prompt_cache_observation_store,
-        rbac_store, request_event_list, storage_roundtrips, storage_roundtrips_cache_split,
-        storage_roundtrips_latency_stages, storage_roundtrips_upstream_diagnostics,
+        anthropic_compatibility_kv_store, async_job_settlement_store, atomicity,
+        cache_keepalive_session_reads, managed_keys, organization_metadata_store, plan_tier_store,
+        plugin_registry_store, pool_quota_history_store, price_catalog, principal_store,
+        prompt_cache_observation_store, rbac_store, request_event_list, storage_roundtrips,
+        storage_roundtrips_cache_split, storage_roundtrips_latency_stages,
+        storage_roundtrips_upstream_diagnostics, upstream_affinity_store,
         upstream_api_key_stop_store, upstream_api_key_store, upstream_rate_limit_store,
         upstream_subscription_metadata_store, upstream_subscription_quota_store,
         usage_rollup_principal_costs, warmup_attempts_store,
@@ -338,6 +339,22 @@ fn request_event_list_model_filter_matches_case_insensitive_prefix_sqlite() {
     run_sqlite_scenario(
         "request_event_list_model_filter_matches_case_insensitive_prefix",
         request_event_list::request_event_list_model_filter_matches_case_insensitive_prefix,
+    );
+}
+
+#[test]
+fn request_event_audio_round_trip_and_filter_sqlite() {
+    run_sqlite_scenario(
+        "request_event_audio_round_trip_and_filter",
+        request_event_list::request_event_audio_round_trip_and_filter,
+    );
+}
+
+#[test]
+fn request_event_unrouted_rows_follow_ingress_provider_sqlite() {
+    run_sqlite_scenario(
+        "request_event_unrouted_rows_follow_ingress_provider",
+        request_event_list::request_event_unrouted_rows_follow_ingress_provider,
     );
 }
 
@@ -830,6 +847,14 @@ fn wif_vertex_target_parity_sqlite() {
 }
 
 #[test]
+fn vertex_fallback_locations_sqlite() {
+    run_sqlite_scenario(
+        "vertex_fallback_locations",
+        cc_lb_storage_conformance::scenarios::wif_identity_fences::vertex_fallback_locations,
+    );
+}
+
+#[test]
 fn wif_verified_recovery_sqlite() {
     run_sqlite_scenario(
         "wif_verified_recovery",
@@ -1054,4 +1079,60 @@ fn prompt_cache_clock() -> ClockHandle {
 
 fn system_clock() -> ClockHandle {
     Arc::new(SystemClock)
+}
+
+#[test]
+fn async_job_settlement_concurrent_claim_once_sqlite() {
+    run_sqlite_scenario(
+        "async_job_settlement_concurrent_claim_once",
+        async_job_settlement_store::concurrent_settlement_is_claimed_once,
+    );
+}
+
+#[test]
+fn async_job_settlement_scoped_to_exact_job_sqlite() {
+    run_sqlite_scenario(
+        "async_job_settlement_scoped_to_exact_job",
+        async_job_settlement_store::settlement_is_scoped_to_the_exact_job,
+    );
+}
+
+#[test]
+fn async_job_settlement_survives_restart_sqlite() {
+    run_sqlite_scenario(
+        "async_job_settlement_survives_restart",
+        async_job_settlement_store::settlements_survive_restart,
+    );
+}
+
+#[test]
+fn async_job_settlement_prune_sqlite() {
+    run_sqlite_scenario(
+        "async_job_settlement_prune",
+        async_job_settlement_store::prune_removes_only_expired_jobs_in_batches,
+    );
+}
+
+#[test]
+fn upstream_affinity_unbind_exact_resource_sqlite() {
+    run_sqlite_scenario(
+        "upstream_affinity_unbind_exact_resource",
+        upstream_affinity_store::unbind_removes_only_the_exact_resource,
+    );
+}
+
+#[test]
+fn upstream_affinity_muse_follows_account_sqlite() {
+    run_sqlite_scenario(
+        "upstream_affinity_muse_follows_account",
+        upstream_affinity_store::muse_bindings_follow_the_account,
+    );
+}
+
+#[test]
+fn upstream_affinity_gemini_resources_sqlite() {
+    run_sqlite_scenario(
+        "upstream_affinity_gemini_resources",
+        upstream_affinity_store::gemini_resources_follow_the_owner_identity,
+    );
 }

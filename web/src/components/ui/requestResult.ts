@@ -1,6 +1,7 @@
 import { type RequestProtocol, resolveRequestProtocol } from '../../lib/format';
 import { effectiveObservedKind } from '../../lib/harnessIdentity';
 import {
+  inferProviderFromModel,
   PROVIDER_LABELS,
   type ProviderFamily,
   providersForRequestEventKind,
@@ -61,6 +62,10 @@ const OWN_RESULTS: Record<string, Words> = {
   limit_unsatisfiable: ['Larger than its cap', 'Over its cap'],
   method_not_allowed: ['Method not allowed', 'Wrong method'],
   model_not_allowed: ['Model not allowed', 'Model blocked'],
+  muse_subscription_requires_muse_code: [
+    'For Muse Code only',
+    'Muse Code only',
+  ],
   operation_not_supported: ['Not supported'],
   output_cap_exceeded: ['Over the output cap', 'Output cap'],
   principal_disabled: ['Principal is off'],
@@ -86,10 +91,20 @@ export function providerName(provider: ProviderFamily): string {
   return PROVIDER_LABELS[provider].replace(/ \(.*\)$/, '');
 }
 
+/** The client left first, so the recorded message is not the provider's. */
+export function clientLeft(event: RequestEventWithPhase): boolean {
+  return (
+    event._phase === 'final' &&
+    event.upstream_error_type === 'client_closed_request'
+  );
+}
+
 function isCancelled(event: RequestEventWithPhase): boolean {
   return (
     event._phase === 'final' &&
-    (event.status === 499 || event.error_code === 'client_closed_request')
+    (event.status === 499 ||
+      event.error_code === 'client_closed_request' ||
+      clientLeft(event))
   );
 }
 
@@ -187,7 +202,15 @@ export function requestResult(
     fix: null,
   });
   if (partial) return plain('progress', 'In progress', 'neutral');
-  if (isCancelled(event)) return plain('cancelled', 'Cancelled', 'neutral');
+  if (isCancelled(event)) {
+    // A Live or Realtime session, which records how the client left it.
+    return websocket && clientLeft(event)
+      ? {
+          ...plain('cancelled', 'Session ended early', 'neutral'),
+          short: 'Ended early',
+        }
+      : plain('cancelled', 'Cancelled', 'neutral');
+  }
   const errorCode = event.error_code || null;
   const failed =
     event.status >= 400 || errorCode != null || !!event.upstream_error_type;
@@ -240,6 +263,7 @@ export function isProviderFailure(event: RequestEventWithPhase): boolean {
 export function hasProviderError(event: RequestEventWithPhase): boolean {
   return (
     event._phase === 'final' &&
+    !clientLeft(event) &&
     Boolean(
       event.upstream_error_type ||
         event.upstream_error_code ||
@@ -305,24 +329,6 @@ export function shortModel(model: string): string {
     : model;
 }
 
-const MODEL_PREFIXES: readonly [ProviderFamily, RegExp][] = [
-  ['anthropic', /^claude/],
-  [
-    'openai',
-    /^(gpt-|gpt[456]|o[134]|chatgpt|codex|text-embedding|whisper|tts-|dall-e)/,
-  ],
-  ['gemini', /^(gemini|imagen|veo|gemma)/],
-  ['xai', /^grok/],
-];
-
-export function providerFromModel(
-  model: string | null | undefined,
-): ProviderFamily | null {
-  const name = model?.trim().toLowerCase().replace(/^.*\//, '');
-  if (!name) return null;
-  return MODEL_PREFIXES.find(([, prefix]) => prefix.test(name))?.[0] ?? null;
-}
-
 export function providerForEvent(
   event: RequestEventWithPhase,
   providerByUpstream?: ReadonlyMap<string, ProviderFamily>,
@@ -333,7 +339,11 @@ export function providerForEvent(
       ? undefined
       : providerByUpstream?.get(event.upstream_id);
   if (upstreamProvider != null) return upstreamProvider;
-  const inferred = providersForRequestEventKind(event.event_kind);
+  if (event.ingress_provider != null) return event.ingress_provider;
+  // Rows without a recorded ingress provider predate Muse.
+  const inferred = providersForRequestEventKind(event.event_kind).filter(
+    (provider) => provider !== 'muse',
+  );
   if (inferred.length === 1) return inferred[0];
   if (providerScope) return providerScope;
   // Google endpoints that no upstream or model name identifies.
@@ -344,7 +354,7 @@ export function providerForEvent(
   ) {
     return 'gemini';
   }
-  return providerFromModel(event.model);
+  return inferProviderFromModel(event.model);
 }
 
 export function eventIdentity(event: {

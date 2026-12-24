@@ -182,7 +182,10 @@ function TokenFacts({
           note={renewal.note}
         />
       ) : null}
-      <Fact label="Refresh token" value={refresh.value} />
+      {/* Meta issues no refresh token, so none is missing. */}
+      {entry.kind === 'muse_oauth' ? null : (
+        <Fact label="Refresh token" value={refresh.value} />
+      )}
     </>
   );
 }

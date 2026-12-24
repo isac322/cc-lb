@@ -57,6 +57,9 @@ mod gemini_quota;
 #[path = "tests/scheduled.rs"]
 mod scheduled;
 
+#[path = "tests/muse_usage.rs"]
+mod muse_usage;
+
 #[path = "tests/limit_resets.rs"]
 mod limit_resets;
 
@@ -625,6 +628,7 @@ async fn scoped_refresh_probe_record(
         oauth_profile: Default::default(),
         scopes: Vec::new(),
         never_refresh,
+        muse: None,
     };
     let tokens = EncryptedOAuthTokens::encrypt(fixture.aead.as_ref(), &bundle, id.as_bytes())?;
     Ok(UpstreamStore::create(
@@ -1226,6 +1230,7 @@ impl DispatchFixture {
                 oauth_profile: Default::default(),
                 scopes: vec!["messages".to_owned()],
                 never_refresh,
+                muse: None,
             },
             record.id.as_bytes(),
         )
@@ -2018,6 +2023,7 @@ async fn create_usage_tick_account(
         oauth_profile: Default::default(),
         scopes: Vec::new(),
         never_refresh: true,
+        muse: None,
     };
     UpstreamStore::create(
         fixture.storage.as_ref(),

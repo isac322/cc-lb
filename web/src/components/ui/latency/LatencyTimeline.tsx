@@ -55,7 +55,7 @@ const GROUP_META: Record<
   // meaning inside the timeline.
   renewal: { label: 'Renewal', hue: 259, chroma: 0.1 },
   internal_pre: { label: 'Before sending', hue: 259, chroma: 0.1 },
-  wait: { label: 'Queue and DNS', hue: 128, chroma: 0.1 },
+  wait: { label: 'Retries, queue and DNS', hue: 128, chroma: 0.1 },
   upstream: { label: 'Provider', hue: 193, chroma: 0.08 },
   body: { label: 'Response body', hue: 335, chroma: 0.11 },
   internal_post: { label: 'Finishing', hue: 260, chroma: 0.012 },
@@ -75,6 +75,8 @@ const UNACCOUNTED_BG =
 
 /** Only where the stage name alone would be misread. */
 const STAGE_DESCRIPTIONS: Record<string, string> = {
+  other_setup: 'On a WebSocket, also waiting for a turn or a connection',
+  retry_overhead: 'All earlier attempts together',
   bulkhead_wait: 'Waiting for a free upstream slot',
   connect: 'None when the connection is reused',
   upstream_wait: 'Provider and network together',
@@ -176,6 +178,7 @@ export function buildStageDetails(e: RequestEventWithPhase): StageDetail[] {
   if (e._phase === 'final' && e.source_kind === 'renewal') {
     pushRecorded('renewal_cycle', 'Renewal cycle', 'renewal', e.duration_ms);
   } else {
+    push('auth', 'Auth', 'internal_pre', e.auth_ms);
     const requestBodyDetail =
       e.request_body_bytes != null
         ? `Ingress body: ${fmtBytes(e.request_body_bytes)}`
@@ -192,7 +195,6 @@ export function buildStageDetails(e: RequestEventWithPhase): StageDetail[] {
       for (const [field, label] of CACHE_SETUP_TIMING_STAGES) {
         pushMeasured(field, label, 'internal_pre', e[field]);
       }
-      push('auth', 'Auth', 'internal_pre', e.auth_ms);
       push('route', 'Route', 'internal_pre', e.route_ms);
       push(
         'limit_reserve',
@@ -215,7 +217,6 @@ export function buildStageDetails(e: RequestEventWithPhase): StageDetail[] {
         );
       }
     } else {
-      push('auth', 'Auth', 'internal_pre', e.auth_ms);
       push('route', 'Route', 'internal_pre', e.route_ms);
       push(
         'limit_reserve',
@@ -230,6 +231,7 @@ export function buildStageDetails(e: RequestEventWithPhase): StageDetail[] {
         deriveSetupOverhead(e),
       );
     }
+    push('retry_overhead', 'Retry overhead', 'wait', e.retry_overhead_ms);
     push('shape', 'Shape', 'internal_pre', e.shape_ms);
     push('sign', 'Sign', 'internal_pre', e.sign_ms);
     push('bulkhead_wait', 'Bulkhead wait', 'wait', e.bulkhead_wait_ms);
@@ -333,6 +335,8 @@ export function buildSseMarkers(e: RequestEventWithPhase): SseMarker[] {
 
   const protocol = resolveRequestProtocol(e);
   const isWebsocket = protocol === 'websocket';
+  const isGeminiLive =
+    isWebsocket && e.event_kind === 'gemini_generate_content';
   const isLegacyWebsocketStream =
     isWebsocket &&
     e._phase === 'final' &&
@@ -348,6 +352,7 @@ export function buildSseMarkers(e: RequestEventWithPhase): SseMarker[] {
       (e.route_ms ?? 0) +
       (e.limit_reserve_ms ?? 0) +
       deriveSetupOverhead(e) +
+      (e.retry_overhead_ms ?? 0) +
       (e.shape_ms ?? 0) +
       (e.sign_ms ?? 0) +
       (e.upstream_ttfb_ms ?? 0);
@@ -385,10 +390,11 @@ export function buildSseMarkers(e: RequestEventWithPhase): SseMarker[] {
       ? [
           {
             key: 'first_output',
-            label: 'First output frame',
+            // Gemini Live opens with a setup acknowledgement, not output.
+            label: isGeminiLive ? 'First frame' : 'First output frame',
             ms: e.stream_first_output_ms,
-            color: 'text-text',
-            starred: true,
+            color: isGeminiLive ? 'text-text-muted' : 'text-text',
+            starred: !isGeminiLive,
           },
         ]
       : []),

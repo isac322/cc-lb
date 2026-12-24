@@ -17,7 +17,7 @@ export function useQuotaLatest() {
   const upstreamIds = useMemo(
     () =>
       (upstreams ?? [])
-        .filter((upstream) => upstream.kind !== 'xai_api_key')
+        .filter(({ kind }) => kind !== 'xai_api_key' && kind !== 'muse_api_key')
         .map((upstream) => upstream.id)
         .join(','),
     [upstreams],

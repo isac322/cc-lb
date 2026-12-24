@@ -12,7 +12,7 @@ import type { RequestEventWithPhase } from '../../lib/RequestEventTypes';
 import { serviceTierBadgeText } from '../../lib/reasoningTier';
 import { useUpstreamType } from '../../lib/upstreamType';
 import { useElementWidth } from '../kit/useElementWidth';
-import { CostCell, costSegments } from './CostCell';
+import { CostCell, costSegments, knownCost } from './CostCell';
 import { HelpIcon } from './HelpIcon';
 import { LATENCY_RESPONSIBILITY_META } from './latency/computeStageGroups';
 import { LatencyCell } from './latency/LatencyCell';
@@ -170,6 +170,10 @@ export interface RequestEventsTableProps {
   hasMore?: boolean;
   /** Closes the list; says the history ends here unless given. */
   endNote?: React.ReactNode;
+  /** Requests older than this are not searched yet; `null` when all are. */
+  searchedToMs?: number | null;
+  searchingOlder?: boolean;
+  onSearchOlder?: () => void;
   /** Offers a filter button on principal, upstream, session and model cells. */
   onFilter?: OnRequestFilter;
   /**
@@ -329,10 +333,11 @@ const RequestEventRow = memo(function RequestEventRow({
   const isPartial = event._phase === 'partial';
   const { prompt, output, cached } = promptTokens(event);
   const hasTokens = prompt + output > 0;
+  const cost = knownCost(event);
   const costText =
-    event.cost_usd_micros == null
+    cost === null
       ? null
-      : `${isPartial ? 'Est. ' : ''}${n.requestCost(event.cost_usd_micros)}`;
+      : `${isPartial ? 'Est. ' : ''}${cost.partial ? '+' : ''}${n.requestCost(cost.micros)}`;
 
   const principalText = principalName ?? <EmptyValue label="No principal" />;
   const upstreamText = upstreamName ?? <EmptyValue label="No upstream" />;
@@ -626,9 +631,15 @@ const RequestEventRow = memo(function RequestEventRow({
 });
 
 const TOOK_LEGEND = [
-  ...(['downstream', 'cc-lb', 'upstream-net', 'upstream-wait'] as const).map(
-    (key) => LATENCY_RESPONSIBILITY_META[key],
-  ),
+  ...(
+    [
+      'downstream',
+      'cc-lb',
+      'upstream-net',
+      'upstream-wait',
+      'live-session',
+    ] as const
+  ).map((key) => LATENCY_RESPONSIBILITY_META[key]),
   {
     ...LATENCY_RESPONSIBILITY_META.unattributed,
     label: 'Response body or not measured',
@@ -693,6 +704,9 @@ export const RequestEventsTable = memo(function RequestEventsTable({
   loadingMore,
   hasMore,
   endNote = 'No older requests',
+  searchedToMs = null,
+  searchingOlder = false,
+  onSearchOlder,
   providerByUpstream,
   providerScope,
   onFilter,
@@ -772,6 +786,20 @@ export const RequestEventsTable = memo(function RequestEventsTable({
       : key === 'route' && !showUpstream
         ? 'Principal'
         : COLUMNS[key].label;
+  const searchedTo =
+    searchedToMs === null ? null : (
+      <time
+        dateTime={new Date(searchedToMs).toISOString()}
+        className="tabular-nums"
+      >
+        {numbers.momentLabel(searchedToMs / 1000)}
+      </time>
+    );
+  const searchOlder = (
+    <Button loading={searchingOlder} onClick={onSearchOlder}>
+      Search older
+    </Button>
+  );
   const showHeld =
     held && held.count > 0 ? (
       <Button
@@ -931,16 +959,26 @@ export const RequestEventsTable = memo(function RequestEventsTable({
                 colSpan={colSpan}
                 className={cx(layout === 'card' && 'block')}
               >
-                <EmptyState
-                  title={emptyTitle}
-                  description={emptyDescription}
-                  action={emptyAction}
-                  headingLevel={emptyHeadingLevel}
-                />
+                {searchedTo === null ? (
+                  <EmptyState
+                    title={emptyTitle}
+                    description={emptyDescription}
+                    action={emptyAction}
+                    headingLevel={emptyHeadingLevel}
+                  />
+                ) : (
+                  <EmptyState
+                    title={
+                      <span role="status">No matches since {searchedTo}</span>
+                    }
+                    action={searchOlder}
+                    headingLevel={emptyHeadingLevel}
+                  />
+                )}
               </td>
             </tr>
           )}
-          {events.length > 0 && sentinelRef ? (
+          {events.length > 0 && (sentinelRef || searchedTo !== null) ? (
             <tr ref={sentinelRef} className={cx(layout === 'card' && 'block')}>
               <td
                 colSpan={colSpan}
@@ -949,7 +987,18 @@ export const RequestEventsTable = memo(function RequestEventsTable({
                   layout === 'card' && 'block',
                 )}
               >
-                {loadingMore ? 'Loading' : hasMore ? '' : endNote}
+                {searchedTo !== null ? (
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+                    <span role="status">Searched back to {searchedTo}</span>
+                    {searchOlder}
+                  </div>
+                ) : loadingMore ? (
+                  'Loading'
+                ) : hasMore ? (
+                  ''
+                ) : (
+                  endNote
+                )}
               </td>
             </tr>
           ) : null}

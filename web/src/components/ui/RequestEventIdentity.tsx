@@ -10,6 +10,7 @@ import {
   identifiedHarness,
   logicalSessionScope,
 } from '../../lib/harnessIdentity';
+import { AUDIO_ACTIVITY_LABELS } from '../../lib/logRows';
 import { useNumbers } from '../../lib/numbers';
 import type { RequestEventWithPhase } from '../../lib/RequestEventTypes';
 import {
@@ -157,6 +158,11 @@ export function ClientFacts({ event }: { event: RequestEventWithPhase }) {
               from {identity.kind_source}
             </span>
           ) : null}
+        </Fact>
+      ) : null}
+      {event.audio_activity ? (
+        <Fact label="Audio use">
+          {AUDIO_ACTIVITY_LABELS[event.audio_activity]}
         </Fact>
       ) : null}
       {identity?.kind != null &&

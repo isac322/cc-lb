@@ -60,6 +60,27 @@ describe('LatencyCell timing breakdown', () => {
     vi.useRealTimers();
   });
 
+  it('shows Live session only for a realtime connection', () => {
+    const live = {
+      ...baseEvent,
+      status: 101,
+      protocol: 'websocket',
+      event_kind: 'gemini_generate_content',
+      duration_ms: 1000,
+      upstream_ttfb_ms: 100,
+      upstream_body_ms: 900,
+      response_body_wait_ms: 300,
+    } satisfies RequestEventWithPhase;
+    renderCell(live);
+    expect(screen.getByText('Live session')).toBeTruthy();
+    cleanup();
+    renderCell({ ...live, protocol: 'http' });
+    expect(screen.queryByText('Live session')).toBeNull();
+    cleanup();
+    renderCell({ ...live, event_kind: 'audio', response_body_wait_ms: null });
+    expect(screen.getByText('Live session')).toBeTruthy();
+  });
+
   it('shows all measured setup labels, measured zero, and Other setup', () => {
     renderCell({
       ...baseEvent,
@@ -80,6 +101,7 @@ describe('LatencyCell timing breakdown', () => {
     });
 
     const chronology = [
+      'Auth',
       'JSON parse',
       'Tokenizer queue',
       'Cache structure',
@@ -87,7 +109,6 @@ describe('LatencyCell timing breakdown', () => {
       'Cache token key',
       'Cache count lookup',
       'Cache tokenize',
-      'Auth',
       'Route',
       'Limit reserve',
       'Prepare signer',
@@ -117,7 +138,7 @@ describe('LatencyCell timing breakdown', () => {
       request_body_read_ms: 100,
       request_body_wait_ms: 30,
       request_body_process_ms: 20,
-      proxy_setup_ms: 200,
+      proxy_setup_ms: 150,
       auth_ms: 50,
       route_ms: 20,
       limit_reserve_ms: 10,

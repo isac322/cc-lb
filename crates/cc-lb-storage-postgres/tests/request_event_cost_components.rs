@@ -231,7 +231,7 @@ async fn every_retained_request_event_scalar_roundtrips_relationally() -> TestRe
             .await?
             .expect("stored relational event");
         assert_eq!(restored, event);
-        // Cursor reads require the cluster-wide xmin horizon, unlike direct GET.
+        // Cursor reads wait for open writers, unlike direct GET.
         // Match the existing request_events_cursor fixture's 30-second bound.
         fixture
             .storage

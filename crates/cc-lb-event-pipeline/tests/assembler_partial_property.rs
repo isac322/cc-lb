@@ -188,6 +188,7 @@ fn event_op_strategy(include_terminated: bool) -> BoxedStrategy<EventOp> {
 fn usage(profile: Profile) -> UsageSnapshot {
     let base = profile.token_base();
     UsageSnapshot {
+        modalities: None,
         input_tokens: base,
         output_tokens: base + 10,
         cache_creation_input_tokens: base + 20,
@@ -206,11 +207,14 @@ fn usage(profile: Profile) -> UsageSnapshot {
         iterations: None,
         input_image_tokens: None,
         output_image_tokens: None,
+        first_meaningful_output_ms: None,
         pricing_slices: Vec::new(),
         provider_cost_usd_ticks: None,
         num_server_side_tools_used: None,
         num_sources_used: None,
         server_side_tool_usage: None,
+        media_usage: None,
+        input_history_unreported: false,
         prefer_provider_cost_when_zero_token: false,
     }
 }
@@ -225,6 +229,7 @@ fn lifecycle_event(profile: Profile, op: EventOp) -> LifecycleEvent {
             stream: true,
             source_kind: None,
             source_ref_id: None,
+            ingress_provider: None,
             event_kind: None,
             protocol: None,
         },
@@ -307,9 +312,6 @@ fn lifecycle_event(profile: Profile, op: EventOp) -> LifecycleEvent {
             duration_ms: profile.token_base(),
             first_body_chunk_ms: Some(profile.token_base() + 6),
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
             proxy_setup_ms: Some(profile.token_base() + 9),
             request_body_read_ms: None,
@@ -318,13 +320,14 @@ fn lifecycle_event(profile: Profile, op: EventOp) -> LifecycleEvent {
             setup_timings: Default::default(),
             io_timings: Default::default(),
             upstream_body_ms: Some(profile.token_base() + 10),
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         },
     }

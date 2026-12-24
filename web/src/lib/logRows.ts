@@ -1,4 +1,5 @@
 import {
+  type AudioActivity,
   type RequestEvent,
   type RequestEventKind,
   RequestEventKindSchema,
@@ -67,6 +68,14 @@ export const REQUEST_EVENT_KIND_LABELS: Record<RequestEventKind, string> = {
   unclassified: 'Unclassified',
 };
 
+export const AUDIO_ACTIVITY_LABELS: Record<AudioActivity, string> = {
+  live: 'Live conversation',
+  transcription: 'Transcription',
+  translation: 'Translation',
+  speech_synthesis: 'Speech synthesis',
+  understanding: 'Audio understanding',
+};
+
 const REQUEST_EVENT_KIND_SET: Record<string, true> = Object.fromEntries(
   RequestEventKindSchema.options.map((kind) => [kind, true]),
 );
@@ -115,6 +124,24 @@ export function isGenerationRequestEvent(event: {
 }): boolean {
   const kind = effectiveRequestEventKind(event);
   return isGenerationRequestKind(kind);
+}
+
+/** `audio` also selects Gemini rows with an audio activity, as the API does. */
+function matchesEventKind(
+  row: RequestEventWithPhase,
+  filter: RequestEventFilterKind | undefined,
+): boolean {
+  if (filter === undefined) return true;
+  if (filter === 'generation') return isGenerationRequestEvent(row);
+  const kind = effectiveRequestEventKind(row);
+  return (
+    kind === filter ||
+    (filter === 'audio' &&
+      row.audio_activity != null &&
+      (kind === 'gemini_generate_content' ||
+        kind === 'chat_completions' ||
+        kind === 'embeddings'))
+  );
 }
 
 type EventIdentity = {
@@ -261,15 +288,7 @@ export function filterLogRows(
     if (!modelFilterMatches(filters.model, row.model)) {
       return false;
     }
-    const effectiveKind = effectiveRequestEventKind(row);
-    if (
-      filters.event_kind === 'generation'
-        ? !isGenerationRequestEvent(row)
-        : filters.event_kind !== undefined &&
-          effectiveKind !== filters.event_kind
-    ) {
-      return false;
-    }
+    if (!matchesEventKind(row, filters.event_kind)) return false;
     return true;
   });
 }

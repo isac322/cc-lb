@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cc_lb_control::RequestEventBus;
-use cc_lb_lifecycle::{EventId, LifecycleEvent};
+use cc_lb_lifecycle::{EventId, LifecycleEvent, ModalityUsage};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
@@ -77,6 +77,7 @@ struct Partial {
     output_tokens: u64,
     cache_creation_input_tokens: u64,
     cache_read_input_tokens: u64,
+    modalities: Option<ModalityUsage>,
     usage_seen: bool,
     cost_micros: Option<u64>,
     priced_seen: bool,
@@ -237,11 +238,13 @@ fn merge(partial: &mut Partial, event: LifecycleEvent) {
                 partial.model = Some(model);
             }
         }
+        LifecycleEvent::ModelResolved { model, .. } => partial.model = Some(model),
         LifecycleEvent::UsageObserved { usage, .. } => {
             partial.input_tokens = usage.input_tokens;
             partial.output_tokens = usage.output_tokens;
             partial.cache_creation_input_tokens = usage.cache_creation_input_tokens;
             partial.cache_read_input_tokens = usage.cache_read_input_tokens;
+            partial.modalities = usage.modalities;
             partial.usage_seen = true;
         }
         LifecycleEvent::StreamCompleted {
@@ -255,6 +258,7 @@ fn merge(partial: &mut Partial, event: LifecycleEvent) {
             partial.output_tokens = success.usage.output_tokens;
             partial.cache_creation_input_tokens = success.usage.cache_creation_input_tokens;
             partial.cache_read_input_tokens = success.usage.cache_read_input_tokens;
+            partial.modalities = success.usage.modalities;
             partial.usage_seen = true;
         }
         LifecycleEvent::Priced { cost, .. } => {
@@ -317,6 +321,29 @@ fn emit_metrics(partial: &Partial, status: u16) {
         "direction" => "output"
     )
     .increment(partial.output_tokens);
+    // Subsets of the counters above, so they carry the same labels and must
+    // never be summed into them.
+    let Some(split) = partial.modalities else {
+        return;
+    };
+    for (direction, tokens) in [
+        ("input", split.input.audio),
+        ("cache_read", split.cache_read.audio),
+        ("tool_input", split.tool_input.audio),
+        ("output", split.output.audio),
+    ] {
+        let Some(tokens) = tokens.filter(|tokens| *tokens > 0) else {
+            continue;
+        };
+        metrics::counter!(
+            "cc_lb_audio_tokens_total",
+            "principal" => principal_id.to_owned(),
+            "upstream" => upstream_name.to_owned(),
+            "model" => model.to_owned(),
+            "direction" => direction
+        )
+        .increment(tokens);
+    }
 }
 
 fn emit_cost_metrics(partial: &Partial) {
@@ -422,9 +449,6 @@ mod tests {
             duration_ms: 42,
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
             proxy_setup_ms: None,
             request_body_read_ms: None,
@@ -433,13 +457,14 @@ mod tests {
             setup_timings: Default::default(),
             io_timings: Default::default(),
             upstream_body_ms: None,
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         }
     }

@@ -2,6 +2,8 @@ use super::*;
 
 #[path = "scheduler_dispatch_tests/support.rs"]
 mod support;
+#[path = "scheduler_dispatch_tests/vertex_catalogs.rs"]
+mod vertex_catalogs;
 #[path = "scheduler_dispatch_tests/warmup_lanes.rs"]
 mod warmup_lanes;
 #[path = "scheduler_dispatch_tests/warmup_reconcile.rs"]
@@ -309,6 +311,7 @@ async fn lazy_refresh_waits_across_rescheduled_pending_retry_until_generation_ad
             project_id: None,
             scopes: vec!["messages".to_owned()],
             never_refresh: false,
+            muse: None,
         },
         upstream.id.as_bytes(),
     )
@@ -556,6 +559,7 @@ async fn scheduled_oauth_refresh_retries_after_retained_503_lease_expiry_without
             project_id: None,
             scopes: vec!["messages".to_owned()],
             never_refresh: false,
+            muse: None,
         },
         upstream.id.as_bytes(),
     )
@@ -915,6 +919,7 @@ async fn scheduled_oauth_refresh_defers_non_conflict_commit_storage_error_past_r
             project_id: None,
             scopes: vec!["messages".to_owned()],
             never_refresh: false,
+            muse: None,
         },
         upstream.id.as_bytes(),
     )
@@ -3350,6 +3355,7 @@ async fn install_test_pricing() -> GlobalCatalogTestGuard {
         cache_creation_per_million_usd_by_tier: std::collections::HashMap::new(),
         cache_read_per_million_usd_by_tier: std::collections::HashMap::new(),
         above_tokens_rates: std::collections::HashMap::new(),
+        openai_audio_rates: Default::default(),
         xai_model_metadata: std::collections::HashMap::new(),
         status: CatalogStatus::Ok,
     })
@@ -3371,6 +3377,7 @@ fn saturate_lifecycle_bus(fixture: &Fixture) -> Vec<tokio::sync::mpsc::Receiver<
         stream: false,
         source_kind: None,
         source_ref_id: None,
+        ingress_provider: None,
         event_kind: None,
         protocol: None,
     });
@@ -5525,7 +5532,7 @@ async fn assert_recreated_keepalive_cycle(fixture: &Fixture, storage: Arc<dyn St
         );
     }
     // Renewal dispatch awaits its atomic event/turn commit. Verify durable
-    // identity independently of the PostgreSQL tail cursor's xmin horizon.
+    // identity independently of the PostgreSQL live cursor.
     for source in &sources {
         let event = storage
             .get_request_event(&format!("renewal:{source}"))
@@ -5534,9 +5541,9 @@ async fn assert_recreated_keepalive_cycle(fixture: &Fixture, storage: Arc<dyn St
             .expect("every paid renewal must commit its request event");
         assert_eq!(event.source_ref_id.as_deref(), Some(source.as_str()));
     }
-    // A commit (and a Final bus update) does not advance the cluster-wide
-    // PostgreSQL xmin horizon. Use the storage's existing visibility barrier
-    // before checking cursor consumers; unrelated transactions may pin xmin.
+    // A commit (and a Final bus update) does not advance the
+    // PostgreSQL live cursor while other writers are open. Use the storage's
+    // existing visibility barrier before checking cursor consumers.
     let cursor = storage
         .request_event_stable_seq_ceiling(Duration::from_secs(30))
         .await
@@ -6920,6 +6927,7 @@ async fn openai_oauth_renewal_exempts_272k_surcharge_while_api_key_applies_thres
                 },
             )]),
         )]),
+        openai_audio_rates: Default::default(),
         xai_model_metadata: HashMap::new(),
         status: CatalogStatus::Ok,
     })
@@ -6978,6 +6986,7 @@ async fn openai_oauth_renewal_exempts_272k_surcharge_while_api_key_applies_thres
                 oauth_profile: GeminiOAuthProfile::default(),
                 scopes: Vec::new(),
                 never_refresh: false,
+                muse: None,
             };
             let encrypted = EncryptedOAuthTokens::encrypt(
                 &fixture.aead,

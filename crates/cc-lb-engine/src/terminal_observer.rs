@@ -17,7 +17,8 @@
 //!    which atomically CAS-es `finalized: false → true` and emits
 //!    `LifecycleEvent::RequestTerminated`.
 //! 4. On abnormal termination (Drop) the guard runs the same emit path with
-//!    `reason = TerminationReason::Dropped`.
+//!    `reason = TerminationReason::Dropped`, or as a client-closed request
+//!    after [`LifecycleContext::mark_client_left`].
 //!
 //! [`LifecycleContext::mark_authn_reached`] runs immediately before the
 //! authentication attempt and replays the buffer in order. Terminating
@@ -41,11 +42,16 @@ use std::time::Instant;
 
 use cc_lb_control::RequestEventBus;
 use cc_lb_domain::{InternalError, InternalErrorKind, InternalErrorStage};
-use cc_lb_lifecycle::{LifecycleEvent, RequestIoTimings, RequestSetupTimings, TerminationReason};
+use cc_lb_lifecycle::{
+    AttemptStageTimings, LifecycleEvent, RequestIoTimings, RequestSetupTimings, TerminationReason,
+};
 use cc_lb_observability::{RedactionPolicy, redact_internal_errors, truncate_reason};
 use cc_lb_storage_api::PrincipalKindLite;
 use http::StatusCode;
 use uuid::Uuid;
+
+use crate::body_io_timing::BodyIoTiming;
+use crate::request_timing::RequestStageTimings;
 
 use cc_lb_clock::{ClockHandle, unix_millis};
 
@@ -272,6 +278,8 @@ pub mod error_codes {
     pub const OUTPUT_CAP_EXCEEDED: &str = "output_cap_exceeded";
     pub const LIMIT_UNSATISFIABLE: &str = "limit_unsatisfiable";
     pub const LIMIT_UNAVAILABLE: &str = "limit_unavailable";
+    pub const MUSE_SUBSCRIPTION_REQUIRES_MUSE_CODE: &str =
+        crate::muse::SUBSCRIPTION_CLIENT_ERROR_CODE;
 
     /// Request error codes in the order of the shared web contract.
     pub const ALL: &[&str] = &[
@@ -307,6 +315,7 @@ pub mod error_codes {
         OUTPUT_CAP_EXCEEDED,
         LIMIT_UNSATISFIABLE,
         LIMIT_UNAVAILABLE,
+        MUSE_SUBSCRIPTION_REQUIRES_MUSE_CODE,
     ];
 }
 
@@ -348,6 +357,11 @@ impl TerminalClassification {
     pub const OPERATION_NOT_SUPPORTED: Self = Self {
         status: StatusCode::NOT_FOUND,
         error_code: Some(error_codes::OPERATION_NOT_SUPPORTED),
+    };
+    /// Only a Muse Code subscription could serve a request from another client.
+    pub const MUSE_SUBSCRIPTION_REQUIRES_MUSE_CODE: Self = Self {
+        status: StatusCode::FORBIDDEN,
+        error_code: Some(error_codes::MUSE_SUBSCRIPTION_REQUIRES_MUSE_CODE),
     };
     /// Method-not-allowed fallback on an otherwise registered path.
     pub const METHOD_NOT_ALLOWED: Self = Self {
@@ -498,6 +512,7 @@ struct Inner {
     /// request, whether emitted at the HTTP handler entry or inside
     /// `Lifecycle::handle`.
     authentication_completed_emitted: AtomicBool,
+    client_left: AtomicBool,
     limit_reservation: Mutex<
         Option<(
             Arc<cc_lb_control::api_keys::limit_engine::LimitEngine>,
@@ -506,10 +521,14 @@ struct Inner {
     >,
 }
 
+/// Status recorded for an HTTP request whose client left early.
+pub(crate) const CLIENT_CLOSED_STATUS: u16 = 499;
+
 #[derive(Default)]
 struct TerminalState {
     request_id: String,
     event_kind: Option<cc_lb_request_log::RequestEventKind>,
+    ingress_provider: Option<cc_lb_domain::Provider>,
     protocol: Option<cc_lb_request_log::RequestProtocol>,
     stream: bool,
     status: u16,
@@ -518,26 +537,26 @@ struct TerminalState {
     request_span: Option<tracing::Span>,
     response_stream_span: Option<tracing::Span>,
     retry_count: Option<u32>,
-    bulkhead_wait_ms: Option<u64>,
     first_content_delta_ms: Option<u64>,
     usage: Option<TerminalUsage>,
     request_body_read_ms: Option<u64>,
     request_body_bytes: Option<u64>,
+    auth_ms: Option<u64>,
     proxy_setup_ms: Option<u64>,
     setup_timings: RequestSetupTimings,
     io_timings: RequestIoTimings,
-    shape_ms: Option<u64>,
-    sign_ms: Option<u64>,
-    upstream_ttfb_ms: Option<u64>,
-    /// Connection timings for the last dispatch attempt. Recorded via
-    /// `set_attempt_connection_timings` so dispatch failures (which never
-    /// produce `UpstreamResponseStarted`) still persist them on
-    /// `RequestTerminated`.
-    dns_ms: Option<u64>,
-    connect_ms: Option<u64>,
-    connection_reused: Option<bool>,
+    attempt_timings: AttemptStageTimings,
+    dispatch: Option<PendingDispatch>,
+    /// First dispatch of a request whose next attempt has not begun.
+    retry_since: Option<Instant>,
+    /// Keep-alive registration time of the current attempt. It runs between
+    /// signing and dispatch and is reported as part of `proxy_setup_ms`.
+    registration_ms: u64,
     upstream_body_ms: Option<u64>,
     first_body_chunk_ms: Option<u64>,
+    /// Response-body interval of the current attempt. Termination closes it
+    /// when the request ends before the relay reports `upstream_body_ms`.
+    response_body: Option<BodyIoTiming>,
     finalize_ms: Option<u64>,
     request_started_emitted: bool,
     funding: Option<cc_lb_request_log::RequestFunding>,
@@ -562,14 +581,25 @@ struct TerminalUsage {
 
 impl LifecycleContext {
     pub fn new(request_id: String, bus: Arc<dyn RequestEventBus>, clock: &ClockHandle) -> Self {
+        Self::started_at(request_id, bus, clock, Instant::now())
+    }
+
+    /// Observe a request whose measured duration begins at `started`.
+    pub(crate) fn started_at(
+        request_id: String,
+        bus: Arc<dyn RequestEventBus>,
+        clock: &ClockHandle,
+        started: Instant,
+    ) -> Self {
         let event_id = Uuid::now_v7().to_string();
-        let started_unix_ms = unix_millis(clock.now()).min(u128::from(u64::MAX)) as u64;
+        let started_unix_ms = (unix_millis(clock.now()).min(u128::from(u64::MAX)) as u64)
+            .saturating_sub(elapsed_ms(started, Instant::now()));
         Self {
             inner: Arc::new(Inner {
                 event_id,
                 bus,
                 started_unix_ms,
-                started: Instant::now(),
+                started,
                 state: Mutex::new(TerminalState {
                     request_id,
                     ..TerminalState::default()
@@ -580,6 +610,7 @@ impl LifecycleContext {
                 funding_recorded: AtomicBool::new(false),
                 funding_attempt: AtomicU32::new(1),
                 authentication_completed_emitted: AtomicBool::new(false),
+                client_left: AtomicBool::new(false),
                 limit_reservation: Mutex::new(None),
             }),
         }
@@ -630,6 +661,28 @@ impl LifecycleContext {
     /// rejections (400/413/auth) are categorized before parsing runs.
     pub fn set_event_kind(&self, event_kind: cc_lb_request_log::RequestEventKind) {
         self.lock_state().event_kind = Some(event_kind);
+    }
+
+    /// Record the endpoint kind and the provider that owns the ingress route.
+    /// An explicit provider scope wins; an unprefixed path is attributed only
+    /// when it belongs to exactly one provider.
+    pub fn set_ingress(
+        &self,
+        method: &http::Method,
+        path: &str,
+        scope: Option<cc_lb_domain::Provider>,
+    ) {
+        let provider = scope.or_else(|| {
+            crate::provider_capability::classify_spelling(method, path, None)
+                .map(crate::provider_capability::ProviderCapability::provider)
+        });
+        let mut state = self.lock_state();
+        state.event_kind = Some(cc_lb_request_log::RequestEventKind::from_path(path));
+        state.ingress_provider = provider;
+    }
+
+    pub(crate) fn set_ingress_provider(&self, provider: cc_lb_domain::Provider) {
+        self.lock_state().ingress_provider = Some(provider);
     }
 
     pub(crate) fn set_protocol(&self, protocol: cc_lb_request_log::RequestProtocol) {
@@ -734,14 +787,20 @@ impl LifecycleContext {
     ) {
         let mut state = self.lock_state();
         if let Some(value) = shape_ms {
-            state.shape_ms = Some(value);
+            state.attempt_timings.shape_ms = Some(value);
         }
         if let Some(value) = sign_ms {
-            state.sign_ms = Some(value);
+            state.attempt_timings.sign_ms = Some(value);
         }
         if let Some(value) = upstream_ttfb_ms {
-            state.upstream_ttfb_ms = Some(value);
+            state.attempt_timings.upstream_ttfb_ms = Some(value);
         }
+    }
+
+    /// Record everything measured for the current attempt, replacing any
+    /// earlier attempt. The terminal event then describes one whole attempt.
+    pub(crate) fn replace_attempt_timings(&self, timings: AttemptStageTimings) {
+        self.lock_state().attempt_timings = timings;
     }
 
     /// Record connection timings measured for the current dispatch attempt.
@@ -756,13 +815,13 @@ impl LifecycleContext {
     ) {
         let mut state = self.lock_state();
         if let Some(value) = dns_ms {
-            state.dns_ms = Some(value);
+            state.attempt_timings.dns_ms = Some(value);
         }
         if let Some(value) = connect_ms {
-            state.connect_ms = Some(value);
+            state.attempt_timings.connect_ms = Some(value);
         }
         if let Some(value) = connection_reused {
-            state.connection_reused = Some(value);
+            state.attempt_timings.connection_reused = Some(value);
         }
     }
 
@@ -770,18 +829,65 @@ impl LifecycleContext {
     /// inherits the previous attempt's measurements.
     pub(crate) fn reset_attempt_timings(&self) {
         let mut state = self.lock_state();
-        state.shape_ms = None;
-        state.sign_ms = None;
-        state.upstream_ttfb_ms = None;
-        state.dns_ms = None;
-        state.connect_ms = None;
-        state.connection_reused = None;
-        state.bulkhead_wait_ms = None;
+        state.attempt_timings = AttemptStageTimings::default();
+        state.dispatch = None;
+        state.registration_ms = 0;
+        state.response_body = None;
+    }
+
+    /// Count everything since the first dispatch as retry overhead until the
+    /// next attempt begins, or until the request ends without one.
+    pub(crate) fn begin_retry(&self, first_dispatch: Instant) {
+        self.lock_state().retry_since = Some(first_dispatch);
+    }
+
+    /// An attempt starts shaping its request.
+    pub(crate) fn begin_attempt(&self, started: Instant) {
+        let mut state = self.lock_state();
+        close_retry(&mut state, started);
+        state
+            .dispatch
+            .get_or_insert_with(|| PendingDispatch::started_at(started));
+    }
+
+    pub(crate) fn begin_signing(&self, started: Instant) {
+        self.enter_step(DispatchStep::Sign, started);
+    }
+
+    pub(crate) fn begin_registration(&self, started: Instant) {
+        self.enter_step(DispatchStep::Register, started);
+    }
+
+    pub(crate) fn begin_header_wait(
+        &self,
+        started: Instant,
+        connection: Arc<Mutex<RequestStageTimings>>,
+    ) {
+        if let Some(dispatch) = self.lock_state().dispatch.as_mut() {
+            dispatch.enter(DispatchStep::Headers, started);
+            dispatch.connection.get_or_insert(connection);
+        }
+    }
+
+    fn enter_step(&self, step: DispatchStep, started: Instant) {
+        if let Some(dispatch) = self.lock_state().dispatch.as_mut() {
+            dispatch.enter(step, started);
+        }
+    }
+
+    /// Response headers arrived: the body interval takes over from the header
+    /// wait, whose duration the caller reports as `upstream_ttfb_ms`.
+    pub(crate) fn set_response_body(&self, timing: BodyIoTiming) {
+        let mut state = self.lock_state();
+        if let Some(dispatch) = state.dispatch.take() {
+            state.registration_ms = dispatch.registration_ms;
+        }
+        state.response_body = Some(timing);
     }
 
     pub(crate) fn set_attempt_bulkhead_wait_ms(&self, elapsed_ms: Option<u64>) {
         if let Some(elapsed_ms) = elapsed_ms {
-            self.lock_state().bulkhead_wait_ms = Some(elapsed_ms);
+            self.lock_state().attempt_timings.bulkhead_wait_ms = Some(elapsed_ms);
         }
     }
 
@@ -803,6 +909,13 @@ impl LifecycleContext {
         let mut state = self.lock_state();
         state.status = status.as_u16();
         state.error_code = Some(error_codes::CLIENT_CLOSED_REQUEST);
+    }
+
+    /// The client disconnected before the proxy had a response for it. Only
+    /// names the Drop backstop, so work that outlives the connection can still
+    /// record its real outcome.
+    pub fn mark_client_left(&self) {
+        self.inner.client_left.store(true, Ordering::Release);
     }
 
     /// Commit a known internal failure: status, error code, and typed cause
@@ -982,14 +1095,19 @@ impl LifecycleContext {
     /// response. Idempotent: a second call is a no-op, so terminal paths may
     /// emit it unconditionally to cover requests the handler never saw.
     pub(crate) fn emit_request_started(&self, stream: bool) {
-        let (request_id, event_kind, protocol) = {
+        let (request_id, event_kind, ingress_provider, protocol) = {
             let mut state = self.lock_state();
             if state.request_started_emitted {
                 return;
             }
             state.request_started_emitted = true;
             state.stream = stream;
-            (state.request_id.clone(), state.event_kind, state.protocol)
+            (
+                state.request_id.clone(),
+                state.event_kind,
+                state.ingress_provider,
+                state.protocol,
+            )
         };
         self.inner.emit_or_buffer(LifecycleEvent::RequestStarted {
             event_id: self.inner.event_id.clone(),
@@ -998,6 +1116,7 @@ impl LifecycleContext {
             stream,
             source_kind: Some("proxy".to_owned()),
             source_ref_id: None,
+            ingress_provider,
             event_kind,
             protocol,
         });
@@ -1010,6 +1129,11 @@ impl LifecycleContext {
     /// bus-side drop counter.
     pub(crate) fn emit_lifecycle(&self, event: LifecycleEvent) {
         match &event {
+            LifecycleEvent::AuthCompleted {
+                result: Ok(info), ..
+            } => {
+                self.lock_state().auth_ms = info.auth_ms;
+            }
             LifecycleEvent::UpstreamAttempt { attempt_num, .. } => {
                 self.lock_state().retry_count = Some(attempt_num.saturating_sub(1));
             }
@@ -1022,10 +1146,10 @@ impl LifecycleContext {
                 ..
             } => {
                 let mut state = self.lock_state();
-                state.bulkhead_wait_ms = *bulkhead_wait_ms;
-                state.dns_ms = *dns_ms;
-                state.connect_ms = *connect_ms;
-                state.connection_reused = *connection_reused;
+                state.attempt_timings.bulkhead_wait_ms = *bulkhead_wait_ms;
+                state.attempt_timings.dns_ms = *dns_ms;
+                state.attempt_timings.connect_ms = *connect_ms;
+                state.attempt_timings.connection_reused = *connection_reused;
                 if let Some(protocol) = protocol {
                     state.protocol = Some(*protocol);
                 }
@@ -1087,14 +1211,15 @@ impl LifecycleContext {
     /// Emitted once per request as early as the `Authenticated` proof exists —
     /// at the server handler right after `Lifecycle::authenticate`, before the
     /// body is read — so requests that terminate on body-read, size-cap, or
-    /// JSON-validation exits still carry their real principal in metrics. The
-    /// event is metrics-only: it never changes the persisted request row.
+    /// JSON-validation exits still carry their real principal in metrics and
+    /// their authentication time in the request row.
     /// Idempotent: exactly one `AuthenticationCompleted` per request, even when
     /// both the server handler entry and `Lifecycle::handle` emit.
     pub(crate) fn emit_authentication_completed(
         &self,
         principal_id: String,
         principal_kind: PrincipalKindLite,
+        auth_ms: u64,
     ) {
         // Idempotent: exactly one `AuthenticationCompleted` per request, even
         // when both the server handler entry and `Lifecycle::handle` emit.
@@ -1105,11 +1230,13 @@ impl LifecycleContext {
         {
             return;
         }
+        self.lock_state().auth_ms = Some(auth_ms);
         self.inner
             .emit_or_buffer(LifecycleEvent::AuthenticationCompleted {
                 event_id: self.inner.event_id.clone(),
                 principal_id,
                 principal_kind,
+                auth_ms: Some(auth_ms),
             });
     }
 
@@ -1165,17 +1292,20 @@ fn record_terminal_span(
         "cc_lb.request.duration_ms" = numeric_attribute(Some(duration_ms)).as_value(),
         "cc_lb.request.unaccounted_ms" = numeric_attribute(Some(unaccounted_ms)).as_value(),
         "cc_lb.request.finalize_ms" = numeric_attribute(state.finalize_ms).as_value(),
-        "cc_lb.upstream.bulkhead_wait_ms" = numeric_attribute(state.bulkhead_wait_ms).as_value(),
-        "cc_lb.upstream.dns_ms" = numeric_attribute(state.dns_ms).as_value(),
-        "cc_lb.upstream.connect_ms" = numeric_attribute(state.connect_ms).as_value(),
-        "cc_lb.upstream.shape_ms" = numeric_attribute(state.shape_ms).as_value(),
-        "cc_lb.upstream.sign_ms" = numeric_attribute(state.sign_ms).as_value(),
-        "cc_lb.upstream.ttfb_ms" = numeric_attribute(state.upstream_ttfb_ms).as_value(),
+        "cc_lb.upstream.bulkhead_wait_ms" =
+            numeric_attribute(state.attempt_timings.bulkhead_wait_ms).as_value(),
+        "cc_lb.upstream.dns_ms" = numeric_attribute(state.attempt_timings.dns_ms).as_value(),
+        "cc_lb.upstream.connect_ms" =
+            numeric_attribute(state.attempt_timings.connect_ms).as_value(),
+        "cc_lb.upstream.shape_ms" = numeric_attribute(state.attempt_timings.shape_ms).as_value(),
+        "cc_lb.upstream.sign_ms" = numeric_attribute(state.attempt_timings.sign_ms).as_value(),
+        "cc_lb.upstream.ttfb_ms" =
+            numeric_attribute(state.attempt_timings.upstream_ttfb_ms).as_value(),
         "cc_lb.response.first_body_chunk_ms" =
             numeric_attribute(state.first_body_chunk_ms).as_value(),
         "cc_lb.response.first_content_delta_ms" =
             numeric_attribute(state.first_content_delta_ms).as_value(),
-        "cc_lb.upstream.connection_reused" = state.connection_reused,
+        "cc_lb.upstream.connection_reused" = state.attempt_timings.connection_reused,
         "cc_lb.request.retry_count" = retry_count,
         "gen_ai.usage.input_tokens" = numeric_attribute(input_tokens).as_value(),
         "gen_ai.usage.output_tokens" = numeric_attribute(output_tokens).as_value(),
@@ -1225,6 +1355,118 @@ fn merge_io_timings(current: &mut RequestIoTimings, update: RequestIoTimings) {
     }
 }
 
+/// The local and header-wait steps of an attempt, in order.
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+enum DispatchStep {
+    Shape,
+    Sign,
+    /// Registering the request with cache keep-alive.
+    Register,
+    Headers,
+}
+
+/// An attempt that has not received response headers. Exactly one step is open
+/// at a time, so an attempt that ends early still accounts for all its time.
+/// Concurrent fan-out calls share it: it follows the furthest call.
+struct PendingDispatch {
+    step: DispatchStep,
+    step_started: Instant,
+    shape_ms: Option<u64>,
+    sign_ms: Option<u64>,
+    registration_ms: u64,
+    headers_ms: Option<u64>,
+    connection: Option<Arc<Mutex<RequestStageTimings>>>,
+}
+
+impl PendingDispatch {
+    fn started_at(started: Instant) -> Self {
+        Self {
+            step: DispatchStep::Shape,
+            step_started: started,
+            shape_ms: None,
+            sign_ms: None,
+            registration_ms: 0,
+            headers_ms: None,
+            connection: None,
+        }
+    }
+
+    fn end_step(&mut self, now: Instant) {
+        let elapsed = elapsed_ms(self.step_started, now);
+        match self.step {
+            DispatchStep::Shape => self.shape_ms = Some(elapsed),
+            DispatchStep::Sign => self.sign_ms = Some(elapsed),
+            DispatchStep::Register => self.registration_ms = elapsed,
+            DispatchStep::Headers => self.headers_ms = Some(elapsed),
+        }
+    }
+
+    /// Steps only advance, so a slower concurrent call cannot rewind the clock.
+    fn enter(&mut self, step: DispatchStep, now: Instant) {
+        if step <= self.step {
+            return;
+        }
+        self.end_step(now);
+        self.step = step;
+        self.step_started = now;
+    }
+}
+
+fn elapsed_ms(from: Instant, to: Instant) -> u64 {
+    to.saturating_duration_since(from)
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64
+}
+
+fn close_retry(state: &mut TerminalState, now: Instant) {
+    if let Some(since) = state.retry_since.take() {
+        state.io_timings.retry_overhead_ms =
+            Some(now.saturating_duration_since(since).as_secs_f64() * 1_000.0);
+    }
+}
+
+fn close_dispatch(state: &mut TerminalState, now: Instant) {
+    let Some(mut dispatch) = state.dispatch.take() else {
+        return;
+    };
+    if state.attempt_timings.upstream_ttfb_ms.is_some() {
+        // A failed truncation retry: the relayed response keeps the timings of
+        // the attempt that produced it, and its body interval spans the retry.
+        return;
+    }
+    dispatch.end_step(now);
+    state.registration_ms = dispatch.registration_ms;
+    let timings = &mut state.attempt_timings;
+    // One fan-out call's own durations can overlap the steps recorded here.
+    timings.shape_ms = dispatch.shape_ms;
+    timings.sign_ms = dispatch.sign_ms;
+    timings.upstream_ttfb_ms = dispatch.headers_ms;
+    if let Some(connection) = dispatch.connection {
+        let connection = connection
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        timings.bulkhead_wait_ms = timings.bulkhead_wait_ms.or(connection.bulkhead_wait_ms);
+        timings.dns_ms = timings.dns_ms.or(connection.dns_ms);
+        timings.connect_ms = timings.connect_ms.or(connection.connect_ms);
+        timings.connection_reused = timings.connection_reused.or(connection.connection_reused);
+    }
+}
+
+fn close_response_body(state: &mut TerminalState) {
+    let Some(timing) = state.response_body.take() else {
+        return;
+    };
+    if state.upstream_body_ms.is_some() {
+        return;
+    }
+    let now = Instant::now();
+    let opened_at = timing.opened_at();
+    let since_open = |at: Instant| elapsed_ms(opened_at, at);
+    state.upstream_body_ms = Some(since_open(now));
+    state.first_body_chunk_ms = timing.first_chunk_at().map(since_open);
+    merge_io_timings(&mut state.io_timings, timing.snapshot_at(now));
+}
+
 fn retry_overhead_ms_for_accounting(retry_overhead_ms: Option<f64>) -> Option<u64> {
     retry_overhead_ms
         .filter(|value| value.is_finite() && *value >= 0.0)
@@ -1234,10 +1476,11 @@ fn retry_overhead_ms_for_accounting(retry_overhead_ms: Option<f64>) -> Option<u6
 fn terminal_accounted_ms(state: &TerminalState) -> u64 {
     [
         state.request_body_read_ms,
+        state.auth_ms,
         state.proxy_setup_ms,
-        state.shape_ms,
-        state.sign_ms,
-        state.upstream_ttfb_ms,
+        state.attempt_timings.shape_ms,
+        state.attempt_timings.sign_ms,
+        state.attempt_timings.upstream_ttfb_ms,
         state.upstream_body_ms,
         state.finalize_ms,
         retry_overhead_ms_for_accounting(state.io_timings.retry_overhead_ms),
@@ -1383,6 +1626,14 @@ impl Inner {
             Some(code) if code == error_codes::TERMINAL_DROPPED => TerminationReason::Dropped,
             Some(code) => TerminationReason::ErrorCode(code.to_owned()),
         };
+        let now = Instant::now();
+        close_retry(&mut state, now);
+        close_dispatch(&mut state, now);
+        close_response_body(&mut state);
+        let registration_ms = state.registration_ms;
+        state.proxy_setup_ms = state
+            .proxy_setup_ms
+            .map(|setup_ms| setup_ms.saturating_add(registration_ms));
         let duration_ms = self.started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
         // I/O child intervals and diagnostic markers overlap their parent stages.
         // Retry overhead is a disjoint parent interval and is accounted once.
@@ -1426,15 +1677,13 @@ impl Inner {
                     proxy_setup_ms: state.proxy_setup_ms,
                     setup_timings: state.setup_timings,
                     io_timings: state.io_timings,
-                    upstream_ttfb_ms: state.upstream_ttfb_ms,
+                    attempt_timings: state.attempt_timings,
                     upstream_body_ms: state.upstream_body_ms,
-                    dns_ms: state.dns_ms,
-                    connect_ms: state.connect_ms,
-                    connection_reused: state.connection_reused,
                     first_content_delta_ms: state.first_content_delta_ms,
                     first_body_chunk_ms: state.first_body_chunk_ms,
                     finalize_ms: state.finalize_ms,
                     internal_errors: state.internal_errors.clone(),
+                    ingress_provider: state.ingress_provider,
                     event_kind: state.event_kind,
                     funding_attempt,
                     funding_ambiguous,
@@ -1459,7 +1708,18 @@ impl Drop for Inner {
         {
             return;
         }
-        self.emit_terminated(Some(error_codes::TERMINAL_DROPPED));
+        if self.client_left.load(Ordering::Acquire) {
+            let state = self
+                .state
+                .get_mut()
+                .expect("terminal observer state mutex poisoned");
+            if state.error_code.is_none() {
+                state.status = CLIENT_CLOSED_STATUS;
+            }
+            self.emit_terminated(Some(error_codes::CLIENT_CLOSED_REQUEST));
+        } else {
+            self.emit_terminated(Some(error_codes::TERMINAL_DROPPED));
+        }
     }
 }
 
@@ -1709,15 +1969,17 @@ mod tests {
             status: 200,
             retry_count: Some(u32::MAX),
             finalize_ms: Some(0),
-            bulkhead_wait_ms: Some(2),
-            dns_ms: Some(0),
-            connect_ms: None,
-            shape_ms: Some(3),
-            sign_ms: Some(4),
-            upstream_ttfb_ms: Some(5),
+            attempt_timings: AttemptStageTimings {
+                bulkhead_wait_ms: Some(2),
+                dns_ms: Some(0),
+                connect_ms: None,
+                shape_ms: Some(3),
+                sign_ms: Some(4),
+                upstream_ttfb_ms: Some(5),
+                connection_reused: Some(true),
+            },
             first_body_chunk_ms: Some(6),
             first_content_delta_ms: Some(7),
-            connection_reused: Some(true),
             usage: Some(TerminalUsage {
                 input_tokens: i64::MAX as u64,
                 output_tokens: 0,
@@ -2332,24 +2594,87 @@ mod tests {
         observer.set_attempt_timings(None, None, None);
 
         let state = observer.lock_state();
-        assert_eq!(state.shape_ms, Some(0));
-        assert_eq!(state.sign_ms, Some(2));
-        assert_eq!(state.upstream_ttfb_ms, Some(3));
+        assert_eq!(state.attempt_timings.shape_ms, Some(0));
+        assert_eq!(state.attempt_timings.sign_ms, Some(2));
+        assert_eq!(state.attempt_timings.upstream_ttfb_ms, Some(3));
+    }
+
+    #[test]
+    fn a_slower_concurrent_call_does_not_rewind_the_header_wait() {
+        let bus = Arc::new(InMemoryBus::new());
+        let clock: ClockHandle = Arc::new(SystemClock);
+        let observer = LifecycleContext::new(
+            "req_concurrent_dispatch".to_owned(),
+            bus as Arc<dyn RequestEventBus>,
+            &clock,
+        );
+        let start = Instant::now();
+        let at = |ms| start + std::time::Duration::from_millis(ms);
+        let connection = || Arc::new(Mutex::new(RequestStageTimings::default()));
+
+        observer.begin_attempt(at(0));
+        observer.begin_signing(at(5));
+        observer.begin_attempt(at(6));
+        observer.begin_registration(at(10));
+        observer.begin_header_wait(at(20), connection());
+        observer.begin_signing(at(30));
+        observer.begin_registration(at(200));
+        observer.begin_header_wait(at(210), connection());
+        // The slower call fails and reports its own overlapping durations.
+        observer.set_attempt_timings(Some(1), Some(170), None);
+
+        let mut state = observer.lock_state();
+        close_dispatch(&mut state, at(300));
+        assert_eq!(state.attempt_timings.shape_ms, Some(5));
+        assert_eq!(state.attempt_timings.sign_ms, Some(5));
+        assert_eq!(state.registration_ms, 10);
+        assert_eq!(state.attempt_timings.upstream_ttfb_ms, Some(280));
+    }
+
+    #[test]
+    fn an_attempt_does_not_inherit_the_connection_of_an_earlier_one() {
+        let bus = Arc::new(InMemoryBus::new());
+        let clock: ClockHandle = Arc::new(SystemClock);
+        let observer = LifecycleContext::new(
+            "req_attempts".to_owned(),
+            bus as Arc<dyn RequestEventBus>,
+            &clock,
+        );
+        observer.replace_attempt_timings(AttemptStageTimings {
+            dns_ms: Some(5),
+            connect_ms: Some(40),
+            connection_reused: Some(false),
+            ..Default::default()
+        });
+        let reused = AttemptStageTimings {
+            upstream_ttfb_ms: Some(20),
+            connection_reused: Some(true),
+            ..Default::default()
+        };
+        observer.replace_attempt_timings(reused);
+        let state = observer.lock_state();
+        assert_eq!(state.attempt_timings.dns_ms, None);
+        assert_eq!(state.attempt_timings.connect_ms, None);
+        assert_eq!(state.attempt_timings.upstream_ttfb_ms, Some(20));
     }
 
     #[test]
     fn retry_parent_is_accounted_once_without_counting_io_children() {
         let mut state = TerminalState {
             request_body_read_ms: Some(3),
+            auth_ms: Some(2),
             proxy_setup_ms: Some(4),
-            shape_ms: Some(5),
-            sign_ms: Some(6),
-            upstream_ttfb_ms: Some(7),
+            attempt_timings: AttemptStageTimings {
+                shape_ms: Some(5),
+                sign_ms: Some(6),
+                upstream_ttfb_ms: Some(7),
+                ..AttemptStageTimings::default()
+            },
             upstream_body_ms: Some(8),
             finalize_ms: Some(9),
             ..TerminalState::default()
         };
-        assert_eq!(terminal_accounted_ms(&state), 42);
+        assert_eq!(terminal_accounted_ms(&state), 44);
 
         state.io_timings = RequestIoTimings {
             request_body_first_chunk_ms: Some(100.0),
@@ -2362,14 +2687,14 @@ mod tests {
             response_body_downstream_poll_gap_ms: Some(100.0),
             retry_overhead_ms: None,
         };
-        assert_eq!(terminal_accounted_ms(&state), 42);
+        assert_eq!(terminal_accounted_ms(&state), 44);
 
         state.io_timings.retry_overhead_ms = Some(8.625);
-        assert_eq!(terminal_accounted_ms(&state), 50);
+        assert_eq!(terminal_accounted_ms(&state), 52);
         state.io_timings.retry_overhead_ms = Some(-1.0);
-        assert_eq!(terminal_accounted_ms(&state), 42);
+        assert_eq!(terminal_accounted_ms(&state), 44);
         state.io_timings.retry_overhead_ms = Some(f64::INFINITY);
-        assert_eq!(terminal_accounted_ms(&state), 42);
+        assert_eq!(terminal_accounted_ms(&state), 44);
         state.io_timings.retry_overhead_ms = Some(f64::MAX);
         assert_eq!(terminal_accounted_ms(&state), u64::MAX);
     }
@@ -2495,6 +2820,58 @@ mod tests {
         assert_eq!(client_status, StatusCode::PAYLOAD_TOO_LARGE.as_u16());
         assert_eq!(request_body_read_ms, Some(3));
         assert_eq!(request_body_bytes, None);
+    }
+
+    #[tokio::test]
+    async fn early_rejections_carry_the_ingress_provider() {
+        use cc_lb_domain::Provider;
+
+        for (path, scope, expected) in [
+            ("/v1/messages", Some(Provider::Muse), Some(Provider::Muse)),
+            (
+                "/v1/messages",
+                Some(Provider::Anthropic),
+                Some(Provider::Anthropic),
+            ),
+            ("/v1/messages", None, Some(Provider::Anthropic)),
+            ("/v1/responses", None, Some(Provider::Openai)),
+            ("/v1/chat/completions", None, None),
+            (
+                "/v1beta/models/a/../b:generateContent",
+                None,
+                Some(Provider::Gemini),
+            ),
+        ] {
+            let bus = Arc::new(InMemoryBus::new());
+            let mut rx = subscribe(&bus);
+            let clock: ClockHandle = Arc::new(SystemClock);
+            let observer = LifecycleContext::new(
+                "req_ingress".to_owned(),
+                bus.clone() as Arc<dyn RequestEventBus>,
+                &clock,
+            );
+            observer.mark_authn_reached();
+            observer.set_ingress(&http::Method::POST, path, scope);
+            observer.terminate_body_too_large(1_024);
+
+            let started = rx.recv().await.expect("request started delivered");
+            let LifecycleEvent::RequestStarted {
+                ingress_provider, ..
+            } = started
+            else {
+                panic!("expected request started");
+            };
+            assert_eq!(ingress_provider, expected, "{path} {scope:?}");
+            let _ = rx.recv().await.expect("parse failure delivered");
+            let terminated = rx.recv().await.expect("terminal event delivered");
+            let LifecycleEvent::RequestTerminated {
+                ingress_provider, ..
+            } = terminated
+            else {
+                panic!("expected request termination");
+            };
+            assert_eq!(ingress_provider, expected, "{path} {scope:?}");
+        }
     }
 
     #[tokio::test]
@@ -2809,9 +3186,16 @@ mod tests {
 
         // The HTTP handler emits at entry and `Lifecycle::handle` emits again;
         // only the first reaches the bus.
-        observer.emit_authentication_completed("principal-a".to_owned(), PrincipalKindLite::Human);
-        observer
-            .emit_authentication_completed("principal-b".to_owned(), PrincipalKindLite::Machine);
+        observer.emit_authentication_completed(
+            "principal-a".to_owned(),
+            PrincipalKindLite::Human,
+            3,
+        );
+        observer.emit_authentication_completed(
+            "principal-b".to_owned(),
+            PrincipalKindLite::Machine,
+            4,
+        );
 
         let mut seen = Vec::new();
         while let Ok(event) = rx.try_recv() {
@@ -2997,9 +3381,13 @@ mod tests {
 
         let event = rx.recv().await.expect("terminal event delivered");
         let LifecycleEvent::RequestTerminated {
-            dns_ms,
-            connect_ms,
-            connection_reused,
+            attempt_timings:
+                AttemptStageTimings {
+                    dns_ms,
+                    connect_ms,
+                    connection_reused,
+                    ..
+                },
             ..
         } = event
         else {
@@ -3028,9 +3416,13 @@ mod tests {
 
         let event = rx.recv().await.expect("terminal event delivered");
         let LifecycleEvent::RequestTerminated {
-            dns_ms,
-            connect_ms,
-            connection_reused,
+            attempt_timings:
+                AttemptStageTimings {
+                    dns_ms,
+                    connect_ms,
+                    connection_reused,
+                    ..
+                },
             ..
         } = event
         else {

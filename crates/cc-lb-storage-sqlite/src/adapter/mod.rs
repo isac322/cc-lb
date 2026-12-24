@@ -1,5 +1,6 @@
 pub mod anthropic_compatibility_kv;
 pub mod api_key_usage;
+pub mod async_job_settlement;
 pub mod audit;
 #[cfg(test)]
 mod cache_keepalive_result_ownership_tests;

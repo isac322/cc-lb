@@ -13,6 +13,10 @@ use uuid::Uuid;
 use crate::circuit_breaker::BreakerRuntimeConfig;
 use crate::error_envelope::MAX_RETRY_AFTER_DURATION;
 
+mod model_cooldown;
+
+pub use model_cooldown::ModelCooldownKey;
+
 /// Healthy-regime baseline failure probability for Bernoulli CUSUM (`1%`).
 pub const CUSUM_P0: f64 = 0.01;
 /// Degraded-regime failure probability for Bernoulli CUSUM (`50%`).
@@ -242,6 +246,9 @@ pub struct PeerHealthSnapshot {
 /// Non-blocking observer notified when an upstream transitions or needs persistence.
 pub trait HealthTransitionSink: Send + Sync {
     fn on_transition(&self, event: UpstreamHealthTransition);
+
+    /// A local 429 started or lengthened a cooldown that covers a single model.
+    fn on_model_cooldown(&self, _key: ModelCooldownKey) {}
 }
 
 #[derive(Clone)]
@@ -363,6 +370,7 @@ pub struct UpstreamAvailability {
     suspect_count: AtomicUsize,
     degraded_count: AtomicUsize,
     rate_limit_epoch: AtomicU64,
+    model_cooldowns: model_cooldown::ModelCooldowns,
     next_transition_seq: AtomicU64,
     slots: ArcSwap<HealthSlotTable>,
     slots_write: Mutex<()>,
@@ -440,6 +448,7 @@ impl UpstreamAvailability {
             suspect_count: AtomicUsize::new(0),
             degraded_count: AtomicUsize::new(0),
             rate_limit_epoch: AtomicU64::new(0),
+            model_cooldowns: model_cooldown::ModelCooldowns::default(),
             next_transition_seq: AtomicU64::new(0),
             slots: ArcSwap::from_pointee(Box::new([])),
             slots_write: Mutex::new(()),
@@ -654,7 +663,22 @@ impl UpstreamAvailability {
                 panic_mode: false,
             };
         }
+        self.partition_candidates_with_cooldowns(candidates, id_of, allow_probe_ready, |_| 0)
+    }
 
+    /// Like [`Self::partition_candidates_with_probe_policy`], and also treats a candidate
+    /// as rate-limited while `cooldown_ms` reports time left for the requested model.
+    pub fn partition_candidates_with_cooldowns<T, F, C>(
+        &self,
+        candidates: Vec<T>,
+        id_of: F,
+        allow_probe_ready: bool,
+        cooldown_ms: C,
+    ) -> PartitionOutcome<T>
+    where
+        F: Fn(&T) -> Uuid,
+        C: Fn(&T) -> u64,
+    {
         let now_ms = self.now_ms();
         let cluster_lease_active = self.cluster_probe_lease_active.load(Ordering::Acquire);
         let table = self.slots.load();
@@ -673,6 +697,29 @@ impl UpstreamAvailability {
                     cluster_lease_active,
                 ),
                 Err(_) => CandidateHealth::Healthy,
+            };
+            let health = match (health, cooldown_ms(&item)) {
+                (health, 0) => health,
+                (
+                    CandidateHealth::Degraded {
+                        lane_a,
+                        remaining_ms,
+                        failure_streak,
+                        probe_in_flight,
+                    },
+                    cooldown_ms,
+                ) => CandidateHealth::Degraded {
+                    lane_a,
+                    remaining_ms: remaining_ms.max(cooldown_ms),
+                    failure_streak,
+                    probe_in_flight,
+                },
+                (_, remaining_ms) => CandidateHealth::Degraded {
+                    lane_a: LaneAState::Healthy,
+                    remaining_ms,
+                    failure_streak: 0,
+                    probe_in_flight: false,
+                },
             };
             match health {
                 CandidateHealth::Healthy => selected.push(item),
@@ -2134,6 +2181,25 @@ mod tests {
         // Request C (which started after the 429) succeeds -> clears active cooldown.
         avail.record_success_with_rate_limit_epoch(id, epoch_after);
         assert!(!avail.is_rate_limited(id));
+    }
+
+    #[test]
+    fn model_cooldowns_join_the_partition_and_its_least_degraded_order() {
+        let clock = Arc::new(TestClock::new_at_secs(10_000));
+        let avail = UpstreamAvailability::new(UpstreamHealthConfig::default(), clock);
+        let [a, b, c] = [1, 2, 3].map(Uuid::from_u128);
+        let cooling = |id: &Uuid| if *id == b { 5_000 } else { 0 };
+        let split =
+            avail.partition_candidates_with_cooldowns(vec![a, b, c], |id| *id, true, cooling);
+        assert_eq!((split.selected, split.degraded), (vec![a, c], vec![b]));
+
+        avail.record_rate_limit(a, Duration::from_secs(30));
+        avail.record_rate_limit(b, Duration::from_secs(2));
+        avail.record_rate_limit(c, Duration::from_secs(3));
+        let panic =
+            avail.partition_candidates_with_cooldowns(vec![a, b, c], |id| *id, true, cooling);
+        assert!(panic.panic_mode);
+        assert_eq!(panic.selected, [c, b, a]);
     }
 
     #[test]

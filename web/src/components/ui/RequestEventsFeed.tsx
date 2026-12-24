@@ -28,6 +28,9 @@ export type RequestEventsFeedTableProps = Omit<
   | 'loadingMore'
   | 'hasMore'
   | 'endNote'
+  | 'searchedToMs'
+  | 'searchingOlder'
+  | 'onSearchOlder'
 >;
 
 export interface RequestEventsFeedProps extends RequestEventsFeedTableProps {
@@ -327,6 +330,9 @@ export function RequestEventsFeed({
             loadingMore={growOnScroll && loadingNext}
             hasMore={growOnScroll && hasMore}
             endNote={feed.capped ? olderLink : undefined}
+            searchedToMs={feed.searchedToMs}
+            searchingOlder={feed.searchingOlder}
+            onSearchOlder={() => void feed.searchOlder()}
           />
         )}
       </div>
@@ -347,6 +353,7 @@ export function RequestEventsFeed({
           totalRows={feed.totalRows}
           pageSize={feed.pageSize}
           hasMore={feed.hasMore}
+          partial={feed.searchedToMs !== null}
           loadingNext={feed.loadingNext}
           loading={feed.loading}
           onPrev={() => {

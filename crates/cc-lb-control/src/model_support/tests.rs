@@ -2,6 +2,63 @@ use super::*;
 use serde_json::json;
 
 #[test]
+fn location_rejections_stay_per_surface_and_bounded() {
+    let support = ModelSupport::default();
+    let record = UpstreamRecord {
+        kind: UpstreamKind::VertexCredential,
+        ..Default::default()
+    };
+    let assess = |model: &str, surface| {
+        support.assess_locations(&record, ["global", "us"].into_iter(), model, surface, 100)
+    };
+    support.observe_location_rejection(&record, "global", "m", LocationOperation::Live, 100);
+    assert_eq!(
+        assess("m", LocationOperation::Live),
+        [LocationSupport::Rejected, LocationSupport::Possible]
+    );
+    assert_eq!(
+        assess("m", LocationOperation::Generate),
+        [LocationSupport::Possible; 2]
+    );
+    assert_eq!(
+        support.assess(&record, "m", "/v1beta/models", None, 100),
+        None,
+        "one location never disqualifies the upstream"
+    );
+
+    // Callers choose model names; the newest evidence survives a flood.
+    for index in 0..1000 {
+        support.observe_location_rejection(
+            &record,
+            "global",
+            &format!("flood-{index}"),
+            LocationOperation::Generate,
+            100,
+        );
+    }
+    assert_eq!(
+        assess("flood-999", LocationOperation::Generate)[0],
+        LocationSupport::Rejected
+    );
+    assert_eq!(
+        assess("flood-0", LocationOperation::Generate)[0],
+        LocationSupport::Possible
+    );
+}
+
+#[test]
+fn an_unexpected_catalog_entry_is_not_evidence() {
+    assert!(parse_vertex_catalog(&json!({"publisherModels": []})).is_some());
+    for body in [
+        json!({}),
+        json!({"publisherModels": [{"name": "models/a"}]}),
+        json!({"publisherModels": [{"name": "publishers/google/models/a"}, {}]}),
+    ] {
+        assert!(parse_vertex_catalog(&body).is_none(), "{body}");
+    }
+}
+
+#[test]
 fn scope_rotation_expiry_and_delayed_clear_are_fenced() {
     let support = ModelSupport::default();
     let mut key = UpstreamRecord {

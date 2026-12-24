@@ -27,6 +27,7 @@ const WORDS: Record<
   wif_reconfiguration: 'Exchange refused',
   apply_failed: 'Settings not applied',
   billing_stopped: 'Billing stopped',
+  plan_inactive: 'Plan inactive',
   key_unchecked: 'Key not checked',
   key_check_failed: 'Last check failed',
 };

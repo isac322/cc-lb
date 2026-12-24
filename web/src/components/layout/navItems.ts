@@ -49,6 +49,7 @@ export const NAV_GROUPS: readonly NavGroup[] = [
           'claude code',
           'codex',
           'gemini',
+          'muse code',
           'install',
           'this machine',
           'copy',

@@ -6,9 +6,11 @@
 mod adapter;
 mod ids;
 mod registry;
+mod warn_once;
 mod wif;
 
 pub use adapter::{AuthKindDescriptor, ErrorFormatRequest, ProviderAdapter};
 pub use ids::{AuthKindId, AuthMode, ProviderId};
 pub use registry::{ProviderRegistry, ProviderRegistryError};
+pub use warn_once::WarnOnce;
 pub use wif::ProviderWifDescriptor;

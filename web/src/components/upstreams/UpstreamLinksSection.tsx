@@ -196,6 +196,7 @@ export function UpstreamLinksSection({
   const canCreateWif =
     canCreate &&
     provider !== 'xai' &&
+    provider !== 'muse' &&
     wifRuntimeEnabled &&
     hasCompatibleWifIdentity;
 

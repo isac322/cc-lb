@@ -44,6 +44,9 @@ function feedOf(
     totalRows: rows.length,
     hasMore: false,
     capped: false,
+    searchedToMs: null,
+    searchingOlder: false,
+    searchOlder: vi.fn(),
     loadingNext: false,
     previousPage: vi.fn(),
     nextPage: vi.fn(),
@@ -119,6 +122,38 @@ it('holds the order while scrolled down, until the top or the count is chosen', 
   fireEvent.click(screen.getByRole('button', { name: '1 new request, show' }));
   expect(ids()).toEqual(['e3', 'e2', 'e1']);
   expect(box.scrollTop).toBe(0);
+});
+
+it('searches older requests only when asked, with or without matches', () => {
+  const searchOlder = vi.fn();
+  const loadMore = vi.fn();
+  const searched = {
+    searchedToMs: Date.UTC(2020, 0, 14, 8),
+    searchOlder,
+    loadMore,
+  };
+  const { box, update } = show(feedOf([event(2), event(1)], searched));
+  expect(screen.getByRole('status').textContent).toMatch(
+    /^Searched back to .*2020/,
+  );
+  expect(screen.queryByText('No older requests')).toBeNull();
+  fireEvent.scroll(box);
+  expect(searchOlder).not.toHaveBeenCalled();
+  expect(loadMore).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole('button', { name: 'Search older' }));
+  expect(searchOlder).toHaveBeenCalledOnce();
+
+  update(feedOf([], searched));
+  expect(screen.getByRole('status').textContent).toMatch(
+    /^No matches since .*2020/,
+  );
+  expect(screen.queryByText('No requests')).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Search older' }));
+  expect(searchOlder).toHaveBeenCalledTimes(2);
+
+  update(feedOf([event(2), event(1)]));
+  expect(screen.queryByRole('button', { name: 'Search older' })).toBeNull();
+  expect(screen.getByText('No older requests')).toBeDefined();
 });
 
 it('keeps the rows it has when a refresh fails, and offers a retry', () => {

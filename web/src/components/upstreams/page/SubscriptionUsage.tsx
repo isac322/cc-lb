@@ -44,6 +44,7 @@ import {
 } from '../codexCredits';
 import {
   isOverageActive,
+  isSubscriptionInactive,
   selectQuotaDetailState,
 } from '../quotaWindowVisibility';
 import { formatMinorUnits } from './money';
@@ -88,6 +89,7 @@ export function SubscriptionUsage({ state }: { state: UpstreamState }) {
   const { byId, maxStalenessSecs, clockOffsetMillis } = useQuotaLatest();
   const reading = byId.get(upstream.id);
   const windows = reading?.windows ?? [];
+  const planInactive = !state.off && isSubscriptionInactive(windows);
   const { range, setRange } = useUpstreamsRange();
   const charted = capabilitiesOf(upstream.kind).quotaHistory;
   const history = useUpstreamHistory(upstream.id, range);
@@ -135,12 +137,20 @@ export function SubscriptionUsage({ state }: { state: UpstreamState }) {
   const credits = codex ? creditRow(codex) : null;
   return (
     <DetailSection
+      id="upstream-limits"
+      tabIndex={-1}
+      className="scroll-mt-16 outline-none"
       title="Limits"
       titleAddon={
         upstream.kind === 'xai_oauth' ? (
           <HelpIcon
             label="Grok limits and warm-up"
             text="No scheduled warm-up: Grok limits follow billing periods."
+          />
+        ) : upstream.kind === 'muse_oauth' ? (
+          <HelpIcon
+            label="Muse Code subscription routing"
+            text="Meta limits this subscription to Muse Code, so cc-lb sends only Muse Code requests here and never warms it up. Add a Muse API key for other clients."
           />
         ) : undefined
       }
@@ -179,7 +189,14 @@ export function SubscriptionUsage({ state }: { state: UpstreamState }) {
               {limits.length > 0 ? 'Last readings that loaded.' : null}
             </Notice>
           ) : null}
-          {limits.length === 0 && !limitsError ? (
+          {planInactive ? (
+            <Notice tone="warning" title="Plan inactive">
+              Meta reports no active Muse Code plan for this account. New
+              requests use another Muse upstream when one is available. Renew
+              the plan with Meta.
+            </Notice>
+          ) : null}
+          {limits.length === 0 && !limitsError && !planInactive ? (
             <EmptyState
               headingLevel={4}
               title={

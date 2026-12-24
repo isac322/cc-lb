@@ -1,9 +1,9 @@
 use std::{fmt, sync::OnceLock};
 
 use cc_lb_storage_api::{
-    RequestEvent, RequestEventKind, RequestEventListItem, RequestEventListQuery,
+    Provider, RequestEvent, RequestEventKind, RequestEventListItem, RequestEventListQuery,
     RequestEventStreamFilters, StatusClass, StorageError, StorageResult,
-    model_filter_like_patterns,
+    model_filter_like_patterns, selects_audio_activity,
 };
 use sqlx::FromRow;
 use uuid::Uuid;
@@ -13,7 +13,9 @@ use crate::map_sqlx_error;
 
 use super::request_event_list_row::list_row_to_item;
 use super::request_event_row::HarnessIdentityRow;
-use super::request_events::{u64_to_i64, u64_to_i64_upper, usize_to_i64};
+use super::request_events::{
+    HISTOGRAM_INDEX_HINT_SLACK_MS, u64_to_i64, u64_to_i64_upper, usize_to_i64,
+};
 
 const LIST_REQUEST_EVENTS_SQL_HEAD: &str = "\
 SELECT \
@@ -23,6 +25,8 @@ SELECT \
     event_id, \
     source_kind, \
     event_kind, \
+    audio_activity, input_audio_tokens, cache_read_audio_tokens, \
+    tool_use_prompt_audio_tokens, output_audio_tokens, first_meaningful_output_ms, \
     protocol, \
     principal_id, \
     upstream_id, \
@@ -105,12 +109,19 @@ SELECT \
     list_cost_cache_write_30m_micros AS cost_cache_write_30m_micros, \
     list_cost_cache_write_12h_micros AS cost_cache_write_12h_micros, \
     cost_source, \
-    server_side_tool_usage_json \
+    server_side_tool_usage_json, \
+    media_usage_json, \
+    ingress_provider \
 FROM request_events_v1 \
 WHERE ";
 
 const LIST_REQUEST_EVENTS_SQL_BOUNDED_TIME: &str = "ts >= ?1 AND ts <= ?2";
 const LIST_REQUEST_EVENTS_SQL_UNBOUNDED_TIME: &str = "+ts >= ?1 AND +ts <= ?2";
+// One window of a longer search. Both ends bound the list-order index; the
+// cursor predicate in the tail has `OR` arms and cannot. `?22` is a widened
+// hint, so `ts` and the cursor still decide membership.
+const LIST_REQUEST_EVENTS_SQL_WINDOW: &str =
+    "+ts >= ?1 AND +ts <= ?2 AND list_ts_ms >= ?21 AND list_ts_ms <= ?22";
 const LIST_REQUEST_EVENTS_SQL_FILTERS: &str = "\
   AND (?3 IS NULL OR principal_id = ?3) \
   AND (?4 IS NULL OR lower(model) LIKE ?4 ESCAPE '\\' OR lower(model) LIKE ?16 ESCAPE '\\') \
@@ -152,6 +163,28 @@ const LIST_REQUEST_EVENTS_EVENT_KIND_FILTER: &str = " \
            ELSE COALESCE(event_kind, 'unclassified') END IN \
       (SELECT value FROM json_each(?14)) ";
 
+// Rows an `audio` filter adds to the ones whose own kind is `audio`. The kinds
+// are `AudioActivity::CARRIER_KINDS`, spelled as the indexed expression so
+// both arms of the OR can seek.
+macro_rules! audio_activity_sql {
+    () => {
+        "(audio_activity IS NOT NULL \
+          AND CASE WHEN source_kind = 'renewal' THEN 'renewal' \
+                   ELSE COALESCE(event_kind, 'unclassified') END IN \
+              ('gemini_generate_content', 'chat_completions', 'embeddings'))"
+    };
+}
+pub(super) use audio_activity_sql;
+
+const LIST_REQUEST_EVENTS_AUDIO_FILTER: &str = concat!(
+    " \
+  AND (CASE WHEN source_kind = 'renewal' THEN 'renewal' \
+            ELSE COALESCE(event_kind, 'unclassified') END IN \
+       (SELECT value FROM json_each(?14)) OR ",
+    audio_activity_sql!(),
+    ") "
+);
+
 const LIST_REQUEST_EVENTS_SQL_TAIL: &str = "\
   AND ( \
         ?8 IS NULL \
@@ -167,6 +200,7 @@ LIMIT ?10";
 pub(super) struct ProviderEventFilter<'a> {
     upstream_ids: &'a [Uuid],
     unrouted_kinds: &'a [RequestEventKind],
+    ingress_providers: &'a [Provider],
 }
 
 impl<'a> ProviderEventFilter<'a> {
@@ -176,22 +210,32 @@ impl<'a> ProviderEventFilter<'a> {
             return Some(Self {
                 upstream_ids: &[],
                 unrouted_kinds: &[],
+                ingress_providers: &[],
             });
         };
         let unrouted_kinds = filters
             .provider_unrouted_event_kinds
             .as_deref()
             .unwrap_or_default();
-        (!upstream_ids.is_empty() || !unrouted_kinds.is_empty()).then_some(Self {
+        let filter = Self {
             upstream_ids,
             unrouted_kinds,
-        })
+            ingress_providers: &filters.ingress_providers,
+        };
+        (!upstream_ids.is_empty() || filter.has_unrouted()).then_some(filter)
+    }
+
+    fn has_unrouted(&self) -> bool {
+        !self.unrouted_kinds.is_empty() || !self.ingress_providers.is_empty()
     }
 
     pub(super) fn json_binds(&self) -> impl Iterator<Item = StorageResult<String>> {
         [
             (!self.upstream_ids.is_empty()).then(|| serde_json::to_string(self.upstream_ids)),
-            (!self.unrouted_kinds.is_empty()).then(|| serde_json::to_string(self.unrouted_kinds)),
+            self.has_unrouted()
+                .then(|| serde_json::to_string(self.unrouted_kinds)),
+            self.has_unrouted()
+                .then(|| serde_json::to_string(self.ingress_providers)),
         ]
         .into_iter()
         .flatten()
@@ -218,7 +262,18 @@ impl ProviderEventSql {
         build: impl FnOnce(fmt::Arguments<'_>) -> String,
     ) -> &str {
         let [unscoped, routed, unrouted, both] = &self.0;
-        match (filter.upstream_ids.is_empty(), filter.unrouted_kinds.is_empty()) {
+        // Rows without an upstream belong to their recorded ingress provider.
+        // Older rows have none, so their endpoint kind decides.
+        let unrouted_predicate = |kind_param: usize| {
+            let provider_param = kind_param + 1;
+            format!(
+                "(upstream_id IS NULL AND ( \
+                 (ingress_provider IS NULL AND event_kind IN \
+                 (SELECT value FROM json_each(?{kind_param}))) \
+                 OR ingress_provider IN (SELECT value FROM json_each(?{provider_param}))))"
+            )
+        };
+        match (filter.upstream_ids.is_empty(), !filter.has_unrouted()) {
             (true, true) => unscoped.get_or_init(|| build(format_args!(""))),
             (false, true) => routed.get_or_init(|| {
                 build(format_args!(
@@ -226,17 +281,13 @@ impl ProviderEventSql {
                 ))
             }),
             (true, false) => unrouted.get_or_init(|| {
-                build(format_args!(
-                    " AND (upstream_id IS NULL AND event_kind IN \
-                           (SELECT value FROM json_each(?{first_param})))"
-                ))
+                build(format_args!(" AND {}", unrouted_predicate(first_param)))
             }),
             (false, false) => both.get_or_init(|| {
-                let kind_param = first_param + 1;
                 build(format_args!(
                     " AND (upstream_id IN (SELECT CAST(value AS TEXT) FROM json_each(?{first_param})) \
-                           OR (upstream_id IS NULL AND event_kind IN \
-                              (SELECT value FROM json_each(?{kind_param}))))"
+                     OR {})",
+                    unrouted_predicate(first_param + 1)
                 ))
             }),
         }
@@ -252,6 +303,7 @@ pub(super) struct ListRow {
     pub(super) event_id: Option<String>,
     pub(super) source_kind: Option<String>,
     pub(super) event_kind: Option<String>,
+    pub(super) ingress_provider: Option<String>,
     pub(super) protocol: Option<String>,
     pub(super) principal_id: Option<String>,
     pub(super) upstream_id: Option<String>,
@@ -271,6 +323,12 @@ pub(super) struct ListRow {
     pub(super) thinking_level: Option<String>,
     pub(super) thinking_budget_tokens: Option<i64>,
     pub(super) thinking_tokens: Option<i64>,
+    pub(super) audio_activity: Option<String>,
+    pub(super) input_audio_tokens: Option<i64>,
+    pub(super) cache_read_audio_tokens: Option<i64>,
+    pub(super) tool_use_prompt_audio_tokens: Option<i64>,
+    pub(super) output_audio_tokens: Option<i64>,
+    pub(super) first_meaningful_output_ms: Option<i64>,
     pub(super) service_tier: Option<String>,
     pub(super) status: Option<i64>,
     pub(super) duration_ms: Option<i64>,
@@ -334,6 +392,7 @@ pub(super) struct ListRow {
     pub(super) cost_cache_write_12h_micros: Option<i64>,
     pub(super) cost_source: Option<String>,
     pub(super) server_side_tool_usage_json: Option<String>,
+    pub(super) media_usage_json: Option<String>,
 }
 
 pub(super) async fn list_request_events(
@@ -417,6 +476,17 @@ fn bind_list_query<'q>(
         .bind(query.filters.harness_session_id.as_deref())
         .bind(query.filters.request_kind.as_deref())
         .bind(query.filters.missing_identity.as_deref());
+    if let Some(since_ts_ms) = query.since_ts_ms {
+        let newest_ms = query
+            .until_unix_secs
+            .saturating_add(1)
+            .saturating_mul(1_000)
+            .saturating_add(HISTOGRAM_INDEX_HINT_SLACK_MS)
+            .min(query.until_ts_ms.unwrap_or(u64::MAX));
+        statement = statement
+            .bind(u64_to_i64(since_ts_ms, "request event list since_ts_ms")?)
+            .bind(u64_to_i64_upper(newest_ms));
+    }
     for value in provider_filter.json_binds() {
         statement = statement.bind(value?);
     }
@@ -427,25 +497,31 @@ fn list_request_events_sql(
     query: &RequestEventListQuery,
     provider_filter: &ProviderEventFilter<'_>,
 ) -> &'static str {
-    static BOUNDED: [ProviderEventSql; 2] = [const { ProviderEventSql::new() }; 2];
-    static UNBOUNDED: [ProviderEventSql; 2] = [const { ProviderEventSql::new() }; 2];
+    static BOUNDED: [ProviderEventSql; 3] = [const { ProviderEventSql::new() }; 3];
+    static UNBOUNDED: [ProviderEventSql; 3] = [const { ProviderEventSql::new() }; 3];
+    static WINDOW: [ProviderEventSql; 3] = [const { ProviderEventSql::new() }; 3];
 
     // With no effective time bound, a ts skip-scan can materialize and sort
     // the whole log instead of reading one ordered page. Bounded windows
     // keep ts indexable so narrow historical/future reads still seek.
     let unbounded = query.since_unix_secs == 0 && query.until_unix_secs >= i64::MAX as u64;
-    let ([all, with_kind], time_predicate) = if unbounded {
-        (&UNBOUNDED, LIST_REQUEST_EVENTS_SQL_UNBOUNDED_TIME)
-    } else {
-        (&BOUNDED, LIST_REQUEST_EVENTS_SQL_BOUNDED_TIME)
-    };
-    let (sql, event_kind_predicate) = if query.filters.event_kinds.is_some() {
-        (with_kind, LIST_REQUEST_EVENTS_EVENT_KIND_FILTER)
-    } else {
-        (all, "")
+    let ([all, with_kind, with_audio], time_predicate, provider_param) =
+        if query.since_ts_ms.is_some() {
+            (&WINDOW, LIST_REQUEST_EVENTS_SQL_WINDOW, 23)
+        } else if unbounded {
+            (&UNBOUNDED, LIST_REQUEST_EVENTS_SQL_UNBOUNDED_TIME, 21)
+        } else {
+            (&BOUNDED, LIST_REQUEST_EVENTS_SQL_BOUNDED_TIME, 21)
+        };
+    let (sql, event_kind_predicate) = match query.filters.event_kinds.as_deref() {
+        None => (all, ""),
+        Some(kinds) if selects_audio_activity(kinds) => {
+            (with_audio, LIST_REQUEST_EVENTS_AUDIO_FILTER)
+        }
+        Some(_) => (with_kind, LIST_REQUEST_EVENTS_EVENT_KIND_FILTER),
     };
     const HARNESS_FILTERS: &str = harness_filter_sql!("17", "18", "19", "20");
-    sql.statement(provider_filter, 21, |provider_predicate| {
+    sql.statement(provider_filter, provider_param, |provider_predicate| {
         format!(
             "{LIST_REQUEST_EVENTS_SQL_HEAD}{time_predicate} \
              {LIST_REQUEST_EVENTS_SQL_FILTERS}{HARNESS_FILTERS}{event_kind_predicate}\
@@ -556,6 +632,7 @@ mod tests {
                 ..Default::default()
             },
             source_kind: source_kind.map(str::to_owned),
+            ..Default::default()
         }
     }
 
@@ -814,6 +891,39 @@ mod tests {
                     .iter()
                     .any(|detail| detail.contains("principal_key_ts_idx")),
                 "{name} must retain the bounded ts plan variant: {details:?}"
+            );
+        }
+
+        for (name, event_kind, until_ts_ms) in [
+            ("window", None, None),
+            ("window-continuation", None, Some(1_900_005_000_000)),
+            ("window-kind", Some(RequestEventKind::Messages), None),
+            ("window-audio", Some(RequestEventKind::Audio), None),
+            (
+                "window-audio-continuation",
+                Some(RequestEventKind::Audio),
+                Some(1_900_005_000_000),
+            ),
+        ] {
+            let mut query = timed_list_query(
+                1_900_000_000,
+                1_900_009_000,
+                None,
+                event_kind,
+                until_ts_ms,
+                None,
+            );
+            query.since_ts_ms = Some(1_900_004_000_000);
+            let details = explain_list(&storage, &query).await;
+            assert!(
+                details
+                    .iter()
+                    .any(|detail| detail.contains("list_ts_ms>? AND list_ts_ms<?")),
+                "{name} must seek both ends of the window: {details:?}"
+            );
+            assert!(
+                details.iter().all(|detail| !detail.contains("TEMP B-TREE")),
+                "{name} must preserve index ordering: {details:?}"
             );
         }
     }

@@ -13,6 +13,7 @@ import type {
   Principal,
 } from '../../../../lib/queries';
 import { renderRouted } from '../../../../lib/test-utils/routed';
+import type { RouterPreference } from '../model';
 import { RoutingDrawer } from '../RoutingDrawer';
 import { useRoutingSummary } from '../useRoutingSummary';
 
@@ -142,12 +143,16 @@ const principal: Principal = {
   default_limits: [],
 };
 
-async function openDrawer({ showSubscriptionPreference = false } = {}) {
+async function openDrawer({
+  preference = 'hidden',
+}: {
+  preference?: RouterPreference;
+} = {}) {
   const onOpenChange = vi.fn();
   renderRouted(
     <RoutingDrawer
       principal={principal}
-      showSubscriptionPreference={showSubscriptionPreference}
+      preference={preference}
       open
       onOpenChange={onOpenChange}
     />,
@@ -257,23 +262,30 @@ describe('RoutingDrawer', () => {
     expect(screen.queryByRole('button', { name: /^tagger/ })).toBeNull();
   });
 
-  it('puts subscriptions first in one step when that applies', async () => {
-    entries = [entryOf('reserve', 'router')];
-    await openDrawer({ showSubscriptionPreference: true });
-    press('Use subscriptions first');
-    expect(steps()).toEqual(['subscription-preference', 'reserve']);
-    expect(
-      screen.queryByRole('button', { name: 'Use subscriptions first' }),
-    ).toBeNull();
-  });
+  it.each([
+    ['subscription', 'Use subscriptions first'],
+    ['gemini-cache', 'Reuse Gemini cache first'],
+  ] as const)(
+    'puts the %s preference first in one step, explained before and after',
+    async (preference, action) => {
+      entries = [entryOf('reserve', 'router')];
+      const { onOpenChange } = await openDrawer({ preference });
+      expect(button(`${action} info`)).toBeDefined();
+      press(action);
+      expect(steps()).toEqual(['subscription-preference', 'reserve']);
+      expect(screen.queryByRole('button', { name: action })).toBeNull();
+      expect(button(`${action} info`)).toBeDefined();
+      fireEvent.click(saveButton());
+      await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+      expect(names('router')).toEqual(['subscription-preference', 'reserve']);
+    },
+  );
 
   it('keeps a saved subscriptions step when no subscription is in view', async () => {
-    await openDrawer({ showSubscriptionPreference: false });
+    await openDrawer({ preference: 'hidden' });
     expect(steps()).toEqual(['subscription-preference']);
     press('Remove subscription-preference');
-    expect(
-      screen.queryByRole('button', { name: 'Use subscriptions first' }),
-    ).toBeNull();
+    expect(screen.queryByRole('button', { name: /first( info)?$/ })).toBeNull();
   });
 
   it('refuses to overwrite a newer chain, then saves mine on top', async () => {
@@ -362,7 +374,7 @@ describe('RoutingDrawer', () => {
     renderRouted(
       <RoutingDrawer
         principal={principal}
-        showSubscriptionPreference={false}
+        preference="hidden"
         open
         onOpenChange={() => {}}
       />,
@@ -407,7 +419,7 @@ describe('RoutingDrawer permissions', () => {
   it('shows filters read-only without plugin_chains:update', async () => {
     deny('plugin_chains:update');
     const { onOpenChange } = await openDrawer({
-      showSubscriptionPreference: true,
+      preference: 'subscription',
     });
     press('Remove subscription-preference');
     expect(steps()).toEqual(['subscription-preference']);
@@ -448,8 +460,12 @@ describe('RoutingDrawer permissions', () => {
 });
 
 describe('useRoutingSummary', () => {
-  function Summary() {
-    const { state, picks, changes } = useRoutingSummary(ID);
+  function Summary({
+    preference = 'subscription',
+  }: {
+    preference?: RouterPreference;
+  }) {
+    const { state, picks, changes } = useRoutingSummary(ID, preference);
     return <output>{[state, picks, changes].join(' | ')}</output>;
   }
 
@@ -465,6 +481,15 @@ describe('useRoutingSummary', () => {
     expect(
       await screen.findByText(
         'ready | Subscriptions first, then 2 filters, then a random one | Yes, with tagger',
+      ),
+    ).toBeDefined();
+  });
+
+  it('names the Gemini cache where there is no subscription', async () => {
+    renderRouted(<Summary preference="gemini-cache" />);
+    expect(
+      await screen.findByText(
+        'ready | Gemini cache reuse first, then first available | No',
       ),
     ).toBeDefined();
   });

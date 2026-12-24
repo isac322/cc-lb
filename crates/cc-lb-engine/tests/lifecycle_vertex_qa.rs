@@ -130,6 +130,7 @@ fn record(id: u128, kind: UpstreamKind, regional: bool) -> UpstreamRecord {
                 VertexTarget::Express
             },
             api_version: Default::default(),
+            fallback_locations: Vec::new(),
         }),
         ..UpstreamRecord::default()
     }
@@ -607,6 +608,7 @@ async fn qa_err_3_hintless_vertex_429_excludes_only_its_regional_scope() {
             location: "us-central1".to_owned().into(),
         },
         api_version: Default::default(),
+        fallback_locations: Vec::new(),
     });
     let lifecycle = lifecycle(
         vec![record(17, UpstreamKind::VertexApiKey, true), alternate],
@@ -643,11 +645,13 @@ async fn qa_err_4_vertex_429_scope_exclusions_accumulate_before_express() {
             location: "europe-west4".to_owned().into(),
         },
         api_version: Default::default(),
+        fallback_locations: Vec::new(),
     });
     let mut express = record(22, UpstreamKind::VertexApiKey, false);
     express.vertex = Some(VertexUpstreamConfig {
         target: VertexTarget::Express,
         api_version: Default::default(),
+        fallback_locations: Vec::new(),
     });
     let lifecycle = lifecycle(
         vec![
@@ -672,6 +676,94 @@ async fn qa_err_4_vertex_429_scope_exclusions_accumulate_before_express() {
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
     let requests = dispatch.requests.lock().expect("request lock");
     assert_eq!(requests.len(), 3);
+}
+
+#[tokio::test]
+async fn vertex_429_cools_one_model_across_the_projects_credentials() {
+    let credential = |id: u128, location: &str| {
+        let mut upstream = record(id, UpstreamKind::VertexApiKey, true);
+        upstream.base_url = None;
+        upstream.vertex = Some(VertexUpstreamConfig {
+            target: VertexTarget::Regional {
+                project_id: "shared-project-1".to_owned().into(),
+                location: location.to_owned().into(),
+            },
+            api_version: Default::default(),
+            fallback_locations: Vec::new(),
+        });
+        upstream
+    };
+    let dispatch = Arc::new(Dispatch {
+        replies: Mutex::new(VecDeque::from([
+            Reply::Json(StatusCode::TOO_MANY_REQUESTS, br#"{"error":"quota"}"#),
+            Reply::Json(StatusCode::OK, br#"{"candidates":[]}"#),
+            Reply::Json(StatusCode::OK, br#"{"candidates":[]}"#),
+            Reply::Json(StatusCode::OK, br#"{"candidates":[]}"#),
+        ])),
+        ..Dispatch::default()
+    });
+    let lifecycle = lifecycle(
+        vec![
+            credential(1, "us-central1"),
+            credential(2, "us-central1"),
+            credential(3, "europe-west4"),
+        ],
+        dispatch.clone(),
+        false,
+    );
+    for model in ["gemini-2.5-flash", "gemini-2.5-flash", "gemini-2.5-pro"] {
+        let path = format!("/v1beta/models/{model}:generateContent");
+        let request = gemini_request(Method::POST, &path, br#"{"contents":[]}"#);
+        assert_eq!(send(&lifecycle, request).await.0, StatusCode::OK);
+    }
+    let requests = dispatch.requests.lock().expect("request lock");
+    let hosts: Vec<_> = requests
+        .iter()
+        .map(|request| request.url().host_str().expect("host").to_owned())
+        .collect();
+    // Rejected, failed over, sibling skipped on the next request, other model unaffected.
+    let (us, eu) = (
+        "us-central1-aiplatform.googleapis.com",
+        "europe-west4-aiplatform.googleapis.com",
+    );
+    assert_eq!(hosts, [us, eu, eu, us]);
+}
+
+#[tokio::test]
+async fn token_counting_429_does_not_move_generation() {
+    let dispatch = Arc::new(Dispatch {
+        replies: Mutex::new(VecDeque::from([
+            Reply::Json(StatusCode::TOO_MANY_REQUESTS, br#"{"error":"quota"}"#),
+            Reply::Json(StatusCode::OK, br#"{"totalTokens":1}"#),
+            Reply::Json(StatusCode::OK, br#"{"candidates":[]}"#),
+            Reply::Json(StatusCode::OK, br#"{"totalTokens":1}"#),
+        ])),
+        ..Dispatch::default()
+    });
+    let upstreams = [(1, "first"), (2, "second")]
+        .map(|(id, host)| {
+            let mut upstream = record(id, UpstreamKind::GeminiApiKey, true);
+            upstream.vertex = None;
+            upstream.base_url = Some(format!("http://{host}.test/").parse().expect("base URL"));
+            upstream
+        })
+        .to_vec();
+    let lifecycle = lifecycle(upstreams, dispatch.clone(), false);
+    for operation in ["countTokens", "generateContent", "countTokens"] {
+        let path = format!("/v1beta/models/gemini-2.5-flash:{operation}");
+        let request = gemini_request(Method::POST, &path, br#"{"contents":[]}"#);
+        assert_eq!(send(&lifecycle, request).await.0, StatusCode::OK);
+    }
+    let requests = dispatch.requests.lock().expect("request lock");
+    let hosts: Vec<_> = requests
+        .iter()
+        .map(|request| request.url().host_str().expect("host"))
+        .collect();
+    // Counting stays on its fallback while generation keeps the first upstream.
+    assert_eq!(
+        hosts,
+        ["first.test", "second.test", "first.test", "second.test"]
+    );
 }
 
 #[tokio::test]

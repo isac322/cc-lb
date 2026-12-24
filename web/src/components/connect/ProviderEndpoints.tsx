@@ -12,6 +12,7 @@ const LOGOS: Record<ProviderEndpointRow['provider'], ProviderFamily> = {
   OpenAI: 'openai',
   Gemini: 'gemini',
   xAI: 'xai',
+  Muse: 'muse',
 };
 
 /** Every provider's address behind the proxy, for tools set up elsewhere. */
@@ -25,7 +26,7 @@ export function ProviderEndpoints({ origin }: { origin: string }) {
         </h2>
         <HelpIcon
           label="Provider path prefix rule"
-          text="Always include the provider path prefix; unprefixed /v1/models and unprefixed xAI requests return 404 operation_not_supported."
+          text="Always include the provider path prefix. Without it, /v1/responses goes to OpenAI and /v1/messages goes to Anthropic, even for an xAI or Muse model. Unprefixed /v1/models returns 404 operation_not_supported."
         />
       </div>
       <ul className="border-t border-subtle">

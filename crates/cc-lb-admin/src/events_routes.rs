@@ -10,7 +10,7 @@ use axum::{
         sse::{Event, Sse},
     },
 };
-use cc_lb_request_log::{RequestEventKind, RequestEventPartial, RequestEventUpdate};
+use cc_lb_request_log::{RequestEventPartial, RequestEventUpdate, matches_event_kinds};
 use cc_lb_storage_api::{RequestEvent, model_filter_matches};
 use serde_json::json;
 use tokio::{
@@ -80,7 +80,10 @@ pub async fn handle_recent_events(
         };
     params.provider_upstream_ids = scope.upstream_ids;
     params.provider_unrouted_event_kinds = scope.unrouted_event_kinds;
-    match build_recent_events_payload(storage.as_ref(), &params).await {
+    params.ingress_providers = scope.ingress_providers;
+    let now_unix_ms =
+        u64::try_from(cc_lb_clock::unix_millis(state.clock.now())).unwrap_or(u64::MAX);
+    match build_recent_events_payload(storage.as_ref(), &params, now_unix_ms).await {
         Ok(payload) => Json(payload).into_response(),
         Err(EventsError::Storage(error)) => {
             tracing::error!(%error, "recent events query failed");
@@ -121,6 +124,7 @@ pub async fn handle_events_histogram(
         };
     params.filters.provider_upstream_ids = scope.upstream_ids;
     params.filters.provider_unrouted_event_kinds = scope.unrouted_event_kinds;
+    params.filters.ingress_providers = scope.ingress_providers;
     match build_histogram_payload(storage.as_ref(), &params).await {
         Ok(payload) => Json(payload).into_response(),
         Err(EventsError::Storage(error)) => {
@@ -158,6 +162,7 @@ pub async fn handle_events_delta(
         };
     query.filters.provider_upstream_ids = scope.upstream_ids;
     query.filters.provider_unrouted_event_kinds = scope.unrouted_event_kinds;
+    query.filters.ingress_providers = scope.ingress_providers;
     match build_delta_events_payload(storage.as_ref(), &query).await {
         Ok(payload) => Json(payload).into_response(),
         Err(EventsError::Storage(error)) => {
@@ -199,6 +204,7 @@ pub async fn handle_events_stream(
         };
     filters.provider_upstream_ids = scope.upstream_ids;
     filters.provider_unrouted_event_kinds = scope.unrouted_event_kinds;
+    filters.ingress_providers = scope.ingress_providers;
 
     record_sse_reconnect();
 
@@ -317,7 +323,7 @@ pub async fn handle_events_stream(
                                 stream_state
                                     .mark_finalized_out_of_scope(&update.event, update.cursor);
                                 if let Some(sse) =
-                                    stream_state.remove_partial_event(final_event_id(&update.event), update.cursor, true)
+                                    stream_state.remove_partial_event(final_event_id(&update.event), update.cursor.max(stream_state.last_finalized_cursor), true)
                                 {
                                     yield Ok::<Event, Infallible>(sse);
                                 }
@@ -406,7 +412,13 @@ impl StreamEmitState {
             .get(event_id)
             .is_none_or(|emitted| *emitted < update.cursor);
         let sse = if should_emit {
-            self.final_message_event(&update.event, update.cursor, update.cursor)
+            // The tail can start behind this stream's cursor. Those rows still finalize
+            // partials from other replicas, but must not move the resume ID backward.
+            self.final_message_event(
+                &update.event,
+                update.cursor,
+                update.cursor.max(self.last_finalized_cursor),
+            )
         } else if update.cursor > self.last_finalized_cursor {
             Some(cursor_event(update.cursor))
         } else {
@@ -629,10 +641,12 @@ fn apply_filters_to_partial(partial: &RequestEventPartial, filters: &StreamFilte
         return false;
     }
     if let Some(event_kinds) = filters.event_kinds.as_ref()
-        && !event_kinds.contains(&RequestEventKind::effective(
+        && !matches_event_kinds(
+            event_kinds,
             partial.source_kind.as_deref(),
             partial.event_kind,
-        ))
+            partial.audio_activity,
+        )
     {
         return false;
     }
@@ -713,6 +727,7 @@ fn internal_error(error: &str) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cc_lb_request_log::RequestEventKind;
 
     #[test]
     fn live_tail_matches_observed_identity_separately_from_raw_fields() {
@@ -760,6 +775,41 @@ mod tests {
                 expected,
                 "{query}"
             );
+        }
+    }
+
+    #[test]
+    fn provider_scoped_tail_follows_the_recorded_ingress_provider() {
+        use cc_lb_storage_api::Provider;
+
+        let anthropic = StreamFilters {
+            provider_upstream_ids: Some(Vec::new()),
+            provider_unrouted_event_kinds: Some(vec![RequestEventKind::Messages]),
+            ingress_providers: vec![Provider::Anthropic],
+            ..Default::default()
+        };
+        let muse = StreamFilters {
+            provider_upstream_ids: Some(Vec::new()),
+            provider_unrouted_event_kinds: Some(Vec::new()),
+            ingress_providers: vec![Provider::Muse],
+            ..Default::default()
+        };
+        for (ingress_provider, on_anthropic, on_muse) in [
+            (Some(Provider::Anthropic), true, false),
+            (Some(Provider::Muse), false, true),
+            (None, true, false),
+        ] {
+            let update = RequestEventUpdate::final_(
+                RequestEvent {
+                    event_kind: Some(RequestEventKind::Messages),
+                    ingress_provider,
+                    status: 403,
+                    ..Default::default()
+                },
+                1,
+            );
+            assert_eq!(apply_filters_to_update(&update, &anthropic), on_anthropic);
+            assert_eq!(apply_filters_to_update(&update, &muse), on_muse);
         }
     }
 
@@ -876,6 +926,40 @@ mod tests {
     }
 
     #[test]
+    fn audio_filter_passes_live_gemini_audio_updates() {
+        let audio = StreamFilters {
+            event_kinds: Some(vec![RequestEventKind::Audio]),
+            ..Default::default()
+        };
+        for (audio_activity, expected) in [
+            (Some(cc_lb_request_log::AudioActivity::Live), true),
+            (None, false),
+        ] {
+            let event_kind = Some(RequestEventKind::GeminiGenerateContent);
+            let partial = RequestEventUpdate::Partial(RequestEventPartial {
+                event_kind,
+                audio_activity,
+                ..Default::default()
+            });
+            let finished = RequestEventUpdate::final_(
+                RequestEvent {
+                    event_kind,
+                    audio_activity,
+                    ..Default::default()
+                },
+                1,
+            );
+            for update in [partial, finished] {
+                assert_eq!(
+                    apply_filters_to_update(&update, &audio),
+                    expected,
+                    "{update:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn partial_is_finalized_suppresses_late_partials_after_backfill_final() {
         let mut state = StreamEmitState::new(100, false);
         let final_evt = RequestEvent {
@@ -893,6 +977,34 @@ mod tests {
             ..Default::default()
         });
         assert!(state.bus_event(&late_partial).is_none());
+    }
+
+    #[test]
+    fn tail_final_behind_the_start_cursor_closes_its_partial_without_rewinding() {
+        let mut state = StreamEmitState::new(100, false);
+        let partial = RequestEventUpdate::Partial(RequestEventPartial {
+            event_id: "evt-remote".to_owned(),
+            request_id: "req-remote".to_owned(),
+            ..Default::default()
+        });
+        assert!(state.bus_event(&partial).is_some());
+
+        let sse = state
+            .storage_tail_event(&StorageTailUpdate {
+                cursor: 90,
+                event: RequestEvent {
+                    ts: 1_800_000_000,
+                    request_id: "req-remote".to_owned(),
+                    event_id: Some("evt-remote".to_owned()),
+                    ..Default::default()
+                },
+            })
+            .expect("the final must close the emitted partial");
+        let debug = format!("{sse:?}");
+        assert!(debug.contains("evt-remote"), "{debug}");
+        assert!(debug.contains("id: 100"), "{debug}");
+        assert_eq!(state.last_finalized_cursor, 100);
+        assert!(state.bus_event(&partial).is_none());
     }
 
     #[test]

@@ -12,6 +12,7 @@ import type {
   PricingCompleteness,
   UsageBucket,
 } from '../lib/api';
+import { PROVIDER_FAMILIES, PROVIDER_LABELS } from '../lib/providers';
 import { PrincipalProviderTable } from './PrincipalProviderTable';
 import {
   type MergedPrincipalUsage,
@@ -200,4 +201,38 @@ describe('PrincipalProviderTable pricing truth', () => {
       '$0.00',
     );
   });
+});
+
+describe('PrincipalProviderTable with every provider', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it.each([
+    { width: 744, count: 4, columns: true },
+    { width: 744, count: 5, columns: false },
+    { width: 1160, count: 5, columns: true },
+  ])(
+    'keeps the figures of $count providers in $width px',
+    ({ width, count, columns }) => {
+      vi.spyOn(Element.prototype, 'getBoundingClientRect').mockReturnValue(
+        new DOMRect(0, 0, width, 0),
+      );
+      const providers = PROVIDER_FAMILIES.slice(0, count);
+      const last = providers[count - 1]!;
+      const base = row('Ada', 'priced', 2_500_000);
+      render(
+        <PrincipalProviderTable
+          rows={[{ ...base, providers: { [last]: base.providers.anthropic } }]}
+          providers={providers}
+          loading={false}
+          error={false}
+        />,
+      );
+      const label = PROVIDER_LABELS[last];
+      expect(
+        screen.queryAllByRole('columnheader', { name: label }),
+      ).toHaveLength(columns ? 1 : 0);
+      // Without a column the row and the total name the provider themselves.
+      expect(screen.getAllByText(label)).toHaveLength(columns ? 1 : 2);
+    },
+  );
 });

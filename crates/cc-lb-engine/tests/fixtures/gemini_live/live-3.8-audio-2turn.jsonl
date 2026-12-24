@@ -1,0 +1,38 @@
+{"setupComplete":{"sessionId":"7f4dad8a-8d7c-416a-a588-04eda15d7262"}}
+{"voiceActivity":{"type":"ACTIVITY_START","audioOffset":"0.200s"}}
+{"serverContent":{"inputTranscription":{"text":"Hello, this is a live transcription test for the United States region."}}}
+{"voiceActivity":{"type":"ACTIVITY_END","audioOffset":"5.280s"}}
+{"serverContent":{}}
+{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"<4 b64>"}}]},"outputTranscription":{"text":"Understood, the "}}}
+{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"<7040 b64>"}}]}}}
+{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"<10240 b64>"}}]}}}
+{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"<10240 b64>"}}]}}}
+{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"<10240 b64>"}}]}}}
+{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"<10240 b64>"}}]}}}
+{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"<2560 b64>"}}]}}}
+{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"<15360 b64>"}}]},"outputTranscription":{"text":"transcription test"}}}
+{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"<10240 b64>"}}]}}}
+{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"<10240 b64>"}}]}}}
+{"voiceActivity":{"type":"ACTIVITY_START","audioOffset":"6.400s"}}
+{"serverContent":{"interrupted":true}}
+{"serverContent":{"turnComplete":true},"usageMetadata":{"promptTokenCount":123,"candidatesTokenCount":59,"totalTokenCount":221,"promptTokensDetails":[{"modality":"TEXT","tokenCount":14},{"modality":"AUDIO","tokenCount":109}],"candidatesTokensDetails":[{"modality":"AUDIO","tokenCount":39},{"modality":"TEXT","tokenCount":20}],"thoughtsTokenCount":39}}
+{"sessionResumptionUpdate":{"newHandle":"<redacted>","resumable":true}}
+{"serverContent":{"inputTranscription":{"text":"Hello, this is a live transcription test for the United States region."}}}
+{"voiceActivity":{"type":"ACTIVITY_END","audioOffset":"11.400s"}}
+{"serverContent":{}}
+{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"<4 b64>"}}]},"outputTranscription":{"text":"is proceeding "}}}
+{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"<8320 b64>"}}]}}}
+{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"<10240 b64>"}}]}}}
+{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"<10240 b64>"}}]}}}
+{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"<10240 b64>"}}]}}}
+{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"<10240 b64>"}}]}}}
+{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"<15360 b64>"}}]},"outputTranscription":{"text":"successfully."}}}
+{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"<10240 b64>"}}]}}}
+{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"<10240 b64>"}}]}}}
+{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"<10240 b64>"}}]}}}
+{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"<10240 b64>"}}]}}}
+{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"<10240 b64>"}}]}}}
+{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"<5120 b64>"}}]}}}
+{"serverContent":{"generationComplete":true}}
+{"serverContent":{"turnComplete":true},"usageMetadata":{"promptTokenCount":308,"candidatesTokenCount":71,"totalTokenCount":419,"promptTokensDetails":[{"modality":"TEXT","tokenCount":35},{"modality":"AUDIO","tokenCount":273}],"candidatesTokensDetails":[{"modality":"TEXT","tokenCount":18},{"modality":"AUDIO","tokenCount":53}],"thoughtsTokenCount":40}}
+{"sessionResumptionUpdate":{"newHandle":"<redacted>","resumable":true}}

@@ -142,6 +142,56 @@ fn price_arrival_orders_emit_cost_and_usage_exactly_once() {
 }
 
 #[test]
+fn audio_subsets_are_counted_once_at_termination() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    metrics::with_local_recorder(&recorder, || {
+        let audio = |tokens| cc_lb_lifecycle::ModalityCounts {
+            audio: Some(tokens),
+            ..Default::default()
+        };
+        let usage = |input, output| LifecycleEvent::UsageObserved {
+            event_id: "live".into(),
+            usage: UsageSnapshot {
+                input_tokens: input + 3,
+                output_tokens: output,
+                modalities: Some(ModalityUsage {
+                    input: audio(input),
+                    cache_read: audio(0),
+                    output: audio(output),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            source: UsageSource::MessageDelta,
+        };
+        let mut partials = HashMap::new();
+        feed(
+            &mut partials,
+            started("live", Some("gemini-3.8-live"), Some("key"), false),
+        );
+        // Two cumulative Live observations.
+        feed(&mut partials, [usage(120, 20), usage(300, 90)]);
+        assert_eq!(
+            counter(
+                &snapshotter.snapshot().into_vec(),
+                "cc_lb_audio_tokens_total",
+                None
+            ),
+            None
+        );
+        handle_event(&mut partials, 16, tests::terminated("live", 101));
+        let snapshot = snapshotter.snapshot().into_vec();
+        let count = |name, direction| counter(&snapshot, name, Some(("direction", direction)));
+        assert_eq!(count("cc_lb_audio_tokens_total", "input"), Some(300));
+        assert_eq!(count("cc_lb_audio_tokens_total", "output"), Some(90));
+        assert_eq!(count("cc_lb_audio_tokens_total", "cache_read"), None);
+        assert_eq!(count("cc_lb_audio_tokens_total", "tool_input"), None);
+        assert_eq!(count("cc_lb_tokens_total", "input"), Some(303));
+    });
+}
+
+#[test]
 fn unknown_and_known_zero_are_final_price_results() {
     for total in [None, Some(0), Some(-5)] {
         let recorder = DebuggingRecorder::new();

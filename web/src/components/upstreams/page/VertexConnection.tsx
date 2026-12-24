@@ -19,6 +19,7 @@ import {
 import { apiKeyRemediationMessage } from '../connect/apiKeyCopy';
 import { credentialHealth } from '../connectionHealth';
 import { Fact } from '../Fact';
+import { FallbackLocationsRow } from '../FallbackLocations';
 import { SwitchToWif } from '../SwitchToWif';
 
 /** How a Vertex AI upstream with a stored Google credential signs in. */
@@ -132,6 +133,10 @@ export function VertexConnection({
           value={vertex?.location ?? 'global'}
           // The header names the project.
           note={vertex?.project_id ? undefined : 'no project set'}
+          onEdit={mayReplace || mayEditTarget ? onReplace : undefined}
+        />
+        <FallbackLocationsRow
+          upstream={upstream}
           onEdit={mayReplace || mayEditTarget ? onReplace : undefined}
         />
         {endpoint}

@@ -26,6 +26,7 @@ fn bundle(kind: UpstreamKind) -> OAuthTokenBundle {
         oauth_profile: GeminiOAuthProfile::Antigravity,
         scopes: Vec::new(),
         never_refresh: true,
+        muse: None,
     }
 }
 
@@ -295,8 +296,10 @@ async fn openai_existing_poll_backfills_real_plan_and_preserves_name_and_quota()
         .put_upstream_subscription_metadata(&metadata(upstream.id, &openai_identity()))
         .await
         .expect("seed identity");
+    let mut first_write = None;
     for plan in [json!("prolite"), Value::Null, json!(123), json!(" ")] {
         payload.lock().expect("body")["plan_type"] = plan;
+        fixture.clock.advance_secs(1);
         let observation = fixture
             .dispatch
             .poll_usage(upstream.id, None)
@@ -312,6 +315,19 @@ async fn openai_existing_poll_backfills_real_plan_and_preserves_name_and_quota()
         assert_eq!(
             identity.account_email.as_deref(),
             Some("updated@example.test")
+        );
+        let observed_at = fixture
+            .storage
+            .get_upstream_subscription_metadata(upstream.id)
+            .await
+            .expect("read metadata")
+            .expect("metadata persisted")
+            .observed_at_unix_millis;
+        assert_ne!(observed_at, 1, "the changed identity must be written");
+        assert_eq!(
+            *first_write.get_or_insert(observed_at),
+            observed_at,
+            "an unchanged identity must not be rewritten"
         );
     }
     let snapshots = fixture
@@ -1905,6 +1921,7 @@ async fn xai_poll_publishes_to_cache_and_drives_subscription_preference_routing(
     let filter = SubscriptionPreferenceFilter::with_clock(fixture.dispatch.clock.clone());
     let ctx = RoutingContext {
         request_id: "req-1".to_owned(),
+        now_unix_millis: now_millis,
         thread_id: None,
         requested_service_tier: None,
         downstream_headers: http::HeaderMap::new(),

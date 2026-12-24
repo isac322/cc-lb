@@ -258,10 +258,11 @@ export const CONFIG_EDITOR_SECTIONS = [
     id: 'concurrency',
     categoryId: 'scheduling',
     label: 'Concurrency and timeouts',
-    description: 'Scheduler parallelism limits and keepalive dispatch timeout.',
+    description: 'Scheduler parallelism limits and keepalive timing.',
     paths: [
       'scheduler.*_concurrency',
       'scheduler.keepalive_dispatch_timeout_secs',
+      'scheduler.keepalive_snapshot_hold_secs',
     ],
     advancedPaths: [],
     danger: [],
@@ -2118,6 +2119,14 @@ const CONFIG_SETTING_TEXT: readonly (readonly [
   [
     'scheduler.keepalive_dispatch_timeout_secs',
     { name: 'Keepalive timeout', help: 'Must stay below 60 seconds.' },
+  ],
+  [
+    'scheduler.keepalive_snapshot_hold_secs',
+    {
+      name: 'Hold keepalives in memory for',
+      help: 'At most half the time left until the renewal. A crash loses renewals still held; a shorter time writes more to the database.',
+      zero: { label: 'Store at once' },
+    },
   ],
   ['scheduler.dlq_retention_days', { name: 'Keep failed jobs for' }],
   [

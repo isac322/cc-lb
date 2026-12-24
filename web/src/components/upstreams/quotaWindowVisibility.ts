@@ -3,7 +3,11 @@ import type {
   PoolHistoryWindowResponse,
   QuotaSnapshot,
 } from '../../lib/api';
-import { isXaiQuotaWindow, XAI_QUOTA_WINDOWS } from '../../lib/api';
+import {
+  isXaiQuotaWindow,
+  MUSE_QUOTA_WINDOWS,
+  XAI_QUOTA_WINDOWS,
+} from '../../lib/api';
 import type { ProviderFamily } from '../../lib/providers';
 import { selectCodexCredits } from './codexCredits';
 
@@ -22,6 +26,7 @@ export const QUOTA_WINDOW_ORDER = [
   'third_party_5h',
   'third_party_7d',
   ...XAI_QUOTA_WINDOWS,
+  ...MUSE_QUOTA_WINDOWS,
   '7d_fable',
   '7d_sonnet',
   '7d_opus',
@@ -161,6 +166,16 @@ export function geminiRetainedReading(
   return own.observed_at_unix_millis < newest;
 }
 
+/** Meta reports that the Muse Code account has no active plan. */
+export function isSubscriptionInactive(
+  windows: readonly QuotaSnapshot[] | undefined,
+): boolean {
+  return (
+    windows?.some((snap) => snap.disabled_reason === 'subscription_inactive') ??
+    false
+  );
+}
+
 /** A Gemini group placeholder for a window the response did not carry. */
 const MISSING_WINDOW_SNAPSHOT: Omit<QuotaSnapshot, 'window'> = {
   state: 'unobserved',
@@ -253,6 +268,7 @@ const CANONICAL_WINDOWS: Record<ProviderFamily, readonly string[]> = {
   openai: ['5h', '7d'],
   gemini: ['gemini_5h', 'gemini_7d', 'third_party_5h', 'third_party_7d'],
   xai: XAI_QUOTA_WINDOWS,
+  muse: MUSE_QUOTA_WINDOWS,
 };
 
 export function selectQuotaDetailState({

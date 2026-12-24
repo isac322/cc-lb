@@ -24,7 +24,7 @@ use crate::{SqliteStorage, map_sqlx_error};
 
 macro_rules! split_upstream_columns {
     () => {
-        "spec.id, spec.name, spec.kind, spec.credential_mode, spec.base_url, spec.enabled, token.oauth_credentials_ciphertext AS oauth_credentials, secret.api_key_ciphertext, status.last_apply_error, status.last_apply_at, spec.deleted_at, spec.spec_revision AS revision, spec.billing_identity_revision, spec.wif_auth_revision, spec.owner_epoch, COALESCE(token.oauth_token_generation, 0) AS oauth_token_generation, COALESCE(token.never_refresh, 0) AS oauth_never_refresh, spec.created_at, spec.updated_at, spec.warmup_enabled, status.last_warmup_at, spec.warmup_dialect_plugin, spec.workspace_id, spec.vertex_project_id, spec.vertex_location, spec.vertex_api_version, spec.vertex_express, spec.vertex_credential_type, spec.vertex_quota_project_id, wif.config_json AS wif_config_json, wif.config_hash AS wif_config_hash"
+        "spec.id, spec.name, spec.kind, spec.credential_mode, spec.base_url, spec.enabled, token.oauth_credentials_ciphertext AS oauth_credentials, secret.api_key_ciphertext, status.last_apply_error, status.last_apply_at, spec.deleted_at, spec.spec_revision AS revision, spec.billing_identity_revision, spec.wif_auth_revision, spec.owner_epoch, COALESCE(token.oauth_token_generation, 0) AS oauth_token_generation, COALESCE(token.never_refresh, 0) AS oauth_never_refresh, spec.created_at, spec.updated_at, spec.warmup_enabled, status.last_warmup_at, spec.warmup_dialect_plugin, spec.workspace_id, spec.vertex_project_id, spec.vertex_location, spec.vertex_api_version, spec.vertex_express, spec.vertex_credential_type, spec.vertex_quota_project_id, spec.vertex_fallback_locations, wif.config_json AS wif_config_json, wif.config_hash AS wif_config_hash"
     };
 }
 
@@ -399,10 +399,12 @@ async fn create_split(
         .vertex
         .as_ref()
         .map(|v| matches!(v.target, cc_lb_domain::VertexTarget::Express));
+    let vertex_fallback_locations = fallback_locations_json(create.vertex.as_ref())?;
     if has_wif {
         sqlx::query(
-            "INSERT INTO upstream_spec_v1 (id, name, kind, credential_mode, base_url, enabled, warmup_enabled, warmup_dialect_plugin, workspace_id, vertex_project_id, vertex_location, vertex_api_version, vertex_express, vertex_credential_type, vertex_quota_project_id, spec_revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, unixepoch(), unixepoch())",
+            "INSERT INTO upstream_spec_v1 (vertex_fallback_locations, id, name, kind, credential_mode, base_url, enabled, warmup_enabled, warmup_dialect_plugin, workspace_id, vertex_project_id, vertex_location, vertex_api_version, vertex_express, vertex_credential_type, vertex_quota_project_id, spec_revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, unixepoch(), unixepoch())",
         )
+        .bind(vertex_fallback_locations)
         .bind(id.to_string())
         .bind(&create.name)
         .bind(create.kind.as_str())
@@ -493,7 +495,7 @@ async fn require_legacy_split_in_tx(
     id: Uuid,
 ) -> StorageResult<UpstreamRecord> {
     let row = sqlx::query(
-        "SELECT spec.id, spec.name, spec.kind, spec.base_url, spec.enabled, token.oauth_credentials_ciphertext AS oauth_credentials, secret.api_key_ciphertext, status.last_apply_error, status.last_apply_at, spec.deleted_at, spec.spec_revision AS revision, spec.owner_epoch, COALESCE(token.oauth_token_generation, 0) AS oauth_token_generation, COALESCE(token.never_refresh, 0) AS oauth_never_refresh, spec.created_at, spec.updated_at, spec.warmup_enabled, status.last_warmup_at, spec.warmup_dialect_plugin, spec.workspace_id, spec.vertex_project_id, spec.vertex_location, spec.vertex_api_version, spec.vertex_express, spec.vertex_credential_type, spec.vertex_quota_project_id
+        "SELECT spec.id, spec.name, spec.kind, spec.base_url, spec.enabled, token.oauth_credentials_ciphertext AS oauth_credentials, secret.api_key_ciphertext, status.last_apply_error, status.last_apply_at, spec.deleted_at, spec.spec_revision AS revision, spec.owner_epoch, COALESCE(token.oauth_token_generation, 0) AS oauth_token_generation, COALESCE(token.never_refresh, 0) AS oauth_never_refresh, spec.created_at, spec.updated_at, spec.warmup_enabled, status.last_warmup_at, spec.warmup_dialect_plugin, spec.workspace_id, spec.vertex_project_id, spec.vertex_location, spec.vertex_api_version, spec.vertex_express, spec.vertex_credential_type, spec.vertex_quota_project_id, '[]' AS vertex_fallback_locations
            FROM upstream_spec_v1 spec
            LEFT JOIN upstream_api_key_secret_v1 secret ON secret.upstream_id = spec.id
            LEFT JOIN upstream_oauth_token_v1 token ON token.upstream_id = spec.id
@@ -617,6 +619,7 @@ async fn update_split(
         || update.openai_reporting_scope.is_some()
         || api_key_changed
         || oauth_changed;
+    let same_account = update.same_account;
     let oauth_generation_changed = update.oauth_token_generation.is_some();
     let api_key_ciphertext = update.api_key_ciphertext.take();
     let oauth_tokens = update.oauth_tokens.take();
@@ -684,9 +687,11 @@ async fn update_split(
         .execute(&mut *tx)
         .await
         .map_err(map_sqlx_error)?;
-        // An explicit bundle import may change the account, so OpenAI and
-        // Gemini current readings no longer describe this credential.
-        reset_current_oauth_quota_in_tx(&mut tx, id).await?;
+        if !same_account {
+            // An explicit bundle import may change the account, so OpenAI, Gemini
+            // and Muse current readings no longer describe this credential.
+            reset_current_oauth_quota_in_tx(&mut tx, id).await?;
+        }
     }
     if let Some(generation) = oauth_token_generation {
         update_split_oauth_token_generation_in_tx(&mut tx, id, generation).await?;
@@ -713,8 +718,7 @@ async fn update_split(
     } else {
         false
     };
-    let identity_changed = api_key_changed
-        || oauth_changed
+    let identity_changed = ((api_key_changed || oauth_changed) && !same_account)
         || oauth_generation_changed
         || access_identity_changed
         || scope_changed;
@@ -743,8 +747,9 @@ async fn create_split_wif(
     let mut tx = storage.begin_immediate().await?;
     let id = create.id;
     sqlx::query(
-        "INSERT INTO upstream_spec_v1 (id, name, kind, credential_mode, base_url, enabled, warmup_enabled, warmup_dialect_plugin, workspace_id, vertex_project_id, vertex_location, vertex_api_version, vertex_express, vertex_credential_type, vertex_quota_project_id, spec_revision, created_at, updated_at) VALUES (?, ?, ?, 'wif', ?, 1, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 1, unixepoch(), unixepoch())",
+        "INSERT INTO upstream_spec_v1 (vertex_fallback_locations, id, name, kind, credential_mode, base_url, enabled, warmup_enabled, warmup_dialect_plugin, workspace_id, vertex_project_id, vertex_location, vertex_api_version, vertex_express, vertex_credential_type, vertex_quota_project_id, spec_revision, created_at, updated_at) VALUES (?, ?, ?, ?, 'wif', ?, 1, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 1, unixepoch(), unixepoch())",
     )
+    .bind(fallback_locations_json(create.vertex.as_ref())?)
     .bind(id.to_string())
     .bind(&create.name)
     .bind(create.kind.as_str())
@@ -789,7 +794,8 @@ async fn set_split_wif_credential(
 ) -> StorageResult<UpstreamRecord> {
     let mut tx = storage.begin_immediate().await?;
     let previous = sqlx::query(
-        "SELECT spec.kind, spec.base_url, wif.config_hash, wif.config_json, spec.vertex_project_id, spec.vertex_quota_project_id
+        "SELECT spec.kind, spec.base_url, wif.config_hash, wif.config_json, spec.vertex_project_id, spec.vertex_quota_project_id,
+                spec.vertex_location, spec.vertex_fallback_locations
            FROM upstream_spec_v1 spec
            LEFT JOIN upstream_wif_config_v1 wif ON wif.upstream_id = spec.id AND spec.credential_mode = 'wif'
           WHERE spec.id = ? AND spec.spec_revision = ? AND spec.deleted_at IS NULL",
@@ -874,6 +880,25 @@ async fn set_split_wif_credential(
     let billing_target_changed = (update_base_url && next_base_url != previous_url)
         || (update_vertex_project && next_vertex_project != previous_project)
         || (next_quota_project.0 && next_quota_project.1 != previous_quota_project);
+    let previous_location: Option<String> = previous
+        .try_get("vertex_location")
+        .map_err(map_sqlx_error)?;
+    let previous_fallbacks: String = previous
+        .try_get("vertex_fallback_locations")
+        .map_err(map_sqlx_error)?;
+    let next_fallbacks = options
+        .vertex_fallback_locations
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
+    // Provider-owned state lives in the primary location, so allowing other
+    // locations does not move its owner.
+    let only_fallbacks_changed = next_fallbacks
+        .as_ref()
+        .is_some_and(|next| *next != previous_fallbacks)
+        && previous_hash.as_deref() == Some(config_hash.as_str())
+        && !billing_target_changed
+        && !(update_vertex_location && next_vertex_location != previous_location);
     let updated = sqlx::query(
         "UPDATE upstream_spec_v1
             SET credential_mode = 'wif',
@@ -881,10 +906,11 @@ async fn set_split_wif_credential(
                 vertex_quota_project_id = CASE WHEN ? THEN ? ELSE vertex_quota_project_id END,
                 vertex_project_id = CASE WHEN ? THEN ? ELSE vertex_project_id END,
                 vertex_location = CASE WHEN ? THEN ? ELSE vertex_location END,
+                vertex_fallback_locations = COALESCE(?, vertex_fallback_locations),
                 base_url = CASE WHEN ? THEN ? ELSE base_url END,
                 spec_revision = spec_revision + 1,
                 wif_auth_revision = CASE WHEN ? THEN spec_revision + 1 ELSE wif_auth_revision END,
-                owner_epoch = owner_epoch + 1,
+                owner_epoch = owner_epoch + ?,
                 updated_at = unixepoch()
           WHERE id = ? AND spec_revision = ? AND deleted_at IS NULL
           RETURNING id",
@@ -895,9 +921,11 @@ async fn set_split_wif_credential(
     .bind(next_vertex_project)
     .bind(update_vertex_location)
     .bind(next_vertex_location)
+    .bind(next_fallbacks)
     .bind(update_base_url)
     .bind(next_base_url)
     .bind(auth_changed || options.verified_exchange)
+    .bind(i64::from(!only_fallbacks_changed))
     .bind(id.to_string())
     .bind(u64_to_i64(expected_revision, "upstream spec revision")?)
     .fetch_optional(&mut *tx)
@@ -1056,6 +1084,8 @@ async fn update_split_spec_in_tx(
                 Some(false),
             ),
         });
+    let vertex_fallback_locations =
+        fallback_locations_json(update.vertex.as_ref().and_then(Option::as_ref))?;
     let vertex_credential_type_present = update.vertex_credential_type.is_some();
     let vertex_credential_type = update
         .vertex_credential_type
@@ -1111,6 +1141,7 @@ async fn update_split_spec_in_tx(
                vertex_location = CASE WHEN ? THEN ? ELSE vertex_location END,
                vertex_api_version = CASE WHEN ? THEN ? ELSE vertex_api_version END,
                vertex_express = CASE WHEN ? THEN ? ELSE vertex_express END,
+               vertex_fallback_locations = CASE WHEN ? THEN ? ELSE vertex_fallback_locations END,
                vertex_credential_type = CASE WHEN ? THEN ? ELSE vertex_credential_type END,
                vertex_quota_project_id = CASE WHEN ? THEN ? ELSE vertex_quota_project_id END,
                credential_mode = CASE WHEN ? AND credential_mode = 'wif' THEN 'stored_secret' ELSE credential_mode END,
@@ -1135,6 +1166,8 @@ async fn update_split_spec_in_tx(
     .bind(vertex_api_version)
     .bind(vertex_present)
     .bind(vertex_express)
+    .bind(vertex_present)
+    .bind(vertex_fallback_locations)
     .bind(vertex_credential_type_present)
     .bind(vertex_credential_type)
     .bind(vertex_quota_project_id_present)
@@ -1248,7 +1281,7 @@ async fn update_split_oauth_token(
     if reset_quota {
         reset_current_oauth_quota_in_tx(&mut tx, id).await?;
     }
-    bump_split_owner_epoch_in_tx(&mut tx, id).await?;
+    touch_split_spec_in_tx(&mut tx, id).await?;
     let record = require_split_in_tx(&mut tx, id).await?;
     tx.commit().await.map_err(map_sqlx_error)?;
     Ok(record)
@@ -1376,7 +1409,7 @@ async fn commit_split_refresh_in_tx(
     .execute(&mut **tx)
     .await
     .map_err(map_sqlx_error)?;
-    bump_split_owner_epoch_in_tx(tx, id).await?;
+    touch_split_spec_in_tx(tx, id).await?;
     clear_split_apply_error_in_tx(tx, id).await?;
     require_split_in_tx(tx, id).await
 }
@@ -1512,13 +1545,29 @@ async fn clear_split_apply_error_in_tx(
     Ok(())
 }
 
+/// Reconnect and renewal keep the account, so its bound resources stay valid
+/// and only the update time moves.
+async fn touch_split_spec_in_tx(
+    tx: &mut Transaction<'static, Sqlite>,
+    id: Uuid,
+) -> StorageResult<()> {
+    sqlx::query(
+        "UPDATE upstream_spec_v1 SET updated_at = unixepoch() WHERE id = ? AND deleted_at IS NULL",
+    )
+    .bind(id.to_string())
+    .execute(&mut **tx)
+    .await
+    .map_err(map_sqlx_error)?;
+    Ok(())
+}
+
 async fn bump_split_owner_epoch_in_tx(
     tx: &mut Transaction<'static, Sqlite>,
     id: Uuid,
 ) -> StorageResult<()> {
     let row = sqlx::query(
         "UPDATE upstream_spec_v1
-           SET owner_epoch = owner_epoch + CASE WHEN kind IN ('gemini_api_key','vertex_api_key','vertex_credential') THEN 1 ELSE 0 END,
+           SET owner_epoch = owner_epoch + CASE WHEN kind IN ('gemini_api_key','vertex_api_key','vertex_credential','muse_api_key','muse_oauth') THEN 1 ELSE 0 END,
                updated_at = unixepoch()
          WHERE id = ? AND deleted_at IS NULL
          RETURNING id",
@@ -1849,6 +1898,13 @@ fn json_string<T: serde::Serialize>(value: Option<&T>) -> StorageResult<Option<S
         .map_err(Into::into)
 }
 
+fn fallback_locations_json(
+    vertex: Option<&cc_lb_domain::VertexUpstreamConfig>,
+) -> StorageResult<String> {
+    let locations = vertex.map_or(&[][..], |config| &config.fallback_locations);
+    Ok(serde_json::to_string(locations)?)
+}
+
 fn vertex_config_from_row(
     row: &SqliteRow,
     kind: UpstreamKind,
@@ -1888,6 +1944,7 @@ fn vertex_config_from_row(
         return Ok(Some(cc_lb_domain::VertexUpstreamConfig {
             target: cc_lb_domain::VertexTarget::Express,
             api_version: version,
+            fallback_locations: Vec::new(),
         }));
     }
     let project_id = row
@@ -1896,6 +1953,10 @@ fn vertex_config_from_row(
     let location = row
         .try_get::<Option<String>, _>("vertex_location")
         .map_err(map_sqlx_error)?;
+    let fallback_locations = serde_json::from_str(
+        row.try_get::<&str, _>("vertex_fallback_locations")
+            .map_err(map_sqlx_error)?,
+    )?;
     Ok(project_id.zip(location).map(
         |(project_id, location)| cc_lb_domain::VertexUpstreamConfig {
             target: cc_lb_domain::VertexTarget::Regional {
@@ -1903,6 +1964,7 @@ fn vertex_config_from_row(
                 location: location.into_boxed_str(),
             },
             api_version: version,
+            fallback_locations,
         },
     ))
 }
@@ -1936,6 +1998,8 @@ fn parse_kind(value: String) -> StorageResult<UpstreamKind> {
         "vertex_credential" => Ok(UpstreamKind::VertexCredential),
         "xai_api_key" => Ok(UpstreamKind::XaiApiKey),
         "xai_oauth" => Ok(UpstreamKind::XaiOauth),
+        "muse_api_key" => Ok(UpstreamKind::MuseApiKey),
+        "muse_oauth" => Ok(UpstreamKind::MuseOauth),
         other => Err(StorageError::Corrupted {
             message: format!("invalid upstream kind {other}"),
         }),

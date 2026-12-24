@@ -13,13 +13,16 @@ export const CONNECTION_ANCHOR = {
   className: 'scroll-mt-16 outline-none',
 } as const;
 
-/** What is wrong with how this upstream signs in; billing is told elsewhere. */
+/** What is wrong with how this upstream signs in; Usage tells of money and plan. */
 export function useConnectionFault(
   upstream: Upstream,
 ): UpstreamFault | undefined {
   return useUpstreamStates()
     .byId.get(upstream.id)
-    ?.faults.find((fault) => fault.code !== 'billing_stopped');
+    ?.faults.find(
+      (fault) =>
+        fault.code !== 'billing_stopped' && fault.code !== 'plan_inactive',
+    );
 }
 
 /** The section's state beside its title, in the same words as the list. */

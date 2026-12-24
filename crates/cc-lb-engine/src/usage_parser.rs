@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::provider_capability::UsageShape;
 pub(crate) use crate::sse_frame::ParsedSseFrame;
+use cc_lb_lifecycle::{MediaUsage, ModalityCounts, ModalityUsage};
 use cc_lb_upstream::Signer;
 use serde_json::Value;
 
@@ -46,8 +47,13 @@ pub(crate) enum ServiceTierMergePolicy {
 
 /// Cumulative token + extended usage state extracted from a single request's
 /// SSE stream (or non-stream JSON body).
-#[derive(Default, Debug, Clone, PartialEq, Eq)]
+#[derive(Default, Debug, Clone, PartialEq)]
 pub(crate) struct UsageCounts {
+    /// Modality split of the counters below, when reported.
+    pub(crate) modalities: Option<ModalityUsage>,
+    /// Raw splits behind `modalities`, kept so counters that arrive in
+    /// different frames can still be partitioned.
+    pub(crate) reported_modalities: Option<ReportedModalities>,
     /// Progress-aware presence, including lossy thinking estimates.
     pub(crate) present: bool,
     /// Provider usage object presence, suitable for billing and reconciliation.
@@ -101,6 +107,11 @@ pub(crate) struct UsageCounts {
     pub(crate) num_sources_used: Option<u64>,
     /// Per-tool server-side invocation counts (`server_side_tool_usage`).
     pub(crate) server_side_tool_usage: Option<BTreeMap<String, u64>>,
+    /// Usage billed in images, seconds, frames or queries (Muse).
+    pub(crate) media_usage: Option<MediaUsage>,
+    /// True when a Muse response continued stored history, whose tokens Meta
+    /// leaves out of the reported input.
+    pub(crate) input_history_unreported: bool,
     // Search metadata can repeat across candidates and SSE frames. Retain only
     // digests so query text is never exposed by usage observations or Debug.
     pub(crate) gemini_search_query_digests: BTreeSet<[u8; 32]>,
@@ -118,6 +129,26 @@ pub(crate) struct UsageCounts {
     /// not make `billable_present` true.
     pub(crate) estimated_thinking_progress: u64,
 }
+
+/// One reported split and the aggregate it was reported against. A later frame
+/// that moves the aggregate without a new split makes the old one unusable.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ReportedSplit {
+    total: u64,
+    buckets: ModalityBuckets,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ReportedModalities {
+    /// Includes cached tokens, unlike `ModalityUsage::input`.
+    prompt: ReportedSplit,
+    cache: ReportedSplit,
+    tool: ReportedSplit,
+    output: ReportedSplit,
+}
+
+/// `ModalityCounts` in declaration order: text, audio, image, video, document.
+type ModalityBuckets = [Option<u64>; 5];
 
 /// Evidence from a complete cumulative cache-counter representation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -291,7 +322,7 @@ impl CanonicalUpstreamError {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct NonStreamObservation {
     pub(crate) usage: UsageCounts,
     pub(crate) canonical_error: Option<CanonicalUpstreamError>,
@@ -383,6 +414,9 @@ fn accumulate_sse_usage_value(
     if shape == Some(UsageShape::GeminiGenerateContent) {
         merge_gemini_grounding(usage, value);
     }
+    if let Some(shape) = shape {
+        merge_media_event(usage, value, event_type, shape);
+    }
     let Some(reported) = usage_value_for_shape(value, shape).filter(|value| !value.is_null())
     else {
         if matches!(
@@ -406,9 +440,11 @@ fn accumulate_sse_usage_value(
     if event_type == Some("message_start") {
         update.message_start_usage = true;
     }
-    usage.present = true;
-    usage.billable_present = true;
-    usage.thinking_progress_present = false;
+    if is_measured_usage(reported, shape) {
+        usage.present = true;
+        usage.billable_present = true;
+        usage.thinking_progress_present = false;
+    }
     merge_usage_value_for_shape_with_policy(usage, reported, shape, policy);
     if matches!(
         shape,
@@ -439,19 +475,24 @@ fn usage_value_for_shape(value: &Value, shape: Option<UsageShape>) -> Option<&Va
                 .get("response")
                 .and_then(|response| response.get("usageMetadata"))
         }),
-        Some(UsageShape::OpenaiResponses | UsageShape::XaiResponses) => {
-            value.get("usage").or_else(|| {
-                value
-                    .get("response")
-                    .and_then(|response| response.get("usage"))
-            })
-        }
+        Some(
+            UsageShape::OpenaiResponses | UsageShape::XaiResponses | UsageShape::MuseResponses,
+        ) => value.get("usage").or_else(|| {
+            value
+                .get("response")
+                .and_then(|response| response.get("usage"))
+        }),
         Some(UsageShape::OpenaiAudio) => value
             .get("usage")
             .filter(|usage| usage.get("type").and_then(Value::as_str) == Some("tokens")),
-        Some(UsageShape::OpenaiImages | UsageShape::XaiImages) => value.get("usage"),
+        Some(UsageShape::OpenaiImages | UsageShape::XaiImages | UsageShape::MuseImages) => {
+            value.get("usage")
+        }
+        // Billed in seconds, which `merge_media_body` reads.
+        Some(UsageShape::MuseVideo | UsageShape::MuseTranscribe) => None,
         Some(
             UsageShape::AnthropicMessages
+            | UsageShape::MuseMessages
             | UsageShape::OpenaiChatCompletions
             | UsageShape::XaiChatCompletions
             | UsageShape::OpenaiCompletions
@@ -535,6 +576,289 @@ pub(crate) fn observe_xai_images_json_body(body: &[u8]) -> NonStreamObservation 
     observation
 }
 
+/// Observes a Muse image response without decoding its base64 images.
+pub(crate) fn observe_muse_images_json_body(body: &[u8]) -> NonStreamObservation {
+    let mut usage = UsageCounts::default();
+    if let Ok(reported) = sonic_rs::get_from_slice(body, &["usage"])
+        && let Ok(reported) = sonic_rs::from_str::<Value>(reported.as_raw_str())
+        && reported.is_object()
+    {
+        mark_billable(&mut usage);
+        merge_usage_value_for_shape_with_policy(
+            &mut usage,
+            &reported,
+            Some(UsageShape::MuseImages),
+            ServiceTierMergePolicy::Standard,
+        );
+    }
+    if let Ok(data) = sonic_rs::get_from_slice(body, &["data"])
+        && let Some(images) = data.into_array_iter()
+    {
+        let returned = images
+            .filter(|image| {
+                image
+                    .as_ref()
+                    .is_ok_and(|image| image.as_raw_str().trim_start().starts_with('{'))
+            })
+            .count();
+        record_muse_images(&mut usage, returned as u64);
+    }
+    NonStreamObservation {
+        usage,
+        ..NonStreamObservation::default()
+    }
+}
+
+fn mark_billable(usage: &mut UsageCounts) {
+    usage.present = true;
+    usage.billable_present = true;
+}
+
+fn record_muse_images(usage: &mut UsageCounts, images: u64) {
+    mark_billable(usage);
+    usage.media_usage.get_or_insert_default().images = Some(images);
+}
+
+/// Reads usage billed in units other than tokens from one stream event.
+fn merge_media_event(
+    usage: &mut UsageCounts,
+    value: &Value,
+    event_type: Option<&str>,
+    shape: UsageShape,
+) {
+    match shape {
+        UsageShape::MuseMessages => {
+            if event_type == Some("content_block_start")
+                && let Some(block) = value.get("content_block")
+            {
+                merge_muse_server_tool(usage, block);
+            }
+        }
+        UsageShape::MuseResponses => {
+            // Terminal events repeat every output item, so earlier item events
+            // must not be counted as well.
+            if matches!(
+                event_type,
+                Some("response.completed" | "response.incomplete" | "response.failed")
+            ) && let Some(response) = value.get("response")
+            {
+                merge_muse_response(usage, response);
+            }
+        }
+        UsageShape::MuseImages => {
+            // Partial previews are not billed.
+            if matches!(
+                event_type,
+                Some("image_generation.completed" | "image_edit.completed")
+            ) {
+                let returned = usage
+                    .media_usage
+                    .as_ref()
+                    .and_then(|media| media.images)
+                    .unwrap_or_default();
+                record_muse_images(usage, returned.saturating_add(1));
+            }
+        }
+        UsageShape::MuseTranscribe => merge_muse_audio_ms(usage, value.get("audioProcessedMs")),
+        UsageShape::MuseVideo
+        | UsageShape::AnthropicMessages
+        | UsageShape::OpenaiResponses
+        | UsageShape::XaiResponses
+        | UsageShape::OpenaiChatCompletions
+        | UsageShape::XaiChatCompletions
+        | UsageShape::OpenaiCompletions
+        | UsageShape::OpenaiEmbeddings
+        | UsageShape::OpenaiImages
+        | UsageShape::XaiImages
+        | UsageShape::GeminiGenerateContent
+        | UsageShape::GeminiEmbed
+        | UsageShape::None => {}
+        UsageShape::OpenaiAudio => merge_openai_audio_seconds(usage, value),
+    }
+}
+
+/// Reads usage billed in units other than tokens from a complete response body.
+fn merge_media_body(usage: &mut UsageCounts, value: &Value, shape: UsageShape) {
+    match shape {
+        UsageShape::MuseMessages => {
+            for block in value
+                .get("content")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                merge_muse_server_tool(usage, block);
+            }
+        }
+        UsageShape::MuseResponses => merge_muse_response(usage, value),
+        UsageShape::MuseImages => {
+            if let Some(images) = value.get("data").and_then(Value::as_array) {
+                let returned = images.iter().filter(|image| image.is_object()).count();
+                record_muse_images(usage, returned as u64);
+            }
+        }
+        UsageShape::MuseVideo => merge_muse_video(usage, value),
+        UsageShape::MuseTranscribe => merge_muse_audio_ms(usage, value.get("audioDurationMs")),
+        UsageShape::AnthropicMessages
+        | UsageShape::OpenaiResponses
+        | UsageShape::XaiResponses
+        | UsageShape::OpenaiChatCompletions
+        | UsageShape::XaiChatCompletions
+        | UsageShape::OpenaiCompletions
+        | UsageShape::OpenaiEmbeddings
+        | UsageShape::OpenaiImages
+        | UsageShape::XaiImages
+        | UsageShape::GeminiGenerateContent
+        | UsageShape::GeminiEmbed
+        | UsageShape::None => {}
+        UsageShape::OpenaiAudio => merge_openai_audio_seconds(usage, value),
+    }
+}
+
+/// Transcription models billed by duration report
+/// `{"type": "duration", "seconds": 4}` instead of tokens.
+fn merge_openai_audio_seconds(usage: &mut UsageCounts, value: &Value) {
+    let Some(seconds) = value
+        .get("usage")
+        .filter(|usage| usage.get("type").and_then(Value::as_str) == Some("duration"))
+        .and_then(|usage| usage.get("seconds")?.as_f64())
+        .filter(|seconds| *seconds >= 0.0)
+    else {
+        return;
+    };
+    mark_billable(usage);
+    usage.media_usage.get_or_insert_default().audio_seconds = Some(seconds);
+}
+
+fn merge_muse_server_tool(usage: &mut UsageCounts, block: &Value) {
+    if block.get("type").and_then(Value::as_str) != Some("server_tool_use") {
+        return;
+    }
+    match block.get("name").and_then(Value::as_str) {
+        Some("web_search") => {
+            // A streamed block starts with empty input. Input without a query
+            // opens or searches a page, which is not a billed search.
+            let searches = block
+                .get("input")
+                .and_then(Value::as_object)
+                .is_none_or(|input| input.is_empty() || input.contains_key("query"));
+            if searches {
+                let media = usage.media_usage.get_or_insert_default();
+                media.web_search_queries = Some(
+                    media
+                        .web_search_queries
+                        .unwrap_or_default()
+                        .saturating_add(1),
+                );
+            }
+        }
+        Some("code_execution") => {
+            let runs = usage
+                .server_side_tool_usage
+                .get_or_insert_default()
+                .entry("code_interpreter".to_owned())
+                .or_default();
+            *runs = runs.saturating_add(1);
+        }
+        _ => {}
+    }
+}
+
+fn merge_muse_response(usage: &mut UsageCounts, response: &Value) {
+    usage.input_history_unreported |= response
+        .get("previous_response_id")
+        .is_some_and(Value::is_string);
+    let Some(output) = response.get("output").and_then(Value::as_array) else {
+        return;
+    };
+    let (mut queries, mut code_runs, mut images) = (0_u64, 0_u64, 0_u64);
+    for item in output {
+        match item.get("type").and_then(Value::as_str) {
+            Some("web_search_call") => {
+                queries = queries.saturating_add(muse_search_queries(item));
+            }
+            Some("code_interpreter_call") => code_runs += 1,
+            Some("image_generation_call")
+                if item
+                    .get("result")
+                    .and_then(Value::as_str)
+                    .is_some_and(|image| !image.is_empty()) =>
+            {
+                images += 1;
+            }
+            _ => {}
+        }
+    }
+    if queries > 0 {
+        usage.media_usage.get_or_insert_default().web_search_queries = Some(queries);
+    }
+    if code_runs > 0 {
+        usage
+            .server_side_tool_usage
+            .get_or_insert_default()
+            .insert("code_interpreter".to_owned(), code_runs);
+    }
+    if images > 0 {
+        record_muse_images(usage, images);
+    }
+}
+
+fn muse_search_queries(call: &Value) -> u64 {
+    if call.get("status").and_then(Value::as_str) == Some("failed") {
+        return 0;
+    }
+    // Meta may leave `action` out; the item still confirms that a search ran.
+    let Some(action) = call.get("action").filter(|action| !action.is_null()) else {
+        return 1;
+    };
+    if action.get("type").and_then(Value::as_str) != Some("search") {
+        return 0;
+    }
+    action
+        .get("queries")
+        .and_then(Value::as_array)
+        .map_or(1, |queries| (queries.len() as u64).max(1))
+}
+
+/// A video job is billed once it completes, from its reported usage only. Both
+/// durations are billed, so usage that lacks one leaves the job for a later poll.
+fn merge_muse_video(usage: &mut UsageCounts, video: &Value) {
+    if video.get("status").and_then(Value::as_str) != Some("completed") {
+        return;
+    }
+    let Some(reported) = video.get("usage") else {
+        return;
+    };
+    let seconds = |field: &str| {
+        let value = reported.get(field)?;
+        value
+            .as_f64()
+            .or_else(|| value.as_str()?.trim().parse().ok())
+            .filter(|seconds: &f64| seconds.is_finite() && *seconds >= 0.0)
+    };
+    let (Some(output), Some(input)) = (
+        seconds("output_video_seconds"),
+        seconds("input_video_seconds"),
+    ) else {
+        return;
+    };
+    mark_billable(usage);
+    let media = usage.media_usage.get_or_insert_default();
+    media.output_video_seconds = Some(output);
+    media.input_video_seconds = Some(input);
+}
+
+/// Audio progress is cumulative and billed in whole seconds, rounded down.
+fn merge_muse_audio_ms(usage: &mut UsageCounts, processed_ms: Option<&Value>) {
+    let Some(processed_ms) = processed_ms.and_then(Value::as_u64) else {
+        return;
+    };
+    mark_billable(usage);
+    let seconds = (processed_ms / 1_000) as f64;
+    let media = usage.media_usage.get_or_insert_default();
+    media.audio_seconds = Some(media.audio_seconds.map_or(seconds, |sum| sum.max(seconds)));
+}
+
 pub(crate) fn observe_non_stream_json_value_for_shape(
     value: &Value,
     shape: UsageShape,
@@ -551,8 +875,10 @@ pub(crate) fn observe_non_stream_json_value_for_shape_with_policy(
     shape: UsageShape,
     policy: ServiceTierMergePolicy,
 ) -> NonStreamObservation {
+    let mut usage = usage_from_value_for_shape_with_policy(value, Some(shape), policy);
+    merge_media_body(&mut usage, value, shape);
     NonStreamObservation {
-        usage: usage_from_value_for_shape_with_policy(value, Some(shape), policy),
+        usage,
         canonical_error: canonical_upstream_error_from_value(value),
     }
 }
@@ -582,8 +908,10 @@ fn usage_from_value_for_shape_with_policy(
             else {
                 continue;
             };
-            usage.present = true;
-            usage.billable_present = true;
+            if is_measured_usage(usage_value, shape) {
+                usage.present = true;
+                usage.billable_present = true;
+            }
             merge_usage_value_for_shape_with_policy(&mut usage, usage_value, shape, policy);
             if let Some(tier) = service_tier_from_envelope_for_shape(element, shape) {
                 apply_service_tier_with_source(
@@ -618,9 +946,10 @@ fn usage_from_value_for_shape_with_policy(
         }
         return usage;
     };
+    let measured = is_measured_usage(usage_value, shape);
     let mut usage = UsageCounts {
-        present: true,
-        billable_present: true,
+        present: measured,
+        billable_present: measured,
         ..UsageCounts::default()
     };
     merge_usage_value_for_shape_with_policy(&mut usage, usage_value, shape, policy);
@@ -847,10 +1176,6 @@ fn service_tier_from_envelope_for_shape(value: &Value, shape: Option<UsageShape>
     service_tier_from_envelope(value).map(|tier| service_tier_for_shape(tier, shape))
 }
 
-pub(crate) fn merge_usage_value(usage: &mut UsageCounts, reported: &Value) {
-    merge_usage_value_for_shape(usage, reported, None);
-}
-
 fn invalidate_native_cache_write(usage: &mut UsageCounts) {
     usage.cache_write_input_tokens = None;
     usage.cache_write_input_tokens_30m = None;
@@ -1052,6 +1377,7 @@ pub(crate) fn merge_usage_value_for_shape_with_policy(
                 | UsageShape::OpenaiCompletions
                 | UsageShape::OpenaiImages
                 | UsageShape::XaiImages
+                | UsageShape::MuseImages
         )
     ) {
         let input_image_tokens = reported
@@ -1072,6 +1398,16 @@ pub(crate) fn merge_usage_value_for_shape_with_policy(
             usage.output_image_tokens = Some(image_tokens);
         }
     }
+    if shape == Some(UsageShape::OpenaiAudio)
+        && let Some(details) = reported
+            .get("input_token_details")
+            .or_else(|| reported.get("input_tokens_details"))
+    {
+        let count = |name: &str| details.get(name).and_then(Value::as_u64);
+        let input = &mut usage.modalities.get_or_insert_default().input;
+        input.text = count("text_tokens");
+        input.audio = count("audio_tokens");
+    }
     if shape == Some(UsageShape::GeminiGenerateContent) {
         usage.gemini_partial_details |= reported.get("cacheTokensDetails").is_some()
             || reported.get("toolUsePromptTokenCount").is_some();
@@ -1087,7 +1423,7 @@ pub(crate) fn merge_usage_value_for_shape_with_policy(
                 gemini_image_tokens(reported.get("cacheTokensDetails")).unwrap_or_default();
             usage.input_image_tokens = Some(tokens.saturating_sub(cached));
         }
-        if let Some(tokens) = gemini_image_tokens(reported.get("candidatesTokensDetails")) {
+        if let Some(tokens) = gemini_image_tokens(gemini_output_details(reported)) {
             usage.output_image_tokens = Some(tokens);
         }
     }
@@ -1174,6 +1510,17 @@ pub(crate) fn merge_usage_value_for_shape_with_policy(
     {
         usage.cache_read_input_tokens = cache_read;
     }
+    if shape == Some(UsageShape::MuseMessages)
+        && let Some(gross) = usage.gross_input_tokens
+    {
+        // Meta bills cached tokens as a discounted part of the input. Counts that
+        // cannot fit inside the input follow Anthropic's separate counters.
+        let cached = usage
+            .cache_read_input_tokens
+            .saturating_add(usage.cache_creation_input_tokens);
+        usage.input_includes_cached = cached <= gross;
+        usage.input_tokens = gross;
+    }
     if usage.input_includes_cached
         && let Some(gross) = usage.gross_input_tokens
     {
@@ -1189,7 +1536,7 @@ pub(crate) fn merge_usage_value_for_shape_with_policy(
         usage.tool_use_prompt_tokens = Some(tool_use_prompt_tokens);
     }
     if reported.get("output_tokens").is_none() {
-        let candidates_tokens = reported.get("candidatesTokenCount").and_then(Value::as_u64);
+        let candidates_tokens = gemini_output_count(reported);
         if let Some(candidates_tokens) = candidates_tokens {
             usage.last_candidates_tokens = candidates_tokens;
         }
@@ -1212,6 +1559,7 @@ pub(crate) fn merge_usage_value_for_shape_with_policy(
     {
         usage.thinking_tokens = thinking;
     }
+    merge_modality_usage(usage, reported, shape);
     let usage_tier = service_tier_from_object(reported)
         .map(|tier| service_tier_for_shape(tier, shape))
         .or_else(|| {
@@ -1224,6 +1572,17 @@ pub(crate) fn merge_usage_value_for_shape_with_policy(
         });
     if let Some(tier) = usage_tier {
         apply_service_tier_with_source(usage, tier, ServiceTierSource::Usage, policy);
+    }
+    if shape == Some(UsageShape::MuseResponses) {
+        let images = reported.get("images_processed").and_then(Value::as_u64);
+        let frames = reported
+            .get("video_frames_processed")
+            .and_then(Value::as_u64);
+        if images.is_some() || frames.is_some() {
+            let media = usage.media_usage.get_or_insert_default();
+            media.segmented_images = images.or(media.segmented_images);
+            media.segmented_frames = frames.or(media.segmented_frames);
+        }
     }
     if let Some(iterations) = reported.get("iterations").filter(|v| !v.is_null()) {
         usage.iterations = Some(iterations.clone());
@@ -1254,6 +1613,304 @@ pub(crate) fn merge_usage_value_for_shape_with_policy(
             usage.server_side_tool_usage = Some(tool_usage);
         }
     }
+}
+
+/// Whether a usage object measures its request. Gemini attaches
+/// `usageMetadata` holding only `trafficType` to every streamed chunk; that is
+/// not a measured zero. Neither is a zero for one part of the request: only
+/// input and output, or input and the total, prove that nothing was used. A
+/// positive total beside zero parts leaves tokens unexplained.
+fn is_measured_usage(reported: &Value, shape: Option<UsageShape>) -> bool {
+    const INPUT: [&str; 3] = ["promptTokenCount", "prompt_tokens", "input_tokens"];
+    const OUTPUT: [&str; 4] = [
+        "candidatesTokenCount",
+        "responseTokenCount",
+        "completion_tokens",
+        "output_tokens",
+    ];
+    const PARTS: [&str; 3] = [
+        "thoughtsTokenCount",
+        "cachedContentTokenCount",
+        "toolUsePromptTokenCount",
+    ];
+    let count = |name: &&str| reported.get(*name).and_then(Value::as_u64);
+    let embeds = match shape {
+        Some(UsageShape::GeminiGenerateContent) => false,
+        Some(UsageShape::GeminiEmbed) => true,
+        _ => return true,
+    };
+    let counted = INPUT
+        .iter()
+        .chain(&OUTPUT)
+        .chain(&PARTS)
+        .filter_map(count)
+        .any(|tokens| tokens > 0);
+    let total = count(&"totalTokenCount").or_else(|| count(&"total_tokens"));
+    counted
+        || (INPUT.iter().any(|name| count(name).is_some())
+            && match total {
+                Some(total) => total == 0,
+                None => embeds || OUTPUT.iter().any(|name| count(name).is_some()),
+            })
+}
+
+/// Normalize the `usageMetadata` of one Gemini message on its own.
+///
+/// `present` stays false when the object holds no token counter.
+pub(crate) fn gemini_message_usage(usage_metadata: &Value) -> UsageCounts {
+    let shape = Some(UsageShape::GeminiGenerateContent);
+    let measured = is_measured_usage(usage_metadata, shape);
+    let mut usage = UsageCounts {
+        present: measured,
+        billable_present: measured,
+        ..UsageCounts::default()
+    };
+    merge_usage_value_for_shape_with_policy(
+        &mut usage,
+        usage_metadata,
+        shape,
+        ServiceTierMergePolicy::Standard,
+    );
+    usage
+}
+
+/// Add one message's split to a running total. A modality stays `None` until
+/// some message reports it.
+pub(crate) fn add_modality_usage(total: &mut Option<ModalityUsage>, add: Option<ModalityUsage>) {
+    let Some(add) = add else {
+        return;
+    };
+    let total = total.get_or_insert_with(ModalityUsage::default);
+    for (total, add) in [
+        (&mut total.input, add.input),
+        (&mut total.cache_read, add.cache_read),
+        (&mut total.tool_input, add.tool_input),
+        (&mut total.output, add.output),
+    ] {
+        let mut sums = modality_buckets(*total);
+        for (sum, add) in sums.iter_mut().zip(modality_buckets(add)) {
+            if let Some(add) = add {
+                *sum = Some(sum.unwrap_or_default().saturating_add(add));
+            }
+        }
+        *total = modality_counts(sums);
+    }
+}
+
+fn modality_buckets(counts: ModalityCounts) -> ModalityBuckets {
+    [
+        counts.text,
+        counts.audio,
+        counts.image,
+        counts.video,
+        counts.document,
+    ]
+}
+
+fn modality_counts([text, audio, image, video, document]: ModalityBuckets) -> ModalityCounts {
+    ModalityCounts {
+        text,
+        audio,
+        image,
+        video,
+        document,
+    }
+}
+
+fn bucket_sum(buckets: &ModalityBuckets) -> u64 {
+    buckets
+        .iter()
+        .flatten()
+        .fold(0, |sum, count| sum.saturating_add(*count))
+}
+
+/// Generated tokens without thinking. HTTP and Vertex Live name the counter
+/// `candidatesTokenCount`, Developer Live `responseTokenCount`; a message
+/// carrying both reports the same tokens twice.
+fn gemini_output_count(reported: &Value) -> Option<u64> {
+    ["candidatesTokenCount", "responseTokenCount"]
+        .into_iter()
+        .find_map(|name| reported.get(name).and_then(Value::as_u64))
+}
+
+fn gemini_output_details(reported: &Value) -> Option<&Value> {
+    ["candidatesTokensDetails", "responseTokensDetails"]
+        .into_iter()
+        .find_map(|name| reported.get(name).filter(|details| details.is_array()))
+}
+
+fn gemini_modality_buckets(details: Option<&Value>) -> Option<ModalityBuckets> {
+    let mut buckets = ModalityBuckets::default();
+    for detail in details?.as_array()? {
+        let index = match detail.get("modality").and_then(Value::as_str) {
+            Some("TEXT") => 0,
+            Some("AUDIO") => 1,
+            Some("IMAGE") => 2,
+            Some("VIDEO") => 3,
+            Some("DOCUMENT") => 4,
+            _ => continue,
+        };
+        if let Some(count) = detail.get("tokenCount").and_then(Value::as_u64) {
+            let bucket: &mut Option<u64> = &mut buckets[index];
+            *bucket = Some(bucket.unwrap_or_default().saturating_add(count));
+        }
+    }
+    buckets.iter().any(Option::is_some).then_some(buckets)
+}
+
+fn openai_modality_buckets(details: Option<&Value>) -> Option<ModalityBuckets> {
+    let details = details?;
+    let count = |name: &str| details.get(name).and_then(Value::as_u64);
+    let buckets = [
+        count("text_tokens"),
+        count("audio_tokens"),
+        count("image_tokens"),
+        None,
+        None,
+    ];
+    buckets.iter().any(Option::is_some).then_some(buckets)
+}
+
+/// Refresh `usage.modalities` from one reported usage object. Runs after the
+/// aggregate counters are merged, because a split is only valid against them.
+fn merge_modality_usage(usage: &mut UsageCounts, reported: &Value, shape: Option<UsageShape>) {
+    let (prompt, cache, tool, output, output_total) = match shape {
+        Some(UsageShape::GeminiGenerateContent) => (
+            gemini_modality_buckets(reported.get("promptTokensDetails")),
+            gemini_modality_buckets(reported.get("cacheTokensDetails")),
+            gemini_modality_buckets(reported.get("toolUsePromptTokensDetails")),
+            gemini_modality_buckets(gemini_output_details(reported)),
+            usage.last_candidates_tokens,
+        ),
+        // The Developer API spells the embedding breakdown `promptTokenDetails`.
+        Some(UsageShape::GeminiEmbed) => (
+            gemini_modality_buckets(
+                reported
+                    .get("promptTokenDetails")
+                    .or_else(|| reported.get("promptTokensDetails")),
+            ),
+            None,
+            None,
+            None,
+            0,
+        ),
+        Some(UsageShape::OpenaiChatCompletions) => {
+            let prompt = openai_modality_buckets(reported.get("prompt_tokens_details"));
+            let output = openai_modality_buckets(reported.get("completion_tokens_details"));
+            // OpenAI sends `audio_tokens: 0` on every text request.
+            if usage.reported_modalities.is_none()
+                && ![prompt, output]
+                    .into_iter()
+                    .flatten()
+                    .any(|buckets| buckets[1].is_some_and(|audio| audio > 0))
+            {
+                return;
+            }
+            (prompt, None, None, output, usage.output_tokens)
+        }
+        _ => return,
+    };
+    if usage.reported_modalities.is_none()
+        && [prompt, cache, tool, output].iter().all(Option::is_none)
+    {
+        return;
+    }
+
+    let prompt_total = usage.gross_input_tokens.unwrap_or_default();
+    let cache_total = usage.cache_read_input_tokens;
+    let tool_total = usage.tool_use_prompt_tokens.unwrap_or_default();
+    let splits = usage.reported_modalities.get_or_insert_default();
+    let refresh = |split: &mut ReportedSplit, buckets: Option<ModalityBuckets>, total: u64| {
+        if let Some(buckets) = buckets {
+            *split = ReportedSplit { total, buckets };
+        }
+        if split.total == total {
+            split.buckets
+        } else {
+            ModalityBuckets::default()
+        }
+    };
+    let prompt = refresh(&mut splits.prompt, prompt, prompt_total);
+    let cache = refresh(&mut splits.cache, cache, cache_total);
+    let tool = refresh(&mut splits.tool, tool, tool_total);
+    let output = refresh(&mut splits.output, output, output_total);
+
+    let within = |buckets: ModalityBuckets, total: u64| {
+        if bucket_sum(&buckets) <= total {
+            buckets
+        } else {
+            ModalityBuckets::default()
+        }
+    };
+    // Cache writes also leave `input_tokens`, and an unreadable cache counter
+    // leaves the cached share unknown. Neither can be split by modality.
+    let partitionable = usage.cache_read_evidence != CacheTokenEvidence::Invalid
+        && prompt_total.checked_sub(cache_total) == Some(usage.input_tokens);
+    let (input, cache_read) = partitionable
+        .then(|| partition_prompt(prompt_total, prompt, cache_total, cache))
+        .flatten()
+        .unwrap_or_default();
+    let modalities = ModalityUsage {
+        input: modality_counts(input),
+        cache_read: modality_counts(cache_read),
+        tool_input: modality_counts(within(tool, tool_total)),
+        output: modality_counts(within(output, output_total)),
+    };
+    if shape == Some(UsageShape::GeminiGenerateContent) && modalities.input.image.is_some() {
+        usage.input_image_tokens = modalities.input.image;
+    }
+    usage.modalities = Some(modalities);
+}
+
+/// Split a gross prompt into uncached and cached tokens per modality.
+///
+/// Returns `None` when the reported numbers contradict each other. When the
+/// cached share could belong to more than one modality, the uncached split is
+/// left empty instead of guessed.
+fn partition_prompt(
+    prompt_total: u64,
+    prompt: ModalityBuckets,
+    cache_total: u64,
+    cache: ModalityBuckets,
+) -> Option<(ModalityBuckets, ModalityBuckets)> {
+    let prompt_sum = bucket_sum(&prompt);
+    if prompt_sum > prompt_total {
+        return None;
+    }
+    let complete = prompt_sum == prompt_total;
+    // Cached tokens the provider did not attribute to a modality.
+    let unattributed = cache_total.checked_sub(bucket_sum(&cache))?;
+
+    let mut uncached = prompt;
+    for (uncached, cached) in uncached.iter_mut().zip(cache) {
+        let cached = cached.unwrap_or_default();
+        match uncached {
+            Some(count) => *count = count.checked_sub(cached)?,
+            None if complete && cached > 0 => return None,
+            None => {}
+        }
+    }
+    if unattributed == 0 {
+        return Some((uncached, cache));
+    }
+
+    let candidates = uncached
+        .iter()
+        .flatten()
+        .filter(|count| **count > 0)
+        .count();
+    if !complete || (candidates != 1 && unattributed != bucket_sum(&uncached)) {
+        return Some((ModalityBuckets::default(), cache));
+    }
+    let mut cached = cache;
+    for (uncached, cached) in uncached.iter_mut().zip(cached.iter_mut()) {
+        if let Some(count) = uncached.as_mut().filter(|count| **count > 0) {
+            let moved = unattributed.min(*count);
+            *count -= moved;
+            *cached = Some(cached.unwrap_or_default().saturating_add(moved));
+        }
+    }
+    Some((uncached, cached))
 }
 
 fn gemini_image_tokens(details: Option<&Value>) -> Option<u64> {
@@ -1308,13 +1965,24 @@ fn merge_gemini_grounding(usage: &mut UsageCounts, value: &Value) {
     usage.gemini_finished |= candidates
         .iter()
         .any(|candidate| candidate.get("finishReason").and_then(Value::as_str) == Some("STOP"));
+    gemini_grounding_usage(
+        candidates
+            .iter()
+            .filter_map(|candidate| candidate.get("groundingMetadata")),
+        usage,
+    );
+}
+
+/// Record Google Search use from `groundingMetadata` objects. Repeated queries
+/// count once per `usage`, so callers scope `usage` to one billed turn.
+pub(crate) fn gemini_grounding_usage<'a>(
+    metadata: impl Iterator<Item = &'a Value>,
+    usage: &mut UsageCounts,
+) {
     let prior_query_count = usage.gemini_search_query_digests.len();
     let mut query_list_present = false;
     let mut grounded = false;
-    for metadata in candidates
-        .iter()
-        .filter_map(|candidate| candidate.get("groundingMetadata"))
-    {
+    for metadata in metadata {
         if let Some(search_queries) = metadata.get("webSearchQueries").and_then(Value::as_array) {
             query_list_present = true;
             for query in search_queries
@@ -2134,9 +2802,10 @@ mod tests {
         ] {
             let body = format!(r#"{{"usage":{reported}}}"#);
             let mut usage = observe_non_stream_json_body(body.as_bytes()).usage;
-            merge_usage_value(
+            merge_usage_value_for_shape(
                 &mut usage,
                 &serde_json::json!({"cache_read_input_tokens": 2400}),
+                None,
             );
             assert_eq!(
                 usage.cache_creation_evidence, expected_evidence,
@@ -4661,11 +5330,47 @@ mod tests {
             "text": "transcribed",
             "usage": {"type": "duration", "seconds": 12.5}
         });
-        assert!(
-            !observe_non_stream_json_value_for_shape(&duration_audio, UsageShape::OpenaiAudio)
-                .usage
-                .present
+        let duration_usage =
+            observe_non_stream_json_value_for_shape(&duration_audio, UsageShape::OpenaiAudio).usage;
+        assert!(duration_usage.present && duration_usage.billable_present);
+        assert_eq!(
+            duration_usage.media_usage.unwrap().audio_seconds,
+            Some(12.5)
         );
+        for seconds in [serde_json::json!(-1), serde_json::json!("4"), Value::Null] {
+            let malformed = serde_json::json!({"usage": {"type": "duration", "seconds": seconds}});
+            assert!(
+                !observe_non_stream_json_value_for_shape(&malformed, UsageShape::OpenaiAudio)
+                    .usage
+                    .present
+            );
+        }
+        let split_audio = serde_json::json!({
+            "text": "transcribed",
+            "usage": {"type": "tokens", "input_tokens": 38, "output_tokens": 20,
+                "input_token_details": {"text_tokens": 1, "audio_tokens": 37}}
+        });
+        let split = observe_non_stream_json_value_for_shape(&split_audio, UsageShape::OpenaiAudio)
+            .usage
+            .modalities
+            .unwrap()
+            .input;
+        assert_eq!((split.text, split.audio), (Some(1), Some(37)));
+        let mut streamed = UsageCounts::default();
+        for event in [
+            serde_json::json!({"type": "transcript.text.delta", "delta": "hi"}),
+            serde_json::json!({"type": "transcript.text.done", "text": "hi",
+                "usage": {"type": "duration", "seconds": 4}}),
+        ] {
+            let _ = accumulate_sse_usage_value_for_shape_with_policy(
+                &event,
+                None,
+                &mut streamed,
+                UsageShape::OpenaiAudio,
+                ServiceTierMergePolicy::Standard,
+            );
+        }
+        assert_eq!(streamed.media_usage.unwrap().audio_seconds, Some(4.0));
         let non_image = serde_json::json!({
             "usage": {
                 "input_tokens": 11,
@@ -5342,5 +6047,797 @@ mod tests {
             UsageShape::OpenaiChatCompletions,
         );
         assert_eq!(openai_obs.usage.service_tier.as_deref(), Some("priority"));
+    }
+
+    fn split(
+        input: [Option<u64>; 5],
+        cache_read: [Option<u64>; 5],
+        output: [Option<u64>; 5],
+    ) -> Option<ModalityUsage> {
+        Some(ModalityUsage {
+            input: modality_counts(input),
+            cache_read: modality_counts(cache_read),
+            tool_input: ModalityCounts::default(),
+            output: modality_counts(output),
+        })
+    }
+
+    const NO_BUCKETS: [Option<u64>; 5] = [None; 5];
+
+    fn text(count: u64) -> [Option<u64>; 5] {
+        [Some(count), None, None, None, None]
+    }
+
+    fn audio(count: u64) -> [Option<u64>; 5] {
+        [None, Some(count), None, None, None]
+    }
+
+    #[test]
+    fn captured_gemini_audio_responses_keep_totals_and_modality_splits() {
+        for (name, body, totals, modalities) in [
+            (
+                "3.5 transcribe",
+                include_str!("../tests/fixtures/gemini_audio/transcribe.json"),
+                (107, 14, 0),
+                split(audio(107), NO_BUCKETS, text(14)),
+            ),
+            (
+                "3.8 flash audio input",
+                include_str!("../tests/fixtures/gemini_audio/audio-input.json"),
+                (110, 39, 25),
+                split([Some(3), Some(107), None, None, None], NO_BUCKETS, text(14)),
+            ),
+            (
+                "3.8 flash TTS",
+                include_str!("../tests/fixtures/gemini_audio/tts.json"),
+                (3, 27, 0),
+                split(text(3), NO_BUCKETS, audio(27)),
+            ),
+        ] {
+            let plain: Value = serde_json::from_str(body).expect("captured response is JSON");
+            let wrapped = serde_json::json!({"response": plain});
+            let array = serde_json::json!([plain]);
+            for value in [&plain, &wrapped, &array] {
+                let usage =
+                    usage_from_value_for_shape(value, Some(UsageShape::GeminiGenerateContent));
+                assert_eq!(
+                    (
+                        usage.input_tokens,
+                        usage.output_tokens,
+                        usage.thinking_tokens
+                    ),
+                    totals,
+                    "{name}"
+                );
+                assert_eq!(usage.modalities, modalities, "{name}");
+                assert!(usage.has_billable_usage(), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn captured_tts_stream_is_measured_only_by_its_final_frame() {
+        let stream = include_str!("../tests/fixtures/gemini_audio/tts-stream.sse");
+        let mut usage = UsageCounts::default();
+        let frames = stream.split_inclusive("\n\n").collect::<Vec<_>>();
+        assert_eq!(frames.len(), 16);
+        for (index, frame) in frames.iter().enumerate() {
+            accumulate_sse_usage_for_shape(
+                &parse_sse_event(frame.as_bytes()),
+                &mut usage,
+                UsageShape::GeminiGenerateContent,
+            );
+            assert_eq!(usage.has_billable_usage(), index == 15, "frame {index}");
+            assert_eq!(usage.present, index == 15, "frame {index}");
+            assert_eq!(usage.service_tier.as_deref(), Some("standard"));
+        }
+        assert_eq!((usage.input_tokens, usage.output_tokens), (3, 29));
+        assert_eq!(usage.modalities, split(text(3), NO_BUCKETS, audio(29)));
+    }
+
+    #[test]
+    fn gemini_metadata_must_prove_a_measured_zero() {
+        for metadata in [
+            serde_json::json!({}),
+            serde_json::json!({"trafficType": "ON_DEMAND"}),
+            serde_json::json!({"promptTokenCount": null, "candidatesTokenCount": "4"}),
+            serde_json::json!({"cachedContentTokenCount": 0}),
+            serde_json::json!({"candidatesTokenCount": 0, "thoughtsTokenCount": 0}),
+            serde_json::json!({"totalTokenCount": 0}),
+            serde_json::json!({"promptTokenCount": 0, "totalTokenCount": 9}),
+            serde_json::json!({"promptTokenCount": 0, "candidatesTokenCount": 0, "totalTokenCount": 9}),
+        ] {
+            for shape in [UsageShape::GeminiGenerateContent, UsageShape::GeminiEmbed] {
+                let usage = usage_from_value_for_shape(
+                    &serde_json::json!({"usageMetadata": metadata}),
+                    Some(shape),
+                );
+                assert!(!usage.present && !usage.has_billable_usage(), "{metadata}");
+            }
+            assert!(!gemini_message_usage(&metadata).has_billable_usage());
+        }
+        for metadata in [
+            serde_json::json!({"promptTokenCount": 0, "candidatesTokenCount": 0}),
+            serde_json::json!({"promptTokenCount": 0, "totalTokenCount": 0}),
+            serde_json::json!({"promptTokenCount": 7}),
+            serde_json::json!({"cachedContentTokenCount": 0, "responseTokenCount": 2}),
+        ] {
+            assert!(
+                gemini_message_usage(&metadata).has_billable_usage(),
+                "{metadata}"
+            );
+        }
+        // An embedding has no output to report.
+        let zero = usage_from_value_for_shape(
+            &serde_json::json!({"usageMetadata": {"promptTokenCount": 0}}),
+            Some(UsageShape::GeminiEmbed),
+        );
+        assert!(zero.has_billable_usage());
+
+        // A later metadata-only frame does not erase what was measured.
+        let mut usage = UsageCounts::default();
+        for payload in [
+            r#"{"usageMetadata":{"promptTokenCount":5,"promptTokensDetails":[{"modality":"AUDIO","tokenCount":5}]}}"#,
+            r#"{"usageMetadata":{"trafficType":"ON_DEMAND"}}"#,
+        ] {
+            accumulate_sse_usage_for_shape(
+                &parse_sse_event(&raw_event(payload)),
+                &mut usage,
+                UsageShape::GeminiGenerateContent,
+            );
+        }
+        assert!(usage.has_billable_usage());
+        assert_eq!(usage.modalities, split(audio(5), NO_BUCKETS, NO_BUCKETS));
+    }
+
+    #[test]
+    fn gemini_live_message_counts_either_output_field_once() {
+        let details = serde_json::json!([
+            {"modality": "TEXT", "tokenCount": 2},
+            {"modality": "AUDIO", "tokenCount": 5}
+        ]);
+        for metadata in [
+            serde_json::json!({"promptTokenCount": 9, "candidatesTokenCount": 7,
+                "candidatesTokensDetails": details, "thoughtsTokenCount": 3}),
+            serde_json::json!({"promptTokenCount": 9, "responseTokenCount": 7,
+                "responseTokensDetails": details, "thoughtsTokenCount": 3}),
+            serde_json::json!({"promptTokenCount": 9, "candidatesTokenCount": 7,
+                "responseTokenCount": 7, "candidatesTokensDetails": details,
+                "responseTokensDetails": details, "thoughtsTokenCount": 3}),
+        ] {
+            let usage = gemini_message_usage(&metadata);
+            assert_eq!(
+                (
+                    usage.input_tokens,
+                    usage.output_tokens,
+                    usage.thinking_tokens
+                ),
+                (9, 10, 3)
+            );
+            assert_eq!(
+                usage.modalities.expect("split reported").output,
+                modality_counts([Some(2), Some(5), None, None, None])
+            );
+        }
+        let zero = gemini_message_usage(&serde_json::json!({
+            "candidatesTokenCount": 0, "responseTokenCount": 8
+        }));
+        assert_eq!(zero.output_tokens, 0);
+    }
+
+    #[test]
+    fn gemini_cache_is_partitioned_by_modality_or_left_unknown() {
+        let usage = |prompt: Value, cached: u64, cache: Value| {
+            let total: u64 = prompt
+                .as_array()
+                .expect("prompt details")
+                .iter()
+                .filter_map(|detail| detail["tokenCount"].as_u64())
+                .sum();
+            let mut metadata = serde_json::json!({
+                "promptTokenCount": total,
+                "promptTokensDetails": prompt,
+                "cachedContentTokenCount": cached,
+            });
+            if !cache.is_null() {
+                metadata["cacheTokensDetails"] = cache;
+            }
+            gemini_message_usage(&metadata).modalities
+        };
+        let audio_100 = serde_json::json!([{"modality": "AUDIO", "tokenCount": 100}]);
+        let mixed = serde_json::json!([
+            {"modality": "TEXT", "tokenCount": 10},
+            {"modality": "AUDIO", "tokenCount": 90}
+        ]);
+
+        // Reported split, and the same split implied by a single modality.
+        let cached = serde_json::json!([{"modality": "AUDIO", "tokenCount": 40}]);
+        for cache in [cached, Value::Null] {
+            assert_eq!(
+                usage(audio_100.clone(), 40, cache),
+                split(audio(60), audio(40), NO_BUCKETS)
+            );
+        }
+        assert_eq!(
+            usage(
+                mixed.clone(),
+                40,
+                serde_json::json!([
+                    {"modality": "TEXT", "tokenCount": 4},
+                    {"modality": "AUDIO", "tokenCount": 36}
+                ])
+            ),
+            split(
+                [Some(6), Some(54), None, None, None],
+                [Some(4), Some(36), None, None, None],
+                NO_BUCKETS
+            )
+        );
+        // The whole prompt was cached, so no choice is left.
+        assert_eq!(
+            usage(mixed.clone(), 100, Value::Null),
+            split(
+                [Some(0), Some(0), None, None, None],
+                [Some(10), Some(90), None, None, None],
+                NO_BUCKETS
+            )
+        );
+        // Either modality could hold the cached tokens.
+        assert_eq!(
+            usage(mixed.clone(), 5, Value::Null),
+            split(NO_BUCKETS, NO_BUCKETS, NO_BUCKETS)
+        );
+        // More cached audio than audio, and more cached detail than cache.
+        for (cached, detail) in [(95, 95), (20, 30)] {
+            assert_eq!(
+                usage(
+                    mixed.clone(),
+                    cached,
+                    serde_json::json!([
+                        {"modality": "AUDIO", "tokenCount": detail}
+                    ])
+                ),
+                split(NO_BUCKETS, NO_BUCKETS, NO_BUCKETS)
+            );
+        }
+    }
+
+    #[test]
+    fn single_modality_cache_keeps_image_tokens_within_uncached_input() {
+        let usage = gemini_message_usage(&serde_json::json!({
+            "promptTokenCount": 100,
+            "promptTokensDetails": [{"modality": "IMAGE", "tokenCount": 100}],
+            "cachedContentTokenCount": 40
+        }));
+        assert_eq!(usage.input_tokens, 60);
+        assert_eq!(usage.input_image_tokens, Some(60));
+    }
+
+    #[test]
+    fn gemini_stream_splits_follow_the_counter_they_describe() {
+        let mut usage = UsageCounts::default();
+        let mut observe = |payload: &str| {
+            accumulate_sse_usage_for_shape(
+                &parse_sse_event(&raw_event(payload)),
+                &mut usage,
+                UsageShape::GeminiGenerateContent,
+            );
+            usage.modalities
+        };
+        assert_eq!(
+            observe(
+                r#"{"usageMetadata":{"promptTokenCount":100,"promptTokensDetails":[{"modality":"AUDIO","tokenCount":100}],"candidatesTokenCount":4,"candidatesTokensDetails":[{"modality":"AUDIO","tokenCount":4}]}}"#
+            ),
+            split(audio(100), NO_BUCKETS, audio(4))
+        );
+        // Cumulative replacement, with the cache counter arriving late.
+        assert_eq!(
+            observe(
+                r#"{"usageMetadata":{"cachedContentTokenCount":30,"candidatesTokenCount":9,"candidatesTokensDetails":[{"modality":"AUDIO","tokenCount":9}]}}"#
+            ),
+            split(audio(70), audio(30), audio(9))
+        );
+        // The total moved without a split, so the old split no longer describes it.
+        assert_eq!(
+            observe(r#"{"usageMetadata":{"candidatesTokenCount":12}}"#),
+            split(audio(70), audio(30), NO_BUCKETS)
+        );
+    }
+
+    #[test]
+    fn gemini_tool_input_split_stays_apart_from_the_prompt() {
+        let usage = gemini_message_usage(&serde_json::json!({
+            "promptTokenCount": 10,
+            "promptTokensDetails": [{"modality": "TEXT", "tokenCount": 10}],
+            "toolUsePromptTokenCount": 25,
+            "toolUsePromptTokensDetails": [{"modality": "AUDIO", "tokenCount": 25}]
+        }));
+        let modalities = usage.modalities.expect("split reported");
+        assert_eq!(usage.tool_use_prompt_tokens, Some(25));
+        assert_eq!(modalities.input, modality_counts(text(10)));
+        assert_eq!(modalities.tool_input, modality_counts(audio(25)));
+    }
+
+    #[test]
+    fn gemini_embedding_audio_is_input_only() {
+        for field in ["promptTokenDetails", "promptTokensDetails"] {
+            let usage = usage_from_value_for_shape(
+                &serde_json::json!({
+                    "embedding": {"values": [0.1]},
+                    "usageMetadata": {
+                        "promptTokenCount": 35,
+                        field: [
+                            {"modality": "TEXT", "tokenCount": 3},
+                            {"modality": "AUDIO", "tokenCount": 32}
+                        ]
+                    }
+                }),
+                Some(UsageShape::GeminiEmbed),
+            );
+            assert_eq!((usage.input_tokens, usage.output_tokens), (35, 0));
+            assert_eq!(
+                usage.modalities,
+                split(
+                    [Some(3), Some(32), None, None, None],
+                    NO_BUCKETS,
+                    NO_BUCKETS
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn openai_shaped_audio_details_are_kept_only_for_audio_requests() {
+        let observe = |usage: Value| {
+            usage_from_value_for_shape(
+                &serde_json::json!({"usage": usage}),
+                Some(UsageShape::OpenaiChatCompletions),
+            )
+            .modalities
+        };
+        assert_eq!(
+            observe(serde_json::json!({
+                "prompt_tokens": 110, "completion_tokens": 14,
+                "prompt_tokens_details": {"audio_tokens": 107},
+                "completion_tokens_details": {"audio_tokens": 0}
+            })),
+            split(audio(107), NO_BUCKETS, audio(0))
+        );
+        for usage in [
+            serde_json::json!({"prompt_tokens": 110, "completion_tokens": 14}),
+            serde_json::json!({
+                "prompt_tokens": 110, "completion_tokens": 14,
+                "prompt_tokens_details": {"audio_tokens": 0, "cached_tokens": 64},
+                "completion_tokens_details": {"audio_tokens": 0, "reasoning_tokens": 3}
+            }),
+        ] {
+            assert_eq!(observe(usage), None);
+        }
+    }
+
+    #[test]
+    fn modality_totals_add_without_turning_absent_into_zero() {
+        let mut total = None;
+        add_modality_usage(&mut total, None);
+        assert_eq!(total, None);
+        add_modality_usage(&mut total, split(audio(132), NO_BUCKETS, text(14)));
+        add_modality_usage(&mut total, split(audio(166), NO_BUCKETS, text(14)));
+        assert_eq!(total, split(audio(298), NO_BUCKETS, text(28)));
+    }
+
+    #[test]
+    fn grounding_queries_count_once_per_usage() {
+        let metadata = serde_json::json!({"webSearchQueries": ["a", "b", "a"]});
+        let mut usage = UsageCounts::default();
+        gemini_grounding_usage([&metadata, &metadata].into_iter(), &mut usage);
+        assert_eq!(
+            usage.server_side_tool_usage,
+            Some(BTreeMap::from([("web_search".to_owned(), 2)]))
+        );
+    }
+
+    fn observe_muse(value: &Value, shape: UsageShape) -> UsageCounts {
+        observe_non_stream_json_value_for_shape(value, shape).usage
+    }
+
+    fn stream_muse(events: &[Value], shape: UsageShape) -> UsageCounts {
+        let mut usage = UsageCounts::default();
+        for event in events {
+            accumulate_sse_usage_value_for_shape_with_policy(
+                event,
+                None,
+                &mut usage,
+                shape,
+                ServiceTierMergePolicy::Standard,
+            );
+        }
+        usage
+    }
+
+    #[test]
+    fn muse_token_usage_counts_cached_input_once_in_every_wire_format() {
+        let responses_usage = serde_json::json!({
+            "input_tokens": 1847, "output_tokens": 98, "total_tokens": 1945,
+            "input_tokens_details": {"cached_tokens": 1792},
+            "output_tokens_details": {"reasoning_tokens": 40}
+        });
+        let chat = serde_json::json!({"usage": {
+            "prompt_tokens": 1847, "completion_tokens": 98, "total_tokens": 1945,
+            "prompt_tokens_details": {"cached_tokens": 1792},
+            "completion_tokens_details": {"reasoning_tokens": 40}
+        }});
+        let messages_usage = serde_json::json!({
+            "input_tokens": 1847, "output_tokens": 98, "cache_read_input_tokens": 1792,
+            "output_tokens_details": {"thinking_tokens": 40}
+        });
+        for (name, usage) in [
+            (
+                "responses body",
+                observe_muse(
+                    &serde_json::json!({"status": "completed", "usage": responses_usage}),
+                    UsageShape::MuseResponses,
+                ),
+            ),
+            (
+                "responses stream",
+                stream_muse(
+                    &[
+                        serde_json::json!({"type": "response.created", "response": {"usage": null}}),
+                        serde_json::json!({
+                            "type": "response.completed",
+                            "response": {"usage": responses_usage}
+                        }),
+                    ],
+                    UsageShape::MuseResponses,
+                ),
+            ),
+            (
+                "chat body",
+                observe_muse(&chat, UsageShape::OpenaiChatCompletions),
+            ),
+            (
+                "chat stream",
+                stream_muse(
+                    std::slice::from_ref(&chat),
+                    UsageShape::OpenaiChatCompletions,
+                ),
+            ),
+            (
+                "messages body",
+                observe_muse(
+                    &serde_json::json!({"content": [], "usage": messages_usage}),
+                    UsageShape::MuseMessages,
+                ),
+            ),
+            (
+                "messages stream",
+                stream_muse(
+                    &[
+                        serde_json::json!({
+                            "type": "message_start",
+                            "message": {"usage": {"input_tokens": 0, "output_tokens": 0}}
+                        }),
+                        serde_json::json!({"type": "message_delta", "usage": messages_usage}),
+                    ],
+                    UsageShape::MuseMessages,
+                ),
+            ),
+        ] {
+            assert!(usage.has_billable_usage(), "{name}");
+            assert_eq!(usage.input_tokens, 55, "{name}");
+            assert_eq!(usage.cache_read_input_tokens, 1792, "{name}");
+            assert_eq!(usage.output_tokens, 98, "{name}");
+            assert_eq!(usage.thinking_tokens, 40, "{name}");
+            assert_eq!(usage.cache_read_evidence, CacheTokenEvidence::Positive);
+            assert_eq!(usage.media_usage, None, "{name}");
+        }
+    }
+
+    #[test]
+    fn muse_messages_cached_counts_larger_than_input_are_separate_counters() {
+        for (input, read, creation, expected_input) in [
+            (100, 100, 0, 0),
+            (100, 101, 0, 100),
+            (100, 60, 30, 10),
+            (100, 60, 50, 100),
+            (100, 0, 0, 100),
+        ] {
+            let usage = observe_muse(
+                &serde_json::json!({"usage": {
+                    "input_tokens": input, "output_tokens": 1,
+                    "cache_read_input_tokens": read, "cache_creation_input_tokens": creation
+                }}),
+                UsageShape::MuseMessages,
+            );
+            assert_eq!(
+                usage.input_tokens, expected_input,
+                "{input}/{read}/{creation}"
+            );
+            assert_eq!(usage.cache_read_input_tokens, read);
+            assert_eq!(usage.cache_creation_input_tokens, creation);
+        }
+    }
+
+    #[test]
+    fn muse_responses_report_searches_code_runs_history_and_segmentation() {
+        let response = serde_json::json!({
+            "status": "completed",
+            "previous_response_id": "resp_prior",
+            "output": [
+                {"type": "web_search_call", "status": "completed"},
+                {"type": "web_search_call", "status": "completed",
+                 "action": {"type": "search", "query": "a", "queries": ["a", "b"]}},
+                {"type": "web_search_call", "status": "completed",
+                 "action": {"type": "open_page", "url": "https://example.com"}},
+                {"type": "web_search_call", "status": "failed",
+                 "action": {"type": "search", "query": "c"}},
+                {"type": "code_interpreter_call", "status": "completed"},
+                {"type": "message", "content": []}
+            ],
+            "usage": {"input_tokens": 10, "output_tokens": 5}
+        });
+        let body = observe_muse(&response, UsageShape::MuseResponses);
+        let streamed = stream_muse(
+            &[
+                serde_json::json!({
+                    "type": "response.output_item.done",
+                    "item": {"type": "web_search_call", "status": "completed"}
+                }),
+                serde_json::json!({"type": "response.completed", "response": response}),
+            ],
+            UsageShape::MuseResponses,
+        );
+        for usage in [body, streamed] {
+            assert_eq!(
+                usage.media_usage,
+                Some(MediaUsage {
+                    web_search_queries: Some(3),
+                    ..MediaUsage::default()
+                })
+            );
+            assert_eq!(
+                usage.server_side_tool_usage,
+                Some(BTreeMap::from([("code_interpreter".to_owned(), 1)]))
+            );
+            assert!(usage.input_history_unreported);
+        }
+
+        for (field, expected) in [
+            (
+                "images_processed",
+                MediaUsage {
+                    segmented_images: Some(1),
+                    ..MediaUsage::default()
+                },
+            ),
+            (
+                "video_frames_processed",
+                MediaUsage {
+                    segmented_frames: Some(50),
+                    ..MediaUsage::default()
+                },
+            ),
+        ] {
+            let count = expected
+                .segmented_images
+                .or(expected.segmented_frames)
+                .unwrap();
+            let mut reported = serde_json::json!({"input_tokens": 1, "output_tokens": 1});
+            reported[field] = count.into();
+            let usage = observe_muse(
+                &serde_json::json!({"previous_response_id": null, "usage": reported}),
+                UsageShape::MuseResponses,
+            );
+            assert_eq!(usage.media_usage, Some(expected), "{field}");
+            assert!(!usage.input_history_unreported);
+        }
+    }
+
+    #[test]
+    fn muse_queued_background_response_has_no_billable_usage() {
+        let usage = observe_muse(
+            &serde_json::json!({"status": "queued", "background": true, "output": [], "usage": null}),
+            UsageShape::MuseResponses,
+        );
+        assert!(!usage.has_billable_usage());
+        assert_eq!(usage.media_usage, None);
+    }
+
+    #[test]
+    fn muse_messages_count_server_tools_once() {
+        let search = serde_json::json!({
+            "type": "server_tool_use", "name": "web_search", "input": {"query": "q"}
+        });
+        let open = serde_json::json!({
+            "type": "server_tool_use", "name": "web_search", "input": {"url": "https://example.com"}
+        });
+        let run = serde_json::json!({
+            "type": "server_tool_use", "name": "code_execution", "input": {"code": "1"}
+        });
+        let body = observe_muse(
+            &serde_json::json!({
+                "content": [search, open, run, {"type": "tool_use", "name": "web_search"}],
+                "usage": {"input_tokens": 1, "output_tokens": 1}
+            }),
+            UsageShape::MuseMessages,
+        );
+        let streamed = stream_muse(
+            &[
+                serde_json::json!({"type": "content_block_start", "content_block": {
+                    "type": "server_tool_use", "name": "web_search", "input": {}
+                }}),
+                serde_json::json!({"type": "content_block_delta", "delta": {
+                    "type": "input_json_delta", "partial_json": "{\"query\":\"q\"}"
+                }}),
+                serde_json::json!({"type": "content_block_start", "content_block": run}),
+                serde_json::json!({"type": "message_delta", "usage": {"output_tokens": 1}}),
+            ],
+            UsageShape::MuseMessages,
+        );
+        for usage in [body, streamed] {
+            assert_eq!(
+                usage.media_usage.and_then(|media| media.web_search_queries),
+                Some(1)
+            );
+            assert_eq!(
+                usage.server_side_tool_usage,
+                Some(BTreeMap::from([("code_interpreter".to_owned(), 1)]))
+            );
+        }
+    }
+
+    #[test]
+    fn muse_images_count_final_images_and_keep_zero_apart_from_unreported() {
+        for (body, expected) in [
+            (
+                r#"{"data":[{"b64_json":"QUJD"},{"url":"https://example.com/1"}],"usage":{"input_tokens":7,"output_tokens":9}}"#,
+                Some(2),
+            ),
+            (r#"{"data":[]}"#, Some(0)),
+            (r#"{"created":1}"#, None),
+        ] {
+            let value: Value = serde_json::from_str(body).unwrap();
+            for usage in [
+                observe_muse_images_json_body(body.as_bytes()).usage,
+                observe_muse(&value, UsageShape::MuseImages),
+            ] {
+                assert_eq!(
+                    usage.media_usage.as_ref().and_then(|media| media.images),
+                    expected,
+                    "{body}"
+                );
+                assert_eq!(usage.has_billable_usage(), expected.is_some(), "{body}");
+            }
+        }
+
+        let streamed = stream_muse(
+            &[
+                serde_json::json!({"type": "image_generation.partial_image", "b64_json": "QQ=="}),
+                serde_json::json!({"type": "image_generation.completed", "b64_json": "QQ=="}),
+                serde_json::json!({
+                    "type": "image_generation.completed", "b64_json": "QQ==",
+                    "usage": {"input_tokens": 7, "output_tokens": 9}
+                }),
+            ],
+            UsageShape::MuseImages,
+        );
+        assert_eq!(streamed.media_usage.and_then(|media| media.images), Some(2));
+        assert_eq!(streamed.output_tokens, 9);
+
+        let in_response = observe_muse(
+            &serde_json::json!({
+                "output": [
+                    {"type": "image_generation_call", "result": "QQ=="},
+                    {"type": "image_generation_call", "result": null}
+                ],
+                "usage": {"input_tokens": 1, "output_tokens": 1}
+            }),
+            UsageShape::MuseResponses,
+        );
+        assert_eq!(
+            in_response.media_usage.and_then(|media| media.images),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn muse_video_is_billable_only_when_completed_with_reported_seconds() {
+        let reported = serde_json::json!({
+            "output_video_seconds": 10, "input_video_seconds": 0, "input_images": 2
+        });
+        for (video, billable, media) in [
+            (
+                serde_json::json!({"status": "queued", "seconds": "10"}),
+                false,
+                None,
+            ),
+            (
+                serde_json::json!({"status": "failed", "seconds": "10", "usage": reported}),
+                false,
+                None,
+            ),
+            (
+                serde_json::json!({"object": "list", "data": [
+                    {"status": "completed", "usage": reported}
+                ]}),
+                false,
+                None,
+            ),
+            // `seconds` alone does not say whether input video was billed.
+            (
+                serde_json::json!({"status": "completed", "seconds": "10"}),
+                false,
+                None,
+            ),
+            (
+                serde_json::json!({"status": "completed", "usage": null}),
+                false,
+                None,
+            ),
+            (
+                serde_json::json!({"status": "completed", "seconds": "10", "usage": reported}),
+                true,
+                Some(MediaUsage {
+                    output_video_seconds: Some(10.0),
+                    input_video_seconds: Some(0.0),
+                    ..MediaUsage::default()
+                }),
+            ),
+            (
+                serde_json::json!({"status": "completed", "usage": {
+                    "output_video_seconds": "4.5", "input_video_seconds": -1
+                }}),
+                false,
+                None,
+            ),
+            (
+                serde_json::json!({"status": "completed", "usage": {
+                    "output_video_seconds": "4.5", "input_video_seconds": 0
+                }}),
+                true,
+                Some(MediaUsage {
+                    output_video_seconds: Some(4.5),
+                    input_video_seconds: Some(0.0),
+                    ..MediaUsage::default()
+                }),
+            ),
+        ] {
+            let usage = observe_muse(&video, UsageShape::MuseVideo);
+            assert_eq!(usage.has_billable_usage(), billable, "{video}");
+            assert_eq!(usage.media_usage, media, "{video}");
+        }
+    }
+
+    #[test]
+    fn muse_transcription_uses_the_last_cumulative_audio_time_in_whole_seconds() {
+        let seconds = |usage: &UsageCounts| {
+            usage
+                .media_usage
+                .as_ref()
+                .and_then(|media| media.audio_seconds)
+        };
+        for (ms, expected) in [(8_240, Some(8.0)), (999, Some(0.0)), (1_000, Some(1.0))] {
+            let usage = observe_muse(
+                &serde_json::json!({"transcript": "hi", "audioDurationMs": ms}),
+                UsageShape::MuseTranscribe,
+            );
+            assert_eq!(seconds(&usage), expected, "{ms}");
+        }
+        let streamed = stream_muse(
+            &[
+                serde_json::json!({"type": "transcript", "audioProcessedMs": 2_400}),
+                serde_json::json!({"type": "audioProgress", "audioProcessedMs": 4_640}),
+                serde_json::json!({"type": "speechComplete", "audioProcessedMs": 3_600}),
+            ],
+            UsageShape::MuseTranscribe,
+        );
+        assert_eq!(seconds(&streamed), Some(4.0));
+
+        let unreported = stream_muse(
+            &[serde_json::json!({"type": "transcript", "transcript": "hi"})],
+            UsageShape::MuseTranscribe,
+        );
+        assert_eq!(seconds(&unreported), None);
+        assert!(!unreported.has_billable_usage());
     }
 }

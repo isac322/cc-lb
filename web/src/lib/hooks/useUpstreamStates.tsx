@@ -70,13 +70,14 @@ const CLOCK_TICK_MS = 30_000;
 // The recent rate needs a tenth of each window (30 min, 16.8 h) whatever range
 // the charts show, so each length has its own small series request.
 const RECENT_SHORT = {
-  windows: '5h,gemini_5h,third_party_5h',
+  windows: '5h,gemini_5h,third_party_5h,muse_5h',
   source: 'merged',
   rangeSecs: 3_600,
   bucketSecs: 300,
 } as const;
 const RECENT_WEEKLY = {
-  windows: '7d,7d_fable,7d_sonnet,7d_opus,gemini_7d,third_party_7d,xai_weekly',
+  windows:
+    '7d,7d_fable,7d_sonnet,7d_opus,gemini_7d,third_party_7d,xai_weekly,muse_7d',
   source: 'merged',
   rangeSecs: 20 * 3_600,
   bucketSecs: 1_800,
@@ -195,7 +196,7 @@ export function UpstreamStatesProvider({ children }: { children: ReactNode }) {
   const latestIds = useMemo(
     () =>
       (upstreams ?? [])
-        .filter((upstream) => upstream.kind !== 'xai_api_key')
+        .filter(({ kind }) => kind !== 'xai_api_key' && kind !== 'muse_api_key')
         .map((upstream) => upstream.id)
         .join(','),
     [upstreams],
@@ -268,6 +269,7 @@ export function UpstreamStatesProvider({ children }: { children: ReactNode }) {
             nudge: nudges.get(upstream.id) ?? null,
             runtime: runtimeById.get(upstream.id),
             billingStop: stops.get(upstream.id),
+            windows: reading?.windows,
             canReconnect,
             canCheck,
             nowUnixSecs,

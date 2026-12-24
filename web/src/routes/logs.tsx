@@ -33,10 +33,7 @@ import {
   type OnRequestFilter,
   RequestEventsTable,
 } from '../components/ui/RequestEventsTable';
-import {
-  eventIdentity,
-  providerFromModel,
-} from '../components/ui/requestResult';
+import { eventIdentity } from '../components/ui/requestResult';
 import {
   type StripBucket,
   TimeRangeStrip,
@@ -61,6 +58,7 @@ import {
 } from '../lib/logRows';
 import { LOGS_PAGE_SIZE } from '../lib/logsPagination';
 import {
+  inferProviderFromModel,
   PROVIDER_LABELS,
   type ProviderFamily,
   providerOf,
@@ -261,7 +259,7 @@ export function presetFor(
 function parseId(text: string): FilterOption | null {
   return /^[\w:.-]{12,}$/.test(text) &&
     /\d/.test(text) &&
-    providerFromModel(text) == null
+    inferProviderFromModel(text) == null
     ? { value: text, label: text }
     : null;
 }
@@ -866,6 +864,9 @@ function LogsPage() {
                   {...tableProps}
                   events={slowest}
                   loading={feed.loading}
+                  searchedToMs={feed.searchedToMs}
+                  searchingOlder={feed.searchingOlder}
+                  onSearchOlder={() => void feed.searchOlder()}
                   byDay={false}
                 />
               </SlowestRows>
@@ -970,14 +971,16 @@ function SlowestRows({
             ? `Slowest ${shown} of ${loaded} loaded requests`
             : `Slowest of ${loaded} loaded requests`}
         </span>
-        <Button
-          variant="ghost"
-          loading={loadingNext}
-          disabled={!feed.hasMore}
-          onClick={() => void nextPage()}
-        >
-          {feed.hasMore ? 'Load more' : 'All loaded'}
-        </Button>
+        {feed.searchedToMs === null ? (
+          <Button
+            variant="ghost"
+            loading={loadingNext}
+            disabled={!feed.hasMore}
+            onClick={() => void nextPage()}
+          >
+            {feed.hasMore ? 'Load more' : 'All loaded'}
+          </Button>
+        ) : null}
         <Button
           variant="ghost"
           onClick={() => {

@@ -1513,6 +1513,7 @@ fn provider_hook_credential_kinds(
                         }
                         "openai" => vec!["openai_api_key".to_owned(), "openai_oauth".to_owned()],
                         "xai" => vec!["xai_api_key".to_owned(), "xai_oauth".to_owned()],
+                        "muse" => vec!["muse_api_key".to_owned(), "muse_oauth".to_owned()],
                         "gemini" => vec![
                             "gemini_api_key".to_owned(),
                             "gemini_oauth".to_owned(),

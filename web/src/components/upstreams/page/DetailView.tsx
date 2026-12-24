@@ -84,12 +84,13 @@ type ConnectChange = 'replace' | 'to-wif' | 'from-wif';
 
 const CONNECTION = '#upstream-connection';
 const BILLING = '#upstream-billing';
+const LIMITS = '#upstream-limits';
 
 interface StatusLink {
   tone: FaultNote['tone'];
   words: string;
   /** The section that explains and fixes it. */
-  target: typeof CONNECTION | typeof BILLING;
+  target: typeof CONNECTION | typeof BILLING | typeof LIMITS;
 }
 
 /** Said only when something is wrong or unknown; the limits speak below. */
@@ -109,7 +110,12 @@ function useStatusLinks(state: UpstreamState): StatusLink[] {
       return {
         tone,
         words: `${words}${stop}`,
-        target: code === 'billing_stopped' ? BILLING : CONNECTION,
+        target:
+          code === 'billing_stopped'
+            ? BILLING
+            : code === 'plan_inactive'
+              ? LIMITS
+              : CONNECTION,
       };
     },
   );

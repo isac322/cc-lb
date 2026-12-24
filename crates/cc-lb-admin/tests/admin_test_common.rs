@@ -352,6 +352,7 @@ pub fn sealed_oauth_tokens(upstream_id: uuid::Uuid) -> cc_lb_storage_api::OAuthT
         oauth_profile: Default::default(),
         scopes: Vec::new(),
         never_refresh: false,
+        muse: None,
     };
     cc_lb_storage_api::OAuthTokensCreate {
         tokens: cc_lb_aead::EncryptedOAuthTokens::encrypt(

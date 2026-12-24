@@ -30,5 +30,6 @@
   "key_expired",
   "output_cap_exceeded",
   "limit_unsatisfiable",
-  "limit_unavailable"
+  "limit_unavailable",
+  "muse_subscription_requires_muse_code"
 ]

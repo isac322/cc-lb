@@ -166,7 +166,8 @@ pub fn credential_failure_is_terminal_for_mode(
         UpstreamKind::AnthropicOauth
         | UpstreamKind::OpenaiOauth
         | UpstreamKind::GeminiOauth
-        | UpstreamKind::XaiOauth => cc_lb_oauth_protocol::refresh_requires_reconnect(reason),
+        | UpstreamKind::XaiOauth
+        | UpstreamKind::MuseOauth => cc_lb_oauth_protocol::refresh_requires_reconnect(reason),
         _ => false,
     }
 }
@@ -244,6 +245,25 @@ pub struct UpstreamRecord {
 }
 
 impl UpstreamRecord {
+    /// The Vertex locations to choose from, primary first, or empty when there
+    /// is no choice. A custom origin serves one location, so only a configured
+    /// list can offer more there.
+    pub fn vertex_location_choices(&self) -> Vec<&str> {
+        let Some(config) = self
+            .vertex
+            .as_ref()
+            .filter(|config| self.base_url.is_none() || !config.fallback_locations.is_empty())
+        else {
+            return Vec::new();
+        };
+        let locations: Vec<&str> = config.locations().collect();
+        if locations.len() > 1 {
+            locations
+        } else {
+            Vec::new()
+        }
+    }
+
     /// Fingerprint of the stored OAuth credential ciphertext. Every
     /// credential write — refresh, reauthorization, replacement — advances
     /// `oauth_token_generation` and produces new ciphertext (random nonce).
@@ -322,6 +342,9 @@ pub struct WifCredentialWriteOptions {
     pub vertex_project_id: Option<String>,
     /// Regional Vertex target location update (`vertex_credential` only).
     pub vertex_location: Option<String>,
+    /// Ordered fallback locations (`vertex_credential` only). `None` preserves;
+    /// an empty list clears. A write that changes nothing else keeps `owner_epoch`.
+    pub vertex_fallback_locations: Option<Vec<Box<str>>>,
     /// Atomic OpenAI reporting scope update (`openai_api_key` only).
     pub openai_reporting_scope: Option<OpenAiReportingScopeUpdate>,
     /// An exchange verified this exact credential before the revision-checked save.
@@ -347,6 +370,9 @@ pub struct UpstreamUpdate {
     pub enabled: Option<bool>,
     pub api_key_ciphertext: Option<Vec<u8>>,
     pub oauth_tokens: Option<OAuthTokensCreate>,
+    /// The caller verified that the replacement credential belongs to the
+    /// stored account, so quota readings and bound resources stay valid.
+    pub same_account: bool,
     pub oauth_token_generation: Option<u64>,
     pub warmup_enabled: Option<bool>,
     pub warmup_dialect_plugin: Option<UpstreamWarmupDialectPlugin>,

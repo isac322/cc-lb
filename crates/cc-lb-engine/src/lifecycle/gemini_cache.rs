@@ -178,8 +178,9 @@ fn prefer_by_age(age_ms: u64, retention: f64, draw: impl FnOnce() -> f64) -> boo
     age_ms < 60_000 || draw() < retention
 }
 
-pub(super) fn lookup(
-    view: &DynamicView,
+pub(super) fn lookup<'v>(
+    view: &'v DynamicView,
+    locations: &mut vertex_location::VertexLocations<'v>,
     principal: &str,
     model: &str,
     keys: &[GeminiPrefix],
@@ -214,7 +215,11 @@ pub(super) fn lookup(
         .filter(|u| allowed.is_empty() || allowed.contains(&u.id))
         .filter(|u| cache::upstream_credentials_routable(view, u))
     {
-        let scope = scope(principal, model, u);
+        // Implicit caches live at one location: score the one that will serve.
+        let Some(effective) = locations.effective(u, now_ms / 1000) else {
+            continue;
+        };
+        let scope = scope(principal, model, effective);
         // For the same model and rate, maximizing expected reads maximizes
         // savings. The price-aware filter consumes this same weighted count.
         let mut best = None;
@@ -332,6 +337,7 @@ mod tests {
                     location: region.into(),
                 },
                 api_version: Default::default(),
+                fallback_locations: Vec::new(),
             }),
             ..Default::default()
         };
@@ -381,7 +387,6 @@ mod tests {
         }
         assert_eq!(predicted_read("gemini-2.5-pro", &h, 0), 10_000);
         assert_eq!(predicted_read("gemini-3.5-flash-lite", &h, 0), 10_000);
-        assert_eq!(predicted_read("gemini-3.8-flash-tts", &h, 0), 10_000);
         for prior in [None, Some(0)] {
             h.read_tokens = prior;
             h.prompt_tokens = 10_000;

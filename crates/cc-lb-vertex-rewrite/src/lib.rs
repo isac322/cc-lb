@@ -55,6 +55,51 @@ pub fn model_id(value: &str) -> Result<&str, VertexRouteError> {
     Ok(value)
 }
 
+/// A model name as a Live setup may spell it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LiveModelRef<'a> {
+    /// The bare model ID, which policy, limits, prices and records use.
+    pub model: &'a str,
+    /// The project and location of a full resource name.
+    pub target: Option<(&'a str, &'a str)>,
+    /// Whether the name is a Vertex publisher resource, which only the Vertex
+    /// address accepts.
+    pub publisher: bool,
+}
+
+/// Reads `projects/{p}/locations/{l}/publishers/google/models/{m}`,
+/// `publishers/google/models/{m}`, `models/{m}` or `{m}`.
+pub fn live_model_ref(value: &str) -> Result<LiveModelRef<'_>, VertexRouteError> {
+    const PUBLISHER: &str = "publishers/google/models/";
+
+    let (target, name) = match value.strip_prefix("projects/") {
+        Some(rest) => {
+            let mut parts = rest.splitn(4, '/');
+            let (Some(project), Some("locations"), Some(location), Some(name)) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                return Err(VertexRouteError::InvalidRoute);
+            };
+            if project.is_empty() || location.is_empty() {
+                return Err(VertexRouteError::InvalidRoute);
+            }
+            (Some((project, location)), name)
+        }
+        None => (None, value),
+    };
+    let (publisher, name) = match name.strip_prefix(PUBLISHER) {
+        // `model_id` would accept a second collection prefix.
+        Some(model) if !model.contains('/') => (true, model),
+        None if target.is_none() => (false, name),
+        _ => return Err(VertexRouteError::InvalidRoute),
+    };
+    Ok(LiveModelRef {
+        model: model_id(name)?,
+        target,
+        publisher,
+    })
+}
+
 pub fn ingress_path(path: &str) -> Result<(VertexRoute, Option<&str>), VertexRouteError> {
     let path = path.strip_prefix("/gemini").unwrap_or(path);
     if path.starts_with("/ws/") {
@@ -86,6 +131,41 @@ pub fn ingress_path(path: &str) -> Result<(VertexRoute, Option<&str>), VertexRou
         return Ok((operation, Some(model_id(model)?)));
     }
     Ok((VertexRoute::ModelGet, Some(model_id(rest)?)))
+}
+
+/// Longest reason a WebSocket close frame can carry (RFC 6455, section 5.5).
+const MAX_CLOSE_REASON_BYTES: usize = 123;
+
+/// Reports whether a Vertex error message says that `model` itself is not
+/// served at the requested location.
+///
+/// Live close reasons may be cut at the frame limit, so a message that ends
+/// there inside the model name still counts. Every other message must name the
+/// exact model.
+pub fn rejects_publisher_model(message: &str, model: &str) -> bool {
+    const LEAD: &str = "publisher model";
+    const RESOURCE: &str = "publishers/google/models/";
+    if !message
+        .get(..LEAD.len())
+        .is_some_and(|lead| lead.eq_ignore_ascii_case(LEAD))
+    {
+        return false;
+    }
+    let Some((_, named)) = message.split_once(RESOURCE) else {
+        return false;
+    };
+    let end = named
+        .bytes()
+        .position(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')))
+        .unwrap_or(named.len());
+    let run = &named[..end];
+    if run == model || run.trim_end_matches('.') == model {
+        return true;
+    }
+    // A multi-byte character at the limit can leave up to three bytes unused.
+    let truncated = end == named.len()
+        && (MAX_CLOSE_REASON_BYTES - 3..=MAX_CLOSE_REASON_BYTES).contains(&message.len());
+    truncated && !run.is_empty() && model.starts_with(run)
 }
 
 pub fn route_query(url: &Url, route: VertexRoute) -> String {
@@ -213,7 +293,7 @@ pub fn rewrite_live_setup_model(
         return Ok(None);
     };
     let value = string_value(frame, &model_field.node).ok_or(VertexRouteError::InvalidBody)?;
-    let model = model_id(&value)?;
+    let model = live_model_ref(&value)?.model;
     let replacement = serde_json::to_vec(&live_model_name(cfg, model))
         .map_err(|_| VertexRouteError::InvalidBody)?;
     let mut out = frame.to_vec();
@@ -434,11 +514,14 @@ fn key_bit(key: JsonKey) -> Option<u8> {
 
 const MAX_JSON_DEPTH: usize = 64;
 
+/// `envelope` marks an object whose fields the proxy reads. There the snake_case
+/// spelling of a field is the same field, and giving both is ambiguous. Anywhere
+/// else, such as in tool arguments, it is opaque data.
 fn scan_value(
     input: &[u8],
     start: usize,
     depth: usize,
-    reject_snake_aliases: bool,
+    envelope: bool,
 ) -> Result<(JsonNode, usize), ()> {
     let start = skip_ws(input, start);
     let byte = *input.get(start).ok_or(())?;
@@ -476,22 +559,17 @@ fn scan_value(
         loop {
             let key_start = pos;
             let key_end = scan_string(input, pos)?;
-            let key = key_kind(input, pos, key_end)?;
-            if reject_snake_aliases
-                && matches!(
-                    key,
-                    JsonKey::SnakeCachedContent | JsonKey::SnakeGenerateContentRequest
-                )
-            {
-                return Err(());
-            }
+            let key = match key_kind(input, pos, key_end)? {
+                JsonKey::SnakeCachedContent if envelope => JsonKey::CachedContent,
+                JsonKey::SnakeGenerateContentRequest if envelope => JsonKey::GenerateContentRequest,
+                key => key,
+            };
             pos = skip_ws(input, key_end);
             if input.get(pos) != Some(&b':') {
                 return Err(());
             }
-            let child_reject_aliases =
-                matches!(key, JsonKey::GenerateContentRequest | JsonKey::Setup);
-            let (node, end) = scan_value(input, pos + 1, depth + 1, child_reject_aliases)?;
+            let child_envelope = matches!(key, JsonKey::GenerateContentRequest | JsonKey::Setup);
+            let (node, end) = scan_value(input, pos + 1, depth + 1, child_envelope)?;
             if let Some(bit) = key_bit(key) {
                 if seen & bit != 0 {
                     return Err(());
@@ -926,6 +1004,7 @@ mod tests {
                 location: "us-central1".into(),
             },
             api_version: VertexApiVersion::V1Beta1,
+            fallback_locations: Vec::new(),
         }
     }
 
@@ -968,14 +1047,103 @@ mod tests {
             )
             .is_err()
         );
-        assert!(
-            rewrite_cached_reference(
-                &Bytes::from_static(br#"{"cached_content":"cachedContents/x"}"#),
-                &regional(),
+    }
+
+    #[test]
+    fn qa_45_snake_case_fields_are_rewritten_under_their_own_names() {
+        const CACHE: &str = "projects/demo-project/locations/us-central1/cachedContents/x";
+        const MODEL: &str =
+            "projects/demo-project/locations/us-central1/publishers/google/models/gemini";
+        let rewrite = |body: &str, route| {
+            rewrite_cached_reference(&Bytes::from(body.to_owned()), &regional(), route)
+        };
+        assert_eq!(
+            rewrite(
+                r#"{"cached_content":"cachedContents/x"}"#,
                 VertexRoute::Generate
             )
-            .is_err()
+            .unwrap(),
+            format!(r#"{{"cached_content":"{CACHE}"}}"#)
         );
+        assert_eq!(
+            rewrite(
+                r#"{"generate_content_request":{"model":"models/gemini","cached_content":"cachedContents/x"}}"#,
+                VertexRoute::Count
+            )
+            .unwrap(),
+            format!(r#"{{"model":"{MODEL}","cached_content":"{CACHE}"}}"#)
+        );
+        assert_eq!(
+            rewrite(
+                r#"{"generate_content_request":{"cached\u005fcontent":"cachedContents/x"},"other":1}"#,
+                VertexRoute::Count
+            )
+            .unwrap(),
+            format!(
+                r#"{{"generate_content_request":{{"cached\u005fcontent":"{CACHE}"}},"other":1}}"#
+            )
+        );
+        for ambiguous in [
+            r#"{"cachedContent":"cachedContents/x","cached_content":"cachedContents/x"}"#,
+            r#"{"generateContentRequest":{},"generate_content_request":{}}"#,
+            r#"{"generateContentRequest":{"cachedContent":null,"cached_content":null}}"#,
+        ] {
+            assert_eq!(
+                rewrite(ambiguous, VertexRoute::Count),
+                Err(VertexRouteError::InvalidBody),
+                "{ambiguous}"
+            );
+        }
+        // Tool arguments are the client's own data.
+        let opaque = r#"{"contents":[{"role":"user","parts":[{"functionCall":{"args":{"cachedContent":"a","cached_content":"b"}}}]}]}"#;
+        assert_eq!(rewrite(opaque, VertexRoute::Generate).unwrap(), opaque);
+    }
+
+    #[test]
+    fn qa_47_live_model_names_of_both_addresses() {
+        let read =
+            |value| live_model_ref(value).map(|found| (found.model, found.target, found.publisher));
+        assert_eq!(read("m-1"), Ok(("m-1", None, false)));
+        assert_eq!(read("models/m-1"), Ok(("m-1", None, false)));
+        assert_eq!(
+            read("publishers/google/models/m-1"),
+            Ok(("m-1", None, true))
+        );
+        assert_eq!(
+            read("projects/p/locations/us/publishers/google/models/m-1"),
+            Ok(("m-1", Some(("p", "us")), true))
+        );
+        for invalid in [
+            "",
+            "models/",
+            "publishers/google/models/",
+            "publishers/google/models/models/m-1",
+            "publishers/other/models/m-1",
+            "projects/p/locations/us/models/m-1",
+            "projects/p/locations/us",
+            "projects//locations/us/publishers/google/models/m-1",
+            "projects/p/locations//publishers/google/models/m-1",
+            "projects/p/zones/us/publishers/google/models/m-1",
+            "projects/p/locations/us/publishers/google/models/../m-1",
+        ] {
+            assert!(read(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn qa_47_live_setup_accepts_the_vertex_model_names() {
+        for name in [
+            "publishers/google/models/gemini",
+            "projects/demo-project/locations/us-central1/publishers/google/models/gemini",
+        ] {
+            let frame = format!(r#"{{"setup":{{"model":"{name}","tools":[]}}}}"#);
+            assert_eq!(
+                rewrite_live_setup_model(frame.as_bytes(), &regional())
+                    .unwrap()
+                    .unwrap(),
+                r#"{"setup":{"model":"projects/demo-project/locations/us-central1/publishers/google/models/gemini","tools":[]}}"#
+            );
+        }
     }
 
     #[test]
@@ -1086,6 +1254,7 @@ mod tests {
                 location: "eu".into(),
             },
             api_version: VertexApiVersion::V1,
+            fallback_locations: Vec::new(),
         };
         let (route, model) = ingress_path("/v1/models/gemini:generateContent").unwrap();
         let url = build_url(&cfg, None, route, model, "").unwrap();
@@ -1141,6 +1310,7 @@ mod tests {
         let cfg = VertexUpstreamConfig {
             target: VertexTarget::Express,
             api_version: VertexApiVersion::V1Beta1,
+            fallback_locations: Vec::new(),
         };
         assert!(matches!(cfg.target, VertexTarget::Express));
         assert!(vertex_live_target(&cfg, None).is_ok());
@@ -1314,5 +1484,41 @@ mod tests {
                 "projects/demo-project/locations/us-central1/publishers/google/models/gemini-4-neon"
             )
         );
+    }
+
+    #[test]
+    fn publisher_model_rejection_must_name_the_requested_model() {
+        const LIVE: &str = "Publisher model `projects/project-123456/locations/global/publishers/google/models/gemini-transcribe-live-1";
+        let model = "gemini-transcribe-live-1";
+        for message in [
+            "Publisher Model `publishers/google/models/gemini-transcribe-live-1` is not found.",
+            "Publisher Model `projects/p/locations/us/publishers/google/models/gemini-transcribe-live-1` was not found or your project does not have access to it.",
+            LIVE,
+        ] {
+            assert!(rejects_publisher_model(message, model), "{message}");
+        }
+        for message in [
+            "",
+            "Publisher Model `publishers/google/models/gemini-transcribe-live-10` is not found.",
+            "Publisher Model `publishers/google/models/gemini-transcribe-live` is not found.",
+            "Publisher Model `publishers/google/models/gemini-transcribe",
+            "Cached content for publishers/google/models/gemini-transcribe-live-1 is not found.",
+            "Requested entity was not found.",
+        ] {
+            assert!(!rejects_publisher_model(message, model), "{message}");
+        }
+    }
+
+    #[test]
+    fn publisher_model_rejection_accepts_a_reason_cut_at_the_close_frame_limit() {
+        let model = "gemini-transcribe-live-1";
+        let full = format!(
+            "Publisher model `projects/project-with-a-long-name-123/locations/europe-west4/publishers/google/models/{model}` was not found"
+        );
+        let cut = &full[..123];
+        assert!(!cut.contains(model), "the fixture must cut the model name");
+        assert!(rejects_publisher_model(cut, model));
+        assert!(!rejects_publisher_model(cut, "claude-9"));
+        assert!(!rejects_publisher_model(&full[..110], model));
     }
 }

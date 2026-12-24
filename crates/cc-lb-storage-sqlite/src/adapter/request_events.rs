@@ -4,13 +4,13 @@ use cc_lb_storage_api::{
     CacheKeepaliveTurnRow, RequestEvent, RequestEventHistogramBucket, RequestEventHistogramQuery,
     RequestEventKeyLastUsed, RequestEventKeyLastUsedQuery, RequestEventListItem,
     RequestEventListQuery, RequestEventProjections, RequestEventStore, RequestEventStreamFilters,
-    StorageError, StorageResult, model_filter_like_patterns,
+    StorageError, StorageResult, model_filter_like_patterns, selects_audio_activity,
 };
 use sqlx::{AssertSqlSafe, Row};
 use std::time::Instant;
 
 use super::request_event_list_sql::{
-    self, ProviderEventFilter, ProviderEventSql, harness_filter_sql,
+    self, ProviderEventFilter, ProviderEventSql, audio_activity_sql, harness_filter_sql,
 };
 use super::request_event_row::{
     HARNESS_EVENT_COLUMNS, REQUEST_EVENT_COLUMNS, row_to_request_event,
@@ -142,6 +142,7 @@ impl RequestEventStore for SqliteStorage {
         };
         static SQL: ProviderEventSql = ProviderEventSql::new();
         const HARNESS_FILTERS: &str = harness_filter_sql!("15", "16", "17", "18");
+        const AUDIO_ACTIVITY: &str = audio_activity_sql!();
         let sql = SQL.statement(&provider_filter, 19, |provider_predicate| {
             format!(
                 "SELECT {REQUEST_EVENT_COLUMNS}, {HARNESS_EVENT_COLUMNS} FROM request_events_v1 \
@@ -156,7 +157,9 @@ impl RequestEventStore for SqliteStorage {
                        AND (?11 IS NULL OR CASE \
                             WHEN source_kind = 'renewal' THEN 'renewal' \
                             ELSE COALESCE(event_kind, 'unclassified') END IN \
-                            (SELECT value FROM json_each(?11))) \
+                            (SELECT value FROM json_each(?11)) \
+                            OR (EXISTS (SELECT 1 FROM json_each(?11) WHERE value = 'audio') \
+                                AND {AUDIO_ACTIVITY})) \
                        AND (?12 IS NULL OR source_kind = ?12) \
                        AND (?13 = 0 OR source_kind IS NULL OR source_kind <> 'renewal') \
                        {HARNESS_FILTERS}{provider_predicate} \
@@ -315,7 +318,7 @@ async fn request_event_key_last_used(
 /// writer ever sets `ts` and `ts_ms` from separate clock reads.
 ///
 /// Do not tighten this to the exact window.
-const HISTOGRAM_INDEX_HINT_SLACK_MS: u64 = 60_000;
+pub(super) const HISTOGRAM_INDEX_HINT_SLACK_MS: u64 = 60_000;
 
 const HISTOGRAM_SQL_HEAD: &str = "SELECT MIN(MAX((list_ts_ms - ?1) / ?2, 0), ?3) AS bucket_index, \
         COUNT(*) AS total_count, \
@@ -348,6 +351,15 @@ const HISTOGRAM_EVENT_KIND_FILTER: &str = " \
    AND CASE WHEN source_kind = 'renewal' THEN 'renewal' \
             ELSE COALESCE(event_kind, 'unclassified') END IN \
        (SELECT value FROM json_each(?16))";
+
+const HISTOGRAM_AUDIO_FILTER: &str = concat!(
+    " \
+   AND (CASE WHEN source_kind = 'renewal' THEN 'renewal' \
+             ELSE COALESCE(event_kind, 'unclassified') END IN \
+        (SELECT value FROM json_each(?16)) OR ",
+    audio_activity_sql!(),
+    ")"
+);
 
 const HISTOGRAM_SQL_TAIL: &str = " \
  GROUP BY bucket_index";
@@ -399,12 +411,12 @@ async fn request_event_histogram(
             [Some(prefix), Some(contains)]
         });
 
-    static SQL: [ProviderEventSql; 2] = [const { ProviderEventSql::new() }; 2];
-    let [all, with_kind] = &SQL;
-    let (sql, event_kind_predicate) = if query.filters.event_kinds.is_some() {
-        (with_kind, HISTOGRAM_EVENT_KIND_FILTER)
-    } else {
-        (all, "")
+    static SQL: [ProviderEventSql; 3] = [const { ProviderEventSql::new() }; 3];
+    let [all, with_kind, with_audio] = &SQL;
+    let (sql, event_kind_predicate) = match query.filters.event_kinds.as_deref() {
+        None => (all, ""),
+        Some(kinds) if selects_audio_activity(kinds) => (with_audio, HISTOGRAM_AUDIO_FILTER),
+        Some(_) => (with_kind, HISTOGRAM_EVENT_KIND_FILTER),
     };
     const HARNESS_FILTERS: &str = harness_filter_sql!("19", "20", "21", "22");
     let sql = sql.statement(&provider_filter, 23, |provider_predicate| {
@@ -525,6 +537,14 @@ async fn insert_request_event_in_tx(
         .map_err(|error| StorageError::Corrupted {
             message: format!("failed to serialize request event server_side_tool_usage: {error}"),
         })?;
+    let media_usage_json = event
+        .media_usage
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|error| StorageError::Corrupted {
+            message: format!("failed to serialize request event media_usage: {error}"),
+        })?;
     let identity = event.harness_identity.as_ref();
     sqlx::query_scalar::<_, i64>(concat!(
         "INSERT INTO request_events_v1 (",
@@ -562,7 +582,10 @@ async fn insert_request_event_in_tx(
         "upstream_stream_warning_type, upstream_stream_warning_message, thinking_level, funding, protocol, cost_source, server_side_tool_usage_json, ",
         "harness_detection, harness, harness_version, harness_source, harness_session_id, ",
         "harness_thread_id, harness_parent_thread_id, harness_api_session_id, ",
-        "harness_session_role, harness_kind, harness_kind_source",
+        "harness_session_role, harness_kind, harness_kind_source, media_usage_json, ",
+        "ingress_provider, ",
+        "audio_activity, input_audio_tokens, cache_read_audio_tokens, ",
+        "tool_use_prompt_audio_tokens, output_audio_tokens, first_meaningful_output_ms",
         ") VALUES (",
         "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ",
         "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ",
@@ -573,7 +596,8 @@ async fn insert_request_event_in_tx(
         "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ",
         "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ",
         "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ",
-        "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?",
+        "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ",
+        "?, ?, ?, ?, ?, ?",
         ") ON CONFLICT(event_id) WHERE event_id IS NOT NULL DO NOTHING ",
         "RETURNING id",
     ))
@@ -841,6 +865,29 @@ async fn insert_request_event_in_tx(
     .bind(identity.and_then(|value| value.session_role.as_deref()))
     .bind(identity.and_then(|value| value.kind.as_deref()))
     .bind(identity.and_then(|value| value.kind_source.as_deref()))
+    .bind(media_usage_json)
+    .bind(event.ingress_provider.map(|provider| provider.as_str()))
+    .bind(event.audio_activity.map(|value| value.as_str()))
+    .bind(option_u64_to_i64(
+        event.input_audio_tokens,
+        "request event input_audio_tokens",
+    )?)
+    .bind(option_u64_to_i64(
+        event.cache_read_audio_tokens,
+        "request event cache_read_audio_tokens",
+    )?)
+    .bind(option_u64_to_i64(
+        event.tool_use_prompt_audio_tokens,
+        "request event tool_use_prompt_audio_tokens",
+    )?)
+    .bind(option_u64_to_i64(
+        event.output_audio_tokens,
+        "request event output_audio_tokens",
+    )?)
+    .bind(option_u64_to_i64(
+        event.first_meaningful_output_ms,
+        "request event first_meaningful_output_ms",
+    )?)
     .fetch_optional(&mut **tx)
     .await
     .map_err(map_sqlx_error)

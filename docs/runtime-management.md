@@ -94,21 +94,23 @@ Provider-owned state referenced inside a supported HTTP generation request is fo
 - Anthropic Messages: web-search `encrypted_content`, file ids in `file` / `container_upload` blocks, and container ids.
 - OpenAI HTTP Responses also records typed `reasoning`, `compaction`, and `compaction_summary` items when they carry `encrypted_content`; nested tool-schema annotations are request data, not provider-owned state. When a request contains unknown `reasoning.encrypted_content` (and no `previous_response_id` or `conversation`, and no `compaction`/`compaction_summary` encrypted items), `[upstream_affinity] unknown_openai_reasoning` defaults to `hybrid`: multiple eligible OpenAI upstreams strip unknown `reasoning` items upfront, while a single eligible upstream (or a resolved owner with additional unmatched `reasoning` items) tries verbatim first and retries once on the same upstream with only unowned `reasoning` items stripped on `400 invalid_encrypted_content` before any response frame is emitted; `compaction`/`compaction_summary` remain fail-closed (`409`), and `fail_closed` restores `409` for unknown reasoning items. Similarly, when a request's only OpenAI affinity state is `reasoning.encrypted_content` whose recorded owner upstream is disabled, quota-exhausted (`subscription_hard_blocked`), or fails pre-processing (`429`, `401` after refresh, signer/sign failure, or open circuit breaker) before any response starts—with `previous_response_id`, `conversation`, `prompt`, `compaction`, `compaction_summary`, and account-owned file/container/vector-store/item references absent—`[upstream_affinity] unavailable_openai_reasoning_owner` defaults to `strip_and_failover`, stripping `reasoning` items and failing over onto another healthy non-exhausted eligible OpenAI upstream when one exists (never downgrading API-key-only public `/v1/responses` requests onto OAuth, never masking `429` as `409` when all replacements are exhausted, and failing closed with `409` when the owner itself is disabled and no replacement remains); `fail_closed` rejects unroutable owners with `409 upstream_affinity_unavailable` and relays upstream `429` without failover. On Codex backend WebSocket chained `previous_response_id` turns (`store != true`, with `conversation`, `compaction`, and account-owned references absent), when the owner is quota-exhausted or hits a pre-`response.created` `429`/availability failure and a healthy replacement OAuth upstream exists, `strip_and_failover` evicts the owner's in-session response affinity and returns `400 previous_response_not_found` so Codex replays full history onto the replacement upstream; public `/v1/responses` never synthesizes `previous_response_not_found` on `429`. Affinity storage or persistence failures remain `503`.
 - The stripping and `compaction` rejection described above apply when the owner or the replacement is not an `openai_oauth` upstream. Between ChatGPT-subscription (`openai_oauth`) upstreams, encrypted conversation state is portable. In a December 2026 test, two ChatGPT Pro accounts accepted each other's `reasoning`, `compaction`, and `compaction_summary` items, and one account answered from a transcript the other had compacted. When the owner and the replacement are both `openai_oauth`, cc-lb therefore forwards these items unchanged instead of stripping them, `compaction` and `compaction_summary` no longer block the failover, mixed OAuth history goes to the latest healthy owner with every item kept, and `hybrid` sends unknown reasoning unchanged when every candidate is `openai_oauth`. If the replacement rejects the state with `400 invalid_encrypted_content`, cc-lb retries once with removable reasoning items stripped and otherwise relays the provider error. API-key destinations, explicit `store: true`, `previous_response_id`, `conversation`, account-owned references, and `fail_closed` keep the rules above. Accounts in different ChatGPT organizations were not tested.
-- Gemini generateContent / countTokens: `cachedContent` references (including nested `generateContentRequest.cachedContent`), and `extra_body.google.cached_content` on the OpenAI-compatible chat completions route. `thoughtSignature` is forwarded but is not treated as affinity state.
+- Gemini generateContent, countTokens, embeddings, cache creation, and Live setup: `cachedContent` references (including nested `generateContentRequest.cachedContent`), Developer API files (`fileData.fileUri` naming `files/<id>`), and custom voices. Both camelCase and snake_case fields are read, as is `extra_body.google.cached_content` on the OpenAI-compatible chat completions route. A known owner pins the request; resources with different owners return `409`. An unknown cache also returns `409`, while files and voices cc-lb does not know follow normal routing. `thoughtSignature` is forwarded but is not treated as affinity state.
 
-- Gemini cachedContents creation: the exact `POST /gemini/v1beta/cachedContents` operation is available only with Gemini API-key and regional `vertex_credential` upstreams and explicit-caching Gemini 2.5 and Gemini 3 family models. Gemini 4+ explicit caching, other models, and non-create `cachedContents` API surfaces remain HTTP `404 operation_not_supported`. cc-lb forwards the request body unchanged and binds a successful canonical response `name` in the form `cachedContents/<id>` to the selected upstream before returning success; later `generateContent` and `countTokens` requests that reference that name remain pinned to its owner.
+- Gemini Live: `sessionResumption` handles. When the setup asks for session resumption, cc-lb binds each handle to the upstream and Vertex location that issued it before delivering the handle. A resumed session goes only there. If that upstream is unavailable or its identity changed, the session ends with `409 upstream_affinity_unavailable`. If the binding cannot be stored or read, the session ends with a `503` error. A handle that cc-lb has no binding for follows normal routing. Bindings expire after 25 hours.
+- Gemini cachedContents creation: the exact `POST /gemini/v1beta/cachedContents` operation is available only with Gemini API-key and regional `vertex_credential` upstreams and explicit-caching Gemini 2.5 and Gemini 3 family models. Speech, transcription, translation, and Live models are excluded. Gemini 4+ explicit caching, other models, and non-create `cachedContents` API surfaces remain HTTP `404 operation_not_supported`. cc-lb forwards the request body unchanged and binds a successful canonical response `name` in the form `cachedContents/<id>` to the selected upstream before returning success; later `generateContent` and `countTokens` requests that reference that name remain pinned to its owner.
 
   Provider `4xx` and `5xx` responses retain their original status and create no owner binding. An unbound reference returns HTTP `409` with `api_error`; an unavailable owner returns HTTP `409 upstream_affinity_unavailable`, without cross-credential failover. Each cached-content binding is checked against its owner upstream's identity epoch. Replacing the API key or changing the base URL or project invalidates it; re-saving the same URL or project and refreshing access metadata preserve it. API-key replacement conservatively invalidates bindings even when the same key is entered again. Later reuse of an invalidated binding fails closed with HTTP `409` until a new resource is created, and a stale create response cannot rebind after an owner identity change. Affinity storage read/persistence failures (as well as malformed, non-JSON, or noncanonical create responses, and missing, invalid, or expired `expireTime`) return HTTP `503` without a success body.
+- Muse: response, file, container, video and 3D job IDs in supported request fields, including token-count requests. See the [Muse endpoint reference](#muse-endpoint-reference).
 - Prompt-cache analysis and cache-aware routing apply to Anthropic breakpoints, scoped older-model OpenAI Responses observations and Gemini implicit caching. Native pricing is exposed when catalog data exists. GPT-5.6+ accounting keys remain neutral.
 - Gemini generation, including Helium, can prefer an upstream that handled a matching prefix without a session ID. Matching accounts for thinking configuration, output format, ordered tools, system instructions, conversation history and response schemas. cc-lb hashes parsed objects in canonical key order. Google may distinguish wire order. Keep tool order and model signatures intact. See [Google’s prefix rules](https://ai.google.dev/gemini-api/docs/generate-content/caching#prompt-prefix-ordering).
-- Gemini compares expected savings across eligible upstreams, including on retry. A longer recent input can outweigh an older confirmed read. For each destination, cc-lb uses the largest expected read among matching input boundaries. It never adds overlapping prefixes. Equal estimates follow the configured terminal strategy. A shared template alone can only break a random tie.
+- The built-in `subscription-preference` router compares expected Gemini savings across eligible upstreams, including on retry. Removing the entry disables this preference, even with an empty or custom-only chain. Cache estimates remain available to custom filters. Explicit ownership and session continuity still apply. For API keys, the built-in ranks only candidates that passed all filters. Put restrictions before the built-in for OAuth pools because it can select a single subscription. A longer recent input can outweigh an older confirmed read. For each destination, cc-lb uses the largest expected read among matching input boundaries. It never adds overlapping prefixes. Equal estimates follow the configured terminal strategy. A shared template alone can only break a random tie.
 - Confirmed Gemini reads fade with age. Each process combines several possible half-lives per model and destination, updating their weights when a later completed request reports a discount. After a prior confirmed hit and at least a minute of idle time, a complete native response with matching prompt, candidate, thinking and total counts but no cache counters lowers the estimated chance of a reported discount. This does not change billing or record a zero read. Partial or inconsistent usage stays unknown. Repeated unconfirmed observations of the same input cannot renew an active one-minute preference. After the first minute, older matches increasingly yield to ordinary routing. The bounded index can evict a hint at any time and discards it by [Google’s 24-hour upper bound](https://docs.cloud.google.com/gemini/platform/models/capabilities/context-caching). A hint never guarantees that Google still holds the prefix.
 - Completed inputs meeting the model minimum can seed a new cache even when the read count is absent or zero. These estimates fade over one minute. A zero replaces the old hit across the same scope. Each process learns the fraction reused separately for prior hits, unreported reads and misses. Only a valid count from the selected, normally completed request updates that estimate.
 - Scope includes principal and model. Eligible Vertex credentials on the default endpoint share evidence when project, location and owner epoch match. Other destinations stay upstream-specific. Replicas share hints and keep calibration local.
 - Gemini 3.8 Flash, 3.5 Flash Lite and 4 Argon use a 4,096-token placement threshold. Gemini 4 and 3.8 Flash use a 2,050-token suffix estimate for routing. Flash Lite uses the matching input size as its ceiling. At equal rates, maximizing expected reads maximizes savings. The terminal choice does not compare region-specific markups. The 3.8 Flash estimate is empirical. Added text uses four bytes per token. Media data and thought signatures affect identity but their encoded length does not count as text. Changing default media resolution affects matching from the first media part that inherits it. Billing uses provider usage.
 - Implicit cache lookup never waits for storage. PostgreSQL replicas share transient hints through `LISTEN`/`NOTIFY` on the same database. All database users can see notifications containing opaque digests, upstream ID, counts and time. SQLite keeps hints local. Restart, disconnection, eviction or queue saturation can lose hints until new requests complete. Explicit `cachedContent` stays pinned through the durable owner and expiry check.
 
-Admin preflight is separate from client proxy routing: `GET /v1/models` and `POST /v1/messages/count_tokens` (Anthropic), `GET /v1/models` (OpenAI), and `GET /v1beta/models` (Gemini) run as direct upstream probes during key verification.
+Admin preflight is separate from client proxy routing: `GET /v1/models` and `POST /v1/messages/count_tokens` (Anthropic and Muse), `GET /v1/models` (OpenAI), and `GET /v1beta/models` (Gemini) run as direct upstream probes during key verification.
 
 #### Model and credential selection
 
@@ -183,6 +185,7 @@ Account-owned resources live in one API account. A response created through cc-l
 | POST | `/gemini/v1beta/openai/chat/completions`, `/gemini/v1beta/openai/embeddings`, `/gemini/v1beta/openai/images/generations` | API key |
 | GET | `/gemini/v1beta/openai/models`, `/gemini/v1beta/openai/models/{id}` | API key |
 | WebSocket | `/gemini/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent` | API key |
+| WebSocket | `/gemini/ws/google.cloud.aiplatform.{v1,v1beta1}.LlmBidiService/BidiGenerateContent` | `vertex_credential` upstreams |
 
 OpenAI-compatible Gemini requests retain their `/v1beta/openai/...` path and use the Gemini API key as `Authorization: Bearer`. Native Gemini API-key requests use `x-goog-api-key`; OAuth supports generation, token counting, and the model-list routes above.
 
@@ -194,20 +197,34 @@ For the JSON/SSE mismatch described above and incomplete Gemini generation SSE e
 
 On proxy request timeout, Gemini HTTP routes return HTTP `504` with a Gemini `DEADLINE_EXCEEDED` JSON error. Other HTTP routes return plain `request timed out`.
 
-Realtime and Live WebSockets authenticate the proxy client before upgrade and select one eligible API-key upstream for the connection lifetime; OAuth subscriptions are not eligible. A connection never reconnects or fails over to another credential. Text, binary, ping, and pong frames retain their payloads; client/provider close frames retain their explicit code and reason while propagating tunnel shutdown. A later connection failure closes the tunnel rather than returning a new HTTP response.
-Realtime and Live WebSocket admission uses an upstream-scoped circuit breaker keyed by the stable upstream UUID, independent of HTTP's upstream-scoped breaker. Provider `5xx` responses, transport failures, and timeouts count toward that WebSocket breaker; `4xx` and other non-`5xx` handshake responses do not. Handshake errors use a generic `upstream_unavailable` error code while preserving the provider HTTP status. Before upgrade, that status and safe allowlisted `Retry-After`, `x-ratelimit-*`, `anthropic-ratelimit-*`, and `ratelimit-*` headers are returned as HTTP response status and headers; after upgrade, the status is preserved in the WebSocket error, with any non-empty allowlisted headers under a top-level JSON `headers` object. An open local breaker returns a generic `502 upstream_unavailable` error. Once a provider connection owns a WebSocket, failures close it without reconnecting or failing over.
+Realtime and Live WebSockets authenticate the proxy client before upgrade and select one eligible upstream for the connection lifetime: an API-key upstream, or for Gemini Live also a `vertex_credential` upstream; OAuth subscriptions are not eligible. A connection never reconnects or fails over to another credential. Text, binary, ping, and pong frames retain their payloads, except that Gemini Live sessions on the Developer API address served by Vertex AI rename `usageMetadata.candidatesTokenCount` and `candidatesTokensDetails` to the Developer API names `responseTokenCount` and `responseTokensDetails`. Client/provider close frames retain their explicit code and reason while propagating tunnel shutdown. A later connection failure closes the tunnel rather than returning a new HTTP response.
+For OpenAI realtime transcription, connect to `/openai/v1/realtime?intent=transcription` without `model`, as OpenAI requires, and name the model in `session.update`. The request log shows the model that OpenAI confirms. cc-lb cannot check that model before it connects, so it refuses these sessions with `400` for a principal with a model allowlist, and with a limit error for a key with a cost limit. Subscription upstreams serve them only when `openai_oauth_compat.transcription` is `enabled`; the Codex alias is unaffected.
 
-Gemini Live rejects the handshake with HTTP `503` and a Gemini `UNAVAILABLE` JSON error when the principal has no eligible Gemini API-key upstream, before receiving a setup frame. This rejection records one `route_no_upstream_after_filter` request event. With an eligible key, model-specific routing still runs after the setup frame supplies the model.
+OpenAI transcription usage is recorded as OpenAI reports it, in seconds of audio or in tokens, and priced from the catalog. A realtime session adds up every transcript. In a conversation session, transcripts are priced at the transcription model's rate, separately from the conversation. A file's size does not bound its duration, so cc-lb refuses a model billed by duration, such as `gpt-transcribe`, for a key with a cost limit.
+
+Realtime and Live WebSocket admission uses an upstream-scoped circuit breaker keyed by the stable upstream UUID, independent of HTTP's upstream-scoped breaker. Provider `5xx` responses, transport failures, and timeouts count toward that WebSocket breaker; `4xx` and other non-`5xx` handshake responses do not. Handshake errors use a generic `upstream_unavailable` error code while preserving the provider HTTP status. Before upgrade, that status and safe allowlisted `Retry-After`, `x-ratelimit-*`, `anthropic-ratelimit-*`, and `ratelimit-*` headers are returned as HTTP response status and headers; after upgrade, the status is preserved in the WebSocket error of every socket except Gemini Live, with any non-empty allowlisted headers under a top-level JSON `headers` object. An open local breaker returns a generic `502 upstream_unavailable` error. Once a provider connection owns a WebSocket, failures close it without reconnecting or failing over.
+
+Gemini Live sends no JSON error message after the upgrade, because Google's SDKs do not treat one as a failure. cc-lb closes with a short reason and Google's documented code: `1007` for `400`, `1008` for other `4xx` and `501`, and `1011` for `429` and other `5xx`. The request log keeps status `101` and the error code. The setup message must arrive within 30 seconds, and a principal can have at most 256 connections waiting for setup; further ones get HTTP `429`.
+
+Gemini Live clients can authenticate with a header or with the `key` query parameter that Google's JavaScript SDK uses. Conflicting keys return `401`. cc-lb removes `key`, `api_key`, `access_token`, and `auth_token` before plugins and the provider see the request.
+
+Token and cost limits apply during a Gemini Live session. The session keeps one reservation for work the provider has not reported yet, and moves each usage report out of it as actual use. When a limit is used up while work is outstanding, cc-lb delivers the provider message that reached it and closes with `1011` and the limit's reason. With nothing outstanding, the session stays open until the next client message with content; that message is not sent and the session closes the same way. The session's request and concurrency slot count once. Limits are read when the session starts, so later edits apply to the next connection.
+
+Enforcement during a session is an estimate, not a hard cap. Microphone audio counts before a report only when there is evidence of speech, the setup asks for all input, or the session is a live translation, which Google bills for every second. A transcription also counts the silence before speech once speech starts. A live translation with audio output also counts one output token for each input token that is not reported yet, so it can reach an output or cost limit between reports. Silence alone can therefore close a session only if it is a live translation or its setup asks for all input. Generation that has already started, several replicas, and repeated resumption can exceed a limit. If a session ends with unreported work, the limit keeps only the estimate for what was sent; request logs and metrics never show it as provider usage.
+
+The native Vertex AI address authenticates with a cc-lb key, not a Google token, and keeps Vertex field names in responses. A full model name must match a configured project and location; otherwise the session closes with `1008`.
+
+Gemini Live rejects the handshake with HTTP `503` and a Gemini `UNAVAILABLE` JSON error when the principal has no eligible Gemini API-key or `vertex_credential` upstream, before receiving a setup frame. This rejection records one `route_no_upstream_after_filter` request event. With an eligible upstream, model-specific routing still runs after the setup frame supplies the model.
 
 Realtime and Live routing filters receive the parsed, bounded header session identity as `RequestContext.thread_id`, using the existing header precedence. No setup-frame metadata fallback or Claude ancestry fields are added. Principal-limit denials publish one rejected limit decision through the shared audit and metrics path before returning the existing protocol-appropriate error; rejected sessions do not contact the provider.
 
-Successful provider upgrades publish a provider-neutral response-started milestone. Active sessions publish cumulative usage snapshots from the provider usage frames, and final settlement uses the terminal cumulative usage without adding earlier snapshots again. Gemini Live snapshots retain reported thinking and tool-use prompt counts and distinguish absent, zero, positive, and invalid cache evidence. These observations do not reinterpret WebSocket frames as Anthropic SSE events or buffer the full media session.
+Successful provider upgrades publish a provider-neutral response-started milestone. Active sessions publish cumulative usage snapshots from the provider usage frames. Gemini Live reports are increments: cc-lb adds them up and prices each turn in its own context band. Google charges every turn for the whole session context, so input grows with each turn. On completion, final settlement uses the terminal cumulative usage without adding earlier snapshots again. Gemini Live snapshots retain reported thinking and tool-use prompt counts and distinguish absent, zero, positive, and invalid cache evidence. These observations do not reinterpret WebSocket frames as Anthropic SSE events or buffer the full media session.
 
-Terminal observations retain bounded, redacted native close code/reason and available relay I/O details, along with the provider handshake request ID from `x-request-id`, `request-id`, or `x-goog-request-id`. Close frames still reach the peer unchanged. Upgraded connections retain status `101`, including downstream cancellations; native diagnostics do not synthesize HTTP/2 fields or a new HTTP response. The connection emits one terminal completion.
+Terminal observations retain bounded, redacted native close code/reason and available relay I/O details, along with the provider handshake request ID from `x-request-id`, `request-id`, or `x-goog-request-id`. Close frames still reach the peer unchanged. When a session ends, cc-lb sends the client any error and the close frame, then discards further client frames until the client closes, for at most one second. A client that is still streaming can therefore read why the session ended. Upgraded connections retain status `101`, including downstream cancellations; native diagnostics do not synthesize HTTP/2 fields or a new HTTP response. The connection emits one terminal completion.
 
 With OpenTelemetry tracing enabled, Realtime and Live provider handshakes receive the current proxy child span's W3C trace context after signing, without replacing host-owned credentials or destination details.
 
-OpenAI's `OpenAI-Beta` header is passed through. Gemini client-supplied `key=` query credentials are removed before the configured upstream key is applied. Usage accounting observes only provider usage frames: OpenAI `response.done` and Gemini frames containing `usageMetadata`.
+OpenAI's `OpenAI-Beta` header is passed through. Gemini client-supplied `key=` query credentials are removed before the configured upstream key is applied. Usage accounting observes only provider usage frames: OpenAI `response.done` and Gemini frames containing `usageMetadata` or `groundingMetadata`.
 
 New tunnel handshakes during server drain receive HTTP `503` without upgrading. Existing tunnels stop relaying and send best-effort close frames, without an explicit close code or reason, to both peers. Idle Gemini connections waiting for a setup frame also close on drain and record status `101` with `drain_rejected`. After an upgrade, drain cannot produce a new HTTP response.
 
@@ -266,6 +283,107 @@ Client compatibility, measured on 2026-12-04 with real coding-agent sessions thr
 
 - OMP works over HTTP with `api: openai-responses` and `baseUrl` set to `<cc-lb>/xai/v1`, on both kinds. Multi-turn sessions with tool calls, subagents, context compaction, and encrypted reasoning replay completed. Over WebSocket (`openaiResponsesWebsockets` with `preferWebsockets`), OMP stalled waiting for the next event, both through cc-lb and directly against `api.x.ai`, so keep OMP on HTTP for xAI.
 - Codex CLI 0.172 is not usable with Grok reasoning models. `api.x.ai` rejects these Codex request shapes, including when cc-lb is not involved: reasoning input items with `content: null`, the `namespace` tool type (MCP servers and multi-agent), the `custom` tool type (`apply_patch`), `web_search.external_web_access`, and `tool_choice` without tools. cc-lb relays these rejections and does not rewrite request bodies.
+
+#### Muse endpoint reference
+
+> [!IMPORTANT]
+> A Muse Code subscription (`muse_oauth`) is for the Muse Code client only. cc-lb forwards the client's identity headers but never creates them. Every other client, including SDKs, Claude Code and Codex, needs a `muse_api_key` upstream with a pay-as-you-go key.
+
+| Upstream kind | Credential | Clients | Default `base_url` |
+| --- | --- | --- | --- |
+| `muse_api_key` | Pay-as-you-go Meta Model API key | Any | `https://api.meta.ai/` |
+| `muse_oauth` | Muse Code subscription sign-in or imported OAuth credential | Muse Code only | `https://api.meta.ai/` |
+
+Use `https://<cc-lb>/muse/v1` as the base URL for Muse Code and OpenAI SDKs. Use `https://<cc-lb>/muse` for Anthropic SDKs, which add `/v1/messages`. Authenticate with a cc-lb proxy key or a federated token.
+
+| Method | Client path | API key | Subscription |
+| --- | --- | --- | --- |
+| POST | `/muse/v1/messages`, `/muse/v1/messages/count_tokens` | Yes | Muse Code |
+| POST | `/muse/v1/responses`, `/muse/v1/responses/input_tokens` | Yes | Muse Code |
+| GET, DELETE | `/muse/v1/responses/{id}` | Owner | Owner, Muse Code |
+| POST | `/muse/v1/responses/{id}/cancel` | Owner | Owner, Muse Code |
+| POST | `/muse/v1/chat/completions` | Yes | Muse Code |
+| POST | `/muse/v1/images/generations`, `/muse/v1/images/edits` (JSON or multipart) | Yes | Muse Code |
+| POST, GET | `/muse/v1/videos` | Yes | Muse Code |
+| GET | `/muse/v1/videos/{id}`, `/muse/v1/videos/{id}/content` | Owner | Owner, Muse Code |
+| POST, GET | `/muse/v1/files` | Yes | Muse Code |
+| GET, DELETE | `/muse/v1/files/{id}` | Owner | Owner, Muse Code |
+| GET | `/muse/v1/files/{id}/content` | Owner | Owner, Muse Code |
+| GET | `/muse/v1/containers` | Yes | Muse Code |
+| GET | `/muse/v1/containers/{id}` | Owner | Owner, Muse Code |
+| POST, GET | `/muse/v1/containers/{id}/files` | Owner | Owner, Muse Code |
+| GET, DELETE | `/muse/v1/containers/{id}/files/{file_id}` | Owner | Owner, Muse Code |
+| GET | `/muse/v1/containers/{id}/files/{file_id}/content` | Owner | Owner, Muse Code |
+| GET | `/muse/v1/models`, `/muse/v1/models/{id}`, `/muse/v1/status` | Yes | Muse Code |
+| POST | `/muse/v1/asr/transcribe` (multipart) | Yes | Muse Code |
+| GET (WebSocket upgrade) | `/muse/v1/asr/realtime`, `/muse/v1/voice/realtime` | Yes | Muse Code |
+| POST | `/muse/v1/3d/generation` | Forwarded; subscription-only at Meta | Muse Code |
+| GET | `/muse/v1/3d` | Forwarded; subscription-only at Meta | Muse Code |
+| GET | `/muse/v1/3d/{id}`, `/muse/v1/3d/{id}/artifacts/{artifact_id}/content` | Owner | Owner, Muse Code |
+| GET | `/muse-code/models` (also under `/muse`) | Yes | Muse Code |
+| POST | `/muse-code/search`, `/muse-code/browser_open` (also under `/muse`) | Forwarded; Meta refuses search from other clients with `403` | Muse Code |
+
+"Owner" means that the upstream which created the resource must serve the request. "Muse Code" means that a subscription can serve the route only when the request comes from Muse Code. The table shows what cc-lb can route. Meta decides whether a key or plan may use an operation. Meta rejects a Messages request with `max_tokens` below 16, although its documentation gives a minimum of 1.
+
+All of these routes require proxy authentication, including `/muse/v1/status` and the root `/muse-code/*` routes. Muse Code drops the `/muse` prefix when it calls `/muse-code/*`, so a reverse proxy in front of cc-lb must allow both. Other `/muse/*` operations return `404`, including `/muse/v1/responses/compact` and a WebSocket upgrade on `/muse/v1/responses`. Local errors use the Anthropic format under `/muse/v1/messages` and the OpenAI format elsewhere. Unscoped `/v1/*` routes never select a Muse upstream.
+
+##### Muse Code subscriptions
+
+cc-lb considers a `muse_oauth` upstream only when `x-client-id` starts with `tbh:` and `user-agent` starts with `muse-`, as Muse Code sends them. This check selects candidates; it does not prove that the client is genuine. If only subscriptions could serve another client's request, cc-lb returns this `403` without contacting Meta:
+
+- type `permission_error`
+- code `muse_subscription_requires_muse_code`
+- a message that asks the operator to add a pay-as-you-go API-key upstream
+
+No setting disables this rule. Do not add Muse Code headers to another client or in a shape plugin to get past it. Meta limits the subscription credential to [use with Muse Code only](https://dev.meta.ai/docs/muse-code/subscriptions#about), and you are responsible for following Meta's terms. Its documentation does not address pooling subscriptions between users.
+
+cc-lb passes `user-agent`, `x-client-id`, `x-tbh-*`, `x-meta-ai-gateway-session-id`, `traceparent`, `x-fb-routing-control` and `x-api-version` through as received. It does not add a missing header. If Meta answers `403` with code `client_attestation_denied`, the client receives that response unchanged. cc-lb does not retry it, fail over, or mark the credential as rejected.
+
+A key copied from Muse Code can be a subscription key. It has the same format as a pay-as-you-go key, so cc-lb accepts it for `muse_api_key`. After Meta refuses it for attestation, the key's access state shows `subscription_only`. Create a separate key in the Model API dashboard for other clients.
+
+In our tests on December 22, 2026, Meta refused these operations for a subscription key, both through cc-lb and directly: Messages and Chat Completions generation (`403 client_attestation_denied`), background Responses (`400`), realtime voice (close `1011`) and SAM segmentation (`429`). We had no pay-as-you-go key, so only tests against a fake upstream cover them.
+
+Subscriptions default to Meta's [Contributor mode](https://dev.meta.ai/docs/muse-code/subscriptions#contributor-mode), which lets Meta use content for training. Review this setting before you connect an account. We have not verified which account's setting applies when a pooled subscription serves another user's Muse Code session.
+
+##### Owned resources
+
+Responses, files, containers, videos and 3D jobs belong to the principal and upstream that created them. A request that references one never fails over. cc-lb rejects a reference the principal does not own before it contacts Meta. An unknown ID or another principal's ID returns `404` in the request path and `409` in the body, including token-count bodies. IDs from different upstreams also return `409`.
+
+Meta's list routes return every resource in the account. cc-lb removes resources that the calling principal does not own, and it does not expose their IDs through pagination fields. A page can therefore contain fewer items than `limit`, or none, while `has_more` is `true`. Follow the returned cursor. If more than one upstream could answer a list request, cc-lb rejects it instead of choosing one.
+
+##### Voice and transcription WebSockets
+
+Authenticate the upgrade to cc-lb with HTTP headers. Send Meta's normal JSON handshake as the first frame, within 10 seconds for `/asr/realtime` or 30 seconds for `/voice/realtime`. You can omit its `authorization` object. If it is present, cc-lb discards it and never forwards or logs it. cc-lb adds the upstream credential in Meta's format. A later text frame with an `authorization` field closes the connection with code `1008`.
+
+Other text and binary frames, and close codes, pass through. The connection stays on one upstream and does not fail over.
+
+##### Errors, limits and recovery
+
+- `401 invalid_api_key` excludes a `muse_api_key` upstream until you replace the key or a recheck succeeds. For `muse_oauth`, cc-lb repeats the key exchange once and retries once. If that fails with `401`, reconnect the account.
+- `402` excludes a `muse_api_key` upstream with reason `muse_billing_error`. After about 5 minutes, a worker sends `GET /v1/models`, which is not billed. A valid list lifts the stop, and the next client request shows whether billing works. Another `402` restores the stop, and later checks wait about 30 minutes, 2 hours, then 6 hours. The schedule starts over after 6 hours without a new stop, when you change the key or destination, or when you run **Re-check**. A `401` during the check marks the key invalid. Any other failure keeps the stop and retries later.
+- **Re-check** sends `GET /v1/models` and a free token count. It clears an invalid-key exclusion when Meta accepts the key for the model list, and makes a billing check due immediately. cc-lb never sends a generation request to check a Muse key.
+- `403 client_attestation_denied`, from client traffic or **Re-check**, marks an API key `subscription_only` but does not exclude it. The mark stays until you replace the key.
+- `429` can move an unpinned request to another upstream and honors `Retry-After`.
+- `503` counts as overload. An unpinned request can move to another upstream before the response starts.
+- `504 gateway_timeout` is not retried because Meta may still be processing the request.
+
+After a stream starts, cc-lb relays its errors and records the failure without replaying the request.
+
+##### Usage, cost and quota
+
+Text costs use the `meta/<model>` catalog rates. Other operations use Meta's published unit prices for returned images, video seconds, audio seconds, voice session time, segmented images or frames, and web searches. A subscription request shows its API-equivalent cost, not a charge. Admin API request events report these non-token quantities in the `media_usage` object.
+
+cc-lb records the cost of a video or background Response when a later request first observes its final usage. It records the cost once, for the principal that created the job. A job that nobody polls has no recorded cost. See [asynchronous Muse jobs](./consistency-contract.md#asynchronous-muse-jobs).
+
+Cost stays unknown when Meta does not report enough data. Examples are plain-text transcription, a voice session that delegates to another model, some `muse-ember-1.0` continuations near the 200,000-token price boundary, and code interpreter use after January 15, 2027, 23:59 UTC. For Messages, cc-lb treats cached tokens as part of `input_tokens`, based on Meta's pricing page; we have not confirmed this with live traffic.
+
+`muse_oauth` reports a five-hour window (`muse_5h`) and a weekly window (`muse_7d`). cc-lb reads them when you connect the account, on the OAuth usage schedule, and from `response.subscription_usage` stream events. With `subscription-preference`, eligible subscriptions come before `muse_api_key`. At 100% of either window, new generation skips the subscription until the reset. Requests for resources it owns still use it.
+
+Session affinity uses `x-tbh-root-session-id` first, so a Muse Code session and its child agents can stay on one upstream and reuse Meta's automatic prefix cache.
+
+Neither Muse kind supports warm-up, cache keepalive, limit resets, workspaces, organization usage reports or workload identity federation. The admin API rejects warm-up with `400 warmup_unsupported_kind`, or `400 warmup_unsupported_for_kind` for fire-now, and rejects limit resets on `muse_oauth` with `limit_reset_unsupported_kind`.
+
+See [ADR 0020](./adr/0020-muse-provider.md) for the evidence, design decisions and unverified behavior.
 
 #### Unsupported operations and body limits
 
@@ -352,6 +470,8 @@ The authenticated request-event endpoints accept the same filters:
 - `GET /admin/v1/events/delta`
 - `GET /admin/v1/events/stream`
 
+`/admin/v1/events/recent` searches for up to about three seconds and returns the newest matches first. If time runs out before the page is full or the range ends, the response sets `searched_to_ts_ms`: every match at or after that time is in `events`. Send the value back as `until_ts_ms`, without `until_event_id`, to search older events. When the field is `null`, a page shorter than `limit` means nothing older matches.
+
 Use `harness` to select a client family and `harness_session_id` to follow its logical session. Include `principal_id` and `harness` when following a session to avoid collisions across callers or clients. `thread_id` still matches the complete request thread exactly. `request_kind` matches the observed task, falling back to the stored kind on older rows. Use `missing_identity=harness`, `session`, or `kind` to investigate gaps. The harness filter for missing data includes ambiguous and historical requests.
 
 The optional `harness_identity` object records the detection outcome (`identified`, `ambiguous`, or `unknown`), available client name and version, logical session, thread and parent thread, API conversation, session role, task kind, and evidence sources. A side session can issue a title or recap request. The session role and task kind describe those two facts independently. Routing uses the original request identity. [Cache renewal](cache-keepalive-operator.md) follows the individual task or agent. Kind reflects the current request, so a later turn without a delegation marker can appear as main or unknown after compaction. Historical rows retain their recorded classifications.
@@ -363,7 +483,11 @@ event_kind=messages,openai_responses
 event_kind=messages&event_kind=openai_responses
 ```
 
+`event_kind=audio` also selects `gemini_generate_content` and Gemini-served `chat_completions` and `embeddings` rows that carry `audio_activity` (`live`, `transcription`, `translation`, `speech_synthesis`, or `understanding`). `input_audio_tokens`, `cache_read_audio_tokens`, `tool_use_prompt_audio_tokens`, and `output_audio_tokens` are subsets of the matching totals. An absent field was not reported; `0` was reported as zero. `first_meaningful_output_ms` measures a Live session from the first client content to the first model text, speech, or transcript.
+
 The filter applies to retained rows, histogram buckets, SSE backfill, and live partial and final updates. A repeated or comma-separated value with any unknown or empty entry returns `400 {"error":"invalid_event_kind"}`. An omitted `event_kind` keeps the default that excludes cache-keepalive renewal events. Supplying `event_kind` makes renewal an explicit effective kind, while `source_kind` remains conjunctive when both filters are present.
+
+`providers` selects events by the upstream's provider. An event with no selected upstream uses `ingress_provider`, the provider that owns the requested route. Older events have no `ingress_provider`, so cc-lb infers the provider from `event_kind`.
 
 ### Responses WebSocket gateway
 
@@ -474,6 +598,21 @@ they do not fall back to Anthropic cache rates. Positive cached usage without
 an applicable rate leaves actual request costs unknown. A published zero rate
 remains a known zero, and a request with no cached usage does not require a
 cached-read rate.
+
+Gemini audio input, cached audio, and audio output use their own catalog rates.
+When those rates differ from the text rates and the provider did not report a
+modality split, the cost is unknown, not zero.
+
+Requests use the serving platform's own catalog row first, and the other
+platform's row only when there is none. The catalog's unqualified row for the
+model can fill a missing rate on either platform. A stated rate is never
+replaced. If the platform's own rates do not cover the request's service tier,
+cc-lb uses the standard rate, or half of it for batch, even when the other
+platform publishes a tier rate. The cost can then be too high, for example
+Vertex flex on Gemini 4, or too low, for example Vertex priority on Gemini 3.8
+Flash TTS. The regional surcharge applies only to Vertex. A scheduled price
+change applies by the time a request or Live session ends: all of its usage is
+priced at the rates in effect at that moment.
 
 Requests and cache keep-alive renewals routed to an `openai_oauth` upstream
 still read shared Standard (`1x`) and matching rates from the catalog, but
@@ -592,7 +731,8 @@ Native OpenAI Responses `input_image`, Chat Completions `image_url`, and Gemini
 image `inlineData`/`fileData` parts use provider-specific image quantities
 independent of payload or reference length. Gemini OpenAI-compatible Chat uses
 Gemini quantities. Recognition follows native content positions; arbitrary
-tool arguments and non-image MIME parts keep their existing estimates. Only the
+tool arguments and MIME parts other than images and Gemini audio keep their
+existing estimates. Only the
 recognized image's payload/reference strings are excluded; sibling metadata
 still counts.
 
@@ -601,6 +741,15 @@ read positive PNG, JPEG, GIF, or WebP dimensions. It does not decode pixels,
 fetch URLs or files, or make a provider call. Unsupported formats, malformed or
 truncated headers, and remote/file references use the unavailable-dimensions
 policy below. An image remains an image even when its dimensions are unavailable.
+
+Gemini audio parts are estimated by duration, not payload length. The rate is 25
+tokens per second for transcription and translation models, and for Gemini 4 and
+3.8 models on Vertex; otherwise it is 32. cc-lb reads only headers of PCM, WAV,
+FLAC, AIFF, Ogg, MP4 and MP3 data. Other inline audio counts as the longest
+duration its size allows at 6 kbit/s. A file reference has no readable duration,
+so a request with any such file reserves 1,048,576 tokens once. Embedding
+requests use the 180-second model limit instead. `audioMetadata` offsets lower
+the estimate only on models that document clipping, and never for `countTokens`.
 
 OpenAI quantities follow the model-specific rules in
 [Images and vision](https://developers.openai.com/api/docs/guides/images-vision#calculating-costs):
@@ -758,14 +907,31 @@ For regional Vertex, specify `project_id` and `location`. `api_version` is `v1` 
 }
 ```
 
+A `global` upstream also serves models that only `us` or `eu` offers. For any other primary `location`, set `fallback_locations` to an ordered list such as `["us", "eu"]`.
+
+#### Vertex fallback locations
+
+Vertex offers different models in different locations. `fallback_locations` lists the locations cc-lb may use, in order, when the primary `location` does not serve the requested model. The list is empty by default. An upstream whose `location` is `global` then also uses `us` and `eu` for models that Google refuses in `global`, unless it has a custom `base_url`. It tries `us` first, or `eu` when only `eu` lists the model. Any other location stays the only one. A list that you set replaces this default. To keep requests in one area, set `location` to `us`, `eu` or a region instead of `global`. Google may process requests in any location you list, so include only locations that meet your data-residency requirements.
+
+- List up to eight distinct locations, without the primary. Express targets and upstreams with a custom `base_url` do not accept a non-empty list. Clear the list before you set a custom `base_url`.
+- cc-lb moves a request only when Google reports that the location does not serve the model: an HTTP `404` that names the model, or a Live close with code `1008` before `setupComplete`. Permission, quota, and server errors do not change the location. cc-lb remembers the refusal for a while, so later requests for that model skip the location.
+- If no listed location serves the model, the client receives the error from the first location cc-lb tried.
+- Creating explicit `cachedContents` and using them always happens in the primary location. Pick a primary that serves the models you use with this feature.
+- A Live session resumed with a `sessionResumption` handle returns to the location that issued the handle. If you remove that location from the list, resuming returns `409 upstream_affinity_unavailable`.
+- Cost estimates follow the location that served the request.
+- With a `vertex_credential` upstream, `GET /gemini/v1beta/models` combines the model lists of all allowed locations. cc-lb drops a model from the list only when Google refuses its metadata, or both generation and Live, in every listed location that offers it. A model on the list can still be unavailable to your project.
+- Preflight checks only the primary location. Changing the list keeps existing cached-content bindings; changing the primary invalidates them.
+
+Upgrade every replica before you set `fallback_locations`. Older replicas ignore the list and send every request to the primary location. Clear the list before a downgrade.
+
 #### Install or replace upstream credentials
 
 Credential writers require a current `If-Match` and map to `upstream_credentials:update` in RBAC. The ordinary create, PUT, and PATCH endpoints reject credential and destination fields (`base_url`, `clear_base_url`) with `400 invalid_input`, even when their values are `null`.
 
-- `PUT /admin/v1/upstreams/{id}/api-key`: send `{"api_key_value":"<PROVIDER_API_KEY>"}` for Anthropic, OpenAI, Gemini, xAI, or Vertex API-key upstreams. On Anthropic, also send `workspace_id` to use an org-scoped key in a `wrkspc_…` workspace. Use `clear_workspace_id: true` to remove the previous selection; do not send both fields. cc-lb sends the selection as `anthropic-workspace-id` on proxied requests. A key bound to one workspace rejects an explicit selection.
+- `PUT /admin/v1/upstreams/{id}/api-key`: send `{"api_key_value":"<PROVIDER_API_KEY>"}` for Anthropic, OpenAI, Gemini, xAI, Muse, or Vertex API-key upstreams. On Anthropic, also send `workspace_id` to use an org-scoped key in a `wrkspc_…` workspace. Use `clear_workspace_id: true` to remove the previous selection; do not send both fields. cc-lb sends the selection as `anthropic-workspace-id` on proxied requests. A key bound to one workspace rejects an explicit selection.
 - `PUT /admin/v1/upstreams/{id}/google-credential`: send `google_credential` as a JSON string and `vertex_credential_type` matching the supplied credential. This route only accepts `vertex_credential` upstreams. It can change the stored type and credential in one write.
-- `PUT /admin/v1/upstreams/{id}/wif-credential`: send `{"wif_config":...}` to bind or update workload identity federation (atomically replacing any stored secret, clearing stale `vertex.credential_type`, and syncing `vertex.quota_project_id` on Vertex upstreams).
-- `PUT /admin/v1/upstreams/{id}/oauth-credential`: send the [OAuth bundle import body](#cliapi-oauth-bundle-import) for an OpenAI, Gemini, or xAI OAuth upstream.
+- `PUT /admin/v1/upstreams/{id}/wif-credential`: send `{"wif_config":...}` to bind or update workload identity federation (atomically replacing any stored secret, clearing stale `vertex.credential_type`, and syncing `vertex.quota_project_id` on Vertex upstreams). On `vertex_credential` upstreams, optional `vertex_project_id`, `vertex_location`, and `fallback_locations` update the target in the same write.
+- `PUT /admin/v1/upstreams/{id}/oauth-credential`: send the [OAuth bundle import body](#cliapi-oauth-bundle-import) for an OpenAI, Gemini, xAI, or Muse OAuth upstream.
 
 All four install routes accept optional `base_url` to set a custom destination or `clear_base_url: true` to switch to the provider default. Omit both to keep the current destination. cc-lb checks the proposed credential against the requested destination before committing both in one write. An OAuth import without a destination change retains its existing local bundle validation. The API-key, Google, and WIF writers accept `skip_preflight: true` to store a locally valid configuration without a provider check.
 
@@ -775,7 +941,7 @@ A successful write returns `200` with the updated upstream and a new `ETag`. A f
 
 Send `PUT /admin/v1/upstreams/{id}/destination` with the current `ETag` in `If-Match` and either `{"base_url":"https://gateway.example.com"}` or `{"clear_base_url":true}`. This route maps to `upstream_credentials:update`. It returns the updated upstream and `ETag`; a changed destination advances `spec_revision`. Sending a URL and the clear flag together returns `400 conflicting_base_url`. Use an absolute HTTP or HTTPS URL without userinfo. Vertex uses only the override's origin (scheme, host, and port).
 
-For an upstream with a credential, cc-lb preflights a changed destination with the stored credential against that destination. There is no skip flag on this route. For Anthropic, OpenAI, Gemini, and xAI API keys, a failed destination check is recorded in `api_key_access` without preventing the destination change. Vertex and OAuth checks must pass before the change is saved. OAuth uses the current access token and never refreshes it during the check. An empty upstream has nothing to probe. The audit records the old and new custom origins, not the credential.
+For an upstream with a credential, cc-lb preflights a changed destination with the stored credential against that destination. There is no skip flag on this route. For Anthropic, OpenAI, Gemini, xAI, and Muse API keys, a failed destination check is recorded in `api_key_access` without preventing the destination change. Vertex and OAuth checks must pass before the change is saved. OAuth uses the current access token and never refreshes it during the check. An empty upstream has nothing to probe. The audit records the old and new custom origins, not the credential.
 
 #### UpstreamUpdateBody
 
@@ -787,6 +953,8 @@ For an upstream with a credential, cc-lb preflights a changed destination with t
 ```
 
 Every field is optional, and `PUT`/`PATCH` require `If-Match`. A missing or `null` `workspace_id` keeps the stored value, and `clear_workspace_id: true` removes it. Sending a non-null workspace and the clear flag together returns `400 invalid_input` with `field: "workspace_id"`.
+
+On regional Vertex upstreams, a missing or `null` `fallback_locations` keeps the stored list, and an empty array clears it. Changing only this list does not recheck the credential.
 
 Workspace, project, and Vertex location or API-version changes can recheck the stored credential against the already authorized destination. Set `skip_preflight: true` to skip that check, for example before a separate credential replacement that checks the new key. Successful create and update responses for an API-key upstream carry `Cache-Control: no-store`, like preflight.
 
@@ -828,6 +996,7 @@ For Vertex responses, `vertex` is present for `vertex_api_key` and
 "vertex": {
   "project_id": "my-project",
   "location": "us-central1",
+  "fallback_locations": ["us"],
   "api_version": "v1",
   "express": false,
   "credential_type": "service_account",
@@ -895,7 +1064,7 @@ Codes with a status are failure responses on key installation, applicable connec
 
 Reported usage comes from the `api_key_usage_poll` scheduler job, which polls each eligible upstream every 300 seconds by default; see [docs/scheduler.md](./scheduler.md#api-key-usage-polling).
 
-`month` covers the current UTC calendar month. For stored keys, `billing_stop` describes the latest finished proxied request in that month. A later success or unrelated error clears this indicator. Anthropic uses `credits_exhausted` (400 credit balance), `spend_limit` (400 self-set usage limit), `tier_spend_cap` (429 tier monthly cap), or `billing_error` (402). OpenAI API-key upstreams use `openai_credit_balance_exhausted`, `openai_organization_spend_limit_exceeded`, `openai_project_spend_limit_exceeded`, or `openai_organization_usage_limit_exceeded` for documented 429 quota and spend-limit codes. Gemini API-key upstreams use `gemini_payment_required` for `payment_required` (402) and `gemini_failed_precondition` for `failed_precondition` (400). xAI API-key upstreams use `xai_spending_limit` (`403` with `code` `"spending-limit"` or `"personal-team-blocked:spending-limit"`) and `xai_zero_rpm` (`429` with a zero-RPM error message). Preflight also checks `x-ratelimit-limit-requests: 0`.
+`month` covers the current UTC calendar month. For stored keys, `billing_stop` describes the latest finished proxied request in that month. A later success or unrelated error clears this indicator. Anthropic uses `credits_exhausted` (400 credit balance), `spend_limit` (400 self-set usage limit), `tier_spend_cap` (429 tier monthly cap), or `billing_error` (402). OpenAI API-key upstreams use `openai_credit_balance_exhausted`, `openai_organization_spend_limit_exceeded`, `openai_project_spend_limit_exceeded`, or `openai_organization_usage_limit_exceeded` for documented 429 quota and spend-limit codes. Gemini API-key upstreams use `gemini_payment_required` for `payment_required` (402) and `gemini_failed_precondition` for `failed_precondition` (400). xAI API-key upstreams use `xai_spending_limit` (`403` with `code` `"spending-limit"` or `"personal-team-blocked:spending-limit"`) and `xai_zero_rpm` (`429` with a zero-RPM error message). Preflight also checks `x-ratelimit-limit-requests: 0`. Muse API-key upstreams use `muse_billing_error` for `402`.
 
 For WIF, `month.billing_stop` reflects the saved routing exclusion, including while the upstream is disabled. It includes the provider reason when known, the observation time and optional `last_probe_at_unix_secs` and `next_probe_at_unix_secs`. Automatic checks pause while the upstream is disabled or needs credential repair. Additional reasons include `openai_api_key_spend_limit_exceeded`, `openai_insufficient_quota` and `gemini_billing_disabled`. An older stop without a recorded reason appears as `billing_error`.
 
@@ -917,6 +1086,7 @@ On a combined server, a stored WIF **Re-check** reports `wif_exchange_verified` 
 
 - **Invalid key.** Replace the credential or run **Re-check** after restoring access. A verified authentication check can lift this exclusion. Workers never send scheduled inference requests to invalid or disabled keys.
 - **Billing stop.** A worker checks the affected key after five minutes. If Anthropic reports a future reset time during the check, the worker waits for that reset. Otherwise, repeated billing rejections space checks about 30 minutes, two hours, then six hours apart, with jitter. A database lease lets one worker check each key. Run **Re-check** to bring the next check forward after a top-up. Deployments with separate proxy and worker processes need a running worker.
+- **Muse.** Muse billing recovery uses only the model list and never sends inference. See [Muse errors, limits and recovery](#errors-limits-and-recovery). The next item does not apply to Muse.
 - **Cost and recovery.** A successful model listing or token count cannot prove that a billable request will work. The worker sends a short synthetic prompt with a small output limit to the affected model. The provider may charge for this check. A successful inference with provider usage restores routing and stops the checks. It proves access to that model, which may include free-tier access, without establishing a particular cash balance. Timeouts and unrelated errors keep the key excluded.
 
 The proxy strips any client-supplied `anthropic-workspace-id` header from every upstream request. API-key upstreams send their configured workspace instead.
@@ -1011,6 +1181,8 @@ principal.
 
 #### Subscription preference
 
+For [Gemini generation](#proxy-capability-boundary), this entry also prefers matching prefixes among API keys that survive the full chain. Removing it leaves the terminal strategy and session continuity in effect.
+
 Anthropic, OpenAI, and Gemini OAuth candidates use the same tier order:
 `KnownBase` > `PartialBase` > `Overage` > `UnknownProbe`. Within the winning
 tier, cost-first selection uses quota pressure and reset pace as tiebreaks;
@@ -1021,6 +1193,7 @@ weekly-only. Gemini models (`gemini-*`) use `gemini_5h`/`gemini_7d`. Claude
 (`claude-*`) and GPT-OSS (`gpt-oss-*`) models routed through Antigravity use
 `third_party_5h`/`third_party_7d`. An unknown Gemini model family treats both
 families as unknown rather than using either family's exhaustion or headroom.
+Muse uses `muse_5h` and `muse_7d`, and only for requests from Muse Code.
 Anthropic's shared and model-scoped window rules are unchanged.
 
 Fresh utilization at or above `1.0`, rejection, or a disabled reason blocks
@@ -1125,7 +1298,7 @@ The proxy listener's `/readyz` returns `200` once the server has started, at lea
 
 ### CLI/API OAuth bundle import
 
-Import tokens for `openai_oauth`, `gemini_oauth`, and `xai_oauth` with
+Import tokens for `openai_oauth`, `gemini_oauth`, `xai_oauth`, and `muse_oauth` with
 `PUT /admin/v1/upstreams/{id}/oauth-credential`. Use the upstream's `ETag`
 in `If-Match`. The body accepts `oauth_tokens` (or its alias
 `oauth_token_bundle`), an optional top-level `project_id` for Gemini only,
@@ -1257,6 +1430,42 @@ distinguishable. The pool sum is exact before clients truncate it for display.
 > [!WARNING]
 > Google Antigravity Additional Terms [§6](https://antigravity.google/terms) prohibit using third-party software, tools, or services to access the Service with Antigravity OAuth. The terms state that this is a breach and may be grounds for suspension or termination of Antigravity and/or Gemini CLI accounts. Operators decide at their own risk whether to use this integration.
 
+#### Muse OAuth
+
+Create as `muse_oauth`. Set `oauth_tokens` to a cc-lb bundle, or to the complete `auth.json` object that Muse Code writes under `$XDG_CONFIG_HOME/muse/`:
+
+```json
+{
+  "oauth_tokens": {
+    "schema_version": 1,
+    "providers": {
+      "meta": { "access_token": "<ACCESS_TOKEN>" }
+    }
+  }
+}
+```
+
+A cc-lb bundle needs only `access_token`; `refresh_token` is optional. `expires_at_unix_secs` is optional and ignored because Meta does not report an expiry. cc-lb exchanges the token with Meta before it saves the credential.
+
+The CLI accepts the raw `auth.json` when it replaces a credential:
+
+```bash
+cc-lb admin --base-url "http://[::1]:9090" \
+  upstreams import --id <UPSTREAM_ID> --revision <SPEC_REVISION> --input ./auth.json
+```
+
+To create an upstream with the CLI, copy the file and add `name` and `"kind": "muse_oauth"` beside `providers`.
+
+| Status and code | Meaning |
+|---|---|
+| `400 muse_api_key_upstream_required` | The file has only an API key. Create a `muse_api_key` upstream. |
+| `400 credential_rejected` | Meta rejected the OAuth token. Sign in again. |
+| `400 missing_account_identity` | Meta returned no account email. |
+| `409 account_mismatch` | The token belongs to a different account from the stored credential. |
+| `409 missing_existing_identity` | The stored credential has no known account email. |
+
+Importing a credential does not make other clients eligible. The upstream still serves [Muse Code only](#muse-code-subscriptions).
+
 #### Subscription account metadata
 
 `GET /admin/v1/upstreams` returns `subscription_plan` on subscription rows
@@ -1375,7 +1584,7 @@ diagnostic output. The server does not return imported token values.
 
 ### Federation and client onboarding (`/federation`, `/connect`)
 
-Admin Web `/federation` lists identity providers with their rules, sign-ins and signing keys, and adds a provider through a prompt for your coding agent (**Automated setup**) or a form (**Add by hand**). `/connect` provides workstation setup prompts and manual steps for both **Federated sign-in** and **Proxy key** auth across Claude Code, Codex CLI, Gemini CLI, oh-my-pi, OpenCode, and SDK / `curl`.
+Admin Web `/federation` lists identity providers with their rules, sign-ins and signing keys, and adds a provider through a prompt for your coding agent (**Automated setup**) or a form (**Add by hand**). `/connect` provides workstation setup prompts and manual steps for both **Federated sign-in** and **Proxy key** auth across Claude Code, Codex CLI, Gemini CLI, Muse Code, oh-my-pi, OpenCode, and SDK / `curl`.
 
 The federation REST endpoints are mounted under `/admin/v1/federation`:
 
@@ -1390,6 +1599,8 @@ All mutating federation routes use `If-Match` / `expected_revision` optimistic c
 ## OAuth Subscription Flow
 
 The walkthrough below covers Anthropic PKCE. For Grok subscription sign-in, call `POST /admin/v1/oauth/draft/start` with `{"provider":"xai","flow":"device_code"}`. Open the returned `verification_url` and enter the `user_code` if prompted. Poll `POST /admin/v1/oauth/draft/complete` with the returned `state_token`, observing `poll_interval_secs` and `expires_at_unix_secs`. The completed draft creates an `xai_oauth` upstream through the normal draft-create endpoint. Reconnect through the upstream's `/oauth/start` and `/oauth/complete` endpoints. cc-lb saves rotated refresh tokens; terminal refresh failures require reconnecting.
+
+For a Muse Code subscription, send `{"provider":"muse","flow":"device_code"}` to the same start endpoint and complete the draft the same way. cc-lb exchanges the approved OAuth token for a Muse Code key. It uses the OAuth token only for that exchange and the usage poll, and uses the key only for proxied requests. Meta's token response contains only `access_token` and `token_type`, so cc-lb shows the expiry as unknown and does not run a token refresh. Reconnect must use the same Meta account email. The resulting `muse_oauth` upstream serves [Muse Code only](#muse-code-subscriptions).
 
 ### Step-by-Step Walkthrough
 

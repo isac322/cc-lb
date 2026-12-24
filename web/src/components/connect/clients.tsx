@@ -11,6 +11,7 @@ export const CONNECT_CLIENTS: readonly ConnectClient[] = [
   { id: 'claude', label: 'Claude Code' },
   { id: 'codex', label: 'Codex CLI' },
   { id: 'gemini', label: 'Gemini CLI' },
+  { id: 'muse', label: 'Muse Code' },
   { id: 'omp', label: 'oh-my-pi' },
   { id: 'opencode', label: 'OpenCode' },
   { id: 'sdk', label: 'SDK / curl' },
@@ -35,18 +36,21 @@ const MARK_PATHS = {
   opencode: 'M22 24H2V0h20zM17 4.8H7v14.4h10z',
 } as const;
 
+const PROVIDER_MARKS = {
+  codex: 'openai',
+  gemini: 'gemini',
+  muse: 'muse',
+} as const;
+
 /** The tool's mark in the current text colour. Decorative: the name is beside it. */
 export function ClientMark({ client }: { client: ConnectClientId }) {
   switch (client) {
     case 'codex':
     case 'gemini':
+    case 'muse':
       return (
         <span aria-hidden="true" className="inline-flex">
-          <ProviderLogo
-            provider={client === 'codex' ? 'openai' : 'gemini'}
-            title=""
-            size={18}
-          />
+          <ProviderLogo provider={PROVIDER_MARKS[client]} title="" size={18} />
         </span>
       );
     case 'sdk':

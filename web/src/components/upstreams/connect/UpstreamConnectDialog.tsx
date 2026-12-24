@@ -468,6 +468,7 @@ function ConnectDialogBody({
 
   const usesPaste =
     provider !== 'xai' &&
+    provider !== 'muse' &&
     (provider !== 'openai' || session.flow === 'paste_code');
   const steps: Exclude<StepId, 'apikey' | 'vertex' | 'wif'>[] = [
     ...(isCreate ? (['provider', 'kind'] as const) : []),
@@ -771,7 +772,9 @@ function ConnectDialogBody({
                     ? 'Sign in with Google'
                     : provider === 'xai'
                       ? 'Sign in with Grok'
-                      : 'Sign in with Claude'
+                      : provider === 'muse'
+                        ? 'Sign in with Meta'
+                        : 'Sign in with Claude'
               }
             />
             {upstream && !firstConnect && previousAccount ? (
@@ -812,6 +815,15 @@ function ConnectDialogBody({
                   Open the page and enter this code.
                 </p>
                 <DeviceCodePanel session={session} label="Sign in with Grok" />
+              </>
+            ) : provider === 'muse' ? (
+              <>
+                <p className="max-w-[65ch] text-body text-text-muted">
+                  Open the page and enter this code. Meta limits this
+                  subscription to requests from Muse Code; other clients need an
+                  API key.
+                </p>
+                <DeviceCodePanel session={session} label="Sign in with Meta" />
               </>
             ) : provider === 'gemini' ? (
               <>
@@ -1029,6 +1041,7 @@ const PROVIDER_TITLES: Record<ProviderFamily, string> = {
   openai: 'OpenAI',
   gemini: 'Google Gemini',
   xai: 'xAI',
+  muse: 'Muse (Meta)',
 };
 
 function ProviderStep({
@@ -1091,6 +1104,7 @@ const PLANS: Partial<Record<ProviderFamily, string>> = {
   anthropic: 'Claude Pro or Max',
   openai: 'ChatGPT Plus, Pro or Team',
   gemini: 'Google AI Pro or Ultra',
+  muse: 'Serves Muse Code only',
 };
 
 function KindStep({

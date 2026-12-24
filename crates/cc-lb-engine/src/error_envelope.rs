@@ -31,6 +31,10 @@ pub(crate) fn is_overload_error_identifier(value: &str) -> bool {
             | "overloaded_error"
             | "unavailable"
             | "turn_rate_limit_exceeded"
+            // Muse
+            | "service_overloaded"
+            | "backend_unavailable"
+            | "server_shutting_down"
     )
 }
 
@@ -129,11 +133,79 @@ pub(crate) fn parse_retry_after_from_event(event: &Value, now_unix_secs: i64) ->
     parse_google_retry_info(event)
 }
 
-pub(crate) fn parse_google_retry_info(event: &Value) -> Option<Duration> {
-    ["/error/details", "/response/error/details"]
+/// Whether a Google 429 names a limit that every model in the project shares.
+///
+/// Ordinary capacity errors carry no quota details, and `metadata.consumer` names the
+/// project for limits of any scope, so neither counts. Token counting has a separate
+/// request limit, so only a spending cap reported there affects generation (`generates`).
+pub(crate) fn google_quota_is_project_wide(event: &Value, generates: bool) -> bool {
+    // `streamGenerateContent` without SSE wraps the error in an array.
+    let Some(error) = event.get("error").or_else(|| event.pointer("/0/error")) else {
+        return false;
+    };
+    let spend_cap = error
+        .get("message")
+        .and_then(Value::as_str)
+        .is_some_and(|message| {
+            let message = message.to_ascii_lowercase();
+            message.contains("spend cap") || message.contains("spending cap")
+        });
+    let shared = |names: &[Option<&str>]| {
+        let names = names.iter().flatten().map(|name| name.to_ascii_lowercase());
+        let (mut project, mut model) = (false, false);
+        for name in names {
+            project |= name.contains("perproject");
+            model |= name.contains("model");
+        }
+        project && !model
+    };
+    if spend_cap || !generates {
+        return spend_cap;
+    }
+    error
+        .get("details")
+        .and_then(Value::as_array)
         .into_iter()
-        .filter_map(|pointer| event.pointer(pointer)?.as_array())
         .flatten()
+        .any(|detail| {
+            let metadata = detail.get("metadata").unwrap_or(&Value::Null);
+            shared(&[
+                metadata.get("quota_limit").and_then(Value::as_str),
+                metadata.get("quota_metric").and_then(Value::as_str),
+            ]) || detail
+                .get("violations")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .any(|violation| {
+                    let by_model = violation
+                        .get("quotaDimensions")
+                        .and_then(Value::as_object)
+                        .is_some_and(|dimensions| dimensions.contains_key("model"));
+                    !by_model
+                        && shared(&[
+                            violation.get("quotaId").and_then(Value::as_str),
+                            violation.get("quotaMetric").and_then(Value::as_str),
+                        ])
+                })
+        })
+}
+
+/// Detail objects of a Google error in any shape a Gemini endpoint returns.
+fn google_error_details(event: &Value) -> impl Iterator<Item = &Value> {
+    // `streamGenerateContent` without SSE wraps the error in an array.
+    [
+        "/error/details",
+        "/response/error/details",
+        "/0/error/details",
+    ]
+    .into_iter()
+    .filter_map(|pointer| event.pointer(pointer)?.as_array())
+    .flatten()
+}
+
+pub(crate) fn parse_google_retry_info(event: &Value) -> Option<Duration> {
+    google_error_details(event)
         .filter(|detail| {
             detail.get("@type").and_then(Value::as_str)
                 == Some("type.googleapis.com/google.rpc.RetryInfo")
@@ -145,6 +217,30 @@ pub(crate) fn parse_google_retry_info(event: &Value) -> Option<Duration> {
                 Duration::from_secs(secs.ceil().min(MAX_RETRY_AFTER_DURATION.as_secs_f64()) as u64)
             })
         })
+}
+
+/// How long a Google 429 body asks to wait, or `None` when it gives no usable delay.
+///
+/// Google attaches a delay of seconds to daily quotas too, so for those the delay can
+/// only lengthen `fallback`.
+pub(crate) fn google_cooldown(event: &Value, fallback: Duration) -> Option<Duration> {
+    let delay = parse_google_retry_info(event).filter(|delay| !delay.is_zero())?;
+    let daily = |name: Option<&Value>| {
+        name.and_then(Value::as_str).is_some_and(|name| {
+            let name = name.to_ascii_lowercase();
+            name.contains("perday") || name.contains("daily")
+        })
+    };
+    let is_daily = google_error_details(event).any(|detail| {
+        daily(detail.pointer("/metadata/quota_limit"))
+            || detail
+                .get("violations")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .any(|violation| daily(violation.get("quotaId")))
+    });
+    Some(if is_daily { delay.max(fallback) } else { delay })
 }
 
 fn google_error_status(identifier: &str) -> Option<u16> {
@@ -389,6 +485,99 @@ mod tests {
                 parse_retry_after_from_event(&event, 0),
                 expected.map(Duration::from_secs),
                 "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn google_cooldown_ignores_zero_and_short_daily_delays() {
+        let body = |delay: &str, details: Value| {
+            let retry =
+                json!({"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": delay});
+            json!({"error": {"details": [details, retry]}})
+        };
+        let quota = |id: &str| json!({"violations": [{"quotaId": id}]});
+        let limit = |id: &str| json!({"metadata": {"quota_limit": id}});
+        let minute = quota("GenerateRequestsPerMinutePerProjectPerModel");
+        for (event, expected) in [
+            (body("2s", minute.clone()), Some(2)),
+            (json!([body("2s", minute)]), Some(2)),
+            (body("0s", json!({})), None),
+            (
+                body(
+                    "34s",
+                    quota("GenerateRequestsPerDayPerProjectPerModel-FreeTier"),
+                ),
+                Some(60),
+            ),
+            (body("34s", limit("DailyRequestsPerProject")), Some(60)),
+            (
+                json!({"response": body("34s", limit("DailyRequestsPerProject"))}),
+                Some(60),
+            ),
+            (body("90s", limit("DailyRequestsPerProject")), Some(90)),
+            (json!({"error": {"message": "Resource exhausted"}}), None),
+        ] {
+            assert_eq!(
+                google_cooldown(&event, Duration::from_secs(60)),
+                expected.map(Duration::from_secs),
+                "{event}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_named_project_limits_and_spend_caps_are_project_wide() {
+        let info = |metadata: Value| json!({"error":{"details":[{"metadata":metadata}]}});
+        let failure = |violation: Value| json!({"error":{"details":[{"violations":[violation]}]}});
+        let wide = json!({"quota_limit":"OnlinePredictionRequestsPerMinutePerProjectPerRegion",
+            "quota_metric":"aiplatform.googleapis.com/online_prediction_requests"});
+        for (event, expected) in [
+            (info(wide.clone()), true),
+            (json!([info(wide)]), true),
+            (
+                failure(json!({"quotaId":"GenerateRequestsPerMinutePerProject"})),
+                true,
+            ),
+            (
+                json!({"error":{"message":"Project exceeded its monthly spending cap."}}),
+                true,
+            ),
+            (
+                json!({"error":{"message":"Resource exhausted, please try again later."}}),
+                false,
+            ),
+            (
+                info(json!({"consumer":"projects/1","quota_limit_value":"60"})),
+                false,
+            ),
+            (
+                info(json!({"quota_limit":"RequestsPerMinutePerProjectPerRegion",
+                "quota_metric":"generate_content_requests_per_minute_per_project_per_base_model"})),
+                false,
+            ),
+            (
+                failure(json!({"quotaId":"GenerateRequestsPerDayPerProjectPerModel-FreeTier"})),
+                false,
+            ),
+            (
+                failure(json!({"quotaId":"GenerateRequestsPerDayPerProject",
+                "quotaDimensions":{"model":"gemini-4-neon"}})),
+                false,
+            ),
+            (json!({"error":"quota"}), false),
+            (json!("quota"), false),
+        ] {
+            assert_eq!(
+                google_quota_is_project_wide(&event, true),
+                expected,
+                "{event}"
+            );
+            let spend_cap = event.pointer("/error/message").is_some() && expected;
+            assert_eq!(
+                google_quota_is_project_wide(&event, false),
+                spend_cap,
+                "token counting: {event}"
             );
         }
     }

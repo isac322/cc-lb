@@ -87,6 +87,7 @@ describe('key check', () => {
     ['openai_api_key', null, 'Accepted by OpenAI'],
     ['gemini_api_key', null, 'Accepted by Google'],
     ['xai_api_key', null, 'Accepted by xAI'],
+    ['muse_api_key', null, 'Accepted by Meta'],
   ] as const)('%s at %s: %s', async (kind, base_url, words) => {
     const { connection } = await openPane(kind, {
       base_url,
@@ -222,8 +223,9 @@ describe('usage reports', () => {
   });
 
   test.each([
-    ['anthropic_api_key', true],
-    ['xai_api_key', false],
+    ['anthropic_api_key', 'https://platform.claude.com/settings/billing'],
+    ['muse_api_key', 'https://dev.meta.ai/billing'],
+    ['xai_api_key', null],
   ] as const)('%s: a failed load shows no figure', async (kind, billing) => {
     await openPane(kind, {}, { 'upstreams/id-k/usage': new Answer(500) });
     const card = within(await usageCard());
@@ -232,9 +234,39 @@ describe('usage reports', () => {
     ).toBeDefined();
     expect(card.queryByText(/\$\d/)).toBeNull();
     // cc-lb knows no billing page for xAI; it must not send people to Claude.
-    expect(card.queryByRole('link', { name: 'Billing' }) !== null).toBe(
-      billing,
+    expect(
+      card.queryByRole('link', { name: 'Billing' })?.getAttribute('href') ??
+        null,
+    ).toBe(billing);
+  });
+
+  test('a Muse billing stop leads to Meta billing', async () => {
+    const usage = keyUsage();
+    await openPane(
+      'muse_api_key',
+      {},
+      {
+        'upstreams/id-k/usage': {
+          ...usage,
+          month: {
+            ...usage.month,
+            billing_stop: {
+              kind: 'muse_billing_error',
+              observed_at_unix_secs: nowSecs() - HOUR,
+            },
+          },
+        },
+      },
     );
+    const card = within(await usageCard());
+    expect(
+      await card.findByText(
+        'Billing issue. Fix billing in the Meta Model API dashboard to resume requests.',
+      ),
+    ).toBeDefined();
+    expect(
+      card.getByRole('link', { name: 'Meta billing' }).getAttribute('href'),
+    ).toBe('https://dev.meta.ai/billing');
   });
 });
 
@@ -273,6 +305,37 @@ describe('Vertex AI', () => {
       within(connection).getByText('Generate, stream and count tokens'),
     ).toBeDefined();
   });
+
+  test.each([
+    ['vertex_api_key', {}, null, 'us, eu'],
+    ['vertex_api_key', { fallback_locations: ['eu', 'us'] }, null, 'eu, us'],
+    ['vertex_credential', { location: 'us-central1' }, null, 'None'],
+    ['vertex_credential', {}, 'https://vertex.example.test', null],
+    ['vertex_api_key', { express: true, project_id: null }, null, null],
+  ] as const)(
+    '%s with %o at %s falls back to %s',
+    async (kind, target, base_url, words) => {
+      const { connection } = await openPane(
+        kind,
+        vertex(
+          { base_url },
+          target as Partial<NonNullable<Upstream['vertex']>>,
+        ),
+      );
+      if (words === null) {
+        expect(within(connection).queryByText('Fallback locations')).toBeNull();
+        return;
+      }
+      expect(within(connection).getByText(words)).toBeDefined();
+      fireEvent.click(
+        within(connection).getByRole('button', {
+          name: 'Edit fallback locations',
+        }),
+      );
+      const dialog = await screen.findByRole('dialog');
+      expect(within(dialog).getByLabelText('Fallback locations')).toBeDefined();
+    },
+  );
 
   test('a refused credential is not serving and can be replaced', async () => {
     const { connection } = await openPane(

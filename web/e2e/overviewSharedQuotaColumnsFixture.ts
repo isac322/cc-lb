@@ -11,6 +11,7 @@ type Kind =
   | 'openai_oauth'
   | 'gemini_oauth'
   | 'xai_oauth'
+  | 'muse_oauth'
   | 'anthropic_api_key';
 
 function upstream(id: string, name: string, kind: Kind) {
@@ -62,6 +63,14 @@ export const FLEET = [
       snapshot('gemini_5h', null, 'absent'), snapshot('gemini_7d', 1),
       snapshot('third_party_5h', null, 'unobserved'), snapshot('third_party_7d', 0.4),
     ],
+  },
+  {
+    upstream: upstream('grok', 'Grok', 'xai_oauth'),
+    windows: [snapshot('xai_weekly', 0.3)],
+  },
+  {
+    upstream: upstream('muse-code', 'Muse Code', 'muse_oauth'),
+    windows: [snapshot('muse_5h', 0.15), snapshot('muse_7d', 0.97)],
   },
   { upstream: upstream('claude-key', 'Claude API key', 'anthropic_api_key'), windows: [] },
 ];

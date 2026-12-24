@@ -1,7 +1,7 @@
 use cc_lb_storage_api::{
-    RequestEvent, RequestEventKind, RequestEventListItem, RequestEventListQuery,
-    RequestEventStreamFilters, RequestProtocol, StatusClass, StorageError, StorageResult,
-    model_filter_like_patterns,
+    AudioActivity, Provider, RequestEvent, RequestEventKind, RequestEventListItem,
+    RequestEventListQuery, RequestEventStreamFilters, RequestProtocol, StatusClass, StorageError,
+    StorageResult, model_filter_like_patterns, selects_audio_activity,
 };
 use chrono::{DateTime, Utc};
 use sqlx::{FromRow, Postgres, QueryBuilder};
@@ -10,7 +10,7 @@ use crate::adapter::{PostgresStorage, u64_to_i64, unix_secs_to_datetime_opt};
 use crate::error_map::map_sqlx_error;
 
 use super::request_event_list_row::list_row_to_item;
-use super::request_events::row::HarnessIdentityRow;
+use super::request_events::{HISTOGRAM_INDEX_HINT_SLACK_MS, row::HarnessIdentityRow};
 
 const LIST_REQUEST_EVENTS_SELECT: &str = "\
 SELECT \
@@ -65,6 +65,8 @@ SELECT \
     r.event_id, \
     r.source_kind, \
     r.event_kind, \
+    r.audio_activity, r.input_audio_tokens, r.cache_read_audio_tokens, \
+    r.tool_use_prompt_audio_tokens, r.output_audio_tokens, r.first_meaningful_output_ms, \
     r.protocol, \
     r.principal_id, \
     r.upstream_id, \
@@ -102,7 +104,9 @@ SELECT \
     r.cache_write_input_tokens_30m, \
     r.cache_write_input_tokens_12h, \
     r.cost_source, \
-    r.server_side_tool_usage_json ";
+    r.server_side_tool_usage_json, \
+    r.media_usage_json, \
+    r.ingress_provider ";
 
 const LIST_ORDER: &str = " ORDER BY r.list_ts_ms DESC, r.list_event_key DESC LIMIT ";
 // Keep planning bounded for large fleets. Those scopes use one array bind and
@@ -162,6 +166,7 @@ pub(super) struct ListRow {
     pub(super) event_id: Option<String>,
     pub(super) source_kind: Option<String>,
     pub(super) event_kind: Option<String>,
+    pub(super) ingress_provider: Option<String>,
     pub(super) protocol: Option<String>,
     pub(super) principal_id: Option<String>,
     pub(super) upstream_id: Option<uuid::Uuid>,
@@ -181,6 +186,12 @@ pub(super) struct ListRow {
     pub(super) thinking_level: Option<String>,
     pub(super) thinking_budget_tokens: Option<i64>,
     pub(super) thinking_tokens: Option<i64>,
+    pub(super) audio_activity: Option<String>,
+    pub(super) input_audio_tokens: Option<i64>,
+    pub(super) cache_read_audio_tokens: Option<i64>,
+    pub(super) tool_use_prompt_audio_tokens: Option<i64>,
+    pub(super) output_audio_tokens: Option<i64>,
+    pub(super) first_meaningful_output_ms: Option<i64>,
     pub(super) service_tier: Option<String>,
     pub(super) status: Option<i32>,
     pub(super) error_code: Option<String>,
@@ -199,6 +210,7 @@ pub(super) struct ListRow {
     pub(super) cache_write_input_tokens_12h: Option<i64>,
     pub(super) cost_source: Option<String>,
     pub(super) server_side_tool_usage_json: Option<String>,
+    pub(super) media_usage_json: Option<String>,
 }
 
 pub(super) async fn list_request_events(
@@ -209,11 +221,38 @@ pub(super) async fn list_request_events(
         return Ok(Vec::new());
     };
 
-    let rows = builder
-        .build_query_as::<ListRow>()
-        .fetch_all(&storage.pool)
-        .await
-        .map_err(map_sqlx_error)?;
+    let rows = match query.time_limit {
+        None => builder
+            .build_query_as::<ListRow>()
+            .fetch_all(&storage.pool)
+            .await
+            .map_err(map_sqlx_error)?,
+        Some(time_limit) => {
+            let mut tx = storage.pool.begin().await.map_err(map_sqlx_error)?;
+            // Zero would disable the timeout.
+            let millis = time_limit.as_millis().max(1);
+            sqlx::query("SELECT set_config('statement_timeout', $1, true)")
+                .bind(millis.to_string())
+                .execute(&mut *tx)
+                .await
+                .map_err(map_sqlx_error)?;
+            let rows = builder
+                .build_query_as::<ListRow>()
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(|error| match error {
+                    // query_canceled
+                    sqlx::Error::Database(db_error)
+                        if db_error.code().as_deref() == Some("57014") =>
+                    {
+                        StorageError::TimedOut
+                    }
+                    error => map_sqlx_error(error),
+                })?;
+            tx.commit().await.map_err(map_sqlx_error)?;
+            rows
+        }
+    };
 
     rows.into_iter().map(list_row_to_item).collect()
 }
@@ -227,15 +266,11 @@ pub(super) fn push_provider_event_filter(
     let Some(upstream_ids) = filters.provider_upstream_ids.as_deref() else {
         return true;
     };
-    let unrouted_kinds = filters
-        .provider_unrouted_event_kinds
-        .as_deref()
-        .unwrap_or_default();
-    if upstream_ids.is_empty() && unrouted_kinds.is_empty() {
+    let has_unrouted = has_unrouted_scope(filters);
+    if upstream_ids.is_empty() && !has_unrouted {
         return false;
     }
-
-    let both = !upstream_ids.is_empty() && !unrouted_kinds.is_empty();
+    let both = !upstream_ids.is_empty() && has_unrouted;
     builder.push(if both { " AND (" } else { " AND " });
     if upstream_ids.len() > MAX_ORDERED_MERGE_UPSTREAMS {
         builder
@@ -251,26 +286,92 @@ pub(super) fn push_provider_event_filter(
         }
         separated.push_unseparated(")");
     }
-    if !unrouted_kinds.is_empty() {
+    if has_unrouted {
         if both {
             builder.push(" OR ");
         }
-        builder
-            .push("(")
-            .push(column_prefix)
-            .push("upstream_id IS NULL AND ")
-            .push(column_prefix)
-            .push("event_kind IN (");
-        let mut separated = builder.separated(", ");
-        for kind in unrouted_kinds {
-            separated.push_bind(kind.as_str());
-        }
-        separated.push_unseparated("))");
+        builder.push("(");
+        push_unrouted_match(builder, filters, column_prefix);
+        builder.push(")");
     }
     if both {
         builder.push(")");
     }
     true
+}
+
+/// Appends the effective-kind predicate for a nonempty `kinds`. An `audio`
+/// filter also selects rows with an audio activity; naming their carrier kinds
+/// keeps that arm on the effective-kind index.
+pub(super) fn push_event_kind_filter(
+    builder: &mut QueryBuilder<Postgres>,
+    kinds: &[RequestEventKind],
+    prefix: &str,
+) {
+    let push_kinds = |builder: &mut QueryBuilder<Postgres>, kinds: &[RequestEventKind]| {
+        builder
+            .push("CASE WHEN ")
+            .push(prefix)
+            .push("source_kind = 'renewal' THEN 'renewal' ELSE COALESCE(")
+            .push(prefix)
+            .push("event_kind, 'unclassified') END IN (");
+        let mut separated = builder.separated(", ");
+        for kind in kinds {
+            separated.push_bind(kind.as_str());
+        }
+        separated.push_unseparated(")");
+    };
+    let audio = selects_audio_activity(kinds);
+    builder.push(if audio { " AND (" } else { " AND " });
+    push_kinds(builder, kinds);
+    if audio {
+        builder
+            .push(" OR (")
+            .push(prefix)
+            .push("audio_activity IS NOT NULL AND ");
+        push_kinds(builder, &AudioActivity::CARRIER_KINDS);
+        builder.push("))");
+    }
+}
+
+fn has_unrouted_scope(filters: &RequestEventStreamFilters) -> bool {
+    !filters.ingress_providers.is_empty()
+        || filters
+            .provider_unrouted_event_kinds
+            .as_ref()
+            .is_some_and(|kinds| !kinds.is_empty())
+}
+
+fn provider_names(providers: &[Provider]) -> Vec<&'static str> {
+    providers.iter().map(|provider| provider.as_str()).collect()
+}
+
+/// Rows without an upstream belong to their recorded ingress provider. Older
+/// rows have none, so their endpoint kind decides.
+fn push_unrouted_match(
+    builder: &mut QueryBuilder<Postgres>,
+    filters: &RequestEventStreamFilters,
+    prefix: &'static str,
+) {
+    let kinds: Vec<&'static str> = filters
+        .provider_unrouted_event_kinds
+        .iter()
+        .flatten()
+        .map(|kind| kind.as_str())
+        .collect();
+    builder
+        .push(prefix)
+        .push("upstream_id IS NULL AND ((")
+        .push(prefix)
+        .push("ingress_provider IS NULL AND ")
+        .push(prefix)
+        .push("event_kind = ANY(")
+        .push_bind(kinds)
+        .push(")) OR ")
+        .push(prefix)
+        .push("ingress_provider = ANY(")
+        .push_bind(provider_names(&filters.ingress_providers))
+        .push("))");
 }
 
 pub(super) fn push_harness_filters(
@@ -333,7 +434,7 @@ pub(super) fn push_harness_filters(
 enum ProviderProbe {
     Routed(uuid::Uuid),
     Unrouted(RequestEventKind),
-    UnroutedForPrincipal(Vec<&'static str>),
+    UnroutedForPrincipal,
 }
 
 fn provider_probes<'a>(
@@ -345,28 +446,55 @@ fn provider_probes<'a>(
         .enumerate()
         .filter(|(i, id)| !ids[..*i].contains(id))
         .map(|(_, id)| ProviderProbe::Routed(*id));
-    let kinds = filters
+    let legacy_kinds = filters
         .provider_unrouted_event_kinds
         .as_deref()
         .unwrap_or_default();
     // Principal-scoped reads already have a selective ordered index.
-    let principal = (filters.principal_id.is_some() && !kinds.is_empty()).then(|| {
-        ProviderProbe::UnroutedForPrincipal(kinds.iter().map(|kind| kind.as_str()).collect())
-    });
-    let unrouted = kinds
-        .iter()
-        .enumerate()
-        .filter(move |(i, kind)| {
+    let principal = (filters.principal_id.is_some() && has_unrouted_scope(filters))
+        .then_some(ProviderProbe::UnroutedForPrincipal);
+    // A recorded ingress provider can carry any kind. Probe each kind so every
+    // arm keeps the kind-ordered index.
+    let unrouted = RequestEventKind::ALL
+        .into_iter()
+        .filter(move |kind| {
             filters.principal_id.is_none()
-                && !kinds[..*i].contains(kind)
+                && (!filters.ingress_providers.is_empty() || legacy_kinds.contains(kind))
                 && filters.event_kinds.as_ref().is_none_or(|requested| {
                     // The provider matches the raw kind. Renewals override it
                     // only for the effective-kind filter in push_list_filters.
-                    requested.contains(kind) || requested.contains(&RequestEventKind::Renewal)
+                    requested.contains(kind)
+                        || requested.contains(&RequestEventKind::Renewal)
+                        || (requested.contains(&RequestEventKind::Audio)
+                            && AudioActivity::CARRIER_KINDS.contains(kind))
                 })
         })
-        .map(|(_, kind)| ProviderProbe::Unrouted(*kind));
+        .map(ProviderProbe::Unrouted);
     routed.chain(principal).chain(unrouted)
+}
+
+/// Restricts a single-kind probe to the ingress providers in scope.
+fn push_kind_ingress_match(
+    builder: &mut QueryBuilder<Postgres>,
+    filters: &RequestEventStreamFilters,
+    kind: RequestEventKind,
+) {
+    let is_legacy_kind = filters
+        .provider_unrouted_event_kinds
+        .as_ref()
+        .is_some_and(|kinds| kinds.contains(&kind));
+    if filters.ingress_providers.is_empty() {
+        builder.push(" AND r.ingress_provider IS NULL");
+        return;
+    }
+    builder
+        .push(if is_legacy_kind {
+            " AND (r.ingress_provider IS NULL OR r.ingress_provider = ANY("
+        } else {
+            " AND (r.ingress_provider = ANY("
+        })
+        .push_bind(provider_names(&filters.ingress_providers))
+        .push("))");
 }
 
 /// Builds the list statement behind `prefix` (empty for execution,
@@ -439,13 +567,16 @@ pub(super) fn list_request_events_query(
                 ProviderProbe::Unrouted(kind) => {
                     builder
                         .push(" AND r.upstream_id IS NULL AND r.event_kind = ")
-                        .push_bind(kind.as_str())
-                        .push(LIST_ORDER);
+                        .push_bind(kind.as_str());
+                    push_kind_ingress_match(&mut builder, &query.filters, kind);
+                    builder.push(LIST_ORDER);
                 }
-                ProviderProbe::UnroutedForPrincipal(kinds) => {
-                    builder.push(" AND r.upstream_id IS NULL AND r.event_kind = ANY(")
-                        .push_bind(kinds)
-                        .push(") ORDER BY r.upstream_id, r.list_ts_ms DESC, r.list_event_key DESC LIMIT ");
+                ProviderProbe::UnroutedForPrincipal => {
+                    builder.push(" AND ");
+                    push_unrouted_match(&mut builder, &query.filters, "r.");
+                    builder.push(
+                        " ORDER BY r.upstream_id, r.list_ts_ms DESC, r.list_event_key DESC LIMIT ",
+                    );
                 }
             }
             builder.push_bind(limit).push(")");
@@ -497,10 +628,11 @@ fn push_list_filters(
     push_harness_filters(builder, &query.filters, "r.");
     if let Some(status_class) = query.filters.status_class {
         let (status_min, status_max) = status_class_range(status_class);
-        builder.push(" AND r.list_status BETWEEN ");
-        builder.push_bind(status_min);
-        builder.push(" AND ");
-        builder.push_bind(status_max);
+        // Literals, not binds: a generic plan could not otherwise prove that the
+        // partial error index covers these statuses.
+        builder.push(format_args!(
+            " AND r.list_status BETWEEN {status_min} AND {status_max}"
+        ));
     }
     if query.filters.errors_only {
         builder.push(" AND (r.list_status >= 400 OR r.error_code IS NOT NULL)");
@@ -523,28 +655,31 @@ fn push_list_filters(
     // The pinned renewal source already determines the effective kind. A
     // duplicate predicate makes the planner underestimate the matching rows.
     if let Some(event_kinds) = query.filters.event_kinds.as_ref() {
-        if let [event_kind] = event_kinds.as_slice()
-            && !(query.source_kind.as_deref() == Some("renewal")
-                && *event_kind == RequestEventKind::Renewal)
-        {
-            builder.push(
-                " AND CASE WHEN r.source_kind = 'renewal' THEN 'renewal' \
-                 ELSE COALESCE(r.event_kind, 'unclassified') END = ",
-            );
-            builder.push_bind(event_kind.as_str());
-        } else if event_kinds.len() > 1 {
-            builder.push(
-                " AND CASE WHEN r.source_kind = 'renewal' THEN 'renewal' \
-                 ELSE COALESCE(r.event_kind, 'unclassified') END IN (",
-            );
-            let mut separated = builder.separated(", ");
-            for event_kind in event_kinds {
-                separated.push_bind(event_kind.as_str());
-            }
-            separated.push_unseparated(")");
+        let pinned_renewal = query.source_kind.as_deref() == Some("renewal")
+            && event_kinds.as_slice() == [RequestEventKind::Renewal];
+        if !pinned_renewal {
+            push_event_kind_filter(builder, event_kinds, "r.");
         }
     }
 
+    if let Some(since_ts_ms) = query.since_ts_ms {
+        builder
+            .push(" AND r.list_ts_ms >= ")
+            .push_bind(u64_to_i64(since_ts_ms, "request event list since_ts_ms")?);
+        if until.is_some() && query.until_ts_ms.is_none() {
+            // Widened like the histogram's bound, so a window that ends in the
+            // past does not walk the newer rows. `r.ts` decides membership.
+            builder.push(" AND r.list_ts_ms < ").push_bind(u64_to_i64(
+                query
+                    .until_unix_secs
+                    .saturating_add(1)
+                    .saturating_mul(1_000)
+                    .saturating_add(HISTOGRAM_INDEX_HINT_SLACK_MS)
+                    .min(i64::MAX as u64),
+                "request event list index hint upper bound",
+            )?);
+        }
+    }
     if let Some(until_ts_ms) = query.until_ts_ms {
         let until_ts_ms = u64_to_i64(until_ts_ms, "request event list until_ts_ms")?;
         if let Some(until_event_id) = query.until_event_id.as_deref() {
@@ -586,6 +721,18 @@ pub(super) fn status_class_range(class: StatusClass) -> (i32, i32) {
 pub(super) fn parse_event_kind(value: &str) -> StorageResult<RequestEventKind> {
     value.parse().map_err(|_| StorageError::Corrupted {
         message: format!("request event unknown event_kind value: {value}"),
+    })
+}
+
+pub(super) fn parse_audio_activity(value: &str) -> StorageResult<AudioActivity> {
+    value.parse().map_err(|_| StorageError::Corrupted {
+        message: format!("request event unknown audio_activity value: {value}"),
+    })
+}
+
+pub(super) fn parse_ingress_provider(value: &str) -> StorageResult<Provider> {
+    super::upstream_api_key::parse_provider(value).ok_or_else(|| StorageError::Corrupted {
+        message: format!("request event unknown ingress_provider value: {value}"),
     })
 }
 

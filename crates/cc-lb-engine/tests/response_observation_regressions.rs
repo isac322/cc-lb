@@ -988,3 +988,72 @@ fn gzip_bytes(body: &Bytes) -> Bytes {
     encoder.write_all(body).expect("gzip write succeeds");
     Bytes::from(encoder.finish().expect("gzip finish succeeds"))
 }
+
+#[tokio::test]
+async fn gemini_tts_stream_reports_audio_timing_and_final_usage() {
+    let test_bus = TestLifecycleBus::new();
+    let mut lifecycle_rx = test_bus.bus.subscribe_lifecycle();
+    let body = Bytes::from_static(include_bytes!("fixtures/gemini_audio/tts-stream.sse"));
+    let lifecycle = provider_lifecycle(
+        Arc::new(SequenceDispatch::new([ResponseSpec {
+            body: body.clone(),
+            content_encoding: None,
+        }])),
+        &test_bus,
+        StorageUpstreamKind::GeminiApiKey,
+    );
+    let request = http::Request::builder()
+        .method("POST")
+        .uri("/v1beta/models/gemini-3.8-flash-tts:streamGenerateContent?alt=sse")
+        .header("x-api-key", common::managed_api_key())
+        .body(Bytes::from_static(br#"{"contents":[]}"#))
+        .expect("Gemini TTS request builds");
+    let auth = lifecycle
+        .authenticate(request.headers())
+        .await
+        .expect("Gemini TTS request authenticates");
+    let forwarded = lifecycle
+        .handle(request, &auth)
+        .await
+        .expect("Gemini TTS request is handled")
+        .into_body()
+        .collect()
+        .await
+        .expect("Gemini TTS body collects")
+        .to_bytes();
+    assert_eq!(forwarded, body);
+
+    let mut measured = Vec::new();
+    let stream = tokio::time::timeout(BOUNDED_WAIT, async {
+        loop {
+            match lifecycle_rx
+                .recv()
+                .await
+                .expect("lifecycle event delivered")
+            {
+                LifecycleEvent::UsageObserved { usage, .. } => measured.push(usage),
+                LifecycleEvent::StreamCompleted {
+                    result: Ok(success),
+                    ..
+                } => break success,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("Gemini TTS stream completion arrives");
+    lifecycle.shutdown().await;
+
+    assert_eq!(stream.content_delta_count, Some(15));
+    assert!(stream.stream_first_content_delta_ms.is_some());
+    assert!(stream.usage_present);
+    assert_eq!(
+        (stream.usage.input_tokens, stream.usage.output_tokens),
+        (3, 29)
+    );
+    let modalities = stream.usage.modalities.expect("modality split observed");
+    assert_eq!(modalities.input.text, Some(3));
+    assert_eq!(modalities.output.audio, Some(29));
+    // The 15 `trafficType`-only frames must not publish a measured zero.
+    assert!(measured.iter().all(|usage| usage.output_tokens == 29));
+}

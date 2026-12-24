@@ -125,6 +125,48 @@ describe('RequestEventsTable', () => {
     expect(modelCell?.querySelector('svg')).toBeNull();
     expect(container.querySelector('[title="Anthropic provider"]')).toBeNull();
   });
+  it('uses the recorded ingress provider of an unrouted row over the page scope', () => {
+    for (const ingress_provider of ['anthropic', 'muse'] as const) {
+      expect(
+        providerForEvent(
+          { event_kind: 'messages', ingress_provider } as RequestEventWithPhase,
+          undefined,
+          'openai',
+        ),
+      ).toBe(ingress_provider);
+    }
+  });
+
+  it('keeps an older unrouted Messages row on Anthropic', () => {
+    expect(
+      providerForEvent(
+        { event_kind: 'messages' } as RequestEventWithPhase,
+        undefined,
+        'muse',
+      ),
+    ).toBe('anthropic');
+  });
+  it('attributes shared kinds to the upstream that served them, not the model', () => {
+    const providers = new Map([
+      ['up-muse', 'muse'],
+      ['up-anthropic', 'anthropic'],
+    ] as const);
+    for (const [upstream_id, model, expected] of [
+      ['up-muse', 'custom-alias', 'muse'],
+      ['up-anthropic', 'muse-spark-1.3', 'anthropic'],
+    ] as const) {
+      expect(
+        providerForEvent(
+          {
+            event_kind: 'messages',
+            upstream_id,
+            model,
+          } as RequestEventWithPhase,
+          providers,
+        ),
+      ).toBe(expected);
+    }
+  });
   it('uses the active provider scope for shared request kinds without inventory identity', () => {
     const event = {
       event_kind: 'chat_completions',

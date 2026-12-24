@@ -1,5 +1,6 @@
 import {
   geminiRetainedReading,
+  isSubscriptionInactive,
   selectQuotaCardSnapshots,
 } from '../components/upstreams/quotaWindowVisibility';
 import {
@@ -46,6 +47,7 @@ export type FaultCode =
   | 'refresh_failing'
   | 'apply_failed'
   | 'billing_stopped'
+  | 'plan_inactive'
   | 'key_rejected'
   | 'key_unchecked'
   | 'key_check_failed';
@@ -111,6 +113,7 @@ const VENDOR: Record<ProviderFamily, string> = {
   openai: 'OpenAI',
   gemini: 'Google',
   xai: 'xAI',
+  muse: 'Meta',
 };
 
 export interface UpstreamFaultInput {
@@ -118,6 +121,8 @@ export interface UpstreamFaultInput {
   nudge: OAuthReconnectNudge | null;
   runtime: { status: string; last_apply_error: string | null } | undefined;
   billingStop: KeyUsageMonth['billing_stop'] | undefined;
+  /** The latest limit readings; Meta marks them when the plan has ended. */
+  windows?: readonly QuotaSnapshot[];
   /** The viewer may replace credentials, so Reconnect opens the dialog. */
   canReconnect: boolean;
   /** The viewer may run a check of the saved credential. */
@@ -147,6 +152,7 @@ export function upstreamFaults({
   nudge,
   runtime,
   billingStop,
+  windows,
   canReconnect,
   canCheck,
   nowUnixSecs,
@@ -303,6 +309,19 @@ export function upstreamFaults({
       serving: false,
       detail: billingStop.kind,
       action: open('See remedy', 'usage'),
+      ask: null,
+    });
+  }
+
+  if (isSubscriptionInactive(windows)) {
+    // The router prefers other upstreams but does not drop this one.
+    faults.push({
+      code: 'plan_inactive',
+      severity: 'warn',
+      cause: `${vendor} reports no active plan`,
+      ...UNKNOWN_SERVING,
+      detail: null,
+      action: open('Open upstream', 'usage'),
       ask: null,
     });
   }
@@ -511,7 +530,8 @@ export function needsAction(state: UpstreamState): boolean {
 export function isServing({ off, faults }: UpstreamState): boolean | null {
   if (off || faults.some(({ serving }) => serving === false)) return false;
   return faults.some(
-    ({ severity, serving }) => severity === 'bad' && serving === null,
+    ({ code, severity, serving }) =>
+      serving === null && (severity === 'bad' || code === 'plan_inactive'),
   )
     ? null
     : true;

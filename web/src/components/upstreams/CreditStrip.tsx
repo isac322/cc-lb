@@ -52,6 +52,7 @@ const STOP_LABEL: Record<KeyBillingStopKind, string> = {
   gemini_billing_disabled: 'Billing disabled',
   xai_spending_limit: 'Spend limit reached',
   xai_zero_rpm: 'Account not funded (0 RPM)',
+  muse_billing_error: 'Billing issue',
 };
 
 type StopGuidance = {
@@ -67,6 +68,8 @@ const GEMINI_API_ERRORS_URL =
   'https://ai.google.dev/gemini-api/docs/api-errors';
 const OPENAI_LIMITS_URL =
   'https://platform.openai.com/settings/organization/limits';
+
+export const MUSE_BILLING_URL = 'https://dev.meta.ai/billing';
 
 export type WifBillingRecovery = 'eligible' | 'disabled' | 'auth_blocked';
 
@@ -208,6 +211,13 @@ export function billingRemedy({
         action:
           'Add credits or verify team billing in the xAI Console (0 RPM limit).',
       };
+    case 'muse_billing_error':
+      return {
+        action:
+          'Fix billing in the Meta Model API dashboard to resume requests.',
+        href: MUSE_BILLING_URL,
+        linkLabel: 'Meta billing',
+      };
     default:
       return {
         action:
@@ -217,7 +227,9 @@ export function billingRemedy({
               ? 'Review Gemini billing settings.'
               : provider === 'xai'
                 ? 'Review xAI billing settings.'
-                : 'Review the provider billing settings.',
+                : provider === 'muse'
+                  ? 'Review Meta Model API billing.'
+                  : 'Review the provider billing settings.',
       };
   }
 }
@@ -309,8 +321,10 @@ export function CreditStrip({
       ? CONSOLE_BILLING_URL
       : provider === 'openai'
         ? OPENAI_BILLING_URL
-        : (vertexBillingHref ??
-          (provider === 'gemini' ? GEMINI_BILLING_URL : undefined));
+        : provider === 'muse'
+          ? MUSE_BILLING_URL
+          : (vertexBillingHref ??
+            (provider === 'gemini' ? GEMINI_BILLING_URL : undefined));
   const stop = month?.billing_stop ?? null;
   const remedy = stop
     ? billingRemedy({

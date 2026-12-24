@@ -30,6 +30,7 @@ import {
 import { ANCHOR_CLASS } from './connect/parts';
 import { credentialHealth } from './connectionHealth';
 import { Fact } from './Fact';
+import { fallbackLocationsWords } from './FallbackLocations';
 import { isStaleRevision, STALE_EDITOR_MESSAGE } from './staleRevision';
 import { exchangeSummary } from './wifExchange';
 
@@ -248,6 +249,8 @@ export function WifDetailSection({
             : 'Someone with re-check access can verify it.'
           : null;
 
+  const fallbacks = fallbackLocationsWords(upstream);
+
   return (
     <DetailSection
       title="Connection"
@@ -328,6 +331,13 @@ export function WifDetailSection({
                 label="Location"
                 value={upstream.vertex.location ?? 'global'}
               />
+              {fallbacks ? (
+                <Fact
+                  label="Fallback locations"
+                  value={fallbacks.value}
+                  note={fallbacks.note}
+                />
+              ) : null}
             </>
           ) : null}
           {exchange ? (

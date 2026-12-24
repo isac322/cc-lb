@@ -13,6 +13,7 @@ import {
   checkConfigScalar,
   classifyConfigLeaf,
   configKeyLabel,
+  configSettingText,
   expandConfigSchema,
   getConfigSchemaVariants,
   getConfigValue,
@@ -776,6 +777,28 @@ describe('committed config schema', () => {
       expect.arrayContaining(['listener.public_proxy_url']),
     );
   });
+  it('places and names every keepalive timing setting', () => {
+    const paths = expandConfigSchema(realSchema)
+      .map((leaf) => leaf.pathString)
+      .filter((path) => /^scheduler\.keepalive_.*_secs$/.test(path));
+    expect(paths.sort()).toEqual([
+      'scheduler.keepalive_dispatch_timeout_secs',
+      'scheduler.keepalive_snapshot_hold_secs',
+    ]);
+    for (const path of paths) {
+      expect(classifyConfigLeaf(path, 'integer')).toMatchObject({
+        sectionId: 'concurrency',
+        unit: 'secs',
+      });
+      expect(configSettingText(path).text?.name).toBeTruthy();
+    }
+    // Zero turns holding off; it must not read as an empty duration.
+    expect(
+      configSettingText('scheduler.keepalive_snapshot_hold_secs').text?.zero
+        ?.label,
+    ).toBe('Store at once');
+  });
+
   it('expands proxy_keys.disabled from the committed schema', () => {
     const paths = expandConfigSchema(realSchema).map((leaf) => leaf.pathString);
     expect(paths).toEqual(expect.arrayContaining(['proxy_keys.disabled']));

@@ -232,6 +232,7 @@ impl SchedulerDispatch {
         upstream: &UpstreamRecord,
         traceparent: Option<&str>,
     ) -> SchedulerResult<()> {
+        // Muse Code has no refresh grant, so it never has a successor task.
         if upstream.deleted_at_unix_secs.is_some()
             || upstream.oauth_credentials.is_none()
             || upstream.oauth_never_refresh
@@ -709,6 +710,7 @@ impl SchedulerDispatch {
             oauth_profile: bundle.oauth_profile,
             scopes: refreshed.scopes,
             never_refresh: bundle.never_refresh,
+            muse: None,
         };
         let encrypted_tokens =
             EncryptedOAuthTokens::encrypt(self.aead.as_ref(), &updated, upstream.id.as_bytes())
@@ -907,6 +909,10 @@ impl SchedulerDispatch {
         };
         if !should_poll_oauth_usage(&upstream) {
             return Ok(OAuthUsagePollObservation::Skip);
+        }
+        if upstream.kind == UpstreamKind::MuseOauth {
+            // The key exchange is both the credential renewal and the usage read.
+            return self.poll_muse_subscription(upstream, records_out).await;
         }
         self.ensure_fresh_usage_token(&mut upstream).await?;
         if !should_poll_oauth_usage(&upstream) {
@@ -1533,7 +1539,10 @@ impl SchedulerDispatch {
                 let Ok(usage) = serde_json::from_slice::<serde_json::Value>(usage_body) else {
                     return;
                 };
-                merge_openai_usage_identity(&mut identity, bundle, &usage)
+                // An unchanged write would still notify every replica to rebuild
+                // its routing view on each usage poll.
+                let stored = identity.clone();
+                merge_openai_usage_identity(&mut identity, bundle, &usage) && identity != stored
             }
             UpstreamKind::GeminiOauth => {
                 let missing = identity.plan.is_none()
@@ -2285,9 +2294,87 @@ pub(super) fn should_poll_oauth_usage(upstream: &UpstreamRecord) -> bool {
             | UpstreamKind::OpenaiOauth
             | UpstreamKind::GeminiOauth
             | UpstreamKind::XaiOauth
+            | UpstreamKind::MuseOauth
     ) && upstream.deleted_at_unix_secs.is_none()
         && upstream.oauth_credentials.is_some()
         && !refresh_requires_reconnect(upstream.last_apply_error.as_deref())
+}
+
+/// Result of one Muse key exchange run by a background worker.
+pub(super) enum MuseExchangeOutcome {
+    /// `upstream` is the record after the exchange. Capture poll fences from it:
+    /// its generation advanced if Meta returned a different key.
+    Exchanged {
+        upstream: Box<UpstreamRecord>,
+        exchange: Box<cc_lb_oauth_protocol::MuseKeyExchange>,
+    },
+    /// Meta rejected the OAuth token; reconnect-required is already recorded.
+    Unauthorized,
+    Status(http::StatusCode),
+    Network,
+    /// Another worker or a newer login owns the credential.
+    Skip,
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static MUSE_TEST_KEY_ENDPOINT: Arc<str>;
+}
+
+fn muse_key_endpoint() -> Arc<str> {
+    #[cfg(test)]
+    if let Ok(endpoint) = MUSE_TEST_KEY_ENDPOINT.try_with(Clone::clone) {
+        return endpoint;
+    }
+    Arc::from(cc_lb_oauth_protocol::MUSE_KEY_EXCHANGE_URL)
+}
+
+impl SchedulerDispatch {
+    /// Exchanges the stored OAuth token under the shared refresh lease and
+    /// commits a changed key through its generation fence.
+    pub(super) async fn exchange_muse_key(
+        &self,
+        upstream: UpstreamRecord,
+    ) -> SchedulerResult<MuseExchangeOutcome> {
+        use crate::refresh::{MuseKeyRenewer, MuseRenewal, RefreshError};
+        use cc_lb_control::muse_key_exchange::MuseExchangeError;
+
+        let renewer = MuseKeyRenewer {
+            upstreams: self.storage.clone(),
+            meta: self.storage.clone(),
+            audit: self.stores.audit.clone(),
+            aead: Arc::clone(&self.aead),
+            clock: self.clock.clone(),
+            replica_id: self.replica_id.unwrap_or_else(Uuid::new_v4),
+            cancel: self.cancel.clone(),
+            endpoint: muse_key_endpoint(),
+        };
+        match renewer
+            .renew(upstream.id, upstream.oauth_token_generation)
+            .await
+        {
+            Ok(MuseRenewal::Exchanged { upstream, exchange }) => {
+                Ok(MuseExchangeOutcome::Exchanged { upstream, exchange })
+            }
+            Ok(MuseRenewal::Rejected) => Ok(MuseExchangeOutcome::Unauthorized),
+            Ok(MuseRenewal::Failed(MuseExchangeError::Status(status))) => {
+                Ok(MuseExchangeOutcome::Status(status))
+            }
+            Ok(MuseRenewal::Failed(
+                MuseExchangeError::Transport
+                | MuseExchangeError::InvalidBody
+                | MuseExchangeError::UntrustedOrigin,
+            )) => Ok(MuseExchangeOutcome::Network),
+            Ok(
+                MuseRenewal::Superseded | MuseRenewal::LeaseHeld | MuseRenewal::ReconnectRequired,
+            )
+            | Err(RefreshError::LeaseLost | RefreshError::NotFound) => {
+                Ok(MuseExchangeOutcome::Skip)
+            }
+            Err(RefreshError::Storage(error)) => Err(storage_scheduler_error(error)),
+            Err(error) => Err(SchedulerError::Job(error.to_string())),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2617,6 +2704,7 @@ mod xai_unit_tests {
                 oauth_profile: GeminiOAuthProfile::default(),
                 scopes: Vec::new(),
                 never_refresh,
+                muse: None,
             };
             let tokens = EncryptedOAuthTokens::encrypt(self.aead.as_ref(), &bundle, id.as_bytes())
                 .expect("encrypt xai credential");

@@ -44,6 +44,7 @@ import {
 import { ANCHOR_CLASS, ConsoleLink, WorkspaceIdHelp } from './connect/parts';
 import { errorMessage } from './connect/useOAuthConnectSession';
 import { credentialHealth } from './connectionHealth';
+import { FallbackLocationsRow } from './FallbackLocations';
 import { SwitchToWif } from './SwitchToWif';
 import { isStaleRevision, STALE_EDITOR_MESSAGE } from './staleRevision';
 
@@ -142,7 +143,9 @@ export function ApiKeyAccessSection({
           ? (remediation ?? (canRecheck ? null : askTo('check it again')))
           : applyError
             ? 'cc-lb could not load this upstream with its current settings.'
-            : null;
+            : access.inference === 'subscription_only'
+              ? 'Meta rejects this subscription key from other clients.'
+              : null;
   const checkedAt = access.checked_at_unix_secs;
   const kindLabel = anthropic ? keyKindLabel(access) : null;
 
@@ -265,6 +268,7 @@ export function ApiKeyAccessSection({
         {endpoint}
         {/* Without a key only a Vertex target has anything to say. */}
         {upstream.kind === 'xai_api_key' ||
+        upstream.kind === 'muse_api_key' ||
         (missing && !vertex) ? null : !anthropic ? (
           <ProviderAccessRows
             access={access}
@@ -275,7 +279,7 @@ export function ApiKeyAccessSection({
                   ? 'vertex'
                   : 'gemini'
             }
-            vertex={vertex ? upstream.vertex : null}
+            upstream={upstream}
             onEditTarget={
               vertex && (canReplace || canEditVertexTarget)
                 ? onReplace
@@ -355,17 +359,18 @@ function UsageRow({ children }: { children: ReactNode }) {
 function ProviderAccessRows({
   access,
   provider,
-  vertex,
+  upstream,
   onEditTarget,
   onOpenOpenaiReporting,
 }: {
   access: ApiKeyAccess;
   provider: 'openai' | 'gemini' | 'vertex';
-  vertex: Upstream['vertex'];
+  upstream: Upstream;
   /** Opens the dialog that holds a Vertex key's project and location. */
   onEditTarget?: () => void;
   onOpenOpenaiReporting?: () => void;
 }) {
+  const vertex = provider === 'vertex' ? upstream.vertex : null;
   const state = access.provider_report_state;
   const projectNote =
     access.project_source === 'configured'
@@ -415,6 +420,7 @@ function ProviderAccessRows({
           note={vertex ? undefined : projectNote}
         />
       )}
+      <FallbackLocationsRow upstream={upstream} onEdit={onEditTarget} />
       {provider === 'vertex' ? (
         <ValueRow
           label="What this key can do"

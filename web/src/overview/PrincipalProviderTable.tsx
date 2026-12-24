@@ -148,13 +148,15 @@ export const PrincipalProviderTable = memo(function PrincipalProviderTable({
   const [descending, setDescending] = useState(true);
   const [frameRef, frameWidth, scale] = useElementWidth<HTMLDivElement>();
   const width = frameWidth / scale;
-  const wide = width === 0 || width >= 780;
-  const narrow = !wide && width < 680;
-  const medium = !wide && !narrow;
   const activeProviders = useMemo(
     () => PROVIDER_FAMILIES.filter((provider) => providers.includes(provider)),
     [providers],
   );
+  // The widths fit four providers; every further column needs its own room.
+  const extra = Math.max(0, activeProviders.length - 4) * 110;
+  const wide = width === 0 || width >= 780 + extra;
+  const narrow = !wide && width < 680 + extra;
+  const medium = !wide && !narrow;
   const columnProviders = narrow ? [] : activeProviders;
   const sortedRows = useMemo(() => {
     const needle = filter.trim().toLowerCase();

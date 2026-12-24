@@ -276,6 +276,7 @@ fn subscription_bundle(
         oauth_profile: profile,
         scopes: vec!["openid".to_owned()],
         never_refresh,
+        muse: None,
     }
 }
 
@@ -1624,6 +1625,7 @@ async fn post_refresh_unauthorized_expedites_future_scheduled_job_through_apalis
                 oauth_profile: profile,
                 scopes: vec!["messages".to_owned()],
                 never_refresh: false,
+                muse: None,
             },
         )
         .await;

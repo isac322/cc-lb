@@ -527,6 +527,8 @@ describe('federation setupGenerators', () => {
       'x-grok-conv-id',
       'x-grok-client-version',
       'x-xai-token-auth',
+      'x-meta-ai-gateway-session-id',
+      'x-tbh-root-session-id',
       'x-custom-\u212aey',
       '123',
       '-bad',

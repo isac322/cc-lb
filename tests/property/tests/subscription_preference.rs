@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 
+use std::sync::Arc;
+
 use bytes::Bytes;
+use cc_lb_clock::TestClock;
 use cc_lb_domain::{
     Principal, PrincipalKind, SubscriptionQuotaCandidateSnapshot, SubscriptionQuotaDataState,
     UpstreamCandidate, UpstreamKind,
@@ -23,7 +26,7 @@ proptest! {
     #[test]
     fn single_candidate_winner(request_id in request_id_strategy(), util_basis in 0u32..=900) {
         let candidate = candidate_with_util("only", 1, scaled_util(util_basis));
-        let output = SubscriptionPreferenceFilter::new()
+        let output = filter_at_epoch()
             .filter(
                 &make_context(&request_id, MODEL_AGNOSTIC),
                 &make_principal(),
@@ -45,7 +48,7 @@ proptest! {
         second_util in 0u32..=900,
         third_util in 0u32..=900,
     ) {
-        let filter = SubscriptionPreferenceFilter::new();
+        let filter = filter_at_epoch();
         let candidates = vec![
             candidate_with_util("a", 1, scaled_util(first_util)),
             candidate_with_util("b", 2, scaled_util(second_util)),
@@ -64,7 +67,7 @@ proptest! {
 
     #[test]
     fn zero_urgency_uses_upstream_id_tiebreak(request_id in request_id_strategy()) {
-        let filter = SubscriptionPreferenceFilter::new();
+        let filter = filter_at_epoch();
         let candidates = vec![
             missing_candidate("a", 1),
             missing_candidate("b", 2),
@@ -80,7 +83,7 @@ proptest! {
 
     #[test]
     fn equal_urgency_tiebreak_is_deterministic(request_id in request_id_strategy(), util_basis in 0u32..=900) {
-        let filter = SubscriptionPreferenceFilter::new();
+        let filter = filter_at_epoch();
         let util = scaled_util(util_basis);
         let first_candidate = candidate_with_util("a", 1, util);
         let second_candidate = candidate_with_util("b", 2, util);
@@ -103,7 +106,7 @@ proptest! {
         first_weight in 1u32..=100,
         second_weight in 1u32..=100,
     ) {
-        let filter = SubscriptionPreferenceFilter::new();
+        let filter = filter_at_epoch();
         let candidates = vec![
             candidate_with_headroom("a", 1, weight_headroom(first_weight)),
             candidate_with_headroom("b", 2, weight_headroom(second_weight)),
@@ -122,7 +125,7 @@ proptest! {
         first_util in 0u32..=900,
         second_util in 0u32..=900,
     ) {
-        let filter = SubscriptionPreferenceFilter::new();
+        let filter = filter_at_epoch();
         let elapsed = vec![
             elapsed_candidate("a", 1, scaled_util(first_util)),
             elapsed_candidate("b", 2, scaled_util(second_util)),
@@ -137,6 +140,37 @@ proptest! {
             winner_bytes(&filter, &request_id, &missing_resets),
         );
     }
+}
+
+proptest! {
+    #![proptest_config(structural_config())]
+
+    #[test]
+    fn only_future_resets_change_the_winner(
+        request_id in request_id_strategy(),
+        busy_util in 800u32..=900,
+        idle_util in 0u32..=700,
+    ) {
+        let filter = filter_at_epoch();
+        let winner = |candidate: fn(&str, u8, f64) -> UpstreamCandidate| {
+            let pair = [
+                candidate("a", 1, scaled_util(busy_util)),
+                candidate("b", 2, scaled_util(idle_util)),
+            ];
+            (winner_bytes(&filter, &request_id, &pair), pair)
+        };
+
+        // A live window favors the idle upstream; without one the lower ID wins.
+        let (live, pair) = winner(candidate_with_util);
+        prop_assert_eq!(live, pair[1].upstream_id.into_bytes());
+        let (elapsed, pair) = winner(elapsed_candidate);
+        prop_assert_eq!(elapsed, pair[0].upstream_id.into_bytes());
+    }
+}
+
+/// The fixture resets are relative to `T0_SECS`, so the filter must read that time.
+fn filter_at_epoch() -> SubscriptionPreferenceFilter {
+    SubscriptionPreferenceFilter::with_clock(Arc::new(TestClock::new_at_secs(T0_SECS)))
 }
 
 fn request_id_strategy() -> impl Strategy<Value = String> {
@@ -298,6 +332,7 @@ fn winner_bytes(
 
 fn make_context(request_id: &str, model: &str) -> RoutingContext {
     RoutingContext {
+        now_unix_millis: T0_SECS * 1_000,
         request_id: request_id.to_owned(),
         thread_id: None,
         requested_service_tier: None,

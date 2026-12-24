@@ -1,12 +1,19 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use cc_lb_clock::ClockHandle;
+use cc_lb_clock::{ClockHandle, unix_secs};
 use cc_lb_storage_api::{
-    ApiKeyUsageBucketStore, ApiKeyUsageCompactionRun, StorageResult,
+    ApiKeyUsageBucketStore, ApiKeyUsageCompactionRun, AsyncJobSettlementStore, StorageResult,
     usage_pruner::{IntoUsagePrunerStorage, PruneResult, UsagePruner},
 };
 use serde::{Deserialize, Serialize};
+
+/// Meta serves a job for 30 days after it finishes; the extra week covers the
+/// time between creation and finish. A later poll finds no job to settle, so
+/// removing a settled row cannot charge its job twice.
+const ASYNC_JOB_RETENTION_SECS: u64 = 37 * 86_400;
+const ASYNC_JOB_PRUNE_BATCH_SIZE: usize = 1_000;
+const ASYNC_JOB_PRUNE_MAX_BATCHES: usize = 1_024;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsagePruneJob {
@@ -26,6 +33,12 @@ pub enum UsagePruneJobResult {
 }
 
 pub trait UsagePruneRunner {
+    fn prune_async_jobs_created_before(
+        &self,
+        cutoff_unix_secs: i64,
+        batch_size: usize,
+    ) -> impl Future<Output = StorageResult<u64>> + Send + '_;
+
     fn prune_once_for_retention(
         &self,
         retention_days: u64,
@@ -51,9 +64,22 @@ pub trait UsagePruneRunner {
 
 impl<Store> UsagePruneRunner for Arc<Store>
 where
-    Store: ApiKeyUsageBucketStore + ?Sized,
+    Store: ApiKeyUsageBucketStore + AsyncJobSettlementStore + ?Sized,
     Arc<Store>: IntoUsagePrunerStorage + Clone + Send + Sync + 'static,
 {
+    async fn prune_async_jobs_created_before(
+        &self,
+        cutoff_unix_secs: i64,
+        batch_size: usize,
+    ) -> StorageResult<u64> {
+        AsyncJobSettlementStore::prune_async_jobs_created_before(
+            self.as_ref(),
+            cutoff_unix_secs,
+            batch_size,
+        )
+        .await
+    }
+
     async fn prune_once_for_retention(
         &self,
         retention_days: u64,
@@ -94,6 +120,35 @@ where
     }
 }
 
+/// A failure leaves the remaining rows for the next daily run.
+async fn prune_expired_async_jobs<Runner>(runner: &Runner, now_unix_secs: u64) -> u64
+where
+    Runner: UsagePruneRunner + ?Sized,
+{
+    let cutoff =
+        i64::try_from(now_unix_secs.saturating_sub(ASYNC_JOB_RETENTION_SECS)).unwrap_or(i64::MAX);
+    let mut total = 0;
+    for _ in 0..ASYNC_JOB_PRUNE_MAX_BATCHES {
+        match runner
+            .prune_async_jobs_created_before(cutoff, ASYNC_JOB_PRUNE_BATCH_SIZE)
+            .await
+        {
+            Ok(removed) => {
+                total += removed;
+                if removed < ASYNC_JOB_PRUNE_BATCH_SIZE as u64 {
+                    break;
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "failed to prune async job settlements");
+                break;
+            }
+        }
+        tokio::task::yield_now().await;
+    }
+    total
+}
+
 pub async fn handle_usage_prune_job<Runner>(
     job: UsagePruneJob,
     runner: &Runner,
@@ -109,6 +164,14 @@ where
     if let Some(traceparent) = job.traceparent.as_deref() {
         tracing::debug!(traceparent, "handling usage prune job");
     }
+    // Independent of request-log retention: the ledger follows the provider's.
+    let async_jobs_removed = if job.api_key_usage_continuation {
+        0
+    } else {
+        prune_expired_async_jobs(runner, unix_secs(clock.now())).await
+    };
+    ::metrics::counter!(crate::scheduler_metrics::PRUNE_ROWS_REMOVED_TOTAL, "table" => "async_job_settlements")
+        .increment(async_jobs_removed);
     let result = if job.api_key_usage_continuation {
         tracing::debug!("running continuation pass for API-key usage compaction/cleanup");
         PruneResult::default()
@@ -154,6 +217,7 @@ where
         request_events_removed = result.request_events_removed,
         audit_log_removed = result.audit_log_removed,
         upstream_api_usage_removed = result.upstream_api_usage_removed,
+        async_jobs_removed,
         api_key_usage_buckets_folded = api_key_usage_compaction.folded_rows,
         api_key_usage_buckets_pruned = api_key_usage_compaction.pruned_rows,
         has_more_api_key_usage_work,

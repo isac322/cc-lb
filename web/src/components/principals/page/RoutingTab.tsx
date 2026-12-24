@@ -13,6 +13,7 @@ import {
   openaiCompatSummary,
 } from '../openai-oauth-compat/fields';
 import { OpenaiOauthCompatDrawer } from '../openai-oauth-compat/OpenaiOauthCompatDrawer';
+import type { RouterPreference } from '../routing/model';
 import { RoutingDrawer } from '../routing/RoutingDrawer';
 import { useRoutingSummary } from '../routing/useRoutingSummary';
 
@@ -31,17 +32,17 @@ function compatNote(principal: Principal): string | undefined {
 /** How an upstream is picked and what is changed on the way. */
 export function RoutingTab({
   principal,
-  supportsSubscriptions,
+  routerPreference,
   supportsCompat,
 }: {
   principal: Principal;
-  supportsSubscriptions: boolean;
+  routerPreference: RouterPreference;
   supportsCompat: boolean;
 }) {
   const can = useOrdinaryPermission();
   const canEdit = can('principals:update');
   const canRoute = canEdit || can('plugin_chains:update');
-  const routing = useRoutingSummary(principal.id);
+  const routing = useRoutingSummary(principal.id, routerPreference);
   const hash = useLocation({ select: (location) => location.hash }).replace(
     /^#/,
     '',
@@ -133,7 +134,7 @@ export function RoutingTab({
       </DetailSection>
       <RoutingDrawer
         principal={principal}
-        showSubscriptionPreference={supportsSubscriptions}
+        preference={routerPreference}
         open={canRoute && drawer === 'routing'}
         onOpenChange={(open) => setDrawer(open ? 'routing' : null)}
       />

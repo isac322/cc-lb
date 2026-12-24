@@ -604,7 +604,9 @@ export function IdentityVerdictNotice({
         ? 'Google'
         : outcome.provider === 'xai'
           ? 'Grok'
-          : 'Claude';
+          : outcome.provider === 'muse'
+            ? 'Meta'
+            : 'Claude';
   if (outcome.verdict === 'same') {
     return (
       <div className="flex items-center gap-2 text-body-sm text-traffic-success-text">
@@ -653,6 +655,9 @@ export function IdentityVerdictNotice({
 // ─── Token lifetime explainer ────────────────────────────────────────────────
 // Calm, outcome-first copy: a fallback is still a working connection.
 export function TokenLifetimeNote({ outcome }: { outcome: ConnectOutcome }) {
+  // Meta reports no sign-in lifetime and offers no renewal, so nothing is
+  // promised; a revoked sign-in surfaces as a reconnect notice.
+  if (outcome.provider === 'muse') return null;
   if (outcome.provider === 'anthropic' && outcome.longLivedFallback) {
     return (
       <div

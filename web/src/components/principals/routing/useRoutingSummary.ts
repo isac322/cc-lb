@@ -4,7 +4,12 @@ import {
   usePluginRegistry,
   useRouterTerminalStrategy,
 } from '../../../lib/queries';
-import { byOrder, changesPhrase, picksPhrase } from './model';
+import {
+  byOrder,
+  changesPhrase,
+  picksPhrase,
+  type RouterPreference,
+} from './model';
 
 export interface RoutingSummary {
   state: 'loading' | 'denied' | 'error' | 'ready';
@@ -15,7 +20,10 @@ export interface RoutingSummary {
   retry: () => void;
 }
 
-export function useRoutingSummary(principalId: string): RoutingSummary {
+export function useRoutingSummary(
+  principalId: string,
+  preference: RouterPreference,
+): RoutingSummary {
   const router = usePluginChain(principalId, 'router');
   const shape = usePluginChain(principalId, 'shape');
   const strategy = useRouterTerminalStrategy(principalId);
@@ -48,6 +56,7 @@ export function useRoutingSummary(principalId: string): RoutingSummary {
       byOrder(router.data.entries).map((entry) => entry.wasm_registry_id),
       strategy.data.strategy,
       plugins,
+      preference,
     ),
     changes: changesPhrase(
       byOrder(shape.data.entries)[0]?.wasm_registry_id ?? null,

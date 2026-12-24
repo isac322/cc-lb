@@ -618,6 +618,7 @@ fn realtime_frame_and_gemini_envelope_round_trip() {
 fn filter_request_v4_and_response_round_trip() {
     let req = FilterRequestV4 {
         request_id: Box::from("req-v4"),
+        now_unix_millis: 1_700_000_000_123,
         thread_id: None,
         service_tier: Some(Box::from("default")),
         canonical_model_id: Box::from("grok-4"),
@@ -664,6 +665,7 @@ fn filter_request_v4_and_response_round_trip() {
     }];
     let req_ref = FilterRequestRefV4 {
         request_id: "req-v4-ref",
+        now_unix_millis: 1_700_000_000_456,
         thread_id: None,
         service_tier: None,
         canonical_model_id: "grok-4",
@@ -707,6 +709,7 @@ fn schema_fingerprints_and_sections_are_distinct() {
     let fingerprints = [
         <FilterRequest as WireSchema>::FINGERPRINT,
         <FilterRequestV4 as WireSchema>::FINGERPRINT,
+        <cc_lb_plugin_wire::v5::FilterRequest as WireSchema>::FINGERPRINT,
         <ShapeRequest as WireSchema>::FINGERPRINT,
         <ShapeContract as WireSchema>::FINGERPRINT,
         <TransformResponseRequest as WireSchema>::FINGERPRINT,
@@ -732,6 +735,11 @@ fn schema_fingerprints_and_sections_are_distinct() {
             "{}.{}",
             HookKind::Filter.section_prefix(),
             WireVersion::V4.as_str()
+        ),
+        format!(
+            "{}.{}",
+            HookKind::Filter.section_prefix(),
+            WireVersion::V5.as_str()
         ),
         format!(
             "{}.{}",

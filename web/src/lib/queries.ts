@@ -781,7 +781,8 @@ export type RecentEventsPageParam =
       readonly kind: 'cursor';
       readonly limit: number;
       readonly ts_ms: number;
-      readonly event_id: string;
+      /** Absent when resuming a search, which starts strictly before `ts_ms`. */
+      readonly event_id?: string;
     };
 
 type RecentEventsPageQueryKey = readonly [
@@ -808,16 +809,20 @@ export function getRecentEventsCursor(event: {
 export function fetchRecentEventsPage(
   filters: Record<string, string | undefined>,
   pageParam: RecentEventsPageParam,
+  signal?: AbortSignal,
 ): Promise<RecentEventsPayload> {
   const params = new URLSearchParams();
   appendQueryParams(params, filters);
   if (pageParam.kind === 'cursor') {
     params.set('until_ts_ms', String(pageParam.ts_ms));
-    params.set('until_event_id', pageParam.event_id);
+    if (pageParam.event_id !== undefined) {
+      params.set('until_event_id', pageParam.event_id);
+    }
   }
   params.set('limit', String(pageParam.limit));
   return getJson<RecentEventsPayload>(
     `/admin/v1/events/recent?${params.toString()}`,
+    { signal },
   );
 }
 
@@ -826,7 +831,8 @@ export function recentEventsPageQueryOptions(
   pageParam: RecentEventsPageParam,
 ) {
   const cursorTs = pageParam.kind === 'cursor' ? pageParam.ts_ms : null;
-  const cursorEventId = pageParam.kind === 'cursor' ? pageParam.event_id : null;
+  const cursorEventId =
+    pageParam.kind === 'cursor' ? (pageParam.event_id ?? null) : null;
   return queryOptions<
     RecentEventsPayload,
     Error,
@@ -840,7 +846,7 @@ export function recentEventsPageQueryOptions(
       cursorTs,
       cursorEventId,
     ],
-    queryFn: () => fetchRecentEventsPage(filters, pageParam),
+    queryFn: ({ signal }) => fetchRecentEventsPage(filters, pageParam, signal),
     enabled: filters.providers !== '',
   });
 }
@@ -1177,7 +1183,8 @@ export function useSubscriptionQuotaPoolHistory(
           overview ||
           provider === 'openai' ||
           provider === 'gemini' ||
-          provider === 'xai'
+          provider === 'xai' ||
+          provider === 'muse'
         ) {
           // Query and display bounds must share the server's clock so skew
           // cannot make a clamped ancient anchor look like recent history.
@@ -1283,6 +1290,7 @@ export interface CreateUpstreamRequest {
   allow_unverified?: boolean;
   project_id?: string | null;
   location?: string | null;
+  fallback_locations?: string[];
   express?: boolean;
   api_version?: 'v1' | 'v1beta1';
   vertex_credential_type?: VertexCredentialType;
@@ -1322,6 +1330,8 @@ export interface UpdateUpstreamRequest {
   name?: string | null;
   project_id?: string | null;
   location?: string | null;
+  /** Omit to keep the stored list; an empty list clears it. */
+  fallback_locations?: string[];
   api_version?: 'v1' | 'v1beta1';
   /**
    * Org-scoped API keys only; the server re-probes before persisting.
@@ -1489,6 +1499,8 @@ export interface InstallUpstreamWifCredentialRequest {
   clear_project_id?: boolean;
   vertex_project_id?: string;
   vertex_location?: string;
+  /** Omit to keep the stored list; an empty list clears it. */
+  fallback_locations?: string[];
   skip_preflight?: boolean;
   allow_unverified?: boolean;
 }
@@ -1938,9 +1950,9 @@ export function useOAuthComplete({
       postJson<
         | {
             upstream_id: string;
-            expires_at_unix_secs: number;
+            expires_at_unix_secs: number | null;
             access_token_fingerprint: string;
-            mode: OAuthTokenMode;
+            mode: OAuthTokenMode | null;
             long_lived_fallback: boolean;
             fallback_reason: OAuthFallbackReason | null;
             granted_expires_in_secs: number | null;

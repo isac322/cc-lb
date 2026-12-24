@@ -150,6 +150,9 @@ for (const theme of ['light', 'dark']) {
       } else {
         await page.getByRole('combobox', { name: 'Filter requests' }).click();
         await page.getByRole('option', { name: /^Harness/ }).click();
+        await expect(
+          page.getByRole('option', { name: /^Muse Code/ }).locator('img'),
+        ).toBeVisible();
         const marks = page.getByRole('option').locator('img');
         for (const mark of await marks.all()) {
           await expect

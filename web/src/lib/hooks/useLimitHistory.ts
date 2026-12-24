@@ -255,6 +255,7 @@ const POOL_WINDOWS: Record<ProviderFamily, string> = {
   openai: LIMIT_WINDOWS.openai.join(','),
   gemini: LIMIT_WINDOWS.gemini.join(','),
   xai: LIMIT_WINDOWS.xai.join(','),
+  muse: LIMIT_WINDOWS.muse.join(','),
 };
 
 /** Pool usage and history of every provider with a subscription turned on. */
@@ -289,7 +290,8 @@ export function usePoolHistory(
   const openai = useProviderPool('openai', range, pooled.has('openai'));
   const gemini = useProviderPool('gemini', range, pooled.has('gemini'));
   const xai = useProviderPool('xai', range, pooled.has('xai'));
-  const pools = [anthropic, openai, gemini, xai].filter(
+  const muse = useProviderPool('muse', range, pooled.has('muse'));
+  const pools = [anthropic, openai, gemini, xai, muse].filter(
     (pool) =>
       pooled.has(pool.provider) &&
       (!unlisted || pool.isPending || pool.isError || pool.current.length > 0),

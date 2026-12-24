@@ -157,7 +157,7 @@ pub(super) struct WsConnectTimings {
     pub(super) connect_ms: Option<u64>,
 }
 
-fn acquire_websocket_availability_permit(
+pub(super) fn acquire_websocket_availability_permit(
     state: &ProxyState,
     upstream_id: uuid::Uuid,
 ) -> Result<Option<cc_lb_engine::ProbeGuard>, WebSocketError> {
@@ -215,6 +215,7 @@ const MAX_WS_EVENT_DRAIN_BATCH: usize = 64;
 pub(super) async fn connect_provider_websocket(
     state: &ProxyState,
     upstream_id: uuid::Uuid,
+    probe_guard: Option<cc_lb_engine::ProbeGuard>,
     request: http::Request<()>,
     bulkhead_guard: cc_lb_engine::OwnedBulkheadGuard,
     record_rejection: &HandshakeRejectionRecorder<'_>,
@@ -227,7 +228,6 @@ pub(super) async fn connect_provider_websocket(
     ),
     WebSocketError,
 > {
-    let probe_guard = acquire_websocket_availability_permit(state, upstream_id)?;
     let (stream, headers, bulkhead_guard, timings, probe_guard) =
         connect_provider_websocket_with_permit(
             upstream_id,
@@ -266,6 +266,17 @@ enum WsDialOutcome {
 /// Receives a provider handshake rejection's status and body and returns
 /// whether it durably stopped the upstream's API key.
 pub(super) type HandshakeRejectionRecorder<'a> = dyn Fn(u16, &[u8]) -> bool + Sync + 'a;
+
+/// `None` selects the library connector, which trusts the public web roots.
+#[cfg(not(test))]
+const fn tls_connector() -> Option<tokio_tungstenite::Connector> {
+    None
+}
+
+#[cfg(test)]
+fn tls_connector() -> Option<tokio_tungstenite::Connector> {
+    Some(super::loopback_tls::connector())
+}
 
 #[allow(clippy::too_many_arguments)]
 async fn connect_provider_websocket_attempt(
@@ -339,7 +350,7 @@ async fn connect_provider_websocket_attempt(
         .await
         .map_err(tokio_tungstenite::tungstenite::Error::Io)?;
         let (stream, response) =
-            client_async_tls_with_config(request, tcp, Some(ws_config), None).await?;
+            client_async_tls_with_config(request, tcp, Some(ws_config), tls_connector()).await?;
         connect_timings.connect_ms = Some(
             connect_started
                 .elapsed()

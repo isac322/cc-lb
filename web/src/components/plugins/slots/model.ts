@@ -31,7 +31,7 @@ export function slotName(slot: string | undefined): string {
 /** The built-in filters ship with protocol wording; say what they do. */
 const BUILTIN_SUMMARY: Record<string, string> = {
   'subscription-preference':
-    'API keys only when no subscription has quota left.',
+    'API keys only when no subscription has quota left. Gemini keys by likely cache reuse.',
 };
 
 type Summarised = Pick<

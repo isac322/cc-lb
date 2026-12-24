@@ -466,6 +466,7 @@ describe('QA-15: settled quota detail state', () => {
     anthropic: ['5h', '7d'],
     openai: ['5h', '7d'],
     gemini: ['gemini_5h', 'gemini_7d', 'third_party_5h', 'third_party_7d'],
+    muse: ['muse_5h', 'muse_7d'],
   } as const;
   const raw: PeriodUnknownQuotaMeter = {
     group: 'gemini',
@@ -480,7 +481,7 @@ describe('QA-15: settled quota detail state', () => {
     age_secs: 0,
   };
 
-  it.each(['anthropic', 'openai', 'gemini'] as const)(
+  it.each(['anthropic', 'openai', 'gemini', 'muse'] as const)(
     'requires every %s canonical window to prove not offered',
     (provider) => {
       const latestWindows = canonical[provider].map((window) =>

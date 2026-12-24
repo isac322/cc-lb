@@ -1,6 +1,61 @@
-import type { PluginChainEntry, PluginEntry } from '../../../lib/queries';
+import {
+  capabilitiesOf,
+  type ProviderFamily,
+  providerOf,
+} from '../../../lib/providers';
+import type {
+  PluginChainEntry,
+  PluginEntry,
+  Principal,
+  Upstream,
+} from '../../../lib/queries';
 
 const SUBSCRIPTIONS_FIRST = 'subscription-preference';
+
+/** What the built-in preference does for a principal; `hidden`: nothing. */
+export type RouterPreference = 'subscription' | 'gemini-cache' | 'hidden';
+
+export const PREFERENCE_TEXT = {
+  subscription: {
+    action: 'Use subscriptions first',
+    phrase: 'subscriptions first',
+    help: 'Ranks subscriptions by quota and cache cost, and Gemini API keys and Vertex by likely reuse of a matching prompt prefix. Without it, only the final choice below decides. Explicit cached content stays with its owner.',
+  },
+  'gemini-cache': {
+    action: 'Reuse Gemini cache first',
+    phrase: 'Gemini cache reuse first',
+    help: 'Favors Gemini API keys and Vertex upstreams likely to reuse a matching prompt prefix. Without it, only the final choice below decides. Explicit cached content stays with its owner.',
+  },
+} as const;
+
+/**
+ * Offered when an upstream in view can use it. The chain runs for every
+ * provider, so a subscription outside the chosen provider still names it.
+ */
+export function routerPreferenceOf(
+  principal: Pick<Principal, 'allowed_upstreams'>,
+  upstreams: readonly Pick<Upstream, 'id' | 'kind'>[],
+  scoped: readonly ProviderFamily[] | undefined,
+): RouterPreference {
+  let offered = false;
+  let hasQuota = false;
+  for (const { id, kind } of upstreams) {
+    if (
+      principal.allowed_upstreams.length > 0 &&
+      !principal.allowed_upstreams.includes(id)
+    ) {
+      continue;
+    }
+    const provider = providerOf(kind);
+    const quota = capabilitiesOf(kind).routingQuota;
+    hasQuota ||= quota;
+    offered ||=
+      (quota || provider === 'gemini') &&
+      (scoped === undefined || scoped.includes(provider));
+  }
+  if (!offered) return 'hidden';
+  return hasQuota ? 'subscription' : 'gemini-cache';
+}
 
 export const STRATEGY_OPTIONS = [
   {
@@ -122,6 +177,7 @@ export function picksPhrase(
   pluginIds: readonly string[],
   strategy: string,
   plugins: readonly PluginEntry[],
+  preference: RouterPreference,
 ): string {
   const parts: string[] = [];
   let filters = 0;
@@ -133,7 +189,10 @@ export function picksPhrase(
   for (const id of pluginIds) {
     if (isSubscriptionsFirst(plugins.find((plugin) => plugin.id === id))) {
       flush();
-      parts.push('subscriptions first');
+      parts.push(
+        PREFERENCE_TEXT[preference === 'hidden' ? 'subscription' : preference]
+          .phrase,
+      );
     } else {
       filters += 1;
     }

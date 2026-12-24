@@ -90,6 +90,22 @@ describe('computeStageGroups', () => {
     expect(r.upstream).toBe(300);
   });
 
+  it('counts retry overhead as accounted time', () => {
+    const r = computeStageGroups(
+      ev({
+        duration_ms: 731,
+        request_body_read_ms: 16,
+        auth_ms: 5,
+        proxy_setup_ms: 0,
+        sign_ms: 56,
+        upstream_ttfb_ms: 120,
+        retry_overhead_ms: 531,
+      }),
+    );
+    expect(r.wait).toBe(531);
+    expect(r.unaccounted).toBe(3);
+  });
+
   it('computes unaccounted as duration minus sum', () => {
     const r = computeStageGroups(ev({ auth_ms: 100, duration_ms: 500 }));
     expect(r.unaccounted).toBe(400);
@@ -115,7 +131,7 @@ describe('computeStageGroups', () => {
     expect(r.unaccounted).toBe(10);
   });
 
-  it('derives setup_overhead as proxy_setup_ms minus auth+route+limit_reserve', () => {
+  it('derives setup_overhead as proxy_setup_ms minus route+limit_reserve', () => {
     expect(
       deriveSetupOverhead(
         ev({
@@ -131,14 +147,26 @@ describe('computeStageGroups', () => {
   it('clamps setup_overhead to zero when named sub-stages exceed proxy_setup_ms', () => {
     expect(
       deriveSetupOverhead(
-        ev({
-          proxy_setup_ms: 10,
-          auth_ms: 40,
-          route_ms: 0,
-          limit_reserve_ms: 0,
-        }),
+        ev({ proxy_setup_ms: 10, route_ms: 40, limit_reserve_ms: 0 }),
       ),
     ).toBe(0);
+  });
+
+  it('counts authentication next to proxy setup, not inside it', () => {
+    const groups = computeStageGroups(
+      ev({
+        auth_ms: 16,
+        request_body_read_ms: 5,
+        route_ms: 2,
+        proxy_setup_ms: 7,
+        upstream_ttfb_ms: 600,
+        upstream_body_ms: 1000,
+        duration_ms: 1630,
+      }),
+    );
+    expect(groups.setupOverhead).toBe(5);
+    expect(groups.internalPre).toBe(28);
+    expect(groups.unaccounted).toBe(2);
   });
 
   it('returns zero setup_overhead when proxy_setup_ms is undefined', () => {
@@ -183,9 +211,9 @@ describe('computeStageGroups', () => {
 
     expect(hasSetupTimingBreakdown(event)).toBe(true);
     expect(setupTimingTotal(event)).toBe(12);
-    expect(deriveOtherSetup(event)).toBe(4);
-    expect(deriveSetupOverhead(event)).toBe(16);
-    expect(computeStageGroups(event).internalPre).toBe(20);
+    expect(deriveOtherSetup(event)).toBe(6);
+    expect(deriveSetupOverhead(event)).toBe(18);
+    expect(computeStageGroups(event).internalPre).toBe(22);
   });
 
   it('distinguishes a measured zero from a missing setup timing', () => {
@@ -209,7 +237,7 @@ describe('computeStageGroups', () => {
       json_parse_ms: 4,
     });
     expect(deriveOtherSetup(event)).toBe(0);
-    expect(deriveSetupOverhead(event)).toBe(1);
+    expect(deriveSetupOverhead(event)).toBe(2);
   });
 
   it('does not derive Other setup for an in-flight partial row', () => {
@@ -365,7 +393,7 @@ describe('computeLatencyAttribution', () => {
         request_body_read_ms: 100,
         request_body_wait_ms: 30,
         request_body_process_ms: 20,
-        proxy_setup_ms: 200,
+        proxy_setup_ms: 150,
         auth_ms: 50,
         route_ms: 20,
         limit_reserve_ms: 10,
@@ -462,5 +490,60 @@ describe('computeLatencyAttribution', () => {
         observed: true,
       },
     ]);
+  });
+});
+
+describe('live session attribution', () => {
+  const live = {
+    event_id: 'evt-live',
+    request_id: 'req-live',
+    ts: 1,
+    ts_ms: 1000,
+    source_kind: 'proxy',
+    status: 101,
+    protocol: 'websocket',
+    event_kind: 'gemini_generate_content',
+    duration_ms: 10100,
+    request_body_read_ms: 200,
+    request_body_wait_ms: 200,
+    upstream_ttfb_ms: 150,
+    upstream_body_ms: 9750,
+    _phase: 'final',
+  } satisfies RequestEventWithPhase;
+
+  it('separates the provider wait from open connection time', () => {
+    const result = computeLatencyAttribution({
+      ...live,
+      response_body_wait_ms: 500,
+    });
+    expect(result.upstreamWaitMs).toBe(650);
+    expect(result.liveSessionMs).toBe(9250);
+    expect(result.unattributedMs).toBe(0);
+  });
+
+  it('shows Gemini Live rows stored without a wait as session time', () => {
+    const result = computeLatencyAttribution(live);
+    expect(result.liveSessionMs).toBe(9750);
+    expect(result.unattributedMs).toBe(0);
+  });
+
+  it('recognizes OpenAI Realtime but not a Responses turn', () => {
+    const openai = {
+      ...live,
+      event_kind: 'openai_responses',
+      response_body_wait_ms: 500,
+    } satisfies RequestEventWithPhase;
+    expect(computeLatencyAttribution(openai).liveSessionMs).toBe(9250);
+    const turn = computeLatencyAttribution({
+      ...openai,
+      response_body_process_ms: 50,
+    });
+    expect(turn.liveSessionMs).toBe(0);
+    expect(turn.unattributedMs).toBe(9200);
+    const legacy = computeLatencyAttribution({
+      ...openai,
+      response_body_wait_ms: null,
+    });
+    expect(legacy.liveSessionMs).toBe(0);
   });
 });

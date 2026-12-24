@@ -8,11 +8,14 @@ use cc_lb_storage_api::{
 };
 use chrono::{DateTime, Utc};
 use sqlx::{Postgres, QueryBuilder, Row};
-use std::time::Duration;
+use std::{
+    sync::{PoisonError, atomic::Ordering},
+    time::Duration,
+};
 
 use super::request_event_list_sql::{
-    self, parse_event_kind, parse_protocol, push_harness_filters, push_provider_event_filter,
-    status_class_range,
+    self, parse_audio_activity, parse_event_kind, parse_ingress_provider, parse_protocol,
+    push_event_kind_filter, push_harness_filters, push_provider_event_filter, status_class_range,
 };
 use crate::{
     adapter::{
@@ -26,9 +29,53 @@ pub(super) mod row;
 
 const KEY_SEQUENCE_SCALE: u64 = 1_000_000;
 
-/// Poll interval while waiting for the snapshot xmin horizon to pass the
-/// stable-ceiling snapshot's xmax.
+/// Poll interval while older transactions finish, for the stable ceiling and the
+/// first live cursor.
 const STABLE_SEQ_CEILING_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+/// Longest wait for a first live cursor. Startup needs one, and serving requests
+/// matters more than a complete live log.
+const LIVE_CURSOR_START_WAIT: Duration = Duration::from_secs(5);
+
+/// Lowest transaction that may still commit a request event. Bind
+/// [`foreign_xids`] as `$1`.
+///
+/// Without foreign transactions this is `pg_snapshot_xmin`. When the oldest
+/// running transaction belongs to another database, it is the oldest running
+/// one that does not. It never decreases: an xid stays in one database for
+/// life, and every unidentified xid still blocks. A standby lists no running
+/// xids separately, so it keeps `pg_snapshot_xmin`.
+///
+/// Never use it inside a transaction that writes request events: a snapshot
+/// omits its own xid from the running list.
+macro_rules! event_horizon {
+    () => {
+        include_str!("event_horizon.sql")
+    };
+}
+pub(super) use event_horizon;
+
+/// Running transactions that PostgreSQL shows belong to another database.
+///
+/// Read this before the snapshot that applies [`event_horizon`]. A transaction
+/// that ends in between no longer runs, and one that starts in between is not
+/// listed and blocks.
+pub(super) async fn foreign_xids(storage: &PostgresStorage) -> StorageResult<Vec<String>> {
+    if storage.foreign_xids_denied.load(Ordering::Relaxed) {
+        return Ok(Vec::new());
+    }
+    match sqlx::query_scalar(include_str!("foreign_xids.sql"))
+        .fetch_one(&storage.pool)
+        .await
+    {
+        // Without access nothing is provably foreign, so every xid blocks.
+        Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("42501") => {
+            storage.foreign_xids_denied.store(true, Ordering::Relaxed);
+            Ok(Vec::new())
+        }
+        other => other.map_err(map_sqlx_error),
+    }
+}
 
 #[async_trait]
 impl CacheKeepaliveProjectionStore for PostgresStorage {
@@ -123,32 +170,58 @@ impl RequestEventStore for PostgresStorage {
         Ok(result.rows_affected())
     }
 
-    /// Returns the highest `seq` that is safe to treat as "current" for a
-    /// subsequent `query_request_events_between_cursors` call.
+    /// Returns a `seq` that no event can still commit below, so a reader may
+    /// bookmark it. See [`super::live_cursor`] for the proof.
     ///
-    /// Uses the same `pg_snapshot_xmin` horizon as that query. A plain
-    /// `MAX(seq)` is unsound here: `BIGSERIAL` values are allocated by
-    /// `nextval()` before commit, so a transaction with a lower xid can
-    /// commit *after* one with a higher xid whose row already counts toward
-    /// `MAX(seq)`. If callers advance a "last seen" bookmark to that
-    /// uncapped `MAX(seq)`, the lower-xid row can still be behind
-    /// `pg_snapshot_xmin` at query time, be excluded by the between-cursors
-    /// filter, and then be permanently skipped once the bookmark moves past
-    /// it. Capping the max to rows already below the xmin horizon keeps the
-    /// two queries consistent: anything counted here is guaranteed to be
-    /// returned by a between-cursors call using an equal-or-later snapshot,
-    /// because `pg_snapshot_xmin` never decreases over time.
+    /// The value never decreases within a process. The first call waits up to
+    /// [`LIVE_CURSOR_START_WAIT`] for writers that were already open. If one
+    /// outlasts it and commits later, a live log opened before that commit
+    /// misses its events until it is reloaded.
     async fn current_request_event_cursor(&self) -> StorageResult<u64> {
-        let cursor = sqlx::query_scalar::<_, i64>(include_str!("current_request_event_cursor.sql"))
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(map_sqlx_error)?
-            .unwrap_or(0);
-        i64_to_u64(cursor, "request event cursor")
+        let deadline = tokio::time::Instant::now() + LIVE_CURSOR_START_WAIT;
+        loop {
+            // Copied before the read; `observe` relies on that order.
+            let (known, checked) = {
+                let cursor = self
+                    .live_cursor
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                (cursor.settled().unwrap_or(0), cursor.pending())
+            };
+            let (newest, writers) =
+                sqlx::query_as::<_, (i64, Option<Vec<String>>)>(include_str!("live_cursor.sql"))
+                    .bind(u64_to_i64(known, "request event cursor")?)
+                    .fetch_one(&self.pool)
+                    .await
+                    .map_err(map_sqlx_error)?;
+            let newest = i64_to_u64(newest, "request event cursor")?;
+            {
+                let mut cursor = self
+                    .live_cursor
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                cursor.observe(checked, newest, writers);
+                if let Some(settled) = cursor.settled() {
+                    return Ok(settled);
+                }
+                if tokio::time::Instant::now() >= deadline
+                    && let Some(settled) = cursor.give_up()
+                {
+                    tracing::warn!(
+                        cursor = settled,
+                        "live log starts before older request-event writers finished; \
+                         their events may be missing from it"
+                    );
+                    return Ok(settled);
+                }
+            }
+            tokio::time::sleep(STABLE_SEQ_CEILING_POLL_INTERVAL).await;
+        }
     }
 
-    /// Query committed request events in cursor order without skipping rows whose
-    /// `BIGSERIAL` value was allocated by a transaction that has not become visible yet.
+    /// Query committed request events in cursor order. `until` must come from
+    /// `current_request_event_cursor` or `request_event_stable_seq_ceiling`:
+    /// below them no event can still commit.
     async fn query_request_events_between_cursors(
         &self,
         after: u64,
@@ -163,7 +236,6 @@ impl RequestEventStore for PostgresStorage {
         builder.push_bind(u64_to_i64(after, "request event cursor after")?);
         builder.push(" AND seq <= ");
         builder.push_bind(u64_to_i64(until, "request event cursor until")?);
-        builder.push(" AND tx_id < pg_snapshot_xmin(pg_current_snapshot())");
 
         if let Some(principal_id) = filters.principal_id.as_deref() {
             builder.push(" AND principal_id = ");
@@ -213,15 +285,7 @@ impl RequestEventStore for PostgresStorage {
             if event_kinds.is_empty() {
                 return Ok(Vec::new());
             }
-            builder.push(
-                " AND CASE WHEN source_kind = 'renewal' THEN 'renewal' \
-                 ELSE COALESCE(event_kind, 'unclassified') END IN (",
-            );
-            let mut separated = builder.separated(", ");
-            for event_kind in event_kinds {
-                separated.push_bind(event_kind.as_str());
-            }
-            separated.push_unseparated(")");
+            push_event_kind_filter(&mut builder, event_kinds, "");
         }
         builder.push(" ORDER BY seq ASC LIMIT ");
         builder.push_bind(u64_to_i64(
@@ -305,13 +369,13 @@ impl RequestEventStore for PostgresStorage {
     /// `S`, so every transaction in flight at `S` has an xid `< N`. (Note
     /// that `pg_snapshot_xmax` is `latestCompletedXid + 1`, not "first
     /// unassigned xid", so it cannot bound running writers.) The call then
-    /// waits until `pg_snapshot_xmin > N`: once `N` has committed, any xid
+    /// waits until the event horizon passes `N`: once `N` has committed, any xid
     /// `< N` still running lies below xmax and in xip, keeping xmin at or
     /// below it; with none running, xmin moves past `N`. Appends assign their
     /// xid before `nextval()` (`insert_request_event_in_tx`), so a row with
     /// `seq <= MAX(seq)` not visible in `S` belonged to a transaction in
     /// flight at `S`. When the wait ends, every row at or below the returned
-    /// ceiling is final and lies below the export's xmin guard: paging
+    /// ceiling is final: paging
     /// `seq > after` up to this ceiling never steps past a lower seq that
     /// commits later.
     async fn request_event_stable_seq_ceiling(&self, max_wait: Duration) -> StorageResult<u64> {
@@ -339,9 +403,12 @@ impl RequestEventStore for PostgresStorage {
             tx.commit().await.map_err(map_sqlx_error)?;
             let ceiling = i64_to_u64(ceiling, "request event stable seq ceiling")?;
             loop {
-                let settled = sqlx::query_scalar::<_, bool>(
-                    "SELECT pg_snapshot_xmin(pg_current_snapshot()) > $1::text::xid8",
-                )
+                let settled = sqlx::query_scalar::<_, bool>(concat!(
+                    "SELECT ",
+                    event_horizon!(),
+                    " > $2::text::xid8"
+                ))
+                .bind(foreign_xids(self).await?)
                 .bind(&marker_xid)
                 .fetch_one(&self.pool)
                 .await
@@ -409,7 +476,7 @@ async fn request_event_key_last_used(
 
 /// See the SQLite adapter: the `list_ts_ms` bound in the histogram query is a
 /// widened index hint, never a membership filter.
-const HISTOGRAM_INDEX_HINT_SLACK_MS: u64 = 60_000;
+pub(super) const HISTOGRAM_INDEX_HINT_SLACK_MS: u64 = 60_000;
 
 async fn request_event_histogram(
     storage: &PostgresStorage,
@@ -558,10 +625,11 @@ fn request_event_histogram_query(
     push_harness_filters(&mut builder, &query.filters, "r.");
     if let Some(status_class) = query.filters.status_class {
         let (status_min, status_max) = status_class_range(status_class);
-        builder.push(" AND r.list_status BETWEEN ");
-        builder.push_bind(status_min);
-        builder.push(" AND ");
-        builder.push_bind(status_max);
+        // Literals, not binds: a generic plan could not otherwise prove that the
+        // partial error index covers these statuses.
+        builder.push(format_args!(
+            " AND r.list_status BETWEEN {status_min} AND {status_max}"
+        ));
     }
     if query.filters.errors_only {
         builder.push(" AND (r.list_status >= 400 OR r.error_code IS NOT NULL)");
@@ -585,15 +653,7 @@ fn request_event_histogram_query(
         if event_kinds.is_empty() {
             builder.push(" AND FALSE");
         } else {
-            builder.push(
-                " AND CASE WHEN r.source_kind = 'renewal' THEN 'renewal' \
-                 ELSE COALESCE(r.event_kind, 'unclassified') END IN (",
-            );
-            let mut separated = builder.separated(", ");
-            for event_kind in event_kinds {
-                separated.push_bind(event_kind.as_str());
-            }
-            separated.push_unseparated(")");
+            push_event_kind_filter(&mut builder, event_kinds, "r.");
         }
     }
 
@@ -664,6 +724,14 @@ async fn insert_request_event_in_tx(
         .map_err(|error| StorageError::Corrupted {
             message: format!("failed to serialize request event server_side_tool_usage: {error}"),
         })?;
+    let media_usage_json = event
+        .media_usage
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|error| StorageError::Corrupted {
+            message: format!("failed to serialize request event media_usage: {error}"),
+        })?;
     let identity = event.harness_identity.as_ref();
     // Assign this transaction's xid BEFORE `INSERT`'s targetlist allocates `seq`
     // via `nextval()` in one round-trip. Evaluating `pg_current_xact_id()` in a
@@ -673,9 +741,12 @@ async fn insert_request_event_in_tx(
          INSERT INTO request_events_v1 (tx_id, ts, request_id, source_kind, source_ref_id, event_kind, list_ts_ms, principal_id, key_id, principal_kind, upstream_id, upstream_name, model, list_status, input_tokens, output_tokens, cache_creation_input_tokens, cache_creation_input_tokens_5m, cache_creation_input_tokens_1h, cache_read_input_tokens, thread_id, observed_session_id, request_kind, claude_agent_id, claude_parent_agent_id, parent_session_id, client_app, session_id_source, thinking_budget_tokens, reasoning_effort, token_estimate_source, list_cost_usd_micros, list_cost_input_micros, list_cost_output_micros, list_cost_cache_creation_5m_micros, list_cost_cache_creation_1h_micros, list_cost_cache_read_micros, auth_ms, route_ms, limit_reserve_ms, json_parse_ms, cache_structure_ms, cache_token_key_ms, cache_count_lookup_ms, cache_tokenizer_queue_ms, cache_serialize_ms, cache_tokenize_ms, prepare_signer_ms, bulkhead_wait_ms, dns_ms, connect_ms, connection_reused, request_body_read_ms, request_body_first_chunk_ms, request_body_receive_ms, request_body_wait_ms, request_body_process_ms, request_body_chunk_count, request_body_bytes, duration_ms, proxy_setup_ms, shape_ms, sign_ms, upstream_ttfb_ms, upstream_body_ms, response_body_wait_ms, response_body_process_ms, response_body_downstream_poll_gap_ms, retry_overhead_ms, finalize_ms, body_chunk_count, body_bytes, stream_message_start_ms, stream_content_block_start_ms, stream_first_content_delta_ms, stream_last_content_delta_ms, stream_message_stop_ms, stream_last_chunk_ms, stream_total_ms, sse_event_count, content_delta_count, ping_count, inter_token_avg_ms, error_code, event_id, thinking_tokens, service_tier, upstream_error_type, upstream_error_message, upstream_http_version, upstream_request_id, upstream_content_encoding, upstream_content_length, upstream_body_bytes, upstream_body_end, upstream_body_error_cause, upstream_body_error_io_kind, upstream_body_error_h2_reason, upstream_stream_warning_type, upstream_stream_warning_message, list_event_key, tool_use_prompt_tokens, stream_first_output_ms, stream_inter_output_avg_ms, provider_session_id, provider_connection_id, created_at, cache_write_input_tokens, cache_write_input_tokens_30m, cache_write_input_tokens_12h, list_cost_cache_write_micros, list_cost_cache_write_30m_micros, list_cost_cache_write_12h_micros, thinking_level, upstream_error_code, funding, protocol, cost_source, server_side_tool_usage_json, \
              harness_detection, harness, harness_version, harness_source, harness_session_id, \
              harness_thread_id, harness_parent_thread_id, harness_api_session_id, \
-             harness_session_role, harness_kind, harness_kind_source) \
+             harness_session_role, harness_kind, harness_kind_source, media_usage_json, \
+             ingress_provider, \
+             audio_activity, input_audio_tokens, cache_read_audio_tokens, \
+             tool_use_prompt_audio_tokens, output_audio_tokens, first_meaningful_output_ms) \
          SELECT _xid.tx_id, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51, $52, $53, $54, $55, $56, $57, $58, $59, $60, $61, $62, $63, $64, $65, $66, $67, $68, $69, $70, $71, $72, $73, $74, $75, $76, $77, $78, $79, $80, $81, $82, $83, $84, $85, $86, $87, $88, $89, $90, $91, $92, $93, $94, $95, $96, $97, $98, $99, $100, $101, $102, $103, $104, $105, NOW(), $106, $107, $108, $109, $110, $111, $112, $113, $114, $115, $116, $117, \
-             $118, $119, $120, $121, $122, $123, $124, $125, $126, $127, $128 \
+             $118, $119, $120, $121, $122, $123, $124, $125, $126, $127, $128, $129, $130, $131, $132, $133, $134, $135, $136 \
          FROM _xid \
          ON CONFLICT(event_id) WHERE event_id IS NOT NULL DO NOTHING RETURNING seq",
     )
@@ -807,6 +878,14 @@ async fn insert_request_event_in_tx(
     .bind(identity.and_then(|value| value.session_role.as_deref()))
     .bind(identity.and_then(|value| value.kind.as_deref()))
     .bind(identity.and_then(|value| value.kind_source.as_deref()))
+    .bind(media_usage_json)
+    .bind(event.ingress_provider.map(|provider| provider.as_str()))
+    .bind(event.audio_activity.map(|value| value.as_str()))
+    .bind(event.input_audio_tokens.map(|value| u64_to_i64(value, "request event input_audio_tokens")).transpose()?)
+    .bind(event.cache_read_audio_tokens.map(|value| u64_to_i64(value, "request event cache_read_audio_tokens")).transpose()?)
+    .bind(event.tool_use_prompt_audio_tokens.map(|value| u64_to_i64(value, "request event tool_use_prompt_audio_tokens")).transpose()?)
+    .bind(event.output_audio_tokens.map(|value| u64_to_i64(value, "request event output_audio_tokens")).transpose()?)
+    .bind(event.first_meaningful_output_ms.map(|value| u64_to_i64(value, "request event first_meaningful_output_ms")).transpose()?)
     .fetch_optional(&mut **tx)
     .await
     .map_err(map_sqlx_error)

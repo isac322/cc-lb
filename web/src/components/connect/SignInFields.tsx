@@ -237,7 +237,7 @@ export function SignInFields({
       <div className="grid grid-cols-1 items-start gap-x-4 gap-y-4 @xl:grid-cols-2">
         <Field
           label="Authentication method"
-          labelHelp="Both federated JWTs and static proxy keys work across Anthropic, OpenAI, Gemini, and xAI."
+          labelHelp="Both federated JWTs and static proxy keys work across Anthropic, OpenAI, Gemini, xAI, and Muse."
         >
           <SegmentedControl
             ariaLabel="Authentication method"

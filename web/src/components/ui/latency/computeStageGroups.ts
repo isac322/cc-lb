@@ -43,25 +43,21 @@ export function deriveOtherSetup(e: RequestEventWithPhase): number {
   return Math.max(
     0,
     e.proxy_setup_ms -
-      (e.auth_ms ?? 0) -
       (e.route_ms ?? 0) -
       (e.limit_reserve_ms ?? 0) -
       setupTimingTotal(e),
   );
 }
 
-// `proxy_setup_ms` wraps handle-entry → attempt-entry and includes auth,
-// route, limit reservation, the measured setup stages, and an unmeasured
-// residual. This helper returns the whole residual so group totals and SSE
-// marker offsets retain their existing meaning.
+// `proxy_setup_ms` covers request handling up to the dispatch, except shape and
+// sign: route, limit reservation, the measured setup stages, and an unmeasured
+// residual. Authentication runs earlier and is a stage of its own. This helper
+// returns the whole residual so group totals and SSE marker offsets agree.
 export function deriveSetupOverhead(e: RequestEventWithPhase): number {
   if (e._phase === 'partial' || e.proxy_setup_ms == null) return 0;
   return Math.max(
     0,
-    e.proxy_setup_ms -
-      (e.auth_ms ?? 0) -
-      (e.route_ms ?? 0) -
-      (e.limit_reserve_ms ?? 0),
+    e.proxy_setup_ms - (e.route_ms ?? 0) - (e.limit_reserve_ms ?? 0),
   );
 }
 export function deriveProxyTimelineDuration(e: RequestEventWithPhase): number {
@@ -81,6 +77,7 @@ export type LatencyResponsibilityKey =
   | 'cc-lb'
   | 'upstream-net'
   | 'upstream-wait'
+  | 'live-session'
   | 'unattributed'
   | 'renewal';
 
@@ -113,6 +110,12 @@ export const LATENCY_RESPONSIBILITY_META: Record<
     label: 'Waiting for provider',
     color: 'bg-series-latency-wait',
     description: 'Provider and network together.',
+  },
+  'live-session': {
+    label: 'Live session',
+    color: 'bg-neutral',
+    description:
+      'Open while the provider owed no answer. If the client never signals the end of its input, the wait for the first output counts here too.',
   },
   unattributed: {
     label: 'Not attributed',
@@ -154,6 +157,7 @@ export interface LatencyAttribution {
   ccLbMs: number;
   upstreamNetMs: number;
   upstreamWaitMs: number;
+  liveSessionMs: number;
   unattributedMs: number;
   isFinalRenewal: boolean;
   isCancelledPartial: boolean;
@@ -170,6 +174,19 @@ function timingField(
   return typeof value === 'number' && Number.isFinite(value) && value >= 0
     ? value
     : null;
+}
+
+// Gemini serves WebSockets only for Live. An OpenAI Responses turn shares its
+// protocol and kind with OpenAI Realtime, but it always times local relay work,
+// which a Realtime connection never does. Only Muse serves audio WebSockets.
+function isLiveConnection(event: RequestEventWithPhase): boolean {
+  return (
+    event.protocol === 'websocket' &&
+    (event.event_kind === 'gemini_generate_content' ||
+      event.event_kind === 'audio' ||
+      (event.response_body_wait_ms != null &&
+        event.response_body_process_ms == null))
+  );
 }
 
 export function computeLatencyAttribution(
@@ -202,6 +219,7 @@ export function computeLatencyAttribution(
       ccLbMs: 0,
       upstreamNetMs: 0,
       upstreamWaitMs: 0,
+      liveSessionMs: 0,
       unattributedMs: 0,
       isFinalRenewal,
       isCancelledPartial: false,
@@ -244,8 +262,7 @@ export function computeLatencyAttribution(
   const hasSetupBreakdown = hasSetupTimingBreakdown(event);
   const proxySetupMs =
     proxySetupValue ??
-    (event.auth_ms ?? 0) +
-      (event.route_ms ?? 0) +
+    (event.route_ms ?? 0) +
       (event.limit_reserve_ms ?? 0) +
       (hasSetupBreakdown
         ? setupTimingTotal(event)
@@ -274,7 +291,7 @@ export function computeLatencyAttribution(
   const hasResponseBodyParent =
     event._phase === 'final' &&
     (event.stream_total_ms != null || event.upstream_body_ms != null);
-  const responseBodyOtherMs = hasResponseBodyParent
+  const responseBodyRemainderMs = hasResponseBodyParent
     ? Math.max(
         0,
         responseBodyMs -
@@ -283,8 +300,12 @@ export function computeLatencyAttribution(
           downstreamPollGapMs,
       )
     : 0;
+  const isLiveSession = hasResponseBodyParent && isLiveConnection(event);
+  const liveSessionMs = isLiveSession ? responseBodyRemainderMs : 0;
+  const responseBodyOtherMs = isLiveSession ? 0 : responseBodyRemainderMs;
   const downstreamMs = requestBodyWaitMs + downstreamPollGapMs;
   const ccLbMs =
+    (event.auth_ms ?? 0) +
     requestBodyProcessMs +
     proxySetupMs +
     (event.shape_ms ?? 0) +
@@ -300,10 +321,7 @@ export function computeLatencyAttribution(
       ? 0
       : Math.max(
           0,
-          proxySetupMs -
-            (event.auth_ms ?? 0) -
-            (event.route_ms ?? 0) -
-            (event.limit_reserve_ms ?? 0),
+          proxySetupMs - (event.route_ms ?? 0) - (event.limit_reserve_ms ?? 0),
         );
   const requestBodyTimingOutsideParent =
     timingField(event, 'request_body_read_ms') == null
@@ -318,7 +336,6 @@ export function computeLatencyAttribution(
           0,
           totalMs -
             stageGroups.accounted -
-            retryOverheadMs -
             setupTimingOutsideParent -
             requestBodyTimingOutsideParent -
             responseBodyTimingOutsideParent,
@@ -366,6 +383,15 @@ export function computeLatencyAttribution(
       timingField(event, 'upstream_ttfb_ms') != null ||
         responseBodyWaitValue != null,
     ],
+    ...(isLiveSession
+      ? [
+          ['live-session', liveSessionMs, true] as [
+            LatencyResponsibilityKey,
+            number,
+            boolean,
+          ],
+        ]
+      : []),
     [
       'unattributed',
       unattributedMs,
@@ -396,6 +422,7 @@ export function computeLatencyAttribution(
     ccLbMs,
     upstreamNetMs,
     upstreamWaitMs,
+    liveSessionMs,
     unattributedMs,
     isFinalRenewal,
     isCancelledPartial,
@@ -478,7 +505,8 @@ export function computeStageGroups(e: RequestEventWithPhase): StageGroups {
     setupOverhead +
     (e.shape_ms ?? 0) +
     (e.sign_ms ?? 0);
-  const wait = (e.bulkhead_wait_ms ?? 0) + (e.dns_ms ?? 0);
+  const wait =
+    (e.retry_overhead_ms ?? 0) + (e.bulkhead_wait_ms ?? 0) + (e.dns_ms ?? 0);
   const upstreamPostHandshake = Math.max(
     0,
     (e.upstream_ttfb_ms ?? 0) -

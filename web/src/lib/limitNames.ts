@@ -1,4 +1,5 @@
 import {
+  MUSE_QUOTA_WINDOWS,
   type PeriodUnknownQuotaMeter,
   type SubscriptionQuotaWindow,
   XAI_QUOTA_WINDOWS,
@@ -39,6 +40,8 @@ const LIMIT_NAMES: Record<SubscriptionQuotaWindow, LimitName> = {
   },
   xai_weekly: { full: 'Weekly limit', short: 'Weekly limit' },
   xai_monthly: { full: 'Monthly limit', short: 'Monthly limit' },
+  muse_5h: { full: '5-hour limit', short: '5-hour limit' },
+  muse_7d: { full: 'Weekly limit', short: 'Weekly limit' },
   overage: { full: 'Extra usage', short: 'Extra usage' },
   unified: { full: 'Credits', short: 'Credits' },
 };
@@ -52,6 +55,7 @@ export const LIMIT_WINDOWS: Record<
   openai: ['5h', '7d'],
   gemini: ['gemini_5h', 'gemini_7d', 'third_party_5h', 'third_party_7d'],
   xai: XAI_QUOTA_WINDOWS,
+  muse: MUSE_QUOTA_WINDOWS,
 };
 
 /** Window ids are unique across providers, so the provider never changes a name. */

@@ -32,6 +32,8 @@ pub type ReservationId = String;
 type RollingKey = (String, LimitKind, u64);
 const API_KEY_USAGE_WRITER_LEASE_SECS: u64 = 30;
 const API_KEY_USAGE_FLUSH_INTERVAL: Duration = Duration::from_secs(1);
+/// How often an idle writer renews its lease; pending usage still flushes every tick.
+const API_KEY_USAGE_LEASE_RENEW_INTERVAL_SECS: u64 = API_KEY_USAGE_WRITER_LEASE_SECS / 3;
 const API_KEY_USAGE_REFRESH_BATCH_SIZE: usize = 250;
 const API_KEY_USAGE_COLD_ALLOWANCE_DIVISOR: i64 = 10;
 const API_KEY_USAGE_OUTAGE_CEILING_SECS: u64 = 300;
@@ -108,6 +110,15 @@ impl KeyLimitRegistry {
         }
         if is_cold && self.cold_set.insert(key_id.clone()) {
             self.cold_keys.push_back(key_id);
+        }
+    }
+
+    /// Keep an active key registered without replacing its newer limits.
+    fn touch(&mut self, key_id: &str, limits: &[Limit], now_sec: u64, is_cold: bool) {
+        if !self.by_key.contains_key(key_id) {
+            self.record_at(key_id.to_owned(), limits.to_vec(), now_sec, is_cold);
+        } else if let Some(last_seen) = self.last_seen.get_mut(key_id) {
+            *last_seen = now_sec;
         }
     }
 
@@ -208,6 +219,39 @@ impl DurableApiKeyUsage {
             .write()
             .record_at(key_id, limits, now_sec, is_cold);
     }
+
+    fn touch_key_limits(&self, key_id: &str, limits: &[Limit], now_sec: u64) {
+        let is_cold = !self.refreshed_at.read().contains_key(key_id);
+        self.key_limits
+            .write()
+            .touch(key_id, limits, now_sec, is_cold);
+    }
+
+    /// Record session work without counting another request.
+    fn record_session_work(
+        &self,
+        session: &ReservationRecord,
+        amounts: SessionAmounts,
+        now_sec: u64,
+    ) {
+        if amounts.input_tokens == 0
+            && amounts.output_tokens == 0
+            && amounts.cost_micros.unwrap_or(0) == 0
+        {
+            return;
+        }
+        self.record(
+            &session.key_id,
+            &session.durable_bucket_widths,
+            ApiKeyUsage {
+                input_tokens: amounts.input_tokens,
+                output_tokens: amounts.output_tokens,
+                ..Default::default()
+            },
+            amounts.cost_micros,
+            now_sec,
+        );
+    }
 }
 
 pub struct Reservation {
@@ -239,7 +283,25 @@ impl Reservation {
     /// handle would race the subscriber and full-refund. The TTL sweeper is
     /// the safety net when neither the subscriber nor `forget` ever runs.
     pub fn forget(mut self) {
+        self.set_owned(false);
         self.forgotten = true;
+    }
+
+    /// Exempt this reservation from the TTL sweeper while the handle lives.
+    ///
+    /// For a holder that settles whenever it ends, such as a session, which may
+    /// be quiet for longer than any idle TTL. Handing the reservation off ends
+    /// the exemption.
+    pub fn keep_while_held(&self) {
+        self.set_owned(true);
+    }
+
+    fn set_owned(&self, owned: bool) {
+        if let Some(engine) = self.engine.upgrade()
+            && let Some(record) = engine.reservations.lock().get_mut(&self.id)
+        {
+            record.owned = owned;
+        }
     }
 
     /// Release only this reservation's concurrent-request guards while keeping
@@ -263,6 +325,7 @@ impl Reservation {
     /// response's concurrent guards before another turn can be admitted.
     pub fn handoff_after_response(mut self) {
         self.release_concurrent_guards();
+        self.set_owned(false);
         self.forgotten = true;
     }
 }
@@ -283,8 +346,14 @@ struct ReservationRecord {
     /// Held until refund/reconcile removes the record, or an explicit response
     /// handoff releases concurrency while retaining token/cost liability.
     concurrent_guards: Vec<ConcurrentSlot>,
+    /// See [`LimitEngine::keep_estimate_by_id`].
+    keep_estimate: bool,
+    /// Wall clock time of admission, which picks the request's bucket.
+    opened_at_unix_secs: u64,
     created_at: Instant,
     last_activity_at: Instant,
+    /// A live handle settles this record. See [`Reservation::keep_while_held`].
+    owned: bool,
 }
 
 /// A concurrent-request slot held by a [`ReservationRecord`]: either the
@@ -307,6 +376,14 @@ impl ReservedAmount {
     fn is_live_at(&self, now_sec: u64) -> bool {
         self.bucket_start.saturating_add(self.window_sec) > now_sec
     }
+}
+
+/// Whether admitting `amount` passes the cap. A total too large to represent does.
+fn exceeds_cap(local: i64, remote: i64, amount: i64, cap: i64) -> bool {
+    local
+        .checked_add(remote)
+        .and_then(|total| total.checked_add(amount))
+        .is_none_or(|total| total > cap)
 }
 
 fn rolling_bucket_start(now_sec: u64, window_sec: u64) -> u64 {
@@ -342,11 +419,89 @@ pub enum RejectReason {
     OutputCapRequired {
         cap: i64,
     },
+    /// Provider-run tools can add input without bound; see [`JobInput`].
+    ToolCallCapRequired,
     Unsatisfiable {
         kind: LimitKind,
         cap: i64,
         requested: i64,
     },
+}
+
+/// Input of work that is charged by its admission estimate, because it is
+/// billed after its request ends.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum JobInput {
+    /// It cannot exceed this many tokens.
+    AtMost(i64),
+    /// Nothing limits how often the provider's own tools add to it.
+    Unbounded,
+}
+
+/// One amount of session work, in the units that limits count.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SessionAmounts {
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    /// `None` when the price is unknown. An unknown price is not recorded.
+    pub cost_micros: Option<i64>,
+}
+
+impl SessionAmounts {
+    /// What a limit of `kind` counts, or `None` when the price is unknown or
+    /// the kind does not count work.
+    fn of_kind(self, kind: LimitKind) -> Option<i64> {
+        match kind {
+            LimitKind::InputTokens => Some(self.input_tokens),
+            LimitKind::OutputTokens => Some(self.output_tokens),
+            LimitKind::TotalTokens => Some(self.input_tokens.saturating_add(self.output_tokens)),
+            LimitKind::CostUsd => self.cost_micros,
+            LimitKind::Requests | LimitKind::Concurrent => None,
+        }
+    }
+}
+
+/// Whether limits of `kind` count tokens or cost, which a session keeps
+/// spending after it opens.
+fn counts_work(kind: LimitKind) -> bool {
+    !matches!(kind, LimitKind::Requests | LimitKind::Concurrent)
+}
+
+/// One update of a session reservation. See
+/// [`LimitEngine::advance_session_by_id`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SessionStep {
+    /// Usage of one new provider report, not a running total.
+    pub measured: Option<SessionAmounts>,
+    /// Work already sent that no report covers yet.
+    pub exposed: SessionAmounts,
+    /// `exposed` plus the work about to be sent.
+    pub needed: SessionAmounts,
+    /// `needed` plus headroom for later work.
+    pub wanted: SessionAmounts,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SessionAdvance {
+    /// The new hold covers `wanted`, or only `needed`. No part of it leaves a
+    /// window for `lease_secs`; zero means it must be renewed for each use.
+    Held { wanted: bool, lease_secs: u64 },
+    /// `needed` does not fit, so only `exposed` stays held.
+    /// [`RejectReason::Unsatisfiable`] never fits, and
+    /// [`RejectReason::CostUnavailable`] has no price. Any other reason is a
+    /// full window.
+    Rejected(RejectReason),
+    /// The reservation was closed, refunded, or swept. Nothing was recorded.
+    Gone,
+}
+
+/// Whether a key has a limit of `kind`, its own or from its principal.
+pub fn has_limit_kind(record: &StoredApiKeyRecord, defaults: &[Limit], kind: LimitKind) -> bool {
+    defaults.iter().any(|limit| limit.kind == kind)
+        || record
+            .limit_overrides
+            .iter()
+            .any(|limit| limit.kind == kind)
 }
 
 pub struct RingCounter {
@@ -364,15 +519,16 @@ impl RingCounter {
 
     pub fn current_total(&mut self, now_sec: u64) -> i64 {
         self.evict_old(now_sec);
-        self.buckets.iter().map(|(_, delta)| *delta).sum()
+        self.buckets
+            .iter()
+            .fold(0, |total: i64, (_, delta)| total.saturating_add(*delta))
     }
 
     fn total_at(&self, now_sec: u64) -> i64 {
         self.buckets
             .iter()
             .filter(|(bucket_sec, _)| bucket_sec.saturating_add(self.window_sec) > now_sec)
-            .map(|(_, delta)| *delta)
-            .sum()
+            .fold(0, |total: i64, (_, delta)| total.saturating_add(*delta))
     }
 
     pub fn record(&mut self, now_sec: u64, delta: i64) {
@@ -490,6 +646,7 @@ impl LimitEngine {
             let mut interval = tokio::time::interval(API_KEY_USAGE_FLUSH_INTERVAL);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut last_hold_refresh_sec: Option<u64> = None;
+            let mut last_flush_sec = Some(now_sec);
             loop {
                 tokio::select! {
                     _ = task_cancel.cancelled() => {
@@ -504,8 +661,14 @@ impl LimitEngine {
                     }
                     _ = interval.tick() => {
                         let now_sec = unix_secs(engine.inner.clock.now());
-                        if let Err(error) = flush_durable_api_key_usage(&engine, &state, now_sec).await {
-                            tracing::warn!(%error, "durable API-key usage flush failed; continuing with local counters");
+                        if durable_flush_due(&state, last_flush_sec, now_sec) {
+                            match flush_durable_api_key_usage(&engine, &state, now_sec).await {
+                                Ok(()) => last_flush_sec = Some(now_sec),
+                                Err(error) => {
+                                    last_flush_sec = None;
+                                    tracing::warn!(%error, "durable API-key usage flush failed; continuing with local counters");
+                                }
+                            }
                         }
                         if let Err(error) = refresh_remote_api_key_usage(&engine, &state, now_sec).await {
                             tracing::warn!(%error, "durable API-key usage refresh failed; freezing last remote snapshot");
@@ -561,6 +724,7 @@ impl LimitEngine {
             max_tokens,
             max_input_estimate,
             cost_estimate_micros,
+            None,
         )?;
         let caps = self.compute_admission_caps(
             plan.durable_usage.as_ref(),
@@ -647,6 +811,7 @@ impl LimitEngine {
             max_tokens,
             max_input_estimate,
             cost_estimate_micros,
+            None,
         )
         .await
     }
@@ -673,6 +838,38 @@ impl LimitEngine {
             max_tokens,
             max_input_estimate,
             cost_estimate_micros,
+            None,
+        )
+        .await
+    }
+
+    /// Reserve for work whose estimate is its final charge.
+    ///
+    /// A token limit that the request leaves open rejects it instead of
+    /// charging too little. Keys without token limits are admitted as usual.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn reserve_async_for_job(
+        self: &Arc<Self>,
+        view: &PrincipalView,
+        record: &StoredApiKeyRecord,
+        principal_id: &str,
+        model: &str,
+        model_already_allowed: bool,
+        max_tokens: Option<i64>,
+        max_input_estimate: i64,
+        cost_estimate_micros: Option<i64>,
+        job: JobInput,
+    ) -> Result<Reservation, RejectReason> {
+        self.reserve_async_inner(
+            view,
+            record,
+            principal_id,
+            model,
+            model_already_allowed,
+            max_tokens,
+            max_input_estimate,
+            cost_estimate_micros,
+            Some(job),
         )
         .await
     }
@@ -688,6 +885,7 @@ impl LimitEngine {
         max_tokens: Option<i64>,
         max_input_estimate: i64,
         cost_estimate_micros: Option<i64>,
+        job: Option<JobInput>,
     ) -> Result<Reservation, RejectReason> {
         let plan = self.prepare_reservation_plan(
             view,
@@ -698,6 +896,7 @@ impl LimitEngine {
             max_tokens,
             max_input_estimate,
             cost_estimate_micros,
+            job,
         )?;
         if let Some(state) = plan.durable_usage.as_ref()
             && !plan.planned_rolling.is_empty()
@@ -784,6 +983,7 @@ impl LimitEngine {
         max_tokens: Option<i64>,
         max_input_estimate: i64,
         cost_estimate_micros: Option<i64>,
+        job: Option<JobInput>,
     ) -> Result<ReservationPlan, RejectReason> {
         let now_sec = unix_secs(self.inner.clock.now());
         let key_id = key_id_for(record);
@@ -818,6 +1018,17 @@ impl LimitEngine {
         }
 
         let effective_limits = effective_limits(record, view.default_limits(principal_id));
+        // Only a key that limits input is charged the upper bound.
+        let max_input_estimate = match job {
+            Some(JobInput::AtMost(max_input))
+                if effective_limits.iter().any(|limit| {
+                    matches!(limit.kind, LimitKind::InputTokens | LimitKind::TotalTokens)
+                }) =>
+            {
+                max_input
+            }
+            _ => max_input_estimate,
+        };
         let durable_usage = self.inner.durable_usage.read().clone();
         let mut durable_bucket_widths = Vec::new();
         if let Some(state) = durable_usage.as_ref() {
@@ -850,7 +1061,18 @@ impl LimitEngine {
                         });
                     }
                 },
+                LimitKind::InputTokens if job == Some(JobInput::Unbounded) => {
+                    return Err(RejectReason::ToolCallCapRequired);
+                }
                 LimitKind::InputTokens => max_input_estimate,
+                LimitKind::TotalTokens if job.is_some() && max_tokens.is_none() => {
+                    return Err(RejectReason::OutputCapRequired {
+                        cap: limit.cap_micros,
+                    });
+                }
+                LimitKind::TotalTokens if job == Some(JobInput::Unbounded) => {
+                    return Err(RejectReason::ToolCallCapRequired);
+                }
                 LimitKind::TotalTokens => {
                     max_input_estimate.saturating_add(max_tokens.unwrap_or(0))
                 }
@@ -945,7 +1167,7 @@ impl LimitEngine {
             let key = (key_id.to_owned(), limit.kind, limit.window_secs);
             let local = rolling.get(&key).map_or(0, |c| c.total_at(now_sec));
             let remote_total = remote.get(&key).map_or(0, |c| c.total_at(now_sec));
-            if local.saturating_add(remote_total).saturating_add(*amount) > *cap {
+            if exceeds_cap(local, remote_total, *amount, *cap) {
                 return Err(reject_reason_for_limit_kind(limit.kind));
             }
         }
@@ -978,7 +1200,7 @@ impl LimitEngine {
                         let key = (key_id.to_owned(), limit.kind, limit.window_secs);
                         let local = rolling.get(&key).map_or(0, |c| c.total_at(now_sec));
                         let remote_total = remote.get(&key).map_or(0, |c| c.total_at(now_sec));
-                        if local.saturating_add(remote_total).saturating_add(*amount) > *cap {
+                        if exceeds_cap(local, remote_total, *amount, *cap) {
                             drop(remote);
                             drop(rolling);
                             drop(reservations);
@@ -1016,8 +1238,11 @@ impl LimitEngine {
                     admitted_cost_estimate_micros: cost_estimate_micros,
                     durable_bucket_widths,
                     concurrent_guards,
+                    keep_estimate: false,
+                    opened_at_unix_secs: now_sec,
                     created_at: now,
                     last_activity_at: now,
+                    owned: false,
                 },
             );
         }
@@ -1161,6 +1386,7 @@ impl LimitEngine {
             max_tokens,
             max_input_estimate,
             cost_estimate_micros,
+            None,
         )?;
         let caps = self.compute_admission_caps(
             plan.durable_usage.as_ref(),
@@ -1190,7 +1416,7 @@ impl LimitEngine {
                             let local = rolling.get(&key).map_or(0, |c| c.total_at(plan.now_sec));
                             let remote_total =
                                 remote.get(&key).map_or(0, |c| c.total_at(plan.now_sec));
-                            if local.saturating_add(remote_total).saturating_add(delta) > *cap {
+                            if exceeds_cap(local, remote_total, delta, *cap) {
                                 return Err(reject_reason_for_limit_kind(limit.kind));
                             }
                         }
@@ -1316,89 +1542,276 @@ impl LimitEngine {
     /// usage event or an expired hold was skipped across handoff). Releases
     /// concurrency guards and records durable usage.
     pub fn commit_reserved_by_id(&self, id: &str) -> bool {
-        let durable_usage = self.inner.durable_usage.read().clone();
         let concurrent_guards = {
             let mut reservations = self.inner.reservations.lock();
             let Some(mut record) = reservations.remove(id) else {
                 return false;
             };
-            let concurrent_guards = std::mem::take(&mut record.concurrent_guards);
-            let now_sec = unix_secs(self.inner.clock.now());
-            {
-                let mut rolling = self.inner.rolling.write();
-                for amount in &record.reserved {
-                    if amount.kind != LimitKind::Concurrent
-                        && !amount.is_live_at(now_sec)
-                        && amount.amount != 0
-                    {
-                        record_amount_locked(
-                            &mut rolling,
-                            &record.key_id,
-                            amount.kind,
-                            amount.window_sec,
-                            amount.amount,
-                            now_sec,
-                        );
-                    }
-                }
-            }
-            if let Some(state) = durable_usage.as_ref()
-                && !record.durable_bucket_widths.is_empty()
-            {
-                state.record(
-                    &record.key_id,
-                    &record.durable_bucket_widths,
-                    ApiKeyUsage {
-                        requests: 1,
-                        input_tokens: record.admitted_input_estimate,
-                        output_tokens: record.admitted_output_estimate,
-                        cost_usd_micros: 0,
-                    },
-                    record.admitted_cost_estimate_micros,
-                    now_sec,
-                );
-            }
-            concurrent_guards
+            self.inner.commit(&record);
+            std::mem::take(&mut record.concurrent_guards)
         };
         drop(concurrent_guards);
         true
     }
 
-    /// Refund a reservation in full by ID.
+    /// Whether a reservation that would be refunded is committed instead.
+    ///
+    /// Set for work the provider accepted but bills after this request ends.
+    /// Reconciling with measured usage still replaces the estimate. Returns
+    /// `false` if the ID is unknown.
+    pub fn keep_estimate_by_id(&self, id: &str, keep: bool) -> bool {
+        let mut reservations = self.inner.reservations.lock();
+        let Some(record) = reservations.get_mut(id) else {
+            return false;
+        };
+        record.keep_estimate = keep;
+        true
+    }
+
+    /// Refund a reservation in full by ID, unless its estimate is kept.
     ///
     /// Used by the TTL sweeper and by out-of-band callers that know a
     /// request will never reconcile (e.g. client hang-up before response).
-    /// Returns `true` if the reservation was found and refunded.
+    /// Returns `true` if the reservation was found.
     pub fn refund_by_id(&self, id: &str) -> bool {
         let concurrent_guards = {
             let mut reservations = self.inner.reservations.lock();
             let Some(mut record) = reservations.remove(id) else {
                 return false;
             };
-            let concurrent_guards = std::mem::take(&mut record.concurrent_guards);
-            let now_sec = unix_secs(self.inner.clock.now());
-            {
-                let mut rolling = self.inner.rolling.write();
-                for amount in &record.reserved {
-                    remove_reserved_bucket_locked(&mut rolling, &record.key_id, amount, now_sec);
-                }
-            }
-            concurrent_guards
+            self.inner.release(&record);
+            std::mem::take(&mut record.concurrent_guards)
         };
         drop(concurrent_guards);
         true
     }
 
-    fn refund_record(&self, mut record: ReservationRecord) {
-        let concurrent_guards = std::mem::take(&mut record.concurrent_guards);
+    /// The key's effective limits, for a session to keep until it closes.
+    /// `None` when no limit counts tokens or cost.
+    pub fn session_limits(
+        &self,
+        view: &PrincipalView,
+        record: &StoredApiKeyRecord,
+        principal_id: &str,
+    ) -> Option<Vec<Limit>> {
+        let limits = effective_limits(record, view.default_limits(principal_id));
+        limits
+            .iter()
+            .any(|limit| counts_work(limit.kind))
+            .then_some(limits)
+    }
+
+    /// Record a session's new usage and replace its token and cost hold in one
+    /// step, so no other admission sees the session without either.
+    ///
+    /// Measured usage is recorded even over the limit or when the step is
+    /// rejected. The hold always moves to the current bucket. The request
+    /// count and the concurrency slot stay as admitted. Expects the limits
+    /// from [`Self::session_limits`].
+    pub fn advance_session_by_id(
+        &self,
+        id: &str,
+        limits: &[Limit],
+        step: SessionStep,
+    ) -> SessionAdvance {
+        let durable_usage = self.inner.durable_usage.read().clone();
+        let work_limits = || limits.iter().filter(|limit| counts_work(limit.kind));
+
+        // Global lock order: reservations -> pending -> key_limits -> rolling.
+        let mut reservations = self.inner.reservations.lock();
+        let Some(session) = reservations.get_mut(id) else {
+            return SessionAdvance::Gone;
+        };
         let now_sec = unix_secs(self.inner.clock.now());
-        {
-            let mut rolling = self.inner.rolling.write();
-            for amount in &record.reserved {
-                remove_reserved_bucket_locked(&mut rolling, &record.key_id, amount, now_sec);
+        session.last_activity_at = Instant::now();
+        if let Some(state) = durable_usage.as_ref() {
+            if let Some(measured) = step.measured {
+                state.record_session_work(session, measured, now_sec);
+            }
+            state.touch_key_limits(&session.key_id, limits, now_sec);
+        }
+        // Reads `key_limits`, so it must come before the rolling lock.
+        let caps = work_limits()
+            .map(|limit| {
+                self.admission_cap_with_state(
+                    durable_usage.as_ref(),
+                    &session.key_id,
+                    limit,
+                    now_sec,
+                )
+            })
+            .collect::<Vec<_>>();
+
+        let mut rolling = self.inner.rolling.write();
+        if let Some(measured) = step.measured {
+            for limit in work_limits() {
+                let amount = measured.of_kind(limit.kind).unwrap_or(0);
+                if amount != 0 {
+                    record_amount_locked(
+                        &mut rolling,
+                        &session.key_id,
+                        limit.kind,
+                        limit.window_secs,
+                        amount,
+                        now_sec,
+                    );
+                }
             }
         }
+        session.reserved.retain(|held| {
+            if counts_work(held.kind) {
+                remove_reserved_bucket_locked(&mut rolling, &session.key_id, held, now_sec);
+                return false;
+            }
+            true
+        });
+
+        let decision = {
+            let remote = self.inner.remote_rolling.read();
+            let windows = work_limits()
+                .zip(caps)
+                .map(|(limit, cap)| {
+                    let key = (session.key_id.clone(), limit.kind, limit.window_secs);
+                    let local = rolling.get(&key).map_or(0, |c| c.total_at(now_sec));
+                    let remote = remote.get(&key).map_or(0, |c| c.total_at(now_sec));
+                    (limit.kind, local, remote, cap)
+                })
+                .collect::<Vec<_>>();
+            let fits = |amounts: SessionAmounts| {
+                for (kind, local, remote, cap) in &windows {
+                    let Some(amount) = amounts.of_kind(*kind) else {
+                        return Err(RejectReason::CostUnavailable);
+                    };
+                    if exceeds_cap(*local, *remote, amount, *cap) {
+                        return Err(reject_reason_for_limit_kind(*kind));
+                    }
+                }
+                Ok(())
+            };
+            // Report work that no window can hold before a window that is
+            // only full for now.
+            let impossible = work_limits().find_map(|limit| {
+                let requested = step.needed.of_kind(limit.kind)?;
+                (requested > limit.cap_micros).then_some(RejectReason::Unsatisfiable {
+                    kind: limit.kind,
+                    cap: limit.cap_micros,
+                    requested,
+                })
+            });
+            let unpriced = work_limits().any(|limit| step.needed.of_kind(limit.kind).is_none());
+            if let Some(reason) = impossible {
+                Err(reason)
+            } else if unpriced {
+                Err(RejectReason::CostUnavailable)
+            } else if fits(step.wanted).is_ok() {
+                Ok(true)
+            } else {
+                fits(step.needed).map(|()| false)
+            }
+        };
+
+        let held = match &decision {
+            Ok(true) => step.wanted,
+            Ok(false) => step.needed,
+            Err(_) => step.exposed,
+        };
+        let mut lease_secs = u64::MAX;
+        for limit in work_limits() {
+            // A zero amount stays listed so that closing knows its window.
+            let amount = held.of_kind(limit.kind).unwrap_or(0);
+            if amount != 0 {
+                record_amount_locked(
+                    &mut rolling,
+                    &session.key_id,
+                    limit.kind,
+                    limit.window_secs,
+                    amount,
+                    now_sec,
+                );
+            }
+            let bucket_start = rolling_bucket_start(now_sec, limit.window_secs);
+            // One second less, because `now_sec` drops the elapsed fraction.
+            let lease = bucket_start
+                .saturating_add(limit.window_secs)
+                .saturating_sub(now_sec.saturating_add(1));
+            lease_secs = lease_secs.min(lease);
+            session.reserved.push(ReservedAmount {
+                kind: limit.kind,
+                window_sec: limit.window_secs,
+                amount,
+                bucket_start,
+            });
+        }
+        session.admitted_input_estimate = held.input_tokens;
+        session.admitted_output_estimate = held.output_tokens;
+        session.admitted_cost_estimate_micros = held.cost_micros;
+
+        match decision {
+            Ok(wanted) => SessionAdvance::Held { wanted, lease_secs },
+            Err(reason) => SessionAdvance::Rejected(reason),
+        }
+    }
+
+    /// Settle a session once. Returns `false` if it is already settled.
+    ///
+    /// `None` means that nothing was sent, and refunds the reservation.
+    /// Otherwise the hold becomes `exposed`, the work no report covered, and
+    /// the request counts in the bucket where the session opened. Usage from
+    /// [`Self::advance_session_by_id`] is already recorded either way.
+    pub fn close_session_by_id(&self, id: &str, exposed: Option<SessionAmounts>) -> bool {
+        let Some(exposed) = exposed else {
+            return self.refund_by_id(id);
+        };
+        let durable_usage = self.inner.durable_usage.read().clone();
+        let concurrent_guards = {
+            let mut reservations = self.inner.reservations.lock();
+            let Some(mut session) = reservations.remove(id) else {
+                return false;
+            };
+            let now_sec = unix_secs(self.inner.clock.now());
+            if let Some(state) = durable_usage.as_ref() {
+                // Replicas must count the request in the same bucket as the
+                // local window, which has held it since the session opened.
+                state.record(
+                    &session.key_id,
+                    &session.durable_bucket_widths,
+                    ApiKeyUsage {
+                        requests: 1,
+                        ..Default::default()
+                    },
+                    None,
+                    session.opened_at_unix_secs,
+                );
+                state.record_session_work(&session, exposed, now_sec);
+            }
+            let mut rolling = self.inner.rolling.write();
+            for held in session
+                .reserved
+                .iter()
+                .filter(|held| counts_work(held.kind))
+            {
+                remove_reserved_bucket_locked(&mut rolling, &session.key_id, held, now_sec);
+                let amount = exposed.of_kind(held.kind).unwrap_or(0);
+                if amount != 0 {
+                    record_amount_locked(
+                        &mut rolling,
+                        &session.key_id,
+                        held.kind,
+                        held.window_sec,
+                        amount,
+                        now_sec,
+                    );
+                }
+            }
+            std::mem::take(&mut session.concurrent_guards)
+        };
         drop(concurrent_guards);
+        true
+    }
+
+    fn refund_record(&self, record: ReservationRecord) {
+        self.inner.release(&record);
+        drop(record);
     }
 
     /// Format the local request/token windows for a provider's response.
@@ -1480,9 +1893,9 @@ impl LimitEngine {
                     headers.push((format!("{prefix}-limit"), limit.cap_micros.to_string()));
                     headers.push((format!("{prefix}-reset"), unix_to_iso8601(reset_sec)));
                 }
-                Provider::Openai | Provider::Gemini | Provider::Xai => {
+                Provider::Openai | Provider::Gemini | Provider::Xai | Provider::Muse => {
                     let prefix = match provider {
-                        Provider::Openai | Provider::Xai => "x-ratelimit",
+                        Provider::Openai | Provider::Xai | Provider::Muse => "x-ratelimit",
                         Provider::Gemini => "x-cc-lb-ratelimit",
                         Provider::Anthropic => unreachable!(),
                     };
@@ -1974,6 +2387,19 @@ fn durable_usage_amount(usage: ApiKeyUsage, kind: LimitKind) -> i64 {
     }
 }
 
+/// Whether this tick has usage to write or a lease to renew.
+fn durable_flush_due(
+    state: &DurableApiKeyUsage,
+    last_flush_sec: Option<u64>,
+    now_sec: u64,
+) -> bool {
+    state.in_flight.lock().is_some()
+        || !state.pending.lock().is_empty()
+        || last_flush_sec
+            .and_then(|last| now_sec.checked_sub(last))
+            .is_none_or(|elapsed| elapsed >= API_KEY_USAGE_LEASE_RENEW_INTERVAL_SECS)
+}
+
 async fn flush_durable_api_key_usage(
     engine: &Arc<LimitEngine>,
     state: &Arc<DurableApiKeyUsage>,
@@ -2405,6 +2831,60 @@ async fn refresh_remote_api_key_usage(
     Ok(())
 }
 
+impl LimitEngineInner {
+    /// Ends a reservation that no measured usage settled.
+    fn release(&self, record: &ReservationRecord) {
+        if record.keep_estimate {
+            self.commit(record);
+            return;
+        }
+        let now_sec = unix_secs(self.clock.now());
+        let mut rolling = self.rolling.write();
+        for amount in &record.reserved {
+            remove_reserved_bucket_locked(&mut rolling, &record.key_id, amount, now_sec);
+        }
+    }
+
+    fn commit(&self, record: &ReservationRecord) {
+        let durable_usage = self.durable_usage.read().clone();
+        let now_sec = unix_secs(self.clock.now());
+        {
+            let mut rolling = self.rolling.write();
+            for amount in &record.reserved {
+                if amount.kind != LimitKind::Concurrent
+                    && !amount.is_live_at(now_sec)
+                    && amount.amount != 0
+                {
+                    record_amount_locked(
+                        &mut rolling,
+                        &record.key_id,
+                        amount.kind,
+                        amount.window_sec,
+                        amount.amount,
+                        now_sec,
+                    );
+                }
+            }
+        }
+        if let Some(state) = durable_usage.as_ref()
+            && !record.durable_bucket_widths.is_empty()
+        {
+            state.record(
+                &record.key_id,
+                &record.durable_bucket_widths,
+                ApiKeyUsage {
+                    requests: 1,
+                    input_tokens: record.admitted_input_estimate,
+                    output_tokens: record.admitted_output_estimate,
+                    cost_usd_micros: 0,
+                },
+                record.admitted_cost_estimate_micros,
+                now_sec,
+            );
+        }
+    }
+}
+
 impl Drop for Reservation {
     fn drop(&mut self) {
         // RAII refund: if the engine still holds our record (nobody called
@@ -2421,15 +2901,8 @@ impl Drop for Reservation {
             let Some(mut record) = reservations.remove(&self.id) else {
                 return;
             };
-            let concurrent_guards = std::mem::take(&mut record.concurrent_guards);
-            let now_sec = unix_secs(engine.clock.now());
-            {
-                let mut rolling = engine.rolling.write();
-                for amount in &record.reserved {
-                    remove_reserved_bucket_locked(&mut rolling, &record.key_id, amount, now_sec);
-                }
-            }
-            concurrent_guards
+            engine.release(&record);
+            std::mem::take(&mut record.concurrent_guards)
         };
         drop(concurrent_guards);
     }
@@ -2583,8 +3056,9 @@ fn sweep_expired(engine: &LimitEngine, idle_ttl: Duration, max_ttl: Duration) {
         let expired_ids: Vec<ReservationId> = map
             .iter()
             .filter(|(_, r)| {
-                now.saturating_duration_since(r.last_activity_at) >= idle_ttl
-                    || now.saturating_duration_since(r.created_at) >= effective_max_ttl
+                !r.owned
+                    && (now.saturating_duration_since(r.last_activity_at) >= idle_ttl
+                        || now.saturating_duration_since(r.created_at) >= effective_max_ttl)
             })
             .map(|(k, _)| k.clone())
             .collect();
@@ -2726,6 +3200,15 @@ mod tests {
                 .iter()
                 .all(|(name, _)| name.starts_with("x-ratelimit-") && name.ends_with("-requests"))
         );
+        // Meta documents the same `x-ratelimit-*` names as OpenAI.
+        let names = |headers: &[(String, String)]| {
+            headers
+                .iter()
+                .map(|(name, _)| name.clone())
+                .collect::<Vec<_>>()
+        };
+        let muse = engine.headers_for_provider(Provider::Muse, "key-a", "principal-a");
+        assert_eq!(names(&muse), names(&openai));
         let gemini = engine.headers_for_provider(Provider::Gemini, "key-a", "principal-a");
         assert_eq!(gemini.len(), 3);
         assert!(gemini.iter().all(|(name, _)| {
@@ -3436,6 +3919,46 @@ mod tests {
     }
 
     #[test]
+    fn kept_estimate_survives_every_refund_but_yields_to_measured_usage() {
+        let (engine, view, record) = engine_with_output_token_limit(1_000_000);
+        let key_id = key_id_for(&record);
+        let now_sec = unix_secs(engine.inner.clock.now());
+        let total = || engine.current_total(&key_id, LimitKind::OutputTokens, 60, now_sec);
+        let reserve = || {
+            let model = "claude-3-opus";
+            let reservation = engine
+                .reserve(&view, &record, "principal-a", model, Some(55), 0, None)
+                .expect("reserve");
+            assert!(engine.keep_estimate_by_id(reservation.id(), true));
+            reservation
+        };
+
+        drop(reserve());
+        assert_eq!(total(), 55, "dropped");
+
+        let subscriber_owned = reserve();
+        let id = subscriber_owned.id().to_owned();
+        subscriber_owned.forget();
+        assert!(engine.refund_by_id(&id));
+        assert_eq!(total(), 110, "refunded by the subscriber");
+
+        reserve().forget();
+        sweep_expired(&engine, Duration::ZERO, Duration::ZERO);
+        assert_eq!(total(), 165, "swept");
+
+        let measured = reserve();
+        let id = measured.id().to_owned();
+        measured.forget();
+        assert!(engine.reconcile_by_id(&id, 0, 5, None));
+        assert_eq!(total(), 170, "reconciled");
+
+        let withdrawn = reserve();
+        assert!(engine.keep_estimate_by_id(withdrawn.id(), false));
+        drop(withdrawn);
+        assert_eq!(total(), 170, "refunded once the estimate is not kept");
+    }
+
+    #[test]
     fn drop_refunds_when_neither_reconcile_nor_refund_called() {
         let (engine, view, record) = engine_with_output_token_limit(1_000_000);
         let key_id = key_id_for(&record);
@@ -3622,6 +4145,18 @@ mod tests {
             engine.current_total(&key_id, LimitKind::OutputTokens, 60, now_sec),
             12,
         );
+    }
+
+    #[test]
+    fn totals_too_large_to_represent_exceed_every_cap() {
+        let huge = 1_i64 << 62;
+        let mut counter = RingCounter::new(3_600);
+        counter.record(1_000, huge);
+        counter.record(2_000, huge);
+        assert_eq!(counter.total_at(2_000), i64::MAX);
+        assert_eq!(counter.current_total(2_000), i64::MAX);
+        assert!(exceeds_cap(huge, 0, huge, i64::MAX));
+        assert!(!exceeds_cap(huge, 0, huge - 1, i64::MAX));
     }
 
     #[test]
@@ -3942,9 +4477,24 @@ mod tests {
             .read()
             .clone()
             .expect("engine B durable state");
+        assert!(
+            durable_flush_due(&state_a, Some(now_sec), now_sec),
+            "pending usage flushes on the next tick",
+        );
         flush_durable_api_key_usage(&engine_a, &state_a, now_sec)
             .await
             .expect("flush engine A");
+        let renew_at = now_sec + API_KEY_USAGE_LEASE_RENEW_INTERVAL_SECS;
+        assert!(!durable_flush_due(&state_a, Some(now_sec), renew_at - 1));
+        assert!(durable_flush_due(&state_a, Some(now_sec), renew_at));
+        assert!(
+            durable_flush_due(&state_a, None, now_sec),
+            "failed flush retries"
+        );
+        assert!(
+            durable_flush_due(&state_a, Some(now_sec), now_sec - 1),
+            "a clock step back renews immediately",
+        );
         flush_durable_api_key_usage(&engine_b, &state_b, now_sec)
             .await
             .expect("flush engine B");
@@ -4571,8 +5121,11 @@ mod tests {
                     live_hold_id,
                     "key-long".to_owned(),
                 ))],
+                opened_at_unix_secs: 0,
+                keep_estimate: false,
                 created_at: mono_now,
                 last_activity_at: mono_now,
+                owned: false,
             },
         );
         assert_eq!(
@@ -6197,5 +6750,666 @@ mod tests {
             )
             .expect("exact remaining 900 capacity succeeds");
         drop(ok);
+    }
+
+    const SESSION_START: u64 = 1_800_000_030;
+
+    fn limit(kind: LimitKind, window_secs: u64, cap_micros: i64) -> Limit {
+        Limit {
+            kind,
+            window_secs,
+            cap_micros,
+        }
+    }
+
+    fn session_amounts(input_tokens: i64, output_tokens: i64, cost_micros: i64) -> SessionAmounts {
+        SessionAmounts {
+            input_tokens,
+            output_tokens,
+            cost_micros: Some(cost_micros),
+        }
+    }
+
+    struct SessionFixture {
+        engine: Arc<LimitEngine>,
+        clock: Arc<cc_lb_clock::TestClock>,
+        view: PrincipalView,
+        record: StoredApiKeyRecord,
+        limits: Vec<Limit>,
+    }
+
+    impl SessionFixture {
+        fn new(limits: Vec<Limit>) -> Self {
+            let clock = Arc::new(cc_lb_clock::TestClock::new_at_secs(SESSION_START));
+            Self {
+                engine: LimitEngine::new(Arc::new(KeyConcurrencyManager::new()), clock.clone()),
+                clock,
+                view: PrincipalView::for_tests(
+                    "principal-session",
+                    true,
+                    vec!["gemini-live".to_owned()],
+                    limits.clone(),
+                    HashMap::new(),
+                ),
+                record: StoredApiKeyRecord {
+                    key_hash_b64: "session-key".to_owned(),
+                    ..StoredApiKeyRecord::default()
+                },
+                limits,
+            }
+        }
+
+        fn reserve(&self, output: i64) -> Result<Reservation, RejectReason> {
+            self.engine.reserve(
+                &self.view,
+                &self.record,
+                "principal-session",
+                "gemini-live",
+                Some(output),
+                0,
+                Some(0),
+            )
+        }
+
+        fn advance(&self, id: &str, step: SessionStep) -> SessionAdvance {
+            self.engine.advance_session_by_id(id, &self.limits, step)
+        }
+
+        fn now(&self) -> u64 {
+            unix_secs(self.clock.now())
+        }
+
+        fn total(&self, kind: LimitKind, window_secs: u64) -> i64 {
+            self.engine
+                .current_total("session-key", kind, window_secs, self.now())
+        }
+    }
+
+    /// A step that holds the same `amounts` as sent, needed, and wanted work.
+    fn hold(amounts: SessionAmounts) -> SessionStep {
+        SessionStep {
+            measured: None,
+            exposed: amounts,
+            needed: amounts,
+            wanted: amounts,
+        }
+    }
+
+    #[test]
+    fn session_limits_need_a_token_or_cost_limit() {
+        let mut fixture = SessionFixture::new(vec![
+            limit(LimitKind::Requests, 60, 5),
+            limit(LimitKind::Concurrent, 0, 1),
+        ]);
+        let limits = |fixture: &SessionFixture| {
+            fixture
+                .engine
+                .session_limits(&fixture.view, &fixture.record, "principal-session")
+        };
+        assert_eq!(limits(&fixture), None);
+
+        for kind in [
+            LimitKind::InputTokens,
+            LimitKind::OutputTokens,
+            LimitKind::TotalTokens,
+            LimitKind::CostUsd,
+        ] {
+            fixture.record.limit_overrides = vec![limit(kind, 60, 100)];
+            assert_eq!(
+                limits(&fixture),
+                Some(vec![
+                    limit(LimitKind::Requests, 60, 5),
+                    limit(LimitKind::Concurrent, 0, 1),
+                    limit(kind, 60, 100),
+                ])
+            );
+        }
+    }
+
+    #[test]
+    fn session_advance_swaps_measured_usage_and_hold_atomically() {
+        const HOLD: i64 = 100;
+        const STEPS: i64 = 200;
+        let fixture = SessionFixture::new(vec![limit(LimitKind::OutputTokens, 60, 1_000)]);
+        let session = fixture.reserve(HOLD).expect("session opens");
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let barrier = std::sync::Barrier::new(6);
+
+        let (admitted, wanted) = std::thread::scope(|scope| {
+            let competitors = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        (0..100)
+                            .filter_map(|_| fixture.reserve(100).ok())
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect::<Vec<_>>();
+            scope.spawn(|| {
+                barrier.wait();
+                while !done.load(Ordering::Acquire) {
+                    let total = fixture.total(LimitKind::OutputTokens, 60);
+                    assert!(total >= HOLD, "the session hold vanished: {total}");
+                }
+            });
+            barrier.wait();
+            let mut wanted_held = false;
+            for _ in 0..STEPS {
+                let outcome = fixture.advance(
+                    session.id(),
+                    SessionStep {
+                        measured: Some(session_amounts(0, 1, 0)),
+                        wanted: session_amounts(0, HOLD + 50, 0),
+                        ..hold(session_amounts(0, HOLD, 0))
+                    },
+                );
+                wanted_held = matches!(outcome, SessionAdvance::Held { wanted: true, .. });
+            }
+            done.store(true, Ordering::Release);
+            let admitted = competitors
+                .into_iter()
+                .flat_map(|competitor| competitor.join().expect("competitor"))
+                .collect::<Vec<_>>();
+            (admitted, wanted_held)
+        });
+
+        let competing = i64::try_from(admitted.len()).expect("small count") * 100;
+        assert!(competing + HOLD <= 1_000, "over-admitted {competing}");
+        assert_eq!(
+            fixture.total(LimitKind::OutputTokens, 60),
+            competing + STEPS + HOLD + if wanted { 50 } else { 0 },
+        );
+    }
+
+    #[test]
+    fn session_advance_falls_back_from_wanted_to_needed() {
+        let fixture = SessionFixture::new(vec![limit(LimitKind::TotalTokens, 60, 100)]);
+        let session = fixture.reserve(1).expect("session opens");
+        let step = SessionStep {
+            measured: Some(session_amounts(20, 10, 0)),
+            exposed: session_amounts(10, 0, 0),
+            needed: session_amounts(10, 60, 0),
+            wanted: session_amounts(10, 61, 0),
+        };
+        assert_eq!(
+            fixture.advance(session.id(), step),
+            SessionAdvance::Held {
+                wanted: false,
+                lease_secs: 59
+            }
+        );
+        assert_eq!(fixture.total(LimitKind::TotalTokens, 60), 100);
+
+        // Only the hold is replaced; the measured usage stays.
+        let release = SessionStep::default();
+        assert_eq!(
+            fixture.advance(session.id(), release),
+            SessionAdvance::Held {
+                wanted: true,
+                lease_secs: 59
+            }
+        );
+        assert_eq!(fixture.total(LimitKind::TotalTokens, 60), 30);
+    }
+
+    #[test]
+    fn session_lease_follows_the_first_bucket_to_expire() {
+        let fixture = SessionFixture::new(vec![
+            limit(LimitKind::Requests, 1, 5),
+            limit(LimitKind::OutputTokens, 60, 100),
+            limit(LimitKind::OutputTokens, 3_600, 1_000),
+        ]);
+        let session = fixture.reserve(1).expect("session opens");
+        let step = hold(session_amounts(0, 40, 0));
+        let held = |lease_secs| SessionAdvance::Held {
+            wanted: true,
+            lease_secs,
+        };
+        assert_eq!(fixture.advance(session.id(), step), held(59));
+
+        // The hour window has 60-second buckets, so its bucket opened 30
+        // seconds before the session did.
+        let hour = [limit(LimitKind::OutputTokens, 3_600, 1_000)];
+        assert_eq!(
+            fixture
+                .engine
+                .advance_session_by_id(session.id(), &hour, step),
+            held(3_600 - 30 - 1)
+        );
+        fixture.clock.advance_secs(3_569);
+        assert_eq!(fixture.total(LimitKind::OutputTokens, 3_600), 40);
+        fixture.clock.advance_secs(1);
+        assert_eq!(fixture.total(LimitKind::OutputTokens, 3_600), 0);
+    }
+
+    #[test]
+    fn session_hold_in_a_one_second_window_is_renewed_every_time() {
+        let fixture = SessionFixture::new(vec![
+            limit(LimitKind::OutputTokens, 1, 50),
+            limit(LimitKind::OutputTokens, 60, 1_000),
+        ]);
+        let session = fixture.reserve(1).expect("session opens");
+        for _ in 0..3 {
+            assert_eq!(
+                fixture.advance(session.id(), hold(session_amounts(0, 50, 0))),
+                SessionAdvance::Held {
+                    wanted: true,
+                    lease_secs: 0
+                }
+            );
+            assert_eq!(fixture.total(LimitKind::OutputTokens, 1), 50);
+            assert_eq!(fixture.total(LimitKind::OutputTokens, 60), 50);
+            assert_eq!(
+                fixture.reserve(1).err(),
+                Some(RejectReason::TokenRateLimit {
+                    kind: LimitKind::OutputTokens
+                })
+            );
+            fixture.clock.advance_secs(1);
+            assert_eq!(fixture.total(LimitKind::OutputTokens, 1), 0);
+        }
+    }
+
+    #[test]
+    fn unchanged_session_hold_moves_to_the_current_bucket() {
+        let fixture = SessionFixture::new(vec![
+            limit(LimitKind::Requests, 60, 1),
+            limit(LimitKind::OutputTokens, 60, 100),
+        ]);
+        let session = fixture.reserve(1).expect("session opens");
+        let step = hold(session_amounts(0, 100, 0));
+        for _ in 0..2 {
+            assert!(matches!(
+                fixture.advance(session.id(), step),
+                SessionAdvance::Held { wanted: true, .. }
+            ));
+            assert_eq!(fixture.total(LimitKind::OutputTokens, 60), 100);
+            fixture.clock.advance_secs(30);
+        }
+
+        // The first bucket has expired; the renewed one has not.
+        assert_eq!(fixture.total(LimitKind::OutputTokens, 60), 100);
+        assert_eq!(
+            fixture.total(LimitKind::Requests, 60),
+            0,
+            "the request stays in the bucket that opened the session"
+        );
+        fixture.clock.advance_secs(30);
+        assert_eq!(fixture.total(LimitKind::OutputTokens, 60), 0);
+    }
+
+    #[test]
+    fn measured_session_usage_stays_in_its_own_bucket() {
+        let fixture = SessionFixture::new(vec![limit(LimitKind::OutputTokens, 60, 100)]);
+        let session = fixture.reserve(1).expect("session opens");
+        let reported = SessionStep {
+            measured: Some(session_amounts(0, 70, 0)),
+            ..hold(session_amounts(0, 10, 0))
+        };
+        fixture.advance(session.id(), reported);
+        fixture.clock.advance_secs(30);
+        fixture.advance(session.id(), hold(session_amounts(0, 10, 0)));
+        assert_eq!(fixture.total(LimitKind::OutputTokens, 60), 80);
+        fixture.clock.advance_secs(30);
+        assert_eq!(fixture.total(LimitKind::OutputTokens, 60), 10);
+    }
+
+    #[test]
+    fn rejected_session_step_keeps_only_exposed_work_and_says_why() {
+        let fixture = SessionFixture::new(vec![
+            limit(LimitKind::OutputTokens, 60, 100),
+            limit(LimitKind::CostUsd, 60, 500),
+        ]);
+        let session = fixture.reserve(80).expect("session opens");
+        let exposed = session_amounts(0, 30, 40);
+        let step = |needed| SessionStep {
+            exposed,
+            needed,
+            wanted: needed,
+            ..SessionStep::default()
+        };
+
+        let full = SessionStep {
+            measured: Some(session_amounts(0, 60, 90)),
+            ..step(session_amounts(0, 41, 50))
+        };
+        let cases = [
+            (
+                full,
+                RejectReason::TokenRateLimit {
+                    kind: LimitKind::OutputTokens,
+                },
+            ),
+            (
+                step(session_amounts(0, 31, 411)),
+                RejectReason::CostRateLimit,
+            ),
+            (
+                step(session_amounts(0, 101, 50)),
+                RejectReason::Unsatisfiable {
+                    kind: LimitKind::OutputTokens,
+                    cap: 100,
+                    requested: 101,
+                },
+            ),
+            (
+                step(SessionAmounts {
+                    cost_micros: None,
+                    ..session_amounts(0, 31, 0)
+                }),
+                RejectReason::CostUnavailable,
+            ),
+        ];
+        for (step, reason) in cases {
+            assert_eq!(
+                fixture.advance(session.id(), step),
+                SessionAdvance::Rejected(reason)
+            );
+            assert_eq!(fixture.total(LimitKind::OutputTokens, 60), 60 + 30);
+            assert_eq!(fixture.total(LimitKind::CostUsd, 60), 90 + 40);
+        }
+
+        // Work that is already sent stays held even when it is over the limit.
+        let over = session_amounts(0, 70, 40);
+        assert!(matches!(
+            fixture.advance(session.id(), hold(over)),
+            SessionAdvance::Rejected(RejectReason::TokenRateLimit { .. })
+        ));
+        assert_eq!(fixture.total(LimitKind::OutputTokens, 60), 130);
+        assert_eq!(
+            fixture.reserve(1).err(),
+            Some(RejectReason::TokenRateLimit {
+                kind: LimitKind::OutputTokens
+            })
+        );
+
+        assert!(fixture.engine.refund_by_id(session.id()));
+        assert_eq!(
+            fixture.advance(session.id(), step(exposed)),
+            SessionAdvance::Gone
+        );
+        assert_eq!(fixture.total(LimitKind::OutputTokens, 60), 60);
+    }
+
+    #[test]
+    fn unpriced_session_report_records_only_its_tokens() {
+        let fixture = SessionFixture::new(vec![
+            limit(LimitKind::OutputTokens, 60, 100),
+            limit(LimitKind::CostUsd, 60, 500),
+        ]);
+        let session = fixture.reserve(80).expect("session opens");
+        let step = SessionStep {
+            measured: Some(SessionAmounts {
+                cost_micros: None,
+                ..session_amounts(0, 60, 0)
+            }),
+            ..hold(session_amounts(0, 10, 20))
+        };
+        assert!(matches!(
+            fixture.advance(session.id(), step),
+            SessionAdvance::Held { wanted: true, .. }
+        ));
+        assert_eq!(fixture.total(LimitKind::OutputTokens, 60), 70);
+        assert_eq!(fixture.total(LimitKind::CostUsd, 60), 20);
+    }
+
+    #[test]
+    fn session_closes_exactly_once() {
+        let fixture = SessionFixture::new(vec![
+            limit(LimitKind::Requests, 60, 10),
+            limit(LimitKind::Concurrent, 0, 1),
+            limit(LimitKind::OutputTokens, 60, 1_000),
+        ]);
+
+        let unused = fixture.reserve(100).expect("unused session opens");
+        assert!(fixture.engine.close_session_by_id(unused.id(), None));
+        assert!(!fixture.engine.close_session_by_id(unused.id(), None));
+        assert_eq!(fixture.total(LimitKind::Requests, 60), 0);
+        assert_eq!(fixture.total(LimitKind::OutputTokens, 60), 0);
+
+        let session = fixture.reserve(100).expect("slot was released");
+        let reported = SessionStep {
+            measured: Some(session_amounts(0, 40, 0)),
+            wanted: session_amounts(0, 500, 0),
+            ..hold(session_amounts(0, 25, 0))
+        };
+        fixture.advance(session.id(), reported);
+        let exposed = Some(session_amounts(0, 25, 0));
+        let closed = std::thread::scope(|scope| {
+            let closers = (0..8)
+                .map(|_| scope.spawn(|| fixture.engine.close_session_by_id(session.id(), exposed)))
+                .collect::<Vec<_>>();
+            closers
+                .into_iter()
+                .map(|closer| closer.join().expect("closer"))
+                .filter(|closed| *closed)
+                .count()
+        });
+        assert_eq!(closed, 1);
+        assert!(
+            !fixture
+                .engine
+                .reconcile_by_id(session.id(), 0, 900, Some(0))
+        );
+        drop(session);
+        assert_eq!(fixture.total(LimitKind::Requests, 60), 1);
+        assert_eq!(fixture.total(LimitKind::OutputTokens, 60), 40 + 25);
+        drop(fixture.reserve(1).expect("slot was released once"));
+    }
+
+    async fn session_storage(
+        directory: &tempfile::TempDir,
+        clock: &Arc<cc_lb_clock::TestClock>,
+    ) -> Arc<dyn Storage> {
+        let database_url = format!("sqlite://{}", directory.path().join("session.db").display());
+        let storage = cc_lb_storage_sqlite::open_sqlite(&database_url, clock.clone())
+            .await
+            .expect("open sqlite");
+        storage.initialize().await.expect("migrate sqlite");
+        Arc::new(storage)
+    }
+
+    async fn durable_state(
+        engine: &Arc<LimitEngine>,
+        storage: &Arc<dyn Storage>,
+    ) -> Arc<DurableApiKeyUsage> {
+        engine
+            .start_durable_usage_sync(storage.clone())
+            .await
+            .expect("start durable usage")
+            .shutdown()
+            .await;
+        engine
+            .inner
+            .durable_usage
+            .read()
+            .clone()
+            .expect("durable state")
+    }
+
+    #[tokio::test]
+    async fn session_buckets_match_locally_and_after_a_remote_refresh() {
+        const KINDS: [LimitKind; 5] = [
+            LimitKind::Requests,
+            LimitKind::InputTokens,
+            LimitKind::OutputTokens,
+            LimitKind::TotalTokens,
+            LimitKind::CostUsd,
+        ];
+        let limits = KINDS
+            .iter()
+            .flat_map(|kind| [60, 3_600].map(|window| limit(*kind, window, 1_000_000)))
+            .collect::<Vec<_>>();
+        let fixture = SessionFixture::new(limits.clone());
+        let directory = tempfile::tempdir().expect("tempdir");
+        let storage = session_storage(&directory, &fixture.clock).await;
+        let state = durable_state(&fixture.engine, &storage).await;
+        let replica = LimitEngine::new(
+            Arc::new(KeyConcurrencyManager::new()),
+            fixture.clock.clone(),
+        );
+        let replica_state = durable_state(&replica, &storage).await;
+
+        let session = fixture.reserve(10).expect("session opens");
+        fixture.clock.advance_secs(10);
+        let first = SessionStep {
+            measured: Some(session_amounts(11, 7, 5)),
+            ..hold(session_amounts(3, 2, 1))
+        };
+        assert!(matches!(
+            fixture.advance(session.id(), first),
+            SessionAdvance::Held { .. }
+        ));
+        fixture.clock.advance_secs(15);
+        assert!(
+            fixture
+                .engine
+                .close_session_by_id(session.id(), Some(session_amounts(4, 6, 8)))
+        );
+
+        let closed_at = fixture.now();
+        // One flush must be enough. After a lost writer lease, local totals are
+        // rebuilt from durable rows, which would hide a wrong bucket.
+        flush_durable_api_key_usage(&fixture.engine, &state, closed_at)
+            .await
+            .expect("flush");
+        replica_state.record_key_limits_at("session-key".to_owned(), limits.clone(), closed_at);
+        refresh_remote_api_key_usage(&replica, &replica_state, closed_at)
+            .await
+            .expect("refresh");
+
+        let totals = |engine: &LimitEngine, at| {
+            limits
+                .iter()
+                .map(|limit| {
+                    let total =
+                        engine.current_total("session-key", limit.kind, limit.window_secs, at);
+                    (limit.kind, limit.window_secs, total)
+                })
+                .collect::<Vec<_>>()
+        };
+        let at_close = totals(&fixture.engine, closed_at);
+        for (kind, window, total) in &at_close {
+            let expected = match kind {
+                LimitKind::Requests => 1,
+                LimitKind::InputTokens => 15,
+                LimitKind::OutputTokens => 13,
+                LimitKind::TotalTokens => 28,
+                LimitKind::CostUsd => 13,
+                LimitKind::Concurrent => unreachable!("not configured"),
+            };
+            assert_eq!(*total, expected, "{kind:?} over {window}s");
+        }
+        // Both replicas must also drop each bucket at the same second.
+        for at in closed_at..=closed_at + 3_700 {
+            assert_eq!(
+                totals(&replica, at),
+                totals(&fixture.engine, at),
+                "{} seconds after the session opened",
+                at - SESSION_START
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn session_usage_survives_a_writer_epoch_change() {
+        let fixture = SessionFixture::new(vec![
+            limit(LimitKind::Requests, 60, 10),
+            limit(LimitKind::OutputTokens, 60, 10_000),
+        ]);
+        let directory = tempfile::tempdir().expect("tempdir");
+        let storage = session_storage(&directory, &fixture.clock).await;
+        let state = durable_state(&fixture.engine, &storage).await;
+        let session = fixture.reserve(10).expect("session opens");
+        let reported = SessionStep {
+            measured: Some(session_amounts(0, 7, 0)),
+            ..hold(session_amounts(0, 20, 0))
+        };
+        fixture.advance(session.id(), reported);
+        fixture.clock.advance_secs(5);
+        fixture.advance(session.id(), reported);
+        rebuild_local_usage_after_handoff(&fixture.engine, &state, fixture.now());
+        assert_eq!(fixture.total(LimitKind::OutputTokens, 60), 7 + 7 + 20);
+        assert_eq!(fixture.total(LimitKind::Requests, 60), 1);
+
+        assert!(
+            fixture
+                .engine
+                .close_session_by_id(session.id(), Some(session_amounts(0, 20, 0)))
+        );
+        rebuild_local_usage_after_handoff(&fixture.engine, &state, fixture.now());
+        assert_eq!(fixture.total(LimitKind::OutputTokens, 60), 7 + 7 + 20);
+        assert_eq!(fixture.total(LimitKind::Requests, 60), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn active_session_outlives_an_hour_and_an_orphan_does_not() {
+        use cc_lb_lifecycle::{DEFAULT_LIFECYCLE_IDLE_TTL, DEFAULT_LIFECYCLE_MAX_TTL};
+
+        let fixture = SessionFixture::new(vec![
+            limit(LimitKind::Requests, 60, 10),
+            limit(LimitKind::OutputTokens, 60, 100),
+        ]);
+        let sweep = || {
+            sweep_expired(
+                &fixture.engine,
+                DEFAULT_LIFECYCLE_IDLE_TTL,
+                DEFAULT_LIFECYCLE_MAX_TTL,
+            );
+        };
+        let session = fixture.reserve(1).expect("session opens");
+        let orphan = fixture.reserve(1).expect("orphan opens");
+        let step = SessionStep {
+            measured: Some(session_amounts(0, 60, 0)),
+            ..hold(session_amounts(0, 40, 0))
+        };
+        // 68 minutes of one turn every four minutes.
+        for turn in 1..=17 {
+            tokio::time::advance(Duration::from_secs(240)).await;
+            fixture.clock.advance_secs(240);
+            sweep();
+            assert!(
+                matches!(
+                    fixture.advance(session.id(), step),
+                    SessionAdvance::Held { wanted: true, .. }
+                ),
+                "turn {turn}"
+            );
+            assert_eq!(orphan.is_active(), turn == 1);
+        }
+        assert!(
+            fixture
+                .engine
+                .close_session_by_id(session.id(), Some(session_amounts(0, 40, 0)))
+        );
+        assert_eq!(fixture.total(LimitKind::OutputTokens, 60), 100);
+    }
+
+    #[tokio::test]
+    async fn active_session_keeps_its_key_in_the_usage_sync() {
+        let fixture = SessionFixture::new(vec![limit(LimitKind::OutputTokens, 60, 100)]);
+        let directory = tempfile::tempdir().expect("tempdir");
+        let storage = session_storage(&directory, &fixture.clock).await;
+        let state = durable_state(&fixture.engine, &storage).await;
+        let session = fixture.reserve(1).expect("session opens");
+        let changed = vec![limit(LimitKind::OutputTokens, 60, 50)];
+        state.record_key_limits_at("session-key".to_owned(), changed.clone(), fixture.now());
+        let registered = || state.key_limits.read().by_key.get("session-key").cloned();
+
+        fixture.clock.advance_secs(3_600);
+        fixture.advance(session.id(), hold(session_amounts(0, 1, 0)));
+        fixture.clock.advance_secs(3_600);
+        let evicted = state.key_limits.write().evict_idle(fixture.now());
+        assert!(evicted.is_empty(), "active key left the sync: {evicted:?}");
+        assert_eq!(registered(), Some(changed), "newer limits were overwritten");
+
+        fixture.clock.advance_secs(1);
+        assert_eq!(
+            state.key_limits.write().evict_idle(fixture.now()),
+            ["session-key"]
+        );
+        fixture.advance(session.id(), hold(session_amounts(0, 1, 0)));
+        assert_eq!(registered(), Some(fixture.limits.clone()));
     }
 }

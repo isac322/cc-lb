@@ -6,8 +6,13 @@ use super::{ADAPTIVE_QUEUE, AdaptiveJob, CACHE_KEEPALIVE_QUEUE, CRON_QUEUE, Cron
 #[cfg(feature = "sqlite")]
 const DEFAULT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 #[cfg(feature = "postgres")]
+#[path = "gated.rs"]
+mod gated;
+#[cfg(feature = "postgres")]
 #[path = "postgres_wake.rs"]
 mod postgres_wake;
+#[cfg(feature = "postgres")]
+use gated::Gated;
 #[cfg(feature = "postgres")]
 use postgres_wake::PostgresWake;
 
@@ -154,13 +159,13 @@ impl std::fmt::Debug for SqliteSchedulerBackend {
 }
 
 #[cfg(feature = "postgres")]
-pub type PostgresApalisStorage = apalis_core::backend::ext::poll_strategy::PollWith<
+pub(crate) type PostgresApalisStorage = Gated<
     apalis_postgres::PostgresStorage<AdaptiveJob>,
     apalis_core::backend::ext::poll_strategy::Strategy,
 >;
 
 #[cfg(feature = "postgres")]
-pub(crate) type PostgresCronApalisStorage = apalis_core::backend::ext::poll_strategy::PollWith<
+pub(crate) type PostgresCronApalisStorage = Gated<
     apalis_postgres::PostgresStorage<CronJob>,
     apalis_core::backend::ext::poll_strategy::Strategy,
 >;
@@ -197,39 +202,39 @@ impl PostgresSchedulerBackend {
     }
 
     pub(crate) fn adaptive_worker_storage(&self) -> PostgresApalisStorage {
-        use apalis_core::backend::ext::BackendExt as _;
-        apalis_postgres::PostgresStorage::new(&self.pool)
-            .with_config(
+        Gated::new(
+            apalis_postgres::PostgresStorage::new(&self.pool).with_config(
                 apalis_postgres::Config::default()
                     .queue(ADAPTIVE_QUEUE)
                     .lock_tasks(false)
                     .persist_results(false),
-            )
-            .poll_with_strategy(self.wake.strategy(ADAPTIVE_QUEUE))
+            ),
+            self.wake.strategy(ADAPTIVE_QUEUE),
+        )
     }
 
     pub(crate) fn keepalive_worker_storage(&self) -> PostgresApalisStorage {
-        use apalis_core::backend::ext::BackendExt as _;
-        apalis_postgres::PostgresStorage::new(&self.pool)
-            .with_config(
+        Gated::new(
+            apalis_postgres::PostgresStorage::new(&self.pool).with_config(
                 apalis_postgres::Config::default()
                     .queue(CACHE_KEEPALIVE_QUEUE)
                     .lock_tasks(false)
                     .persist_results(false),
-            )
-            .poll_with_strategy(self.wake.strategy(CACHE_KEEPALIVE_QUEUE))
+            ),
+            self.wake.strategy(CACHE_KEEPALIVE_QUEUE),
+        )
     }
 
     pub(crate) fn cron_worker_storage(&self) -> PostgresCronApalisStorage {
-        use apalis_core::backend::ext::BackendExt as _;
-        apalis_postgres::PostgresStorage::new(&self.pool)
-            .with_config(
+        Gated::new(
+            apalis_postgres::PostgresStorage::new(&self.pool).with_config(
                 apalis_postgres::Config::default()
                     .queue(CRON_QUEUE)
                     .lock_tasks(false)
                     .persist_results(false),
-            )
-            .poll_with_strategy(self.wake.strategy(CRON_QUEUE))
+            ),
+            self.wake.strategy(CRON_QUEUE),
+        )
     }
 
     pub(crate) fn adaptive_operation_storage(

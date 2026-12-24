@@ -50,6 +50,8 @@ function keyVendor(upstream: Upstream): string {
       return 'Vertex AI';
     case 'xai_api_key':
       return 'xAI';
+    case 'muse_api_key':
+      return 'Meta';
     default:
       return 'Google';
   }
@@ -81,6 +83,9 @@ export function credentialHealth(
   if (missing) return { tone: 'neutral', label: 'No key' };
   if (access?.inference === 'denied') {
     return { tone: 'neutral', label: 'Key rejected' };
+  }
+  if (access?.inference === 'subscription_only') {
+    return { tone: 'neutral', label: 'Muse Code only' };
   }
   return access?.verified
     ? { tone: 'ok', label: `Accepted by ${keyVendor(upstream)}` }

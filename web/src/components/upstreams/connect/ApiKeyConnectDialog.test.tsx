@@ -419,6 +419,7 @@ describe('provider selection and imported credentials', () => {
     ['OpenAI', 'openai_api_key', 'openai-test-key'],
     ['Gemini', 'gemini_api_key', 'AIza-test-key_123'],
     ['xAI (Grok)', 'xai_api_key', 'xai-test-key'],
+    ['Muse (Meta)', 'muse_api_key', 'LLM_1_test'],
   ] as const)(
     'creates a provider API-key upstream through provider preflight (%s)',
     async (label, kind, key) => {
@@ -445,7 +446,10 @@ describe('provider selection and imported credentials', () => {
       const { dialog, onCreated } = renderDialog({ mode: 'create' });
       await user.click(
         within(dialog).getByRole('button', {
-          name: label === 'xAI (Grok)' ? 'xAI' : new RegExp(label),
+          name:
+            label === 'xAI (Grok)'
+              ? 'xAI'
+              : new RegExp(label.replace(/[()]/g, '\\$&')),
         }),
       );
       await user.click(within(dialog).getByRole('button', { name: /API key/ }));
@@ -1859,6 +1863,101 @@ test.each(['vertex_credential', 'vertex_api_key'] as const)(
   },
 );
 
+test('creates a Vertex upstream with ordered fallback locations', async () => {
+  const created = upstream({ id: 'vertex-created', name: 'Vertex' });
+  route = (call) => {
+    if (call.path === PREFLIGHT) return { status: 200, body: BOUND };
+    if (call.path === UPSTREAMS) return { status: 201, body: created };
+    return { status: 200, body: { ...created, spec_revision: 8 } };
+  };
+  const { dialog, onCreated } = renderDialog({ mode: 'create' });
+  await user.click(within(dialog).getByRole('button', { name: /Gemini/ }));
+  await user.click(
+    within(dialog).getByRole('button', { name: /Google Cloud/ }),
+  );
+  await user.click(
+    within(dialog).getByRole('button', { name: /Cloud API key/ }),
+  );
+  await fillField(within(dialog).getByLabelText('API key'), 'AIza-cloud-key');
+  await fillField(within(dialog).getByLabelText('Project ID'), 'runbear');
+  expect(
+    within(dialog).getByText(/may process requests in these locations/),
+  ).toBeTruthy();
+  await fillField(
+    within(dialog).getByLabelText('Fallback locations'),
+    ' us ,eu ',
+  );
+  await user.click(within(dialog).getByRole('button', { name: 'Continue' }));
+  await user.click(
+    await within(dialog).findByRole('button', { name: 'Add upstream' }),
+  );
+  await vi.waitFor(() => expect(onCreated).toHaveBeenCalledTimes(1));
+  // Preflight checks only the primary location.
+  expect(preflightCalls()[0]?.body).not.toHaveProperty('fallback_locations');
+  expect(calls.find((call) => call.path === UPSTREAMS)?.body).toMatchObject({
+    location: 'global',
+    fallback_locations: ['us', 'eu'],
+  });
+});
+
+test.each([
+  ['eu, us', ['eu', 'us']],
+  ['', []],
+] as const)(
+  'saves fallback locations "%s" without touching the primary target',
+  async (text, expected) => {
+    const existing = upstream({
+      kind: 'vertex_api_key',
+      vertex: {
+        credential_type: null,
+        express: false,
+        location: 'global',
+        fallback_locations: ['us', 'eu'],
+        project_id: 'fixture-project',
+        quota_project_id: null,
+      },
+    });
+    route = () => ({ status: 200, body: { ...existing, spec_revision: 8 } });
+    const { dialog, onClose } = renderDialog({
+      mode: 'replace',
+      upstream: existing,
+    });
+    const field =
+      within(dialog).getByLabelText<HTMLInputElement>('Fallback locations');
+    expect(field.value).toBe('us, eu');
+    await fillField(field, text);
+    await user.click(within(dialog).getByRole('button', { name: 'Continue' }));
+    await user.click(
+      within(dialog).getByRole('button', { name: 'Save settings' }),
+    );
+    await vi.waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(
+      calls.filter((call) => call.method !== 'GET').map((call) => call.body),
+    ).toEqual([{ fallback_locations: expected }]);
+  },
+);
+
+test('a custom base URL disables adding Vertex fallback locations', () => {
+  const { dialog } = renderDialog({
+    mode: 'replace',
+    upstream: upstream({
+      kind: 'vertex_api_key',
+      base_url: 'https://vertex.example.test/',
+      vertex: {
+        credential_type: null,
+        express: false,
+        location: 'global',
+        project_id: 'fixture-project',
+        quota_project_id: null,
+      },
+    }),
+  });
+  expect(
+    within(dialog).getByLabelText<HTMLInputElement>('Fallback locations')
+      .disabled,
+  ).toBe(true);
+});
+
 test.each(['vertex_credential', 'vertex_api_key'] as const)(
   'changing a Vertex target and %s credential probes only the replacement and retries only its install',
   async (kind) => {
@@ -2042,6 +2141,28 @@ test('shows backend detail caption when xAI key_forbidden preflight returns deta
     'no compatible text model available to verify inference',
   );
   cleanup();
+});
+
+test('a Muse subscription key passes the check but is marked Muse Code only', async () => {
+  route = (call) =>
+    call.path === PREFLIGHT
+      ? {
+          status: 200,
+          body: wire({
+            verdict: 'ok',
+            keyClass: 'unknown',
+            inference: 'subscription_only',
+          }),
+        }
+      : { status: 404, body: {} };
+  const { dialog } = renderDialog({ mode: 'create' });
+  await user.click(within(dialog).getByRole('button', { name: /Muse/ }));
+  await user.click(within(dialog).getByRole('button', { name: /API key/ }));
+  await paste(dialog, 'LLM_1_test');
+  await within(dialog).findByText('Muse (Meta) key verified');
+  expect(within(dialog).getByText('Muse Code only')).toBeDefined();
+  expect(within(dialog).getByText('Subscription key')).toBeDefined();
+  expect(within(dialog).queryByText('Key not verified')).toBeNull();
 });
 
 test('media-only xAI ok/unverified preflight shows Key not verified with backend detail without forcing skip_preflight', async () => {
@@ -2761,6 +2882,7 @@ test('Switch to WIF (wif-replace) for Vertex sends flat preflight DTO, preserves
         .textContent,
     ).toContain('GCP Metadata direct access token');
   });
+  await fillField(within(dialog).getByLabelText('Fallback locations'), 'us');
   const quotaInput = within(dialog).getByRole('textbox', {
     name: 'Quota project ID',
   });
@@ -2791,6 +2913,7 @@ test('Switch to WIF (wif-replace) for Vertex sends flat preflight DTO, preserves
         scopes: ['https://www.googleapis.com/auth/cloud-platform'],
       },
     },
+    fallback_locations: ['us'],
     skip_preflight: false,
     allow_unverified: false,
   });

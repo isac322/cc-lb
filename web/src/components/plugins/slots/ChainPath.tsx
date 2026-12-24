@@ -99,6 +99,7 @@ export function ChainStep({
   busy = false,
   removing = false,
   disabledReason,
+  help,
 }: {
   /** Undefined when the library no longer has it; `name` still shows. */
   plugin: PluginEntry | undefined;
@@ -113,6 +114,8 @@ export function ChainStep({
   busy?: boolean;
   removing?: boolean;
   disabledReason?: string;
+  /** A help icon beside the name. */
+  help?: ReactNode;
 }) {
   const upRef = useRef<HTMLButtonElement>(null);
   const downRef = useRef<HTMLButtonElement>(null);
@@ -162,6 +165,7 @@ export function ChainStep({
           {plugin?.is_builtin ? (
             <span className="text-body-sm text-text-faint">Built-in</span>
           ) : null}
+          {help}
         </div>
         <div className="-my-3 flex min-w-0 flex-wrap items-start lg:-my-1.5">
           {position > 1 ? (

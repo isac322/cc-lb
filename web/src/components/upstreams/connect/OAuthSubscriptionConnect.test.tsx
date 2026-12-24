@@ -71,7 +71,7 @@ const upstream = (kind: Upstream['kind']): Upstream => ({
   },
 });
 
-function startResponse(provider: 'openai' | 'gemini' | 'xai') {
+function startResponse(provider: 'openai' | 'gemini' | 'xai' | 'muse') {
   return provider !== 'gemini'
     ? {
         authorize_url: null,
@@ -81,7 +81,9 @@ function startResponse(provider: 'openai' | 'gemini' | 'xai') {
         verification_url:
           provider === 'xai'
             ? 'https://auth.x.ai/device'
-            : 'https://auth.openai.com/codex/device',
+            : provider === 'muse'
+              ? 'https://auth.meta.com/oauth/device/'
+              : 'https://auth.openai.com/codex/device',
         user_code: 'ABCD-EFGH',
         poll_interval_secs: 1,
         expires_at_unix_secs: Math.floor(Date.now() / 1000) + 900,
@@ -175,7 +177,7 @@ function reconnectOutcome(
 
 async function chooseSubscription(
   dialog: HTMLElement,
-  provider: 'OpenAI' | 'Gemini' | 'xAI',
+  provider: 'OpenAI' | 'Gemini' | 'xAI' | 'Muse',
 ) {
   await act(async () => {
     fireEvent.click(
@@ -417,6 +419,96 @@ describe('provider subscription OAuth flows', () => {
       ).toBe(false);
     },
   );
+  test('Muse connects by device code and names the upstream after its plan', async () => {
+    vi.useFakeTimers();
+    let completeCalls = 0;
+    route = (path) => {
+      if (path === '/admin/v1/oauth/draft/start')
+        return { status: 200, body: startResponse('muse') };
+      if (path === '/admin/v1/oauth/draft/complete') {
+        completeCalls += 1;
+        return completeCalls === 1
+          ? { status: 202, body: { status: 'pending', poll_interval_secs: 1 } }
+          : {
+              status: 200,
+              body: {
+                ...success,
+                provider: 'muse',
+                mode: null,
+                suggested_name: 'operator',
+                account_email: 'operator@example.com',
+                plan: '1234567890',
+                plan_name: 'Muse Code Power Usage',
+              },
+            };
+      }
+      return { status: 404, body: {} };
+    };
+    const rendered = renderDialog({ mode: 'create' });
+    await chooseSubscription(rendered.dialog(), 'Muse');
+    const dialog = () => within(rendered.dialog());
+    expect(
+      calls.find((call) => call.path === '/admin/v1/oauth/draft/start')?.body,
+    ).toEqual({ provider: 'muse', flow: 'device_code' });
+    expect(
+      dialog().getByText(/Open the page and enter this code/),
+    ).toBeDefined();
+    expect(dialog().getByText('ABCD-EFGH')).toBeDefined();
+    expect(
+      dialog().getByText(
+        /Meta limits this subscription to requests from Muse Code/,
+      ),
+    ).toBeDefined();
+    expect(
+      dialog()
+        .getByRole('link', { name: 'Sign in with Meta' })
+        .getAttribute('href'),
+    ).toBe('https://auth.meta.com/oauth/device/');
+
+    for (let poll = 0; poll < 3; poll += 1) {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1000);
+        await Promise.resolve();
+      });
+    }
+    const name = dialog().getByLabelText('Upstream name') as HTMLInputElement;
+    expect(name.value).toBe('Muse Code Power Usage · operator');
+    expect(dialog().queryByText(/renews automatically|Long-lived/)).toBeNull();
+  });
+
+  test('Muse reconnect stops polling when a different account signs in', async () => {
+    vi.useFakeTimers();
+    let polls = 0;
+    const detail =
+      'Reconnect with the same Meta account as the saved upstream.';
+    route = (path) => {
+      if (path.endsWith('/oauth/start'))
+        return { status: 200, body: startResponse('muse') };
+      if (path.endsWith('/oauth/complete')) {
+        polls += 1;
+        return {
+          status: 409,
+          body: { error: 'account_mismatch', detail },
+        };
+      }
+      return { status: 404, body: {} };
+    };
+    const rendered = renderDialog({
+      mode: 'reconnect',
+      upstream: upstream('muse_oauth'),
+    });
+    await act(async () => {});
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(polls).toBe(1);
+    const dialog = within(rendered.dialog());
+    expect(dialog.getByText((text) => text.includes(detail))).toBeDefined();
+    expect(
+      dialog.getByRole('button', { name: 'Get a new link' }),
+    ).toBeDefined();
+  });
+
   test('OpenAI device sign-in falls back to browser sign-in when unavailable', async () => {
     route = (path, body) => {
       if (path === '/admin/v1/oauth/draft/start') {

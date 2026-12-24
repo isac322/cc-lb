@@ -333,6 +333,10 @@ impl UpstreamHealthStateStore for SqliteStorage {
         super::upstream_api_key_stop::wif_billing_history_since(self, id).await
     }
 
+    async fn api_key_stop_recorded_at(&self, stop: &ApiKeyStop) -> StorageResult<Option<u64>> {
+        super::upstream_api_key_stop::recorded_at(self, stop).await
+    }
+
     async fn claim_api_key_probe(&self, token: Uuid) -> StorageResult<Option<ApiKeyStop>> {
         super::upstream_api_key_stop::claim(self, token).await
     }

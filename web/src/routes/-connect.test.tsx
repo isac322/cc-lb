@@ -571,6 +571,37 @@ test('opens on the tool used last, unless the link names one', () => {
   expect(screen.getByText('Gemini CLI prompt')).toBeDefined();
 });
 
+test('opens the Muse Code setup from the tool search param', () => {
+  routeMocks.search = { tool: 'muse' };
+  renderConnect();
+  expect(
+    screen.getByRole<HTMLElement>('radio', {
+      name: 'Muse Code',
+      checked: true,
+    }),
+  ).toBeDefined();
+  const text = shownText('Muse Code prompt');
+  expect(text).toContain('"auth": "command"');
+  expect(text).toContain('/muse/v1');
+});
+
+test('the endpoint list has every provider', () => {
+  renderConnect();
+  openOptions();
+  const list = screen
+    .getByRole('heading', { name: 'Provider endpoints & headers' })
+    .closest('section');
+  for (const path of [
+    '/anthropic',
+    '/openai/v1',
+    '/gemini',
+    '/xai/v1',
+    '/muse/v1',
+  ]) {
+    expect(list?.textContent).toContain(`https://proxy.example.com${path}`);
+  }
+});
+
 test('lists only enabled issuers and rules, and drops a choice that gets turned off', async () => {
   const user = createUser();
   const second = {

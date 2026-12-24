@@ -195,6 +195,7 @@ fn parse_pool_quota_provider(raw: Option<&str>) -> Result<PoolQuotaProvider, Res
         Some("openai") => Ok(PoolQuotaProvider::Openai),
         Some("gemini") => Ok(PoolQuotaProvider::Gemini),
         Some("xai") => Ok(PoolQuotaProvider::Xai),
+        Some("muse") => Ok(PoolQuotaProvider::Muse),
         Some(value) => Err(bad_request(
             "invalid_provider",
             format!("unsupported provider: {value}"),
@@ -767,6 +768,7 @@ fn parse_pool_history_windows(
             SubscriptionQuotaWindow::ThirdPartySevenDay,
         ],
         PoolQuotaProvider::Xai => cc_lb_control::xai_subscription::XAI_QUOTA_WINDOWS.to_vec(),
+        PoolQuotaProvider::Muse => cc_lb_control::muse_subscription::MUSE_QUOTA_WINDOWS.to_vec(),
     };
     let Some(value) = raw else {
         return Ok(default_windows);
@@ -867,7 +869,10 @@ async fn build_latest_response(
             .filter(|upstream| {
                 matches!(
                     upstream.kind,
-                    UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth | UpstreamKind::XaiOauth
+                    UpstreamKind::OpenaiOauth
+                        | UpstreamKind::GeminiOauth
+                        | UpstreamKind::XaiOauth
+                        | UpstreamKind::MuseOauth
                 ) || (db_only_split && upstream.kind == UpstreamKind::AnthropicOauth)
             })
             .map(|upstream| upstream.id)
@@ -893,7 +898,10 @@ async fn build_latest_response(
     for upstream in upstreams {
         let durable_oauth = matches!(
             upstream.kind,
-            UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth | UpstreamKind::XaiOauth
+            UpstreamKind::OpenaiOauth
+                | UpstreamKind::GeminiOauth
+                | UpstreamKind::XaiOauth
+                | UpstreamKind::MuseOauth
         );
         // These OAuth providers publish only after committing the fenced
         // observation. Storage is authoritative during a replica rebind.
@@ -1081,6 +1089,12 @@ async fn build_series_response(
                 SubscriptionQuotaWindow::XaiWeekly,
                 SubscriptionQuotaWindow::XaiMonthly,
             ]);
+        }
+        if upstreams
+            .iter()
+            .any(|upstream| upstream.kind == UpstreamKind::MuseOauth)
+        {
+            windows.extend(cc_lb_control::muse_subscription::MUSE_QUOTA_WINDOWS);
         }
     }
     let upstream_ids = upstreams
@@ -1378,6 +1392,7 @@ fn parse_windows_or_provider_default(
             SubscriptionQuotaWindow::ThirdPartySevenDay,
         ],
         PoolQuotaProvider::Xai => cc_lb_control::xai_subscription::XAI_QUOTA_WINDOWS.to_vec(),
+        PoolQuotaProvider::Muse => cc_lb_control::muse_subscription::MUSE_QUOTA_WINDOWS.to_vec(),
     };
     let windows = match raw.map(str::trim).filter(|value| !value.is_empty()) {
         Some(value) => parse_windows(value)?,

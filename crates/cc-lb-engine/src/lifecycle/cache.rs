@@ -784,6 +784,7 @@ where
         Some(
             cc_lb_pricing::NativePricingProvider::OpenAi
                 | cc_lb_pricing::NativePricingProvider::Gemini
+                | cc_lb_pricing::NativePricingProvider::Muse
         )
     ) {
         let native = catalog_native.map(native_cache_pricing_from_catalog);
@@ -932,6 +933,7 @@ pub(super) fn native_cache_pricing_provider(
         cc_lb_pricing::NativePricingProvider::OpenAi => NativeCachePricingProvider::OpenAi,
         cc_lb_pricing::NativePricingProvider::Gemini => NativeCachePricingProvider::Gemini,
         cc_lb_pricing::NativePricingProvider::Xai => NativeCachePricingProvider::Xai,
+        cc_lb_pricing::NativePricingProvider::Muse => NativeCachePricingProvider::Muse,
         cc_lb_pricing::NativePricingProvider::Unknown => NativeCachePricingProvider::Unknown,
     }
 }
@@ -1037,10 +1039,10 @@ pub(super) fn anthropic_family_input_micros_per_million(
 ) -> Option<u64> {
     const FABLE_AND_MYTHOS: u64 = 10_000_000;
     const FABLE_AND_MYTHOS_5_2: u64 = 8_000_000;
-    const OPUS_5_5: u64 = 4_000_000;
+    const OPUS_5_5_AND_5_6: u64 = 4_000_000;
     const OPUS_CURRENT: u64 = 5_000_000;
     const OPUS_LEGACY: u64 = 15_000_000;
-    const SONNET_5_5: u64 = 2_000_000;
+    const SONNET_5_5_AND_5_6: u64 = 2_000_000;
     const SONNET_STANDARD: u64 = 3_000_000;
     const HAIKU_5_5: u64 = 100_000;
     const HAIKU_5_5_ABOVE_100K: u64 = 500_000;
@@ -1057,7 +1059,7 @@ pub(super) fn anthropic_family_input_micros_per_million(
     }
 
     // Most specific first.
-    const PREFIXES: [(&str, u64); 18] = [
+    const PREFIXES: [(&str, u64); 20] = [
         ("claude-fable-5-2", FABLE_AND_MYTHOS_5_2),
         ("claude-fable", FABLE_AND_MYTHOS),
         ("claude-mythos-5-2", FABLE_AND_MYTHOS_5_2),
@@ -1067,7 +1069,8 @@ pub(super) fn anthropic_family_input_micros_per_million(
         ("claude-opus-4-6", OPUS_CURRENT),
         ("claude-opus-4-7", OPUS_CURRENT),
         ("claude-opus-4-8", OPUS_CURRENT),
-        ("claude-opus-5-5", OPUS_5_5),
+        ("claude-opus-5-6", OPUS_5_5_AND_5_6),
+        ("claude-opus-5-5", OPUS_5_5_AND_5_6),
         ("claude-opus-5", OPUS_CURRENT),
         // Bare `claude-opus-4` (no minor) is the retired original at legacy pricing. It must come
         // after every `claude-opus-4-N` arm above.
@@ -1076,7 +1079,8 @@ pub(super) fn anthropic_family_input_micros_per_million(
         // lose cache pricing entirely, disabling cache-value scoring for that model; inheriting
         // current pricing is the cheaper wrong answer.
         ("claude-opus", OPUS_CURRENT),
-        ("claude-sonnet-5-5", SONNET_5_5),
+        ("claude-sonnet-5-6", SONNET_5_5_AND_5_6),
+        ("claude-sonnet-5-5", SONNET_5_5_AND_5_6),
         ("claude-sonnet-5", SONNET_STANDARD),
         ("claude-sonnet", SONNET_STANDARD),
         // Haiku 3.5 is addressed as `claude-3-5-haiku-*`; `claude-haiku-3-5` is not an id
@@ -1112,7 +1116,11 @@ fn anthropic_family_cache_read_micros_from_input(model: &str, input_micros: u64)
         (u128::from(input_micros) / 40)
             .try_into()
             .unwrap_or(u64::MAX)
-    } else if model.starts_with("claude-opus-5-5") || model.starts_with("claude-sonnet-5-5") {
+    } else if model.starts_with("claude-opus-5-6")
+        || model.starts_with("claude-sonnet-5-6")
+        || model.starts_with("claude-opus-5-5")
+        || model.starts_with("claude-sonnet-5-5")
+    {
         (u128::from(input_micros) / 20)
             .try_into()
             .unwrap_or(u64::MAX)
@@ -2593,8 +2601,24 @@ mod cache_score_tests {
     }
 
     #[test]
-    fn anthropic_family_cache_pricing_fallback_covers_claude_5_5() {
+    fn anthropic_family_cache_pricing_fallback_covers_claude_5_5_and_5_6() {
         for (model, gross_tokens, input, write_5m, write_1h, read) in [
+            (
+                "claude-opus-5-6",
+                None,
+                4_000_000,
+                5_000_000,
+                8_000_000,
+                200_000,
+            ),
+            (
+                "claude-sonnet-5-6",
+                None,
+                2_000_000,
+                2_500_000,
+                4_000_000,
+                100_000,
+            ),
             (
                 "claude-opus-5-5",
                 None,
@@ -2991,6 +3015,7 @@ mod cache_score_tests {
             seat_tier: None,
         }];
         let routing_ctx = cc_lb_routing::RoutingContext {
+            now_unix_millis: 0,
             request_id: "req-haiku-band".to_owned(),
             thread_id: None,
             requested_service_tier: None,

@@ -15,8 +15,8 @@ export const subscriptionPreference = {
   revision: 0,
   uploaded_at_unix_secs: 0,
   kind: 'filter',
-  description: 'Prefer subscription/OAuth upstreams while quota appears alive.',
-  usage: 'Attach to router chains before API-key fallback filters.',
+  description: 'Prefer available subscriptions and reuse matching Gemini inputs.',
+  usage: 'Place restrictions before this filter. It can select a single subscription.',
   hook_metadata: {
     filter: {
       wire_version: 1,
@@ -27,7 +27,7 @@ export const subscriptionPreference = {
   },
   is_builtin: true,
   metadata: {
-    purpose: 'Prefer subscription/OAuth upstreams while quota appears alive; use API-key upstreams only when subscription candidates are exhausted.',
+    purpose: 'Prefer subscriptions with remaining quota. For Gemini generation, prefer the remaining API keys with the most expected cached input after all filters run.',
     keeps: 'OAuth candidates whose subscription quota is not clearly exhausted, or API-key candidates when every OAuth candidate is exhausted.',
     drops: 'API-key candidates while at least one OAuth candidate appears alive; exhausted OAuth candidates when API-key fallback is available.',
     empty_behavior: 'Never drops everything. If no API-key fallback exists, exhausted OAuth candidates pass through so the upstream/provider returns the authoritative result.',
@@ -35,21 +35,24 @@ export const subscriptionPreference = {
       'OAuth and API-key candidates, OAuth quota alive → keep OAuth candidates only.',
       'OAuth and API-key candidates, every OAuth quota exhausted → keep API-key candidates only.',
       'Only API-key candidates → keep API-key candidates.',
+      'Gemini API keys only → prefer the best matching prefix. Equal estimates follow the terminal strategy.',
     ],
   },
   supported_slots: ['router'],
-  supported_providers: ['anthropic', 'gemini', 'openai', 'xai'],
+  supported_providers: ['anthropic', 'gemini', 'muse', 'openai', 'xai'],
   provider_hooks: {
     anthropic: ['filter'],
     gemini: ['filter'],
     openai: ['filter'],
     xai: ['filter'],
+    muse: ['filter'],
   },
   provider_hook_credential_kinds: {
     anthropic: { filter: ['anthropic_api_key', 'anthropic_oauth'] },
     gemini: { filter: ['gemini_api_key', 'gemini_oauth'] },
     openai: { filter: ['openai_api_key', 'openai_oauth'] },
     xai: { filter: ['xai_api_key', 'xai_oauth'] },
+    muse: { filter: ['muse_api_key', 'muse_oauth'] },
   },
 } satisfies PluginEntry & Record<string, unknown>;
 

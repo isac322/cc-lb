@@ -35,6 +35,7 @@ import {
   CacheKeepaliveCard,
   CacheKeepaliveUnavailable,
 } from '../cache-keepalive/CacheKeepaliveCard';
+import { routerPreferenceOf } from '../routing/model';
 import { saveErrorText } from './accessMutations';
 import { CostSection } from './CostSection';
 import { KeysTab } from './KeysTab';
@@ -138,8 +139,10 @@ export function PrincipalDetail({
   const supportsKeepalive = reachable.some(
     (upstream) => capabilitiesOf(upstream.kind).cacheKeepalive,
   );
-  const supportsSubscriptions = reachable.some(
-    (upstream) => capabilitiesOf(upstream.kind).routingQuota,
+  const routerPreference = routerPreferenceOf(
+    principal,
+    inventory.data?.upstreams ?? [],
+    scoped,
   );
   const supportsCompat = reachable.some(
     (upstream) => upstream.kind === 'openai_oauth',
@@ -367,7 +370,7 @@ export function PrincipalDetail({
             content: (
               <RoutingTab
                 principal={principal}
-                supportsSubscriptions={supportsSubscriptions}
+                routerPreference={routerPreference}
                 supportsCompat={supportsCompat}
               />
             ),

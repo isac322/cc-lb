@@ -432,6 +432,7 @@ async fn oauth_inventory_projection_matches_detail_and_tracks_account_permission
                     never_refresh,
                     project_id: None,
                     oauth_profile: Default::default(),
+                    muse: None,
                 },
                 aad.as_bytes(),
             )

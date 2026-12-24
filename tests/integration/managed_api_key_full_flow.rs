@@ -932,6 +932,7 @@ fn seed_price_catalog() {
         cache_creation_per_million_usd_by_tier: std::collections::HashMap::new(),
         cache_read_per_million_usd_by_tier: std::collections::HashMap::new(),
         above_tokens_rates: std::collections::HashMap::new(),
+        openai_audio_rates: Default::default(),
         xai_model_metadata: std::collections::HashMap::new(),
         status: CatalogStatus::Ok,
     });

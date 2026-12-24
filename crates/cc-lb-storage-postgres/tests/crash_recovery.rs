@@ -284,15 +284,24 @@ impl CrashFixture {
         .into())
     }
 
-    // The rollup only consumes events whose tx_id has fallen below the snapshot
-    // xmin horizon, and a concurrent transaction elsewhere in the cluster can
+    // The rollup only consumes events whose tx_id has fallen below the event
+    // horizon, and a concurrent transaction in this database can
     // hold that horizon back. Wait until every seeded event is eligible so the
     // rollup deterministically reaches its checkpoint write instead of
     // committing an empty no-op (which would starve the crash injection below).
     async fn wait_for_events_eligible(&self) -> Result<(), Box<dyn std::error::Error>> {
         for _ in 0..7500 {
-            let eligible = sqlx::query_scalar::<_, bool>(
-                "SELECT NOT EXISTS (                      SELECT 1 FROM request_events_v1                      WHERE tx_id >= pg_snapshot_xmin(pg_current_snapshot())                  )",
+            let eligible = sqlx::query_scalar::<_, bool>(concat!(
+                "SELECT NOT EXISTS (SELECT 1 FROM request_events_v1 WHERE tx_id >= ",
+                include_str!("../src/adapter/event_horizon.sql"),
+                ")"
+            ))
+            .bind(
+                sqlx::query_scalar::<_, Vec<String>>(include_str!(
+                    "../src/adapter/foreign_xids.sql"
+                ))
+                .fetch_one(&self.pool)
+                .await?,
             )
             .fetch_one(&self.pool)
             .await?;

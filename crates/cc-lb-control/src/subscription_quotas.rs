@@ -28,6 +28,7 @@ pub const fn pool_provider_kind(provider: PoolQuotaProvider) -> UpstreamKind {
         PoolQuotaProvider::Openai => UpstreamKind::OpenaiOauth,
         PoolQuotaProvider::Gemini => UpstreamKind::GeminiOauth,
         PoolQuotaProvider::Xai => UpstreamKind::XaiOauth,
+        PoolQuotaProvider::Muse => UpstreamKind::MuseOauth,
     }
 }
 
@@ -44,13 +45,18 @@ pub const fn domain_upstream_kind(kind: UpstreamKind) -> cc_lb_domain::UpstreamK
         UpstreamKind::VertexCredential => cc_lb_domain::UpstreamKind::VertexCredential,
         UpstreamKind::XaiApiKey => cc_lb_domain::UpstreamKind::XaiApiKey,
         UpstreamKind::XaiOauth => cc_lb_domain::UpstreamKind::XaiOauth,
+        UpstreamKind::MuseApiKey => cc_lb_domain::UpstreamKind::MuseApiKey,
+        UpstreamKind::MuseOauth => cc_lb_domain::UpstreamKind::MuseOauth,
     }
 }
 
 pub const fn pool_provider_weighting(provider: PoolQuotaProvider) -> &'static str {
     match provider {
         PoolQuotaProvider::Anthropic => "plan",
-        PoolQuotaProvider::Openai | PoolQuotaProvider::Gemini | PoolQuotaProvider::Xai => "equal",
+        PoolQuotaProvider::Openai
+        | PoolQuotaProvider::Gemini
+        | PoolQuotaProvider::Xai
+        | PoolQuotaProvider::Muse => "equal",
     }
 }
 
@@ -167,6 +173,8 @@ pub const POOLED_HISTORY_WINDOWS: &[SubscriptionQuotaWindow] = &[
     SubscriptionQuotaWindow::GeminiSevenDay,
     SubscriptionQuotaWindow::ThirdPartyFiveHour,
     SubscriptionQuotaWindow::ThirdPartySevenDay,
+    SubscriptionQuotaWindow::MuseFiveHour,
+    SubscriptionQuotaWindow::MuseWeekly,
 ];
 
 pub async fn build_cc_lb_oauth_usage_response(
@@ -246,7 +254,7 @@ pub async fn build_cc_lb_aggregate_response_for_provider(
     let xai = provider == PoolQuotaProvider::Xai;
     let account_scoped = matches!(
         provider,
-        PoolQuotaProvider::Openai | PoolQuotaProvider::Gemini
+        PoolQuotaProvider::Openai | PoolQuotaProvider::Gemini | PoolQuotaProvider::Muse
     );
     let provider_kind = pool_provider_kind(provider);
     let now_unix_millis = now_unix_millis(clock);
@@ -1777,12 +1785,13 @@ fn window_secs(window: SubscriptionQuotaWindow) -> Option<u64> {
         | SubscriptionQuotaWindow::SevenDaySonnet
         | SubscriptionQuotaWindow::SevenDayOpus
         | SubscriptionQuotaWindow::SevenDayFable => Some(7 * 24 * 3_600),
-        SubscriptionQuotaWindow::GeminiFiveHour | SubscriptionQuotaWindow::ThirdPartyFiveHour => {
-            Some(5 * 3_600)
-        }
+        SubscriptionQuotaWindow::GeminiFiveHour
+        | SubscriptionQuotaWindow::ThirdPartyFiveHour
+        | SubscriptionQuotaWindow::MuseFiveHour => Some(5 * 3_600),
         SubscriptionQuotaWindow::GeminiSevenDay
         | SubscriptionQuotaWindow::ThirdPartySevenDay
-        | SubscriptionQuotaWindow::XaiWeekly => Some(7 * 24 * 3_600),
+        | SubscriptionQuotaWindow::XaiWeekly
+        | SubscriptionQuotaWindow::MuseWeekly => Some(7 * 24 * 3_600),
         SubscriptionQuotaWindow::Overage
         | SubscriptionQuotaWindow::Unified
         | SubscriptionQuotaWindow::XaiMonthly => None,
@@ -1863,12 +1872,14 @@ pub fn provider_quota_windows(kind: UpstreamKind) -> &'static [SubscriptionQuota
             SubscriptionQuotaWindow::ThirdPartySevenDay,
         ],
         UpstreamKind::XaiOauth => crate::xai_subscription::XAI_QUOTA_WINDOWS,
+        UpstreamKind::MuseOauth => crate::muse_subscription::MUSE_QUOTA_WINDOWS,
         UpstreamKind::AnthropicApiKey
         | UpstreamKind::OpenaiApiKey
         | UpstreamKind::GeminiApiKey
         | UpstreamKind::VertexApiKey
         | UpstreamKind::VertexCredential
-        | UpstreamKind::XaiApiKey => &[],
+        | UpstreamKind::XaiApiKey
+        | UpstreamKind::MuseApiKey => &[],
     }
 }
 
@@ -2119,9 +2130,10 @@ mod tests {
                     | SubscriptionQuotaWindow::ThirdPartySevenDay
             );
             let xai = crate::xai_subscription::XAI_QUOTA_WINDOWS.contains(window);
+            let muse = crate::muse_subscription::MUSE_QUOTA_WINDOWS.contains(window);
             assert_eq!(
                 provider_supports_window(UpstreamKind::AnthropicOauth, id),
-                !gemini && !xai
+                !gemini && !xai && !muse
             );
             assert_eq!(
                 provider_supports_window(UpstreamKind::GeminiOauth, id),
@@ -2129,6 +2141,8 @@ mod tests {
             );
             assert_eq!(provider_supports_window(UpstreamKind::XaiOauth, id), xai);
             assert!(!provider_supports_window(UpstreamKind::XaiApiKey, id));
+            assert_eq!(provider_supports_window(UpstreamKind::MuseOauth, id), muse);
+            assert!(!provider_supports_window(UpstreamKind::MuseApiKey, id));
             assert_eq!(
                 provider_supports_window(UpstreamKind::OpenaiOauth, id),
                 matches!(
@@ -2234,6 +2248,7 @@ mod tests {
             UpstreamKind::OpenaiOauth,
             UpstreamKind::GeminiOauth,
             UpstreamKind::XaiOauth,
+            UpstreamKind::MuseOauth,
         ] {
             let record = |name: &str, change: fn(&mut UpstreamRecord)| {
                 let mut record = upstream_record(Uuid::new_v4());
