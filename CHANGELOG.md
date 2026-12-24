@@ -182,7 +182,8 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
-- On PostgreSQL, a long transaction in another database on the same server no longer delays usage rollups or the live request log. A long transaction in the cc-lb database still does.
+- On PostgreSQL, a long transaction in another database on the same server no longer delays usage rollups or the live request log. A long transaction in the cc-lb database still delays rollups; it delays the live log only if it writes request events.
+- The live request log no longer misses an event on PostgreSQL when concurrent requests are saved out of order, or when the admin UI resumes after showing its own replica's event before an earlier one from another replica. Both the history and usage totals already included those events. Two cases can still leave an event out of an open live log until it is reloaded: a writer that stays open for more than 5 s while cc-lb starts, and an older replica during a rolling upgrade.
 - Gemini requests with `cached_content` and `generate_content_request` in snake case are pinned to the cache's upstream and accepted by Vertex AI, like their camelCase forms.
 - Gemini Live usage and cost now add up every report of a session, including output and thinking tokens. Earlier versions kept only the last report, and recorded zero output tokens for sessions served by Vertex AI.
 - Gemini audio is priced at its own input, cached and output rates, including audio-only models, and scheduled price changes take effect at their stated time. Google Search grounding in Live sessions is counted.
