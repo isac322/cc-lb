@@ -464,12 +464,16 @@ fn request_cache_metadata_warns_once_for_unknown_anthropic_model() {
 
 #[test]
 fn request_cache_metadata_without_capability_warns_for_unknown_anthropic_model() {
-    let body = json!({"model": "claude-future-model", "messages": []});
+    // Each model warns once per process, so tests must not share one.
+    let body = json!({"model": "claude-future-model-without-capability", "messages": []});
     let (metadata, warnings) = capture_resolver_warnings(|| {
         request_cache_metadata_from_value(&HeaderMap::new(), Some(&body))
     });
 
-    assert_eq!(metadata.canonical_model_id, "claude-future-model");
+    assert_eq!(
+        metadata.canonical_model_id,
+        "claude-future-model-without-capability"
+    );
     let alias_warnings = alias_warnings(&warnings);
     assert!(
         !alias_warnings.is_empty(),
@@ -478,7 +482,7 @@ fn request_cache_metadata_without_capability_warns_for_unknown_anthropic_model()
     assert!(
         alias_warnings
             .iter()
-            .all(|(_, model)| model.as_deref() == Some("claude-future-model")),
+            .all(|(_, model)| model.as_deref() == Some("claude-future-model-without-capability")),
         "unexpected alias warning fields: {alias_warnings:?}"
     );
 }
