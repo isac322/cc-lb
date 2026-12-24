@@ -807,6 +807,8 @@ struct OpenaiTranscription {
     /// Committed audio without a transcript, with the model it was committed
     /// under. Transcripts may arrive in another order.
     pending: HashMap<String, Option<String>>,
+    /// Further committed audio, once `pending` is full.
+    untracked: u64,
 }
 
 /// Bounds the memory of a client that commits audio without waiting. An item
@@ -1158,10 +1160,12 @@ impl RealtimeStreamMetrics {
         if !state.dedicated && state.model.is_none() {
             return;
         }
-        if let Some(item) = value.get("item_id").and_then(Value::as_str)
-            && state.pending.len() < MAX_PENDING_TRANSCRIPTIONS
-        {
-            state.pending.insert(item.to_owned(), state.model.clone());
+        if let Some(item) = value.get("item_id").and_then(Value::as_str) {
+            if state.pending.len() < MAX_PENDING_TRANSCRIPTIONS {
+                state.pending.insert(item.to_owned(), state.model.clone());
+            } else {
+                state.untracked = state.untracked.saturating_add(1);
+            }
         }
         if state.dedicated {
             self.turn_complete = Some(false);
@@ -1181,11 +1185,14 @@ impl RealtimeStreamMetrics {
             .get("item_id")
             .and_then(Value::as_str)
             .and_then(|item| state.pending.remove(item))
-            .unwrap_or_else(|| state.model.clone());
+            .unwrap_or_else(|| {
+                state.untracked = state.untracked.saturating_sub(1);
+                state.model.clone()
+            });
         if completed {
             usage.observe_openai_transcript(value, model);
         }
-        if state.dedicated && state.pending.is_empty() {
+        if state.dedicated && state.pending.is_empty() && state.untracked == 0 {
             self.turn_complete = Some(completed);
             self.provider_wait.end(now);
         }
@@ -5660,6 +5667,25 @@ mod tests {
                 (Some("x".to_owned()), Some(5.0))
             ]
         );
+    }
+
+    #[test]
+    fn audio_beyond_the_tracked_items_still_keeps_the_session_open() {
+        let items: Vec<String> = (0..=super::MAX_PENDING_TRANSCRIPTIONS)
+            .map(|item| item.to_string())
+            .collect();
+        let mut frames = vec![STT_CREATED.to_owned(), stt_model("transcription", "x")];
+        frames.extend(items.iter().map(|item| stt_commit(item)));
+        let (last, first) = items.split_last().unwrap();
+        frames.extend(first.iter().map(|item| stt_done(item, 1.0)));
+        assert_eq!(
+            observe_openai_frames(&frames).0.turn_complete(),
+            Some(false)
+        );
+        frames.push(stt_done(last, 1.0));
+        let (metrics, usage) = observe_openai_frames(&frames);
+        assert_eq!(metrics.turn_complete(), Some(true));
+        assert_eq!(slice_seconds(&usage), [(Some("x".to_owned()), Some(257.0))]);
     }
 
     #[test]

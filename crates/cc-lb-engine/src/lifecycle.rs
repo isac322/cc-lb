@@ -9440,9 +9440,9 @@ impl Lifecycle {
             })
         };
         // A model billed by duration has no token estimate. The upload does not
-        // state its length, so assume the lowest bitrate common for speech.
+        // state its length, so assume 6 kbit/s, the lowest Opus bitrate.
         let cost_estimate = cost_estimate.or_else(|| {
-            const MIN_SPEECH_BYTES_PER_SECOND: f64 = 1_000.0;
+            const MIN_SPEECH_BYTES_PER_SECOND: f64 = 750.0;
             (capability == Some(ProviderCapability::OpenaiAudioTranscriptions))
                 .then_some(self.limit_cost_estimator.as_ref())
                 .flatten()?
