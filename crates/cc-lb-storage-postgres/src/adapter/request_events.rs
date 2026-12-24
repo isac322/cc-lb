@@ -174,8 +174,9 @@ impl RequestEventStore for PostgresStorage {
     /// bookmark it. See [`super::live_cursor`] for the proof.
     ///
     /// The value never decreases within a process. The first call waits up to
-    /// [`LIVE_CURSOR_START_WAIT`] for writers that were already open; events of
-    /// a writer that outlasts it can be missing from the live log.
+    /// [`LIVE_CURSOR_START_WAIT`] for writers that were already open. If one
+    /// outlasts it and commits later, a live log opened before that commit
+    /// misses its events until it is reloaded.
     async fn current_request_event_cursor(&self) -> StorageResult<u64> {
         let deadline = tokio::time::Instant::now() + LIVE_CURSOR_START_WAIT;
         loop {
