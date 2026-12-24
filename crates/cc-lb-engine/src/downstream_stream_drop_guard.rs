@@ -13,11 +13,9 @@ use crate::cache_keepalive::{
 };
 use crate::sse_frame::ParsedSseFrame;
 use crate::terminal_observer::{
-    LifecycleContext, StreamErrorClassification, StreamTerminationCause, StreamTerminationOutcome,
-    UpstreamErrorCode, numeric_attribute,
+    CLIENT_CLOSED_STATUS, LifecycleContext, StreamErrorClassification, StreamTerminationCause,
+    StreamTerminationOutcome, UpstreamErrorCode, numeric_attribute,
 };
-
-const CLIENT_CLOSED_STATUS: u16 = 499;
 
 /// Routed upstream name and requested model attached to
 /// `cc_lb_stream_terminations_total`, using the same values as the

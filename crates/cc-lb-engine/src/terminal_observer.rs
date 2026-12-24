@@ -17,7 +17,8 @@
 //!    which atomically CAS-es `finalized: false → true` and emits
 //!    `LifecycleEvent::RequestTerminated`.
 //! 4. On abnormal termination (Drop) the guard runs the same emit path with
-//!    `reason = TerminationReason::Dropped`.
+//!    `reason = TerminationReason::Dropped`, or as a client-closed request
+//!    after [`LifecycleContext::mark_client_left`].
 //!
 //! [`LifecycleContext::mark_authn_reached`] runs immediately before the
 //! authentication attempt and replays the buffer in order. Terminating
@@ -511,6 +512,7 @@ struct Inner {
     /// request, whether emitted at the HTTP handler entry or inside
     /// `Lifecycle::handle`.
     authentication_completed_emitted: AtomicBool,
+    client_left: AtomicBool,
     limit_reservation: Mutex<
         Option<(
             Arc<cc_lb_control::api_keys::limit_engine::LimitEngine>,
@@ -518,6 +520,9 @@ struct Inner {
         )>,
     >,
 }
+
+/// Status recorded for an HTTP request whose client left early.
+pub(crate) const CLIENT_CLOSED_STATUS: u16 = 499;
 
 #[derive(Default)]
 struct TerminalState {
@@ -605,6 +610,7 @@ impl LifecycleContext {
                 funding_recorded: AtomicBool::new(false),
                 funding_attempt: AtomicU32::new(1),
                 authentication_completed_emitted: AtomicBool::new(false),
+                client_left: AtomicBool::new(false),
                 limit_reservation: Mutex::new(None),
             }),
         }
@@ -903,6 +909,13 @@ impl LifecycleContext {
         let mut state = self.lock_state();
         state.status = status.as_u16();
         state.error_code = Some(error_codes::CLIENT_CLOSED_REQUEST);
+    }
+
+    /// The client disconnected before the proxy had a response for it. Only
+    /// names the Drop backstop, so work that outlives the connection can still
+    /// record its real outcome.
+    pub fn mark_client_left(&self) {
+        self.inner.client_left.store(true, Ordering::Release);
     }
 
     /// Commit a known internal failure: status, error code, and typed cause
@@ -1695,7 +1708,18 @@ impl Drop for Inner {
         {
             return;
         }
-        self.emit_terminated(Some(error_codes::TERMINAL_DROPPED));
+        if self.client_left.load(Ordering::Acquire) {
+            let state = self
+                .state
+                .get_mut()
+                .expect("terminal observer state mutex poisoned");
+            if state.error_code.is_none() {
+                state.status = CLIENT_CLOSED_STATUS;
+            }
+            self.emit_terminated(Some(error_codes::CLIENT_CLOSED_REQUEST));
+        } else {
+            self.emit_terminated(Some(error_codes::TERMINAL_DROPPED));
+        }
     }
 }
 

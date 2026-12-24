@@ -547,6 +547,36 @@ describe('RequestEventDrawer', () => {
     expect(screen.getByText('Overloaded')).toBeDefined();
   });
 
+  it('explains a session the client ended without calling it an upstream failure', () => {
+    const message =
+      'The client closed the session before the last transcript was final (close code 1000).';
+    const event = {
+      event_id: 'evt_client_left',
+      request_id: 'req_client_left',
+      ts: 1718553120,
+      ts_ms: 1718553120000,
+      status: 101,
+      duration_ms: 150,
+      protocol: 'websocket',
+      error_code: 'client_closed_request',
+      upstream_error_type: 'client_closed_request',
+      upstream_error_message: message,
+      _phase: 'final',
+    } satisfies RequestEventWithPhase;
+
+    render(
+      <RequestEventDrawer
+        event={event}
+        principalName={null}
+        onClose={() => {}}
+      />,
+    );
+
+    expect(screen.getByText('Session ended early')).toBeDefined();
+    expect(screen.getByText(message)).toBeDefined();
+    expect(screen.queryByText('Upstream failure')).toBeNull();
+  });
+
   it('omits structured upstream failure details when absent', () => {
     const event = {
       event_id: 'evt_3',
