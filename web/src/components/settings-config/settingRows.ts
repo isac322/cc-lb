@@ -275,7 +275,30 @@ export function taggedVariants(
   );
 }
 
+const schemaPathCache = new WeakMap<
+  ConfigSchema,
+  Map<string, ConfigSchema | null>
+>();
+
+/** Every edit asks this of every setting, so each answer is worked out once. */
 export function schemaAtPath(
+  rootSchema: ConfigSchema,
+  path: string,
+): ConfigSchema | null {
+  let paths = schemaPathCache.get(rootSchema);
+  if (!paths) {
+    paths = new Map();
+    schemaPathCache.set(rootSchema, paths);
+  }
+  let found = paths.get(path);
+  if (found === undefined) {
+    found = findSchema(rootSchema, path);
+    paths.set(path, found);
+  }
+  return found;
+}
+
+function findSchema(
   rootSchema: ConfigSchema,
   path: string,
 ): ConfigSchema | null {

@@ -419,11 +419,16 @@ export function TimeRangeStrip({
       b >= nowSecs * 1000 - bucketMs ? 'now' : `${to.day}, ${to.clock}`
     }`;
   };
+  // Over days up to now the hour of the first day says nothing.
+  const viewLabel =
+    span >= 2 * 86_400_000 && view.b >= nowSecs * 1000 - bucketMs
+      ? `${n.dayLabel(view.a / 1000, nowSecs)} to now`
+      : spanLabel(view);
   const caption = draft
     ? `${spanLabel(draft)}, about ${counts(sumBuckets(buckets, bucketMs, draft), n)}`
     : cursorBucket
       ? `${moment(cursorBucket.startMs)}, ${counts(cursorBucket, n)}`
-      : `${nameSpan ? `${spanLabel(view)}, ` : ''}${bucketName(bucketMs)}${max > 0 ? `, highest ${n.exact(max)}` : ''}`;
+      : `${nameSpan ? `${viewLabel}, ` : ''}${bucketName(bucketMs)}${max > 0 ? `, highest ${n.exact(max)}` : ''}`;
 
   const tickMs =
     TICK_LADDER_MS.find((ms) => (ms / span) * width >= 88) ??

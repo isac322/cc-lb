@@ -183,6 +183,18 @@ describe('TimeRangeStrip', () => {
     });
   });
 
+  it('names the days a long view up to now covers', () => {
+    const day = 86_400_000;
+    const b = Date.now();
+    const view = { a: b - 10 * day, b };
+    const { rerender } = render(
+      <TimeRangeStrip {...props({ view, bucketMs: day, nameSpan: true })} />,
+    );
+    expect(reading()).toMatch(/^[^,:]+ to now, 1-day bars/);
+    rerender(<TimeRangeStrip {...props({ view, bucketMs: day })} />);
+    expect(reading()).toMatch(/^1-day bars/);
+  });
+
   it('offers a retry when the chart could not be loaded', () => {
     const onRetry = vi.fn();
     render(<TimeRangeStrip {...props({ failed: true, onRetry })} />);

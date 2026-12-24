@@ -713,7 +713,9 @@ export function LimitResetAction({
             }
             // Without a box its words, not its padding, meet the page edge.
             className={
-              buttonCount == null && !pendingView ? '@max-2xl:-ml-3' : undefined
+              buttonCount == null && !pendingView
+                ? '@max-2xl:-ml-[13px] @max-2xl:max-w-none @max-2xl:whitespace-nowrap!'
+                : undefined
             }
             disabled={actionDisabled}
             loading={claimInFlight}

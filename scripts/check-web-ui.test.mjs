@@ -231,6 +231,18 @@ describe('check-web-ui', () => {
     expect(res.errors.some((e) => e.includes('Bad.tsx:1 '))).toBe(false);
   });
 
+  test('allows a raw h1 only in the shell page heading', () => {
+    const { root, write } = createValidRepoFixture();
+    const heading = 'export function Heading() { return <h1>Logs</h1>; }\n';
+    for (const file of ['layout/PageHeading', 'layout/TopBar', 'AuthRequiredGate']) {
+      write(`web/src/components/${file}.tsx`, heading);
+    }
+
+    const errors = runWebUiChecks(root).errors.filter((e) => e.includes('[banned-raw-h1]'));
+    expect(errors).toHaveLength(2);
+    expect(errors.some((e) => e.includes('PageHeading.tsx'))).toBe(false);
+  });
+
   test('catches hex literals and raw white/black classes while allowing danger-solid text-white in primitives.tsx', () => {
     const { root, write } = createValidRepoFixture();
     write(
@@ -305,9 +317,9 @@ export function CustomDrawer() { return <DrawerContent />; }
 `,
     );
     write(
-      'web/src/components/layout/AppShell.tsx',
+      'web/src/components/CommandPalette.tsx',
       `${dialogImports}
-export function AppShell() { return <DialogContent />; }
+export function CommandPalette() { return <DialogContent />; }
 `,
     );
     write(

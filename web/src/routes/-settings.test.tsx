@@ -267,7 +267,8 @@ async function openSettings(
   url = '/settings',
   { permissions }: { permissions?: string[] } = {},
 ) {
-  const user = createSdkUser();
+  // Waiting between events would only add idle time.
+  const user = createSdkUser({ delay: null });
   const root = createRootRoute({
     component: () => (
       <>
@@ -333,7 +334,7 @@ async function openSettings(
   return { user, router };
 }
 
-type User = Pick<UserEvent, 'click' | 'clear' | 'type' | 'tab'>;
+type User = Pick<UserEvent, 'click' | 'clear' | 'paste' | 'tab'>;
 
 function row(path: string) {
   const element = document.querySelector<HTMLElement>(
@@ -359,7 +360,7 @@ async function edit(user: User, name: string, text: string) {
   if (button) await user.click(button);
   const field = screen.getByRole('textbox', { name });
   await user.clear(field);
-  if (text) await user.type(field, text);
+  if (text) await user.paste(text);
   await user.tab();
   return field;
 }
@@ -418,28 +419,32 @@ afterEach(() => {
 });
 
 describe('editing', () => {
-  it('keeps edits across pages, and discard can be undone', async () => {
+  it('keeps edits of several sections while another page is open', async () => {
     const { user, router } = await openSettings();
     await edit(user, 'Proxy listens on', '0.0.0.0:8181');
-    await edit(user, 'Upstream total timeout', '20');
     await openPlace(user, 'Storage');
     await edit(user, 'Keep request history for', '30');
-    expect(saveBar().textContent).toContain('3 changes');
+    expect(saveBar().textContent).toContain('2 changes');
 
     await act(() => router.navigate({ to: '/audit' }));
     await screen.findByRole('heading', { name: '/audit' });
-    expect(screen.getByLabelText('Settings marker').textContent).toBe(
-      '3 unsaved changes',
+    await waitFor(() =>
+      expect(screen.getByLabelText('Settings marker').textContent).toBe(
+        '2 unsaved changes',
+      ),
     );
 
     await act(() => router.navigate({ to: '/settings' }));
-    expect(
-      await within(row('listener.proxy_addr')).findByText('0.0.0.0:8181'),
-    ).toBeDefined();
-    expect(row('timeouts.upstream_total_secs').textContent).toContain(
-      '20 minutes',
-    );
+    await screen.findByRole('heading', { level: 2, name: 'Network' });
+    expect(row('listener.proxy_addr').textContent).toContain('0.0.0.0:8181');
+    expect(saveBar().textContent).toContain('2 changes');
+    expect(writes()).toEqual([]);
+  });
 
+  it('puts every discarded change back with Undo', async () => {
+    const { user } = await openSettings();
+    await edit(user, 'Proxy listens on', '0.0.0.0:8181');
+    await edit(user, 'Upstream total timeout', '20');
     await user.click(
       within(saveBar()).getByRole('button', { name: 'Discard' }),
     );
@@ -449,10 +454,13 @@ describe('editing', () => {
     ).toBeNull();
 
     await user.click(
-      await screen.findByRole('button', { name: /^Undo: 3 changes/ }),
+      await screen.findByRole('button', { name: /^Undo: 2 changes/ }),
     );
     expect(row('listener.proxy_addr').textContent).toContain('0.0.0.0:8181');
-    expect(saveBar().textContent).toContain('3 changes');
+    expect(row('timeouts.upstream_total_secs').textContent).toContain(
+      '20 minutes',
+    );
+    expect(saveBar().textContent).toContain('2 changes');
     expect(writes()).toEqual([]);
   });
 
@@ -479,7 +487,10 @@ describe('editing', () => {
 
   it('stores the typed amount in the unit of the config file', async () => {
     const { user } = await openSettings();
-    await edit(user, 'Upstream total timeout', '1.5');
+    // Key by key: the half-typed amounts must not change the field.
+    const total = await edit(user, 'Upstream total timeout', '');
+    await user.type(total, '1.5');
+    expect(total).toHaveProperty('value', '1.5');
     await choose(user, 'Upstream total timeout, unit', 'hours');
     await edit(user, 'Largest message request', '64');
     await saveMenu(user, 'Save draft only');
@@ -583,12 +594,16 @@ describe('editing', () => {
     const level = row('observability.tracing_level');
     await choose(user, 'Log level', 'Debug');
     expect(
-      within(level).queryByText('A wrong filter stops cc-lb from starting.'),
+      within(level).queryByText(
+        'A wrong filter can hide all logs or stop cc-lb from starting.',
+      ),
     ).toBeNull();
     await choose(user, 'Log level', 'Filter by module');
     await edit(user, 'Log level, filter by module', 'info,cc_lb_engine=debug');
     expect(
-      within(level).getByText('A wrong filter stops cc-lb from starting.'),
+      within(level).getByText(
+        'A wrong filter can hide all logs or stop cc-lb from starting.',
+      ),
     ).toBeDefined();
     await user.click(
       screen.getByRole('button', { name: 'Done with Log level' }),
@@ -678,8 +693,10 @@ describe('saving', () => {
       screen.queryByRole('region', { name: 'Unsaved settings' }),
     ).toBeNull();
     await act(() => router.navigate({ to: '/audit' }));
-    expect(screen.getByLabelText('Settings marker').textContent).toBe(
-      'Restart cc-lb to apply saved settings',
+    await waitFor(() =>
+      expect(screen.getByLabelText('Settings marker').textContent).toBe(
+        'Restart cc-lb to apply saved settings',
+      ),
     );
   });
 
@@ -1004,7 +1021,8 @@ describe('secrets', () => {
     await user.click(screen.getByRole('button', { name: 'Edit Database URL' }));
     const field = screen.getByLabelText('New Database URL');
     expect(field.getAttribute('type')).toBe('password');
-    await user.type(field, NEW_URL);
+    await user.click(field);
+    await user.paste(NEW_URL);
 
     const dialog = await review(user);
     expect(dialog.textContent).toContain('New value, not shown');
@@ -1028,7 +1046,8 @@ describe('secrets', () => {
   it('forgets a typed URL when another database is chosen', async () => {
     const { user } = await openSettings('/settings?category=data');
     await user.click(screen.getByRole('button', { name: 'Edit Database URL' }));
-    await user.type(screen.getByLabelText('New Database URL'), NEW_URL);
+    await user.click(screen.getByLabelText('New Database URL'));
+    await user.paste(NEW_URL);
     await user.click(screen.getByRole('button', { name: 'Edit Database' }));
     await choose(user, 'Database', 'SQLite');
     expect(row('storage.path')).toBeDefined();
@@ -1156,6 +1175,9 @@ describe('permissions', () => {
     expect(screen.queryByRole('button', { name: 'Discard' })).toBeNull();
     // Another person's draft is not this person's unsaved work.
     await act(() => router.navigate({ to: '/audit' }));
+    await screen.findByRole('heading', { name: '/audit' });
+    // While Settings is open the marker is always empty; let it close first.
+    await act(async () => {});
     expect(screen.getByLabelText('Settings marker').textContent).toBe('none');
   });
 
@@ -1488,9 +1510,11 @@ describe('provider credentials', () => {
     const save = screen.getByRole('button', { name: 'Save key' });
     await user.click(save);
     expect(writes()).toEqual([]);
-    await user.type(screen.getByLabelText(/^Organization ID/), 'org-new');
+    await user.click(screen.getByLabelText(/^Organization ID/));
+    await user.paste('org-new');
     const key = screen.getByLabelText(/^Admin API key/);
-    await user.type(key, 'sk-admin-1');
+    await user.click(key);
+    await user.paste('sk-admin-1');
     await user.click(save);
     expect(
       await screen.findByText('The key has no usage scope.'),

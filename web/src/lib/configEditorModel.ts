@@ -672,11 +672,25 @@ const KIND_PRESENTATION: Record<ConfigEditorLeafKind, ConfigLeafPresentation> =
     unknown: 'unknown',
   };
 
+const classificationCache = new Map<string, ConfigLeafClassification>();
+
+/** Every edit asks this of every setting, so each answer is worked out once. */
 export function classifyConfigLeaf(
   path: string | ConfigPath,
   kind?: ConfigEditorLeafKind,
 ): ConfigLeafClassification {
-  const segments = parseConfigPath(path);
+  const key = `${kind ?? ''}:${typeof path === 'string' ? path : configPathToString(path)}`;
+  const cached = classificationCache.get(key);
+  if (cached) return cached;
+  const classification = matchClassification(parseConfigPath(path), kind);
+  classificationCache.set(key, classification);
+  return classification;
+}
+
+function matchClassification(
+  segments: readonly ConfigPathSegment[],
+  kind: ConfigEditorLeafKind | undefined,
+): ConfigLeafClassification {
   let sectionId: string | null = null;
   let advanced = false;
   for (const section of CONFIG_EDITOR_SECTION_LIST) {
@@ -2406,7 +2420,7 @@ const CONFIG_SETTING_TEXT: readonly (readonly [
         },
         other: 'Filter by module',
         placeholder: 'info,cc_lb_engine=debug',
-        risk: 'A wrong filter stops cc-lb from starting.',
+        risk: 'A wrong filter can hide all logs or stop cc-lb from starting.',
       },
     },
   ],

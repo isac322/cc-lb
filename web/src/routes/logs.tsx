@@ -1198,8 +1198,8 @@ function LogsTimeStrip({
       buckets={buckets}
       bucketMs={bucketMs}
       view={view}
-      // Without the first request the strip may cover less than "All".
-      nameSpan={preset === 'all' && oldest.oldestMs == null}
+      // "All" does not say how far back the requests go.
+      nameSpan={preset === 'all'}
       selection={selection}
       loading={waiting || (total.data === undefined && total.isPending)}
       failed={total.isError && total.data === undefined}

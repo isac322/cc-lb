@@ -37,6 +37,26 @@ vi.mock('../lib/useLiveEventStream', () => ({
   useLiveEventStream: () => live,
 }));
 
+/** How many requests a list may hold; drawing the real 500 takes jsdom long. */
+const retention = vi.hoisted(() => ({ max: Number.POSITIVE_INFINITY }));
+vi.mock('../lib/useRequestEventsFeed', async (importActual) => {
+  const actual =
+    await importActual<typeof import('../lib/useRequestEventsFeed')>();
+  return {
+    ...actual,
+    useRequestEventsFeed: (
+      options: Parameters<typeof actual.useRequestEventsFeed>[0] = {},
+    ) =>
+      actual.useRequestEventsFeed({
+        ...options,
+        maxRetained: Math.min(
+          options.maxRetained ?? retention.max,
+          retention.max,
+        ),
+      }),
+  };
+});
+
 const claude = upstreamOf('anthropic_oauth', 'claude');
 const codex = upstreamOf('openai_oauth', 'codex');
 const claudeKey = upstreamOf('anthropic_api_key', 'claude-key');
@@ -51,6 +71,7 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   window.localStorage.clear();
+  retention.max = Number.POSITIVE_INFINITY;
 });
 
 const poolRow = async (provider: string, window: string) => {
@@ -868,18 +889,18 @@ describe('Provider page', () => {
     }, 20_000);
 
     it('leads to Logs when it holds no more, instead of calling it the end', async () => {
+      retention.max = 60;
       overviewServer({
         upstreams: [claude],
-        replies: { 'events/recent': paged(events(560)) },
+        replies: { 'events/recent': paged(events(61)) },
       });
       await openPage();
-      const older = await screen.findByRole(
-        'link',
-        { name: 'Older requests in Logs' },
-        { timeout: 25_000 },
-      );
+      const older = await screen.findByRole('link', {
+        name: 'Older requests in Logs',
+      });
       expect(older.getAttribute('href')).toBe('/logs?provider=anthropic');
+      expect(document.querySelectorAll('[data-request-id]')).toHaveLength(60);
       expect(screen.queryByText('No older requests')).toBeNull();
-    }, 30_000);
+    });
   });
 });

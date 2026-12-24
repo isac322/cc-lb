@@ -1375,7 +1375,7 @@ diagnostic output. The server does not return imported token values.
 
 ### Federation and client onboarding (`/federation`, `/connect`)
 
-Admin Web `/federation` manages federated proxy authentication (`Configuration` tab) and setup prompts (`Automated setup` tab), while `/connect` provides guided workstation setup prompts and snippets for both **Federation** and **Static proxy key** auth across Claude Code, Codex CLI, Gemini CLI, oh-my-pi, OpenCode, and SDK / `curl`.
+Admin Web `/federation` lists identity providers with their rules, sign-ins and signing keys, and adds a provider through a prompt for your coding agent (**Automated setup**) or a form (**Add by hand**). `/connect` provides workstation setup prompts and manual steps for both **Federated sign-in** and **Proxy key** auth across Claude Code, Codex CLI, Gemini CLI, oh-my-pi, OpenCode, and SDK / `curl`.
 
 The federation REST endpoints are mounted under `/admin/v1/federation`:
 

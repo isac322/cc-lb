@@ -857,6 +857,7 @@ export function Hint({
   );
   const mouseOnlyHover = useRef(false);
   const touchPointer = useRef(false);
+  const describesAction = openOnFocus && !openOnActivate;
   const enabled = Boolean(label);
   const hoverDelay = 200;
 
@@ -898,11 +899,12 @@ export function Hint({
       closeOnPress={false}
       type="description"
       onOpenChange={(next, details) => {
-        // The SDK skips its delay for a warm group. Hint always waits.
+        // The SDK skips its delay for a warm group, and opens on any focus.
+        // Hint always waits, and decides on focus below.
         if (
           next &&
           (details.reason === 'trigger-hover' ||
-            (details.reason === 'trigger-focus' && !openOnFocus))
+            details.reason === 'trigger-focus')
         ) {
           details.cancel();
           return;
@@ -931,7 +933,10 @@ export function Hint({
         onBlur={cancelPendingHover}
         onFocus={
           enabled && openOnFocus
-            ? () => {
+            ? (event) => {
+                // Only the focus of a keyboard. After a tap the hint would open
+                // under the finger and take the click from its own trigger.
+                if (!event.currentTarget.matches(':focus-visible')) return;
                 cancelPendingHover();
                 mouseOnlyHover.current = false;
                 setOpen(true);
@@ -956,7 +961,11 @@ export function Hint({
           side={side}
           sideOffset={4}
           collisionPadding={5}
-          className="z-50 max-h-[var(--available-height)] max-w-xs overflow-y-auto px-2.5 py-1.5 text-body-sm rounded-sm glass-strong text-text"
+          className={cx(
+            'z-50 max-h-[var(--available-height)] max-w-xs overflow-y-auto px-2.5 py-1.5 text-body-sm rounded-sm glass-strong text-text',
+            // On touch the button under the hint keeps its taps.
+            describesAction && 'pointer-coarse:pointer-events-none',
+          )}
         >
           {open ? label : null}
         </TooltipContent>
