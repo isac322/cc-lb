@@ -14,7 +14,7 @@ use crate::cache_keepalive::{
 use crate::sse_frame::ParsedSseFrame;
 use crate::terminal_observer::{
     CLIENT_CLOSED_STATUS, LifecycleContext, StreamErrorClassification, StreamTerminationCause,
-    StreamTerminationOutcome, UpstreamErrorCode, numeric_attribute,
+    StreamTerminationOutcome, numeric_attribute,
 };
 
 /// Routed upstream name and requested model attached to
@@ -344,11 +344,7 @@ impl DownstreamStreamDropGuard {
             return false;
         };
         self.abnormal_stop_recorded = true;
-        let code = if error_type == "refusal" {
-            UpstreamErrorCode::Refusal
-        } else {
-            UpstreamErrorCode::ContextWindowExceeded
-        };
+        let code = crate::usage_parser::abnormal_stop_code(&error_type);
         observer.emit_lifecycle(
             cc_lb_lifecycle::LifecycleEvent::RequestLogUpstreamErrorObserved {
                 event_id: observer.event_id().to_owned(),

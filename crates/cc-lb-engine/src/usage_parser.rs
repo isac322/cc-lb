@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::provider_capability::UsageShape;
 pub(crate) use crate::sse_frame::ParsedSseFrame;
+use crate::terminal_observer::UpstreamErrorCode;
 use cc_lb_lifecycle::{MediaUsage, ModalityCounts, ModalityUsage};
 use cc_lb_upstream::Signer;
 use serde_json::Value;
@@ -209,9 +210,10 @@ pub(crate) struct UpstreamStreamError {
 }
 
 /// An upstream `stop_reason` that ends the response abnormally even though the
-/// HTTP status is 200 (`refusal`, `model_context_window_exceeded`). Normal
-/// reasons (`end_turn`, `max_tokens`, `stop_sequence`, `tool_use`,
-/// `pause_turn`, `compaction`) never produce this.
+/// HTTP status is 200 (`refusal`, `model_context_window_exceeded`, or Gemini's
+/// `SAFETY`). Normal reasons (`end_turn`, `max_tokens`, `stop_sequence`,
+/// `tool_use`, `pause_turn`, `compaction`, and Gemini's `STOP` and
+/// `MAX_TOKENS`) never produce this.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AbnormalStop {
     pub(crate) stop_reason: String,
@@ -2278,8 +2280,7 @@ fn gemini_abnormal_stop(value: &Value) -> Option<AbnormalStop> {
         let reason = candidate.get("finishReason")?.as_str()?;
         if !matches!(
             reason,
-            "MAX_TOKENS"
-                | "SAFETY"
+            "SAFETY"
                 | "RECITATION"
                 | "LANGUAGE"
                 | "OTHER"
@@ -2307,6 +2308,26 @@ fn gemini_abnormal_stop(value: &Value) -> Option<AbnormalStop> {
             explanation: None,
         })
     })
+}
+
+/// The recorded error code of an [`AbnormalStop`].
+pub(crate) fn abnormal_stop_code(stop_reason: &str) -> UpstreamErrorCode {
+    match stop_reason {
+        // Gemini reports each safety and policy stop by its own name.
+        "refusal"
+        | "SAFETY"
+        | "RECITATION"
+        | "BLOCKLIST"
+        | "PROHIBITED_CONTENT"
+        | "SPII"
+        | "IMAGE_SAFETY"
+        | "IMAGE_PROHIBITED_CONTENT"
+        | "IMAGE_RECITATION"
+        | "ESCALATION"
+        | "PUP_LIMITED_DISABLED" => UpstreamErrorCode::Refusal,
+        "model_context_window_exceeded" => UpstreamErrorCode::ContextWindowExceeded,
+        _ => UpstreamErrorCode::AbnormalStop,
+    }
 }
 
 fn abnormal_stop_from_fields(
@@ -3854,7 +3875,7 @@ mod tests {
             ("STOP", false),
             ("FINISH_REASON_UNSPECIFIED", false),
             ("CONTINUATION", false),
-            ("MAX_TOKENS", true),
+            ("MAX_TOKENS", false),
             ("SAFETY", true),
             ("RECITATION", true),
             ("IMAGE_PROHIBITED_CONTENT", true),
