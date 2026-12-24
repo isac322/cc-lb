@@ -2,7 +2,7 @@
 // their coding agent do the rest, at the provider and in cc-lb.
 import { Input } from '@ui-sdk/react/input';
 import { Radio, RadioGroup } from '@ui-sdk/react/radio';
-import type { FocusEvent, ReactNode } from 'react';
+import type { ReactNode } from 'react';
 import {
   cx,
   Field,
@@ -21,7 +21,6 @@ import {
   type RuleDraft,
   type RuleErrors,
 } from './drafts';
-import type { ShownErrors } from './parts';
 import { PRESET_GUIDES } from './presets';
 
 const MONO_INPUT_CLASS = cx(INPUT_CLASS, 'font-mono text-data');
@@ -102,7 +101,6 @@ function WhoField({
   mono = false,
   rule,
   errors,
-  shown,
   onRule,
 }: {
   label: string;
@@ -113,7 +111,6 @@ function WhoField({
   mono?: boolean;
   rule: RuleDraft;
   errors: RuleErrors;
-  shown: ShownErrors;
   onRule: (patch: Partial<RuleDraft>) => void;
 }) {
   const asked = askedCondition(rule, field, claim);
@@ -124,10 +121,7 @@ function WhoField({
       </p>
     );
   }
-  const error = shown.show(
-    `condition-${asked.id}`,
-    errors.conditions[asked.id],
-  );
+  const error = errors.conditions[asked.id];
   return (
     <Field label={label} hint={hint} error={error}>
       <Input
@@ -138,9 +132,6 @@ function WhoField({
         autoCapitalize="none"
         aria-invalid={error ? true : undefined}
         className={mono ? MONO_INPUT_CLASS : INPUT_CLASS}
-        onBlur={(event: FocusEvent) =>
-          shown.touch(`condition-${asked.id}`, event)
-        }
         onChange={(event) =>
           onRule({
             conditions: [
@@ -156,7 +147,10 @@ function WhoField({
   );
 }
 
-/** Only what neither the agent nor the provider can know. */
+/**
+ * Only what neither the agent nor the provider can know. The prompt below
+ * leaves out an unusable value at once, so its error shows at once too.
+ */
 export function AgentQuestions({
   preset,
   account,
@@ -167,8 +161,6 @@ export function AgentQuestions({
   rule,
   onRule,
   ruleErrors,
-  issuerShown,
-  ruleShown,
   ruleLater,
   principals,
   addresses,
@@ -182,24 +174,18 @@ export function AgentQuestions({
   rule: RuleDraft;
   onRule: (patch: Partial<RuleDraft>) => void;
   ruleErrors: RuleErrors;
-  issuerShown: ShownErrors;
-  ruleShown: ShownErrors;
   ruleLater: boolean;
   principals: readonly { id: string; name: string }[] | null;
   /** The addresses of cc-lb that the page could not work out by itself. */
   addresses: ReactNode;
 }) {
-  const who = { rule, onRule, errors: ruleErrors, shown: ruleShown };
+  const who = { rule, onRule, errors: ruleErrors };
   const shared = rule.mode === 'explicit_principal';
 
-  const accountField = (
-    label: string,
-    hint: string | undefined,
-    placeholder: string,
-  ) => {
-    const error = issuerShown.show('account', accountError(preset, account));
+  const accountField = (label: string, placeholder: string) => {
+    const error = accountError(preset, account);
     return (
-      <Field label={label} hint={hint} error={error}>
+      <Field label={label} error={error}>
         <Input
           value={account}
           placeholder={placeholder}
@@ -207,7 +193,6 @@ export function AgentQuestions({
           autoCapitalize="none"
           aria-invalid={error ? true : undefined}
           className={MONO_INPUT_CLASS}
-          onBlur={(event: FocusEvent) => issuerShown.touch('account', event)}
           onChange={(event) => onAccount(event.target.value)}
         />
       </Field>
@@ -217,7 +202,11 @@ export function AgentQuestions({
     <WhoField
       {...who}
       label="Company email domain"
-      hint="Everyone at this domain may sign in."
+      hint={
+        preset === 'entra_id' && !rule.allowUnverifiedEmail
+          ? 'Also needs Accept unverified email, under More options.'
+          : 'Everyone at this domain may sign in.'
+      }
       placeholder="company.com"
       field="email_domain"
     />
@@ -247,20 +236,31 @@ export function AgentQuestions({
   const questions = (): ReactNode => {
     switch (preset) {
       case 'google_workspace':
-      case 'cloudflare_access':
         return ruleLater ? null : emailDomain;
+      case 'cloudflare_access':
+        return ruleLater ? null : (
+          <WhoField
+            {...who}
+            label="Access subject"
+            hint="The exact sub value of the person's Access token."
+            placeholder="7335d417-61da-459d-899c-0a01c76a2f94"
+            field="sub_exact"
+            mono
+          />
+        );
       case 'okta':
         return (
           <>
-            {accountField('Okta address', undefined, 'company.okta.com')}
+            {accountField('Okta address', 'company.okta.com')}
             {ruleLater ? null : emailDomain}
           </>
         );
       case 'entra_id':
-        return accountField(
-          'Company domain or tenant ID',
-          'Everyone in this tenant may sign in, guests too.',
-          'company.com',
+        return (
+          <>
+            {accountField('Tenant domain or ID', 'company.com')}
+            {ruleLater ? null : emailDomain}
+          </>
         );
       case 'github_actions':
         return ruleLater ? null : (
@@ -277,20 +277,16 @@ export function AgentQuestions({
           </>
         );
       case 'custom_oidc': {
-        const error = issuerShown.show('issuerUrl', issuerError);
         return (
           <>
-            <Field label="Issuer URL" error={error}>
+            <Field label="Issuer URL" error={issuerError}>
               <Input
                 value={issuer.issuerUrl}
-                placeholder="https://idp.company.com"
+                placeholder="https://idp.example.com"
                 spellCheck={false}
                 autoCapitalize="none"
-                aria-invalid={error ? true : undefined}
+                aria-invalid={issuerError ? true : undefined}
                 className={MONO_INPUT_CLASS}
-                onBlur={(event: FocusEvent) =>
-                  issuerShown.touch('issuerUrl', event)
-                }
                 onChange={(event) =>
                   onIssuer({ issuerUrl: event.target.value })
                 }

@@ -118,7 +118,7 @@ const { took: _took, ...LINE_NO_TOOK } = LINE;
 const { session: _session, ...LINE_NO_SESSION } = LINE_NO_TOOK;
 const DOUBLE: Widths = {
   time: [4, 5.25],
-  route: [8, 14],
+  route: [9, 14],
   model: [10.5625, 15.5],
   result: [6.75, 10],
   tokens: [10.75, 11.75],
@@ -333,7 +333,14 @@ const RequestEventRow = memo(function RequestEventRow({
       }
       stopClickPropagation={false}
     >
-      <span className={cx('block truncate', layout === 'line' && 'leading-10')}>
+      <span
+        className={cx(
+          layout === 'line'
+            ? 'block truncate leading-10'
+            : // Two lines still fit the fixed height of a two-line row.
+              'line-clamp-2 leading-4 [overflow-wrap:anywhere]',
+        )}
+      >
         {upstreamText}
       </span>
     </Hint>

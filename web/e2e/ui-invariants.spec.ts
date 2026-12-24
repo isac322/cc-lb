@@ -763,7 +763,7 @@ for (const vp of VIEWPORTS) {
   });
 }
 
-test('FR3/H1: on a wide window every page is centred at one width with its title on the edge, except Logs', async ({
+test('FR3/H1: on a wide window pages share one left edge, with 1440px of content or 860px for a single task', async ({
   page,
 }) => {
   await page.setViewportSize({ width: 2200, height: 1000 });
@@ -777,12 +777,16 @@ test('FR3/H1: on a wide window every page is centred at one width with its title
       Math.abs((m.headingBox?.left ?? 0) - (m.frameLeft + 28)),
       `H1 on the frame's left edge ${scenario.routeKey}`,
     ).toBeLessThanOrEqual(1);
-    if (scenario.routeKey === '/logs') {
-      expect(m.marginLeft, 'FR3 Logs fills the sheet').toBeLessThanOrEqual(1);
-      expect(m.marginRight, 'FR3 Logs fills the sheet').toBeLessThanOrEqual(1);
-      continue;
+    // Every frame is centred alike; a narrow page only shortens its content.
+    expect(m.frameWidth, `FR3 frame ${scenario.routeKey}`).toBe(1440 + 2 * 28);
+    const document = page.locator('[data-frame="document"]');
+    if (await document.count()) {
+      const narrow = scenario.routeKey === '/connect';
+      await expect(document, `FR3 ${scenario.routeKey}`).toHaveAttribute('data-width', narrow ? 'narrow' : 'wide');
+      const content = await document.locator(':scope > :last-child').boundingBox();
+      expect(content?.width, `FR3 content ${scenario.routeKey}`).toBe(narrow ? 860 : 1440);
+      expect(Math.round(content?.x ?? 0), `FR3 content edge ${scenario.routeKey}`).toBe(Math.round(m.frameLeft + 28));
     }
-    expect(m.frameWidth, `FR3 1440px of content ${scenario.routeKey}`).toBe(1440 + 2 * 28);
     expect(
       Math.abs(m.marginLeft - m.marginRight),
       `FR3 centred ${scenario.routeKey}`,

@@ -11,6 +11,10 @@ import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { Toaster } from 'sonner';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import {
+  buildAdminManualSnippets,
+  buildAdminSetupPrompt,
+} from '../components/federation/setupGenerators';
 import type {
   AuthSession,
   FederationExternalIdentity,
@@ -396,10 +400,43 @@ describe('automated setup', () => {
     await user.click(
       await screen.findByRole('radio', { name: 'Microsoft Entra ID' }),
     );
-    expect(await prompt(user)).toContain('"tid": "<tenant-id>"');
+    expect(await prompt(user)).toContain(
+      '"email_domain": "<your-company.com>"',
+    );
     await user.click(screen.getByRole('radio', { name: 'GitHub Actions' }));
     expect(await prompt(user)).toContain('"repository": "<owner>/<repo>"');
   });
+
+  test.each([
+    ['Google Workspace', 'google_workspace'],
+    ['Okta', 'okta'],
+    ['Microsoft Entra ID', 'entra_id'],
+    ['Cloudflare Access', 'cloudflare_access'],
+    ['GitHub Actions', 'github_actions'],
+    ['Another provider', 'custom_oidc'],
+  ] as const)(
+    '%s: untouched, the page adds nothing to the preset',
+    async (name, idpPreset) => {
+      server.status = { public_proxy_url: 'https://proxy.example.com' };
+      const { user } = await open('/federation?tab=setup');
+      await user.click(await screen.findByRole('radio', { name }));
+      const input = {
+        adminUrl: window.location.origin,
+        proxyUrl: 'https://proxy.example.com',
+        idpPreset,
+        mappingMode: 'jit_human',
+      } as const;
+      await waitFor(async () =>
+        expect(await prompt(user)).toBe(buildAdminSetupPrompt(input)),
+      );
+      const shown = [...document.querySelectorAll('pre')].map(
+        ({ textContent }) => textContent,
+      );
+      for (const { code } of buildAdminManualSnippets(input)) {
+        expect(shown).toContain(code);
+      }
+    },
+  );
 
   describe('from an address on plain http', () => {
     const { jsdom } = globalThis as unknown as {
@@ -474,6 +511,8 @@ describe('automated setup', () => {
     );
     const repository = await screen.findByLabelText('Repository');
     await fill(user, repository, 'acme');
+    // Said at the field while the value is typed, not only after leaving it.
+    expect(screen.getByText('Enter owner/repository')).toBeDefined();
     const asking = await prompt(user);
     expect(asking).toContain('"repository": "<owner>/<repo>"');
     expect(asking).toContain('`<owner>/<repo>`: ask me for this value');
@@ -507,7 +546,7 @@ describe('automated setup', () => {
   test('accepting unverified email is not carried to another provider', async () => {
     const { user } = await open('/federation?tab=setup');
     await user.click(
-      await screen.findByRole('radio', { name: 'Cloudflare Access' }),
+      await screen.findByRole('radio', { name: 'Microsoft Entra ID' }),
     );
     await fill(
       user,

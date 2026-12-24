@@ -404,6 +404,36 @@ test('a wrong proxy origin is marked at its field with the options open', () => 
   expect(origin.value).toBe('http://192.168.1.50:8080');
 });
 
+test.each([
+  ['Proxy origin', 'not a url', 'https://llm.example.com'],
+  ['Access application URL', 'not a url', 'https://app.example.com'],
+  ['Profile name', 'two words', 'work'],
+  ['Config path (Unix)', '/etc/`x`', '/etc/cc-lb.toml'],
+])(
+  '%s says what is wrong while typing, and Options cannot hide it',
+  (label, wrong, right) => {
+    mockFederation([ACCESS_ISSUER], [ACCESS_RULE]);
+    renderConnect();
+    openOptions();
+    const field = screen.getByLabelText<HTMLInputElement>(label);
+    fireEvent.focus(field);
+    fireEvent.change(field, { target: { value: wrong } });
+    const errorId = field.getAttribute('aria-describedby');
+    expect(document.getElementById(errorId!)?.textContent).toMatch(/must|may/);
+    expect(button('Copy prompt').getAttribute('aria-describedby')).toBe(
+      errorId,
+    );
+
+    fireEvent.blur(field);
+    fireEvent.click(button('Options'));
+    expect(document.getElementById(errorId!)?.isConnected).toBe(true);
+    fireEvent.change(field, { target: { value: right } });
+    expect(field.isConnected).toBe(true);
+    expect(document.getElementById(errorId!)).toBeNull();
+    expect(shownText()).toContain(right);
+  },
+);
+
 test('leaving the proxy origin empty returns to the server address, and Escape undoes typing', () => {
   renderConnect();
   openOptions();

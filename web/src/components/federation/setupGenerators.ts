@@ -1044,14 +1044,19 @@ function askForLines(
   issuerUrl: string,
   { match_claims, target_principal_id }: Record<string, unknown>,
 ): string[] {
+  const { issuerUrlPlaceholder } = IDP_PRESETS[idpPreset];
   // These are found, or asked for, in the provider's own steps.
-  const found = placeholdersIn(IDP_PRESETS[idpPreset].issuerUrlPlaceholder);
+  const found = placeholdersIn(issuerUrlPlaceholder);
   const open = placeholdersIn([
     adminUrl,
     proxyUrl,
     issuerUrl,
     ...(rule === null ? [] : [match_claims, target_principal_id ?? '']),
   ]).filter((placeholder) => !found.includes(placeholder));
+  // The one example address that does not look like a placeholder.
+  if (idpPreset === 'custom_oidc' && issuerUrl === issuerUrlPlaceholder) {
+    open.push(issuerUrl);
+  }
   return [
     ...[...new Set(open)].map((placeholder) =>
       placeholder === ADMIN_URL_PLACEHOLDER
@@ -1082,9 +1087,8 @@ export function buildAdminSetupPrompt(input: AdminSetupInput): string {
     proxyUrl,
     account: accountHost(input.account),
     issuerUrl: issuerPayload.issuer_url,
-    hasAudience:
-      Boolean(input.customAudiences?.trim()) &&
-      !input.customAudiences?.includes('<'),
+    issuerKnown: issuerPayload.issuer_url !== preset.issuerUrlPlaceholder,
+    hasAudience: Boolean(input.customAudiences?.trim()),
     proxyHeader,
     claims,
     workload:

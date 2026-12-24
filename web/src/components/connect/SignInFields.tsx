@@ -1,6 +1,6 @@
 import { Link } from '@tanstack/react-router';
 import { Input } from '@ui-sdk/react/input';
-import { useId, useRef, useState } from 'react';
+import { useId, useRef } from 'react';
 import type { UserAuthMode } from '../federation/setupGenerators';
 import { HelpIcon } from '../ui/HelpIcon';
 import {
@@ -45,7 +45,7 @@ export function fieldErrorId(field: ConnectField): string {
   return `connect-${field}-error`;
 }
 
-/** A text field that reports its problem once the reader leaves it. */
+/** A text field that shows its problem at once, as the blocked copy does. */
 function TextField({
   label,
   labelHelp,
@@ -70,20 +70,19 @@ function TextField({
   onChange?: (value: string) => void;
   onCommit?: () => void;
 }) {
-  const [typing, setTyping] = useState(false);
+  const typing = useRef(false);
   const before = useRef(value);
   const fallbackId = useId();
   const errorId = field ? fieldErrorId(field) : fallbackId;
-  const shownError = typing ? null : error;
   const commit = () => {
-    setTyping(false);
+    typing.current = false;
     onCommit?.();
   };
   return (
     <Field
       label={label}
       labelHelp={labelHelp}
-      error={shownError ?? undefined}
+      error={error ?? undefined}
       errorId={errorId}
     >
       <Input
@@ -95,14 +94,14 @@ function TextField({
         autoCapitalize="off"
         autoComplete="off"
         aria-invalid={error ? true : undefined}
-        aria-describedby={shownError ? errorId : undefined}
+        aria-describedby={error ? errorId : undefined}
         className={cx(INPUT_CLASS, 'font-mono text-[0.78125rem]')}
         onFocus={() => {
           before.current = value;
         }}
         onBlur={commit}
         onChange={(event) => {
-          setTyping(true);
+          typing.current = true;
           onChange?.(event.target.value);
         }}
         onKeyDown={(event) => {
@@ -110,10 +109,10 @@ function TextField({
           if (event.key === 'Enter') {
             event.preventDefault();
             commit();
-          } else if (event.key === 'Escape' && typing) {
+          } else if (event.key === 'Escape' && typing.current) {
             event.preventDefault();
             event.stopPropagation();
-            setTyping(false);
+            typing.current = false;
             onChange?.(before.current);
           }
         }}

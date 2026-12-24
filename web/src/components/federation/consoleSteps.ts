@@ -43,6 +43,8 @@ export interface ConsoleStepsInput {
   /** Okta address, or Entra domain or tenant ID, as the operator typed it. */
   account: string;
   issuerUrl: string;
+  /** False while `issuerUrl` is only the example of the preset. */
+  issuerKnown: boolean;
   /** The operator gave the audience, so a matching client should exist. */
   hasAudience: boolean;
   /** Direct proxy-header sign-in, without a token exchange by the client. */
@@ -254,11 +256,11 @@ function githubSteps({
 
 function customSteps({
   issuerUrl,
+  issuerKnown,
   hasAudience,
   workload,
 }: ConsoleStepsInput): ConsoleSteps {
-  const known = !issuerUrl.includes('<');
-  const discovery = known
+  const discovery = issuerKnown
     ? `Fetch \`${issuerUrl.replace(/\/+$/, '')}/.well-known/openid-configuration\` and work out which product this is.`
     : 'Ask me for the issuer URL, fetch its `/.well-known/openid-configuration` and work out which product this is.';
   if (workload) {

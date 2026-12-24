@@ -147,7 +147,8 @@ function ConnectPage() {
             aria-controls={
               shown ? `${optionsId} ${optionsId}-endpoints` : undefined
             }
-            onClick={() => setOpen(!shown)}
+            // A wrong value keeps its field in view.
+            onClick={() => setOpen(!shown || invalid)}
             iconRight={
               <ChevronDown
                 aria-hidden="true"

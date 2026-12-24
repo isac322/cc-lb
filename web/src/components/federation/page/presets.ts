@@ -83,12 +83,11 @@ export function newRuleFor(issuer: FederationIssuer): RuleDraft {
   }
 }
 
+/** The claim that the generators match by default for this provider. */
 function firstCondition(preset: AdminIdpPreset): Condition {
   switch (preset) {
     case 'cloudflare_access':
       return newCondition('sub_exact');
-    case 'entra_id':
-      return newCondition('exact_claim', { claim: 'tid' });
     case 'github_actions':
       return newCondition('exact_claim', { claim: 'repository' });
     default:
@@ -104,16 +103,12 @@ export function presetDrafts(preset: AdminIdpPreset): {
   const { issuerUrlPlaceholder } = IDP_PRESETS[preset];
   const guide = PRESET_GUIDES.find(({ id }) => id === preset);
   const fixedUrl = preset === 'google_workspace' || preset === 'github_actions';
-  const rule = newRuleDraft(firstCondition(preset));
   return {
     issuer: {
       ...EMPTY_ISSUER,
       name: preset === 'custom_oidc' ? '' : (guide?.name ?? ''),
       issuerUrl: fixedUrl ? issuerUrlPlaceholder : '',
     },
-    rule:
-      preset === 'github_actions'
-        ? { ...rule, mode: 'explicit_principal' }
-        : rule,
+    rule: newRuleDraft(firstCondition(preset)),
   };
 }

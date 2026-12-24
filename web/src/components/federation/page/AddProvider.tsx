@@ -54,7 +54,6 @@ import {
   issuerBody,
   issuerErrors,
   mergeDraft,
-  newCondition,
   RULE_FIELD_LABELS,
   type RuleDraft,
   type RuleErrors,
@@ -145,8 +144,6 @@ const OPEN_CLAIM_VALUES: Record<string, string> = {
   repository: '<owner>/<repo>',
 };
 
-const OPEN_ISSUER_URL = 'https://<your-identity-provider>';
-const OPEN_AUDIENCE = '<client-id-or-audience>';
 const OPEN_PROXY_URL = 'https://<your-cc-lb-host>';
 
 /** Typed settings that have no placeholder of their own in the prompt. */
@@ -158,19 +155,12 @@ const NAMED_WHEN_UNUSABLE = [
   'fallbackSubjectClaim',
 ] as const;
 
-/** Starting values of a provider, the way each path asks for them. */
+/** Starting values of a provider. The prompt names it when nobody did. */
 function draftsFor(id: AdminIdpPreset, path: AddPath) {
   const drafts = presetDrafts(id);
-  if (path === 'manual') return drafts;
-  return {
-    // Blank: the prompt names it.
-    issuer: { ...drafts.issuer, name: '' },
-    // The agent path asks for the email domain, not for a subject.
-    rule:
-      id === 'cloudflare_access'
-        ? { ...drafts.rule, conditions: [newCondition('email_domain')] }
-        : drafts.rule,
-  };
+  return path === 'manual'
+    ? drafts
+    : { ...drafts, issuer: { ...drafts.issuer, name: '' } };
 }
 
 /**
@@ -180,7 +170,7 @@ function draftsFor(id: AdminIdpPreset, path: AddPath) {
 function claimInput(
   rule: RuleDraft,
   errors: RuleErrors,
-  tenant: string | undefined,
+  preset: AdminIdpPreset,
 ): Pick<AdminSetupInput, 'matchHint' | 'allowUnrestricted'> {
   if (rule.conditions.length === 0) return { allowUnrestricted: true };
   const claims = claimsOf({
@@ -194,9 +184,10 @@ function claimInput(
             claim: row.claim.trim() || '<claim>',
             values: [],
             value:
-              (row.claim.trim() === 'tid' ? tenant : undefined) ??
               OPEN_CLAIM_VALUES[row.claim.trim()] ??
-              OPEN_VALUES[row.field],
+              (preset === 'cloudflare_access' && row.field === 'sub_exact'
+                ? '<cloudflare-access-sub>'
+                : OPEN_VALUES[row.field]),
           },
     ),
   });
@@ -391,12 +382,13 @@ export function AddProvider({
       // Accepted for one provider, never for the next one.
       allowUnverifiedEmail: next.rule.allowUnverifiedEmail,
     };
-    const byClaim = [...rule.conditions, ...next.rule.conditions].some(
-      ({ field }) => field === 'exact_claim',
-    );
+    const [asked] = start.rule.conditions;
+    const [asks] = next.rule.conditions;
+    const otherQuestion =
+      asked?.field !== asks?.field || asked?.claim !== asks?.claim;
     setIssuer(mergeDraft(start.issuer, issuer, next.issuer).draft);
     setRule(
-      byClaim || rule.mode !== next.rule.mode
+      otherQuestion || rule.mode !== next.rule.mode
         ? {
             ...merged,
             conditions: next.rule.conditions,
@@ -428,16 +420,7 @@ export function AddProvider({
       });
       setStart({ ...start, issuer: { ...start.issuer, name } });
     }
-    if (next === 'agent') {
-      if (!preset) pick('google_workspace', next);
-      else if (
-        preset === 'cloudflare_access' &&
-        rule.conditions.length === 1 &&
-        rule.conditions.every(conditionIsBlank)
-      ) {
-        setRule({ ...rule, conditions: [newCondition('email_domain')] });
-      }
-    }
+    if (next === 'agent' && !preset) pick('google_workspace', next);
     setPath(next);
   };
 
@@ -543,19 +526,15 @@ export function AddProvider({
     const usable = (key: (typeof NAMED_WHEN_UNUSABLE)[number]) =>
       typedIssuerErrors[key] ? '' : issuer[key];
     const usableAccount = accountError(presetId, account) ? '' : account;
-    const custom = presetId === 'custom_oidc';
-    const issuerUrl =
-      usable('issuerUrl').trim() ||
-      accountIssuerUrl(presetId, usableAccount) ||
-      (custom ? OPEN_ISSUER_URL : '');
     return {
       adminUrl: urlErrors.admin ? '' : adminUrl,
       proxyUrl: urlErrors.proxy ? OPEN_PROXY_URL : proxyUrl,
       idpPreset: presetId,
       mappingMode: rule.mode,
-      customIssuerUrl: issuerUrl,
-      customAudiences:
-        audiences.length > 0 || !custom ? issuer.audiences : OPEN_AUDIENCE,
+      customIssuerUrl:
+        usable('issuerUrl').trim() ||
+        (accountIssuerUrl(presetId, usableAccount) ?? ''),
+      customAudiences: issuer.audiences,
       proxyHeader: usable('proxyHeader'),
       fallbackSubjectClaim: usable('fallbackSubjectClaim'),
       account: usableAccount,
@@ -563,11 +542,7 @@ export function AddProvider({
       jwksUri: usable('jwksUri'),
       inlineJwks: usable('inlineJwks'),
       issuerEnabled: issuer.enabled,
-      ...claimInput(
-        rule,
-        typedRuleErrors,
-        issuerUrl.match(/microsoftonline\.com\/([0-9a-f-]{36})\//i)?.[1],
-      ),
+      ...claimInput(rule, typedRuleErrors, presetId),
       rule: ruleLater
         ? null
         : {
@@ -584,7 +559,10 @@ export function AddProvider({
           },
       unusable: [
         ...NAMED_WHEN_UNUSABLE.filter(
-          (key) => typedIssuerErrors[key] && !(custom && key === 'issuerUrl'),
+          (key) =>
+            typedIssuerErrors[key] &&
+            // The prompt already asks for this one by its example.
+            !(presetId === 'custom_oidc' && key === 'issuerUrl'),
         ).map((key) => ISSUER_FIELD_LABELS[key]),
         ...(!ruleLater && typedRuleErrors.ttl ? [RULE_FIELD_LABELS.ttl] : []),
         ...(!ruleLater && typedRuleErrors.fallback
@@ -673,8 +651,9 @@ export function AddProvider({
       : [
           typedRuleErrors.ttl,
           typedRuleErrors.fallback,
-          // A single condition is a question of step 2.
-          ...(rule.conditions.length > 1
+          // The preset's own condition is a question of step 2.
+          ...(rule.conditions.length > 1 ||
+          rule.conditions[0]?.field !== start.rule.conditions[0]?.field
             ? Object.values(typedRuleErrors.conditions)
             : []),
         ]),
@@ -809,8 +788,6 @@ export function AddProvider({
         rule={rule}
         onRule={(patch) => setRule({ ...rule, ...patch })}
         ruleErrors={typedRuleErrors}
-        issuerShown={issuerShown}
-        ruleShown={ruleShown}
         ruleLater={ruleLater}
         principals={data.principalsQuery.data?.principals ?? null}
         addresses={
