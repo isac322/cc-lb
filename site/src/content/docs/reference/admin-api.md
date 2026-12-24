@@ -68,7 +68,7 @@ Use these fields on `POST /admin/v1/upstreams` to create a Vertex upstream:
 | --- | --- | --- |
 | `project_id` | string | Regional Google Cloud project identifier or number. |
 | `location` | string | Primary regional Vertex location. |
-| `fallback_locations` | string array | Optional ordered list of up to eight more locations. cc-lb may process requests there when the primary does not serve the model. |
+| `fallback_locations` | string array | Optional ordered list of up to eight more locations. cc-lb may process requests there when the primary does not serve the model. When empty, `global` without a custom `base_url` also uses `us` and `eu`. |
 | `express` | boolean | Selects the Vertex Express API-key target. |
 | `api_version` | `"v1"` \| `"v1beta1"` | Vertex API path version. |
 | `vertex_credential_type` | string | Required for `vertex_credential`: `service_account`, `authorized_user`, or `impersonated_service_account`. |

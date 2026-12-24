@@ -39,8 +39,15 @@ fn choose(
         operation,
         now_unix_secs,
     );
+    // Catalogs can omit models that work. Only a refusal may move a request out
+    // of a primary location whose alternatives the operator did not list.
+    let automatic = view
+        .upstream_by_id(records[0].id)
+        .and_then(|record| record.vertex.as_ref())
+        .is_some_and(|config| config.fallback_locations.is_empty());
+    let refused = support[0] == LocationSupport::Rejected || tried.contains(&0);
     let best = (0..support.len())
-        .filter(|&index| available(index))
+        .filter(|&index| available(index) && (index == 0 || refused || !automatic))
         .min_by_key(|&index| {
             let rejected = support[index] == LocationSupport::Rejected;
             let mute = custom_voice && location_of(&records[index]) != Some("global");

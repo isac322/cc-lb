@@ -131,9 +131,11 @@ its JSON credential through `PUT /admin/v1/upstreams/{id}/google-credential`
 with the credential's type and the current `ETag` in `If-Match`. The write
 can change the stored credential type. See the [Vertex admin fields](/docs/reference/admin-api/#upstream-vertex-fields).
 
-Vertex offers different models in different locations. A regional upstream can
-list `fallback_locations` that cc-lb may use when its primary location does not
-serve the requested model. Requests may be processed in any location you list.
+Vertex offers different models in different locations. An upstream whose location
+is `global`, without a custom base URL or a list of its own, also uses `us` and
+`eu` for models that `global` does not serve. Any other location keeps every
+request, unless you list `fallback_locations` that cc-lb may use instead.
+Requests may be processed in any of these locations.
 Explicit cached content stays in the primary location. A resumed Live session
 returns to the location that issued its handle.
 See [Vertex fallback locations](/docs/reference/source/runtime-management/#vertex-fallback-locations).

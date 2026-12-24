@@ -380,25 +380,89 @@ fn drain(
 }
 
 #[tokio::test]
-async fn qa_loc_1_no_fallback_sends_the_same_request_and_never_learns() {
-    let upstream = record(1, "project-1", "global", &[]);
-    let proxy = Proxy::new(vec![upstream.clone()]);
+async fn qa_loc_global_moves_to_the_multi_regions_without_configuration() {
+    let proxy = Proxy::new(vec![record(1, "project-1", "global", &[])]);
+    assert_eq!(proxy.generate().await.0, StatusCode::OK);
+    assert_eq!(proxy.google.take_calls(), ["project-1/global"]);
+
     proxy
         .google
         .reply("project-1", "global", 404, missing_model("global"));
+    proxy
+        .google
+        .reply("project-1", "us", 404, missing_model("us"));
+    assert_eq!(proxy.generate().await.0, StatusCode::OK);
+    assert_eq!(
+        proxy.google.take_calls(),
+        ["project-1/global", "project-1/us", "project-1/eu"]
+    );
+    assert_eq!(proxy.generate().await.0, StatusCode::OK);
+    assert_eq!(proxy.google.take_calls(), ["project-1/eu"]);
+}
+
+#[tokio::test]
+async fn qa_loc_a_catalog_alone_never_moves_a_request_out_of_global() {
+    let upstream = record(1, "project-1", "global", &[]);
+    let proxy = Proxy::new(vec![upstream.clone()]);
+    proxy.list(&upstream, "global", &["other"]);
+    proxy.list(&upstream, "eu", &[MODEL]);
+    proxy.list(&upstream, "us", &["other"]);
+    assert_eq!(proxy.generate().await.0, StatusCode::OK);
+    assert_eq!(proxy.google.take_calls(), ["project-1/global"]);
+
+    // After a refusal the catalogs choose among the other locations.
+    proxy
+        .google
+        .reply("project-1", "global", 404, missing_model("global"));
+    assert_eq!(proxy.generate().await.0, StatusCode::OK);
+    assert_eq!(
+        proxy.google.take_calls(),
+        ["project-1/global", "project-1/eu"]
+    );
+}
+
+#[tokio::test]
+async fn qa_loc_global_with_a_custom_origin_or_a_list_adds_nothing() {
+    let mut custom = record(1, "project-1", "global", &[]);
+    custom.base_url = Some("https://gateway.example/".parse().unwrap());
+    for (upstream, expected) in [
+        (custom, vec!["project-1/global"]),
+        (
+            record(1, "project-1", "global", &["europe-west4"]),
+            vec!["project-1/global", "project-1/europe-west4"],
+        ),
+    ] {
+        let proxy = Proxy::new(vec![upstream]);
+        for location in ["global", "europe-west4"] {
+            proxy
+                .google
+                .reply("project-1", location, 404, missing_model(location));
+        }
+        assert_eq!(proxy.generate().await.0, StatusCode::NOT_FOUND);
+        assert_eq!(proxy.google.take_calls(), expected);
+    }
+}
+
+#[tokio::test]
+async fn qa_loc_1_chosen_region_sends_the_same_request_and_never_learns() {
+    let upstream = record(1, "project-1", "us", &[]);
+    let proxy = Proxy::new(vec![upstream.clone()]);
+    proxy
+        .google
+        .reply("project-1", "us", 404, missing_model("us"));
     // Evidence cannot appear for this upstream, but it must not matter either.
-    proxy.list(&upstream, "us", &[MODEL]);
+    proxy.list(&upstream, "global", &[MODEL]);
     for _ in 0..2 {
         let (status, body) = proxy.generate().await;
         assert_eq!(status, StatusCode::NOT_FOUND);
-        assert_eq!(body, missing_model("global"));
-        assert_eq!(proxy.google.take_calls(), ["project-1/global"]);
+        assert_eq!(body, missing_model("us"));
+        assert_eq!(proxy.google.take_calls(), ["project-1/us"]);
     }
     let requests = proxy.google.requests.lock().unwrap();
     assert_eq!(
         requests[0].0,
         format!(
-            "https://aiplatform.googleapis.com/v1beta1/projects/project-1/locations/global/publishers/google/models/{MODEL}:generateContent"
+            "https://aiplatform.us.rep.googleapis.com/v1beta1/projects/project-1/locations/us/publishers/google/models/{MODEL}:generateContent"
         )
     );
     assert_eq!(
@@ -772,8 +836,12 @@ async fn qa_loc_12_configuration_change_discards_what_was_learned() {
     edited.vertex.as_mut().unwrap().fallback_locations.clear();
     edited.revision = 3;
     proxy.replace(vec![edited]);
-    assert_eq!(proxy.generate().await.0, StatusCode::NOT_FOUND);
-    assert_eq!(proxy.google.take_calls(), ["project-1/global"]);
+    assert_eq!(proxy.generate().await.0, StatusCode::OK);
+    assert_eq!(
+        proxy.google.take_calls(),
+        ["project-1/global", "project-1/us"],
+        "a cleared list returns to the automatic locations"
+    );
 }
 
 #[tokio::test]
@@ -848,6 +916,23 @@ async fn qa_loc_failover_budget_and_cooldown_use_the_actual_location() {
             error(500, "Internal error.")
         )
     );
+}
+
+#[tokio::test]
+async fn qa_loc_a_rate_limited_global_never_moves_to_an_automatic_location() {
+    // Both credentials share one project, so they share its rate limit.
+    let proxy = Proxy::new(vec![
+        record(1, "project-1", "global", &[]),
+        record(2, "project-1", "global", &[]),
+    ]);
+    proxy.google.reply(
+        "project-1",
+        "global",
+        429,
+        error(429, "Resource exhausted."),
+    );
+    assert_eq!(proxy.generate().await.0, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(proxy.google.take_calls(), ["project-1/global"]);
 }
 
 #[tokio::test]

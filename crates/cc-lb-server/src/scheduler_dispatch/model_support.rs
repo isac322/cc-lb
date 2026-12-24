@@ -593,10 +593,7 @@ fn eligible(view: &DynamicView, upstream: &UpstreamRecord) -> bool {
             UpstreamKind::VertexCredential => {
                 (upstream.credential_mode == CredentialMode::Wif
                     || upstream.api_key_ciphertext.is_some())
-                    && upstream
-                        .vertex
-                        .as_ref()
-                        .is_some_and(|config| !config.fallback_locations.is_empty())
+                    && !upstream.vertex_location_choices().is_empty()
             }
             UpstreamKind::AnthropicOauth
             | UpstreamKind::GeminiOauth

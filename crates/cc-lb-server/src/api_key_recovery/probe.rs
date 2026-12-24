@@ -15,7 +15,8 @@
 //! forever. Only when the model is missing or unsafe, or the provider
 //! definitively says the model does not exist, the probe lists the provider's
 //! models once and makes one inference with a low-cost text model other than
-//! the rejected one. Billing, credential, transient, and ambiguous responses
+//! the rejected one. A Vertex model is first tried in the other locations that
+//! the upstream allows. Billing, credential, transient, and ambiguous responses
 //! never cause a second inference. Each send and WIF mint has a 10-second
 //! deadline. Together they have 30 seconds within the 60-second lease.
 //!
@@ -78,8 +79,10 @@ pub(super) async fn check(
     let Some(target) = Target::new(aead, record) else {
         return ProbeResult::Inconclusive;
     };
-    probe(api, target, model)
+    tokio::time::timeout(api.limits().per_probe * 3, probe(api, target, model))
         .await
+        .ok()
+        .flatten()
         .unwrap_or(ProbeResult::Inconclusive)
 }
 
@@ -179,6 +182,29 @@ async fn probe(api: &AnthropicOrgApi, target: Target<'_>, model: &str) -> Option
         let result = verdict(record, status, &body);
         if result != ProbeResult::Inconclusive || !model_rejected(record.kind, status, &body) {
             return Some(result);
+        }
+        // Traffic may have used another allowed Vertex location for this model.
+        let mut refused = refuses_vertex_model(&body, model);
+        for location in record.vertex_location_choices().into_iter().skip(1) {
+            if !refused {
+                break;
+            }
+            let elsewhere = UpstreamRecord {
+                vertex: Some(record.vertex.as_ref()?.at(location)?),
+                ..record.clone()
+            };
+            let target = Target {
+                record: &elsewhere,
+                auth_name: target.auth_name,
+                auth_value: target.auth_value.clone(),
+                quota_project: target.quota_project.clone(),
+            };
+            let (status, body) = send(api, target.inference(model)?).await?;
+            let result = verdict(record, status, &body);
+            if result != ProbeResult::Inconclusive || !model_rejected(record.kind, status, &body) {
+                return Some(result);
+            }
+            refused = refuses_vertex_model(&body, model);
         }
     }
     let (status, body) = send(api, target.discovery()?).await?;
@@ -397,6 +423,17 @@ fn safe_model(kind: UpstreamKind, model: &str) -> bool {
                 | UpstreamKind::VertexApiKey
                 | UpstreamKind::VertexCredential
         ) || model_id(model).is_ok())
+}
+
+/// Whether Google says that this location does not serve `model`.
+fn refuses_vertex_model(body: &[u8], model: &str) -> bool {
+    sonic_rs::from_slice::<serde_json::Value>(body).is_ok_and(|error| {
+        error
+            .pointer("/error/message")
+            .and_then(serde_json::Value::as_str)
+            .zip(model_id(model).ok())
+            .is_some_and(|(message, id)| cc_lb_vertex_rewrite::rejects_publisher_model(message, id))
+    })
 }
 
 /// True only for the provider's specific "this model does not exist or is
@@ -1069,6 +1106,81 @@ mod tests {
         );
         assert_eq!(header(&seen, "x-goog-api-key"), Some(KEY));
         assert_eq!(json_body(&seen), gemini_body());
+    }
+
+    #[tokio::test]
+    async fn vertex_probe_follows_the_model_to_another_allowed_location() {
+        let missing = |location: &str| {
+            Bytes::from(format!(
+                r#"{{"error":{{"code":404,"message":"Publisher model `projects/probe-project/locations/{location}/publishers/google/models/gemini-2.5-flash` was not found or your project does not have access to it.","status":"NOT_FOUND"}}}}"#
+            ))
+        };
+        let (base, log) = serve(
+            vec![
+                (StatusCode::NOT_FOUND, missing("global")),
+                (StatusCode::OK, Bytes::from_static(GEMINI_OK.as_bytes())),
+            ],
+            None,
+        )
+        .await;
+        let aead = aead();
+        let mut record = record(&aead, UpstreamKind::VertexApiKey, Some(base));
+        record.vertex = Some(VertexUpstreamConfig {
+            target: VertexTarget::Regional {
+                project_id: "probe-project".into(),
+                location: "global".into(),
+            },
+            api_version: VertexApiVersion::V1,
+            fallback_locations: vec!["us".into(), "eu".into()],
+        });
+
+        assert_eq!(
+            check(&api(), &aead, &record, "gemini-2.5-flash").await,
+            ProbeResult::Recovered
+        );
+        let seen = log.lock().expect("log lock");
+        let paths: Vec<_> = seen
+            .iter()
+            .map(|seen| seen.path_and_query.as_str())
+            .collect();
+        assert_eq!(
+            paths,
+            ["global", "us"].map(|location| format!(
+                "/v1/projects/probe-project/locations/{location}/publishers/google/models/gemini-2.5-flash:generateContent"
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn vertex_probe_stays_put_when_another_resource_is_missing() {
+        let other = r#"{"error":{"code":404,"message":"Tuned model resource was not found.","status":"NOT_FOUND"}}"#;
+        let (base, log) = serve(
+            script(&[
+                (StatusCode::NOT_FOUND, other),
+                (StatusCode::FORBIDDEN, "{}"),
+            ]),
+            None,
+        )
+        .await;
+        let aead = aead();
+        let mut record = record(&aead, UpstreamKind::VertexApiKey, Some(base));
+        record.vertex = Some(VertexUpstreamConfig {
+            target: VertexTarget::Regional {
+                project_id: "probe-project".into(),
+                location: "global".into(),
+            },
+            api_version: VertexApiVersion::V1,
+            fallback_locations: vec!["us".into(), "eu".into()],
+        });
+
+        check(&api(), &aead, &record, "gemini-2.5-flash").await;
+        let seen = log.lock().expect("log lock");
+        assert!(!seen.is_empty());
+        assert!(
+            seen.iter()
+                .all(|seen| !seen.path_and_query.contains("/locations/us/")),
+            "only a refusal of the model moves the probe"
+        );
     }
 
     #[tokio::test]

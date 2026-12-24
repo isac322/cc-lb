@@ -2079,13 +2079,10 @@ impl DbCompositeSignerFactory {
                     ) {
                         prebuilt_static_signers.insert(record.id, signer);
                     }
-                    if let Some(config) = record
-                        .vertex
-                        .as_ref()
-                        .filter(|config| !config.fallback_locations.is_empty())
-                    {
-                        let signers = config
-                            .locations()
+                    let locations = record.vertex_location_choices();
+                    if !locations.is_empty() {
+                        let signers = locations
+                            .into_iter()
                             .filter_map(|location| {
                                 let signer = build_static_signer_for_record(
                                     &record_at_location(record, location)?,

@@ -50,7 +50,7 @@ The embedded admin web is where operators verify pool health, inspect quota move
 - OpenAI decides whether to redeem a selected Codex reset credit. Show quota and expiry to inform the operator without requiring a usage threshold or a current quota reading. Distinguish a confirmed rejection from an uncertain result, and never resubmit a claim automatically.
 - For workload identity (WIF), distinguish a current billing stop from a past rejection. Show the provider-specific remedy and whether automatic checks can run. Verifying an identity exchange does not verify that billing has recovered.
 - Audio tokens are part of the input and output counts, never an addition to them. Show them only when the provider reports them, and keep an unknown cost distinct from a free request.
-- Vertex fallback locations are opt-in because they change where Google processes requests. Say so where operators edit the list, and never suggest or prefill locations.
+- A `global` Vertex upstream uses `us` and `eu` by itself for models that `global` does not serve. Any other location is a deliberate choice, so its fallback locations are opt-in. Say so where operators edit the list, and never prefill locations.
 - Terminology to keep: upstream, principal, proxy key (never "API key" for downstream client credentials), pool, window (`5h`, `7d`, `7d_fable`, `1mo`), plugin chain, router / shape slots, warm-up, keepalive, federation, workload identity (WIF).
 
 ## Evidence on Hand

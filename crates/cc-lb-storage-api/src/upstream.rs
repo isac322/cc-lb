@@ -245,6 +245,25 @@ pub struct UpstreamRecord {
 }
 
 impl UpstreamRecord {
+    /// The Vertex locations to choose from, primary first, or empty when there
+    /// is no choice. A custom origin serves one location, so only a configured
+    /// list can offer more there.
+    pub fn vertex_location_choices(&self) -> Vec<&str> {
+        let Some(config) = self
+            .vertex
+            .as_ref()
+            .filter(|config| self.base_url.is_none() || !config.fallback_locations.is_empty())
+        else {
+            return Vec::new();
+        };
+        let locations: Vec<&str> = config.locations().collect();
+        if locations.len() > 1 {
+            locations
+        } else {
+            Vec::new()
+        }
+    }
+
     /// Fingerprint of the stored OAuth credential ciphertext. Every
     /// credential write — refresh, reauthorization, replacement — advances
     /// `oauth_token_generation` and produces new ciphertext (random nonce).
