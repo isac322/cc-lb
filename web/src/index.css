@@ -17,8 +17,6 @@
   /* Type roles, all in rem so the browser font size scales them. Each
      `text-<role>` utility sets size, line height, weight and tracking.
      12px is the floor. */
-  --text-2xs: 0.75rem;
-  --text-2xs--line-height: 1rem;
 
   --text-figure: 1.625rem;
   --text-figure--line-height: 2rem;
@@ -229,7 +227,7 @@
     /* `hover-bg` composited on the sheet as one opaque fill, for rows whose
        sticky cells must hide content scrolled underneath. */
     --color-row-hover-solid: color-mix(in srgb, var(--color-bg), rgb(255 255 255) 4%);
-    /* The faint fill between two gate brackets. */
+    /* The faint fill of the chosen segment in a request's timeline. */
     --color-selected: rgb(255 255 255 / 0.06);
     /* The current place; `hover` and `pressed` are its neighbours. */
     --color-place: color-mix(in srgb, var(--color-accent) 18%, transparent);
@@ -607,7 +605,7 @@
    list row, tile, table row), a line under a place in a row (`gate-across`:
    tabs, top bar, phone bar). `gate` is the shell's own navigation, `gate-quiet`
    places inside a page. Only for places; never on buttons, filters or as
-   decoration. `data-selection="brackets"` on <html> draws the earlier look. */
+   decoration. */
 @layer utilities {
   .gate,
   .gate-quiet {
@@ -674,11 +672,11 @@
       [aria-selected="true"],
       [data-selected="true"]
     ) {
-    box-shadow: -10px 0 0 var(--gate-gutter, var(--color-place)),
-      10px 0 0 var(--gate-gutter, var(--color-place));
+    box-shadow: -10px 0 0 var(--color-place),
+      10px 0 0 var(--color-place);
     &:hover {
-      box-shadow: -10px 0 0 var(--gate-gutter, var(--color-place-hover)),
-        10px 0 0 var(--gate-gutter, var(--color-place-hover));
+      box-shadow: -10px 0 0 var(--color-place-hover),
+        10px 0 0 var(--color-place-hover);
     }
     & > :first-child::before {
       content: var(--gate-cell, "");
@@ -700,77 +698,11 @@
   }
 }
 @layer components {
-  tr:is(.gate, .gate-quiet) > :is(:first-child, :last-child) {
+  tr:is(.gate, .gate-quiet) > :first-child {
     position: relative;
   }
 }
 
-/* The compared alternative: two square brackets over a faint fill, ink in the
-   shell's navigation and mute inside a page. */
-@layer utilities {
-  :root[data-selection="brackets"] {
-    --color-place: var(--color-selected);
-    --color-place-hover: var(--color-selected);
-    & .gate-quiet {
-      --gate-ink: var(--color-text-muted);
-    }
-    & :is(.gate, .gate-quiet)::before,
-    & :is(.gate, .gate-quiet)::after,
-    & tr:is(.gate, .gate-quiet) > :first-child::before,
-    & tr:is(.gate, .gate-quiet) > :last-child::after {
-      position: absolute;
-      inset-block: 0;
-      width: 6px;
-      height: auto;
-      border: 1.5px solid var(--gate-ink, var(--color-text));
-      border-radius: 0;
-      background: none;
-      pointer-events: none;
-    }
-    & :is(.gate, .gate-quiet)::after {
-      content: "";
-      opacity: 0;
-      transition: opacity 150ms ease-out;
-    }
-    & tr:is(.gate, .gate-quiet)::after {
-      content: var(--gate-row, none);
-    }
-    & :is(.gate, .gate-quiet)::before {
-      inset-inline: var(--gate-edge, 0) auto;
-      border-right: 0;
-    }
-    & :is(.gate, .gate-quiet)::after {
-      inset-inline: auto var(--gate-edge, 0);
-      border-left: 0;
-    }
-    & :is(.gate, .gate-quiet):is(
-        [aria-current]:not([aria-current="false"]),
-        [aria-selected="true"],
-        [aria-checked="true"][role="radio"],
-        [data-selected="true"]
-      ) {
-      border-radius: 0;
-      font-weight: 500;
-      &::after {
-        opacity: 1;
-      }
-    }
-    & tr:is(.gate, .gate-quiet) > :first-child::before {
-      inset-inline: -10px auto;
-      border-right: 0;
-    }
-    & tr:is(.gate, .gate-quiet):is(
-        [aria-current="true"],
-        [aria-selected="true"],
-        [data-selected="true"]
-      )
-      > :last-child::after {
-      content: var(--gate-cell, "");
-      inset-inline: auto -10px;
-      border-left: 0;
-    }
-  }
-}
 /* For a table row laid out as a card (`display: flex` or `block`, usually
    under a container variant): the row itself
    draws the mark, in the same gutter. */

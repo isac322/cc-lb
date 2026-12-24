@@ -54,7 +54,6 @@ export function BillingNotice({ billing }: { billing: BillingChecks }) {
   if (failed.length > 0) {
     return (
       <Notice
-        tone="warning"
         title={billingGap(billing)}
         action={<Button onClick={retry}>Retry</Button>}
       >

@@ -27,11 +27,6 @@ import {
 import { PluginDeleteDialog } from './PluginDeleteDialog';
 import { pluginSummary, SLOTS, supportsSlot, usesSummary } from './slots/model';
 
-const GROUP_CONTEXT = {
-  router: 'Router filters: they narrow or reorder the candidates.',
-  shape: 'Shapes: they edit what is sent and what comes back.',
-};
-
 /** Who uses a plugin, or only how many uses when the list cannot be read. */
 function UsedBy({ plugin }: { plugin: PluginEntry }) {
   const refs = usePluginReferences(plugin.refcount > 0 ? plugin.id : null);
@@ -208,8 +203,7 @@ export function PluginCatalog({
           </Button>
         }
       >
-        Plugins that are in use keep working. Check the admin connection and try
-        again.
+        Plugins in use keep working.
       </Notice>
     ) : (
       <CatalogSkeleton />
@@ -223,7 +217,7 @@ export function PluginCatalog({
     ...SLOTS.map((slot) => ({
       id: slot.id as string,
       title: slot.purpose,
-      context: GROUP_CONTEXT[slot.id],
+      context: undefined,
       plugins: entries.filter((plugin) => supportsSlot(plugin, slot.id)),
     })),
     {
@@ -238,13 +232,12 @@ export function PluginCatalog({
 
   return (
     <>
-      {entries.length > 0 ? (
+      {unused > 0 ? (
         <p
           data-testid="plugin-count-slot"
           className="mb-4 text-body tabular-nums text-text-faint"
         >
-          {entries.length} available,{' '}
-          {unused === 0 ? 'all in use' : `${unused} unused`}
+          {unused} unused
         </p>
       ) : null}
       {registry.isError ? (
@@ -267,7 +260,6 @@ export function PluginCatalog({
         <EmptyState
           headingLevel={2}
           title="No plugins yet"
-          description="cc-lb routes without them. Upload a .wasm file to add your own rule for choosing an upstream or changing a request."
           action={
             onUpload ? (
               <Button variant="primary" onClick={onUpload}>

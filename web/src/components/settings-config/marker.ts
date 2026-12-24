@@ -8,6 +8,8 @@ import { useConfigHistory, useStatus } from '../../lib/queries';
 interface MarkerState {
   /** Settings edited but not written to the config file. */
   readonly unsaved: number;
+  /** The Settings page is open; its save bar already tells the count. */
+  readonly pageOpen: boolean;
   /** Edits exist only in this tab, not in the server's saved draft. */
   readonly onlyInThisTab: boolean;
   /** Settings whose saved value is not the running one, once known. */
@@ -18,6 +20,7 @@ interface MarkerState {
 
 let state: MarkerState = {
   unsaved: 0,
+  pageOpen: false,
   onlyInThisTab: false,
   pendingRestart: null,
   savedAtUnixSecs: 0,
@@ -30,6 +33,7 @@ export function updateSettingsMarker(patch: Partial<MarkerState>) {
   const next = { ...state, ...patch };
   if (
     next.unsaved === state.unsaved &&
+    next.pageOpen === state.pageOpen &&
     next.onlyInThisTab === state.onlyInThisTab &&
     next.pendingRestart === state.pendingRestart &&
     next.savedAtUnixSecs === state.savedAtUnixSecs
@@ -78,9 +82,9 @@ export function useSettingsMarker(): {
   tone: 'neutral' | 'warn';
   srLabel: string | null;
 } {
-  const { unsaved } = useSyncExternalStore(subscribe, read, read);
+  const { unsaved, pageOpen } = useSyncExternalStore(subscribe, read, read);
   const { pending } = useRestartPending();
-  if (unsaved > 0)
+  if (unsaved > 0 && !pageOpen)
     return {
       label: `${unsaved} unsaved`,
       tone: 'neutral',

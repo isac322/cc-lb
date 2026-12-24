@@ -13,8 +13,8 @@ export function QuotaPanel({
   credits,
   history,
   ariaLabel,
-  layout = 'stack',
   height,
+  legend,
   className,
 }: {
   limits: readonly LimitRowData[];
@@ -22,27 +22,22 @@ export function QuotaPanel({
   history: HistoryData;
   /** Names the chart, e.g. "Anthropic pool history". */
   ariaLabel: string;
-  /** `side`: rows left of the chart once there is room for both. */
-  layout?: 'stack' | 'side';
   height?: number;
+  /** Whether this panel names the pace mark. */
+  legend?: boolean;
   className?: string;
 }) {
   const [isolated, setIsolated] = useState<string | null>(null);
   const size = height === undefined ? {} : { height };
   const failed = history.isError && history.series.length === 0;
   return (
-    <div className={cx('@container flex min-w-0 grow flex-col', className)}>
-      <div
-        className={cx(
-          'flex min-w-0 grow flex-col gap-4',
-          layout === 'side' &&
-            '@4xl:grid @4xl:grid-cols-[minmax(0,2fr)_minmax(0,3fr)] @4xl:items-start @4xl:gap-10',
-        )}
-      >
+    <div className={cx('flex min-w-0 grow flex-col', className)}>
+      <div className="flex min-w-0 grow flex-col gap-4">
         {limits.length > 0 || credits ? (
           <LimitRows
             limits={limits}
             credits={credits}
+            legend={legend}
             isolated={isolated}
             onIsolate={setIsolated}
           />
@@ -51,7 +46,7 @@ export function QuotaPanel({
         ) : failed ? null : (
           <p className="text-body-sm text-text-muted">No limit reading yet.</p>
         )}
-        <div className={cx('min-w-0', layout === 'stack' && 'mt-auto')}>
+        <div className="mt-auto min-w-0">
           {history.isPending ? (
             <div role="status" aria-label={`Loading ${ariaLabel}`}>
               <QuotaChartSkeleton {...size} />

@@ -11,8 +11,6 @@ import {
   configSettingName,
   configSettingText,
   getConfigValue,
-  recurringJobMetadata,
-  resolveConfigFieldGuidance,
   resolveConfigSchema,
   setConfigValue,
   unsetConfigValue,
@@ -205,7 +203,7 @@ function RowActions({
   path,
   changed,
   isSet,
-  hasDefault,
+  defaultText,
   onDone,
   onReset,
   onUnset,
@@ -214,7 +212,8 @@ function RowActions({
   path: string;
   changed: boolean;
   isSet: boolean;
-  hasDefault: boolean;
+  /** What the value goes back to; none means it can only leave the file. */
+  defaultText: string | null;
   /** Closes the row; given when something may keep it open. */
   onDone?: () => void;
   onReset: () => void;
@@ -251,14 +250,18 @@ function RowActions({
         <Button
           variant="ghost"
           aria-label={
-            hasDefault ? `Use default for ${name}` : `Remove ${name} from file`
+            defaultText === null
+              ? `Remove ${name} from file`
+              : `Use default for ${name}: ${defaultText}`
           }
           onClick={(event) => {
             onUnset();
             keepFocus(event.currentTarget);
           }}
         >
-          {hasDefault ? 'Use default' : 'Remove from file'}
+          {defaultText === null
+            ? 'Remove from file'
+            : `Use default: ${defaultText}`}
         </Button>
       ) : null}
     </div>
@@ -401,38 +404,50 @@ function OverrideHelp({ reading }: { reading: SettingReading }) {
   );
 }
 
+/** The value "Use default" sets, as its button names it. */
+function fallbackText(
+  path: string,
+  reading: SettingReading,
+  locale: string,
+): string | null {
+  return reading.fallback === undefined
+    ? null
+    : formatSetting(path, reading.fallback, locale);
+}
+
+/** What neither the row, its note nor its buttons say. */
 function detailFacts(
   path: string,
   reading: SettingReading,
   locale: string,
+  canEdit: boolean,
   format: { label: string; value: string } | null,
 ) {
   const facts: { label: string; value: ReactNode }[] = [
     { label: 'Config key', value: <ConfigKey path={path} /> },
   ];
   if (format) facts.push(format);
-  if (reading.fallback !== undefined && !reading.isDefault)
+  if (!canEdit && reading.fallback !== undefined && !reading.isDefault)
     facts.push({
       label: 'Default',
       value: formatSetting(path, reading.fallback, locale),
     });
-  if (reading.override || reading.awaitingRestart)
-    facts.push(
-      {
-        label: 'In the file',
-        value:
-          reading.file === undefined
-            ? 'Not set'
-            : formatSetting(path, reading.file, locale),
-      },
-      {
-        label: 'Running',
-        value:
-          reading.running === undefined
-            ? 'Not set'
-            : formatSetting(path, reading.running, locale),
-      },
-    );
+  if (reading.override && (reading.changed || !canEdit))
+    facts.push({
+      label: 'In the file',
+      value:
+        reading.file === undefined
+          ? 'Not set'
+          : formatSetting(path, reading.file, locale),
+    });
+  if (reading.changed && reading.awaitingRestart && !reading.override)
+    facts.push({
+      label: 'Running',
+      value:
+        reading.running === undefined
+          ? 'Not set'
+          : formatSetting(path, reading.running, locale),
+    });
   return facts;
 }
 
@@ -447,11 +462,6 @@ function ScalarRow({ row }: { row: Extract<SettingRow, { kind: 'value' }> }) {
   const { text } = configSettingText(path);
   const info = scalarInfo(data.schema, leaf.schema);
   const reading = readSetting(data, value, path);
-  const guidance = resolveConfigFieldGuidance(
-    path,
-    info.description,
-    leaf.kind,
-  );
   const risk = settingRisk(path, reading.draft);
   const problem = reading.changed
     ? localError(path, info, reading.draft, locale)
@@ -492,27 +502,13 @@ function ScalarRow({ row }: { row: Extract<SettingRow, { kind: 'value' }> }) {
     path,
     reading,
     locale,
+    canEdit,
     range
       ? { label: 'Allowed', value: range }
       : format
         ? { label: 'Format', value: format }
         : null,
   );
-  if (guidance.lower) facts.push({ label: 'Lower', value: guidance.lower });
-  if (guidance.higher) facts.push({ label: 'Higher', value: guidance.higher });
-  if (guidance.enabled)
-    facts.push({
-      label: text?.inverted ? 'Off' : 'On',
-      value: guidance.enabled,
-    });
-  if (guidance.disabled)
-    facts.push({
-      label: text?.inverted ? 'On' : 'Off',
-      value: guidance.disabled,
-    });
-  // The advice for an inverted key names the raw value.
-  if (guidance.recommendation && !text?.inverted)
-    facts.push({ label: 'Advice', value: guidance.recommendation });
   const editable = canEdit && info.type !== 'unknown';
   const editing = editable && (form || isOpen(path));
   return (
@@ -524,20 +520,8 @@ function ScalarRow({ row }: { row: Extract<SettingRow, { kind: 'value' }> }) {
         </RowValue>
       }
       // An error takes the place right under the field; the note follows it.
-      note={editing && messages.length === 0 ? note : null}
-      help={
-        <>
-          {editing ? (
-            <div role="status" className="pb-1 empty:hidden">
-              <IssueText id={errorId} messages={messages} />
-            </div>
-          ) : null}
-          {editing && messages.length > 0 && note ? (
-            <p className="pb-1 text-caption text-text-faint">{note}</p>
-          ) : null}
-          {text?.help ?? guidance.description}
-        </>
-      }
+      note={editing && messages.length === 0 && !reading.override ? note : null}
+      help={text ? text.help : info.description}
       editLabel={`Edit ${name}`}
       onEdit={editable ? () => setOpen(path, true) : undefined}
       editor={
@@ -553,6 +537,12 @@ function ScalarRow({ row }: { row: Extract<SettingRow, { kind: 'value' }> }) {
               describedBy={messages.length > 0 ? errorId : undefined}
               onChange={write}
             />
+            <div role="status" className="pt-1.5 empty:hidden">
+              <IssueText id={errorId} messages={messages} />
+            </div>
+            {messages.length > 0 && note && !reading.override ? (
+              <p className="pt-1 text-caption text-text-faint">{note}</p>
+            ) : null}
           </EditorFrame>
         ) : null
       }
@@ -570,7 +560,7 @@ function ScalarRow({ row }: { row: Extract<SettingRow, { kind: 'value' }> }) {
                 path={path}
                 changed={reading.changed}
                 isSet={!reading.isDefault}
-                hasDefault={reading.fallback !== undefined}
+                defaultText={fallbackText(path, reading, locale)}
                 onDone={done}
                 onReset={() => {
                   write(cloneJson(reading.file));
@@ -612,7 +602,6 @@ function SecretRow({ path }: { path: SecretPath }) {
   const stored = reading.draft !== undefined;
   const messages = toMessages(issues.filter((issue) => issue.path === path));
   const risk = settingRisk(path);
-  const guidance = resolveConfigFieldGuidance(path, undefined, 'string');
   const state =
     replacement !== null
       ? `New ${word} typed, not shown`
@@ -636,7 +625,7 @@ function SecretRow({ path }: { path: SecretPath }) {
         </RowValue>
       }
       note={editing ? state : null}
-      help={text?.help ?? guidance.description}
+      help={text?.help}
       editLabel={`Edit ${name}`}
       onEdit={canEdit ? () => setOpen(path, true) : undefined}
       editor={
@@ -683,7 +672,7 @@ function SecretRow({ path }: { path: SecretPath }) {
                 path={path}
                 changed={replacement !== null || reading.changed}
                 isSet={stored}
-                hasDefault={false}
+                defaultText={null}
                 onReset={() => {
                   replaceSecret(path, null);
                   if (reading.changed)
@@ -714,7 +703,6 @@ function SecretRow({ path }: { path: SecretPath }) {
 function BlockRow({ path }: { path: string }) {
   const { data, value, issues, canEdit, form, isOpen, setOpen, onChange } =
     useSettings();
-  const { effective: locale } = useLocale();
   const name = configSettingName(path);
   const { text } = configSettingText(path);
   const reading = readSetting(data, value, path);
@@ -738,7 +726,7 @@ function BlockRow({ path }: { path: string }) {
           {on || (reading.override && reading.running) ? 'On' : 'Off'}
         </RowValue>
       }
-      note={editing ? note : null}
+      note={editing && !reading.override ? note : null}
       help={text?.help}
       editLabel={`Edit ${name}`}
       onEdit={canEdit ? () => setOpen(path, true) : undefined}
@@ -781,14 +769,6 @@ function BlockRow({ path }: { path: string }) {
               <Facts
                 rows={[
                   { label: 'Config key', value: <ConfigKey path={path} /> },
-                  ...(reading.override
-                    ? [
-                        {
-                          label: 'Running',
-                          value: formatSetting(path, reading.running, locale),
-                        },
-                      ]
-                    : []),
                 ]}
               />
             </RowDetails>
@@ -798,7 +778,7 @@ function BlockRow({ path }: { path: string }) {
                 path={path}
                 changed={on !== wasOn}
                 isSet={false}
-                hasDefault={false}
+                defaultText={null}
                 onReset={() =>
                   onChange(
                     (wasOn
@@ -857,7 +837,9 @@ function ChoiceRow({ row }: { row: Extract<SettingRow, { kind: 'choice' }> }) {
           )}
         </RowValue>
       }
-      note={editing ? valueNote(path, reading, locale) : null}
+      note={
+        editing && !reading.override ? valueNote(path, reading, locale) : null
+      }
       help={text?.help}
       editLabel={`Edit ${name}`}
       onEdit={canEdit ? () => setOpen(path, true) : undefined}
@@ -886,7 +868,7 @@ function ChoiceRow({ row }: { row: Extract<SettingRow, { kind: 'choice' }> }) {
           <OverrideHelp reading={reading} />
           <RowFooter>
             <RowDetails name={name}>
-              <Facts rows={detailFacts(path, reading, locale, null)} />
+              <Facts rows={detailFacts(path, reading, locale, canEdit, null)} />
             </RowDetails>
             {canEdit ? (
               <RowActions
@@ -894,7 +876,7 @@ function ChoiceRow({ row }: { row: Extract<SettingRow, { kind: 'choice' }> }) {
                 path={path}
                 changed={reading.changed}
                 isSet={false}
-                hasDefault={false}
+                defaultText={null}
                 onReset={() => {
                   if (block === 'storage') forgetDatabaseUrls();
                   const filed = getConfigValue(data.file_config, block);
@@ -930,7 +912,6 @@ function JobRow({ row }: { row: Extract<SettingRow, { kind: 'job' }> }) {
   const { effective: locale } = useLocale();
   const errorId = useId();
   const { path } = row;
-  const key = path.slice(path.lastIndexOf('.') + 1);
   const name = configSettingName(path);
   const { text } = configSettingText(path);
   const reading = readSetting(data, value, path);
@@ -998,7 +979,7 @@ function JobRow({ row }: { row: Extract<SettingRow, { kind: 'job' }> }) {
         : reading.isDefault
           ? 'default'
           : null;
-  const unknown = !row.known && !recurringJobMetadata(key);
+  const unknown = !row.known && !text;
   const note = [unknown ? 'unknown key' : null, timing]
     .filter((part) => part !== null)
     .join(', ');
@@ -1020,9 +1001,9 @@ function JobRow({ row }: { row: Extract<SettingRow, { kind: 'job' }> }) {
         </RowValue>
       }
       help={
-        text?.help ??
-        recurringJobMetadata(key)?.purpose ??
-        'cc-lb does not know this job.'
+        unknown
+          ? 'Not a built-in job. The check fails until you remove or rename it.'
+          : text?.help
       }
       editLabel={`Edit ${name}`}
       onEdit={canEdit ? () => setOpen(path, true) : undefined}
@@ -1072,7 +1053,7 @@ function JobRow({ row }: { row: Extract<SettingRow, { kind: 'job' }> }) {
               <Facts
                 rows={[
                   { label: 'Config key', value: <ConfigKey path={path} /> },
-                  ...(reading.fallback === undefined
+                  ...(canEdit || reading.fallback === undefined
                     ? []
                     : [
                         {
@@ -1080,19 +1061,10 @@ function JobRow({ row }: { row: Extract<SettingRow, { kind: 'job' }> }) {
                           value: summarize((entry) => entry.fallback),
                         },
                       ]),
-                  ...(reading.changed || override
+                  ...(override
                     ? [
                         { label: 'In the file', value: before },
                         { label: 'Running', value: running },
-                      ]
-                    : []),
-                  ...(by('interval_secs')
-                    ? [
-                        {
-                          label: 'More often',
-                          value:
-                            'Fresher results, more database and provider load.',
-                        },
                       ]
                     : []),
                 ]}
@@ -1104,7 +1076,14 @@ function JobRow({ row }: { row: Extract<SettingRow, { kind: 'job' }> }) {
                 path={path}
                 changed={reading.changed}
                 isSet={!reading.isDefault}
-                hasDefault={reading.fallback !== undefined}
+                defaultText={
+                  reading.fallback === undefined
+                    ? null
+                    : summarize((entry) => entry.fallback).replace(
+                        /^Every/,
+                        'every',
+                      )
+                }
                 onDone={done}
                 onReset={() =>
                   onChange(
@@ -1163,11 +1142,11 @@ function ListRow({ path }: { path: string }) {
         <>
           {path.startsWith('federation.') ? (
             <p>
-              Add and change them on the{' '}
+              Added to the ones on the{' '}
               <Link to="/federation" className={INLINE_LINK_CLASS}>
                 Federation page
-              </Link>
-              . Entries in the file are edited in the file itself.
+              </Link>{' '}
+              at startup.
             </p>
           ) : null}
           {count > 0 ? (
@@ -1227,22 +1206,10 @@ function WifRow({ path }: { path: string }) {
       label="Workload identity"
       value={enabled === true ? 'On' : 'Off'}
       note="set at deployment"
-      help="Lets upstreams sign in to a provider with this deployment’s own identity instead of a stored key."
       editLabel="Edit workload identity"
       details={
         <>
-          <p>
-            Declared in cc-lb.toml or Helm values and applied on restart. It
-            cannot be changed here.{' '}
-            <Link
-              to="/settings"
-              search={{ category: 'credentials' }}
-              hash="workload-identities"
-              className={INLINE_LINK_CLASS}
-            >
-              View workload identities
-            </Link>
-          </p>
+          <p>Set in cc-lb.toml or the Helm values.</p>
           <Facts
             rows={[{ label: 'Config key', value: <ConfigKey path={path} /> }]}
           />

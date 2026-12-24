@@ -11,8 +11,6 @@ import {
 } from '../../../lib/creditHistory';
 import { useUpstreamHistory } from '../../../lib/hooks/useLimitHistory';
 import { useUpstreamStates } from '../../../lib/hooks/useUpstreamStates';
-import { sourceWords } from '../../../lib/limitNames';
-import { ago } from '../../../lib/numbers';
 import { capabilitiesOf } from '../../../lib/providers';
 import {
   useCreditHistory,
@@ -23,7 +21,7 @@ import {
   TIME_PRESET_OPTIONS,
   TIME_PRESET_SECONDS,
 } from '../../../lib/timePresets';
-import type { LimitView, UpstreamState } from '../../../lib/upstreamState';
+import type { UpstreamState } from '../../../lib/upstreamState';
 import {
   type LimitRowData,
   LimitRows,
@@ -81,32 +79,6 @@ function creditRow({ balance, balanceStale, status }: CodexCreditFacts) {
         ? `Last known balance: ${formatCreditInteger(balance)}`
         : null,
   };
-}
-
-/** "read 2 min ago from the usage API" */
-function readingWords(limits: readonly LimitView[]): string | undefined {
-  // The oldest current reading: every figure is at least this fresh.
-  const readAt = limits.reduce<number | null>(
-    (oldest, limit) =>
-      limit.observedAt === null || limit.verdict.kind === 'stale'
-        ? oldest
-        : Math.min(oldest ?? limit.observedAt, limit.observedAt),
-    null,
-  );
-  if (readAt === null) return undefined;
-  const sources = new Set(
-    limits
-      .filter((limit) => limit.usedPct !== null)
-      .map((limit) => limit.source),
-  );
-  const [source] = sources;
-  return [
-    `read ${ago(Date.now() / 1000 - readAt)}`,
-    // Mixed sources are listed one by one in Technical details.
-    sources.size === 1 && source ? sourceWords(source) : null,
-  ]
-    .filter(Boolean)
-    .join(' ');
 }
 
 /** Every limit of a subscription and how it got there, in one panel. */
@@ -168,11 +140,10 @@ export function SubscriptionUsage({ state }: { state: UpstreamState }) {
         upstream.kind === 'xai_oauth' ? (
           <HelpIcon
             label="Grok limits and warm-up"
-            text="Grok subscriptions count use over billing periods, not rolling 5-hour windows, so scheduled warm-up leaves them out."
+            text="No scheduled warm-up: Grok limits follow billing periods."
           />
         ) : undefined
       }
-      description={readingWords(limits)}
       action={
         charted ? (
           <div data-testid="quota-history-range-control">
@@ -199,16 +170,13 @@ export function SubscriptionUsage({ state }: { state: UpstreamState }) {
         <>
           {limitsError ? (
             <Notice
-              tone={limits.length > 0 ? 'warning' : 'danger'}
               title={
                 limits.length > 0
                   ? 'Could not refresh limits'
                   : 'Could not load limits'
               }
             >
-              {limits.length > 0
-                ? 'These are the last readings that loaded. Trying again automatically.'
-                : 'Trying again automatically.'}
+              {limits.length > 0 ? 'Last readings that loaded.' : null}
             </Notice>
           ) : null}
           {limits.length === 0 && !limitsError ? (
@@ -218,11 +186,6 @@ export function SubscriptionUsage({ state }: { state: UpstreamState }) {
                 empty === 'not-offered'
                   ? 'This plan has no limits to report'
                   : 'No limit reading yet'
-              }
-              description={
-                empty === 'not-offered'
-                  ? undefined
-                  : 'Readings arrive with the first request or the next scheduled check.'
               }
             />
           ) : null}

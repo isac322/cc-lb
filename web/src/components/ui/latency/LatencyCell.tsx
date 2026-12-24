@@ -235,16 +235,12 @@ export function LatencyCell({
             value: e.request_body_wait_ms,
             showZero: e.request_body_wait_ms != null,
             setupTiming: true,
-            description:
-              'Client pacing, downstream transit, and runtime scheduling while receiving the request body.',
           },
           {
             label: 'Response poll gap',
             value: e.response_body_downstream_poll_gap_ms,
             showZero: e.response_body_downstream_poll_gap_ms != null,
             setupTiming: true,
-            description:
-              'Downstream consumer, backpressure, and scheduler gap between response polls.',
           },
         ]}
         pill={null}
@@ -336,17 +332,12 @@ export function LatencyCell({
             label: isWebsocket ? 'First frame wait' : 'Header wait',
             value: e.upstream_ttfb_ms != null ? upstream_wait_ms : undefined,
             showZero: e.upstream_ttfb_ms != null,
-            description: isWebsocket
-              ? 'Provider generation and transit wait until the first WebSocket response frame arrives.'
-              : 'Combined provider generation, upstream transit, and runtime scheduling until response headers arrive.',
           },
           {
             label: 'Response body wait',
             value: e.response_body_wait_ms,
             showZero: e.response_body_wait_ms != null,
             setupTiming: true,
-            description:
-              'Combined provider generation, upstream transit, and runtime scheduling between response-body frames.',
           },
         ]}
         showZero={e.upstream_ttfb_ms != null || e.response_body_wait_ms != null}
@@ -367,8 +358,7 @@ export function LatencyCell({
             label: 'Retry overhead',
             value: e.retry_overhead_ms,
             setupTiming: true,
-            description:
-              'One aggregate across prior attempts; its cc-lb, network, and upstream portions cannot be separated.',
+            description: 'All earlier attempts together.',
           },
           {
             label: hasRequestBodyBreakdown
@@ -389,8 +379,6 @@ export function LatencyCell({
           {
             label: 'Other lifecycle time',
             value: topLevelResidual,
-            description:
-              'Residual time with no finer timing witness available for responsibility attribution.',
           },
         ]}
       />

@@ -7,13 +7,7 @@ import { useCopyButton } from '../../../lib/useCopyButton';
 import { OverflowMenu } from '../../kit/OverflowMenu';
 import { Button, cx, ToggleSwitch } from '../../ui/primitives';
 import { CopyValue } from './parts';
-import {
-  capWords,
-  durationWords,
-  matchesEveryone,
-  NAME_SOURCE_WORDS,
-  RuleSentence,
-} from './ruleWords';
+import { capWords, matchesEveryone, RuleSentence } from './ruleWords';
 import type { FederationData } from './useFederationData';
 
 /** What each stored condition is called, with the claim it reads. */
@@ -40,7 +34,10 @@ function Fact({ label, children }: { label: string; children: ReactNode }) {
 function RuleDetails({ id, rule }: { id: string; rule: FederationRule }) {
   const upstreamNames = useUpstreamNameMap();
   const claims = structuredRuleClaims(rule);
-  const facts = claims.filter(({ isFlag }) => !isFlag);
+  // The sentence above already says the rest; it shortens long values.
+  const facts = claims.filter(
+    ({ isFlag, value }) => !isFlag && value.length > 40,
+  );
   const template = rule.jit_template;
   const jit = rule.mapping_mode === 'jit_human';
   const models = template?.allowed_models ?? [];
@@ -48,29 +45,25 @@ function RuleDetails({ id, rule }: { id: string; rule: FederationRule }) {
   const caps = template?.default_limits ?? [];
   return (
     <dl id={id} className="flex flex-col gap-2.5 pt-3 pb-1">
-      {facts.length === 0 ? (
-        <Fact label="Conditions">None, every valid token matches</Fact>
-      ) : (
-        facts.map(({ key, value }, index) => {
-          const plain = key === 'sub~' ? value.replace(/\*$/, '') : value;
-          const label = CLAIM_LABELS[key] ?? `Claim ${key}`;
-          return (
-            <Fact
-              key={index}
-              label={
-                facts[index - 1]?.key === key
-                  ? `or ${label.toLowerCase()}`
-                  : label
-              }
-            >
-              <CopyValue
-                value={key === 'domain' ? plain.replace(/^@/, '') : plain}
-                label={`${label.toLowerCase()} ${plain}`}
-              />
-            </Fact>
-          );
-        })
-      )}
+      {facts.map(({ key, value }, index) => {
+        const plain = key === 'sub~' ? value.replace(/\*$/, '') : value;
+        const label = CLAIM_LABELS[key] ?? `Claim ${key}`;
+        return (
+          <Fact
+            key={index}
+            label={
+              facts[index - 1]?.key === key
+                ? `or ${label.toLowerCase()}`
+                : label
+            }
+          >
+            <CopyValue
+              value={key === 'domain' ? plain.replace(/^@/, '') : plain}
+              label={`${label.toLowerCase()} ${plain}`}
+            />
+          </Fact>
+        );
+      })}
       {rule.match_claims.email || rule.match_claims.email_domain ? (
         <Fact label="Unverified email">
           {rule.match_claims.allow_unverified_email ? 'Accepted' : 'Refused'}
@@ -81,22 +74,19 @@ function RuleDetails({ id, rule }: { id: string; rule: FederationRule }) {
       ) : null}
       {jit ? (
         <>
-          <Fact label="Names principals by">
-            {NAME_SOURCE_WORDS[template?.name_source ?? 'email']}
-            {template?.name_prefix ? `, prefix ${template.name_prefix}` : ''}
-          </Fact>
           <Fact label="Models">{models.join(', ') || 'Any'}</Fact>
           <Fact label="Upstreams">
             {upstreams
               .map((upstream) => upstreamNames.get(upstream) ?? upstream)
               .join(', ') || 'Any'}
           </Fact>
-          <Fact label="Caps">
-            {caps.map((cap) => capWords(cap)).join(', ') || 'None'}
-          </Fact>
+          {caps.length > 1 ? (
+            <Fact label="Caps">
+              {caps.map((cap) => capWords(cap)).join(', ')}
+            </Fact>
+          ) : null}
         </>
       ) : null}
-      <Fact label="Token lasts">{durationWords(rule.token_ttl_secs)}</Fact>
       <Fact label="Rule ID">
         <CopyValue value={rule.id} label="rule ID" />
       </Fact>

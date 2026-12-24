@@ -1,20 +1,13 @@
 import { useMemo } from 'react';
 import { useUpstreamStates } from '../../../lib/hooks/useUpstreamStates';
 import {
-  capabilitiesOf,
   PROVIDER_LABELS,
   providerOf,
   upstreamAuthMode,
 } from '../../../lib/providers';
-import {
-  getRecentEventsCursor,
-  type Upstream,
-  usePrincipals,
-  useRecentEventsPage,
-} from '../../../lib/queries';
+import { type Upstream, usePrincipals } from '../../../lib/queries';
 import { isServing, type UpstreamState } from '../../../lib/upstreamState';
 import { ImpactDialog } from '../../kit/ImpactDialog';
-import { RelativeTime } from '../../ui/RelativeTime';
 import { type ServingImpact, servingImpact } from './servingImpact';
 
 export type RiskyAction = 'turn-off' | 'delete';
@@ -28,33 +21,13 @@ function nameList(names: readonly string[]): string {
     : names.join(', ');
 }
 
-function LastRequest({ upstreamId }: { upstreamId: string }) {
-  const recent = useRecentEventsPage(
-    { upstream_id: upstreamId },
-    { kind: 'initial', limit: 1 },
-  );
-  const [event] = recent.data?.events ?? [];
-  const at = event && getRecentEventsCursor(event)?.ts_ms;
-  if (recent.isPending) return 'Looking up the last request.';
-  if (at) {
-    return (
-      <>
-        It last served a request <RelativeTime ts={at} />.
-      </>
-    );
-  }
-  return recent.isError
-    ? 'The last request could not be loaded.'
-    : 'No request is recorded for it.';
-}
-
 function credentialLost(upstream: Upstream): string {
   if (upstream.credential_mode === 'wif') {
     return 'Its workload identity settings.';
   }
   switch (upstreamAuthMode(upstream.kind)) {
     case 'subscription':
-      return 'The saved sign-in. Adding the account again needs a new sign-in.';
+      return 'The saved sign-in.';
     case 'google_credential':
       return 'The saved Google credential.';
     default:
@@ -70,7 +43,6 @@ function poolSentences(impact: ServingImpact, label: string): string[] {
     states.map((state) => state.upstream.name);
   const serving = names(impact.serving);
   const unproven = names(impact.unproven);
-  const notServing = names(impact.notServing);
   const full = names(
     impact.serving.filter((state) =>
       state.limits.some((limit) => limit.verdict.kind === 'full'),
@@ -102,11 +74,6 @@ function poolSentences(impact: ServingImpact, label: string): string[] {
       `${nameList(unproven)} ${are(unproven)} on, but it is not certain that requests get through.`,
     );
   }
-  if (notServing.length > 0) {
-    sentences.push(
-      `${nameList(notServing)} ${are(notServing)} on but not serving.`,
-    );
-  }
   return sentences;
 }
 
@@ -119,9 +86,6 @@ function principalSentences(
   const losing = impact.losingProvider.map(({ name }) => name);
   const count = (names: readonly string[]) =>
     `${names.length} ${names.length === 1 ? 'principal' : 'principals'}`;
-  if (stranded.length + losing.length === 0) {
-    return ['No principal depends on this upstream alone.'];
-  }
   return [
     ...(stranded.length > 0
       ? [
@@ -197,12 +161,6 @@ export function UpstreamImpactDialog({
       : principals.isError
         ? ['Which principals depend on it could not be checked.']
         : principalSentences(impact, label, serves)),
-    ...(upstream.enabled &&
-    capabilitiesOf(upstream.kind).warmup &&
-    upstream.warmup_enabled
-      ? ['Its scheduled warm-up is turned off too.']
-      : []),
-    ...(action ? [<LastRequest key="last" upstreamId={upstream.id} />] : []),
   ];
   const lost = deleting
     ? [
@@ -226,8 +184,6 @@ export function UpstreamImpactDialog({
         deleting && upstream.enabled
           ? {
               label: 'Turn off instead',
-              description:
-                'Turning it off stops traffic too, and you can turn it on again.',
               onSelect: onTurnOff,
             }
           : undefined

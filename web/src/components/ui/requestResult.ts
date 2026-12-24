@@ -170,7 +170,9 @@ export function requestResult(
   }
   const ownLabel =
     errorCode === 'limit_rejected'
-      ? 'Refused by cc-lb'
+      ? event.status === 401
+        ? 'Key expired or revoked'
+        : 'Refused by cc-lb'
       : errorCode
         ? OWN_RESULTS[errorCode]
         : undefined;

@@ -1,5 +1,5 @@
 import { useQueries, useQuery } from '@tanstack/react-query';
-import { createFileRoute, Link, useNavigate } from '@tanstack/react-router';
+import { createFileRoute, useNavigate } from '@tanstack/react-router';
 import { type ReactNode, useMemo } from 'react';
 import {
   AccessPeople,
@@ -44,22 +44,7 @@ export const Route = createFileRoute('/access')({
 function AccessPage() {
   const session = useAuthSessionContext();
   return (
-    <DocumentFrame
-      title="Console access"
-      subtitle={
-        <>
-          Who can open and change this console. To let someone send requests,{' '}
-          <Link
-            to="/principals"
-            search={{ action: 'new' }}
-            className="touch-target text-accent-text underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
-          >
-            add a principal
-          </Link>
-          .
-        </>
-      }
-    >
+    <DocumentFrame title="Console access">
       {session ? <ConsoleAccess session={session} /> : null}
     </DocumentFrame>
   );
@@ -168,7 +153,7 @@ function ConsoleAccess({ session }: { session: AdminSession }) {
               trailing: roleData ? (
                 <>
                   {roleData.roles.length}
-                  {updates > 0 ? (
+                  {updates > 0 && tab !== 'roles' ? (
                     <span className="ml-1 text-warn-text">
                       {count(updates, 'update')}
                     </span>
@@ -216,7 +201,7 @@ function ConsoleAccess({ session }: { session: AdminSession }) {
             ) : (
               <EmptyState
                 title="Nobody has signed in yet"
-                description="People and services appear here after they first sign in. Then you can give them a role."
+                description="People appear after their first sign-in."
               />
             )}
           </QueryView>

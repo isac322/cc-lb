@@ -4,6 +4,7 @@
 
 import { Button as SdkButton } from '@ui-sdk/react/button';
 import { Input } from '@ui-sdk/react/input';
+import { KeyRound } from 'lucide-react';
 import { type ReactNode, useState } from 'react';
 import { toast } from 'sonner';
 import {
@@ -34,6 +35,13 @@ import { RelativeTime } from '../ui/RelativeTime';
 import { Select } from '../ui/Select';
 import { apiKeyNoticeOf, apiKeyUsable } from './ApiKeyNotice';
 import {
+  CONNECTION_ANCHOR,
+  ConnectionBadge,
+  ConnectionProblem,
+  useConnectionFault,
+} from './ConnectionFault';
+import {
+  apiKeyRemediationMessage,
   isAnthropicBaseUrl,
   KEY_TYPE_LABEL,
   shortWorkspaceId,
@@ -60,7 +68,6 @@ export function ApiKeyAccessSection({
   onEndpointEditingChange,
   onReplace,
   onSwitchToWif,
-  wifSwitchDisabledHint,
   onOpenOpenaiReporting,
   usageReportsStopped = false,
   usageAttribution = 'api_key',
@@ -79,8 +86,6 @@ export function ApiKeyAccessSection({
   onReplace: () => void;
   /** Switches a stored-secret upstream to two-stage WIF in place. */
   onSwitchToWif?: () => void;
-  /** Why workload identity is not available; replaces the switch button. */
-  wifSwitchDisabledHint?: string;
   /** Opens the unified OpenAI reporting drawer from Access rows (RPT-3 A). */
   onOpenOpenaiReporting?: () => void;
   /** Anthropic usage reports worked before and now fail. */
@@ -123,6 +128,7 @@ export function ApiKeyAccessSection({
     setOwnEndpointEditing(next);
     onEndpointEditingChange?.(next);
   };
+  const fault = useConnectionFault(upstream);
   if (access === null) return null;
   const ws = access.workspace;
   const orgScoped = access.key_class === 'org_scoped';
@@ -131,19 +137,32 @@ export function ApiKeyAccessSection({
   const keyUsable = apiKeyUsable(access);
   // The pane key notice owns the action that fixes its state.
   const notice = apiKeyNoticeOf(access);
-  const noticeOwnsRecheck =
-    anthropic && (notice === 'never_checked' || notice === 'check_failed');
+  const checkDue = notice === 'never_checked' || notice === 'check_failed';
   const recheckNow = () => recheck.mutate(upstream.id);
 
   // No key is saved at all: there is nothing to replace or check.
   const missing = isMissingCredentialError(upstream.status.last_apply_error);
-  const status = missing
-    ? ({ tone: 'danger', label: 'No key saved' } as const)
-    : access.inference === 'denied'
-      ? ({ tone: 'danger', label: `Rejected by ${vendor}` } as const)
-      : access.verified && access.inference === 'ok'
-        ? ({ tone: 'ok', label: `Accepted by ${vendor}` } as const)
-        : ({ tone: 'warn', label: 'Not verified' } as const);
+  const applyError = upstream.status.last_apply_error;
+  const remediation = apiKeyRemediationMessage(access.last_error);
+  const askTo = (task: string) =>
+    `Ask someone who can edit upstreams to ${task}.`;
+  const problem = missing
+    ? canReplace
+      ? null
+      : askTo('add a key')
+    : notice === 'rejected'
+      ? canReplace
+        ? remediation
+        : askTo('replace it')
+      : notice === 'never_checked'
+        ? canRecheck
+          ? null
+          : askTo('check it')
+        : notice === 'check_failed' || access.last_error
+          ? (remediation ?? (canRecheck ? null : askTo('check it again')))
+          : applyError
+            ? 'cc-lb could not load this upstream with its current settings.'
+            : null;
   const checkedAt = access.checked_at_unix_secs;
   const kindLabel = anthropic ? keyKindLabel(access) : null;
 
@@ -158,21 +177,16 @@ export function ApiKeyAccessSection({
   );
   const fix = usageFix(access.key_class);
   const [usageValue, usageNote]: [ReactNode, ReactNode] = usageReportsStopped
-    ? [
-        <span key="v" className="text-warn-text">
-          Reports stopped
-        </span>,
-        'showing the last report',
-      ]
+    ? ['Reports stopped', 'showing the last report']
     : access.usage_report === 'ok'
       ? [
           <StatusBadge key="v" tone="ok" label="Reported by Anthropic" />,
           usageAttribution === 'workspace'
             ? 'for the whole workspace'
-            : 'updated every 5 minutes',
+            : undefined,
         ]
       : [
-          'Estimated by cc-lb',
+          'Estimated',
           foreignBase ? (
             canReplace ? (
               <span key="n" className="inline-flex flex-wrap gap-x-1">
@@ -208,19 +222,27 @@ export function ApiKeyAccessSection({
           ),
         ];
 
-  const workspaceNotice =
-    anthropic && keyUsable && orgScoped && ws.mode === 'required' && !editing;
   const shortId = ws.id ? shortWorkspaceId(ws.id) : null;
-  const showRecheck = !missing && !noticeOwnsRecheck && canRecheck;
+  const showRecheck = !missing && canRecheck;
   const showSwitch = onSwitchToWif !== undefined && canReplace;
 
   return (
     <DetailSection
       title="Connection"
       titleAddon={
-        <span role="status">
-          <StatusBadge tone={status.tone} label={status.label} />
-        </span>
+        <ConnectionBadge
+          upstream={upstream}
+          fault={fault}
+          healthy={
+            missing
+              ? { tone: 'neutral', label: 'No key' }
+              : access.inference === 'denied'
+                ? { tone: 'neutral', label: 'Key rejected' }
+                : access.verified
+                  ? { tone: 'ok', label: `Accepted by ${vendor}` }
+                  : { tone: 'neutral', label: 'Not verified' }
+          }
+        />
       }
       description={
         missing ? undefined : (
@@ -238,44 +260,48 @@ export function ApiKeyAccessSection({
         )
       }
       data-testid="api-key-access"
+      {...CONNECTION_ANCHOR}
       action={
         <>
-          {showSwitch && !wifSwitchDisabledHint ? (
+          {showSwitch ? (
             <Button variant="ghost" onClick={onSwitchToWif}>
               Switch to workload identity
             </Button>
           ) : null}
           {showRecheck ? (
-            <Button loading={recheck.isPending} onClick={recheckNow}>
+            <Button
+              variant={checkDue ? 'primary' : 'secondary'}
+              loading={recheck.isPending}
+              onClick={recheckNow}
+            >
               {recheck.isPending ? 'Checking…' : 'Re-check'}
+            </Button>
+          ) : null}
+          {canReplace ? (
+            <Button
+              variant={
+                missing || notice === 'rejected' ? 'primary' : 'secondary'
+              }
+              iconLeft={<KeyRound />}
+              onClick={onReplace}
+            >
+              {missing ? 'Add key' : 'Replace key'}
             </Button>
           ) : null}
         </>
       }
     >
+      <ConnectionProblem code={fault?.detail ?? applyError}>
+        {problem}
+      </ConnectionProblem>
       {recheck.error ? (
-        <Notice tone="danger" role="alert" title="The check did not run">
-          {errorMessage(recheck.error)}
-        </Notice>
-      ) : null}
-      {workspaceNotice ? (
-        <Notice
-          tone="warning"
-          title="No workspace chosen"
-          action={
-            canChangeWorkspace ? (
-              <Button onClick={() => setEditing(true)}>Choose workspace</Button>
-            ) : undefined
-          }
-        >
-          This key works in several workspaces. Choose the one requests are
-          billed to.
-        </Notice>
+        <p role="alert" className="max-w-[65ch] text-body text-text">
+          The check did not run: {errorMessage(recheck.error)}
+        </p>
       ) : null}
       <div>
         <EndpointRow
           upstream={upstream}
-          kind="api_key"
           editing={editingEndpoint}
           onEditingChange={setEndpointEditing}
         />
@@ -317,18 +343,18 @@ export function ApiKeyAccessSection({
                     : undefined
                 }
                 value={
-                  ws.mode === 'required' ? (
-                    <span className="text-warn-text">Not chosen</span>
-                  ) : (
-                    (ws.name ?? shortId ?? 'Unknown')
-                  )
+                  ws.mode === 'required'
+                    ? 'Not chosen'
+                    : (ws.name ?? shortId ?? 'Unknown')
                 }
                 note={
-                  ws.mode === 'bound'
-                    ? 'fixed by the key'
-                    : ws.name
-                      ? shortId
-                      : undefined
+                  ws.mode === 'required'
+                    ? 'choose the workspace requests are billed to'
+                    : ws.mode === 'bound'
+                      ? 'fixed by the key'
+                      : ws.name
+                        ? shortId
+                        : undefined
                 }
               />
             )}
@@ -342,19 +368,12 @@ export function ApiKeyAccessSection({
             </UsageRow>
           </>
         ) : null}
-        {showSwitch && wifSwitchDisabledHint ? (
-          <ValueRow
-            label="Workload identity"
-            value="Not available"
-            note={wifSwitchDisabledHint}
-          />
-        ) : null}
       </div>
     </DetailSection>
   );
 }
 
-/** "Get reported usage" on the Usage tab leads here and focuses the row. */
+/** "Get reported usage" in the usage figures leads here and focuses the row. */
 function UsageRow({ children }: { children: ReactNode }) {
   return (
     <div
@@ -385,7 +404,7 @@ function ProviderAccessRows({
   const projectId = vertex?.project_id ?? access.project_id;
   const projectNote =
     access.project_source === 'configured'
-      ? 'as entered, not checked with the key'
+      ? 'not checked'
       : access.project_source === 'admin_resolved'
         ? 'confirmed by OpenAI'
         : access.project_source === 'unverified'
@@ -393,29 +412,29 @@ function ProviderAccessRows({
           : undefined;
   const canReport = provider === 'openai';
   const value = !canReport
-    ? 'Estimated by cc-lb'
+    ? 'Estimated'
     : state === 'reported'
       ? 'Reported by OpenAI'
       : state === 'stale'
         ? 'Last report from OpenAI'
         : state == null
           ? 'Unknown'
-          : 'Estimated by cc-lb';
+          : 'Estimated';
   const note =
     provider === 'vertex'
-      ? 'Vertex AI keys have no usage reports. Only requests through cc-lb are counted.'
+      ? 'Vertex AI keys have no usage reports.'
       : provider === 'gemini'
-        ? 'Google AI Studio keys have no usage reports. Only requests through cc-lb are counted.'
+        ? 'Google AI Studio keys have no usage reports.'
         : state === 'reported'
-          ? 'text generation and its cost, for this project'
+          ? undefined
           : state === 'stale'
             ? 'the latest refresh did not succeed'
             : state === 'denied'
               ? 'The OpenAI reporting key may not read usage and costs.'
               : state === 'not_applicable'
-                ? 'Reports do not cover this upstream.'
+                ? undefined
                 : state == null
-                  ? 'The key check does not test access to reports.'
+                  ? undefined
                   : state === 'not_configured'
                     ? 'OpenAI only reports usage to an organization admin key.'
                     : 'Reports are not available right now.';
@@ -441,7 +460,7 @@ function ProviderAccessRows({
         <ValueRow
           label="What this key can do"
           value="Generate, stream and count tokens"
-          note="Caching, the model list and Live need a Google credential."
+          note="Caching, model list and Live need a Google credential."
         />
       ) : null}
       <UsageRow>
@@ -449,9 +468,7 @@ function ProviderAccessRows({
           label="Usage figures"
           editLabel="Usage figures"
           value={
-            state === 'denied' || state === 'failed' ? (
-              <span className="text-warn-text">{value}</span>
-            ) : state === 'reported' ? (
+            state === 'reported' ? (
               <StatusBadge tone="ok" label={value} />
             ) : (
               value

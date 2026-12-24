@@ -84,11 +84,10 @@ export function AccessStatusDialog({
       stops={
         turnOff
           ? [
-              ...(isSelf
-                ? ['This is you. You lose this console at your next request.']
-                : []),
-              `Every request ${name} makes to this console or its API is refused from now on.`,
-              'Requests sent through cc-lb with a proxy key keep working. Those belong to a principal.',
+              isSelf
+                ? 'This is you. You lose this console at your next request.'
+                : `${name} loses this console and its API at once.`,
+              'Proxy keys keep working.',
               ...(isLastManager
                 ? [
                     'No other person manages console access, so cc-lb may refuse this.',
@@ -96,9 +95,6 @@ export function AccessStatusDialog({
                 : []),
             ]
           : [
-              actor.kind === 'service'
-                ? `${name} can use this console's API again.`
-                : `${name} can sign in to this console again.`,
               held.length > 0
                 ? `Still has: ${listWords(held)}.`
                 : 'Roles removed when sign-in was turned off do not come back. Give the roles again afterwards.',

@@ -49,20 +49,20 @@ export function CopySetup({
   if (setup.audience === 'other') {
     hint =
       setup.authKind === 'static'
-        ? 'For someone else: send them this text, and their key separately.'
-        : 'For someone else: send them this text. It contains no secrets.';
+        ? 'Send them this text, and the key separately.'
+        : 'Send them this text.';
   } else if (setup.client === 'sdk') {
-    const use =
-      setupText.exampleId === 'curl'
-        ? 'Run it in a terminal.'
-        : 'Add it to your project.';
     const signsInByItself =
       setup.authKind === 'federation' && setup.authMode === 'proxy_header';
     hint = signsInByItself ? (
-      use
+      setupText.exampleId === 'curl' ? (
+        'Run it in a terminal.'
+      ) : (
+        'Add it to your project.'
+      )
     ) : (
       <>
-        {use} On a new machine,{' '}
+        On a new machine,{' '}
         <button
           type="button"
           className="touch-target rounded-xs text-accent-text underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
@@ -73,13 +73,8 @@ export function CopySetup({
         first.
       </>
     );
-  } else if (setup.authKind === 'static') {
-    hint = `Paste it into ${tool}. If no proxy key is saved yet, it shows you how to add one.`;
   } else {
-    hint =
-      setup.authMode === 'oidc' || setup.authMode === 'cloudflare_access'
-        ? `Paste it into ${tool}. You sign in once in the browser.`
-        : `Paste it into ${tool}. It sets itself up and checks the connection.`;
+    hint = `Paste it into ${tool}.`;
   }
 
   return (
@@ -102,10 +97,7 @@ export function CopySetup({
       ) : null}
       {setup.defaultOriginSource === 'unread' &&
       proxyOrigin === setup.defaultOrigin ? (
-        <Warning>
-          You cannot read the proxy address, so this uses {proxyOrigin}. Check
-          it with your cc-lb admin.
-        </Warning>
+        <Warning>Check {proxyOrigin} with your cc-lb admin.</Warning>
       ) : null}
       <Button
         variant="primary"

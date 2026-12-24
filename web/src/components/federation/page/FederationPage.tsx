@@ -89,7 +89,7 @@ function rowOf(entry: Entry, data: FederationData): EntityListRowContent {
         ) : active ? (
           `${active.toLocaleString()} signing, ${countOf(keys.length, 'key')} in all`
         ) : (
-          'None yet, created at the first sign-in'
+          'None yet'
         ),
       };
     }
@@ -97,12 +97,12 @@ function rowOf(entry: Entry, data: FederationData): EntityListRowContent {
       return {
         name: 'Unmatched identities',
         trailing: data.unmatched.length.toLocaleString(),
-        caption: 'Linked through an address no longer listed',
+        caption: null,
       };
     case 'none':
       return {
         name: 'No identity provider yet',
-        caption: 'Add one to let people sign in without a key',
+        caption: null,
       };
   }
 }
@@ -321,10 +321,6 @@ export function FederationPage({
           onBack={back}
         >
           <div className="flex max-w-[65ch] flex-col items-start gap-5 text-body text-text-muted">
-            <p>
-              It was deleted, or the link is wrong. People it signed in keep
-              their principals.
-            </p>
             <Button onClick={back}>Show identity providers</Button>
           </div>
         </PlainPane>
@@ -338,14 +334,7 @@ export function FederationPage({
       >
         <div className="flex max-w-[65ch] flex-col items-start gap-5 text-body text-text-muted">
           <p>
-            Connect the identity provider your company already uses, such as
-            Google, Okta, Microsoft Entra, Keycloak or Cloudflare Access. People
-            then sign in with their work account and get their own principal.
-          </p>
-          <p>
-            Workloads can do the same. A GitHub Actions job or a Kubernetes
-            service account proves who it is and gets a short-lived token, so no
-            key has to be stored.
+            People sign in with your identity provider instead of a proxy key.
           </p>
           {layout.sideBySide ? null : addButtons}
         </div>
@@ -387,19 +376,7 @@ export function FederationPage({
           }}
           toolbarSlot={
             <div className="flex flex-col gap-3">
-              <div className="surface-raise flex flex-col gap-3 rounded-md px-4 py-3.5">
-                <div className="flex flex-col gap-1">
-                  <h2 className="text-title-card text-text">
-                    Add an identity provider
-                  </h2>
-                  <p className="text-body-sm text-text-muted">
-                    {
-                      'Answer a question or two and copy a prompt. Your coding agent sets up the provider and cc\u2011lb.'
-                    }
-                  </p>
-                </div>
-                {addButtons}
-              </div>
+              {addButtons}
               <div className="flex flex-wrap items-center gap-2">
                 <label className="relative block min-w-[min(100%,8rem)] flex-1">
                   <span className="sr-only">Find an identity provider</span>

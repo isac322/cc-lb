@@ -16,7 +16,7 @@ import { usePrincipalNameMap } from '../lib/queries';
 import { useRequestEventsFeed } from '../lib/useRequestEventsFeed';
 import { LogsLink } from './LogsLink';
 
-const VISIBLE_ROWS = 8;
+const PAGE_ROWS = 25;
 
 /** Kinds the feed asks the server for: everything but token counting. */
 export function overviewEventKinds(
@@ -48,7 +48,7 @@ export function LatestRequests({ scope }: { scope: ProviderFamily }) {
     providers: [scope],
     mode: 'infinite',
     initialHistoryLimit: 50,
-    pageSize: VISIBLE_ROWS,
+    pageSize: PAGE_ROWS,
     maxRetained: 500,
     live: true,
   });
@@ -66,11 +66,12 @@ export function LatestRequests({ scope }: { scope: ProviderFamily }) {
         feed={feed}
         onHeldChange={setHeld}
         compact
+        boxed
+        reservedRowCount={11}
         principalNameMap={names}
         providerByUpstream={providerByUpstream}
         providerScope={scope}
         emptyTitle="No requests yet"
-        emptyDescription="Requests show here as soon as a client sends them."
         emptyHeadingLevel={3}
       />
     </PageSection>

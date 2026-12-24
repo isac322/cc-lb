@@ -33,6 +33,7 @@ import {
 } from '../lib/viewAsRole';
 import { BrandMark } from './layout/BrandMark';
 import { ADMIN_TOKEN_DOCS } from './layout/glossary';
+import { PageHeading } from './layout/PageHeading';
 import { Button, cx, INPUT_CLASS, Spinner } from './ui/primitives';
 
 /** Phones: the one action spans the column. */
@@ -55,20 +56,17 @@ const GATE_COPY: Record<
 > = {
   disabled: {
     title: 'Admin access disabled',
-    message:
-      'An administrator turned off your access to this console. Ask them to turn it on, then check again.',
+    message: 'Ask an administrator to turn it on.',
     action: 'Check again',
   },
   error: {
     title: 'Unable to verify admin session',
-    message:
-      'The admin server gave no usable answer. Check that cc-lb is running and that you can reach it, then try again.',
+    message: 'Check that cc-lb is running, then try again.',
     action: 'Retry',
   },
   external_required: {
     title: 'External authentication required',
-    message:
-      'This console uses your company sign-in. Sign in with your identity provider, then try again.',
+    message: 'Sign in with your identity provider, then try again.',
     action: 'Retry',
   },
 };
@@ -383,7 +381,7 @@ export function AuthRequiredGate({ children }: { children: ReactNode }) {
       }
       message={
         rejected
-          ? 'The token saved in this browser no longer works. It may have been rotated, so paste the current one.'
+          ? 'It may have been rotated, so paste the current one.'
           : 'Paste the admin token set when cc-lb was deployed.'
       }
     >
@@ -458,9 +456,7 @@ function GateFrame({
           <span className="text-title-section text-text">cc-lb admin</span>
         </div>
         {title ? (
-          <h1 className="mt-8 text-balance text-title-page text-text">
-            {title}
-          </h1>
+          <PageHeading className="mt-8 text-balance">{title}</PageHeading>
         ) : null}
         {message ? (
           <p className="mb-6 mt-2 text-body text-text-muted">{message}</p>

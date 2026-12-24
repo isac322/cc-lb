@@ -5,7 +5,6 @@ import { Button as SdkButton } from '@ui-sdk/react/button';
 import { Input } from '@ui-sdk/react/input';
 import {
   Cloud,
-  CornerUpLeft,
   ExternalLink,
   Fingerprint,
   KeyRound,
@@ -20,12 +19,10 @@ import type {
   UpstreamKind,
 } from '../../../lib/api';
 import { useOrdinaryPermission } from '../../../lib/authSession';
-import { useUpstreamStates } from '../../../lib/hooks/useUpstreamStates';
 import {
   isDefaultProviderEndpoint,
   isMissingCredentialError,
   PROVIDER_FAMILIES,
-  PROVIDER_LABELS,
   type ProviderFamily,
   providerOf,
   upstreamAuthMode,
@@ -47,7 +44,6 @@ import {
   Notice,
   Skeleton,
 } from '../../ui/primitives';
-import { apiKeyUsable } from '../ApiKeyNotice';
 import {
   AccountCard,
   AddedNote,
@@ -59,9 +55,9 @@ import {
   CustomEndpointDisclosure,
   DeviceCodePanel,
   IdentityVerdictNotice,
-  NextNote,
   oauthNameSuggestion,
   QUIET_LINK_CLASS,
+  SavingNote,
   SessionStartError,
   SessionTimer,
   SignInLink,
@@ -195,9 +191,7 @@ function WifReplaceDialogBody({
             : `Switch ${upstream.name} to workload identity`
         }
         description={
-          isEditWif
-            ? 'The current settings stay active until you save.'
-            : 'The current key keeps working until you save. Saving deletes it from cc-lb once the exchange is verified.'
+          isEditWif ? undefined : 'Saving deletes the current key from cc-lb.'
         }
         steps={wif.rail}
         activeIndex={wif.activeIndex}
@@ -241,13 +235,7 @@ function LegacyReplaceKeyDialogBody({
               : `Replace key for ${upstream.name}`
         }
         description={
-          fromWif
-            ? 'Workload identity keeps working until you save. Saving removes its settings and stores the key.'
-            : apiKeyUsable(upstream.api_key_access ?? null)
-              ? 'The current key keeps working until you save.'
-              : missing
-                ? 'This upstream is not serving now. It takes requests once you save a key.'
-                : 'Requests use the new key once you save.'
+          fromWif ? 'Saving removes the workload identity settings.' : undefined
         }
         steps={apiKey.rail}
         activeIndex={apiKey.activeIndex}
@@ -295,16 +283,7 @@ function VertexReplaceDialogBody({
                 : `${missing ? 'Add' : 'Replace'} key for ${upstream.name}`
         }
         description={
-          fromWif
-            ? 'Workload identity keeps working until you save. Saving removes its settings and stores the credential.'
-            : canEditTarget
-              ? undefined
-              : upstream.kind === 'vertex_credential' &&
-                  !upstream.api_key_access
-                ? 'Requests use this credential once you save it.'
-                : missing
-                  ? 'This upstream is not serving now. It takes requests once you save a key.'
-                  : 'The current connection keeps working until you save.'
+          fromWif ? 'Saving removes the workload identity settings.' : undefined
         }
         steps={vertex.rail}
         activeIndex={vertex.activeIndex}
@@ -633,22 +612,6 @@ function ConnectDialogBody({
       ? 'Add upstream with workload identity'
       : 'Add upstream'
     : `${firstConnect ? 'Connect' : 'Reconnect'} ${upstream.name}`;
-  const { byId } = useUpstreamStates();
-  // Only what the API proves: "Not serving" is a fault's own stated effect.
-  const notServing = upstream
-    ? byId
-        .get(upstream.id)
-        ?.faults.some((fault) => fault.effect?.startsWith('Not serving'))
-    : false;
-  const description = isCreate
-    ? undefined
-    : step === 'finish'
-      ? undefined
-      : firstConnect
-        ? `Sign in with the ${PROVIDER_LABELS[provider]} account this upstream should use.`
-        : notServing
-          ? 'This upstream is not serving now. It takes requests again once you finish signing in.'
-          : 'The current sign-in stays in use until you finish.';
   const wizardStepKey =
     step === 'wif'
       ? `${step}:${wif.stepKey}`
@@ -736,7 +699,6 @@ function ConnectDialogBody({
     <>
       <WizardDialog
         title={title}
-        description={description}
         steps={rail}
         activeIndex={stepIndex}
         stepKey={wizardStepKey}
@@ -826,7 +788,7 @@ function ConnectDialogBody({
               session.flow === 'paste_code' ? (
                 <>
                   <p className="max-w-[65ch] text-body text-text-muted">
-                    Sign in with a ChatGPT Plus, Pro, or Team account.
+                    ChatGPT Plus, Pro or Team.
                   </p>
                   <BrowserSignInPanel
                     session={session}
@@ -836,8 +798,7 @@ function ConnectDialogBody({
               ) : (
                 <>
                   <p className="max-w-[65ch] text-body text-text-muted">
-                    Sign in with a ChatGPT Plus, Pro, or Team account. Open the
-                    verification page and enter the one-time code below.
+                    Open the page and enter this code.
                   </p>
                   <DeviceCodePanel session={session} />
                 </>
@@ -845,16 +806,15 @@ function ConnectDialogBody({
             ) : provider === 'xai' ? (
               <>
                 <p className="max-w-[65ch] text-body text-text-muted">
-                  Open the verification page and enter the one-time code below
-                  to connect your Grok subscription.
+                  Open the page and enter this code.
                 </p>
                 <DeviceCodePanel session={session} label="Sign in with Grok" />
               </>
             ) : provider === 'gemini' ? (
               <>
                 <p className="max-w-[65ch] text-body text-text-muted">
-                  Sign in with the Google account that has the AI Pro or Ultra
-                  plan. Google asks you to approve Antigravity.
+                  Use the Google account with the AI plan and approve
+                  Antigravity.
                 </p>
                 <BrowserSignInPanel
                   session={session}
@@ -864,8 +824,7 @@ function ConnectDialogBody({
             ) : (
               <>
                 <p className="max-w-[65ch] text-body text-text-muted">
-                  A new Claude tab opens and asks you to approve access. Then it
-                  shows a code: copy it and bring it back here.
+                  Approve in the Claude tab, then copy the code back here.
                 </p>
                 <div className="flex flex-col items-start gap-2.5">
                   <SignInLink
@@ -881,7 +840,6 @@ function ConnectDialogBody({
                     I already have a code
                   </SdkButton>
                 </div>
-                <WhatYouWillSee />
               </>
             )}
           </div>
@@ -893,10 +851,10 @@ function ConnectDialogBody({
               title="Paste the code"
               subtitle={
                 provider === 'openai' && session.flow === 'paste_code'
-                  ? "After you approve, the tab lands on a page that won't load (localhost:1455). Copy the full address from that tab's address bar and paste it here."
+                  ? "The tab ends on a page that won't load. Paste its full address here."
                   : provider === 'gemini'
-                    ? "After you approve, the tab lands on a page that won't load (localhost:51121). Copy the full address from that tab's address bar and paste it here. A bare authorization code also works."
-                    : 'Paste the code you copied. The whole page address works too.'
+                    ? "The tab ends on a page that won't load. Paste its full address, or the code."
+                    : 'Paste the code or the whole page address.'
               }
             />
             <CodePasteField
@@ -943,7 +901,7 @@ function ConnectDialogBody({
             <div className="flex flex-col gap-4">
               <SuccessHeader
                 title="Signed in"
-                subtitle="Check that this is the right account, then name the upstream."
+                subtitle="Check that this is the right account."
               />
               <AccountCard
                 account={outcome.account}
@@ -968,7 +926,6 @@ function ConnectDialogBody({
                 open={oauthEndpointOpen}
                 value={oauthBaseUrl}
                 busy={saving}
-                hint={`Requests go here instead of ${PROVIDER_LABELS[provider]}.`}
                 onOpen={() => {
                   setOauthBaseUrl('');
                   setOauthEndpointOpen(true);
@@ -981,8 +938,7 @@ function ConnectDialogBody({
               />
               {draftExpired ? (
                 <Notice tone="warning" role="alert">
-                  This sign-in expired before the upstream was added. Sign in
-                  again to continue. It only takes a moment.
+                  This sign-in expired. Sign in again.
                 </Notice>
               ) : session.remainingMs < 300_000 ? (
                 <p className="text-body-sm text-warn-text tabular-nums">
@@ -996,7 +952,6 @@ function ConnectDialogBody({
             <div className="flex flex-col gap-4">
               <SuccessHeader
                 title={firstConnect ? 'Connected' : 'Reconnected'}
-                subtitle={`${upstream.name} is signed in again.`}
               />
               {outcome.verdict !== 'different' && outcome.account ? (
                 <AccountCard
@@ -1008,11 +963,12 @@ function ConnectDialogBody({
               ) : null}
               <IdentityVerdictNotice outcome={outcome} />
               <TokenLifetimeNote outcome={outcome} />
-              <NextNote title="What happens next">
-                {upstream.enabled
-                  ? `${upstream.name} takes requests with this sign-in from now on.`
-                  : `${upstream.name} is still turned off. Turn it on to send requests to it.`}
-              </NextNote>
+              {upstream.enabled ? null : (
+                <SavingNote>
+                  {upstream.name} is still turned off. Turn it on to send
+                  requests to it.
+                </SavingNote>
+              )}
             </div>
           )
         ) : null}
@@ -1038,9 +994,7 @@ function ConnectDialogBody({
       <DirtyGuardDialog
         guard={guard}
         description={
-          needsDiscardConfirm
-            ? `You signed in to a ${PROVIDER_LABELS[provider]} account, but it is not saved as an upstream yet. Closing discards the sign-in.`
-            : 'Nothing has been saved yet.'
+          needsDiscardConfirm ? 'Closing discards this sign-in.' : null
         }
       />
     </>
@@ -1067,17 +1021,11 @@ function stepMeta(
   }
 }
 
-const PROVIDER_CHOICES: Record<
-  ProviderFamily,
-  { title: string; description: string }
-> = {
-  anthropic: { title: 'Anthropic', description: 'Claude models' },
-  openai: { title: 'OpenAI', description: 'GPT and Codex models' },
-  gemini: {
-    title: 'Google Gemini',
-    description: 'Gemini models, from Google AI or Vertex AI',
-  },
-  xai: { title: 'xAI', description: 'Grok models' },
+const PROVIDER_TITLES: Record<ProviderFamily, string> = {
+  anthropic: 'Anthropic',
+  openai: 'OpenAI',
+  gemini: 'Google Gemini',
+  xai: 'xAI',
 };
 
 function ProviderStep({
@@ -1125,8 +1073,7 @@ function ProviderStep({
             <ChoiceRow
               key={option}
               icon={<ProviderLogo provider={option} size={18} />}
-              title={PROVIDER_CHOICES[option].title}
-              description={PROVIDER_CHOICES[option].description}
+              title={PROVIDER_TITLES[option]}
               onClick={() => onSelectProvider(option)}
             />
           ))}
@@ -1136,31 +1083,11 @@ function ProviderStep({
   );
 }
 
-const METHOD_COPY: Record<
-  ProviderFamily,
-  { subscription: string; apiKey: string; wif?: string }
-> = {
-  anthropic: {
-    subscription: 'Claude Pro or Max. Requests count toward the plan limits.',
-    apiKey: 'A key from Anthropic Console, billed by use',
-    wif: 'Short-lived tokens from your cluster or cloud, no stored secret',
-  },
-  openai: {
-    subscription:
-      'ChatGPT Plus, Pro or Team, through Codex. Requests count toward the plan limits.',
-    apiKey: 'A key from OpenAI Platform, billed by use',
-    wif: 'Short-lived tokens from your cluster or cloud, no stored secret',
-  },
-  gemini: {
-    subscription:
-      'Google AI Pro or Ultra, through Antigravity. Requests count toward the plan limits.',
-    apiKey: 'A key from Google AI Studio, billed by use',
-    wif: 'Short-lived tokens for Vertex AI or the Gemini API, no stored secret',
-  },
-  xai: {
-    subscription: 'Grok subscription. Requests count toward the plan limits.',
-    apiKey: 'A key from xAI Console, billed by use',
-  },
+/** The plans a subscription sign-in takes, where the word alone is not enough. */
+const PLANS: Partial<Record<ProviderFamily, string>> = {
+  anthropic: 'Claude Pro or Max',
+  openai: 'ChatGPT Plus, Pro or Team',
+  gemini: 'Google AI Pro or Ultra',
 };
 
 function KindStep({
@@ -1175,21 +1102,18 @@ function KindStep({
   wifConfigured?: boolean;
   onSelectAndContinue: (kind: UpstreamKind, mode: CredentialMode) => void;
 }) {
-  const copy = METHOD_COPY[provider];
   const wifKind = wifUpstreamKindForProvider(provider);
   const wifIcon = <Fingerprint className="size-4" strokeWidth={1.75} />;
 
   return (
     <div className="flex flex-col gap-4">
-      <StepHeading
-        title={`How should cc-lb sign in to ${PROVIDER_CHOICES[provider].title}?`}
-      />
+      <StepHeading title={`Sign in to ${PROVIDER_TITLES[provider]}`} />
       <ChoiceList legend="Sign-in method">
         {hideSubscription ? null : (
           <ChoiceRow
             icon={<UserRound className="size-4" strokeWidth={1.75} />}
             title="Subscription"
-            description={copy.subscription}
+            description={PLANS[provider]}
             onClick={() =>
               onSelectAndContinue(`${provider}_oauth` as UpstreamKind, 'oauth')
             }
@@ -1198,7 +1122,7 @@ function KindStep({
         <ChoiceRow
           icon={<KeyRound className="size-4" strokeWidth={1.75} />}
           title="API key"
-          description={copy.apiKey}
+          description="Billed by use"
           onClick={() =>
             onSelectAndContinue(
               `${provider}_api_key` as UpstreamKind,
@@ -1216,7 +1140,7 @@ function KindStep({
             }
           />
         ) : null}
-        {wifKind && copy.wif ? (
+        {wifKind ? (
           wifConfigured === false ? (
             <UnavailableWifChoice icon={wifIcon} />
           ) : (
@@ -1224,58 +1148,12 @@ function KindStep({
               icon={wifIcon}
               title="Workload identity"
               badge="Keyless"
-              description={copy.wif}
+              description="No stored secret"
               onClick={() => onSelectAndContinue(wifKind, 'wif')}
             />
           )
         ) : null}
       </ChoiceList>
-    </div>
-  );
-}
-
-// A mock of Claude's post-approval page, drawn in HTML/CSS so it stays crisp
-// and theme-matched. It is an illustration, not a control: aria-hidden keeps
-// the fake "Copy Code" button out of the accessibility tree.
-function WhatYouWillSee() {
-  return (
-    <div>
-      <div className="mb-1.5 text-label text-text-muted">What you will see</div>
-      <div
-        aria-hidden="true"
-        className="max-w-sm overflow-hidden rounded-md surface-raise"
-      >
-        {/* Miniature browser chrome */}
-        <div className="flex items-center gap-2 border-b border-subtle px-2.5 py-1.5">
-          <span className="flex gap-1">
-            <span className="h-1.5 w-1.5 rounded-full bg-overlay-4" />
-            <span className="h-1.5 w-1.5 rounded-full bg-overlay-4" />
-            <span className="h-1.5 w-1.5 rounded-full bg-overlay-4" />
-          </span>
-          <span className="flex-1 truncate rounded-sm bg-overlay-2 px-2 py-0.5 text-caption text-text-faint">
-            claude.ai — authentication
-          </span>
-        </div>
-        {/* Miniature callback page */}
-        <div className="flex flex-col gap-1.5 p-3">
-          <div className="text-label text-text">Authentication code</div>
-          <div className="text-caption text-text-faint">
-            Paste this into Claude Code
-          </div>
-          <div className="rounded-sm border border-subtle bg-bg px-2 py-1.5 font-mono text-data text-text-muted">
-            aB3x…#eyJ1…
-          </div>
-          <div className="mt-0.5">
-            <span className="inline-flex items-center rounded-sm bg-text px-2 py-1 text-caption font-medium text-bg">
-              Copy Code
-            </span>
-          </div>
-        </div>
-      </div>
-      <p className="mt-1.5 flex items-center gap-1 text-body-sm text-text-muted">
-        <CornerUpLeft className="size-3.5" strokeWidth={1.75} />
-        Click Copy Code, then come back here
-      </p>
     </div>
   );
 }

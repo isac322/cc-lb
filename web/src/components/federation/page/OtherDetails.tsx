@@ -24,7 +24,6 @@ import { IdentityTable } from './IdentityTable';
 import { SectionSkeleton } from './IssuerDetail';
 import { CopyValue } from './parts';
 import type { RiskyAction } from './RiskDialogs';
-import { countOf } from './ruleWords';
 import type { FederationData } from './useFederationData';
 
 /** A titled pane for things that are not one object: no switch, no menu. */
@@ -75,16 +74,10 @@ export function PlainPane({
   );
 }
 
-const KEY_STATES: Record<
-  FederationSigningKeyStatus,
-  { label: string; note: string }
-> = {
-  active: { label: 'Signing', note: 'Rotate first to retire this key' },
-  verify_only: {
-    label: 'Still accepted',
-    note: 'Its older tokens still work',
-  },
-  retired: { label: 'Retired', note: 'Its tokens are refused' },
+const KEY_STATES: Record<FederationSigningKeyStatus, string> = {
+  active: 'Signing',
+  verify_only: 'Still accepted',
+  retired: 'Retired',
 };
 
 const KEY_ROW_CLASS =
@@ -121,31 +114,8 @@ export function SigningKeysDetail({
 }) {
   const { keysQuery } = data;
   const keys = keysQuery.data?.signing_keys;
-  const count = (status: FederationSigningKeyStatus) =>
-    keys?.filter((key) => key.status === status).length ?? 0;
-  const old = count('verify_only');
   return (
-    <PlainPane
-      id={id}
-      title="Signing keys"
-      onBack={onBack}
-      status={
-        <StatusSentence
-          parts={[
-            {
-              text: 'cc-lb signs the short-lived tokens it hands out after a sign-in with its own key.',
-            },
-            ...(old > 0
-              ? [
-                  {
-                    text: `${countOf(old, 'older key')} ${old === 1 ? 'is' : 'are'} still accepted.`,
-                  },
-                ]
-              : []),
-          ]}
-        />
-      }
-    >
+    <PlainPane id={id} title="Signing keys" onBack={onBack}>
       <DetailSection
         title="Keys"
         action={
@@ -178,11 +148,7 @@ export function SigningKeysDetail({
           <EmptyState
             headingLevel={4}
             title="No signing key yet"
-            description={
-              canRotate
-                ? 'cc-lb creates one at the first sign-in. You can also create it now.'
-                : 'cc-lb creates one at the first sign-in. Your role cannot create it earlier.'
-            }
+            description="Created at the first sign-in."
             action={
               <Button
                 disabled={!canRotate}
@@ -208,7 +174,12 @@ export function SigningKeysDetail({
               </TableHead>
               <tbody className="@max-2xl:block">
                 {keys.map((key) => {
-                  const state = KEY_STATES[key.status];
+                  const blocked =
+                    key.status === 'verify_only' && !canRetire
+                      ? 'Your role cannot retire it'
+                      : key.status === 'active' && !canRotate
+                        ? 'Your role cannot rotate it'
+                        : null;
                   return (
                     <TableRow key={key.kid} className={KEY_ROW_CLASS}>
                       <TableCell className={KEY_CELL_CLASS}>
@@ -222,17 +193,15 @@ export function SigningKeysDetail({
                                   : undefined
                               }
                             >
-                              {state.label}
+                              {KEY_STATES[key.status]}
                             </span>
                           }
                         />
-                        <span className="block text-caption text-text-faint">
-                          {key.status === 'verify_only' && !canRetire
-                            ? 'Your role cannot retire it'
-                            : key.status === 'active' && !canRotate
-                              ? 'Your role cannot rotate it'
-                              : state.note}
-                        </span>
+                        {blocked ? (
+                          <span className="block text-caption text-text-faint">
+                            {blocked}
+                          </span>
+                        ) : null}
                       </TableCell>
                       <TableCell
                         className={`${KEY_CELL_CLASS} @max-2xl:col-span-2`}
@@ -313,7 +282,7 @@ export function UnmatchedDetail({
         <StatusSentence
           parts={[
             {
-              text: 'They signed in through an address that no identity provider here has now, usually because it was changed or deleted. Unlink the ones you no longer need.',
+              text: 'Their identity provider was changed or deleted.',
             },
             ...(data.identitiesCapped
               ? [{ text: 'From the 200 latest identities.' }]
@@ -323,10 +292,7 @@ export function UnmatchedDetail({
       }
     >
       {data.unmatched.length === 0 ? (
-        <EmptyState
-          title="Nothing to clean up"
-          description="Every identity belongs to an identity provider."
-        />
+        <EmptyState title="Nothing to clean up" />
       ) : (
         <IdentityTable
           identities={data.unmatched}

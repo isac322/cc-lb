@@ -140,15 +140,11 @@ export function OpenAiReportingDrawer({
       >
         <Notice tone="info">
           <div className="space-y-1">
-            <p>
-              One admin key serves the whole organization: every upstream of it
-              on this server reads its usage with this key.
-            </p>
+            <p>Used for every upstream of this organization.</p>
             {isWif ? (
               <p>
-                OpenAI’s Usage and Costs API requires a static{' '}
-                <code className="font-mono text-data">sk-admin-…</code> key;
-                workload identity covers inference only.
+                Needs a static{' '}
+                <code className="font-mono text-data">sk-admin-…</code> key.
               </p>
             ) : null}
             <ConsoleLink href={OPENAI_ADMIN_KEYS_URL}>
@@ -185,7 +181,7 @@ export function OpenAiReportingDrawer({
           hint={
             !canBindScope
               ? 'Your role cannot change which organization this upstream reports on.'
-              : 'Restrict reported usage and costs to a single OpenAI project.'
+              : 'Limits usage and costs to one project.'
           }
         >
           <Input

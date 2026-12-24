@@ -36,7 +36,8 @@ function PlaceLink({
         )}
       >
         <span className="min-w-0 flex-1">{label}</span>
-        {errors > 0 ? (
+        {/* The open place shows its own changes and errors. */}
+        {current ? null : errors > 0 ? (
           <span className="text-caption text-danger-text tabular-nums">
             {errors}
             <span className="sr-only">

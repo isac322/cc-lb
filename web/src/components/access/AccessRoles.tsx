@@ -101,7 +101,7 @@ function RoleItem({
 }: {
   role: RbacRole;
   name: string;
-  summary: string;
+  summary: string | null;
   holders: readonly ActorAssignment[] | undefined;
   isDefault: boolean;
   starred: ReadonlySet<string>;
@@ -148,7 +148,9 @@ function RoleItem({
               </span>
             ) : null}
           </div>
-          <p className="mt-1 text-body text-text-muted">{summary}</p>
+          {summary ? (
+            <p className="mt-1 text-body text-text-muted">{summary}</p>
+          ) : null}
         </div>
         <div className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1">
           {holders === undefined ? null : holders.length > 0 ? (

@@ -4,16 +4,11 @@ import { useSyncExternalStore } from 'react';
 // each key is the default. Unchosen variants are deleted before any merge.
 export const PREVIEW_VARIANTS = {
   nav: ['rail', 'bar'],
-  overview: ['grid', 'rows'],
   upstreams: ['split', 'table'],
   detail: ['page', 'tabs'],
   width: ['frame', 'fill'],
   connect: ['guided', 'workbench'],
-  logs: ['quiet', 'detailed'],
   settings: ['rows', 'form'],
-  sections: ['panels', 'bands', 'plain'],
-  selection: ['fill', 'brackets'],
-  principal: ['summary', 'tabs'],
 } as const;
 
 export type PreviewVariantKey = keyof typeof PREVIEW_VARIANTS;

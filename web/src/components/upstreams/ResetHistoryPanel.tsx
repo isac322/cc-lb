@@ -120,10 +120,7 @@ export function ResetHistoryPanel({
               : 'The request failed.'}
         </Notice>
       ) : data?.items.length === 0 ? (
-        <EmptyState
-          title="No reset recorded"
-          description="A limit reset used through cc-lb shows up here with its result."
-        />
+        <EmptyState title="No reset recorded" />
       ) : data ? (
         <>
           <ol className="divide-y divide-border-row border-y border-border-row">

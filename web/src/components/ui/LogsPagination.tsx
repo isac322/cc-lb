@@ -24,7 +24,8 @@ export function LogsPagination({
   onNext,
   loading = false,
 }: LogsPaginationProps) {
-  const startRow = totalRows === 0 ? 0 : page * pageSize + 1;
+  if (totalRows === 0 && !loading && !loadingNext) return null;
+  const startRow = page * pageSize + 1;
   const endRow = Math.min((page + 1) * pageSize, totalRows);
   const totalLabel = hasMore ? `${totalRows}+` : String(totalRows);
   const showNextPending = !loading && loadingNext;
@@ -43,11 +44,7 @@ export function LogsPagination({
             <Skeleton className="h-3" />
           </div>
         ) : (
-          <span>
-            {totalRows === 0
-              ? 'No requests'
-              : `Showing ${startRow} to ${endRow} of ${totalLabel}`}
-          </span>
+          <span>{`Showing ${startRow} to ${endRow} of ${totalLabel}`}</span>
         )}
       </div>
       <div className="flex flex-wrap items-center gap-2">

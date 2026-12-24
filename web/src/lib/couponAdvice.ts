@@ -131,7 +131,7 @@ export function deriveCouponAdvice({
   ) {
     return {
       kind: 'nothing_to_restore',
-      message: 'Nothing is used right now, so this reset would change nothing.',
+      message: 'Nothing is used right now.',
     };
   }
 
@@ -203,8 +203,7 @@ export function deriveCouponAdvice({
   ) {
     return {
       kind: 'save',
-      message:
-        'Use is well below even pace, and this limit reset stays valid after the limits reset by themselves.',
+      message: 'This reset stays valid after the limits reset by themselves.',
     };
   }
 
@@ -238,10 +237,10 @@ export function deriveCouponAdvice({
     return {
       kind: 'unknown',
       message: stale
-        ? 'The last reading is old. Check the current use before you decide.'
+        ? 'The last reading is old.'
         : !expiryKnown
-          ? 'The provider does not say when this limit reset expires, so cc-lb cannot say whether waiting is safe.'
-          : 'Current use or reset times are missing, so cc-lb cannot say whether this is a good moment.',
+          ? 'Expiry not reported.'
+          : 'Use or reset times are missing.',
     };
   }
   return null;

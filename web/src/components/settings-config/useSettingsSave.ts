@@ -215,7 +215,7 @@ export function useSettingsSave(data: ConfigEditorResponse | undefined) {
     saveDraftOnly: () =>
       void run(async (enter) => {
         await storeDraft(enter);
-        toast.success('Draft saved. The config file is unchanged.');
+        toast.success('Draft saved');
       }),
     checkOnly: () =>
       void run(async (enter) => {

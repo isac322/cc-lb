@@ -211,7 +211,7 @@ export function buildRailPoints(
           : followUpLabel(turn),
       explanation:
         gap.ending_kind === 'followup_before_expiry'
-          ? 'The next message came while the original cache was still warm, so the renewals were not needed.'
+          ? 'The original cache was still warm.'
           : undefined,
       sinceUserReq: plusDeltaLabel(pulse.offset_sec),
       sinceLastRenewal:
@@ -259,8 +259,7 @@ export function buildRailPoints(
       timeMs: gap.ending_at_ms,
       sinceUserReq: plusDeltaLabel(gap.total_duration_sec),
       sinceLastRenewal: sinceLastRenewalForEnd,
-      explanation:
-        'The next message came while the original cache was still warm, so the renewals were not needed.',
+      explanation: 'The original cache was still warm.',
       naturalExpiry:
         gap.natural_expiry_ms !== null
           ? fullTimestamp(gap.natural_expiry_ms, timeZone)

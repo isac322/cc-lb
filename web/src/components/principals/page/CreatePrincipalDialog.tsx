@@ -23,13 +23,10 @@ import { LimitsEditor } from '../LimitsEditor';
 import { saveErrorText } from './accessMutations';
 import { capSentence, KIND_LABEL } from './model';
 
-const KINDS: readonly { value: Principal['kind']; hint: string }[] = [
-  { value: 'human', hint: 'one person and their tools' },
-  { value: 'machine', hint: 'a bot, a job or an app' },
-  {
-    value: 'admin',
-    hint: 'a tool that admins share; it gives no access to this console',
-  },
+const KINDS: readonly { value: Principal['kind']; hint?: string }[] = [
+  { value: 'human' },
+  { value: 'machine' },
+  { value: 'admin', hint: 'no access to this console' },
 ];
 
 export function CreatePrincipalDialog({
@@ -81,7 +78,7 @@ export function CreatePrincipalDialog({
       { name: name.trim(), kind, default_limits: caps },
       {
         onSuccess: (created) => {
-          toast.success(`${created.name} added. Issue its first key next.`);
+          toast.success(`${created.name} added`);
           guard.release();
           close();
           onCreated(created.id);
@@ -102,7 +99,6 @@ export function CreatePrincipalDialog({
           if (!next) requestClose();
         }}
         title="Add principal"
-        description="A person or service that sends requests, with its own keys and policy."
         footer={
           <>
             <Button variant="ghost" disabled={saving} onClick={requestClose}>
@@ -162,7 +158,9 @@ export function CreatePrincipalDialog({
                   <span className="font-medium">
                     {KIND_LABEL[option.value]}
                   </span>
-                  <span className="text-text-faint">{option.hint}</span>
+                  {option.hint ? (
+                    <span className="text-text-faint">{option.hint}</span>
+                  ) : null}
                 </span>
               </label>
             ))}

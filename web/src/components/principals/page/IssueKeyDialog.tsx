@@ -137,10 +137,7 @@ function KeyHandoff({
       {target === 'this' ? (
         <ol className="flex flex-col gap-6">
           <li className="flex flex-col gap-2">
-            <p className="text-body text-text">
-              1. Run this in a terminal. It saves the key in a file only you can
-              read.
-            </p>
+            <p className="text-body text-text">1. Run this in a terminal</p>
             <div data-agent-secret>
               <CodeBlock
                 label="Save the key"
@@ -152,8 +149,8 @@ function KeyHandoff({
           <li className="flex flex-col gap-2">
             <p className="text-body text-text">
               {client === 'sdk'
-                ? '2. Give this to a coding agent in your project. It uses the saved key.'
-                : `2. Paste this into ${tool}. It sets itself up with the saved key.`}
+                ? '2. Give this to a coding agent in your project'
+                : `2. Paste this into ${tool}`}
             </p>
             {warning}
             <CodeBlock
@@ -172,8 +169,7 @@ function KeyHandoff({
           </li>
           <li className="flex flex-col gap-2">
             <p className="text-body text-text">
-              2. Send this setup text any way you like. It contains no secret
-              and explains how to save the key.
+              2. Send this setup text. It contains no secret.
             </p>
             {warning}
             <CodeBlock
@@ -269,9 +265,7 @@ export function IssueKeyDialog({
             : `New key for ${principal.name}`
         }
         description={
-          plaintext === null
-            ? undefined
-            : 'Copy it now. cc-lb cannot show it again, so this stays open until you choose Done.'
+          plaintext === null ? undefined : 'Copy it now. It is not shown again.'
         }
         footer={
           plaintext === null ? (
@@ -306,10 +300,7 @@ export function IssueKeyDialog({
               submit();
             }}
           >
-            <Field
-              label="Label"
-              hint="Where the key will live, so you can tell keys apart later. Optional."
-            >
+            <Field label="Label (optional)">
               <Input
                 className={INPUT_CLASS}
                 value={label}
@@ -338,7 +329,7 @@ export function IssueKeyDialog({
           if (!next) guard.keepEditing();
         }}
         title="Leave without the key?"
-        description="The new key is still on screen and cannot be shown again. If you leave before saving it, revoke it and issue another."
+        description="It is not shown again. If you did not save it, revoke it."
         cancelLabel="Stay"
         confirmLabel="Leave"
         destructive

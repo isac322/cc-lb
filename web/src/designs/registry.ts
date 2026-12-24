@@ -4,14 +4,9 @@ import { useOrdinaryPermission } from '../lib/authSession';
 import { usePreviewInstallation } from '../lib/previewControls';
 import { PROVIDER_FAMILIES, type ProviderFamily } from '../lib/providers';
 import defaultDesign from './default';
-import type { Design, NavItem } from './types';
+import type { NavItem } from './types';
 
 export { defaultDesign };
-
-/** Shared administration pages always use the incumbent design. */
-export function useDesign(): Design {
-  return defaultDesign;
-}
 
 const PROVIDER_PREFIX = '/providers/';
 

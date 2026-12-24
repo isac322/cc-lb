@@ -24,7 +24,6 @@ import { RelativeTime } from '../../ui/RelativeTime';
 import { OUTCOME_LABEL, REASON_LABEL } from './parts/copy';
 import {
   formatDuration,
-  formatFreshnessLine,
   OUTCOME_SEVERITY,
   SEVERITY_TEXT_CLASS,
 } from './parts/warmupViewModel';
@@ -91,19 +90,11 @@ function HistorySummary({
   let worked = 0;
   let failed = 0;
   let skipped = 0;
-  const reasons = new Map<string, number>();
   for (const attempt of attempts) {
     if (attempt.status === 'success') worked++;
     else if (attempt.status === 'skipped') skipped++;
-    else {
-      failed++;
-      const reason = attempt.reason
-        ? REASON_LABEL[attempt.reason]
-        : 'reason not recorded';
-      reasons.set(reason, (reasons.get(reason) ?? 0) + 1);
-    }
+    else failed++;
   }
-  const top = [...reasons].sort((a, b) => b[1] - a[1])[0];
   return (
     <p className="text-body text-text-muted">
       <span className="font-medium text-text">
@@ -113,12 +104,6 @@ function HistorySummary({
       {attempts.length > 0
         ? `: ${worked} worked, ${failed} failed, ${skipped} skipped.`
         : '.'}
-      {top ? (
-        <span data-testid="warmup-history-dominant-failure-slot">
-          {' '}
-          Most common failure: {top[0]} ({top[1]}).
-        </span>
-      ) : null}
     </p>
   );
 }
@@ -315,11 +300,6 @@ export function WarmupHistoryDrawer({
                       ? 'No warm-up ran in this range'
                       : 'No run with this result'
                   }
-                  description={
-                    horizon === 'all'
-                      ? 'Runs show up here after the first warm-up.'
-                      : 'Choose a longer range to see older runs.'
-                  }
                   action={
                     horizon === 'all' && filter === 'all' ? undefined : (
                       <Button
@@ -446,14 +426,7 @@ function AttemptDetail({
   const { momentLabel } = useNumbers();
   const titleRef = useRef<HTMLHeadingElement>(null);
   useEffect(() => titleRef.current?.focus({ preventScroll: true }), []);
-  const line = formatFreshnessLine(attempt);
-  // Skip the sentence when it only repeats the title's reason.
-  const explanation =
-    attempt.reason &&
-    line.replace(/\.$/, '').toLowerCase() ===
-      REASON_LABEL[attempt.reason].toLowerCase()
-      ? null
-      : line;
+  const idle = attempt.idle_secs_since_prev_window;
   const completed = attempt.completed_at_unix_secs;
   const took =
     completed != null ? completed - attempt.attempted_at_unix_secs : null;
@@ -560,8 +533,10 @@ function AttemptDetail({
             {OUTCOME_LABEL[attempt.status]}
             {attempt.reason ? `: ${REASON_LABEL[attempt.reason]}` : ''}
           </h3>
-          {explanation ? (
-            <p className="mt-1 text-body text-text-muted">{explanation}</p>
+          {attempt.reason === 'cycle_advanced' && idle != null && idle > 0 ? (
+            <p className="mt-1 text-body text-text-muted">
+              after {formatDuration(idle)} without use
+            </p>
           ) : null}
         </div>
         <IconButton

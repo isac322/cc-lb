@@ -1,4 +1,3 @@
-import { Link } from '@tanstack/react-router';
 import { Download } from 'lucide-react';
 import { useId, useRef, useState } from 'react';
 import { toast } from 'sonner';
@@ -23,7 +22,7 @@ import {
 } from '../ui/Table';
 import type { SettingsDraft } from './draftStore';
 import { PlaceGroup, PlaceHeading } from './PlaceHeading';
-import { ConfigKey, INLINE_LINK_CLASS } from './SettingRowView';
+import { ConfigKey } from './SettingRowView';
 import { reportIssues, reportIsValid } from './settingRows';
 import type { SettingsSave } from './useSettingsSave';
 
@@ -112,56 +111,51 @@ function ConfigFile({
               <ConfigKey path={file.path} />
             </span>
           }
-          editLabel="Edit path"
         />
-        <ValueRow
-          label="Saving from here"
-          value={
-            readOnly
-              ? file.exists
+        {readOnly ? (
+          <ValueRow
+            label="Saving from here"
+            value={
+              file.exists
                 ? 'Not possible, read-only'
                 : 'Not possible, the file is missing'
-              : file.exists
-                ? 'Replaces the file'
-                : 'Creates the file'
-          }
-          note={
-            readOnly
-              ? (file.reason ??
-                'cc-lb cannot replace this file. Download the TOML and apply it where the file is managed.')
-              : null
-          }
-          editLabel="Edit saving"
-        />
-        <ValueRow
-          label="Draft"
-          value={
-            changeCount > 0
-              ? `${changeCount} ${changeCount === 1 ? 'change' : 'changes'}`
-              : 'No changes'
-          }
-          note={
-            <span className="tabular-nums">
-              revision {draft.revision}
-              {validation ? (
-                reportIsValid(validation) ? (
-                  <span className="text-text-muted">, checked, valid</span>
-                ) : (
-                  <span className="text-danger-text">
-                    {`, checked, ${checkErrors} ${checkErrors === 1 ? 'error' : 'errors'}`}
-                  </span>
-                )
-              ) : null}
-              {draft.savedAtUnixSecs ? (
-                <>
-                  , saved{' '}
-                  <RelativeTime ts={new Date(draft.savedAtUnixSecs * 1000)} />
-                </>
-              ) : null}
-            </span>
-          }
-          editLabel="Edit draft"
-        />
+            }
+            note={
+              file.reason ??
+              'cc-lb cannot replace this file. Download the TOML and apply it where the file is managed.'
+            }
+          />
+        ) : null}
+        {changeCount > 0 || validation ? (
+          <ValueRow
+            label="Draft"
+            value={
+              changeCount > 0
+                ? `${changeCount} ${changeCount === 1 ? 'change' : 'changes'}`
+                : 'No changes'
+            }
+            note={
+              <span className="tabular-nums">
+                revision {draft.revision}
+                {validation ? (
+                  reportIsValid(validation) ? (
+                    <span className="text-text-muted">, checked, valid</span>
+                  ) : (
+                    <span className="text-danger-text">
+                      {`, checked, ${checkErrors} ${checkErrors === 1 ? 'error' : 'errors'}`}
+                    </span>
+                  )
+                ) : null}
+                {draft.savedAtUnixSecs ? (
+                  <>
+                    , saved{' '}
+                    <RelativeTime ts={new Date(draft.savedAtUnixSecs * 1000)} />
+                  </>
+                ) : null}
+              </span>
+            }
+          />
+        ) : null}
       </div>
     </PlaceGroup>
   );
@@ -172,18 +166,7 @@ function SavedVersions() {
   const entries = history.data?.entries ?? [];
   if (isPermissionDenied(history.error)) return null;
   return (
-    <PlaceGroup
-      title="Saved versions"
-      description={
-        <>
-          The last 20 times the config file was saved from this console.{' '}
-          <Link to="/audit" className={INLINE_LINK_CLASS}>
-            Audit
-          </Link>{' '}
-          shows who saved it.
-        </>
-      }
-    >
+    <PlaceGroup title="Saved versions">
       {history.isError ? (
         <Notice
           tone="danger"
@@ -197,9 +180,7 @@ function SavedVersions() {
               Retry
             </Button>
           }
-        >
-          A due restart may not be shown until this works.
-        </Notice>
+        />
       ) : null}
       {history.isPending ? (
         <div aria-busy="true" className="flex flex-col gap-4 py-2">
@@ -264,7 +245,7 @@ function ExportConfiguration() {
   return (
     <PlaceGroup
       title="Export"
-      description="Upstreams, principals, plugins and their order as one JSON file. It is not a database backup: request history is not in it."
+      description="Not a database backup: request history is not in it."
       action={
         <Button
           loading={pending}
@@ -299,10 +280,7 @@ export function HistoryBackup({
   const canExportResources = useOrdinaryPermission()('resources:export');
   return (
     <>
-      <PlaceHeading
-        title="History and backup"
-        description="The config file, its saved versions, and an export of what is set up in this console."
-      />
+      <PlaceHeading title="History and backup" />
       {data && draft ? (
         <ConfigFile
           data={data}

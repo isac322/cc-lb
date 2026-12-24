@@ -11,8 +11,7 @@ export function RolePreviewBar({ ref }: { ref: Ref<HTMLDivElement> }) {
   const navigate = useNavigate();
   const [exiting, setExiting] = useState(false);
   if (!session?.view_as) return null;
-  const { role_name, role_kind } = session.view_as;
-  const count = session.permissions.length;
+  const { role_name } = session.view_as;
   const exit = async () => {
     setExiting(true);
     try {
@@ -39,12 +38,7 @@ export function RolePreviewBar({ ref }: { ref: Ref<HTMLDivElement> }) {
         />
         <p className="wrap-anywhere min-w-0">
           <strong className="font-semibold">Previewing {role_name}.</strong>{' '}
-          Actions you can still see are real, and Audit records them under your
-          name.{' '}
-          <span className="text-body-sm max-md:sr-only">
-            {role_kind === 'builtin' ? 'Built-in' : 'Custom'} role, {count}{' '}
-            {count === 1 ? 'permission' : 'permissions'}.
-          </span>
+          Actions are real and recorded under your name.
         </p>
         <Button
           size="sm"

@@ -6,7 +6,6 @@ import {
   type KindFilter,
   type PolicyFilter,
   type PrincipalSort,
-  plural,
   RANGE_LABEL,
   type StatusFilter,
 } from './model';
@@ -34,14 +33,12 @@ export interface PrincipalListFilters {
 /** Search, filter and sort, then the header of the list's figure column. */
 export function PrincipalToolbar({
   filters,
-  total,
   offCount,
   range,
   action,
   onChange,
 }: {
   filters: PrincipalListFilters;
-  total: number;
   offCount: number;
   range: TimePreset;
   action: ReactNode;
@@ -56,9 +53,6 @@ export function PrincipalToolbar({
 
   return (
     <div className="flex flex-col gap-2">
-      <p className="pb-1 text-body-sm text-text-muted">
-        People and services that send requests.
-      </p>
       <EntityToolbar<PrincipalSort>
         entity="principal"
         query={filters.q}
@@ -113,13 +107,9 @@ export function PrincipalToolbar({
           ]}
         />
       </EntityToolbar>
-      <div className="flex items-baseline justify-between gap-3 text-caption text-text-faint">
-        <span>
-          {plural(total, 'principal')}
-          {offCount > 0 ? `, ${offCount} off` : null}
-        </span>
-        <span>Cost and requests, {RANGE_LABEL[range]}</span>
-      </div>
+      <p className="text-right text-caption text-text-faint">
+        Cost and requests, {RANGE_LABEL[range]}
+      </p>
     </div>
   );
 }

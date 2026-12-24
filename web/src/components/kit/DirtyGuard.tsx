@@ -130,13 +130,10 @@ export function DirtyGuardDialog({
       onOpenChange={(open) => {
         if (!open) guard.keepEditing();
       }}
-      title="Discard unsaved changes?"
-      description={
-        description ??
-        (subject
-          ? `Your changes to ${subject} have not been saved.`
-          : 'Your changes have not been saved.')
+      title={
+        subject ? `Discard changes to ${subject}?` : 'Discard unsaved changes?'
       }
+      description={description}
       cancelLabel="Keep editing"
       confirmLabel="Discard changes"
       destructive

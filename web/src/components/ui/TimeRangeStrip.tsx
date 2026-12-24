@@ -34,6 +34,8 @@ export interface TimeRangeStripProps {
   readonly bucketMs: number;
   /** Rendered domain. */
   readonly view: TimeSpan;
+  /** Name the drawn time span above the bars. */
+  readonly nameSpan?: boolean;
   /** Committed custom range; null while a preset is chosen. */
   readonly selection: TimeSpan | null;
   readonly loading: boolean;
@@ -207,6 +209,7 @@ export function TimeRangeStrip({
   buckets,
   bucketMs,
   view,
+  nameSpan = false,
   selection,
   loading,
   failed,
@@ -420,7 +423,7 @@ export function TimeRangeStrip({
     ? `${spanLabel(draft)}, about ${counts(sumBuckets(buckets, bucketMs, draft), n)}`
     : cursorBucket
       ? `${moment(cursorBucket.startMs)}, ${counts(cursorBucket, n)}`
-      : `${spanLabel(view)}, ${bucketName(bucketMs)}${max > 0 ? `, highest ${n.exact(max)}` : ''}`;
+      : `${nameSpan ? `${spanLabel(view)}, ` : ''}${bucketName(bucketMs)}${max > 0 ? `, highest ${n.exact(max)}` : ''}`;
 
   const tickMs =
     TICK_LADDER_MS.find((ms) => (ms / span) * width >= 88) ??

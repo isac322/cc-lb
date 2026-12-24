@@ -18,6 +18,7 @@ import {
   getConfigSchemaVariants,
   getConfigValue,
   isNullableConfigSchema,
+  isRetiredSetting,
   parseConfigPath,
   resolveConfigSchema,
   setConfigValue,
@@ -134,7 +135,6 @@ const GROUPS: Record<ConfigPlaceId, readonly GroupMetadata[]> = {
     {
       id: 'events',
       label: 'Updates between instances',
-      description: 'How running instances tell each other what changed.',
       sections: ['event-transport'],
       quiet: true,
     },
@@ -143,13 +143,11 @@ const GROUPS: Record<ConfigPlaceId, readonly GroupMetadata[]> = {
     {
       id: 'jobs',
       label: 'Background jobs',
-      description: 'Work cc-lb does on a schedule.',
       sections: ['recurring-jobs'],
     },
     {
       id: 'warm-up',
       label: 'Warm-up models',
-      description: 'The model each warm-up request asks for.',
       sections: ['warmup-models'],
     },
     {
@@ -191,21 +189,17 @@ const GROUPS: Record<ConfigPlaceId, readonly GroupMetadata[]> = {
     {
       id: 'client-sign-in',
       label: 'Client sign-in',
-      description:
-        'How people and services that send requests identify themselves.',
       sections: ['proxy-keys', 'proxy-federation'],
     },
     {
       id: 'provider-sign-in',
       label: 'Provider sign-in',
-      description: 'How cc-lb signs in to subscriptions and providers.',
       sections: ['upstream-wif', 'anthropic-oauth'],
     },
     {
       id: 'openai-compat',
       label: 'OpenAI options on ChatGPT subscriptions',
-      description:
-        'What happens to options a subscription does not support. Principals can override each one.',
+      description: 'Principals can override each one.',
       sections: ['openai-oauth-compat'],
       quiet: true,
     },
@@ -227,7 +221,6 @@ const GROUPS: Record<ConfigPlaceId, readonly GroupMetadata[]> = {
     {
       id: 'plugins',
       label: 'Plugin limits',
-      description: 'What a plugin may use while it handles a request.',
       sections: ['wasmtime-behavior', 'wire-bounds'],
       quiet: true,
     },
@@ -406,7 +399,11 @@ function rowsForLeaves(
       add({ kind: 'wif', path: WIF_PATH });
       continue;
     }
-    if (!leaf.active || !belongsToChosenVariant(leaf, rootSchema, source))
+    if (
+      !leaf.active ||
+      isRetiredSetting(leaf) ||
+      !belongsToChosenVariant(leaf, rootSchema, source)
+    )
       continue;
     const listEnd = path.search(/\.\*|\[\d/);
     if (listEnd > 0) {
@@ -465,7 +462,7 @@ export function buildGroups(
     label: 'Other settings',
     description: unknown
       ? 'cc-lb does not know these keys. They stay in the file until you remove them, and the file does not pass the check with them.'
-      : 'Known to this cc-lb version but not described here yet.',
+      : undefined,
     sections: [],
     rows: rowsForLeaves(rest, rootSchema, model.source),
   });
@@ -827,7 +824,6 @@ export function settingRisk(path: string, value?: unknown): string | null {
   const { text } = configSettingText(path);
   return (
     (value === 0 ? text?.zero?.risk : undefined) ??
-    text?.risk ??
     classifyConfigLeaf(path).dangerImpact
   );
 }

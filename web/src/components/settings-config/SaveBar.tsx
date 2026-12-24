@@ -74,22 +74,19 @@ export function SaveBar({
     {
       id: 'draft',
       label: 'Save draft only',
-      description:
-        'Keeps your changes on the server. The config file stays as it is.',
+      description: 'The config file stays as it is.',
       disabledReason: waitReason,
       onSelect: save.saveDraftOnly,
     },
     {
       id: 'validate',
       label: 'Validate only',
-      description: 'Saves the draft and checks it.',
       disabledReason: waitReason,
       onSelect: save.checkOnly,
     },
     {
       id: 'download',
       label: 'Download TOML',
-      description: 'Saves and checks the draft, then downloads the whole file.',
       disabledReason: exportReason,
       onSelect: save.download,
     },
@@ -127,7 +124,7 @@ export function SaveBar({
           : !writable
             ? 'This file is managed outside cc-lb. Apply the downloaded TOML there.'
             : storedOnServer
-              ? 'saved as a draft, not in the config file yet'
+              ? 'draft, not in the config file'
               : 'not saved yet';
   return (
     <section

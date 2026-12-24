@@ -2,7 +2,6 @@ import { useNumbers } from '../../lib/numbers';
 import type { RequestEventWithPhase } from '../../lib/RequestEventTypes';
 import { BreakdownPopover } from './BreakdownPopover';
 import { EmptyMetricCell, MetricCell } from './MetricCell';
-import { cx } from './primitives';
 import { promptTokens } from './requestResult';
 import { USAGE_CATEGORIES, type UsageCategoryKey } from './usage/sliceColors';
 
@@ -52,9 +51,8 @@ export function tokenSegments(event: RequestEventWithPhase) {
 }
 
 /**
- * "2.8k → 812  94%" (prompt tokens in, output tokens out, the share of the
- * prompt served from cache) over a bar of the request's token composition in
- * `USAGE_CATEGORIES` order. The column header names the three figures.
+ * "2.8k → 812" (prompt tokens in, output tokens out) over a bar of the
+ * request's token composition in `USAGE_CATEGORIES` order.
  */
 export function TokenCell({
   event,
@@ -88,26 +86,11 @@ export function TokenCell({
       }
       segments={segments}
     >
-      <span className="inline-flex items-baseline">
-        <span data-slot="in" className="w-[6ch] shrink-0">
-          {n.compact(prompt)}
-        </span>
-        <span
-          aria-hidden="true"
-          className="w-[3ch] shrink-0 text-center text-text-faint"
-        >
-          →
-        </span>
-        <span data-slot="out" className="w-[5.5ch] shrink-0">
-          {n.compact(output)}
-        </span>
-        <span
-          data-slot="hit"
-          className={cx('w-[5ch] shrink-0', hit == null && 'text-text-faint')}
-        >
-          {hit ?? '—'}
-        </span>
+      {n.compact(prompt)}
+      <span aria-hidden="true" className="px-1 text-text-faint">
+        →
       </span>
+      <span className="inline-block min-w-[4.5ch]">{n.compact(output)}</span>
     </MetricCell>
   );
 }

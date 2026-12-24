@@ -1,4 +1,3 @@
-import { Link, type LinkProps } from '@tanstack/react-router';
 import type { ReactNode } from 'react';
 import { type AuditEntry, eventTime, REMEDIATION_CODES } from '../../lib/api';
 import { useNumbers } from '../../lib/numbers';
@@ -6,13 +5,11 @@ import { CodeBlock, CopyField } from '../kit/CopyField';
 import { InspectorGroup } from '../kit/Inspector';
 import { Button, cx } from '../ui/primitives';
 import { apiKeyRemediationMessage } from '../upstreams/connect/apiKeyCopy';
-import { AuditSentence } from './AuditSentence';
+import { AuditSentence, TargetLink } from './AuditSentence';
 import {
-  AUDIT_CATEGORY_LABEL,
   AUDIT_TARGET_NOUN,
   type AuditTarget,
   auditActorKind,
-  auditActorLabel,
   auditPayload,
   cleanAuditPayload,
   type NameMaps,
@@ -34,67 +31,8 @@ export interface AuditRow {
   targets: AuditTarget[];
 }
 
-const LINK_CLASS =
-  'touch-target inline-block max-w-full rounded-xs font-medium text-text underline decoration-subtle-strong underline-offset-4 hover:decoration-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2';
-
 /** Entries shown per side of "Same object". */
 const HISTORY_SHOWN = 3;
-
-/** Where a target lives, while it still exists. */
-function targetPage(target: AuditTarget, maps: NameMaps): LinkProps | null {
-  const { id, kind } = target;
-  if (!id) return null;
-  switch (kind) {
-    case 'principal':
-      return maps.principals.has(id)
-        ? { to: '/principals', search: { selectedId: id } }
-        : null;
-    case 'upstream':
-      return maps.upstreams.has(id)
-        ? { to: '/upstreams', search: { selectedId: id } }
-        : null;
-    case 'plugin':
-      return maps.plugins?.has(id)
-        ? {
-            to: '/plugins',
-            search: { plugin: id, action: undefined, tab: undefined },
-          }
-        : null;
-    case 'actor':
-      return maps.actors?.has(id)
-        ? { to: '/access', search: { person: id } }
-        : null;
-    case 'role':
-      return maps.roles?.has(id)
-        ? { to: '/access', search: { tab: 'roles', role: id } }
-        : null;
-    case 'issuer':
-      return maps.issuers?.has(id)
-        ? { to: '/federation', search: { selectedId: id } }
-        : null;
-    case 'rule':
-      return { to: '/federation' };
-    case 'settings':
-      return { to: '/settings' };
-  }
-}
-
-/** The target's name, linked to its page while the object still exists. */
-function TargetLink({ target, maps }: { target: AuditTarget; maps: NameMaps }) {
-  const page = targetPage(target, maps);
-  const name = (
-    <span className={cx(!target.resolved && 'font-mono text-data')}>
-      {target.name}
-    </span>
-  );
-  return page ? (
-    <Link {...page} className={LINK_CLASS}>
-      {name}
-    </Link>
-  ) : (
-    name
-  );
-}
 
 function Row({ label, children }: { label: ReactNode; children: ReactNode }) {
   return (
@@ -147,7 +85,6 @@ const PLAIN_KEYS = new Set([
   'plaintext_exposed',
   'remediation',
   'size',
-  'slots',
 ]);
 
 interface Detail {
@@ -328,14 +265,37 @@ export function AuditInspectorContent({
   onFilterActor?: () => void;
 }) {
   const { clockTime, dayLabel, ago } = useNumbers();
-  const recorded = useRecordedDetails(row, maps);
-  const details = recorded.filter((item) => !item.technical);
-  const technical = recorded.filter((item) => item.technical);
   const { entry, parsed, targets } = row;
+  const recorded = useRecordedDetails(row, maps);
+  const sentence = auditSentence(entry, parsed, maps);
+  // The title may already say how the key ends.
+  const details = recorded.filter(
+    (item) =>
+      !item.technical &&
+      !(
+        item.key === 'key_hint' &&
+        sentence.some(
+          (part) => typeof part === 'string' && part.includes(item.text),
+        )
+      ),
+  );
+  const technical = recorded.filter((item) => item.technical);
   const seconds = rowSeconds(row);
   const outcome = auditOutcome(entry);
   const kind = auditActorKind(entry);
-  const recordsFields = details.some((item) => item.label === 'Changed fields');
+
+  const unnamed = targets.filter(
+    (target) =>
+      // The sentence calls these "the settings" and "a sign-in rule".
+      target.kind !== 'settings' &&
+      target.kind !== 'rule' &&
+      !sentence.some(
+        (part) =>
+          typeof part !== 'string' &&
+          part.target?.kind === target.kind &&
+          part.target.id === target.id,
+      ),
+  );
 
   const subject = targets.find((target) => target.id !== null);
   const at = rows.findIndex((other) => other.key === row.key);
@@ -364,10 +324,6 @@ export function AuditInspectorContent({
 
   return (
     <div className="flex flex-col gap-4 text-body">
-      <p className="text-text-muted">
-        <AuditSentence parts={auditSentence(entry, parsed, maps)} />
-      </p>
-
       <dl>
         <Row label="When">
           {seconds === null ? (
@@ -381,43 +337,32 @@ export function AuditInspectorContent({
             </>
           )}
         </Row>
-        <Row label="Changed by">
-          {auditActorLabel(entry)}
-          {kind ? <span className="ml-2 text-text-faint">{kind}</span> : null}
-        </Row>
-        {targets.length > 0 ? (
+        {unnamed.length > 0 ? (
           <Row label="Affects">
             <ul className="flex flex-col gap-1 max-lg:gap-6">
-              {targets.map((target) => (
+              {unnamed.map((target) => (
                 <li key={`${target.kind}:${target.id ?? target.name}`}>
                   <TargetLink target={target} maps={maps} />
-                  {target.kind === 'settings' ? null : (
-                    <span className="ml-2 text-text-faint">
-                      {AUDIT_TARGET_NOUN[target.kind]}
-                    </span>
-                  )}
+                  <span className="ml-2 text-text-faint">
+                    {AUDIT_TARGET_NOUN[target.kind]}
+                  </span>
                 </li>
               ))}
             </ul>
           </Row>
         ) : null}
-        <Row label="Type">{AUDIT_CATEGORY_LABEL[entry.category]}</Row>
-        <Row label="Result">
-          {entry.admin_action === 'shadow_would_deny' ? (
-            'Allowed, because permissions are not enforced yet. Recorded before the response.'
-          ) : (
-            <>
-              <span
-                className={cx(outcome?.tone === 'bad' && 'text-danger-text')}
-              >
-                {outcome?.text ?? 'Done'}
-              </span>
+        {outcome ? (
+          <Row label="Result">
+            <span className={cx(outcome.tone === 'bad' && 'text-danger-text')}>
+              {outcome.text}
+            </span>
+            {entry.status >= 400 ? (
               <span className="ml-2 tabular-nums text-text-faint">
                 {entry.status}
               </span>
-            </>
-          )}
-        </Row>
+            ) : null}
+          </Row>
+        ) : null}
         {details.map((item) => (
           <Row key={item.key} label={item.label}>
             <span className={cx(item.mono && 'font-mono text-data')}>
@@ -426,12 +371,6 @@ export function AuditInspectorContent({
           </Row>
         ))}
       </dl>
-      {recordsFields ? (
-        <p className="-mt-2 text-body-sm text-text-faint">
-          The entry records which fields changed, not their old or new values.
-        </p>
-      ) : null}
-
       {(subject && onFilterTarget) || onFilterActor ? (
         <div className="-ml-3 flex flex-wrap gap-x-1">
           {subject && onFilterTarget ? (
@@ -456,52 +395,41 @@ export function AuditInspectorContent({
       ) : null}
 
       <div className="border-t border-subtle">
-        {subject ? (
+        {history.length > 0 ? (
           <InspectorGroup
             title="Same object"
-            summary={
-              history.length === 0
-                ? 'No other loaded entry'
-                : `${history.length} other loaded ${history.length === 1 ? 'entry' : 'entries'}`
-            }
-            defaultOpen={history.length > 0}
+            summary={`${history.length} other loaded ${history.length === 1 ? 'entry' : 'entries'}`}
+            defaultOpen
           >
-            {history.length === 0 ? (
-              <p className="text-text-muted">
-                None of the {rows.length} loaded entries touch {subjectName}{' '}
-                too.
-              </p>
-            ) : (
-              <div className="flex flex-col gap-3">
-                <HistoryList
-                  label="Later"
-                  rows={later}
-                  maps={maps}
-                  onSelect={onSelect}
-                />
-                <HistoryList
-                  label="Earlier"
-                  rows={earlier}
-                  maps={maps}
-                  onSelect={onSelect}
-                />
-              </div>
-            )}
+            <div className="flex flex-col gap-3">
+              <HistoryList
+                label="Later"
+                rows={later}
+                maps={maps}
+                onSelect={onSelect}
+              />
+              <HistoryList
+                label="Earlier"
+                rows={earlier}
+                maps={maps}
+                onSelect={onSelect}
+              />
+            </div>
           </InspectorGroup>
         ) : null}
         <InspectorGroup title="Technical details" summary={parsed.name}>
           <div className="flex flex-col gap-3">
-            {technical.length > 0 ? (
-              <dl>
-                {technical.map((item) => (
-                  <Row key={item.key} label={item.label}>
-                    <span className={cx(item.mono && 'font-mono text-data')}>
-                      {item.text}
-                    </span>
-                  </Row>
-                ))}
-              </dl>
-            ) : null}
+            <dl>
+              {kind ? <Row label="Author">{kind}</Row> : null}
+              <Row label="Status">{entry.status}</Row>
+              {technical.map((item) => (
+                <Row key={item.key} label={item.label}>
+                  <span className={cx(item.mono && 'font-mono text-data')}>
+                    {item.text}
+                  </span>
+                </Row>
+              ))}
+            </dl>
             <CopyField label="Action" value={parsed.name || 'Not recorded'} />
             <CopyField label="Admin route" value={entry.route || 'None'} />
             <CopyField label="Entry ID" value={entry.request_id} />
@@ -520,9 +448,6 @@ export function AuditInspectorContent({
             wrap
             maxLines={24}
           />
-          <p className="mt-2 text-body-sm text-text-faint">
-            The server removes sensitive values before it stores an entry.
-          </p>
         </InspectorGroup>
       </div>
     </div>

@@ -1,10 +1,9 @@
 import { Link } from '@tanstack/react-router';
 import { Button as SdkButton } from '@ui-sdk/react/button';
-import { Input } from '@ui-sdk/react/input';
 import { ArrowDown, ArrowUp } from 'lucide-react';
 import { Fragment, memo, useMemo, useState } from 'react';
 import { useElementWidth } from '../components/kit/useElementWidth';
-import { cx, INPUT_SM_CLASS, Skeleton } from '../components/ui/primitives';
+import { cx, Skeleton } from '../components/ui/primitives';
 import {
   Table,
   TableCell,
@@ -137,16 +136,16 @@ export const PrincipalProviderTable = memo(function PrincipalProviderTable({
   rows,
   loading,
   error,
-  tableClassName,
+  filter = '',
 }: {
   providers: readonly ProviderFamily[];
   rows: readonly MergedPrincipalUsage[];
   loading: boolean;
   error: boolean;
-  tableClassName?: string;
+  /** Part of a name; the totals stay those of everyone. */
+  filter?: string;
 }) {
   const [descending, setDescending] = useState(true);
-  const [filter, setFilter] = useState('');
   const [frameRef, frameWidth, scale] = useElementWidth<HTMLDivElement>();
   const width = frameWidth / scale;
   const wide = width === 0 || width >= 780;
@@ -232,7 +231,7 @@ export const PrincipalProviderTable = memo(function PrincipalProviderTable({
   if (error)
     return (
       <p className="p-4 text-body-sm text-danger-text" role="alert">
-        Principal usage could not be loaded. Refresh to try again.
+        Principal usage could not be loaded.
       </p>
     );
   if (loading)
@@ -246,18 +245,6 @@ export const PrincipalProviderTable = memo(function PrincipalProviderTable({
 
   return (
     <div ref={frameRef} className="min-w-0">
-      {rows.length > 8 ? (
-        <div className="flex flex-wrap items-center gap-3 pb-3">
-          <Input
-            aria-label="Filter principals by name"
-            className={cx(INPUT_SM_CLASS, 'w-full sm:w-64')}
-            onChange={(event) => setFilter(event.target.value)}
-            placeholder="Filter by name"
-            type="search"
-            value={filter}
-          />
-        </div>
-      ) : null}
       <section
         aria-label="Principal usage by provider"
         tabIndex={0}
@@ -268,7 +255,6 @@ export const PrincipalProviderTable = memo(function PrincipalProviderTable({
             'w-full table-auto',
             medium &&
               '[&_td]:px-1.5 [&_th]:px-1.5 [&_td:first-child]:pl-0 [&_td:last-child]:pr-0 [&_th:first-child]:pl-0 [&_th:last-child]:pr-0',
-            tableClassName,
           )}
         >
           <TableHead className="bg-bg">

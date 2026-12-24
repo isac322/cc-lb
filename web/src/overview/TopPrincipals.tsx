@@ -1,7 +1,7 @@
 import { Link } from '@tanstack/react-router';
 import { Input } from '@ui-sdk/react/input';
 import { ArrowDown, ArrowUp } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { PageSection } from '../components/kit/PageSection';
 import { OnboardingLink } from '../components/onboarding/OnboardingLink';
 import { BreakdownPopover } from '../components/ui/BreakdownPopover';
@@ -149,6 +149,9 @@ export function TopPrincipals({
   const [descending, setDescending] = useState(true);
   const [showAll, setShowAll] = useState(false);
   const [query, setQuery] = useState('');
+  const box = useRef<HTMLDivElement>(null);
+  // The height the short list had, kept while it is longer or filtered.
+  const [height, setHeight] = useState<number | null>(null);
 
   const all = useMemo(
     () =>
@@ -182,25 +185,49 @@ export function TopPrincipals({
       isIndeterminatePricing(use.pricing_completeness) ||
       use.pricing_completeness === 'partial',
   );
-  const needle = query.trim().toLowerCase();
-  const shown = !showAll
-    ? sorted.slice(0, TOP_ROWS)
-    : needle
-      ? sorted.filter(({ name }) => name.toLowerCase().includes(needle))
-      : sorted;
-  const idle = Math.max(0, known - all.length);
+  const searchable = sorted.length > TOP_ROWS;
+  const needle = searchable ? query.trim().toLowerCase() : '';
+  const shown = needle
+    ? sorted.filter(({ name }) => name.toLowerCase().includes(needle))
+    : showAll
+      ? sorted
+      : sorted.slice(0, TOP_ROWS);
+  const keepHeight = () => {
+    if (height === null) setHeight(box.current?.offsetHeight ?? null);
+  };
+  const fixed = searchable && (showAll || needle !== '');
 
   return (
     <PageSection
       title="Top principals"
       action={
-        <Link
-          to="/principals"
-          search={{ sort: 'active' }}
-          className={SECTION_LINK_CLASS}
-        >
-          View all principals
-        </Link>
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+          {searchable ? (
+            <Input
+              aria-label="Filter principals by name"
+              type="search"
+              placeholder="Filter by name"
+              className={cx(INPUT_SM_CLASS, 'w-40! sm:w-56!')}
+              value={query}
+              onChange={(event) => {
+                keepHeight();
+                setQuery(event.target.value);
+              }}
+              onKeyDown={(event) => {
+                if (event.key !== 'Escape' || query === '') return;
+                event.preventDefault();
+                setQuery('');
+              }}
+            />
+          ) : null}
+          <Link
+            to="/principals"
+            search={{ sort: 'active' }}
+            className={SECTION_LINK_CLASS}
+          >
+            View all<span className="max-sm:sr-only"> principals</span>
+          </Link>
+        </div>
       }
     >
       {denied ? (
@@ -240,172 +267,156 @@ export function TopPrincipals({
         </div>
       ) : (
         <div className="@container/principals flex flex-col gap-2">
-          {showAll ? (
-            <Input
-              aria-label="Filter principals by name"
-              type="search"
-              placeholder="Filter by name"
-              className={cx(INPUT_SM_CLASS, 'w-full sm:w-64')}
-              value={query}
-              onChange={(event) => setQuery(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key !== 'Escape' || query === '') return;
-                event.preventDefault();
+          <div
+            ref={box}
+            className={cx(fixed && '-mx-3 overflow-y-auto px-3')}
+            style={fixed && height !== null ? { height } : undefined}
+          >
+            <Table className="@4xl/principals:table-fixed">
+              <TableHead sticky={fixed}>
+                <tr>
+                  <TableHeadCell>Principal</TableHeadCell>
+                  {COLUMNS.map(({ key, label }) => {
+                    const active = key === sortKey;
+                    const Arrow = descending ? ArrowDown : ArrowUp;
+                    return (
+                      <TableHeadCell
+                        key={key}
+                        numeric
+                        aria-sort={
+                          active
+                            ? descending
+                              ? 'descending'
+                              : 'ascending'
+                            : 'none'
+                        }
+                        className={cx(
+                          '@4xl/principals:w-36',
+                          key !== 'cost' && 'max-sm:hidden',
+                        )}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setDescending(active ? !descending : true);
+                            setSortKey(key);
+                          }}
+                          className={cx(
+                            'inline-flex min-h-11 items-center gap-1 rounded-sm hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 lg:min-h-8',
+                            active && 'text-text',
+                          )}
+                        >
+                          {active ? (
+                            <Arrow
+                              aria-hidden="true"
+                              className="size-3"
+                              strokeWidth={1.75}
+                            />
+                          ) : null}
+                          {label}
+                        </button>
+                      </TableHeadCell>
+                    );
+                  })}
+                  <TableHeadCell
+                    numeric
+                    className={cx(
+                      '@max-[20rem]/principals:hidden',
+                      partial ? '@4xl/principals:w-36' : '@4xl/principals:w-24',
+                    )}
+                  >
+                    {partial ? 'Known-cost share' : 'Share'}
+                  </TableHeadCell>
+                </tr>
+              </TableHead>
+              <tbody>
+                {shown.length === 0 ? (
+                  <TableEmptyRow colSpan={6}>
+                    {`No principal matches "${query.trim()}".`}
+                  </TableEmptyRow>
+                ) : (
+                  shown.map((row) => {
+                    const { id, name, use } = row;
+                    const hit =
+                      use.cacheHitRatio === null
+                        ? null
+                        : numbers.share(use.cacheHitRatio);
+                    const cost = knownCost(row);
+                    return (
+                      <PrincipalUsageRow
+                        key={id}
+                        principalId={id}
+                        className="cursor-pointer hover:bg-hover-bg"
+                        data-testid="top-principal-row"
+                      >
+                        <TableCell>
+                          <Link
+                            data-principal-link
+                            to="/principals"
+                            search={{ selectedId: id }}
+                            title={name}
+                            className="touch-target rounded-sm font-medium text-text wrap-anywhere hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                          >
+                            {name}
+                          </Link>
+                          <span className="block text-caption text-text-faint sm:hidden">
+                            {hit === null
+                              ? 'No input tokens'
+                              : `${hit} cache hit`}
+                            {cost === null || totalCost === 0 ? null : (
+                              <span className="@min-[20rem]/principals:hidden">
+                                {`, ${numbers.share(cost / totalCost)} of cost`}
+                              </span>
+                            )}
+                          </span>
+                        </TableCell>
+                        <TableCell numeric className="max-sm:hidden">
+                          {numbers.exact(use.requests)}
+                        </TableCell>
+                        <TableCell
+                          numeric
+                          className="max-sm:hidden"
+                          title={numbers.exact(use.tokens)}
+                        >
+                          {numbers.compact(use.tokens)}
+                        </TableCell>
+                        <TableCell numeric className="max-sm:hidden">
+                          {hit ?? <EmptyValue label="No input tokens" />}
+                        </TableCell>
+                        <CostCell row={row} max={maxCost} />
+                        <TableCell
+                          numeric
+                          className="text-text-muted @max-[20rem]/principals:hidden"
+                        >
+                          {cost === null || totalCost === 0 ? (
+                            <EmptyValue label="Not known" />
+                          ) : (
+                            numbers.share(cost / totalCost)
+                          )}
+                        </TableCell>
+                      </PrincipalUsageRow>
+                    );
+                  })
+                )}
+              </tbody>
+            </Table>
+          </div>
+          {searchable ? (
+            <Button
+              variant="ghost"
+              className="-mr-3 self-end"
+              aria-expanded={showAll}
+              onClick={() => {
+                keepHeight();
+                if (showAll) box.current?.scrollTo({ top: 0 });
+                setShowAll(!showAll);
                 setQuery('');
               }}
-            />
-          ) : null}
-          <Table className="@4xl/principals:table-fixed">
-            <TableHead sticky={false}>
-              <tr>
-                <TableHeadCell>Principal</TableHeadCell>
-                {COLUMNS.map(({ key, label }) => {
-                  const active = key === sortKey;
-                  const Arrow = descending ? ArrowDown : ArrowUp;
-                  return (
-                    <TableHeadCell
-                      key={key}
-                      numeric
-                      aria-sort={
-                        active
-                          ? descending
-                            ? 'descending'
-                            : 'ascending'
-                          : 'none'
-                      }
-                      className={cx(
-                        '@4xl/principals:w-36',
-                        key !== 'cost' && 'max-sm:hidden',
-                      )}
-                    >
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setDescending(active ? !descending : true);
-                          setSortKey(key);
-                        }}
-                        className={cx(
-                          'inline-flex min-h-11 items-center gap-1 rounded-sm hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 lg:min-h-8',
-                          active && 'text-text',
-                        )}
-                      >
-                        {active ? (
-                          <Arrow
-                            aria-hidden="true"
-                            className="size-3"
-                            strokeWidth={1.75}
-                          />
-                        ) : null}
-                        {label}
-                      </button>
-                    </TableHeadCell>
-                  );
-                })}
-                <TableHeadCell
-                  numeric
-                  className={cx(
-                    '@max-[20rem]/principals:hidden',
-                    partial ? '@4xl/principals:w-36' : '@4xl/principals:w-24',
-                  )}
-                >
-                  {partial ? 'Known-cost share' : 'Share'}
-                </TableHeadCell>
-              </tr>
-            </TableHead>
-            <tbody>
-              {shown.length === 0 ? (
-                <TableEmptyRow colSpan={6}>
-                  {`No principal matches "${query.trim()}".`}
-                </TableEmptyRow>
-              ) : (
-                shown.map((row) => {
-                  const { id, name, use } = row;
-                  const hit =
-                    use.cacheHitRatio === null
-                      ? null
-                      : numbers.share(use.cacheHitRatio);
-                  const cost = knownCost(row);
-                  return (
-                    <PrincipalUsageRow
-                      key={id}
-                      principalId={id}
-                      className="cursor-pointer hover:bg-hover-bg"
-                      data-testid="top-principal-row"
-                    >
-                      <TableCell>
-                        <Link
-                          data-principal-link
-                          to="/principals"
-                          search={{ selectedId: id }}
-                          title={name}
-                          className="touch-target rounded-sm font-medium text-text wrap-anywhere hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
-                        >
-                          {name}
-                        </Link>
-                        <span className="block text-caption text-text-faint sm:hidden">
-                          {hit === null
-                            ? 'No input tokens'
-                            : `${hit} cache hit`}
-                          {cost === null || totalCost === 0 ? null : (
-                            <span className="@min-[20rem]/principals:hidden">
-                              {`, ${numbers.share(cost / totalCost)} of cost`}
-                            </span>
-                          )}
-                        </span>
-                      </TableCell>
-                      <TableCell numeric className="max-sm:hidden">
-                        {numbers.exact(use.requests)}
-                      </TableCell>
-                      <TableCell
-                        numeric
-                        className="max-sm:hidden"
-                        title={numbers.exact(use.tokens)}
-                      >
-                        {numbers.compact(use.tokens)}
-                      </TableCell>
-                      <TableCell numeric className="max-sm:hidden">
-                        {hit ?? <EmptyValue label="No input tokens" />}
-                      </TableCell>
-                      <CostCell row={row} max={maxCost} />
-                      <TableCell
-                        numeric
-                        className="text-text-muted @max-[20rem]/principals:hidden"
-                      >
-                        {cost === null || totalCost === 0 ? (
-                          <EmptyValue label="Not known" />
-                        ) : (
-                          numbers.share(cost / totalCost)
-                        )}
-                      </TableCell>
-                    </PrincipalUsageRow>
-                  );
-                })
-              )}
-            </tbody>
-          </Table>
-          {idle > 0 || sorted.length > TOP_ROWS ? (
-            <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
-              <span className="text-caption text-text-faint tabular-nums">
-                {idle > 0
-                  ? `${numbers.exact(idle)} idle ${idle === 1 ? 'principal' : 'principals'}`
-                  : null}
-              </span>
-              {sorted.length > TOP_ROWS ? (
-                <Button
-                  variant="ghost"
-                  className="-mr-3"
-                  aria-expanded={showAll}
-                  onClick={() => {
-                    setShowAll(!showAll);
-                    setQuery('');
-                  }}
-                >
-                  {showAll
-                    ? `Show top ${TOP_ROWS}`
-                    : `Show all ${numbers.exact(sorted.length)} principals`}
-                </Button>
-              ) : null}
-            </div>
+            >
+              {showAll
+                ? `Show top ${TOP_ROWS}`
+                : `Show all ${numbers.exact(sorted.length)} principals`}
+            </Button>
           ) : null}
         </div>
       )}

@@ -42,11 +42,9 @@ const MODE_SENTENCE: Record<RbacMode, string> = {
   off: 'Permissions are not checked.',
 };
 const MODE_HELP: Record<RbacMode, string> = {
-  enforce:
-    'People can only see and do what their roles allow. Everything else is refused.',
-  shadow:
-    'Nothing is refused. Audit records each request that Enforce would refuse, so you can check roles first.',
-  off: 'Everyone who can sign in can use the whole console, whatever their role.',
+  enforce: 'People can do only what their roles allow.',
+  shadow: 'Nothing is refused. Audit records what Enforce would refuse.',
+  off: 'Everyone who can sign in can use the whole console.',
 };
 
 type NewPeopleRole = {
@@ -106,7 +104,7 @@ export function AccessPolicy({
   const mode = settings?.mode ?? session.mode;
   const change = mayChange(session, mode);
   const canEdit =
-    MODES.some((to) => change(to) === null) ||
+    MODES.some((to) => to !== mode && change(to) === null) ||
     (settings !== undefined && session.can(RBAC.bindingsWrite));
   const newPeople = settings ? describeDefault(settings, roles, starred) : null;
   return (
@@ -159,10 +157,9 @@ export function AccessPolicy({
   );
 }
 
-/** For each mode: null when this session may switch to it, else the reason. */
+/** For another mode: null when this session may switch to it, else why not. */
 function mayChange(session: AdminSession, mode: RbacMode) {
   return (to: RbacMode): string | null => {
-    if (to === mode) return 'This is the current mode.';
     if (session.view_as) return 'Leave the role preview to change this.';
     const shared = session.kind === 'break_glass';
     if (MODE_RANK[to] < MODE_RANK[mode] && !shared) {
@@ -238,7 +235,7 @@ function PolicyDialog({
         ? 'Roles could not be loaded, so this cannot be changed now.'
         : 'You need permission to see roles.'
       : !currentRoleId && options.every((option) => option.disabled)
-        ? 'You can only give roles whose permissions you have yourself.'
+        ? 'You can only give roles you hold the permissions of.'
         : null;
 
   const save = () =>
@@ -375,9 +372,6 @@ function PolicyDialog({
                 );
               })}
             </RadioGroup>
-            <p className="mt-2 text-body-sm text-text-faint">
-              Changing roles and access always needs permission, in every mode.
-            </p>
           </div>
 
           {settings ? (
@@ -408,7 +402,7 @@ function PolicyDialog({
                 className="mt-1.5 text-body-sm text-text-faint"
               >
                 {roleReason ??
-                  'Given to each person at their first sign-in. People and services that are already here keep their roles.'}
+                  'Given at the first sign-in. People already here keep their roles.'}
               </p>
             </div>
           ) : null}
@@ -490,7 +484,6 @@ function PolicyReview({
   const stops: ReactNode[] = [];
   if (from !== to) {
     if (to === 'enforce') {
-      stops.push('Every request without the needed permission is refused.');
       if (withoutRole?.length) {
         stops.push(
           `${headcount(withoutRole)} without a role will see nothing in this console.`,
@@ -505,20 +498,20 @@ function PolicyReview({
         );
       }
       stops.push(
-        to === 'shadow'
-          ? 'Nothing is refused. Audit records each request that Enforce would refuse.'
-          : 'Audit stops recording requests that a role would not allow.',
+        to === 'off'
+          ? 'Audit stops recording requests that a role would not allow.'
+          : loosens
+            ? 'Nothing is refused any more; Audit records it instead.'
+            : 'Audit records what Enforce would refuse.',
       );
     }
     if (!loosens) {
       stops.push('Only a session with the shared admin token can undo this.');
     }
   }
-  if (newRoleName !== undefined) {
+  if (newRoleName) {
     stops.push(
-      newRoleName === null
-        ? 'New people get no role at their first sign-in.'
-        : `Everyone who signs in for the first time gets the ${newRoleName} role, without anyone approving it.`,
+      `Everyone who signs in for the first time gets the ${newRoleName} role, without anyone approving it.`,
     );
   }
   const action =

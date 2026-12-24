@@ -294,6 +294,10 @@ export function SettingsPage({
       pendingRestart,
     });
   }, [canEdit, changes.length, draft, edited, pendingRestart]);
+  useEffect(() => {
+    updateSettingsMarker({ pageOpen: true });
+    return () => updateSettingsMarker({ pageOpen: false });
+  }, []);
 
   // ── Rows ──
   const [openRows, setOpenRows] = useState<ReadonlySet<string>>(new Set());
@@ -440,7 +444,6 @@ export function SettingsPage({
             }
           >
             Saved <RelativeTime ts={new Date(restart.savedAtUnixSecs * 1000)} />
-            . Until then cc-lb runs with the settings it started with.
           </Notice>
         ) : null}
         {place !== 'history' &&
@@ -458,8 +461,7 @@ export function SettingsPage({
               </Button>
             }
           >
-            The saved versions could not be loaded, so a due restart cannot be
-            told.
+            A due restart may be missing here.
           </Notice>
         ) : null}
         {data && editor.isError ? (
@@ -504,7 +506,7 @@ export function SettingsPage({
               </div>
             }
           >
-            Your changes are still here but cannot be saved on top of it yet.
+            Your changes are kept but cannot be saved yet.
           </Notice>
         ) : null}
         {conflicts.length > 0 ? (
@@ -569,11 +571,11 @@ export function SettingsPage({
             <p className="text-body text-text-muted">You can still open:</p>
             <ul className="mt-1 flex flex-col items-start gap-x-5 sm:flex-row">
               {stillOpen.map(({ id, label }) => (
-                <li key={id}>
+                <li key={id} className="flex min-h-6">
                   <Link
                     to="/settings"
                     search={{ category: id }}
-                    className={cx(SECTION_LINK_CLASS, 'min-h-6')}
+                    className={SECTION_LINK_CLASS}
                   >
                     {label}
                   </Link>

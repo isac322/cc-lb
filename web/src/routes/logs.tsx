@@ -1,12 +1,5 @@
 import { createFileRoute, useNavigate } from '@tanstack/react-router';
-import {
-  Check,
-  Download,
-  Gauge,
-  RefreshCw,
-  Rows3,
-  TriangleAlert,
-} from 'lucide-react';
+import { Download, Gauge, RefreshCw, TriangleAlert } from 'lucide-react';
 import {
   type ReactNode,
   useCallback,
@@ -38,7 +31,6 @@ import {
 import {
   findRequestRow,
   type OnRequestFilter,
-  type RequestDensity,
   RequestEventsTable,
 } from '../components/ui/RequestEventsTable';
 import {
@@ -68,7 +60,6 @@ import {
   REQUEST_EVENT_KINDS,
 } from '../lib/logRows';
 import { LOGS_PAGE_SIZE } from '../lib/logsPagination';
-import { usePreviewVariant } from '../lib/previewVariants';
 import {
   PROVIDER_LABELS,
   type ProviderFamily,
@@ -169,8 +160,7 @@ export const logsSearchSchema = z
       ])
       .optional()
       .catch(undefined),
-    // Explicit bounds win over the shared `range`; `since_unix_secs=0` is
-    // "All time", since an absent range opens the last hour.
+    // Explicit bounds win over the shared `range`. Neither means all time.
     since_unix_secs: unixSecondsSearchParam,
     until_unix_secs: unixSecondsSearchParam,
     /** The open request, by event or request ID, whatever the filters show. */
@@ -241,7 +231,6 @@ const LOGS_RESERVED_ROW_COUNT = 10;
 const SLOWEST_ROW_COUNT = 50;
 
 type LogsPreset = 'all' | TimePreset;
-const DEFAULT_PRESET = '1h' satisfies TimePreset;
 const RANGE_PRESETS: readonly { value: LogsPreset; label: string }[] = [
   ...TIME_PRESET_OPTIONS,
   { value: 'all', label: 'All' },
@@ -266,34 +255,6 @@ export function presetFor(
     }
   }
   return null;
-}
-
-const DENSITY_KEY = 'cclb.logs.density';
-
-function readDensity(): RequestDensity | null {
-  try {
-    const stored = window.localStorage.getItem(DENSITY_KEY);
-    return stored === 'quiet' || stored === 'detailed' ? stored : null;
-  } catch {
-    return null;
-  }
-}
-
-/** Quiet or detailed rows, remembered in this browser. */
-function useDensity() {
-  const initial = usePreviewVariant('logs');
-  const [chosen, setChosen] = useState(readDensity);
-  return [
-    chosen ?? initial,
-    (next: RequestDensity) => {
-      setChosen(next);
-      try {
-        window.localStorage.setItem(DENSITY_KEY, next);
-      } catch {
-        // Storage can be unavailable; the choice still holds for this visit.
-      }
-    },
-  ] as const;
 }
 
 /** A pasted request or session ID: long, one word, with digits, not a model. */
@@ -348,7 +309,6 @@ const KIND_OPTIONS: readonly FilterOption[] = [
   {
     value: ALL_EVENT_KINDS,
     label: KIND_LABELS.all,
-    hint: 'Token counts and renewals too',
   },
   ...REQUEST_EVENT_KINDS.map((value) => ({
     value,
@@ -397,7 +357,7 @@ function LogsPage() {
   const explicit = since != null || until != null;
   const preset: LogsPreset | null = explicit
     ? presetFor(since, until, Math.floor(Date.now() / 1000))
-    : (filters.range ?? DEFAULT_PRESET);
+    : (filters.range ?? 'all');
   // A preset counts back from the moment it was chosen or refreshed: a moving
   // bound would make every render a new query.
   const [anchor, setAnchor] = useState(() => ({
@@ -409,7 +369,7 @@ function LogsPage() {
   }
   const sinceSecs = explicit
     ? since || undefined
-    : anchor.secs - TIME_PRESET_SECONDS[filters.range ?? DEFAULT_PRESET];
+    : filters.range && anchor.secs - TIME_PRESET_SECONDS[filters.range];
 
   const [zoomed, setZoomed] = useState<ZoomedView | null>(null);
   const setRange = (next: RangeValue<LogsPreset>, view?: ZoomedView) => {
@@ -419,12 +379,7 @@ function LogsPage() {
       search: (prev) => ({
         ...prev,
         range: typeof next === 'string' && next !== 'all' ? next : undefined,
-        since_unix_secs:
-          next === 'all'
-            ? 0
-            : typeof next === 'string'
-              ? undefined
-              : next.since,
+        since_unix_secs: typeof next === 'string' ? undefined : next.since,
         until_unix_secs: typeof next === 'string' ? undefined : next.until,
       }),
     });
@@ -573,7 +528,6 @@ function LogsPage() {
       {
         id: 'principal_id',
         label: 'Principal',
-        description: 'Who sent it',
         options: Array.from(principalNameMap, ([value, label]) => ({
           value,
           label,
@@ -582,7 +536,6 @@ function LogsPage() {
       {
         id: 'upstream_id',
         label: 'Upstream',
-        description: 'Which upstream served it',
         options: (upstreams.data?.upstreams ?? [])
           .map((upstream) => ({
             value: upstream.id,
@@ -599,7 +552,6 @@ function LogsPage() {
             {
               id: 'provider',
               label: 'Provider',
-              description: 'Anthropic, OpenAI, Gemini or xAI',
               options: installation.providers.map((provider) => ({
                 value: provider,
                 label: PROVIDER_LABELS[provider],
@@ -618,27 +570,24 @@ function LogsPage() {
       {
         id: 'harness',
         label: 'Harness',
-        description: 'The coding tool that sent it',
         options: HARNESS_OPTIONS,
       },
       {
         id: 'session_id',
         label: 'Session',
-        description: 'With its subagents; paste an ID or choose one',
+        description: 'Includes subagents',
         parse: parseId,
         options: [...sessions.values()],
       },
       {
         id: 'session',
         label: 'Thread',
-        description: 'One subagent, or a client without sessions',
         parse: parseId,
         options: [...threads.values()],
       },
       {
         id: 'status',
         label: 'Status',
-        description: 'Errors only, or an HTTP status class',
         options: STATUS_OPTIONS,
       },
       {
@@ -651,7 +600,6 @@ function LogsPage() {
       {
         id: 'request',
         label: 'Request ID',
-        description: 'Paste an ID to open that request',
         parse: parseId,
       },
     ];
@@ -719,8 +667,6 @@ function LogsPage() {
     });
   };
 
-  const [density, setDensity] = useDensity();
-
   if (isPermissionDenied(feed.error)) {
     return (
       <DocumentFrame title="Logs" width="full">
@@ -738,10 +684,6 @@ function LogsPage() {
     values.length > 0
       ? {
           title: 'No matching requests',
-          description:
-            preset === 'all'
-              ? 'No recorded request matches these filters.'
-              : 'No request in this time range matches these filters.',
           action: (
             <div className="flex flex-wrap gap-2">
               <Button onClick={() => setValues([])}>Clear filters</Button>
@@ -753,21 +695,17 @@ function LogsPage() {
         ? LOGS_EMPTY_COPY.unfiltered
         : {
             title: 'No requests in this time range',
-            description:
-              'Requests appear here as soon as a client sends one through cc-lb.',
             action: searchAllTime,
           };
 
   const tableProps = {
     principalNameMap,
     providerByUpstream,
-    density,
     onFilter: setFilter,
     selectedId: requestId,
     onSelect: openRequest,
     reservedRowCount: LOGS_RESERVED_ROW_COUNT,
     emptyTitle: empty.title,
-    emptyDescription: empty.description,
     emptyAction: empty.action,
     emptyHeadingLevel: 2,
   } as const;
@@ -884,7 +822,7 @@ function LogsPage() {
                         id: 'export',
                         label: `Export ${loadedCount} loaded ${loadedCount === 1 ? 'row' : 'rows'}`,
                         icon: <Download />,
-                        description: 'As JSON, with the current filters',
+                        description: 'JSON',
                         disabledReason:
                           loadedCount === 0 ? 'Nothing is loaded.' : undefined,
                         onSelect: () => downloadJson(feed.filteredRows),
@@ -897,21 +835,6 @@ function LogsPage() {
                           ? undefined
                           : 'Orders the rows loaded so far',
                         onSelect: () => setSlowestFirst((slow) => !slow),
-                      },
-                      {
-                        id: 'quiet',
-                        label: 'Quiet rows',
-                        icon: density === 'quiet' ? <Check /> : <Rows3 />,
-                        description: 'Plain figures and one duration bar',
-                        onSelect: () => setDensity('quiet'),
-                      },
-                      {
-                        id: 'detailed',
-                        label: 'Detailed rows',
-                        icon: density === 'detailed' ? <Check /> : <Rows3 />,
-                        description:
-                          'What each duration, token and cost is made of',
-                        onSelect: () => setDensity('detailed'),
                       },
                     ]}
                   />
@@ -965,12 +888,11 @@ function LogsPage() {
   );
 }
 
-const HELD_LABEL = 'Paused while you read';
 /**
  * Its width is kept, so the toolbar holds still between Live and Paused. Rarer
  * states may widen the button.
  */
-const HELD_SHORT_LABEL = 'Paused';
+const HELD_LABEL = 'Paused';
 
 function LiveButton({
   feed,
@@ -989,10 +911,7 @@ function LiveButton({
     ? liveStatus(feed, held)
     : ({ label: 'Live off', tone: 'neutral' } as const);
   return (
-    <Hint
-      label={blockedReason ?? (label === HELD_LABEL ? HELD_LABEL : null)}
-      openOnActivate
-    >
+    <Hint label={blockedReason} openOnActivate>
       <button
         type="button"
         aria-label="Live updates"
@@ -1014,17 +933,10 @@ function LiveButton({
             aria-hidden="true"
             className="invisible col-start-1 row-start-1"
           >
-            {HELD_SHORT_LABEL}
+            {HELD_LABEL}
           </span>
           <span role="status" className="col-start-1 row-start-1">
-            {label === HELD_LABEL ? (
-              <>
-                {HELD_SHORT_LABEL}
-                <span className="sr-only"> while you read</span>
-              </>
-            ) : (
-              label
-            )}
+            {label}
           </span>
         </span>
       </button>
@@ -1244,6 +1156,8 @@ function LogsTimeStrip({
       buckets={buckets}
       bucketMs={bucketMs}
       view={view}
+      // The strip covers less than "All", which its axis alone does not say.
+      nameSpan={preset === 'all'}
       selection={selection}
       loading={total.data === undefined && total.isPending}
       failed={total.isError && total.data === undefined}
@@ -1264,7 +1178,7 @@ function LogsTimeStrip({
       onSelectionCommit={(next) => {
         const shown = { view, follow: follows };
         if (next == null) {
-          onRange(DEFAULT_PRESET);
+          onRange('all');
           return;
         }
         const nowSecs = Math.floor(Date.now() / 1000);

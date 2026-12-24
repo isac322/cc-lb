@@ -70,11 +70,8 @@ function CleanUpDialog({
     <ImpactDialog
       open={open}
       title="Clean up old uploads?"
-      stops={[
-        'Deletes uploaded files that no plugin in the library points to, mostly versions that were replaced.',
-        'Every plugin in the library stays, also the ones nothing uses.',
-      ]}
-      lost={['The deleted files. To get one back, upload it again.']}
+      stops={['Deletes files that no listed plugin uses.']}
+      lost={['To get one back, upload it again.']}
       confirmLabel="Clean up old uploads"
       pending={gc.isPending}
       error={gc.error?.message}
@@ -170,7 +167,6 @@ export function PluginsPage() {
           <EmptyState
             headingLevel={2}
             title="This plugin no longer exists"
-            description="It was deleted, or the link is wrong."
             action={
               <Button onClick={() => select(undefined)}>
                 Show all plugins
@@ -210,7 +206,6 @@ export function PluginsPage() {
     <DocumentFrame<'library' | 'defaults'>
       title="Plugins"
       width={activeTab === 'library' ? 'wide' : 'reading'}
-      subtitle="Small add-ons that choose an upstream or change a request."
       actions={
         activeTab === 'library' && (canUpload || canClean) ? (
           <div className="flex flex-wrap items-center gap-2 max-sm:mt-2">
@@ -227,7 +222,6 @@ export function PluginsPage() {
                   {
                     id: 'clean-up',
                     label: 'Clean up old uploads',
-                    description: 'Does not touch the plugins listed here',
                     icon: <Eraser aria-hidden="true" />,
                     onSelect: () => setCleanUpOpen(true),
                   },

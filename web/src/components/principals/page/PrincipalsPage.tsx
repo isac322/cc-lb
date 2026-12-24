@@ -1,6 +1,6 @@
 import { getRouteApi } from '@tanstack/react-router';
 import { Plus } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { isPermissionDenied } from '../../../lib/api';
 import { useOrdinaryPermission } from '../../../lib/authSession';
 import { useNumbers } from '../../../lib/numbers';
@@ -71,7 +71,7 @@ export function PrincipalsPage() {
   const search = route.useSearch();
   const { selectedId, action, dialog } = search;
   // The dialog lives on the keys tab, so a link to it needs no `view`.
-  const view = dialog === 'issue-key' ? 'keys' : search.view;
+  const view = dialog === 'issue-key' ? 'keys' : (search.view ?? 'cost');
   const legacy: LegacyFilter = search.filter;
   const status: StatusFilter =
     search.status === 'all' && (legacy === 'enabled' || legacy === 'disabled')
@@ -154,31 +154,27 @@ export function PrincipalsPage() {
   );
 
   const selected = all.find((p) => p.id === selectedId) ?? null;
-  // The row and tab last chosen on this page; any other place came from a link.
-  const chosen = useRef('');
-  const place = `${selectedId} ${view}`;
-  const linked = useCallback(() => chosen.current !== place, [place]);
   // `resetScroll`: scroll restoration would return the list to its top.
-  const open = (id: string | undefined, nextView: PrincipalView | undefined) =>
+  const select = (id: string | undefined, nextView: PrincipalView = view) =>
     void navigate({
-      search: (previous) => ({ ...previous, selectedId: id, view: nextView }),
+      search: (previous) => ({
+        ...previous,
+        selectedId: id,
+        view: id === undefined || nextView === 'cost' ? undefined : nextView,
+      }),
       hash: '',
       resetScroll: false,
     });
-  const select = (id: string | undefined) => {
-    const nextView = id === undefined ? undefined : view;
-    chosen.current = `${id} ${nextView}`;
-    open(id, nextView);
-  };
-  const changeView = (next: PrincipalView | undefined) => {
-    chosen.current = `${selectedId} ${next}`;
+  const changeView = (next: PrincipalView) =>
     void navigate({
-      search: (previous) => ({ ...previous, view: next }),
+      search: (previous) => ({
+        ...previous,
+        view: next === 'cost' ? undefined : next,
+      }),
       hash: '',
       replace: true,
       resetScroll: false,
     });
-  };
   const changeFilters = (patch: Partial<PrincipalListFilters>) =>
     void navigate({
       search: (previous) => ({
@@ -251,7 +247,6 @@ export function PrincipalsPage() {
         toolbarSlot={
           <PrincipalToolbar
             filters={filters}
-            total={all.length}
             offCount={offCount}
             range={range}
             action={addButton}
@@ -291,8 +286,10 @@ export function PrincipalsPage() {
                     className="shrink-0 tabular-nums"
                     title={numbers.exact(used.requests)}
                   >
-                    {numbers.compact(used.requests)}{' '}
-                    {used.requests === 1 ? 'request' : 'requests'}
+                    {numbers.compact(used.requests)}
+                    <span className="sr-only">
+                      {used.requests === 1 ? ' request' : ' requests'}
+                    </span>
                   </span>
                 ) : null}
               </span>
@@ -333,7 +330,6 @@ export function PrincipalsPage() {
               key={selected.id}
               principal={selected}
               view={view}
-              linked={linked}
               onViewChange={changeView}
               issueKey={dialog === 'issue-key'}
               requests={
@@ -349,7 +345,7 @@ export function PrincipalsPage() {
               <EmptyState
                 headingLevel={2}
                 title="This principal no longer exists"
-                description="It was deleted, or the link is wrong. Nothing is selected."
+                description="Deleted, or the link is wrong."
                 action={
                   <Button onClick={() => select(undefined)}>
                     {sideBySide ? 'Open the first principal' : 'All principals'}
@@ -359,11 +355,9 @@ export function PrincipalsPage() {
             </div>
           ) : principals.isLoading || firstId ? (
             <PrincipalDetailSkeleton />
-          ) : failed ? null : (
+          ) : failed || all.length === 0 ? null : (
             <p className="px-7 pt-6 text-body text-text-muted">
-              {all.length > 0
-                ? 'No principal matches the filter.'
-                : 'A principal opens here once you add one.'}
+              No principal matches the filter.
             </p>
           )}
         </div>
@@ -371,7 +365,7 @@ export function PrincipalsPage() {
       <CreatePrincipalDialog
         open={createOpen && mayCreate && !denied}
         onClose={() => setCreateOpen(false)}
-        onCreated={(id) => open(id, 'keys')}
+        onCreated={(id) => select(id, 'keys')}
       />
     </SplitFrame>
   );

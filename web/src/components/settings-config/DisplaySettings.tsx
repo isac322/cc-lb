@@ -239,15 +239,11 @@ export function DisplaySettings() {
   );
   return (
     <>
-      <PlaceHeading
-        title="Display"
-        description="Applies at once, in this browser only."
-      />
+      <PlaceHeading title="Display" />
       <div className="border-t border-subtle">
         <ValueRow
           label="Language and region"
           value={effective}
-          help="How dates and numbers are written. The console itself stays in English."
           editLabel="Edit language and region"
           editor={
             <Select
@@ -262,7 +258,6 @@ export function DisplaySettings() {
         <ValueRow
           label="Time zone"
           value={effectiveTz}
-          help="Used for every absolute time in the console."
           editLabel="Edit time zone"
           editor={
             <Select

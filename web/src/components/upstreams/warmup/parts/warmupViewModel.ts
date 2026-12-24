@@ -39,26 +39,6 @@ export function formatDuration(secs: number | null | undefined): string {
   return hh > 0 ? `${d}d ${hh}h` : `${d}d`;
 }
 
-/** Did this run start a fresh limit window? */
-export function formatFreshnessLine(attempt: WarmupAttempt): string {
-  switch (attempt.status) {
-    case 'success': {
-      if (attempt.reason !== 'cycle_advanced') {
-        return 'The limit window was already open, so nothing changed.';
-      }
-      const idle = attempt.idle_secs_since_prev_window;
-      return idle != null && idle > 0
-        ? `A new limit window opened after ${formatDuration(idle)} without use.`
-        : 'A new limit window opened.';
-    }
-    case 'transient_failure':
-    case 'permanent_failure':
-      return 'The run failed, so no limit window was opened.';
-    case 'skipped':
-      return 'No request was sent.';
-  }
-}
-
 /**
  * The failure a lane has not recovered from, or null. Newest first; a skipped
  * run neither settles nor extends it, a success does.

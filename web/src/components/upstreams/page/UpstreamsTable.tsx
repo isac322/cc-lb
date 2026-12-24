@@ -28,7 +28,7 @@ import {
 import { UpstreamType } from '../../ui/UpstreamType';
 import { WindowSwatch } from '../../ui/WindowSwatch';
 import { useLimitExtras } from './LimitExtras';
-import { FaultText } from './UpstreamRow';
+import { FaultMark, faultSentences } from './UpstreamRow';
 import type { Usage7d } from './usage7d';
 
 const NAME_WIDTH = 200;
@@ -142,8 +142,8 @@ function NameCell({ state }: { state: UpstreamState }) {
           <span className="block text-body-sm text-text-faint">Off</span>
         ) : null}
         {state.faults.length > 0 ? (
-          <span className="block text-body-sm wrap-anywhere">
-            <FaultText state={state} />
+          <span className="block text-body-sm" title={faultSentences(state)}>
+            <FaultMark state={state} />
           </span>
         ) : null}
       </span>
@@ -179,7 +179,7 @@ function LimitCell({ limit }: { limit: LimitView }) {
           {row.status ?? row.note}
         </span>
       ) : null}
-      {row.status ? null : (
+      {row.status || (row.note && reset === 'Reset time passed') ? null : (
         <span className="block text-body-sm text-text-faint tabular-nums">
           {/^\d/.test(reset) ? `Resets in ${reset}` : reset}
         </span>
@@ -389,10 +389,7 @@ function KeyTable({
     return column === 'cost' ? used.cost_usd_micros : used.tokens;
   });
   return (
-    <Section
-      title="API keys and workload identities"
-      subtitle="billed by use, without a subscription limit"
-    >
+    <Section title="API keys and workload identities">
       {width >= 560 ? (
         <Table aria-label="API keys and workload identities">
           <TableHead sticky={false}>

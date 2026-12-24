@@ -57,7 +57,10 @@ export interface ConnectSnippet {
   title: string;
   /** The same step without its number. */
   name: string;
+  /** Goes into the copied guide, where nothing else explains the step. */
   subtitle: string;
+  /** What the page says instead; absent when the title is enough. */
+  pageNote?: string;
   /** A command to run; otherwise text that belongs in a file. */
   run: boolean;
   lang: SnippetLang;
@@ -111,7 +114,7 @@ export function buildProviderEndpointRows(
       provider: 'OpenAI',
       baseUrl: `${origin}/openai/v1`,
       authHeaders: 'Authorization: Bearer (or x-api-key)',
-      notes: 'Responses over HTTP and WebSocket.',
+      notes: 'Responses, HTTP and WebSocket',
     },
     {
       id: 'codex',
@@ -119,8 +122,7 @@ export function buildProviderEndpointRows(
       purpose: 'for Codex CLI',
       baseUrl: `${origin}/openai/backend-api/codex`,
       authHeaders: 'Authorization: Bearer (or x-api-key)',
-      notes:
-        'Responses over HTTP and WebSocket; the model catalog uses ?client_version=...',
+      notes: 'Responses, HTTP and WebSocket; catalog needs ?client_version=',
     },
     {
       id: 'gemini',
@@ -194,8 +196,7 @@ const HELPER_INSTALL_STEP: Record<AuthHelperInstallMethod, string> = {
 const HELPER_INSTALL_NOTE: Record<AuthHelperInstallMethod, string | undefined> =
   {
     installer: undefined,
-    cargo:
-      'This server version has no ready-made download, so the helper is built from source. That needs Rust; it asks before installing it.',
+    cargo: 'Needs Rust.',
     either: undefined,
   };
 
@@ -314,7 +315,7 @@ function buildFederationPrepSteps(input: ConnectGeneratorInput): PrepSteps {
         ? {
             text: 'Sign in to Cloudflare Access once in the browser, at',
             code: accessApp,
-            note: 'Needs cloudflared. It asks before installing it.',
+            note: 'Needs cloudflared.',
           }
         : {
             text: 'Check that the token file exists at',
@@ -368,12 +369,10 @@ function buildStaticKeyPrepSteps(
         ? {
             text: 'Save a proxy key in',
             code: '~/.config/cc-lb/proxy-key',
-            note: 'The example reads it from there, so the key never sits in the code.',
           }
         : {
             text: 'Check that a proxy key is saved in',
             code: '~/.config/cc-lb/proxy-key',
-            note: 'If there is none, it stops and shows how to save one. The key itself never goes into the chat.',
           },
     ],
     contextLines: [
@@ -444,6 +443,7 @@ interface ClientArtifact {
   id: string;
   title: string;
   subtitle: string;
+  pageNote?: string;
   lang: SnippetLang;
   code: string;
   /** Absent for code the reader places in a project themselves. */
@@ -567,15 +567,15 @@ function buildClientSetup(
               replaces: isProxyHeader
                 ? 'Replaces ANTHROPIC_API_KEY with a placeholder.'
                 : 'Removes ANTHROPIC_API_KEY and ANTHROPIC_AUTH_TOKEN.',
-              note: isProxyHeader
-                ? undefined
-                : 'Both old keys go from here and from shell files, because either would override this sign-in.',
               code: '~/.claude/settings.json',
             },
             title: '~/.claude/settings.json',
             subtitle: isProxyHeader
               ? 'Merge without overwriting unrelated settings. Placeholder key; the proxy injects identity.'
               : 'Merge without overwriting unrelated settings, and remove ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN from env and shell rc files (either disables apiKeyHelper). Claude Code re-runs the helper on expiry or 401.',
+            pageNote: isProxyHeader
+              ? 'Keep unrelated settings.'
+              : 'Keep unrelated settings. Remove ANTHROPIC_API_KEY and ANTHROPIC_AUTH_TOKEN here and in shell files.',
             lang: 'json',
             code: JSON.stringify(
               isProxyHeader
@@ -619,13 +619,16 @@ function buildClientSetup(
                 : 'Replaces an earlier cc-lb setup of Codex, including CC_LB_PROXY_KEY.',
               note: isProxyHeader
                 ? 'The placeholder is set in the shell that starts Codex.'
-                : 'CC_LB_PROXY_KEY is removed from shell files, because Codex refuses to start with the old and new sign-in combined.',
+                : undefined,
               code: '~/.codex/config.toml',
             },
             title: '~/.codex/config.toml',
             subtitle: isProxyHeader
               ? `Codex provider block (${codexBackendUrl}) with the placeholder key.`
               : 'Replace any existing [model_providers.cclb] block: remove env_key, experimental_bearer_token, and the CC_LB_PROXY_KEY export, because Codex refuses to start when they are combined with auth. Codex re-runs the auth command on a timer and on 401.',
+            pageNote: isProxyHeader
+              ? undefined
+              : 'Replace any [model_providers.cclb] block and remove the CC_LB_PROXY_KEY export; Codex does not start with both.',
             lang: 'toml',
             code: [
               'model_provider = "cclb"',
@@ -696,6 +699,7 @@ function buildClientSetup(
             },
             title: '~/.gemini/settings.json',
             subtitle: 'Merge without overwriting unrelated settings.',
+            pageNote: 'Keep unrelated settings.',
             lang: 'json',
             code: JSON.stringify(
               { security: { auth: { selectedType: 'gemini-api-key' } } },
@@ -718,6 +722,10 @@ function buildClientSetup(
               cred.federated && !isProxyHeader
                 ? 'Gemini CLI has no credential helper; this reads a fresh token at each launch. Restart sessions that outlive the token TTL.'
                 : `Gemini endpoint ${geminiUrl}; the key is read at each launch.`,
+            pageNote:
+              cred.federated && !isProxyHeader
+                ? 'Restart sessions that outlive the token.'
+                : undefined,
             lang: 'sh',
             code: [
               'gemini() {',
@@ -866,6 +874,9 @@ function buildClientSetup(
             subtitle: usePlugin
               ? 'Provider base URLs only; the plugin supplies credentials.'
               : 'Provider base URLs and key reference (OpenCode 2.x). Delete ~/.config/opencode/plugins/cc-lb-auth/ if an earlier federation setup created it.',
+            pageNote: usePlugin
+              ? undefined
+              : 'Needs OpenCode 2.x. Delete ~/.config/opencode/plugins/cc-lb-auth/ if it exists.',
             lang: 'json',
             code: config,
           },
@@ -949,6 +960,8 @@ function buildClientSetup(
               title: 'Project .env',
               subtitle:
                 'Placeholder keys; the proxy injects identity. The OpenAI SDK has no xAI base URL variable, so pass the xAI base URL in code.',
+              pageNote:
+                'Pass the xAI address in code; the SDK has no variable for it.',
               lang: 'sh',
               code: [
                 `ANTHROPIC_BASE_URL=${anthropicUrl}`,
@@ -1255,6 +1268,7 @@ export function buildConnectManualSnippets(
       subtitle: fromSource
         ? 'Builds the sign-in helper with Cargo. Needs a Rust toolchain (rustup.rs).'
         : 'Downloads the sign-in helper, checks it, and puts it in ~/.local/bin.',
+      pageNote: fromSource ? 'Needs Rust (rustup.rs).' : undefined,
       run: true,
       lang: 'sh',
       code: fromSource ? install.cargo : install.unix,
@@ -1265,6 +1279,8 @@ export function buildConnectManualSnippets(
         name: 'Sign in to Cloudflare Access',
         subtitle:
           'Opens the browser once. Needs cloudflared: https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/downloads/',
+        pageNote:
+          'Needs cloudflared: https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/downloads/',
         run: true,
         lang: 'sh',
         // It can print the token.
@@ -1275,6 +1291,8 @@ export function buildConnectManualSnippets(
       id: 'auth-toml',
       name: `${configPath} (chmod 600)`,
       subtitle: `Adds the profile [${tomlKey(profileName)}]. An existing file is kept; you then get the lines to merge into it.`,
+      pageNote:
+        'If the file exists, it is kept and you get the lines to merge.',
       run: true,
       lang: 'sh',
       code: buildUnixAuthConfigSnippetCode(fedInput),
@@ -1292,8 +1310,8 @@ export function buildConnectManualSnippets(
   }
 
   const { artifacts, verify } = buildClientSetup(input, cred);
-  for (const { id, title, subtitle, lang, code } of artifacts) {
-    addStep({ id, name: title, subtitle, run: false, lang, code });
+  for (const { id, title, subtitle, pageNote, lang, code } of artifacts) {
+    addStep({ id, name: title, subtitle, pageNote, run: false, lang, code });
   }
 
   addStep({
@@ -1303,6 +1321,10 @@ export function buildConnectManualSnippets(
       input.client === 'sdk'
         ? 'Prints OK when sign-in and addresses work. Uses no tokens.'
         : `Prints OK when sign-in and addresses work. Uses no tokens. Then ${RESTART_STEP[input.client]}.`,
+    pageNote:
+      input.client === 'sdk'
+        ? 'Prints OK.'
+        : `Prints OK. Then ${RESTART_STEP[input.client]}.`,
     run: true,
     lang: 'sh',
     code: verify.command,

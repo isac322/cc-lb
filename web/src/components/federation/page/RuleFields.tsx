@@ -31,7 +31,6 @@ import { Select } from '../../ui/Select';
 import {
   type Condition,
   type ConditionField,
-  conditionIsBlank,
   isListField,
   listEntries,
   newCondition,
@@ -56,7 +55,7 @@ const CONDITIONS: Record<
   groups_any: {
     label: 'In a group',
     placeholder: 'engineering',
-    hint: 'One of the groups is enough. Press Enter to add more. Write each one exactly as the provider sends it.',
+    hint: 'One is enough. Write it exactly as the provider sends it. Enter adds another.',
   },
   sub_exact: {
     label: 'Subject is',
@@ -66,12 +65,11 @@ const CONDITIONS: Record<
   audiences_any: {
     label: 'Audience',
     placeholder: 'cc-lb',
-    hint: 'One is enough. Each must be an accepted audience of the identity provider.',
+    hint: 'One is enough. Must be an accepted audience of the provider.',
   },
   exact_claim: {
     label: 'Another claim',
     placeholder: 'example.com',
-    hint: 'The claim must equal this value.',
   },
 };
 const CONDITION_FIELDS = Object.keys(CONDITIONS) as ConditionField[];
@@ -84,38 +82,19 @@ const NAME_SOURCES: readonly {
   { value: 'email_local', label: 'Email name, before the @' },
   { value: 'sub', label: 'Subject' },
 ];
-const NAME_EXAMPLE: Record<FederationJitNameSource, string> = {
-  email: 'ada@example.com',
-  email_local: 'ada',
-  sub: 'user-1001',
-};
-
 const TTL_UNITS: readonly { value: TtlUnit; label: string }[] = [
   { value: 'sec', label: 'seconds' },
   { value: 'min', label: 'minutes' },
   { value: 'hour', label: 'hour' },
 ];
 
-function Group({
-  title,
-  description,
-  children,
-}: {
-  title: string;
-  description?: string;
-  children: ReactNode;
-}) {
+function Group({ title, children }: { title: string; children: ReactNode }) {
   const id = useId();
   return (
     <div role="group" aria-labelledby={id} className="flex flex-col gap-3">
-      <div className="flex flex-wrap items-baseline gap-x-3">
-        <h3 id={id} className="text-title-card text-text">
-          {title}
-        </h3>
-        {description ? (
-          <span className="text-body text-text-faint">{description}</span>
-        ) : null}
-      </div>
+      <h3 id={id} className="text-title-card text-text">
+        {title}
+      </h3>
       {children}
     </div>
   );
@@ -320,9 +299,7 @@ function UpstreamPicker({
       ) : query.isLoading ? (
         <span className="text-body-sm text-text-muted">Loading upstreams…</span>
       ) : upstreams.length === 0 && unknown.length === 0 ? (
-        <span className="text-body-sm text-text-muted">
-          No upstreams yet. New principals may use any you add.
-        </span>
+        <span className="text-body-sm text-text-muted">No upstreams yet.</span>
       ) : null}
       {upstreams.length + unknown.length > 0 ? (
         <ul className="grid max-h-56 grid-cols-1 gap-x-4 overflow-y-auto rounded-sm @sm:grid-cols-2">
@@ -349,11 +326,11 @@ function UpstreamPicker({
           ))}
         </ul>
       ) : null}
-      <span className="text-caption text-text-faint">
-        {value.length === 0
-          ? 'None ticked: any upstream.'
-          : `Only the ${countOf(value.length, 'upstream')} ticked.`}
-      </span>
+      {value.length === 0 ? (
+        <span className="text-caption text-text-faint">
+          None ticked: any upstream.
+        </span>
+      ) : null}
     </div>
   );
 }
@@ -432,7 +409,7 @@ export function RuleFields({
   );
   return (
     <div className="@container flex flex-col gap-8">
-      <Group title="Who" description={`signs in through ${issuerName}`}>
+      <Group title="Who">
         {draft.conditions.length > 0 ? (
           <ul className="flex flex-col gap-2">
             {draft.conditions.map((row, index) => (
@@ -460,8 +437,7 @@ export function RuleFields({
           </ul>
         ) : (
           <Notice tone="warning" title="Everyone is let in">
-            Without a condition, every valid token from {issuerName} is
-            accepted.
+            Every valid token is accepted.
           </Notice>
         )}
         {twin ? (
@@ -500,8 +476,8 @@ export function RuleFields({
               label="Accept the fallback subject"
               description={
                 jit
-                  ? 'Only for rules with one shared principal.'
-                  : 'For tokens with an empty subject, when the identity provider has a fallback subject claim.'
+                  ? 'Needs one shared principal.'
+                  : 'For tokens with an empty subject.'
               }
               disabled={disabled || jit}
               checked={!jit && draft.allowFallbackSubject}
@@ -534,14 +510,10 @@ export function RuleFields({
             {
               value: 'jit_human',
               label: 'Their own principal',
-              description:
-                'For people. cc-lb creates one at the first sign-in, with its own usage, keys and caps.',
             },
             {
               value: 'explicit_principal',
               label: 'One shared principal',
-              description:
-                'For workloads. Everyone who matches acts as a principal you choose.',
             },
           ]}
         />
@@ -574,11 +546,6 @@ export function RuleFields({
                 }
               />
             </Field>
-            <p className="-mt-2 text-caption text-text-faint @sm:col-span-2">
-              For example “{draft.namePrefix.trim()}
-              {NAME_EXAMPLE[draft.nameSource]}”. If the name is taken, cc-lb
-              adds 8 characters to it.
-            </p>
           </div>
         ) : principals?.length === 0 ? (
           <Notice
@@ -588,9 +555,7 @@ export function RuleFields({
                 Create principal
               </Link>
             }
-          >
-            Create the principal that these sign-ins should act as.
-          </Notice>
+          />
         ) : (
           <Field
             label="Principal"
@@ -672,15 +637,13 @@ export function RuleFields({
               ttlError ? 'text-danger-text' : 'text-text-faint',
             )}
           >
-            {ttlError ??
-              'At most 1 hour. Clients fetch a new one by themselves.'}
+            {ttlError ?? 'At most 1 hour.'}
           </span>
         </div>
         {jit ? (
           <>
             <p className="max-w-[60ch] text-body-sm text-text-muted">
-              The rest is copied to each principal when it is created. Changing
-              it here does not change principals that already exist.
+              Existing principals keep theirs.
             </p>
             <Field
               label="Models they may use"
@@ -730,13 +693,6 @@ export function RuleFields({
       <Field
         label={nameRequired ? 'Rule name' : 'Rule name (optional)'}
         required={nameRequired}
-        hint={
-          nameRequired || draft.name.trim()
-            ? undefined
-            : draft.conditions.some(conditionIsBlank)
-              ? 'Left empty, it is named after its first condition.'
-              : `Left empty, it is called “${suggestedRuleName(draft, issuerName)}”.`
-        }
         error={shown.show('name', errors.name)}
       >
         <Input
@@ -744,7 +700,9 @@ export function RuleFields({
           className={INPUT_CLASS}
           disabled={disabled}
           aria-invalid={shown.show('name', errors.name) ? true : undefined}
-          placeholder="Employees"
+          placeholder={
+            nameRequired ? undefined : suggestedRuleName(draft, issuerName)
+          }
           value={draft.name}
           onBlur={(event) => shown.touch('name', event)}
           onChange={(event) => onChange({ name: event.target.value })}
@@ -753,7 +711,6 @@ export function RuleFields({
       {showEnabled ? (
         <ToggleSwitch
           label="Turn the rule on"
-          description="A rule that is off lets nobody in."
           disabled={disabled}
           checked={draft.enabled}
           onChange={(event) => onChange({ enabled: event.target.checked })}

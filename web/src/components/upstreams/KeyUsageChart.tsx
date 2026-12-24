@@ -242,7 +242,6 @@ export function KeyUsageChart({
   return (
     <DetailSection
       title="Usage by model"
-      description={PERIOD[range]}
       action={
         <>
           <SegmentedControl<Metric>
@@ -265,7 +264,6 @@ export function KeyUsageChart({
         <Skeleton className="h-56 w-full" />
       ) : failed ? (
         <Notice
-          tone="danger"
           title="Usage could not be loaded"
           action={
             <Button aria-label="Retry usage by model" onClick={onRetry}>
@@ -385,9 +383,7 @@ export function KeyUsageChart({
               <TableHead sticky={false}>
                 <tr>
                   <TableHeadCell>Model</TableHeadCell>
-                  <TableHeadCell numeric>
-                    Total, {PERIOD[range].replace('last ', '')}
-                  </TableHeadCell>
+                  <TableHeadCell numeric>Total</TableHeadCell>
                   <TableHeadCell numeric>
                     {latestLabel}
                     {latestAt === undefined ? '' : `, ${clockTime(latestAt)}`}

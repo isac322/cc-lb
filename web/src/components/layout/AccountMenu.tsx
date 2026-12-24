@@ -17,10 +17,12 @@ import { cx } from '../ui/primitives';
 import { CONNECTION_COPY, type Connection } from './connection';
 import { PAGE_TITLE_SELECTOR } from './pageTitle';
 
-const SESSION_KIND: Record<AdminSession['kind'], string> = {
+const SESSION_KIND: Record<
+  Exclude<AdminSession['kind'], 'break_glass'>,
+  string
+> = {
   human: 'Personal sign-in',
   service: 'Service sign-in',
-  break_glass: 'Break glass access',
 };
 
 function localeName(tag: string): string {
@@ -104,15 +106,11 @@ export function AccountMenu({
           <p className="wrap-anywhere text-body font-medium text-text">
             {identity}
           </p>
-          <p className="text-body-sm text-text-muted">
-            {session ? SESSION_KIND[session.kind] : 'Unknown sign-in'}
-          </p>
-          {shared ? (
-            <p className="mt-2 text-body-sm text-text-muted">
-              This is the shared token for emergencies, not a personal sign-in.
-              Audit records the token, not a person.
+          {session?.kind === 'break_glass' ? null : (
+            <p className="text-body-sm text-text-muted">
+              {session ? SESSION_KIND[session.kind] : 'Unknown sign-in'}
             </p>
-          ) : null}
+          )}
         </div>
         <div className="border-t border-subtle py-1.5">
           <Row label="Theme">

@@ -160,11 +160,7 @@ export function ConnectOptions({
       {setupText ? (
         <>
           {setup.authKind === 'static' && !signInElsewhere ? (
-            <Row
-              label="Proxy key"
-              summary="Save one or issue one"
-              {...row('key')}
-            >
+            <Row label="Proxy key" {...row('key')}>
               <KeyStep setup={setup} />
             </Row>
           ) : null}
@@ -173,37 +169,21 @@ export function ConnectOptions({
             summary={other ? 'On' : 'Off'}
             {...row('other')}
           >
-            <div className="flex flex-col items-start gap-3">
-              <p className="max-w-[70ch] text-body text-text-muted">
-                Writes the text for a developer without access to this console.
-                {setup.authKind === 'static'
-                  ? ' It never contains a key: send that through a password manager or another private channel.'
-                  : ' It contains no secrets.'}
-              </p>
-              <ToggleSwitch
-                variant="compact"
-                label="Write it for someone else"
-                checked={other}
-                onChange={(event) =>
-                  setup.setAudience(event.target.checked ? 'other' : 'self')
-                }
-              />
-            </div>
+            <ToggleSwitch
+              variant="compact"
+              label="Write it for someone else"
+              checked={other}
+              onChange={(event) =>
+                setup.setAudience(event.target.checked ? 'other' : 'self')
+              }
+            />
           </Row>
-          <Row
-            label="Check the connection"
-            summary="One command that uses no tokens"
-            {...row('check')}
-          >
+          <Row label="Check the connection" {...row('check')}>
             <ConnectionCheck input={input} />
           </Row>
         </>
       ) : null}
-      <Row
-        label="Provider addresses"
-        summary="For a tool that is not listed"
-        {...row('addresses')}
-      >
+      <Row label="Addresses for other tools" {...row('addresses')}>
         <ProviderAddresses
           origin={setup.shownOrigin}
           client={setup.client}

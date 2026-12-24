@@ -68,9 +68,6 @@ import { usage7dByUpstream } from './usage7d';
 import { useListCredits } from './useListCredits';
 import { useRetryUsage } from './useRetryUsage';
 
-const PURPOSE =
-  'The provider accounts and API keys that requests are sent through.';
-
 const NO_FACETS = {
   filter: 'all',
   status: 'all',
@@ -180,15 +177,10 @@ function LoadError({
 }) {
   return (
     <Notice
-      tone={stale ? 'warning' : 'danger'}
       title={stale ? 'Could not refresh upstreams' : 'Could not load upstreams'}
       action={<Button onClick={onRetry}>Retry</Button>}
     >
-      <p>
-        {stale
-          ? 'This is the last list that loaded.'
-          : 'Your configuration is unchanged.'}
-      </p>
+      {stale ? <p>Last list that loaded.</p> : null}
       <NoticeDetails code={error?.message} />
     </Notice>
   );
@@ -334,13 +326,7 @@ export function UpstreamsPage() {
       onChange={change}
     />
   );
-  const total = [
-    `${states.length} ${states.length === 1 ? 'upstream' : 'upstreams'}`,
-    ...(settled && counts.action > 0
-      ? [`${counts.action} ${counts.action === 1 ? 'needs' : 'need'} action`]
-      : []),
-    ...(counts.off > 0 ? [`${counts.off} off`] : []),
-  ].join(', ');
+  const total = `${states.length} ${states.length === 1 ? 'upstream' : 'upstreams'}`;
   const empty = (
     <UpstreamsListEmpty
       onCreate={connect.mayCreate ? connect.create : undefined}
@@ -355,7 +341,6 @@ export function UpstreamsPage() {
       <>
         <DocumentFrame
           title="Upstreams"
-          subtitle={PURPOSE}
           data-testid="upstreams-compare"
           actions={
             ready && states.length > 0 && !tableOnly ? (
@@ -426,7 +411,7 @@ export function UpstreamsPage() {
       {/* The pane is too narrow for an action beside the text. */}
       <div className="empty:hidden *:flex-col! *:items-start!">
         {billingChecks.failed.length > 0 ? (
-          <Notice tone="warning" title={billingGap(billingChecks)}>
+          <Notice title={billingGap(billingChecks)}>
             <div className="flex items-start gap-3">
               <div className="min-w-0 flex-1">
                 <NoticeDetails>
@@ -443,7 +428,6 @@ export function UpstreamsPage() {
         )}
       </div>
       <div className="flex flex-col gap-1 text-body-sm">
-        <p className="text-text-muted">{PURPOSE}</p>
         <p className="flex flex-wrap justify-between gap-x-4 text-text-faint tabular-nums">
           {total}
           <button
@@ -521,7 +505,7 @@ export function UpstreamsPage() {
               <EmptyState
                 headingLevel={2}
                 title="This upstream no longer exists"
-                description="It was deleted, or the link is wrong. Nothing is selected."
+                description="Deleted, or the link is wrong."
                 action={
                   <Button onClick={() => leave(selectedId)}>
                     {layout.sideBySide
@@ -535,11 +519,7 @@ export function UpstreamsPage() {
             <DetailViewSkeleton />
           ) : states.length > 0 ? (
             <div className="px-7 pt-6">
-              <EmptyState
-                headingLevel={2}
-                title="No upstream selected"
-                description="Pick an upstream from the list to see its limits, requests and setup."
-              />
+              <EmptyState headingLevel={2} title="No upstream selected" />
             </div>
           ) : null}
         </div>

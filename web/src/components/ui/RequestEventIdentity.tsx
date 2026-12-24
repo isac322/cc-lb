@@ -166,7 +166,7 @@ export function ClientFacts({ event }: { event: RequestEventWithPhase }) {
           {requestKindLabel(event.request_kind)}
         </Fact>
       ) : null}
-      {identity?.session_role ? (
+      {identity?.session_role && identity.session_role !== kind ? (
         <Fact label="Session role">{enumLabel(identity.session_role)}</Fact>
       ) : null}
       {reasoning ? <Fact label="Reasoning">{reasoning}</Fact> : null}
@@ -187,7 +187,6 @@ export function RoutingFacts({ event }: { event: RequestEventWithPhase }) {
       : null;
   return (
     <FactList>
-      <Fact label="Upstream used">{event.upstream_name ?? 'None'}</Fact>
       <Fact label="Routing took">
         {event._phase === 'final' && event.route_ms != null
           ? numbers.latency(event.route_ms)

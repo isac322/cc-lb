@@ -15,9 +15,7 @@ export function InventoryNotice() {
       title="Upstreams could not be loaded"
       action={<Button onClick={() => void refetch()}>Retry</Button>}
     >
-      {data
-        ? 'This page shows the last list that arrived.'
-        : 'Problems of single upstreams are not shown until this works.'}
+      {data ? 'Last list that arrived.' : null}
     </Notice>
   );
 }

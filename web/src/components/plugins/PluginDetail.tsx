@@ -36,13 +36,7 @@ import {
 } from '../ui/primitives';
 import { usePluginDeletePermission } from './PluginCatalog';
 import { PluginDeleteDialog } from './PluginDeleteDialog';
-import {
-  pluginSummary,
-  SLOTS,
-  slotName,
-  supportsSlot,
-  usesSummary,
-} from './slots/model';
+import { pluginSummary, SLOTS, slotName, supportsSlot } from './slots/model';
 
 /** The uses shown before "Show all". */
 const USES_SHOWN = 8;
@@ -124,7 +118,14 @@ function WhatItDoes({ plugin }: { plugin: PluginEntry }) {
   );
 }
 
-function ReferenceRow({ reference }: { reference: PluginReference }) {
+function ReferenceRow({
+  reference,
+  showSlot,
+}: {
+  reference: PluginReference;
+  /** Only a plugin that can run as both kinds has to say which. */
+  showSlot: boolean;
+}) {
   const link =
     'touch-target min-w-0 rounded-xs font-medium text-text underline decoration-subtle-strong underline-offset-4 wrap-anywhere hover:decoration-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2';
   const [name, detail] =
@@ -138,7 +139,7 @@ function ReferenceRow({ reference }: { reference: PluginReference }) {
           >
             {reference.principal_name ?? reference.principal_id}
           </Link>,
-          `Principal, as ${slotName(reference.slot)}`,
+          showSlot ? `Principal, as ${slotName(reference.slot)}` : 'Principal',
         ]
       : reference.kind === 'default_principal_plugin_chain'
         ? [
@@ -150,7 +151,7 @@ function ReferenceRow({ reference }: { reference: PluginReference }) {
             >
               Defaults for new principals
             </Link>,
-            `Copied to each new principal, as ${slotName(reference.slot)}`,
+            showSlot ? `As ${slotName(reference.slot)}` : null,
           ]
         : [
             <Link
@@ -166,22 +167,22 @@ function ReferenceRow({ reference }: { reference: PluginReference }) {
   return (
     <li className="flex min-h-12 flex-wrap items-center justify-between gap-x-6 gap-y-0.5 border-b border-row py-2.5 text-body">
       {name}
-      <span className="text-text-muted">{detail}</span>
+      {detail ? <span className="text-text-muted">{detail}</span> : null}
     </li>
   );
 }
 
-function capitalised(text: string): string {
-  return text.charAt(0).toUpperCase() + text.slice(1);
-}
-
 function WhereUsed({
+  plugin,
   references: refs,
 }: {
+  plugin: PluginEntry;
   references: ReturnType<typeof usePluginReferences>;
 }) {
   const [showAll, setShowAll] = useState(false);
   const all = refs.data?.references;
+  // The header says when nothing uses it.
+  if (all?.length === 0 && !refs.isError) return null;
   let body: ReactNode;
   if (isPermissionDenied(refs.error)) {
     body = <PermissionState headingLevel={3} />;
@@ -195,9 +196,7 @@ function WhereUsed({
             Retry
           </Button>
         }
-      >
-        The plugin keeps running where it was added.
-      </Notice>
+      />
     ) : (
       <div aria-hidden="true" className="border-t border-row">
         {['w-40', 'w-56', 'w-48'].map((width) => (
@@ -229,20 +228,15 @@ function WhereUsed({
             These are the uses that loaded last.
           </Notice>
         ) : null}
-        {all.length === 0 ? (
-          <p className="text-body text-text-muted">
-            Nothing uses it, so it changes no requests.
-          </p>
-        ) : (
-          <ul className="border-t border-row">
-            {(showAll ? all : all.slice(0, USES_SHOWN)).map((reference) => (
-              <ReferenceRow
-                key={`${reference.kind}:${reference.chain_entry_id ?? reference.upstream_id ?? ''}:${reference.principal_id ?? ''}:${reference.slot ?? ''}`}
-                reference={reference}
-              />
-            ))}
-          </ul>
-        )}
+        <ul className="border-t border-row">
+          {(showAll ? all : all.slice(0, USES_SHOWN)).map((reference) => (
+            <ReferenceRow
+              key={`${reference.kind}:${reference.chain_entry_id ?? reference.upstream_id ?? ''}:${reference.principal_id ?? ''}:${reference.slot ?? ''}`}
+              reference={reference}
+              showSlot={(plugin.supported_slots?.length ?? 0) > 1}
+            />
+          ))}
+        </ul>
         {all.length > USES_SHOWN ? (
           <Button
             variant="ghost"
@@ -256,16 +250,7 @@ function WhereUsed({
       </>
     );
   }
-  return (
-    <Section
-      title="Where it is used"
-      subtitle={
-        all && all.length > 0 ? capitalised(usesSummary(all)) : undefined
-      }
-    >
-      {body}
-    </Section>
-  );
+  return <Section title="Where it is used">{body}</Section>;
 }
 
 function UseRow({
@@ -274,16 +259,18 @@ function UseRow({
   action,
 }: {
   title: string;
-  description: string;
+  description?: string;
   action: ReactNode;
 }) {
   return (
     <li className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2 border-b border-row py-3">
       <div className="min-w-0 flex-1 basis-60">
         <div className="text-body font-medium text-text">{title}</div>
-        <div className="mt-0.5 max-w-[65ch] text-body text-text-muted">
-          {description}
-        </div>
+        {description ? (
+          <div className="mt-0.5 max-w-[65ch] text-body text-text-muted">
+            {description}
+          </div>
+        ) : null}
       </div>
       {action}
     </li>
@@ -308,7 +295,7 @@ function UseIt({ plugin }: { plugin: PluginEntry }) {
       {
         onSuccess: (created) =>
           undoToast({
-            message: `New principals now start with ${plugin.name}.`,
+            message: `${plugin.name} added`,
             onUndo: () =>
               remove.mutate({ id: created.id, revision: created.revision }),
           }),
@@ -328,9 +315,12 @@ function UseIt({ plugin }: { plugin: PluginEntry }) {
       <ul className="border-t border-row">
         <UseRow
           title="For one principal"
-          description="Open the principal, then Policy, and change how it picks an upstream."
           action={
-            <Link to="/principals" className={LINK_BUTTON}>
+            <Link
+              to="/principals"
+              search={{ view: 'routing' }}
+              className={LINK_BUTTON}
+            >
               Choose a principal
             </Link>
           }
@@ -339,8 +329,8 @@ function UseIt({ plugin }: { plugin: PluginEntry }) {
           title="For every new principal"
           description={
             isRouter && inDefaults
-              ? 'It is already one of the defaults. Existing principals are not changed.'
-              : 'Adds it to the defaults. Existing principals are not changed.'
+              ? undefined
+              : 'Existing principals are not changed.'
           }
           action={
             isRouter && defaults.data && !inDefaults ? (
@@ -355,9 +345,12 @@ function UseIt({ plugin }: { plugin: PluginEntry }) {
         {isShape ? (
           <UseRow
             title="For warm-up requests"
-            description="Changes the small request that starts a limit window. Set it in the Setup of an upstream."
             action={
-              <Link to="/upstreams" className={LINK_BUTTON}>
+              <Link
+                to="/upstreams"
+                search={{ view: 'setup' }}
+                className={LINK_BUTTON}
+              >
                 Choose an upstream
               </Link>
             }
@@ -391,7 +384,6 @@ function LabelRow({ plugin }: { plugin: PluginEntry }) {
       value={plugin.label ?? <span className="text-text-faint">No label</span>}
       editLabel="Edit label"
       onEdit={() => setDraft(plugin.label ?? '')}
-      help="A short note for your team, shown beside the name in the library."
       editor={
         draft === null ? null : (
           <form
@@ -447,37 +439,19 @@ function Technical({ plugin }: { plugin: PluginEntry }) {
           ) : null}
           <dl>
             <Row label="Version">{plugin.version ?? 'Not stated'}</Row>
-            <Row label="Added">
-              {shipped
-                ? 'Comes with cc-lb'
-                : formatAbsolute(added, context.locale, context.timeZone)}
-            </Row>
-            <Row label="Size">
-              {shipped ? (
-                'Comes with cc-lb'
-              ) : (
-                <>
-                  {bytesHuman(plugin.size_bytes)}{' '}
-                  <span className="text-text-faint">
-                    {exact(plugin.size_bytes)} bytes
-                  </span>
-                </>
-              )}
-            </Row>
+            {/* The header says when a plugin is built in. */}
+            {shipped ? null : (
+              <>
+                <Row label="Added">
+                  {formatAbsolute(added, context.locale, context.timeZone)}
+                </Row>
+                <Row label="Size">{bytesHuman(plugin.size_bytes)}</Row>
+              </>
+            )}
             <Row label="File name">
               <span className="font-mono text-data">
                 {plugin.original_filename}
               </span>
-            </Row>
-            <Row label="Runs as">
-              {plugin.supported_slots?.length
-                ? plugin.supported_slots
-                    .map(
-                      (slot) =>
-                        SLOTS.find((entry) => entry.id === slot)?.label ?? slot,
-                    )
-                    .join(', ')
-                : 'Unknown'}
             </Row>
             <Row label="Revision">{exact(plugin.revision)}</Row>
           </dl>
@@ -488,10 +462,7 @@ function Technical({ plugin }: { plugin: PluginEntry }) {
         </div>
         {hooks.length > 0 ? (
           <div className="border-t border-row">
-            <InspectorGroup
-              title="Hooks"
-              summary={`${hooks.length} ${hooks.length === 1 ? 'function' : 'functions'} that cc-lb calls`}
-            >
+            <InspectorGroup title="Hooks">
               <ul className="flex flex-col gap-4">
                 {hooks.map(([name, hook]) => (
                   <li key={name}>
@@ -503,7 +474,8 @@ function Technical({ plugin }: { plugin: PluginEntry }) {
                         {`${hookSlot(name)}, wire version ${hook.wire_version}${hook.mode === 'noop' ? ', does nothing' : ''}`}
                       </span>
                     </div>
-                    {hook.description ? (
+                    {hook.description &&
+                    hook.description !== plugin.description ? (
                       <p className="mt-0.5 max-w-[70ch] text-body text-text-muted">
                         {hook.description}
                       </p>
@@ -602,18 +574,14 @@ export function PluginDetail({
           />
         </div>
         <p className="mt-1.5 max-w-[75ch] text-body text-pretty text-text-muted">
-          {pluginSummary(plugin)}{' '}
-          <span className="text-text">
-            {plugin.refcount === 0
-              ? 'Not used anywhere.'
-              : refs.data
-                ? `Used by ${usesSummary(refs.data.references)}.`
-                : null}
-          </span>
+          {pluginSummary(plugin)}
+          {plugin.refcount === 0 ? (
+            <span className="text-text"> Not used anywhere.</span>
+          ) : null}
         </p>
       </header>
       <WhatItDoes plugin={plugin} />
-      <WhereUsed key={plugin.id} references={refs} />
+      <WhereUsed key={plugin.id} plugin={plugin} references={refs} />
       {can('plugin_chains:update') ? <UseIt plugin={plugin} /> : null}
       <Technical plugin={plugin} />
       <PluginDeleteDialog

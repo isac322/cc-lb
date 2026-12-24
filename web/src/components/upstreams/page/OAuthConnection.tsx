@@ -1,4 +1,4 @@
-import { RefreshCw } from 'lucide-react';
+import { KeyRound, RefreshCw } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { toast } from 'sonner';
 import {
@@ -8,10 +8,7 @@ import {
   type UpstreamOAuthStatusResponse,
 } from '../../../lib/api';
 import { useOrdinaryPermission } from '../../../lib/authSession';
-import {
-  type OAuthReconnectNudge,
-  REFRESH_EXPIRING_SOON_SECS,
-} from '../../../lib/oauthReconnect';
+import type { OAuthReconnectNudge } from '../../../lib/oauthReconnect';
 import { providerPlanLabel } from '../../../lib/providerPlan';
 import { PROVIDER_LABELS, providerOf } from '../../../lib/providers';
 import {
@@ -22,79 +19,42 @@ import {
 } from '../../../lib/queries';
 import { DetailFacts, DetailSection } from '../../ui/DetailPane';
 import { PermissionState } from '../../ui/PermissionState';
-import {
-  Button,
-  cx,
-  IconButton,
-  Notice,
-  Skeleton,
-  StatusBadge,
-} from '../../ui/primitives';
+import { Button, cx, IconButton, Notice, Skeleton } from '../../ui/primitives';
 import { RelativeTime } from '../../ui/RelativeTime';
+import {
+  CONNECTION_ANCHOR,
+  ConnectionBadge,
+  ConnectionProblem,
+  useConnectionFault,
+} from '../ConnectionFault';
+import { ConsoleLink } from '../connect/parts';
 import { EndpointRow } from '../EndpointRow';
 import { Fact } from '../Fact';
 import { formatMinorUnits } from './money';
 import { NoticeDetails } from './NoticeDetails';
 
-type Tone = 'neutral' | 'warn' | 'bad';
-
-const TONE_CLASS: Record<Tone, string | undefined> = {
-  neutral: undefined,
-  warn: 'text-warn-text',
-  bad: 'text-danger-text',
-};
-
-/** The sign-in in words. The reconnect nudge owns what needs an operator. */
+/** The sign-in in words while nothing is wrong with it. */
 function signInStatus(
-  entry: UpstreamOAuthStatusResponse | undefined,
-  nudge: OAuthReconnectNudge | null,
-  applyError: string | null,
+  entry: UpstreamOAuthStatusResponse,
   nowUnixSecs: number,
-): { tone: 'ok' | 'neutral' | 'warn' | 'danger'; label: string } {
-  if (entry?.status === 'corrupted') {
-    return { tone: 'danger', label: 'Reconnect required' };
+): { tone: 'ok' | 'neutral'; label: string } {
+  if (entry.status === 'corrupted') {
+    return { tone: 'neutral', label: 'Sign-in unreadable' };
   }
-  if (nudge?.tone === 'danger') {
-    return {
-      tone: 'danger',
-      label:
-        nudge.reason === 'long_lived_expired' ||
-        nudge.reason === 'refresh_token_expired' ||
-        nudge.reason === 'access_token_expired'
-          ? 'Sign-in expired'
-          : 'Reconnect required',
-    };
-  }
-  if (!entry || entry.status === 'wrong_kind') {
+  if (entry.status === 'wrong_kind') {
     return { tone: 'neutral', label: 'Unknown' };
   }
   if (!entry.has_credentials || entry.status === 'missing') {
     return { tone: 'neutral', label: 'Not connected' };
   }
-  if (applyError) {
-    return {
-      tone: 'warn',
-      label:
-        entry.mode === 'long_lived_365d'
-          ? 'Connected, last check failed'
-          : 'Renewal failed, trying again',
-    };
-  }
-  if (nudge) {
-    return {
-      tone: 'warn',
-      label:
-        nudge.reason === 'refresh_token_missing'
-          ? 'Cannot renew itself'
-          : 'Expires soon',
-    };
-  }
-  if (
-    entry.can_refresh &&
+  const accessEnded =
     entry.expires_at_unix_secs != null &&
-    entry.expires_at_unix_secs <= nowUnixSecs
-  ) {
-    return { tone: 'neutral', label: 'Renewing' };
+    entry.expires_at_unix_secs <= nowUnixSecs;
+  if (accessEnded) {
+    return {
+      tone: 'neutral',
+      label: entry.can_refresh ? 'Renewing' : 'Sign-in expired',
+    };
   }
   return { tone: 'ok', label: 'Connected' };
 }
@@ -108,7 +68,6 @@ function SkeletonFacts({ count }: { count: number }) {
     <DetailFacts className="pb-4">
       {Array.from({ length: count }, (_, index) => (
         <Fact
-          // biome-ignore lint/suspicious/noArrayIndexKey: identical placeholders.
           key={index}
           label={<Skeleton as="span" className="inline-block h-4 w-24" />}
           value={<Skeleton as="span" className="inline-block h-4 w-32" />}
@@ -119,40 +78,37 @@ function SkeletonFacts({ count }: { count: number }) {
 }
 
 interface TokenState {
-  tone: Tone;
   value: ReactNode;
   note?: string;
 }
 
-/** Whether the sign-in lasts, never at odds with the notice above the tabs. */
+/** Whether the sign-in lasts, never at odds with the fault beside the title. */
 function renewalFact(
   entry: UpstreamOAuthStatusResponse,
   nudge: OAuthReconnectNudge | null,
   applyError: string | null,
 ): TokenState | null {
   if (nudge?.tone === 'danger') {
-    return { tone: 'bad', value: 'Stopped, sign in again' };
+    return { value: 'Stopped' };
   }
   if (entry.mode === 'long_lived_365d') {
     return {
-      tone: 'neutral',
       value: 'One-year token, no renewal',
       note: 'sign in again once a year',
     };
   }
   if (entry.mode !== 'refreshing') return null;
   if (nudge?.reason === 'refresh_token_missing') {
-    return { tone: 'warn', value: 'Cannot renew itself' };
+    return { value: 'Cannot renew itself' };
   }
   if (applyError && !nudge) {
-    return { tone: 'warn', value: 'Failing, cc-lb keeps trying' };
+    return { value: 'Failing' };
   }
   return {
-    tone: 'neutral',
     value: 'Renews itself',
     note:
       nudge?.reason === 'refresh_token_expiring'
-        ? 'only until the refresh token expires'
+        ? undefined
         : 'sign in again about every 30 days',
   };
 }
@@ -162,17 +118,19 @@ function accessFact(
   nudge: OAuthReconnectNudge | null,
   provider: string,
   nowUnixSecs: number,
+  serving: boolean | null,
 ): TokenState {
   if (nudge?.reason === 'credentials_unreadable') {
-    return { tone: 'bad', value: 'Cannot be read' };
+    return { value: 'Cannot be read' };
   }
   if (nudge?.reason === 'long_lived_rejected') {
-    return { tone: 'bad', value: `Rejected by ${provider}` };
+    return { value: `Rejected by ${provider}` };
   }
-  if (ends == null) return { tone: 'neutral', value: 'No expiry reported' };
+  if (ends == null) return { value: 'No expiry reported' };
   const ended = ends <= nowUnixSecs;
   return {
-    tone: ended && nudge?.tone === 'danger' ? 'bad' : 'neutral',
+    // A date alone would read as if requests still went through until then.
+    note: !ended && serving === false ? 'no longer used' : undefined,
     value: (
       <>
         {ended ? 'Expired' : 'Expires'} {at(ends)}
@@ -188,23 +146,21 @@ function refreshFact(
   nowUnixSecs: number,
 ): TokenState {
   if (nudge?.reason === 'credentials_unreadable') {
-    return { tone: 'bad', value: 'Cannot be read' };
+    return { value: 'Cannot be read' };
   }
   if (nudge?.reason === 'renewal_rejected') {
-    return { tone: 'bad', value: `Rejected by ${provider}` };
+    return { value: `Rejected by ${provider}` };
   }
   if (!entry.can_refresh) {
     return {
-      tone: 'neutral',
       value: entry.refresh_token_present ? 'Saved, not used' : 'Not saved',
     };
   }
-  if (!entry.refresh_token_present) return { tone: 'warn', value: 'Missing' };
+  if (!entry.refresh_token_present) return { value: 'Missing' };
   const ends = entry.refresh_token_expires_at_unix_secs;
   if (nudge?.reason === 'refresh_token_expired') {
     // The provider can end a token before the date it gave.
     return {
-      tone: 'bad',
       value:
         ends != null && ends <= nowUnixSecs ? (
           <>Expired {at(ends)}</>
@@ -213,14 +169,8 @@ function refreshFact(
         ),
     };
   }
-  if (ends == null) return { tone: 'neutral', value: 'Saved' };
+  if (ends == null) return { value: 'Saved' };
   return {
-    tone:
-      ends <= nowUnixSecs
-        ? 'bad'
-        : ends - nowUnixSecs < REFRESH_EXPIRING_SOON_SECS
-          ? 'warn'
-          : 'neutral',
     value: (
       <span data-testid="oauth-refresh-token-expiry">
         {ends <= nowUnixSecs ? 'Expired' : 'Expires'} {at(ends)}
@@ -235,31 +185,31 @@ function TokenFacts({
   applyError,
   provider,
   nowUnixSecs,
+  serving,
 }: {
   entry: UpstreamOAuthStatusResponse;
   nudge: OAuthReconnectNudge | null;
   applyError: string | null;
   provider: string;
   nowUnixSecs: number;
+  /** Whether requests go through; null when that is not known. */
+  serving: boolean | null;
 }) {
-  const access = accessFact(entry, nudge, provider, nowUnixSecs);
+  const access = accessFact(entry, nudge, provider, nowUnixSecs, serving);
   const renewal = renewalFact(entry, nudge, applyError);
   const refresh = refreshFact(entry, nudge, provider, nowUnixSecs);
-  const colored = ({ tone, value }: TokenState) => (
-    <span className={TONE_CLASS[tone]}>{value}</span>
-  );
   return (
     <DetailFacts className="pb-4">
-      <Fact label="Access token" value={colored(access)} />
+      <Fact label="Access token" value={access.value} note={access.note} />
       {renewal ? (
         <Fact
           data-testid="oauth-credential-mode"
           label="Renewal"
-          value={colored(renewal)}
+          value={renewal.value}
           note={renewal.note}
         />
       ) : null}
-      <Fact label="Refresh token" value={colored(refresh)} />
+      <Fact label="Refresh token" value={refresh.value} />
     </DetailFacts>
   );
 }
@@ -268,11 +218,14 @@ function TokenFacts({
 export function OAuthConnection({
   upstream,
   nudge,
+  onConnect,
   endpointEditing,
   onEndpointEditingChange,
 }: {
   upstream: Upstream;
   nudge: OAuthReconnectNudge | null;
+  /** Left out for roles that cannot change credentials. */
+  onConnect: (() => void) | undefined;
   endpointEditing: boolean;
   onEndpointEditingChange: (editing: boolean) => void;
 }) {
@@ -282,20 +235,30 @@ export function OAuthConnection({
   const pending = entry === undefined && statusQ.isPending && !denied;
   const connected = entry?.has_credentials === true;
   const nowUnixSecs = Date.now() / 1000;
-  const status = signInStatus(
-    entry,
-    nudge,
-    upstream.status.last_apply_error,
-    nowUnixSecs,
-  );
+  const fault = useConnectionFault(upstream);
+  const applyError = upstream.status.last_apply_error;
+  // A role that cannot read the sign-in status has the fault, not the nudge.
+  const renewalFailing =
+    !nudge &&
+    (fault?.code === 'refresh_failing' || fault?.code === 'apply_failed');
+  const needsAction = nudge !== null || fault !== undefined;
+  const task =
+    nudge?.actionLabel === 'Connect' ? 'connect an account' : 'reconnect it';
   return (
     <DetailSection
       title="Connection"
       titleAddon={
-        entry ? (
-          <span role="status" data-testid="oauth-current-status">
-            <StatusBadge tone={status.tone} label={status.label} />
-          </span>
+        entry || fault ? (
+          <ConnectionBadge
+            upstream={upstream}
+            fault={fault}
+            healthy={
+              entry
+                ? signInStatus(entry, nowUnixSecs)
+                : { tone: 'neutral', label: 'Unknown' }
+            }
+            testId="oauth-current-status"
+          />
         ) : undefined
       }
       description={
@@ -304,7 +267,33 @@ export function OAuthConnection({
           : undefined
       }
       data-testid="provider-oauth-connection"
+      {...CONNECTION_ANCHOR}
+      action={
+        onConnect ? (
+          <Button
+            variant={needsAction ? 'primary' : 'secondary'}
+            iconLeft={<KeyRound />}
+            onClick={onConnect}
+          >
+            {/* An unread status must not pass for a missing sign-in. */}
+            {nudge?.actionLabel ??
+              (entry && !connected ? 'Connect' : 'Reconnect')}
+          </Button>
+        ) : undefined
+      }
     >
+      <ConnectionProblem code={fault?.detail ?? applyError}>
+        {[
+          nudge?.reason === 'long_lived_expired' &&
+            'A one-year sign-in cannot renew itself.',
+          renewalFailing && 'cc-lb keeps trying.',
+          needsAction &&
+            !onConnect &&
+            `Ask someone who can edit upstreams to ${task}.`,
+        ]
+          .filter(Boolean)
+          .join(' ')}
+      </ConnectionProblem>
       <div data-testid="oauth-status-card-body">
         {pending ? (
           <SkeletonFacts count={3} />
@@ -312,7 +301,6 @@ export function OAuthConnection({
           <PermissionState headingLevel={4} />
         ) : entry === undefined ? (
           <Notice
-            tone="danger"
             title="Could not load the sign-in status"
             className="mb-3"
             action={
@@ -326,15 +314,15 @@ export function OAuthConnection({
             <TokenFacts
               entry={entry}
               nudge={nudge}
-              applyError={upstream.status.last_apply_error}
+              applyError={applyError}
               provider={PROVIDER_LABELS[providerOf(upstream.kind)]}
               nowUnixSecs={nowUnixSecs}
+              serving={fault?.serving ?? null}
             />
           )
         )}
         <EndpointRow
           upstream={upstream}
-          kind="oauth"
           editing={endpointEditing}
           onEditingChange={onEndpointEditingChange}
         />
@@ -373,7 +361,7 @@ export function AccountSection({
   onConnect,
 }: {
   upstream: Upstream;
-  onConnect: () => void;
+  onConnect: (() => void) | undefined;
 }) {
   const can = useOrdinaryPermission();
   const provider = providerOf(upstream.kind);
@@ -388,7 +376,8 @@ export function AccountSection({
   const email = org?.account_email || data?.account_email;
   const name = org?.account_display_name || data?.account_name;
   const billing = org?.billing_type;
-  const facts: [label: string, value: ReactNode][] = [
+  const invoice = org?.payment_auth_hosted_invoice_url;
+  const facts: [label: string, value: ReactNode, note?: ReactNode][] = [
     ['Account', email],
     ['Account name', name],
     ['Organization', org?.organization_name],
@@ -403,7 +392,15 @@ export function AccountSection({
       // "stripe_subscription" reads "Stripe subscription".
       billing
         ? `${billing.charAt(0).toUpperCase()}${billing.slice(1).replaceAll('_', ' ')}`
-        : null,
+        : invoice
+          ? 'Not reported'
+          : null,
+      invoice ? (
+        <>
+          A payment needs your approval.{' '}
+          <ConsoleLink href={invoice}>Open invoice</ConsoleLink>
+        </>
+      ) : undefined,
     ],
     [
       'Subscribed',
@@ -423,8 +420,10 @@ export function AccountSection({
   return (
     <DetailSection
       title="Account"
-      description="as reported by the provider"
       data-testid="upstream-metadata-strip"
+      id="upstream-account"
+      className="scroll-mt-16 outline-none"
+      tabIndex={-1}
       action={
         provider === 'anthropic' && can('upstreams:probe_stored') ? (
           <IconButton
@@ -441,7 +440,9 @@ export function AccountSection({
                   ) {
                     toast.error(
                       'Reconnect this upstream to refresh its account details.',
-                      { action: { label: 'Reconnect', onClick: onConnect } },
+                      onConnect
+                        ? { action: { label: 'Reconnect', onClick: onConnect } }
+                        : undefined,
                     );
                     return;
                   }
@@ -470,7 +471,6 @@ export function AccountSection({
         </div>
       ) : data === undefined ? (
         <Notice
-          tone="danger"
           title="Could not load account details"
           action={
             <Button onClick={() => void metadataQ.refetch()}>Retry</Button>
@@ -480,14 +480,12 @@ export function AccountSection({
         </Notice>
       ) : shown.length > 0 ? (
         <DetailFacts>
-          {shown.map(([label, value]) => (
-            <Fact key={label} label={label} value={value} />
+          {shown.map(([label, value, note]) => (
+            <Fact key={label} label={label} value={value} note={note} />
           ))}
         </DetailFacts>
       ) : (
-        <p className="text-body text-text-muted">
-          The provider has not reported account details yet.
-        </p>
+        <p className="text-body text-text-muted">Not reported yet</p>
       )}
     </DetailSection>
   );

@@ -13,7 +13,8 @@ import {
 } from './auditEntry';
 
 /** Plain words, or a name to set apart (`mono` for a machine string). */
-export type SentencePart = string | { name: string; mono?: boolean };
+export type SentencePart =
+  string | { name: string; mono?: boolean; target?: AuditTarget };
 
 const FIELD: Record<string, string> = {
   allowed_models: 'allowed models',
@@ -102,10 +103,10 @@ export function targetParts(
   fallback: string,
 ): SentencePart[] {
   if (!target) return [fallback];
-  if (target.resolved) return [{ name: target.name }];
+  if (target.resolved) return [{ name: target.name, target }];
   return [
     `${AUDIT_TARGET_NOUN[target.kind]} `,
-    { name: target.name.slice(0, 8), mono: true },
+    { name: target.name.slice(0, 8), mono: true, target },
   ];
 }
 
@@ -457,11 +458,8 @@ function predicate(
     case 'authz_denied': {
       const permission = facts.text('permission');
       return permission
-        ? [
-            'was refused, without the permission ',
-            { name: permission, mono: true },
-          ]
-        : ['was refused at an unknown address'];
+        ? ['lacked the permission ', { name: permission, mono: true }]
+        : ['asked for an unknown address'];
     }
     case 'shadow_would_deny': {
       const permission = facts.text('permission');

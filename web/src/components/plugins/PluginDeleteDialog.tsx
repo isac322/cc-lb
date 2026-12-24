@@ -68,12 +68,10 @@ export function PluginDeleteDialog({
       title={`Delete ${plugin?.name ?? 'plugin'}?`}
       stops={
         !inUse
-          ? ['Nothing uses this plugin, so no request changes.']
+          ? ['Nothing uses it.']
           : (refs.data?.references.map(referenceSentence) ?? [])
       }
-      lost={[
-        'The plugin file. To get it back, upload it again and add it where it was used.',
-      ]}
+      lost={['The plugin file. To get it back, upload it again.']}
       confirmLabel={`Delete ${plugin?.name ?? 'plugin'}`}
       confirmDisabledReason={
         waiting

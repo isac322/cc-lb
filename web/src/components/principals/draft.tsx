@@ -85,7 +85,7 @@ export function ConflictNotice({
         role="alert"
         title={`${subject} was changed somewhere else`}
       >
-        Nothing was saved. Your edits are still here.
+        Your edits are still here.
         <div className="mt-3 flex flex-wrap gap-2">
           <Button disabled={!ready} onClick={onKeep}>
             Load latest and keep my changes

@@ -253,7 +253,7 @@ export function ProxyKeysSection({
     <DetailSection
       title="Proxy keys"
       description={
-        keys.data === undefined
+        all.length === 0
           ? undefined
           : active.length === 0
             ? 'none active'
@@ -310,10 +310,9 @@ export function ProxyKeysSection({
             </Link>
           }
         >
-          Existing keys are refused but not revoked: they work again once the
-          setting{' '}
+          Existing keys are refused, not revoked, while{' '}
           <code className="font-mono text-data">proxy_keys.disabled</code> is
-          off. New keys cannot be issued until then.
+          on.
         </Notice>
       ) : null}
       {isPermissionDenied(keys.error) ? (
@@ -326,10 +325,7 @@ export function ProxyKeysSection({
         />
       ) : !keys.isLoading && all.length === 0 ? (
         <p className="border-y border-row py-3.5 text-body text-text-muted">
-          No key yet.{' '}
-          {canIssue && !keysOff
-            ? 'Issue one so a tool can send requests as this principal.'
-            : 'A tool needs a key or a federated sign-in to send requests as this principal.'}
+          No key yet
         </p>
       ) : (
         <Table
@@ -488,13 +484,8 @@ function RevokeKeysDialog({
       title={one ? `Revoke ${keyName(one)}?` : `Revoke ${left.length} keys?`}
       description={`Requests from ${principal.name} with ${
         one ? 'this key' : 'these keys'
-      } are refused with 401 at once.`}
+      } are refused with 401 at once. This cannot be undone.`}
       stops={left.map((key) => `${keyName(key)}, ${lastUsed(key)}`)}
-      lost={[
-        one
-          ? 'A revoked key cannot be restored. Issue a new one to give access again.'
-          : 'Revoked keys cannot be restored. Issue new ones to give access again.',
-      ]}
       confirmLabel={one ? 'Revoke key' : `Revoke ${left.length} keys`}
       pending={pending}
       error={

@@ -9,7 +9,6 @@ import { PlaceGroup, PlaceHeading } from './PlaceHeading';
 import { SettingRowView } from './SettingRowView';
 import { useSettings } from './SettingsContext';
 import {
-  overrideForPath,
   pathContains,
   type SettingChange,
   type SettingGroup,
@@ -81,6 +80,8 @@ function QuietGroup({
   );
 }
 
+const RESTART_NOTE = 'Changes apply after cc-lb restarts.';
+
 /** One place of the config file: its groups of rows. */
 export function ConfigPlace({
   title,
@@ -95,44 +96,18 @@ export function ConfigPlace({
   openGroups: Readonly<Record<string, boolean>>;
   onToggleGroup: (id: string, open: boolean) => void;
 }) {
-  const { data, issues, form } = useSettings();
+  const { issues, form } = useSettings();
   const canEdit = useOrdinaryPermission()('config:update');
-  const rows = groups.flatMap((group) => group.rows);
-  const errors = issues.filter(
-    (issue) =>
-      issue.severity === 'error' &&
-      rows.some((row) => pathContains(row.path, issue.path)),
-  ).length;
-  const overridden = rows.filter((row) =>
-    overrideForPath(data.overrides, row.path),
-  ).length;
-  const summary = [
-    changes.length > 0 ? `${changes.length} changed` : null,
-    overridden > 0 ? `${overridden} set outside the file` : null,
-  ].filter((part) => part !== null);
   return (
     <>
       <PlaceHeading
         title={title}
         description={
-          <>
-            Read at startup. Changes apply after cc-lb restarts.
-            {summary.length > 0 ? ` ${summary.join(', ')}.` : null}
-            {errors > 0 ? (
-              <span className="text-danger-text">
-                {` ${plural(errors, 'error', 'errors')}.`}
-              </span>
-            ) : null}
-          </>
+          canEdit
+            ? RESTART_NOTE
+            : 'You need permission to change these settings.'
         }
-      >
-        {canEdit ? null : (
-          <p className="max-w-[75ch] text-body text-text-muted">
-            You can read these settings. Changing them needs the permission to
-            update the config.
-          </p>
-        )}
-      </PlaceHeading>
+      />
       {groups.length === 0 ? (
         <p className="text-body text-text-muted">
           No settings in this section match the current configuration.
@@ -193,10 +168,7 @@ const SKELETON_WIDTHS = [
 export function ConfigPlaceSkeleton({ title }: { title: string }) {
   return (
     <>
-      <PlaceHeading
-        title={title}
-        description="Read at startup. Changes apply after cc-lb restarts."
-      />
+      <PlaceHeading title={title} description={RESTART_NOTE} />
       <div
         data-testid="config-editor-skeleton"
         aria-busy="true"
@@ -226,17 +198,12 @@ export function ConfigUnavailable({
 }) {
   return (
     <>
-      <PlaceHeading
-        title={title}
-        description="Read at startup. Changes apply after cc-lb restarts."
-      />
+      <PlaceHeading title={title} />
       <Notice
         tone="danger"
         title="The settings could not be loaded"
         action={action}
-      >
-        cc-lb keeps running with its current configuration.
-      </Notice>
+      />
     </>
   );
 }

@@ -1,73 +1,10 @@
-import type {
-  DashboardSummaryResponse,
-  EventsHistogramRange,
-  UsageBucket,
-} from '../lib/api';
+import type { DashboardSummaryResponse } from '../lib/api';
 import { cacheHitRatio, sumTokens } from '../lib/format';
 import {
   isIndeterminatePricing,
-  type PricingCounts,
   pricingQualifier,
   sumBucketPricing,
 } from '../lib/pricingCompleteness';
-import { chooseBucketMs } from '../lib/timeBuckets';
-import type { TimePreset } from '../lib/timePresets';
-
-export const COST_HELP =
-  'What this use would cost at API list prices. Subscriptions are not billed this way.';
-
-export interface TrafficTotals extends PricingCounts {
-  requests: number;
-  errors: number;
-  costMicros: number;
-  /** Null without finished requests. */
-  avgMs: number | null;
-  firstMs: number | null;
-  input_tokens: number;
-  output_tokens: number;
-  cache_creation_input_tokens: number;
-  cache_read_input_tokens: number;
-  tokens: number;
-  cacheHit: number | null;
-}
-
-/** One row of figures over any set of buckets. */
-export function sumTraffic(buckets: readonly UsageBucket[]): TrafficTotals {
-  const sum = {
-    requests: 0,
-    errors: 0,
-    costMicros: 0,
-    input_tokens: 0,
-    output_tokens: 0,
-    cache_creation_input_tokens: 0,
-    cache_read_input_tokens: 0,
-  };
-  let latencyMs = 0;
-  let latencyCount = 0;
-  let firstMs = 0;
-  let firstCount = 0;
-  for (const bucket of buckets) {
-    sum.requests += bucket.request_count;
-    sum.errors += bucket.error_count;
-    sum.costMicros += bucket.virtual_cost_micros;
-    sum.input_tokens += bucket.input_tokens;
-    sum.output_tokens += bucket.output_tokens;
-    sum.cache_creation_input_tokens += bucket.cache_creation_input_tokens;
-    sum.cache_read_input_tokens += bucket.cache_read_input_tokens;
-    latencyMs += bucket.latency_ms_sum;
-    latencyCount += bucket.latency_count;
-    firstMs += bucket.upstream_ttfb_ms_sum ?? 0;
-    firstCount += bucket.upstream_ttfb_ms_count ?? 0;
-  }
-  return {
-    ...sumBucketPricing(buckets),
-    ...sum,
-    avgMs: latencyCount > 0 ? latencyMs / latencyCount : null,
-    firstMs: firstCount > 0 ? firstMs / firstCount : null,
-    tokens: sumTokens(sum),
-    cacheHit: cacheHitRatio(sum),
-  };
-}
 
 export interface TrafficPoint {
   at: number;
@@ -132,22 +69,4 @@ export function trafficPoints(
         costNote: pricingQualifier(pricing),
       };
     });
-}
-
-/**
- * The span to count log entries over: the window the totals describe, never
- * the previous range's window while the new totals are still on their way.
- */
-export function histogramSpan(
-  summary: DashboardSummaryResponse | undefined,
-  range: TimePreset,
-): EventsHistogramRange | null {
-  if (!summary || summary.range !== range) return null;
-  const { window_start_unix_secs: sinceSecs, window_end_unix_secs: untilSecs } =
-    summary;
-  return {
-    sinceSecs,
-    untilSecs,
-    bucketMs: chooseBucketMs((untilSecs - sinceSecs + 1) * 1000),
-  };
 }

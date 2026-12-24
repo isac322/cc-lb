@@ -58,8 +58,8 @@ import {
   ConsoleLink,
   CustomEndpointDisclosure,
   KindOption,
-  NextNote,
   QUIET_LINK_CLASS,
+  SavingNote,
   StepHeading,
   SuccessHeader,
   WizardFacts,
@@ -758,14 +758,8 @@ export function useApiKeyConnect({
                 : 'Paste the new key'
               : `Paste your ${PROVIDER_LABELS[provider]} key`
           }
-          subtitle={`cc-lb checks it at ${baseUrl || defaultEndpoint} before anything is saved.`}
         />
-        <Field
-          label="API key"
-          hint={provider === 'anthropic' ? 'Starts with sk-ant-' : undefined}
-          error={keyError}
-          required
-        >
+        <Field label="API key" error={keyError} required>
           {/* Read-only, not disabled, while a check runs: disabling the
               focused field would drop keyboard focus to <body>. */}
           <Input
@@ -775,9 +769,7 @@ export function useApiKeyConnect({
             autoFocus
             autoComplete="off"
             spellCheck={false}
-            placeholder={
-              provider === 'anthropic' ? 'sk-ant-…' : 'Paste the provider key'
-            }
+            placeholder={provider === 'anthropic' ? 'sk-ant-…' : undefined}
             readOnly={busy}
             aria-busy={busy || undefined}
             onPaste={(e) => {
@@ -826,7 +818,6 @@ export function useApiKeyConnect({
             open={endpointOpen}
             value={baseUrl}
             busy={busy}
-            hint={`Requests and checks go here instead of ${PROVIDER_LABELS[provider]}.`}
             onOpen={() => {
               setBaseUrl('');
               resetCheck();
@@ -855,8 +846,8 @@ export function useApiKeyConnect({
           title="Pick a workspace"
           subtitle={
             workspaceList
-              ? 'This key works in several workspaces. Choose the one requests are billed to.'
-              : 'This key works in several workspaces. Paste the ID of the one requests are billed to.'
+              ? 'Choose the workspace requests are billed to.'
+              : 'Paste the ID of the workspace requests are billed to.'
           }
         />
         {workspaceList ? (
@@ -882,9 +873,6 @@ export function useApiKeyConnect({
                 setWorkspaceCheck(null);
               }}
             />
-            <span className="text-caption text-text-faint">
-              You can change this later in Setup.
-            </span>
           </div>
         ) : (
           <>
@@ -1110,10 +1098,7 @@ function GuideStep({
 }) {
   return (
     <div className="flex flex-col gap-4">
-      <StepHeading
-        title="Create the key"
-        subtitle="Choose what the key may do, create it in Anthropic Console, then paste it here."
-      />
+      <StepHeading title="Create the key" />
       <RadioGroup<GuideTier>
         name="key-coverage"
         value={tier}
@@ -1128,7 +1113,7 @@ function GuideStep({
           icon={<Layers className="w-4 h-4" strokeWidth={1.75} />}
           title="Full access"
           badge="Recommended"
-          description="All workspaces, linked to an admin account. Shows Anthropic's own usage figures and lets you switch workspace."
+          description="Reported usage; workspace can be changed"
           onActivate={() => onTierChange('full')}
         />
         <KindOption
@@ -1136,7 +1121,7 @@ function GuideStep({
           selected={tier === 'one'}
           icon={<KeyRound className="w-4 h-4" strokeWidth={1.75} />}
           title="One workspace"
-          description="Fixed when you create it. Requests only; usage stays an estimate."
+          description="Estimated usage only"
           onActivate={() => onTierChange('one')}
         />
       </RadioGroup>
@@ -1152,41 +1137,21 @@ function GuideStep({
             <li>
               Linked account: a service account with the{' '}
               <span className="font-medium text-text">Admin</span> role
-              <span className="block text-body-sm text-text-faint">
-                Anthropic does not document the smallest role that works.
-              </span>
             </li>
             <li>
               Workspace:{' '}
               <span className="font-medium text-text">All workspaces</span>
-              <span className="block text-body-sm text-text-faint">
-                This allows usage reports and workspace switching.
-              </span>
             </li>
-            <li>
-              Expiration: as your organization requires
-              <span className="block text-body-sm text-text-faint">
-                Some organizations limit how long a key lasts.
-              </span>
-            </li>
+            <li>Expiration: as your organization requires</li>
           </>
         ) : (
           <>
-            <li>
-              Workspace: the one requests should be billed to
-              <span className="block text-body-sm text-text-faint">
-                Any single workspace; usage stays an estimate for this key.
-              </span>
-            </li>
+            <li>Workspace: the one requests should be billed to</li>
             <li>Linked account: you or a service account</li>
           </>
         )}
         <li>Copy the key and paste it in the next step</li>
       </ol>
-      <Notice>
-        Organization policies can hide options. If one is missing, the key still
-        works here, and cc-lb tells you what it can do.
-      </Notice>
     </div>
   );
 }
@@ -1230,17 +1195,10 @@ function FinishStep({
         {showUnverified ? (
           <StepHeading
             title="Key not verified"
-            subtitle="The upstream stays unverified until a check passes."
+            subtitle="Unverified until a check passes."
           />
         ) : (
-          <SuccessHeader
-            title={`${label} key verified`}
-            subtitle={
-              replacing
-                ? 'Save it to use it for this upstream.'
-                : 'Give the upstream a name.'
-            }
-          />
+          <SuccessHeader title={`${label} key verified`} />
         )}
         {showUnverified && final?.detail ? (
           <Notice tone="warning" role="alert">
@@ -1276,10 +1234,7 @@ function FinishStep({
           ]}
         />
         {name === null ? null : (
-          <Field
-            label="Upstream name"
-            hint="Only used inside cc-lb. Pick something you will recognize."
-          >
+          <Field label="Upstream name">
             <Input
               className={cx(INPUT_CLASS, PENDING_INPUT_CLASS)}
               value={name}
@@ -1294,10 +1249,7 @@ function FinishStep({
         )}
         {replacing ||
         (provider !== 'openai' && provider !== 'gemini') ? null : (
-          <Field
-            label="Project ID (optional)"
-            hint="Optional. Shown with the upstream; it does not turn on usage reports."
-          >
+          <Field label="Project ID (optional)">
             <Input
               className={cx(
                 INPUT_CLASS,
@@ -1311,9 +1263,7 @@ function FinishStep({
           </Field>
         )}
         {replacing ? (
-          <NextNote title="After you save">
-            Requests use the new key, and cc-lb deletes the old credential.
-          </NextNote>
+          <SavingNote>Saving deletes the old credential.</SavingNote>
         ) : (
           <AddedNote />
         )}
@@ -1332,19 +1282,12 @@ function FinishStep({
           title="Key not verified"
           subtitle={
             inferenceDenied
-              ? "Anthropic accepted the key but wouldn't let it count tokens. The upstream shows “Key not verified” until a re-check passes."
-              : 'The upstream shows “Key not verified” until a re-check passes.'
+              ? 'Anthropic accepted the key but would not count tokens.'
+              : undefined
           }
         />
       ) : (
-        <SuccessHeader
-          title="Key verified"
-          subtitle={
-            replacing
-              ? 'This is what it can do. Save it when it looks right.'
-              : 'This is what it can do. Give the upstream a name.'
-          }
-        />
+        <SuccessHeader title="Key verified" />
       )}
       <WizardFacts
         items={[
@@ -1371,9 +1314,7 @@ function FinishStep({
             note:
               ws?.mode === 'bound' && ws.id
                 ? shortWorkspaceId(ws.id)
-                : ws?.mode === 'selected'
-                  ? 'change it later in Setup'
-                  : undefined,
+                : undefined,
           },
           {
             label: 'Usage figures',
@@ -1384,21 +1325,18 @@ function FinishStep({
                   ? 'Reported by Anthropic'
                   : final.usage_report === 'error'
                     ? 'Estimated for now'
-                    : 'Estimated by cc-lb',
+                    : 'Estimated',
           },
         ]}
       />
       {final &&
       !unverified &&
       final.remediation.some((r) => r.code === 'non_anthropic_base_url') ? (
-        <Notice>
-          Workspace and usage checks need api.anthropic.com, so usage stays
-          estimated.
-        </Notice>
+        <Notice>Usage stays estimated: reports need api.anthropic.com.</Notice>
       ) : final && !unverified && final.usage_report === 'error' ? (
         <Notice>
-          Anthropic didn't answer the usage check. Re-check it later in Setup to
-          get reported usage.
+          Anthropic didn't answer the usage check. Re-check it later to get
+          reported usage.
         </Notice>
       ) : final &&
         !unverified &&
@@ -1409,10 +1347,7 @@ function FinishStep({
         <Notice>{usageFixLine(final.key_class)}</Notice>
       ) : null}
       {name === null ? null : (
-        <Field
-          label="Upstream name"
-          hint="Only used inside cc-lb. Pick something you will recognize."
-        >
+        <Field label="Upstream name">
           <Input
             className={cx(INPUT_CLASS, PENDING_INPUT_CLASS)}
             value={name}
@@ -1426,9 +1361,7 @@ function FinishStep({
         </Field>
       )}
       {replacing ? (
-        <NextNote title="After you save">
-          Requests use the new key, and cc-lb deletes the old credential.
-        </NextNote>
+        <SavingNote>Saving deletes the old credential.</SavingNote>
       ) : (
         <AddedNote />
       )}

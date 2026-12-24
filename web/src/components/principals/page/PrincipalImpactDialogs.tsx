@@ -40,7 +40,8 @@ function useImpact(
   const linked = identities.data?.identities.length ?? 0;
 
   const traffic: ReactNode[] = [];
-  if (requests !== undefined && requests > 0) {
+  // The last use of a key already says that the principal is at work.
+  if (requests !== undefined && requests > 0 && lastUsed === 0) {
     traffic.push(
       `It sent ${numbers.exact(requests)} ${
         requests === 1 ? 'request' : 'requests'
@@ -116,7 +117,7 @@ export function TurnOffDialog({
     <ImpactDialog
       open={open}
       title={`Turn off ${principal.name}?`}
-      description="Its requests are refused with 403 until you turn it back on. Keys, caps and routing are kept."
+      description="Keys, caps and routing are kept."
       stops={impact.lines}
       confirmLabel={`Turn off ${principal.name}`}
       pending={pending}
@@ -174,7 +175,7 @@ export function DeletePrincipalDialog({
         onTurnOff
           ? {
               label: 'Turn off instead',
-              description: 'Stops its requests and keeps everything.',
+              description: 'Turning it off keeps everything.',
               onSelect: () => {
                 remove.reset();
                 onTurnOff();

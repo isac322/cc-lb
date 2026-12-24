@@ -25,8 +25,10 @@ export function usePoolPage(
         label="How pool figures are weighted"
         text={
           <PoolWeightingHelp
-            providers={pools.map((pool) => pool.provider)}
-            planWeighted={planWeighted}
+            planWeighted={
+              planWeighted &&
+              pools.some(({ provider }) => provider === 'anthropic')
+            }
             unknownPlans={unknownPlans}
           />
         }

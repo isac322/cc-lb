@@ -144,8 +144,10 @@ export interface PoolLimit {
   pacePct: number | null;
   /** Soonest reset of any account in the pool. */
   nextResetAt: number | null;
-  /** Upstreams the figure leaves out or counts with an old reading. */
+  /** Upstreams the figure leaves out. */
   note?: string | undefined;
+  /** Upstreams counted with an old reading. */
+  oldReadings?: number | undefined;
   /** Set for a reported group's limit that has no figure of its own. */
   status?: string;
 }
@@ -159,17 +161,11 @@ export interface PoolHistory extends HistoryData {
 
 function coverageNote(current: PoolHistoryCurrent | null | undefined) {
   if (!current) return undefined;
-  const notes: string[] = [];
   const { contributing_upstreams: counted, eligible_upstreams: eligible } =
     current;
-  if (counted < eligible)
-    notes.push(`${counted} of ${eligible} upstreams read`);
-  if (current.stale_upstreams > 0) {
-    notes.push(
-      `${current.stale_upstreams} ${current.stale_upstreams === 1 ? 'reading is' : 'readings are'} old`,
-    );
-  }
-  return notes.length > 0 ? notes.join(', ') : undefined;
+  return counted < eligible
+    ? `${counted} of ${eligible} upstreams read`
+    : undefined;
 }
 
 function useProviderPool(
@@ -228,6 +224,7 @@ function useProviderPool(
             : live.pool_pace_fraction * 100,
         nextResetAt: live?.next_reset_unix_secs ?? null,
         note: coverageNote(live),
+        oldReadings: live?.stale_upstreams,
       });
       const points = buildPoolQuotaChartData(data?.windows, {
         windows: [window],

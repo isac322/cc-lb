@@ -210,29 +210,17 @@ export function AccessPerson({
     });
   };
 
-  const secondary = [
-    actor.email && actor.email !== name ? actor.email : null,
-    actor.first_seen_at_unix_secs !== undefined
-      ? `First sign-in: ${numbers.dayLabel(actor.first_seen_at_unix_secs)}`
-      : null,
-  ].filter((part) => part !== null);
-
   return (
     <div className="flex flex-col gap-6">
-      <div>
-        {secondary.map((part) => (
-          <p key={part} className="text-body text-text-muted wrap-anywhere">
-            {part}
-          </p>
-        ))}
-      </div>
+      {actor.first_seen_at_unix_secs !== undefined ? (
+        <p className="text-body text-text-muted">
+          First sign-in: {numbers.dayLabel(actor.first_seen_at_unix_secs)}
+        </p>
+      ) : null}
 
       {editable ? (
         <ToggleSwitch
           label="Can sign in"
-          description={
-            signsIn ? undefined : 'Every request to this console is refused.'
-          }
           checked={signsIn}
           disabled={writing}
           onChange={onStatus}
@@ -258,7 +246,7 @@ export function AccessPerson({
           (role) => !held.has(role.id) && !mayAssign(role, session.can),
         ) ? (
           <p className="mt-0.5 text-body-sm text-text-faint">
-            You can only give roles whose permissions you have yourself.
+            You can only give roles you hold the permissions of.
           </p>
         ) : null}
         {editable && signsIn && roles.length > 0 ? (
@@ -299,9 +287,7 @@ export function AccessPerson({
               </p>
             ) : !session.can(RBAC.rolesRead) ? (
               <p className="mt-1 text-body-sm text-text-faint">
-                {editable
-                  ? 'You need permission to see roles before you can change them.'
-                  : 'You need permission to see role names and what they allow.'}
+                You need permission to see roles.
               </p>
             ) : null}
           </>
@@ -388,33 +374,26 @@ export function AccessPerson({
           ) : null}
           {gained.length + lost.length === 0 ? (
             <p className="text-body-sm text-text-muted">
-              The other roles already allow the same. No permission changes.
+              No permission changes.
             </p>
           ) : null}
         </section>
       ) : null}
 
       <div>
-        {!dirty && signsIn && roles.length > 0 ? (
+        {!dirty && signsIn && current.size > 0 ? (
           <InspectorGroup
             title="Can do"
-            summary={
-              current.size > 0
-                ? count(current.size, 'permission')
-                : 'Nothing yet'
-            }
+            summary={count(current.size, 'permission')}
           >
-            {current.size > 0 ? (
-              <PermissionAreas permissions={current} starred={starred} />
-            ) : (
-              <p className="text-body-sm text-text-muted">
-                Without a role there is nothing to see in this console.
-              </p>
-            )}
+            <PermissionAreas permissions={current} starred={starred} />
           </InspectorGroup>
         ) : null}
         <InspectorGroup title="Technical details" summary={actor.subject}>
           <div className="flex flex-col gap-3">
+            {actor.email && actor.email !== name ? (
+              <CopyField label="Email" value={actor.email} />
+            ) : null}
             <CopyField label="Signed in through" value={actor.authority} />
             <CopyField label="Subject" value={actor.subject} />
             <CopyField label="ID" value={actor.id} />

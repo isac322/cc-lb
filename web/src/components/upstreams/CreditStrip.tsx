@@ -1,6 +1,7 @@
 // This calendar month (UTC) of an API-key upstream: tokens, cost at list price
 // and the balance, which no provider API returns. A billing stop replaces the
-// balance; its remedy is the notice at the top of the page.
+// balance, with its remedy below.
+import { ExternalLink } from 'lucide-react';
 import type { ReactNode } from 'react';
 import type {
   KeyBillingStopKind,
@@ -13,7 +14,14 @@ import {
   pricingQualifier,
 } from '../../lib/pricingCompleteness';
 import type { ProviderFamily } from '../../lib/providers';
-import { Button, cx, Notice, Skeleton } from '../ui/primitives';
+import {
+  Button,
+  buttonClassName,
+  cx,
+  Notice,
+  Skeleton,
+  StatusBadge,
+} from '../ui/primitives';
 import { RelativeTime } from '../ui/RelativeTime';
 import { CONSOLE_BILLING_URL } from './connect/apiKeyCopy';
 import { ConsoleLink } from './connect/parts';
@@ -47,7 +55,8 @@ const STOP_LABEL: Record<KeyBillingStopKind, string> = {
 };
 
 type StopGuidance = {
-  action: string;
+  /** Left out where the label and the link say it. */
+  action?: string;
   href?: string;
   linkLabel?: string;
 };
@@ -101,9 +110,6 @@ export function billingRemedy({
   switch (kind) {
     case 'credits_exhausted':
       return {
-        action: wifRecovery
-          ? 'Buy credits or turn on auto-reload.'
-          : 'Buy credits or turn on auto-reload in Console Billing to resume requests.',
         href: CONSOLE_BILLING_URL,
         linkLabel: 'Console billing',
       };
@@ -117,9 +123,6 @@ export function billingRemedy({
       };
     case 'spend_limit':
       return {
-        action: wifRecovery
-          ? 'Raise the configured spend limit.'
-          : 'Raise the limit in Console Billing to resume requests.',
         href: CONSOLE_BILLING_URL,
         linkLabel: 'Console billing',
       };
@@ -139,31 +142,30 @@ export function billingRemedy({
       return {
         action: wifRecovery
           ? 'Check your credit balance, spend limits and payment settings.'
-          : 'Fix the payment method in Console Billing to resume requests.',
+          : 'Fix the payment method.',
         href: CONSOLE_BILLING_URL,
         linkLabel: 'Console billing',
       };
     case 'openai_credit_balance_exhausted':
       return {
-        action: 'Add credits to resume OpenAI requests.',
         href: OPENAI_BILLING_URL,
         linkLabel: 'OpenAI billing',
       };
     case 'openai_organization_spend_limit_exceeded':
       return {
-        action: 'Raise the organization spend limit to resume requests.',
+        action: 'Raise the organization spend limit.',
         href: OPENAI_ERROR_CODES_URL,
         linkLabel: 'OpenAI error codes',
       };
     case 'openai_project_spend_limit_exceeded':
       return {
-        action: 'Raise the project spend limit to resume requests.',
+        action: 'Raise the project spend limit.',
         href: OPENAI_ERROR_CODES_URL,
         linkLabel: 'OpenAI error codes',
       };
     case 'openai_organization_usage_limit_exceeded':
       return {
-        action: 'Request a higher organization usage limit to resume requests.',
+        action: 'Request a higher organization usage limit.',
         href: OPENAI_ERROR_CODES_URL,
         linkLabel: 'OpenAI error codes',
       };
@@ -187,21 +189,19 @@ export function billingRemedy({
       };
     case 'gemini_payment_required':
       return {
-        action: 'Add credits or enable auto-reload to resume requests.',
+        action: 'Add credits or enable auto-reload.',
         href: GEMINI_API_ERRORS_URL,
         linkLabel: 'Gemini API errors',
       };
     case 'gemini_failed_precondition':
       return {
-        action:
-          'Verify project billing and account prerequisites to resume requests.',
+        action: 'Verify project billing and account prerequisites.',
         href: GEMINI_API_ERRORS_URL,
         linkLabel: 'Gemini API errors',
       };
     case 'xai_spending_limit':
       return {
-        action:
-          'Raise the team spending limit in the xAI Console to resume requests.',
+        action: 'Raise the team spending limit in the xAI Console.',
       };
     case 'xai_zero_rpm':
       return {
@@ -212,12 +212,12 @@ export function billingRemedy({
       return {
         action:
           provider === 'openai'
-            ? 'Review OpenAI billing settings to resume requests.'
+            ? 'Review OpenAI billing settings.'
             : provider === 'gemini'
-              ? 'Review Gemini billing settings to resume requests.'
+              ? 'Review Gemini billing settings.'
               : provider === 'xai'
-                ? 'Review xAI billing settings to resume requests.'
-                : 'Review the provider billing settings to resume requests.',
+                ? 'Review xAI billing settings.'
+                : 'Review the provider billing settings.',
       };
   }
 }
@@ -267,9 +267,7 @@ export function LastBillingRejection({
     <p className="text-body-sm text-text-muted">
       Last billing rejection: {billingStopLabel(rejection.kind)},{' '}
       <RelativeTime compact ts={rejection.observed_at_unix_secs * 1000} />.{' '}
-      <span className="text-text-faint">
-        Whether billing works now was not checked.
-      </span>
+      <span className="text-text-faint">Not checked since.</span>
     </p>
   );
 }
@@ -301,9 +299,11 @@ export function CreditStrip({
   /** Beside the balance, e.g. "Track credit grant". */
   balanceAction?: ReactNode;
 }) {
-  const { compact, exact, cost } = useNumbers();
+  const { compact, exact, cost, dayLabel } = useNumbers();
   const loading = month === undefined && isLoading;
-  const reported = provenance?.source === 'reported';
+  // A stale report is still the provider's own figure.
+  const reported =
+    provenance?.source === 'reported' || provenance?.source === 'stale';
   const billingHref =
     provider === 'anthropic'
       ? CONSOLE_BILLING_URL
@@ -312,6 +312,15 @@ export function CreditStrip({
         : (vertexBillingHref ??
           (provider === 'gemini' ? GEMINI_BILLING_URL : undefined));
   const stop = month?.billing_stop ?? null;
+  const remedy = stop
+    ? billingRemedy({
+        kind: stop.kind,
+        provider,
+        resumes: month ? dayLabel(month.end_unix_secs) : 'next month',
+        wifRecovery,
+        vertexBillingHref,
+      })
+    : null;
   const pricing =
     provenance?.source === 'estimated'
       ? month?.pricing_completeness
@@ -336,12 +345,12 @@ export function CreditStrip({
                   : provider === 'openai'
                     ? 'whole project'
                     : provenance?.attribution === 'workspace'
-                      ? 'whole workspace'
+                      ? `all of ${provenance.workspace ?? 'the workspace'}, not only this key`
                       : provenance?.attribution === 'service_account'
                         ? 'whole service account'
                         : provenance?.project_id
                           ? 'whole project'
-                          : null
+                          : 'includes traffic outside cc\u2011lb'
           }
         />
         <Figure
@@ -362,23 +371,14 @@ export function CreditStrip({
             loading ? (
               value
             ) : stop ? (
-              <span
-                className={cx(
-                  'text-title-section',
-                  wifRecovery && loadError
-                    ? 'text-warn-text'
-                    : 'text-danger-text',
-                )}
-              >
-                {/* The notice above the tabs says why and what to do. */}
-                {wifRecovery && loadError ? 'Last known: stopped' : 'Stopped'}
-              </span>
+              <StatusBadge
+                tone={wifRecovery && loadError ? 'neutral' : 'danger'}
+                label={
+                  wifRecovery && loadError ? 'Last known: stopped' : 'Stopped'
+                }
+              />
             ) : (
-              <span className="text-body text-text-muted">
-                {provider === 'xai'
-                  ? 'xAI does not report it'
-                  : 'Not in the provider API'}
-              </span>
+              <span className="text-body text-text-muted">Not reported</span>
             )
           }
           sub={
@@ -395,7 +395,7 @@ export function CreditStrip({
                     />
                   </span>
                 ) : null}
-                {billingHref ? (
+                {billingHref && !remedy?.href ? (
                   <ConsoleLink href={billingHref}>Billing</ConsoleLink>
                 ) : null}
                 {stop ? null : balanceAction}
@@ -404,6 +404,28 @@ export function CreditStrip({
           }
         />
       </dl>
+      {stop && remedy ? (
+        <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2">
+          <div className="min-w-0 text-body-sm text-text-muted">
+            <p>
+              {billingStopLabel(stop.kind)}.
+              {remedy.action ? ` ${remedy.action}` : null}
+            </p>
+            <NoticeDetails code={stop.kind} />
+          </div>
+          {remedy.href && remedy.linkLabel ? (
+            <a
+              href={remedy.href}
+              target="_blank"
+              rel="noreferrer"
+              className={buttonClassName('secondary')}
+            >
+              {remedy.linkLabel}
+              <ExternalLink aria-hidden="true" className="size-4" />
+            </a>
+          ) : null}
+        </div>
+      ) : null}
       {stop && wifRecovery ? (
         <p className="flex flex-wrap gap-x-4 gap-y-1 text-body-sm text-text-muted">
           <span>
@@ -429,15 +451,12 @@ export function CreditStrip({
                   ts={stop.next_probe_at_unix_secs * 1000}
                 />
               </>
-            ) : (
-              'No automatic check scheduled'
-            )}
+            ) : null}
           </span>
         </p>
       ) : null}
       {!loading && loadError ? (
         <Notice
-          tone={month === undefined ? 'danger' : 'warning'}
           title={
             month === undefined
               ? 'This month could not be loaded'
@@ -449,9 +468,6 @@ export function CreditStrip({
             </Button>
           }
         >
-          {month === undefined ? null : (
-            <p>These are the last figures that loaded.</p>
-          )}
           <NoticeDetails code={loadError} />
         </Notice>
       ) : null}

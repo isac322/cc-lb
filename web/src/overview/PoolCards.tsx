@@ -5,40 +5,24 @@ import { QuotaPanel } from '../components/kit/QuotaPanel';
 import { ProviderLogo } from '../components/ui/ProviderLogo';
 import { cx } from '../components/ui/primitives';
 import type { PoolHistory } from '../lib/hooks/useLimitHistory';
-import { type PreviewVariant, usePreviewVariant } from '../lib/previewVariants';
 import { PROVIDER_LABELS, type ProviderFamily } from '../lib/providers';
 import type { UpstreamState } from '../lib/upstreamState';
 import { poolRows } from './poolRows';
 import type { PoolCredits } from './usePoolExtras';
 
-/** In a panel the pools are its cells; only `plain` frames each of them. */
-const CELL: Record<PreviewVariant<'sections'>, string> = {
-  panels:
-    '-mt-px -ml-px border-t border-l border-(--raise-line) px-4 pt-3 pb-3',
-  bands: '',
-  plain: 'rounded-md border border-subtle px-4 pt-3 pb-3',
-};
-const GRID: Record<PreviewVariant<'sections'>, string> = {
-  panels: 'overflow-hidden rounded-b-[inherit]',
-  bands: 'gap-x-12 gap-y-8',
-  plain: 'gap-4',
-};
-
 function PoolCard({
   provider,
+  legend,
   pool,
   states,
   credits,
-  wide,
-  look,
 }: {
   provider: ProviderFamily;
+  /** Names the pace mark, once for all cards. */
+  legend: boolean;
   pool: PoolHistory | undefined;
   states: readonly UpstreamState[];
   credits: PoolCredits | null;
-  /** One provider per line: limits left, chart right. */
-  wide: boolean;
-  look: PreviewVariant<'sections'>;
 }) {
   const limits = useMemo(
     () => (pool ? poolRows(pool, states) : []),
@@ -46,7 +30,7 @@ function PoolCard({
   );
   return (
     <li
-      className={cx('flex min-w-0 flex-col gap-2', CELL[look])}
+      className="flex min-w-0 flex-col gap-2"
       data-testid={`provider-pool-${provider}`}
     >
       <h3 className="text-title-section">
@@ -69,15 +53,13 @@ function PoolCard({
       {pool ? (
         <QuotaPanel
           limits={limits}
+          legend={legend}
           credits={credits}
           history={pool}
           ariaLabel={`${PROVIDER_LABELS[provider]} pool history`}
-          layout={wide ? 'side' : 'stack'}
         />
       ) : (
-        <p className="py-2 text-body-sm text-text-muted">
-          No subscription quota. Its API keys are billed per token.
-        </p>
+        <p className="py-2 text-body-sm text-text-muted">Billed per token</p>
       )}
     </li>
   );
@@ -89,16 +71,13 @@ export function PoolCards({
   pools,
   states,
   credits,
-  layout,
 }: {
   providers: readonly ProviderFamily[];
   pools: readonly PoolHistory[];
   states: readonly UpstreamState[];
   /** OpenAI's; no other provider has a balance. */
   credits: PoolCredits | null;
-  layout: 'grid' | 'rows';
 }) {
-  const look = usePreviewVariant('sections');
   const byProvider = useMemo(() => {
     const groups = new Map<ProviderFamily, UpstreamState[]>();
     for (const state of states) {
@@ -111,20 +90,18 @@ export function PoolCards({
   return (
     <ul
       className={cx(
-        'grid min-w-0',
-        GRID[look],
-        layout === 'grid' && providers.length > 1 && 'md:grid-cols-2',
+        'grid min-w-0 gap-x-12 gap-y-8',
+        providers.length > 1 && 'md:grid-cols-2',
       )}
     >
-      {providers.map((provider) => (
+      {providers.map((provider, index) => (
         <PoolCard
           key={provider}
+          legend={index === 0}
           provider={provider}
           pool={pools.find((entry) => entry.provider === provider)}
           states={byProvider.get(provider) ?? NO_STATES}
           credits={provider === 'openai' ? credits : null}
-          wide={layout === 'rows'}
-          look={look}
         />
       ))}
     </ul>

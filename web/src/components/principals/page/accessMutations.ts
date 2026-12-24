@@ -33,7 +33,7 @@ export function useSetAllowedUpstreams() {
 /** One sentence for the form that failed to save. */
 export function saveErrorText(error: unknown): string {
   if (isEditConflict(error)) {
-    return 'This principal changed while you were editing. The latest version is loaded now. Check your change and try again.';
+    return 'This principal changed while you were editing. Check and save again.';
   }
   if (error instanceof ApiError) {
     return apiErrorDetail(error) ?? error.message;

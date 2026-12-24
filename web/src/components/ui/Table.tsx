@@ -247,7 +247,7 @@ export function Table({
 /**
  * A matrix that cannot reflow scrolls inside this named, focusable region, so
  * the page itself never scrolls sideways. Its 12px side gutters leave room for
- * the brackets of a selected row, which stand outside the first column.
+ * the mark of a selected row, which stands outside the first column.
  */
 export function TableScroll({
   label,

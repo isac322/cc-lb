@@ -105,7 +105,7 @@ function WhoField({
   onRule,
 }: {
   label: string;
-  hint: string;
+  hint?: string;
   placeholder: string;
   field: ConditionField;
   claim?: string;
@@ -119,7 +119,7 @@ function WhoField({
   if (!asked) {
     return (
       <p className="self-center text-body text-text-muted">
-        Who may sign in is set under More options.
+        Set who may sign in under More options.
       </p>
     );
   }
@@ -187,7 +187,11 @@ export function AgentQuestions({
   const who = { rule, onRule, errors: ruleErrors, shown: ruleShown };
   const shared = rule.mode === 'explicit_principal';
 
-  const accountField = (label: string, hint: string, placeholder: string) => {
+  const accountField = (
+    label: string,
+    hint: string | undefined,
+    placeholder: string,
+  ) => {
     const error = issuerShown.show('account', accountError(preset, account));
     return (
       <Field label={label} hint={hint} error={error}>
@@ -208,13 +212,13 @@ export function AgentQuestions({
     <WhoField
       {...who}
       label="Company email domain"
-      hint="People with an address there may sign in."
+      hint="Everyone at this domain may sign in."
       placeholder="company.com"
       field="email_domain"
     />
   );
   const principal = shared ? (
-    <Field label="Acts as" hint="The principal that gets the usage and limits.">
+    <Field label="Acts as">
       <Select
         className="w-full"
         disabled={!principals?.length}
@@ -243,18 +247,14 @@ export function AgentQuestions({
       case 'okta':
         return (
           <>
-            {accountField(
-              'Okta address',
-              'Where your company signs in to Okta.',
-              'company.okta.com',
-            )}
+            {accountField('Okta address', undefined, 'company.okta.com')}
             {ruleLater ? null : emailDomain}
           </>
         );
       case 'entra_id':
         return accountField(
           'Company domain or tenant ID',
-          'Members and guests of this tenant may sign in.',
+          'Everyone in this tenant may sign in, guests too.',
           'company.com',
         );
       case 'github_actions':
@@ -263,7 +263,6 @@ export function AgentQuestions({
             <WhoField
               {...who}
               label="Repository"
-              hint="Its workflows may sign in. A GitHub address works too."
               placeholder="owner/repository"
               field="exact_claim"
               claim="repository"
@@ -276,11 +275,7 @@ export function AgentQuestions({
         const error = issuerShown.show('issuerUrl', issuerError);
         return (
           <>
-            <Field
-              label="Issuer URL"
-              hint="The address the provider signs its tokens with."
-              error={error}
-            >
+            <Field label="Issuer URL" error={error}>
               <Input
                 value={issuer.issuerUrl}
                 placeholder="https://idp.company.com"
@@ -317,10 +312,7 @@ export function AgentQuestions({
   const content = questions();
 
   return (
-    <Section
-      title="What only you know"
-      subtitle="leave out what you are not sure of, the agent asks"
-    >
+    <Section title="What only you know">
       <div className="flex flex-col gap-5">
         {preset === 'custom_oidc' && !ruleLater ? (
           <SegmentedControl
@@ -351,9 +343,7 @@ export function AgentQuestions({
             {content}
           </div>
         ) : (
-          <p className="text-body text-text-muted">
-            Nothing. The agent finds the rest at the provider.
-          </p>
+          <p className="text-body text-text-muted">Nothing.</p>
         )}
       </div>
     </Section>

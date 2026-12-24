@@ -84,7 +84,7 @@ export function ProviderPage({
           ) : (
             <p className="text-body text-text-muted">
               {states.length > 0
-                ? 'No subscription quota. Its API keys are billed per token.'
+                ? 'Billed per token'
                 : 'This pool has no reading.'}
             </p>
           )}

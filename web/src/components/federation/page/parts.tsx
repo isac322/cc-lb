@@ -48,7 +48,7 @@ export function CopyValue({
 }
 
 /**
- * Closed by default; the closed line says what is inside. It can be nested, so
+ * Closed by default; the closed line can say what is inside. It can be nested, so
  * its words follow their own summary, not any open ancestor.
  */
 export function Disclosure({
@@ -59,7 +59,7 @@ export function Disclosure({
   children,
 }: {
   title: string;
-  summary: ReactNode;
+  summary?: ReactNode;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   children: ReactNode;
@@ -73,9 +73,11 @@ export function Disclosure({
       <summary className="group/line flex min-h-11 cursor-pointer list-none items-center justify-between gap-4 rounded-sm focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 lg:min-h-8 [&::-webkit-details-marker]:hidden">
         <span className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-0.5">
           <span className="text-title-card text-text">{title}</span>
-          <span className="min-w-0 text-body text-text-faint [overflow-wrap:anywhere] [details[open]>summary_&]:hidden">
-            {summary}
-          </span>
+          {summary ? (
+            <span className="min-w-0 text-body text-text-faint [overflow-wrap:anywhere] [details[open]>summary_&]:hidden">
+              {summary}
+            </span>
+          ) : null}
         </span>
         <span
           aria-hidden="true"
@@ -97,10 +99,10 @@ export function Disclosure({
 export interface Choice<T extends string> {
   value: T;
   label: string;
-  description: ReactNode;
+  description?: ReactNode;
 }
 
-/** Radio rows with the consequence of each choice under its name. */
+/** Radio rows, with a line under the name where it needs one. */
 export function ChoiceList<T extends string>({
   ariaLabel,
   value,
@@ -142,9 +144,11 @@ export function ChoiceList<T extends string>({
             <span className="block text-body font-medium text-text">
               {option.label}
             </span>
-            <span className="block text-body-sm text-text-muted">
-              {option.description}
-            </span>
+            {option.description ? (
+              <span className="block text-body-sm text-text-muted">
+                {option.description}
+              </span>
+            ) : null}
           </span>
         </label>
       ))}

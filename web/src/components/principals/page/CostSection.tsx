@@ -11,23 +11,23 @@ import {
 import { PROVIDER_FAMILIES, PROVIDER_LABELS } from '../../../lib/providers';
 import { type Principal, useUsage } from '../../../lib/queries';
 import { DetailSection } from '../../ui/DetailPane';
-import { HelpIcon } from '../../ui/HelpIcon';
 import { PermissionState } from '../../ui/PermissionState';
 import { ProviderLogo } from '../../ui/ProviderLogo';
 import { Button, cx, Notice, Skeleton } from '../../ui/primitives';
 import { CapUse } from './CapUse';
-import { type CostShare, CostShares } from './CostShares';
-import { CAP_RULE, RANGE_LABEL, rangeStep } from './model';
+import { type CostRow, CostTable } from './CostTable';
+import { plural, RANGE_LABEL, rangeStep } from './model';
 import { UsageRangeControl } from './UsageRangeControl';
 import { usageTotals } from './usageTotals';
 import { useUsageRange } from './useUsageRange';
 
-const HELP =
-  'What the same use would cost at API list prices, not what you pay for a subscription. Cache hit is the share of input tokens read from a prompt cache.';
+const LINK_CLASS =
+  'touch-target rounded-xs underline decoration-text-faint underline-offset-4 hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2';
 
 function Figure({
   label,
   value,
+  exact,
   caption,
   tone,
   lead = false,
@@ -35,6 +35,7 @@ function Figure({
 }: {
   label: string;
   value: ReactNode;
+  exact?: string;
   caption?: ReactNode;
   tone?: 'warn' | undefined;
   lead?: boolean;
@@ -45,6 +46,7 @@ function Figure({
       <dt className="text-body-sm text-text-muted">{label}</dt>
       <dd
         data-testid={testId}
+        title={exact}
         className={cx(
           'mt-0.5 tabular-nums',
           lead ? 'text-display' : 'text-figure',
@@ -115,20 +117,19 @@ export function CostSection({
         />
       ) : (
         <div aria-busy="true" className="flex flex-col gap-7">
-          <div className="grid grid-cols-2 gap-6 @lg:grid-cols-3">
-            {['cost', 'cache', 'errors'].map((figure) => (
+          <div className="grid grid-cols-2 gap-6 @lg:grid-cols-3 @2xl:grid-cols-5">
+            {['cost', 'requests', 'tokens', 'cache', 'errors'].map((figure) => (
               <div key={figure} className="flex flex-col gap-2">
                 <Skeleton className="h-3 w-16" />
                 <Skeleton className="h-7 w-24" />
               </div>
             ))}
           </div>
-          <div className="grid grid-cols-1 gap-x-12 gap-y-7 @2xl:grid-cols-2">
-            {['provider', 'model'].map((list) => (
-              <div key={list} className="flex flex-col gap-5">
-                <Skeleton className="h-3 w-20" />
-                <Skeleton className="h-4 w-full" />
-                <Skeleton className="h-4 w-full" />
+          <div className="flex flex-col gap-4">
+            {['w-20', 'w-28', 'w-24', 'w-32'].map((width) => (
+              <div key={width} className="flex justify-between gap-6">
+                <Skeleton className={cx('h-4', width)} />
+                <Skeleton className="h-4 w-2/3" />
               </div>
             ))}
           </div>
@@ -148,12 +149,13 @@ export function CostSection({
     const providers = new Map(
       byProvider.data.series.map(({ key, buckets }) => [key, buckets]),
     );
-    const providerRows = PROVIDER_FAMILIES.flatMap((provider): CostShare[] => {
+    const providerRows = PROVIDER_FAMILIES.flatMap((provider): CostRow[] => {
       const buckets = providers.get(provider);
       return buckets
         ? [
             {
               id: provider,
+              provider,
               name: PROVIDER_LABELS[provider],
               logo: <ProviderLogo provider={provider} title="" />,
               totals: usageTotals(buckets),
@@ -161,8 +163,10 @@ export function CostSection({
           ]
         : [];
     });
+    // Requests refused before an upstream was chosen belong to no provider.
+    const routed = usageTotals([...providers.values()].flat());
     const modelRows = byModel.data.series.map(
-      ({ key, buckets }): CostShare => ({
+      ({ key, buckets }): CostRow => ({
         id: key,
         name: key || 'Unknown model',
         totals: usageTotals(buckets),
@@ -172,28 +176,48 @@ export function CostSection({
       <div className="flex flex-col gap-4">
         {queries.some((query) => query.isError) ? (
           <p role="status" className="text-body-sm text-warn-text">
-            Could not refresh. These are the last figures read.
+            Could not refresh. Last figures read.
           </p>
         ) : null}
-        <dl className="grid grid-cols-2 items-end @max-[18rem]:grid-cols-1 gap-x-6 gap-y-5 @lg:grid-cols-3">
+        <dl className="grid grid-cols-2 items-start gap-x-6 gap-y-5 @max-[18rem]:grid-cols-1 @lg:grid-cols-3 @2xl:grid-cols-5">
           <Figure
             lead
-            label={`Total, ${RANGE_LABEL[range]}`}
+            label="Cost at API prices"
             data-testid="principal-usage-total-cost"
             value={
               isIndeterminatePricing(total.pricing.pricing_completeness)
                 ? '-'
                 : numbers.cost(total.cost)
             }
-            caption={pricingQualifier(total.pricing) ?? 'at API prices'}
+            caption={pricingQualifier(total.pricing)}
+          />
+          <Figure
+            label="Requests"
+            value={numbers.compact(total.requests)}
+            exact={numbers.exact(total.requests)}
+            caption={
+              <Link
+                {...logsLink({ principal: principal.id, range })}
+                className={LINK_CLASS}
+              >
+                Open in Logs
+              </Link>
+            }
+          />
+          <Figure
+            label="Tokens in"
+            value={numbers.compact(total.input)}
+            exact={numbers.exact(total.input)}
+            caption={
+              <span title={numbers.exact(total.output)}>
+                {numbers.compact(total.output)} out
+              </span>
+            }
           />
           <Figure
             label="Cache hit"
             value={
               total.cacheHit === null ? '-' : numbers.share(total.cacheHit)
-            }
-            caption={
-              total.cacheHit === null ? 'no input tokens' : 'of input tokens'
             }
           />
           <Figure
@@ -201,34 +225,37 @@ export function CostSection({
             tone={total.errorRate >= 0.05 ? 'warn' : undefined}
             value={numbers.share(total.errorRate)}
             caption={
-              <Link
-                {...logsLink({
-                  principal: principal.id,
-                  range,
-                  status: total.errors > 0 ? 'errors' : undefined,
-                })}
-                className="touch-target rounded-xs underline decoration-text-faint underline-offset-4 hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
-              >
-                {numbers.exact(total.errors)} of {numbers.exact(total.requests)}{' '}
-                requests
-              </Link>
+              total.errors > 0 ? (
+                <Link
+                  {...logsLink({
+                    principal: principal.id,
+                    range,
+                    status: 'errors',
+                  })}
+                  className={LINK_CLASS}
+                >
+                  {plural(total.errors, 'error')}
+                </Link>
+              ) : (
+                'no errors'
+              )
             }
           />
         </dl>
-        <div className="grid grid-cols-1 items-start gap-x-12 gap-y-4 @2xl:grid-cols-2">
-          <CostShares
-            title="By provider"
-            noun="provider"
-            rows={providerRows}
-            total={total.cost}
-          />
-          <CostShares
-            title="By model"
-            noun="model"
-            rows={modelRows}
-            total={total.cost}
-          />
-        </div>
+        <CostTable
+          groups={[
+            { title: 'Provider', noun: 'provider', rows: providerRows },
+            { title: 'Model', noun: 'model', rows: modelRows },
+          ]}
+          total={total.cost}
+          unrouted={{
+            requests: total.requests - routed.requests,
+            errors: Math.max(0, total.errors - routed.errors),
+          }}
+          linkFor={(provider, status) =>
+            logsLink({ principal: principal.id, range, provider, status })
+          }
+        />
       </div>
     );
   };
@@ -236,34 +263,21 @@ export function CostSection({
   return (
     <DetailSection
       title="Cost"
-      titleAddon={<HelpIcon label="How cost is counted" text={HELP} />}
       action={<UsageRangeControl />}
       data-testid="principal-cost"
     >
       {usage()}
       <section
         aria-labelledby={`caps-use-${principal.id}`}
-        className="mt-3 flex flex-wrap items-center gap-x-6 gap-y-1 border-t border-border-row pt-2"
+        className="mt-2 flex flex-wrap items-center gap-x-6 gap-y-1"
       >
         <div>
-          <div className="flex items-center gap-1.5">
-            <h4
-              id={`caps-use-${principal.id}`}
-              className="text-body-sm font-medium text-text-muted"
-            >
-              Use against caps
-            </h4>
-            {caps.length > 0 ? (
-              <HelpIcon
-                label="How caps are counted"
-                text={
-                  usedBy
-                    ? `${CAP_RULE} The use shown here is ${usedBy}, so each one may be further from its cap.`
-                    : CAP_RULE
-                }
-              />
-            ) : null}
-          </div>
+          <h4
+            id={`caps-use-${principal.id}`}
+            className="text-body-sm font-medium text-text-muted"
+          >
+            Use against caps
+          </h4>
           {caps.length > 0 && usedBy ? (
             <p className="text-body-sm text-text-faint">{usedBy}</p>
           ) : null}

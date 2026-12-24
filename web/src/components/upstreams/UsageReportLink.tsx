@@ -307,11 +307,6 @@ function Instructions({ check }: { check: LinkCheck }) {
   return (
     <div className="flex flex-col gap-6 px-4 py-4 sm:px-6">
       <p className="max-w-[65ch] text-body text-text-muted">
-        Usage is estimated by cc-lb now. With the{' '}
-        <code className="font-mono text-[0.8125rem] text-text">
-          {USAGE_REPORT_SCOPE}
-        </code>{' '}
-        scope, Anthropic reports its own usage and cost figures instead.
         Requests are not affected.
       </p>
       <a
@@ -379,13 +374,13 @@ function ListeningFooter({
   const sinceCheck = useElapsedSeconds(waiting ? check.lastCheckAt : null);
   const failed = waiting && check.checkError !== null;
   const status = check.linked
-    ? 'Done. The Usage tab now shows Anthropic’s own figures.'
+    ? 'Done.'
     : !check.canRecheck && !readyForReport
       ? 'Someone who may re-check upstreams has to verify the change.'
       : readyForReport
         ? check.reportSlow
           ? check.canRecheck
-            ? 'The scope is there, but no report yet. It can take a few minutes. If it stays missing, Re-check on the Setup tab shows why.'
+            ? 'The scope is there, but no report yet. It can take a few minutes. If it stays missing, Re-check under Connection shows why.'
             : 'The scope is there, but no report yet. It can take a few minutes. If it stays missing, ask someone who may re-check upstreams.'
           : 'The scope is there. Waiting for Anthropic’s first report.'
         : check.hasScope && !roleReady
@@ -396,12 +391,14 @@ function ListeningFooter({
               ? 'The check failed.'
               : check.lastCheckAt !== null
                 ? 'The sign-in works, but the org:admin scope is not there yet.'
-                : 'Saved it in the Console? Check whether it works.';
+                : null;
 
   return (
     <footer className="shrink-0 space-y-2 border-t border-subtle px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:px-6">
       <p
-        className="flex items-start gap-2 text-body text-text"
+        className={
+          status ? 'flex items-start gap-2 text-body text-text' : 'sr-only'
+        }
         aria-live="polite"
         data-testid="usage-link-status"
       >
@@ -456,9 +453,6 @@ function GuideBody({
       <div className="min-h-0 flex-1 overflow-y-auto">
         {check.linked ? (
           <div className="flex flex-col gap-4 px-4 py-4 sm:px-6">
-            <p className="text-body text-text-muted">
-              Usage and cost on the Usage tab are now Anthropic’s own figures.
-            </p>
             <WizardFacts
               items={[
                 ...(check.serviceAccountName

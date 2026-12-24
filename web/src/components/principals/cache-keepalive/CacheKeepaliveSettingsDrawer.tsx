@@ -215,11 +215,7 @@ export function CacheKeepaliveSettingsDrawer({
             role="switch"
             className="-my-2.5"
             label="Keep idle caches alive"
-            description={
-              clashes.includes('enabled')
-                ? CLASH
-                : 'Renews a prompt cache shortly before it expires, so the next message still reads from it.'
-            }
+            description={clashes.includes('enabled') ? CLASH : undefined}
             aria-label="Cache keepalive enabled"
             checked={draft.enabled}
             onChange={(event) => set({ enabled: event.target.checked })}
@@ -229,14 +225,12 @@ export function CacheKeepaliveSettingsDrawer({
           <Section title="When to renew">
             <div className="flex flex-col gap-5">
               <UnitNumberField
-                label="Short caches: renew this long before expiry"
-                hint="Anthropic 5-minute and OpenAI 30-minute caches."
+                label="5- and 30-minute caches: renew before expiry"
                 units={DURATION_UNITS}
                 {...numberField('lead5m')}
               />
               <UnitNumberField
-                label="1-hour caches: renew this long before expiry"
-                hint="Anthropic 1-hour caches. OpenAI 12-hour retention is recorded, never renewed."
+                label="1-hour caches: renew before expiry"
                 units={DURATION_UNITS}
                 {...numberField('lead1h')}
               />
@@ -265,7 +259,7 @@ export function CacheKeepaliveSettingsDrawer({
               description={
                 clashes.includes('openaiResponses')
                   ? CLASH
-                  : 'GPT-5.6 and later. Renews 30-minute caches; 12-hour retention is only tracked.'
+                  : 'GPT-5.6 and later, 30-minute caches only.'
               }
               aria-label="OpenAI Responses GPT-5.6+ keepalive"
               checked={draft.openaiResponses}
@@ -308,7 +302,7 @@ export function CacheKeepaliveSettingsDrawer({
               <div className="flex flex-col gap-6 pt-2">
                 <UnitNumberField
                   label="Largest request to keep a copy of"
-                  hint="Renewing needs a copy of the request. Sessions with larger requests are not renewed."
+                  hint="Larger requests are not renewed."
                   units={SIZE_UNITS}
                   {...numberField('snapshotBytes')}
                 />
@@ -325,7 +319,7 @@ export function CacheKeepaliveSettingsDrawer({
                   description={
                     clashes.includes('treatAmbiguous')
                       ? CLASH
-                      : 'A turn that ends without a tool call no longer counts as waiting for the user. Config key: treat_end_turn_as_ambiguous.'
+                      : 'A turn without a tool call then does not count as waiting.'
                   }
                   aria-label="Treat end of turn as ambiguous"
                   checked={draft.treatAmbiguous}
@@ -384,7 +378,7 @@ function ToolList({
   return (
     <div className="flex flex-col gap-1.5">
       <label htmlFor={id} className="text-label text-text-muted">
-        Extra tools that wait for the user
+        More tools that wait for a person
       </label>
       <div
         onPointerDown={onPointerDown}
@@ -426,9 +420,7 @@ function ToolList({
         />
       </div>
       <p id={`${id}-hint`} className="text-body-sm text-text-faint">
-        {clash
-          ? CLASH
-          : 'After these tools the session counts as waiting for a person. Press Enter to add a name.'}
+        {clash ? CLASH : 'Press Enter to add.'}
       </p>
     </div>
   );

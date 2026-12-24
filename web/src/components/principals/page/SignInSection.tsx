@@ -83,7 +83,6 @@ export function SignInSection({ principal }: { principal: Principal }) {
   return (
     <DetailSection
       title="Federated sign-in"
-      description="company or workload identities that act as this principal, without a key"
       action={
         <Link to="/federation" className={SECTION_LINK_CLASS}>
           Manage in Federation
@@ -112,9 +111,7 @@ export function SignInSection({ principal }: { principal: Principal }) {
                   Retry
                 </Button>
               }
-            >
-              What you see below may be incomplete.
-            </Notice>
+            />
           ) : null}
           {denied.length > 0 ? (
             <Notice tone="info">
@@ -129,7 +126,7 @@ export function SignInSection({ principal }: { principal: Principal }) {
           ) : empty ? (
             failed.length > 0 || denied.length > 0 ? null : (
               <p className="border-y border-row py-3.5 text-body text-text-muted">
-                None. This principal is reached with proxy keys only.
+                None
               </p>
             )
           ) : (

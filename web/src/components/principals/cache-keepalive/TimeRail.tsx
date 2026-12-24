@@ -199,6 +199,7 @@ const outcomeOf = (gap: CacheKeepaliveGap, at: string) => {
 export function TimeRail({
   gap,
   title,
+  showTokens,
   maxAttempts,
   renewalScheduled,
   placeDetailsBelow,
@@ -208,6 +209,8 @@ export function TimeRail({
 }: {
   gap: CacheKeepaliveGap;
   title: string;
+  /** The cached size, left out while it equals the pause before. */
+  showTokens: boolean;
   maxAttempts: number;
   renewalScheduled: boolean;
   placeDetailsBelow: boolean;
@@ -294,7 +297,7 @@ export function TimeRail({
           <h4 className="text-body font-medium text-text">{title}</h4>
           <span className="text-body-sm text-text-muted">
             idle from {railTime(gap.pause_at_ms, timeZone)}
-            {gap.cached_tokens > 0
+            {showTokens && gap.cached_tokens > 0
               ? `, ${compactTokens(gap.cached_tokens)} tokens cached`
               : ''}
           </span>
@@ -386,17 +389,15 @@ export function TimeRail({
         </span>
       </div>
       {gap.ending_kind === 'followup_before_expiry' ? (
-        <p className="mt-1 max-w-[65ch] text-body-sm text-text-muted">
-          The next message came while the original cache was still warm, so the
-          renewals were not needed.
+        <p className="mt-1 text-body-sm text-text-muted">
+          The original cache was still warm
           {gap.natural_expiry_ms !== null ? (
             <>
               {' '}
-              That cache would have expired at{' '}
+              until{' '}
               <time dateTime={new Date(gap.natural_expiry_ms).toISOString()}>
                 {fullTimestamp(gap.natural_expiry_ms, timeZone)}
               </time>
-              .
             </>
           ) : null}
         </p>

@@ -21,7 +21,6 @@ import { useMediaQuery } from '../layout/useMediaQuery';
 import { cx, Skeleton } from '../ui/primitives';
 import {
   areaPath,
-  hasGap,
   linePath,
   niceCeiling,
   type PlotPoint,
@@ -103,7 +102,6 @@ function TimePlot({
   emptyText,
   height: wantedHeight,
   className,
-  children,
 }: {
   /** In reading order. */
   lines: readonly PlotLine[];
@@ -117,7 +115,6 @@ function TimePlot({
   emptyText: ReactNode;
   height?: number | undefined;
   className?: string | undefined;
-  children?: ReactNode;
 }) {
   const [frameRef, frameWidth, scale] = useElementWidth<HTMLDivElement>();
   const phone = useMediaQuery(PHONE_QUERY);
@@ -476,7 +473,6 @@ function TimePlot({
           </>
         )}
       </div>
-      {children}
     </figure>
   );
 }
@@ -512,7 +508,6 @@ export function QuotaChart({
   height?: number;
   className?: string;
 }) {
-  const { start, end } = range;
   const lines = useMemo(
     () =>
       series.map(({ window, name, points }): PlotLine => {
@@ -532,9 +527,6 @@ export function QuotaChart({
       }),
     [series],
   );
-  const gaps = lines.some((line) =>
-    hasGap(line.points, end, Math.max(1, end - start) / 100),
-  );
   return (
     <TimePlot
       lines={lines}
@@ -546,13 +538,7 @@ export function QuotaChart({
       emptyText={emptyText}
       height={height}
       className={className}
-    >
-      {gaps ? (
-        <figcaption className="mt-1 text-caption text-text-faint">
-          A line stops where there was no reading.
-        </figcaption>
-      ) : null}
-    </TimePlot>
+    />
   );
 }
 

@@ -205,7 +205,7 @@ export function ModelPicker({
         <p className="text-body-sm text-text-muted">
           {seen.unavailable
             ? 'Models seen in traffic are not available. Type a model ID to add it.'
-            : 'No model seen in the last 7 days. Type a model ID to add it.'}
+            : 'No model seen in 7 days'}
         </p>
       ) : null}
       <p className="text-body-sm text-text-faint">

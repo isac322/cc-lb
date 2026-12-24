@@ -1,5 +1,5 @@
 export const COPY = {
-  cardSubtitle: 'a tiny request when idle opens the next limit window early',
+  cardSubtitle: 'a tiny request opens the next limit window early',
   /** Long lane names, shown only when an upstream has more than one lane. */
   laneLabels: {
     primary: 'Gemini models',
@@ -29,7 +29,6 @@ export const COPY = {
     'Another cc-lb server ({heldBy}) is running this warm-up. Try again in about 30 seconds.',
   staleRevisionHint:
     'These settings changed elsewhere. Make your change again to apply it.',
-  noShapePluginsAvailable: 'No installed plugin supports warm-up here.',
   unknownPluginTemplate: 'Unknown plugin {id}',
   fireErrorReasons: {
     auth_failed:

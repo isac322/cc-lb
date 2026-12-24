@@ -31,7 +31,7 @@ export function slotName(slot: string | undefined): string {
 /** The built-in filters ship with protocol wording; say what they do. */
 const BUILTIN_SUMMARY: Record<string, string> = {
   'subscription-preference':
-    'Uses subscriptions first, and API keys only when no subscription has quota left.',
+    'API keys only when no subscription has quota left.',
 };
 
 type Summarised = Pick<
@@ -39,7 +39,10 @@ type Summarised = Pick<
   'name' | 'is_builtin' | 'metadata' | 'description' | 'label'
 >;
 
-/** The one-line purpose of a plugin, the same wherever it is listed. */
+/**
+ * The one-line purpose of a plugin, the same wherever it is listed; empty when
+ * the plugin has none.
+ */
 export function pluginSummary(plugin: Summarised | undefined): string {
   if (!plugin) return 'This plugin is no longer in the library.';
   const text =
@@ -47,7 +50,7 @@ export function pluginSummary(plugin: Summarised | undefined): string {
     plugin.metadata?.purpose ||
     plugin.description ||
     plugin.label;
-  if (!text) return 'No description was supplied with this plugin.';
+  if (!text) return '';
   return /[.!?]$/.test(text) ? text : `${text}.`;
 }
 

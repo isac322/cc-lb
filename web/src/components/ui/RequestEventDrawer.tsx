@@ -1,17 +1,12 @@
 import { ChevronDown, ChevronUp, ListFilter } from 'lucide-react';
 import { type ReactNode, useEffect, useRef } from 'react';
-import {
-  type ApiKeyProvider,
-  eventTime,
-  isPermissionDenied,
-} from '../../lib/api';
+import { eventTime, isPermissionDenied } from '../../lib/api';
 import { useOrdinaryPermission } from '../../lib/authSession';
 import {
   displayedSession,
   logicalSessionScope,
 } from '../../lib/harnessIdentity';
 import { useUpstreamStates } from '../../lib/hooks/useUpstreamStates';
-import { effectiveRequestEventKind } from '../../lib/logRows';
 import { type Numbers, useNumbers } from '../../lib/numbers';
 import type { ProviderFamily } from '../../lib/providers';
 import { useRequestEventDetail } from '../../lib/queries';
@@ -28,7 +23,7 @@ import {
   computeLatencyAttribution,
   RESPONSE_BODY_LABEL,
 } from './latency/computeStageGroups';
-import { buildSseMarkers, LatencyTimeline } from './latency/LatencyTimeline';
+import { LatencyTimeline } from './latency/LatencyTimeline';
 import { PermissionState } from './PermissionState';
 import { ProviderLogo } from './ProviderLogo';
 import {
@@ -242,43 +237,30 @@ function verdictText({
   const took = n.latency(tookMs(event));
   const upstream = event.upstream_name ?? who;
   switch (result.kind) {
+    // The title, the upstream and the time stand right beside this text.
     case 'progress':
-      return [`${upstream} is still answering. Figures update as it does.`];
-    case 'ok': {
-      const first = buildSseMarkers(event).find((marker) => marker.starred);
-      const firstOutput =
-        first && first.absMs < (tookMs(event) ?? 0)
-          ? ` First output came after ${n.latency(first.absMs)}.`
-          : '';
-      return [`${upstream} answered in ${took}.${firstOutput}`];
-    }
+    case 'ok':
+      return [];
     case 'cancelled':
-      return [
-        `The client closed the connection after ${took}, before the response finished.`,
-      ];
+      return [`The client closed the connection after ${took}.`];
     case 'rate-limited': {
       const closest = state?.closest;
       const reading =
         closest?.usedPct != null && closest.observedAt != null
           ? `${upstream} last read ${n.percent(closest.usedPct)} of its ${lowerFirst(closest.name.full)} at ${n.momentLabel(closest.observedAt)}.`
-          : `cc-lb has no limit reading for ${upstream}.`;
-      return [`${who} refused this request because of a rate limit.`, reading];
+          : `No limit reading for ${upstream}.`;
+      return [reading];
     }
     case 'overloaded':
-      return [
-        `${who} was overloaded and did not answer this request.`,
-        'The overload is at the provider, not a limit of this upstream. Retry; if it repeats, check the provider’s status page.',
-      ];
+      return ['Retry; if it repeats, check the provider’s status page.'];
     case 'cap':
       return [
-        `A cap set in cc-lb for ${principal} refused this request. It is not a provider limit.`,
+        `Refused by a cap on ${principal}, not by the provider.`,
         'Wait for the cap’s window to reset, or raise the cap.',
       ];
     case 'error': {
       if (event._phase !== 'final') return [];
-      if (isProviderFailure(event)) {
-        return [`${who} ended this request with an error after ${took}.`];
-      }
+      if (isProviderFailure(event)) return [];
       if (!event.error_code) {
         return [`The request ended with HTTP ${event.status} after ${took}.`];
       }
@@ -286,7 +268,7 @@ function verdictText({
         event.error_code,
         event.status,
       );
-      return nextStep ? [summary, nextStep] : [summary];
+      return [summary, nextStep].filter((text) => text != null);
     }
   }
 }
@@ -425,16 +407,6 @@ function useFullEvent(event: RequestEventWithPhase) {
   };
 }
 
-const LATENCY_PROVIDER_BY_KIND: Partial<
-  Record<ReturnType<typeof effectiveRequestEventKind>, ApiKeyProvider>
-> = {
-  messages: 'anthropic',
-  openai_responses: 'openai',
-  chat_completions: 'openai',
-  images: 'openai',
-  audio: 'openai',
-};
-
 function serverToolName(tool: string): string {
   const name = tool
     .replace(/^SERVER_SIDE_TOOL_/i, '')
@@ -511,26 +483,28 @@ function RequestDetail({
 
   return (
     <>
-      <div className="space-y-2">
-        {sentences.map((sentence, index) => (
-          <p
-            key={sentence}
-            className={cx(
-              'm-0 text-body [overflow-wrap:anywhere]',
-              index === 0 ? 'text-text' : 'text-text-muted',
-            )}
-          >
-            {sentence}
-          </p>
-        ))}
-        {outsideFilter ? (
-          <p className="m-0 text-body-sm text-warn-text">
-            Outside the current filter, so the list does not show it.
-          </p>
-        ) : null}
-      </div>
+      {sentences.length > 0 || outsideFilter ? (
+        <div className="mb-3 space-y-2">
+          {sentences.map((sentence, index) => (
+            <p
+              key={sentence}
+              className={cx(
+                'm-0 text-body [overflow-wrap:anywhere]',
+                index === 0 ? 'text-text' : 'text-text-muted',
+              )}
+            >
+              {sentence}
+            </p>
+          ))}
+          {outsideFilter ? (
+            <p className="m-0 text-body-sm text-warn-text">
+              Outside the current filter, so the list does not show it.
+            </p>
+          ) : null}
+        </div>
+      ) : null}
 
-      <div className="mt-3 flex flex-wrap items-center gap-1">
+      <div className="flex flex-wrap items-center gap-1">
         {fix ? (
           <AppLink
             target={fix.target}
@@ -736,6 +710,16 @@ function RequestDetail({
           <Fact label={isPartial ? 'Estimated cost' : 'Cost'}>
             {costText ?? 'Not recorded'}
           </Fact>
+          {errorCode && !hasProviderError(event) ? (
+            <Fact label="Error code">
+              <span
+                className="font-mono text-data [overflow-wrap:anywhere]"
+                data-testid="request-error-code"
+              >
+                {errorCode}
+              </span>
+            </Fact>
+          ) : null}
         </FactList>
       </div>
 
@@ -766,23 +750,6 @@ function RequestDetail({
             </p>
           </div>
         </InspectorGroup>
-      ) : errorCode ? (
-        <InspectorGroup title="Error code" summary={errorCode}>
-          <p
-            className="m-0 font-mono text-data text-text"
-            data-testid="request-error-code"
-          >
-            {errorCode}
-          </p>
-          <p className="m-0 mt-1 text-body text-text-muted">
-            {
-              explainErrorCode(
-                errorCode,
-                listed._phase === 'final' ? listed.status : null,
-              ).summary
-            }
-          </p>
-        </InspectorGroup>
       ) : null}
 
       <InspectorGroup
@@ -804,10 +771,6 @@ function RequestDetail({
           event={event}
           isPartial={isPartial}
           isLoading={pending && !(took != null && took > 0)}
-          provider={
-            provider ??
-            LATENCY_PROVIDER_BY_KIND[effectiveRequestEventKind(event)]
-          }
         />
       </InspectorGroup>
 
@@ -879,8 +842,7 @@ function RequestDetail({
         </div>
       ) : failed ? (
         <div className="mt-4 flex flex-wrap items-center gap-2 text-body text-danger-text">
-          The full request could not be loaded. These are the fields the list
-          has.
+          The full request could not be loaded.
           <Button onClick={() => void failed()}>Retry</Button>
         </div>
       ) : null}

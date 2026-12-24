@@ -175,7 +175,7 @@ export function OpenaiOauthCompatDrawer({
   const query = search.trim().toLowerCase();
   const matches = (field: CompatField) =>
     !query ||
-    `${field.label} ${field.key} ${field.description}`
+    `${field.label} ${field.key} ${field.terms ?? ''} ${field.note ?? ''}`
       .toLowerCase()
       .includes(query);
   // Saved overrides lead. A new one stays in its group until it is saved, so
@@ -186,7 +186,7 @@ export function OpenaiOauthCompatDrawer({
   const nothingFound = query !== '' && !FIELDS.some(matches);
 
   const row = (field: CompatField) => {
-    const { key, label, description, values } = field;
+    const { key, label, note, values } = field;
     const override = draft[key] as string | undefined;
     const inheritedLabel = policyKnown
       ? compatValueLabel(policy[key])
@@ -196,9 +196,7 @@ export function OpenaiOauthCompatDrawer({
     const notes = [
       override !== undefined && policyKnown
         ? `server default: ${inheritedLabel}`
-        : override === undefined
-          ? 'server default'
-          : null,
+        : null,
       isChanged ? 'not saved yet' : null,
       clashes.includes(key) ? 'also changed somewhere else' : null,
     ].filter(Boolean);
@@ -216,24 +214,25 @@ export function OpenaiOauthCompatDrawer({
         note={
           editing ? undefined : audioWarning ? (
             <>
-              {notes.join(', ')}.{' '}
+              {notes.length > 0 ? `${notes.join(', ')}. ` : null}
               <span className="text-warn-text">
                 OpenAI keeps the audio for 30 days.
               </span>
             </>
           ) : (
-            notes.join(', ')
+            notes.join(', ') || undefined
           )
         }
-        help={editing ? undefined : description}
         editLabel={`Edit ${label}`}
         onEdit={locked ? undefined : () => setEditingKey(key)}
         editor={
           editing ? (
             <div data-testid={`openai-oauth-compat-select-${key}`}>
-              <p className="mb-1 max-w-[65ch] text-body-sm text-text-muted">
-                {description}
-              </p>
+              {note ? (
+                <p className="mb-1 max-w-[65ch] text-body-sm text-text-muted">
+                  {note}
+                </p>
+              ) : null}
               <ChoiceRows
                 ariaLabel={label}
                 value={override ?? INHERIT}
@@ -296,11 +295,6 @@ export function OpenaiOauthCompatDrawer({
           className="flex flex-col gap-6 px-4 py-5"
           data-testid="openai-oauth-compat-drawer"
         >
-          <p className="max-w-[65ch] text-body text-text-muted">
-            ChatGPT subscriptions do not accept every option of the public
-            OpenAI API. These settings say what cc-lb does when a request from{' '}
-            {principal.name} uses one.
-          </p>
           {conflict ? (
             <ConflictNotice
               subject={principal.name}
@@ -321,8 +315,7 @@ export function OpenaiOauthCompatDrawer({
                 title="The server defaults could not be loaded"
                 action={<Button onClick={() => config.refetch()}>Retry</Button>}
               >
-                Inherited values are unknown, so these settings are read-only
-                until they load.
+                Read-only until they load.
               </Notice>
             </div>
           ) : null}
@@ -356,10 +349,7 @@ export function OpenaiOauthCompatDrawer({
           ) : null}
 
           {shownOverrides.length > 0 ? (
-            <Section
-              title="Overrides"
-              subtitle={`${overridden.length} set for this principal`}
-            >
+            <Section title="Overrides">
               <div className="border-t border-subtle">
                 {shownOverrides.map(row)}
               </div>
@@ -369,7 +359,6 @@ export function OpenaiOauthCompatDrawer({
           {inherited.some(matches) ? (
             <Section
               title={overridden.length > 0 ? 'Everything else' : 'All settings'}
-              subtitle="uses the server default"
             >
               <div className="border-t border-subtle">
                 {COMPAT_GROUPS.map((group) => {
@@ -407,7 +396,7 @@ export function OpenaiOauthCompatDrawer({
         open={confirmAudio}
         onOpenChange={setConfirmAudio}
         title={`Turn on audio transcription for ${principal.name}?`}
-        description="The ChatGPT subscription upstream keeps submitted audio for 30 days. Turn it on only if that is acceptable."
+        description="The upstream keeps submitted audio for 30 days."
         confirmLabel="Turn on transcription"
         onConfirm={() =>
           setDraft((current) => ({ ...current, transcription: 'enabled' }))

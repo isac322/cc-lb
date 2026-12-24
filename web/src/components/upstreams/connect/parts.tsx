@@ -158,7 +158,7 @@ export function DeviceCodePanel({
       />
       <p
         className={cx(
-          'text-body-sm',
+          'text-body-sm empty:sr-only',
           session.completeError ? 'text-danger-text' : 'text-text-muted',
         )}
         role="status"
@@ -168,7 +168,7 @@ export function DeviceCodePanel({
           ? completeErrorLabel(session.completeError)
           : session.polling
             ? 'Waiting for sign-in…'
-            : 'Open the link and enter the code to continue.'}
+            : null}
       </p>
       {session.provider === 'openai' ? (
         <SdkButton
@@ -203,9 +203,7 @@ export function BrowserSignInPanel({
         onOpened={onOpened}
       />
       <p className="text-body-sm text-text-muted">
-        After you approve, the tab lands on a page that won&apos;t load (
-        {session.provider === 'gemini' ? 'localhost:51121' : 'localhost:1455'}).
-        Copy the full address from that tab&apos;s address bar and paste it in
+        The tab ends on a page that won&apos;t load. Paste its full address in
         the next step.
       </p>
       {onOpened ? (
@@ -270,7 +268,7 @@ export function CopyLinkButton({
   return (
     <SdkButton
       type="button"
-      title="Open it in the browser profile where the right Claude account is signed in"
+      title="Use the browser profile of the right Claude account."
       className={cx(QUIET_LINK_CLASS, 'inline-flex items-center gap-1')}
       onClick={() => {
         void copyText(authorizeUrl).then((ok) => {
@@ -321,7 +319,6 @@ export function SessionTimer({
   const low = session.remainingMs < 120_000;
   return (
     <span
-      title="The sign-in link is valid for 15 minutes."
       className={cx(
         'inline-flex items-center gap-1.5 text-caption tabular-nums',
         low ? 'text-warn-text' : 'text-text-faint',
@@ -641,9 +638,7 @@ export function IdentityVerdictNotice({
     return (
       <div className="flex items-center gap-2 text-body-sm text-traffic-success-text">
         <ShieldCheck className="size-4" strokeWidth={1.75} />
-        {outcome.provider === 'anthropic'
-          ? 'Same account as before. Nothing else changed.'
-          : `Same ${providerName} account as before. Nothing else changed.`}
+        Same account as before.
       </div>
     );
   }
@@ -668,7 +663,7 @@ export function IdentityVerdictNotice({
         </div>
         <p className="mt-2">
           {outcome.provider === 'anthropic'
-            ? 'Traffic for this upstream now bills the new account. If this was a mistake, sign out of Claude, sign in as the original account, and reconnect again.'
+            ? 'Traffic now bills the new account. To undo, reconnect with the original one.'
             : `Reconnect with the same ${providerName} account as the saved upstream.`}
         </p>
       </Notice>
@@ -677,8 +672,7 @@ export function IdentityVerdictNotice({
   if (outcome.verdict === 'unknown') {
     return (
       <div className="text-body-sm text-text-muted">
-        Connected. Account details are still loading. Check the Setup tab to
-        confirm which account this is.
+        Account details are still loading.
       </div>
     );
   }
@@ -695,45 +689,23 @@ export function TokenLifetimeNote({ outcome }: { outcome: ConnectOutcome }) {
         data-reason={outcome.fallbackReason ?? 'unknown'}
       >
         <Notice tone="warning" title="Connected, but not for a full year">
-          {outcome.fallbackReason === 'scope_rejected'
-            ? 'Claude will not grant a year-long connection for the scopes configured in oauth.anthropic.scopes, '
-            : 'Claude did not grant a year-long connection for this account, '}
-          so cc-lb keeps it alive by renewing it in the background. You may be
-          asked to sign in again in about 30 days. When Claude reports when
-          renewal ends, cc-lb reminds you beforehand; otherwise a reconnect
-          notice appears if renewal stops working.
+          Sign in again in about 30 days.
         </Notice>
       </div>
     );
   }
-  if (outcome.mode === 'refreshing') {
-    return (
-      <div className="flex items-center gap-1.5 text-body-sm text-text-muted">
-        <CheckCircle2
-          aria-hidden="true"
-          className="size-4 text-traffic-success-text"
-          strokeWidth={1.75}
-        />
-        cc-lb renews this sign-in by itself.
-      </div>
-    );
-  }
-  if (outcome.provider === 'xai') return null;
-  const days =
+  if (
+    outcome.mode === 'refreshing' ||
+    outcome.provider === 'xai' ||
     outcome.grantedExpiresInSecs === null
-      ? null
-      : Math.round(outcome.grantedExpiresInSecs / 86_400);
+  ) {
+    return null;
+  }
+  const days = Math.round(outcome.grantedExpiresInSecs / 86_400);
   return (
-    <div className="flex items-center gap-1.5 text-body-sm text-text-muted">
-      <CheckCircle2
-        aria-hidden="true"
-        className="size-4 text-traffic-success-text"
-        strokeWidth={1.75}
-      />
-      {days === null
-        ? 'Long-lived sign-in. It needs no renewal until it expires.'
-        : `Long-lived sign-in. You will not need to sign in again for about ${days} days.`}
-    </div>
+    <p className="text-body-sm text-text-muted">
+      Sign in again in about {days} days.
+    </p>
   );
 }
 
@@ -803,7 +775,7 @@ export function CustomEndpointDisclosure({
   open,
   value,
   busy,
-  hint = 'Requests and key checks go here instead of Anthropic.',
+  hint,
   onOpen,
   onChange,
   onUseDefault,
@@ -893,7 +865,7 @@ export function SuccessHeader({
   subtitle,
 }: {
   title: string;
-  subtitle: string;
+  subtitle?: string;
 }) {
   return (
     <div>
@@ -909,7 +881,11 @@ export function SuccessHeader({
         />
         {title}
       </h3>
-      <p className="mt-1 max-w-[65ch] text-body text-text-muted">{subtitle}</p>
+      {subtitle ? (
+        <p className="mt-1 max-w-[65ch] text-body text-text-muted">
+          {subtitle}
+        </p>
+      ) : null}
     </div>
   );
 }
@@ -1054,7 +1030,7 @@ export function UnavailableWifChoice({ icon }: { icon: ReactNode }) {
       <ChoiceText
         title="Workload identity"
         badge="Not configured"
-        description="Keyless sign-in from your cluster or CI. Add an identity to the server settings first."
+        description="Add an identity to the server settings first."
       />
       <Link
         to="/settings"
@@ -1123,27 +1099,17 @@ export function WizardFacts({
 }
 
 /** What saving does, said on the last step before the button is pressed. */
-export function NextNote({
-  title,
-  children,
-}: {
-  title: string;
-  children: ReactNode;
-}) {
+export function SavingNote({ children }: { children: ReactNode }) {
   return (
-    <section className="max-w-[65ch] border-t border-subtle pt-4">
-      <h4 className="text-label text-text">{title}</h4>
-      <p className="mt-1 text-body-sm text-text-muted">{children}</p>
-    </section>
+    <p className="max-w-[65ch] text-body-sm text-text-muted">{children}</p>
   );
 }
 
 export function AddedNote() {
   return (
-    <NextNote title="After you add it">
-      It is turned on right away and starts taking requests. Principals limited
-      to chosen upstreams do not use it until you add it to their policy.
-    </NextNote>
+    <SavingNote>
+      Principals limited to chosen upstreams need it added to their policy.
+    </SavingNote>
   );
 }
 

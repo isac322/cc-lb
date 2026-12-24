@@ -4,7 +4,6 @@ import { isServing, type UpstreamState } from '../../../lib/upstreamState';
 export interface ServingImpact {
   /** Other upstreams of the provider that are turned on, by what they do. */
   serving: UpstreamState[];
-  notServing: UpstreamState[];
   /** On, but nothing proves whether requests get through. */
   unproven: UpstreamState[];
   /** Any other provider's upstream still serves, or may. */
@@ -34,7 +33,6 @@ export function servingImpact(
   const mates = others.filter((state) => state.provider === provider);
   const impact: ServingImpact = {
     serving: mates.filter((state) => serves(state) === true),
-    notServing: mates.filter((state) => serves(state) === false),
     unproven: mates.filter((state) => serves(state) === null),
     otherProviderServes: others.some(
       (state) => state.provider !== provider && serves(state) !== false,

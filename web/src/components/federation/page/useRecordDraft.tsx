@@ -95,14 +95,14 @@ export function useRecordDraft<R, D extends object>({
       <Notice title="Latest version loaded, your changes kept">
         {problem.fields.length > 0
           ? `Check these before you save, both sides changed them: ${problem.fields.join(', ')}.`
-          : 'No field was changed on both sides. Save when you are ready.'}
+          : 'Nothing overlaps. Save when ready.'}
       </Notice>
     ) : (
       <Notice tone="warning" title={`This ${noun} changed while you edited it`}>
         <p>
           {both.length > 0
             ? `Both sides changed: ${both.join(', ')}. Your version is still in the form.`
-            : 'The other change touches different fields. Your version is still in the form.'}
+            : 'Different fields changed; your version is still here.'}
         </p>
         <div className="mt-3 flex flex-wrap gap-2">
           <Button onClick={() => take(problem.latest, true)}>

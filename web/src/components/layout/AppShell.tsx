@@ -5,7 +5,6 @@ import {
   type ReactNode,
   useCallback,
   useEffect,
-  useLayoutEffect,
   useRef,
   useState,
 } from 'react';
@@ -31,7 +30,6 @@ import { RolePreviewBar } from './RolePreviewBar';
 import { useRegisteredShellTitle } from './shellTitle';
 import { NavBar, type ShellLayout, TitleBar, TitleRow } from './TopBar';
 import { DESKTOP_QUERY, SHORT_QUERY, useMediaQuery } from './useMediaQuery';
-import { useNeedsActionCount } from './useNeedsActionCount';
 import { useShellMetrics } from './useShellMetrics';
 
 const SIDEBAR_KEY = 'cclb.sidebar.collapsed';
@@ -61,18 +59,14 @@ function useRailCollapsed() {
   return { collapsed, toggle };
 }
 
-/**
- * "(3) claude-max-platform · Upstreams · cc-lb": the count first, so a
- * background tab still says that something needs an administrator.
- */
+/** "claude-max-platform · Upstreams · cc-lb" */
 function useDocumentTitle(title: string, object: string | null) {
-  const attention = useNeedsActionCount().count ?? 0;
   useEffect(() => {
     const parts = [object, title, 'cc-lb'].filter(
       (part, index, all) => part && all.indexOf(part) === index,
     );
-    document.title = `${attention > 0 ? `(${attention}) ` : ''}${parts.join(' · ')}`;
-  }, [title, object, attention]);
+    document.title = parts.join(' · ');
+  }, [title, object]);
 }
 
 /**
@@ -128,11 +122,6 @@ export function AppShell({
 }) {
   const navigation = usePreviewVariant('nav');
   const pageWidth = usePreviewVariant('width');
-  const selection = usePreviewVariant('selection');
-  // On <html>, because menus and dialogs render outside the shell.
-  useLayoutEffect(() => {
-    document.documentElement.dataset.selection = selection;
-  }, [selection]);
   const desktop = useMediaQuery(DESKTOP_QUERY);
   const short = useMediaQuery(SHORT_QUERY);
   const layout: ShellLayout = desktop ? navigation : 'phone';

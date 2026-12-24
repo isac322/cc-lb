@@ -1,5 +1,5 @@
 import { sourceWords } from '../../../lib/limitNames';
-import { isOAuthUpstreamKind, upstreamKindLabel } from '../../../lib/providers';
+import { isOAuthUpstreamKind } from '../../../lib/providers';
 import { useUpstreamOAuthStatus } from '../../../lib/queries';
 import type { UpstreamState } from '../../../lib/upstreamState';
 import { ValueRow } from '../../kit/ValueRow';
@@ -29,11 +29,11 @@ export function TechnicalDetails({
   const scopes = oauth.data?.scopes ?? [];
   const appliedAt = upstream.status.last_apply_at_unix_secs;
   const codes = new Set(
-    [
-      applyError,
-      ...faults.map((fault) => fault.detail),
-      upstream.api_key_access?.last_error,
-    ].filter((code) => code != null),
+    [applyError, upstream.api_key_access?.last_error].filter(
+      (code): code is string =>
+        // The section that explains a fault shows its code.
+        code != null && !faults.some(({ detail }) => detail === code),
+    ),
   );
   const bySource = new Map<string, string[]>();
   for (const { name, source } of limits) {
@@ -50,11 +50,7 @@ export function TechnicalDetails({
         )
       : null;
   return (
-    <DetailSection
-      collapsible
-      title="Technical details"
-      description={upstreamKindLabel(upstream.kind, upstream.credential_mode)}
-    >
+    <DetailSection collapsible title="Technical details">
       <div>
         <ValueRow label="Upstream ID" value={<Code>{upstream.id}</Code>} />
         <ValueRow label="Kind" value={<Code>{upstream.kind}</Code>} />

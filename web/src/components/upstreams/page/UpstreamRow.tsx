@@ -1,24 +1,40 @@
 import { windowLabel } from '../../../lib/api';
+import { faultNote } from '../../../lib/faultNote';
 import type { LimitName } from '../../../lib/limitNames';
 import { isOAuthUpstreamKind } from '../../../lib/providers';
+import { formatQuotaPercent } from '../../../lib/quotaSeverity';
 import type { LimitView, UpstreamState } from '../../../lib/upstreamState';
 import { limitRowOf, UsedPercent } from '../../kit/LimitRows';
-import { TONE_TEXT } from '../../kit/StatusSentence';
 import type { EntityListRowContent } from '../../ui/EntityList';
 import { ProviderLogo } from '../../ui/ProviderLogo';
-import { Skeleton } from '../../ui/primitives';
+import { cx, Skeleton } from '../../ui/primitives';
 import { WindowSwatch } from '../../ui/WindowSwatch';
 import { mostUsedLimit } from './listModel';
 
-/** Every fault in words; the tone is the worst one's. */
-export function FaultText({ state }: { state: UpstreamState }) {
-  const [worst] = state.faults;
+const TONE_ORDER = { danger: 0, warn: 1, neutral: 2 } as const;
+
+/** The faults in short words, the one that costs most first. */
+export function faultNotes({ faults, upstream }: UpstreamState) {
+  return faults
+    .map((fault) => ({ code: fault.code, ...faultNote(fault, upstream) }))
+    .sort((a, b) => TONE_ORDER[a.tone] - TONE_ORDER[b.tone]);
+}
+
+/** Every fault in full, for a hint. */
+export const faultSentences = ({ faults }: UpstreamState): string =>
+  faults
+    .flatMap(({ cause, effect }) => (effect ? [cause, effect] : [cause]))
+    .map((sentence) => `${sentence}.`)
+    .join(' ');
+
+/** The worst fault as a dot and two or three words. */
+export function FaultMark({ state }: { state: UpstreamState }) {
+  const [worst] = faultNotes(state);
   if (!worst) return null;
   return (
-    <span className={TONE_TEXT[worst.severity]}>
-      {state.faults
-        .map(({ cause, effect }) => (effect ? `${cause}. ${effect}` : cause))
-        .join('. ')}
+    <span className="flex items-center gap-1.5 whitespace-nowrap text-text-muted">
+      <span aria-hidden="true" className={cx('status-dot', worst.tone)} />
+      {worst.words}
     </span>
   );
 }
@@ -95,6 +111,7 @@ export function upstreamRow(
   return {
     name: upstream.name,
     title: upstream.name,
+    hint: off || faults.length === 0 ? undefined : faultSentences(state),
     leading: (
       <ProviderLogo
         provider={provider}
@@ -115,12 +132,16 @@ export function upstreamRow(
     ) : limitsPending ? (
       <Skeleton as="span" className="inline-block h-4 w-8" />
     ) : most ? (
-      <Used limit={most} />
+      // The window below carries the mark of a nearly full limit.
+      <>
+        {formatQuotaPercent(most.usedPct)}
+        <span className="sr-only"> used</span>
+      </>
     ) : undefined,
     caption: (
       <span className="flex flex-col gap-0.5">
         <span className="wrap-anywhere">{facts.join(', ')}</span>
-        {off || faults.length === 0 ? null : <FaultText state={state} />}
+        {off ? null : <FaultMark state={state} />}
         {!subscription ? null : limitsPending ? (
           <Skeleton as="span" className="inline-block h-3.5 w-36" />
         ) : limits.length > 0 ? (

@@ -24,9 +24,9 @@ export const SHORTCUTS: readonly {
   },
   {
     keys: APPLE ? '⌥T' : 'Alt T',
-    does: 'Go to notifications, for example to undo',
+    does: 'Go to notifications',
   },
-  { keys: '↑ ↓', does: 'Move through a list or table; nothing opens yet' },
+  { keys: '↑ ↓', does: 'Move through a list or table' },
   { keys: '← →', does: 'Move between the controls in a table row' },
   { keys: 'Enter', does: 'Open the list entry or table row you are on' },
   { keys: 'Esc', does: 'Close a menu, dialog or panel' },

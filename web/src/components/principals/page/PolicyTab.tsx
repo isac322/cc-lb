@@ -6,7 +6,6 @@ import { type Principal, useUpstreams } from '../../../lib/queries';
 import { PRINCIPAL_LIMITS_ANCHOR } from '../../../lib/requestErrorCodes';
 import { DirtyGuardDialog, useDirtyGuard } from '../../kit/DirtyGuard';
 import { ValueRow } from '../../kit/ValueRow';
-import { DetailSection } from '../../ui/DetailPane';
 import { HelpIcon } from '../../ui/HelpIcon';
 import { CapsEditor, ModelsEditor, UpstreamsEditor } from './AccessEditors';
 import { CAP_RULE, capSentence } from './model';
@@ -69,11 +68,13 @@ export function PolicyTab({ principal }: { principal: Principal }) {
   });
   return (
     <>
-      <DetailSection
-        title="What it may use"
-        description={canEdit ? undefined : 'your role can only view this'}
-      >
-        <div className="border-t border-subtle">
+      <div className="@container flex min-w-0 flex-col gap-3">
+        {canEdit ? null : (
+          <p className="text-body-sm text-text-muted">
+            Your role can only view this
+          </p>
+        )}
+        <div className={canEdit ? '-mt-3' : undefined}>
           <ValueRow
             label="Models"
             value={
@@ -109,7 +110,7 @@ export function PolicyTab({ principal }: { principal: Principal }) {
           <ValueRow
             id={PRINCIPAL_LIMITS_ANCHOR}
             label={
-              principal.default_limits.length > 0 ? (
+              principal.default_limits.length > 0 && editing !== 'caps' ? (
                 <span className="inline-flex items-center gap-1.5">
                   Caps
                   <HelpIcon label="How caps are counted" text={CAP_RULE} />
@@ -135,7 +136,7 @@ export function PolicyTab({ principal }: { principal: Principal }) {
             editor={editing === 'caps' ? <CapsEditor {...editor} /> : undefined}
           />
         </div>
-      </DetailSection>
+      </div>
       <DirtyGuardDialog guard={guard} subject={principal.name} />
     </>
   );

@@ -9,7 +9,6 @@ import {
   CONFIG_EDITOR_CATEGORIES,
   CONFIG_EDITOR_SECTIONS,
   CONFIG_EDITOR_UNASSIGNED_SECTION_ID,
-  CONFIG_RECURRING_JOBS,
   type ConfigSchema,
   checkConfigScalar,
   classifyConfigLeaf,
@@ -23,8 +22,6 @@ import {
   normalizeConfigDraft,
   OPAQUE_STORAGE_URL_SENTINEL,
   parseConfigPath,
-  recurringJobMetadata,
-  resolveConfigFieldGuidance,
   resolveConfigValue,
   searchConfigLeaves,
   setConfigValue,
@@ -753,29 +750,18 @@ describe('config editor information architecture', () => {
   });
 
   it.each([
-    ['openai_model', 'OpenAI model', 'OpenAI'],
-    ['gemini_model', 'Gemini CLI model', 'Gemini CLI'],
-    ['gemini_antigravity_model', 'Gemini Antigravity model', 'Antigravity'],
-    [
-      'gemini_third_party_model',
-      'Gemini Claude and GPT-OSS model',
-      'Antigravity Gemini',
-    ],
-  ])(
-    'places warmup.%s in scheduling with provider guidance',
-    (key, label, provider) => {
-      expect(classifyConfigLeaf(`warmup.${key}`, 'string')).toMatchObject({
-        categoryId: 'scheduling',
-        sectionId: 'warmup-models',
-        advanced: false,
-      });
-      expect(configKeyLabel(key)).toBe(label);
-      expect(
-        resolveConfigFieldGuidance(`warmup.${key}`, undefined, 'string')
-          .description,
-      ).toContain(provider);
-    },
-  );
+    ['openai_model', 'OpenAI model'],
+    ['gemini_model', 'Gemini CLI model'],
+    ['gemini_antigravity_model', 'Gemini Antigravity model'],
+    ['gemini_third_party_model', 'Gemini Claude and GPT-OSS model'],
+  ])('places warmup.%s in scheduling', (key, label) => {
+    expect(classifyConfigLeaf(`warmup.${key}`, 'string')).toMatchObject({
+      categoryId: 'scheduling',
+      sectionId: 'warmup-models',
+      advanced: false,
+    });
+    expect(configKeyLabel(key)).toBe(label);
+  });
 
   it('assigns every real schema leaf to exactly one section or the unassigned fallback', () => {
     const realSchema = JSON.parse(
@@ -814,43 +800,10 @@ describe('config editor information architecture', () => {
   });
 });
 
-describe('config field guidance', () => {
+describe('committed config schema', () => {
   const realSchema = JSON.parse(
     readFileSync(`${import.meta.dirname}/../../../config-schema.json`, 'utf-8'),
   ) as ConfigSchema;
-
-  it('resolves explicit guidance with numeric trade-offs', () => {
-    const guidance = resolveConfigFieldGuidance(
-      'storage.pool.max_connections',
-      undefined,
-      'integer',
-    );
-    expect(guidance.description).toContain('pool');
-    expect(guidance.lower).toBeTruthy();
-    expect(guidance.higher).toBeTruthy();
-    expect(guidance.impactDimensions?.length).toBeGreaterThan(0);
-  });
-
-  it('resolves boolean guidance with enabled and disabled effects', () => {
-    const guidance = resolveConfigFieldGuidance(
-      'observability.log_redaction',
-      undefined,
-      'boolean',
-    );
-    expect(guidance.enabled).toBeTruthy();
-    expect(guidance.disabled).toBeTruthy();
-  });
-
-  it('resolves boolean guidance for the request diagnostics log switch', () => {
-    const guidance = resolveConfigFieldGuidance(
-      'observability.request_diagnostics_log',
-      undefined,
-      'boolean',
-    );
-    expect(guidance.description).toContain('diagnostic');
-    expect(guidance.enabled).toBeTruthy();
-    expect(guidance.disabled).toContain('Log-only diagnostics are discarded');
-  });
 
   it('expands the request diagnostics log switch from the committed schema', () => {
     const paths = expandConfigSchema(realSchema).map((leaf) => leaf.pathString);
@@ -858,218 +811,15 @@ describe('config field guidance', () => {
       expect.arrayContaining(['observability.request_diagnostics_log']),
     );
   });
-  it('expands listener.public_proxy_url from the committed schema and provides guidance', () => {
+  it('expands listener.public_proxy_url from the committed schema', () => {
     const paths = expandConfigSchema(realSchema).map((leaf) => leaf.pathString);
     expect(paths).toEqual(
       expect.arrayContaining(['listener.public_proxy_url']),
     );
-    const guidance = resolveConfigFieldGuidance(
-      'listener.public_proxy_url',
-      undefined,
-      'string',
-    );
-    expect(guidance.description).toContain('Proxy origin');
-    expect(guidance.recommendation).toContain(
-      'CC_LB_LISTENER__PUBLIC_PROXY_URL',
-    );
   });
-  it('expands proxy_keys.disabled from the committed schema and provides guidance', () => {
+  it('expands proxy_keys.disabled from the committed schema', () => {
     const paths = expandConfigSchema(realSchema).map((leaf) => leaf.pathString);
     expect(paths).toEqual(expect.arrayContaining(['proxy_keys.disabled']));
-    const guidance = resolveConfigFieldGuidance(
-      'proxy_keys.disabled',
-      undefined,
-      'boolean',
-    );
-    expect(guidance.description).toContain('static proxy-key authentication');
-    expect(guidance.recommendation).toContain('false');
-  });
-  it('provides guidance for every OpenAI OAuth compatibility leaf', () => {
-    const keys = [
-      'store_true',
-      'sampling',
-      'logprobs',
-      'truncation_auto',
-      'prompt_cache_in_memory',
-      'prompt_cache_breakpoint',
-      'prompt_cache_options',
-      'system_message_type',
-      'service_tier',
-      'web_search_preview',
-      'metadata',
-      'max_tool_calls',
-      'background',
-      'hosted_tools',
-      'compact',
-      'chat_n',
-      'chat_stop',
-      'chat_seed_penalties',
-      'transcription',
-    ];
-    for (const key of keys) {
-      const guidance = resolveConfigFieldGuidance(
-        `openai_oauth_compat.${key}`,
-        undefined,
-        'enum',
-      );
-      expect(guidance.description, key).toBeTruthy();
-      expect(guidance.recommendation, key).toBeTruthy();
-    }
-    expect(
-      resolveConfigFieldGuidance('openai_oauth_compat.transcription')
-        .recommendation,
-    ).toContain('30 days');
-  });
-  it('provides guidance for the public OpenAI realtime origin', () => {
-    const guidance = resolveConfigFieldGuidance(
-      'openai_public_api.realtime_origin',
-      undefined,
-      'string',
-    );
-    expect(guidance.description).toContain('realtime');
-    expect(guidance.recommendation).toContain('restart');
-  });
-
-  it('provides guidance for unknown_openai_reasoning affinity policy', () => {
-    const guidance = resolveConfigFieldGuidance(
-      'upstream_affinity.unknown_openai_reasoning',
-      undefined,
-      'enum',
-    );
-    expect(guidance.description).toContain('reasoning');
-    expect(guidance.recommendation).toContain('hybrid');
-    expect(guidance.recommendation).toContain('409');
-  });
-
-  it('provides guidance for unavailable_openai_reasoning_owner affinity policy', () => {
-    const guidance = resolveConfigFieldGuidance(
-      'upstream_affinity.unavailable_openai_reasoning_owner',
-      undefined,
-      'enum',
-    );
-    expect(guidance.description).toContain('reasoning');
-    expect(guidance.recommendation).toContain('strip_and_failover');
-    expect(guidance.recommendation).toContain('409');
-  });
-
-  it('falls back to the schema description when the table omits one', () => {
-    const guidance = resolveConfigFieldGuidance(
-      'runtime.wasmtime.shape_origin_policy',
-      'Schema-provided description.',
-      'enum',
-    );
-    expect(guidance.description).toBe('Schema-provided description.');
-    expect(guidance.recommendation).toContain('unrestricted');
-  });
-
-  it('falls back to presentation guidance for schema leaves without metadata', () => {
-    const numeric = resolveConfigFieldGuidance(
-      'future.new_timeout_secs',
-      undefined,
-      'integer',
-    );
-    expect(numeric.description).toBeTruthy();
-    expect(numeric.lower).toBeTruthy();
-    expect(numeric.higher).toBeTruthy();
-
-    const toggle = resolveConfigFieldGuidance(
-      'future.new_flag',
-      undefined,
-      'boolean',
-    );
-    expect(toggle.description).toBeTruthy();
-    expect(toggle.enabled).toBeUndefined();
-    expect(toggle.disabled).toBeUndefined();
-  });
-
-  it('synthesizes recurring job guidance from the catalog and wildcard fields', () => {
-    const job = resolveConfigFieldGuidance(
-      'scheduler.recurring_jobs.usage_rollup',
-    );
-    expect(job.description).toBe(recurringJobMetadata('usage_rollup')?.purpose);
-
-    const interval = resolveConfigFieldGuidance(
-      'scheduler.recurring_jobs.usage_rollup.interval_secs',
-      undefined,
-      'integer',
-    );
-    expect(interval.description).toContain('Usage rollup');
-    expect(interval.lower).toBeTruthy();
-    expect(interval.higher).toBeTruthy();
-
-    const enabled = resolveConfigFieldGuidance(
-      'scheduler.recurring_jobs.usage_rollup.enabled',
-      undefined,
-      'boolean',
-    );
-    expect(enabled.description).toContain('Usage rollup');
-    expect(enabled.enabled).toBeUndefined();
-    expect(enabled.disabled).toBeUndefined();
-  });
-
-  it('describes unknown recurring job keys without built-in purposes', () => {
-    const job = resolveConfigFieldGuidance(
-      'scheduler.recurring_jobs.not_a_job',
-    );
-    expect(job.description).toContain('not a built-in job');
-
-    const field = resolveConfigFieldGuidance(
-      'scheduler.recurring_jobs.not_a_job.enabled',
-      undefined,
-      'boolean',
-    );
-    expect(field.description).toContain('this recurring job');
-    expect(field.enabled).toBeUndefined();
-  });
-
-  it('catalogs every built-in recurring job', () => {
-    expect(CONFIG_RECURRING_JOBS.map((job) => job.key)).toEqual([
-      'anthropic_compat_refresh',
-      'apalis_housekeeping',
-      'oauth_refresh_watchdog',
-      'oauth_usage_poll',
-      'pool_quota_snapshot',
-      'price_catalog_refresh',
-      'prompt_cache_purge',
-      'upstream_affinity_purge',
-      'usage_prune',
-      'usage_rollup',
-      'warmup_watchdog',
-    ]);
-    for (const job of CONFIG_RECURRING_JOBS) {
-      expect(job.label).toBeTruthy();
-      expect(job.purpose).toBeTruthy();
-    }
-  });
-
-  it('describes every canonical schema leaf with the right trade-off shape', () => {
-    const leaves = expandConfigSchema(realSchema);
-    expect(leaves.length).toBeGreaterThan(0);
-    for (const leaf of leaves) {
-      const schemaDescription =
-        typeof leaf.schema.description === 'string'
-          ? leaf.schema.description
-          : undefined;
-      const guidance = resolveConfigFieldGuidance(
-        leaf.pathString,
-        schemaDescription,
-        leaf.kind,
-      );
-      expect(
-        guidance.description.trim().length,
-        `${leaf.pathString} must resolve a non-empty description`,
-      ).toBeGreaterThan(0);
-      if (leaf.kind === 'integer' || leaf.kind === 'number') {
-        expect(
-          guidance.lower,
-          `${leaf.pathString} must describe lowering the value`,
-        ).toBeTruthy();
-        expect(
-          guidance.higher,
-          `${leaf.pathString} must describe raising the value`,
-        ).toBeTruthy();
-      }
-    }
   });
 });
 

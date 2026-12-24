@@ -22,7 +22,6 @@ import { CopyField } from '../kit/CopyField';
 import { DirtyGuardDialog, useDirtyGuard } from '../kit/DirtyGuard';
 import { ValueRow } from '../kit/ValueRow';
 import { DetailFacts, DetailSection } from '../ui/DetailPane';
-import { HelpIcon } from '../ui/HelpIcon';
 import {
   Button,
   cx,
@@ -30,8 +29,14 @@ import {
   IconButton,
   INPUT_CLASS,
   Notice,
-  StatusBadge,
 } from '../ui/primitives';
+import { RelativeTime } from '../ui/RelativeTime';
+import {
+  CONNECTION_ANCHOR,
+  ConnectionBadge,
+  ConnectionProblem,
+  useConnectionFault,
+} from './ConnectionFault';
 import { shortWorkspaceId } from './connect/apiKeyCopy';
 import { ANCHOR_CLASS } from './connect/parts';
 import { EndpointRow } from './EndpointRow';
@@ -190,6 +195,7 @@ export function WifDetailSection({
   applyErrorOverride,
   endpointEditing,
   onEndpointEditingChange,
+  onEditWif,
   onSwitchToStoredSecret,
   onLinkUsageReports,
   onOpenOpenaiReporting,
@@ -200,6 +206,8 @@ export function WifDetailSection({
   applyErrorOverride?: string | null;
   endpointEditing: boolean;
   onEndpointEditingChange: (editing: boolean) => void;
+  /** Left out for roles that cannot change credentials. */
+  onEditWif: (() => void) | undefined;
   onSwitchToStoredSecret?: () => void;
   /** Anthropic WIF without `org:admin`: opens the report-link guide. */
   onLinkUsageReports?: () => void;
@@ -308,7 +316,7 @@ export function WifDetailSection({
         result === 'ok'
           ? {
               tone: 'ok',
-              text: 'The exchange works. This check does not test billing.',
+              text: 'Billing is not tested.',
             }
           : { tone: 'error', text: wifRecheckFailureMessage(result) },
       );
@@ -348,40 +356,48 @@ export function WifDetailSection({
     onDiscard: () => setScopeEditing(false),
     searchKeys: ['selectedId', 'view'],
   });
-  const status = missingCred
-    ? ({ tone: 'warn', label: 'Not set up' } as const)
+  const fault = useConnectionFault(upstream);
+  const ask = fault?.ask ? `${fault.ask}.` : null;
+  const problem = missingCred
+    ? onEditWif
+      ? null
+      : 'Ask someone who can edit upstreams to set it up.'
     : authBlocked
-      ? ({ tone: 'danger', label: 'Needs new settings' } as const)
+      ? onEditWif
+        ? 'Check the identity and its rule, then re-check.'
+        : (ask ?? 'The provider refused the token exchange.')
       : applyError
-        ? ({ tone: 'danger', label: 'Last check failed' } as const)
-        : isVerified
-          ? ({ tone: 'ok', label: 'Verified' } as const)
-          : ({ tone: 'warn', label: 'Not verified yet' } as const);
-  const statusNote = authBlocked
-    ? 'The provider refused the exchange. Edit the settings, then re-check.'
-    : applyError
-      ? applyError
-      : !isVerified && !missingCred
-        ? canRecheck
-          ? 'Re-check to verify it.'
-          : 'Someone with re-check access can verify it.'
-        : undefined;
+        ? 'cc-lb could not load this upstream with its current settings.'
+        : !isVerified
+          ? canRecheck
+            ? null
+            : 'Someone with re-check access can verify it.'
+          : null;
 
   return (
     <DetailSection
       title="Connection"
       titleAddon={
-        <>
-          <span role="status">
-            <StatusBadge tone={status.tone} label={status.label} />
-          </span>
-          <HelpIcon
-            label="Workload identity"
-            text="cc-lb proves who it is with an identity of the server it runs on and gets a short-lived token from the provider. No secret is stored."
-          />
-        </>
+        <ConnectionBadge
+          upstream={upstream}
+          fault={fault}
+          healthy={
+            missingCred
+              ? { tone: 'neutral', label: 'Not set up' }
+              : isVerified && !applyError
+                ? { tone: 'ok', label: 'Verified' }
+                : { tone: 'neutral', label: 'Not verified yet' }
+          }
+        />
       }
-      description={statusNote}
+      description={
+        principal ? (
+          <>
+            checked <RelativeTime ts={principal.checked_at_unix_secs * 1000} />
+          </>
+        ) : undefined
+      }
+      {...CONNECTION_ANCHOR}
       action={
         <>
           {canSwitchToStoredSecret && onSwitchToStoredSecret ? (
@@ -399,22 +415,30 @@ export function WifDetailSection({
               {recheck.isPending ? 'Checking…' : 'Re-check'}
             </Button>
           ) : null}
+          {onEditWif ? (
+            <Button
+              variant={missingCred || authBlocked ? 'primary' : 'secondary'}
+              onClick={onEditWif}
+            >
+              {missingCred
+                ? 'Set up workload identity'
+                : 'Edit workload identity'}
+            </Button>
+          ) : null}
         </>
       }
     >
+      <ConnectionProblem code={fault?.detail ?? applyError}>
+        {problem}
+      </ConnectionProblem>
       {checkMessage ? (
         <Notice
-          tone={checkMessage.tone === 'error' ? 'danger' : 'success'}
+          tone={checkMessage.tone === 'error' ? 'info' : 'success'}
           role={checkMessage.tone === 'error' ? 'alert' : 'status'}
         >
           {checkMessage.text}
         </Notice>
       ) : null}
-      {upstream.enabled ? null : (
-        <p className="text-body text-text-muted">
-          This upstream is turned off and takes no requests.
-        </p>
-      )}
       <div>
         <DetailFacts className="pb-4">
           <Fact
@@ -431,11 +455,11 @@ export function WifDetailSection({
               )
             }
             note={
-              matchedIdentity ? (
-                matchedIdentity.label
-              ) : identityMissing && catalogQ?.data ? (
-                <span className="text-warn-text">missing from the server</span>
-              ) : undefined
+              matchedIdentity
+                ? matchedIdentity.label
+                : identityMissing && catalogQ?.data
+                  ? 'missing from the server'
+                  : undefined
             }
           />
           {principal?.organization ? (
@@ -581,7 +605,6 @@ export function WifDetailSection({
         ) : null}
         <EndpointRow
           upstream={upstream}
-          kind="credential"
           editing={endpointEditing}
           onEditingChange={onEndpointEditingChange}
         />

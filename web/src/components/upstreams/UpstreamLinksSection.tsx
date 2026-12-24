@@ -204,17 +204,12 @@ export function UpstreamLinksSection({
     <DetailSection
       span="full"
       title="Linked upstreams"
-      description={
-        isSubscription
-          ? 'API upstreams paid with credits of this subscription'
-          : 'the subscription whose credits pay for it'
-      }
       titleAddon={
         isSubscription ? (
           <HelpIcon
             tone="help"
             label="About linked API credits"
-            text="A link only records who pays. Routing and failover of the linked upstreams stay separate."
+            text="Does not change routing."
           />
         ) : undefined
       }
@@ -331,11 +326,7 @@ export function UpstreamLinksSection({
 
         {relevantLinks.length === 0 ? (
           pickerOpen ? null : (
-            <p className="text-body-sm text-text-faint">
-              {isSubscription
-                ? 'No linked upstreams.'
-                : 'No linked subscription.'}
-            </p>
+            <p className="text-body-sm text-text-faint">None</p>
           )
         ) : (
           <ul>

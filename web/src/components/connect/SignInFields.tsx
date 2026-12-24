@@ -161,7 +161,7 @@ function AdvancedFields({ setup }: { setup: ConnectSetup }) {
     ? `Header ${setup.issuer?.proxy_header?.trim() ?? ''}`
     : setup.changes.length > 0
       ? `Changed: ${setup.changes.join(', ')}`
-      : 'The server picks the rule, standard file locations';
+      : null;
   return (
     <div className="flex flex-col gap-3">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
@@ -184,7 +184,7 @@ function AdvancedFields({ setup }: { setup: ConnectSetup }) {
         >
           Advanced options
         </Button>
-        {shown ? null : (
+        {shown || !summary ? null : (
           <span className="min-w-0 text-body-sm text-text-faint [overflow-wrap:anywhere]">
             {summary}
           </span>
@@ -203,16 +203,12 @@ function AdvancedFields({ setup }: { setup: ConnectSetup }) {
           {proxyHeader ? (
             <TextField
               label="Proxy header"
-              hint="Set on the identity provider. Your access proxy adds it to every request."
               value={setup.issuer?.proxy_header?.trim() ?? ''}
               readOnly
             />
           ) : (
             <>
-              <Field
-                label="Rule"
-                hint="The server picks the most specific rule that matches, and refuses the sign-in when it cannot pick one."
-              >
+              <Field label="Rule">
                 <Select
                   aria-label="Mapping rule"
                   value={setup.ruleId}
@@ -265,10 +261,7 @@ export function SignInFields({ setup }: { setup: ConnectSetup }) {
   const federated = setup.authKind === 'federation';
   return (
     <div className="@container flex flex-col gap-5">
-      <Field
-        label="Sign-in method"
-        hint="Both work for Anthropic, OpenAI, Gemini and xAI."
-      >
+      <Field label="Sign-in method">
         <SegmentedControl
           ariaLabel="Authentication method"
           className="self-start"
@@ -322,7 +315,7 @@ export function SignInFields({ setup }: { setup: ConnectSetup }) {
           <TextField
             label="Public proxy URL"
             type="url"
-            hint="Where the tool sends requests. This only changes the text on this page."
+            hint="Changes only the text on this page."
             value={setup.origin}
             placeholder={setup.defaultOrigin}
             error={setup.errors.origin}
@@ -330,25 +323,23 @@ export function SignInFields({ setup }: { setup: ConnectSetup }) {
             onCommit={setup.commitOrigin}
           />
         </div>
-        <p className="w-full text-caption text-text-faint [overflow-wrap:anywhere]">
-          {setup.defaultOriginSource === 'server'
-            ? 'The default comes from '
-            : setup.defaultOriginSource === 'unset'
-              ? 'The default is this page’s own address, because none is set in '
-              : 'The default is this page’s own address, because the server’s own value could not be read from '}
-          <Link
-            to="/settings"
-            search={{
-              category: 'network',
-              field: 'listener.public_proxy_url',
-              q: undefined,
-            }}
-            className="touch-target rounded-xs text-accent-text underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
-          >
-            Settings
-          </Link>
-          {' (listener.public_proxy_url or CC_LB_LISTENER__PUBLIC_PROXY_URL).'}
-        </p>
+        {setup.defaultOriginSource === 'unset' ? (
+          <p className="w-full text-caption text-text-faint">
+            Not set in{' '}
+            <Link
+              to="/settings"
+              search={{
+                category: 'network',
+                field: 'listener.public_proxy_url',
+                q: undefined,
+              }}
+              className="touch-target rounded-xs text-accent-text underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+            >
+              Settings
+            </Link>
+            ; this page’s address is used.
+          </p>
+        ) : null}
         {setup.origin !== setup.defaultOrigin ? (
           <Button
             variant="ghost"

@@ -17,10 +17,7 @@ import {
   useAccessWriting,
 } from './accessWrites';
 import { PermissionChange } from './PermissionList';
-import { headcount, heldRoleIds, personName } from './people';
-import { count } from './permissions';
-
-const NAMES_SHOWN = 5;
+import { headcount, heldRoleIds } from './people';
 
 /** A new release wants to change a built-in role: one line and a review. */
 export function AccessRelease({
@@ -47,26 +44,14 @@ export function AccessRelease({
   const holders = actors?.filter((record) =>
     heldRoleIds(record).includes(role.id),
   );
-  const change = [
-    additions.length > 0 ? `adds ${count(additions.length, 'permission')}` : '',
-    removals.length > 0
-      ? `removes ${count(removals.length, 'permission')}`
-      : '',
-  ]
-    .filter(Boolean)
-    .join(' and ');
   const allowed = mayApply(role, review, session.can);
   const close = () => {
     write.reset();
     setOpen(false);
   };
   const title = `Update the ${name} role to ${release}?`;
-  const applies =
-    holders === undefined
-      ? 'Changes what everyone with this role can do.'
-      : holders.length === 0
-        ? 'Nobody has this role now. People who get it later get the new permissions.'
-        : `Changes what ${holderNames(holders)} can do, as soon as you apply it.`;
+  const unused =
+    holders?.length === 0 ? 'Nobody has this role now.' : undefined;
   const missesOut =
     role.id === ADMIN && additions.length > 0 && session.mode === 'enforce'
       ? 'Until you apply it, people with the Admin role cannot use what this release added.'
@@ -113,14 +98,15 @@ export function AccessRelease({
           </Button>
         }
       >
-        {change ? `It ${change}.` : 'It changes no permissions.'}
-        {missesOut ? ` ${missesOut}` : null}
+        {additions.length + removals.length === 0
+          ? 'It changes no permissions.'
+          : missesOut}
       </Notice>
       {allowed && !proposal.requires_clear_default ? (
         <ImpactDialog
           open={open}
           title={title}
-          stops={[applies, ...(missesOut ? [missesOut] : [])]}
+          stops={unused ? [unused] : []}
           lost={[`cc-lb cannot go back to the current ${name} permissions.`]}
           tone={
             removals.length > 0 || additions.some((item) => starred.has(item))
@@ -163,14 +149,14 @@ export function AccessRelease({
             if (!next) close();
           }}
           title={`${name} role update ${release}`}
-          description={applies}
+          description={unused}
           footer={<Button onClick={close}>Close</Button>}
         >
           <div className="flex flex-col gap-5">
             <Notice tone="warning">
               {allowed
                 ? 'Set the role for new people to No role before you apply this update.'
-                : 'You can read this update. Applying it needs permission to change roles and access, and every permission it adds.'}
+                : 'To apply it you need permission to change roles, and every permission it adds.'}
             </Notice>
             {details}
           </div>
@@ -178,14 +164,4 @@ export function AccessRelease({
       )}
     </>
   );
-}
-
-function holderNames(holders: readonly ActorAssignment[]): string {
-  const names = holders.map(({ actor }) => personName(actor));
-  const rest = names.length - NAMES_SHOWN;
-  return rest > 0
-    ? `${names.slice(0, NAMES_SHOWN).join(', ')} and ${rest} more`
-    : names.length > 1
-      ? `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`
-      : (names[0] ?? '');
 }

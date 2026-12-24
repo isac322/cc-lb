@@ -87,7 +87,8 @@ export type LatencyResponsibilityKey =
 export interface LatencyResponsibilityMeta {
   label: string;
   color: string;
-  description: string;
+  /** Only where the label alone would be misread. */
+  description?: string;
 }
 
 export const LATENCY_RESPONSIBILITY_META: Record<
@@ -97,39 +98,30 @@ export const LATENCY_RESPONSIBILITY_META: Record<
   downstream: {
     label: 'Client',
     color: 'bg-series-latency-downstream',
-    description:
-      'Combines client pacing and downstream transit with runtime scheduling after handler entry. It is not a network RTT measurement.',
+    description: 'Not a network round-trip time.',
   },
   'cc-lb': {
     label: 'cc-lb',
     color: 'bg-series-latency-cclb',
-    description:
-      'Local request handling, routing, cache analysis, queueing, relay processing, and finalization.',
   },
   'upstream-net': {
     label: 'Connecting',
     color: 'bg-series-latency-net',
-    description:
-      'DNS resolution and TCP/TLS connection establishment. Reused connections report no connector timing.',
+    description: 'None when the connection is reused.',
   },
   'upstream-wait': {
     label: 'Waiting for provider',
     color: 'bg-series-latency-wait',
-    description:
-      'Combines provider generation, upstream transit, and runtime scheduling. Those parts cannot be separated.',
+    description: 'Provider and network together.',
   },
   unattributed: {
     label: 'Not attributed',
     color:
       'bg-overlay-6 bg-[repeating-linear-gradient(45deg,_transparent_0_4px,_var(--color-border-strong)_4px_8px)]',
-    description:
-      'Time that cannot be assigned to one responsibility with the available timing witnesses.',
   },
   renewal: {
     label: 'Renewal cycle',
     color: 'bg-series-latency-cclb',
-    description:
-      'The complete cache-keepalive renewal cycle performed by the scheduler.',
   },
 };
 
@@ -426,37 +418,27 @@ export function computeLatencyAttribution(
 export function latencyResponsibilityDescription(
   key: LatencyResponsibilityKey,
   attribution: LatencyAttribution,
-): string {
+): string | undefined {
+  if (key !== 'unattributed')
+    return LATENCY_RESPONSIBILITY_META[key].description;
+  const retried = attribution.retryOverheadMs > 0;
+  const withRetries = 'It also holds the time of earlier attempts.';
   if (
-    key === 'unattributed' &&
     attribution.responsibilities.some(
       (group) => group.label === RESPONSE_BODY_LABEL,
     )
   ) {
-    const retry =
-      attribution.retryOverheadMs > 0
-        ? ' It also holds the time of earlier attempts.'
-        : '';
-    return `From the first byte of the response to the last. The event times this as a whole, so it does not say how much was the provider, the network or the client.${retry}`;
+    const parts = 'Provider, network and client together.';
+    return retried ? `${parts} ${withRetries}` : parts;
   }
-  const details = [LATENCY_RESPONSIBILITY_META[key].description];
-  if (key !== 'unattributed') return details[0];
-  if (attribution.retryOverheadMs > 0) {
-    details.push(
-      'Retry overhead is one aggregate across prior attempts; its cc-lb, network, and upstream portions cannot be separated.',
-    );
-  }
-  if (
-    attribution.requestBodyOtherMs > 0 ||
+  if (!retried) return undefined;
+  return attribution.requestBodyOtherMs > 0 ||
     attribution.responseBodyOtherMs > 0 ||
     attribution.topLevelResidualMs > 0
-  ) {
-    details.push(
-      'Residual time has no finer timing witness available for responsibility attribution.',
-    );
-  }
-  return details.join(' ');
+    ? withRetries
+    : 'All earlier attempts together.';
 }
+
 export function computeStageGroups(e: RequestEventWithPhase): StageGroups {
   if (e._phase === 'partial') {
     return {

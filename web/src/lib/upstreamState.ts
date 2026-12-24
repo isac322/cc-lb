@@ -63,7 +63,7 @@ export interface UpstreamFault {
   severity: 'warn' | 'bad';
   /** What is wrong, in words. */
   cause: string;
-  /** What it does to traffic; null when the API does not prove it. */
+  /** How it stops traffic; null unless it provably does. */
   effect: string | null;
   /** Whether requests still go through; null when the API does not prove it. */
   serving: boolean | null;
@@ -121,6 +121,21 @@ export interface UpstreamFaultInput {
   formatMoment: (unixSecs: number) => string;
 }
 
+/**
+ * Errors after which the router stops using a subscription, however long its
+ * access token still lasts. Mirrors `refresh_requires_reconnect` in
+ * cc-lb-oauth-protocol.
+ */
+const SIGN_IN_STOPS: ReadonlySet<string | null> = new Set([
+  'status_400',
+  'status_401',
+  'refresh_token_expired',
+]);
+
+/** Proven, but the server does not say since when. */
+const NOT_SERVING = { effect: 'Not serving', serving: false } as const;
+const UNKNOWN_SERVING = { effect: null, serving: null } as const;
+
 /** Everything on one upstream that needs an operator, worst first. */
 export function upstreamFaults({
   upstream,
@@ -137,6 +152,9 @@ export function upstreamFaults({
   const oauth = isOAuthUpstreamKind(upstream.kind);
   const applyError = upstream.status.last_apply_error;
   const error = applyError ?? runtime?.last_apply_error ?? null;
+  // The router skips an upstream the server could not load.
+  const notLoaded = runtime?.status === 'error';
+  const signInStopped = SIGN_IN_STOPS.has(applyError);
   const vertexHealth = classifyVertexCredential(error);
   const accessEndsAt = upstream.oauth_reconnect?.expires_at_unix_secs ?? null;
   const accessEnded = accessEndsAt != null && accessEndsAt <= nowUnixSecs;
@@ -196,10 +214,25 @@ export function upstreamFaults({
       code: 'wif_reconfiguration',
       severity: 'bad',
       cause: 'Workload identity needs new settings',
-      effect: null,
-      serving: null,
+      ...NOT_SERVING,
       detail: applyError,
       ...fix(canReconnect, 'Fix sign-in', 'update its workload identity'),
+    });
+  } else if (oauth && signInStopped) {
+    // A viewer who may not read the sign-in gets no nudge, only the stop.
+    const expired = applyError === 'refresh_token_expired';
+    faults.push({
+      code: expired ? 'refresh_token_expired' : 'renewal_rejected',
+      severity: 'bad',
+      cause: expired
+        ? 'The sign-in expired'
+        : `${vendor} rejected the saved sign-in`,
+      ...NOT_SERVING,
+      detail: applyError,
+      action: open('Open upstream'),
+      ask: canReconnect
+        ? null
+        : 'Ask someone who can edit upstreams to reconnect it',
     });
   } else if (
     error != null &&
@@ -208,15 +241,14 @@ export function upstreamFaults({
   ) {
     faults.push({
       code: 'refresh_failing',
-      severity: accessEnded ? 'bad' : 'warn',
+      severity: accessEnded || notLoaded ? 'bad' : 'warn',
       cause: 'Sign-in renewal is failing',
-      effect:
-        accessEndsAt == null
-          ? null
-          : accessEnded
-            ? notServingSince(accessEndsAt)
-            : 'Still serving',
-      serving: accessEndsAt == null ? null : !accessEnded,
+      ...(notLoaded
+        ? NOT_SERVING
+        : {
+            effect: accessEnded ? notServingSince(accessEndsAt) : null,
+            serving: accessEndsAt == null ? null : !accessEnded,
+          }),
       detail: error,
       action: open('Open upstream'),
       ask: canReconnect
@@ -231,8 +263,9 @@ export function upstreamFaults({
         vertexHealth === 'rejected'
           ? 'Google rejected this credential'
           : 'The last credential check failed',
-      effect: null,
-      serving: null,
+      ...(vertexHealth === 'rejected' || notLoaded
+        ? NOT_SERVING
+        : UNKNOWN_SERVING),
       detail: error,
       ...(vertexHealth === 'rejected'
         ? fix(canReconnect, 'Replace credential', 'replace the credential')
@@ -243,8 +276,7 @@ export function upstreamFaults({
       code: 'apply_failed',
       severity: 'bad',
       cause: 'The last change could not be applied',
-      effect: null,
-      serving: null,
+      ...(notLoaded ? NOT_SERVING : UNKNOWN_SERVING),
       detail: error,
       ...seeOnly('Open upstream'),
     });
@@ -310,15 +342,15 @@ export function upstreamFaults({
   function signInWords(
     from: OAuthReconnectNudge,
   ): Pick<UpstreamFault, 'cause' | 'effect' | 'serving'> {
-    // The access token's own expiry is the proof: past it nothing can be sent.
-    const effect =
-      accessEndsAt == null
-        ? null
-        : accessEnded
-          ? notServingSince(accessEndsAt)
-          : `Current access ends ${formatMoment(accessEndsAt)}`;
-    const serving = accessEndsAt == null ? null : !accessEnded;
-    const refused = from.reason === 'long_lived_rejected' && !accessEnded;
+    // Without a stop, the access token's own expiry is the proof.
+    const served: Pick<UpstreamFault, 'effect' | 'serving'> = signInStopped
+      ? NOT_SERVING
+      : accessEndsAt == null
+        ? UNKNOWN_SERVING
+        : {
+            effect: accessEnded ? notServingSince(accessEndsAt) : null,
+            serving: !accessEnded,
+          };
     switch (from.reason) {
       case 'credentials_unreadable':
         return {
@@ -336,14 +368,12 @@ export function upstreamFaults({
       case 'long_lived_rejected':
         return {
           cause: `${vendor} rejected the saved sign-in`,
-          // A rejected year-long token may already be refused before it expires.
-          effect: refused ? null : effect,
-          serving: refused ? null : serving,
+          ...served,
         };
       case 'refresh_token_expired':
       case 'long_lived_expired':
       case 'access_token_expired':
-        return { cause: 'The sign-in expired', effect, serving };
+        return { cause: 'The sign-in expired', ...served };
       case 'refresh_token_expiring':
       case 'long_lived_expiring':
         return {
@@ -351,11 +381,11 @@ export function upstreamFaults({
             from.expiresAt == null
               ? 'The sign-in expires soon'
               : `Sign-in expires in ${duration(from.expiresAt - nowUnixSecs)}`,
-          effect: accessEnded ? null : 'Still serving',
+          effect: null,
           serving: accessEnded ? null : true,
         };
       case 'refresh_token_missing':
-        return { cause: 'This sign-in cannot renew itself', effect, serving };
+        return { cause: 'This sign-in cannot renew itself', ...served };
     }
   }
 }

@@ -1,14 +1,12 @@
 import { type ReactNode, useId } from 'react';
 
-/** Title of the chosen settings place and how its changes take effect. */
+/** Title of the chosen settings place. */
 export function PlaceHeading({
   title,
   description,
-  children,
 }: {
   title: string;
-  description: ReactNode;
-  children?: ReactNode;
+  description?: string;
 }) {
   return (
     <header className="flex flex-col gap-0.5 pb-5">
@@ -19,8 +17,9 @@ export function PlaceHeading({
       >
         {title}
       </h2>
-      <p className="max-w-[75ch] text-body text-text-muted">{description}</p>
-      {children}
+      {description ? (
+        <p className="max-w-[75ch] text-body text-text-muted">{description}</p>
+      ) : null}
     </header>
   );
 }

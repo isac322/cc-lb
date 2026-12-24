@@ -5,7 +5,7 @@ import { OnboardingLink } from './OnboardingLink';
 
 const plus = <Plus aria-hidden="true" strokeWidth={1.75} />;
 
-/** Upstreams list with none configured: what an upstream is and how to add one. */
+/** Upstreams list with none configured. */
 export function UpstreamsListEmpty({
   onCreate,
 }: {
@@ -15,7 +15,6 @@ export function UpstreamsListEmpty({
     <EmptyState
       headingLevel={2}
       title="No upstreams yet"
-      description="An upstream is a provider subscription or API key that requests are sent through. Nothing can be served until there is one."
       action={
         onCreate ? (
           <Button variant="primary" iconLeft={plus} onClick={onCreate}>
@@ -42,11 +41,6 @@ export function PrincipalsListEmpty({
     <EmptyState
       headingLevel={2}
       title="No principals yet"
-      description={
-        needsUpstream && onCreate
-          ? 'A principal is a person or service that sends requests, with its own keys and caps. Add an upstream first so those requests have somewhere to go.'
-          : 'A principal is a person or service that sends requests, with its own keys and caps.'
-      }
       action={
         !onCreate ? undefined : needsUpstream ? (
           <div className="flex flex-wrap items-center gap-x-4 gap-y-2">

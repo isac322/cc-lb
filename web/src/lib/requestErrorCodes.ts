@@ -12,7 +12,8 @@ export const PRINCIPAL_ROUTER_ANCHOR = 'principal-router';
 export const PRINCIPAL_LIMITS_ANCHOR = 'principal-default-limits';
 
 export interface ErrorCodeExplanation {
-  summary: string;
+  /** What happened, when the result's title does not say it already. */
+  summary?: string;
   nextStep: string | null;
   target: ErrorCodeTarget | null;
   known: boolean;
@@ -22,46 +23,35 @@ type ErrorCodeCopy = Omit<ErrorCodeExplanation, 'known'>;
 
 const KNOWN: Record<string, ErrorCodeCopy> = {
   body_too_large: {
-    summary: 'The request body was larger than the proxy accepts.',
     nextStep: 'Send a smaller request.',
     target: null,
   },
   body_read_failed: {
-    summary: 'The proxy could not read the request body from the client.',
     nextStep: 'Retry the request; check the client connection if it repeats.',
     target: null,
   },
   invalid_json: {
-    summary: 'The request body was not valid JSON.',
     nextStep: 'Fix the request payload in the client.',
     target: null,
   },
   authentication_failed: {
-    summary: 'The proxy could not authenticate the request’s API key.',
     nextStep: 'Check that the client sends a valid, unrevoked key.',
     target: null,
   },
   principal_missing: {
-    summary: 'The key authenticated, but its principal could not be loaded.',
     nextStep: 'Check that the principal still exists.',
     target: null,
   },
   router_pipeline_unavailable: {
-    summary:
-      'The principal’s router plugin chain could not run for this request.',
     nextStep: 'Review the router chain on the principal.',
     target: 'principal-router',
   },
   route_no_upstream_after_filter: {
-    summary:
-      'The router’s filters removed every upstream, so none could serve the request.',
     nextStep:
       'Loosen the filter chain on the principal’s router, or enable an upstream it allows.',
     target: 'principal-router',
   },
   route_not_configured: {
-    summary:
-      'The router did not resolve to an available upstream for this request.',
     nextStep:
       'Review the principal’s router and check that the chosen upstream exists and is enabled.',
     target: 'principal-router',
@@ -72,7 +62,6 @@ const KNOWN: Record<string, ErrorCodeCopy> = {
     target: null,
   },
   method_not_allowed: {
-    summary: 'The endpoint exists but does not accept this HTTP method.',
     nextStep: 'Check the HTTP method the client uses.',
     target: null,
   },
@@ -88,116 +77,88 @@ const KNOWN: Record<string, ErrorCodeCopy> = {
     target: 'upstream',
   },
   drain_rejected: {
-    summary: 'The proxy was draining for shutdown and refused new requests.',
     nextStep: 'Retry once the proxy is back up.',
     target: null,
   },
   upstream_affinity_unavailable: {
-    summary:
-      'The upstream owning this session state is disabled, ineligible, or unknown (409), or affinity storage failed or routing state was stale (503).',
-    nextStep:
-      'For 409 conflicts, re-enable the owning upstream or start a fresh thread; for 503, retry once routing state refreshes or check proxy storage.',
+    nextStep: '409: turn its upstream on or start a new thread. 503: retry.',
     target: 'upstream',
   },
   limit_rejected: {
-    summary:
-      'A cap set in cc-lb for this principal or key refused the request.',
     nextStep: 'Wait for the cap’s window to reset, or raise the cap.',
     target: 'principal-limits',
   },
   signer_failed: {
-    summary:
-      'The proxy could not prepare the upstream credentials for this request.',
     nextStep:
       'Check the upstream’s credentials; reconnect it if they are unreadable or expired.',
     target: 'upstream',
   },
   upstream_dispatch_failed: {
-    summary: 'The request could not be delivered to the upstream.',
     nextStep: 'Check the upstream’s endpoint and network reachability.',
     target: 'upstream',
   },
   upstream_4xx: {
-    summary: 'The upstream rejected the request with a client error.',
-    nextStep: 'Read what the provider said for the reason.',
+    nextStep: null,
     target: 'upstream',
   },
   upstream_5xx: {
-    summary: 'The upstream failed with a server error.',
     nextStep: 'Retry; if it repeats, check the upstream’s status.',
     target: 'upstream',
   },
   upstream_stream_error: {
     summary: 'The upstream reported an error while streaming the response.',
-    nextStep: 'Read what the provider said; retry if it was transient.',
+    nextStep: 'Retry.',
     target: 'upstream',
   },
   upstream_refusal: {
-    summary: 'The model refused to complete the request.',
     nextStep: null,
     target: null,
   },
   upstream_context_window_exceeded: {
-    summary: 'The request exceeded the model’s context window.',
     nextStep:
       'Shorten the conversation or switch to a model with a larger context.',
     target: null,
   },
   tower_timeout: {
-    summary: 'The request took longer than the proxy’s timeout.',
     nextStep: 'Retry; check the upstream’s latency if it repeats.',
     target: null,
   },
   terminal_dropped: {
-    summary: 'The request ended without a recorded outcome.',
     nextStep: null,
     target: null,
   },
   client_closed_request: {
-    summary: 'The client closed the connection before the response finished.',
     nextStep: null,
     target: null,
   },
   model_not_allowed: {
-    summary:
-      'The requested model is not in this principal’s allowed models list.',
     nextStep:
       'Add the model to the principal’s allowed models, or switch the client to an allowed model.',
     target: 'principal-limits',
   },
   principal_disabled: {
-    summary: 'This principal is disabled.',
     nextStep:
       'Re-enable the principal in Principals if it should continue sending requests.',
     target: 'principal-limits',
   },
   key_revoked: {
-    summary: 'The proxy key used for this request has been revoked.',
     nextStep:
       'Issue a new proxy key or switch the client to an active credential.',
     target: 'principal-limits',
   },
   key_expired: {
-    summary: 'The proxy key used for this request has expired.',
     nextStep: 'Issue a new proxy key or rotate the client credential.',
     target: 'principal-limits',
   },
   output_cap_exceeded: {
-    summary:
-      'The request’s output token bound violated a configured output-token cap.',
-    nextStep:
-      'Send a non-negative output token bound within the principal’s configured cap. If you need more output, raise the cap.',
+    nextStep: 'Lower max output tokens, or raise the cap.',
     target: 'principal-limits',
   },
   limit_unsatisfiable: {
-    summary:
-      'This single request’s estimated size exceeds the configured cap and cannot fit even in an empty window.',
     nextStep: 'Reduce the request size or raise the principal’s cap.',
     target: 'principal-limits',
   },
   limit_unavailable: {
-    summary:
-      'The proxy could not evaluate a configured rate, cost, or concurrency limit for this request.',
     nextStep:
       'Retry shortly; if it persists, check pricing catalog or limit storage health.',
     target: null,
@@ -214,7 +175,6 @@ const LEGACY_LIMIT_REJECTIONS: Partial<Record<number, ErrorCodeCopy>> = {
     target: 'principal-limits',
   },
   401: {
-    summary: 'The proxy key used for this request was expired or revoked.',
     nextStep: 'Rotate or reissue the client’s proxy key.',
     target: 'principal-limits',
   },

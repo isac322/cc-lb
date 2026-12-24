@@ -170,7 +170,6 @@ export function ModelsEditor({
           {
             mode: 'selected',
             label: 'Only selected',
-            hint: 'requests for other models are refused',
           },
         ]}
       />
@@ -212,7 +211,6 @@ export function ModelsEditor({
         title={`Let ${principal.name} use any model?`}
         stops={[
           `The list of ${plural(principal.allowed_models.length, 'model')} is removed.`,
-          'Every model its upstreams offer becomes available, including ones added later.',
         ]}
         confirmLabel="Allow any model"
         pending={save.isPending}
@@ -354,7 +352,6 @@ export function UpstreamsEditor({
           {
             mode: 'selected',
             label: 'Only selected',
-            hint: 'requests never reach the others',
           },
         ]}
       />
@@ -439,10 +436,7 @@ export function UpstreamsEditor({
             </FieldProblem>
           ) : null}
           {noneServes ? (
-            <Notice tone="warning" title="None of these can serve now">
-              Requests from {principal.name} fail until one of them serves
-              again. Select an upstream that is serving to avoid that.
-            </Notice>
+            <Notice tone="warning" title="None of these can serve now" />
           ) : null}
         </div>
       ) : null}
@@ -471,7 +465,6 @@ export function UpstreamsEditor({
               ]
             : [
                 `The list of ${plural(principal.allowed_upstreams.length, 'upstream')} is removed.`,
-                'Its requests may use the quota of every upstream, including ones added later.',
               ]
         }
         confirmLabel={noneServes ? 'Save anyway' : 'Allow all upstreams'}
@@ -549,9 +542,7 @@ export function CapsEditor({
       onSubmit={submit}
     >
       <p className="pt-1 text-body text-text-muted">
-        {draft.length === 0
-          ? 'No caps. This principal can send as much as its upstreams allow.'
-          : `${CAP_RULE} Requests above a cap are refused with 429.`}
+        {draft.length === 0 ? 'No caps' : CAP_RULE}
       </p>
       <LimitsEditor
         value={draft}
@@ -569,7 +560,6 @@ export function CapsEditor({
         title={`Remove all caps from ${principal.name}?`}
         stops={[
           `No longer applied: ${principal.default_limits.map(capSentence).join('; ')}.`,
-          'It can then send as much as its upstreams allow.',
         ]}
         confirmLabel="Remove all caps"
         pending={save.isPending}

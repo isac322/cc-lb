@@ -106,22 +106,6 @@ export function areaPath(line: string, base: number): string {
     .join('');
 }
 
-/** True when a stretch of at least `shortest` seconds before `end` is blank. */
-export function hasGap(
-  points: readonly PlotPoint[],
-  end: number,
-  shortest: number,
-): boolean {
-  let seen = false;
-  return points.some((point, index) => {
-    if (point.value !== null) {
-      seen = true;
-      return false;
-    }
-    return seen && (points[index + 1]?.at ?? end) - point.at >= shortest;
-  });
-}
-
 const MINUTE = 60;
 const HOUR = 3600;
 const DAY = 86_400;

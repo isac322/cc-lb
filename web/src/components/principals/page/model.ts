@@ -19,13 +19,7 @@ const LEGACY_FILTERS = [
   'admin',
 ] as const;
 const SORTS = ['name', 'cost', 'active'] as const;
-export const PRINCIPAL_VIEWS = [
-  'cost',
-  'policy',
-  'usage',
-  'keys',
-  'routing',
-] as const;
+export const PRINCIPAL_VIEWS = ['cost', 'policy', 'keys', 'routing'] as const;
 
 export type StatusFilter = (typeof STATUS_FILTERS)[number];
 export type KindFilter = (typeof KIND_FILTERS)[number];
@@ -39,7 +33,7 @@ export const principalSearchSchema = z.object({
   action: z.literal('new').optional().catch(undefined),
   /** Opens a dialog of the selected principal once, then leaves the URL. */
   dialog: z.literal('issue-key').optional().catch(undefined),
-  /** The open tab; absent means the first one. */
+  /** The open tab; absent or unknown (the old `usage`) means the first one. */
   view: z.enum(PRINCIPAL_VIEWS).optional().catch(undefined),
   q: z.string().default('').catch(''),
   filter: z.enum(LEGACY_FILTERS).default('all').catch('all'),
@@ -139,7 +133,7 @@ const CAP_NOUN: Record<LimitKind, string> = {
 
 /** How the server counts: per key, and one shared count for federated sign-ins. */
 export const CAP_RULE =
-  'Each proxy key is counted on its own. All federated sign-ins are counted together, as one.';
+  'Each proxy key counts on its own; federated sign-ins count together.';
 
 /** "120 requests per minute", "$150.00 per day", "16 requests at once". */
 export function capSentence(cap: PrincipalDefaultLimit): string {

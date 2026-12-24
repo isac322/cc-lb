@@ -138,7 +138,7 @@ export function ReviewDialog({
       title={count === 0 ? 'Review the config file' : `Review ${count} ${noun}`}
       description={
         valid
-          ? 'The settings passed the check.'
+          ? undefined
           : 'Nothing is saved to the file until the errors are fixed.'
       }
       footer={
@@ -232,10 +232,10 @@ export function ReviewDialog({
         <p className="max-w-[70ch] text-body-sm text-text-muted">
           {writable
             ? file.exists
-              ? 'This replaces the config file. Comments and formatting in it are not kept. '
+              ? 'Comments and formatting in the file are lost. '
               : 'This creates the config file. '
             : 'This file is managed outside cc-lb. Apply the downloaded TOML there; comments and formatting are not kept. '}
-          The changes apply after cc-lb restarts.{' '}
+          Applies after cc-lb restarts.{' '}
           <span className="block pt-1 text-text-faint">
             <ConfigKey path={file.path} />
           </span>

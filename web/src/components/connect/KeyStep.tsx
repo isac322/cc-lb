@@ -71,12 +71,7 @@ export function KeyStep({ setup }: { setup: ConnectSetup }) {
       {source === 'have' ? (
         <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
           <p className="max-w-[65ch] min-w-0 text-body text-text-muted">
-            The setup reads it from{' '}
-            <code className="font-mono text-[0.78125rem] text-text [overflow-wrap:anywhere]">
-              ~/.config/cc-lb/proxy-key
-            </code>
-            . Not saved there yet? Run the save command in a terminal and paste
-            the key when it asks.
+            Run this in a terminal and paste {other ? 'their' : 'your'} key.
           </p>
           <CopySaveCommand />
         </div>
@@ -101,16 +96,14 @@ export function KeyStep({ setup }: { setup: ConnectSetup }) {
           </Button>
           <p className="w-full text-body-sm text-text-faint">
             {principal
-              ? `The key belongs to ${principal.name}. You see it once, then save it on ${other ? 'their' : 'this'} machine.`
+              ? `Shown once: save it on ${other ? 'their' : 'this'} machine.`
               : 'Choose the principal the key belongs to first.'}
           </p>
         </div>
       ) : (
         <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
           <p className="max-w-[65ch] text-body text-text-muted">
-            {canIssue
-              ? 'You cannot see the list of principals. Ask your cc-lb admin for a key.'
-              : 'Your role cannot issue keys. Ask your cc-lb admin for one.'}
+            Ask your cc-lb admin for a key.
           </p>
           <CopyRequest
             text={`Could you issue a cc-lb proxy key for me? I am setting up ${tool} at ${setup.shownOrigin}.`}

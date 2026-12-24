@@ -39,44 +39,25 @@ export function savedBreakdown(
   numbers: Numbers,
 ): string {
   return avoided === null
-    ? `${total(numbers, spent)} spent on renewals; what they avoided has no known price`
+    ? `${total(numbers, spent)} spent on renewals, avoided cost unknown`
     : `${total(numbers, avoided)} avoided, ${total(numbers, spent)} spent on renewals`;
 }
 
-/** The breakdown of a period and what keeps its total from being final. */
+/**
+ * What was avoided and spent in a period, and how many pauses have an unknown
+ * outcome. Empty when nothing was renewed: the headline says so.
+ */
 export function savedDetail(
   summary: CacheKeepaliveSummary,
   numbers: Numbers,
 ): string {
-  if (summary.total_spent === 0 && !summary.total_avoided) {
-    return 'No renewals in this period.';
-  }
-  return [
-    `${savedBreakdown(summary.total_avoided, summary.total_spent, numbers)}.`,
-    ...savedQualifiers(summary),
-  ].join(' ');
-}
-
-function savedQualifiers(summary: CacheKeepaliveSummary): string[] {
-  const cycles = (count: number) =>
-    count === 1 ? '1 pause' : `${count.toLocaleString('en-US')} pauses`;
-  const parts: string[] = [];
-  if (summary.evidence_status === 'pending') {
-    parts.push('Some sessions are still waiting for their next message.');
-  } else if (summary.evidence_status === 'none') {
-    parts.push('No next message seen yet.');
-  }
-  if (summary.unknown_cycles > 0 || summary.evidence_status === 'unknown') {
-    parts.push(
-      summary.unknown_cycles > 0
-        ? `Follow-up unknown for ${cycles(summary.unknown_cycles)}.`
-        : 'Follow-up unknown for some pauses.',
-    );
-  }
-  if (summary.not_needed_cycles > 0) {
-    parts.push(
-      `Renewals were not needed in ${cycles(summary.not_needed_cycles)}.`,
-    );
-  }
-  return parts;
+  const { total_avoided, total_spent, unknown_cycles } = summary;
+  if (total_spent === 0 && !total_avoided) return '';
+  const unknown =
+    unknown_cycles > 0
+      ? `, outcome of ${unknown_cycles === 1 ? '1 pause' : `${unknown_cycles.toLocaleString('en-US')} pauses`} unknown`
+      : summary.evidence_status === 'unknown'
+        ? ', some outcomes unknown'
+        : '';
+  return `${savedBreakdown(total_avoided, total_spent, numbers)}${unknown}`;
 }

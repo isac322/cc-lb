@@ -3,6 +3,7 @@ import { CheckboxInput } from '../ui/NativeControls';
 import {
   Button,
   ConfirmDialog,
+  cx,
   type DialogFinalFocusOption,
   Notice,
 } from '../ui/primitives';
@@ -129,10 +130,19 @@ export function ImpactDialog({
     >
       <div className="flex flex-col gap-5">
         {alternative ? (
-          <div className="surface-raise flex flex-wrap items-center justify-between gap-x-4 gap-y-3 rounded-md px-4 py-3">
-            <p className="min-w-0 flex-1 basis-56 text-body text-text">
-              {alternative.description ?? 'You can undo this instead.'}
-            </p>
+          <div
+            className={cx(
+              'flex flex-wrap items-center justify-between gap-x-4 gap-y-3',
+              alternative.description
+                ? 'surface-raise rounded-md px-4 py-3'
+                : undefined,
+            )}
+          >
+            {alternative.description ? (
+              <p className="min-w-0 flex-1 basis-56 text-body text-text">
+                {alternative.description}
+              </p>
+            ) : null}
             <Button disabled={pending} onClick={alternative.onSelect}>
               {alternative.label}
             </Button>

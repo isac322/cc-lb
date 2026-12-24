@@ -2,7 +2,7 @@ import { Input } from '@ui-sdk/react/input';
 import { Textarea } from '@ui-sdk/react/textarea';
 import { type FocusEvent, type ReactNode, useState } from 'react';
 import { cx, Field, INPUT_CLASS } from '../../ui/primitives';
-import { type Errors, type IssuerDraft, splitList } from './drafts';
+import type { Errors, IssuerDraft } from './drafts';
 import { Disclosure, type ShownErrors } from './parts';
 
 const MONO_INPUT_CLASS = cx(INPUT_CLASS, 'font-mono text-data');
@@ -74,7 +74,6 @@ export function IssuerFields({
       onChange({ [key]: event.target.value }),
   });
   const error = (key: TextField) => shown.show(key, errors[key]);
-  const audienceCount = splitList(draft.audiences).length;
   return (
     <div className="flex flex-col gap-5">
       <Field label="Name" required={required} error={error('name')}>
@@ -87,7 +86,7 @@ export function IssuerFields({
       <Field
         label="Issuer URL"
         required={required}
-        hint="Copy it exactly as the provider writes it, including any slash at the end."
+        hint="Exactly as the provider writes it, final slash included."
         error={error('issuerUrl')}
       >
         <Input
@@ -100,11 +99,7 @@ export function IssuerFields({
       <Field
         label="Accepted audiences"
         required={required}
-        hint={
-          audienceCount > 1
-            ? `${audienceCount} audiences. A token needs one of them.`
-            : 'Usually the client ID. Separate several with commas.'
-        }
+        hint="Usually the client ID. Separate several with commas."
         error={error('audiences')}
       >
         <Input
@@ -121,10 +116,7 @@ export function IssuerFields({
       >
         <Field
           label="Key address (JWKS URI)"
-          hint={
-            jwksHint ??
-            'Leave empty to find it through OpenID Connect discovery.'
-          }
+          hint={jwksHint ?? 'Empty: found automatically.'}
           error={error('jwksUri')}
         >
           <Input
@@ -135,7 +127,7 @@ export function IssuerFields({
         </Field>
         <Field
           label="Fixed keys (JWKS JSON)"
-          hint="For a provider cc-lb cannot reach over the network. No keys are fetched."
+          hint="Only when cc-lb cannot reach the provider."
           error={error('inlineJwks')}
         >
           <Textarea
@@ -148,7 +140,7 @@ export function IssuerFields({
         <Field
           label="Proxy header"
           labelHelp="For Google IAP, set the issuer URL to https://cloud.google.com/iap and the key address to https://www.gstatic.com/iap/verify/public_key-jwk."
-          hint="Set it when a proxy in front of cc-lb already signs people in, such as cf-access-jwt-assertion or x-goog-iap-jwt-assertion. Requests then need no token exchange."
+          hint="Only when a proxy in front of cc-lb already signs people in."
           error={error('proxyHeader')}
         >
           <Input
@@ -159,7 +151,7 @@ export function IssuerFields({
         </Field>
         <Field
           label="Fallback subject claim"
-          hint="Used only for tokens with an empty subject, such as common_name for Cloudflare service tokens. The rule must also accept it."
+          hint="For tokens with an empty subject. The rule must accept it too."
           error={error('fallbackSubjectClaim')}
         >
           <Input

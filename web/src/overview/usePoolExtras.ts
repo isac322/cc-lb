@@ -25,7 +25,7 @@ function poolCredits(
   return {
     balance: formatCreditInteger(latest.balance),
     note: partial
-      ? `${latest.contributing_upstreams} of ${latest.eligible_upstreams} upstreams reported a balance. Balances belong to separate upstreams and cannot be moved between them.`
+      ? `${latest.contributing_upstreams} of ${latest.eligible_upstreams} upstreams reported a balance.`
       : null,
   };
 }

@@ -13,16 +13,7 @@ const VIEWER = [
 
 describe('permissionSummary', () => {
   test.each([
-    [
-      'Viewer',
-      VIEWER,
-      'Sees usage, service health, upstreams, limits, principals and plugins.',
-    ],
-    [
-      'Viewer after its update',
-      [...VIEWER, 'request_events:list'],
-      'Sees usage, service health, logs, upstreams, limits, principals and plugins.',
-    ],
+    ['Viewer', VIEWER, null],
     [
       'Key manager',
       [
@@ -34,7 +25,7 @@ describe('permissionSummary', () => {
         'principals:update',
         'usage:read',
       ],
-      'Changes principals and keys. Sees usage.',
+      'Changes principals and keys.',
     ],
     [
       'Platform operator',
@@ -64,7 +55,7 @@ describe('permissionSummary', () => {
         'upstreams:update',
         'upstreams:warmup',
       ],
-      'Changes upstreams, principals and keys. Sees usage, service health, logs, the audit log, limits, federation, plugins, settings and console access.',
+      'Changes upstreams, principals and keys.',
     ],
     [
       'Security auditor',
@@ -90,7 +81,7 @@ describe('permissionSummary', () => {
         'upstreams:read_account',
         'usage:read',
       ],
-      'Sees usage, service health, logs, the audit log, upstreams, limits, principals, keys, federation, plugins and console access.',
+      null,
     ],
   ])('%s', (_role, permissions, summary) => {
     expect(permissionSummary(permissions, CATALOG_SIZE)).toBe(summary);
@@ -104,23 +95,12 @@ describe('permissionSummary', () => {
   });
 
   test.each([
-    [['request_events:get'], 'Can open and follow single requests.'],
-    [['federation_signing_keys:read'], 'Can see signing keys.'],
-    [['admin_roles:read'], 'Can see roles.'],
-    [
-      ['principals:read', 'principal_keys:revoke'],
-      'Sees principals. Can revoke proxy keys.',
-    ],
-    [
-      ['upstreams:read', 'upstreams:warmup'],
-      'Sees upstreams. Can start a warm-up.',
-    ],
-    [
-      ['config:read', 'config:export'],
-      'Sees settings. Can download the settings file.',
-    ],
+    [['principals:read', 'principal_keys:revoke'], 'Can revoke proxy keys.'],
+    [['upstreams:read', 'upstreams:warmup'], 'Can start a warm-up.'],
+    [['config:read', 'config:export'], 'Can download the settings file.'],
     [['newer:thing'], 'Can use 1 other permission.'],
-  ])('names a lone right itself: %j', (permissions, summary) => {
+    [[], 'Allows nothing yet.'],
+  ])('names a lone change itself: %j', (permissions, summary) => {
     expect(permissionSummary(permissions, CATALOG_SIZE)).toBe(summary);
   });
 });

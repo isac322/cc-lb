@@ -28,6 +28,7 @@ import {
   Button,
   buttonClassName,
   cx,
+  Hint,
   INPUT_SM_CLASS,
   PageHeader,
   Skeleton,
@@ -126,6 +127,8 @@ export interface EntityListRowContent {
   title?: string;
   /** Additional screen-reader-only state copy. */
   srOnly?: ReactNode;
+  /** More about the row, on hover and keyboard focus. */
+  hint?: string;
 }
 
 export interface EntityListToolbarProps<F extends string, S extends string> {
@@ -563,67 +566,76 @@ export function EntityList<T, F extends string, S extends string>({
     const id = getId(item);
     const row = renderRow(item);
     const selected = id === selectedId;
-    return (
-      <li key={id}>
-        <SdkButton
-          ref={(node) => {
-            if (node) rowRefs.current.set(id, node);
-            else rowRefs.current.delete(id);
-          }}
-          type="button"
-          tabIndex={id === stopId ? 0 : -1}
-          onFocus={() => setFocusId(id)}
-          onBlur={(event) => {
-            const next = event.relatedTarget;
-            const list = event.currentTarget.closest('[data-entity-rows]');
-            if (!(next instanceof Node) || !list?.contains(next)) {
-              setFocusId(null);
-            }
-          }}
-          onKeyDown={(event) => onRowKeyDown(event, id)}
-          onClick={() => {
-            focusDetailTitle(id);
-            onSelect(id);
-          }}
-          aria-current={selected ? 'true' : undefined}
-          title={row.title}
-          data-entity-id={id}
-          className={cx(
-            ENTITY_LIST_ROW_CLASS,
-            'scroll-my-8 hover:bg-hover-bg focus-visible:z-10 focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2',
-          )}
-        >
-          {row.leading != null ? (
-            <span className="flex h-5 shrink-0 items-center text-text-muted">
-              {row.leading}
-            </span>
-          ) : null}
-          <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-            <span className="flex min-w-0 items-baseline justify-between gap-3">
-              <SteadyLabel
-                text={row.name}
-                className={cx(
-                  'min-w-0 text-body wrap-anywhere',
-                  selected ? 'font-semibold' : 'font-medium',
-                  row.muted && !selected ? 'text-text-faint' : 'text-text',
-                )}
-              />
-              {row.trailing != null ? (
-                <span className="shrink-0 text-body font-medium text-text tabular-nums">
-                  {row.trailing}
-                </span>
-              ) : null}
-            </span>
-            {row.caption != null ? (
-              <span className="block min-w-0 text-body-sm text-text-faint wrap-anywhere">
-                {row.caption}
+    const button = (
+      <SdkButton
+        ref={(node) => {
+          if (node) rowRefs.current.set(id, node);
+          else rowRefs.current.delete(id);
+        }}
+        type="button"
+        tabIndex={id === stopId ? 0 : -1}
+        onFocus={() => setFocusId(id)}
+        onBlur={(event) => {
+          const next = event.relatedTarget;
+          const list = event.currentTarget.closest('[data-entity-rows]');
+          if (!(next instanceof Node) || !list?.contains(next)) {
+            setFocusId(null);
+          }
+        }}
+        onKeyDown={(event) => onRowKeyDown(event, id)}
+        onClick={() => {
+          focusDetailTitle(id);
+          onSelect(id);
+        }}
+        aria-current={selected ? 'true' : undefined}
+        title={row.hint ? undefined : row.title}
+        data-entity-id={id}
+        className={cx(
+          ENTITY_LIST_ROW_CLASS,
+          'scroll-my-8 hover:bg-hover-bg focus-visible:z-10 focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2',
+        )}
+      >
+        {row.leading != null ? (
+          <span className="flex h-5 shrink-0 items-center text-text-muted">
+            {row.leading}
+          </span>
+        ) : null}
+        <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+          <span className="flex min-w-0 items-baseline justify-between gap-3">
+            <SteadyLabel
+              text={row.name}
+              className={cx(
+                'min-w-0 text-body wrap-anywhere',
+                selected ? 'font-semibold' : 'font-medium',
+                row.muted && !selected ? 'text-text-faint' : 'text-text',
+              )}
+            />
+            {row.trailing != null ? (
+              <span className="shrink-0 text-body font-medium text-text tabular-nums">
+                {row.trailing}
               </span>
             ) : null}
           </span>
-          {row.srOnly != null ? (
-            <span className="sr-only">{row.srOnly}</span>
+          {row.caption != null ? (
+            <span className="block min-w-0 text-body-sm text-text-faint wrap-anywhere">
+              {row.caption}
+            </span>
           ) : null}
-        </SdkButton>
+        </span>
+        {row.srOnly != null ? (
+          <span className="sr-only">{row.srOnly}</span>
+        ) : null}
+      </SdkButton>
+    );
+    return (
+      <li key={id}>
+        {row.hint ? (
+          <Hint label={row.hint} side="right">
+            {button}
+          </Hint>
+        ) : (
+          button
+        )}
       </li>
     );
   };

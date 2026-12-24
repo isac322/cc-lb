@@ -1446,7 +1446,7 @@ const SEGMENT_SIZES = {
 /**
  * Single-choice segmented control (ARIA radiogroup): text options; the chosen
  * one has the fill and accent line of a chosen tab. It is a filter or a mode,
- * not a place, so it never gets brackets. Arrow keys move and
+ * not a place, so it is no `gate`. Arrow keys move and
  * select, Home/End jump to the ends; only the selected segment is tabbable.
  */
 export function SegmentedControl<T extends string | number>({
@@ -1519,7 +1519,7 @@ export function SegmentedControl<T extends string | number>({
   );
 }
 
-// ─── Drawer (right-hand sheet) ───────────────────────────────────────────────
+// ─── Drawer (edge sheet) ──────────────────────────────────────────────────────
 const DRAWER_WIDTHS = {
   md: 'sm:max-w-md',
   lg: 'sm:max-w-lg',
@@ -1527,7 +1527,8 @@ const DRAWER_WIDTHS = {
 } as const;
 
 /**
- * Right-hand sheet: full width on mobile, `width` from `sm`.
+ * Sheet from the right edge: full width on mobile, `width` from `sm`. With
+ * `side="bottom"` it rises from the bottom, as tall as its content.
  * Slides in; with reduced motion it fades instead.
  */
 export function Drawer({
@@ -1535,6 +1536,7 @@ export function Drawer({
   onOpenChange,
   title,
   description,
+  side = 'right',
   width,
   children,
   footer,
@@ -1545,14 +1547,16 @@ export function Drawer({
   onOpenChange: (open: boolean, eventDetails: DialogOpenChangeDetails) => void;
   title: ReactNode;
   description?: ReactNode;
-  width: 'md' | 'lg' | 'xl';
   children: ReactNode;
   footer?: ReactNode;
   /** Set false when the drawer content owns its scroll containers. */
   bodyScroll?: boolean;
   /** Optional focus owner for workflows opened without a Dialog.Trigger. */
   finalFocus?: DialogFinalFocusOption;
-}) {
+} & (
+  | { side?: 'right'; width: keyof typeof DRAWER_WIDTHS }
+  | { side: 'bottom'; width?: undefined }
+)) {
   const dialog = useDialogBindings(finalFocus, onOpenChange);
   const { titleRef, initialFocus } = useOpeningFocus();
   return (
@@ -1562,11 +1566,16 @@ export function Drawer({
         initialFocus={initialFocus}
         {...dialog.content}
         className={cx(
-          'fixed inset-y-0 right-0 z-50 flex w-full flex-col overflow-x-hidden surface-overlay border-l border-subtle outline-none',
+          'fixed z-50 flex w-full flex-col overflow-x-hidden surface-overlay border-subtle outline-none',
           'duration-200 ease-out',
-          'motion-safe:transition-transform motion-safe:data-[ending-style]:translate-x-full motion-safe:data-[starting-style]:translate-x-full',
+          'motion-safe:transition-transform',
           'motion-reduce:transition-opacity motion-reduce:data-[ending-style]:opacity-0 motion-reduce:data-[starting-style]:opacity-0',
-          DRAWER_WIDTHS[width],
+          side === 'bottom'
+            ? 'inset-x-0 bottom-0 mx-auto max-h-[calc(100dvh-1rem)] max-w-2xl rounded-t-[10px] motion-safe:data-[ending-style]:translate-y-full motion-safe:data-[starting-style]:translate-y-full'
+            : cx(
+                'inset-y-0 right-0 border-l motion-safe:data-[ending-style]:translate-x-full motion-safe:data-[starting-style]:translate-x-full',
+                width && DRAWER_WIDTHS[width],
+              ),
         )}
       >
         <div className="flex items-start justify-between gap-3 px-4 py-1.5 border-b border-subtle lg:py-3">

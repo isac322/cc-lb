@@ -23,6 +23,7 @@ import { BrandMark } from './BrandMark';
 import { CONNECTION_COPY, useConnection } from './connection';
 import { HelpMenu } from './HelpMenu';
 import { NavMark } from './NavMark';
+import { PageHeading } from './PageHeading';
 import { PAGE_TITLE_ID } from './pageTitle';
 import { SettingsBadge } from './SettingsBadge';
 import { modShortcut } from './shortcuts';
@@ -35,16 +36,16 @@ const FOCUS =
 /** The page's only h1. It wraps when it must; a title is never cut short. */
 function PageTitle({ title }: { title: string }) {
   return (
-    <h1
+    <PageHeading
       id={PAGE_TITLE_ID}
       tabIndex={-1}
       className={cx(
-        'wrap-break-word min-w-0 flex-[1_1_min-content] rounded-xs text-title-page text-text',
+        'wrap-break-word min-w-0 flex-[1_1_min-content] rounded-xs',
         FOCUS,
       )}
     >
       {title}
-    </h1>
+    </PageHeading>
   );
 }
 
@@ -267,7 +268,7 @@ function BarMenu({
         align="start"
         sideOffset={6}
         collisionPadding={8}
-        className="surface-overlay z-50 max-h-[var(--available-height)] w-80 overflow-y-auto rounded-[10px] p-1.5 outline-none"
+        className="surface-overlay z-50 max-h-[var(--available-height)] min-w-56 overflow-y-auto rounded-[10px] p-1.5 outline-none"
       >
         {group.items.map((item) => (
           <MenuItem
@@ -281,20 +282,13 @@ function BarMenu({
                 aria-current={item === current ? 'page' : undefined}
               />
             }
-            className="gate relative flex cursor-pointer items-start gap-2.5 rounded-sm px-2.5 py-2 text-body text-text no-underline outline-none data-[highlighted]:bg-raise-2"
+            className="gate relative flex cursor-pointer items-center gap-2.5 rounded-sm px-2.5 py-2 text-body text-text no-underline outline-none data-[highlighted]:bg-raise-2"
           >
-            <MenuItemIcon className="mt-0.5 flex size-4 shrink-0 text-text-muted">
+            <MenuItemIcon className="flex size-4 shrink-0 text-text-muted">
               <item.Icon className="size-4" strokeWidth={1.75} />
             </MenuItemIcon>
-            <span className="min-w-0 flex-1">
-              <span className="flex items-center gap-3">
-                <span className="font-medium">{item.label}</span>
-                <NavMark item={item} access={accessOf(item)} />
-              </span>
-              <span className="block text-body-sm text-text-faint">
-                {item.description}
-              </span>
-            </span>
+            <span className="font-medium">{item.label}</span>
+            <NavMark item={item} access={accessOf(item)} />
           </MenuItem>
         ))}
       </MenuContent>

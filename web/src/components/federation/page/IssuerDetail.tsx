@@ -1,7 +1,6 @@
 import { Link } from '@tanstack/react-router';
 import { Copy, History, Link2, Pencil, Plus, Trash2 } from 'lucide-react';
 import { type FederationIssuer, isPermissionDenied } from '../../../lib/api';
-import { shortIssuerHost } from '../../../lib/federationRuleSummary';
 import { auditLink } from '../../../lib/links';
 import { useNumbers } from '../../../lib/numbers';
 import { useCopyButton } from '../../../lib/useCopyButton';
@@ -25,10 +24,10 @@ import {
 import { errorText } from './errors';
 import type { EditorRequest } from './FederationPage';
 import { IdentityTable } from './IdentityTable';
-import { Breakable, CopyValue } from './parts';
+import { CopyValue } from './parts';
 import type { RiskyAction } from './RiskDialogs';
 import { RuleList } from './RuleList';
-import { countOf, signInAgo } from './ruleWords';
+import { countOf } from './ruleWords';
 import type { FederationData } from './useFederationData';
 
 export function SectionSkeleton({ label }: { label: string }) {
@@ -53,38 +52,21 @@ function statusOf(
   canEdit: boolean,
 ): StatusPart[] {
   const rules = data.rulesByIssuer?.get(issuer.id) ?? [];
-  const identities = data.identitiesByIssuer?.get(issuer.id);
   const active = rules.filter((rule) => rule.enabled).length;
   const parts: StatusPart[] = [];
   if (!issuer.enabled) {
-    parts.push({ text: 'Turned off. New sign-ins are refused.' });
-  } else if (data.rulesByIssuer && active === 0) {
+    return canEdit ? [] : [{ text: 'View only' }];
+  }
+  if (data.rulesByIssuer && active === 0) {
     parts.push({
       text:
         rules.length === 0
-          ? 'Nobody can sign in yet, because it has no rule.'
-          : 'Nobody can sign in, because all its rules are off.',
+          ? 'Nobody can sign in: it has no rule.'
+          : 'Nobody can sign in: all its rules are off.',
       tone: 'warn',
     });
   }
-  // "Nobody can sign in" already answers it while nobody has.
-  if (data.identitiesByIssuer && (identities || parts.length === 0)) {
-    const count = identities?.length ?? 0;
-    const last = Math.max(
-      0,
-      ...(identities ?? []).map((item) => item.last_seen_unix_secs),
-    );
-    parts.push({
-      text:
-        count === 0
-          ? data.identitiesCapped
-            ? 'No sign-in among the 200 latest identities.'
-            : 'Nobody has signed in yet.'
-          : `${data.identitiesCapped ? 'At least ' : ''}${countOf(count, 'identity', 'identities')} signed in, the last ${signInAgo(last, data.nowUnixSecs)}.`,
-    });
-  }
-  if (!canEdit)
-    parts.push({ text: 'Your role can view it but not change it.' });
+  if (!canEdit) parts.push({ text: 'View only' });
   return parts;
 }
 
@@ -112,8 +94,8 @@ export function IssuerDetail({
   const { rulesQuery, identitiesQuery } = data;
   const rules = data.rulesByIssuer?.get(issuer.id) ?? [];
   const identities = data.identitiesByIssuer?.get(issuer.id) ?? [];
+  const status = statusOf(issuer, data, canEditIssuers);
   const ruleNames = new Map(rules.map((rule) => [rule.id, rule.name]));
-  const host = shortIssuerHost(issuer.issuer_url);
   const editReason = canEditIssuers
     ? undefined
     : 'Your role cannot change identity providers';
@@ -138,11 +120,6 @@ export function IssuerDetail({
           onBack={onBack}
           title={issuer.name}
           titleId="federation-detail-title"
-          kind={
-            <span className="[overflow-wrap:anywhere]">
-              <Breakable text={host} />
-            </span>
-          }
           id={issuer.id}
           idLabel="Identity provider ID"
           enabled={issuer.enabled}
@@ -152,7 +129,7 @@ export function IssuerDetail({
             onRisk({ kind: 'switch-issuer', id: issuer.id })
           }
           statusSentence={
-            <StatusSentence parts={statusOf(issuer, data, canEditIssuers)} />
+            status.length > 0 ? <StatusSentence parts={status} /> : undefined
           }
           menu={
             <OverflowMenu
@@ -205,11 +182,6 @@ export function IssuerDetail({
     >
       <DetailSection
         title="Rules"
-        description={
-          canEditRules
-            ? 'who may sign in, and as whom'
-            : 'your role can view them but not change them'
-        }
         action={
           !isPermissionDenied(rulesQuery.error) &&
           (!data.rulesByIssuer || rules.length > 0)
@@ -236,7 +208,7 @@ export function IssuerDetail({
           <EmptyState
             headingLevel={4}
             title="No rules yet"
-            description={`A rule says who may sign in through ${issuer.name} and which principal they get. Without one, every sign-in is refused.`}
+            description="Every sign-in is refused until you add one."
             action={addRuleButton}
           />
         ) : (
@@ -292,11 +264,6 @@ export function IssuerDetail({
                 ? 'None among the 200 latest identities'
                 : 'Nobody has signed in yet'
             }
-            description={
-              data.identitiesCapped
-                ? 'Older sign-ins through this identity provider are not shown.'
-                : 'Each person appears here after the first sign-in, linked to their principal.'
-            }
           />
         ) : (
           <IdentityTable
@@ -319,17 +286,7 @@ export function IssuerDetail({
         )}
       </DetailSection>
 
-      <DetailSection
-        collapsible
-        title="Technical details"
-        description={`${countOf(issuer.audiences.length, 'audience')}, ${
-          issuer.inline_jwks
-            ? 'fixed keys'
-            : issuer.jwks_uri
-              ? 'keys from a set address'
-              : 'keys found automatically'
-        }${issuer.proxy_header ? ', proxy header' : ''}`}
-      >
+      <DetailSection collapsible title="Technical details">
         <DetailRows>
           <DetailRow label="Issuer URL">
             <CopyValue value={issuer.issuer_url} label="issuer URL" />
@@ -354,23 +311,11 @@ export function IssuerDetail({
               'Found through OpenID Connect discovery'
             )}
           </DetailRow>
-          <DetailRow label="How clients sign in">
-            <span className="flex flex-col gap-1">
-              <span>
-                A token exchange at{' '}
-                <span className="font-mono text-data">
-                  POST /v1/oauth/token
-                </span>{' '}
-                (RFC 7523)
-              </span>
-              {issuer.proxy_header ? (
-                <span>
-                  or the proxy header{' '}
-                  <CopyValue value={issuer.proxy_header} label="proxy header" />
-                </span>
-              ) : null}
-            </span>
-          </DetailRow>
+          {issuer.proxy_header ? (
+            <DetailRow label="Proxy header">
+              <CopyValue value={issuer.proxy_header} label="proxy header" />
+            </DetailRow>
+          ) : null}
           {issuer.fallback_subject_claim ? (
             <DetailRow label="Fallback subject claim">
               <CopyValue

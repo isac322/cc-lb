@@ -29,6 +29,7 @@ import {
   Section,
   ToggleSwitch,
 } from '../../ui/primitives';
+import { EmptyValue } from '../../ui/Table';
 import { Tabs, tabPanelProps } from '../../ui/Tabs';
 import {
   type AdminIdpPreset,
@@ -67,7 +68,6 @@ import { IssuerFields } from './IssuerFields';
 import { Disclosure, focusFirstError, useShownErrors } from './parts';
 import { PRESET_GUIDES, type PresetGuide, presetDrafts } from './presets';
 import { RuleFields } from './RuleFields';
-import { countOf } from './ruleWords';
 import type { FederationData } from './useFederationData';
 
 type Step = 'provider' | 'details' | 'finish';
@@ -85,30 +85,23 @@ const GUARDED_SEARCH = ['tab', 'selectedId'] as const;
 
 const SNIPPET_WORDS: Record<
   string,
-  { title: string; description: string; file: string }
+  { title: string; description?: string; file: string }
 > = {
   'admin-api': {
     title: 'Add the provider and its rule',
-    description:
-      'Creates the identity provider if its address is not known yet, then the rule. It never overwrites another provider.',
     file: 'Setup script (curl and jq)',
   },
   'toml-seed': {
     title: 'Or declare them in cc-lb.toml',
-    description:
-      'cc-lb creates them at startup if they are missing. Later changes made in this console win.',
+    description: 'Later changes in this console win.',
     file: 'cc-lb.toml',
   },
   'verify-exchange': {
     title: 'Check that a sign-in works',
-    description:
-      'Shows the signing keys and exchanges a token from your provider. No token is printed.',
     file: 'Check (curl and jq)',
   },
   'rotate-key': {
     title: 'Rotate the signing key, only if you mean to',
-    description:
-      'Not needed for the setup. Tokens already handed out keep working until they expire.',
     file: 'Rotation (curl and jq)',
   },
 };
@@ -117,14 +110,12 @@ const SNIPPET_WORDS: Record<
 const RULE_LATER_WORDS: typeof SNIPPET_WORDS = {
   'admin-api': {
     title: 'Add the provider',
-    description:
-      'Creates the identity provider if its address is not known yet. It adds no rule.',
+    description: 'Adds no rule.',
     file: 'Setup script (curl and jq)',
   },
   'toml-seed': {
     title: 'Or declare it in cc-lb.toml',
-    description:
-      'cc-lb creates it at startup if it is missing. Later changes made in this console win.',
+    description: 'Later changes in this console win.',
     file: 'cc-lb.toml',
   },
 };
@@ -133,8 +124,6 @@ const RULE_LATER_WORDS: typeof SNIPPET_WORDS = {
 const NOT_LIVE_WORDS: typeof SNIPPET_WORDS = {
   'verify-exchange': {
     title: 'Check the signing keys',
-    description:
-      'Shows the keys cc-lb signs with. The token exchange after that is refused until the provider and a rule are on.',
     file: 'Check (curl and jq)',
   },
 };
@@ -185,16 +174,17 @@ function claimInput(
 
 function ProviderStep({
   chosen,
-  existing,
+  notice,
   onChoose,
 }: {
   chosen: AdminIdpPreset | null;
-  existing: ReactNode;
+  notice: ReactNode;
   onChoose: (guide: PresetGuide) => void;
 }) {
   return (
-    <Section title={'Which sign\u2011in do you use?'} subtitle={existing}>
-      <ul className="-mx-3 flex flex-col">
+    <div className="flex flex-col gap-4">
+      {notice}
+      <ul aria-label="Identity providers" className="-mx-3 flex flex-col">
         {PRESET_GUIDES.map((guide) => (
           <li
             key={guide.id}
@@ -210,9 +200,11 @@ function ProviderStep({
                 <span className="block text-body font-medium text-text">
                   {guide.name}
                 </span>
-                <span className="block text-body-sm text-text-muted">
-                  {guide.audience}
-                </span>
+                {guide.audience ? (
+                  <span className="block text-body-sm text-text-muted">
+                    {guide.audience}
+                  </span>
+                ) : null}
               </span>
               {chosen === guide.id ? (
                 <span className="text-body-sm text-text-muted">Chosen</span>
@@ -226,7 +218,7 @@ function ProviderStep({
           </li>
         ))}
       </ul>
-    </Section>
+    </div>
   );
 }
 
@@ -332,20 +324,11 @@ export function AddProvider({
 
   const guide = PRESET_GUIDES.find(({ id }) => id === preset);
   const issuers = data.issuersQuery.data?.issuers;
-  const rules = data.rulesQuery.data?.rules;
-  const existing = data.issuersQuery.isError
-    ? 'The identity providers you already have could not be loaded.'
-    : !issuers
-      ? undefined
-      : issuers.length === 0
-        ? 'This is the first one.'
-        : `You already have ${countOf(issuers.length, 'identity provider')}${
-            data.rulesQuery.isError
-              ? ', rules could not be loaded'
-              : rules
-                ? ` and ${countOf(rules.length, 'rule')}`
-                : ''
-          }.`;
+  const loadNotice = data.issuersQuery.isError ? (
+    <Notice tone="warning">
+      The identity providers you already have could not be loaded.
+    </Notice>
+  ) : null;
   const knownIssuerUrl =
     issuer.issuerUrl.trim() || (preset && accountIssuerUrl(preset, account));
   const twin = knownIssuerUrl
@@ -546,12 +529,12 @@ export function AddProvider({
       label="Turn on now"
       description={
         !issuer.enabled
-          ? 'It is added turned off, so you can review it first. Sign-ins are refused until you turn it on.'
+          ? 'Sign-ins are refused until you turn it on.'
           : ruleLater
-            ? 'It is on, but nobody can sign in until it has a rule.'
+            ? 'Nobody can sign in until it has a rule.'
             : ruleIsOff
-              ? 'It is on, but nobody can sign in until you turn its rule on.'
-              : 'Everyone who matches the rule can sign in right away.'
+              ? 'Nobody can sign in until its rule is on.'
+              : undefined
       }
       disabled={pending}
       checked={issuer.enabled}
@@ -565,27 +548,19 @@ export function AddProvider({
     setStep('details');
   };
   const connectNext = (
-    <p className="text-body text-text-muted">
-      {startsLive ? 'Next, people' : 'Once sign-in works, people'} set up their
-      tools with it.{' '}
-      <Link
-        to="/connect"
-        search={{ auth: 'federation' } as never}
-        className={SECTION_LINK_CLASS}
-      >
-        Set up a client in Connect
-      </Link>
-    </p>
+    <Link
+      to="/connect"
+      search={{ auth: 'federation' } as never}
+      className={cx(SECTION_LINK_CLASS, 'self-start')}
+    >
+      Set up a client in Connect
+    </Link>
   );
   const canGenerate = !urlErrors.admin && !urlErrors.proxy;
 
   const addresses = (
     <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-      <Field
-        label="Admin URL"
-        hint="Where this console is reached."
-        error={urlErrors.admin ?? undefined}
-      >
+      <Field label="Admin URL" error={urlErrors.admin ?? undefined}>
         <Input
           type="url"
           className={cx(INPUT_CLASS, 'font-mono text-data')}
@@ -594,11 +569,7 @@ export function AddProvider({
           onChange={(event) => setAdminUrl(event.target.value)}
         />
       </Field>
-      <Field
-        label="Public proxy URL"
-        hint="Where clients send requests. It can differ from the admin URL."
-        error={urlErrors.proxy ?? undefined}
-      >
+      <Field label="Public proxy URL" error={urlErrors.proxy ?? undefined}>
         <Input
           type="url"
           className={cx(INPUT_CLASS, 'font-mono text-data')}
@@ -648,27 +619,27 @@ export function AddProvider({
   const commands = (
     <div className="flex flex-col gap-8" data-agent-secret="">
       {emailChoice}
-      {buildAdminManualSnippets(setupInput).map(
-        ({ id, title, subtitle, code }) => {
-          const words =
-            (ruleLater ? RULE_LATER_WORDS[id] : undefined) ??
-            (startsLive ? undefined : NOT_LIVE_WORDS[id]) ??
-            SNIPPET_WORDS[id];
-          return (
-            <Section key={id} title={words?.title ?? title}>
+      {buildAdminManualSnippets(setupInput).map(({ id, title, code }) => {
+        const words =
+          (ruleLater ? RULE_LATER_WORDS[id] : undefined) ??
+          (startsLive ? undefined : NOT_LIVE_WORDS[id]) ??
+          SNIPPET_WORDS[id];
+        return (
+          <Section key={id} title={words?.title ?? title}>
+            {words?.description ? (
               <p className="-mt-2 max-w-[65ch] text-body-sm text-text-muted">
-                {words?.description ?? subtitle}
+                {words.description}
               </p>
-              <CodeBlock
-                label={words?.file ?? 'Shell'}
-                copyLabel={`Copy: ${words?.title ?? title}`}
-                code={code}
-                maxLines={12}
-              />
-            </Section>
-          );
-        },
-      )}
+            ) : null}
+            <CodeBlock
+              label={words?.file ?? 'Shell'}
+              copyLabel={`Copy: ${words?.title ?? title}`}
+              code={code}
+              maxLines={12}
+            />
+          </Section>
+        );
+      })}
     </div>
   );
   const twinNotice = twin ? (
@@ -705,20 +676,17 @@ export function AddProvider({
     </Button>
   );
 
-  const matchedFields = new Set(rule.conditions.map(({ field }) => field));
-  const commandsMatching = ruleLater
-    ? undefined
-    : guide?.matching && matchedFields.has('email_domain')
-      ? 'The rule below matches the email domain.'
-      : guide?.matching && matchedFields.has('email')
-        ? 'The rule below matches one email address.'
-        : guide?.matching;
+  const commandsMatching =
+    ruleLater ||
+    rule.conditions.some(
+      ({ field }) => field === 'email' || field === 'email_domain',
+    )
+      ? undefined
+      : guide?.matching;
   const agentBrowses = !(
     presetId === 'github_actions' ||
     (presetId === 'custom_oidc' && rule.mode === 'explicit_principal')
   );
-  const providerName =
-    presetId === 'custom_oidc' ? 'the provider' : guide?.name;
   const prompt = canCopy ? buildAdminSetupPrompt(setupInput) : null;
   const agentPath = () => (
     <div
@@ -726,7 +694,8 @@ export function AddProvider({
       {...tabPanelProps('add-provider', 'agent')}
       className={cx('flex max-w-[48rem] flex-col gap-10', PANEL_FOCUS_CLASS)}
     >
-      <Section title="Identity provider" subtitle={existing}>
+      <Section title="Identity provider">
+        {loadNotice}
         <ProviderTiles value={presetId} onChange={(id) => pick(id)} />
       </Section>
       <AgentQuestions
@@ -753,22 +722,10 @@ export function AddProvider({
               {`Open ${twin.name}`}
             </Button>
           }
-        >
-          The agent asks you before it changes anything there.
-        </Notice>
+        ></Notice>
       ) : null}
       <Section title="Prompt for your coding agent">
         <div className="flex flex-col gap-4">
-          <p className="max-w-[65ch] text-body text-text-muted">
-            {agentBrowses
-              ? `It prepares ${providerName} in your browser, adds it`
-              : `It checks who exactly signs in, adds ${providerName}`}
-            {ruleLater ? '' : ' and its rule'} to cc-lb
-            {startsLive ? ' and checks a real sign-in' : ''}.{' '}
-            {agentBrowses
-              ? 'Sign-in and two-factor steps stay with you, and it asks before each change.'
-              : 'It asks before each change.'}
-          </p>
           {prompt ? (
             <CopyButton
               text={prompt}
@@ -785,10 +742,9 @@ export function AddProvider({
             </Notice>
           )}
           <p className="max-w-[65ch] text-body-sm text-text-muted">
-            The agent needs {agentBrowses ? 'a browser tool and ' : ''}
-            <code className="font-mono text-data">CC_LB_ADMIN_TOKEN</code>, the
-            admin token your cc-lb server runs with. The prompt contains no
-            secret.
+            Needs {agentBrowses ? 'a browser tool and ' : ''}
+            <code className="font-mono text-data">CC_LB_ADMIN_TOKEN</code>, your
+            server’s admin token.
           </p>
           {prompt ? (
             <div data-agent-secret="">
@@ -797,7 +753,10 @@ export function AddProvider({
                 copyLabel="Copy prompt text"
                 code={prompt}
                 wrap
-                maxLines={14}
+                // 14 whole lines under the top padding.
+                maxLines={14.4}
+                // The heading and the button above already name and copy it.
+                className="[&>figcaption]:hidden [&>section]:pt-4"
               />
             </div>
           ) : null}
@@ -806,7 +765,6 @@ export function AddProvider({
       <div className="flex flex-col gap-3 border-t border-subtle pt-5">
         <Disclosure
           title="More options"
-          summary="names, addresses, keys, rule, on or off"
           open={optionsOpen}
           onOpenChange={setOptionsOpen}
         >
@@ -817,10 +775,7 @@ export function AddProvider({
                 {turnOn}
               </div>
             </Section>
-            <Section
-              title="Connection"
-              subtitle="the agent fills in what is empty"
-            >
+            <Section title="Connection (optional)">
               <IssuerFields
                 draft={issuer}
                 onChange={(patch) => setIssuer({ ...issuer, ...patch })}
@@ -844,8 +799,7 @@ export function AddProvider({
             <Section title="First rule" action={ruleLaterButton}>
               {ruleLater ? (
                 <p className="text-body text-text-muted">
-                  The provider is added without a rule. Nobody can sign in until
-                  it has one.
+                  Nobody can sign in until it has a rule.
                 </p>
               ) : (
                 ruleFields
@@ -855,17 +809,15 @@ export function AddProvider({
         </Disclosure>
         <Disclosure
           title="Commands instead of an agent"
-          summary="curl and cc-lb.toml"
           open={commandsOpen}
           onOpenChange={setCommandsOpen}
         >
           <div className="flex flex-col gap-6 pb-6">
             <p className="max-w-[65ch] text-body text-text-muted">
-              They cover cc-lb only, so prepare the provider yourself first.
+              Covers cc-lb only, so prepare the provider first.
               {guide ? ` ${guide.prepare}` : ''}
-              {commandsMatching ? ` ${commandsMatching}` : ''} Then replace
-              every value in
-              {' <angle brackets>.'}
+              {commandsMatching ? ` ${commandsMatching}` : ''} Replace every
+              {' <angle bracket>.'}
             </p>
             {canCopy ? commands : null}
           </div>
@@ -933,7 +885,7 @@ export function AddProvider({
             {step === 'provider' ? (
               <ProviderStep
                 chosen={preset}
-                existing={existing}
+                notice={loadNotice}
                 onChoose={choose}
               />
             ) : step === 'details' ? (
@@ -971,27 +923,17 @@ export function AddProvider({
                     }
                     aside={
                       created ? (
-                        <Notice>
-                          {created.name} is already added. Only the rule is
-                          left.
-                        </Notice>
+                        <Notice>Already added. Only the rule is left.</Notice>
                       ) : (
                         twinNotice
                       )
                     }
                   />
                 </Section>
-                <Section
-                  title="First rule"
-                  subtitle={ruleLater ? undefined : 'you can add more later'}
-                  action={ruleLaterButton}
-                >
+                <Section title="First rule" action={ruleLaterButton}>
                   {ruleLater ? (
                     <p className="max-w-[65ch] text-body text-text-muted">
-                      {created?.name ??
-                        (issuer.name.trim() || 'The identity provider')}{' '}
-                      is added without a rule. Nobody can sign in through it
-                      until you add one on its page.
+                      Nobody can sign in until you add a rule.
                     </p>
                   ) : (
                     ruleFields
@@ -1028,9 +970,7 @@ export function AddProvider({
                       <DetailRows>
                         <DetailRow label="Identity provider">
                           {issuer.name.trim() || (
-                            <span className="text-text-faint">
-                              Not filled in
-                            </span>
+                            <EmptyValue label="Not filled in" />
                           )}
                         </DetailRow>
                         <DetailRow label="Issuer URL">
@@ -1039,9 +979,7 @@ export function AddProvider({
                               {issuer.issuerUrl.trim()}
                             </span>
                           ) : (
-                            <span className="text-text-faint">
-                              Not filled in
-                            </span>
+                            <EmptyValue label="Not filled in" />
                           )}
                         </DetailRow>
                         <DetailRow label="Accepted audiences">
@@ -1050,9 +988,7 @@ export function AddProvider({
                               {audiences.join(', ')}
                             </span>
                           ) : (
-                            <span className="text-text-faint">
-                              Not filled in
-                            </span>
+                            <EmptyValue label="Not filled in" />
                           )}
                         </DetailRow>
                         <DetailRow
@@ -1073,7 +1009,7 @@ export function AddProvider({
                           }
                         >
                           {ruleLater ? (
-                            'Later. Nobody can sign in until it has one.'
+                            'Later'
                           ) : (
                             <>
                               <RulePreview draft={rule} data={data} />
@@ -1100,7 +1036,6 @@ export function AddProvider({
                         </Notice>
                       ) : missing.length > 0 ? (
                         <Notice
-                          title="A few details are missing"
                           action={
                             <Button onClick={backToDetails}>Fill in</Button>
                           }
@@ -1134,9 +1069,7 @@ export function AddProvider({
                   ) : (
                     <>
                       <p className="max-w-[65ch] text-body text-text-muted">
-                        The same setup as commands for the admin API, or as
-                        cc-lb.toml. They read the admin token from
-                        CC_LB_ADMIN_TOKEN.
+                        Reads the admin token from CC_LB_ADMIN_TOKEN.
                       </p>
                       {addresses}
                       {turnOn}

@@ -1,3 +1,4 @@
+import { KeyRound } from 'lucide-react';
 import { apiKeyAccessOf } from '../../../lib/api';
 import {
   classifyVertexCredential,
@@ -6,9 +7,14 @@ import {
 import type { Upstream } from '../../../lib/queries';
 import { ValueRow } from '../../kit/ValueRow';
 import { DetailFacts, DetailSection } from '../../ui/DetailPane';
-import { HelpIcon } from '../../ui/HelpIcon';
-import { Button, StatusBadge } from '../../ui/primitives';
+import { Button } from '../../ui/primitives';
 import { RelativeTime } from '../../ui/RelativeTime';
+import {
+  CONNECTION_ANCHOR,
+  ConnectionBadge,
+  ConnectionProblem,
+  useConnectionFault,
+} from '../ConnectionFault';
 import { apiKeyRemediationMessage } from '../connect/apiKeyCopy';
 import { EndpointRow } from '../EndpointRow';
 import { Fact } from '../Fact';
@@ -19,7 +25,6 @@ export function VertexConnection({
   applyError,
   mayReplace,
   mayEditTarget,
-  wifSwitchDisabledHint,
   onReplace,
   onSwitchToWif,
   endpointEditing,
@@ -30,42 +35,48 @@ export function VertexConnection({
   mayReplace: boolean;
   /** Project and location only, for roles that may not touch the credential. */
   mayEditTarget: boolean;
-  wifSwitchDisabledHint: string | undefined;
   onReplace: () => void;
-  onSwitchToWif: () => void;
+  /** Left out while workload identity is not available. */
+  onSwitchToWif: (() => void) | undefined;
   endpointEditing: boolean;
   onEndpointEditingChange: (editing: boolean) => void;
 }) {
   const access = apiKeyAccessOf(upstream);
   const health = classifyVertexCredential(applyError);
   const installed = upstream.api_key_access != null;
-  const lastError =
-    apiKeyRemediationMessage(access?.last_error) ??
-    (isMissingCredentialError(applyError) ? null : applyError);
-  const status =
-    health === 'rejected'
-      ? ({ tone: 'danger', label: 'Rejected by Google' } as const)
-      : health === 'warning'
-        ? ({ tone: 'warn', label: 'Last check failed' } as const)
-        : !installed
-          ? ({ tone: 'danger', label: 'No credential saved' } as const)
-          : access?.verified
-            ? ({ tone: 'ok', label: 'Credential accepted' } as const)
-            : ({ tone: 'neutral', label: 'Not checked yet' } as const);
+  const remediation = apiKeyRemediationMessage(access?.last_error);
+  const lastError = remediation ?? applyError;
+  const fault = useConnectionFault(upstream);
+  const missing = isMissingCredentialError(applyError);
+  const askTo = (task: string) =>
+    `Ask someone who can edit upstreams to ${task}.`;
+  const problem = missing
+    ? mayReplace
+      ? null
+      : askTo('add a credential')
+    : health === 'rejected'
+      ? mayReplace
+        ? null
+        : askTo('replace the credential')
+      : applyError && health === 'ok'
+        ? 'cc-lb could not load this upstream with its current settings.'
+        : lastError
+          ? 'The credential could not be used for the latest request.'
+          : null;
   const vertex = upstream.vertex;
   return (
     <DetailSection
       title="Connection"
       titleAddon={
-        <>
-          <span role="status">
-            <StatusBadge tone={status.tone} label={status.label} />
-          </span>
-          <HelpIcon
-            label="Vertex credential security"
-            text="The Google credential is stored encrypted and never shown again. Use a least-privilege service account with Vertex AI User (roles/aiplatform.user) and permission to use the quota project."
-          />
-        </>
+        <ConnectionBadge
+          upstream={upstream}
+          fault={fault}
+          healthy={
+            access?.verified
+              ? { tone: 'ok', label: 'Credential accepted' }
+              : { tone: 'neutral', label: 'Not checked yet' }
+          }
+        />
       }
       description={
         access?.checked_at_unix_secs != null ? (
@@ -74,14 +85,31 @@ export function VertexConnection({
           </>
         ) : undefined
       }
+      {...CONNECTION_ANCHOR}
       action={
-        mayReplace && !wifSwitchDisabledHint ? (
-          <Button variant="ghost" onClick={onSwitchToWif}>
-            Switch to workload identity
-          </Button>
+        mayReplace ? (
+          <>
+            {onSwitchToWif ? (
+              <Button variant="ghost" onClick={onSwitchToWif}>
+                Switch to workload identity
+              </Button>
+            ) : null}
+            <Button
+              variant={
+                missing || health === 'rejected' ? 'primary' : 'secondary'
+              }
+              iconLeft={<KeyRound />}
+              onClick={onReplace}
+            >
+              {installed && !missing ? 'Replace credential' : 'Add credential'}
+            </Button>
+          </>
         ) : undefined
       }
     >
+      <ConnectionProblem code={fault?.detail ?? applyError}>
+        {[problem, remediation].filter(Boolean).join(' ')}
+      </ConnectionProblem>
       <div>
         <DetailFacts className="pb-4">
           <Fact
@@ -94,7 +122,6 @@ export function VertexConnection({
             label="Quota project"
             value={vertex?.quota_project_id ?? 'Not set'}
           />
-          {lastError ? <Fact label="Last error" value={lastError} /> : null}
         </DetailFacts>
         <ValueRow
           label="Project and location"
@@ -105,17 +132,9 @@ export function VertexConnection({
         />
         <EndpointRow
           upstream={upstream}
-          kind="credential"
           editing={endpointEditing}
           onEditingChange={onEndpointEditingChange}
         />
-        {mayReplace && wifSwitchDisabledHint ? (
-          <ValueRow
-            label="Workload identity"
-            value="Not available"
-            note={wifSwitchDisabledHint}
-          />
-        ) : null}
       </div>
     </DetailSection>
   );

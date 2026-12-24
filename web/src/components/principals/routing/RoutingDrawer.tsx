@@ -34,11 +34,9 @@ import { ConflictNotice, DraftFooter, SaveFailure } from '../draft';
 import {
   byOrder,
   changesOf,
-  changesPhrase,
   configText,
   draftOf,
   isSubscriptionsFirst,
-  picksPhrase,
   type RoutingDraft,
   type RoutingSnapshot,
   rebaseSteps,
@@ -47,8 +45,6 @@ import {
 } from './model';
 import { PluginDetailDrawer } from './PluginDetailDrawer';
 import { RoutingConflict, readRouting, useSaveRouting } from './useSaveRouting';
-
-const lowerFirst = (text: string) => text[0].toLowerCase() + text.slice(1);
 
 const NO_PLUGINS: readonly PluginEntry[] = [];
 
@@ -374,32 +370,9 @@ export function RoutingDrawer({
                 </Notice>
               ) : null}
 
-              {denied ? null : (
-                <p
-                  className="max-w-[65ch] text-body text-text"
-                  aria-live="polite"
-                >
-                  Picks an upstream by:{' '}
-                  <span className="font-medium">
-                    {lowerFirst(
-                      picksPhrase(
-                        draft.steps.map((step) => step.pluginId),
-                        draft.strategy,
-                        plugins,
-                      ),
-                    )}
-                  </span>
-                  . Changes requests:{' '}
-                  <span className="font-medium">
-                    {lowerFirst(changesPhrase(draft.shape, plugins))}
-                  </span>
-                  .
-                </p>
-              )}
               {scopedProviders !== undefined ? (
                 <p className="max-w-[65ch] text-body-sm text-text-muted">
-                  These steps run for every provider, not only for the ones
-                  selected in the provider scope.
+                  These steps run for every provider.
                 </p>
               ) : null}
               {chainReason && !denied ? (
@@ -410,9 +383,7 @@ export function RoutingDrawer({
                 <ChainNode label="Request arrives">
                   {denied
                     ? 'You need permission to see the filters and request changes.'
-                    : draft.steps.length > 0
-                      ? 'Each filter below narrows down the upstreams, in this order.'
-                      : 'No filters. Every upstream this principal can use is a candidate.'}
+                    : null}
                 </ChainNode>
                 {draft.steps.map((step, index) => {
                   const plugin = pluginOf(step.pluginId);
@@ -488,8 +459,8 @@ export function RoutingDrawer({
                   <ChainNode label="Before it is sent, change the request" last>
                     {(editing.base.shape?.length ?? 0) > 1 ? (
                       <p className="mt-1 text-body-sm text-warn-text">
-                        {editing.base.shape?.length} plugins are set here, but
-                        only one can be. Choosing another option clears them.
+                        {editing.base.shape?.length} plugins are set, only one
+                        can be. Choosing another clears them.
                       </p>
                     ) : null}
                     <div className="pt-1">

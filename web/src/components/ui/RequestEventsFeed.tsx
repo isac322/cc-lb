@@ -1,7 +1,6 @@
 import {
   type ComponentProps,
   type FocusEvent,
-  type RefObject,
   useCallback,
   useEffect,
   useMemo,
@@ -41,12 +40,10 @@ export interface RequestEventsFeedProps extends RequestEventsFeedTableProps {
   /** Told when reading starts or stops holding the rows still. */
   readonly onHeldChange?: (held: boolean) => void;
   /**
-   * Wrapper around the table. Without `compact`, `infinite` feeds load more
-   * when the end of the table scrolls into view inside it, so give it a
-   * bounded height and overflow for an in-place scroll slot.
+   * The rows scroll inside their own box, and older requests load as its end
+   * comes near. New ones enter while it is at the top and nobody reads.
    */
-  readonly tableContainerRef?: RefObject<HTMLDivElement | null>;
-  readonly tableContainerClassName?: string;
+  readonly boxed?: boolean;
 }
 
 /**
@@ -61,7 +58,7 @@ export function liveStatus(
     return { label: feed.statusLabel, tone: feed.statusColor };
   }
   return held
-    ? { label: 'Paused while you read', tone: 'neutral' }
+    ? { label: 'Paused', tone: 'neutral' }
     : { label: feed.statusLabel, tone: 'live' };
 }
 
@@ -169,21 +166,13 @@ export function RequestEventsFeed({
   showPagination = true,
   onPageChange,
   onHeldChange,
-  tableContainerRef,
-  tableContainerClassName,
+  boxed = false,
   ...tableProps
 }: RequestEventsFeedProps) {
   const infinite = feed.mode === 'infinite';
-  const growOnScroll = infinite && !tableProps.compact;
+  const growOnScroll = infinite && boxed;
   const containerRef = useRef<HTMLDivElement | null>(null);
   const sentinelRef = useRef<HTMLTableRowElement | null>(null);
-  const setContainer = useCallback(
-    (node: HTMLDivElement | null) => {
-      containerRef.current = node;
-      if (tableContainerRef) tableContainerRef.current = node;
-    },
-    [tableContainerRef],
-  );
   const { rows, newCount, held, revealed, capture, captureOnce, release } =
     useHeldRows(feed);
   useEffect(() => onHeldChange?.(held), [held, onHeldChange]);
@@ -196,6 +185,7 @@ export function RequestEventsFeed({
   );
   const showNew = () => {
     capture();
+    containerRef.current?.scrollTo({ top: 0 });
     // The button goes away with the count; keep focus in the rows.
     requestAnimationFrame(() =>
       containerRef.current
@@ -249,17 +239,40 @@ export function RequestEventsFeed({
     return <PermissionState headingLevel={tableProps.emptyHeadingLevel ?? 3} />;
   }
 
-  const releaseUnlessFocused = () => {
-    if (!containerRef.current?.contains(document.activeElement)) release();
+  const isReading = () => {
+    const container = containerRef.current;
+    return (
+      container !== null &&
+      (container.scrollTop > 0 ||
+        container.matches(':hover') ||
+        container.contains(document.activeElement))
+    );
   };
-  const onBlur = (event: FocusEvent<HTMLDivElement>) => {
-    const { currentTarget, relatedTarget } = event;
+  const releaseUnlessReading = () => {
+    if (!isReading()) release();
+  };
+  const onPointerLeave = () => {
+    const container = containerRef.current;
+    // The pointer is still "over" while its leave event runs.
+    if (
+      container?.scrollTop === 0 &&
+      !container.contains(document.activeElement)
+    ) {
+      release();
+    }
+  };
+  const onBlur = ({ currentTarget, relatedTarget }: FocusEvent) => {
     if (
       !currentTarget.contains(relatedTarget) &&
+      currentTarget.scrollTop === 0 &&
       !currentTarget.matches(':hover')
     ) {
       release();
     }
+  };
+  const onScroll = () => {
+    if ((containerRef.current?.scrollTop ?? 0) > 0) captureOnce();
+    else releaseUnlessReading();
   };
 
   return (
@@ -280,15 +293,21 @@ export function RequestEventsFeed({
           action={<Button onClick={feed.refresh}>Retry</Button>}
         >
           {rows.length > 0
-            ? `These requests are from the last successful read. ${feed.error.message}`
+            ? `Last requests read. ${feed.error.message}`
             : feed.error.message}
         </Notice>
       )}
       <div
-        ref={setContainer}
-        className={tableContainerClassName}
+        ref={containerRef}
+        // The side room keeps the mark of a selected row inside the box.
+        className={
+          boxed
+            ? '-mx-3 max-h-[min(30rem,60vh)] overflow-y-auto px-3 [--shell-bottom:0px] [--shell-top:0px]'
+            : undefined
+        }
+        onScroll={boxed ? onScroll : undefined}
         onPointerMove={captureOnce}
-        onPointerLeave={releaseUnlessFocused}
+        onPointerLeave={onPointerLeave}
         onFocus={captureOnce}
         onBlur={onBlur}
       >

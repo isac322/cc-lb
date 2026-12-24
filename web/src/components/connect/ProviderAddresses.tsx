@@ -150,13 +150,7 @@ export function ProviderAddresses({
       </Button>
       {showNotes ? (
         <p className="max-w-[70ch] text-body-sm text-text-muted">
-          Always keep the provider part of the path. Requests to a bare{' '}
-          <code className="font-mono text-[0.75rem]">/v1/models</code>, or to
-          xAI without its prefix, return 404{' '}
-          <code className="font-mono text-[0.75rem]">
-            operation_not_supported
-          </code>
-          .
+          Keep the provider part of the path, or requests return 404.
         </p>
       ) : null}
     </div>

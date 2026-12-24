@@ -12,7 +12,7 @@ function Step({
   actions,
 }: {
   title: string;
-  children: ReactNode;
+  children?: ReactNode;
   actions: ReactNode;
 }) {
   return (
@@ -22,7 +22,9 @@ function Step({
     >
       <div className="flex flex-col gap-1">
         <h2 className="text-title-section text-text">{title}</h2>
-        <p className="max-w-[65ch] text-body text-text-muted">{children}</p>
+        {children ? (
+          <p className="max-w-[65ch] text-body text-text-muted">{children}</p>
+        ) : null}
       </div>
       <div className="flex flex-wrap items-center gap-2">{actions}</div>
     </section>
@@ -85,10 +87,7 @@ export function MissingStep({
               {useKey}
             </div>
           }
-        >
-          The setup depends on the identity providers and rules on this server,
-          and they could not be read.
-        </Notice>
+        />
       );
 
     case 'federation-denied':
@@ -103,10 +102,7 @@ export function MissingStep({
               {useKey}
             </>
           }
-        >
-          Your role cannot see the identity providers and rules on this server,
-          so this page cannot write the setup for federated sign-in.
-        </Step>
+        />
       );
 
     case 'federation-missing': {
@@ -129,9 +125,7 @@ export function MissingStep({
             </>
           }
         >
-          People and workloads can sign in without a saved key once the server
-          has an identity provider with a rule, both turned on.
-          {canSetUp ? null : ' Ask your cc-lb admin to add them.'}
+          It needs an identity provider with a rule, both turned on.
         </Step>
       );
     }
@@ -190,9 +184,8 @@ export function MissingStep({
             </>
           }
         >
-          Federated sign-in on this server only covers workloads such as CI jobs
-          and clusters. To set one of those up, choose it under Sign-in and
-          address in the options.
+          Only workloads can sign in so far. To set one up, choose it under
+          Sign-in and address.
         </Step>
       );
 
@@ -223,8 +216,7 @@ export function MissingStep({
             </>
           }
         >
-          Without a rule, cc-lb refuses its sign-ins with a 403. Add or turn on
-          one, or choose another identity provider in the options below.
+          Sign-ins are refused until a rule is on.
         </Step>
       );
     }
@@ -255,11 +247,7 @@ export function MissingStep({
             </>
           }
         >
-          This server refuses proxy keys and issues no new ones (
-          <code className="font-mono text-[0.78125rem]">
-            proxy_keys.disabled = true
-          </code>
-          ). Existing keys are kept, not revoked.
+          Existing keys are kept, not revoked.
         </Step>
       );
 
@@ -287,13 +275,7 @@ export function MissingStep({
             )
           }
         >
-          A proxy key belongs to a principal: the person or service that sends
-          the requests.{' '}
-          {allowed
-            ? allOff
-              ? 'Turn one on, then issue its key here.'
-              : 'Add the first one, then issue its key here.'
-            : 'Ask your cc-lb admin to do this for you.'}
+          A proxy key belongs to a person or service.
         </Step>
       );
     }

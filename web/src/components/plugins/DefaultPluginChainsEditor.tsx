@@ -130,7 +130,7 @@ export function DefaultPluginChainsEditor({
       {
         onSuccess: (created) =>
           undoToast({
-            message: `New principals now start with ${plugin.name}.`,
+            message: `${plugin.name} added`,
             onUndo: () =>
               remove.mutate({ id: created.id, revision: created.revision }),
           }),
@@ -148,7 +148,7 @@ export function DefaultPluginChainsEditor({
     reorder.mutate(reorderBody(next), {
       onSuccess: (saved) =>
         undoToast({
-          message: `Moved ${nameOf(entry.wasm_registry_id)} to step ${index + direction + 1}.`,
+          message: `${nameOf(entry.wasm_registry_id)} is now step ${index + direction + 1}`,
           onUndo: () => {
             const byEntryId = new Map(
               saved.entries.map((item) => [item.id, item]),
@@ -172,7 +172,7 @@ export function DefaultPluginChainsEditor({
         onSuccess: () => {
           pathRef.current?.focus({ preventScroll: true });
           undoToast({
-            message: `Removed ${nameOf(entry.wasm_registry_id)}. New principals start without it.`,
+            message: `${nameOf(entry.wasm_registry_id)} removed`,
             onUndo: () =>
               insert.mutate({
                 slot: 'router',
@@ -216,9 +216,7 @@ export function DefaultPluginChainsEditor({
     const saved = await writeShape(pluginId, previous);
     if (!saved) return;
     undoToast({
-      message: pluginId
-        ? `New principals now use the shape ${nameOf(pluginId)}.`
-        : 'New principals now start without a shape.',
+      message: pluginId ? `${nameOf(pluginId)} set as shape` : 'Shape removed',
       onUndo: () =>
         void writeShape(
           previous?.wasm_registry_id ?? null,
@@ -231,8 +229,7 @@ export function DefaultPluginChainsEditor({
   return (
     <div className="flex max-w-[45rem] flex-col gap-6">
       <p className="text-body text-pretty text-text-muted">
-        Copied to a principal when it is created, by hand or at first sign-in.
-        Principals that already exist keep what they have.
+        Existing principals keep what they have.
         {canEdit ? null : ` ${NO_EDIT}`}
       </p>
       {/* Takes focus after a removal: the pressed button is gone by then. */}
@@ -243,9 +240,7 @@ export function DefaultPluginChainsEditor({
         aria-busy={busy || undefined}
       >
         <ChainPath ariaLabel="How a new principal's request finds its upstream">
-          <ChainNode label="Request">
-            Every upstream the principal may use is a candidate.
-          </ChainNode>
+          <ChainNode label="Request" />
           {steps.map((entry, index) => {
             const plugin = byId.get(entry.wasm_registry_id);
             return (
@@ -280,28 +275,20 @@ export function DefaultPluginChainsEditor({
               />
             </ChainAdd>
           ) : steps.length === 0 ? (
-            <ChainNode label="No filters">Every candidate goes on.</ChainNode>
+            <ChainNode label="No filters" />
           ) : null}
-          <ChainNode label="Strategy: first available">
-            Takes the first upstream that is left. Change it for one principal
-            in its Policy.
-          </ChainNode>
-          <ChainNode label="Upstream">
-            The request goes to the chosen provider account or API key.
-          </ChainNode>
+          <ChainNode label="Strategy: first available" />
+          <ChainNode label="Upstream" />
           <ChainNode last label="Shape">
-            <p>One plugin may change what is sent and what comes back.</p>
-            <div className="mt-2">
-              <ShapeChoice
-                plugins={plugins.filter((plugin) =>
-                  supportsSlot(plugin, 'shape'),
-                )}
-                value={shapeEntry?.wasm_registry_id ?? null}
-                pendingValue={savingShape}
-                disabled={!canEdit || replaceShape.isPending}
-                onChange={(id) => void chooseShape(id)}
-              />
-            </div>
+            <ShapeChoice
+              plugins={plugins.filter((plugin) =>
+                supportsSlot(plugin, 'shape'),
+              )}
+              value={shapeEntry?.wasm_registry_id ?? null}
+              pendingValue={savingShape}
+              disabled={!canEdit || replaceShape.isPending}
+              onChange={(id) => void chooseShape(id)}
+            />
           </ChainNode>
         </ChainPath>
       </div>

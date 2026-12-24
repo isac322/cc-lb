@@ -1,13 +1,6 @@
 import { Link } from '@tanstack/react-router';
 import { Button as SdkButton } from '@ui-sdk/react/button';
-import {
-  Dialog,
-  DialogBackdrop,
-  DialogClose,
-  DialogContent,
-  DialogTitle,
-} from '@ui-sdk/react/dialog';
-import { ChevronRight, HelpCircle, MoreHorizontal, X } from 'lucide-react';
+import { ChevronRight, HelpCircle, MoreHorizontal } from 'lucide-react';
 import { type RefObject, useCallback, useId, useState } from 'react';
 import { useDesignNavigation, usePageAccess } from '../../designs/registry';
 import type { NavItem } from '../../designs/types';
@@ -15,12 +8,12 @@ import { PreviewControls } from '../../lib/previewControls';
 import { PROVIDER_LABELS } from '../../lib/providers';
 import { useElementWidth } from '../kit/useElementWidth';
 import { ProviderLogo } from '../ui/ProviderLogo';
-import { cx } from '../ui/primitives';
+import { cx, Drawer } from '../ui/primitives';
 import { useConnection } from './connection';
 import { HelpContent } from './HelpMenu';
 import { NavMark } from './NavMark';
 import { StarOnGitHub, VersionLine } from './ProjectLinks';
-import { PAGE_TITLE_SELECTOR } from './pageTitle';
+import { PAGE_TITLE_ID } from './pageTitle';
 import { SettingsBadge } from './SettingsBadge';
 
 const TAB =
@@ -118,132 +111,123 @@ export function PhoneBar({ ref }: { ref: RefObject<HTMLElement | null> }) {
           <SettingsBadge form="corner" />
         </SdkButton>
       </nav>
-      <Dialog open={open} onOpenChange={setOpen}>
-        <DialogBackdrop className="fixed inset-0 z-40 bg-modal-backdrop transition-opacity duration-150 ease-out data-[ending-style]:opacity-0 data-[starting-style]:opacity-0" />
-        <DialogContent
-          finalFocus={leaving ? PAGE_TITLE_SELECTOR : 'trigger'}
-          className="surface-overlay fixed inset-x-0 bottom-0 z-50 mx-auto flex max-h-[calc(100dvh-1rem)] w-full max-w-2xl flex-col rounded-t-[10px] outline-none transition-transform duration-200 ease-out data-[ending-style]:translate-y-full data-[starting-style]:translate-y-full motion-reduce:transition-none"
-        >
-          <div className="flex shrink-0 items-center justify-between pb-1 pl-5 pr-2 pt-2">
-            <DialogTitle className="text-title-section text-text">
-              Navigation
-            </DialogTitle>
-            <DialogClose
-              aria-label="Close menu"
-              className="inline-flex size-11 items-center justify-center rounded-md text-text-muted transition-colors hover:bg-overlay-5 hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2"
-            >
-              <X className="size-5" strokeWidth={1.75} aria-hidden="true" />
-            </DialogClose>
-          </div>
-          <div className="min-h-0 overflow-y-auto overscroll-contain px-2 pb-[calc(0.75rem+env(safe-area-inset-bottom,0px))]">
-            <nav aria-label="All pages">
-              {groups.map((group, index) => (
-                <div
-                  key={group.id}
-                  className={cx(
-                    index > 0 && 'mt-1.5 border-t border-subtle pt-1.5',
-                  )}
-                >
-                  {group.label !== null ? (
-                    <p
-                      id={`${headingId}-${group.id}`}
-                      className="px-3 pb-1 pt-2 text-caption text-text-faint"
-                    >
-                      {group.label}
-                    </p>
-                  ) : null}
-                  <ul
-                    aria-labelledby={
-                      group.label === null
-                        ? undefined
-                        : `${headingId}-${group.id}`
-                    }
-                    className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,16rem),1fr))] gap-x-3"
+      <Drawer
+        open={open}
+        onOpenChange={setOpen}
+        side="bottom"
+        title="Navigation"
+        finalFocus={() =>
+          leaving ? document.getElementById(PAGE_TITLE_ID) : true
+        }
+      >
+        <div className="px-2 pt-1.5 pb-[calc(0.75rem+env(safe-area-inset-bottom,0px))]">
+          <nav aria-label="All pages">
+            {groups.map((group, index) => (
+              <div
+                key={group.id}
+                className={cx(
+                  index > 0 && 'mt-1.5 border-t border-subtle pt-1.5',
+                )}
+              >
+                {group.label !== null ? (
+                  <p
+                    id={`${headingId}-${group.id}`}
+                    className="px-3 pb-1 pt-2 text-caption text-text-faint"
                   >
-                    {group.items.map((item) => {
-                      const nested = item.path === '/' ? providers : [];
-                      return (
-                        <li
-                          key={item.path}
-                          className={cx(nested.length > 0 && 'col-span-full')}
+                    {group.label}
+                  </p>
+                ) : null}
+                <ul
+                  aria-labelledby={
+                    group.label === null
+                      ? undefined
+                      : `${headingId}-${group.id}`
+                  }
+                  className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,16rem),1fr))] gap-x-3"
+                >
+                  {group.items.map((item) => {
+                    const nested = item.path === '/' ? providers : [];
+                    return (
+                      <li
+                        key={item.path}
+                        className={cx(nested.length > 0 && 'col-span-full')}
+                      >
+                        <Link
+                          to={item.path}
+                          search={item.search}
+                          aria-current={
+                            item === current && !provider ? 'page' : undefined
+                          }
+                          onClick={leave}
+                          className={SHEET_ROW}
                         >
-                          <Link
-                            to={item.path}
-                            search={item.search}
-                            aria-current={
-                              item === current && !provider ? 'page' : undefined
-                            }
-                            onClick={leave}
-                            className={SHEET_ROW}
+                          <item.Icon
+                            className="size-5 shrink-0 text-text-muted"
+                            strokeWidth={1.75}
+                            aria-hidden="true"
+                          />
+                          {item.label}
+                          <NavMark item={item} access={accessOf(item)} />
+                        </Link>
+                        {nested.length > 0 ? (
+                          <ul
+                            aria-label="Providers"
+                            className="ml-8 grid grid-cols-[repeat(auto-fill,minmax(min(100%,8rem),1fr))] gap-x-3"
                           >
-                            <item.Icon
-                              className="size-5 shrink-0 text-text-muted"
-                              strokeWidth={1.75}
-                              aria-hidden="true"
-                            />
-                            {item.label}
-                            <NavMark item={item} access={accessOf(item)} />
-                          </Link>
-                          {nested.length > 0 ? (
-                            <ul
-                              aria-label="Providers"
-                              className="ml-8 grid grid-cols-[repeat(auto-fill,minmax(min(100%,8rem),1fr))] gap-x-3"
-                            >
-                              {nested.map((id) => (
-                                <li key={id}>
-                                  <Link
-                                    to="/providers/$provider"
-                                    params={{ provider: id }}
-                                    aria-current={
-                                      id === provider ? 'page' : undefined
-                                    }
-                                    onClick={leave}
-                                    className={SHEET_ROW}
-                                  >
-                                    <ProviderLogo provider={id} size={16} />
-                                    {PROVIDER_LABELS[id]}
-                                  </Link>
-                                </li>
-                              ))}
-                            </ul>
-                          ) : null}
-                        </li>
-                      );
-                    })}
-                  </ul>
-                </div>
-              ))}
-            </nav>
-            <div className="mt-2 border-t border-subtle pt-2">
-              <details className="shell-term">
-                <summary className={cx(SHEET_ROW, 'cursor-pointer')}>
-                  <HelpCircle
-                    className="size-5 shrink-0 rotate-0! text-text-muted"
-                    strokeWidth={1.75}
-                    aria-hidden="true"
-                  />
-                  Help and glossary
-                  <ChevronRight
-                    className="ml-auto size-4 shrink-0 text-text-faint"
-                    strokeWidth={1.75}
-                    aria-hidden="true"
-                  />
-                </summary>
-                <div className="pb-2 pl-1">
-                  <HelpContent shortcuts={false} />
-                </div>
-              </details>
-              <div className="flex flex-wrap items-center justify-between">
-                <StarOnGitHub />
-                <VersionLine version={version} />
+                            {nested.map((id) => (
+                              <li key={id}>
+                                <Link
+                                  to="/providers/$provider"
+                                  params={{ provider: id }}
+                                  aria-current={
+                                    id === provider ? 'page' : undefined
+                                  }
+                                  onClick={leave}
+                                  className={SHEET_ROW}
+                                >
+                                  <ProviderLogo provider={id} size={16} />
+                                  {PROVIDER_LABELS[id]}
+                                </Link>
+                              </li>
+                            ))}
+                          </ul>
+                        ) : null}
+                      </li>
+                    );
+                  })}
+                </ul>
               </div>
-              <div className="px-3 empty:hidden">
-                <PreviewControls embedded />
+            ))}
+          </nav>
+          <div className="mt-2 border-t border-subtle pt-2">
+            <details className="shell-term">
+              <summary className={cx(SHEET_ROW, 'cursor-pointer')}>
+                <HelpCircle
+                  className="size-5 shrink-0 rotate-0! text-text-muted"
+                  strokeWidth={1.75}
+                  aria-hidden="true"
+                />
+                Help and glossary
+                <ChevronRight
+                  className="ml-auto size-4 shrink-0 text-text-faint"
+                  strokeWidth={1.75}
+                  aria-hidden="true"
+                />
+              </summary>
+              <div className="pb-2 pl-1">
+                <HelpContent shortcuts={false} />
               </div>
+            </details>
+            <div className="flex flex-wrap items-center justify-between">
+              <StarOnGitHub />
+              <VersionLine version={version} />
+            </div>
+            <div className="px-3 empty:hidden">
+              <PreviewControls embedded />
             </div>
           </div>
-        </DialogContent>
-      </Dialog>
+        </div>
+      </Drawer>
     </>
   );
 }

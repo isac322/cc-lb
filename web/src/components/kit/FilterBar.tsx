@@ -433,7 +433,7 @@ function InlineFilterBar({
           className="h-7 min-w-32 flex-1 bg-transparent px-1 text-body text-text outline-none placeholder:text-text-faint"
           placeholder={
             field
-              ? (field.description ?? 'Type or choose')
+              ? field.description
               : value.length > 0
                 ? 'Add a filter'
                 : placeholder

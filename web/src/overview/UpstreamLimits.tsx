@@ -7,7 +7,6 @@ import {
   UsedPercent,
 } from '../components/kit/LimitRows';
 import { PageSection } from '../components/kit/PageSection';
-import { TONE_TEXT } from '../components/kit/StatusSentence';
 import { useElementWidth } from '../components/kit/useElementWidth';
 import { HelpIcon } from '../components/ui/HelpIcon';
 import { Lane } from '../components/ui/Lane';
@@ -30,6 +29,10 @@ import {
 } from '../components/ui/Table';
 import { UpstreamType } from '../components/ui/UpstreamType';
 import { WindowSwatch } from '../components/ui/WindowSwatch';
+import {
+  FaultMark,
+  faultSentences,
+} from '../components/upstreams/page/UpstreamRow';
 import { UpstreamCouponAction } from '../components/upstreams/UpstreamCouponAction';
 import { windowLabel } from '../lib/api';
 import { useOrdinaryPermission } from '../lib/authSession';
@@ -58,8 +61,7 @@ import {
 import { LogsLink } from './LogsLink';
 import { RANGE_WORDS, stepFor } from './useOverviewRange';
 
-const RESETS_HELP =
-  'Saved limit resets of the subscription. Each clears a used-up limit once, before its own reset time. Past resets are on the upstream page.';
+const RESETS_HELP = 'Each clears a used-up limit once, before its own reset.';
 
 /** Opens the shared dialog of limit resets; the count is what is left. */
 function LimitResetButton({
@@ -98,7 +100,7 @@ function LimitResetButton({
       <Hint
         label={
           <span className="block max-w-72 whitespace-normal">
-            {`${count}. Each clears a used-up limit once. Open to use one or see past resets.${groups ? ` ${groups}.` : ''}`}
+            {groups ? `${count}. ${groups}.` : count}
           </span>
         }
       >
@@ -192,14 +194,13 @@ function UpstreamName({ state }: { state: UpstreamState }) {
       {off ? (
         <span className="block text-caption text-text-faint">Off</span>
       ) : null}
-      {faults.map(({ code, cause, severity }) => (
-        <span
-          key={code}
-          className={cx('block text-caption', TONE_TEXT[severity])}
-        >
-          {cause}
-        </span>
-      ))}
+      {faults.length > 0 ? (
+        <Hint label={faultSentences(state)} side="bottom">
+          <span className="block w-fit text-caption">
+            <FaultMark state={state} />
+          </span>
+        </Hint>
+      ) : null}
     </>
   );
 }
@@ -318,17 +319,14 @@ export function UpstreamLimits({
         ? pricingQualifier(use)
         : `${numbers.cost(use?.costMicros ?? 0)} ${words}`;
     return (
-      <>
-        {'No subscription quota. '}
-        <LogsLink
-          target={{ upstream: upstream.id, range }}
-          plain={<span className="text-text tabular-nums">{text}</span>}
-          label={`${text}, requests of ${upstream.name} in Logs`}
-          className="touch-target rounded-sm text-text tabular-nums underline decoration-border-strong underline-offset-4 hover:decoration-current focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
-        >
-          {text}
-        </LogsLink>
-      </>
+      <LogsLink
+        target={{ upstream: upstream.id, range }}
+        plain={<span className="text-text tabular-nums">{text}</span>}
+        label={`${text}, requests of ${upstream.name} in Logs`}
+        className="touch-target rounded-sm text-text tabular-nums underline decoration-border-strong underline-offset-4 hover:decoration-current focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+      >
+        {text}
+      </LogsLink>
     );
   };
 
@@ -445,6 +443,7 @@ export function UpstreamLimits({
                 <p className="text-body-sm text-text-faint">{spendOf(state)}</p>
               ) : (
                 <LimitRows
+                  legend={false}
                   limits={(state.limits ?? NO_LIMITS).map(limitRowOf)}
                   credits={balance === null ? null : { balance }}
                 />
@@ -458,12 +457,6 @@ export function UpstreamLimits({
   return (
     <PageSection
       title="Upstreams"
-      titleAddon={
-        <HelpIcon
-          label="About these figures"
-          text="Each limit as it was last read, whatever the time range above says. The upright mark is even pace."
-        />
-      }
       subtitle={numbers.exact(states.length)}
       action={
         <Link to="/upstreams" className={SECTION_LINK_CLASS}>
@@ -472,9 +465,7 @@ export function UpstreamLimits({
       }
     >
       {limitsError ? (
-        <Notice tone="warning" title="Limit readings could not be refreshed">
-          The table shows the last readings that arrived.
-        </Notice>
+        <Notice tone="warning" title="Limit readings could not be refreshed" />
       ) : null}
       {credits.isError ? (
         <Notice

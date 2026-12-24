@@ -194,7 +194,7 @@ export function CreditBudgetEditor({
           labelHelp={
             <HelpIcon
               label="Already spent"
-              text="What was used before tracking starts. Leave it empty for a new grant."
+              text="Spent before tracking starts. Empty for a new grant."
             />
           }
           error={shownError('spent')}
@@ -208,11 +208,7 @@ export function CreditBudgetEditor({
             placeholder="0"
           />
         </Field>
-        <Field
-          label="Tracking start (UTC)"
-          hint="Empty means from today."
-          error={shownError('start')}
-        >
+        <Field label="Tracking start (UTC)" error={shownError('start')}>
           <Input
             {...field('start')}
             aria-label="Tracking start (UTC)"

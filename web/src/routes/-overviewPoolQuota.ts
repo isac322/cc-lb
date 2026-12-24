@@ -24,7 +24,14 @@ export function poolQuotaWindowsPresent(
   return defaults.filter((window) => {
     const entry = history?.find((candidate) => candidate.window === window);
     const current = entry?.current;
-    if (current?.eligible_upstreams === 0) return false;
+    // Nobody serves it now, but its line of the range still counts.
+    if (current?.eligible_upstreams === 0) {
+      return (
+        entry?.series.some((point) =>
+          Number.isFinite(point.utilization_percent),
+        ) === true
+      );
+    }
     if (isXaiQuotaWindow(window)) {
       return (
         Number.isFinite(current?.utilization_percent) ||

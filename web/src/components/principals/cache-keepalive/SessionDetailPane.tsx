@@ -192,7 +192,7 @@ export function SessionDetailPane({
           </p>
           <p className="mt-1 text-body text-text-muted">
             {gone
-              ? 'Its record was removed after the retention period.'
+              ? 'Its record was removed.'
               : (query.error?.message ?? 'The server sent no session.')}
           </p>
         </div>
@@ -244,7 +244,7 @@ export function SessionDetailPane({
   const followUps = (
     [
       [outcomes.observed, 'seen'],
-      [outcomes.not_needed, 'came before renewals were needed'],
+      [outcomes.not_needed, 'before a renewal was needed'],
       [outcomes.no_follow_up, 'never came'],
       [outcomes.unknown, 'unknown'],
       [outcomes.pending, 'still awaited'],
@@ -255,7 +255,7 @@ export function SessionDetailPane({
   if (session.state === 'in_request') {
     notes.push({
       id: 'in-request',
-      text: 'A request is running in this session. Renewals wait until it finishes.',
+      text: 'Waits for the running request.',
     });
   } else if (
     session.reason &&
@@ -269,7 +269,7 @@ export function SessionDetailPane({
     notes.push({
       id: 'retention',
       testId: 'cache-keepalive-12h-retention',
-      text: 'The provider keeps this cache for 12 hours. That is recorded here; the session is never renewed.',
+      text: 'Kept 12 hours by the provider, never renewed.',
     });
   }
 
@@ -298,18 +298,19 @@ export function SessionDetailPane({
           </span>
         </div>
         <p className="mt-0.5 max-w-[65ch] text-body text-text-muted">
-          {savedBreakdown(session.total_avoided, session.total_spent, numbers)}.
+          {savedBreakdown(session.total_avoided, session.total_spent, numbers)}
         </p>
         <p className="mt-2 text-body-sm text-text-muted">
           Last request <RelativeTime ts={session.last_message_at_ms} />
           {session.upstream ? ` on ${session.upstream}` : ''}
           {session.ttl ? `, ${TTL_LABEL[session.ttl]}` : ''}
         </p>
-        <p className="text-body-sm text-text-muted">
-          {followUps.length > 0
-            ? `Next messages: ${followUps.map(([count, label]) => `${count} ${label}`).join(', ')}`
-            : 'No next message seen yet'}
-        </p>
+        {followUps.length > 0 ? (
+          <p className="text-body-sm text-text-muted">
+            Next messages:{' '}
+            {followUps.map(([count, label]) => `${count} ${label}`).join(', ')}
+          </p>
+        ) : null}
         <div className="mt-1 flex items-center gap-1">
           <span className="min-w-0 font-mono text-data text-text-muted [overflow-wrap:anywhere]">
             {shortThreadDisplay(session.id)}
@@ -335,7 +336,7 @@ export function SessionDetailPane({
             title="Refresh failed."
             action={<Button onClick={() => query.refetch()}>Retry</Button>}
           >
-            Showing the last successful detail.
+            Last detail read.
           </Notice>
         ) : null}
         {session.error !== null ? (
@@ -367,6 +368,10 @@ export function SessionDetailPane({
                   >
                     <TimeRail
                       gap={gap}
+                      showTokens={
+                        index === 0 ||
+                        gap.cached_tokens !== railGaps[index - 1].cached_tokens
+                      }
                       title={title}
                       turns={railTurns[index]}
                       synthesized={synthesized}
@@ -409,9 +414,6 @@ export function SessionDetailPane({
             className="tabular-nums"
           >
             <h4 className="text-body font-medium text-text">Other renewals</h4>
-            <p className="text-body-sm text-text-muted">
-              Recorded, but they match no moment on the timelines above.
-            </p>
             <ul className="mt-2 divide-y divide-subtle border-t border-subtle text-body-sm">
               {unmatched.map((turn) => (
                 <li

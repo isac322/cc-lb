@@ -219,7 +219,7 @@ function DeletedSessions({ summary }: { summary: CacheKeepaliveSummary }) {
         )}
         <HelpIcon
           label="Deleted sessions help"
-          text="Session records are removed after the retention period, but their renewal cost stays in the totals."
+          text="Their records are gone, but the totals still count them."
         />
       </span>
       <span className="text-right text-text">
@@ -245,6 +245,7 @@ function DrawerSummary({
   onHorizonChange: (horizon: CacheKeepaliveHorizon) => void;
 }) {
   const numbers = useNumbers();
+  const detail = summary ? savedDetail(summary, numbers) : '';
   return (
     <header
       className="flex shrink-0 flex-wrap items-start justify-between gap-x-6 gap-y-3 border-b border-subtle px-4 py-4"
@@ -262,11 +263,13 @@ function DrawerSummary({
               <span className="text-title-page text-text">
                 {savedHeadline(summary.cost_saved, numbers)}
               </span>{' '}
-              {horizon === 'all' ? 'in all recorded time' : `in ${horizon}`}
+              {horizon === 'all' ? 'in all time' : `in ${horizon}`}
             </p>
-            <p className="mt-0.5 max-w-[70ch] text-body text-text-muted">
-              {savedDetail(summary, numbers)}
-            </p>
+            {detail ? (
+              <p className="mt-0.5 max-w-[70ch] text-body text-text-muted">
+                {detail}
+              </p>
+            ) : null}
           </>
         ) : (
           <p className="text-body text-text-muted">No summary available</p>
@@ -461,9 +464,7 @@ export function CacheKeepaliveSessionsDrawer({
       }}
       title="Cache keepalive sessions"
       description={
-        enabled
-          ? principal.name
-          : `${principal.name}. Keepalive is off, so these are past sessions.`
+        enabled ? principal.name : `${principal.name}, keepalive is off`
       }
       width="xl"
       bodyScroll={false}
@@ -488,7 +489,7 @@ export function CacheKeepaliveSessionsDrawer({
               title="Refresh failed."
               action={<Button onClick={() => query.refetch()}>Retry</Button>}
             >
-              Showing the sessions read before.
+              Last sessions read.
             </Notice>
           </div>
         ) : null}
@@ -515,21 +516,13 @@ export function CacheKeepaliveSessionsDrawer({
             </div>
           ) : !hasContent ? (
             <div className="px-4">
-              {enabled ? (
-                <EmptyState
-                  title="No sessions in this range"
-                  description="A session appears once a client goes idle and its prompt cache can be renewed. Try a longer range."
-                />
-              ) : (
-                <EmptyState
-                  title={
-                    horizon === 'all'
-                      ? 'No sessions recorded'
-                      : 'No past sessions in this range'
-                  }
-                  description={`Turn cache keepalive on for ${principal.name} to record sessions.`}
-                />
-              )}
+              <EmptyState
+                title={
+                  horizon === 'all'
+                    ? 'No sessions recorded'
+                    : 'No sessions in this range'
+                }
+              />
             </div>
           ) : (
             <div className="md:grid md:h-full md:grid-cols-[18rem_minmax(0,1fr)] md:divide-x md:divide-subtle lg:grid-cols-[20rem_minmax(0,1fr)]">
@@ -609,8 +602,7 @@ export function CacheKeepaliveSessionsDrawer({
                     data-testid="cache-keepalive-session-no-longer-listed"
                   >
                     <p className="text-body text-text-muted">
-                      This session is no longer in this list. It may be outside
-                      the chosen range.
+                      This session is not in the chosen range.
                     </p>
                     <BackToSessions onClick={back} className="mt-3 -ml-3" />
                   </div>

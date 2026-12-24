@@ -14,7 +14,6 @@ import type {
   WifSubjectSource,
   WifTargetProvider,
 } from '../../lib/api';
-import { HelpIcon } from '../ui/HelpIcon';
 import {
   Button,
   Field,
@@ -441,7 +440,7 @@ export function WifConfigForm({
   showAnthropicQuickFill = true,
   enforcePreflight = false,
   showEndpointDisclosure = true,
-  endpointHint = 'Requests go here instead of the provider default endpoint (HTTPS required unless explicitly allowlisted).',
+  endpointHint = 'HTTPS, unless allowlisted.',
 }: {
   kind: UpstreamKind;
   draft: WifFormDraft;
@@ -583,9 +582,9 @@ export function WifConfigForm({
           }
           hint={
             isAzureImds
-              ? 'Required for Microsoft Entra ID (e.g. api://<APP_ID>); must match Entra App Registration URI and provider Allowed audience.'
+              ? 'Must match the Entra app and the provider’s allowed audience.'
               : draft.exchangeKind === 'google_sts'
-                ? `Leave blank to match Workload Identity Provider (${autoAudience}). Set only if GCP provider configures Allowed audiences.`
+                ? 'Leave blank unless the provider sets allowed audiences.'
                 : `Leave blank to use ${autoAudience}.`
           }
         >
@@ -683,13 +682,7 @@ export function WifConfigForm({
       compatibleIdentities.length === 1 &&
       selectedIdentity ? (
         <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5 text-body">
-          <span className="inline-flex items-center gap-1.5 text-text-muted">
-            Workload identity
-            <HelpIcon
-              label="Server workload identity"
-              text="Identities are declared in cc-lb.toml or the Helm values and listed in Settings. cc-lb makes a short-lived token from one whenever this upstream needs it."
-            />
-          </span>
+          <span className="text-text-muted">Workload identity</span>
           <span className="font-mono text-[0.8125rem] text-text">
             {selectedIdentity.id}
           </span>
@@ -700,12 +693,6 @@ export function WifConfigForm({
       ) : !hideIdentitySelector && compatibleIdentities.length > 0 ? (
         <Field
           label="Workload identity"
-          labelHelp={
-            <HelpIcon
-              label="Deployment workload identities"
-              text="Which of the server’s identities cc-lb uses to sign in to this upstream."
-            />
-          }
           hint={
             selectedIdentity
               ? `${IDENTITY_KIND_SHORT[selectedIdentity.kind]} · ${selectedIdentity.target_summary}${
@@ -926,7 +913,7 @@ export function WifConfigForm({
           </Field>
           <Field
             label="Organization ID (optional)"
-            hint="Matches this upstream with your OpenAI reporting key."
+            hint="Needed for reported usage."
           >
             <Input
               aria-label="OpenAI Organization ID"
@@ -938,10 +925,7 @@ export function WifConfigForm({
               onChange={(e) => set('openaiOrgId', e.target.value)}
             />
           </Field>
-          <Field
-            label="Project ID (optional)"
-            hint="Limits usage and cost figures to one project."
-          >
+          <Field label="Project ID (optional)">
             <Input
               aria-label="OpenAI Project ID"
               className={INPUT_CLASS}
@@ -958,7 +942,7 @@ export function WifConfigForm({
           <div className="sm:col-span-2">
             <Field
               label="Workload Identity Provider"
-              hint="The full resource name. An https:// address is converted for you."
+              hint="Full resource name or https:// address."
             >
               <Input
                 aria-label="Workload Identity Provider"
@@ -1132,7 +1116,7 @@ export function WifConfigForm({
                 description={
                   runtime?.preflight_supported === false
                     ? 'This admin server cannot check the sign-in before saving.'
-                    : 'Skip the live sign-in test. The upstream stays unverified until you re-check it.'
+                    : 'Stays unverified until you re-check it.'
                 }
                 checked={
                   runtime?.preflight_supported === false || draft.skipPreflight

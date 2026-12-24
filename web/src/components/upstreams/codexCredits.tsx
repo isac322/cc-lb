@@ -10,7 +10,7 @@ export interface CodexCreditFacts {
     | 'Unlimited'
     | 'Available'
     | 'Unknown';
-  tone: 'danger' | 'ok' | 'neutral';
+  tone: 'ok' | 'neutral';
   statusSource: string;
   balance: string | null;
   balanceStale: boolean;
@@ -391,12 +391,7 @@ function evaluateCodexCredits(
     noCredits: false,
     facts: {
       status,
-      tone:
-        status === 'Blocked'
-          ? 'danger'
-          : status === 'Available' || status === 'Unlimited'
-            ? 'ok'
-            : 'neutral',
+      tone: status === 'Available' || status === 'Unlimited' ? 'ok' : 'neutral',
       statusSource,
       freshnessObservations,
       balance: balanceObservation?.snapshot.credits?.balance ?? null,

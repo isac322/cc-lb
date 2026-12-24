@@ -1,10 +1,8 @@
-import { ChevronDown } from 'lucide-react';
 import {
   type KeyboardEvent,
   type PointerEvent,
   type ReactNode,
   useEffect,
-  useId,
   useMemo,
   useRef,
   useState,
@@ -20,12 +18,8 @@ import {
   SECTION_LINK_CLASS,
   Skeleton,
 } from '../components/ui/primitives';
-import {
-  type EventsHistogramRange,
-  isPermissionDenied,
-  type SummaryTotals,
-} from '../lib/api';
-import { useOrdinaryPermission } from '../lib/authSession';
+import { StackedBar } from '../components/ui/StackedBar';
+import { isPermissionDenied, type SummaryTotals } from '../lib/api';
 import { cacheHitRatio, sumTokens } from '../lib/format';
 import type { LogStatusFilter } from '../lib/logRows';
 import { percent, useNumbers } from '../lib/numbers';
@@ -35,17 +29,10 @@ import {
   sumPricingCounts,
 } from '../lib/pricingCompleteness';
 import type { ProviderFamily } from '../lib/providers';
-import { useEventsHistogram, useSummary, useUsage } from '../lib/queries';
+import { useSummary } from '../lib/queries';
 import type { TimePreset } from '../lib/timePresets';
 import { LogsLink } from './LogsLink';
-import {
-  COST_HELP,
-  histogramSpan,
-  sumTraffic,
-  type TrafficPoint,
-  type TrafficTotals,
-  trafficPoints,
-} from './trafficModel';
+import { type TrafficPoint, trafficPoints } from './trafficModel';
 import { RANGE_WORDS, stepFor } from './useOverviewRange';
 
 /** Below `lg` a help icon's 44px target grows away from the link beside it. */
@@ -88,9 +75,11 @@ interface Metric {
   exact?: string | undefined;
   help?: string;
   status?: LogStatusFilter;
-  sub: ReactNode;
+  sub?: ReactNode;
   value: (point: TrafficPoint) => number | null;
   format: (value: number, point: TrafficPoint) => string;
+  /** Beside the figure, in small print. */
+  aside?: string | undefined;
   /** The trend's colour; neutral without one. */
   color?: string | undefined;
   /** A share drawn dashed over the trend on its own 0 to 100 % scale. */
@@ -116,79 +105,75 @@ function Trend({
   cursor: TrafficPoint | null;
 }) {
   const [ref, width] = useElementWidth<HTMLDivElement>();
-  const { value, format } = metric;
-  const peak = useMemo(
-    () =>
-      points.reduce<TrafficPoint | null>(
-        (top, point) =>
-          (value(point) ?? 0) > (top ? (value(top) ?? 0) : 0) ? point : top,
-        null,
-      ),
+  const { value } = metric;
+  const highest = useMemo(
+    () => points.reduce((top, point) => Math.max(top, value(point) ?? 0), 0),
     [points, value],
   );
-  const highest = peak ? (value(peak) ?? 0) : 0;
   const max = highest > 0 ? highest : 1;
   const share = metric.share;
-  const shareAt = cursor && share ? share.value(cursor) : null;
   const span = Math.max(1, end - start);
   const x = (at: number) => ((at - start) / span) * Math.max(0, width - 1.5);
-  const at = cursor ? value(cursor) : null;
   return (
-    <>
-      <p className="mt-3 text-caption text-text-faint tabular-nums">
-        {cursor ? (
-          <span className="font-medium text-text">
-            {at === null || !cursor ? 'No figure' : format(at, cursor)}
-            {shareAt === null ? null : `, ${percent(shareAt)} ${share?.label}`}
-          </span>
-        ) : peak ? (
-          `Trend, peak ${format(highest, peak)}`
-        ) : (
-          'Trend'
-        )}
-      </p>
-      <div ref={ref} className="mt-1" style={{ height: TREND_HEIGHT }}>
-        <svg
-          aria-hidden="true"
-          width={width}
-          height={TREND_HEIGHT}
-          className="block overflow-visible"
-        >
+    <div ref={ref} className="mt-3" style={{ height: TREND_HEIGHT }}>
+      <svg
+        aria-hidden="true"
+        width={width}
+        height={TREND_HEIGHT}
+        className="block overflow-visible"
+      >
+        <path
+          d={`M0 ${TREND_HEIGHT - 0.5}H${width}`}
+          className="stroke-border"
+          shapeRendering="crispEdges"
+        />
+        <path
+          d={trendPath(points, value, x, max)}
+          fill="none"
+          style={{ stroke: metric.color ?? 'var(--color-text-muted)' }}
+          strokeWidth={1.25}
+          strokeLinejoin="round"
+          strokeLinecap="round"
+        />
+        {share ? (
           <path
-            d={`M0 ${TREND_HEIGHT - 0.5}H${width}`}
-            className="stroke-border"
-            shapeRendering="crispEdges"
-          />
-          <path
-            d={trendPath(points, value, x, max)}
+            d={trendPath(points, share.value, x, 100)}
             fill="none"
-            style={{ stroke: metric.color ?? 'var(--color-text-muted)' }}
+            style={{ stroke: share.color }}
             strokeWidth={1.25}
+            strokeDasharray="3 2"
             strokeLinejoin="round"
-            strokeLinecap="round"
           />
-          {share ? (
-            <path
-              d={trendPath(points, share.value, x, 100)}
-              fill="none"
-              style={{ stroke: share.color }}
-              strokeWidth={1.25}
-              strokeDasharray="3 2"
-              strokeLinejoin="round"
-            />
-          ) : null}
-          {cursor ? (
-            <line
-              x1={x(cursor.at)}
-              x2={x(cursor.at)}
-              y1={0}
-              y2={TREND_HEIGHT}
-              className="stroke-accent"
-            />
-          ) : null}
-        </svg>
-      </div>
-    </>
+        ) : null}
+        {cursor ? (
+          <line
+            x1={x(cursor.at)}
+            x2={x(cursor.at)}
+            y1={0}
+            y2={TREND_HEIGHT}
+            className="stroke-accent"
+          />
+        ) : null}
+      </svg>
+    </div>
+  );
+}
+
+/** The step under the cursor, in place of the line under the figure. */
+function Readout({
+  metric: { value, format, share },
+  point,
+}: {
+  metric: Metric;
+  point: TrafficPoint;
+}) {
+  const figure = value(point);
+  const shareAt = share ? share.value(point) : null;
+  return (
+    <span className="font-medium text-text">
+      {figure === null ? 'No figure' : format(figure, point)}
+      {shareAt === null ? null : `, ${percent(shareAt)} ${share?.label}`}
+    </span>
   );
 }
 
@@ -280,118 +265,47 @@ function rateWords(
   return `${text} per ${unit}`;
 }
 
-function costText(
-  totals: TrafficTotals,
-  cost: (micros: number) => string,
-): string {
-  return totals.requests === 0 ||
-    isIndeterminatePricing(totals.pricing_completeness)
-    ? '—'
-    : cost(totals.costMicros);
-}
+const TOKEN_KINDS = [
+  ['cache_read_input_tokens', 'Cache read', 'var(--color-series-cache-read)'],
+  [
+    'cache_creation_input_tokens',
+    'Cache write',
+    'var(--color-series-cache-create-5m)',
+  ],
+  ['input_tokens', 'Uncached input', 'var(--color-series-input)'],
+  ['output_tokens', 'Output', 'var(--color-series-output)'],
+] as const;
 
-/** The headline figures unrounded, with the tokens split by kind. */
-function ExactFigures({
-  range,
-  provider,
-  errors,
-}: {
-  /** The headline count; usage figures count failures differently. */
-  errors: number;
-  range: TimePreset;
-  /** Every provider without one. */
-  provider?: ProviderFamily | undefined;
-}) {
+/** The tokens of the range by kind, under the bar they add up to. */
+function TokenKinds({ totals }: { totals: SummaryTotals }) {
   const numbers = useNumbers();
-  const usage = useUsage(
-    range,
-    stepFor(range),
-    'provider',
-    undefined,
-    'totals',
-    provider ? { providers: [provider] } : {},
-  );
-  if (usage.isPending) return <Skeleton className="h-28" />;
-  if (!usage.data) {
-    return (
-      <p role="alert" className="py-3 text-body text-danger-text">
-        Exact figures could not be loaded.
-      </p>
-    );
-  }
-  const totals = sumTraffic(
-    provider
-      ? (usage.data.series.find(({ key }) => key === provider)?.buckets ?? [])
-      : usage.data.series.flatMap(({ buckets }) => buckets),
-  );
-  const figures: { label: string; value: string; note?: string }[] = [
-    { label: 'Requests', value: numbers.exact(totals.requests) },
-    {
-      label: 'Errors',
-      value:
-        totals.requests === 0
-          ? '0'
-          : `${numbers.exact(errors)} (${((errors / totals.requests) * 100).toFixed(1)}%)`,
-    },
-    { label: 'Average time', value: numbers.latency(totals.avgMs) },
-    { label: 'First response', value: numbers.latency(totals.firstMs) },
-    {
-      label: 'Cache hit',
-      value: totals.cacheHit == null ? '—' : numbers.share(totals.cacheHit),
-    },
-    { label: 'Uncached input', value: numbers.exact(totals.input_tokens) },
-    {
-      label: 'Written to cache',
-      value: numbers.exact(totals.cache_creation_input_tokens),
-    },
-    {
-      label: 'Read from cache',
-      value: numbers.exact(totals.cache_read_input_tokens),
-    },
-    { label: 'Output tokens', value: numbers.exact(totals.output_tokens) },
-    {
-      label: 'API-equivalent cost',
-      value: costText(totals, numbers.cost),
-      note: pricingQualifier(totals) ?? '',
-    },
-  ];
   return (
-    <dl className="grid grid-cols-1 gap-x-8 text-body tabular-nums @md:grid-cols-2 @4xl:grid-cols-5 @4xl:gap-y-4">
-      {figures.map(({ label, value, note }) => (
-        <div
-          key={label}
-          className="flex items-baseline justify-between gap-4 border-b border-row py-2 @4xl:block @4xl:border-0 @4xl:py-0"
-        >
-          <dt className="text-text-muted">{label}</dt>
-          <dd className="text-right text-text @4xl:text-left">
-            {value}
-            {note ? (
-              <span className="block text-caption text-text-faint">{note}</span>
-            ) : null}
-          </dd>
-        </div>
-      ))}
-    </dl>
+    <div className="mt-5">
+      <StackedBar
+        size="sm"
+        segments={TOKEN_KINDS.map(([key, , color]) => ({
+          value: totals[key],
+          color,
+        }))}
+      />
+      <dl className="mt-2 flex flex-wrap gap-x-8 gap-y-1 text-body tabular-nums">
+        {TOKEN_KINDS.map(([key, label, color]) => (
+          <div key={key} className="flex items-center gap-2">
+            <span
+              aria-hidden="true"
+              className="size-2 shrink-0 rounded-xs forced-color-adjust-none"
+              style={{ backgroundColor: color }}
+            />
+            <dt className="text-text-muted">{label}</dt>
+            <dd className="text-text" title={numbers.exact(totals[key])}>
+              {numbers.compact(totals[key])}
+            </dd>
+          </div>
+        ))}
+      </dl>
+    </div>
   );
 }
-
-function useStatusCount(
-  statusClass: '4xx' | '5xx',
-  span: EventsHistogramRange | null,
-  providers: readonly ProviderFamily[] | undefined,
-): number | null {
-  const filters = useMemo(() => ({ status_class: statusClass }), [statusClass]);
-  const { data } = useEventsHistogram(filters, span, {
-    poll: false,
-    providers,
-  });
-  return data
-    ? data.buckets.reduce((sum, bucket) => sum + bucket.total_count, 0)
-    : null;
-}
-
-const SUB_LINK =
-  'inline-flex items-center rounded-sm max-lg:min-h-11 max-lg:min-w-11 hover:text-text hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2';
 
 function summarySums(totals: SummaryTotals) {
   return {
@@ -421,8 +335,6 @@ export function TrafficSection({
     [provider],
   );
   const numbers = useNumbers();
-  const [open, setOpen] = useState(false);
-  const tableId = useId();
   const [frameRef, pixelWidth, scale] = useElementWidth<HTMLDivElement>();
   const frameWidth = pixelWidth / scale;
   const summary = useSummary(range, providers ? { providers } : {});
@@ -436,10 +348,15 @@ export function TrafficSection({
   const start = points[0]?.at ?? 0;
   const end = points.at(-1)?.at ?? 1;
   const cursor = useCursor(points, start, end);
-  const span = useMemo(() => histogramSpan(data, range), [data, range]);
-  const mayOpenLogs = useOrdinaryPermission()('request_events:list');
-  const clientErrors = useStatusCount('4xx', span, providers);
-  const serverErrors = useStatusCount('5xx', span, providers);
+  const worst = useMemo(
+    () =>
+      points.reduce<TrafficPoint | null>(
+        (top, point) =>
+          (point.errorPct ?? 0) > (top?.errorPct ?? 0) ? point : top,
+        null,
+      ),
+    [points],
+  );
 
   if (isPermissionDenied(summary.error)) {
     return (
@@ -452,6 +369,8 @@ export function TrafficSection({
   const none = totals?.request_count === 0;
   const sums = totals ? summarySums(totals) : null;
   const step = stepSecs === 3_600 ? 'hour' : 'minute';
+  const errorWords = (value: number, { requests }: TrafficPoint) =>
+    `${value.toFixed(1)}% of ${numbers.compact(requests)} ${requests === 1 ? 'request' : 'requests'}`;
   const metrics: Metric[] = [
     {
       id: 'requests',
@@ -468,7 +387,7 @@ export function TrafficSection({
           : null,
       value: (point) => point.requests,
       format: (value) =>
-        `${numbers.compact(value)} ${cursor.active ? (value === 1 ? 'request' : 'requests') : `per ${step}`}`,
+        `${numbers.compact(value)} ${value === 1 ? 'request' : 'requests'}`,
     },
     {
       id: 'tokens',
@@ -489,10 +408,8 @@ export function TrafficSection({
           </span>
         )
       ) : null,
-      help: 'Cache hit is the share of input tokens the provider read from its prompt cache.',
       value: (point) => point.tokens,
-      format: (value) =>
-        `${numbers.compact(value)}${cursor.active ? '' : ` per ${step}`}`,
+      format: (value) => numbers.compact(value),
       share: {
         label: 'cache hit',
         color: CACHE_COLOR,
@@ -506,16 +423,14 @@ export function TrafficSection({
         !totals || isIndeterminatePricing(sums?.pricing)
           ? '—'
           : numbers.cost(totals.virtual_cost_micros),
-      help: COST_HELP,
       sub: totals
         ? (pricingQualifier({
             ...totals,
             pricing_completeness: sums?.pricing,
-          }) ?? 'At list prices')
+          }) ?? null)
         : null,
       value: (point) => point.costMicros,
-      format: (value) =>
-        `${numbers.cost(value)}${cursor.active ? '' : ` per ${step}`}`,
+      format: (value) => numbers.cost(value),
     },
     {
       id: 'time',
@@ -531,41 +446,17 @@ export function TrafficSection({
       id: 'errors',
       label: 'Errors',
       status: 'errors',
-      help: `Failed leaves out 401, 403 and 404 responses${
-        provider
-          ? ', and requests cc-lb refused before it chose an upstream, for example over a cap'
-          : ''
-      }. The 4xx and 5xx counts come from Logs, which lists those too, so they can add up to more.`,
+      help: `Without ${provider ? '401, 403, 404 and requests cc-lb refused' : '401, 403 and 404'}; Logs counts those too.`,
       figure: !totals
         ? '—'
         : `${((totals.error_count / totals.request_count) * 100).toFixed(1)}%`,
-      sub: !totals ? null : (
-        <>
-          {`${numbers.compact(totals.error_count)} failed`}
-          {mayOpenLogs && clientErrors != null && serverErrors != null ? (
-            <span className="flex flex-wrap items-center gap-x-1 max-lg:gap-x-4">
-              <span className="max-lg:sr-only">In Logs:</span>
-              <LogsLink
-                target={{ provider, range, status: '4xx' }}
-                label={`${numbers.compact(clientErrors)} 4xx responses, open in Logs`}
-                className={SUB_LINK}
-              >
-                {`${numbers.compact(clientErrors)} 4xx`}
-              </LogsLink>
-              <LogsLink
-                target={{ provider, range, status: '5xx' }}
-                label={`${numbers.compact(serverErrors)} 5xx responses, open in Logs`}
-                className={SUB_LINK}
-              >
-                {`${numbers.compact(serverErrors)} 5xx`}
-              </LogsLink>
-            </span>
-          ) : null}
-        </>
-      ),
+      aside: totals && `${numbers.compact(totals.error_count)} failed`,
+      sub:
+        worst?.errorPct == null
+          ? null
+          : `Peak ${errorWords(worst.errorPct, worst)}`,
       value: (point) => point.errorPct,
-      format: (value, { requests }) =>
-        `${value.toFixed(1)}% of ${numbers.compact(requests)} ${requests === 1 ? 'request' : 'requests'}`,
+      format: errorWords,
       color: totals?.error_count ? 'var(--color-danger)' : undefined,
     },
   ];
@@ -588,7 +479,11 @@ export function TrafficSection({
   return (
     <PageSection
       title="Traffic"
-      subtitle={RANGE_WORDS[range].replace('last', 'Last')}
+      subtitle={
+        cursor.active
+          ? `${numbers.momentLabel(cursor.active.at)}, one ${step}`
+          : RANGE_WORDS[range].replace('last', 'Last')
+      }
       action={
         <LogsLink target={{ provider, range }} className={SECTION_LINK_CLASS}>
           Open logs
@@ -607,7 +502,7 @@ export function TrafficSection({
           action={<Button onClick={() => void summary.refetch()}>Retry</Button>}
         />
       ) : (
-        <div ref={cursor.area} {...cursor.pointer}>
+        <div ref={cursor.area} {...cursor.pointer} className="relative">
           <ul
             className={cx(
               'grid gap-y-8',
@@ -683,13 +578,22 @@ export function TrafficSection({
                         }
                       >
                         {metric.figure}
+                        {metric.aside ? (
+                          <span className="ml-2 text-caption font-normal tracking-normal text-text-faint">
+                            {metric.aside}
+                          </span>
+                        ) : null}
                       </p>
                     ) : null}
                   </div>
                   {data ? (
                     <>
-                      <div className="mt-0.5 min-h-8 text-caption text-text-faint tabular-nums">
-                        {metric.sub}
+                      <div className="mt-0.5 min-h-4 text-caption text-text-faint tabular-nums">
+                        {cursor.active ? (
+                          <Readout metric={metric} point={cursor.active} />
+                        ) : (
+                          metric.sub
+                        )}
                       </div>
                       <div data-trend className="mt-auto touch-pan-y">
                         <Trend
@@ -705,7 +609,7 @@ export function TrafficSection({
                     <div role="status" aria-label={`Loading ${metric.label}`}>
                       <Skeleton className="mt-2 h-7 w-24 max-w-full" />
                       <Skeleton className="mt-2 h-4 w-28 max-w-full" />
-                      <Skeleton className="mt-8 h-8" />
+                      <Skeleton className="mt-5 h-8" />
                     </div>
                   )}
                 </li>
@@ -727,53 +631,12 @@ export function TrafficSection({
               }
               onKeyDown={cursor.onKeyDown}
               onBlur={() => cursor.setAt(null)}
-              className="mt-2 flex min-h-11 items-center lg:min-h-6 justify-between gap-4 rounded-sm text-caption text-text-faint tabular-nums focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
-            >
-              <span>
-                {cursor.active ? (
-                  <span className="font-medium text-text">
-                    {`${numbers.momentLabel(cursor.active.at)}, one ${step}`}
-                  </span>
-                ) : (
-                  `Trends run from ${numbers.momentLabel(start)} to now, one point per ${step}`
-                )}
-              </span>
-            </div>
+              className="pointer-events-none absolute -inset-2 rounded-sm focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+            />
           ) : null}
         </div>
       )}
-      {none || !data ? null : (
-        <div>
-          <Button
-            variant="ghost"
-            className="-ml-[13px]"
-            aria-expanded={open}
-            aria-controls={open ? tableId : undefined}
-            onClick={() => setOpen(!open)}
-            iconRight={
-              <ChevronDown
-                aria-hidden="true"
-                strokeWidth={1.75}
-                className={cx(
-                  'transition-transform motion-reduce:transition-none',
-                  open && 'rotate-180',
-                )}
-              />
-            }
-          >
-            Exact figures and tokens
-          </Button>
-          {open ? (
-            <div id={tableId} className="@container mt-2">
-              <ExactFigures
-                range={range}
-                provider={provider}
-                errors={data.totals.error_count}
-              />
-            </div>
-          ) : null}
-        </div>
-      )}
+      {none || !totals ? null : <TokenKinds totals={totals} />}
     </PageSection>
   );
 }

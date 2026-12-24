@@ -1,9 +1,8 @@
 import { Fragment, type ReactNode } from 'react';
 import type { VerdictTone } from '../../lib/limitVerdict';
-import type { UpstreamState } from '../../lib/upstreamState';
 import { cx } from '../ui/primitives';
 
-export const TONE_TEXT: Record<VerdictTone, string> = {
+const TONE_TEXT: Record<VerdictTone, string> = {
   neutral: 'text-text',
   warn: 'text-warn-text',
   bad: 'text-danger-text',
@@ -41,27 +40,4 @@ export function StatusSentence({
       ))}
     </p>
   );
-}
-
-const lowerFirst = (text: string) =>
-  text.charAt(0).toLowerCase() + text.slice(1);
-
-/** What to say about an upstream: off, then its faults, then its closest limit. */
-export function upstreamStatusParts(state: UpstreamState): StatusPart[] {
-  if (state.off) return [{ text: 'Turned off. It serves no requests.' }];
-  if (state.faults.length > 0) {
-    return state.faults.map((fault) => ({
-      text: `${fault.cause}.${fault.effect ? ` ${fault.effect}.` : ''}`,
-      tone: fault.severity,
-    }));
-  }
-  if (!state.closest) return [];
-  const { name, verdict } = state.closest;
-  const caption = verdict.caption ? `, ${lowerFirst(verdict.caption)}` : '';
-  return [
-    {
-      text: `${name.full}: ${lowerFirst(verdict.title)}${caption}.`,
-      tone: verdict.tone,
-    },
-  ];
 }

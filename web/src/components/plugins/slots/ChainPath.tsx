@@ -454,7 +454,6 @@ export function ShapeChoice({
         {
           value: NO_SHAPE,
           name: 'None',
-          description: 'Requests and answers pass through unchanged.',
         },
         ...missing,
         ...plugins.map((plugin) => ({

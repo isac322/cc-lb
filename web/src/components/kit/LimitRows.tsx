@@ -113,6 +113,7 @@ export function LimitRows({
   credits,
   isolated = null,
   onIsolate,
+  legend = true,
   className,
 }: {
   limits: readonly LimitRowData[];
@@ -120,13 +121,15 @@ export function LimitRows({
   credits?: { balance: string; note?: string | null } | null | undefined;
   isolated?: string | null;
   onIsolate?: (window: string | null) => void;
+  /** Names the pace mark; one place per page does. */
+  legend?: boolean;
   className?: string;
 }) {
   const { momentLabel } = useNumbers();
   const now = Date.now() / 1000;
   const paced = useMemo(
-    () => limits.some(({ pacePct }) => pacePct !== null),
-    [limits],
+    () => legend && limits.some(({ pacePct }) => pacePct !== null),
+    [legend, limits],
   );
   return (
     <div className={cx('@container', className)}>
@@ -171,11 +174,7 @@ export function LimitRows({
                     <button
                       type="button"
                       aria-pressed={chosen}
-                      title={
-                        chosen
-                          ? 'Show all limits alike'
-                          : `${name}. Press to pick out its line`
-                      }
+                      title={chosen ? 'Show all limits alike' : name}
                       onClick={() => onIsolate(chosen ? null : window)}
                       className={cx(
                         'touch-target inline-flex items-center gap-2 rounded-xs text-text-muted hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 lg:min-h-6',
@@ -235,7 +234,10 @@ export function LimitRows({
                       {resetsAt !== null && resetsAt > now ? (
                         <span className="@min-[18rem]:sr-only">resets in </span>
                       ) : null}
-                      {resetText(limit, now)}
+                      {/* The note already says the reading is old. */}
+                      {limit.note && resetsAt !== null && resetsAt <= now
+                        ? null
+                        : resetText(limit, now)}
                     </span>
                   </>
                 )}

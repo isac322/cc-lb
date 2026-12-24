@@ -1,11 +1,4 @@
-import {
-  ClipboardList,
-  Copy,
-  KeyRound,
-  Power,
-  ScrollText,
-  Trash2,
-} from 'lucide-react';
+import { ClipboardList, Copy, Power, ScrollText, Trash2 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import {
@@ -15,13 +8,13 @@ import {
   WIF_RECONFIGURATION_REQUIRED,
 } from '../../../lib/api';
 import { useOrdinaryPermission } from '../../../lib/authSession';
+import type { FaultNote } from '../../../lib/faultNote';
 import { useUpstreamStates } from '../../../lib/hooks/useUpstreamStates';
 import { auditLink, logsLink } from '../../../lib/links';
 import { useOAuthReconnectNudges } from '../../../lib/oauthReconnect';
 import { providerPlanLabel } from '../../../lib/providerPlan';
 import {
   capabilitiesOf,
-  isMissingCredentialError,
   providerOf,
   upstreamAuthMode,
   vertexBillingUrl,
@@ -30,7 +23,6 @@ import {
   type UpdateUpstreamWarmupSettingsRequest,
   type Upstream,
   useDeleteUpstream,
-  useRecheckApiKey,
   useStatus,
   useUpdateUpstreamWarmupSettings,
   useUpstreamCatalog,
@@ -43,11 +35,6 @@ import { type UpstreamState, upstreamState } from '../../../lib/upstreamState';
 import { useUpstreamType } from '../../../lib/upstreamType';
 import { useCopyButton } from '../../../lib/useCopyButton';
 import { OverflowMenu, type OverflowMenuItem } from '../../kit/OverflowMenu';
-import {
-  type StatusPart,
-  StatusSentence,
-  upstreamStatusParts,
-} from '../../kit/StatusSentence';
 import { undoToast } from '../../kit/undoToast';
 import {
   DetailHeader,
@@ -58,9 +45,8 @@ import {
 import { type DetailTabItem, DetailTabs } from '../../ui/DetailTabs';
 import { PermissionState } from '../../ui/PermissionState';
 import { ProviderLogo } from '../../ui/ProviderLogo';
-import { Button, Skeleton } from '../../ui/primitives';
+import { cx, Skeleton } from '../../ui/primitives';
 import { ApiKeyAccessSection } from '../ApiKeyAccessSection';
-import { apiKeyNoticeOf, apiKeyUsable } from '../ApiKeyNotice';
 import { ApiUsageCard } from '../ApiUsageCard';
 import { UpstreamConnectDialog } from '../connect/UpstreamConnectDialog';
 import { errorMessage } from '../connect/useOAuthConnectSession';
@@ -85,7 +71,7 @@ import {
   type RiskyAction,
   UpstreamImpactDialog,
 } from './UpstreamImpactDialogs';
-import { useUpstreamNotices } from './UpstreamNotices';
+import { faultNotes } from './UpstreamRow';
 import { useRetryUsage } from './useRetryUsage';
 import { VertexConnection } from './VertexConnection';
 
@@ -93,29 +79,35 @@ const TITLE_ID = 'upstream-detail-title';
 
 type ConnectChange = 'replace' | 'to-wif' | 'from-wif';
 
+const CONNECTION = '#upstream-connection';
+const BILLING = '#upstream-billing';
+
+interface StatusLink {
+  tone: FaultNote['tone'];
+  words: string;
+  /** The section that explains and fixes it. */
+  target: typeof CONNECTION | typeof BILLING;
+}
+
 /** Said only when something is wrong or unknown; the limits speak below. */
-function useStatusParts(state: UpstreamState): StatusPart[] {
+function useStatusLinks(state: UpstreamState): StatusLink[] {
   const { billing } = useUpstreamStates();
-  if (state.off) return upstreamStatusParts(state);
+  if (state.off) return [];
   const isThis = ({ id }: Upstream) => id === state.upstream.id;
-  const billingUnknown: StatusPart[] = billing.failed.some(isThis)
-    ? [{ text: 'Billing status could not be checked.', tone: 'warn' }]
+  const links = faultNotes(state).map(
+    ({ code, tone, words }): StatusLink => ({
+      tone,
+      words,
+      target: code === 'billing_stopped' ? BILLING : CONNECTION,
+    }),
+  );
+  const unknown = billing.failed.some(isThis)
+    ? 'Billing not checked'
     : billing.denied.some(isThis)
-      ? [{ text: 'Billing status is not shown.' }]
-      : [];
-  if (state.faults.length === 0) return billingUnknown;
-  // The notice explains a fault; this line only says what it does to traffic.
-  const fault =
-    state.faults.find(({ serving }) => serving === false) ??
-    state.faults.find(({ serving }) => serving === null) ??
-    state.faults[0];
-  return [
-    {
-      text: `${fault?.effect ?? 'It is not known whether requests still get through'}.`,
-      tone: fault?.severity,
-    },
-    ...(fault?.serving === false ? [] : billingUnknown),
-  ];
+      ? 'Billing not shown'
+      : null;
+  if (unknown) links.push({ tone: 'neutral', words: unknown, target: BILLING });
+  return links;
 }
 
 /** Facts that tell two upstreams of one kind apart. */
@@ -140,9 +132,6 @@ function useIdentity(upstream: Upstream, subscription: boolean) {
     facts.push(
       upstream.wif_config?.identity_id,
       upstream.vertex?.project_id,
-      upstream.vertex && !upstream.vertex.express
-        ? upstream.vertex.location
-        : null,
       upstream.wif_principal?.workspace?.name ??
         (exchange?.kind === 'anthropic_rfc7523' ? exchange.workspace_id : null),
       upstream.credential_mode === 'wif'
@@ -165,7 +154,7 @@ function useIdentity(upstream: Upstream, subscription: boolean) {
   };
 }
 
-/** Whether this upstream can move to workload identity, else why not. */
+/** Whether this upstream can move to workload identity. */
 function useWifAvailability(upstream: Upstream) {
   const runtime = useUpstreamCatalog(true).data?.wif_runtime;
   const provider = providerOf(upstream.kind);
@@ -180,13 +169,6 @@ function useWifAvailability(upstream: Upstream) {
   return {
     enabled: runtime?.enabled === true,
     compatible,
-    disabledHint: !runtime
-      ? undefined
-      : !runtime.enabled
-        ? 'turned off in the server settings'
-        : !compatible
-          ? 'no identity on this server fits this provider; add one in Settings, Provider credentials'
-          : undefined,
   };
 }
 
@@ -242,7 +224,7 @@ export function DetailView({
   const applyError =
     upstream.status.last_apply_error ?? runtime?.last_apply_error ?? null;
   const oauth = useUpstreamOAuthStatus(isSubscription ? upstream.id : null);
-  const statusParts = useStatusParts(state);
+  const statusLinks = useStatusLinks(state);
   const identity = useIdentity(upstream, isSubscription);
   const wif = useWifAvailability(upstream);
 
@@ -262,17 +244,24 @@ export function DetailView({
   const [workspaceEditing, setWorkspaceEditing] = useState(false);
   const [endpointEditing, setEndpointEditing] = useState(false);
   const [budgetEditing, setBudgetEditing] = useState(false);
-  // "Get reported usage" leads to the row in Setup that explains it.
-  const [seekUsageMode, setSeekUsageMode] = useState(false);
+  // A link to a place in another part opens that part first.
+  const [seek, setSeek] = useState<{
+    view: UpstreamView;
+    selector: string;
+  } | null>(null);
   useEffect(() => {
-    if (!seekUsageMode || view !== 'setup') return;
-    setSeekUsageMode(false);
-    const row = document.querySelector<HTMLElement>(
-      '[data-testid="api-key-usage-mode"]',
-    );
-    row?.scrollIntoView({ block: 'center' });
-    row?.focus({ preventScroll: true });
-  }, [seekUsageMode, view]);
+    if (!seek || view !== seek.view) return;
+    setSeek(null);
+    const place = document.querySelector<HTMLElement>(seek.selector);
+    place?.scrollIntoView({
+      block: 'start',
+    });
+    place?.focus({ preventScroll: true });
+  }, [seek, view]);
+  const goTo = (next: UpstreamView, selector: string) => {
+    setSeek({ view: next, selector });
+    if (view !== next) setView(next);
+  };
 
   // ─── Dialogs ───────────────────────────────────────────────────────────────
   const [change, setChange] = useState<ConnectChange | null>(null);
@@ -327,15 +316,15 @@ export function DetailView({
     ? vertexBillingUrl(upstream.vertex.project_id)
     : undefined;
   const mayUseWif =
-    upstream.kind === 'anthropic_api_key' ||
-    upstream.kind === 'openai_api_key' ||
-    upstream.kind === 'gemini_api_key';
+    wif.enabled &&
+    wif.compatible &&
+    (upstream.kind === 'anthropic_api_key' ||
+      upstream.kind === 'openai_api_key' ||
+      upstream.kind === 'gemini_api_key');
   const exchange = upstream.wif_config?.exchange;
   const openaiOrgId = upstream.openai_org_id ?? access?.openai_org_id ?? null;
   const openaiProjectId =
     upstream.openai_project_id ?? access?.project_id ?? null;
-  const recheck = useRecheckApiKey();
-  const recheckKey = canRecheck ? () => recheck.mutate(upstream.id) : undefined;
 
   // ─── On, off, delete ───────────────────────────────────────────────────────
   const toggle = useUpdateUpstreamWarmupSettings();
@@ -421,124 +410,63 @@ export function DetailView({
     },
   ];
 
-  const creditSources = (upstream.links ?? []).filter(
-    (link) => link.direction === 'incoming',
-  );
-  const [creditSource] = creditSources;
-
-  const credentialMissing = isMissingCredentialError(applyError);
-  const keyNotice =
-    isSubscription || isWif || isVertexCredential
-      ? null
-      : apiKeyNoticeOf(access);
-  const notices = useUpstreamNotices({
-    upstream,
-    ask: state.faults.find((fault) => fault.ask)?.ask ?? null,
-    nudge,
-    applyError,
-    credentialMissing,
-    keyNotice,
-    keyError: access?.last_error ?? null,
-    billingStop: usageQ.data?.month?.billing_stop ?? null,
-    billingResumesAt: usageQ.data?.month?.end_unix_secs,
-    vertexBillingHref,
-    wifRecovery,
-    reportsStopped: provenance?.stopped ? provenance : undefined,
-    onConnect: canReplace ? onConnect : undefined,
-    onReplace: canReplace ? replace : undefined,
-    onRecheck: recheckKey,
-    rechecking: recheck.isPending,
-    recheckError: recheck.error ? errorMessage(recheck.error) : null,
-  });
-
   // ─── Tabs ──────────────────────────────────────────────────────────────────
   const usage = capabilities.subscriptionQuota ? (
     <SubscriptionUsage state={state} />
+  ) : isPermissionDenied(usageQ.error) ? (
+    <DetailSection
+      id="upstream-billing"
+      tabIndex={-1}
+      className="scroll-mt-16 outline-none"
+      title="API usage"
+    >
+      <PermissionState headingLevel={4} />
+    </DetailSection>
   ) : (
-    <>
-      {isPermissionDenied(usageQ.error) ? (
-        <DetailSection title="API usage">
-          <PermissionState headingLevel={4} />
-        </DetailSection>
-      ) : (
-        <ApiUsageCard
-          provider={provider}
-          data={usageQ.data}
-          isLoading={usageQ.data === undefined && usageQ.isPending}
-          range={range}
-          onRangeChange={setRange}
-          metric={metric}
-          onMetricChange={setMetric}
-          provenance={provenance}
-          month={usageQ.data?.month}
-          monthLoading={usageQ.data === undefined && usageQ.isPending}
-          monthError={usageQ.error ? errorMessage(usageQ.error) : null}
-          onRetry={retryUsage}
-          usageModeShown={
-            !isWif &&
-            !isVertexCredential &&
-            upstream.kind !== 'gemini_api_key' &&
-            upstream.kind !== 'vertex_api_key' &&
-            provider !== 'xai' &&
-            apiKeyUsable(access)
-          }
-          vertexBillingHref={vertexBillingHref}
-          isVertexWif={isWif && upstream.kind === 'vertex_credential'}
-          vertexProjectId={upstream.vertex?.project_id ?? null}
-          vertexServiceAccountEmail={
-            exchange?.kind === 'google_sts'
-              ? (exchange.service_account_email ?? null)
-              : exchange?.kind === 'google_direct_metadata'
-                ? (exchange.service_account ?? null)
-                : null
-          }
-          wifBillingRecovery={wifRecovery}
-          openaiOrgId={openaiOrgId}
-          openaiProjectId={openaiProjectId}
-          openaiDrawerOpen={reportingOpen}
-          onOpenaiDrawerOpenChange={setReportingOpen}
-          onReplaceKey={canReplace ? replace : undefined}
-          onSwitchToWif={
-            !isWif && canReplace && !wif.disabledHint && mayUseWif
-              ? () => setChange('to-wif')
-              : undefined
-          }
-          onEditEndpoint={
-            canReplace
-              ? () => {
-                  setEndpointEditing(true);
-                  setView('setup');
-                }
-              : undefined
-          }
-          onShowUsageMode={() => {
-            setSeekUsageMode(true);
-            setView('setup');
-          }}
-          onRecheckKey={recheckKey}
-          creditGrant={usageQ.data?.credit_grant ?? null}
-          upstreamId={upstream.id}
-          upstreamSpecRevision={upstream.spec_revision}
-          canEditBudget={canEdit}
-          budgetEditorOpen={budgetEditing}
-          onBudgetEditorOpenChange={setBudgetEditing}
-          setupProgress={
-            scopeMissing ? (
-              <UsageReportSetupProgress upstream={upstream} />
-            ) : undefined
-          }
-          setupAction={
-            scopeMissing ? (
-              <FinishUsageReportSetup
-                upstream={upstream}
-                open={usageGuideOpen}
-                onOpen={() => setUsageGuideOpen(true)}
-              />
-            ) : undefined
-          }
-        />
-      )}
-    </>
+    <ApiUsageCard
+      provider={provider}
+      data={usageQ.data}
+      isLoading={usageQ.data === undefined && usageQ.isPending}
+      range={range}
+      onRangeChange={setRange}
+      metric={metric}
+      onMetricChange={setMetric}
+      provenance={provenance}
+      month={usageQ.data?.month}
+      monthLoading={usageQ.data === undefined && usageQ.isPending}
+      monthError={usageQ.error ? errorMessage(usageQ.error) : null}
+      onRetry={retryUsage}
+      vertexBillingHref={vertexBillingHref}
+      isVertexWif={isWif && upstream.kind === 'vertex_credential'}
+      vertexProjectId={upstream.vertex?.project_id ?? null}
+      vertexServiceAccountEmail={
+        exchange?.kind === 'google_sts'
+          ? (exchange.service_account_email ?? null)
+          : exchange?.kind === 'google_direct_metadata'
+            ? (exchange.service_account ?? null)
+            : null
+      }
+      wifBillingRecovery={wifRecovery}
+      creditGrant={usageQ.data?.credit_grant ?? null}
+      upstreamId={upstream.id}
+      canEditBudget={canEdit}
+      budgetEditorOpen={budgetEditing}
+      onBudgetEditorOpenChange={setBudgetEditing}
+      setupProgress={
+        scopeMissing ? (
+          <UsageReportSetupProgress upstream={upstream} />
+        ) : undefined
+      }
+      setupAction={
+        scopeMissing ? (
+          <FinishUsageReportSetup
+            upstream={upstream}
+            open={usageGuideOpen}
+            onOpen={() => setUsageGuideOpen(true)}
+          />
+        ) : undefined
+      }
+    />
   );
 
   const endpoint = {
@@ -552,10 +480,16 @@ export function DetailView({
   const setup = (
     <>
       {isSubscription ? (
-        <OAuthConnection upstream={upstream} nudge={nudge} {...endpoint} />
+        <OAuthConnection
+          upstream={upstream}
+          nudge={nudge}
+          onConnect={canReplace ? onConnect : undefined}
+          {...endpoint}
+        />
       ) : isWif ? (
         <WifDetailSection
           upstream={upstream}
+          onEditWif={canReplace ? replace : undefined}
           canRecheck={canRecheck}
           canSwitchToStoredSecret={canReplace}
           applyErrorOverride={
@@ -576,9 +510,12 @@ export function DetailView({
           applyError={applyError}
           mayReplace={canReplace}
           mayEditTarget={mayEditTarget}
-          wifSwitchDisabledHint={wif.disabledHint}
           onReplace={replace}
-          onSwitchToWif={() => setChange('to-wif')}
+          onSwitchToWif={
+            wif.enabled && wif.compatible
+              ? () => setChange('to-wif')
+              : undefined
+          }
           {...endpoint}
         />
       ) : (
@@ -588,7 +525,6 @@ export function DetailView({
           onWorkspaceEditingChange={setWorkspaceEditing}
           onReplace={replace}
           onSwitchToWif={mayUseWif ? () => setChange('to-wif') : undefined}
-          wifSwitchDisabledHint={wif.disabledHint}
           onOpenOpenaiReporting={openReporting}
           usageReportsStopped={provenance?.stopped === true}
           usageAttribution={provenance?.attribution}
@@ -623,48 +559,14 @@ export function DetailView({
     </>
   );
 
-  // The notice under the header carries the fix while the credential is broken.
-  const noticeHasFix =
-    nudge !== null ||
-    credentialMissing ||
-    keyNotice === 'rejected' ||
-    applyError === WIF_RECONFIGURATION_REQUIRED;
-  const credentialLabel = isSubscription
-    ? oauth.data?.has_credentials === false
-      ? 'Connect'
-      : 'Reconnect'
-    : isWif
-      ? 'Edit workload identity'
-      : isVertexCredential
-        ? 'Replace credential'
-        : 'Replace key';
-  const headerActions =
-    !noticeHasFix || capabilities.limitReset ? (
-      <>
-        {capabilities.limitReset ? (
-          <LimitResetAction
-            key={upstream.id}
-            upstream={upstream}
-            credentialsStored={oauth.data?.has_credentials}
-            quotaWindows={limitsError ? [] : state.windows}
-          />
-        ) : null}
-        {noticeHasFix ? null : (
-          <Button
-            iconLeft={<KeyRound />}
-            disabled={!canReplace}
-            title={
-              canReplace
-                ? undefined
-                : 'Your role cannot change upstream credentials'
-            }
-            onClick={isSubscription ? onConnect : replace}
-          >
-            {credentialLabel}
-          </Button>
-        )}
-      </>
-    ) : undefined;
+  const headerActions = capabilities.limitReset ? (
+    <LimitResetAction
+      key={upstream.id}
+      upstream={upstream}
+      credentialsStored={oauth.data?.has_credentials}
+      quotaWindows={limitsError ? [] : state.windows}
+    />
+  ) : undefined;
 
   const tabs: DetailTabItem<UpstreamView>[] = [
     {
@@ -693,27 +595,28 @@ export function DetailView({
             titleId={TITLE_ID}
             kind={identity.type}
             statusSentence={
-              statusParts.length > 0 ? (
-                <StatusSentence parts={statusParts} />
+              statusLinks.length > 0 ? (
+                <span className="flex flex-wrap items-center gap-x-4 gap-y-1">
+                  {statusLinks.map(({ tone, words, target }) => (
+                    <button
+                      key={words}
+                      type="button"
+                      className="touch-target inline-flex items-center gap-1.5 rounded-xs text-left hover:text-text hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                      onClick={() =>
+                        goTo(target === BILLING ? 'usage' : 'setup', target)
+                      }
+                    >
+                      <span
+                        aria-hidden="true"
+                        className={cx('status-dot', tone)}
+                      />
+                      {words}
+                    </button>
+                  ))}
+                </span>
               ) : undefined
             }
-            meta={[
-              ...identity.facts,
-              creditSource ? (
-                <button
-                  key="credits"
-                  type="button"
-                  data-testid="header-credits-from-link"
-                  className="rounded-xs text-left text-accent-text hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 max-lg:min-h-11"
-                  onClick={() => select(creditSource.peer_id)}
-                >
-                  Credits from {creditSource.peer_name}
-                  {creditSources.length > 1
-                    ? ` and ${creditSources.length - 1} more`
-                    : ''}
-                </button>
-              ) : null,
-            ]}
+            meta={identity.facts}
             id={upstream.id}
             idLabel="Upstream ID"
             enabled={upstream.enabled}
@@ -736,7 +639,6 @@ export function DetailView({
             }
           />
         }
-        notices={notices}
       >
         <DetailTabs<UpstreamView>
           ariaLabel={`Parts of ${upstream.name}`}

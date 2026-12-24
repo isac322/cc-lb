@@ -17,43 +17,36 @@ export const GLOSSARY: readonly {
 }[] = [
   {
     term: 'Upstream',
-    meaning:
-      'A provider account or API key that cc-lb sends requests through. All your upstreams of one provider form its pool.',
+    meaning: 'A provider account or API key that requests go through.',
     href: `${DOCS}concepts/upstreams/`,
   },
   {
     term: 'Principal',
-    meaning:
-      'A person or service that sends requests to cc-lb, with its own keys, allowed models and caps.',
+    meaning: 'A person or service that sends requests.',
     href: `${DOCS}operations/runtime-management/`,
   },
   {
     term: '5-hour, weekly and monthly limits',
-    meaning:
-      'Limits the provider puts on a subscription. Each has its own window and starts again when that window resets. A name such as “Weekly limit, Fable only” counts just those models. Limits you set yourself in cc-lb are called caps.',
+    meaning: 'Limits a provider sets. The ones you set are called caps.',
     href: `${DOCS}concepts/quota-routing/`,
   },
   {
     term: 'Even pace',
-    meaning:
-      'Where use would be now if it were spread evenly over the window. It is the bright line on every limit. Use beyond the line means the limit may fill before it resets.',
+    meaning: 'Where use would be if spread evenly over the window.',
   },
   {
     term: 'Federation',
-    meaning:
-      'Lets people and workloads sign in through your identity provider, so they need no saved proxy key. Rules decide which principal each sign-in becomes.',
+    meaning: 'Sign-in through your identity provider instead of a proxy key.',
     href: `${DOCS}operations/federation/`,
   },
   {
     term: 'Plugins',
-    meaning:
-      'Small add-ons that run inside cc-lb. One kind narrows which upstreams a request may use, the other changes the request before it is sent.',
+    meaning: 'Add-ons that choose upstreams or change requests.',
     href: `${DOCS}plugins/`,
   },
   {
     term: 'Keepalive',
-    meaning:
-      'Small background requests that stop a provider’s prompt cache from expiring between turns, so the next turn can read it at the lower price. They cost a little and do not always pay off.',
+    meaning: 'Small requests that keep a prompt cache alive between turns.',
     href: `${DOCS}concepts/prompt-cache/`,
   },
 ];

@@ -1,20 +1,11 @@
 import { getRouteApi, useLocation } from '@tanstack/react-router';
-import {
-  ArrowDown,
-  Copy,
-  FileClock,
-  KeyRound,
-  List,
-  Power,
-  Trash2,
-} from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { Copy, FileClock, KeyRound, List, Power, Trash2 } from 'lucide-react';
+import { useEffect, useState } from 'react';
 import { toast } from 'sonner';
 import { useOrdinaryPermission } from '../../../lib/authSession';
 import { auditLink, logsLink } from '../../../lib/links';
 import { useNumbers } from '../../../lib/numbers';
 import { useProviderScope } from '../../../lib/previewControls';
-import { usePreviewVariant } from '../../../lib/previewVariants';
 import { capabilitiesOf, providerOf } from '../../../lib/providers';
 import {
   type Principal,
@@ -38,9 +29,8 @@ import {
   DetailHeaderSkeleton,
   DetailPane,
 } from '../../ui/DetailPane';
-import { DetailTabBar, type DetailTabItem } from '../../ui/DetailTabs';
-import { Button, cx, Skeleton } from '../../ui/primitives';
-import { useHeldScroll } from '../../ui/useHeldScroll';
+import { DetailTabBar } from '../../ui/DetailTabs';
+import { cx, Skeleton } from '../../ui/primitives';
 import {
   CacheKeepaliveCard,
   CacheKeepaliveUnavailable,
@@ -52,7 +42,6 @@ import { KIND_LABEL, type PrincipalView } from './model';
 import { PolicyTab } from './PolicyTab';
 import { DeletePrincipalDialog, TurnOffDialog } from './PrincipalImpactDialogs';
 import { RoutingTab } from './RoutingTab';
-import { UsageTab } from './UsageTab';
 
 const route = getRouteApi('/principals');
 
@@ -104,8 +93,7 @@ export function PrincipalDetailSkeleton() {
 
 export function PrincipalDetail({
   principal,
-  view: asked,
-  linked,
+  view,
   onViewChange,
   issueKey,
   requests,
@@ -113,11 +101,8 @@ export function PrincipalDetail({
   onBack,
 }: {
   principal: Principal;
-  /** The tab in the URL; undefined for the first one. */
-  view: PrincipalView | undefined;
-  /** Whether a link led to this tab, rather than a click on this page. */
-  linked: () => boolean;
-  onViewChange: (view: PrincipalView | undefined) => void;
+  view: PrincipalView;
+  onViewChange: (view: PrincipalView) => void;
   /** The URL asks to open Issue key. */
   issueKey: boolean;
   /** Requests in the shared range; undefined while unknown. */
@@ -160,14 +145,6 @@ export function PrincipalDetail({
     (upstream) => upstream.kind === 'openai_oauth',
   );
 
-  // `summary` keeps cost and keepalive above the tabs; `tabs` makes them one.
-  const summary = usePreviewVariant('principal') === 'summary';
-  const first: PrincipalView = summary ? 'policy' : 'cost';
-  const view =
-    asked === undefined || (summary && asked === 'cost') ? first : asked;
-  const setView = (next: PrincipalView) =>
-    onViewChange(next === first ? undefined : next);
-
   // Links from a failed request point at one row, wherever its tab is now.
   const anchored: PrincipalView | undefined =
     hash === PRINCIPAL_LIMITS_ANCHOR
@@ -185,16 +162,6 @@ export function PrincipalDetail({
     });
   }, [anchored, view, navigate]);
 
-  // A link to a tab lands on the tab, below the summary.
-  const bodyRef = useRef<HTMLDivElement>(null);
-  const tabsRef = useRef<HTMLDivElement>(null);
-  const { hold } = useHeldScroll(bodyRef);
-  useEffect(() => {
-    if (!summary || asked === 'cost' || !linked()) return;
-    if (anchored ? view !== anchored : asked === undefined) return;
-    if (tabsRef.current) hold(tabsRef.current);
-  }, [summary, asked, view, anchored, linked, hold]);
-
   const editCaps = () =>
     void navigate({
       search: (previous) => ({ ...previous, view: 'policy' as const }),
@@ -209,14 +176,10 @@ export function PrincipalDetail({
       (identity) => identity.last_seen_unix_secs,
     ),
   );
-  const status: StatusPart[] = principal.enabled
-    ? []
-    : [{ text: 'Turned off. Every request is refused.', tone: 'warn' }];
-  if (lastUsed > 0) {
-    status.push({
-      text: `Last seen ${numbers.ago(Date.now() / 1000 - lastUsed)}.`,
-    });
-  }
+  const status: StatusPart[] =
+    lastUsed > 0
+      ? [{ text: `Last seen ${numbers.ago(Date.now() / 1000 - lastUsed)}` }]
+      : [];
 
   const setEnabled = (enabled: boolean, revision: number, undo: boolean) =>
     toggle.mutate(
@@ -227,8 +190,8 @@ export function PrincipalDetail({
           if (!undo) return;
           undoToast({
             message: enabled
-              ? `${principal.name} is on. Its keys and sign-ins work again.`
-              : `${principal.name} is off. Its requests are refused.`,
+              ? `${principal.name} is on`
+              : `${principal.name} is off`,
             onUndo: () => setEnabled(!enabled, saved.revision, false),
           });
         },
@@ -325,53 +288,6 @@ export function PrincipalDetail({
     : usedKeys !== undefined && usedKeys <= 1
       ? undefined
       : 'all keys together';
-  const cost = (
-    <>
-      <CostSection
-        principal={principal}
-        onEditCaps={canEdit ? editCaps : undefined}
-        usedBy={usedBy}
-      />
-      {supportsKeepalive ? (
-        <CacheKeepaliveCard principal={principal} range={range} />
-      ) : inventory.isLoading ? null : (
-        <CacheKeepaliveUnavailable
-          enabled={principal.cache_keepalive?.enabled ?? false}
-          upstreamsKnown={inventory.data !== undefined}
-        />
-      )}
-    </>
-  );
-  const tabs: DetailTabItem<PrincipalView>[] = [
-    {
-      id: 'policy',
-      label: 'Policy',
-      content: <PolicyTab principal={principal} />,
-    },
-    {
-      id: 'usage',
-      label: 'Traffic',
-      content: <UsageTab principalId={principal.id} rangeControl={!summary} />,
-    },
-    {
-      id: 'keys',
-      label: 'Keys and sign-in',
-      count: activeKeys || undefined,
-      content: <KeysTab principal={principal} issueKey={issueKey} />,
-    },
-    {
-      id: 'routing',
-      label: 'Routing',
-      content: (
-        <RoutingTab
-          principal={principal}
-          supportsSubscriptions={supportsSubscriptions}
-          supportsCompat={supportsCompat}
-        />
-      ),
-    },
-  ];
-
   return (
     <DetailPane
       aria-labelledby={titleId}
@@ -408,49 +324,56 @@ export function PrincipalDetail({
         />
       }
     >
-      <div
-        ref={bodyRef}
-        className={cx(
-          'flex min-w-0 flex-col',
-          summary ? 'gap-5 max-md:gap-8' : 'gap-10',
-        )}
-      >
-        {summary ? (
-          <>
-            <Button
-              variant="ghost"
-              className="-my-4 -ml-3 self-start md:hidden"
-              iconRight={<ArrowDown aria-hidden="true" strokeWidth={1.75} />}
-              onClick={() => {
-                setView('policy');
-                if (!tabsRef.current) return;
-                hold(tabsRef.current);
-                tabsRef.current
-                  .querySelector<HTMLElement>('[role="tab"]')
-                  ?.focus({ preventScroll: true });
-              }}
-            >
-              Policy
-            </Button>
-            {cost}
-          </>
-        ) : null}
-        <div ref={tabsRef} className="min-w-0 scroll-mt-3">
-          <DetailTabBar<PrincipalView>
-            ariaLabel={`${principal.name} details`}
-            value={view}
-            onChange={setView}
-            items={
-              summary
-                ? tabs
-                : [
-                    { id: 'cost', label: 'Cost and keepalive', content: cost },
-                    ...tabs,
-                  ]
-            }
-          />
-        </div>
-      </div>
+      <DetailTabBar<PrincipalView>
+        ariaLabel={`${principal.name} details`}
+        value={view}
+        onChange={onViewChange}
+        items={[
+          {
+            id: 'cost',
+            label: 'Cost and keepalive',
+            content: (
+              <>
+                <CostSection
+                  principal={principal}
+                  onEditCaps={canEdit ? editCaps : undefined}
+                  usedBy={usedBy}
+                />
+                {supportsKeepalive ? (
+                  <CacheKeepaliveCard principal={principal} range={range} />
+                ) : inventory.isLoading ? null : (
+                  <CacheKeepaliveUnavailable
+                    enabled={principal.cache_keepalive?.enabled ?? false}
+                    upstreamsKnown={inventory.data !== undefined}
+                  />
+                )}
+              </>
+            ),
+          },
+          {
+            id: 'policy',
+            label: 'Policy',
+            content: <PolicyTab principal={principal} />,
+          },
+          {
+            id: 'keys',
+            label: 'Keys and sign-in',
+            count: activeKeys || undefined,
+            content: <KeysTab principal={principal} issueKey={issueKey} />,
+          },
+          {
+            id: 'routing',
+            label: 'Routing',
+            content: (
+              <RoutingTab
+                principal={principal}
+                supportsSubscriptions={supportsSubscriptions}
+                supportsCompat={supportsCompat}
+              />
+            ),
+          },
+        ]}
+      />
       <TurnOffDialog
         open={canEdit && dialog === 'off'}
         principal={principal}

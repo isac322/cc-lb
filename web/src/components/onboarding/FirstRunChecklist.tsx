@@ -22,7 +22,7 @@ const ONE_EVENT = { kind: 'initial', limit: 1 } as const;
 interface Step {
   id: string;
   title: string;
-  detail: string;
+  detail?: string;
   done: boolean;
   action: (className: string) => ReactNode;
 }
@@ -75,8 +75,6 @@ export function FirstRunChecklist() {
     {
       id: 'upstream',
       title: 'Add an upstream',
-      detail:
-        'A provider subscription or API key that requests are sent through.',
       done: hasUpstream,
       action: (className) =>
         can('upstreams:create') ? (
@@ -92,7 +90,6 @@ export function FirstRunChecklist() {
     {
       id: 'principal',
       title: 'Add a person or service',
-      detail: 'Whoever sends requests. Its caps apply to every key it holds.',
       done: firstPrincipal !== undefined,
       action: (className) =>
         can('principals:create') ? (
@@ -108,8 +105,7 @@ export function FirstRunChecklist() {
     {
       id: 'key',
       title: 'Issue a key',
-      detail:
-        'The key a client sends to cc-lb. Not needed for people who sign in through Federation.',
+      detail: 'Not needed for sign-in through Federation.',
       done: hasKey,
       action: (className) =>
         firstPrincipal ? (
@@ -131,8 +127,7 @@ export function FirstRunChecklist() {
     {
       id: 'client',
       title: 'Connect a client',
-      detail:
-        'Point Claude Code, Codex or your own code at cc-lb. This finishes with the first successful request.',
+      detail: 'Done with the first successful request.',
       done: answered,
       action: (className) => (
         <Link to="/connect" className={className}>
@@ -195,7 +190,7 @@ export function FirstRunChecklist() {
                     {step.title}
                     {step.done ? <span className="sr-only">, done</span> : null}
                   </p>
-                  {step.done ? null : (
+                  {step.done || !step.detail ? null : (
                     <p className="max-w-[60ch] text-body text-text-muted">
                       {step.detail}
                     </p>

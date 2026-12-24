@@ -4,7 +4,6 @@ import {
   configKeyLabel,
   configSettingText,
   getConfigValue,
-  resolveConfigFieldGuidance,
   resolveConfigSchema,
   setConfigValue,
   unsetConfigValue,
@@ -106,7 +105,6 @@ export function AdminProviders() {
   );
   const missing = changed ? missingProviderFields(data.schema, value) : [];
   const override = overrideForPath(data.overrides, ADMIN_PROVIDERS_PATH);
-  const { text } = configSettingText(ADMIN_PROVIDERS_PATH);
   const write = (next: readonly JsonObject[]) =>
     onChange(setConfigValue(value, ADMIN_PROVIDERS_PATH, next) as JsonObject);
   const rowPath = (index: number) => `${ADMIN_PROVIDERS_PATH}[${index}]`;
@@ -128,12 +126,11 @@ export function AdminProviders() {
   };
   return (
     <div data-config-path={ADMIN_PROVIDERS_PATH} tabIndex={-1}>
-      <p className="max-w-[75ch] pb-3 text-body-sm text-text-muted">
-        {text?.help}{' '}
-        {override
-          ? `cc-lb runs with ${overrideSource(override)}; the list here applies only after you remove that.`
-          : null}
-      </p>
+      {override ? (
+        <p className="max-w-[75ch] pb-3 text-body-sm text-text-muted">
+          {`cc-lb runs with ${overrideSource(override)}; the list here applies only after you remove that.`}
+        </p>
+      ) : null}
       {providers.length === 0 ? (
         <Notice tone="warning" title="No sign-in provider in the file">
           {override
@@ -157,6 +154,7 @@ export function AdminProviders() {
               .filter(([key]) => key !== variant?.property)
               .map(([key, schema]) => {
                 const fieldPath = `${path}.${key}`;
+                const { text } = configSettingText(fieldPath);
                 const info = scalarInfo(data.schema, schema);
                 const required =
                   Array.isArray(variant?.schema.required) &&
@@ -169,11 +167,8 @@ export function AdminProviders() {
                   required,
                   current,
                   fallback: schema.default ?? undefined,
-                  label:
-                    configSettingText(fieldPath).text?.name ??
-                    configKeyLabel(key),
-                  help: resolveConfigFieldGuidance(fieldPath, info.description)
-                    .description,
+                  label: text?.name ?? configKeyLabel(key),
+                  help: text ? text.help : info.description,
                   error: missing.includes(fieldPath)
                     ? 'Enter a value.'
                     : localError(fieldPath, info, current, locale),

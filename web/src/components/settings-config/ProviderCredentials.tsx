@@ -100,7 +100,7 @@ function WorkloadIdentities() {
         <div className="flex flex-col gap-3">
           <p className="max-w-[75ch] text-body text-text-muted">
             {runtime?.enabled
-              ? 'None configured. Add an identity to cc-lb.toml or the Helm values and restart cc-lb.'
+              ? 'None configured. Add one in cc-lb.toml or the Helm values, then restart.'
               : 'Turned off in this deployment. Turn it on in cc-lb.toml or the Helm values and restart cc-lb.'}
           </p>
           <div className="flex flex-col items-start gap-2">
@@ -235,18 +235,15 @@ function WorkloadIdentities() {
     );
   };
   return (
-    <PlaceGroup
-      id="workload-identities"
-      title="Workload identities"
-      description="Lets upstreams sign in with this deployment’s own identity instead of a stored key. Declared in cc-lb.toml or the Helm values and applied on restart."
-    >
+    <PlaceGroup id="workload-identities" title="Workload identities">
       {body()}
     </PlaceGroup>
   );
 }
 
-const STATUS_TEXT: Record<string, { text: string; tone: string }> = {
-  configured: { text: 'Configured', tone: 'text-text' },
+/** A key that works needs no word. */
+const STATUS_TEXT: Record<string, { text: string; tone: string } | null> = {
+  configured: null,
   denied: { text: 'Refused by OpenAI', tone: 'text-danger-text' },
   unavailable: { text: 'OpenAI not reachable', tone: 'text-warn-text' },
 };
@@ -366,7 +363,7 @@ function ReportingKeyForm({
           <Field
             label="Admin API key"
             required
-            hint="Starts with sk-admin. Stored encrypted and never shown again."
+            hint="Starts with sk-admin. Never shown again."
             error={tried ? errors.key : undefined}
           >
             <Input
@@ -463,18 +460,16 @@ function ReportingKeys() {
     if (!credentials.data) return <LoadingRows />;
     if (entries.length === 0)
       return form ? null : (
-        <p className="text-body text-text-muted">
-          No reporting keys yet. Without one, OpenAI API key upstreams show the
-          usage cc-lb counted itself.
-        </p>
+        <p className="text-body text-text-muted">No reporting keys yet.</p>
       );
     return (
       <ul className="border-t border-subtle @container">
         {entries.map((entry) => {
-          const status = STATUS_TEXT[entry.status] ?? {
-            text: 'Failed',
-            tone: 'text-danger-text',
-          };
+          const known = STATUS_TEXT[entry.status];
+          const status =
+            known === undefined
+              ? { text: 'Failed', tone: 'text-danger-text' }
+              : known;
           return (
             <li
               key={entry.organization_id}
@@ -485,9 +480,11 @@ function ReportingKeys() {
                   <span className="text-body font-medium text-text">
                     {entry.label || entry.organization_id}
                   </span>
-                  <span className={cx('text-body-sm', status.tone)}>
-                    {status.text}
-                  </span>
+                  {status ? (
+                    <span className={cx('text-body-sm', status.tone)}>
+                      {status.text}
+                    </span>
+                  ) : null}
                 </div>
                 <div className="flex flex-wrap gap-x-3 font-mono text-[0.78125rem] leading-5 text-text-muted">
                   {entry.label ? <span>{entry.organization_id}</span> : null}
@@ -535,7 +532,6 @@ function ReportingKeys() {
   return (
     <PlaceGroup
       title="OpenAI reporting keys"
-      description="An organization admin key lets cc-lb read the usage and cost OpenAI reports. Used only for upstreams with the same organization ID."
       action={
         canUpdate && !form ? (
           <Button
@@ -563,7 +559,7 @@ function ReportingKeys() {
         stops={[
           'Upstreams of this organization stop reading the usage and cost OpenAI reports until you add a new key.',
         ]}
-        lost={['The stored key. cc-lb cannot show or restore it.']}
+        lost={['cc-lb cannot show or restore the key.']}
         confirmLabel="Remove reporting key"
         pending={remove.isPending}
         error={
@@ -591,10 +587,7 @@ function ReportingKeys() {
 export function ProviderCredentials() {
   return (
     <>
-      <PlaceHeading
-        title="Provider credentials"
-        description="Sign-ins to providers that several upstreams share."
-      />
+      <PlaceHeading title="Provider credentials" />
       <WorkloadIdentities />
       <ReportingKeys />
     </>

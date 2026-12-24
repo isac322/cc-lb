@@ -71,7 +71,7 @@ import { WifPreflightStages, WifSetupGuide } from '../WifSetupGuide';
 import {
   AddedNote,
   ANCHOR_CLASS,
-  NextNote,
+  SavingNote,
   StepHeading,
   WizardFacts,
   type WizardStep,
@@ -1306,8 +1306,7 @@ export function useWifConnect({
       </Notice>
     ) : splitMode ? (
       <Notice tone="info" role="status">
-        This admin server cannot check the sign-in before saving. It is saved
-        unverified; run Re-check afterwards.
+        Saved unverified. Run Re-check afterwards.
       </Notice>
     ) : undefined;
 
@@ -1803,10 +1802,7 @@ export function useWifConnect({
         : 'Add upstream';
 
   const nextNote = isSwitchToWif ? (
-    <NextNote title="After you switch">
-      cc-lb checks the sign-in, uses it for every request, and deletes the
-      stored secret.
-    </NextNote>
+    <SavingNote>Switching deletes the stored secret.</SavingNote>
   ) : (
     <AddedNote />
   );
@@ -1843,7 +1839,7 @@ export function useWifConnect({
                 ? 'Set up workload identity'
                 : `Set up workload identity for ${displayTarget}`
             }
-            subtitle="cc-lb signs in with an identity of the server it runs on. Set one up there first."
+            subtitle="Set up a server identity first."
           />
           {identitySelector}
         </>
@@ -1854,13 +1850,6 @@ export function useWifConnect({
               isSwitchToWif
                 ? 'Set up workload identity'
                 : `Set up workload identity for ${displayTarget}`
-            }
-            subtitle={
-              setupMode === 'ai'
-                ? 'Your AI agent sets up the provider side and returns the IDs cc-lb needs.'
-                : preflightSupported
-                  ? 'Register the identity with the provider, then enter the IDs it gives you. cc-lb verifies them when you save.'
-                  : 'Register the identity with the provider, then enter the IDs it gives you.'
             }
           />
           <SegmentedControl<SetupMode>
@@ -2013,7 +2002,7 @@ export function useWifConnect({
                         <HelpIcon
                           tone="warn"
                           label="org:admin scope warning"
-                          text="Anthropic has no read-only usage scope. org:admin lets the service account manage the whole organization and its keys. Turn it off if the upstream only needs to take requests."
+                          text="org:admin lets the service account manage the whole organization and its keys."
                         />
                       }
                       onChange={(e) => setWantOrgAdmin(e.target.checked)}
@@ -2247,10 +2236,8 @@ export function useWifConnect({
 
               {effectiveProvider === 'anthropic' ? (
                 <p className="max-w-[65ch] text-body-sm text-text-muted">
-                  To see Anthropic’s own usage figures later, grant{' '}
-                  <CodeText>org:admin</CodeText> in the Console rule and give
-                  the service account the Admin role. Anthropic has no read-only
-                  usage scope, so leave it out if you do not need the figures.
+                  For reported usage, also grant <CodeText>org:admin</CodeText>{' '}
+                  and the Admin role.
                 </p>
               ) : null}
 

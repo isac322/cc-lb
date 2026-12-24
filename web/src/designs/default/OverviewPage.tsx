@@ -6,7 +6,6 @@ import { DocumentFrame } from '../../components/ui/PageFrame';
 import { PermissionState } from '../../components/ui/PermissionState';
 import { useUpstreamStates } from '../../lib/hooks/useUpstreamStates';
 import { usePreviewInstallation } from '../../lib/previewControls';
-import { usePreviewVariant } from '../../lib/previewVariants';
 import { PROVIDER_FAMILIES } from '../../lib/providers';
 import { useSummary } from '../../lib/queries';
 import { TIME_PRESET_OPTIONS } from '../../lib/timePresets';
@@ -43,7 +42,6 @@ export default function OverviewPage() {
 
 function Pools() {
   const installation = usePreviewInstallation();
-  const layout = usePreviewVariant('overview');
   const { byId, needsAction, billing, settling } = useUpstreamStates();
   const { range, setRange } = useOverviewRange();
   const known = installation.providers.length > 0;
@@ -65,7 +63,6 @@ function Pools() {
           settling={settling}
         />
         <PageSection
-          flush={!denied && shown.length > 0}
           title="Pool usage"
           titleAddon={denied ? undefined : help}
           action={
@@ -89,7 +86,6 @@ function Pools() {
               pools={pools}
               states={states}
               credits={credits}
-              layout={layout}
             />
           )}
         </PageSection>

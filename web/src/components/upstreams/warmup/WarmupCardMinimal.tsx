@@ -1,6 +1,5 @@
-import { Link } from '@tanstack/react-router';
 import { Button as SdkButton } from '@ui-sdk/react/button';
-import { type ReactNode, useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { useOrdinaryPermission } from '../../../lib/authSession';
 import {
@@ -49,7 +48,7 @@ import { WindowSwatch } from '../../ui/WindowSwatch';
 import { ANCHOR_CLASS } from '../connect/parts';
 import { Fact } from '../Fact';
 import { OUTCOME_LABEL, REASON_LABEL } from './parts/copy';
-import { laneFailureAttempt, OUTCOME_SEVERITY } from './parts/warmupViewModel';
+import { laneFailureAttempt } from './parts/warmupViewModel';
 import { WarmupHistoryDrawer } from './WarmupHistoryDrawer';
 
 function pluginSupportsWarmup(
@@ -137,7 +136,8 @@ function LanePrefix({ lane }: { lane: FireTarget }) {
 function AttemptValue({ attempt }: { attempt: WarmupAttempt }) {
   return (
     <StatusBadge
-      tone={OUTCOME_SEVERITY[attempt.status]}
+      // A failed warm-up does not stop requests, so it raises no alarm.
+      tone={attempt.status === 'success' ? 'ok' : 'neutral'}
       label={OUTCOME_LABEL[attempt.status]}
     />
   );
@@ -155,7 +155,10 @@ function AttemptNote({
   return (
     <span className="inline-flex flex-wrap items-baseline gap-x-3">
       <span>
-        {attempt.reason ? `${REASON_LABEL[attempt.reason]}, ` : null}
+        {/* A new limit window is what "Worked" already says. */}
+        {attempt.reason && attempt.reason !== 'cycle_advanced'
+          ? `${REASON_LABEL[attempt.reason]}, `
+          : null}
         <RelativeTime ts={attempt.attempted_at_unix_secs * 1000} />
       </span>
       <SdkButton
@@ -170,18 +173,17 @@ function AttemptNote({
   );
 }
 
-/** The last and the next run of one model group. */
 /** Every model group's newest result as one word beside the title. */
 function warmupState(lanes: readonly WarmupLaneSummary[]): {
-  tone: 'ok' | 'warn' | 'danger' | 'neutral';
+  tone: 'ok' | 'neutral';
   label: string;
 } {
   const reported = lanes.filter((lane) => lane.eligible);
   const failures = reported.map(laneFailureAttempt).filter((a) => a !== null);
   if (failures.some((a) => a.status === 'permanent_failure')) {
-    return { tone: 'danger', label: 'Failing' };
+    return { tone: 'neutral', label: 'Failing' };
   }
-  if (failures.length > 0) return { tone: 'warn', label: 'Retrying' };
+  if (failures.length > 0) return { tone: 'neutral', label: 'Retrying' };
   if (reported.some((lane) => lane.last_attempt?.status === 'success')) {
     return { tone: 'ok', label: 'Healthy' };
   }
@@ -190,6 +192,7 @@ function warmupState(lanes: readonly WarmupLaneSummary[]): {
     : { tone: 'neutral', label: 'Not run yet' };
 }
 
+/** The last and the next run of one model group. */
 function LaneFacts({
   lane,
   pending,
@@ -629,10 +632,11 @@ function WarmupCardMinimalInner({
     const reason = laneFailureAttempt(lane)?.reason;
     return reason != null && CREDENTIAL_FAILURE_REASONS[reason];
   });
-  const runBlocked: ReactNode = !canFire
+  const needsSignIn = signInBroken || (credentialNoticeShown && failedOnSignIn);
+  const runBlocked: string | null = !canFire
     ? 'Your role cannot run a warm-up.'
-    : signInBroken || (credentialNoticeShown && failedOnSignIn)
-      ? 'Reconnect this upstream first. Warm-up needs a working sign-in.'
+    : needsSignIn
+      ? 'Needs a working sign-in'
       : !upstream.enabled
         ? 'Turn this upstream on first.'
         : !upstream.warmup_enabled
@@ -683,6 +687,7 @@ function WarmupCardMinimalInner({
               }
               aria-disabled={fireCooldown || undefined}
               aria-describedby={runBlocked ? runReasonId : undefined}
+              title={runBlocked ?? undefined}
             >
               {COPY.fireNowButtonLabel}
             </Button>
@@ -704,13 +709,16 @@ function WarmupCardMinimalInner({
           <p
             id={runReasonId}
             data-testid="warmup-run-reason"
-            className="text-body-sm text-text-faint"
+            className={
+              // Connection already explains a broken sign-in.
+              needsSignIn ? 'sr-only' : 'text-body-sm text-text-faint'
+            }
           >
             {runBlocked}
           </p>
         ) : null}
         {staleRevisionVisible ? (
-          <Notice tone="warning" role="status">
+          <Notice role="status">
             <span data-testid="warmup-stale-hint">
               {COPY.staleRevisionHint}
             </span>
@@ -718,7 +726,6 @@ function WarmupCardMinimalInner({
         ) : null}
         {summaryQ.isError ? (
           <Notice
-            tone="danger"
             title="Could not load the warm-up status"
             action={
               <Button
@@ -731,11 +738,7 @@ function WarmupCardMinimalInner({
           />
         ) : null}
         {leasePanels.map(({ lane, heldBy }) => (
-          <Notice
-            key={`lease-${lane ?? 'primary'}`}
-            tone="warning"
-            role="status"
-          >
+          <Notice key={`lease-${lane ?? 'primary'}`} role="status">
             <span data-testid="warmup-lease-panel" data-lane={lane}>
               <LanePrefix lane={lane} />
               {COPY.leaseHeldTemplate.replace('{heldBy}', heldBy)}
@@ -743,7 +746,7 @@ function WarmupCardMinimalInner({
           </Notice>
         ))}
         {errorPanels.map(({ lane, reason }) => (
-          <Notice key={`error-${lane ?? 'primary'}`} tone="danger" role="alert">
+          <Notice key={`error-${lane ?? 'primary'}`} role="alert">
             <span
               data-testid="warmup-error-panel"
               data-reason={reason}
@@ -811,80 +814,52 @@ function WarmupCardMinimalInner({
           </div>
         )}
 
-        <div data-testid="warmup-plugin-row">
-          <ValueRow
-            label="Request plugin"
-            value={
-              pluginRegistryPending ? (
-                <Skeleton as="span" className="inline-block h-4 w-40" />
-              ) : pluginEditable ? (
-                <div className="max-w-xs">
-                  <Select
-                    id="dialect-plugin-select"
-                    data-testid="warmup-plugin-select"
-                    className="w-full"
-                    value={selectedPluginValue}
-                    onChange={(val) => void handlePluginChange(val)}
-                    disabled={settingsPending}
-                    aria-label={COPY.dialectPluginLabel}
-                    allLabel={COPY.defaultPluginOption}
-                    options={[
-                      ...(selectedPluginValue && !selectedPluginKnown
-                        ? [
-                            {
-                              value: selectedPluginValue,
-                              label: COPY.unknownPluginTemplate.replace(
-                                '{id}',
-                                selectedPluginValue,
-                              ),
-                            },
-                          ]
-                        : []),
-                      ...shapePlugins.map((p: PluginEntry) => ({
-                        value: p.id,
-                        label: p.name,
-                      })),
-                    ]}
-                  />
-                </div>
-              ) : storedPluginId ? (
-                pluginName
-              ) : (
-                'None'
-              )
-            }
-            note={
-              storedPluginId
-                ? plugin?.config_set
-                  ? 'with its own settings'
-                  : undefined
-                : pluginEditable
-                  ? undefined
-                  : 'default request'
-            }
-            disabledReason={
-              canEdit &&
-              !pluginRegistryPending &&
-              shapePlugins.length === 0 &&
-              !storedPluginId ? (
-                <>
-                  {COPY.noShapePluginsAvailable}{' '}
-                  <Link
-                    to="/plugins"
-                    search={{
-                      plugin: undefined,
-                      action: undefined,
-                      tab: undefined,
-                    }}
-                    className={ANCHOR_CLASS}
-                  >
-                    Open plugins
-                  </Link>
-                </>
-              ) : undefined
-            }
-          />
-        </div>
+        {/* Without a plugin that fits, there is nothing to choose. */}
+        {storedPluginId || (!pluginRegistryPending && pluginEditable) ? (
+          <div data-testid="warmup-plugin-row">
+            <ValueRow
+              label="Request plugin"
+              value={
+                pluginRegistryPending ? (
+                  <Skeleton as="span" className="inline-block h-4 w-40" />
+                ) : pluginEditable ? (
+                  <div className="max-w-xs">
+                    <Select
+                      id="dialect-plugin-select"
+                      data-testid="warmup-plugin-select"
+                      className="w-full"
+                      value={selectedPluginValue}
+                      onChange={(val) => void handlePluginChange(val)}
+                      disabled={settingsPending}
+                      aria-label={COPY.dialectPluginLabel}
+                      allLabel={COPY.defaultPluginOption}
+                      options={[
+                        ...(selectedPluginValue && !selectedPluginKnown
+                          ? [
+                              {
+                                value: selectedPluginValue,
+                                label: COPY.unknownPluginTemplate.replace(
+                                  '{id}',
+                                  selectedPluginValue,
+                                ),
+                              },
+                            ]
+                          : []),
+                        ...shapePlugins.map((p: PluginEntry) => ({
+                          value: p.id,
+                          label: p.name,
+                        })),
+                      ]}
+                    />
+                  </div>
+                ) : (
+                  pluginName
+                )
+              }
+              note={plugin?.config_set ? 'with its own settings' : undefined}
+            />
+          </div>
+        ) : null}
 
         <ImpactDialog
           open={canFire && confirmFireOpen}
@@ -894,7 +869,6 @@ function WarmupCardMinimalInner({
             `cc-lb sends one small real request to ${vendor}${fireLaneChoices.length > 1 ? ' for each model group' : ''}. It counts toward this account's limits.`,
             'If a limit window is not open yet, it opens now and its reset time starts counting.',
           ]}
-          lost={['The use this request adds.']}
           confirmLabel={COPY.confirmFireConfirmLabel}
           confirmDisabledReason={
             unavailableFireLane
@@ -937,13 +911,7 @@ function WarmupCardMinimalInner({
           open={confirmClearPluginOpen}
           title={`Remove ${pluginName} from warm-up?`}
           stops={['Warm-up goes back to the default request.']}
-          lost={
-            plugin?.config_set
-              ? [
-                  "The plugin's saved settings. You can add the plugin again later.",
-                ]
-              : []
-          }
+          lost={plugin?.config_set ? ['The plugin’s saved settings.'] : []}
           confirmLabel={COPY.confirmClearPluginConfirmLabel}
           pending={clearPlugin.isPending}
           onCancel={() => setConfirmClearPluginOpen(false)}

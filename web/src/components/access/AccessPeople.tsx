@@ -188,7 +188,7 @@ export function AccessPeople({
           <p role="status" className="text-body text-text-faint sm:ml-auto">
             {filtered
               ? `${shown.length} of ${headcount(people)}`
-              : 'People appear here after they first sign in.'}
+              : 'People appear after their first sign-in.'}
           </p>
         </div>
 
@@ -201,9 +201,7 @@ export function AccessPeople({
                 Show everyone
               </Button>
             }
-          >
-            The link is old or comes from another cc-lb server.
-          </Notice>
+          />
         ) : null}
 
         {shown.length > 0 ? (
@@ -239,7 +237,6 @@ export function AccessPeople({
         ) : (
           <EmptyState
             title="Nobody matches"
-            description="Try another name, or clear the filters to see everyone."
             action={
               <Button onClick={() => onView({ role: undefined, q: undefined })}>
                 Clear filters

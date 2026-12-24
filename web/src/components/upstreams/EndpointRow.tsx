@@ -2,7 +2,7 @@
 // effective endpoint always shows: the provider's own, or the custom URL. The
 // provider's official base URL is the default and is never stored as custom.
 import { Input } from '@ui-sdk/react/input';
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { useOrdinaryPermission } from '../../lib/authSession';
 import { defaultEndpointFor } from '../../lib/providers';
@@ -36,7 +36,7 @@ function endpointFor(upstream: Upstream) {
   ) {
     const location = upstream.vertex?.location ?? 'global';
     return {
-      label: `Vertex · ${upstream.vertex?.express ? 'Express' : location}`,
+      label: 'Vertex AI',
       baseUrl: defaultEndpointFor(upstream.kind, location),
     };
   }
@@ -75,12 +75,10 @@ function isDefaultBaseUrl(baseUrl: string, defaultBaseUrl: string) {
 
 export function EndpointRow({
   upstream,
-  kind,
   editing: editingProp,
   onEditingChange,
 }: {
   upstream: Upstream;
-  kind: 'api_key' | 'oauth' | 'credential';
   /** Controlled, so another part of the page can open it; else on its own. */
   editing?: boolean;
   onEditingChange?: (editing: boolean) => void;
@@ -93,10 +91,6 @@ export function EndpointRow({
     onEditingChange?.(next);
   };
   const endpoint = endpointFor(upstream);
-  const hint =
-    kind === 'api_key'
-      ? `Requests and key checks go here instead of ${endpoint.label}.`
-      : `Requests go here instead of ${endpoint.label}.`;
   const custom =
     upstream.base_url != null &&
     !isDefaultBaseUrl(upstream.base_url, endpoint.baseUrl);
@@ -109,7 +103,6 @@ export function EndpointRow({
   // instead of a silent overwrite.
   const baseUrlBaseline = useRef(customUrl);
   const revisionBaseline = useRef(upstream.spec_revision);
-  const hintId = useId();
   // Failures render next to the input; Undo reports its own.
   const update = useUpdateUpstreamDestination();
 
@@ -217,7 +210,6 @@ export function EndpointRow({
               <Input
                 type="text"
                 aria-label="Base URL"
-                aria-describedby={hintId}
                 aria-invalid={update.error ? true : undefined}
                 className={cx(INPUT_SM_CLASS, 'font-mono')}
                 value={baseUrl}
@@ -234,9 +226,6 @@ export function EndpointRow({
                   }
                 }}
               />
-              <p id={hintId} className="text-body-sm text-text-faint">
-                {hint}
-              </p>
               {update.error ? (
                 <p role="alert" className="text-body-sm text-danger-text">
                   {isStaleRevision(update.error)

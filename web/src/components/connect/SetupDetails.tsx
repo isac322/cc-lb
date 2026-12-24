@@ -2,7 +2,6 @@ import { useId, useMemo } from 'react';
 import { useCopyButton } from '../../lib/useCopyButton';
 import { CodeBlock } from '../kit/CopyField';
 import { Button } from '../ui/primitives';
-import { connectClient } from './clients';
 import {
   buildConnectManualSnippets,
   type ConnectGeneratorInput,
@@ -55,27 +54,16 @@ export function SetupSteps({
         ))}
       </ol>
       {sdk ? (
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-          <p className="text-body text-text-muted">
-            A coding agent can do this and add the code.
-          </p>
-          <Button
-            onClick={() =>
-              void copy(setupText.prompt, 'Setup prompt').then((ok) => {
-                if (!ok) onTextOpenChange(true);
-              })
-            }
-          >
-            {copied ? 'Copied' : 'Copy the prompt for it'}
-          </Button>
-        </div>
-      ) : (
-        <p className="max-w-[70ch] text-body text-text-muted">
-          Any coding agent on the same machine can run it, not only{' '}
-          {connectClient(input.client).label}. It reports which files it
-          changed.
-        </p>
-      )}
+        <Button
+          onClick={() =>
+            void copy(setupText.prompt, 'Setup prompt').then((ok) => {
+              if (!ok) onTextOpenChange(true);
+            })
+          }
+        >
+          {copied ? 'Copied' : 'Copy the prompt for an agent'}
+        </Button>
+      ) : null}
       <Button
         variant="ghost"
         className="-ml-3"
@@ -119,7 +107,11 @@ export function ManualSteps({ input }: { input: ConnectGeneratorInput }) {
             <h3 className="text-title-card text-text [overflow-wrap:anywhere]">
               {step.title}
             </h3>
-            <p className="text-body text-text-muted">{step.subtitle}</p>
+            {step.pageNote ? (
+              <p className="text-body text-text-muted [overflow-wrap:anywhere]">
+                {step.pageNote}
+              </p>
+            ) : null}
           </div>
           <CodeBlock
             label={`Step ${index + 1}, ${step.run ? 'shell command' : 'file contents'}`}

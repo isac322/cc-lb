@@ -139,9 +139,7 @@ export function PluginUploadDialog({
         replacement ? `Replace ${replacement.body.name}?` : 'Upload plugin'
       }
       description={
-        replacement
-          ? undefined
-          : 'Uploading changes nothing yet. You add the plugin to principals afterwards.'
+        replacement ? undefined : 'Nothing uses it until you add it.'
       }
       footer={
         replacement ? (
@@ -166,7 +164,7 @@ export function PluginUploadDialog({
             <p className="text-body text-text">
               {uses > 0
                 ? `It is in use ${uses === 1 ? 'once' : `${uses} times`}. New requests run the new file as soon as you replace it.`
-                : 'A plugin with this name is already in the library. Nothing uses it yet.'}
+                : 'The name is taken. Nothing uses it yet.'}
             </p>
             <dl className="border-t border-row text-body">
               <VersionRow
@@ -218,14 +216,8 @@ export function PluginUploadDialog({
                   className="size-5 shrink-0 text-text-muted"
                 />
               )}
-              <span>
-                <span className="block text-body font-medium text-text">
-                  {uploading ? 'Uploading and checking' : 'Choose .wasm file'}
-                </span>
-                <span className="mt-0.5 block text-body-sm text-text-muted">
-                  <span className="max-sm:hidden">Or drop it here. </span>
-                  Up to 32 MiB.
-                </span>
+              <span className="text-body font-medium text-text">
+                {uploading ? 'Uploading and checking' : 'Choose .wasm file'}
               </span>
             </button>
             <FileInput

@@ -18,10 +18,7 @@ const ROW_CLASS =
   'grid grid-cols-2 gap-x-6 gap-y-1.5 @md:grid-cols-[8.5rem_minmax(0,1fr)_minmax(0,1fr)]';
 
 /** The limit's name everywhere in the console; the wire label otherwise. */
-export function couponRowName(
-  row: CouponEffectRow,
-  provider: ProviderFamily,
-): string {
+function couponRowName(row: CouponEffectRow, provider: ProviderFamily): string {
   const window = windowOf(row);
   const { full } = limitName(provider, window);
   return full === window ? row.label : full;
@@ -37,7 +34,7 @@ function resetNote(row: CouponEffectRow): ReactNode {
       'Reset time stays the same'
     );
   }
-  return 'New reset time known after use';
+  return null;
 }
 
 /** The provider's other key for the Fable week, as the console names it. */
@@ -221,12 +218,16 @@ export function CouponEffects({
                 words={after.words}
                 strong
                 note={
-                  <>
-                    {resetNote(row)}
-                    {row.effect === 'fable_weekly'
-                      ? '. Use by other models stays counted.'
-                      : null}
-                  </>
+                  row.effect === 'fable_weekly' ? (
+                    <>
+                      {row.schedule === 'unchanged' ? (
+                        <>{resetNote(row)}. </>
+                      ) : null}
+                      Use by other models stays counted.
+                    </>
+                  ) : (
+                    resetNote(row)
+                  )
                 }
               />
             </li>

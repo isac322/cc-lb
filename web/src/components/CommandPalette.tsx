@@ -17,7 +17,6 @@ import {
   DialogBackdrop,
   DialogClose,
   DialogContent,
-  DialogDescription,
   DialogTitle,
 } from '@ui-sdk/react/dialog';
 import {
@@ -199,7 +198,7 @@ function useSettingsItems(searching: boolean): PaletteItem[] {
       PaletteItem & { synonyms: string[]; target: PaletteTarget }
     >();
     for (const leaf of leaves) {
-      if (!leaf.active) continue;
+      if (!leaf.active || model.isRetiredSetting(leaf)) continue;
       const label = model.configSettingName(leaf.pathString);
       const section = sectionLabels.get(leaf.sectionId) ?? '';
       const words = [
@@ -264,9 +263,6 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
         className="fixed inset-x-0 top-0 z-50 h-dvh outline-none md:inset-x-auto md:left-1/2 md:top-[8vh] md:h-auto md:w-[calc(100%-2rem)] md:max-w-2xl md:-translate-x-1/2"
       >
         <DialogTitle className="sr-only">Command palette</DialogTitle>
-        <DialogDescription className="sr-only">
-          Search pages, upstreams, principals and settings, or run an action
-        </DialogDescription>
         <PaletteBody
           onClose={(left) => {
             setLeaving(left);
@@ -327,7 +323,6 @@ function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
         {
           value: `lookup:request:${text}`,
           label: `Open request ${text}`,
-          description: 'If this is a request ID',
           icon: glyph(Search),
           fromQuery: true,
           target: logsLink({ request: text }),
@@ -335,7 +330,6 @@ function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
         {
           value: `lookup:session:${text}`,
           label: `Show session ${text}`,
-          description: 'If this is a session ID',
           icon: glyph(Search),
           fromQuery: true,
           target: logsLink({ session: text }),
@@ -343,7 +337,6 @@ function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
         {
           value: `lookup:thread:${text}`,
           label: `Show thread ${text}`,
-          description: 'One subagent, or a client without sessions',
           icon: glyph(Search),
           fromQuery: true,
           target: logsLink({ thread: text }),
@@ -373,7 +366,6 @@ function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
           {
             value: 'action:create-upstream',
             label: 'Add upstream',
-            description: 'Connect a provider account or API key',
             synonyms: ['create new account subscription connect provider'],
             icon: glyph(Plus),
             target: { to: '/upstreams', search: { action: 'new' } },
@@ -385,7 +377,6 @@ function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
           {
             value: 'action:create-principal',
             label: 'Add principal',
-            description: 'Let a person or service send requests',
             synonyms: ['create new user client team member service'],
             icon: glyph(Plus),
             target: { to: '/principals', search: { action: 'new' } },
@@ -397,7 +388,6 @@ function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
           {
             value: 'action:federation-setup',
             label: 'Federation automated setup',
-            description: 'A prompt that connects your identity provider',
             names: IDENTITY_PROVIDER_NAMES,
             synonyms: ['add identity provider idp sso oidc sign in agent'],
             icon: glyph(Plus),
@@ -410,7 +400,6 @@ function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
           {
             value: 'action:issue-key',
             label: 'Issue key for…',
-            description: 'Pick the principal that gets a proxy key',
             synonyms: ['create new token api credential'],
             icon: glyph(KeyRound),
             prefill: 'Issue key for ',
@@ -422,7 +411,6 @@ function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
           {
             value: 'action:errors',
             label: 'Show failed requests',
-            description: 'Logs with errors only',
             synonyms: ['filter error logs 4xx 5xx failures problems'],
             icon: glyph(CircleAlert),
             target: logsLink({ status: 'errors' }),
@@ -434,7 +422,6 @@ function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
           {
             value: 'action:errors-for',
             label: 'Errors for…',
-            description: 'Pick an upstream or principal',
             synonyms: ['filter failed requests logs'],
             icon: glyph(CircleAlert),
             prefill: 'Errors for ',
@@ -446,7 +433,6 @@ function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
           {
             value: 'action:compare-limits',
             label: 'Compare limits',
-            description: 'Every limit of every upstream side by side',
             synonyms: ['all quota usage table remaining left'],
             icon: glyph(ChartNoAxesColumn),
             target: { to: '/upstreams', search: { compare: true } },
@@ -458,7 +444,6 @@ function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
           {
             value: 'action:limit-reset',
             label: 'Use a limit reset on…',
-            description: 'Pick an upstream that has resets left',
             synonyms: ['coupon quota refill clear'],
             icon: glyph(RotateCcw),
             prefill: 'Use a limit reset on ',
@@ -470,7 +455,6 @@ function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
           {
             value: 'action:proxy-url',
             label: 'Set the public proxy URL',
-            description: 'The address clients send requests to',
             synonyms: ['configure proxy address origin hostname network'],
             icon: glyph(Settings),
             target: {
@@ -488,7 +472,6 @@ function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
           {
             value: 'action:workload-identities',
             label: 'Workload identities',
-            description: 'Sign in to providers without a stored key',
             synonyms: ['wif provider credentials federation settings'],
             icon: glyph(Settings),
             target: { to: '/settings', hash: 'workload-identities' },
@@ -500,7 +483,6 @@ function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
           {
             value: 'action:upload-plugin',
             label: 'Upload plugin',
-            description: 'Add a .wasm file to the library',
             synonyms: ['open install add wasm'],
             icon: glyph(Plus),
             target: { to: '/plugins', search: { action: 'upload' } },
@@ -510,8 +492,7 @@ function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
     ...THEMES.map(({ theme: id, label, Icon }) => ({
       value: `theme:${id}`,
       label,
-      description:
-        id === theme ? 'In use now' : 'Change how this browser looks',
+      description: id === theme ? 'In use now' : undefined,
       synonyms: ['dark light mode appearance display colour color'],
       icon: glyph(Icon),
       run: () => setTheme(id),
@@ -524,7 +505,7 @@ function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
         ...resets.map(({ upstream, left }) => ({
           value: `limit-reset:${upstream.id}`,
           label: `Use a limit reset on ${upstream.name}`,
-          description: `${left} left. You confirm it on the upstream.`,
+          description: `${left} left`,
           synonyms: ['coupon quota refill clear'],
           icon: glyph(RotateCcw),
           target: {
@@ -536,7 +517,6 @@ function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
           ? principalList.map((principal) => ({
               value: `issue-key:${principal.id}`,
               label: `Issue key for ${principal.name}`,
-              description: 'New proxy key',
               synonyms: ['create token api credential'],
               icon: glyph(KeyRound),
               target: {
@@ -552,7 +532,6 @@ function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
         ...(mayReadLogs ? upstreamList : []).map((upstream) => ({
           value: `errors:upstream:${upstream.id}`,
           label: `Errors for ${upstream.name}`,
-          description: 'Failed requests sent through this upstream',
           synonyms: ['failed requests logs'],
           icon: glyph(CircleAlert),
           target: logsLink({ upstream: upstream.id, status: 'errors' }),
@@ -560,7 +539,6 @@ function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
         ...(mayReadLogs ? principalList : []).map((principal) => ({
           value: `errors:principal:${principal.id}`,
           label: `Errors for ${principal.name}`,
-          description: 'Failed requests from this principal',
           synonyms: ['failed requests logs'],
           icon: glyph(CircleAlert),
           target: logsLink({ principal: principal.id, status: 'errors' }),
@@ -570,14 +548,14 @@ function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
 
   const pagesOf = (id: NavGroup['id']): PaletteItem[] =>
     (groups.find((entry) => entry.id === id)?.items ?? []).map((page) => {
-      const { path, label, Icon, description, keywords, search } = page;
+      const { path, label, Icon, keywords, search } = page;
       const access = accessOf(page);
       return {
         value: `page:${path}`,
         label,
         description:
           access === 'open'
-            ? description
+            ? undefined
             : access === 'limited'
               ? 'Limited for this role'
               : 'This role cannot open it',
@@ -597,7 +575,6 @@ function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
       providers.map((provider) => ({
         value: `page:/providers/${provider}`,
         label: PROVIDER_LABELS[provider],
-        description: 'Its pool, traffic, principals and upstreams',
         synonyms: ['go to open overview provider pool limits quota'],
         icon: <ProviderLogo provider={provider} size={16} />,
         target: { to: '/providers/$provider', params: { provider } },
@@ -774,7 +751,7 @@ function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
       loop={false}
       onAction={run}
       onKeyDownCapture={onKeyDownCapture}
-      className="surface-overlay grid h-full grid-rows-[auto_minmax(0,1fr)_auto] overflow-hidden md:h-auto md:max-h-[min(44rem,84vh)] md:rounded-[10px]"
+      className="surface-overlay grid h-full grid-rows-[auto_minmax(0,1fr)] overflow-hidden md:h-auto md:max-h-[min(44rem,84vh)] md:rounded-[10px]"
     >
       <div className="flex h-14 items-center gap-3 border-b border-subtle pl-4 pr-2">
         <Search
@@ -820,11 +797,6 @@ function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
           }
         </CommandList>
       </section>
-      <div className="hidden h-9 items-center gap-4 border-t border-subtle px-4 text-caption text-text-faint md:flex">
-        <span>↑ ↓ Navigate</span>
-        <span>Enter Select</span>
-        <span className="ml-auto">Esc to close</span>
-      </div>
     </Command>
   );
 }

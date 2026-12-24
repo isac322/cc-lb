@@ -17,8 +17,6 @@ export interface NavItem {
     | '/connect';
   label: string;
   Icon: LucideIcon;
-  /** One plain sentence fragment shown beside the page in search. */
-  description: string;
   /** Other words people look for this page by. */
   keywords: readonly string[];
   /** Reading any one of these fills the page; none means everyone can use it. */
@@ -43,5 +41,4 @@ export interface Design {
   id: 'default';
   label: string;
   OverviewPage: FC;
-  PrincipalsActivity?: FC<{ principalId: string; rangeControl?: boolean }>;
 }

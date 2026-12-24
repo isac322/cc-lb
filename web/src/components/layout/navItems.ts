@@ -43,7 +43,6 @@ export const NAV_GROUPS: readonly NavGroup[] = [
         permissions: [],
         label: 'Connect',
         Icon: Plug,
-        description: 'Add cc-lb to your own coding tool or SDK',
         keywords: [
           'setup',
           'local client',
@@ -67,7 +66,6 @@ export const NAV_GROUPS: readonly NavGroup[] = [
         phoneTab: true,
         label: 'Overview',
         Icon: LayoutDashboard,
-        description: 'Limits, cost and what needs action',
         keywords: ['home', 'dashboard', 'usage', 'cost', 'limits', 'quota'],
       },
       {
@@ -76,7 +74,6 @@ export const NAV_GROUPS: readonly NavGroup[] = [
         phoneTab: true,
         label: 'Upstreams',
         Icon: Server,
-        description: 'Provider accounts and API keys requests go through',
         keywords: ['accounts', 'providers', 'subscriptions', 'limits', 'quota'],
       },
       {
@@ -85,7 +82,6 @@ export const NAV_GROUPS: readonly NavGroup[] = [
         phoneTab: true,
         label: 'Principals',
         Icon: Users,
-        description: 'People and services that send requests',
         keywords: ['users', 'clients', 'keys', 'caps', 'team'],
       },
       {
@@ -93,7 +89,6 @@ export const NAV_GROUPS: readonly NavGroup[] = [
         permissions: ['federation_issuers:read'],
         label: 'Federation',
         Icon: KeyRound,
-        description: 'Company and workload sign-in, without proxy keys',
         keywords: [
           'sso oidc identity provider idp issuer rules',
           ...IDENTITY_PROVIDER_NAMES,
@@ -106,7 +101,6 @@ export const NAV_GROUPS: readonly NavGroup[] = [
         phoneTab: true,
         label: 'Logs',
         Icon: ScrollText,
-        description: 'Every request, with its result, time and cost',
         keywords: ['requests', 'events', 'errors', 'traffic', 'live tail'],
         // Contextual links to Logs and Audit keep the shared range; these open
         // the page at its own default.
@@ -123,7 +117,6 @@ export const NAV_GROUPS: readonly NavGroup[] = [
         permissions: ['plugins:read'],
         label: 'Plugins',
         Icon: Blocks,
-        description: 'Add-ons that choose an upstream or change a request',
         keywords: ['wasm', 'router', 'shape', 'filters'],
       },
       {
@@ -131,7 +124,6 @@ export const NAV_GROUPS: readonly NavGroup[] = [
         permissions: ['audit_logs:read'],
         label: 'Audit',
         Icon: FileClock,
-        description: 'Who changed what in this console',
         keywords: ['history', 'changes', 'activity'],
         search: { range: undefined },
       },
@@ -140,7 +132,6 @@ export const NAV_GROUPS: readonly NavGroup[] = [
         permissions: ['admin_role_bindings:read', 'admin_roles:read'],
         label: 'Console access',
         Icon: ShieldUser,
-        description: 'Who can open and change this console',
         keywords: ['roles', 'permissions', 'rbac', 'administrators', 'people'],
       },
       {
@@ -149,7 +140,6 @@ export const NAV_GROUPS: readonly NavGroup[] = [
         partlyOpen: true,
         label: 'Settings',
         Icon: Settings,
-        description: 'Server configuration and display preferences',
         keywords: ['config', 'configuration', 'preferences'],
       },
     ],

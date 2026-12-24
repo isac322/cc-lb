@@ -49,11 +49,7 @@ import { ImpactDialog } from '../kit/ImpactDialog';
 import { Button, cx, Drawer, Notice, Skeleton } from '../ui/primitives';
 import { RelativeTime } from '../ui/RelativeTime';
 import { Select } from '../ui/Select';
-import {
-  CouponEffects,
-  couponRowName,
-  withPageReadings,
-} from './CouponEffects';
+import { CouponEffects, withPageReadings } from './CouponEffects';
 import { useCouponNudge } from './CouponNudge';
 import { ANCHOR_CLASS } from './connect/parts';
 import { ResetHistoryPanel } from './ResetHistoryPanel';
@@ -204,7 +200,6 @@ export function LimitResetAction({
   const isOpenAI = upstream.kind === 'openai_oauth';
   const isOauth = capabilitiesOf(upstream.kind).limitReset && canReadAccount;
   const providerFamily = providerOf(upstream.kind);
-  const vendor = isOpenAI ? 'OpenAI' : 'Anthropic';
   const surfaceUrl = isOpenAI
     ? 'https://chatgpt.com/codex/settings/usage'
     : 'https://claude.ai/settings/usage';
@@ -656,11 +651,17 @@ export function LimitResetAction({
       Past limit resets
     </Button>
   );
-  // "5-hour limit" reads mid-sentence; "Weekly limit" needs a small letter.
-  const emptied = (displayEffects?.rows ?? [])
-    .filter((row) => row.effect === 'reset')
-    .map((row) => couponRowName(row, providerFamily))
-    .map((name) => name.charAt(0).toLowerCase() + name.slice(1));
+  const historyNote = hasOwnedCoupons
+    ? null
+    : notConnected
+      ? 'Connect this upstream to see whether it has limit resets left.'
+      : queryError
+        ? 'Could not check whether limit resets are left.'
+        : credentialsStored === undefined || (resetsQ.isPending && !data)
+          ? 'Checking whether limit resets are left…'
+          : ownedInventoryCount === 0
+            ? 'This account has no limit resets left.'
+            : null;
   const leftAfter = Math.max(0, (ownedCount ?? 1) - 1);
   const confirmDisabledReason = claimInFlight
     ? undefined
@@ -741,20 +742,9 @@ export function LimitResetAction({
           ) : undefined
         }
       >
-        {hasOwnedCoupons ? null : (
-          <p className="px-4 pt-4 text-body text-text-muted">
-            {notConnected
-              ? 'Connect this upstream to see whether it has limit resets left.'
-              : queryError
-                ? 'Could not check whether limit resets are left.'
-                : credentialsStored === undefined ||
-                    (resetsQ.isPending && !data)
-                  ? 'Checking whether limit resets are left…'
-                  : ownedInventoryCount === 0
-                    ? 'This account has no limit resets left.'
-                    : 'The provider does not say whether this account has limit resets.'}
-          </p>
-        )}
+        {historyNote ? (
+          <p className="px-4 pt-4 text-body text-text-muted">{historyNote}</p>
+        ) : null}
         <ResetHistoryPanel
           upstreamId={upstream.id}
           provider={providerFamily}
@@ -767,7 +757,7 @@ export function LimitResetAction({
           open={dialogOpen && !historyOpen}
           finalFocus={restoreFocus}
           title={`Was a limit reset used on ${upstream.name}?`}
-          description="cc-lb asked the provider to reset the limits, but got no clear answer. It does not ask again by itself."
+          description="The provider gave no clear answer. cc-lb does not ask again."
           stops={
             dismissArmed
               ? [
@@ -798,8 +788,7 @@ export function LimitResetAction({
               </Button>
             }
           >
-            See past limit resets, or compare the limits with the time of the
-            request. A different number of resets left does not prove it.
+            Compare the limits with the time of the request.
           </Notice>
           <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 text-body-sm">
             <dt className="text-text-faint">Requested</dt>
@@ -817,11 +806,6 @@ export function LimitResetAction({
           open={dialogOpen && !historyOpen}
           finalFocus={restoreFocus}
           title={`Use a limit reset on ${upstream.name}?`}
-          description={
-            emptied.length > 0
-              ? `${vendor} sets the ${joinNames(emptied)} back to 0% now, instead of when ${emptied.length === 1 ? 'it resets by itself' : 'they reset by themselves'}.`
-              : `${vendor} sets a limit back to 0% now, instead of when it resets by itself.`
-          }
           stops={[]}
           tone="neutral"
           confirmLabel="Use 1 limit reset"
@@ -867,10 +851,7 @@ export function LimitResetAction({
             </div>
           ) : null}
           {!inFlightView && data && !ember ? (
-            <p className="text-body text-text-muted">
-              The provider has not reported limit resets yet. cc-lb asks again
-              with the next limit reading.
-            </p>
+            <p className="text-body text-text-muted">Not reported yet</p>
           ) : null}
           {!inFlightView && data && ember && !eligible ? (
             <p className="text-body text-text-muted">
@@ -1081,12 +1062,6 @@ export function LimitResetAction({
       )}
     </>
   );
-}
-
-function joinNames(names: readonly string[]): string {
-  return names.length < 2
-    ? names.join('')
-    : `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`;
 }
 
 function DetailLine({

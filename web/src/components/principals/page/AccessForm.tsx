@@ -116,7 +116,7 @@ export function AccessModeChoice({
   legend: string;
   mode: AccessMode;
   onChange: (mode: AccessMode) => void;
-  options: readonly { mode: AccessMode; label: string; hint: string }[];
+  options: readonly { mode: AccessMode; label: string; hint?: string }[];
   disabled: boolean;
 }) {
   const name = useId();
@@ -142,7 +142,9 @@ export function AccessModeChoice({
             )}
           >
             <span className="font-medium">{option.label}</span>
-            <span className="text-text-faint">{option.hint}</span>
+            {option.hint ? (
+              <span className="text-text-faint">{option.hint}</span>
+            ) : null}
           </span>
         </label>
       ))}

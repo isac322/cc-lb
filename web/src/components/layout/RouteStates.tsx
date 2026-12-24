@@ -10,6 +10,7 @@ import { navItemFor } from '../../designs/registry';
 import { DocumentFrame } from '../ui/PageFrame';
 import { Button, buttonClassName } from '../ui/primitives';
 import { BrandMark } from './BrandMark';
+import { PageHeading } from './PageHeading';
 
 /** Opens search. Null outside the shell, when the shell itself failed. */
 export const OpenSearchContext = createContext<(() => void) | null>(null);
@@ -21,15 +22,17 @@ function StatePage({
   children,
 }: {
   title: string;
-  message: string;
+  message?: string;
   actions: ReactNode;
   children?: ReactNode;
 }) {
   const inShell = useContext(OpenSearchContext) !== null;
   const content = (
     <div className="max-w-[60ch]">
-      <p className="text-body text-text-muted">{message}</p>
-      <div className="mt-5 flex flex-wrap gap-2">{actions}</div>
+      {message ? (
+        <p className="mb-5 text-body text-text-muted">{message}</p>
+      ) : null}
+      <div className="flex flex-wrap gap-2">{actions}</div>
       {children}
     </div>
   );
@@ -40,7 +43,7 @@ function StatePage({
   ) : (
     <main className="min-h-dvh bg-bg px-6 py-10 text-text">
       <BrandMark size={32} />
-      <h1 className="mb-2 mt-8 text-title-page">{title}</h1>
+      <PageHeading className="mb-2 mt-8">{title}</PageHeading>
       {content}
     </main>
   );
@@ -51,7 +54,6 @@ export function PageNotFound() {
   return (
     <StatePage
       title="Page not found"
-      message="This address does not lead to a page in this console. It may be mistyped, or the page may have moved."
       actions={
         <>
           <Link to="/" className={buttonClassName('primary')}>
@@ -106,8 +108,8 @@ export function PageError({ error, reset }: ErrorComponentProps) {
         title={`${page} could not open`}
         message={
           badLink
-            ? 'The link has a filter or selection that this page cannot read. Open the page without it, or check the link.'
-            : 'Something in this page stopped working. Nothing you saved is lost. Try again, or go to another page.'
+            ? 'The link has a filter this page cannot read.'
+            : 'Nothing you saved is lost.'
         }
         actions={
           badLink ? (

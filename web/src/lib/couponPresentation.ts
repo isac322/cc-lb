@@ -135,13 +135,10 @@ export function couponClaimMessage(
     response.result === 'already_used'
       ? 'This reset was already applied. No other limit reset was spent.'
       : 'The limits were reset.';
-  if (response.usage_refresh === 'refreshed') {
-    return `${applied} The new readings are in.`;
-  }
   if (response.usage_refresh === 'failed') {
     return `${applied} The new readings could not be loaded yet.`;
   }
-  return `${applied} New readings follow shortly.`;
+  return applied;
 }
 
 export function couponScopeLabel(

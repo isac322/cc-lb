@@ -17,16 +17,7 @@ export function ConnectionCheck({ input }: { input: ConnectGeneratorInput }) {
     client.harness !== undefined || client.provider !== undefined;
   return (
     <div className="flex flex-col gap-3">
-      <p className="max-w-[70ch] text-body text-text-muted">
-        The setup runs this check at the end. Run it again at any time on the
-        machine you set up: it prints OK and uses no tokens.
-      </p>
       <CodeBlock label="Connection check" code={command} wrap />
-      <p className="text-body text-text-muted">
-        Then send a first message from{' '}
-        {client.id === 'sdk' ? 'your code' : client.label}. It shows up in Logs
-        within seconds.
-      </p>
       <Link
         {...logsLink({
           harness: client.harness,

@@ -1,18 +1,19 @@
 import { Link } from '@tanstack/react-router';
-import { useMemo } from 'react';
+import { Input } from '@ui-sdk/react/input';
+import { useMemo, useState } from 'react';
 import { PageSection } from '../components/kit/PageSection';
 import { OnboardingLink } from '../components/onboarding/OnboardingLink';
-import { HelpIcon } from '../components/ui/HelpIcon';
 import { PermissionState } from '../components/ui/PermissionState';
 import {
   Button,
+  cx,
+  INPUT_SM_CLASS,
   Notice,
   SECTION_LINK_CLASS,
 } from '../components/ui/primitives';
 import { PROVIDER_LABELS, type ProviderFamily } from '../lib/providers';
 import type { TimePreset } from '../lib/timePresets';
 import { PrincipalProviderTable } from './PrincipalProviderTable';
-import { COST_HELP } from './trafficModel';
 import { RANGE_WORDS } from './useOverviewRange';
 import { usePrincipalRows } from './usePrincipalRows';
 
@@ -26,6 +27,7 @@ export function PrincipalProviders({
 }) {
   const { rows, failed, denied, isError, isPending, known, refetch } =
     usePrincipalRows(range, providers);
+  const [filter, setFilter] = useState('');
   const loaded = useMemo(
     () => providers.filter((provider) => !failed.includes(provider)),
     [providers, failed],
@@ -33,28 +35,27 @@ export function PrincipalProviders({
   return (
     <PageSection
       title="Principal usage"
-      titleAddon={
-        <HelpIcon
-          label="About the cost"
-          text={`${COST_HELP} The percentage beside a provider’s cost is its cache hit.`}
-        />
-      }
-      subtitle={
-        <>
-          {RANGE_WORDS[range].replace('last', 'Last')}
-          <span className="max-sm:hidden">
-            , cost at list price / cache hit
-          </span>
-        </>
-      }
+      subtitle={`${RANGE_WORDS[range].replace('last', 'Last')}, cost at list price / cache hit`}
       action={
-        <Link
-          to="/principals"
-          search={{ sort: 'active' }}
-          className={SECTION_LINK_CLASS}
-        >
-          View all<span className="max-sm:sr-only"> principals</span>
-        </Link>
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+          {rows.length > 8 ? (
+            <Input
+              aria-label="Filter principals by name"
+              type="search"
+              placeholder="Filter by name"
+              className={cx(INPUT_SM_CLASS, 'w-40! sm:w-56!')}
+              value={filter}
+              onChange={(event) => setFilter(event.target.value)}
+            />
+          ) : null}
+          <Link
+            to="/principals"
+            search={{ sort: 'active' }}
+            className={SECTION_LINK_CLASS}
+          >
+            View all<span className="max-sm:sr-only"> principals</span>
+          </Link>
+        </div>
       }
     >
       {denied ? (
@@ -87,6 +88,7 @@ export function PrincipalProviders({
           ) : null}
           <PrincipalProviderTable
             error={false}
+            filter={rows.length > 8 ? filter : ''}
             loading={isPending}
             providers={loaded}
             rows={rows}

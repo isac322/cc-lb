@@ -24,7 +24,7 @@ import {
   AddedNote,
   ChoiceList,
   ChoiceRow,
-  NextNote,
+  SavingNote,
   StepHeading,
   WizardFacts,
   type WizardStep,
@@ -324,12 +324,12 @@ export function useVertexConnect({
   if (step === 'mode') {
     body = (
       <div className="flex flex-col gap-4">
-        <StepHeading title="How should cc-lb sign in to Vertex AI?" />
+        <StepHeading title="Sign in to Vertex AI" />
         <ChoiceList legend="Google Cloud connection">
           <ChoiceRow
             icon={<KeyRound className="size-4" strokeWidth={1.75} />}
             title="Express key"
-            description="A key without a project. Generates and counts tokens only."
+            description="Generates and counts tokens only"
             onClick={() => {
               setMode('express');
               setFieldError(null);
@@ -339,7 +339,7 @@ export function useVertexConnect({
           <ChoiceRow
             icon={<KeyRound className="size-4" strokeWidth={1.75} />}
             title="Cloud API key"
-            description="A key of one project. Generation, streaming and token counting."
+            description="Generates, streams and counts tokens"
             onClick={() => {
               setMode('cloud_api_key');
               setFieldError(null);
@@ -349,7 +349,7 @@ export function useVertexConnect({
           <ChoiceRow
             icon={<UserRound className="size-4" strokeWidth={1.75} />}
             title="Credential file"
-            description="A Google JSON credential. Adds caching, the model list and Live."
+            description="Adds caching, the model list and Live"
             onClick={() => {
               setMode('credential');
               setFieldError(null);
@@ -371,13 +371,9 @@ export function useVertexConnect({
                 : 'Name the upstream'
           }
           subtitle={
-            targetChanged
-              ? hasSecret
-                ? 'cc-lb saves the project and location first, then installs the new credential.'
-                : undefined
-              : isCredential
-                ? 'cc-lb checks the credential before installing it.'
-                : 'Vertex AI accepted the key.'
+            targetChanged || isCredential
+              ? undefined
+              : 'Vertex AI accepted the key.'
           }
         />
         {targetChanged ? (
@@ -416,10 +412,9 @@ export function useVertexConnect({
         ) : null}
         {opened ? (
           hasSecret ? (
-            <NextNote title="After you save">
-              Requests use the new {isCredential ? 'credential' : 'key'}, and
-              cc-lb deletes the old one.
-            </NextNote>
+            <SavingNote>
+              Saving deletes the old {isCredential ? 'credential' : 'key'}.
+            </SavingNote>
           ) : null
         ) : (
           <AddedNote />
@@ -448,8 +443,8 @@ export function useVertexConnect({
             label="Credential JSON"
             hint={
               opened && canEditTarget
-                ? 'Leave blank to keep the current credential. Credentials are stored encrypted.'
-                : 'Stored encrypted. cc-lb never shows its contents.'
+                ? 'Leave blank to keep the current credential.'
+                : undefined
             }
             error={fieldError ?? undefined}
           >
@@ -485,7 +480,6 @@ export function useVertexConnect({
                 className={cx(INPUT_CLASS, 'mt-2 min-h-24 font-mono text-data')}
                 aria-label="Paste credential JSON"
                 data-agent-secret
-                placeholder="Paste the JSON; its contents stay hidden"
                 readOnly
                 value=""
                 onPaste={(event) => {

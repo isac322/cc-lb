@@ -135,27 +135,18 @@ export function count(value: number, one: string, many = `${one}s`): string {
 }
 
 /**
- * One word of the summary. `see` and `change` list every permission the word
- * promises; `also` names finer rights the word already covers.
+ * What a role can change, one word each. The word appears only with every
+ * permission in `needs`; `covers` names finer rights it already includes.
  */
-type Topic = {
+const TOPICS: readonly {
   word: string;
-  see: readonly string[];
-  change?: readonly string[];
-  also?: readonly string[];
-};
-
-const TOPICS: readonly Topic[] = [
-  { word: 'usage', see: ['usage:read'] },
-  { word: 'service health', see: ['status:read'] },
-  { word: 'logs', see: ['request_events:list'], also: ['request_events:get'] },
-  { word: 'the audit log', see: ['audit_logs:read'] },
+  needs: readonly string[];
+  covers?: readonly string[];
+}[] = [
   {
     word: 'upstreams',
-    see: ['upstreams:read'],
-    change: ['upstreams:update'],
-    also: [
-      'upstreams:read_account',
+    needs: ['upstreams:read', 'upstreams:update'],
+    covers: [
       'upstreams:create',
       'upstreams:delete',
       'upstreams:probe',
@@ -163,83 +154,81 @@ const TOPICS: readonly Topic[] = [
       'upstreams:warmup',
       'upstreams:claim_limit_reset',
       'upstream_credentials:update',
-      'openai_org_credential:read',
       'openai_org_credential:update',
     ],
   },
-  { word: 'limits', see: ['quotas:read'] },
   {
     word: 'principals',
-    see: ['principals:read'],
-    change: ['principals:update'],
-    also: [
+    needs: ['principals:read', 'principals:update'],
+    covers: [
       'principals:create',
       'principals:delete',
-      'cache_keepalive:read',
       'cache_keepalive:update',
     ],
   },
   {
     word: 'keys',
-    see: ['principal_keys:list'],
-    change: ['principal_keys:issue', 'principal_keys:revoke'],
+    needs: [
+      'principal_keys:list',
+      'principal_keys:issue',
+      'principal_keys:revoke',
+    ],
   },
   {
     word: 'federation',
-    see: ['federation_issuers:read', 'federation_rules:read'],
-    change: ['federation_issuers:write', 'federation_rules:write'],
-    also: [
-      'federation_identities:read',
+    needs: [
+      'federation_issuers:read',
+      'federation_rules:read',
+      'federation_issuers:write',
+      'federation_rules:write',
+    ],
+    covers: [
       'federation_identities:delete',
-      'federation_signing_keys:read',
       'federation_signing_keys:rotate',
       'federation_signing_keys:retire',
     ],
   },
   {
     word: 'plugins',
-    see: ['plugins:read'],
-    change: ['plugins:upload', 'plugins:update'],
-    also: ['plugins:delete', 'plugin_chains:read', 'plugin_chains:update'],
+    needs: ['plugins:read', 'plugins:upload', 'plugins:update'],
+    covers: ['plugins:delete', 'plugin_chains:update'],
   },
   {
     word: 'settings',
-    see: ['config:read'],
-    change: ['config:update'],
-    also: ['config:export'],
+    needs: ['config:read', 'config:update'],
+    covers: ['config:export'],
   },
   {
     word: 'console access',
-    see: ['admin_roles:read', 'admin_role_bindings:read'],
-    change: ['admin_roles:write', 'admin_role_bindings:write'],
-    also: ['admin_roles:escalate'],
+    needs: [
+      'admin_roles:read',
+      'admin_role_bindings:read',
+      'admin_roles:write',
+      'admin_role_bindings:write',
+    ],
+    covers: ['admin_roles:escalate'],
   },
 ];
 const PHRASES_SHOWN = 3;
 
 /**
- * "Changes principals and keys. Sees usage." A word appears only when the
- * role holds all it promises; a right outside those words is named itself.
+ * "Changes principals and keys. Can start a warm-up." Null for a role that
+ * only reads: the permission list says what it sees.
  */
 export function permissionSummary(
   names: readonly string[],
   catalogSize: number,
-): string {
+): string | null {
   if (names.length === 0) return 'Allows nothing yet.';
   if (names.length === catalogSize) {
     return 'Everything, including who can open and change this console.';
   }
-  const unsaid = new Set(names);
-  const has = (name: string) => names.includes(name);
+  const unsaid = new Set(names.filter((name) => !READ_ONLY.test(name)));
   const changes: string[] = [];
-  const sees: string[] = [];
-  for (const { word, see, change = [], also = [] } of TOPICS) {
-    if (!see.every(has)) continue;
-    const changing = change.length > 0 && change.every(has);
-    (changing ? changes : sees).push(word);
-    for (const name of [...see, ...change, ...also]) {
-      if (changing || READ_ONLY.test(name)) unsaid.delete(name);
-    }
+  for (const { word, needs, covers = [] } of TOPICS) {
+    if (!needs.every((name) => names.includes(name))) continue;
+    changes.push(word);
+    for (const name of [...needs, ...covers]) unsaid.delete(name);
   }
   const phrases = [...unsaid]
     .filter((name) => PERMISSIONS[name])
@@ -257,13 +246,14 @@ export function permissionSummary(
         : `use ${count(rest, 'other permission')}`,
     );
   }
-  return [
-    changes.length ? `Changes ${listWords(changes)}.` : '',
-    sees.length ? `Sees ${listWords(sees)}.` : '',
-    phrases.length ? `Can ${listWords(phrases)}.` : '',
-  ]
-    .filter(Boolean)
-    .join(' ');
+  return (
+    [
+      changes.length ? `Changes ${listWords(changes)}.` : '',
+      phrases.length ? `Can ${listWords(phrases)}.` : '',
+    ]
+      .filter(Boolean)
+      .join(' ') || null
+  );
 }
 
 /** The one-word reason a role deserves a second look. */

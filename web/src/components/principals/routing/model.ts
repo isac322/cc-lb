@@ -6,13 +6,11 @@ export const STRATEGY_OPTIONS = [
   {
     value: 'first-pick',
     name: 'First available',
-    description: 'Always the first one in the list. Predictable.',
     phrase: 'first available',
   },
   {
     value: 'random',
     name: 'Random',
-    description: 'Spreads requests over upstreams that are equally good.',
     phrase: 'a random one',
   },
 ] as const;

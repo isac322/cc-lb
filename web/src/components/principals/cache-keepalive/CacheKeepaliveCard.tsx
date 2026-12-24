@@ -12,11 +12,9 @@ import {
 import type { TimePreset } from '../../../lib/timePresets';
 import { undoToast } from '../../kit/undoToast';
 import { DetailSection } from '../../ui/DetailPane';
-import { HelpIcon } from '../../ui/HelpIcon';
 import { PermissionState } from '../../ui/PermissionState';
 import { Button, Notice, Skeleton, ToggleSwitch } from '../../ui/primitives';
 import { isEditConflict } from '../draft';
-import { DURATION_UNITS, inUnits } from '../UnitNumberField';
 import { CacheKeepaliveSessionsDrawer } from './CacheKeepaliveSessionsDrawer';
 import { CacheKeepaliveSettingsDrawer } from './CacheKeepaliveSettingsDrawer';
 import { savedDetail, savedHeadline } from './money';
@@ -85,6 +83,7 @@ export function CacheKeepaliveCard({
     range,
   );
   const summary = summaryQ.data;
+  const detail = summary ? savedDetail(summary, numbers) : '';
 
   return (
     <>
@@ -93,11 +92,7 @@ export function CacheKeepaliveCard({
         data-testid="cache-keepalive-card"
         title="Cache keepalive"
         titleAddon={
-          <span className="flex items-center gap-3">
-            <HelpIcon
-              label="Cache keepalive help"
-              text="Renews idle prompt caches before they expire, so the next message reads from cache instead of paying to write it again. OpenAI Responses keepalive is for GPT-5.6 and later: 30-minute caches may be renewed, 12-hour retention is only recorded."
-            />
+          <span className="ml-1.5 flex">
             <ToggleSwitch
               variant="compact"
               role="switch"
@@ -112,14 +107,7 @@ export function CacheKeepaliveCard({
             />
           </span>
         }
-        description={
-          <span className="text-body-sm">
-            {enabled
-              ? `up to ${config.max_refreshes_per_session} renewals, ${inUnits(config.max_total_duration_secs, DURATION_UNITS)} per session`
-              : 'idle prompt caches expire as usual'}
-            {canEdit ? null : '; your role cannot change this'}
-          </span>
-        }
+        description={canEdit ? undefined : 'your role cannot change this'}
         action={
           <div className="flex flex-wrap items-center gap-2">
             {canEdit ? (
@@ -154,7 +142,7 @@ export function CacheKeepaliveCard({
                 </Button>
               }
             >
-              Renewals keep running; only this summary is missing.
+              Renewals keep running.
             </Notice>
           ) : (
             <p className="text-body text-text-muted">
@@ -172,7 +160,7 @@ export function CacheKeepaliveCard({
                   <Button onClick={() => summaryQ.refetch()}>Retry</Button>
                 }
               >
-                Showing the last successful summary.
+                Last figures read.
               </Notice>
             ) : null}
             <div className="flex flex-col gap-x-8 gap-y-3 @2xl:flex-row">
@@ -190,28 +178,16 @@ export function CacheKeepaliveCard({
               <dl className="grid grid-cols-3 gap-x-6 tabular-nums @2xl:self-start @2xl:pt-1">
                 {(
                   [
+                    ['Kept warm now', summary.renewing_now],
+                    ['Active in 5 min', summary.sessions_last_5m],
                     [
-                      'Kept warm now',
-                      summary.renewing_now,
-                      'Sessions with a renewal scheduled or running.',
-                    ],
-                    [
-                      'Active in 5 min',
-                      summary.sessions_last_5m,
-                      'Sessions active in the last 5 minutes.',
-                    ],
-                    [
-                      `Renewals in ${range}`,
+                      `Renewals that hit in ${range}`,
                       summary.retained_successful_hits,
-                      'Renewals that found the prompt still in cache.',
                     ],
                   ] as const
-                ).map(([label, value, help]) => (
+                ).map(([label, value]) => (
                   <div key={label} className="flex min-w-0 flex-col gap-0.5">
-                    <dt className="flex items-center gap-1 text-body-sm text-text-muted">
-                      {label}
-                      <HelpIcon label={`${label}: help`} text={help} />
-                    </dt>
+                    <dt className="text-body-sm text-text-muted">{label}</dt>
                     <dd className="mt-auto text-body font-medium text-text">
                       {numbers.exact(value)}
                     </dd>
@@ -219,9 +195,11 @@ export function CacheKeepaliveCard({
                 ))}
               </dl>
             </div>
-            <p className="-mt-2 text-body-sm text-text-muted tabular-nums">
-              {savedDetail(summary, numbers)}
-            </p>
+            {detail ? (
+              <p className="-mt-2 text-body-sm text-text-muted tabular-nums">
+                {detail}
+              </p>
+            ) : null}
           </div>
         )}
       </DetailSection>

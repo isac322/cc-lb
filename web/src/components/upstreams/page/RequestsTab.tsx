@@ -51,7 +51,6 @@ export function RequestsTab({ state }: { state: UpstreamState }) {
         providerScope={provider}
         columns={{ upstream: false }}
         emptyTitle="No requests yet"
-        emptyDescription="Requests show up here as soon as this upstream serves one."
         emptyHeadingLevel={4}
       />
     </DetailSection>

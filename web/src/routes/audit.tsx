@@ -25,7 +25,6 @@ import {
   type AuditTypeFilter,
   auditActorLabel,
   auditTargets,
-  humanizeAuditAction,
   type NameMaps,
   parseAuditAction,
 } from '../components/audit/auditEntry';
@@ -403,7 +402,6 @@ function AuditPage() {
       {
         id: 'actor',
         label: 'Changed by',
-        description: 'The person or service that did it',
         options: actorOptions,
       },
       {
@@ -553,16 +551,16 @@ function AuditPage() {
   // An empty result has the button beside its text instead.
   const offersClear = !isDefault && !exhausted;
 
+  const count = `${exact(rows.length)} ${noun(rows.length)}`;
+  // A complete list speaks for itself; only a partial count can mislead.
   let summary: ReactNode = null;
-  // An empty result says the same in its own words.
   if (audit.data && rows.length > 0) {
-    summary = localTarget ? (
-      <>
-        {rows.length > 0 ? `${exact(rows.length)} found. ` : null}
-        {searched}
-      </>
+    summary = !hasNextPage ? (
+      <span className="sr-only">{count}</span>
+    ) : localTarget ? (
+      `${exact(rows.length)} found. ${searched}`
     ) : (
-      `${exact(rows.length)} ${noun(rows.length)}${hasNextPage ? ' loaded' : ''}`
+      `${count} loaded`
     );
   }
 
@@ -595,13 +593,7 @@ function AuditPage() {
       <EmptyState
         headingLevel={2}
         title={isDefault ? 'No changes yet' : `No ${plural} match`}
-        description={
-          isDefault
-            ? 'Every change made in this console or through the admin API appears here, with who made it.'
-            : localTarget
-              ? searched
-              : 'The whole range was searched with these filters.'
-        }
+        description={localTarget ? searched : undefined}
         action={
           isDefault ? undefined : (
             <div className="flex flex-wrap gap-2">
@@ -717,21 +709,10 @@ function AuditPage() {
               </Button>
             </>
           ) : hasNextPage ? (
-            <>
-              {localTarget ? <span>{searched}</span> : null}
-              <Button loading={isFetchingNextPage} onClick={loadOlder}>
-                {localTarget ? 'Search older' : 'Load older entries'}
-              </Button>
-            </>
-          ) : (
-            <span className="text-text-faint">
-              {localTarget
-                ? searched
-                : range === 'all'
-                  ? 'This is the first entry.'
-                  : 'No older entries in this range.'}
-            </span>
-          )}
+            <Button loading={isFetchingNextPage} onClick={loadOlder}>
+              {localTarget ? 'Search older' : 'Load older entries'}
+            </Button>
+          ) : null}
         </div>
       </>
     );
@@ -785,7 +766,7 @@ function AuditPage() {
               role="status"
               className={cx(
                 'text-body text-text-faint',
-                summary && offersClear && 'mr-4',
+                hasNextPage && offersClear && 'mr-4',
               )}
             >
               {isPending ? (
@@ -806,7 +787,7 @@ function AuditPage() {
           </div>
         </div>
       </div>
-      {/* 12px side gutters leave room for the brackets of the open row. The
+      {/* 12px side gutters leave room for the mark of the open row. The
           docked panel is as tall as this pane, not as the window. */}
       <div
         ref={listRef}
@@ -818,9 +799,16 @@ function AuditPage() {
           onStep={step}
           ariaLabel="Audit entry"
           title={
-            selected
-              ? humanizeAuditAction(selected.parsed.name) || 'Audit entry'
-              : 'Audit entry'
+            selected ? (
+              <span className="font-medium text-text-muted">
+                <AuditSentence
+                  links={maps}
+                  parts={auditSentence(selected.entry, selected.parsed, maps)}
+                />
+              </span>
+            ) : (
+              'Audit entry'
+            )
           }
           returnFocus={() =>
             listRef.current?.querySelector<HTMLElement>(

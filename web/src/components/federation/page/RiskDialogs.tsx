@@ -164,22 +164,16 @@ export function RiskDialogs({
           return {
             title: `Delete ${issuer.name}?`,
             stops: [
-              issuer.enabled
-                ? `Nobody can sign in through it any more. ${used}`
-                : used,
+              used,
               tokens,
               ...(linked && linked.length > 0
-                ? [
-                    'Linked identities stay on their principals and move to “Unmatched identities”.',
-                  ]
+                ? ['Linked identities move to “Unmatched identities”.']
                 : []),
             ],
-            lost: ['Its address, audiences and other settings.'],
             alternative: issuer.enabled
               ? {
                   label: 'Turn off instead',
-                  description:
-                    'Turning it off stops sign-in and keeps the settings.',
+                  description: 'Keeps the settings.',
                   onSelect: () =>
                     onSwitchTo({ kind: 'switch-issuer', id: issuer.id }),
                 }
@@ -200,14 +194,13 @@ export function RiskDialogs({
           ? {
               title: `Turn off ${issuer.name}?`,
               stops: [
-                `New sign-ins through it are refused. ${used}`,
+                used,
                 ...(issuer.proxy_header
                   ? [
                       `Requests signed in by the ${issuer.proxy_header} header are refused at once.`,
                     ]
                   : []),
                 tokens,
-                'Its rules and linked identities stay as they are.',
               ],
               confirmLabel: `Turn off ${issuer.name}`,
               run: () => switchIssuer(issuer, false),
@@ -253,12 +246,10 @@ export function RiskDialogs({
                 ? ['Principals it created stay, with their keys and usage.']
                 : []),
             ],
-            lost: ['Its conditions and defaults.'],
             alternative: rule.enabled
               ? {
                   label: 'Turn off instead',
-                  description:
-                    'Turning it off stops sign-in and keeps the rule.',
+                  description: 'Keeps the rule.',
                   onSelect: () =>
                     onSwitchTo({ kind: 'switch-rule', id: rule.id }),
                 }
@@ -277,16 +268,18 @@ export function RiskDialogs({
         return rule.enabled
           ? {
               title: `Turn off rule ${rule.name}?`,
-              stops: [...stops, 'The rule stays and can be turned on again.'],
+              stops: stops,
               confirmLabel: `Turn off ${rule.name}`,
               run: () => switchRule(rule, false),
             }
           : {
               title: `Turn on rule ${rule.name}?`,
               stops: [
-                matchesEveryone(rule.match_claims)
-                  ? `It has no condition, so everyone ${issuer?.name ?? 'the identity provider'} signs in is let in.`
-                  : 'Everyone who matches it can sign in again.',
+                ...(matchesEveryone(rule.match_claims)
+                  ? [
+                      `It has no condition, so everyone ${issuer?.name ?? 'the identity provider'} signs in is let in.`,
+                    ]
+                  : []),
                 ...(issuer && !issuer.enabled
                   ? [
                       `${issuer.name} is off, so this changes nothing until you turn it on.`,
@@ -307,9 +300,8 @@ export function RiskDialogs({
         return {
           title: `Unlink ${who}?`,
           stops: [
-            `cc-lb forgets that this identity is ${name}. It last signed in ${signInAgo(identity.last_seen_unix_secs, data.nowUnixSecs)}.`,
+            `Last sign-in ${signInAgo(identity.last_seen_unix_secs, data.nowUnixSecs)}.`,
             `If it signs in again and a rule matches, it may get a new principal instead of ${name}.`,
-            `The principal ${name} stays, with its keys and usage.`,
             tokensNote(MAX_TTL_SECS),
           ],
           confirmLabel: `Unlink ${who}`,
@@ -326,14 +318,8 @@ export function RiskDialogs({
         return {
           title: active ? 'Rotate the signing key?' : 'Create a signing key?',
           stops: active
-            ? [
-                'A new key signs every token from now on.',
-                'The current key stops signing, but tokens it already signed keep working until they expire, within 1 hour.',
-                'You can retire the old key after that.',
-              ]
-            : [
-                'cc-lb signs the tokens it hands out with this key. It would create one at the first sign-in anyway.',
-              ],
+            ? ['Tokens already signed work until they expire, within 1 hour.']
+            : [],
           tone: 'neutral',
           confirmLabel: active ? 'Rotate signing key' : 'Create signing key',
           run: async () => {
@@ -352,7 +338,7 @@ export function RiskDialogs({
           stops: [
             drained
               ? 'Every token it signed has already expired, so no client notices.'
-              : 'Tokens it signed stop working at once. Clients that hold one need a new token.',
+              : 'Tokens it signed stop working at once.',
             <>
               Key{' '}
               <span className="font-mono text-data [overflow-wrap:anywhere]">
