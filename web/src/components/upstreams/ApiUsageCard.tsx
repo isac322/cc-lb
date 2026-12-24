@@ -74,6 +74,18 @@ type Props = {
   onBudgetEditorOpenChange?: (open: boolean) => void;
 };
 
+/** `from Dec 17, 2026 to Feb 3, 2027`, on the days the editor holds. */
+function grantPeriod({
+  tracking_start_unix_secs: start,
+  expires_at_unix_secs: end,
+}: CreditGrantUsage): string {
+  if (end == null) return `from ${utcDay(start, true)}`;
+  const sameYear =
+    new Date(start * 1000).getUTCFullYear() ===
+    new Date(end * 1000).getUTCFullYear();
+  return `from ${utcDay(start, !sameYear)} to ${utcDay(end, true)}`;
+}
+
 /** Credit an operator tracks: what is left of it, never a cap on spending. */
 function CreditGrant({ grant }: { grant: CreditGrantUsage }) {
   const { cost } = useNumbers();
@@ -181,7 +193,6 @@ export function ApiUsageCard({
   budgetEditorOpen,
   onBudgetEditorOpenChange,
 }: Props) {
-  const { dayLabel } = useNumbers();
   const [ownBudgetOpen, setOwnBudgetOpen] = useState(false);
   const isBudgetOpen = budgetEditorOpen ?? ownBudgetOpen;
   const setBudgetOpen = (next: boolean) => {
@@ -309,21 +320,14 @@ export function ApiUsageCard({
           }
           description={
             creditGrant
-              ? `${[
-                  `from ${utcDay(creditGrant.tracking_start_unix_secs)}`,
-                  creditGrant.expires_at_unix_secs != null
-                    ? `to ${dayLabel(creditGrant.expires_at_unix_secs)}`
-                    : null,
-                ]
-                  .filter(Boolean)
-                  .join(' ')}, estimated`
+              ? `${grantPeriod(creditGrant)}, estimated`
               : 'tracked by hand'
           }
           action={
             mayEditBudget && !editing ? (
               <Button
                 variant="ghost"
-                className="relative @xl:-mr-3 @max-xl:-left-3"
+                className="-mr-3"
                 aria-label="Edit credit grant"
                 data-testid="edit-credit-budget-btn"
                 onClick={() => setBudgetOpen(true)}

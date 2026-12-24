@@ -151,7 +151,11 @@ describe('faults follow the router', () => {
   test('an upstream without a key needs one; a turned-off one needs nothing', () => {
     const missing = 'openai api-key upstream missing api_key_ciphertext';
     expect(faults(upstream('openai_api_key', missing))).toMatchObject([
-      { code: 'credential_missing', serving: false },
+      {
+        code: 'credential_missing',
+        serving: false,
+        action: { label: 'Add key', search: { action: 'reconnect' } },
+      },
     ]);
     expect(
       faults(upstream('openai_api_key', missing, { enabled: false })),

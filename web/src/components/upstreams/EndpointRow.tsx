@@ -5,6 +5,11 @@ import { Input } from '@ui-sdk/react/input';
 import { useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { useOrdinaryPermission } from '../../lib/authSession';
+import {
+  isStaleRevision,
+  reportFailure,
+  serverSentence,
+} from '../../lib/errors';
 import { defaultEndpointFor } from '../../lib/providers';
 import { type Upstream, useUpdateUpstreamDestination } from '../../lib/queries';
 import { DirtyGuardDialog, useDirtyGuard } from '../kit/DirtyGuard';
@@ -12,8 +17,7 @@ import { undoToast } from '../kit/undoToast';
 import { ValueRow } from '../kit/ValueRow';
 import { Button, cx, INPUT_SM_CLASS } from '../ui/primitives';
 import { isAnthropicBaseUrl } from './connect/apiKeyCopy';
-import { errorMessage } from './connect/useOAuthConnectSession';
-import { isStaleRevision, STALE_EDITOR_MESSAGE } from './staleRevision';
+import { STALE_EDITOR_MESSAGE } from './staleRevision';
 
 const DEFAULT_LABELS = {
   anthropic_api_key: 'Anthropic',
@@ -137,7 +141,7 @@ export function EndpointRow({
         spec_revision: specRevision,
       })
       .catch((e: unknown) => {
-        toast.error(`Undo failed: ${errorMessage(e)}`);
+        reportFailure('The endpoint was not changed back', e);
       });
 
   /** Switch back to the provider default; undo restores the custom URL. */
@@ -232,7 +236,8 @@ export function EndpointRow({
                 <p role="alert" className="text-body-sm text-danger-text">
                   {isStaleRevision(update.error)
                     ? STALE_EDITOR_MESSAGE
-                    : errorMessage(update.error)}
+                    : (serverSentence(update.error) ??
+                      'The endpoint was not changed.')}
                 </p>
               ) : null}
               <div className="flex flex-wrap items-center gap-2">

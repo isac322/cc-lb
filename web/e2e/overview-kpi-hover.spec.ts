@@ -54,7 +54,7 @@ for (const width of [390, 1440]) {
       ['tokens', '92% cache hit'],
       ['cost', '$12.00'],
       ['time', '2.0 s'],
-      ['errors', '0.9% of 1,200 requests'],
+      ['errors', '0.9%, 11 of 1,200 requests'],
     ] as const) {
       await expect(page.getByTestId(`overview-traffic-${id}`)).toContainText(reading);
     }

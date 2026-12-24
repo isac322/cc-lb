@@ -34,6 +34,7 @@ import {
   formatBound,
   formatSetting,
   isSecretPath,
+  JOB_FIELD_LABELS,
   localError,
   overrideSource,
   pathContains,
@@ -43,6 +44,7 @@ import {
   type SettingRow,
   scalarInfo,
   schemaAtPath,
+  secretError,
   settingRisk,
 } from './settingRows';
 
@@ -109,11 +111,12 @@ export function IssueText({
   );
 }
 
+/** The file and the running settings can both report the same problem. */
 function toMessages(issues: readonly ConfigValidationIssue[]) {
-  return issues.map((issue) => ({
-    text: issue.message,
-    error: issue.severity === 'error',
-  }));
+  const messages = new Map<string, boolean>();
+  for (const { message, severity } of issues)
+    messages.set(message, messages.get(message) || severity === 'error');
+  return [...messages].map(([text, error]) => ({ text, error }));
 }
 
 /** A closed row's value, its qualifier, and its problems on their own line. */
@@ -411,10 +414,9 @@ function ScalarRow({ row }: { row: Extract<SettingRow, { kind: 'value' }> }) {
     ? localError(path, info, reading.draft, locale)
     : null;
   const local = typing === path ? null : problem;
-  const messages = [
-    ...(local ? [{ text: local, error: true }] : []),
-    ...toMessages(leaf.issues),
-  ];
+  const messages = local
+    ? [{ text: local, error: true }]
+    : toMessages(leaf.issues);
   const invalid = messages.some((message) => message.error);
   const shown =
     reading.override && !reading.changed ? reading.running : reading.shown;
@@ -529,6 +531,8 @@ function SecretRow({ path }: { path: SecretPath }) {
     canEdit,
     isOpen,
     setOpen,
+    typing,
+    setTyping,
     onChange,
   } = useSettings();
   const errorId = useId();
@@ -539,7 +543,16 @@ function SecretRow({ path }: { path: SecretPath }) {
   const format = formatHint(path, 'string');
   const word = path === ANTIGRAVITY_CLIENT_SECRET_PATH ? 'secret' : 'URL';
   const stored = reading.draft !== undefined;
-  const messages = toMessages(issues.filter((issue) => issue.path === path));
+  const problem = secretError(path, replacement);
+  const local = typing === path ? null : problem;
+  const messages = local
+    ? [{ text: local, error: true }]
+    : toMessages(issues.filter((issue) => issue.path === path));
+  const done = () => {
+    setTyping(null);
+    if (problem) focusField(path);
+    else setOpen(path, false);
+  };
   const risk = settingRisk(path);
   const state =
     replacement !== null
@@ -569,7 +582,7 @@ function SecretRow({ path }: { path: SecretPath }) {
       onEdit={canEdit ? () => setOpen(path, true) : undefined}
       editor={
         editing ? (
-          <EditorFrame path={path}>
+          <EditorFrame path={path} onDone={done}>
             <Input
               type="password"
               autoComplete="new-password"
@@ -585,11 +598,14 @@ function SecretRow({ path }: { path: SecretPath }) {
                 stored ? `New ${word}, replaces the stored one` : `New ${word}`
               }
               value={replacement ?? ''}
-              onChange={(event) =>
-                replaceSecret(path, event.currentTarget.value || null)
-              }
+              onChange={(event) => {
+                setTyping(path);
+                replaceSecret(path, event.currentTarget.value || null);
+              }}
             />
-            <IssueText id={errorId} messages={messages} />
+            <div role="status" className="pt-1.5 empty:hidden">
+              <IssueText id={errorId} messages={messages} />
+            </div>
           </EditorFrame>
         ) : null
       }
@@ -609,6 +625,7 @@ function SecretRow({ path }: { path: SecretPath }) {
               changed={replacement !== null || reading.changed}
               isSet={stored}
               defaultText={null}
+              onDone={done}
               onReset={() => {
                 replaceSecret(path, null);
                 if (reading.changed)
@@ -642,6 +659,11 @@ function BlockRow({ path }: { path: string }) {
   const { text } = configSettingText(path);
   const reading = readSetting(data, value, path);
   const on = isJsonObject(reading.draft);
+  // Off, the settings behind the switch have no rows that could be found.
+  const schema = on ? null : schemaAtPath(data.schema, path);
+  const holds = Object.keys(schema ? objectProperties(data.schema, schema) : {})
+    .map((key) => configSettingName(`${path}.${key}`))
+    .join(', ');
   const wasOn = isJsonObject(reading.file);
   const messages = toMessages(issues.filter((issue) => issue.path === path));
   const editing = canEdit && isOpen(path);
@@ -700,7 +722,10 @@ function BlockRow({ path }: { path: string }) {
         <>
           <OverrideHelp reading={reading} />
           <Facts
-            rows={[{ label: 'Config key', value: <ConfigKey path={path} /> }]}
+            rows={[
+              { label: 'Config key', value: <ConfigKey path={path} /> },
+              ...(holds ? [{ label: 'When on', value: holds }] : []),
+            ]}
           />
           {canEdit ? (
             <RowActions
@@ -823,12 +848,6 @@ function ChoiceRow({ row }: { row: Extract<SettingRow, { kind: 'choice' }> }) {
     />
   );
 }
-
-const JOB_FIELD_LABELS: Record<string, string> = {
-  enabled: 'Runs',
-  interval_secs: 'Every',
-  jitter_secs: 'Random delay up to',
-};
 
 function JobRow({ row }: { row: Extract<SettingRow, { kind: 'job' }> }) {
   const { data, value, issues, canEdit, isOpen, setOpen, onChange } =

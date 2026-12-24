@@ -25,6 +25,7 @@ vi.mock('sonner', () => ({
 import { type ReactNode, useState } from 'react';
 import { toast } from 'sonner';
 import { AuthSessionProvider } from '../../lib/authSession';
+import { reportFailure } from '../../lib/errors';
 import type { DefaultPluginChainEntry, PluginEntry } from '../../lib/queries';
 import { sessionWith } from '../../lib/test-utils/sessionPolicy';
 import { createSdkUser } from '../../lib/test-utils/ui-sdk';
@@ -104,7 +105,7 @@ function makeClient() {
       onError: (error, _vars, _ctx, mutation) => {
         if (mutation.options.meta?.inlineError === true) return;
         if (mutation.options.onError) return;
-        toast.error(error instanceof Error ? error.message : String(error));
+        reportFailure(String(mutation.options.meta?.failure), error);
       },
     }),
   });
@@ -603,7 +604,8 @@ test('a shape changed elsewhere is reloaded before the next choice', async () =>
   reload.resolve();
   await waitFor(() => {
     expect(toast.error).toHaveBeenCalledWith(
-      expect.stringContaining('The default shape was not changed.'),
+      'The default shape was not changed',
+      expect.anything(),
     );
     expect(group.getAttribute('aria-busy')).toBeNull();
   });
@@ -631,6 +633,9 @@ test('a rejected filter change is reported and the current filters load', async 
   );
   await waitFor(() => expect(stepNames()).toEqual(['subscription-preference']));
   expect(toast.error).toHaveBeenCalledTimes(1);
+  expect(toast.error).toHaveBeenCalledWith('Plugin order was not changed', {
+    description: undefined,
+  });
 
   nextRouterDeleteError = {
     status: 404,

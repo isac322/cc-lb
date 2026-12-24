@@ -19,6 +19,7 @@ import {
   type SubscriptionMetadataResponse,
   triggerSubscriptionMetadataRefresh,
 } from '../../../lib/api';
+import { withFieldNames } from '../../../lib/errors';
 import {
   qk,
   useCompleteOauthDraft,
@@ -151,7 +152,7 @@ export function compareIdentity(
 
 export function errorMessage(error: unknown): string {
   if (error instanceof ApiError) {
-    return error.message || `Request failed (${error.status})`;
+    return withFieldNames(error.message) || `Request failed (${error.status})`;
   }
   return error instanceof Error ? error.message : String(error);
 }

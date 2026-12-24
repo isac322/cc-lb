@@ -30,7 +30,7 @@ export interface LimitRowData {
   resetsAt: number | null;
   /** Stands in for the figures of a limit without a reading. */
   status?: string | undefined;
-  /** What to know about the figure, behind a warning icon. */
+  /** What to know about the figure, behind a help icon. */
   caveat?: ReactNode;
   /** A line under the meter, e.g. "$68.26 of $200.00". */
   note?: ReactNode;
@@ -206,7 +206,6 @@ export function LimitRows({
                   )}
                   {limit.caveat ? (
                     <HelpIcon
-                      tone="warn"
                       label={`${name}, about this figure`}
                       text={limit.caveat}
                     />
@@ -272,7 +271,6 @@ export function LimitRows({
                 Credits
                 {credits.note ? (
                   <HelpIcon
-                    tone="warn"
                     label="About the credit balance"
                     text={credits.note}
                   />

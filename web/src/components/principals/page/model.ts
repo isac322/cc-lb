@@ -30,7 +30,8 @@ export type PrincipalView = (typeof PRINCIPAL_VIEWS)[number];
 
 export const principalSearchSchema = z.object({
   selectedId: z.string().optional(),
-  action: z.literal('new').optional().catch(undefined),
+  /** `issue-key` opens ⌘K on "Issue key for…", so the principal is a choice. */
+  action: z.enum(['new', 'issue-key']).optional().catch(undefined),
   /** Opens a dialog of the selected principal once, then leaves the URL. */
   dialog: z.literal('issue-key').optional().catch(undefined),
   /** The open tab; absent or unknown (the old `usage`) means the first one. */

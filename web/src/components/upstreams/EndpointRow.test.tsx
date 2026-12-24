@@ -461,7 +461,9 @@ describe('EndpointRow custom', () => {
       spec_revision: 8,
     });
     await waitFor(() =>
-      expect(error).toHaveBeenCalledWith('Undo failed: conflict'),
+      expect(error).toHaveBeenCalledWith('The endpoint was not changed back', {
+        description: undefined,
+      }),
     );
   });
 });

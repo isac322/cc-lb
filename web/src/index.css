@@ -37,6 +37,11 @@
   --text-title-page--font-weight: 600;
   --text-title-page--letter-spacing: -0.01em;
 
+  --text-title-region: 1.125rem;
+  --text-title-region--line-height: 1.75rem;
+  --text-title-region--font-weight: 600;
+  --text-title-region--letter-spacing: 0em;
+
   --text-title-section: 1rem;
   --text-title-section--line-height: 1.5rem;
   --text-title-section--font-weight: 600;

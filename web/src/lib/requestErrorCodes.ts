@@ -85,7 +85,7 @@ const KNOWN: Record<string, ErrorCodeCopy> = {
     target: 'upstream',
   },
   limit_rejected: {
-    nextStep: 'Wait for the cap’s window to reset, or raise the cap.',
+    nextStep: 'Try again later, or raise the cap.',
     target: 'principal-limits',
   },
   signer_failed: {

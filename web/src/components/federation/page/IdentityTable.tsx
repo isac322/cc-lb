@@ -60,7 +60,7 @@ export function IdentityTable({
     <div className="@container">
       <Table className="@max-2xl:block">
         <TableHead sticky={false} className="@max-2xl:hidden">
-          <TableRow dense>
+          <tr>
             <TableHeadCell>Principal</TableHeadCell>
             {withEmail ? <TableHeadCell>Email</TableHeadCell> : null}
             <TableHeadCell>
@@ -71,7 +71,7 @@ export function IdentityTable({
             <TableHeadCell>
               <span className="sr-only">Actions</span>
             </TableHeadCell>
-          </TableRow>
+          </tr>
         </TableHead>
         <tbody className="@max-2xl:block">
           {rows.map((identity) => {
@@ -86,7 +86,7 @@ export function IdentityTable({
                     to="/principals"
                     search={{ selectedId: identity.principal_id } as never}
                     className={cx(
-                      'touch-target rounded-xs font-medium text-text [overflow-wrap:anywhere] hover:underline',
+                      'touch-target inline-flex min-h-6 items-center rounded-xs font-medium text-text [overflow-wrap:anywhere] hover:underline',
                       'focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2',
                       // A normal name never breaks at a hyphen; the subject
                       // column gives way instead.
@@ -143,7 +143,11 @@ export function IdentityTable({
                     )}
                   >
                     <span className="cursor-help">
-                      {signInAgo(identity.last_seen_unix_secs, nowUnixSecs)}
+                      {signInAgo(
+                        identity.last_seen_unix_secs,
+                        nowUnixSecs,
+                        context,
+                      )}
                     </span>
                   </Hint>
                 </TableCell>

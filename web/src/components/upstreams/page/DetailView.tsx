@@ -8,6 +8,7 @@ import {
   WIF_RECONFIGURATION_REQUIRED,
 } from '../../../lib/api';
 import { useOrdinaryPermission } from '../../../lib/authSession';
+import { failureText, reportFailure } from '../../../lib/errors';
 import type { FaultNote } from '../../../lib/faultNote';
 import { useUpstreamStates } from '../../../lib/hooks/useUpstreamStates';
 import { auditLink, logsLink } from '../../../lib/links';
@@ -20,7 +21,6 @@ import {
   vertexBillingUrl,
 } from '../../../lib/providers';
 import {
-  type UpdateUpstreamWarmupSettingsRequest,
   type Upstream,
   useDeleteUpstream,
   useStatus,
@@ -31,7 +31,12 @@ import {
   useUpstreamSubscriptionMetadata,
   useUpstreams,
 } from '../../../lib/queries';
-import { type UpstreamState, upstreamState } from '../../../lib/upstreamState';
+import {
+  type FaultCode,
+  type UpstreamFault,
+  type UpstreamState,
+  upstreamState,
+} from '../../../lib/upstreamState';
 import { useUpstreamType } from '../../../lib/upstreamType';
 import { useCopyButton } from '../../../lib/useCopyButton';
 import { OverflowMenu, type OverflowMenuItem } from '../../kit/OverflowMenu';
@@ -86,8 +91,24 @@ const CONNECTION = '#upstream-connection';
 const BILLING = '#upstream-billing';
 const LIMITS = '#upstream-limits';
 
+/** Fixed in the dialog that saves another credential. */
+const REPLACES: Partial<Record<FaultCode, true>> = {
+  credential_missing: true,
+  wif_reconfiguration: true,
+  key_rejected: true,
+};
+
+/** A subscription's sign-in faults whose own action only opens the upstream. */
+const RECONNECTS: Partial<Record<FaultCode, true>> = {
+  refresh_token_expired: true,
+  renewal_rejected: true,
+  refresh_failing: true,
+};
+
 interface StatusLink {
   tone: FaultNote['tone'];
+  /** Left out when the words stand for something that is not a fault. */
+  fault?: UpstreamFault;
   words: string;
   /** The section that explains and fixes it. */
   target: typeof CONNECTION | typeof BILLING | typeof LIMITS;
@@ -100,7 +121,7 @@ function useStatusLinks(state: UpstreamState): StatusLink[] {
   const isThis = ({ id }: Upstream) => id === state.upstream.id;
   let told = false;
   const links: StatusLink[] = faultNotes(state).map(
-    ({ code, stopped, tone, words }) => {
+    ({ fault, stopped, tone, words }) => {
       // One stop is enough to say, on the first fault that proves it.
       const stop =
         !told && stopped
@@ -108,12 +129,13 @@ function useStatusLinks(state: UpstreamState): StatusLink[] {
           : '';
       told ||= stopped !== null;
       return {
+        fault,
         tone,
         words: `${words}${stop}`,
         target:
-          code === 'billing_stopped'
+          fault.code === 'billing_stopped'
             ? BILLING
-            : code === 'plan_inactive'
+            : fault.code === 'plan_inactive'
               ? LIMITS
               : CONNECTION,
       };
@@ -315,8 +337,28 @@ export function DetailView({
         view: 'setup',
       }),
     });
-    if (isSubscription && canReplace) onConnect();
-  }, [action, canReplace, isSubscription, navigate, onConnect]);
+    if (!canReplace) return;
+    if (isSubscription) onConnect();
+    else if (state.faults.some(({ code }) => REPLACES[code])) {
+      setChange('replace');
+    }
+  }, [action, canReplace, isSubscription, navigate, onConnect, state.faults]);
+
+  /** The fault's own fix, or null where this role or page has none. */
+  const repairOf = ({ action: fix, ask, code }: UpstreamFault) => {
+    if (!fix || ask) return null;
+    if (isSubscription && canReplace) {
+      if (fix.kind !== 'open') return { label: fix.label, run: onConnect };
+      if (RECONNECTS[code]) return { label: 'Reconnect', run: onConnect };
+    }
+    if (REPLACES[code]) return { label: fix.label, run: replace };
+    if (code === 'billing_stopped') {
+      return { label: fix.label, run: () => goTo(BILLING) };
+    }
+    return code === 'key_unchecked' || code === 'key_check_failed'
+      ? { label: fix.label, run: () => goTo(CONNECTION) }
+      : null;
+  };
 
   // ─── API usage ─────────────────────────────────────────────────────────────
   const [metric, setMetric] = useState<'tokens' | 'cost'>('tokens');
@@ -358,38 +400,42 @@ export function DetailView({
   const toggle = useUpdateUpstreamWarmupSettings();
   const remove = useDeleteUpstream();
   const [risky, setRisky] = useState<RiskyAction | null>(null);
-  const setEnabled = (enabled: boolean, done?: () => void) => {
-    const body: UpdateUpstreamWarmupSettingsRequest = { enabled };
+  const saveEnabled = (
+    enabled: boolean,
+    warmup: boolean,
+    spec_revision: number,
+  ) =>
+    toggle.mutateAsync({
+      id: upstream.id,
+      body: { enabled, ...(warmup ? { warmup_enabled: enabled } : {}) },
+      spec_revision,
+    });
+  const notSwitched = (enabled: boolean) =>
+    `${upstream.name} was not turned ${enabled ? 'on' : 'off'}`;
+  const setEnabled = async (enabled: boolean) => {
     // Warm-up follows the upstream: off pauses it, on starts it again.
-    if (capabilities.warmup && upstream.warmup_enabled !== enabled) {
-      body.warmup_enabled = enabled;
-    }
-    toggle.mutate(
-      { id: upstream.id, body, spec_revision: upstream.spec_revision },
-      {
-        onSuccess: (updated) => {
-          done?.();
-          const warmup =
-            body.warmup_enabled === undefined
-              ? ''
-              : `, and its warm-up is ${enabled ? 'on' : 'off'} too`;
-          undoToast({
-            message: `${upstream.name} is ${enabled ? 'on' : 'off'}${warmup}`,
-            onUndo: () =>
-              toggle.mutate({
-                id: upstream.id,
-                body: {
-                  enabled: !enabled,
-                  ...(body.warmup_enabled === undefined
-                    ? {}
-                    : { warmup_enabled: !enabled }),
-                },
-                spec_revision: updated.spec_revision,
-              }),
-          });
+    const warmup = capabilities.warmup && upstream.warmup_enabled !== enabled;
+    try {
+      const updated = await saveEnabled(
+        enabled,
+        warmup,
+        upstream.spec_revision,
+      );
+      setRisky(null);
+      undoToast({
+        message: `${upstream.name} is ${enabled ? 'on' : 'off'}${
+          warmup ? `, and its warm-up is ${enabled ? 'on' : 'off'} too` : ''
+        }`,
+        onUndo: () => {
+          saveEnabled(!enabled, warmup, updated.spec_revision).catch(
+            (error: unknown) => reportFailure(notSwitched(!enabled), error),
+          );
         },
-      },
-    );
+      });
+    } catch (error) {
+      // Turning off is asked in a dialog, which shows its own failure.
+      if (enabled) reportFailure(notSwitched(true), error);
+    }
   };
   const askTurnOff = () => {
     toggle.reset();
@@ -406,13 +452,13 @@ export function DetailView({
     },
     {
       id: 'logs',
-      label: 'View requests in Logs',
+      label: 'Open in Logs',
       icon: <ScrollText />,
       to: logsLink({ upstream: upstream.id, range }),
     },
     {
       id: 'audit',
-      label: 'View changes in Audit',
+      label: 'Open in Audit',
       icon: <ClipboardList />,
       to: auditLink({ kind: 'upstream', id: upstream.id }),
     },
@@ -421,7 +467,7 @@ export function DetailView({
       label: upstream.enabled ? 'Turn off' : 'Turn on',
       icon: <Power />,
       disabledReason: noEdit,
-      onSelect: () => (upstream.enabled ? askTurnOff() : setEnabled(true)),
+      onSelect: () => (upstream.enabled ? askTurnOff() : void setEnabled(true)),
     },
     {
       id: 'delete',
@@ -619,20 +665,36 @@ export function DetailView({
             statusSentence={
               statusLinks.length > 0 ? (
                 <span className="flex flex-wrap items-center gap-x-4 gap-y-1">
-                  {statusLinks.map(({ tone, words, target }) => (
-                    <button
-                      key={words}
-                      type="button"
-                      className="touch-target inline-flex items-center gap-1.5 rounded-xs text-left hover:text-text hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
-                      onClick={() => goTo(target)}
-                    >
+                  {statusLinks.map(({ tone, words, target, fault }) => {
+                    const repair = fault ? repairOf(fault) : null;
+                    return (
                       <span
-                        aria-hidden="true"
-                        className={cx('status-dot', tone)}
-                      />
-                      {words}
-                    </button>
-                  ))}
+                        key={words}
+                        className="inline-flex flex-wrap items-center gap-x-3 gap-y-1"
+                      >
+                        <button
+                          type="button"
+                          className="touch-target inline-flex min-h-6 items-center gap-1.5 rounded-xs text-left hover:text-text hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                          onClick={() => goTo(target)}
+                        >
+                          <span
+                            aria-hidden="true"
+                            className={cx('status-dot', tone)}
+                          />
+                          {words}
+                        </button>
+                        {repair ? (
+                          <button
+                            type="button"
+                            className="touch-target min-h-6 rounded-xs font-medium text-accent-text hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                            onClick={repair.run}
+                          >
+                            {repair.label}
+                          </button>
+                        ) : null}
+                      </span>
+                    );
+                  })}
                 </span>
               ) : undefined
             }
@@ -641,7 +703,9 @@ export function DetailView({
             idLabel="Upstream ID"
             enabled={upstream.enabled}
             switchLabel={`Use ${upstream.name}`}
-            onEnabledChange={(next) => (next ? setEnabled(true) : askTurnOff())}
+            onEnabledChange={(next) =>
+              next ? void setEnabled(true) : askTurnOff()
+            }
             enabledDisabled={!canEdit || toggle.isPending}
             pendingLabel={
               toggle.isPending
@@ -709,9 +773,14 @@ export function DetailView({
         state={state}
         action={risky}
         pending={toggle.isPending || remove.isPending}
-        error={risky === 'delete' ? remove.error : toggle.error}
+        error={
+          risky === 'delete'
+            ? remove.error &&
+              failureText(`${upstream.name} was not deleted`, remove.error)
+            : toggle.error && failureText(notSwitched(false), toggle.error)
+        }
         onCancel={() => setRisky(null)}
-        onTurnOff={() => setEnabled(false, () => setRisky(null))}
+        onTurnOff={() => void setEnabled(false)}
         onDelete={() => {
           onDeleting?.(true);
           // The list drops this upstream, and this view with it, before the

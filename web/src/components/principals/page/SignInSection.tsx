@@ -101,7 +101,7 @@ export function SignInSection({ principal }: { principal: Principal }) {
           {failed.length > 0 ? (
             <Notice
               tone="danger"
-              title="Sign-in details could not be loaded"
+              title="Could not load sign-in details"
               action={
                 <Button
                   onClick={() =>
@@ -148,7 +148,6 @@ export function SignInSection({ principal }: { principal: Principal }) {
                             <span>
                               Last seen{' '}
                               <RelativeTime
-                                compact
                                 ts={identity.last_seen_unix_secs * 1000}
                               />
                               {' through '}

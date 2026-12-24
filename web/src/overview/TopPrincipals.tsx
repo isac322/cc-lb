@@ -1,5 +1,4 @@
 import { Link } from '@tanstack/react-router';
-import { Input } from '@ui-sdk/react/input';
 import { ArrowDown, ArrowUp } from 'lucide-react';
 import { useMemo, useRef, useState } from 'react';
 import { PageSection } from '../components/kit/PageSection';
@@ -7,20 +6,20 @@ import { OnboardingLink } from '../components/onboarding/OnboardingLink';
 import { BreakdownPopover } from '../components/ui/BreakdownPopover';
 import { CostFigure } from '../components/ui/CostFigure';
 import { MetricCell } from '../components/ui/MetricCell';
+import { NoMatches } from '../components/ui/NoMatches';
 import { PermissionState } from '../components/ui/PermissionState';
 import {
   Button,
   cx,
-  INPUT_SM_CLASS,
   Notice,
   SECTION_LINK_CLASS,
   Skeleton,
 } from '../components/ui/primitives';
+import { SearchInput } from '../components/ui/SearchInput';
 import {
   EmptyValue,
   Table,
   TableCell,
-  TableEmptyRow,
   TableHead,
   TableHeadCell,
 } from '../components/ui/Table';
@@ -94,7 +93,9 @@ function CostCell({ row: { name, use }, max }: { row: Row; max: number }) {
   ].filter(Boolean);
   return (
     <MetricCell
-      className="@4xl/principals:w-36"
+      // The room above the figure puts it on the line of the other cells, and
+      // a short bar stands under it instead of at the far side.
+      className="@4xl/principals:w-36 [&_button]:pt-[0.8125rem]! [&_[data-cell-bar]>*]:ml-auto"
       label={`${name} cost ${unknown ? qualifier : exactCost(total)}, show breakdown`}
       popover={
         <>
@@ -133,7 +134,7 @@ function CostCell({ row: { name, use }, max }: { row: Row; max: number }) {
 
 /** Who uses one provider: requests, tokens, cache hit and cost side by side. */
 export function TopPrincipals({
-  range,
+  range: chosenRange,
   provider,
 }: {
   range: TimePreset;
@@ -141,14 +142,13 @@ export function TopPrincipals({
 }) {
   const numbers = useNumbers();
   const scope = useMemo(() => [provider], [provider]);
-  const { rows, denied, isError, isPending, known, refetch } = usePrincipalRows(
-    range,
-    scope,
-  );
+  const { rows, range, denied, isError, isPending, known, refetch } =
+    usePrincipalRows(chosenRange, scope);
   const [sortKey, setSortKey] = useState<SortKey>('cost');
   const [descending, setDescending] = useState(true);
   const [showAll, setShowAll] = useState(false);
   const [query, setQuery] = useState('');
+  const field = useRef<HTMLInputElement>(null);
   const box = useRef<HTMLDivElement>(null);
   // The height the short list had, kept while it is longer or filtered.
   // The list itself ends half a row earlier, so a cut row says it scrolls.
@@ -209,20 +209,15 @@ export function TopPrincipals({
       action={
         <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
           {searchable ? (
-            <Input
+            <SearchInput
+              ref={field}
               aria-label="Filter principals by name"
-              type="search"
               placeholder="Filter by name"
-              className={cx(INPUT_SM_CLASS, 'w-40! sm:w-56!')}
+              className="w-40 sm:w-56"
               value={query}
-              onChange={(event) => {
+              onValueChange={(next) => {
                 keepHeight();
-                setQuery(event.target.value);
-              }}
-              onKeyDown={(event) => {
-                if (event.key !== 'Escape' || query === '') return;
-                event.preventDefault();
-                setQuery('');
+                setQuery(next);
               }}
             />
           ) : null}
@@ -241,7 +236,7 @@ export function TopPrincipals({
       ) : isError ? (
         <Notice
           tone="danger"
-          title="Principal usage could not be loaded"
+          title="Could not load principal usage"
           action={<Button onClick={refetch}>Retry</Button>}
         />
       ) : isPending ? (
@@ -285,70 +280,79 @@ export function TopPrincipals({
                 : undefined
             }
           >
-            <Table className="@4xl/principals:table-fixed">
-              <TableHead sticky={fixed}>
-                <tr>
-                  <TableHeadCell>Principal</TableHeadCell>
-                  {COLUMNS.map(({ key, label }) => {
-                    const active = key === sortKey;
-                    const Arrow = descending ? ArrowDown : ArrowUp;
-                    return (
-                      <TableHeadCell
-                        key={key}
-                        numeric
-                        aria-sort={
-                          active
-                            ? descending
-                              ? 'descending'
-                              : 'ascending'
-                            : 'none'
-                        }
-                        className={cx(
-                          '@4xl/principals:w-36',
-                          key !== 'cost' && 'max-sm:hidden',
-                        )}
-                      >
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setDescending(active ? !descending : true);
-                            setSortKey(key);
-                          }}
+            {shown.length === 0 ? (
+              <NoMatches
+                headingLevel={3}
+                noun="principals"
+                query={query}
+                clearLabel="Clear search"
+                onClear={() => {
+                  setQuery('');
+                  field.current?.focus();
+                }}
+              />
+            ) : (
+              <Table className="@4xl/principals:table-fixed">
+                <TableHead sticky={fixed}>
+                  <tr>
+                    <TableHeadCell>Principal</TableHeadCell>
+                    {COLUMNS.map(({ key, label }) => {
+                      const active = key === sortKey;
+                      const Arrow = descending ? ArrowDown : ArrowUp;
+                      return (
+                        <TableHeadCell
+                          key={key}
+                          numeric
+                          aria-sort={
+                            active
+                              ? descending
+                                ? 'descending'
+                                : 'ascending'
+                              : 'none'
+                          }
                           className={cx(
-                            'inline-flex min-h-11 items-center gap-1 rounded-sm hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 lg:min-h-8',
-                            active && 'text-text',
+                            '@4xl/principals:w-36',
+                            key !== 'cost' && 'max-sm:hidden',
                           )}
                         >
-                          {active ? (
-                            <Arrow
-                              aria-hidden="true"
-                              className="size-3"
-                              strokeWidth={1.75}
-                            />
-                          ) : null}
-                          {label}
-                        </button>
-                      </TableHeadCell>
-                    );
-                  })}
-                  <TableHeadCell
-                    numeric
-                    className={cx(
-                      '@max-[20rem]/principals:hidden',
-                      partial ? '@4xl/principals:w-36' : '@4xl/principals:w-24',
-                    )}
-                  >
-                    {partial ? 'Known-cost share' : 'Share'}
-                  </TableHeadCell>
-                </tr>
-              </TableHead>
-              <tbody>
-                {shown.length === 0 ? (
-                  <TableEmptyRow colSpan={6}>
-                    {`No principal matches "${query.trim()}".`}
-                  </TableEmptyRow>
-                ) : (
-                  shown.map((row) => {
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setDescending(active ? !descending : true);
+                              setSortKey(key);
+                            }}
+                            className={cx(
+                              'inline-flex min-h-11 items-center gap-1 rounded-sm hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 lg:min-h-8',
+                              active && 'text-text',
+                            )}
+                          >
+                            {active ? (
+                              <Arrow
+                                aria-hidden="true"
+                                className="size-3"
+                                strokeWidth={1.75}
+                              />
+                            ) : null}
+                            {label}
+                          </button>
+                        </TableHeadCell>
+                      );
+                    })}
+                    <TableHeadCell
+                      numeric
+                      className={cx(
+                        '@max-[20rem]/principals:hidden',
+                        partial
+                          ? '@4xl/principals:w-36'
+                          : '@4xl/principals:w-24',
+                      )}
+                    >
+                      {partial ? 'Known-cost share' : 'Share'}
+                    </TableHeadCell>
+                  </tr>
+                </TableHead>
+                <tbody>
+                  {shown.map((row) => {
                     const { id, name, use } = row;
                     const hit =
                       use.cacheHitRatio === null
@@ -368,7 +372,7 @@ export function TopPrincipals({
                             to="/principals"
                             search={{ selectedId: id }}
                             title={name}
-                            className="touch-target rounded-sm font-medium text-text wrap-anywhere hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                            className="touch-target inline-flex items-center rounded-sm font-medium lg:min-h-6 text-text wrap-anywhere hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
                           >
                             {name}
                           </Link>
@@ -409,12 +413,12 @@ export function TopPrincipals({
                         </TableCell>
                       </PrincipalUsageRow>
                     );
-                  })
-                )}
-              </tbody>
-            </Table>
+                  })}
+                </tbody>
+              </Table>
+            )}
           </div>
-          {searchable ? (
+          {searchable && shown.length > 0 ? (
             <Button
               variant="ghost"
               className="-mr-3 self-end"

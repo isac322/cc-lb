@@ -1,7 +1,7 @@
 import { type ReactNode, useMemo, useRef, useState } from 'react';
-import { toast } from 'sonner';
 import { isPermissionDenied } from '../../lib/api';
 import { useOrdinaryPermission } from '../../lib/authSession';
+import { reportFailure } from '../../lib/errors';
 import {
   type DefaultPluginChainEntry,
   type PluginEntry,
@@ -206,9 +206,7 @@ export function DefaultPluginChainsEditor({
       });
       return { entry };
     } catch (error) {
-      toast.error(
-        `The default shape was not changed. ${error instanceof Error ? error.message : ''}`.trim(),
-      );
+      reportFailure('The default shape was not changed', error);
       return null;
     } finally {
       setSavingShape(undefined);
@@ -245,7 +243,7 @@ export function DefaultPluginChainsEditor({
         aria-busy={busy || undefined}
       >
         <ChainPath ariaLabel="How a new principal's request finds its upstream">
-          <ChainNode label="Request" />
+          <ChainNode label="Request arrives" />
           {steps.map((entry, index) => {
             const plugin = byId.get(entry.wasm_registry_id);
             return (
@@ -282,9 +280,10 @@ export function DefaultPluginChainsEditor({
           ) : steps.length === 0 ? (
             <ChainNode label="No filters" />
           ) : null}
-          <ChainNode label="Strategy: first available" />
-          <ChainNode label="Upstream" />
-          <ChainNode last label="Shape">
+          <ChainNode label="If several upstreams are left, pick">
+            First available
+          </ChainNode>
+          <ChainNode last label="Before it is sent, change the request">
             <ShapeChoice
               plugins={plugins.filter((plugin) =>
                 supportsSlot(plugin, 'shape'),

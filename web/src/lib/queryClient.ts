@@ -4,30 +4,14 @@ import {
   QueryCache,
   QueryClient,
 } from '@tanstack/react-query';
-import { toast } from 'sonner';
 import { ApiError, isPermissionDenied } from './api';
+import { reportFailure } from './errors';
 import { reportReadFailure, reportReadSuccess } from './readFailures';
 
 function isSilencedError(error: unknown): boolean {
   // 401 is handled by AuthRequiredGate via the cclb:auth-required event;
   // surfacing a toast for it would be redundant.
   return error instanceof ApiError && error.status === 401;
-}
-
-function messageOf(error: unknown): string {
-  if (error instanceof ApiError) {
-    if (
-      error.status === 428 ||
-      (error.status === 409 && error.code === 'stale_revision')
-    ) {
-      return 'Concurrent update detected — please retry';
-    }
-    return error.message || `Request failed (${error.status})`;
-  }
-  if (error instanceof Error) {
-    return error.message;
-  }
-  return String(error);
 }
 
 export const queryClient = new QueryClient({
@@ -63,7 +47,11 @@ export const queryClient = new QueryClient({
       if (mutation.options.meta?.inlineError === true) return;
       // If the mutation defines its own onError, assume it already handles UX.
       if (mutation.options.onError) return;
-      toast.error(messageOf(error));
+      const failure = mutation.options.meta?.failure;
+      reportFailure(
+        typeof failure === 'string' ? failure : 'The change was not saved',
+        error,
+      );
     },
   }),
 });

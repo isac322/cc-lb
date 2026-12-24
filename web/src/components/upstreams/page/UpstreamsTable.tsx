@@ -1,20 +1,14 @@
 import { ArrowDown, ArrowUp } from 'lucide-react';
 import { type ReactNode, useEffect, useRef, useState } from 'react';
-import { resetText } from '../../../lib/limitVerdict';
-import { percent, useNumbers } from '../../../lib/numbers';
+import { useNumbers } from '../../../lib/numbers';
 import {
   isOAuthUpstreamKind,
   PROVIDER_FAMILIES,
   PROVIDER_LABELS,
 } from '../../../lib/providers';
-import {
-  compareNames,
-  type LimitView,
-  type UpstreamState,
-} from '../../../lib/upstreamState';
-import { limitRowOf, UsedPercent } from '../../kit/LimitRows';
+import { compareNames, type UpstreamState } from '../../../lib/upstreamState';
 import { useElementWidth } from '../../kit/useElementWidth';
-import { Lane, LaneKey } from '../../ui/Lane';
+import { LaneKey } from '../../ui/Lane';
 import { ProviderLogo } from '../../ui/ProviderLogo';
 import { cx, Section, Skeleton } from '../../ui/primitives';
 import {
@@ -27,8 +21,9 @@ import {
 } from '../../ui/Table';
 import { UpstreamType } from '../../ui/UpstreamType';
 import { WindowSwatch } from '../../ui/WindowSwatch';
+import { LimitCell } from './LimitCell';
 import { useLimitExtras } from './LimitExtras';
-import { FaultMark, faultSentences } from './UpstreamRow';
+import { FaultMark, faultSentences, shortName } from './UpstreamRow';
 import type { Usage7d } from './usage7d';
 
 const NAME_WIDTH = 200;
@@ -151,43 +146,6 @@ function NameCell({ state }: { state: UpstreamState }) {
   );
 }
 
-function LimitCell({ limit }: { limit: LimitView }) {
-  const { usedPct, verdict } = limit;
-  const row = limitRowOf(limit);
-  const reset = resetText(row, Date.now() / 1000);
-  return (
-    <span className="block min-w-0">
-      {usedPct == null ? null : (
-        <span className="flex h-5 items-center gap-2.5">
-          <Lane
-            window={limit.window}
-            size="sm"
-            usedPct={usedPct}
-            pacePct={verdict.pacePct}
-            label={limit.name.full}
-            valueText={
-              verdict.pacePct === null
-                ? `${percent(usedPct)} used`
-                : `${percent(usedPct)} used, even pace ${percent(verdict.pacePct)}`
-            }
-          />
-          <UsedPercent usedPct={usedPct} severity={row.severity} />
-        </span>
-      )}
-      {row.status || row.note ? (
-        <span className="block text-body-sm text-text-muted">
-          {row.status ?? row.note}
-        </span>
-      ) : null}
-      {row.status || (row.note && reset === 'Reset time passed') ? null : (
-        <span className="block text-body-sm text-text-faint tabular-nums">
-          {/^\d/.test(reset) ? `Resets in ${reset}` : reset}
-        </span>
-      )}
-    </span>
-  );
-}
-
 /** The subscriptions whose credits pay for an API upstream. */
 function payers({ upstream }: UpstreamState) {
   return (upstream.links ?? []).filter((link) => link.direction === 'incoming');
@@ -200,7 +158,7 @@ function limitColumns(states: readonly UpstreamState[]) {
     (a, b) => b.limits.length - a.limits.length,
   )) {
     for (const { window, name } of state.limits) {
-      if (!columns.has(window)) columns.set(window, name.full);
+      if (!columns.has(window)) columns.set(window, shortName(window, name));
     }
   }
   return [...columns];
@@ -310,12 +268,10 @@ function SubscriptionTable({
                   const limit = limitOf(state, column);
                   return (
                     <TableCell key={column} className="py-3 align-top">
-                      {limit ? (
-                        <LimitCell limit={limit} />
-                      ) : pending ? (
+                      {pending && !limit ? (
                         <Skeleton className="h-4 w-24" />
                       ) : (
-                        <EmptyValue label="Not reported" />
+                        <LimitCell limits={state.limits} window={column} />
                       )}
                     </TableCell>
                   );
@@ -347,9 +303,9 @@ function SubscriptionTable({
                     <span key={limit.window} className="block min-w-0">
                       <span className="flex items-center gap-1.5 text-text-muted">
                         <WindowSwatch window={limit.window} />
-                        {limit.name.full}
+                        {shortName(limit.window, limit.name)}
                       </span>
-                      <LimitCell limit={limit} />
+                      <LimitCell limits={state.limits} window={limit.window} />
                     </span>
                   ))}
                   {extra ? (
@@ -442,7 +398,7 @@ function KeyTable({
                             <button
                               type="button"
                               aria-label={`Credits from ${link.peer_name}, open it`}
-                              className="touch-target block rounded-xs text-left text-accent-text wrap-anywhere hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                              className="touch-target block min-h-6 rounded-xs text-left text-accent-text wrap-anywhere hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
                               onClick={() => onOpen(link.peer_id)}
                             >
                               {link.peer_name}
@@ -479,8 +435,8 @@ function KeyTable({
                 <span className="flex flex-col gap-0.5 pl-6.5 text-text-muted tabular-nums">
                   {used ? (
                     <span>
-                      {cost(used.cost_usd_micros)}, {compact(used.tokens)}{' '}
-                      tokens in 7 days
+                      {cost(used.cost_usd_micros)} at list price,{' '}
+                      {compact(used.tokens)} tokens in 7 days
                     </span>
                   ) : null}
                   {payers(state).map((link) => (

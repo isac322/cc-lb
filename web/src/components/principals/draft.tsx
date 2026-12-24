@@ -123,7 +123,7 @@ export function DraftFooter({
   return (
     <>
       {left ? <div className="mr-auto -ml-3">{left}</div> : null}
-      <Button variant="ghost" disabled={saving} onClick={onCancel}>
+      <Button disabled={saving} onClick={onCancel}>
         Cancel
       </Button>
       <Button

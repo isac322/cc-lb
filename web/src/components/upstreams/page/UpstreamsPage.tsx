@@ -1,15 +1,9 @@
-import { Plus } from 'lucide-react';
-import {
-  type ReactNode,
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-} from 'react';
+import { ChevronLeft, Plus } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { isPermissionDenied } from '../../../lib/api';
 import { useOrdinaryPermission } from '../../../lib/authSession';
+import { reportFailure } from '../../../lib/errors';
 import { useUpstreamStates } from '../../../lib/hooks/useUpstreamStates';
 import { useNumbers } from '../../../lib/numbers';
 import { providerOf } from '../../../lib/providers';
@@ -33,6 +27,7 @@ import {
   EntityList,
   type EntityListViewConfig,
 } from '../../ui/EntityList';
+import { NoMatches } from '../../ui/NoMatches';
 import {
   DocumentFrame,
   SplitFrame,
@@ -46,6 +41,7 @@ import {
   type UpstreamConnectTarget,
 } from '../connect/UpstreamConnectDialog';
 import { DetailView, DetailViewSkeleton } from './DetailView';
+import { LimitsNotice } from './LimitsNotice';
 import {
   facetCounts,
   groupLabels,
@@ -65,6 +61,7 @@ import { UpstreamsTable } from './UpstreamsTable';
 import { UpstreamToolbar } from './UpstreamToolbar';
 import { usage7dByUpstream } from './usage7d';
 import { useListCredits } from './useListCredits';
+import { useQuotaLatest } from './useQuotaLatest';
 import { useRetryUsage } from './useRetryUsage';
 
 const NO_FACETS = {
@@ -144,10 +141,9 @@ function useConnectFlow(onCreated: (id: string) => void) {
             });
             toast.success(`Linked to ${source.name}`);
           } catch (error) {
-            toast.error(
-              error instanceof Error
-                ? `Created ${created.name}, but linking failed: ${error.message}`
-                : `Created ${created.name}, but linking failed.`,
+            reportFailure(
+              `${created.name} was added, but not linked to ${source.name}`,
+              error,
             );
           }
         }
@@ -197,6 +193,7 @@ export function UpstreamsPage() {
   const inventory = useUpstreams();
   const { byId, limitsPending, billing, settling } = useUpstreamStates();
   const states = useMemo(() => [...byId.values()], [byId]);
+  const limitsFailed = useQuotaLatest().failed;
   const creditsOf = useListCredits();
   const usageQ = useUsage('7d', 'hour', 'upstream', undefined, 'totals');
   const usage = useMemo(
@@ -278,6 +275,19 @@ export function UpstreamsPage() {
     patch,
   ]);
 
+  // Switching between list and table removes the pressed button: focus goes to
+  // the one that leads back.
+  const backRef = useRef<HTMLButtonElement>(null);
+  const compareRef = useRef<HTMLButtonElement>(null);
+  const wasComparing = useRef(comparing);
+  useEffect(() => {
+    if (wasComparing.current === comparing) return;
+    wasComparing.current = comparing;
+    const active = document.activeElement;
+    if (active && active !== document.body) return;
+    (comparing ? backRef : compareRef).current?.focus({ preventScroll: true });
+  }, [comparing]);
+
   // Back from a detail that replaced the table: return to its row.
   const openedFromTable = useRef<string | null>(null);
   const retryUsage = useRetryUsage();
@@ -313,13 +323,13 @@ export function UpstreamsPage() {
         Add upstream
       </Button>
     ) : null;
-  const toolbar = (action: ReactNode, wide = false) => (
+  const toolbar = (wide: boolean) => (
     <UpstreamToolbar
       query={query}
       facets={facets}
       sort={sort}
       counts={settled ? counts : { ...counts, action: 0 }}
-      action={action}
+      action={wide ? undefined : addButton}
       wide={wide}
       onChange={change}
     />
@@ -337,17 +347,7 @@ export function UpstreamsPage() {
     const ready = !unavailable && !loading;
     return (
       <>
-        <DocumentFrame
-          title="Upstreams"
-          data-testid="upstreams-compare"
-          actions={
-            ready && states.length > 0 ? (
-              <Button onClick={() => patch({ compare: false })}>
-                Back to list
-              </Button>
-            ) : undefined
-          }
-        >
+        <DocumentFrame title="Upstreams" data-testid="upstreams-compare">
           {unavailable}
           {staleNotice}
           {ready ? <BillingNotice billing={billingChecks} /> : null}
@@ -362,24 +362,30 @@ export function UpstreamsPage() {
           {ready && states.length > 0 ? (
             <div className="flex flex-col gap-8">
               <div className="flex flex-col gap-3">
-                {toolbar(addButton, true)}
-                <p className="text-body-sm text-text-faint tabular-nums">
-                  {total}
-                </p>
-              </div>
-              {result.visible.length === 0 ? (
-                <div className="flex flex-col items-start gap-3">
-                  <p className="text-body text-text-muted">
-                    {query
-                      ? `No upstreams match “${query}”`
-                      : 'No upstreams match this filter'}
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+                  <Button
+                    ref={backRef}
+                    iconLeft={<ChevronLeft />}
+                    onClick={() => patch({ compare: false })}
+                  >
+                    Back to list
+                  </Button>
+                  <p className="text-body-sm text-text-faint tabular-nums">
+                    {total}
                   </p>
-                  <Button onClick={clear}>Clear filters</Button>
+                  <div className="ml-auto">{addButton}</div>
                 </div>
+                {toolbar(true)}
+              </div>
+              <LimitsNotice
+                stale={states.some(({ limits }) => limits.length > 0)}
+              />
+              {result.visible.length === 0 ? (
+                <NoMatches noun="upstreams" query={query} onClear={clear} />
               ) : (
                 <UpstreamsTable
                   states={result.visible}
-                  pending={limitsPending}
+                  pending={limitsPending && !limitsFailed}
                   usage={usage}
                   returnTo={openedFromTable.current}
                   onOpen={(id) => {
@@ -426,18 +432,19 @@ export function UpstreamsPage() {
         )}
       </div>
       <div className="flex flex-col gap-1 text-body-sm">
-        <p className="flex flex-wrap justify-between gap-x-4 text-text-faint tabular-nums">
+        <p className="flex flex-wrap items-center justify-between gap-x-4 text-text-faint tabular-nums">
           {total}
           <button
+            ref={compareRef}
             type="button"
-            className="touch-target rounded-xs font-medium text-accent-text hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+            className="touch-target min-h-6 rounded-xs font-medium text-accent-text hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
             onClick={() => patch({ compare: true, selectedId: undefined })}
           >
             Compare limits
           </button>
         </p>
       </div>
-      {toolbar(addButton)}
+      {toolbar(false)}
     </div>
   );
   return (
@@ -465,7 +472,8 @@ export function UpstreamsPage() {
             return upstreamRow(state, {
               type: upstreamTypeWords(state.upstream, mayReadAccount),
               credits: creditsOf(state),
-              limitsPending,
+              limitsPending: limitsPending && !limitsFailed,
+              limitsFailed,
               spend: usage && cost(used?.cost_usd_micros ?? 0),
             });
           }}

@@ -45,7 +45,7 @@ const HORIZON_OPTIONS: SegmentedOption<CacheKeepaliveHorizon>[] = [
   { value: '6h', label: '6h' },
   { value: '24h', label: '24h' },
   { value: '7d', label: '7d' },
-  { value: 'all', label: 'All time' },
+  { value: 'all', label: 'All' },
 ];
 
 const count = (value: number, one: string, many: string) =>
@@ -156,7 +156,7 @@ function SessionRow({
         </span>
       </span>
       <span className="text-right text-body-sm text-text-faint">
-        <RelativeTime ts={row.last_message_at_ms} compact />
+        <RelativeTime ts={row.last_message_at_ms} />
       </span>
     </button>
   );
@@ -504,7 +504,7 @@ export function CacheKeepaliveSessionsDrawer({
             <div className="p-4">
               <Notice
                 tone="danger"
-                title="The sessions could not be loaded"
+                title="Could not load the sessions"
                 action={
                   <Button onClick={() => query.refetch()}>
                     Retry sessions

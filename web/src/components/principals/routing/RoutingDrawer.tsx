@@ -333,7 +333,7 @@ export function RoutingDrawer({
           {failed ? (
             <Notice
               tone="danger"
-              title="Routing could not be loaded"
+              title="Could not load routing"
               action={
                 <Button
                   onClick={() => {

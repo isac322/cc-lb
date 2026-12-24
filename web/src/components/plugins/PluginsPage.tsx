@@ -1,6 +1,6 @@
 import { useNavigate } from '@tanstack/react-router';
 import { ChevronLeft, Eraser } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { isPermissionDenied } from '../../lib/api';
 import { useOrdinaryPermission } from '../../lib/authSession';
@@ -12,6 +12,7 @@ import {
 import { Route } from '../../routes/plugins';
 import { ImpactDialog } from '../kit/ImpactDialog';
 import { OverflowMenu } from '../kit/OverflowMenu';
+import { PAGE_TITLE_ID } from '../layout/pageTitle';
 import { useShellTitle } from '../layout/shellTitle';
 import { DocumentFrame } from '../ui/PageFrame';
 import { PermissionState } from '../ui/PermissionState';
@@ -108,9 +109,24 @@ export function PluginsPage() {
     (id: string | undefined) =>
       void navigate({
         search: (previous) => ({ ...previous, plugin: id }),
+        // Going back, focus brings the row left into view.
+        resetScroll: id !== undefined,
       }),
     [navigate],
   );
+
+  // Leaving a plugin hands focus back to where it was opened from.
+  const openId = useRef(selectedId);
+  useEffect(() => {
+    const left = openId.current;
+    openId.current = selectedId;
+    if (!left || selectedId) return;
+    const opener =
+      document.querySelector<HTMLElement>(
+        `[data-plugin-id="${CSS.escape(left)}"]`,
+      ) ?? document.getElementById(PAGE_TITLE_ID);
+    opener?.focus();
+  }, [selectedId]);
 
   // `?action=upload` opens the dialog once and leaves the address.
   useEffect(() => {

@@ -12,8 +12,13 @@ import { Button, buttonClassName } from '../ui/primitives';
 import { BrandMark } from './BrandMark';
 import { PageHeading } from './PageHeading';
 
-/** Opens search. Null outside the shell, when the shell itself failed. */
-export const OpenSearchContext = createContext<(() => void) | null>(null);
+/**
+ * Opens search, with `query` already typed. Null outside the shell, when the
+ * shell itself failed.
+ */
+export const OpenSearchContext = createContext<
+  ((query?: string) => void) | null
+>(null);
 
 function StatePage({
   title,
@@ -59,7 +64,9 @@ export function PageNotFound() {
           <Link to="/" className={buttonClassName('primary')}>
             Open Overview
           </Link>
-          {openSearch ? <Button onClick={openSearch}>Search</Button> : null}
+          {openSearch ? (
+            <Button onClick={() => openSearch()}>Search</Button>
+          ) : null}
         </>
       }
     />

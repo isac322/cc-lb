@@ -50,7 +50,7 @@ export function UpstreamToolbar({
   facets: UpstreamFacets;
   sort: UpstreamSort;
   counts: FacetCounts;
-  action: ReactNode;
+  action?: ReactNode;
   /** One row across a full-width page. */
   wide?: boolean;
   onChange: (patch: Partial<UpstreamSearch>) => void;

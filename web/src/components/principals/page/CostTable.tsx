@@ -24,6 +24,8 @@ export interface CostRow {
   id: string;
   name: string;
   logo?: ReactNode;
+  /** The name is an identifier, such as a model. */
+  mono?: boolean;
   /** Set where Logs can filter by it. */
   provider?: ProviderFamily;
   totals: UsageTotals;
@@ -44,7 +46,7 @@ type LinkFor = (
 const SHOWN = 5;
 const COLUMNS = 8;
 const LINK_CLASS =
-  'inline-flex items-center rounded-xs align-middle decoration-text-faint underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 max-lg:-my-3 max-lg:min-h-11';
+  'inline-flex min-h-6 items-center rounded-xs align-middle decoration-text-faint underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 max-lg:-my-3 max-lg:min-h-11';
 
 // Below 48rem a row is a few lines: name and cost, the bar, then its facts.
 const NARROW_ROW =
@@ -142,7 +144,7 @@ function CostRows({
           {title}
         </th>
       </tr>
-      {shown.map(({ id, name, logo, provider, totals }) => {
+      {shown.map(({ id, name, mono, logo, provider, totals }) => {
         const unknown = isIndeterminatePricing(
           totals.pricing.pricing_completeness,
         );
@@ -154,7 +156,14 @@ function CostRows({
                 {logo}
               </span>
             ) : null}
-            <span className="min-w-0 wrap-anywhere">{name}</span>
+            <span
+              className={cx(
+                'min-w-0 wrap-anywhere',
+                mono && 'font-mono text-data',
+              )}
+            >
+              {name}
+            </span>
           </span>
         );
         return (

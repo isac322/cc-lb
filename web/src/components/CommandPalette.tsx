@@ -45,6 +45,7 @@ import {
 } from 'react';
 import { useDesignNavigation, usePageAccess } from '../designs/registry';
 import type { NavGroup } from '../designs/types';
+import type { ConfigEditorResponse } from '../lib/api';
 import { useOrdinaryPermission } from '../lib/authSession';
 import {
   couponInventoryForUpstream,
@@ -53,16 +54,18 @@ import {
 import { useCouponNow } from '../lib/couponNudge';
 import { useUpstreamStates } from '../lib/hooks/useUpstreamStates';
 import { logsLink } from '../lib/links';
-import { PROVIDER_LABELS, providerOf } from '../lib/providers';
+import { capabilitiesOf, PROVIDER_LABELS, providerOf } from '../lib/providers';
 import {
   type Principal,
   useConfigEditor,
   usePrincipals,
   useUpstreams,
 } from '../lib/queries';
+import { PRINCIPAL_ROUTER_ANCHOR } from '../lib/requestErrorCodes';
 import { type Theme, useTheme } from '../lib/theme';
 import { IDENTITY_PROVIDER_NAMES } from './layout/navItems';
 import { PAGE_TITLE_SELECTOR } from './layout/pageTitle';
+import type { SettingIndexEntry } from './settings-config/settingRows';
 import { ProviderLogo } from './ui/ProviderLogo';
 import { cx } from './ui/primitives';
 import { UpstreamPlanCaption } from './upstreams/UpstreamPlanCaption';
@@ -172,67 +175,76 @@ function matchScore(item: PaletteItem, query: string): number {
  * needs it otherwise, so it loads with the first search.
  */
 function useSettingsItems(searching: boolean): PaletteItem[] {
+  const can = useOrdinaryPermission();
   const editor = useConfigEditor();
-  const [model, setModel] =
-    useState<typeof import('../lib/configEditorModel')>();
+  const [loaded, setLoaded] = useState<{
+    index: (data: ConfigEditorResponse) => readonly SettingIndexEntry[];
+    rows: typeof import('./settings-config/settingRows');
+  } | null>(null);
   useEffect(() => {
-    if (!searching || model) return;
+    if (!searching || loaded) return;
     let current = true;
-    void import('../lib/configEditorModel').then((loaded) => {
-      if (current) setModel(loaded);
+    void Promise.all([
+      import('../lib/configEditorModel'),
+      import('./settings-config/settingRows'),
+    ]).then(([{ buildConfigEditorModel }, rows]) => {
+      if (current)
+        setLoaded({
+          index: (data) =>
+            rows.indexSettings(buildConfigEditorModel(data), data.schema),
+          rows,
+        });
     });
     return () => {
       current = false;
     };
-  }, [searching, model]);
+  }, [searching, loaded]);
   return useMemo(() => {
-    if (!searching || !model || !editor.data) return [];
-    const { leaves, sections } = model.buildConfigEditorModel(editor.data);
-    const sectionLabels = new Map<string | null, string>(
-      sections.map(({ id, label }) => [id, label]),
-    );
-    // Settings shows a list such as the federation rules as one row, so its
-    // many fields are one entry that any of their names finds.
-    const entries = new Map<
-      string,
-      PaletteItem & { synonyms: string[]; target: PaletteTarget }
-    >();
-    for (const leaf of leaves) {
-      if (!leaf.active || model.isRetiredSetting(leaf)) continue;
-      const label = model.configSettingName(leaf.pathString);
-      const section = sectionLabels.get(leaf.sectionId) ?? '';
-      const words = [
-        leaf.pathString,
-        model.configKeyLabel(String(leaf.path.at(-1) ?? '')),
-      ];
-      const known = entries.get(`${section}/${label}`);
-      if (known) {
-        known.synonyms.push(...words);
-        continue;
-      }
-      entries.set(`${section}/${label}`, {
-        value: `setting:${leaf.pathString}`,
-        label,
-        description: section ? `Setting, ${section}` : 'Setting',
-        synonyms: ['settings', section, ...words],
-        minor: true,
-        icon: glyph(Settings),
-        target: {
-          to: '/settings',
-          search: { category: leaf.categoryId, field: leaf.pathString },
-        },
-      });
-    }
-    return [...entries.values()];
-  }, [searching, model, editor.data]);
+    if (!searching || !loaded) return [];
+    const item = (
+      key: string,
+      label: string,
+      group: string,
+      words: readonly string[],
+      search: Record<string, unknown>,
+    ): PaletteItem => ({
+      value: `setting:${key}`,
+      label,
+      description: `Setting, ${group}`,
+      synonyms: ['settings', group, ...words],
+      minor: true,
+      icon: glyph(Settings),
+      target: { to: '/settings', search },
+    });
+    const inFile = editor.data ? loaded.index(editor.data) : [];
+    const { OTHER_SETTINGS, mayOpenPlace } = loaded.rows;
+    return [
+      ...inFile.map(({ path, label, place, group, words }) =>
+        item(path, label, group, words, { category: place, field: path }),
+      ),
+      ...OTHER_SETTINGS.filter(
+        ({ key, place }) =>
+          // Workload identities are an action of their own.
+          key !== 'credentials.wif' && mayOpenPlace(place, can),
+      ).map(({ key, label, breadcrumb, words, place }) =>
+        item(key, label, breadcrumb, [words], { category: place }),
+      ),
+    ];
+  }, [searching, loaded, editor.data, can]);
 }
 
 export interface CommandPaletteProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  /** What is already typed when it opens. */
+  initialQuery?: string;
 }
 
-export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
+export function CommandPalette({
+  open,
+  onOpenChange,
+  initialQuery = '',
+}: CommandPaletteProps) {
   // Leaving for a page puts focus on its title instead of the old trigger.
   const [leaving, setLeaving] = useState(false);
 
@@ -264,6 +276,7 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
       >
         <DialogTitle className="sr-only">Command palette</DialogTitle>
         <PaletteBody
+          initialQuery={initialQuery}
           onClose={(left) => {
             setLeaving(left);
             onOpenChange(false);
@@ -274,7 +287,13 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
   );
 }
 
-function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
+function PaletteBody({
+  initialQuery,
+  onClose,
+}: {
+  initialQuery: string;
+  onClose: (leaving: boolean) => void;
+}) {
   const can = useOrdinaryPermission();
   const mayReadAccount = can('upstreams:read') && can('upstreams:read_account');
   const navigate = useNavigate();
@@ -285,7 +304,7 @@ function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
   const accessOf = usePageAccess();
   const { theme, setTheme } = useTheme();
   const [command] = useState(createCommandController);
-  const [query, setQuery] = useState('');
+  const [query, setQuery] = useState(initialQuery);
   const text = query.trim();
   const searching = text.length > 1;
   const settingsItems = useSettingsItems(searching);
@@ -296,6 +315,7 @@ function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
 
   const mayReadLogs = can('request_events:list');
   const mayReadSettings = can('config:read');
+  const mayRoute = can('principals:update') || can('plugin_chains:update');
 
   const byValue = new Map<string, PaletteItem>();
   const group = (label: string, items: PaletteItem[]): CommandDataGroup => {
@@ -406,6 +426,17 @@ function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
           },
         ]
       : []),
+    ...(mayRoute && principalList.length > 0
+      ? [
+          {
+            value: 'action:edit-routing',
+            label: 'Edit routing of…',
+            synonyms: ['plugin filter chain principal'],
+            icon: glyph(Users),
+            prefill: 'Edit routing of ',
+          },
+        ]
+      : []),
     ...(mayReadLogs
       ? [
           {
@@ -513,10 +544,40 @@ function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
             search: { selectedId: upstream.id, view: 'usage' },
           },
         })),
+        ...(mayRoute
+          ? principalList.map((principal) => ({
+              value: `edit-routing:${principal.id}`,
+              label: `Edit routing of ${principal.name}`,
+              description: principal.enabled ? undefined : 'Off',
+              synonyms: ['plugin filter chain principal'],
+              icon: glyph(Users),
+              target: {
+                to: '/principals',
+                search: { selectedId: principal.id, view: 'routing' },
+                hash: PRINCIPAL_ROUTER_ANCHOR,
+              },
+            }))
+          : []),
+        ...(can('upstreams:update')
+          ? upstreamList
+              .filter((upstream) => capabilitiesOf(upstream.kind).warmup)
+              .map((upstream) => ({
+                value: `edit-warm-up:${upstream.id}`,
+                label: `Edit warm-up of ${upstream.name}`,
+                description: upstream.enabled === false ? 'Off' : undefined,
+                synonyms: ['plugin warmup schedule'],
+                icon: glyph(Server),
+                target: {
+                  to: '/upstreams',
+                  search: { selectedId: upstream.id, view: 'setup' },
+                },
+              }))
+          : []),
         ...(can('principal_keys:issue')
           ? principalList.map((principal) => ({
               value: `issue-key:${principal.id}`,
               label: `Issue key for ${principal.name}`,
+              description: principal.enabled ? undefined : 'Off',
               synonyms: ['create token api credential'],
               icon: glyph(KeyRound),
               target: {
@@ -539,6 +600,7 @@ function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
         ...(mayReadLogs ? principalList : []).map((principal) => ({
           value: `errors:principal:${principal.id}`,
           label: `Errors for ${principal.name}`,
+          description: principal.enabled ? undefined : 'Off',
           synonyms: ['failed requests logs'],
           icon: glyph(CircleAlert),
           target: logsLink({ principal: principal.id, status: 'errors' }),
@@ -659,7 +721,16 @@ function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
 
   const filter: ListFilter = (option, search) => {
     const item = byValue.get(option.value);
-    return item ? matchScore(item, search.trim()) : 0;
+    if (!item) return 0;
+    const typed = search.trim();
+    // Its text is typed already, so choosing it would do nothing.
+    if (
+      'prefill' in item &&
+      typed.toLowerCase().startsWith(item.prefill.trim().toLowerCase())
+    ) {
+      return 0;
+    }
+    return matchScore(item, typed);
   };
 
   const run = (value: string) => {

@@ -249,7 +249,9 @@ let server: FakeServer;
 const rootRoute = createRootRoute({
   component: () => (
     <>
-      <h1 id="page-title">Federation</h1>
+      <h1 id="page-title" tabIndex={-1}>
+        Federation
+      </h1>
       <Outlet />
       <Toaster />
     </>
@@ -590,6 +592,44 @@ describe('automated setup', () => {
   });
 });
 
+test('stacked panes show a failed list, with Retry', async () => {
+  vi.stubGlobal('matchMedia', (query: string) => ({
+    matches: false,
+    media: query,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  }));
+  server.issuers = [issuer()];
+  let broken = true;
+  server.answer = (_method, path) =>
+    broken && path === 'federation/issuers'
+      ? { status: 500, body: { error: 'storage_error' } }
+      : undefined;
+  const { user } = await open('/federation');
+  expect(
+    await screen.findByText('Could not load identity providers'),
+  ).toBeDefined();
+  broken = false;
+  await user.click(await button('Retry'));
+  expect(await button(/^Google/)).toBeDefined();
+  expect(screen.queryByText('Could not load identity providers')).toBeNull();
+});
+
+test('swapping between the list and adding moves focus to the new title', async () => {
+  server.issuers = [issuer()];
+  const { user } = await open(PROVIDER);
+  for (const name of ['Automated setup', 'Add by hand']) {
+    await user.click(await button(name));
+    await waitFor(() =>
+      expect(document.activeElement?.textContent).toBe('Add identity provider'),
+    );
+    await user.click(await button('All identity providers'));
+    await waitFor(() =>
+      expect(document.activeElement?.textContent).toBe('Federation'),
+    );
+  }
+});
+
 describe('adding by hand', () => {
   async function fillDetails(user: ReturnType<typeof userEvent.setup>) {
     await user.click(await button(/^Another provider/));
@@ -732,6 +772,17 @@ describe('what Connect offers', () => {
         revision: 6,
       }),
     );
+  });
+
+  test('a failed change says what was not changed, not the bare code', async () => {
+    server.answer = (method, path) =>
+      method === 'PUT' && path === 'federation/connect'
+        ? { status: 500, body: { error: 'storage_error' } }
+        : undefined;
+    const { user } = await open(PROVIDER);
+    await pick(user, 'Offered');
+    expect(await screen.findByText('In Connect was not changed')).toBeDefined();
+    expect(screen.queryByText(/storage_error/)).toBeNull();
   });
 
   test('Undo leaves any later change alone', async () => {
@@ -966,8 +1017,13 @@ describe('rules', () => {
     await fill(user, form.getByPlaceholderText('example.com'), 'acme.com');
     await user.click(form.getByText('With'));
     await user.click(form.getByRole('checkbox', { name: 'anthropic-main' }));
-    await user.click(form.getByRole('button', { name: /Add (cap|limit)/ }));
+    await user.click(form.getByRole('button', { name: 'Add cap' }));
     await user.click(form.getByRole('button', { name: 'Save rule' }));
+    expect(await form.findByText('Enter a number')).toBeDefined();
+    expect(server.writes).toEqual([]);
+    await user.type(form.getByLabelText('At most'), '0');
+    await user.click(form.getByRole('button', { name: 'Save rule' }));
+    await user.click(await button('Save with a cap of 0'));
     await waitFor(() => expect(server.writes).toHaveLength(1));
     const body = server.writes[0]?.body as unknown as FederationRule;
     expect(body.match_claims.email_domain).toBe('acme.com');

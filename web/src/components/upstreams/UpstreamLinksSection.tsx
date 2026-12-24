@@ -1,8 +1,15 @@
 import { Button as SdkButton } from '@ui-sdk/react/button';
 import { Link2, Plus, Unlink } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import {
+  type KeyboardEvent,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { toast } from 'sonner';
 import type { Upstream, UpstreamLink } from '../../lib/api';
+import { failureText, reportFailure } from '../../lib/errors';
 import {
   PROVIDER_LABELS,
   providerOf,
@@ -123,6 +130,17 @@ export function UpstreamLinksSection({
       })),
     [candidates, typeOf],
   );
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
+  const returnFocusRef = useRef(false);
+  const busy = createLink.isPending || deleteLink.isPending;
+  useEffect(() => {
+    // The button takes no focus until the link is saved.
+    if (pickerOpen || busy || !returnFocusRef.current) return;
+    returnFocusRef.current = false;
+    if (document.activeElement === document.body) triggerRef.current?.focus();
+  }, [pickerOpen, busy]);
+
   if (!applies && !pickerOpen) return null;
 
   const effectiveTargetId = candidateOptions.some(
@@ -130,6 +148,26 @@ export function UpstreamLinksSection({
   )
     ? selectedTargetId
     : (candidateOptions[0]?.value ?? '');
+
+  /** Focus inside the picker goes back to the button that opened it. */
+  const closePicker = () => {
+    const active = document.activeElement;
+    if (active === document.body || panelRef.current?.contains(active)) {
+      returnFocusRef.current = true;
+      triggerRef.current?.focus();
+    }
+    setPickerOpen(false);
+  };
+
+  const closeOnEscape = (event: KeyboardEvent<HTMLElement>) => {
+    const { currentTarget, target } = event;
+    if (event.key !== 'Escape' || !pickerOpen || busy) return;
+    // An open choice list closes itself; its keys also pass here.
+    if (!(target instanceof Element) || !currentTarget.contains(target)) return;
+    if (target.getAttribute('aria-expanded') === 'true') return;
+    event.stopPropagation();
+    closePicker();
+  };
 
   const handleLinkExisting = async () => {
     if (!effectiveTargetId || createLink.isPending) return;
@@ -146,11 +184,9 @@ export function UpstreamLinksSection({
       });
       toast.success(`Linked ${created.peer_name}`);
       setSelectedTargetId('');
-      setPickerOpen(false);
+      closePicker();
     } catch (err) {
-      setLinkError(
-        err instanceof Error ? err.message : 'Could not link upstream.',
-      );
+      setLinkError(failureText('The upstream was not linked', err));
     }
   };
 
@@ -177,22 +213,15 @@ export function UpstreamLinksSection({
               },
             })
             .catch((err) => {
-              toast.error(
-                err instanceof Error
-                  ? err.message
-                  : 'Could not restore upstream link.',
-              );
+              reportFailure(`${link.peer_name} was not linked again`, err);
             });
         },
       });
     } catch (err) {
-      setLinkError(
-        err instanceof Error ? err.message : 'Could not unlink upstream.',
-      );
+      setLinkError(failureText('The upstream was not unlinked', err));
     }
   };
 
-  const busy = createLink.isPending || deleteLink.isPending;
   const canCreateWif =
     canCreate &&
     provider !== 'xai' &&
@@ -215,6 +244,8 @@ export function UpstreamLinksSection({
       action={
         canUpdate && (isSubscription || candidateOptions.length > 0) ? (
           <Button
+            ref={triggerRef}
+            onKeyDown={closeOnEscape}
             variant={pickerOpen ? 'ghost' : 'secondary'}
             iconLeft={pickerOpen ? undefined : <Link2 />}
             data-testid="link-api-credits-btn"
@@ -243,7 +274,9 @@ export function UpstreamLinksSection({
         {pickerOpen ? (
           <div
             className="surface-raise flex flex-col gap-3 rounded-md px-4 py-3"
+            ref={panelRef}
             data-testid="link-api-credits-panel"
+            onKeyDown={closeOnEscape}
           >
             {candidateOptions.length > 0 ? (
               <div className="flex flex-wrap items-center gap-2">
@@ -295,7 +328,7 @@ export function UpstreamLinksSection({
                       disabled={busy}
                       data-testid="create-and-link-apikey-btn"
                       onClick={() => {
-                        setPickerOpen(false);
+                        closePicker();
                         onCreateAndLinkApiKey(upstream);
                       }}
                     >
@@ -310,7 +343,7 @@ export function UpstreamLinksSection({
                       disabled={busy}
                       data-testid="create-and-link-wif-btn"
                       onClick={() => {
-                        setPickerOpen(false);
+                        closePicker();
                         onCreateAndLinkWif(upstream);
                       }}
                     >
@@ -340,7 +373,7 @@ export function UpstreamLinksSection({
                   onClick={() => {
                     onSelectUpstream(link.peer_id);
                   }}
-                  className="group/peer inline-flex min-w-0 items-center gap-2 rounded-xs text-left focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 max-lg:min-h-11"
+                  className="group/peer inline-flex min-h-6 min-w-0 items-center gap-2 rounded-xs text-left focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 max-lg:min-h-11"
                 >
                   <span className="flex shrink-0 text-text-muted">
                     <ProviderLogo

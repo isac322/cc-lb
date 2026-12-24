@@ -39,18 +39,25 @@ export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()(
 );
 
 function RootLayout() {
-  const [paletteOpen, setPaletteOpen] = useState(false);
-  const openPalette = useCallback(() => setPaletteOpen(true), []);
+  const [palette, setPalette] = useState({ open: false, query: '' });
+  const openPalette = useCallback(
+    (query = '') => setPalette({ open: true, query }),
+    [],
+  );
   return (
     <AuthRequiredGate>
       <PreviewProvider>
         <UpstreamStatesProvider>
-          <AppShell onCommandPalette={openPalette}>
+          <AppShell onCommandPalette={() => openPalette()}>
             <OpenSearchContext value={openPalette}>
               <Outlet />
             </OpenSearchContext>
           </AppShell>
-          <CommandPalette open={paletteOpen} onOpenChange={setPaletteOpen} />
+          <CommandPalette
+            open={palette.open}
+            initialQuery={palette.query}
+            onOpenChange={(open) => setPalette({ open, query: '' })}
+          />
         </UpstreamStatesProvider>
         <PreviewControls />
       </PreviewProvider>

@@ -241,7 +241,7 @@ test.describe('API usage card', () => {
     });
     await openUpstream(page, upstream.id, 'usage');
     await expect(
-      card(page).getByText('This month could not be loaded'),
+      card(page).getByText('Could not load this month'),
     ).toBeVisible();
     await expect(cell(page, 'Tokens')).not.toContainText('0');
     expect(await toasts.errorCount()).toBe(0);

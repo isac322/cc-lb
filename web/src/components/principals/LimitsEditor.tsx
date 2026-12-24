@@ -1,6 +1,6 @@
 import { NumberInput, NumberInputControl } from '@ui-sdk/react/number-input';
 import { Plus, Trash2 } from 'lucide-react';
-import { useState } from 'react';
+import { type ReactNode, useEffect, useRef, useState } from 'react';
 import type { LimitKind, PrincipalDefaultLimit } from '../../lib/queries';
 import { Button, cx, Field, IconButton, INPUT_CLASS } from '../ui/primitives';
 import { Select } from '../ui/Select';
@@ -46,6 +46,37 @@ export function formatLimitCap(limit: PrincipalDefaultLimit): string {
   return limit.cap_micros.toLocaleString();
 }
 
+/** A cap being edited. A null amount is not typed yet and cannot be saved. */
+export type CapDraft = Omit<PrincipalDefaultLimit, 'cap_micros'> & {
+  cap_micros: number | null;
+};
+
+export const BLANK_CAP: CapDraft = {
+  kind: 'requests',
+  window_secs: 60,
+  cap_micros: null,
+};
+
+export function filledCaps(caps: readonly CapDraft[]): PrincipalDefaultLimit[] {
+  return caps.filter(
+    (cap): cap is PrincipalDefaultLimit => cap.cap_micros !== null,
+  );
+}
+
+const AMOUNT_SELECTOR = 'input[data-cap-amount]';
+
+/** After a refused save: goes to the first cap without an amount. */
+export function focusBlankCap(root: HTMLElement | null) {
+  for (const input of root?.querySelectorAll<HTMLInputElement>(
+    AMOUNT_SELECTOR,
+  ) ?? []) {
+    if (input.value === '') {
+      input.focus();
+      return;
+    }
+  }
+}
+
 const MAX_LIMIT_WINDOW_SECS = 604_800;
 const WINDOW_UNITS = [...DURATION_UNITS, { label: 'days', size: 86_400 }];
 /** The largest number of requests at once the server accepts. */
@@ -61,10 +92,12 @@ function LimitNumberInput({
   min = 0,
   max,
   isCost = false,
+  invalid,
 }: {
-  value: number;
-  onChange: (value: number) => void;
+  value: number | null;
+  onChange: (value: number | null) => void;
   disabled: boolean;
+  invalid: boolean;
   ariaLabel?: string;
   min?: number;
   max?: number;
@@ -73,19 +106,20 @@ function LimitNumberInput({
   const [draft, setDraft] = useState<number | null>();
   const scale = isCost ? CAP_MICROS_PER_DOLLAR : 1;
   const step = isCost ? 0.01 : 1;
-  const toLimitValue = (displayValue: number | null) => {
+  const toLimitValue = (displayValue: number) => {
     const bounded = Math.min(
       max ?? Number.MAX_SAFE_INTEGER,
-      Math.max(min, displayValue ?? 0),
+      Math.max(min, displayValue),
     );
     return isCost ? Math.round(bounded * scale) : Math.floor(bounded);
   };
-  // Keep the typed value separate from the normalized limit. In particular,
-  // deleting every digit updates the limit without filling the input back in.
+  // The typed value stays on screen while it still means the stored limit.
   const displayValue =
-    draft !== undefined && toLimitValue(draft) === value
-      ? draft
-      : value / scale;
+    value === null
+      ? null
+      : draft != null && toLimitValue(draft) === value
+        ? draft
+        : value / scale;
   const changeLimit = (next: number) => {
     setDraft(undefined);
     if (next !== value) onChange(next);
@@ -118,8 +152,7 @@ function LimitNumberInput({
           // Step from the typed amount rather than snapping it to a grid.
           const amount = altKey ? 0.1 : shiftKey ? 10 : step;
           const stepped = toLimitValue(
-            (displayValue ?? value / scale) +
-              (key === 'ArrowUp' ? amount : -amount),
+            (displayValue ?? 0) + (key === 'ArrowUp' ? amount : -amount),
           );
           if (next !== stepped / scale) details.cancel();
           changeLimit(stepped);
@@ -127,13 +160,14 @@ function LimitNumberInput({
         }
 
         setDraft(next);
-        const normalized = toLimitValue(next);
+        const normalized = next === null ? null : toLimitValue(next);
         if (normalized !== value) onChange(normalized);
       }}
     >
       <NumberInputControl
         aria-label={ariaLabel}
         aria-roledescription="Number field"
+        aria-invalid={invalid || undefined}
         className={cx(INPUT_CLASS, PENDING_INPUT_CLASS)}
         onBlur={() => {
           if (displayValue !== null) setDraft(undefined);
@@ -141,6 +175,7 @@ function LimitNumberInput({
         render={({ onKeyDown, ...props }) => (
           <input
             {...props}
+            data-cap-amount=""
             onKeyDown={(event) => {
               const { key } = event;
               // Enter leaves raw text intact without blocking native submission.
@@ -179,12 +214,32 @@ export function LimitsEditor({
   value,
   onChange,
   disabled = false,
+  showBlank = false,
+  autoFocus = false,
+  renderUse,
 }: {
-  value: PrincipalDefaultLimit[];
-  onChange: (next: PrincipalDefaultLimit[]) => void;
+  value: readonly CapDraft[];
+  onChange: (next: CapDraft[]) => void;
   disabled?: boolean;
+  /** Marks caps without an amount, after a refused save. */
+  showBlank?: boolean;
+  /** Puts focus in the first cap when the editor opens. */
+  autoFocus?: boolean;
+  /** What a cap would already count, under its row. */
+  renderUse?: (cap: CapDraft) => ReactNode;
 }) {
-  const updateRow = (idx: number, patch: Partial<PrincipalDefaultLimit>) => {
+  const rootRef = useRef<HTMLDivElement>(null);
+  const focusNext = useRef<'first' | 'last' | null>(autoFocus ? 'first' : null);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a new row takes focus once it is on screen.
+  useEffect(() => {
+    const at = focusNext.current;
+    focusNext.current = null;
+    if (!at) return;
+    const amounts =
+      rootRef.current?.querySelectorAll<HTMLInputElement>(AMOUNT_SELECTOR);
+    amounts?.[at === 'first' ? 0 : amounts.length - 1]?.focus();
+  }, [value.length]);
+  const updateRow = (idx: number, patch: Partial<CapDraft>) => {
     const next = value.map((row, i) =>
       i === idx ? { ...row, ...patch } : row,
     );
@@ -197,10 +252,13 @@ export function LimitsEditor({
       of === 'cost_usd' ? CAP_MICROS_PER_DOLLAR : 1;
     updateRow(idx, {
       kind,
-      cap_micros: Math.min(
-        kind === 'concurrent' ? MAX_CONCURRENT : Number.MAX_SAFE_INTEGER,
-        Math.floor((row.cap_micros / scale(row.kind)) * scale(kind)),
-      ),
+      cap_micros:
+        row.cap_micros === null
+          ? null
+          : Math.min(
+              kind === 'concurrent' ? MAX_CONCURRENT : Number.MAX_SAFE_INTEGER,
+              Math.floor((row.cap_micros / scale(row.kind)) * scale(kind)),
+            ),
       // Requests at once have no period; the server takes any and ignores it.
       window_secs: row.window_secs || 60,
     });
@@ -209,19 +267,21 @@ export function LimitsEditor({
     onChange(value.filter((_, i) => i !== idx));
   };
   const addRow = () => {
-    onChange([...value, { kind: 'requests', window_secs: 60, cap_micros: 0 }]);
+    focusNext.current = 'last';
+    onChange([...value, BLANK_CAP]);
   };
 
   return (
-    <div className="@container space-y-3">
+    <div ref={rootRef} className="@container space-y-3">
       {value.map((row, idx) => {
         const isCost = row.kind === 'cost_usd';
         const isConcurrent = row.kind === 'concurrent';
+        const blank = showBlank && row.cap_micros === null;
         return (
           <fieldset
             key={idx}
             aria-label={`Cap ${idx + 1}`}
-            className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-end gap-3 border-b border-subtle pb-4 @lg:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)_13.5rem_auto] @lg:pb-3"
+            className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-start gap-3 border-b border-subtle pb-4 @lg:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)_13.5rem_auto] @lg:pb-3"
           >
             <div className="col-span-2 min-w-0 @lg:col-span-1">
               <Field label="Limits">
@@ -235,11 +295,15 @@ export function LimitsEditor({
               </Field>
             </div>
             <div className="min-w-0">
-              <Field label={isCost ? 'At most (USD)' : 'At most'}>
+              <Field
+                label={isCost ? 'At most (USD)' : 'At most'}
+                error={blank ? 'Enter a number' : undefined}
+              >
                 <LimitNumberInput
                   key={row.kind}
                   disabled={disabled}
                   isCost={isCost}
+                  invalid={blank}
                   max={isConcurrent ? MAX_CONCURRENT : undefined}
                   value={row.cap_micros}
                   onChange={(cap_micros) => updateRow(idx, { cap_micros })}
@@ -248,7 +312,8 @@ export function LimitsEditor({
             </div>
             <IconButton
               label={`Remove the ${LIMIT_KIND_LABEL[row.kind].toLowerCase()} cap`}
-              className="@lg:order-last @lg:col-start-4"
+              // Level with the inputs, under the height of a label.
+              className="mt-6 @lg:order-last @lg:col-start-4"
               disabled={disabled}
               onClick={() => removeRow(idx)}
             >
@@ -270,6 +335,11 @@ export function LimitsEditor({
                 />
               </div>
             )}
+            {renderUse ? (
+              <div className="order-last col-span-full empty:hidden">
+                {renderUse(row)}
+              </div>
+            ) : null}
           </fieldset>
         );
       })}

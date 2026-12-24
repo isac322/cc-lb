@@ -152,7 +152,10 @@ export function ChainStep({
           {onOpen && plugin ? (
             <button
               type="button"
-              className="touch-target rounded-xs text-left text-body font-medium text-text underline decoration-subtle-strong underline-offset-4 wrap-anywhere hover:decoration-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+              data-plugin-id={plugin.id}
+              // Level with the step's number, so it is one line tall on phones
+              // too and only its touch area grows.
+              className="touch-target -my-0.5 min-h-6 rounded-sm text-left text-body font-medium text-accent-text wrap-anywhere hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
               onClick={onOpen}
             >
               {name}
@@ -244,11 +247,7 @@ export function AddFilterMenu({
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger
         disabled={busy}
-        className={cx(
-          buttonClassName('ghost'),
-          '!text-accent-text',
-          busy && 'control-disabled',
-        )}
+        className={cx(buttonClassName('ghost'), busy && 'control-disabled')}
       >
         {label}
       </PopoverTrigger>

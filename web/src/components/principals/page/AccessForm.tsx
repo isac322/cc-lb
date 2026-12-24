@@ -8,15 +8,18 @@ import { ConflictNotice } from '../draft';
  */
 export function useAccessDraft<T>({
   current,
+  initial = current,
   same,
   onDirty,
 }: {
   current: T;
+  /** What the form opens with, when that is not the saved value itself. */
+  initial?: T;
   same: (a: T, b: T) => boolean;
   onDirty: (dirty: boolean) => void;
 }) {
   const [base, setBase] = useState(current);
-  const [draft, setDraft] = useState(current);
+  const [draft, setDraft] = useState(initial);
   const dirty = !same(draft, base);
   useEffect(() => {
     onDirty(dirty);
@@ -95,7 +98,7 @@ export function AccessForm({
         >
           {saving ? 'Saving...' : 'Save'}
         </Button>
-        <Button variant="ghost" disabled={saving} onClick={onCancel}>
+        <Button disabled={saving} onClick={onCancel}>
           Cancel
         </Button>
       </div>

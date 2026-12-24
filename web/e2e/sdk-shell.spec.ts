@@ -198,12 +198,8 @@ for (const viewport of [
     await page.keyboard.press('Enter');
     await expectClosedPalette();
     await expect(page).toHaveURL(/\/logs\?status=errors$/);
-    // Phones keep the switch in the filter sheet, which counts what is applied.
-    if (viewport.width < 640) {
-      await expect(page.getByRole('button', { name: /^Filters.*1/ })).toBeVisible();
-    } else {
-      await expect(page.getByRole('button', { name: 'Errors only', exact: true }))
-        .toHaveAttribute('aria-pressed', 'true');
-    }
+    const errorsOnly = page.getByRole('button', { name: 'Errors only', exact: true });
+    await expect(errorsOnly).toBeVisible();
+    await expect(errorsOnly).toHaveAttribute('aria-pressed', 'true');
   });
 }

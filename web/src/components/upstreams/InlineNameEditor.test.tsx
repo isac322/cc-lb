@@ -1,8 +1,9 @@
-import { cleanup, render, screen } from '@testing-library/react';
+import { cleanup, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import type { Upstream } from '../../lib/queries';
 import * as queries from '../../lib/queries';
 import { idleMutation } from '../../lib/test-utils/hook-results';
+import { renderRouted } from '../../lib/test-utils/routed';
 import { createSdkUser } from '../../lib/test-utils/ui-sdk';
 import { InlineNameEditor } from './InlineNameEditor';
 
@@ -30,22 +31,38 @@ const upstream: Upstream = {
   },
 };
 
-const mutate = vi.fn();
+const mutateAsync = vi.fn(() => new Promise<Upstream>(() => {}));
 
 beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(queries.useUpdateUpstream).mockImplementation(() =>
-    idleMutation({ mutate }),
+    idleMutation({ mutateAsync }),
   );
 });
 
 afterEach(cleanup);
 
 describe('InlineNameEditor commit boundary', () => {
+  test.each([
+    ['Escape', '{Escape}'],
+    ['Enter without a change', '{Enter}'],
+    ['a saved name', 'x{Enter}'],
+  ])('%s gives focus back to the name', async (_, keys) => {
+    mutateAsync.mockImplementationOnce(async () => upstream);
+    const user = createSdkUser();
+    renderRouted(<InlineNameEditor upstream={upstream} />);
+    await user.click(screen.getByText(upstream.name));
+    await user.keyboard(keys);
+    await waitFor(() => expect(screen.queryByRole('textbox')).toBeNull());
+    expect(document.activeElement).toBe(
+      screen.getByRole('button', { name: upstream.name }),
+    );
+  });
+
   test('submits one rename when Enter is followed by blur', async () => {
     const user = createSdkUser();
     const { sdk: agent } = user;
-    render(
+    renderRouted(
       <>
         <InlineNameEditor upstream={upstream} />
         <button type="button">Next control</button>
@@ -67,20 +84,17 @@ describe('InlineNameEditor commit boundary', () => {
       screen.getByRole('button', { name: 'Next control' }),
     );
 
-    expect(mutate).toHaveBeenCalledTimes(1);
-    expect(mutate).toHaveBeenCalledWith(
-      {
-        id: upstream.id,
-        body: { name: 'Renamed upstream' },
-        spec_revision: upstream.spec_revision,
-      },
-      expect.anything(),
-    );
+    expect(mutateAsync).toHaveBeenCalledTimes(1);
+    expect(mutateAsync).toHaveBeenCalledWith({
+      id: upstream.id,
+      body: { name: 'Renamed upstream' },
+      spec_revision: upstream.spec_revision,
+    });
   });
 
   test('still saves a changed name on blur', async () => {
     const user = createSdkUser();
-    render(
+    renderRouted(
       <>
         <InlineNameEditor upstream={upstream} />
         <button type="button">Next control</button>
@@ -96,20 +110,17 @@ describe('InlineNameEditor commit boundary', () => {
       screen.getByRole('button', { name: 'Next control' }),
     );
 
-    expect(mutate).toHaveBeenCalledTimes(1);
-    expect(mutate).toHaveBeenCalledWith(
-      {
-        id: upstream.id,
-        body: { name: 'Blurred rename' },
-        spec_revision: upstream.spec_revision,
-      },
-      expect.anything(),
-    );
+    expect(mutateAsync).toHaveBeenCalledTimes(1);
+    expect(mutateAsync).toHaveBeenCalledWith({
+      id: upstream.id,
+      body: { name: 'Blurred rename' },
+      spec_revision: upstream.spec_revision,
+    });
   });
 
   test('cancels an edited name with Escape without saving on blur', async () => {
     const user = createSdkUser();
-    render(
+    renderRouted(
       <>
         <InlineNameEditor upstream={upstream} />
         <button type="button">Next control</button>
@@ -124,7 +135,7 @@ describe('InlineNameEditor commit boundary', () => {
     await user.click(screen.getByRole('button', { name: 'Next control' }));
     expect(screen.queryByRole('textbox')).toBeNull();
 
-    expect(mutate).not.toHaveBeenCalled();
+    expect(mutateAsync).not.toHaveBeenCalled();
     expect(screen.getByText(upstream.name)).toBeDefined();
   });
 });

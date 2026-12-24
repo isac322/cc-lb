@@ -56,6 +56,7 @@ describe('queryClient query error handling (D-UX1)', () => {
       queryClient.fetchQuery({
         queryKey: ['global-error-query'],
         retry: false,
+        staleTime: 0,
         meta: { what: 'the model list' },
         queryFn: async () => {
           if (failing) throw new Error('boom from the server');
@@ -67,8 +68,10 @@ describe('queryClient query error handling (D-UX1)', () => {
     // A poll that keeps failing is not announced again.
     await expect(read()).rejects.toThrow('boom from the server');
     expect(toast.error).toHaveBeenCalledExactlyOnceWith(
-      'Could not refresh the model list',
+      'Could not load the model list',
       expect.objectContaining({
+        // Nothing old is on screen yet.
+        description: undefined,
         action: expect.objectContaining({ label: 'Retry' }),
       }),
     );
@@ -78,9 +81,20 @@ describe('queryClient query error handling (D-UX1)', () => {
     expect(toast.dismiss).toHaveBeenCalledOnce();
 
     failing = true;
+    await expect(read()).rejects.toThrow('boom from the server');
+    expect(toast.error).toHaveBeenLastCalledWith(
+      'Could not refresh the model list',
+      expect.objectContaining({
+        description: 'What you see may be old or incomplete.',
+      }),
+    );
+    failing = false;
+    await read();
+
+    failing = true;
     queryClient.removeQueries({ queryKey: ['global-error-query'] });
     await expect(read()).rejects.toThrow('boom from the server');
-    expect(toast.error).toHaveBeenCalledTimes(2);
+    expect(toast.error).toHaveBeenCalledTimes(3);
   });
 
   test('Retry on the notification reads again', async () => {

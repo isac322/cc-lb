@@ -221,7 +221,9 @@ describe('ApiKeyAccessSection header', () => {
   test('summarizes the key and offers Re-check and Replace key', () => {
     const section = renderAccess(FULL);
 
-    expect(section.textContent).toContain('Service account key, checked');
+    expect(section.textContent).toMatch(
+      /^Connection.*Key typeService account key/,
+    );
     expect(within(section).getByRole('status').textContent).toBe(
       'Accepted by Anthropic',
     );
@@ -235,7 +237,7 @@ describe('ApiKeyAccessSection header', () => {
 
   test('falls back to the key class when the key type is unknown', () => {
     const section = renderAccess({ ...FULL, key_type: null });
-    expect(section.textContent).toContain('All workspaces key, checked');
+    expect(section.textContent).toContain('Key typeAll workspaces key');
   });
 
   test('a never-checked key says so and offers Re-check, not its capabilities', () => {
@@ -829,7 +831,7 @@ describe('UI-AC-10 workspace list outcomes', () => {
     );
     const section = openEditor();
     const alert = within(section).getByRole('alert');
-    expect(alert.textContent).toContain("Couldn't load workspaces:");
+    expect(alert.textContent).toContain('Could not load workspaces:');
     fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }));
     expect(refetch).toHaveBeenCalledTimes(1);
     fireEvent.click(within(alert).getByRole('button', { name: 'Enter ID' }));

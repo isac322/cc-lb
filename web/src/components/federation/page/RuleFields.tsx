@@ -389,6 +389,7 @@ export function RuleFields({
   showEnabled = false,
 }: RuleFieldsProps) {
   const ttlError = shown.show('ttl', errors.ttl);
+  const limitsError = shown.show('limits', errors.limits);
   const [defaultsOpen, setDefaultsOpen] = useState(false);
   const setRow = (next: Condition) =>
     onChange({
@@ -599,7 +600,7 @@ export function RuleFields({
       <Disclosure
         title="With"
         summary={defaultsSummary(draft)}
-        open={defaultsOpen || Boolean(ttlError)}
+        open={defaultsOpen || Boolean(ttlError || limitsError)}
         onOpenChange={setDefaultsOpen}
       >
         <div
@@ -676,6 +677,7 @@ export function RuleFields({
               <LimitsEditor
                 value={draft.limits}
                 disabled={disabled}
+                showBlank={limitsError !== undefined}
                 onChange={(limits) => onChange({ limits })}
               />
             </div>

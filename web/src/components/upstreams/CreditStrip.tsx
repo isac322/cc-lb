@@ -27,11 +27,12 @@ import { CONSOLE_BILLING_URL } from './connect/apiKeyCopy';
 import { ConsoleLink } from './connect/parts';
 import { NoticeDetails } from './page/NoticeDetails';
 
-/** `Nov 1`: month boundaries are UTC, so the day is read in UTC. */
-export function utcDay(unixSecs: number): string {
+/** `Nov 1`: months and grants begin and end at UTC midnight. */
+export function utcDay(unixSecs: number, year = false): string {
   return new Date(unixSecs * 1000).toLocaleDateString('en-US', {
     month: 'short',
     day: 'numeric',
+    ...(year ? { year: 'numeric' } : {}),
     timeZone: 'UTC',
   });
 }
@@ -278,7 +279,7 @@ export function LastBillingRejection({
   return (
     <p className="text-body-sm text-text-muted">
       Last billing rejection: {billingStopLabel(rejection.kind)},{' '}
-      <RelativeTime compact ts={rejection.observed_at_unix_secs * 1000} />.{' '}
+      <RelativeTime ts={rejection.observed_at_unix_secs * 1000} />.{' '}
       <span className="text-text-faint">Not checked since.</span>
     </p>
   );
@@ -311,7 +312,7 @@ export function CreditStrip({
   /** Beside the balance, e.g. "Track credit grant". */
   balanceAction?: ReactNode;
 }) {
-  const { compact, exact, cost, dayLabel } = useNumbers();
+  const { compact, exact, cost } = useNumbers();
   const loading = month === undefined && isLoading;
   // A stale report is still the provider's own figure.
   const reported =
@@ -330,7 +331,7 @@ export function CreditStrip({
     ? billingRemedy({
         kind: stop.kind,
         provider,
-        resumes: month ? dayLabel(month.end_unix_secs) : 'next month',
+        resumes: month ? utcDay(month.end_unix_secs) : 'next month',
         wifRecovery,
         vertexBillingHref,
       })
@@ -402,11 +403,7 @@ export function CreditStrip({
               <span className="flex flex-wrap items-center gap-x-4 gap-y-1">
                 {stop ? (
                   <span>
-                    seen{' '}
-                    <RelativeTime
-                      compact
-                      ts={stop.observed_at_unix_secs * 1000}
-                    />
+                    seen <RelativeTime ts={stop.observed_at_unix_secs * 1000} />
                   </span>
                 ) : null}
                 {billingHref && !remedy?.href ? (
@@ -445,7 +442,7 @@ export function CreditStrip({
           <span>
             Last billing check:{' '}
             {stop.last_probe_at_unix_secs != null ? (
-              <RelativeTime compact ts={stop.last_probe_at_unix_secs * 1000} />
+              <RelativeTime ts={stop.last_probe_at_unix_secs * 1000} />
             ) : (
               'not recorded'
             )}
@@ -460,10 +457,7 @@ export function CreditStrip({
             ) : stop.next_probe_at_unix_secs != null ? (
               <>
                 Next automatic check{' '}
-                <RelativeTime
-                  compact
-                  ts={stop.next_probe_at_unix_secs * 1000}
-                />
+                <RelativeTime ts={stop.next_probe_at_unix_secs * 1000} />
               </>
             ) : null}
           </span>
@@ -473,8 +467,8 @@ export function CreditStrip({
         <Notice
           title={
             month === undefined
-              ? 'This month could not be loaded'
-              : 'Usage could not be refreshed'
+              ? 'Could not load this month'
+              : 'Could not refresh usage'
           }
           action={
             <Button aria-label="Retry this month" onClick={onRetry}>

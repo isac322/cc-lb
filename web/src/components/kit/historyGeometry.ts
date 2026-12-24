@@ -110,6 +110,8 @@ const MINUTE = 60;
 const HOUR = 3600;
 const DAY = 86_400;
 const TICK_STEPS = [
+  MINUTE,
+  2 * MINUTE,
   5 * MINUTE,
   10 * MINUTE,
   15 * MINUTE,

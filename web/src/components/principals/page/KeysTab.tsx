@@ -188,16 +188,13 @@ export function ProxyKeysSection({
           )}
         >
           <span className="@2xl:hidden">Issued </span>
-          <RelativeTime compact ts={new Date(key.issued_at_unix_secs * 1000)} />
+          <RelativeTime ts={key.issued_at_unix_secs * 1000} />
         </TableCell>
         <TableCell numeric className={cx(NARROW_FACT, 'text-text-muted')}>
           {key.last_used_at_unix_secs ? (
             <>
               <span className="@2xl:hidden">Used </span>
-              <RelativeTime
-                compact
-                ts={new Date(key.last_used_at_unix_secs * 1000)}
-              />
+              <RelativeTime ts={key.last_used_at_unix_secs * 1000} />
             </>
           ) : (
             'Never used'
@@ -263,9 +260,7 @@ export function ProxyKeysSection({
         <>
           {showSelect ? (
             <>
-              <Button variant="ghost" onClick={stopSelecting}>
-                Cancel
-              </Button>
+              <Button onClick={stopSelecting}>Cancel</Button>
               <Button
                 variant="danger"
                 disabled={chosen.length === 0}
@@ -320,7 +315,7 @@ export function ProxyKeysSection({
       ) : keys.isError && keys.data === undefined ? (
         <Notice
           tone="danger"
-          title="Proxy keys could not be loaded"
+          title="Could not load proxy keys"
           action={<Button onClick={() => void keys.refetch()}>Retry</Button>}
         />
       ) : !keys.isLoading && all.length === 0 ? (

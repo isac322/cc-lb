@@ -157,7 +157,7 @@ export function IssuerDetail({
                 },
                 {
                   id: 'audit',
-                  label: 'View in Audit',
+                  label: 'Open in Audit',
                   icon: <History />,
                   to: auditLink({ kind: 'issuer', id: issuer.id }),
                 },

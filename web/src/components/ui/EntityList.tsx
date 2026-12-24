@@ -4,14 +4,13 @@
 // one Tab stop: arrows move between rows, Enter opens one and hands focus to
 // the detail's title, and going back returns focus to the row.
 import { Button as SdkButton } from '@ui-sdk/react/button';
-import { Input } from '@ui-sdk/react/input';
 import {
   Popover,
   PopoverClose,
   PopoverContent,
   PopoverTrigger,
 } from '@ui-sdk/react/popover';
-import { ArrowUpDown, Check, Search, SlidersHorizontal, X } from 'lucide-react';
+import { ArrowUpDown, Check, SlidersHorizontal, X } from 'lucide-react';
 import {
   Fragment,
   type KeyboardEvent,
@@ -23,17 +22,17 @@ import {
   useState,
 } from 'react';
 import { focusDetailTitle } from './DetailPane';
+import { NoMatches } from './NoMatches';
 import { SplitPaneContext } from './PageFrame';
 import {
-  Button,
   buttonClassName,
   cx,
   Hint,
-  INPUT_SM_CLASS,
   PageHeader,
   Skeleton,
   SteadyLabel,
 } from './primitives';
+import { SearchInput } from './SearchInput';
 import { Select, type SelectOption } from './Select';
 
 /** Lists shorter than this get no toolbar: with a handful of rows it is noise. */
@@ -207,28 +206,14 @@ function EntitySearch({
 }) {
   return (
     // Its own row once less than 9rem would be left beside the action.
-    <label className="relative block min-w-[min(100%,9rem)] flex-1">
-      <span className="sr-only">Search {noun}</span>
-      <Search
-        aria-hidden="true"
-        strokeWidth={1.75}
-        className="pointer-events-none absolute left-2.5 top-1/2 size-4 -translate-y-1/2 text-text-faint"
-      />
-      <Input
-        type="search"
-        value={value}
-        placeholder="Search"
-        onValueChange={onChange}
-        onKeyDown={(event) => {
-          if (event.key === 'Escape' && value) {
-            event.preventDefault();
-            onChange('');
-          }
-        }}
-        className={cx(INPUT_SM_CLASS, 'pl-8')}
-        data-testid="entity-list-search"
-      />
-    </label>
+    <SearchInput
+      aria-label={`Search ${noun}`}
+      value={value}
+      placeholder="Search"
+      onValueChange={onChange}
+      className="min-w-[min(100%,9rem)] flex-1"
+      data-testid="entity-list-search"
+    />
   );
 }
 
@@ -313,12 +298,13 @@ export function EntityToolbar<T extends string>({
         )}
       >
         <EntitySearch noun={`${entity}s`} value={query} onChange={onSearch} />
-        {wide ? null : action}
+        {action}
       </div>
       <div
         className={cx(
-          'flex flex-wrap items-center gap-x-2',
-          !wide && 'justify-between',
+          'flex flex-wrap items-center justify-between gap-x-2',
+          // Takes its own row where it does not fit beside the search.
+          wide && 'max-w-full shrink-0 grow',
         )}
       >
         <div className="flex min-w-0 flex-wrap items-center gap-1.5">
@@ -376,8 +362,7 @@ export function EntityToolbar<T extends string>({
             data-testid={`${entity}-sort-trigger`}
             className={cx(
               buttonClassName('ghost', 'sm'),
-              'shrink-0 px-2',
-              !wide && '-mr-2 ml-auto',
+              '-mr-2 ml-auto shrink-0 px-2',
             )}
           >
             <ArrowUpDown className="size-3.5" aria-hidden="true" />
@@ -398,7 +383,6 @@ export function EntityToolbar<T extends string>({
           </PopoverContent>
         </Popover>
       </div>
-      {wide ? action : null}
     </div>
   );
 }
@@ -683,15 +667,12 @@ export function EntityList<T, F extends string, S extends string>({
       </div>
       {showToolbar && narrowed ? (
         <div
-          className="flex shrink-0 items-center justify-between gap-2 px-4 text-caption text-text-muted md:pr-3 md:pl-6"
+          className="shrink-0 px-4 py-1 text-caption text-text-muted md:px-6"
           data-testid="entity-list-result-line"
         >
           <span role="status" className="tabular-nums">
             Showing {visible.length} of {totalCount}
           </span>
-          <Button size="sm" variant="ghost" onClick={clear}>
-            Clear
-          </Button>
         </div>
       ) : null}
       <div
@@ -709,18 +690,8 @@ export function EntityList<T, F extends string, S extends string>({
         ) : totalCount === 0 ? (
           <div className="px-3">{empty}</div>
         ) : visible.length === 0 ? (
-          <div
-            className="flex flex-col items-start gap-3 px-3 py-6"
-            data-testid="entity-list-no-match"
-          >
-            <p className="text-body text-text-muted">
-              {query
-                ? `No ${noun} match "${query}"`
-                : `No ${noun} match this filter`}
-            </p>
-            <Button size="sm" onClick={clear}>
-              Clear filters
-            </Button>
+          <div className="px-3" data-testid="entity-list-no-match">
+            <NoMatches noun={noun} query={query} onClear={clear} />
           </div>
         ) : (
           <div data-entity-rows="">

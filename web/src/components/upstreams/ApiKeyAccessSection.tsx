@@ -14,6 +14,7 @@ import {
   type Upstream,
 } from '../../lib/api';
 import { useOrdinaryPermission } from '../../lib/authSession';
+import { isStaleRevision } from '../../lib/errors';
 import { isMissingCredentialError } from '../../lib/providers';
 import {
   useRecheckApiKey,
@@ -46,7 +47,7 @@ import { errorMessage } from './connect/useOAuthConnectSession';
 import { credentialHealth } from './connectionHealth';
 import { FallbackLocationsRow } from './FallbackLocations';
 import { SwitchToWif } from './SwitchToWif';
-import { isStaleRevision, STALE_EDITOR_MESSAGE } from './staleRevision';
+import { STALE_EDITOR_MESSAGE } from './staleRevision';
 
 /** `Service account key`, `All workspaces key`, … or null when unknown. */
 function keyKindLabel(access: ApiKeyAccess): string | null {
@@ -214,17 +215,12 @@ export function ApiKeyAccessSection({
         />
       }
       description={
-        missing ? undefined : (
+        missing ? undefined : checkedAt === null ? (
+          'never checked'
+        ) : (
           <>
-            {kindLabel ? `${kindLabel}, ` : null}
-            {checkedAt === null ? (
-              'never checked'
-            ) : (
-              <>
-                {access.verified ? 'checked ' : 'last tried '}
-                <RelativeTime ts={checkedAt * 1000} />
-              </>
-            )}
+            {access.verified ? 'checked ' : 'last tried '}
+            <RelativeTime ts={checkedAt * 1000} />
           </>
         )
       }
@@ -289,6 +285,7 @@ export function ApiKeyAccessSection({
           />
         ) : keyUsable ? (
           <>
+            {kindLabel ? <ValueRow label="Key type" value={kindLabel} /> : null}
             {editing && orgScoped ? (
               <WorkspaceEditor
                 upstream={upstream}
@@ -610,7 +607,7 @@ function WorkspaceEditor({
             </>
           }
         >
-          Couldn't load workspaces: {errorMessage(listQ.error)}
+          Could not load workspaces: {errorMessage(listQ.error)}
         </Notice>
       ) : (
         <Select

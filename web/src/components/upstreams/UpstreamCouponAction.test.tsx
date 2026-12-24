@@ -197,7 +197,7 @@ function answer(path: string, left: number): Response | null {
 
 const opener = (name: string) =>
   screen.findByRole('button', {
-    name: `1 saved limit reset for ${name}, use one`,
+    name: `1 limit reset left for ${name}, use one`,
   });
 
 afterEach(() => {
@@ -248,7 +248,7 @@ describe('limit reset opened from the provider page', () => {
         await user.keyboard('{Escape}');
         act(() =>
           screen
-            .getByLabelText('1 saved limit reset for other, use one')
+            .getByLabelText('1 limit reset left for other, use one')
             .click(),
         );
         const title = `Use a limit reset on ${TARGET}?`;
@@ -261,7 +261,7 @@ describe('limit reset opened from the provider page', () => {
         );
         await waitFor(() =>
           expect(
-            screen.queryByLabelText(/^1 saved limit reset for other/),
+            screen.queryByLabelText(/^1 limit reset left for other/),
           ).toBeNull(),
         );
         view.rerender(surface(client, [other]));

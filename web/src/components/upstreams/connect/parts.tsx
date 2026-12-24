@@ -687,10 +687,10 @@ export function TokenLifetimeNote({ outcome }: { outcome: ConnectOutcome }) {
 
 /** Quiet text action: "Don't have a key?", "Use a custom endpoint". */
 export const QUIET_LINK_CLASS =
-  'w-fit rounded-xs text-left text-body-sm text-text-muted underline underline-offset-2 hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 disabled:control-disabled max-lg:min-h-11';
+  'min-h-6 w-fit rounded-xs text-left text-body-sm text-text-muted underline underline-offset-2 hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 disabled:control-disabled max-lg:min-h-11';
 /** Inline action inside notice or caption copy (link or button). */
 export const ANCHOR_CLASS =
-  'inline-flex w-fit items-center gap-1 text-accent-text underline underline-offset-2 hover:text-text touch-target';
+  'inline-flex min-h-6 w-fit items-center gap-1 text-accent-text underline underline-offset-2 hover:text-text touch-target';
 
 /** A provider console page (Anthropic Console, Google Cloud), opened beside cc-lb. */
 export function ConsoleLink({

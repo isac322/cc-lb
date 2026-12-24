@@ -19,7 +19,12 @@ import {
 } from '../../lib/requestErrorCodes';
 import type { UpstreamState } from '../../lib/upstreamState';
 import { useCopyButton } from '../../lib/useCopyButton';
-import { Inspector, InspectorGroup } from '../kit/Inspector';
+import {
+  Inspector,
+  InspectorGroup,
+  InspectorLookup,
+  type LookupState,
+} from '../kit/Inspector';
 import { knownCost } from './CostCell';
 import { HelpIcon } from './HelpIcon';
 import {
@@ -29,14 +34,7 @@ import {
 import { LatencyTimeline } from './latency/LatencyTimeline';
 import { PermissionState } from './PermissionState';
 import { ProviderLogo } from './ProviderLogo';
-import {
-  Button,
-  buttonClassName,
-  cx,
-  EmptyState,
-  IconButton,
-  Skeleton,
-} from './primitives';
+import { Button, buttonClassName, cx, IconButton } from './primitives';
 import {
   AppLink,
   type AppLinkTarget,
@@ -89,11 +87,11 @@ export interface RequestEventInspectorProps {
   /** Set while a request opened by ID has no event yet. */
   lookup?: {
     id: string;
-    state: 'loading' | 'missing' | 'denied' | 'failed';
+    state: LookupState;
   } | null;
   onRetryLookup?: () => void;
-  /** Never dock beside the feed, for feeds that share a page. */
-  alwaysDrawer?: boolean;
+  /** Room in pixels the feed keeps beside a docked inspector. */
+  minMain?: number;
   /** The feed; a function learns whether the inspector is docked beside it. */
   children?: ReactNode | ((docked: boolean) => ReactNode);
 }
@@ -117,7 +115,7 @@ export function RequestEventInspector({
   outsideFilter = false,
   lookup = null,
   onRetryLookup,
-  alwaysDrawer = false,
+  minMain,
   children,
 }: RequestEventInspectorProps) {
   // Stepping moves the selection from here, so the list follows it.
@@ -154,7 +152,7 @@ export function RequestEventInspector({
       meta={result?.code}
       onStep={step}
       returnFocus={returnFocus}
-      minMain={alwaysDrawer ? Number.POSITIVE_INFINITY : undefined}
+      minMain={minMain}
       content={
         event && result ? (
           <RequestDetail
@@ -169,53 +167,12 @@ export function RequestEventInspector({
             outsideFilter={outsideFilter}
           />
         ) : lookup ? (
-          <RequestLookup {...lookup} onRetry={onRetryLookup} />
+          <InspectorLookup noun="request" {...lookup} onRetry={onRetryLookup} />
         ) : null
       }
     >
       {children}
     </Inspector>
-  );
-}
-
-function RequestLookup({
-  id,
-  state,
-  onRetry,
-}: NonNullable<RequestEventInspectorProps['lookup']> & {
-  onRetry?: () => void;
-}) {
-  if (state === 'failed') {
-    return (
-      <EmptyState
-        title="This request could not be loaded"
-        action={<Button onClick={onRetry}>Retry</Button>}
-      />
-    );
-  }
-  if (state === 'denied') return <PermissionState headingLevel={3} />;
-  if (state === 'missing') {
-    return (
-      <EmptyState
-        title="No request with this ID"
-        description={
-          <>
-            <span className="font-mono text-data [overflow-wrap:anywhere]">
-              {id}
-            </span>{' '}
-            is not recorded. Check the ID; old requests are removed after the
-            retention period.
-          </>
-        }
-      />
-    );
-  }
-  return (
-    <div role="status" aria-label="Loading request" className="space-y-3 py-2">
-      <Skeleton className="h-5 w-4/5" />
-      <Skeleton className="h-5 w-3/5" />
-      <Skeleton className="mt-6 h-40 w-full" />
-    </div>
   );
 }
 
@@ -265,7 +222,7 @@ function verdictText({
     case 'cap':
       return [
         `Refused by a cap on ${principal}, not by the provider.`,
-        'Wait for the cap’s window to reset, or raise the cap.',
+        'Try again later, or raise the cap.',
       ];
     case 'error': {
       if (event._phase !== 'final') return [];
@@ -580,7 +537,7 @@ function RequestDetail({
         ) : null}
       </div>
 
-      <div className="mt-4 border-b border-subtle pb-4">
+      <div className="mt-4 border-b border-subtle pb-4 max-lg:[&_dl>div:has([data-slot=entity])]:py-2">
         <FactList>
           <Fact label="Principal">
             <Entity
@@ -831,6 +788,7 @@ function RequestDetail({
 
       <InspectorGroup
         title="Tokens and cost"
+        defaultOpen
         summary={
           hasTokens
             ? [
@@ -918,7 +876,7 @@ function RequestDetail({
         </div>
       ) : failed ? (
         <div className="mt-4 flex flex-wrap items-center gap-2 text-body text-danger-text">
-          The full request could not be loaded.
+          Could not load the full request.
           <Button onClick={() => void failed()}>Retry</Button>
         </div>
       ) : null}
@@ -942,10 +900,13 @@ function Entity({
 }) {
   if (name == null) return <span className="text-text-faint">{none}</span>;
   return (
-    <span className="flex min-w-0 items-start gap-1">
+    <span data-slot="entity" className="flex min-w-0 items-start gap-1">
       <span className="min-w-0 flex-1">
         {link ? (
-          <AppLink target={link} className={TEXT_LINK_CLASS}>
+          <AppLink
+            target={link}
+            className={cx(TEXT_LINK_CLASS, 'touch-target max-lg:inline-block')}
+          >
             {name}
           </AppLink>
         ) : (

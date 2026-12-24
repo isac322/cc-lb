@@ -3,11 +3,7 @@ import { Input } from '@ui-sdk/react/input';
 import { ArrowUpRight, ChevronRight } from 'lucide-react';
 import { useId, useRef, useState } from 'react';
 import { toast } from 'sonner';
-import {
-  type Principal,
-  type PrincipalDefaultLimit,
-  useCreatePrincipal,
-} from '../../../lib/queries';
+import { type Principal, useCreatePrincipal } from '../../../lib/queries';
 import { DirtyGuardDialog, useDirtyGuard } from '../../kit/DirtyGuard';
 import { DefaultPluginChainsSummary } from '../../plugins/DefaultPluginChainsEditor';
 import {
@@ -19,7 +15,13 @@ import {
   Notice,
   SECTION_LINK_CLASS,
 } from '../../ui/primitives';
-import { LimitsEditor } from '../LimitsEditor';
+import {
+  type CapDraft,
+  filledCaps,
+  focusBlankCap,
+  LimitsEditor,
+} from '../LimitsEditor';
+import { useZeroCapConfirm } from '../ZeroCapConfirm';
 import { saveErrorText } from './accessMutations';
 import { capSentence, KIND_LABEL } from './model';
 
@@ -45,7 +47,11 @@ export function CreatePrincipalDialog({
   const kindName = useId();
   const [name, setName] = useState('');
   const [kind, setKind] = useState<Principal['kind']>('human');
-  const [caps, setCaps] = useState<PrincipalDefaultLimit[]>([]);
+  const [caps, setCaps] = useState<CapDraft[]>([]);
+  const [showBlank, setShowBlank] = useState(false);
+  const capsRef = useRef<HTMLDivElement>(null);
+  const zeroCaps = useZeroCapConfirm();
+  const filled = filledCaps(caps);
   const [showCaps, setShowCaps] = useState(false);
   const [missing, setMissing] = useState(false);
   const saving = create.isPending;
@@ -54,28 +60,38 @@ export function CreatePrincipalDialog({
     setName('');
     setKind('human');
     setCaps([]);
+    setShowBlank(false);
     setShowCaps(false);
     setMissing(false);
     create.reset();
     onClose();
   };
   const guard = useDirtyGuard({
-    dirty: open && (name.trim() !== '' || caps.length > 0),
+    dirty: open && (name.trim() !== '' || filled.length > 0),
     onDiscard: close,
   });
   const requestClose = () => {
     if (!saving) guard.guardClose(close);
   };
-  const submit = () => {
+  const submit = async () => {
     if (inFlight.current) return;
     if (!name.trim()) {
       setMissing(true);
       nameRef.current?.focus();
       return;
     }
+    if (filled.length < caps.length) {
+      setShowBlank(true);
+      setShowCaps(true);
+      requestAnimationFrame(() => focusBlankCap(capsRef.current));
+      return;
+    }
+    if (!(await zeroCaps.confirm(name.trim(), filled))) return;
+    // Two presses may both have waited for the answer.
+    if (inFlight.current) return;
     inFlight.current = true;
     create.mutate(
-      { name: name.trim(), kind, default_limits: caps },
+      { name: name.trim(), kind, default_limits: filled },
       {
         onSuccess: (created) => {
           toast.success(`${created.name} added`);
@@ -101,10 +117,14 @@ export function CreatePrincipalDialog({
         title="Add principal"
         footer={
           <>
-            <Button variant="ghost" disabled={saving} onClick={requestClose}>
+            <Button disabled={saving} onClick={requestClose}>
               Cancel
             </Button>
-            <Button variant="primary" loading={saving} onClick={submit}>
+            <Button
+              variant="primary"
+              loading={saving}
+              onClick={() => void submit()}
+            >
               {saving ? 'Adding...' : 'Add principal'}
             </Button>
           </>
@@ -115,7 +135,7 @@ export function CreatePrincipalDialog({
           className="flex flex-col gap-6"
           onSubmit={(event) => {
             event.preventDefault();
-            submit();
+            void submit();
           }}
         >
           <Field
@@ -182,17 +202,21 @@ export function CreatePrincipalDialog({
               />
               <span className="font-medium text-text">Caps</span>
               <span className="min-w-0 text-text-faint">
-                {caps.length === 0
+                {filled.length === 0
                   ? 'none, optional'
-                  : caps.map(capSentence).join('; ')}
+                  : filled.map(capSentence).join('; ')}
               </span>
             </button>
             {showCaps ? (
-              <div className="pt-1 pb-4 pl-6">
+              <div ref={capsRef} className="pt-1 pb-4 pl-6">
                 <LimitsEditor
                   value={caps}
-                  onChange={setCaps}
+                  onChange={(next) => {
+                    setShowBlank(false);
+                    setCaps(next);
+                  }}
                   disabled={saving}
+                  showBlank={showBlank}
                 />
                 {caps.some((cap) => cap.cap_micros === 0) ? (
                   <Notice tone="warning" className="mt-4">
@@ -232,6 +256,7 @@ export function CreatePrincipalDialog({
         </form>
       </Modal>
       <DirtyGuardDialog guard={guard} />
+      {zeroCaps.dialog}
     </>
   );
 }

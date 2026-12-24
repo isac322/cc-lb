@@ -562,7 +562,7 @@ function InlineFilterBar({
         ) : null}
         {field && loaded.failed ? (
           <div className="flex items-center justify-between gap-3 px-2.5 py-1 text-body-sm text-danger-text">
-            {`${field.label} values could not be loaded.`}
+            {`Could not load ${field.label.toLowerCase()} values.`}
             <Button variant="ghost" onClick={loaded.retry}>
               Retry
             </Button>
@@ -682,7 +682,7 @@ function SheetFieldValues({
           role="alert"
           className="flex items-center justify-between gap-3 py-2 text-body-sm text-danger-text"
         >
-          {`${field.label} values could not be loaded.`}
+          {`Could not load ${field.label.toLowerCase()} values.`}
           <Button onClick={loaded.retry}>Retry</Button>
         </div>
       ) : null}

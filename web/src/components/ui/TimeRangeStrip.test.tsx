@@ -195,6 +195,41 @@ describe('TimeRangeStrip', () => {
     expect(reading()).toMatch(/^1-day bars/);
   });
 
+  it('names each day once and drops a label that would be cut', () => {
+    const day = 86_400_000;
+    const labelsAt = (width: number, days: number) => {
+      vi.mocked(HTMLElement.prototype.getBoundingClientRect).mockReturnValue(
+        new DOMRect(0, 0, width, 80),
+      );
+      const b = Date.now();
+      const view = render(
+        <TimeRangeStrip
+          {...props({ view: { a: b - days * day, b }, bucketMs: day / 4 })}
+        />,
+      );
+      const labels = [...plot().querySelectorAll('span.text-caption')].map(
+        (label) => ({
+          text: label.textContent ?? '',
+          left: Number.parseFloat((label as HTMLElement).style.left),
+        }),
+      );
+      view.unmount();
+      return labels;
+    };
+    for (const width of [358, 1152, 1312, 1640]) {
+      for (const days of [3, 7, 9]) {
+        const labels = labelsAt(width, days);
+        const texts = labels.map(({ text }) => text);
+        expect(new Set(texts).size, `${width}px, ${days}d`).toBe(texts.length);
+        expect(texts.join(), `${width}px, ${days}d`).not.toMatch(/:/);
+        expect(labels.length).toBeGreaterThan(1);
+        for (const { text, left } of labels) {
+          expect(left + text.length * 6).toBeLessThan(width);
+        }
+      }
+    }
+  });
+
   it('offers a retry when the chart could not be loaded', () => {
     const onRetry = vi.fn();
     render(<TimeRangeStrip {...props({ failed: true, onRetry })} />);

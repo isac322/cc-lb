@@ -314,7 +314,7 @@ test.describe('Connection', () => {
       'upstream error',
       502,
       { error: { code: 'probe_unreachable', message: 'unreachable' } },
-      "Couldn't load workspaces:",
+      'Could not load workspaces:',
     ],
   ] as const) {
     test(`workspace list ${label}`, async ({

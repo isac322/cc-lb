@@ -28,6 +28,7 @@ interface HistogramResult {
   isError: boolean;
   isFetching: boolean;
   isPending: boolean;
+  isPlaceholderData?: boolean;
 }
 
 interface RecentResult {
@@ -378,8 +379,38 @@ describe('logs polling surfaces', () => {
     };
     view.rerenderLogs();
 
-    expect(screen.getByText('The chart could not be loaded.')).toBeDefined();
+    expect(screen.getByText('Could not load the chart.')).toBeDefined();
+    expect(screen.queryByText('Could not be refreshed')).toBeNull();
     expect(screen.queryByTestId('time-range-strip-loading')).toBeNull();
+  });
+
+  test('never draws the bars of another range on the new axis', () => {
+    const nowSecs = Math.floor(Date.now() / 1000);
+    // Six-hour bars of a long range, while a day needs narrower ones.
+    const start = Math.floor(nowSecs / 21_600) * 21_600;
+    routeState.search = { range: '24h' };
+    routeState.histogram = {
+      data: {
+        buckets: Array.from({ length: 40 }, (_, index) => ({
+          bucket_start_unix_secs: start - (39 - index) * 21_600,
+          total_count: 534,
+          error_count: 0,
+        })),
+        bucket_count: 40,
+        bucket_ms: 21_600_000,
+      },
+      isError: false,
+      isFetching: true,
+      isPending: false,
+      isPlaceholderData: true,
+    };
+    renderLogs();
+    expect(screen.getByTestId('time-range-strip-loading')).toBeDefined();
+    expect(
+      screen
+        .getByRole('slider', { name: /^Requests over time/ })
+        .getAttribute('aria-valuetext'),
+    ).not.toContain('534');
   });
 
   test.each(['principal_id', 'upstream_id'] as const)(
@@ -1129,7 +1160,7 @@ describe('logs polling surfaces', () => {
     }
   });
 
-  test('opens on All time even when a shared range preference is stored', () => {
+  test('opens on All even when a shared range preference is stored', () => {
     localStorage.setItem('cclb.timeRange', '24h');
     try {
       routeState.search = {};

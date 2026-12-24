@@ -21,6 +21,7 @@ import {
 import { StackedBar } from '../components/ui/StackedBar';
 import { isPermissionDenied, type SummaryTotals } from '../lib/api';
 import { cacheHitRatio, sumTokens } from '../lib/format';
+import { useShownRange } from '../lib/hooks/useShownRange';
 import type { LogStatusFilter } from '../lib/logRows';
 import { percent, useNumbers } from '../lib/numbers';
 import {
@@ -40,6 +41,8 @@ const HELP_BESIDE_LINK =
   'inline-flex max-lg:[&>button]:after:-right-[20px] max-lg:[&>button]:after:left-0';
 
 const TREND_HEIGHT = 32;
+/** The part of it that a share takes, 0 to 100 %. */
+const SHARE_HEIGHT = 11;
 const CACHE_COLOR = 'var(--color-series-cache-read)';
 
 /** Straight line through the steps; a step without a figure breaks it. */
@@ -48,6 +51,8 @@ function trendPath(
   value: (point: TrafficPoint) => number | null,
   x: (at: number) => number,
   max: number,
+  bottom = TREND_HEIGHT,
+  height = TREND_HEIGHT,
 ): string {
   let path = '';
   let open = false;
@@ -58,7 +63,7 @@ function trendPath(
       return;
     }
     const at = `${Math.round(x(point.at) * 10) / 10} ${
-      Math.round((TREND_HEIGHT - 1 - (y / max) * (TREND_HEIGHT - 2)) * 10) / 10
+      Math.round((bottom - 1 - (y / max) * (height - 2)) * 10) / 10
     }`;
     const next = points[index + 1];
     const alone = !open && (!next || value(next) === null);
@@ -82,7 +87,7 @@ interface Metric {
   aside?: string | undefined;
   /** The trend's colour; neutral without one. */
   color?: string | undefined;
-  /** A share drawn dashed over the trend on its own 0 to 100 % scale. */
+  /** A share drawn dashed above the trend, in a band of its own. */
   share?: {
     label: string;
     color: string;
@@ -128,7 +133,14 @@ function Trend({
           shapeRendering="crispEdges"
         />
         <path
-          d={trendPath(points, value, x, max)}
+          d={trendPath(
+            points,
+            value,
+            x,
+            max,
+            TREND_HEIGHT,
+            share ? TREND_HEIGHT - SHARE_HEIGHT : TREND_HEIGHT,
+          )}
           fill="none"
           style={{ stroke: metric.color ?? 'var(--color-text-muted)' }}
           strokeWidth={1.25}
@@ -137,7 +149,14 @@ function Trend({
         />
         {share ? (
           <path
-            d={trendPath(points, share.value, x, 100)}
+            d={trendPath(
+              points,
+              share.value,
+              x,
+              100,
+              SHARE_HEIGHT,
+              SHARE_HEIGHT,
+            )}
             fill="none"
             style={{ stroke: share.color }}
             strokeWidth={1.25}
@@ -323,7 +342,7 @@ function summarySums(totals: SummaryTotals) {
 
 /** How a provider served requests in the range. */
 export function TrafficSection({
-  range,
+  range: chosenRange,
   provider,
 }: {
   range: TimePreset;
@@ -337,7 +356,8 @@ export function TrafficSection({
   const numbers = useNumbers();
   const [frameRef, pixelWidth, scale] = useElementWidth<HTMLDivElement>();
   const frameWidth = pixelWidth / scale;
-  const summary = useSummary(range, providers ? { providers } : {});
+  const summary = useSummary(chosenRange, providers ? { providers } : {});
+  const range = useShownRange(chosenRange, summary.isPlaceholderData);
   const { data } = summary;
   const totals = data?.totals;
   const stepSecs = stepFor(range) === 'hour' ? 3_600 : 60;
@@ -370,7 +390,7 @@ export function TrafficSection({
   const sums = totals ? summarySums(totals) : null;
   const step = stepSecs === 3_600 ? 'hour' : 'minute';
   const errorWords = (value: number, { requests }: TrafficPoint) =>
-    `${value.toFixed(1)}% of ${numbers.compact(requests)} ${requests === 1 ? 'request' : 'requests'}`;
+    `${Number(value.toFixed(1))}%, ${numbers.compact(Math.round((value * requests) / 100))} of ${numbers.compact(requests)} ${requests === 1 ? 'request' : 'requests'}`;
   const metrics: Metric[] = [
     {
       id: 'requests',
@@ -418,7 +438,7 @@ export function TrafficSection({
     },
     {
       id: 'cost',
-      label: 'API-equivalent cost',
+      label: 'Cost at list price',
       figure:
         !totals || isIndeterminatePricing(sums?.pricing)
           ? '—'
@@ -486,7 +506,7 @@ export function TrafficSection({
       }
       action={
         <LogsLink target={{ provider, range }} className={SECTION_LINK_CLASS}>
-          Open logs
+          Open in Logs
         </LogsLink>
       }
     >
@@ -498,7 +518,7 @@ export function TrafficSection({
       ) : summary.isError && !data ? (
         <Notice
           tone="danger"
-          title="Traffic could not be loaded"
+          title="Could not load traffic"
           action={<Button onClick={() => void summary.refetch()}>Retry</Button>}
         />
       ) : (

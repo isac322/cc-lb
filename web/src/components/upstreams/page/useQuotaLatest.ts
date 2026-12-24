@@ -1,5 +1,8 @@
 import { useMemo } from 'react';
-import type { UpstreamLatestSnapshots } from '../../../lib/api';
+import {
+  isPermissionDenied,
+  type UpstreamLatestSnapshots,
+} from '../../../lib/api';
 import { isOAuthUpstreamKind } from '../../../lib/providers';
 import { useSubscriptionQuotaLatest, useUpstreams } from '../../../lib/queries';
 import { serverClockOffsetMillis } from '../codexCredits';
@@ -22,14 +25,26 @@ export function useQuotaLatest() {
         .join(','),
     [upstreams],
   );
-  const { data, dataUpdatedAt } = useSubscriptionQuotaLatest({
+  const {
+    data,
+    dataUpdatedAt,
+    error,
+    errorUpdateCount,
+    isError,
+    isFetching,
+    refetch,
+  } = useSubscriptionQuotaLatest({
     upstreamIds,
     windows: WINDOWS,
     source: 'merged',
     enabled: (upstreams ?? []).some(({ kind }) => isOAuthUpstreamKind(kind)),
     refetchInterval: 5_000,
   });
-  return useMemo(() => {
+  const failed = isPermissionDenied(error)
+    ? false
+    : // A failed first read turns pending again on every later attempt.
+      isError || (data === undefined && errorUpdateCount > 0);
+  const latest = useMemo(() => {
     const byId = new Map<string, UpstreamLatestSnapshots>(
       data?.upstreams.map((entry) => [entry.upstream_id, entry]),
     );
@@ -40,4 +55,5 @@ export function useQuotaLatest() {
       clockOffsetMillis: serverClockOffsetMillis(data, dataUpdatedAt),
     };
   }, [data, dataUpdatedAt]);
+  return { ...latest, failed, isFetching, retry: () => void refetch() };
 }

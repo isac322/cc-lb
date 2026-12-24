@@ -28,6 +28,8 @@ vi.mock('@tanstack/react-router', async () => ({
   ...(await vi.importActual<object>('@tanstack/react-router')),
   Link: (await import('../lib/test-utils/router')).Link,
   useNavigate: () => navigate,
+  // No entry counts as opened here, so closing writes to the URL.
+  useRouter: () => ({ history: { location: { state: {} } } }),
 }));
 
 const AuditComponent = AuditRoute.options.component as React.ComponentType;
@@ -255,7 +257,7 @@ test('Clear all filters returns to every change, whatever range was carried in',
   await waitFor(() => expect(button('Clear all filters')).toBeNull());
 });
 
-test('the range presets end with All time, and 6h counts back from now', async () => {
+test('the range presets end with All, and 6h counts back from now', async () => {
   answers = [auditPage([]), auditPage([])];
   renderAudit();
   const group = screen.getByRole('radiogroup', { name: 'Time range' });
@@ -263,7 +265,7 @@ test('the range presets end with All time, and 6h counts back from now', async (
     within(group)
       .getAllByRole('radio')
       .map((radio) => radio.textContent),
-  ).toEqual(['1h', '6h', '24h', '7d', 'All time']);
+  ).toEqual(['1h', '6h', '24h', '7d', 'All']);
 
   fireEvent.click(within(group).getByRole('radio', { name: '6h' }));
   const since = Math.floor(NOW.getTime() / 1000) - 6 * 3600;
@@ -508,7 +510,8 @@ test('a new filter drops the running page, and coming back starts at the top', a
   await waitFor(() => expect(requests).toHaveLength(2));
   expect(requests[1]?.signal?.aborted).toBe(false);
 
-  fireEvent.click(screen.getByRole('radio', { name: 'All' }));
+  const types = screen.getByRole('radiogroup', { name: 'Type' });
+  fireEvent.click(within(types).getByRole('radio', { name: 'All' }));
   expect(currentSearch).toEqual({ type: 'all' });
   await waitFor(() =>
     expect(sentences()).toEqual(['cc-lb refused an admin requestRefused']),
@@ -575,8 +578,79 @@ test('a failed load is not an empty audit, and Retry sends the same filter', asy
   expect(screen.queryByText(/^No /)).toBeNull();
 
   fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }));
-  expect(await screen.findByText('No sign-in events match')).toBeDefined();
+  expect(
+    await screen.findByText('No sign-in events match these filters'),
+  ).toBeDefined();
   expect(params(1)).toEqual(params(0));
   expect(params(0).category).toBe('auth');
   expect(button(LOADING_OLDER)).toBeNull();
+});
+
+test('a failed first load recovers by itself, with the failure on screen until then', async () => {
+  vi.useFakeTimers({ now: NOW, shouldAdvanceTime: true });
+  const third = Promise.withResolvers<Response>();
+  answers = [unavailable(), unavailable(), third.promise];
+  renderAudit();
+  const alert = await screen.findByRole('alert');
+  await act(() => vi.advanceTimersByTimeAsync(10_000));
+  expect(requests).toHaveLength(2);
+  await act(() => vi.advanceTimersByTimeAsync(10_000));
+  expect(requests).toHaveLength(3);
+  // The third read is on its way: nothing on the page moves.
+  expect(alert.isConnected).toBe(true);
+  expect(alert.textContent).toContain('Could not load the audit entries');
+  await act(async () =>
+    third.resolve(auditPage([{ id: 'a', action: 'config_draft_put' }])),
+  );
+  await waitFor(() => expect(rows()).toHaveLength(1));
+  expect(screen.queryByRole('alert')).toBeNull();
+  await act(() => vi.advanceTimersByTimeAsync(30_000));
+  expect(requests).toHaveLength(3);
+});
+
+test('a linked entry older than the loaded ones is found by its time', async () => {
+  answers = [
+    auditPage([{ id: 'new', action: 'config_draft_put' }], 'older'),
+    auditPage([
+      { id: 'other', action: 'config_draft_put', ts: 900_000_000 },
+      { id: 'old', action: 'principal_delete', ts: 900_000_000 },
+    ]),
+  ];
+  renderAudit({ entry: 'old~900000000' });
+  const dialog = await screen.findByRole('dialog');
+  await waitFor(() => expect(dialog.textContent).toContain('ops deleted'));
+  expect(params(1)).toMatchObject({
+    category: 'write',
+    since: '900000000',
+    until: '900000000',
+  });
+  expect(requests).toHaveLength(2);
+});
+
+test('a linked entry that is gone says so without searching the pages', async () => {
+  answers = [auditPage([], 'older'), auditPage([])];
+  renderAudit({ entry: 'gone~900000000' });
+  await screen.findByText('No entry with this ID');
+  expect(requests).toHaveLength(2);
+});
+
+test('an open entry is in the URL as its own step, and stepping stays in it', async () => {
+  answers = [
+    auditPage([
+      { id: 'a', action: 'config_draft_put' },
+      { id: 'b', action: 'config_draft_put' },
+    ]),
+  ];
+  renderAudit();
+  await waitFor(() => expect(rows()).toHaveLength(2));
+  await openRow(0);
+  expect(currentSearch).toEqual({ entry: 'a~961286400' });
+  expect(navigate).toHaveBeenLastCalledWith(
+    expect.objectContaining({ replace: false, state: { openedDetail: true } }),
+  );
+  fireEvent.keyDown(await screen.findByRole('dialog'), { key: 'ArrowDown' });
+  expect(currentSearch).toEqual({ entry: 'b~961286400' });
+  expect(navigate).toHaveBeenLastCalledWith(
+    expect.objectContaining({ replace: true }),
+  );
 });

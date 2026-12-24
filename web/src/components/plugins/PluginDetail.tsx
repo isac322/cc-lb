@@ -1,7 +1,7 @@
 import { Link } from '@tanstack/react-router';
 import { Input } from '@ui-sdk/react/input';
 import { Copy, ScrollText, Trash2 } from 'lucide-react';
-import { type ReactNode, useEffect, useRef, useState } from 'react';
+import { type ReactNode, useContext, useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { isPermissionDenied } from '../../lib/api';
 import { useOrdinaryPermission } from '../../lib/authSession';
@@ -24,6 +24,7 @@ import { InspectorGroup } from '../kit/Inspector';
 import { OverflowMenu } from '../kit/OverflowMenu';
 import { undoToast } from '../kit/undoToast';
 import { ValueRow } from '../kit/ValueRow';
+import { OpenSearchContext } from '../layout/RouteStates';
 import { PermissionState } from '../ui/PermissionState';
 import {
   Button,
@@ -31,6 +32,7 @@ import {
   cx,
   INPUT_CLASS,
   Notice,
+  SECTION_LINK_CLASS,
   Section,
   Skeleton,
 } from '../ui/primitives';
@@ -126,8 +128,7 @@ function ReferenceRow({
   /** Only a plugin that can run as both kinds has to say which. */
   showSlot: boolean;
 }) {
-  const link =
-    'touch-target min-w-0 rounded-xs font-medium text-text underline decoration-subtle-strong underline-offset-4 wrap-anywhere hover:decoration-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2';
+  const link = cx(SECTION_LINK_CLASS, 'min-w-0 wrap-anywhere');
   const [name, detail] =
     reference.kind === 'plugin_chain'
       ? [
@@ -285,6 +286,7 @@ function UseIt({ plugin }: { plugin: PluginEntry }) {
   const defaults = useDefaultPluginChain('router');
   const insert = useInsertDefaultChainEntry();
   const remove = useDeleteDefaultChainEntry();
+  const openSearch = useContext(OpenSearchContext);
   if (!isRouter && !isShape) return null;
   const inDefaults = defaults.data?.entries.some(
     (entry) => entry.wasm_registry_id === plugin.id,
@@ -316,13 +318,9 @@ function UseIt({ plugin }: { plugin: PluginEntry }) {
         <UseRow
           title="For one principal"
           action={
-            <Link
-              to="/principals"
-              search={{ view: 'routing' }}
-              className={LINK_BUTTON}
-            >
+            <Button onClick={() => openSearch?.('Edit routing of ')}>
               Choose a principal
-            </Link>
+            </Button>
           }
         />
         <UseRow
@@ -346,13 +344,9 @@ function UseIt({ plugin }: { plugin: PluginEntry }) {
           <UseRow
             title="For warm-up requests"
             action={
-              <Link
-                to="/upstreams"
-                search={{ view: 'setup' }}
-                className={LINK_BUTTON}
-              >
+              <Button onClick={() => openSearch?.('Edit warm-up of ')}>
                 Choose an upstream
-              </Link>
+              </Button>
             }
           />
         ) : null}
@@ -554,7 +548,7 @@ export function PluginDetail({
               },
               {
                 id: 'audit',
-                label: 'View in Audit',
+                label: 'Open in Audit',
                 icon: <ScrollText aria-hidden="true" />,
                 to: auditLink({ kind: 'plugin', id: plugin.id }),
               },

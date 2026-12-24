@@ -1,8 +1,12 @@
 import { useLocation, useNavigate } from '@tanstack/react-router';
-import { useEffect, useState } from 'react';
+import { type KeyboardEvent, useEffect, useRef, useState } from 'react';
 import { useOrdinaryPermission } from '../../../lib/authSession';
 import { useUpstreamStates } from '../../../lib/hooks/useUpstreamStates';
-import { type Principal, useUpstreams } from '../../../lib/queries';
+import {
+  type Principal,
+  usePrincipalWritePending,
+  useUpstreams,
+} from '../../../lib/queries';
 import { PRINCIPAL_LIMITS_ANCHOR } from '../../../lib/requestErrorCodes';
 import { DirtyGuardDialog, useDirtyGuard } from '../../kit/DirtyGuard';
 import { ValueRow } from '../../kit/ValueRow';
@@ -13,8 +17,21 @@ import { NameList, UpstreamNames, upstreamCondition } from './NameList';
 
 type Editing = 'models' | 'upstreams' | 'caps' | null;
 
+const EDIT_LABEL: Record<Exclude<Editing, null>, string> = {
+  models: 'Edit the models it can use',
+  upstreams: 'Edit the upstreams it runs on',
+  caps: 'Edit caps',
+};
+
 /** What the principal may use: models, upstreams and caps. */
-export function PolicyTab({ principal }: { principal: Principal }) {
+export function PolicyTab({
+  principal,
+  usedBy,
+}: {
+  principal: Principal;
+  /** Whose use is summed: "all keys together"; undefined for just one. */
+  usedBy: string | undefined;
+}) {
   const can = useOrdinaryPermission();
   const canEdit = can('principals:update');
   const inventory = useUpstreams();
@@ -26,6 +43,18 @@ export function PolicyTab({ principal }: { principal: Principal }) {
   const navigate = useNavigate();
   const [editing, setEditing] = useState<Editing>(null);
   const [dirty, setDirty] = useState(false);
+  const writing = usePrincipalWritePending(principal.id) > 0;
+  const rowsRef = useRef<HTMLDivElement>(null);
+  // `ValueRow` returns focus to Edit only if Edit opened it. A link may have.
+  const last = useRef<Editing>(null);
+  useEffect(() => {
+    const closed = last.current;
+    last.current = editing;
+    if (editing || !closed || document.activeElement !== document.body) return;
+    rowsRef.current
+      ?.querySelector<HTMLElement>(`[aria-label="${EDIT_LABEL[closed]}"]`)
+      ?.focus({ preventScroll: true });
+  }, [editing]);
   const guard = useDirtyGuard({
     dirty,
     onDiscard: () => setEditing(null),
@@ -47,6 +76,23 @@ export function PolicyTab({ principal }: { principal: Principal }) {
     }
   }, [hash, canEdit, navigate]);
 
+  const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    const { target } = event;
+    if (
+      event.key !== 'Escape' ||
+      event.defaultPrevented ||
+      !editing ||
+      writing ||
+      !(target instanceof Element) ||
+      // Menus and dialogs of the editor close on their own.
+      !event.currentTarget.contains(target) ||
+      target.getAttribute('aria-expanded') === 'true'
+    ) {
+      return;
+    }
+    event.preventDefault();
+    guard.guardClose(() => setEditing(null));
+  };
   const edit = (next: Exclude<Editing, null>) =>
     canEdit ? () => guard.guardClose(() => setEditing(next)) : undefined;
   const editor = {
@@ -74,7 +120,11 @@ export function PolicyTab({ principal }: { principal: Principal }) {
             Your role can only view this
           </p>
         )}
-        <div className={canEdit ? '-mt-3' : undefined}>
+        <div
+          ref={rowsRef}
+          className={canEdit ? '-mt-3' : undefined}
+          onKeyDown={onKeyDown}
+        >
           <ValueRow
             label="Models"
             value={
@@ -84,7 +134,7 @@ export function PolicyTab({ principal }: { principal: Principal }) {
                 <NameList names={principal.allowed_models} />
               )
             }
-            editLabel="Edit the models it can use"
+            editLabel={EDIT_LABEL.models}
             onEdit={edit('models')}
             editor={
               editing === 'models' ? <ModelsEditor {...editor} /> : undefined
@@ -99,7 +149,7 @@ export function PolicyTab({ principal }: { principal: Principal }) {
                 <UpstreamNames items={upstreams} />
               )
             }
-            editLabel="Edit the upstreams it runs on"
+            editLabel={EDIT_LABEL.upstreams}
             onEdit={edit('upstreams')}
             editor={
               editing === 'upstreams' ? (
@@ -130,9 +180,13 @@ export function PolicyTab({ principal }: { principal: Principal }) {
                 </ul>
               )
             }
-            editLabel="Edit caps"
+            editLabel={EDIT_LABEL.caps}
             onEdit={edit('caps')}
-            editor={editing === 'caps' ? <CapsEditor {...editor} /> : undefined}
+            editor={
+              editing === 'caps' ? (
+                <CapsEditor {...editor} usedBy={usedBy} />
+              ) : undefined
+            }
           />
         </div>
       </div>

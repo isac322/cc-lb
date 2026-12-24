@@ -83,7 +83,7 @@ function WorkloadIdentities() {
       return (
         <Notice
           tone="danger"
-          title="The workload identities could not be loaded"
+          title="Could not load the workload identities"
           action={
             <Button
               loading={catalog.isFetching}
@@ -446,7 +446,7 @@ function ReportingKeys() {
       return (
         <Notice
           tone="danger"
-          title="The reporting keys could not be loaded"
+          title="Could not load the reporting keys"
           action={
             <Button
               loading={credentials.isFetching}

@@ -1,5 +1,6 @@
 import { useMemo } from 'react';
 import { isPermissionDenied } from '../lib/api';
+import { useShownRange } from '../lib/hooks/useShownRange';
 import type { ProviderFamily } from '../lib/providers';
 import {
   usePrincipalNameMap,
@@ -16,6 +17,7 @@ export function usePrincipalRows(
 ) {
   const names = usePrincipalNameMap();
   const usage = usePrincipalTotalsByProvider(range, stepFor(range), providers);
+  const shownRange = useShownRange(range, usage.isPlaceholderData);
   const results = usage.data?.providers;
   const { failed, denied } = useMemo(
     () => ({
@@ -48,6 +50,8 @@ export function usePrincipalRows(
   );
   return {
     rows,
+    /** The range the rows belong to; the old one while a new one loads. */
+    range: shownRange,
     /** Providers whose figures are missing from the rows. */
     failed,
     denied: denied || isPermissionDenied(usage.error),

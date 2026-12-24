@@ -190,6 +190,12 @@ export function upstreamFaults({
           action: open('Open upstream'),
           ask: `Ask someone who can edit upstreams to ${task}`,
         };
+  /** A fix that is a dialog; the link opens it at once. */
+  const fixInDialog = (label: string, task: string) => {
+    const fixed = fix(canReconnect, label, task);
+    if (canReconnect) fixed.action.search.action = 'reconnect';
+    return fixed;
+  };
   const faults: UpstreamFault[] = [];
 
   if (nudge) {
@@ -225,7 +231,7 @@ export function upstreamFaults({
       effect: 'Not serving',
       serving: false,
       detail: applyError,
-      ...fix(canReconnect, `Add ${noun}`, `add a ${noun}`),
+      ...fixInDialog(`Add ${noun}`, `add a ${noun}`),
     });
   } else if (applyError === WIF_RECONFIGURATION_REQUIRED) {
     faults.push({
@@ -234,7 +240,7 @@ export function upstreamFaults({
       cause: 'Workload identity needs new settings',
       ...NOT_SERVING,
       detail: applyError,
-      ...fix(canReconnect, 'Fix sign-in', 'update its workload identity'),
+      ...fixInDialog('Fix sign-in', 'update its workload identity'),
     });
   } else if (oauth && signInStopped) {
     // A viewer who may not read the sign-in gets no nudge, only the stop.
@@ -286,7 +292,7 @@ export function upstreamFaults({
         : UNKNOWN_SERVING),
       detail: error,
       ...(vertexHealth === 'rejected'
-        ? fix(canReconnect, 'Replace credential', 'replace the credential')
+        ? fixInDialog('Replace credential', 'replace the credential')
         : fix(canCheck, 'Check again', 'check it again')),
     });
   } else if (applyError != null || runtime?.status === 'error') {
@@ -341,7 +347,7 @@ export function upstreamFaults({
         effect: null,
         serving: null,
         detail: checked.last_error ?? null,
-        ...fix(canReconnect, 'Replace key', 'replace the key'),
+        ...fixInDialog('Replace key', 'replace the key'),
       });
     } else if (
       access?.verified === false &&

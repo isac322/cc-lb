@@ -11,6 +11,7 @@ import {
   ANTIGRAVITY_CLIENT_SECRET_PATH,
   normalizeConfigDraft,
 } from '../../lib/configEditorModel';
+import { serverSentence } from '../../lib/errors';
 import {
   qk,
   useSaveConfigFile,
@@ -35,11 +36,8 @@ export type SaveStage = 'draft' | 'check' | 'write' | 'download' | 'discard';
 /** What went wrong and how far the save got. */
 export interface SaveProblem {
   stage: SaveStage;
-  message: string;
-}
-
-function messageOf(error: unknown, fallback: string): string {
-  return (error instanceof Error && error.message) || fallback;
+  /** The server's words, when they are more than a code. */
+  message: string | undefined;
 }
 
 function secretFields(replacements: Replacements) {
@@ -132,7 +130,7 @@ export function useSettingsSave(data: ConfigEditorResponse | undefined) {
       else
         setProblem({
           stage: reached,
-          message: messageOf(error, 'The server gave no reason.'),
+          message: serverSentence(error),
         });
       // A conflict shows itself once the newer version is here.
       if (error instanceof ApiError && error.status === 409) void refresh();

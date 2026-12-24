@@ -16,6 +16,7 @@ import {
 } from '@testing-library/react';
 import { Toaster } from 'sonner';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { OpenSearchContext } from '../components/layout/RouteStates';
 import type { AuthSession, UsageBucket } from '../lib/api';
 import { AuthSessionProvider } from '../lib/authSession';
 import { UpstreamStatesProvider } from '../lib/hooks/useUpstreamStates';
@@ -299,6 +300,7 @@ beforeEach(() => {
 afterEach(() => {
   queryClient.clear();
   vi.unstubAllGlobals();
+  openSearch.mockReset();
 });
 
 function sessionWith(permissions: string[]): AuthSession {
@@ -320,6 +322,8 @@ function sessionWith(permissions: string[]): AuthSession {
   };
 }
 
+const openSearch = vi.fn<(query?: string) => void>();
+
 async function openPage(
   path = '/principals?selectedId=p-ada',
   { permissions }: { permissions?: string[] } = {},
@@ -329,7 +333,9 @@ async function openPage(
     component: () => (
       <PreviewProvider>
         <UpstreamStatesProvider>
-          <Outlet />
+          <OpenSearchContext value={openSearch}>
+            <Outlet />
+          </OpenSearchContext>
         </UpstreamStatesProvider>
       </PreviewProvider>
     ),
@@ -503,6 +509,34 @@ describe('list and address', () => {
     expect(
       await screen.findByRole('button', { name: 'Add cap' }),
     ).toBeDefined();
+  });
+
+  test('Add a cap opens one empty cap with focus in its amount', async () => {
+    const { user } = await openPage();
+    await user.click(await screen.findByRole('button', { name: 'Add a cap' }));
+    const amount = await screen.findByLabelText<HTMLInputElement>('At most');
+    expect(amount.value).toBe('');
+    await waitFor(() => expect(document.activeElement).toBe(amount));
+    expect(screen.getAllByRole('group', { name: /^Cap \d/ })).toHaveLength(1);
+
+    // Nothing was typed, so leaving asks nothing.
+    await user.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(screen.queryByLabelText('At most')).toBeNull();
+  });
+
+  test('the Issue key link leaves the choice of principal to search, once', async () => {
+    server.state.principals = [
+      principalOf(),
+      principalOf({ id: 'p-ben', name: 'ben' }),
+    ];
+    const { search } = await openPage('/principals?action=issue-key');
+    await waitFor(() =>
+      expect(openSearch.mock.calls).toEqual([['Issue key for ']]),
+    );
+    await waitFor(() => expect(search().action).toBeUndefined());
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(openSearch).toHaveBeenCalledTimes(1);
   });
 
   test('the link from a routing failure opens the routing drawer', async () => {
@@ -697,18 +731,41 @@ describe('cost', () => {
     expect(search().range).toBe('1h');
   });
 
+  test('old figures keep their range while a new one loads', async () => {
+    server.state.usage.principal = {
+      'p-ada': [bucketOf({ priced_request_count: 1 })],
+    };
+    everything(bucketOf({ priced_request_count: 1, virtual_cost_micros: 5e6 }));
+    const { user } = await openPage('/principals?selectedId=p-ada&range=7d');
+    expect((await total()).textContent).toBe('$5.00');
+    expect(
+      await screen.findByText('Cost and requests, last 7 days'),
+    ).toBeDefined();
+
+    const answer = held();
+    server.on('GET /admin/v1/dashboard/usage', () => answer.reply);
+    await user.click(screen.getByRole('radio', { name: '1h' }));
+    expect(await screen.findByText('Loading the new range')).toBeDefined();
+    expect(screen.getByText('Cost and requests, last 7 days')).toBeDefined();
+    expect(
+      within(screen.getByTestId('principal-cost'))
+        .getByRole('link', { name: 'Open in Logs' })
+        .getAttribute('href'),
+    ).toContain('range=7d');
+  });
+
   test('says when the role may not read usage', async () => {
     server.on('GET /admin/v1/dashboard/usage', () => failure(403, 'forbidden'));
     await openPage();
     expect(await screen.findByText('Permission required')).toBeDefined();
-    expect(screen.queryByText('Cost could not be loaded')).toBeNull();
+    expect(screen.queryByText('Could not load cost')).toBeNull();
   });
 
   test('a failed read can be retried', async () => {
     everything(bucketOf({ priced_request_count: 1, virtual_cost_micros: 1e6 }));
     server.on('GET /admin/v1/dashboard/usage', () => failure(500, 'broken'));
     const { user } = await openPage();
-    await screen.findByText('Cost could not be loaded', {}, { timeout: 4000 });
+    await screen.findByText('Could not load cost', {}, { timeout: 4000 });
     server.off('GET /admin/v1/dashboard/usage');
     await user.click(
       within(screen.getByTestId('principal-cost')).getByRole('button', {
@@ -1039,6 +1096,116 @@ describe('policy', () => {
         { method: 'PATCH', body: { default_limits: [] }, ifMatch: 7 },
       ]),
     );
+  });
+
+  test('a cap needs an amount, and 0 is asked about', async () => {
+    const { user } = await open();
+    await user.click(await edit('Edit caps'));
+    await user.click(save());
+    expect(await screen.findByText('Enter a number')).toBeDefined();
+    const amount = screen.getByLabelText<HTMLInputElement>('At most');
+    expect(document.activeElement).toBe(amount);
+    expect(server.writes()).toEqual([]);
+
+    await user.type(amount, '0');
+    await user.click(save());
+    const question = await screen.findByRole('alertdialog', {
+      name: 'Refuse every request from ada?',
+    });
+    expect(question.textContent).toContain('0 requests per minute');
+    expect(server.writes()).toEqual([]);
+    await user.click(within(question).getByRole('button', { name: 'Cancel' }));
+    expect(server.writes()).toEqual([]);
+
+    await user.click(save());
+    await user.click(
+      await screen.findByRole('button', { name: 'Save with a cap of 0' }),
+    );
+    await waitFor(() =>
+      expect(server.writes()).toMatchObject([
+        {
+          body: {
+            default_limits: [
+              { kind: 'requests', window_secs: 60, cap_micros: 0 },
+            ],
+          },
+        },
+      ]),
+    );
+  });
+
+  test('a cap being edited shows what is already used, and when it is used up', async () => {
+    server.state.usage.none = {
+      all: [
+        bucketOf({
+          request_count: 500,
+          priced_request_count: 500,
+          virtual_cost_micros: 25e6,
+        }),
+      ],
+    };
+    const { user } = await open({
+      default_limits: [
+        { kind: 'cost_usd', window_secs: DAY, cap_micros: 100e6 },
+        { kind: 'concurrent', window_secs: 60, cap_micros: 16 },
+      ],
+    });
+    await user.click(await edit('Edit caps'));
+    const first = within(screen.getByRole('group', { name: 'Cap 1' }));
+    expect(
+      await first.findByText(/^\$25\.00 used in the last day/),
+    ).toBeDefined();
+    expect(first.queryByRole('img', { name: 'Already used up' })).toBeNull();
+
+    const amount = first.getByLabelText('At most (USD)');
+    await user.clear(amount);
+    await user.type(amount, '25');
+    expect(first.getByRole('img', { name: 'Already used up' })).toBeDefined();
+    expect(
+      screen.getByRole('group', { name: 'Cap 2' }).textContent,
+    ).not.toContain('used');
+  });
+
+  test('Escape closes an editor, but asks when something was changed', async () => {
+    const { user } = await open({
+      default_limits: [{ kind: 'requests', window_secs: 60, cap_micros: 120 }],
+    });
+    await user.click(await edit('Edit caps'));
+    await user.keyboard('{Escape}');
+    expect(screen.queryByLabelText('At most')).toBeNull();
+    expect(document.activeElement).toBe(await edit('Edit caps'));
+
+    await user.click(await edit('Edit caps'));
+    await user.type(screen.getByLabelText('At most'), '5');
+    await user.keyboard('{Escape}');
+    const question = await screen.findByRole('alertdialog', {
+      name: 'Discard changes to ada?',
+    });
+    await user.click(
+      within(question).getByRole('button', { name: 'Keep editing' }),
+    );
+    expect(screen.getByLabelText<HTMLInputElement>('At most').value).toContain(
+      '205',
+    );
+  });
+
+  test('removing every cap after a failed save does not show the old error', async () => {
+    const { user } = await open({
+      default_limits: [{ kind: 'requests', window_secs: 60, cap_micros: 120 }],
+    });
+    server.on('PATCH /admin/v1/principals/p-ada', () =>
+      failure(500, 'storage_error', 'The disk is full'),
+    );
+    await user.click(await edit('Edit caps'));
+    await user.type(screen.getByLabelText('At most'), '5');
+    await user.click(save());
+    expect(await screen.findByText('The disk is full')).toBeDefined();
+    await user.click(
+      screen.getByRole('button', { name: 'Remove the requests cap' }),
+    );
+    await user.click(save());
+    const question = await screen.findByRole('alertdialog');
+    expect(question.textContent).not.toContain('The disk is full');
   });
 
   test('leaving only upstreams that cannot serve asks first', async () => {
@@ -1630,7 +1797,7 @@ describe('federated sign-in', () => {
     const { user } = await open();
     const section = within(await region());
     await section.findByText(
-      'Sign-in details could not be loaded',
+      'Could not load sign-in details',
       {},
       { timeout: 4000 },
     );

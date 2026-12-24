@@ -4,6 +4,7 @@ import type {
   FederationConnectBody,
   FederationIssuer,
 } from '../../../lib/api';
+import { reportFailure } from '../../../lib/errors';
 import {
   useFederationConnect,
   useUpdateFederationConnect,
@@ -72,7 +73,7 @@ export function ConnectChoice({
         body: withChoice(before, issuer.id, choice),
       });
     } catch (cause) {
-      toast.error(errorText(cause, 'The change was not saved.'));
+      reportFailure('In Connect was not changed', cause);
       void query.refetch();
       return;
     }
@@ -90,13 +91,11 @@ export function ConnectChoice({
             },
           })
           .catch((cause: unknown) => {
-            const { message, stale } = classifySaveError(
-              cause,
-              `Could not undo ${issuer.name}.`,
-            );
-            toast.error(
-              stale ? 'Not undone: it was changed again since.' : message,
-            );
+            if (classifySaveError(cause, '').stale) {
+              toast.error('Not undone: it was changed again since.');
+            } else {
+              reportFailure('In Connect was not changed back', cause);
+            }
             void query.refetch();
           });
       },

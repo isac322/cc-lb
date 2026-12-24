@@ -258,7 +258,7 @@ describe('RequestEventInspector', () => {
           'Refused by a cap on emma.rossi, not by the provider.',
         ),
       ).toBeDefined();
-      expect(panel().textContent).toMatch(/window to reset, or raise the cap/);
+      expect(panel().textContent).toMatch(/Try again later, or raise the cap/);
       expect(
         screen
           .getByRole('link', { name: 'Open principal caps' })
@@ -423,7 +423,7 @@ describe('RequestEventInspector', () => {
       renderDetail(finalEvent({ model: 'claude-sonnet' }));
       await respond(new Response('{}', { status: 500 }));
       expect(
-        await screen.findByText('The full request could not be loaded.'),
+        await screen.findByText('Could not load the full request.'),
       ).toBeDefined();
       expect(fact('Model')).toBe('claude-sonnet');
       expect(screen.getByRole('button', { name: 'Retry' })).toBeDefined();
@@ -436,6 +436,27 @@ describe('RequestEventInspector', () => {
   });
 
   describe('tokens and cost', () => {
+    it('shows the split of both on arrival', () => {
+      renderDetail(
+        finalEvent({
+          input_tokens: 40,
+          output_tokens: 10,
+          cost_input_micros: 4_000,
+          cost_output_micros: 1_000,
+          cost_usd_micros: 5_000,
+        }),
+      );
+      expect(group(/^Tokens and cost/).getAttribute('aria-expanded')).toBe(
+        'true',
+      );
+      expect(
+        screen.getByRole('row', { name: /Uncached input 40/ }),
+      ).toBeDefined();
+      expect(
+        screen.getByRole('row', { name: /Uncached input \$0\.0040/ }),
+      ).toBeDefined();
+    });
+
     it.each([
       [null, 'Not recorded', 'List price unavailable'],
       [0, null, 'No cost'],
@@ -450,7 +471,6 @@ describe('RequestEventInspector', () => {
       );
       if (text) expect(fact('Cost')).toBe(text);
       else expect(fact('Cost')).toMatch(/^\$0/);
-      openGroup(/^Tokens and cost/);
       expect(screen.getByText(note)).toBeDefined();
     });
 
@@ -470,10 +490,6 @@ describe('RequestEventInspector', () => {
         }),
       );
       expect(fact('Cost')).toBe('$1.1000');
-      expect(group(/^Tokens and cost/).textContent).toContain(
-        'Video generated 5.5 s',
-      );
-      openGroup(/^Tokens and cost/);
       expect(screen.queryByText('No token usage')).toBeNull();
       expect(screen.getByText('Billed by unit, not by token')).toBeDefined();
       const units = screen.getByTestId('media-usage');
@@ -492,7 +508,6 @@ describe('RequestEventInspector', () => {
         }),
       );
       expect(fact('Cost')).toBe('Not recorded');
-      openGroup(/^Tokens and cost/);
       expect(screen.getByText('List price unavailable')).toBeDefined();
       const units = screen.getByTestId('media-usage');
       expect(within(units).getByText('90 s')).toBeDefined();
@@ -501,7 +516,6 @@ describe('RequestEventInspector', () => {
 
     it('counts tool-use prompt tokens in the total', () => {
       renderDetail(finalEvent({ tool_use_prompt_tokens: 42 }));
-      openGroup(/^Tokens and cost/);
       expect(
         screen.getByRole('row', { name: /Tool-use prompt 42/ }),
       ).toBeDefined();
@@ -524,8 +538,7 @@ describe('RequestEventInspector', () => {
         }),
       );
       expect(fact('Cost')).toBe('$0.0700');
-      expect(group(/^Tokens and cost/).textContent).toContain('No token usage');
-      openGroup(/^Tokens and cost/);
+      expect(screen.getByText('No token usage')).toBeDefined();
       expect(screen.getByText('Provider-reported total')).toBeDefined();
       expect(fact('Web search')).toBe('2');
       expect(fact('X search')).toBe('1');

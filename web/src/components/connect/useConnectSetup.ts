@@ -50,8 +50,13 @@ const DEFAULT_PROFILE = 'default';
 const DEFAULT_CONFIG_PATH = '$HOME/.config/cc-lb-auth/config.toml';
 const DEFAULT_ASSERTION_FILE = '/var/run/secrets/oidc/token';
 
-function federationOriginError(raw: string): string | null {
-  const error = validateEndpointInput(raw, 'Proxy Origin URL', {
+/** The generators' own checks, with a short answer to what is no URL at all. */
+function originError(raw: string, auth: ConnectAuthKind): string | null {
+  const text = raw.trim();
+  if (text && !(/^https?:\/\/[^/]/i.test(text) && URL.canParse(text)))
+    return 'Enter a full URL, starting with https:// or http://.';
+  if (auth === 'static') return validateStaticProxyOrigin(raw, 'Proxy origin');
+  const error = validateEndpointInput(raw, 'Proxy origin', {
     allowClusterHttp: true,
   });
   return error?.includes('loopback')
@@ -62,7 +67,7 @@ function federationOriginError(raw: string): string | null {
 /** What the server is missing for the chosen sign-in. */
 export type ConnectProblem =
   | 'federation-denied'
-  | 'federation-error'
+  | 'not-loaded'
   | 'federation-missing'
   | 'rule-missing'
   | 'keys-off'
@@ -81,10 +86,12 @@ export interface ConnectSetup {
   client: ConnectClientId;
   selectClient: (client: ConnectClientId) => void;
   authKind: ConnectAuthKind;
+  /** Nobody chose a sign-in, and what decides the default is not known. */
+  undecided: boolean;
   selectAuth: (auth: ConnectAuthKind) => void;
   loading: boolean;
   problem: ConnectProblem | null;
-  retryFederation: () => void;
+  retry: () => void;
   /**
    * What the generators need, or null while there is no setup to show. A value
    * in `errors` is left out, so the generators put their example there.
@@ -187,7 +194,15 @@ export function useConnectSetup({
     () => (rulesQuery.data?.rules ?? []).filter((rule) => rule.enabled),
     [rulesQuery.data],
   );
-  const federationError = Boolean(issuersQuery.isError || rulesQuery.isError);
+  // What was read before a failed refresh still counts.
+  const federationError =
+    (issuersQuery.isError && !issuersQuery.data) ||
+    (rulesQuery.isError && !rulesQuery.data);
+  // A role that may not read federation still gets the static key.
+  const failed = (query: { data: unknown; isError: boolean; error: unknown }) =>
+    query.isError && !query.data && !isPermissionDenied(query.error);
+  const statusFailed = failed(status);
+  const notLoaded = statusFailed || failed(issuersQuery) || failed(rulesQuery);
   const federationPending =
     !federationError &&
     (issuersQuery.isPending || rulesQuery.isPending || connectQuery.isPending);
@@ -228,10 +243,7 @@ export function useConnectSetup({
 
   const usesHelper = authKind === 'federation' && authMode !== 'proxy_header';
   const errors: ConnectSetup['errors'] = {
-    origin:
-      authKind === 'static'
-        ? validateStaticProxyOrigin(origin, 'Proxy Origin URL')
-        : federationOriginError(origin),
+    origin: originError(origin, authKind),
     profile: usesHelper ? validateProfileName(profileName) : null,
     configPath: usesHelper ? validateConfigPath(configPath) : null,
     cfAppUrl:
@@ -244,9 +256,12 @@ export function useConnectSetup({
     status.isPending ||
     (federationPending &&
       (authKind === 'federation' || pickedAuth === undefined));
+  const undecided = pickedAuth === undefined && (loading || notLoaded);
   const problem = ((): ConnectProblem | null => {
     if (loading) return null;
+    if (undecided) return 'not-loaded';
     if (authKind === 'static') {
+      if (statusFailed) return 'not-loaded';
       if (keysDisabled) return 'keys-off';
       return principalsQuery.data?.principals.length === 0
         ? 'principal-missing'
@@ -258,11 +273,11 @@ export function useConnectSetup({
     ) {
       return 'federation-denied';
     }
-    if (federationError) return 'federation-error';
+    if (notLoaded) return 'not-loaded';
     if (!workingIssuer) return 'federation-missing';
     return issuerRules.length === 0 ? 'rule-missing' : null;
   })();
-  const hasSetup = !loading && !WITHOUT_SETUP.includes(problem);
+  const hasSetup = !loading && !undecided && !WITHOUT_SETUP.includes(problem);
   const fields: readonly ConnectField[] = [
     'origin',
     'profile',
@@ -300,13 +315,15 @@ export function useConnectSetup({
       onToolChange(next);
     },
     authKind,
+    undecided,
     selectAuth(next) {
       setPickedAuth(next);
       onAuthChange(next);
     },
     loading,
     problem,
-    retryFederation() {
+    retry() {
+      void status.refetch();
       void issuersQuery.refetch();
       void rulesQuery.refetch();
       void connectQuery.refetch();

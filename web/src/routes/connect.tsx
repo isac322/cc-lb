@@ -1,4 +1,4 @@
-import { createFileRoute, useNavigate } from '@tanstack/react-router';
+import { createFileRoute, Link, useNavigate } from '@tanstack/react-router';
 import { ChevronDown } from 'lucide-react';
 import { useEffect, useId, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
@@ -17,7 +17,12 @@ import {
 import { ToolPicker } from '../components/connect/ToolPicker';
 import { useConnectSetup } from '../components/connect/useConnectSetup';
 import { DocumentFrame } from '../components/ui/PageFrame';
-import { Button, cx, Skeleton } from '../components/ui/primitives';
+import {
+  Button,
+  cx,
+  SECTION_LINK_CLASS,
+  Skeleton,
+} from '../components/ui/primitives';
 
 export const Route = createFileRoute('/connect')({
   validateSearch: (
@@ -76,9 +81,21 @@ function ConnectPage() {
           {setup.loading ? (
             <Skeleton className="h-4 w-48" />
           ) : (
-            <span className="min-w-0 text-body text-text-muted [overflow-wrap:anywhere]">
-              {signInSummary(setup)}
-            </span>
+            <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1 text-body text-text-muted [overflow-wrap:anywhere]">
+              <span>{signInSummary(setup)}</span>
+              {setup.authKind === 'static' &&
+              !setup.undecided &&
+              setup.problem !== 'keys-off' &&
+              setup.problem !== 'principal-missing' ? (
+                <Link
+                  to="/principals"
+                  search={{ action: 'issue-key' }}
+                  className={SECTION_LINK_CLASS}
+                >
+                  Issue key in Principals
+                </Link>
+              ) : null}
+            </div>
           )}
           <Button
             variant="ghost"

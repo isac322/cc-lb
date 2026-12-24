@@ -607,7 +607,7 @@ function ConnectDialogBody({
       toast.success(`${created.name} added`);
       await finishCreate(created);
     } catch {
-      // The shared MutationCache owns the error toast; stay on the step.
+      // The global toast says that nothing was added; stay on the step.
     }
   };
 

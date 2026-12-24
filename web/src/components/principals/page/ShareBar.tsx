@@ -7,7 +7,7 @@ export function ShareBar({ fraction }: { fraction: number }) {
       className="block h-1.5 w-full overflow-hidden rounded-xs bg-progress-track forced-colors:border forced-colors:border-[CanvasText]"
     >
       <span
-        className="block h-full bg-accent forced-colors:bg-[CanvasText]"
+        className="block h-full bg-text-muted forced-colors:bg-[CanvasText]"
         style={{ width: `${width}%`, minWidth: fraction > 0 ? 2 : 0 }}
       />
     </span>

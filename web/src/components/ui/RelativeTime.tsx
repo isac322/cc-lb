@@ -1,49 +1,8 @@
 import { type HTMLAttributes, type ReactNode, useMemo } from 'react';
 import TimeAgo, { type Formatter } from 'react-timeago';
-import { makeIntlFormatter } from 'react-timeago/defaultFormatter';
 import { formatAbsolute, useLocale, useTimezone } from '../../lib/locale';
+import { ago, compactDuration, isKoreanLocale } from '../../lib/numbers';
 import { cx, Hint } from './primitives';
-
-function isKoreanLocale(locale: string): boolean {
-  return locale.toLowerCase().startsWith('ko');
-}
-
-const KO_UNIT: Record<string, string> = {
-  year: '년',
-  month: '개월',
-  week: '주',
-  day: '일',
-  hour: '시간',
-  minute: '분',
-  second: '초',
-};
-
-const EN_COMPACT_UNIT: Record<string, string> = {
-  year: 'y',
-  month: 'mo',
-  week: 'w',
-  day: 'd',
-  hour: 'h',
-  minute: 'm',
-  second: 's',
-};
-
-function compactDuration(value: number, unit: string, locale: string): string {
-  if (isKoreanLocale(locale)) {
-    return `${value}${KO_UNIT[unit] ?? unit}`;
-  }
-  return `${value}${EN_COMPACT_UNIT[unit] ?? unit}`;
-}
-
-function makeCompactRelativeFormatter(locale: string): Formatter {
-  return (value, unit, suffix) => {
-    const duration = compactDuration(value, unit, locale);
-    if (isKoreanLocale(locale)) {
-      return suffix === 'from now' ? `${duration} 후` : `${duration} 전`;
-    }
-    return suffix === 'from now' ? `in ${duration}` : `${duration} ago`;
-  };
-}
 
 export type ResetTimeParts = {
   prefix: string;
@@ -152,24 +111,21 @@ export function ResetCountdownParts({
   );
 }
 
+/** `4m ago`, `in 2h`: the words of `ago`, kept current. */
 export function RelativeTime({
   ts,
   className,
-  compact = false,
 }: {
   ts: Date | number | null | undefined;
   className?: string;
-  compact?: boolean;
 }) {
   const { effective: locale } = useLocale();
   const { effective: timezone } = useTimezone();
   const date = useMemo(() => validDate(ts), [ts]);
-  const formatter = useMemo(
-    () =>
-      compact
-        ? makeCompactRelativeFormatter(locale)
-        : makeIntlFormatter({ locale, numeric: 'auto', style: 'long' }),
-    [locale, compact],
+  const formatter = useMemo<Formatter>(
+    () => (_value, _unit, _suffix, epochMs) =>
+      ago((Date.now() - epochMs) / 1000, { locale }),
+    [locale],
   );
   const abs = useMemo(
     () => (date ? formatAbsolute(date, locale, timezone) : ''),

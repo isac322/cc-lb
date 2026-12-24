@@ -38,9 +38,7 @@ export function PageSection({
           )}
         >
           <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-            <h2 className="text-[1.125rem] leading-7 font-semibold text-text">
-              {title}
-            </h2>
+            <h2 className="text-title-region text-text">{title}</h2>
             {titleAddon}
           </div>
           {subtitle ? (

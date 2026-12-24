@@ -134,6 +134,22 @@ const STEPS: readonly { layout: Layout; widths: Widths }[] = [
   { layout: 'double', widths: DOUBLE },
 ];
 const CARD: { layout: Layout; widths: Widths } = { layout: 'card', widths: {} };
+
+const rootFontSize = () =>
+  typeof document === 'undefined'
+    ? 16
+    : Number.parseFloat(getComputedStyle(document.documentElement).fontSize) ||
+      16;
+
+const minWidthRem = (
+  columns: readonly (readonly [min: number, wide: number])[],
+) => columns.reduce((sum, [min]) => sum + min, 0);
+
+/** Narrowest room in pixels where rows with every name still take one line. */
+export function oneLineWidth(): number {
+  return minWidthRem(Object.values(LINE_NO_SESSION)) * rootFontSize();
+}
+
 export interface RequestEventsTableProps {
   events: readonly RequestEventWithPhase[];
   principalNameMap: Map<string, string>;
@@ -304,6 +320,13 @@ const ROW_HEIGHT: Record<Layout, string> = {
   card: '',
 };
 
+/**
+ * Text starts at the very edge of a row, so the focus outline reaches into the
+ * gutter like the selected fill. An outline of the row itself would touch it.
+ */
+const ROW_FOCUS =
+  "focus-visible:outline-none! [&:focus-visible>:first-child]:after:pointer-events-none [&:focus-visible>:first-child]:after:absolute [&:focus-visible>:first-child]:after:inset-y-0 [&:focus-visible>:first-child]:after:-left-2 [&:focus-visible>:first-child]:after:w-[calc(var(--row-width)+1rem)] [&:focus-visible>:first-child]:after:rounded-xs [&:focus-visible>:first-child]:after:outline-2 [&:focus-visible>:first-child]:after:-outline-offset-2 [&:focus-visible>:first-child]:after:outline-accent [&:focus-visible>:first-child]:after:content-['']";
+
 const RequestEventRow = memo(function RequestEventRow({
   event,
   eventKey,
@@ -367,7 +390,7 @@ const RequestEventRow = memo(function RequestEventRow({
     </Hint>
   );
   const time = relative ? (
-    <RelativeTime compact ts={at} className="cursor-[inherit]!" />
+    <RelativeTime ts={at} className="cursor-[inherit]!" />
   ) : date ? (
     `${date}, ${clock}`
   ) : (
@@ -426,6 +449,7 @@ const RequestEventRow = memo(function RequestEventRow({
       <TableRow
         {...rowProps}
         className={cx(
+          ROW_FOCUS,
           'gate-card block h-auto! scroll-my-24 py-2.5',
           flash && 'flash-in',
         )}
@@ -619,6 +643,7 @@ const RequestEventRow = memo(function RequestEventRow({
       {...rowProps}
       dense={layout === 'line'}
       className={cx(
+        ROW_FOCUS,
         ROW_HEIGHT[layout],
         // Clear of the pinned header and day above, the phone bar below.
         'scroll-mt-[calc(var(--shell-top)+4rem)] scroll-mb-[calc(var(--shell-bottom)+0.5rem)]',
@@ -734,14 +759,9 @@ export const RequestEventsTable = memo(function RequestEventsTable({
   const showPrincipal = columns?.principal ?? true;
   const showUpstream = columns?.upstream ?? true;
 
-  const rem =
-    typeof document === 'undefined'
-      ? 16
-      : Number.parseFloat(
-          getComputedStyle(document.documentElement).fontSize,
-        ) || 16;
   // Not measured yet, e.g. inside a hidden panel: the full set.
-  const widthRem = width === 0 ? Number.POSITIVE_INFINITY : width / rem;
+  const widthRem =
+    width === 0 ? Number.POSITIVE_INFINITY : width / rootFontSize();
   const { layout, visible, widths } = useMemo(() => {
     const own = ({ widths: all }: (typeof STEPS)[number]) =>
       (Object.entries(all) as [ColumnKey, readonly [number, number]][]).filter(
@@ -752,7 +772,7 @@ export const RequestEventsTable = memo(function RequestEventsTable({
     const step =
       STEPS.find(
         (candidate) =>
-          own(candidate).reduce((sum, [, [min]]) => sum + min, 0) <= widthRem,
+          minWidthRem(own(candidate).map(([, range]) => range)) <= widthRem,
       ) ?? CARD;
     const columns = own(step);
     let spare = widthRem;
@@ -819,9 +839,20 @@ export const RequestEventsTable = memo(function RequestEventsTable({
     ) : null;
 
   const table = (
-    <div ref={setRoot} className="min-w-0">
+    <div
+      ref={setRoot}
+      className="min-w-0"
+      style={{ '--row-width': `${width}px` } as React.CSSProperties}
+    >
       {layout === 'card' && events.length > 0 ? (
-        <div className="flex items-center justify-end gap-1 pr-1 text-caption text-text-faint">
+        // Above the first row, which would cover the lower half of the target.
+        <div
+          className={cx(
+            'relative z-10 flex items-center justify-end gap-1 pr-1 text-caption text-text-faint',
+            // The box of an embedded feed cuts the target off above.
+            compact && 'max-lg:min-h-11',
+          )}
+        >
           Bar colours
           <BarLegend withTook={false} />
         </div>
@@ -1027,7 +1058,7 @@ export const RequestEventsTable = memo(function RequestEventsTable({
         next: at >= 0 && at < events.length - 1,
       }}
       returnFocus={() => findRequestRow(rootRef.current, lastOpenRef.current)}
-      alwaysDrawer={compact}
+      minMain={compact ? Number.POSITIVE_INFINITY : oneLineWidth()}
     >
       {table}
     </RequestEventInspector>

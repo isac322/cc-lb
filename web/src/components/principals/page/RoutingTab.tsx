@@ -75,7 +75,7 @@ export function RoutingTab({
         Your role cannot see the routing
       </span>
     ) : (
-      <span className="font-normal text-warn-text">Could not be loaded</span>
+      <span className="font-normal text-warn-text">Could not load</span>
     );
   const openRouting =
     canRoute && routing.state === 'ready'

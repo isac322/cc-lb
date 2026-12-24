@@ -187,12 +187,18 @@ export function reportReadFailure(error: unknown, query: AnyQuery) {
     return;
   }
   failed.set(what, new Set([query]));
-  toast.error(`Could not refresh ${list([...failed.keys()])}`, {
-    id: TOAST_ID,
-    description: 'What you see may be old or incomplete.',
-    duration: 10_000,
-    action: { label: 'Retry', onClick: retry },
-  });
+  const queries = [...failed.values()].flatMap((set) => [...set]);
+  const old = queries.some(({ state }) => state.data !== undefined);
+  const missing = queries.some(({ state }) => state.data === undefined);
+  toast.error(
+    `Could not ${missing ? 'load' : 'refresh'} ${list([...failed.keys()])}`,
+    {
+      id: TOAST_ID,
+      description: old ? 'What you see may be old or incomplete.' : undefined,
+      duration: 10_000,
+      action: { label: 'Retry', onClick: retry },
+    },
+  );
 }
 
 /** Withdraws the notification once everything it named has loaded. */

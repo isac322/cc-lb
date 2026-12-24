@@ -84,7 +84,7 @@ function TextPanel({
         </Button>
       </div>
       <section
-        aria-labelledby={titleId}
+        aria-label={`${title} text`}
         tabIndex={0}
         className="max-h-[30rem] overflow-auto rounded-b-md border-t border-subtle px-4 py-3 focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2"
       >

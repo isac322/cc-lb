@@ -229,9 +229,7 @@ describe('usage reports', () => {
   ] as const)('%s: a failed load shows no figure', async (kind, billing) => {
     await openPane(kind, {}, { 'upstreams/id-k/usage': new Answer(500) });
     const card = within(await usageCard());
-    expect(
-      await card.findByText('This month could not be loaded'),
-    ).toBeDefined();
+    expect(await card.findByText('Could not load this month')).toBeDefined();
     expect(card.queryByText(/\$\d/)).toBeNull();
     // cc-lb knows no billing page for xAI; it must not send people to Claude.
     expect(

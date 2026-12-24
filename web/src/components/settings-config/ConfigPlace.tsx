@@ -201,7 +201,7 @@ export function ConfigUnavailable({
       <PlaceHeading title={title} />
       <Notice
         tone="danger"
-        title="The settings could not be loaded"
+        title="Could not load the settings"
         action={action}
       />
     </>

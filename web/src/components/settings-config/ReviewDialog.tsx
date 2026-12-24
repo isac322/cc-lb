@@ -190,8 +190,10 @@ export function ReviewDialog({
                 : 'The config file could not be saved'
             }
           >
-            {problem.message}
-            {/[.!?]$/.test(problem.message) ? '' : '.'} Your changes are kept.
+            {problem.message
+              ? `${problem.message}${/[.!?]$/.test(problem.message) ? '' : '.'} `
+              : null}
+            Your changes are kept.
           </Notice>
         ) : null}
         {issues.length > 0 ? (

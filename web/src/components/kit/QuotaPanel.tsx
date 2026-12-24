@@ -15,6 +15,7 @@ export function QuotaPanel({
   ariaLabel,
   height,
   legend,
+  failureShown = false,
   className,
 }: {
   limits: readonly LimitRowData[];
@@ -25,11 +26,27 @@ export function QuotaPanel({
   height?: number;
   /** Whether this panel names the pace mark. */
   legend?: boolean;
+  /** The section above already says that readings could not be loaded. */
+  failureShown?: boolean;
   className?: string;
 }) {
   const [isolated, setIsolated] = useState<string | null>(null);
   const size = height === undefined ? {} : { height };
   const failed = history.isError && history.series.length === 0;
+  // One sentence for both: without a limit there is no line to miss either.
+  if (
+    limits.length === 0 &&
+    !credits &&
+    history.series.length === 0 &&
+    !history.isPending &&
+    !failed &&
+    !failureShown
+  )
+    return (
+      <p className={cx('text-body-sm text-text-muted', className)}>
+        No limit reading yet.
+      </p>
+    );
   return (
     <div className={cx('flex min-w-0 grow flex-col', className)}>
       <div className="flex min-w-0 grow flex-col gap-4">
@@ -43,7 +60,7 @@ export function QuotaPanel({
           />
         ) : history.isPending ? (
           <LimitRowsSkeleton />
-        ) : failed ? null : (
+        ) : failed || failureShown ? null : (
           <p className="text-body-sm text-text-muted">No limit reading yet.</p>
         )}
         <div className="mt-auto min-w-0">
@@ -52,11 +69,13 @@ export function QuotaPanel({
               <QuotaChartSkeleton {...size} />
             </div>
           ) : failed ? (
-            <Notice
-              tone="danger"
-              title="Usage could not be loaded"
-              action={<Button onClick={history.refetch}>Retry</Button>}
-            />
+            failureShown ? null : (
+              <Notice
+                tone="danger"
+                title="Could not load usage"
+                action={<Button onClick={history.refetch}>Retry</Button>}
+              />
+            )
           ) : (
             <QuotaChart
               series={history.series}

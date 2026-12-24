@@ -188,7 +188,7 @@ export function ConsoleFrame({
       data-scroll-policy="panes-from-md"
       data-testid={testId}
       className={cx(
-        'flex min-h-0 flex-col gap-3 pt-4 pb-4 md:h-shell md:pt-5',
+        'flex min-h-0 flex-col gap-3 pt-4 pb-4 md:h-shell md:pt-6 lg:pt-7',
         FRAME_CLASS,
       )}
     >

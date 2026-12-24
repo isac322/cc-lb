@@ -98,6 +98,7 @@ export function PrincipalDetail({
   onViewChange,
   issueKey,
   requests,
+  requestsRange,
   range,
   onBack,
 }: {
@@ -108,6 +109,8 @@ export function PrincipalDetail({
   issueKey: boolean;
   /** Requests in the shared range; undefined while unknown. */
   requests: number | undefined;
+  /** The range `requests` was counted in; the chosen one may still load. */
+  requestsRange: TimePreset;
   range: TimePreset;
   onBack: () => void;
 }) {
@@ -240,7 +243,7 @@ export function PrincipalDetail({
     },
     {
       id: 'audit',
-      label: 'View changes in Audit',
+      label: 'Open in Audit',
       icon: <FileClock aria-hidden="true" />,
       to: auditLink({ kind: 'principal', id: principal.id }),
     },
@@ -356,7 +359,7 @@ export function PrincipalDetail({
           {
             id: 'policy',
             label: 'Policy',
-            content: <PolicyTab principal={principal} />,
+            content: <PolicyTab principal={principal} usedBy={usedBy} />,
           },
           {
             id: 'keys',
@@ -381,7 +384,7 @@ export function PrincipalDetail({
         open={canEdit && dialog === 'off'}
         principal={principal}
         requests={requests}
-        range={range}
+        range={requestsRange}
         pending={toggle.isPending}
         error={toggle.error ? saveErrorText(toggle.error) : undefined}
         onCancel={() => {
@@ -394,7 +397,7 @@ export function PrincipalDetail({
         open={canDelete && dialog === 'delete'}
         principal={principal}
         requests={requests}
-        range={range}
+        range={requestsRange}
         onCancel={() => setDialog(null)}
         onTurnOff={
           canEdit && principal.enabled ? () => setDialog('off') : undefined

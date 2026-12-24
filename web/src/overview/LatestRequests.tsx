@@ -74,7 +74,7 @@ export function LatestRequests({
       titleAddon={<FeedLiveStatus feed={feed} held={held} />}
       action={
         <LogsLink target={target} className={SECTION_LINK_CLASS}>
-          Open logs
+          Open in Logs
         </LogsLink>
       }
     >

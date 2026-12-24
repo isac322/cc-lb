@@ -235,4 +235,54 @@ describe('PrincipalProviderTable with every provider', () => {
       expect(screen.getAllByText(label)).toHaveLength(columns ? 1 : 2);
     },
   );
+
+  it('stacks cost and share under the name where no column fits', () => {
+    // 326 px at 200% text.
+    vi.spyOn(Element.prototype, 'getBoundingClientRect').mockReturnValue(
+      new DOMRect(0, 0, 326, 0),
+    );
+    document.documentElement.style.fontSize = '32px';
+    try {
+      show([row('Ada', 'priced', 2_500_000), row('Bob', 'priced', 7_500_000)]);
+      expect(screen.queryByRole('table')).toBeNull();
+      const names = () =>
+        screen
+          .getAllByTestId('multi-provider-principal-row')
+          .map((item) => within(item).getByRole('link').textContent);
+      expect(names()).toEqual(['Bob', 'Ada']);
+      expect(
+        screen.getAllByTestId('multi-provider-principal-row')[0]?.textContent,
+      ).toContain('$7.50');
+      fireEvent.click(screen.getByRole('button', { name: 'Total cost' }));
+      expect(names()).toEqual(['Ada', 'Bob']);
+    } finally {
+      document.documentElement.style.fontSize = '';
+    }
+  });
+
+  it.each([1200, 326])(
+    'blames the filter, without a total, at %d px',
+    (width) => {
+      vi.spyOn(Element.prototype, 'getBoundingClientRect').mockReturnValue(
+        new DOMRect(0, 0, width, 0),
+      );
+      const clear = vi.fn();
+      render(
+        <PrincipalProviderTable
+          rows={[row('Ada', 'priced', 2_500_000)]}
+          providers={['anthropic']}
+          loading={false}
+          error={false}
+          filter="zzzz"
+          onClearFilter={clear}
+        />,
+      );
+      expect(
+        screen.getByRole('heading', { name: /^No principals match .zzzz.$/ }),
+      ).toBeDefined();
+      expect(screen.queryByText('Total')).toBeNull();
+      fireEvent.click(screen.getByRole('button', { name: 'Clear search' }));
+      expect(clear).toHaveBeenCalledOnce();
+    },
+  );
 });

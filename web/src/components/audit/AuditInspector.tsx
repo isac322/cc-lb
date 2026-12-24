@@ -12,6 +12,7 @@ import {
   auditActorKind,
   auditPayload,
   cleanAuditPayload,
+  keyEnding,
   type NameMaps,
   type ParsedAction,
   readableValue,
@@ -150,12 +151,8 @@ function useRecordedDetails(row: AuditRow | null, maps: NameMaps): Detail[] {
         mono: false,
       });
     } else if (key === 'key_hint') {
-      push({
-        key,
-        label,
-        text: String(value).replace(/^.*\.\.\./, ''),
-        mono: true,
-      });
+      const ending = keyEnding(String(value));
+      if (ending) push({ key, label, text: ending, mono: true });
     } else if (/^expires$|_unix_secs$/.test(key) && Number(value) > 0) {
       push({
         key,

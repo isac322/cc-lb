@@ -1,18 +1,12 @@
-import { Input } from '@ui-sdk/react/input';
-import { Search, Wrench } from 'lucide-react';
+import { Wrench } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import type { AdminSession } from '../../lib/authSession';
 import type { ActorAssignment, RbacRole } from '../../lib/rbac';
 import { DirtyGuardDialog, useDirtyGuard } from '../kit/DirtyGuard';
 import { Inspector } from '../kit/Inspector';
-import {
-  Button,
-  cx,
-  EmptyState,
-  INPUT_SM_CLASS,
-  Notice,
-  ToggleSwitch,
-} from '../ui/primitives';
+import { NoMatches } from '../ui/NoMatches';
+import { Button, cx, Notice, ToggleSwitch } from '../ui/primitives';
+import { SearchInput } from '../ui/SearchInput';
 import { Select } from '../ui/Select';
 import {
   Table,
@@ -154,23 +148,13 @@ export function AccessPeople({
         }
       >
         <div className="flex flex-wrap items-center gap-x-3 gap-y-3">
-          <div className="relative min-w-0 flex-1 basis-60 sm:max-w-form">
-            <Search
-              className="pointer-events-none absolute inset-y-0 left-2.5 my-auto size-4 text-text-faint"
-              strokeWidth={1.75}
-              aria-hidden="true"
-            />
-            <Input
-              type="search"
-              aria-label="Filter people"
-              value={view.q ?? ''}
-              onChange={(event) =>
-                onView({ q: event.target.value || undefined })
-              }
-              placeholder="Filter by name or email"
-              className={cx(INPUT_SM_CLASS, 'pl-8')}
-            />
-          </div>
+          <SearchInput
+            aria-label="Filter people"
+            value={view.q ?? ''}
+            onValueChange={(q) => onView({ q: q || undefined })}
+            placeholder="Filter by name, email or subject"
+            className="flex-1 basis-60 sm:max-w-form"
+          />
           <div className="w-44 max-sm:w-full">
             <Select
               aria-label="Filter by role"
@@ -238,13 +222,11 @@ export function AccessPeople({
             </Table>
           </div>
         ) : (
-          <EmptyState
-            title="Nobody matches"
-            action={
-              <Button onClick={() => onView({ role: undefined, q: undefined })}>
-                Clear filters
-              </Button>
-            }
+          <NoMatches
+            headingLevel={3}
+            noun="people"
+            query={view.q}
+            onClear={() => onView({ role: undefined, q: undefined })}
           />
         )}
       </Inspector>
@@ -349,7 +331,7 @@ function PersonRow({
           )}
           <Button
             variant="ghost"
-            className="shrink-0 !text-accent-text @max-xl:-mr-3"
+            className="shrink-0 @max-xl:-mr-3"
             aria-label={
               editsRoles ? `Edit roles of ${name}` : `Details of ${name}`
             }

@@ -37,15 +37,18 @@ vi.mock('@tanstack/react-router', async () => {
     Link: ({
       children,
       to,
-      search: _search,
+      search,
       ...rest
     }: {
       children: React.ReactNode;
       to?: string;
-      search?: unknown;
+      search?: Record<string, string>;
       [key: string]: unknown;
     }) => (
-      <a href={to ?? '#'} {...rest}>
+      <a
+        href={`${to ?? '#'}${search ? `?${new URLSearchParams(search)}` : ''}`}
+        {...rest}
+      >
         {children}
       </a>
     ),
@@ -129,6 +132,7 @@ const HEADER_ISSUER: FederationIssuer = {
   proxy_header: 'cf-access-jwt-assertion',
 };
 
+const refetchStatus = vi.fn();
 const refetchIssuers = vi.fn();
 const refetchRules = vi.fn();
 
@@ -195,9 +199,10 @@ function choice(defaultId: string | null, hidden: string[] = []) {
 }
 
 function mockStatus(status: object) {
-  vi.mocked(queries.useStatus).mockReturnValue(
-    loaded({ uptime_secs: 120, ...status }) as never,
-  );
+  vi.mocked(queries.useStatus).mockReturnValue({
+    refetch: refetchStatus,
+    ...loaded({ uptime_secs: 120, ...status }),
+  } as never);
 }
 
 function mockPrincipals(principals: object[]) {
@@ -402,7 +407,7 @@ test('a hidden issuer is neither picked nor listed', async () => {
     buildConnectAgentPrompt(defaults({ issuer: ISSUER })),
   );
   openOptions();
-  await user.click(screen.getByRole('combobox', { name: 'Federation issuer' }));
+  await user.click(screen.getByRole('combobox', { name: 'Identity provider' }));
   await screen.findByRole('option', { name: 'google-corp' });
   expect(screen.queryByRole('option', { name: 'cloudflare-warp' })).toBeNull();
   view.unmount();
@@ -499,7 +504,9 @@ test.each([
     fireEvent.focus(field);
     fireEvent.change(field, { target: { value: wrong } });
     const errorId = field.getAttribute('aria-describedby');
-    expect(document.getElementById(errorId!)?.textContent).toMatch(/must|may/);
+    expect(document.getElementById(errorId!)?.textContent).toMatch(
+      /must|may|^Enter a full URL/,
+    );
     expect(button('Copy prompt').getAttribute('aria-describedby')).toBe(
       errorId,
     );
@@ -626,7 +633,7 @@ test('lists only enabled issuers and rules, and drops a choice that gets turned 
   expect(screen.queryByRole('option', { name: /eng-off/ })).toBeNull();
   await user.keyboard('{Escape}');
 
-  await user.click(screen.getByRole('combobox', { name: 'Federation issuer' }));
+  await user.click(screen.getByRole('combobox', { name: 'Identity provider' }));
   await screen.findByRole('option', { name: 'google-corp' });
   expect(screen.queryByRole('option', { name: 'retired-okta' })).toBeNull();
   await user.click(await screen.findByRole('option', { name: 'second-idp' }));
@@ -649,9 +656,9 @@ test('an issuer without a rule has no text to copy and no header mode', async ()
   mockFederation([HEADER_ISSUER, ISSUER], [RULE]);
   renderConnect();
   openOptions();
-  await choose(user, 'Federation issuer', 'cloudflare-warp');
+  await choose(user, 'Identity provider', 'cloudflare-warp');
   expect(
-    screen.getByText('Selected issuer has no enabled mapping rule'),
+    screen.getByText('This identity provider has no enabled mapping rule'),
   ).toBeDefined();
   expect(screen.queryByRole('button', { name: 'Copy prompt' })).toBeNull();
   await user.click(
@@ -705,7 +712,7 @@ test('a failed read offers Retry and is not shown as unconfigured', () => {
   mockRules(loaded({ rules: [] }));
   const view = renderConnect();
   expect(screen.queryByText('Federation is not configured yet')).toBeNull();
-  expect(screen.getByText('Failed to load federation status')).toBeDefined();
+  expect(screen.getByText('Could not load sign-in settings')).toBeDefined();
   fireEvent.click(button('Retry'));
   expect(refetchIssuers).toHaveBeenCalledTimes(1);
   expect(refetchRules).toHaveBeenCalledTimes(1);
@@ -714,4 +721,68 @@ test('a failed read offers Retry and is not shown as unconfigured', () => {
   view.rerender(page());
   expect(screen.getByText('Permission required')).toBeDefined();
   expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+});
+
+test.each(['issuers', 'rules', 'status'] as const)(
+  'does not guess a sign-in or an address while the %s cannot be read',
+  (part) => {
+    mockFederation([ISSUER], [RULE]);
+    const broken = failed(new Error('boom'));
+    if (part === 'issuers') mockIssuers(broken);
+    else if (part === 'rules') mockRules(broken);
+    else
+      vi.mocked(queries.useStatus).mockReturnValue({
+        refetch: refetchStatus,
+        ...broken,
+      } as never);
+    renderConnect();
+    expect(screen.getByText('Could not load sign-in settings')).toBeDefined();
+    expect(screen.queryByRole('button', { name: 'Copy prompt' })).toBeNull();
+    expect(screen.queryByText('Static proxy key')).toBeNull();
+    fireEvent.click(button('Retry'));
+    expect(refetchStatus).toHaveBeenCalledTimes(1);
+
+    // Choosing is still possible.
+    openOptions();
+    for (const radio of ['Federation', 'Static proxy key'])
+      expect(
+        screen.getByRole('radio', { name: radio }).getAttribute('aria-checked'),
+      ).toBe('false');
+    fireEvent.click(screen.getByRole('radio', { name: 'Static proxy key' }));
+    expect(button('Copy prompt')).toBeDefined();
+  },
+);
+
+test('a failed refresh keeps the setup that was read', () => {
+  mockFederation([ISSUER], [RULE]);
+  mockIssuers({
+    ...failed(new Error('boom')),
+    data: { issuers: [ISSUER] },
+  });
+  renderConnect();
+  expect(shownText()).toContain('google-corp');
+  expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+});
+
+test('a role that may not read federation still gets the static key', () => {
+  const denied = failed(new ApiError(403, 'forbidden', null, 'forbidden'));
+  mockIssuers(denied);
+  mockRules(denied);
+  renderConnect();
+  expect(shownText()).toContain('.config/cc-lb/proxy-key');
+});
+
+test('leads to issuing a key with the options closed', () => {
+  routeMocks.search = { auth: 'static' };
+  renderConnect();
+  expect(button('Options').getAttribute('aria-expanded')).toBe('false');
+  expect(
+    screen
+      .getByRole('link', { name: 'Issue key in Principals' })
+      .getAttribute('href'),
+  ).toBe('/principals?action=issue-key');
+  openOptions();
+  expect(
+    screen.getAllByRole('link', { name: 'Issue key in Principals' }),
+  ).toHaveLength(1);
 });

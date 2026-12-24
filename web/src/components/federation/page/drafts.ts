@@ -4,7 +4,6 @@ import type {
   CreateFederationIssuerInput,
   CreateFederationRuleInput,
   FederationIssuer,
-  FederationJitLimit,
   FederationJitNameSource,
   FederationJitTemplate,
   FederationMappingMode,
@@ -12,6 +11,7 @@ import type {
   FederationRule,
   UpdateFederationRuleInput,
 } from '../../../lib/api';
+import { type CapDraft, filledCaps } from '../../principals/LimitsEditor';
 import {
   isLoopbackHostname,
   normalizeAndValidateFallbackSubjectClaim,
@@ -219,7 +219,7 @@ export interface RuleDraft {
   ttlUnit: TtlUnit;
   models: string;
   upstreams: string[];
-  limits: FederationJitLimit[];
+  limits: CapDraft[];
   enabled: boolean;
 }
 
@@ -429,7 +429,7 @@ export function templateOf(draft: RuleDraft): FederationJitTemplate {
     name_source: draft.nameSource,
     allowed_models: splitList(draft.models),
     allowed_upstreams: draft.upstreams,
-    default_limits: draft.limits,
+    default_limits: filledCaps(draft.limits),
   };
 }
 
@@ -465,6 +465,7 @@ export interface RuleErrors {
   fallback?: string;
   target?: string;
   ttl?: string;
+  limits?: string;
 }
 
 function conditionError(
@@ -546,6 +547,12 @@ export function ruleErrors(
     !claimsOf(draft).sub_exact
   ) {
     errors.fallback = 'This needs a “Subject is” condition';
+  }
+  if (
+    draft.mode === 'jit_human' &&
+    draft.limits.some((cap) => cap.cap_micros === null)
+  ) {
+    errors.limits = 'Enter a number for every cap';
   }
   const secs = ttlSecs(draft);
   if (!Number.isInteger(secs) || secs < 1 || secs > MAX_TTL_SECS) {

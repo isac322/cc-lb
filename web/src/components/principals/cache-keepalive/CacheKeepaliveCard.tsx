@@ -135,7 +135,7 @@ export function CacheKeepaliveCard({
           summaryQ.isError ? (
             <Notice
               tone="danger"
-              title="The keepalive summary could not be loaded"
+              title="Could not load the keepalive summary"
               action={
                 <Button onClick={() => summaryQ.refetch()}>
                   Retry summary

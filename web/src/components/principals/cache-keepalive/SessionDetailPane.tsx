@@ -188,7 +188,7 @@ export function SessionDetailPane({
           <p className="text-title-card text-text">
             {gone
               ? 'This session is no longer available'
-              : 'The session could not be loaded'}
+              : 'Could not load the session'}
           </p>
           <p className="mt-1 text-body text-text-muted">
             {gone

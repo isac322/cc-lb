@@ -9,7 +9,15 @@ import {
   useRef,
   useState,
 } from 'react';
-import { cx, Drawer, IconButton } from '../ui/primitives';
+import { PermissionState } from '../ui/PermissionState';
+import {
+  Button,
+  cx,
+  Drawer,
+  EmptyState,
+  IconButton,
+  Skeleton,
+} from '../ui/primitives';
 import { useElementWidth } from './useElementWidth';
 
 const PANEL_WIDTH = 400;
@@ -335,5 +343,58 @@ export function InspectorGroup({
         </div>
       ) : null}
     </section>
+  );
+}
+
+export type LookupState = 'loading' | 'missing' | 'denied' | 'failed';
+
+/** Stands in for an item opened by its ID while there is nothing to show. */
+export function InspectorLookup({
+  noun,
+  id,
+  state,
+  onRetry,
+}: {
+  /** What the ID names, e.g. "request". */
+  noun: string;
+  id: string;
+  state: LookupState;
+  onRetry?: () => void;
+}) {
+  if (state === 'failed') {
+    return (
+      <EmptyState
+        title={`Could not load this ${noun}`}
+        action={<Button onClick={onRetry}>Retry</Button>}
+      />
+    );
+  }
+  if (state === 'denied') return <PermissionState headingLevel={3} />;
+  if (state === 'missing') {
+    return (
+      <EmptyState
+        title={`No ${noun} with this ID`}
+        description={
+          <>
+            <span className="font-mono text-data [overflow-wrap:anywhere]">
+              {id}
+            </span>{' '}
+            is not recorded. Check the ID; old ones are removed after the
+            retention period.
+          </>
+        }
+      />
+    );
+  }
+  return (
+    <div
+      role="status"
+      aria-label={`Loading ${noun}`}
+      className="space-y-3 py-2"
+    >
+      <Skeleton className="h-5 w-4/5" />
+      <Skeleton className="h-5 w-3/5" />
+      <Skeleton className="mt-6 h-40 w-full" />
+    </div>
   );
 }

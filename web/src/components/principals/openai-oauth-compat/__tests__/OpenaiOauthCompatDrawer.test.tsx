@@ -54,7 +54,7 @@ function renderDrawer(principal = principalOf(), onOpenChange = vi.fn()) {
 }
 
 const search = (text: string) =>
-  fireEvent.change(screen.getByLabelText('Search compatibility settings'), {
+  fireEvent.input(screen.getByLabelText('Search compatibility settings'), {
     target: { value: text },
   });
 const row = (key: string) =>
@@ -122,7 +122,7 @@ describe('OpenaiOauthCompatDrawer', () => {
     expect(row('hosted_tools')).toBeDefined();
     search('zzz');
     expect(screen.getByRole('status').textContent).toContain('zzz');
-    fireEvent.click(screen.getByRole('button', { name: 'Clear search' }));
+    fireEvent.click(screen.getByText('Clear search'));
     expect(row('sampling')).toBeDefined();
   });
 

@@ -20,7 +20,14 @@ import { CheckboxInput } from '../../ui/NativeControls';
 import { ProviderLogo } from '../../ui/ProviderLogo';
 import { Button, Notice, Skeleton } from '../../ui/primitives';
 import { UpstreamType } from '../../ui/UpstreamType';
-import { LimitsEditor } from '../LimitsEditor';
+import {
+  BLANK_CAP,
+  type CapDraft,
+  filledCaps,
+  focusBlankCap,
+  LimitsEditor,
+} from '../LimitsEditor';
+import { useZeroCapConfirm } from '../ZeroCapConfirm';
 import {
   AccessForm,
   type AccessMode,
@@ -33,6 +40,7 @@ import {
   useRefreshOnConflict,
   useSetAllowedUpstreams,
 } from './accessMutations';
+import { CurrentUse } from './CapUse';
 import { ModelPicker, useSeenModels } from './ModelPicker';
 import {
   CAP_RULE,
@@ -131,6 +139,7 @@ export function ModelsEditor({
     if (!dirty) return onCancel();
     // Dropping the restriction widens access: say so first.
     if (draft.mode === 'any' && principal.allowed_models.length > 0) {
+      save.reset();
       setConfirming(true);
       return;
     }
@@ -299,6 +308,7 @@ export function UpstreamsEditor({
       noneServes ||
       (draft.mode === 'any' && principal.allowed_upstreams.length > 0)
     ) {
+      save.reset();
       setConfirming(true);
       return;
     }
@@ -367,7 +377,7 @@ export function UpstreamsEditor({
             ) : (
               <Notice
                 tone="danger"
-                title="Upstreams could not be loaded"
+                title="Could not load upstreams"
                 action={
                   <Button onClick={() => void inventory.refetch()}>
                     Retry
@@ -480,28 +490,45 @@ export function UpstreamsEditor({
   );
 }
 
+// A cap without an amount is not a change yet, so leaving it asks nothing.
+const sameCapDrafts = (a: readonly CapDraft[], b: readonly CapDraft[]) =>
+  sameCaps(filledCaps(a), filledCaps(b));
+
 export function CapsEditor({
   principal,
+  usedBy,
   onDirty,
   onCancel,
   onSaved,
-}: AccessEditorProps) {
+}: AccessEditorProps & {
+  /** Whose use is summed: "all keys together"; undefined for just one. */
+  usedBy: string | undefined;
+}) {
   const save = useUpdatePrincipalDefaultLimits();
   const refresh = useRefreshOnConflict();
   const writing = usePrincipalWritePending(principal.id) > 0;
-  const { draft, setDraft, dirty, conflict, keepMine } = useAccessDraft({
+  const { draft, setDraft, dirty, conflict, keepMine } = useAccessDraft<
+    readonly CapDraft[]
+  >({
     current: principal.default_limits,
-    same: sameCaps,
+    initial:
+      principal.default_limits.length > 0
+        ? principal.default_limits
+        : [BLANK_CAP],
+    same: sameCapDrafts,
     onDirty,
   });
   const [confirming, setConfirming] = useState(false);
+  const [showBlank, setShowBlank] = useState(false);
+  const editorRef = useRef<HTMLDivElement>(null);
+  const zeroCaps = useZeroCapConfirm();
   const blocking = draft.some((cap) => cap.cap_micros === 0);
 
   const write = () =>
     save.mutate(
       {
         id: principal.id,
-        default_limits: draft,
+        default_limits: filledCaps(draft),
         expected_revision: principal.revision,
       },
       {
@@ -516,13 +543,19 @@ export function CapsEditor({
         onError: refresh,
       },
     );
-  const submit = () => {
+  const submit = async () => {
+    if (draft.some((cap) => cap.cap_micros === null)) {
+      setShowBlank(true);
+      focusBlankCap(editorRef.current);
+      return;
+    }
     if (!dirty) return onCancel();
-    if (draft.length === 0 && principal.default_limits.length > 0) {
+    if (draft.length === 0) {
+      save.reset();
       setConfirming(true);
       return;
     }
-    write();
+    if (await zeroCaps.confirm(principal.name, filledCaps(draft))) write();
   };
 
   return (
@@ -539,21 +572,32 @@ export function CapsEditor({
       locked={writing && !save.isPending}
       onKeepMine={keepMine}
       onCancel={onCancel}
-      onSubmit={submit}
+      onSubmit={() => void submit()}
     >
       <p className="pt-1 text-body text-text-muted">
         {draft.length === 0 ? 'No caps' : CAP_RULE}
       </p>
-      <LimitsEditor
-        value={draft}
-        onChange={setDraft}
-        disabled={save.isPending}
-      />
+      <div ref={editorRef}>
+        <LimitsEditor
+          autoFocus
+          value={draft}
+          onChange={(next) => {
+            setShowBlank(false);
+            setDraft(next);
+          }}
+          disabled={save.isPending}
+          showBlank={showBlank}
+          renderUse={(cap) => (
+            <CurrentUse cap={cap} principalId={principal.id} usedBy={usedBy} />
+          )}
+        />
+      </div>
       {blocking ? (
         <Notice tone="warning">
           A cap of 0 refuses every request it applies to.
         </Notice>
       ) : null}
+      {zeroCaps.dialog}
       <ImpactDialog
         open={confirming}
         tone="neutral"

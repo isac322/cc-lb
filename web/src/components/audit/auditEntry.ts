@@ -459,3 +459,8 @@ export function cleanAuditPayload(
   }
   return out;
 }
+
+/** The last characters in a key hint; short keys are recorded without them. */
+export function keyEnding(hint: string | null | undefined): string | null {
+  return hint?.match(/\.\.\.([^.]+)$/)?.[1] ?? null;
+}

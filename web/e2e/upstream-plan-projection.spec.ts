@@ -188,7 +188,7 @@ for (const viewport of [
     await expect(row(REGULAR_ID)).toBeVisible();
 
     await search.fill(LATE_PLAN);
-    await expect(page.getByText(`No upstreams match "${LATE_PLAN}"`)).toBeVisible();
+    await expect(page.getByText(`No upstreams match “${LATE_PLAN}”`)).toBeVisible();
     expect(metadataGets).toEqual([]);
 
     backfillPlan();

@@ -4,7 +4,7 @@ import { useState } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { PrincipalDefaultLimit } from '../../lib/queries';
 import { createSdkTestAgent } from '../../lib/test-utils/ui-sdk';
-import { LimitsEditor } from './LimitsEditor';
+import { type CapDraft, LimitsEditor } from './LimitsEditor';
 
 const formatter = new Intl.NumberFormat();
 const decimal =
@@ -18,10 +18,10 @@ const initialLimit: PrincipalDefaultLimit = {
 
 function renderEditor(initial: PrincipalDefaultLimit = initialLimit) {
   const user = userEvent.setup();
-  const onSave = vi.fn<(limits: PrincipalDefaultLimit[]) => void>();
+  const onSave = vi.fn<(limits: CapDraft[]) => void>();
 
   function Editor() {
-    const [limits, setLimits] = useState([initial]);
+    const [limits, setLimits] = useState<CapDraft[]>([initial]);
     return (
       <>
         <LimitsEditor value={limits} onChange={setLimits} />
@@ -33,7 +33,7 @@ function renderEditor(initial: PrincipalDefaultLimit = initialLimit) {
   }
 
   render(<Editor />);
-  async function expectSavedAll(limits: PrincipalDefaultLimit[]) {
+  async function expectSavedAll(limits: CapDraft[]) {
     await user.click(screen.getByRole('button', { name: 'Save limits' }));
     expect(onSave).toHaveBeenCalledExactlyOnceWith(limits);
   }
@@ -42,7 +42,7 @@ function renderEditor(initial: PrincipalDefaultLimit = initialLimit) {
     windowInput: screen.queryByLabelText<HTMLInputElement>(
       'Every (up to 7 days)',
     )!,
-    expectSaved: (patch: Partial<PrincipalDefaultLimit>) =>
+    expectSaved: (patch: Partial<CapDraft>) =>
       expectSavedAll([{ ...initial, ...patch }]),
     expectSavedAll,
   };
@@ -125,6 +125,14 @@ describe('LimitsEditor', () => {
     },
   );
 
+  it('does not take an emptied amount for 0', async () => {
+    const { user, expectSaved } = renderEditor();
+    await user.clear(cap());
+    await user.tab();
+    expect(cap().value).toBe('');
+    await expectSaved({ cap_micros: null });
+  });
+
   it('asks no period for requests at once and stops at the server maximum', async () => {
     const { user, expectSaved } = renderEditor({
       kind: 'concurrent',
@@ -158,13 +166,18 @@ describe('LimitsEditor', () => {
     const { user, expectSavedAll } = renderEditor();
     await user.click(screen.getByRole('button', { name: 'Add cap' }));
     expect(screen.getAllByRole('group')).toHaveLength(2);
+    const added = within(
+      screen.getByRole('group', { name: 'Cap 2' }),
+    ).getByLabelText<HTMLInputElement>('At most');
+    expect(added.value).toBe('');
+    expect(document.activeElement).toBe(added);
     await user.click(
       within(screen.getByRole('group', { name: 'Cap 1' })).getByRole('button', {
         name: 'Remove the requests cap',
       }),
     );
     await expectSavedAll([
-      { kind: 'requests', window_secs: 60, cap_micros: 0 },
+      { kind: 'requests', window_secs: 60, cap_micros: null },
     ]);
   });
 

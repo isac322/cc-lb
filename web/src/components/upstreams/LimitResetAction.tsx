@@ -31,6 +31,7 @@ import {
   presentCoupon,
   presentCouponEffects,
 } from '../../lib/couponPresentation';
+import { reportFailure } from '../../lib/errors';
 import { useUpstreamStates } from '../../lib/hooks/useUpstreamStates';
 import {
   claimErrorReason,
@@ -559,9 +560,7 @@ export function LimitResetAction({
             );
             return;
           }
-          toast.error(
-            error instanceof Error ? error.message : 'Reset request failed',
-          );
+          reportFailure('The limit was not reset', error);
         },
         onSettled: () => {
           dispatchLatch.current = false;

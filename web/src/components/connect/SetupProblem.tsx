@@ -19,15 +19,13 @@ export function SetupProblem({
       return null;
     case 'federation-denied':
       return <PermissionState />;
-    case 'federation-error':
+    case 'not-loaded':
       return (
         <Notice
           tone="danger"
-          title="Failed to load federation status"
-          action={<Button onClick={setup.retryFederation}>Retry</Button>}
-        >
-          Could not verify configured OIDC issuers and mapping rules.
-        </Notice>
+          title="Could not load sign-in settings"
+          action={<Button onClick={setup.retry}>Retry</Button>}
+        />
       );
     case 'federation-missing':
       return (
@@ -40,18 +38,18 @@ export function SetupProblem({
             </Link>
           }
         >
-          Requires at least one enabled OIDC issuer and mapping rule.
+          Requires at least one enabled identity provider and mapping rule.
         </Notice>
       );
     case 'rule-missing':
       return (
         <Notice
           tone="warning"
-          title="Selected issuer has no enabled mapping rule"
+          title="This identity provider has no enabled mapping rule"
         >
           Enable or create a mapping rule for{' '}
           <span className="font-medium">
-            {setup.issuer?.name ?? 'this issuer'}
+            {setup.issuer?.name ?? 'this provider'}
           </span>{' '}
           in{' '}
           <Link to="/federation" className={TEXT_LINK_CLASS}>

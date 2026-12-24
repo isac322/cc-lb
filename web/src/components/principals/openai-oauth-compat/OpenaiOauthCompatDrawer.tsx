@@ -1,5 +1,3 @@
-import { Input } from '@ui-sdk/react/input';
-import { Search } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { toast } from 'sonner';
 import type {
@@ -17,15 +15,15 @@ import { DirtyGuardDialog, useDirtyGuard } from '../../kit/DirtyGuard';
 import { InspectorGroup } from '../../kit/Inspector';
 import { ValueRow } from '../../kit/ValueRow';
 import { ChoiceRows } from '../../plugins/slots/ChainPath';
+import { NoMatches } from '../../ui/NoMatches';
 import {
   Button,
   ConfirmDialog,
-  cx,
   Drawer,
-  INPUT_CLASS,
   Notice,
   Section,
 } from '../../ui/primitives';
+import { SearchInput } from '../../ui/SearchInput';
 import {
   ConflictNotice,
   changedKeys,
@@ -312,7 +310,7 @@ export function OpenaiOauthCompatDrawer({
             <div data-testid="openai-oauth-compat-policy-unavailable">
               <Notice
                 tone="warning"
-                title="The server defaults could not be loaded"
+                title="Could not load the server defaults"
                 action={<Button onClick={() => config.refetch()}>Retry</Button>}
               >
                 Read-only until they load.
@@ -320,32 +318,22 @@ export function OpenaiOauthCompatDrawer({
             </div>
           ) : null}
 
-          <label className="relative block">
-            <span className="sr-only">Search compatibility settings</span>
-            <Search
-              aria-hidden="true"
-              strokeWidth={1.75}
-              className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-text-faint"
-            />
-            <Input
-              type="search"
-              value={search}
-              onChange={(event) => setSearch(event.target.value)}
-              placeholder={`Search ${FIELDS.length} settings`}
-              className={cx(INPUT_CLASS, 'pl-8')}
-              data-testid="openai-oauth-compat-search"
-            />
-          </label>
+          <SearchInput
+            aria-label="Search compatibility settings"
+            value={search}
+            onValueChange={setSearch}
+            placeholder={`Search ${FIELDS.length} settings`}
+            data-testid="openai-oauth-compat-search"
+          />
 
           {nothingFound ? (
-            <div>
-              <p className="text-body text-text" role="status">
-                No setting matches "{search.trim()}".
-              </p>
-              <Button className="mt-3" onClick={() => setSearch('')}>
-                Clear search
-              </Button>
-            </div>
+            <NoMatches
+              headingLevel={3}
+              noun="settings"
+              query={search}
+              clearLabel="Clear search"
+              onClear={() => setSearch('')}
+            />
           ) : null}
 
           {shownOverrides.length > 0 ? (

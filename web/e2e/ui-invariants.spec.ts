@@ -69,12 +69,12 @@ function loadDeclaredFrames(): Record<string, FrameKind> {
   return frames;
 }
 
-/** `pad`: the frame's side padding; the tops are the space above the content. */
+/** `pad`: the frame's side padding; `top`: the space above the content. */
 const VIEWPORTS = [
-  { width: 390, height: 844, pad: 16, docTop: 16, consoleTop: 16 },
-  { width: 768, height: 900, pad: 24, docTop: 24, consoleTop: 20 },
-  { width: 1024, height: 900, pad: 28, docTop: 28, consoleTop: 20 },
-  { width: 1440, height: 900, pad: 28, docTop: 28, consoleTop: 20 },
+  { width: 390, height: 844, pad: 16, top: 16 },
+  { width: 768, height: 900, pad: 24, top: 24 },
+  { width: 1024, height: 900, pad: 28, top: 28 },
+  { width: 1440, height: 900, pad: 28, top: 28 },
 ] as const;
 
 interface RouteScenario {
@@ -752,8 +752,7 @@ for (const vp of VIEWPORTS) {
         expect(m.paddingLeft, `FR3 ${at}`).toBe(vp.pad);
         expect(m.paddingRight, `FR3 ${at}`).toBe(vp.pad);
         // H2: a page without a description has nothing above its content.
-        const top = kind === 'console' ? vp.consoleTop : vp.docTop;
-        expect(Math.abs((m.contentTop ?? 0) - top), `FR4/H2 ${at}`).toBeLessThanOrEqual(1);
+        expect(Math.abs((m.contentTop ?? 0) - vp.top), `FR4/H2 ${at}`).toBeLessThanOrEqual(1);
       }
 
       const panes =

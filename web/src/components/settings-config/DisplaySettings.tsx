@@ -214,6 +214,11 @@ const LivePreviewClock = memo(function LivePreviewClock({
   );
 });
 
+/** Beside a list, which stands 2 px lower than the text of a value. */
+function EditedLabel({ children }: { children: string }) {
+  return <span className="block @xl:pt-0.5">{children}</span>;
+}
+
 export function DisplaySettings() {
   const { locale, effective, setLocale } = useLocale();
   const { timezone, effective: effectiveTz, setTimezone } = useTimezone();
@@ -242,7 +247,7 @@ export function DisplaySettings() {
       <PlaceHeading title="Display" />
       <div className="border-t border-subtle">
         <ValueRow
-          label="Language and region"
+          label={<EditedLabel>Language and region</EditedLabel>}
           value={effective}
           editLabel="Edit language and region"
           editor={
@@ -256,7 +261,7 @@ export function DisplaySettings() {
           }
         />
         <ValueRow
-          label="Time zone"
+          label={<EditedLabel>Time zone</EditedLabel>}
           value={effectiveTz}
           editLabel="Edit time zone"
           editor={

@@ -1,11 +1,14 @@
 import { getRouteApi } from '@tanstack/react-router';
 import { Plus } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { useContext, useEffect, useMemo, useState } from 'react';
 import { isPermissionDenied } from '../../../lib/api';
 import { useOrdinaryPermission } from '../../../lib/authSession';
+import { serverSentence } from '../../../lib/errors';
+import { useShownRange } from '../../../lib/hooks/useShownRange';
 import { useNumbers } from '../../../lib/numbers';
 import { isIndeterminatePricing } from '../../../lib/pricingCompleteness';
 import { type Principal, usePrincipals, useUsage } from '../../../lib/queries';
+import { OpenSearchContext } from '../../layout/RouteStates';
 import { PrincipalsListEmpty } from '../../onboarding/ListEmptyStates';
 import {
   EntityList,
@@ -52,8 +55,11 @@ function compareNames(a: Principal, b: Principal): number {
 /** What sets this principal apart from an unrestricted one. */
 function exceptions(principal: Principal): string[] {
   const facts: string[] = [];
-  if (principal.allowed_models.length > 0) facts.push('selected models');
-  if (principal.allowed_upstreams.length > 0) facts.push('selected upstreams');
+  const limited = [
+    principal.allowed_models.length > 0 ? 'models' : null,
+    principal.allowed_upstreams.length > 0 ? 'upstreams' : null,
+  ].filter((what) => what !== null);
+  if (limited.length > 0) facts.push(`limited ${limited.join(', ')}`);
   if (principal.default_limits.length > 0) facts.push('capped');
   if (principal.cache_keepalive?.enabled) facts.push('keepalive');
   if (countOpenaiOauthCompatOverrides(principal.openai_oauth_compat) > 0) {
@@ -65,6 +71,8 @@ function exceptions(principal: Principal): string[] {
 export function PrincipalsPage() {
   const can = useOrdinaryPermission();
   const mayCreate = can('principals:create');
+  const mayIssue = can('principal_keys:issue');
+  const openSearch = useContext(OpenSearchContext);
   const numbers = useNumbers();
   const layout = useSplitLayout();
   const navigate = route.useNavigate();
@@ -101,6 +109,7 @@ export function PrincipalsPage() {
     undefined,
     'totals',
   );
+  const shownRange = useShownRange(range, usage.isPlaceholderData);
   const totals = useMemo(
     () =>
       new Map(
@@ -187,14 +196,29 @@ export function PrincipalsPage() {
       resetScroll: false,
     });
 
+  const anyPrincipal = all.length > 0;
   useEffect(() => {
-    if (action !== 'new') return;
-    if (mayCreate) setCreateOpen(true);
+    if (!action) return;
+    if (action === 'new') {
+      if (mayCreate) setCreateOpen(true);
+    } else {
+      // The choice lists the principals, so it waits for them.
+      if (principals.isLoading) return;
+      if (mayIssue && anyPrincipal) openSearch?.('Issue key for ');
+    }
     void navigate({
       search: (previous) => ({ ...previous, action: undefined }),
       replace: true,
     });
-  }, [action, mayCreate, navigate]);
+  }, [
+    action,
+    mayCreate,
+    mayIssue,
+    anyPrincipal,
+    principals.isLoading,
+    openSearch,
+    navigate,
+  ]);
 
   // Side by side, the detail is never blank: open the first listed row.
   const firstId = result.visible[0]?.id;
@@ -248,7 +272,7 @@ export function PrincipalsPage() {
           <PrincipalToolbar
             filters={filters}
             offCount={offCount}
-            range={range}
+            range={shownRange}
             action={addButton}
             onChange={changeFilters}
           />
@@ -258,7 +282,7 @@ export function PrincipalsPage() {
           const used = totals.get(p.id);
           const facts = [KIND_LABEL[p.kind], ...exceptions(p)].join(', ');
           const tags = p.enabled ? facts : `Off, ${facts.toLowerCase()}`;
-          const period = RANGE_LABEL[range];
+          const period = RANGE_LABEL[shownRange];
           return {
             name: p.name,
             muted: !p.enabled,
@@ -278,9 +302,7 @@ export function PrincipalsPage() {
             ),
             caption: (
               <span className="flex items-baseline justify-between gap-3">
-                <span className="min-w-0 truncate" title={tags}>
-                  {tags}
-                </span>
+                <span className="min-w-0">{tags}</span>
                 {used?.requests ? (
                   <span
                     className="shrink-0 tabular-nums"
@@ -302,14 +324,12 @@ export function PrincipalsPage() {
           failed ? (
             <Notice
               tone="danger"
-              title="Principals could not be loaded"
+              title="Could not load principals"
               action={
                 <Button onClick={() => void principals.refetch()}>Retry</Button>
               }
             >
-              {principals.error instanceof Error
-                ? principals.error.message
-                : null}
+              {serverSentence(principals.error)}
             </Notice>
           ) : (
             <PrincipalsListEmpty
@@ -337,6 +357,7 @@ export function PrincipalsPage() {
                   ? undefined
                   : (totals.get(selected.id)?.requests ?? 0)
               }
+              requestsRange={shownRange}
               range={range}
               onBack={() => select(undefined)}
             />

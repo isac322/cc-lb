@@ -10,6 +10,7 @@ import {
   VertexCredentialTypeSchema,
 } from '../../../lib/api';
 import { useOrdinaryPermission } from '../../../lib/authSession';
+import { isStaleRevision } from '../../../lib/errors';
 import {
   useCreateUpstream,
   useInstallUpstreamApiKey,
@@ -24,7 +25,7 @@ import {
 import { FileInput } from '../../ui/NativeControls';
 import { Button, cx, Field, INPUT_CLASS, Notice } from '../../ui/primitives';
 import { FallbackLocationsField } from '../FallbackLocations';
-import { isStaleRevision, STALE_EDITOR_MESSAGE } from '../staleRevision';
+import { STALE_EDITOR_MESSAGE } from '../staleRevision';
 import {
   AddedNote,
   ChoiceList,

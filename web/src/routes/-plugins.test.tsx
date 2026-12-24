@@ -12,6 +12,7 @@ import { useState } from 'react';
 import { toast } from 'sonner';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { subscriptionPreference } from '../../e2e/issue1297Fixture';
+import { OpenSearchContext } from '../components/layout/RouteStates';
 import type { AuthSession } from '../lib/api';
 import { AuthSessionProvider } from '../lib/authSession';
 import type { PluginEntry, PluginReference } from '../lib/queries';
@@ -381,7 +382,24 @@ test('a row opens the full explanation of its plugin', async () => {
   }
 
   fireEvent.click(screen.getByRole('button', { name: 'Back to plugins' }));
-  expect(
+  expect(document.activeElement).toBe(
     await screen.findByRole('row', { name: /subscription-preference/ }),
-  ).toBeDefined();
+  );
+});
+
+test('a principal for a plugin is chosen in search, not for the operator', async () => {
+  const openSearch = vi.fn();
+  currentSearch = { plugin: pluginEntry.id };
+  entries = [pluginEntry];
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <OpenSearchContext value={openSearch}>
+        <Page />
+      </OpenSearchContext>
+    </QueryClientProvider>,
+  );
+  fireEvent.click(
+    await screen.findByRole('button', { name: 'Choose a principal' }),
+  );
+  expect(openSearch).toHaveBeenCalledExactlyOnceWith('Edit routing of ');
 });

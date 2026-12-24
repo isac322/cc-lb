@@ -1,7 +1,9 @@
+import { keepPreviousData } from '@tanstack/react-query';
 import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { savePendingLimitResetOp } from '../lib/limitResets';
+import { PROVIDER_LABELS } from '../lib/providers';
 import {
   asked,
   bucket,
@@ -112,6 +114,17 @@ describe('Overview', () => {
     overviewServer({ upstreams: [codex] });
     await renderOverview();
     expect(await screen.findByTestId('provider-overview')).toBeDefined();
+    expect((await section('Pool usage')).textContent).toContain(
+      PROVIDER_LABELS.openai,
+    );
+  });
+
+  it('says once that a pool has no reading', async () => {
+    overviewServer({ upstreams: [claude, codex] });
+    await renderOverview();
+    const card = within(await screen.findByTestId('provider-pool-anthropic'));
+    expect(await card.findByText('No limit reading yet.')).toBeDefined();
+    expect(card.queryByText(/No readings in this time range/)).toBeNull();
   });
 
   it('leads an empty installation to its first upstream', async () => {
@@ -135,7 +148,7 @@ describe('Overview', () => {
     });
     await renderOverview();
     const notice = await screen.findByRole('alert');
-    expect(notice.textContent).toContain('Upstreams could not be loaded');
+    expect(notice.textContent).toContain('Could not load upstreams');
     expect((await poolRow('anthropic', '5h')).textContent).toContain('40%');
 
     delete server.replies.upstreams;
@@ -150,7 +163,7 @@ describe('Overview', () => {
     });
     await renderOverview('/', { permissions: ['quotas:read', 'usage:read'] });
     expect((await poolRow('anthropic', '5h')).textContent).toContain('40%');
-    expect(screen.queryByText('Upstreams could not be loaded')).toBeNull();
+    expect(screen.queryByText('Could not load upstreams')).toBeNull();
   });
 
   it('says once that a role may not read limits, and asks for none', async () => {
@@ -286,6 +299,8 @@ describe('Overview', () => {
       await user.click(
         within(row).getByRole('button', { name: /about this figure/ }),
       );
+      // Amber is kept for limits that are nearly full.
+      expect(row.querySelector('.text-warn-text')).toBeNull();
       expect(
         await screen.findByText(
           '2 of 3 upstreams read. Old reading: claude-late.',
@@ -414,6 +429,64 @@ describe('Overview', () => {
       expect(window.localStorage.getItem('cclb.timeRange')).toBe('1h');
     });
 
+    it('says so while the figures are still those of the old range', async () => {
+      const user = userEvent.setup();
+      const server = overviewServer({
+        upstreams: [claude, codex],
+        pools: { anthropic: pool([poolWindow('5h', 40)]) },
+      });
+      await renderOverview('/providers/anthropic');
+      await screen.findByText('40%');
+      expect(screen.queryByText('Loading the new range')).toBeNull();
+      let answer = (_: unknown) => {};
+      server.replies['subscription-quotas/pool-history'] = () =>
+        new Promise((resolve) => {
+          answer = resolve;
+        });
+      await user.click(screen.getByRole('radio', { name: '24h' }));
+      expect(await screen.findByText('Loading the new range')).toBeDefined();
+      answer(pool([poolWindow('5h', 41)]));
+      await screen.findByText('41%');
+      expect(screen.queryByText('Loading the new range')).toBeNull();
+    });
+
+    it('keeps the old label with the old figures until the new ones are here', async () => {
+      const user = userEvent.setup();
+      const server = overviewServer({
+        upstreams: [claude],
+        principals: { p1: 'Ada' },
+        use: {
+          anthropic: {
+            p1: { request_count: 2, virtual_cost_micros: 9_000_000 },
+          },
+        },
+        summary: summary({ request_count: 77 }),
+      });
+      const { client } = await renderOverview('/providers/anthropic');
+      // As in the app: a new key shows the last figures meanwhile.
+      client.setDefaultOptions({
+        queries: { retry: false, placeholderData: keepPreviousData },
+      });
+      const traffic = await section('Traffic');
+      await within(traffic).findByText('77');
+      expect(traffic.textContent).toContain('Last 7 days');
+      let answer = (_: unknown) => {};
+      server.replies['dashboard/summary'] = () =>
+        new Promise((resolve) => {
+          answer = resolve;
+        });
+      await user.click(screen.getByRole('radio', { name: '1h' }));
+      expect(await screen.findByText('Loading the new range')).toBeDefined();
+      expect(within(traffic).getByText('77')).toBeDefined();
+      expect(traffic.textContent).toContain('Last 7 days');
+      answer({ ...summary({ request_count: 5 }), range: '1h' });
+      await within(traffic).findByText('5');
+      expect(traffic.textContent).toContain('Last hour');
+      await waitFor(() =>
+        expect(screen.queryByText('Loading the new range')).toBeNull(),
+      );
+    });
+
     it('lets a linked range win over the stored one without replacing it', async () => {
       window.localStorage.setItem('cclb.timeRange', '6h');
       const server = overviewServer({ upstreams: [claude, codex] });
@@ -435,7 +508,7 @@ describe('Overview', () => {
     });
     await renderOverview();
     const usage = within(await section('Principal usage'));
-    const notice = await usage.findByText('OpenAI could not be loaded');
+    const notice = await usage.findByText('Could not load OpenAI');
     expect(
       usage.getByTestId('multi-provider-principal-row').textContent,
     ).toMatch(/^Ada\$2\.00/);
@@ -500,7 +573,7 @@ describe('Provider page', () => {
       expect((await tile('time')).getByText('2.5 s')).toBeDefined();
       const errors = await tile('errors');
       expect(errors.getByText(/^2\.5%/)).toBeDefined();
-      expect(errors.getByText('Peak 25.0% of 4 requests')).toBeDefined();
+      expect(errors.getByText('Peak 25%, 1 of 4 requests')).toBeDefined();
       expect(errors.getByRole('link').getAttribute('href')).toContain(
         'status=errors',
       );
@@ -525,7 +598,7 @@ describe('Provider page', () => {
       });
       await openPage();
       const traffic = within(await section('Traffic'));
-      await traffic.findByText('Traffic could not be loaded');
+      await traffic.findByText('Could not load traffic');
       server.replies['dashboard/summary'] = () => summary({ request_count: 7 });
       await user.click(traffic.getByRole('button', { name: 'Retry' }));
       expect(await traffic.findByText('7')).toBeDefined();
@@ -554,7 +627,8 @@ describe('Provider page', () => {
         const cost = await tile('cost');
         expect(await cost.findByText(figure)).toBeDefined();
         if (note) expect(cost.getByText(note)).toBeDefined();
-        else expect(cost.queryByText(/pric/i)).toBeNull();
+        else
+          expect(cost.queryByText(/unavailable|unknown|unpriced/i)).toBeNull();
       },
     );
   });
@@ -601,9 +675,16 @@ describe('Provider page', () => {
       expect(names()).toEqual(['Team 30']);
       await user.type(filter, 'x');
       expect(
-        screen.getByText('No principal matches "team 30x".'),
+        screen.getByRole('heading', {
+          name: /^No principals match .team 30x.$/,
+        }),
       ).toBeDefined();
-      await user.keyboard('{Escape}');
+      await user.click(
+        within(await section('Top principals')).getByText('Clear search', {
+          selector: 'button',
+        }),
+      );
+      expect(document.activeElement).toBe(filter);
       const all = screen.getByRole('button', {
         name: 'Show all 30 principals',
       });
@@ -692,7 +773,12 @@ describe('Provider page', () => {
         '[role="dialog"], [data-popup], [popover]',
       );
       const text = (popover ?? document.body).textContent;
-      for (const label of ['Cache read', 'Input', 'Output', 'Not split']) {
+      for (const label of [
+        'Cache read',
+        'Uncached input',
+        'Output',
+        'Not split',
+      ]) {
         expect(text).toContain(label);
       }
       expect(screen.getByText(/no split/)).toBeDefined();
@@ -784,6 +870,25 @@ describe('Provider page', () => {
       expect(spend.getAttribute('href')).toContain('upstream_id=id-claude-key');
     });
 
+    it('keeps the old range beside the old spend while a new one loads', async () => {
+      const user = userEvent.setup();
+      const server = overviewServer({
+        upstreams: [claude, claudeKey],
+        spend: {
+          'claude-key': { request_count: 1, virtual_cost_micros: 1_500_000 },
+        },
+      });
+      const { client } = await openPage();
+      client.setDefaultOptions({
+        queries: { retry: false, placeholderData: keepPreviousData },
+      });
+      await screen.findByText('$1.50 in the last 7 days');
+      server.replies['dashboard/usage'] = () => new Promise(() => {});
+      await user.click(screen.getByRole('radio', { name: '1h' }));
+      await screen.findByText('Loading the new range');
+      expect(screen.getByText('$1.50 in the last 7 days')).toBeDefined();
+    });
+
     describe('saved limit resets', () => {
       /** One reset for the weekly limit, which resets by itself in 3 days. */
       const withReset = (endsInSecs: number | null, replies = {}) =>
@@ -836,11 +941,11 @@ describe('Provider page', () => {
         });
       const ticket = () =>
         screen.findByRole('button', {
-          name: /^1 saved limit reset for claude/,
+          name: /^1 limit reset left for claude/,
         });
       const dot = (button: HTMLElement) =>
         button.querySelector('[data-slot="expires-soon"]');
-      const PLAIN = '1 saved limit reset for claude, use one';
+      const PLAIN = '1 limit reset left for claude, use one';
 
       it.each([
         [
@@ -861,7 +966,7 @@ describe('Provider page', () => {
         expect(button.getAttribute('aria-label')).toMatch(name);
         await userEvent.setup().hover(button);
         expect(
-          await screen.findByText(/1 saved limit reset\..*One expires unused/),
+          await screen.findByText(/1 limit reset left\..*One expires unused/),
         ).toBeDefined();
       });
 
@@ -897,7 +1002,7 @@ describe('Provider page', () => {
           'subscription-quotas/latest': () => new Answer(500, {}),
         });
         await openPage();
-        await screen.findByText('Limit readings could not be refreshed');
+        await screen.findByText('Could not load limits');
         expect((await ticket()).getAttribute('aria-label')).toBe(PLAIN);
       });
     });

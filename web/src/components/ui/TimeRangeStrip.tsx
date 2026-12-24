@@ -8,6 +8,7 @@ import {
   useState,
 } from 'react';
 import { type Numbers, useNumbers } from '../../lib/numbers';
+import { timeTicks } from '../kit/historyGeometry';
 import { useElementWidth } from '../kit/useElementWidth';
 import { Button, cx, IconButton } from './primitives';
 
@@ -56,6 +57,12 @@ const EDGE_PX = 8;
 /** A drag shorter than this is a click, which clears the selection. */
 const MIN_DRAG_PX = 4;
 const MIN_VIEW_MS = 60_000;
+/** Room for one tick label, and for one of its characters, at normal size. */
+const TICK_ROOM_PX = 88;
+const CHAR_PX = 7;
+/** From this step on ticks name days. */
+const DAY_TICK_SECS = 12 * 3600;
+const DAY_MS = 86_400_000;
 /** One failure still shows beside a tall peak. */
 const MIN_BAR_PX = 2;
 
@@ -63,23 +70,6 @@ const ARROW_STEP: Partial<Record<string, number>> = {
   ArrowLeft: -1,
   ArrowRight: 1,
 };
-
-const TICK_LADDER_MS = [
-  60_000,
-  2 * 60_000,
-  5 * 60_000,
-  10 * 60_000,
-  15 * 60_000,
-  30 * 60_000,
-  3_600_000,
-  2 * 3_600_000,
-  3 * 3_600_000,
-  6 * 3_600_000,
-  12 * 3_600_000,
-  24 * 3_600_000,
-  7 * 24 * 3_600_000,
-  28 * 24 * 3_600_000,
-];
 
 const SERIES = [
   {
@@ -220,7 +210,7 @@ export function TimeRangeStrip({
   onRetry,
 }: TimeRangeStripProps) {
   const n = useNumbers();
-  const [frameRef, width] = useElementWidth<HTMLDivElement>();
+  const [frameRef, width, scale] = useElementWidth<HTMLDivElement>();
   const plotRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<Drag | null>(null);
   const [draft, setDraft] = useState<TimeSpan | null>(null);
@@ -430,16 +420,36 @@ export function TimeRangeStrip({
       ? `${moment(cursorBucket.startMs)}, ${counts(cursorBucket, n)}`
       : `${nameSpan ? `${viewLabel}, ` : ''}${bucketName(bucketMs)}${max > 0 ? `, highest ${n.exact(max)}` : ''}`;
 
-  const tickMs =
-    TICK_LADDER_MS.find((ms) => (ms / span) * width >= 88) ??
-    TICK_LADDER_MS[TICK_LADDER_MS.length - 1];
-  const ticks: number[] = [];
-  if (width > 0) {
-    for (let t = Math.ceil(view.a / tickMs) * tickMs; t < view.b; t += tickMs) {
-      // A label that would run past the right edge is dropped, not clipped.
-      if (toX(t) + 44 <= width) ticks.push(t);
-    }
-  }
+  // The first tick of a day names it, the others their time.
+  const room = Math.max(1, Math.floor(width / (TICK_ROOM_PX * scale)));
+  const { ticks, step } = timeTicks(
+    view.a / 1000,
+    view.b / 1000,
+    // Over days, labels are days: never hours between them.
+    span > 2 * DAY_MS ? Math.min(room, Math.ceil(span / DAY_MS)) : room,
+    n.context.timeZone,
+  );
+  // Months of weekly ticks still need thinning.
+  const every = Math.ceil(ticks.length / (room + 1));
+  const labels =
+    width === 0
+      ? []
+      : ticks.flatMap((tick, index) => {
+          if (index % every !== 0) return [];
+          const day = n.dayLabel(tick, nowSecs);
+          const text =
+            step >= DAY_TICK_SECS && day !== n.dayLabel(tick - step, nowSecs)
+              ? day
+              : n.clockTime(tick);
+          const x = toX(tick * 1000);
+          const labelWidth = text.length * CHAR_PX * scale;
+          if (x + labelWidth <= width) return [{ tick, text, x }];
+          // A label that would run past the right edge is dropped, not cut. An
+          // only one stands before its tick instead.
+          return ticks.length === 1 && x >= labelWidth
+            ? [{ tick, text, x: x - labelWidth }]
+            : [];
+        });
 
   const edgeKeys =
     (edge: 'a' | 'b') => (event: KeyboardEvent<HTMLButtonElement>) => {
@@ -588,16 +598,14 @@ export function TimeRangeStrip({
               stroke="var(--color-border)"
             />
           </svg>
-          {ticks.map((t) => (
+          {labels.map(({ tick, text, x }) => (
             <span
-              key={t}
+              key={tick}
               aria-hidden="true"
               className="absolute text-caption whitespace-nowrap tabular-nums text-text-faint"
-              style={{ left: toX(t), top: PLOT_H + 4 }}
+              style={{ left: x, top: PLOT_H + 4 }}
             >
-              {tickMs >= 12 * 3_600_000
-                ? n.dayLabel(t / 1000)
-                : n.clockTime(t / 1000)}
+              {text}
             </span>
           ))}
           {active ? (
@@ -639,7 +647,7 @@ export function TimeRangeStrip({
             className="absolute inset-x-0 top-0 flex items-center gap-2 bg-bg text-body-sm text-danger-text"
             style={{ height: PLOT_H }}
           >
-            The chart could not be loaded.
+            Could not load the chart.
             {onRetry ? (
               <Button size="sm" onClick={onRetry}>
                 Retry

@@ -64,10 +64,10 @@ test('a failed read says so and the next one brings the figures', async ({ page 
       : route.fulfill({ json: totals(query, 2) });
   });
   await page.goto('/providers/anthropic');
-  await expect(page.getByText('Principal usage could not be loaded').first()).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByText('Could not load principal usage').first()).toBeVisible({ timeout: 15_000 });
   await expect(page.getByTestId('top-principal-row')).toHaveCount(0);
   failing = false;
   await page.clock.runFor(60_000);
   await expect(page.getByTestId('top-principal-row')).toContainText('$2.00');
-  await expect(page.getByText('Principal usage could not be loaded')).toHaveCount(0);
+  await expect(page.getByText('Could not load principal usage')).toHaveCount(0);
 });

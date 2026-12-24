@@ -171,7 +171,7 @@ function SavedVersions() {
         <Notice
           tone="danger"
           className="mb-3"
-          title="The saved versions could not be loaded"
+          title="Could not load the saved versions"
           action={
             <Button
               loading={history.isFetching}

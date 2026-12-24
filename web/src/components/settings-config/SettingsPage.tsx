@@ -60,6 +60,7 @@ import {
   isPlace,
   listChanges,
   localError,
+  mayOpenPlace,
   missingProviderFields,
   OTHER_PLACES,
   type PlaceId,
@@ -70,6 +71,7 @@ import {
   SECRET_PATHS,
   scalarInfo,
   searchSettings,
+  secretError,
 } from './settingRows';
 import { useSettingsSave } from './useSettingsSave';
 
@@ -141,11 +143,7 @@ export function SettingsPage({
   // Without the server settings most of the page is gone, and so is its section
   // list; the few places left are links under the reason.
   const denied = !can('config:read') || isPermissionDenied(editor.error);
-  const stillOpen = OTHER_PLACES.filter(({ id }) => {
-    if (id === 'credentials')
-      return can('upstreams:read') || can('openai_org_credential:read');
-    return id === 'display' || can('resources:export');
-  });
+  const stillOpen = OTHER_PLACES.filter(({ id }) => mayOpenPlace(id, can));
 
   // ── Place ──
   const requested: PlaceId | null = isPlace(search.category)
@@ -178,6 +176,7 @@ export function SettingsPage({
   }, [data, draft]);
   const reported = useMemo(() => reportIssues(validation), [validation]);
   const value = draft?.value;
+  const replacements = draft?.replacements;
   const model = useMemo(
     () =>
       data && value && draft
@@ -223,8 +222,16 @@ export function SettingsPage({
           }),
         )
       : [];
-    return [...local, ...missing, ...reported];
-  }, [changes, data, locale, model, reported]);
+    const secrets = SECRET_PATHS.flatMap((path): ListedIssue[] => {
+      const message = secretError(path, replacements?.[path] ?? null);
+      return message
+        ? [{ path, message, severity: 'error', code: 'local' }]
+        : [];
+    });
+    const own = [...local, ...secrets, ...missing];
+    const named = new Set(own.map((issue) => issue.path));
+    return [...own, ...reported.filter((issue) => !named.has(issue.path))];
+  }, [changes, data, locale, model, replacements, reported]);
   const hasLocalErrors = issues.some((issue) => issue.code === 'local');
   // Announcing a problem waits until the value is typed; saving does not.
   const [typing, setTypingPath] = useState<string | null>(null);
@@ -701,9 +708,7 @@ export function SettingsPage({
         <ReviewDialog
           save={save}
           changes={changes}
-          issues={issues.map((issue) =>
-            issue.code === 'local' ? { ...issue, code: undefined } : issue,
-          )}
+          issues={issues}
           replacedPaths={SECRET_PATHS.filter(
             (path) => draft.replacements[path] !== null,
           )}

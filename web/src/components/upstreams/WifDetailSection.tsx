@@ -10,6 +10,7 @@ import {
   wifRecheckFailureMessage,
 } from '../../lib/api';
 import { useOrdinaryPermission } from '../../lib/authSession';
+import { isStaleRevision } from '../../lib/errors';
 import { isMissingCredentialError } from '../../lib/providers';
 import {
   useUpdateUpstream,
@@ -31,7 +32,7 @@ import { ANCHOR_CLASS } from './connect/parts';
 import { credentialHealth } from './connectionHealth';
 import { Fact } from './Fact';
 import { fallbackLocationsWords } from './FallbackLocations';
-import { isStaleRevision, STALE_EDITOR_MESSAGE } from './staleRevision';
+import { STALE_EDITOR_MESSAGE } from './staleRevision';
 import { exchangeSummary } from './wifExchange';
 
 function legacySubjectSummary(wif: WifConfig): {

@@ -28,6 +28,7 @@ import {
   type RemediationCode,
   type Upstream,
 } from '../../../lib/api';
+import { isStaleRevision } from '../../../lib/errors';
 import {
   defaultEndpointFor,
   isDefaultProviderEndpoint,
@@ -43,7 +44,7 @@ import {
 } from '../../../lib/queries';
 import { Button, cx, Field, INPUT_CLASS, Notice } from '../../ui/primitives';
 import { Select } from '../../ui/Select';
-import { isStaleRevision, STALE_EDITOR_MESSAGE } from '../staleRevision';
+import { STALE_EDITOR_MESSAGE } from '../staleRevision';
 import {
   CONSOLE_KEYS_URL,
   isAnthropicBaseUrl,

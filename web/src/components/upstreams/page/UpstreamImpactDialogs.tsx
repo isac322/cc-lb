@@ -114,7 +114,7 @@ export function UpstreamImpactDialog({
   state: UpstreamState;
   action: RiskyAction | null;
   pending: boolean;
-  error: Error | null;
+  error: string | null;
   onTurnOff: () => void;
   onDelete: () => void;
   onCancel: () => void;
@@ -200,7 +200,7 @@ export function UpstreamImpactDialog({
       }
       tone="danger"
       pending={pending}
-      error={error?.message}
+      error={error}
       onConfirm={deleting ? onDelete : onTurnOff}
       onCancel={onCancel}
     />

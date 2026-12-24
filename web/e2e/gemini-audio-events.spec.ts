@@ -155,20 +155,18 @@ for (const width of [1440, 390]) {
     const openGroup = (name: RegExp) =>
       drawer.getByRole('button', { name }).first().click();
     await openGroup(/^Client/);
-    await openGroup(/^Tokens and cost/);
     await expect(drawer.getByText('Audio understanding')).toBeVisible();
     await expect(
       drawer.getByRole('row', { name: 'of which audio 107' }),
     ).toBeVisible();
     await expect(
-      drawer.getByRole('row', { name: 'Input 110 74%' }),
+      drawer.getByRole('row', { name: 'Uncached input 110 74%' }),
     ).toBeVisible();
     await page.keyboard.press('Escape');
     await expect(drawer).toHaveCount(0);
 
     await openRow('gemini-live');
     await openGroup(/^Client/);
-    await openGroup(/^Tokens and cost/);
     await expect(drawer.getByText('Live conversation')).toBeVisible();
     await expect(drawer.getByText('List price unavailable')).toBeVisible();
     await expect(drawer.getByText('No cost', { exact: true })).toHaveCount(0);

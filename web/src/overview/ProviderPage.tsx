@@ -1,7 +1,7 @@
 import { useMemo } from 'react';
 import { PageSection, SectionStack } from '../components/kit/PageSection';
+import { PresetRange } from '../components/kit/PresetRange';
 import { QuotaPanel } from '../components/kit/QuotaPanel';
-import { RangeControl } from '../components/kit/RangeControl';
 import { PHONE_QUERY } from '../components/kit/useElementWidth';
 import { useMediaQuery } from '../components/layout/useMediaQuery';
 import { FirstRunChecklist } from '../components/onboarding/FirstRunChecklist';
@@ -10,7 +10,6 @@ import { PermissionState } from '../components/ui/PermissionState';
 import { useUpstreamStates } from '../lib/hooks/useUpstreamStates';
 import { PROVIDER_LABELS, type ProviderFamily } from '../lib/providers';
 import { useSummary } from '../lib/queries';
-import { TIME_PRESET_OPTIONS } from '../lib/timePresets';
 import { scopeBilling } from './BillingNotice';
 import { InventoryNotice } from './InventoryNotice';
 import { LatestRequests } from './LatestRequests';
@@ -59,17 +58,13 @@ export function ProviderPage({
         />
         <PageSection
           title="Pool usage"
-          titleAddon={pool ? help : undefined}
-          action={
-            <RangeControl
-              ariaLabel="Time range"
-              presets={TIME_PRESET_OPTIONS}
-              value={range}
-              onChange={(next) => {
-                if (typeof next === 'string') setRange(next);
-              }}
-            />
+          subtitle={
+            title === PROVIDER_LABELS[provider]
+              ? undefined
+              : PROVIDER_LABELS[provider]
           }
+          titleAddon={pool ? help : undefined}
+          action={<PresetRange range={range} onChange={setRange} />}
         >
           {denied ? (
             <PermissionState headingLevel={3} />

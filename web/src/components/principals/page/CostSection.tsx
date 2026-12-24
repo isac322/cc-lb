@@ -1,6 +1,9 @@
 import { Link } from '@tanstack/react-router';
-import type { ReactNode } from 'react';
-import { isPermissionDenied } from '../../../lib/api';
+import { type ReactNode, useState } from 'react';
+import {
+  type DashboardUsageResponse,
+  isPermissionDenied,
+} from '../../../lib/api';
 import { logsLink } from '../../../lib/links';
 import { useNumbers } from '../../../lib/numbers';
 import { useProviderScope } from '../../../lib/previewControls';
@@ -10,19 +13,23 @@ import {
 } from '../../../lib/pricingCompleteness';
 import { PROVIDER_FAMILIES, PROVIDER_LABELS } from '../../../lib/providers';
 import { type Principal, useUsage } from '../../../lib/queries';
+import type { TimePreset } from '../../../lib/timePresets';
 import { DetailSection } from '../../ui/DetailPane';
 import { PermissionState } from '../../ui/PermissionState';
 import { ProviderLogo } from '../../ui/ProviderLogo';
-import { Button, cx, Notice, Skeleton } from '../../ui/primitives';
+import {
+  Button,
+  cx,
+  Notice,
+  SECTION_LINK_CLASS,
+  Skeleton,
+} from '../../ui/primitives';
 import { CapUse } from './CapUse';
 import { type CostRow, CostTable } from './CostTable';
 import { plural, RANGE_LABEL, rangeStep } from './model';
 import { UsageRangeControl } from './UsageRangeControl';
 import { usageTotals } from './usageTotals';
 import { useUsageRange } from './useUsageRange';
-
-const LINK_CLASS =
-  'touch-target rounded-xs underline decoration-text-faint underline-offset-4 hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2';
 
 function Figure({
   label,
@@ -99,6 +106,24 @@ export function CostSection({
   );
   const byModel = useUsage(range, step, 'model', undefined, 'totals', options);
   const queries = [everything, byProvider, byModel];
+  // The three reads belong together: while a new range loads, the last
+  // complete set stays, with the range it was read for.
+  const [held, setHeld] = useState<{
+    range: TimePreset;
+    data: readonly DashboardUsageResponse[];
+  } | null>(null);
+  if (
+    everything.data &&
+    byProvider.data &&
+    byModel.data &&
+    !queries.some((query) => query.isPlaceholderData) &&
+    (held?.range !== range ||
+      held.data[0] !== everything.data ||
+      held.data[1] !== byProvider.data ||
+      held.data[2] !== byModel.data)
+  ) {
+    setHeld({ range, data: [everything.data, byProvider.data, byModel.data] });
+  }
   const caps = principal.default_limits;
 
   const usage = () => {
@@ -108,11 +133,11 @@ export function CostSection({
     const retry = () => {
       for (const query of queries) if (query.isError) void query.refetch();
     };
-    if (!everything.data || !byProvider.data || !byModel.data) {
+    if (!held || !everything.data || !byProvider.data || !byModel.data) {
       return queries.some((query) => query.isError) ? (
         <Notice
           tone="danger"
-          title="Cost could not be loaded"
+          title="Could not load cost"
           action={<Button onClick={retry}>Retry</Button>}
         />
       ) : (
@@ -136,18 +161,24 @@ export function CostSection({
         </div>
       );
     }
+    const shownRange = held.range;
+    const [allUse, providerUse, modelUse] = held.data as [
+      DashboardUsageResponse,
+      DashboardUsageResponse,
+      DashboardUsageResponse,
+    ];
     const total = usageTotals(
-      everything.data.series.flatMap((series) => series.buckets),
+      allUse.series.flatMap((series) => series.buckets),
     );
     if (total.requests === 0) {
       return (
         <p className="text-body text-text-muted">
-          No requests in the {RANGE_LABEL[range]}.
+          No requests in the {RANGE_LABEL[shownRange]}.
         </p>
       );
     }
     const providers = new Map(
-      byProvider.data.series.map(({ key, buckets }) => [key, buckets]),
+      providerUse.series.map(({ key, buckets }) => [key, buckets]),
     );
     const providerRows = PROVIDER_FAMILIES.flatMap((provider): CostRow[] => {
       const buckets = providers.get(provider);
@@ -165,10 +196,11 @@ export function CostSection({
     });
     // Requests refused before an upstream was chosen belong to no provider.
     const routed = usageTotals([...providers.values()].flat());
-    const modelRows = byModel.data.series.map(
+    const modelRows = modelUse.series.map(
       ({ key, buckets }): CostRow => ({
         id: key,
         name: key || 'Unknown model',
+        mono: key !== '',
         totals: usageTotals(buckets),
       }),
     );
@@ -182,7 +214,7 @@ export function CostSection({
         <dl className="grid grid-cols-2 items-start gap-x-6 gap-y-5 @max-[18rem]:grid-cols-1 @lg:grid-cols-3 @2xl:grid-cols-5">
           <Figure
             lead
-            label="Cost at API prices"
+            label="Cost at list price"
             data-testid="principal-usage-total-cost"
             value={
               isIndeterminatePricing(total.pricing.pricing_completeness)
@@ -197,8 +229,8 @@ export function CostSection({
             exact={numbers.exact(total.requests)}
             caption={
               <Link
-                {...logsLink({ principal: principal.id, range })}
-                className={LINK_CLASS}
+                {...logsLink({ principal: principal.id, range: shownRange })}
+                className={SECTION_LINK_CLASS}
               >
                 Open in Logs
               </Link>
@@ -229,10 +261,10 @@ export function CostSection({
                 <Link
                   {...logsLink({
                     principal: principal.id,
-                    range,
+                    range: shownRange,
                     status: 'errors',
                   })}
-                  className={LINK_CLASS}
+                  className={SECTION_LINK_CLASS}
                 >
                   {plural(total.errors, 'error')}
                 </Link>
@@ -253,7 +285,12 @@ export function CostSection({
             errors: Math.max(0, total.errors - routed.errors),
           }}
           linkFor={(provider, status) =>
-            logsLink({ principal: principal.id, range, provider, status })
+            logsLink({
+              principal: principal.id,
+              range: shownRange,
+              provider,
+              status,
+            })
           }
         />
       </div>

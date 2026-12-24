@@ -177,7 +177,7 @@ export function IssueKeyDialog({
   onIssued,
 }: {
   open: boolean;
-  principal: { id: string; name: string };
+  principal: { id: string; name: string; enabled: boolean };
   onClose: () => void;
   onIssued?: (key: { key_id: string }) => void;
 }) {
@@ -230,16 +230,16 @@ export function IssueKeyDialog({
             : `New key for ${principal.name}`
         }
         description={
-          plaintext === null ? undefined : 'Copy it now. It is not shown again.'
+          plaintext === null
+            ? principal.enabled
+              ? undefined
+              : `${principal.name} is off`
+            : 'Copy it now. It is not shown again.'
         }
         footer={
           plaintext === null ? (
             <>
-              <Button
-                variant="ghost"
-                disabled={issue.isPending}
-                onClick={close}
-              >
+              <Button disabled={issue.isPending} onClick={close}>
                 Cancel
               </Button>
               <Button

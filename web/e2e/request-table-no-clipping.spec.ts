@@ -560,3 +560,27 @@ for (const { name, url } of ROUTES.filter(({ name }) => name !== 'logs')) {
       .toBeGreaterThan(count);
   });
 }
+
+test('an open request keeps the rows and the filter where they were', async ({
+  page,
+}) => {
+  await installMockAdmin(page, 'dark');
+  for (const width of [1280, 1440, 1600, 1920]) {
+    await page.setViewportSize({ width, height: 900 });
+    await page.goto(ROUTES.find(({ name }) => name === 'logs')!.url);
+    const row = page.locator('tr[data-request-id="evt-review"]');
+    await expect(row).toBeVisible();
+    const filter = page.getByLabel('Filter requests').first();
+    const filterBefore = await filter.boundingBox();
+    const heightBefore = (await row.boundingBox())!.height;
+    await row.locator('td').first().click();
+    const detail = page
+      .getByRole('complementary', { name: 'Request details' })
+      .or(page.getByRole('dialog'));
+    await expect(detail).toBeVisible();
+    expect(await filter.boundingBox(), `${width}px`).toEqual(filterBefore);
+    // Collapsed borders round to half a pixel.
+    const grown = (await row.boundingBox())!.height - heightBefore;
+    expect(Math.abs(grown), `${width}px`).toBeLessThan(1);
+  }
+});

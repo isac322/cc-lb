@@ -1,4 +1,10 @@
-import { cleanup, screen, waitFor, within } from '@testing-library/react';
+import {
+  cleanup,
+  fireEvent,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ReactElement } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -293,6 +299,29 @@ describe('RequestEventsTable', () => {
     // Two values share a cell, then cards without a header.
     expect(columnsAt(720)).toContain('Principal, upstream');
     expect(columnsAt(350)).toEqual([]);
+    width.mockRestore();
+  });
+
+  it('docks the detail only where rows keep one line beside it', async () => {
+    const width = vi.spyOn(Element.prototype, 'getBoundingClientRect');
+    const detailAt = async (px: number) => {
+      width.mockReturnValue(new DOMRect(0, 0, px, 0));
+      const view = render(
+        <RequestEventsTable
+          events={[event('a')]}
+          principalNameMap={principalNameMap}
+        />,
+      );
+      fireEvent.click(
+        view.container.querySelector('tr[data-request-id]') as HTMLElement,
+      );
+      await screen.findByRole('button', { name: /^Close/ });
+      const docked = screen.queryByRole('complementary') !== null;
+      view.unmount();
+      return docked;
+    };
+    expect(await detailAt(1152)).toBe(false);
+    expect(await detailAt(1312)).toBe(true);
     width.mockRestore();
   });
 
@@ -767,7 +796,7 @@ describe('RequestEventsTable', () => {
 
       // Wait for the popover to appear (Hint has a 200ms delay)
       const inputLabel = await screen.findAllByText(
-        'Input',
+        'Uncached input',
         {},
         { timeout: 1000 },
       );
@@ -778,8 +807,8 @@ describe('RequestEventsTable', () => {
       expect(tooltips.length).toBeGreaterThan(0);
 
       // Zero-cost and absent categories stay out of the popover.
-      expect(screen.queryByText('Cache create 5m')).toBeNull();
-      expect(screen.queryByText('Cache create 1h')).toBeNull();
+      expect(screen.queryByText('Cache write 5m')).toBeNull();
+      expect(screen.queryByText('Cache write 1h')).toBeNull();
       expect(screen.queryByText('Cache write 30m')).toBeNull();
       expect(screen.queryByText('Cache write 12h')).toBeNull();
 
@@ -885,10 +914,10 @@ describe('RequestEventsTable', () => {
       // presenting muted rows, showing the note and em-dash Total.
       expect(screen.getByText('No billable cost')).toBeDefined();
       for (const label of [
-        'Input',
+        'Uncached input',
         'Output',
-        'Cache create 5m',
-        'Cache create 1h',
+        'Cache write 5m',
+        'Cache write 1h',
         'Cache read',
       ]) {
         expect(screen.queryByText(label)).toBeNull();

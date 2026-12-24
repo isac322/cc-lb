@@ -48,11 +48,6 @@ export function IssueList({
                 </>
               ) : null}
               <span className="text-text">{issue.message}</span>
-              {issue.code ? (
-                <span className="ml-2 font-mono text-[0.75rem] text-text-faint">
-                  {issue.code}
-                </span>
-              ) : null}
             </span>
           </li>
         );

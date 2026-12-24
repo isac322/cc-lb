@@ -1,6 +1,6 @@
 import { useMemo } from 'react';
 import { PageSection, SectionStack } from '../../components/kit/PageSection';
-import { RangeControl } from '../../components/kit/RangeControl';
+import { PresetRange } from '../../components/kit/PresetRange';
 import { FirstRunChecklist } from '../../components/onboarding/FirstRunChecklist';
 import { DocumentFrame } from '../../components/ui/PageFrame';
 import { PermissionState } from '../../components/ui/PermissionState';
@@ -8,7 +8,6 @@ import { useUpstreamStates } from '../../lib/hooks/useUpstreamStates';
 import { usePreviewInstallation } from '../../lib/previewControls';
 import { PROVIDER_FAMILIES } from '../../lib/providers';
 import { useSummary } from '../../lib/queries';
-import { TIME_PRESET_OPTIONS } from '../../lib/timePresets';
 import { scopeBilling } from '../../overview/BillingNotice';
 import { InventoryNotice } from '../../overview/InventoryNotice';
 import { PoolCards } from '../../overview/PoolCards';
@@ -65,16 +64,7 @@ function Pools() {
         <PageSection
           title="Pool usage"
           titleAddon={denied ? undefined : help}
-          action={
-            <RangeControl
-              ariaLabel="Time range"
-              presets={TIME_PRESET_OPTIONS}
-              value={range}
-              onChange={(next) => {
-                if (typeof next === 'string') setRange(next);
-              }}
-            />
-          }
+          action={<PresetRange range={range} onChange={setRange} />}
         >
           {denied ? (
             <PermissionState headingLevel={3} />

@@ -177,9 +177,7 @@ describe('this month', () => {
       expect(missing.cell(label)).toContain('No reading');
       expect(missing.cell(label)).not.toMatch(/\d/);
     }
-    expect(missing.root.textContent).toContain(
-      'This month could not be loaded',
-    );
+    expect(missing.root.textContent).toContain('Could not load this month');
     expect(missing.root.textContent).toContain('Request failed (500)');
   });
 
@@ -205,6 +203,29 @@ describe('this month', () => {
         expect(late.root.textContent).toContain('from Oct 5 (UTC)');
         cleanup();
         expect(renderCard().root.textContent).not.toContain('(UTC)');
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+
+  test.each(['Asia/Seoul', 'America/Los_Angeles'])(
+    'a grant ends on the UTC day the editor holds (%s)',
+    (zone) => {
+      vi.stubEnv('TZ', zone);
+      try {
+        const root = (end: number) =>
+          renderCard({
+            creditGrant: { ...GRANT, expires_at_unix_secs: end / 1000 },
+          }).root.textContent;
+        // 00:00 and 23:00 UTC fall on another day west and east of it.
+        expect(root(Date.UTC(2027, 1, 3))).toContain(
+          'from Oct 1, 2026 to Feb 3, 2027',
+        );
+        cleanup();
+        expect(root(Date.UTC(2026, 11, 5, 23))).toContain(
+          'from Oct 1 to Dec 5, 2026',
+        );
       } finally {
         vi.unstubAllEnvs();
       }

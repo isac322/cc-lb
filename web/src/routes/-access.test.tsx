@@ -585,7 +585,7 @@ describe('people list', () => {
       screen.getByRole('searchbox', { name: 'Filter people' }),
       'grace',
     );
-    await screen.findByText('Nobody matches');
+    await screen.findByText(/^No people match/);
     expect(router.state.location.search).toMatchObject({ q: 'grace' });
     await user.click(screen.getByRole('button', { name: 'Clear filters' }));
     await waitFor(() => expect(rows()).toHaveLength(3));

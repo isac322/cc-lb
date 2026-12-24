@@ -7,6 +7,7 @@ import {
   waitFor,
   within,
 } from '@testing-library/react';
+import { toast } from 'sonner';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import type { Upstream } from '../lib/api';
 import {
@@ -44,6 +45,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
   window.matchMedia = matchMedia;
 });
 
@@ -399,6 +401,247 @@ describe('detail header', () => {
       expect(header().textContent).not.toContain('Billing not checked'),
     );
   });
+});
+
+describe('repair beside the status', () => {
+  test('Reconnect opens the sign-in dialog from Usage', async () => {
+    fakeServer({
+      upstreams: [upstreamOf('anthropic_oauth', 'main', { status: rejected })],
+    });
+    await renderUpstreams('?selectedId=id-main');
+
+    fireEvent.click(await headerLink('Reconnect'));
+
+    await screen.findByRole('dialog', { name: 'Reconnect main' });
+  });
+
+  test.each([
+    ['the header', ''],
+    ['a link', '&action=reconnect'],
+  ])('a missing key is added from %s', async (_, query) => {
+    fakeServer({
+      upstreams: [
+        upstreamOf('anthropic_api_key', 'main', {
+          status: {
+            ...rejected,
+            last_apply_error: 'missing api_key_ciphertext',
+          },
+        }),
+      ],
+    });
+    await renderUpstreams(`?selectedId=id-main${query}`);
+
+    if (!query) fireEvent.click(await headerLink('Add key'));
+
+    await screen.findByRole('dialog', { name: 'Add key for main' });
+  });
+});
+
+describe('failed writes', () => {
+  const rename = async (to: string) => {
+    fireEvent.click(await headerLink('main'));
+    const input = await screen.findByRole<HTMLInputElement>('textbox', {
+      name: 'Upstream name',
+    });
+    fireEvent.change(input, { target: { value: to } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    return input;
+  };
+
+  test('a taken name stays in the field with the reason below', async () => {
+    const toastError = vi.spyOn(toast, 'error');
+    const server = fakeServer({
+      upstreams: [
+        upstreamOf('anthropic_oauth', 'main'),
+        upstreamOf('anthropic_oauth', 'other'),
+      ],
+      replies: {
+        'PUT upstreams/id-main': new Answer(409, {
+          error: 'conflict',
+          detail: 'error returned from database: UNIQUE constraint failed',
+        }),
+      },
+    });
+    await renderUpstreams('?selectedId=id-main');
+
+    const input = await rename('other');
+
+    const alert = await within(header()).findByRole('alert');
+    expect(alert.textContent).toBe('Another upstream already uses this name.');
+    expect(input.isConnected).toBe(true);
+    expect(input.value).toBe('other');
+    // Leaving the field does not send the refused name again.
+    fireEvent.blur(input);
+    expect(sent(server, 'PUT')).toHaveLength(1);
+    // Opening another upstream asks before the typed name is lost.
+    fireEvent.click(await row('other'));
+    const question = await screen.findByRole('alertdialog');
+    expect(input.isConnected).toBe(true);
+    fireEvent.click(
+      within(question).getByRole('button', { name: 'Discard changes' }),
+    );
+    await headerLink('other');
+    expect(toastError).not.toHaveBeenCalled();
+  });
+
+  test('a rename that fails after its field is gone is still told', async () => {
+    const toastError = vi.spyOn(toast, 'error');
+    const answer = Promise.withResolvers<Answer>();
+    const server = fakeServer({
+      upstreams: [
+        upstreamOf('anthropic_oauth', 'main'),
+        upstreamOf('anthropic_oauth', 'other'),
+      ],
+      replies: { 'PUT upstreams/id-main': () => answer.promise },
+    });
+    await renderUpstreams('?selectedId=id-main');
+    await rename('renamed');
+    await waitFor(() => expect(sent(server, 'PUT')).toHaveLength(1));
+
+    fireEvent.click(await row('other'));
+    await headerLink('other');
+    answer.resolve(new Answer(500, { error: 'storage_error' }));
+
+    await waitFor(() =>
+      expect(toastError).toHaveBeenCalledWith('main was not renamed', {
+        description: undefined,
+      }),
+    );
+  });
+
+  test('turning off tells its failure once, in the dialog', async () => {
+    const toastError = vi.spyOn(toast, 'error');
+    fakeServer({
+      upstreams: [upstreamOf('anthropic_oauth', 'main')],
+      replies: {
+        'PATCH upstreams/id-main': new Answer(500, { error: 'storage_error' }),
+      },
+    });
+    const { client } = await renderUpstreams('?selectedId=id-main');
+    fireEvent.click(await screen.findByRole('switch', { name: 'Use main' }));
+    const dialog = await screen.findByRole('alertdialog');
+    fireEvent.click(
+      within(dialog).getByRole('button', { name: 'Turn off main' }),
+    );
+
+    await within(dialog).findByText('main was not turned off');
+    expect(dialog.textContent).not.toContain('storage_error');
+    expect(toastError).not.toHaveBeenCalled();
+    expect(
+      client.getMutationCache().getAll().at(-1)?.options.meta?.inlineError,
+    ).toBe(true);
+  });
+
+  test('a warm-up failure leads with what was not changed', async () => {
+    const toastError = vi.spyOn(toast, 'error');
+    fakeServer({
+      upstreams: [upstreamOf('anthropic_oauth', 'main')],
+      replies: {
+        'PATCH upstreams/id-main': new Answer(500, {
+          error: { code: 'storage_error', message: 'The disk is full' },
+        }),
+      },
+    });
+    const { client } = await renderUpstreams('?selectedId=id-main&view=setup');
+    fireEvent.click(await screen.findByRole('switch', { name: 'Warm-up' }));
+
+    await waitFor(() =>
+      expect(toastError.mock.calls).toEqual([
+        ['Warm-up was not changed', { description: 'The disk is full' }],
+      ]),
+    );
+    expect(
+      client.getMutationCache().getAll().at(-1)?.options.meta?.inlineError,
+    ).toBe(true);
+  });
+});
+
+describe('failed limits read', () => {
+  test('rows say so, and Retry on Usage reads again', async () => {
+    const server = fakeServer({
+      upstreams: [upstreamOf('anthropic_oauth', 'main')],
+      latest: { main: [reading('5h', 42)] },
+      replies: { 'subscription-quotas/latest': new Answer(500) },
+    });
+    await renderUpstreams('?selectedId=id-main');
+    await within(await row('main')).findByText('Could not load');
+    const limits = within(await section('Limits'));
+    await limits.findByText('Could not load limits');
+    expect(limits.queryByText(/No limit reading/)).toBeNull();
+
+    server.replies = {};
+    fireEvent.click(limits.getByRole('button', { name: 'Retry' }));
+
+    await within(await row('main')).findAllByText(/42%/);
+    expect(screen.queryByText('Could not load limits')).toBeNull();
+  });
+});
+
+test('one outage of limits and history has one notice and one Retry', async () => {
+  const down = () => new Answer(500);
+  const server = fakeServer({
+    upstreams: [upstreamOf('anthropic_oauth', 'main')],
+    latest: { main: [reading('5h', 42)] },
+    replies: {
+      'subscription-quotas/latest': down,
+      'subscription-quotas/series': down,
+    },
+  });
+  await renderUpstreams('?selectedId=id-main');
+  const limits = within(await section('Limits'));
+  await limits.findByText('Could not load limits');
+  const history = () =>
+    server.requests.filter(
+      ({ path, url }) =>
+        path === 'subscription-quotas/series' &&
+        url.searchParams.get('upstream_ids') === 'id-main',
+    ).length;
+  await waitFor(() => expect(history()).toBeGreaterThan(0));
+  expect(limits.getAllByRole('button', { name: 'Retry' })).toHaveLength(1);
+
+  server.replies = {};
+  const asked = history();
+  fireEvent.click(limits.getByRole('button', { name: 'Retry' }));
+
+  await limits.findByText('42%');
+  await waitFor(() => expect(history()).toBeGreaterThan(asked));
+  expect(limits.queryByRole('button', { name: 'Retry' })).toBeNull();
+});
+
+test('Escape closes Link API credits and gives focus back', async () => {
+  fakeServer({
+    upstreams: [
+      upstreamOf('anthropic_oauth', 'main'),
+      upstreamOf('anthropic_api_key', 'paid'),
+    ],
+  });
+  await renderUpstreams('?selectedId=id-main&view=setup');
+  const trigger = await screen.findByTestId('link-api-credits-btn');
+  fireEvent.click(trigger);
+  const link = await screen.findByTestId('confirm-link-upstream-btn');
+  link.focus();
+  fireEvent.keyDown(link, { key: 'Escape' });
+
+  expect(screen.queryByTestId('link-api-credits-panel')).toBeNull();
+  expect(document.activeElement).toBe(trigger);
+});
+
+test('Compare limits and back keep focus on the way back', async () => {
+  fakeServer({
+    upstreams: [upstreamOf('anthropic_oauth', 'main')],
+    latest: { main: [reading('5h', 42)] },
+  });
+  await renderUpstreams();
+
+  fireEvent.click(
+    await screen.findByRole('button', { name: 'Compare limits' }),
+  );
+  const back = await screen.findByRole('button', { name: 'Back to list' });
+  await waitFor(() => expect(document.activeElement).toBe(back));
+
+  fireEvent.click(back);
+  const compare = await screen.findByRole('button', { name: 'Compare limits' });
+  await waitFor(() => expect(document.activeElement).toBe(compare));
 });
 
 describe('turning off and deleting', () => {
@@ -849,9 +1092,11 @@ describe('API usage', () => {
     await within(usage).findByText('old-model');
     fireEvent.click(within(usage).getByRole('radio', { name: '1h' }));
     expect(within(usage).getByText('old-model')).toBeDefined();
+    await within(usage).findByText('Loading the new range');
     next.resolve(series('new-model'));
     await within(usage).findByText('new-model');
     expect(within(usage).queryByText('old-model')).toBeNull();
+    expect(within(usage).queryByText('Loading the new range')).toBeNull();
   });
 
   test('another upstream never shows the previous one’s figures', async () => {

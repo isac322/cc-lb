@@ -138,3 +138,24 @@ test.each([
     parts.map((part) => (typeof part === 'string' ? part : part.name)).join(''),
   ).toBe(expected);
 });
+
+test.each([
+  ['...wxyz', ' (ending wxyz)'],
+  ['sk-ant-api03-...wxyz', ' (ending wxyz)'],
+  // Keys too short to show any of their characters.
+  ['...', ''],
+  ['sk-ant-api03-', ''],
+  ['(hidden)', ''],
+])('a key hint of %s adds "%s" to the sentence', (hint, note) => {
+  const entry = {
+    request_id: 'req-key',
+    status: 200,
+    upstream: '',
+    admin_action: `upstream_preflight(key_hint=${hint})`,
+  };
+  const text = auditSentence(entry, parseAuditAction(entry), nameMaps([]))
+    .map((part) => (typeof part === 'string' ? part : part.name))
+    .join('');
+  expect(text).toMatch(/API key/);
+  expect(text.match(/ \(ending.*?\)/)?.[0] ?? '').toBe(note);
+});

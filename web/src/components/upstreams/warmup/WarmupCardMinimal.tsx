@@ -1,3 +1,4 @@
+import { Link } from '@tanstack/react-router';
 import { Button as SdkButton } from '@ui-sdk/react/button';
 import { type ReactNode, useEffect, useId, useRef, useState } from 'react';
 import { toast } from 'sonner';
@@ -9,6 +10,7 @@ import {
   LEASE_PANEL_AUTO_DISMISS_MS,
   TOAST_DURATIONS,
 } from '../../../lib/copy/warmup';
+import { reportFailure } from '../../../lib/errors';
 import { useUpstreamStates } from '../../../lib/hooks/useUpstreamStates';
 import { limitName } from '../../../lib/limitNames';
 import {
@@ -73,17 +75,6 @@ function isStaleRevisionError(err: unknown): boolean {
     'error' in body &&
     (body as { error?: unknown }).error === 'stale_revision'
   );
-}
-
-function errorMessage(err: unknown, fallback: string): string {
-  const maybe = err as {
-    body?: { error?: string; detail?: string };
-    message?: string;
-  };
-  if (maybe.body?.detail) return maybe.body.detail;
-  if (maybe.body?.error) return maybe.body.error;
-  if (maybe.message) return maybe.message;
-  return fallback;
 }
 
 function currentRevisionFromError(err: unknown): number | null {
@@ -198,6 +189,7 @@ function warmupState(lanes: readonly WarmupLaneSummary[]): {
 /** The last and the next run of one model group. */
 function LaneFacts({
   lane,
+  running,
   pending,
   fallbackAt,
   suffix,
@@ -205,6 +197,8 @@ function LaneFacts({
   openLabel,
 }: {
   lane: WarmupLaneSummary | undefined;
+  /** False while warm-up or its upstream is off: no run will come. */
+  running: boolean;
   pending: boolean;
   /** Shown when no attempt is on record (any-lane success time). */
   fallbackAt: number | null;
@@ -251,19 +245,21 @@ function LaneFacts({
           }
         />
       ) : null}
-      <RunFact
-        label="Next run"
-        data-testid={`warmup-next-value${suffix}`}
-        value={
-          pending ? (
-            <Skeleton as="span" className="inline-block h-4 w-24" />
-          ) : nextAt ? (
-            <RelativeTime ts={nextAt * 1000} />
-          ) : (
-            'Not scheduled'
-          )
-        }
-      />
+      {running ? (
+        <RunFact
+          label="Next run"
+          data-testid={`warmup-next-value${suffix}`}
+          value={
+            pending ? (
+              <Skeleton as="span" className="inline-block h-4 w-24" />
+            ) : nextAt ? (
+              <RelativeTime ts={nextAt * 1000} />
+            ) : (
+              'Not scheduled'
+            )
+          }
+        />
+      ) : null}
     </RunFacts>
   );
 }
@@ -466,38 +462,33 @@ function WarmupCardMinimalInner({
     updateSettings
       .mutateAsync({ id: upstream.id, spec_revision: revision, body })
       .catch((err: unknown) => {
-        toast.error(errorMessage(err, 'Could not undo the change'));
+        reportFailure('The change was not undone', err);
       });
   };
 
-  const handleToggle = () => {
+  const handleToggle = async () => {
     const wasOn = upstream.warmup_enabled;
-    updateSettings.mutate(
-      {
+    try {
+      const updated = await updateSettings.mutateAsync({
         id: upstream.id,
         spec_revision: revisionOverride ?? upstream.spec_revision,
         body: { warmup_enabled: !wasOn },
-      },
-      {
-        onSuccess: (updated) => {
-          setStaleRevisionVisible(false);
-          setRevisionOverride(null);
-          undoToast({
-            message: `Warm-up turned ${wasOn ? 'off' : 'on'} for ${upstream.name}`,
-            onUndo: () =>
-              undoSetting(updated.spec_revision, { warmup_enabled: wasOn }),
-          });
-        },
-        onError: (err: unknown) => {
-          if (isStaleRevisionError(err)) {
-            setStaleRevisionVisible(true);
-            setRevisionOverride(currentRevisionFromError(err));
-          } else {
-            toast.error(errorMessage(err, 'Could not change warm-up'));
-          }
-        },
-      },
-    );
+      });
+      setStaleRevisionVisible(false);
+      setRevisionOverride(null);
+      undoToast({
+        message: `Warm-up turned ${wasOn ? 'off' : 'on'} for ${upstream.name}`,
+        onUndo: () =>
+          undoSetting(updated.spec_revision, { warmup_enabled: wasOn }),
+      });
+    } catch (err) {
+      if (isStaleRevisionError(err) && isMountedRef.current) {
+        setStaleRevisionVisible(true);
+        setRevisionOverride(currentRevisionFromError(err));
+      } else {
+        reportFailure('Warm-up was not changed', err);
+      }
+    }
   };
 
   // A saved plugin remounts this section (the plugin is part of its key), so
@@ -525,7 +516,7 @@ function WarmupCardMinimalInner({
       setRevisionOverride(null);
     } catch (err) {
       if (!isStaleRevisionError(err)) {
-        toast.error(errorMessage(err, 'Could not change the request plugin'));
+        reportFailure('The request plugin was not changed', err);
       }
       if (!isMountedRef.current) return;
       if (isStaleRevisionError(err)) {
@@ -553,7 +544,7 @@ function WarmupCardMinimalInner({
       setRevisionOverride(null);
     } catch (err) {
       if (!isStaleRevisionError(err)) {
-        toast.error(errorMessage(err, 'Could not remove the request plugin'));
+        reportFailure('The request plugin was not removed', err);
       }
       if (!isMountedRef.current) return;
       if (isStaleRevisionError(err)) {
@@ -594,13 +585,11 @@ function WarmupCardMinimalInner({
         const lane = targets[index];
         const name = laneName(lane);
         if (result.status === 'rejected') {
-          const message = errorMessage(
-            result.reason,
-            'The warm-up could not run',
-          );
+          const message = 'The warm-up did not run';
           const laneMessage = name ? `${name}: ${message}` : message;
-          toast.error(
+          reportFailure(
             mounted ? laneMessage : `${upstreamName}: ${laneMessage}`,
+            result.reason,
           );
           return;
         }
@@ -707,6 +696,8 @@ function WarmupCardMinimalInner({
             : null;
   const pluginEditable =
     canEdit && (shapePlugins.length > 0 || Boolean(storedPluginId));
+  const nonePluginFits =
+    !storedPluginId && registry.data !== undefined && shapePlugins.length === 0;
   const pluginName =
     shapePlugins.find((p) => p.id === selectedPluginValue)?.name ??
     COPY.unknownPluginTemplate.replace('{id}', selectedPluginValue);
@@ -755,7 +746,7 @@ function WarmupCardMinimalInner({
               data-testid="warmup-switch"
               disabled={!canEdit || settingsPending}
               title={canEdit ? undefined : 'Your role cannot change warm-up'}
-              onChange={handleToggle}
+              onChange={() => void handleToggle()}
               className="ml-1"
             />
           </>
@@ -853,6 +844,7 @@ function WarmupCardMinimalInner({
                 {lane.eligible ? (
                   <LaneFacts
                     lane={lane}
+                    running={upstream.enabled && upstream.warmup_enabled}
                     pending={false}
                     fallbackAt={null}
                     suffix={`-${lane.lane}`}
@@ -867,6 +859,7 @@ function WarmupCardMinimalInner({
           <div>
             <LaneFacts
               lane={primaryLane}
+              running={upstream.enabled && upstream.warmup_enabled}
               pending={summaryPending}
               fallbackAt={upstream.status.last_warmup_at_unix_secs ?? null}
               suffix=""
@@ -878,17 +871,27 @@ function WarmupCardMinimalInner({
           </div>
         )}
 
-        {/* Without a plugin that fits, there is nothing to choose. */}
-        {storedPluginId || (!pluginRegistryPending && pluginEditable) ? (
+        {storedPluginId || pluginEditable || nonePluginFits ? (
           <div
             data-testid="warmup-plugin-row"
             className="flex flex-wrap items-center gap-x-4 gap-y-1 text-body"
           >
             <span className="text-text-faint">Request plugin</span>
-            {pluginRegistryPending ? (
+            {nonePluginFits ? (
+              <>
+                <span className="font-medium text-text">None</span>
+                <Link
+                  to="/plugins"
+                  search={{ plugin: undefined, action: undefined }}
+                  className={cx(ANCHOR_CLASS, 'rounded-xs')}
+                >
+                  Plugins
+                </Link>
+              </>
+            ) : pluginRegistryPending ? (
               <Skeleton as="span" className="inline-block h-4 w-40" />
             ) : pluginEditable ? (
-              <div className="min-w-0 max-w-form flex-1">
+              <div className="min-w-0 max-w-form flex-[1_1_9rem]">
                 <Select
                   id="dialect-plugin-select"
                   data-testid="warmup-plugin-select"

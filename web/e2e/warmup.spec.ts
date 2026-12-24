@@ -661,11 +661,14 @@ test.describe('WarmupCard', () => {
     await page.screenshot({ path: testInfo.outputPath('scenario-11-unknown-plugin.png'), fullPage: true });
   });
 
-  test('Scenario 12: no plugin fits, so none is offered', async ({ page }) => {
+  test('Scenario 12: no plugin fits, so the row leads to Plugins', async ({ page }) => {
     await installAppFixtures(page, { plugins: [routerPlugin()] });
     await openUpstreams(page);
     await expect(page.getByTestId('warmup-last')).toContainText('Worked');
-    await expect(page.getByTestId('warmup-plugin-row')).toHaveCount(0);
+    const row = page.getByTestId('warmup-plugin-row');
+    await expect(row).toContainText('None');
+    await expect(row.getByRole('link', { name: 'Plugins' })).toHaveAttribute('href', /\/plugins/);
+    await expect(page.getByTestId('warmup-plugin-select')).toHaveCount(0);
   });
 
   test('Scenario 13: A11y keyboard activation + focus return', async ({ page }, testInfo) => {

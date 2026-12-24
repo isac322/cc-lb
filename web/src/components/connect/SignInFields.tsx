@@ -34,7 +34,8 @@ const MODE_WORDS: Record<UserAuthMode, string> = {
 };
 
 /** How the tool signs in: "Company SSO, proxy header". */
-export function signInSummary(setup: ConnectSetup): string {
+export function signInSummary(setup: ConnectSetup): string | null {
+  if (setup.undecided) return null;
   if (setup.authKind === 'static') return 'Static proxy key';
   return setup.issuer
     ? `${setup.issuer.name}, ${MODE_WORDS[setup.authMode]}`
@@ -124,9 +125,9 @@ function TextField({
 function FederationFields({ setup }: { setup: ConnectSetup }) {
   return (
     <>
-      <Field label="Federation Issuer">
+      <Field label="Identity provider">
         <Select
-          aria-label="Federation issuer"
+          aria-label="Identity provider"
           value={setup.issuer?.id ?? ''}
           options={setup.issuers.map(({ id, name }) => ({
             value: id,
@@ -229,7 +230,7 @@ export function SignInFields({
   format: SetupFormat;
   onFormatChange: (format: SetupFormat) => void;
 }) {
-  const federated = setup.authKind === 'federation';
+  const federated = !setup.undecided && setup.authKind === 'federation';
   const configured =
     federated && !setup.loading && setup.problem !== 'federation-missing';
   return (
@@ -242,8 +243,11 @@ export function SignInFields({
           <SegmentedControl
             ariaLabel="Authentication method"
             className="self-start"
-            value={setup.authKind}
-            onChange={setup.selectAuth}
+            // Neither is marked while nobody and nothing has chosen.
+            value={setup.undecided ? '' : setup.authKind}
+            onChange={(auth) => {
+              if (auth) setup.selectAuth(auth);
+            }}
             options={[
               { value: 'federation', label: 'Federation' },
               { value: 'static', label: 'Static proxy key' },
@@ -293,23 +297,18 @@ export function SignInFields({
       </div>
       {federated ? (
         <Link to="/federation" className={cx(SECTION_LINK_CLASS, 'mt-4')}>
-          Manage issuers in Federation
+          Manage identity providers in Federation
         </Link>
-      ) : setup.problem === 'keys-off' ? null : (
-        <p className="mt-4 flex flex-wrap items-center gap-x-4 gap-y-1 text-body-sm text-text-muted">
-          <span className="inline-flex flex-wrap items-center gap-1.5">
-            Key file:{' '}
-            <code className="font-mono text-data text-text">
-              ~/.config/cc-lb/proxy-key
-            </code>
-            <HelpIcon
-              label="Static proxy key file help"
-              text="Store an issued sk-cclb-... key in ~/.config/cc-lb/proxy-key (mode 0600). If missing when you paste the prompt, your agent will pause and guide you."
-            />
-          </span>
-          <Link to="/principals" className={SECTION_LINK_CLASS}>
-            Issue key in Principals
-          </Link>
+      ) : setup.undecided || setup.problem === 'keys-off' ? null : (
+        <p className="mt-4 flex flex-wrap items-center gap-1.5 text-body-sm text-text-muted">
+          Key file:{' '}
+          <code className="font-mono text-data text-text">
+            ~/.config/cc-lb/proxy-key
+          </code>
+          <HelpIcon
+            label="Static proxy key file help"
+            text="Store an issued sk-cclb-... key in ~/.config/cc-lb/proxy-key (mode 0600). If missing when you paste the prompt, your agent will pause and guide you."
+          />
         </p>
       )}
     </div>

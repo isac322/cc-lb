@@ -8,6 +8,7 @@ import {
   auditFacts,
   auditTargets,
   humanizeAuditAction,
+  keyEnding,
   type NameMaps,
   type ParsedAction,
 } from './auditEntry';
@@ -153,11 +154,8 @@ function predicate(
   const plugin = of('plugin', 'a plugin');
   const person = of('actor', 'a person');
   const issuer = of('issuer', 'an identity provider');
-  const keyHint = facts.text('key_hint');
-  const keyNote =
-    keyHint && keyHint !== 'none'
-      ? ` (ending ${keyHint.replace(/^.*\.\.\./, '')})`
-      : '';
+  const ending = keyEnding(facts.text('key_hint'));
+  const keyNote = ending ? ` (ending ${ending})` : '';
   const route = entry.route ?? '';
 
   switch (parsed.name) {

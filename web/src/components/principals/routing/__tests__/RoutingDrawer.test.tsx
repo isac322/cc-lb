@@ -379,9 +379,7 @@ describe('RoutingDrawer', () => {
         onOpenChange={() => {}}
       />,
     );
-    expect(
-      await screen.findByText('Routing could not be loaded'),
-    ).toBeDefined();
+    expect(await screen.findByText('Could not load routing')).toBeDefined();
     intercept = () => undefined;
     press('Retry');
     expect(

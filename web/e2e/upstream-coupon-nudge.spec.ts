@@ -218,7 +218,7 @@ function resetButton(page: Page, { id, name, coupon }: MockUpstream) {
   const warning = expires
     ? `\\. One expires unused \\w{3} \\d{2}:\\d{2}${expires === 'before the reset' ? ', before the limits reset by themselves' : ''}`
     : '';
-  const count = `${coupon.count} saved limit ${coupon.count === 1 ? 'reset' : 'resets'}`;
+  const count = `${coupon.count} limit ${coupon.count === 1 ? 'reset' : 'resets'} left`;
   return page
     .getByRole('button', {
       name: new RegExp(`^${count} for ${name}, use one${warning}$`),

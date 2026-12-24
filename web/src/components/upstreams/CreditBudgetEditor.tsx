@@ -2,6 +2,7 @@ import { Input } from '@ui-sdk/react/input';
 import { useId, useState } from 'react';
 import { toast } from 'sonner';
 import type { CreditGrantUsage } from '../../lib/api';
+import { failureText } from '../../lib/errors';
 import {
   useDeleteUpstreamCreditGrant,
   useUpsertUpstreamCreditGrant,
@@ -145,9 +146,7 @@ export function CreditBudgetEditor({
       toast.success('Credit grant saved');
       onClose();
     } catch (error) {
-      setFailure(
-        error instanceof Error ? error.message : 'Could not save the grant.',
-      );
+      setFailure(failureText('The grant was not saved', error));
     }
   };
   const clear = async () => {
@@ -157,9 +156,7 @@ export function CreditBudgetEditor({
       toast.success('Credit grant removed');
       onClose();
     } catch (error) {
-      setFailure(
-        error instanceof Error ? error.message : 'Could not remove the grant.',
-      );
+      setFailure(failureText('The grant was not removed', error));
     }
   };
 

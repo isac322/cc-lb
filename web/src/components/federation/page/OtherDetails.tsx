@@ -92,7 +92,7 @@ function KeyChange({ signingKey }: { signingKey: FederationSigningKey }) {
   return (
     <>
       {retired ? 'Retired ' : 'Rotated '}
-      <RelativeTime ts={at * 1000} compact />
+      <RelativeTime ts={at * 1000} />
     </>
   );
 }
@@ -162,7 +162,7 @@ export function SigningKeysDetail({
           <div className="@container">
             <Table className="@max-2xl:block">
               <TableHead sticky={false} className="@max-2xl:hidden">
-                <TableRow dense>
+                <tr>
                   <TableHeadCell>State</TableHeadCell>
                   <TableHeadCell>Key ID</TableHeadCell>
                   <TableHeadCell>Created</TableHeadCell>
@@ -170,7 +170,7 @@ export function SigningKeysDetail({
                   <TableHeadCell>
                     <span className="sr-only">Actions</span>
                   </TableHeadCell>
-                </TableRow>
+                </tr>
               </TableHead>
               <tbody className="@max-2xl:block">
                 {keys.map((key) => {
@@ -219,10 +219,7 @@ export function SigningKeysDetail({
                         className={`${KEY_CELL_CLASS} whitespace-nowrap text-text-muted @max-2xl:col-span-2`}
                       >
                         <span className="@2xl:hidden">Created </span>
-                        <RelativeTime
-                          ts={key.created_at_unix_secs * 1000}
-                          compact
-                        />
+                        <RelativeTime ts={key.created_at_unix_secs * 1000} />
                       </TableCell>
                       <TableCell
                         className={`${KEY_CELL_CLASS} whitespace-nowrap text-text-muted @max-2xl:col-span-2 ${

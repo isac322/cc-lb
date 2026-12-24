@@ -106,7 +106,11 @@ function PluginTable({
               : []),
           ];
           return (
-            <TableRow key={plugin.id} onOpen={() => onSelect(plugin.id)}>
+            <TableRow
+              key={plugin.id}
+              data-plugin-id={plugin.id}
+              onOpen={() => onSelect(plugin.id)}
+            >
               <TableCell className="py-3">
                 <div className="flex flex-wrap items-baseline gap-x-2">
                   <span className="font-medium text-text wrap-anywhere">

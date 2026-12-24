@@ -120,7 +120,7 @@ export function FeedErrorNotice({
   return (
     <Notice
       tone="danger"
-      title="Unable to load request history"
+      title="Could not load requests"
       className="mb-3"
       action={<Button onClick={feed.retry}>Retry</Button>}
     >

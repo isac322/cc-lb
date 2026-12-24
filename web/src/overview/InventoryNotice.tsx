@@ -12,7 +12,7 @@ export function InventoryNotice() {
   return (
     <Notice
       tone="danger"
-      title="Upstreams could not be loaded"
+      title="Could not load upstreams"
       action={<Button onClick={() => void refetch()}>Retry</Button>}
     >
       {data ? 'Last list that arrived.' : null}

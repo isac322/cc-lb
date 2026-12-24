@@ -7,6 +7,8 @@ import {
   useUpdateFederationRule,
 } from '../../../lib/queries';
 import { DirtyGuardDialog, useDirtyGuard } from '../../kit/DirtyGuard';
+import { filledCaps } from '../../principals/LimitsEditor';
+import { useZeroCapConfirm } from '../../principals/ZeroCapConfirm';
 import { Button, Drawer } from '../../ui/primitives';
 import {
   claimsKey,
@@ -34,6 +36,8 @@ import type { FederationData } from './useFederationData';
 import { useRecordDraft } from './useRecordDraft';
 
 const GUARDED_SEARCH = ['selectedId', 'tab'] as const;
+/** Whom the caps of a rule apply to. */
+export const NEW_PRINCIPALS = 'principals this rule creates';
 
 /** Drawer, unsaved-work guard, preview and the two buttons. */
 function EditorFrame({
@@ -251,6 +255,7 @@ export function RuleDrawer({
   const create = useCreateFederationRule();
   const update = useUpdateFederationRule();
   const pending = create.isPending || update.isPending;
+  const zeroCaps = useZeroCapConfirm();
   const shown = useShownErrors();
   const initial = useRef<RuleDraft | null>(null);
   initial.current ??= rule ? ruleDraft(rule) : newRuleFor(issuer);
@@ -299,6 +304,12 @@ export function RuleDrawer({
           focusFirstError(root);
           return false;
         }
+        if (
+          draft.mode === 'jit_human' &&
+          !(await zeroCaps.confirm(NEW_PRINCIPALS, filledCaps(draft.limits)))
+        ) {
+          return false;
+        }
         form.clearProblem();
         try {
           if (form.record) {
@@ -332,6 +343,7 @@ export function RuleDrawer({
         twin={draft.enabled ? twin?.name : undefined}
         showEnabled={rule === null}
       />
+      {zeroCaps.dialog}
     </EditorFrame>
   );
 }

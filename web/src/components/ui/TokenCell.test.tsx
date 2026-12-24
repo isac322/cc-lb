@@ -85,7 +85,7 @@ describe('TokenCell totals and cache hit', () => {
     expect(breakdownRow('Cache read').textContent).toContain('200');
     expect(breakdownRow('Cache write 30m').textContent).toContain('200');
     expect(breakdownRow('Cache write 12h').textContent).toContain('100');
-    expect(breakdownRow('Input').textContent).toContain('900');
+    expect(breakdownRow('Uncached input').textContent).toContain('900');
   });
 
   it('shows a zero cache hit and a composition bar for an aggregate-only write prompt', () => {
@@ -148,8 +148,8 @@ describe('TokenCell totals and cache hit', () => {
 
     fireEvent.click(trigger);
 
-    expect(breakdownRow('Cache create 5m').textContent).toContain('200');
-    expect(breakdownRow('Cache create 1h').textContent).toContain('100');
+    expect(breakdownRow('Cache write 5m').textContent).toContain('200');
+    expect(breakdownRow('Cache write 1h').textContent).toContain('100');
   });
 });
 

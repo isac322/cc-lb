@@ -1,18 +1,23 @@
-import { Input } from '@ui-sdk/react/input';
-import { Search } from 'lucide-react';
-import { type ReactNode, useEffect, useState } from 'react';
+import { type ReactNode, useEffect, useRef, useState } from 'react';
 import { type FederationIssuer, isPermissionDenied } from '../../../lib/api';
 import { useOrdinaryPermission } from '../../../lib/authSession';
+import { serverSentence } from '../../../lib/errors';
 import { shortIssuerHost } from '../../../lib/federationRuleSummary';
+import { PAGE_TITLE_ID } from '../../layout/pageTitle';
 import { useShellTitle } from '../../layout/shellTitle';
-import { DetailHeaderSkeleton, DetailPane } from '../../ui/DetailPane';
+import {
+  DetailHeaderSkeleton,
+  DetailPane,
+  focusDetailTitle,
+} from '../../ui/DetailPane';
 import { EntityList, type EntityListRowContent } from '../../ui/EntityList';
+import { NoMatches } from '../../ui/NoMatches';
 import { DocumentFrame, SplitFrame, useSplitLayout } from '../../ui/PageFrame';
 import { PermissionState } from '../../ui/PermissionState';
-import { Button, cx, INPUT_SM_CLASS, Notice } from '../../ui/primitives';
-import { AddProvider } from './AddProvider';
+import { Button, Notice } from '../../ui/primitives';
+import { SearchInput } from '../../ui/SearchInput';
+import { ADD_PROVIDER_TITLE_ID, AddProvider } from './AddProvider';
 import { IssuerDrawer, RuleDrawer } from './EditorDrawers';
-import { errorText } from './errors';
 import { IssuerDetail, SectionSkeleton } from './IssuerDetail';
 import { PlainPane, SigningKeysDetail, UnmatchedDetail } from './OtherDetails';
 import { RiskDialogs, type RiskyAction } from './RiskDialogs';
@@ -83,7 +88,7 @@ function rowOf(entry: Entry, data: FederationData): EntityListRowContent {
       return {
         name: 'Signing keys',
         caption: keysQuery.isError ? (
-          <span className="text-danger-text">Could not be loaded</span>
+          <span className="text-danger-text">Could not load</span>
         ) : !keys ? (
           'Loading…'
         ) : active ? (
@@ -172,6 +177,20 @@ export function FederationPage({
   const select = (id: string | undefined) => onSearch({ selectedId: id });
   const back = () => select(undefined);
   const adding = search.tab === 'setup' || search.tab === 'manual';
+  // The button that swapped the view is gone, so the new view's title takes
+  // focus. Arriving from another page is the shell's job.
+  const wasAdding = useRef(adding);
+  useEffect(() => {
+    if (wasAdding.current === adding) return;
+    wasAdding.current = adding;
+    if (!adding && search.selectedId) {
+      focusDetailTitle(search.selectedId);
+      return;
+    }
+    document
+      .getElementById(adding ? ADD_PROVIDER_TITLE_ID : PAGE_TITLE_ID)
+      ?.focus({ preventScroll: true });
+  }, [adding, search.selectedId]);
 
   useShellTitle(
     null,
@@ -246,6 +265,23 @@ export function FederationPage({
     </div>
   );
 
+  const listProblem =
+    issuersQuery.isError && !issuers ? (
+      isPermissionDenied(issuersQuery.error) ? (
+        <PermissionState />
+      ) : (
+        <Notice
+          tone="danger"
+          title="Could not load identity providers"
+          action={
+            <Button onClick={() => void issuersQuery.refetch()}>Retry</Button>
+          }
+        >
+          {serverSentence(issuersQuery.error)}
+        </Notice>
+      )
+    ) : null;
+
   const detail = (): ReactNode => {
     if (selectedId === SIGNING_KEYS) {
       return (
@@ -270,24 +306,10 @@ export function FederationPage({
         />
       );
     }
-    if (issuersQuery.isError && !issuers) {
+    if (listProblem) {
       return (
         <DetailPane header={<div className="h-5 shrink-0" />}>
-          {isPermissionDenied(issuersQuery.error) ? (
-            <PermissionState />
-          ) : (
-            <Notice
-              tone="danger"
-              title="Could not load identity providers"
-              action={
-                <Button onClick={() => void issuersQuery.refetch()}>
-                  Retry
-                </Button>
-              }
-            >
-              {errorText(issuersQuery.error, 'The server did not answer.')}
-            </Notice>
-          )}
+          {listProblem}
         </DetailPane>
       );
     }
@@ -377,32 +399,21 @@ export function FederationPage({
           toolbarSlot={
             <div className="flex flex-col gap-3">
               {addButtons}
-              <div className="flex flex-wrap items-center gap-2">
-                <label className="relative block min-w-[min(100%,8rem)] flex-1">
-                  <span className="sr-only">Find an identity provider</span>
-                  <Search
-                    aria-hidden="true"
-                    strokeWidth={1.75}
-                    className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-text-faint"
-                  />
-                  <Input
-                    type="search"
-                    value={query}
-                    placeholder="Find"
-                    onValueChange={setQuery}
-                    onKeyDown={(event) => {
-                      if (event.key !== 'Escape' || !query) return;
-                      event.preventDefault();
-                      setQuery('');
-                    }}
-                    className={cx(INPUT_SM_CLASS, 'pl-8')}
-                  />
-                </label>
-              </div>
+              <SearchInput
+                aria-label="Find an identity provider"
+                value={query}
+                placeholder="Search"
+                onValueChange={setQuery}
+              />
+              {/* Stacked panes show no detail, which says it otherwise. */}
+              {layout.sideBySide || requestedId ? null : listProblem}
               {needle && providers.length === 0 && issuers?.length ? (
-                <p role="status" className="px-3 text-body-sm text-text-muted">
-                  No identity provider matches “{query.trim()}”.
-                </p>
+                <NoMatches
+                  noun="identity providers"
+                  query={query}
+                  clearLabel="Clear search"
+                  onClear={() => setQuery('')}
+                />
               ) : null}
             </div>
           }

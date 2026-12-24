@@ -17,9 +17,9 @@ import {
   pricingQualifier,
   sumBucketPricing,
 } from '../../lib/pricingCompleteness';
-import { TIME_PRESET_OPTIONS, type TimePreset } from '../../lib/timePresets';
+import type { TimePreset } from '../../lib/timePresets';
 import { niceCeiling, timeTicks } from '../kit/historyGeometry';
-import { RangeControl } from '../kit/RangeControl';
+import { PresetRange } from '../kit/PresetRange';
 import { useElementWidth } from '../kit/useElementWidth';
 import { CHART_AXIS, CHART_CURSOR, CHART_GRID } from '../ui/charts';
 import { DetailSection } from '../ui/DetailPane';
@@ -252,13 +252,7 @@ export function KeyUsageChart({
             onChange={onMetricChange}
             options={METRICS}
           />
-          <RangeControl
-            value={range}
-            presets={TIME_PRESET_OPTIONS}
-            onChange={(next) => {
-              if (typeof next === 'string') onRangeChange(next);
-            }}
-          />
+          <PresetRange range={range} onChange={onRangeChange} />
         </>
       }
     >
@@ -266,7 +260,7 @@ export function KeyUsageChart({
         <Skeleton className="h-56 w-full" />
       ) : failed ? (
         <Notice
-          title="Usage could not be loaded"
+          title="Could not load usage"
           action={
             <Button aria-label="Retry usage by model" onClick={onRetry}>
               Retry

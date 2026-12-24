@@ -77,6 +77,16 @@ export const OTHER_PLACES = [
   { id: 'display', label: 'Display' },
 ] as const;
 
+/** The places that work without permission to read the server settings. */
+export function mayOpenPlace(
+  id: OtherPlaceId,
+  can: (permission: string) => boolean,
+): boolean {
+  if (id === 'credentials')
+    return can('upstreams:read') || can('openai_org_credential:read');
+  return id === 'display' || can('resources:export');
+}
+
 export type ConfigPlaceId = (typeof CONFIG_PLACES)[number]['id'];
 export type OtherPlaceId = (typeof OTHER_PLACES)[number]['id'];
 export type PlaceId = ConfigPlaceId | OtherPlaceId;
@@ -522,6 +532,8 @@ export interface ScalarInfo {
   minimum?: number;
   maximum?: number;
   required: boolean;
+  /** The server reads the text as a URL, so it cannot be empty. */
+  uri?: boolean;
   options: readonly (string | number)[];
   description?: string;
 }
@@ -585,11 +597,45 @@ export function scalarInfo(
     maximum:
       typeof concrete.maximum === 'number' ? concrete.maximum : undefined,
     required: typeof concrete.minLength === 'number' && concrete.minLength >= 1,
+    uri: concrete.format === 'uri',
     options,
     description,
   };
   scalarCache.set(schema, info);
   return info;
+}
+
+/** What is wrong with a web address, by the rules the server applies. */
+function webUrlError(
+  path: string,
+  info: ScalarInfo,
+  value: string,
+): string | null {
+  const text = value.trim();
+  const isProxyUrl = path === 'listener.public_proxy_url';
+  // Where the server takes any text, an empty one turns the setting off.
+  if (text === '' && !info.uri && !isProxyUrl) return null;
+  if (/\s/.test(text) || !/^https?:\/\/[^/]/i.test(text) || !URL.canParse(text))
+    return 'Enter a full URL, starting with https:// or http://.';
+  if (!isProxyUrl) return null;
+  const { username, password } = new URL(text);
+  if (username || password) return 'Leave out the user name and password.';
+  if (/[?#]/.test(text)) return 'Leave out everything from “?” or “#” on.';
+  return /[[\]{}]/.test(text.replace(/^https?:\/\/[^/]*/i, ''))
+    ? 'Leave out brackets in the path.'
+    : null;
+}
+
+/** The same for a new database URL, which is never part of the draft. */
+export function secretError(
+  path: SecretPath,
+  secret: string | null,
+): string | null {
+  if (secret === null || path === ANTIGRAVITY_CLIENT_SECRET_PATH) return null;
+  const text = secret.trim();
+  return /^postgres(ql)?:\/\/[^/?#]/i.test(text) && URL.canParse(text)
+    ? null
+    : 'Enter a full URL, starting with postgres://.';
 }
 
 /** The checks that need no server. Null when the value can be sent. */
@@ -614,9 +660,12 @@ export function localError(
     });
   }
   if (info.type !== 'text') return null;
+  const { presentation } = classifyConfigLeaf(path, 'string');
+  if (presentation === 'url' && typeof value === 'string')
+    return webUrlError(path, info, value);
   return checkConfigScalar(
     value,
-    classifyConfigLeaf(path, 'string').presentation === 'address'
+    presentation === 'address'
       ? { kind: 'address' }
       : { kind: 'string', required: info.required },
   );
@@ -1039,7 +1088,13 @@ export interface SettingSearchResult {
   path?: string;
 }
 
-const OTHER_SETTINGS: readonly (SettingSearchResult & { words: string })[] = [
+interface OtherSetting extends SettingSearchResult {
+  place: OtherPlaceId;
+  words: string;
+}
+
+/** Settings outside the config file. */
+export const OTHER_SETTINGS: readonly OtherSetting[] = [
   {
     key: 'display.locale',
     label: 'Language and region',
@@ -1091,6 +1146,81 @@ const OTHER_SETTINGS: readonly (SettingSearchResult & { words: string })[] = [
   },
 ];
 
+/** The names a job's fields have inside its row. */
+export const JOB_FIELD_LABELS: Readonly<Record<string, string>> = {
+  enabled: 'Runs',
+  interval_secs: 'Every',
+  jitter_secs: 'Random delay up to',
+};
+
+/** A row of the config file, or a field that is edited inside one. */
+export interface SettingIndexEntry {
+  /** The row that shows it. */
+  row: string;
+  path: string;
+  label: string;
+  place: ConfigPlaceId;
+  placeLabel: string;
+  group: string;
+  /** Config keys and other names that find it. */
+  words: string[];
+}
+
+const settingIndexCache = new WeakMap<
+  ConfigEditorModel,
+  readonly SettingIndexEntry[]
+>();
+
+/** What Settings search and the command palette look through. */
+export function indexSettings(
+  model: ConfigEditorModel,
+  rootSchema: ConfigSchema,
+): readonly SettingIndexEntry[] {
+  const cached = settingIndexCache.get(model);
+  if (cached) return cached;
+  const index: SettingIndexEntry[] = [];
+  for (const { id: place, label: placeLabel } of CONFIG_PLACES) {
+    const groups = buildGroups(model, rootSchema, place);
+    const groupOf = new Map(
+      groups.flatMap(({ label, rows }) =>
+        rows.map((row) => [row.path, label] as const),
+      ),
+    );
+    // A list such as the federation rules has one name for its many fields:
+    // that is one entry, found by any of their keys.
+    const entries = new Map<string, SettingIndexEntry>();
+    const add = (row: string, path: string) => {
+      const label = configSettingName(path);
+      const key = path.split('.').at(-1) ?? '';
+      const words = [path, configKeyLabel(key)];
+      if (path !== row && pathContains(RECURRING_JOBS_PATH, path))
+        words.push(JOB_FIELD_LABELS[key] ?? '');
+      const known = entries.get(`${row}\u0000${label}`);
+      if (known) known.words.push(...words);
+      else
+        entries.set(`${row}\u0000${label}`, {
+          row,
+          path,
+          label,
+          place,
+          placeLabel,
+          group: groupOf.get(row) ?? '',
+          words,
+        });
+    };
+    for (const row of groupOf.keys()) add(row, row);
+    for (const leaf of model.leaves) {
+      if (leaf.categoryId !== place || !leaf.active || isRetiredSetting(leaf))
+        continue;
+      const row = rowForPath(groups, leaf.pathString);
+      if (row && row.path !== leaf.pathString) add(row.path, leaf.pathString);
+    }
+    index.push(...entries.values());
+  }
+  settingIndexCache.set(model, index);
+  return index;
+}
+
 export function searchSettings(
   model: ConfigEditorModel | null,
   rootSchema: ConfigSchema | null,
@@ -1098,39 +1228,39 @@ export function searchSettings(
 ): SettingSearchResult[] {
   const needle = query.trim().toLowerCase();
   if (!needle) return [];
+  const rankOf = (texts: readonly (string | undefined)[]) =>
+    texts.findIndex((text) => text?.toLowerCase().includes(needle));
   const hits: { rank: number; result: SettingSearchResult }[] = [];
-  const consider = (
-    result: SettingSearchResult,
-    texts: readonly (string | undefined)[],
-  ) => {
-    const rank = texts.findIndex((text) =>
-      text?.toLowerCase().includes(needle),
-    );
+  const rowRanks = new Map<string, number>();
+  for (const entry of model && rootSchema
+    ? indexSettings(model, rootSchema)
+    : []) {
+    const { row, path, label, place, placeLabel, group, words } = entry;
+    const rank = rankOf([
+      label,
+      words.join(' '),
+      `${placeLabel} ${group}`,
+      configSettingText(path).text?.help,
+    ]);
+    if (rank < 0) continue;
+    // A field inside a row that is found as well would only repeat it.
+    if (path === row) rowRanks.set(row, rank);
+    else if ((rowRanks.get(row) ?? Number.POSITIVE_INFINITY) <= rank) continue;
+    hits.push({
+      rank,
+      result: {
+        key: path,
+        label,
+        breadcrumb: `${placeLabel}, ${group}`,
+        place,
+        path,
+      },
+    });
+  }
+  for (const { words, ...result } of OTHER_SETTINGS) {
+    const rank = rankOf([result.label, words, result.breadcrumb]);
     if (rank >= 0) hits.push({ rank, result });
-  };
-  if (model && rootSchema)
-    for (const place of CONFIG_PLACES)
-      for (const group of buildGroups(model, rootSchema, place.id))
-        for (const row of group.rows) {
-          const { text } = configSettingText(row.path);
-          consider(
-            {
-              key: row.path,
-              label: configSettingName(row.path),
-              breadcrumb: `${place.label}, ${group.label}`,
-              place: place.id,
-              path: row.path,
-            },
-            [
-              configSettingName(row.path),
-              `${row.path} ${configKeyLabel(row.path.split('.').at(-1) ?? '')}`,
-              `${place.label} ${group.label}`,
-              text?.help,
-            ],
-          );
-        }
-  for (const { words, ...result } of OTHER_SETTINGS)
-    consider(result, [result.label, words, result.breadcrumb]);
+  }
   return hits
     .sort((left, right) => left.rank - right.rank)
     .slice(0, 24)

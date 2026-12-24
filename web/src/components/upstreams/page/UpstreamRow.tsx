@@ -17,7 +17,7 @@ const TONE_ORDER = { danger: 0, warn: 1, neutral: 2 } as const;
 export function faultNotes({ faults, upstream }: UpstreamState) {
   return faults
     .map((fault) => ({
-      code: fault.code,
+      fault,
       /** "Not serving since Tue 05:03"; null unless that is proven. */
       stopped: fault.serving === false ? fault.effect : null,
       ...faultNote(fault, upstream),
@@ -99,12 +99,14 @@ export function upstreamRow(
   {
     type,
     limitsPending,
+    limitsFailed,
     spend,
     credits,
   }: {
     /** From `upstreamTypeWords`: the plan, or how it signs in. */
     type: string;
     limitsPending: boolean;
+    limitsFailed: boolean;
     /** Formatted cost of the last 7 days, for API keys. */
     spend: string | undefined;
     /** Credits left on top of the plan, in words. */
@@ -140,7 +142,7 @@ export function upstreamRow(
       spend && (
         <span title="Cost at list price, last 7 days">
           {spend}
-          <span className="sr-only"> in the last 7 days</span>
+          <span className="font-normal text-text-faint"> 7 days</span>
         </span>
       )
     ) : limitsPending ? (
@@ -161,7 +163,7 @@ export function upstreamRow(
         ) : limits.length > 0 ? (
           <WindowFigures limits={limits} />
         ) : (
-          <span>No limit reading</span>
+          <span>{limitsFailed ? 'Could not load' : 'No limit reading'}</span>
         )}
       </span>
     ),

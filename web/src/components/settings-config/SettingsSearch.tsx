@@ -1,8 +1,5 @@
 import { createListbox, definePrimitive } from '@ui-sdk/core';
-import { Button as SdkButton } from '@ui-sdk/react/button';
-import { Input } from '@ui-sdk/react/input';
 import { createParts, usePart, usePrimitive } from '@ui-sdk/react/primitive';
-import { Search, X } from 'lucide-react';
 import {
   useEffect,
   useId,
@@ -12,7 +9,8 @@ import {
   useState,
   useSyncExternalStore,
 } from 'react';
-import { cx, INPUT_SM_CLASS } from '../ui/primitives';
+import { cx } from '../ui/primitives';
+import { SearchInput } from '../ui/SearchInput';
 import type { SettingSearchResult } from './settingRows';
 
 const configSearchList = definePrimitive({
@@ -108,7 +106,7 @@ export function SettingsSearch({
   const showOverlay = open && hasQuery;
   const resultsId = useId();
   const inputRef = useRef<HTMLInputElement | null>(null);
-  // Programmatic focus returns (Escape, clear) must not reopen the overlay:
+  // The focus return after Escape must not reopen the overlay:
   // the next focus event after one is suppressed exactly once.
   const suppressNextFocusOpenRef = useRef(false);
   const returnFocusToInput = () => {
@@ -185,14 +183,8 @@ export function SettingsSearch({
         }
       }}
     >
-      <Search
-        aria-hidden="true"
-        className="pointer-events-none absolute left-2.5 top-1/2 size-4 -translate-y-1/2 text-text-faint"
-        strokeWidth={1.75}
-      />
-      <Input
+      <SearchInput
         ref={inputRef}
-        type="search"
         role="combobox"
         aria-autocomplete="list"
         aria-haspopup="listbox"
@@ -201,16 +193,11 @@ export function SettingsSearch({
         aria-activedescendant={activeOptionId}
         aria-label="Search settings"
         data-testid="config-search"
-        className={cx(
-          INPUT_SM_CLASS,
-          'pl-8 [&::-webkit-search-cancel-button]:appearance-none',
-          hasQuery ? 'pr-9 max-lg:pr-11' : 'pr-2',
-        )}
         placeholder="Search settings"
         value={searchText}
-        onChange={(event) => {
-          onSearchTextChange(event.target.value);
-          onOpenChange(Boolean(event.target.value.trim()));
+        onValueChange={(next) => {
+          onSearchTextChange(next);
+          onOpenChange(Boolean(next.trim()));
         }}
         onFocus={() => {
           if (suppressNextFocusOpenRef.current) {
@@ -221,6 +208,10 @@ export function SettingsSearch({
         }}
         onKeyDown={(event) => {
           switch (event.key) {
+            case 'Escape':
+              // Closes the results and keeps the query.
+              event.preventDefault();
+              break;
             case 'ArrowDown':
               event.preventDefault();
               moveActive(1);
@@ -238,20 +229,6 @@ export function SettingsSearch({
           }
         }}
       />
-      {hasQuery ? (
-        <SdkButton
-          type="button"
-          aria-label="Clear search"
-          className="absolute right-0.5 top-1/2 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-sm text-text-muted transition-colors hover:bg-overlay-5 hover:text-text focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent max-lg:size-11 max-lg:right-0"
-          onClick={() => {
-            onSearchTextChange('');
-            onOpenChange(false);
-            requestAnimationFrame(returnFocusToInput);
-          }}
-        >
-          <X aria-hidden="true" className="size-4" strokeWidth={1.75} />
-        </SdkButton>
-      ) : null}
       {showOverlay ? (
         <div
           role="status"

@@ -1,8 +1,9 @@
 import { Link } from '@tanstack/react-router';
 import { Button as SdkButton } from '@ui-sdk/react/button';
 import { ArrowDown, ArrowUp } from 'lucide-react';
-import { Fragment, memo, useMemo, useState } from 'react';
+import { Fragment, memo, type ReactNode, useMemo, useState } from 'react';
 import { useElementWidth } from '../components/kit/useElementWidth';
+import { NoMatches } from '../components/ui/NoMatches';
 import { cx, Skeleton } from '../components/ui/primitives';
 import {
   Table,
@@ -64,12 +65,24 @@ function fmtCache(value: number | null): string {
 }
 type ProviderMetric = Omit<PrincipalProviderMetric, 'costComponents'>;
 
-function ProviderFigures({ metric }: { metric: ProviderMetric | undefined }) {
+function ProviderFigures({
+  metric,
+  column = false,
+}: {
+  metric: ProviderMetric | undefined;
+  /** In a column the cache part has one width, so the amounts line up. */
+  column?: boolean;
+}) {
   if (!metric) return <span className="text-text-faint">—</span>;
   return (
     <>
       <CostValue micros={metric.costMicros} pricing={metric} />
-      <span className="ml-1 text-caption text-text-muted">
+      <span
+        className={cx(
+          'ml-1 text-caption text-text-muted',
+          column && 'inline-block w-9.5 text-right',
+        )}
+      >
         / {fmtCache(metric.cacheHitRatio)}
         <span className="sr-only"> cache hit</span>
       </span>
@@ -131,12 +144,23 @@ function aggregateProviderMetrics(
   };
 }
 
+/** Cost at the left and its share at the right, under the principal's name. */
+function StackedCost({ cost, share }: { cost: ReactNode; share: string }) {
+  return (
+    <div className="flex flex-wrap justify-between gap-x-4 tabular-nums">
+      {cost}
+      <span className="text-text-muted">{share}</span>
+    </div>
+  );
+}
+
 export const PrincipalProviderTable = memo(function PrincipalProviderTable({
   providers,
   rows,
   loading,
   error,
   filter = '',
+  onClearFilter = () => {},
 }: {
   providers: readonly ProviderFamily[];
   rows: readonly MergedPrincipalUsage[];
@@ -144,6 +168,7 @@ export const PrincipalProviderTable = memo(function PrincipalProviderTable({
   error: boolean;
   /** Part of a name; the totals stay those of everyone. */
   filter?: string;
+  onClearFilter?: () => void;
 }) {
   const [descending, setDescending] = useState(true);
   const [frameRef, frameWidth, scale] = useElementWidth<HTMLDivElement>();
@@ -156,6 +181,8 @@ export const PrincipalProviderTable = memo(function PrincipalProviderTable({
   const wide = width === 0 || width >= 380 + activeProviders.length * 120;
   const narrow = !wide && width < 248 + activeProviders.length * 108;
   const medium = !wide && !narrow;
+  // Large text on a phone: not even the fixed columns fit side by side.
+  const stacked = width > 0 && width < 300;
   const columnProviders = narrow ? [] : activeProviders;
   const sortedRows = useMemo(() => {
     const needle = filter.trim().toLowerCase();
@@ -209,30 +236,25 @@ export const PrincipalProviderTable = memo(function PrincipalProviderTable({
       row.pricing_completeness === 'partial',
   );
   const sort = () => setDescending((value) => !value);
-  const header = (label: string, className?: string) => {
-    const Arrow = descending ? ArrowDown : ArrowUp;
-    return (
-      <TableHeadCell
-        aria-sort={descending ? 'descending' : 'ascending'}
-        className={className}
-        numeric
-      >
-        <SdkButton
-          className="inline-flex min-h-10 items-center gap-1 whitespace-nowrap hover:text-text focus-visible:outline-2 focus-visible:outline-accent"
-          onClick={sort}
-          type="button"
-        >
-          <Arrow aria-hidden="true" className="size-3" strokeWidth={1.75} />
-          {label}
-        </SdkButton>
-      </TableHeadCell>
-    );
-  };
+  const Arrow = descending ? ArrowDown : ArrowUp;
+  const sortButton = (
+    <SdkButton
+      className="inline-flex min-h-10 items-center gap-1 whitespace-nowrap hover:text-text focus-visible:outline-2 focus-visible:outline-accent"
+      onClick={sort}
+      type="button"
+    >
+      <Arrow aria-hidden="true" className="size-3" strokeWidth={1.75} />
+      Total cost
+    </SdkButton>
+  );
+  const shareLabel = hasIncompleteCost
+    ? 'Share of known cost'
+    : 'Share of cost';
 
   if (error)
     return (
       <p className="p-4 text-body-sm text-danger-text" role="alert">
-        Principal usage could not be loaded.
+        Could not load principal usage.
       </p>
     );
   if (loading)
@@ -244,6 +266,72 @@ export const PrincipalProviderTable = memo(function PrincipalProviderTable({
       </div>
     );
 
+  if (sortedRows.length === 0 && filter.trim())
+    return (
+      <div ref={frameRef} className="min-w-0">
+        <NoMatches
+          headingLevel={3}
+          noun="principals"
+          query={filter}
+          clearLabel="Clear search"
+          onClear={onClearFilter}
+        />
+      </div>
+    );
+  if (stacked)
+    return (
+      <div ref={frameRef} className="min-w-0 text-body">
+        <div className="flex flex-wrap items-center justify-between gap-x-2 border-b border-border text-label text-text-muted">
+          {sortButton}
+          <span>{shareLabel}</span>
+        </div>
+        <ul aria-label="Principal usage by provider">
+          {sortedRows.length === 0 ? (
+            <li className="py-3 text-text-muted">
+              No principals in this range
+            </li>
+          ) : null}
+          {sortedRows.map((row) => (
+            <li
+              key={row.id}
+              data-testid="multi-provider-principal-row"
+              className="flex flex-col gap-1 border-b border-row py-3"
+            >
+              <Link
+                className="touch-target self-start rounded-sm text-text wrap-anywhere hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                search={{ selectedId: row.id }}
+                to="/principals"
+              >
+                {row.name}
+              </Link>
+              <StackedCost
+                cost={<CostValue micros={row.totalCostMicros} pricing={row} />}
+                share={row.sharePct == null ? '—' : share(row.sharePct / 100)}
+              />
+              <ProviderLine
+                providers={activeProviders.filter(
+                  (provider) => row.providers[provider],
+                )}
+                metrics={row.providers}
+              />
+            </li>
+          ))}
+          <li className="flex flex-col gap-1 py-3">
+            <span className="text-label text-text">Total</span>
+            <StackedCost
+              cost={
+                <CostValue micros={totalCostMicros} pricing={totalPricing} />
+              }
+              share={hasDeterminateCost ? '100%' : '—'}
+            />
+            <ProviderLine
+              providers={activeProviders}
+              metrics={providerTotals}
+            />
+          </li>
+        </ul>
+      </div>
+    );
   return (
     <div ref={frameRef} className="min-w-0">
       <section
@@ -263,12 +351,15 @@ export const PrincipalProviderTable = memo(function PrincipalProviderTable({
               <TableHeadCell className="sticky left-0 z-20 w-40 min-w-32 bg-bg max-md:w-32 shadow-[inset_0_-1px_0_var(--color-border)]">
                 Principal
               </TableHeadCell>
-              {header('Total cost')}
-              <TableHeadCell numeric={!wide}>
-                {hasIncompleteCost ? 'Share of known cost' : 'Share of cost'}
+              <TableHeadCell
+                aria-sort={descending ? 'descending' : 'ascending'}
+                numeric
+              >
+                {sortButton}
               </TableHeadCell>
+              <TableHeadCell numeric={!wide}>{shareLabel}</TableHeadCell>
               {columnProviders.map((provider) => (
-                <TableHeadCell key={provider}>
+                <TableHeadCell key={provider} numeric>
                   {PROVIDER_LABELS[provider]}
                 </TableHeadCell>
               ))}
@@ -331,7 +422,7 @@ export const PrincipalProviderTable = memo(function PrincipalProviderTable({
                                 }}
                               />
                             </span>
-                            <span className="text-caption tabular-nums text-text-muted">
+                            <span className="w-9 shrink-0 text-right text-caption tabular-nums text-text-muted">
                               {share(row.sharePct / 100)}
                             </span>
                           </div>
@@ -339,10 +430,14 @@ export const PrincipalProviderTable = memo(function PrincipalProviderTable({
                       </TableCell>
                       {columnProviders.map((provider) => (
                         <TableCell
-                          className={`${PRINCIPAL_BODY_CELL_CLASS} whitespace-nowrap`}
+                          className={PRINCIPAL_BODY_CELL_CLASS}
+                          numeric
                           key={provider}
                         >
-                          <ProviderFigures metric={row.providers[provider]} />
+                          <ProviderFigures
+                            column
+                            metric={row.providers[provider]}
+                          />
                         </TableCell>
                       ))}
                     </PrincipalUsageRow>
@@ -385,10 +480,11 @@ export const PrincipalProviderTable = memo(function PrincipalProviderTable({
               </TableCell>
               {columnProviders.map((provider) => (
                 <TableCell
-                  className={`${PRINCIPAL_BODY_CELL_CLASS} whitespace-nowrap`}
+                  className={PRINCIPAL_BODY_CELL_CLASS}
+                  numeric
                   key={provider}
                 >
-                  <ProviderFigures metric={providerTotals[provider]} />
+                  <ProviderFigures column metric={providerTotals[provider]} />
                 </TableCell>
               ))}
             </TableRow>

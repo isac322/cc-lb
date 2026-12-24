@@ -175,6 +175,13 @@ vi.mock('../lib/queries', async () => {
   };
 });
 
+vi.mock('../lib/hooks/useUpstreamStates', async () => {
+  const { upstreamStatesOf } = await import(
+    '../lib/test-utils/upstream-states'
+  );
+  return { useUpstreamStates: () => upstreamStatesOf() };
+});
+
 vi.mock('../lib/useLiveEventStream', () => ({
   useLiveEventStream: () => {
     const store = useContext(LiveStoreContext);
@@ -538,6 +545,107 @@ describe('LogsPage', () => {
     await screen.findByText('All loaded');
     expect(until).toEqual([null, 9_000, 8_000]);
     expect(screen.queryByRole('button', { name: 'Search older' })).toBeNull();
+  });
+
+  it('ranks loaded rows by cost, with unknown costs last', async () => {
+    const costs: Record<string, number | null> = {
+      free: 0,
+      unknown: null,
+      dear: 90_000,
+      cheap: 10_000,
+    };
+    const events = Object.entries(costs).map(([request_id, cost], i) => ({
+      ...mockEvents[i],
+      request_id,
+      cost_usd_micros: cost,
+    })) as RequestEvent[];
+    queryMocks.fetchRecentEventsPage.mockImplementation((filters, pageParam) =>
+      makeRecentPage(filters, pageParam, events),
+    );
+    await renderLogs();
+    const user = userEvent.setup();
+    await waitFor(() =>
+      expect(rowIds(screen.getByRole('table'))).toEqual(Object.keys(costs)),
+    );
+    await user.click(
+      screen.getByRole('button', { name: 'More actions for logs' }),
+    );
+    await user.click(
+      await screen.findByRole('menuitem', { name: /Costliest first/ }),
+    );
+    expect(screen.getByText('Costliest of 4 loaded requests')).toBeDefined();
+    expect(rowIds(screen.getByRole('table'))).toEqual([
+      'dear',
+      'cheap',
+      'free',
+      'unknown',
+    ]);
+  });
+
+  describe('Back', () => {
+    beforeEach(() => {
+      // Wide enough to be laid out, too narrow to dock beside the list.
+      vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(
+        new DOMRect(0, 0, 400, 800),
+      );
+      vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
+    });
+    const openRow = (id: string) =>
+      fireEvent.click(
+        document.querySelector(`tr[data-request-id="${id}"]`) as HTMLElement,
+      );
+    const next = () =>
+      fireEvent.click(
+        screen.getByRole('button', { name: 'Next request in the list' }),
+      );
+    const closed = () =>
+      waitFor(() =>
+        expect(
+          screen.queryByRole('button', { name: 'Next request in the list' }),
+        ).toBeNull(),
+      );
+    /** Logs reached from another place, which Back should lead to in the end. */
+    async function visitLogs() {
+      const view = await renderLogs({ harness: 'codex' });
+      await act(() =>
+        view.router.navigate({ to: '/logs', search: {} as never }),
+      );
+      await waitFor(() =>
+        expect(rowIds(screen.getByRole('table'))).toContain('req-1'),
+      );
+      const search = () => view.router.state.location.search;
+      return { ...view, search };
+    }
+
+    it('closes the open request, whatever was stepped through', async () => {
+      const { router, search } = await visitLogs();
+      openRow('req-1');
+      await waitFor(() => expect(search()).toEqual({ request: 'req-1' }));
+      next();
+      await waitFor(() => expect(search()).toEqual({ request: 'req-2' }));
+      act(() => router.history.back());
+      await closed();
+      expect(search()).toEqual({});
+    });
+
+    it('leaves the list at once after the request was closed', async () => {
+      const { router, search } = await visitLogs();
+      openRow('req-1');
+      await waitFor(() => expect(search()).toEqual({ request: 'req-1' }));
+      fireEvent.click(screen.getByRole('button', { name: /^Close/ }));
+      await closed();
+      expect(search()).toEqual({});
+      act(() => router.history.back());
+      await waitFor(() => expect(search()).toEqual({ harness: 'codex' }));
+    });
+
+    it('stays in Logs when a linked request is closed', async () => {
+      const { router } = await renderLogs({ request: 'req-1' });
+      fireEvent.click(await screen.findByRole('button', { name: /^Close/ }));
+      await closed();
+      expect(router.state.location.search).toEqual({});
+      expect(router.history.canGoBack()).toBe(false);
+    });
   });
 
   it('says when a read fails while slowest first, and retries that read', async () => {

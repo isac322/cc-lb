@@ -1,15 +1,10 @@
 import { Link } from '@tanstack/react-router';
 import { Ticket } from 'lucide-react';
 import { useCallback, useMemo, useRef, useState } from 'react';
-import {
-  LimitRows,
-  limitRowOf,
-  UsedPercent,
-} from '../components/kit/LimitRows';
+import { LimitRows } from '../components/kit/LimitRows';
 import { PageSection } from '../components/kit/PageSection';
 import { useElementWidth } from '../components/kit/useElementWidth';
 import { HelpIcon } from '../components/ui/HelpIcon';
-import { Lane } from '../components/ui/Lane';
 import { PermissionState } from '../components/ui/PermissionState';
 import {
   Button,
@@ -29,11 +24,13 @@ import {
 } from '../components/ui/Table';
 import { UpstreamType } from '../components/ui/UpstreamType';
 import { WindowSwatch } from '../components/ui/WindowSwatch';
+import { LimitCell, limitRow } from '../components/upstreams/page/LimitCell';
+import { LimitsNotice } from '../components/upstreams/page/LimitsNotice';
 import {
   FaultMark,
   faultSentences,
-  urgentLimit,
 } from '../components/upstreams/page/UpstreamRow';
+import { useQuotaLatest } from '../components/upstreams/page/useQuotaLatest';
 import { UpstreamCouponAction } from '../components/upstreams/UpstreamCouponAction';
 import { windowLabel } from '../lib/api';
 import { useOrdinaryPermission } from '../lib/authSession';
@@ -44,10 +41,10 @@ import {
 import { deriveCouponNudge, useCouponNow } from '../lib/couponNudge';
 import { couponInventory } from '../lib/couponPresentation';
 import { formatCreditInteger } from '../lib/creditHistory';
+import { useShownRange } from '../lib/hooks/useShownRange';
 import { useUpstreamStates } from '../lib/hooks/useUpstreamStates';
 import { limitName } from '../lib/limitNames';
 import { loadPendingLimitResetOp } from '../lib/limitResets';
-import { resetText } from '../lib/limitVerdict';
 import { useNumbers } from '../lib/numbers';
 import {
   isIndeterminatePricing,
@@ -57,11 +54,7 @@ import {
 import { capabilitiesOf, type ProviderFamily } from '../lib/providers';
 import { useCreditHistory, useUsage } from '../lib/queries';
 import { TIME_PRESET_SECONDS, type TimePreset } from '../lib/timePresets';
-import {
-  compareNames,
-  type LimitView,
-  type UpstreamState,
-} from '../lib/upstreamState';
+import { compareNames, type UpstreamState } from '../lib/upstreamState';
 import { LogsLink } from './LogsLink';
 import { RANGE_WORDS, stepFor } from './useOverviewRange';
 
@@ -131,8 +124,7 @@ function LimitResetButton({
       />
     );
   }
-  const count =
-    left === 1 ? '1 saved limit reset' : `${left} saved limit resets`;
+  const count = left === 1 ? '1 limit reset left' : `${left} limit resets left`;
   return (
     <Hint
       label={
@@ -158,62 +150,9 @@ function LimitResetButton({
             />
           ) : null}
         </span>
-        {column ? left : left === 1 ? '1 reset' : `${left} resets`}
+        {column ? left : count}
       </button>
     </Hint>
-  );
-}
-
-/** A row of limits warns once, on the most urgent. */
-function limitRow(limit: LimitView, limits: readonly LimitView[]) {
-  const row = limitRowOf(limit);
-  return row.severity === 'warn' && limit !== urgentLimit(limits)
-    ? { ...row, severity: 'ok' as const }
-    : row;
-}
-
-function LimitCell({
-  limits,
-  window,
-}: {
-  limits: readonly LimitView[];
-  window: string;
-}) {
-  const limit = limits.find((candidate) => candidate.window === window);
-  const row = limit ? limitRow(limit, limits) : undefined;
-  const { momentLabel } = useNumbers();
-  if (!row || row.status || row.usedPct === null) {
-    return (
-      <span className="text-text-faint">{row?.status ?? 'Not reported'}</span>
-    );
-  }
-  const now = Date.now() / 1000;
-  return (
-    <>
-      <UsedPercent usedPct={row.usedPct} severity={row.severity} />
-      <Lane
-        size="sm"
-        className="mt-0.5"
-        window={row.window}
-        usedPct={row.usedPct}
-        pacePct={row.pacePct}
-        label={row.name}
-        valueText={`${Math.round(row.usedPct)}% used`}
-      />
-      <span
-        className="mt-0.5 block text-caption text-text-faint"
-        title={
-          row.resetsAt === null
-            ? undefined
-            : `Resets ${momentLabel(row.resetsAt)}`
-        }
-      >
-        {row.note ??
-          (row.resetsAt !== null && row.resetsAt > now
-            ? `Resets in ${resetText(row, now)}`
-            : resetText(row, now))}
-      </span>
-    </>
   );
 }
 
@@ -228,7 +167,7 @@ function UpstreamName({ state }: { state: UpstreamState }) {
           view: faults[0]?.action?.search.view,
         }}
         className={cx(
-          'touch-target rounded-sm font-medium wrap-anywhere hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2',
+          'touch-target inline-flex min-h-6 items-center rounded-sm font-medium wrap-anywhere hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2',
           off ? 'text-text-faint' : 'text-text',
         )}
       >
@@ -268,7 +207,8 @@ export function UpstreamLimits({
     resetIsOpen.current = open;
   }, []);
   const [frameRef, frameWidth, scale] = useElementWidth<HTMLDivElement>();
-  const { limitsPending, limitsError, limitsDenied } = useUpstreamStates();
+  const { limitsPending, limitsDenied } = useUpstreamStates();
+  const { failed: limitsFailed } = useQuotaLatest();
   const canReset = useOrdinaryPermission()('upstreams:read_account');
   const sorted = useMemo(
     () =>
@@ -306,6 +246,7 @@ export function UpstreamLimits({
       providers: [provider],
     },
   );
+  const shownRange = useShownRange(range, usage.isPlaceholderData);
   const spend = useMemo(
     () =>
       new Map(
@@ -369,20 +310,20 @@ export function UpstreamLimits({
     ) : null;
   const spendOf = ({ upstream }: UpstreamState) => {
     const use = spend.get(upstream.id) ?? spend.get(upstream.name);
-    const words = `in the ${RANGE_WORDS[range]}`;
+    const words = `in the ${RANGE_WORDS[shownRange]}`;
     const text = !usage.data
       ? usage.isError
-        ? 'Spend could not be loaded'
+        ? 'Could not load spend'
         : 'Loading spend'
       : use && isIndeterminatePricing(use.pricing_completeness)
         ? pricingQualifier(use)
         : `${numbers.cost(use?.costMicros ?? 0)} ${words}`;
     return (
       <LogsLink
-        target={{ upstream: upstream.id, range }}
+        target={{ upstream: upstream.id, range: shownRange }}
         plain={<span className="text-text tabular-nums">{text}</span>}
         label={`${text}, requests of ${upstream.name} in Logs`}
-        className="touch-target rounded-sm text-text tabular-nums underline decoration-border-strong underline-offset-4 hover:decoration-current focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+        className="touch-target inline-flex min-h-6 items-center rounded-sm text-text tabular-nums underline decoration-border-strong underline-offset-4 hover:decoration-current focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
       >
         {text}
       </LogsLink>
@@ -394,7 +335,7 @@ export function UpstreamLimits({
   let body = null;
   if (limitsDenied && subscriptions.length > 0) {
     body = <PermissionState headingLevel={3} />;
-  } else if (limitsPending && subscriptions.length > 0) {
+  } else if (limitsPending && !limitsFailed && subscriptions.length > 0) {
     body = (
       <div role="status" aria-label="Loading limits" aria-busy="true">
         {sorted.map(({ upstream }) => (
@@ -432,13 +373,10 @@ export function UpstreamLimits({
               </TableHeadCell>
             ) : null}
             {hasResets ? (
-              <TableHeadCell className="w-28">
-                <span className="inline-flex items-center gap-1">
-                  Resets
-                  <HelpIcon
-                    label="About saved limit resets"
-                    text={RESETS_HELP}
-                  />
+              <TableHeadCell className="w-32">
+                <span className="inline-flex items-center gap-1 whitespace-nowrap">
+                  Limit resets
+                  <HelpIcon label="About limit resets" text={RESETS_HELP} />
                 </span>
               </TableHeadCell>
             ) : null}
@@ -446,30 +384,35 @@ export function UpstreamLimits({
         </TableHead>
         <tbody>
           {sorted.map((state) => (
-            <TableRow key={state.upstream.id} className="h-16">
-              <TableCell>
+            <TableRow key={state.upstream.id}>
+              <TableCell className="py-3 align-top">
                 <UpstreamName state={state} />
               </TableCell>
               {isKey(state) ? (
-                <TableCell colSpan={span} className="text-text-faint">
+                <TableCell
+                  colSpan={span}
+                  className="py-3 align-top text-text-faint"
+                >
                   {spendOf(state)}
                 </TableCell>
               ) : (
                 <>
                   {columns.map((window) => (
-                    <TableCell key={window}>
+                    <TableCell key={window} className="py-3 align-top">
                       <LimitCell limits={state.limits} window={window} />
                     </TableCell>
                   ))}
                   {hasCredits ? (
-                    <TableCell numeric>
+                    <TableCell numeric className="py-3 align-top">
                       {balanceOf(state) ?? (
                         <span className="text-text-faint">Not reported</span>
                       )}
                     </TableCell>
                   ) : null}
                   {hasResets ? (
-                    <TableCell>{resetOf(state, true)}</TableCell>
+                    <TableCell className="py-3 align-top">
+                      {resetOf(state, true)}
+                    </TableCell>
                   ) : null}
                 </>
               )}
@@ -521,13 +464,11 @@ export function UpstreamLimits({
         </Link>
       }
     >
-      {limitsError ? (
-        <Notice tone="warning" title="Limit readings could not be refreshed" />
-      ) : null}
+      <LimitsNotice stale={states.some(({ limits }) => limits.length > 0)} />
       {credits.isError ? (
         <Notice
           tone="warning"
-          title="Credit balances could not be loaded"
+          title="Could not load credit balances"
           action={<Button onClick={() => void credits.refetch()}>Retry</Button>}
         />
       ) : null}

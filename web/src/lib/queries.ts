@@ -922,7 +922,15 @@ export function useAudit(filters: {
     // Only an explicit Refresh replaces this trail's cursor chain.
     staleTime: Infinity,
     gcTime: 0,
+    // Until there is a first page, keep trying as the request list does.
+    refetchInterval: ({ state }) =>
+      state.data === undefined &&
+      state.error !== null &&
+      !isPermissionDenied(state.error)
+        ? POLLING_INTERVALS.RECENT_EVENTS_MS
+        : false,
   });
+  const isRecovering = query.isPending && query.errorUpdateCount > 0;
   const restart = () => {
     setTrail((current) =>
       current === trail
@@ -940,9 +948,33 @@ export function useAudit(filters: {
     isFetchingNextPage: query.isFetchingNextPage,
     isFetchNextPageError: query.isFetchNextPageError,
     isPending: query.isPending,
-    isRefreshing: trail.refresh && query.isPending,
+    /** Reads again by itself after the first page failed. */
+    isRecovering,
+    isRefreshing: trail.refresh && query.isPending && !isRecovering,
     restart,
   };
+}
+/** The audit entries of one second, to find an entry opened by a link. */
+export function useAuditAt(
+  filters: Parameters<typeof useAudit>[0],
+  unixSecs: number | null,
+) {
+  const second = unixSecs === null ? undefined : String(unixSecs);
+  const at = { ...filters, since: second, until: second };
+  return usePermittedQuery('audit_logs:read', {
+    queryKey: [...qk.audit(at), 'at'],
+    queryFn: ({ signal }) => {
+      const params = new URLSearchParams({ limit: '200', admin_only: 'true' });
+      appendQueryParams(params, at);
+      return getJson<AuditQueryResponse>(`/admin/v1/audit?${params}`, {
+        signal,
+      });
+    },
+    enabled: unixSecs !== null,
+    placeholderData: undefined,
+    staleTime: Infinity,
+    meta: { inlineError: true },
+  });
 }
 export function useUpstreamOAuthStatus(id: string | null | undefined) {
   return usePermittedQuery('upstreams:read_account', {
@@ -1316,6 +1348,8 @@ export function useCreateUpstream() {
 export function useDeleteUpstream() {
   const qc = useQueryClient();
   return useMutation({
+    // The delete dialog stays open and says why.
+    meta: { inlineError: true },
     mutationFn: ({
       id,
       spec_revision,
@@ -1824,6 +1858,8 @@ export function useFireNowUpstreamWarmup() {
   const qc = useQueryClient();
   return useMutation({
     mutationKey: ['upstreams', 'fire-now'],
+    // The three warm-up writes: every caller says what did not happen.
+    meta: { inlineError: true },
     mutationFn: async ({
       id,
       lane,
@@ -1865,6 +1901,7 @@ export function useClearUpstreamWarmupDialectPlugin() {
   const qc = useQueryClient();
   return useMutation({
     mutationKey: ['upstreams', 'clear-warmup-dialect-plugin'],
+    meta: { inlineError: true },
     mutationFn: ({
       id,
       spec_revision,
@@ -1886,6 +1923,7 @@ export function useUpdateUpstreamWarmupSettings() {
   const qc = useQueryClient();
   return useMutation({
     mutationKey: ['upstreams', 'update-warmup-settings'],
+    meta: { inlineError: true },
     mutationFn: ({
       id,
       body,
@@ -2317,6 +2355,7 @@ export function useDeletePlugin() {
 export function usePatchPlugin() {
   const qc = useQueryClient();
   return useMutation({
+    meta: { failure: 'The label was not saved' },
     mutationFn: ({
       id,
       label,
@@ -2415,6 +2454,7 @@ function isDefaultChainStaleError(err: unknown): boolean {
 export function useInsertDefaultChainEntry() {
   const qc = useQueryClient();
   return useMutation({
+    meta: { failure: 'The filter was not added' },
     mutationFn: (body: {
       slot: ChainSlot;
       wasm_registry_id: string;
@@ -2435,6 +2475,7 @@ export function useInsertDefaultChainEntry() {
 export function useReorderDefaultChain() {
   const qc = useQueryClient();
   return useMutation({
+    meta: { failure: 'Plugin order was not changed' },
     mutationFn: (
       entries: {
         id: string;
@@ -2456,6 +2497,7 @@ export function useReorderDefaultChain() {
 export function useDeleteDefaultChainEntry() {
   const qc = useQueryClient();
   return useMutation({
+    meta: { failure: 'The filter was not removed' },
     mutationFn: ({ id, revision }: { id: string; revision: number }) =>
       deleteJson(`/admin/v1/plugins/default-chain-entries/${id}`, {
         ifMatch: revision,
@@ -2637,6 +2679,7 @@ export function useCompleteOauthDraft() {
 export function useCreateFromOauthDraft() {
   const qc = useQueryClient();
   return useMutation({
+    meta: { failure: 'The upstream was not added' },
     mutationFn: (body: {
       state_token: string;
       name: string;
@@ -3073,6 +3116,7 @@ export type {
 export function useFederationIssuers() {
   return usePermittedQuery('federation_issuers:read', {
     queryKey: qk.federationIssuers,
+    meta: { inlineError: true },
     queryFn: ({ signal }) => listFederationIssuers({ signal }),
   });
 }
@@ -3106,6 +3150,7 @@ export function useUpdateFederationConnect() {
 export function useFederationRules(issuerId?: string) {
   return usePermittedQuery('federation_rules:read', {
     queryKey: qk.federationRules(issuerId),
+    meta: { inlineError: true },
     queryFn: ({ signal }) => listFederationRules(issuerId, { signal }),
   });
 }

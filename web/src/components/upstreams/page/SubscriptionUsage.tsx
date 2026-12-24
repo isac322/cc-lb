@@ -17,10 +17,7 @@ import {
   useUpstreamSubscriptionMetadata,
 } from '../../../lib/queries';
 import { limitSeverity } from '../../../lib/quotaSeverity';
-import {
-  TIME_PRESET_OPTIONS,
-  TIME_PRESET_SECONDS,
-} from '../../../lib/timePresets';
+import { TIME_PRESET_SECONDS } from '../../../lib/timePresets';
 import type { UpstreamState } from '../../../lib/upstreamState';
 import {
   type LimitRowData,
@@ -28,9 +25,9 @@ import {
   LimitRowsSkeleton,
   limitRowOf,
 } from '../../kit/LimitRows';
+import { PresetRange } from '../../kit/PresetRange';
 import { CreditChart, QuotaChartSkeleton } from '../../kit/QuotaChart';
 import { QuotaPanel } from '../../kit/QuotaPanel';
-import { RangeControl } from '../../kit/RangeControl';
 import { ValueRow } from '../../kit/ValueRow';
 import { DetailSection } from '../../ui/DetailPane';
 import { HelpIcon } from '../../ui/HelpIcon';
@@ -47,6 +44,7 @@ import {
   isSubscriptionInactive,
   selectQuotaDetailState,
 } from '../quotaWindowVisibility';
+import { LimitsNotice } from './LimitsNotice';
 import { formatMinorUnits } from './money';
 import { useUpstreamsRange } from './search';
 import { useQuotaLatest } from './useQuotaLatest';
@@ -85,8 +83,13 @@ function creditRow({ balance, balanceStale, status }: CodexCreditFacts) {
 /** Every limit of a subscription and how it got there, in one panel. */
 export function SubscriptionUsage({ state }: { state: UpstreamState }) {
   const { upstream, limits, provider } = state;
-  const { limitsPending, limitsError, limitsDenied } = useUpstreamStates();
-  const { byId, maxStalenessSecs, clockOffsetMillis } = useQuotaLatest();
+  const { limitsPending, limitsDenied } = useUpstreamStates();
+  const {
+    byId,
+    maxStalenessSecs,
+    clockOffsetMillis,
+    failed: limitsFailed,
+  } = useQuotaLatest();
   const reading = byId.get(upstream.id);
   const windows = reading?.windows ?? [];
   const planInactive = !state.off && isSubscriptionInactive(windows);
@@ -157,13 +160,10 @@ export function SubscriptionUsage({ state }: { state: UpstreamState }) {
       action={
         charted ? (
           <div data-testid="quota-history-range-control">
-            <RangeControl
+            <PresetRange
               ariaLabel="Chart range"
-              value={range}
-              onChange={(next) => {
-                if (typeof next === 'string') setRange(next);
-              }}
-              presets={TIME_PRESET_OPTIONS}
+              range={range}
+              onChange={setRange}
             />
           </div>
         ) : undefined
@@ -171,24 +171,17 @@ export function SubscriptionUsage({ state }: { state: UpstreamState }) {
     >
       {limitsDenied || isPermissionDenied(history.error) ? (
         <PermissionState headingLevel={4} />
-      ) : limitsPending ? (
+      ) : limitsPending && !limitsFailed ? (
         <div data-testid="quota-snapshot-grid" className="flex flex-col gap-4">
           <LimitRowsSkeleton count={provider === 'anthropic' ? 3 : 2} />
           {charted ? <QuotaChartSkeleton /> : null}
         </div>
       ) : (
         <>
-          {limitsError ? (
-            <Notice
-              title={
-                limits.length > 0
-                  ? 'Could not refresh limits'
-                  : 'Could not load limits'
-              }
-            >
-              {limits.length > 0 ? 'Last readings that loaded.' : null}
-            </Notice>
-          ) : null}
+          <LimitsNotice
+            stale={limits.length > 0}
+            onRetry={charted ? history.refetch : undefined}
+          />
           {planInactive ? (
             <Notice tone="warning" title="Plan inactive">
               Meta reports no active Muse Code plan for this account. New
@@ -196,7 +189,7 @@ export function SubscriptionUsage({ state }: { state: UpstreamState }) {
               the plan with Meta.
             </Notice>
           ) : null}
-          {limits.length === 0 && !limitsError && !planInactive ? (
+          {limits.length === 0 && !limitsFailed && !planInactive ? (
             <EmptyState
               headingLevel={4}
               title={
@@ -212,6 +205,7 @@ export function SubscriptionUsage({ state }: { state: UpstreamState }) {
                 limits={rows}
                 credits={credits}
                 history={history}
+                failureShown={limitsFailed}
                 ariaLabel={`Limit history of ${upstream.name}`}
               />
             </div>

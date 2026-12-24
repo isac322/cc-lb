@@ -1,6 +1,7 @@
-import { cleanup, render, screen } from '@testing-library/react';
+import { cleanup, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import * as queries from '../../../lib/queries';
+import { renderRouted } from '../../../lib/test-utils/routed';
 import { upstreamStatesOf } from '../../../lib/test-utils/upstream-states';
 import {
   makeOauthUpstream,
@@ -93,7 +94,7 @@ afterEach(cleanup);
 describe('WarmupCardMinimal current state', () => {
   test('does not claim an outcome before the first summary is available', () => {
     setSummaryQuery(undefined, true);
-    render(<WarmupCardMinimal upstream={upstream} />);
+    renderRouted(<WarmupCardMinimal upstream={upstream} />);
 
     expect(screen.queryByTestId('warmup-status-value')).toBeNull();
     expect(screen.queryByText('Healthy')).toBeNull();
@@ -110,7 +111,7 @@ describe('WarmupCardMinimal current state', () => {
     'reports the observed $status outcome as $expected',
     ({ status, expected }) => {
       setSummaryQuery(makeSummary(makeAttempt({ status })), false);
-      render(<WarmupCardMinimal upstream={upstream} />);
+      renderRouted(<WarmupCardMinimal upstream={upstream} />);
       expect(screen.getByTestId('warmup-status-value').textContent).toBe(
         expected,
       );
@@ -126,7 +127,7 @@ describe('WarmupCardMinimal current state', () => {
       });
       const skipped = makeAttempt({ id: 'skip', status: 'skipped' });
       setSummaryQuery(makeSummary(skipped, [skipped, failure]), false);
-      render(<WarmupCardMinimal upstream={upstream} />);
+      renderRouted(<WarmupCardMinimal upstream={upstream} />);
 
       expect(screen.getByTestId('warmup-status-value').textContent).toBe(
         status === 'transient_failure' ? 'Retrying' : 'Failing',
@@ -144,7 +145,7 @@ describe('WarmupCardMinimal current state', () => {
     });
     const success = makeAttempt({ id: 'recovered' });
     setSummaryQuery(makeSummary(success, [success, failure]), false);
-    render(<WarmupCardMinimal upstream={upstream} />);
+    renderRouted(<WarmupCardMinimal upstream={upstream} />);
 
     expect(screen.getByTestId('warmup-status-value').textContent).toBe(
       'Healthy',
@@ -163,7 +164,7 @@ describe('WarmupCardMinimal current state', () => {
         reason: 'auth_failed',
       });
       setSummaryQuery(makeSummary(failure), false);
-      render(<WarmupCardMinimal upstream={{ ...upstream, ...flags }} />);
+      renderRouted(<WarmupCardMinimal upstream={{ ...upstream, ...flags }} />);
 
       expect(screen.getByTestId('warmup-status-value').textContent).toBe(
         expected,
@@ -178,7 +179,7 @@ describe('WarmupCardMinimal current state', () => {
   test.each(['status_400', 'status_401', 'refresh_token_expired'])(
     'an authoritative credential failure %s outranks cached warm-up success',
     (last_apply_error) => {
-      render(
+      renderRouted(
         <WarmupCardMinimal
           upstream={{
             ...upstream,
@@ -199,7 +200,7 @@ describe('WarmupCardMinimal current state', () => {
       isPending: false,
       isError: true,
     } as never);
-    render(<WarmupCardMinimal upstream={upstream} />);
+    renderRouted(<WarmupCardMinimal upstream={upstream} />);
 
     expect(screen.queryByText('Healthy')).toBeNull();
     expect(screen.getByText('Could not load the warm-up status')).toBeDefined();
@@ -211,7 +212,7 @@ describe('WarmupCardMinimal current state', () => {
       isPending: false,
       isError: true,
     } as never);
-    render(
+    renderRouted(
       <WarmupCardMinimal upstream={{ ...upstream, warmup_enabled: false }} />,
     );
 
@@ -220,7 +221,9 @@ describe('WarmupCardMinimal current state', () => {
 
   test('Run now stays disabled until the warm-up summary has loaded', () => {
     setSummaryQuery(undefined, true);
-    const { rerender } = render(<WarmupCardMinimal upstream={upstream} />);
+    const { rerender } = renderRouted(
+      <WarmupCardMinimal upstream={upstream} />,
+    );
 
     const fire = () =>
       screen.getByTestId('warmup-fire-now') as HTMLButtonElement;
@@ -237,7 +240,7 @@ describe('WarmupCardMinimal current state', () => {
       isPending: false,
       isError: true,
     } as never);
-    render(<WarmupCardMinimal upstream={upstream} />);
+    renderRouted(<WarmupCardMinimal upstream={upstream} />);
 
     expect(
       (screen.getByTestId('warmup-fire-now') as HTMLButtonElement).disabled,
@@ -246,7 +249,7 @@ describe('WarmupCardMinimal current state', () => {
 
   test('no recorded attempts does not read as healthy', () => {
     setSummaryQuery(makeSummary(null), false);
-    render(<WarmupCardMinimal upstream={upstream} />);
+    renderRouted(<WarmupCardMinimal upstream={upstream} />);
 
     expect(screen.getByTestId('warmup-status-value').textContent).toBe(
       'Not run yet',

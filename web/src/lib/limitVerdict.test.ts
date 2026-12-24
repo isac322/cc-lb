@@ -118,7 +118,7 @@ describe('limitVerdict precedence', () => {
   it('shows the age of the reading once the estimated moment has passed', () => {
     expect(verdict(reading(80, H), undefined, NOW + 0.5 * H)).toMatchObject({
       kind: 'projected',
-      title: 'Last read 30 min ago',
+      title: 'Last read 30m ago',
     });
   });
 

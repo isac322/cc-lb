@@ -1,16 +1,15 @@
 import { Link } from '@tanstack/react-router';
-import { Input } from '@ui-sdk/react/input';
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { PageSection } from '../components/kit/PageSection';
+import { useElementWidth } from '../components/kit/useElementWidth';
 import { OnboardingLink } from '../components/onboarding/OnboardingLink';
 import { PermissionState } from '../components/ui/PermissionState';
 import {
   Button,
-  cx,
-  INPUT_SM_CLASS,
   Notice,
   SECTION_LINK_CLASS,
 } from '../components/ui/primitives';
+import { SearchInput } from '../components/ui/SearchInput';
 import { PROVIDER_LABELS, type ProviderFamily } from '../lib/providers';
 import type { TimePreset } from '../lib/timePresets';
 import { PrincipalProviderTable } from './PrincipalProviderTable';
@@ -19,18 +18,33 @@ import { usePrincipalRows } from './usePrincipalRows';
 
 /** Who used which provider: cost and cache hit of every pair, and totals. */
 export function PrincipalProviders({
-  range,
+  range: chosenRange,
   providers,
 }: {
   range: TimePreset;
   providers: readonly ProviderFamily[];
 }) {
-  const { rows, failed, denied, isError, isPending, known, refetch } =
-    usePrincipalRows(range, providers);
+  const { rows, range, failed, denied, isError, isPending, known, refetch } =
+    usePrincipalRows(chosenRange, providers);
   const [filter, setFilter] = useState('');
+  const field = useRef<HTMLInputElement>(null);
   const loaded = useMemo(
     () => providers.filter((provider) => !failed.includes(provider)),
     [providers, failed],
+  );
+  const filterable = rows.length > 8;
+  // Large text on a phone: beside the field the range would break every word.
+  const [frameRef, frameWidth, scale] = useElementWidth<HTMLDivElement>();
+  const narrow = frameWidth > 0 && frameWidth / scale < 300;
+  const filterField = (className: string) => (
+    <SearchInput
+      ref={field}
+      aria-label="Filter principals by name"
+      placeholder="Filter by name"
+      className={className}
+      value={filter}
+      onValueChange={setFilter}
+    />
   );
   return (
     <PageSection
@@ -41,18 +55,7 @@ export function PrincipalProviders({
           <span className="max-sm:hidden">cost at </span>list price / cache hit
         </>
       }
-      tools={
-        rows.length > 8 ? (
-          <Input
-            aria-label="Filter principals by name"
-            type="search"
-            placeholder="Filter by name"
-            className={cx(INPUT_SM_CLASS, 'w-32! sm:w-56!')}
-            value={filter}
-            onChange={(event) => setFilter(event.target.value)}
-          />
-        ) : undefined
-      }
+      tools={filterable && !narrow ? filterField('w-32 sm:w-56') : undefined}
       action={
         <Link
           to="/principals"
@@ -63,12 +66,14 @@ export function PrincipalProviders({
         </Link>
       }
     >
+      <div ref={frameRef} className="-mb-3" />
+      {filterable && narrow ? filterField('w-full') : null}
       {denied ? (
         <PermissionState headingLevel={3} />
       ) : isError ? (
         <Notice
           tone="danger"
-          title="Principal usage could not be loaded"
+          title="Could not load principal usage"
           action={<Button onClick={refetch}>Retry</Button>}
         />
       ) : !isPending && known === 0 ? (
@@ -85,7 +90,7 @@ export function PrincipalProviders({
           {failed.length > 0 ? (
             <Notice
               tone="warning"
-              title={`${failed.map((provider) => PROVIDER_LABELS[provider]).join(', ')} could not be loaded`}
+              title={`Could not load ${failed.map((provider) => PROVIDER_LABELS[provider]).join(', ')}`}
               action={<Button onClick={refetch}>Retry</Button>}
             >
               The totals leave it out.
@@ -93,7 +98,11 @@ export function PrincipalProviders({
           ) : null}
           <PrincipalProviderTable
             error={false}
-            filter={rows.length > 8 ? filter : ''}
+            filter={filterable ? filter : ''}
+            onClearFilter={() => {
+              setFilter('');
+              field.current?.focus();
+            }}
             loading={isPending}
             providers={loaded}
             rows={rows}

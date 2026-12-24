@@ -13,7 +13,13 @@ function ProviderRoute() {
   const { provider: requested } = Route.useParams();
   const provider = PROVIDER_FAMILIES.find((family) => family === requested);
   const unlisted = installation.mode === 'unknown';
-  if (unlisted && !installation.stale) return <OverviewLoading />;
+  if (unlisted && !installation.stale)
+    return (
+      <OverviewLoading
+        title={provider ? PROVIDER_LABELS[provider] : undefined}
+        pools={1}
+      />
+    );
   if (
     provider === undefined ||
     (!unlisted && !installation.providers.includes(provider))

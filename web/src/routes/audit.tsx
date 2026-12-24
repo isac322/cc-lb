@@ -35,8 +35,9 @@ import {
   type FilterOption,
   type FilterValue,
 } from '../components/kit/FilterBar';
-import { Inspector } from '../components/kit/Inspector';
+import { Inspector, InspectorLookup } from '../components/kit/Inspector';
 import { RangeControl, type RangeValue } from '../components/kit/RangeControl';
+import { useOpenDetail } from '../components/kit/useOpenDetail';
 import { ConsoleFrame } from '../components/ui/PageFrame';
 import { PermissionState } from '../components/ui/PermissionState';
 import {
@@ -50,11 +51,12 @@ import {
   Spinner,
 } from '../components/ui/primitives';
 import { Table, TableCell, TableRow } from '../components/ui/Table';
-import { isPermissionDenied } from '../lib/api';
+import { type AuditEntry, isPermissionDenied } from '../lib/api';
 import { useOrdinaryPermission } from '../lib/authSession';
 import { useNumbers } from '../lib/numbers';
 import {
   useAudit,
+  useAuditAt,
   useFederationIssuers,
   usePluginRegistry,
   usePrincipalNameMap,
@@ -93,6 +95,8 @@ const auditSearchSchema = z
     actor_subject: optionalText,
     since: unixSecondsSearchParam,
     until: unixSecondsSearchParam,
+    /** The open entry, whatever the filters show. */
+    entry: optionalText,
     // Omit the default Changes view from the URL.
     type: z.enum(AUDIT_TYPE_FILTERS).optional().catch(undefined),
     // Marks which preset produced `since`; a link may carry it alone.
@@ -133,10 +137,41 @@ const NOUN: Record<AuditTypeFilter, [string, string]> = {
 
 type Preset = TimePreset | 'all';
 
+const NO_ROWS: readonly AuditRow[] = [];
+
 const targetKey = (kind: string, id: string) => `${kind}:${id}`;
 
 const actorKey = (authority: string, subject: string) =>
   JSON.stringify([authority, subject]);
+
+/** Everything in an entry's key is recorded, so a link finds it again. */
+function auditRows(entries: readonly AuditEntry[], maps: NameMaps): AuditRow[] {
+  const seen = new Map<string, number>();
+  return entries.map((entry) => {
+    const parsed = parseAuditAction(entry);
+    const row = {
+      key: '',
+      entry,
+      parsed,
+      targets: auditTargets(entry, parsed, maps),
+    };
+    const seconds = rowSeconds(row);
+    const id =
+      seconds === null
+        ? entry.request_id
+        : `${entry.request_id}~${Math.floor(seconds)}`;
+    // Entries can share a request ID.
+    const count = (seen.get(id) ?? 0) + 1;
+    seen.set(id, count);
+    return { ...row, key: count === 1 ? id : `${id}~${count}` };
+  });
+}
+
+/** When the entry with this key was recorded, or null when it does not say. */
+function keySeconds(key: string): number | null {
+  const seconds = Number(/~(\d+)(?:~\d+)?$/.exec(key)?.[1] ?? Number.NaN);
+  return seconds <= MAX_FORMATTABLE_UNIX_SECONDS ? seconds : null;
+}
 
 /** Names of everything an entry can point at, as far as this session may see. */
 function useNameMaps(): NameMaps {
@@ -269,14 +304,42 @@ function AuditPage() {
   const navigate = useNavigate({ from: Route.fullPath });
   const { clockTime, dayLabel, momentLabel, exact } = useNumbers();
   const maps = useNameMaps();
-  const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  const selectedKey = search.entry ?? null;
+  // Closing clears the URL first, so focus needs the last open entry.
+  const lastKeyRef = useRef(selectedKey);
+  if (selectedKey) lastKeyRef.current = selectedKey;
   const listRef = useRef<HTMLDivElement>(null);
   const toolbarRef = useRef<HTMLDivElement>(null);
   // The open row and where it stood before the inspector docked or undocked.
   const anchor = useRef<{ key: string; top: number } | null>(null);
-
   const rowElement = (key: string) =>
-    listRef.current?.querySelector(`[data-entry="${CSS.escape(key)}"]`);
+    listRef.current?.querySelector<HTMLElement>(
+      `[data-entry="${CSS.escape(key)}"]`,
+    );
+  // From `md` on the list scrolls in its own pane, on phones with the page.
+  const moveBack = ({ key, top }: { key: string; top: number }) => {
+    const row = rowElement(key);
+    if (!row || !listRef.current) return;
+    listRef.current.scrollTop += row.getBoundingClientRect().top - top;
+    const rest = row.getBoundingClientRect().top - top;
+    if (Math.abs(rest) >= 1)
+      window.scrollBy({ top: rest, behavior: 'instant' });
+  };
+  const openEntry = useOpenDetail(
+    selectedKey,
+    (id, options) => {
+      void navigate({
+        ...options,
+        search: (previous) => ({ ...previous, entry: id ?? undefined }),
+      });
+    },
+    () => {
+      const row = selectedKey ? rowElement(selectedKey) : null;
+      if (!selectedKey || !row) return () => {};
+      const place = { key: selectedKey, top: row.getBoundingClientRect().top };
+      return () => moveBack(place);
+    },
+  );
   // Docking narrows the list, so sentences above the row wrap differently.
   // Keep the row under the pointer.
   const select = (key: string | null) => {
@@ -286,15 +349,13 @@ function AuditPage() {
       kept && element && (key === null || selectedKey === null)
         ? { key: kept, top: element.getBoundingClientRect().top }
         : null;
-    setSelectedKey(key);
+    openEntry(key);
   };
   // biome-ignore lint/correctness/useExhaustiveDependencies: runs once the new layout is in place.
   useLayoutEffect(() => {
     const kept = anchor.current;
     anchor.current = null;
-    const element = kept ? rowElement(kept.key) : null;
-    if (!kept || !element || !listRef.current) return;
-    listRef.current.scrollTop += element.getBoundingClientRect().top - kept.top;
+    if (kept) moveBack(kept);
   }, [selectedKey]);
   const sentinelRef = useRef<HTMLDivElement>(null);
 
@@ -319,41 +380,30 @@ function AuditPage() {
     !hasActor && target?.kind === 'principal' ? target.id : undefined;
   const localTarget = serverPrincipal === undefined ? target : null;
 
-  const audit = useAudit({
+  const auditFilters = {
     category: type === 'all' ? undefined : type,
     principal_id: serverPrincipal,
     actor_authority: hasActor ? search.actor_authority : undefined,
     actor_subject: hasActor ? search.actor_subject : undefined,
     since: since?.toString(),
     until: search.until?.toString(),
-  });
+  };
+  const audit = useAudit(auditFilters);
   const {
     fetchNextPage,
     hasNextPage,
     isFetching,
     isFetchingNextPage,
     isFetchNextPageError,
-    isPending,
+    isRecovering,
     isRefreshing,
     restart,
   } = audit;
+  const isPending = audit.isPending && !isRecovering;
   const pages = audit.data?.pages;
 
   const loaded = useMemo<AuditRow[]>(
-    () =>
-      pages?.flatMap((page, pageIndex) =>
-        page.entries.map((entry, rowIndex) => {
-          const parsed = parseAuditAction(entry);
-          return {
-            entry,
-            // Request IDs can repeat. Appends do not change an existing
-            // position.
-            key: `${pageIndex}:${rowIndex}:${entry.request_id}`,
-            parsed,
-            targets: auditTargets(entry, parsed, maps),
-          };
-        }),
-      ) ?? [],
+    () => auditRows(pages?.flatMap((page) => page.entries) ?? [], maps),
     [pages, maps],
   );
   const localKind = localTarget?.kind;
@@ -451,10 +501,10 @@ function AuditPage() {
       ? JSON.parse(actor)
       : [];
     const split = affected?.indexOf(':') ?? -1;
-    setSelectedKey(null);
     void navigate({
       search: (previous) => ({
         ...previous,
+        entry: undefined,
         actor_authority: authority,
         actor_subject: subject,
         ...setTarget(affected?.slice(0, split), affected?.slice(split + 1)),
@@ -462,19 +512,19 @@ function AuditPage() {
     });
   };
   const setType = (value: AuditTypeFilter) => {
-    setSelectedKey(null);
     void navigate({
       search: (previous) => ({
         ...previous,
+        entry: undefined,
         type: value === 'write' ? undefined : value,
       }),
     });
   };
   const setRange = (value: RangeValue<Preset>) => {
-    setSelectedKey(null);
     void navigate({
       search: (previous) => ({
         ...previous,
+        entry: undefined,
         ...(typeof value !== 'string'
           ? { since: value.since, until: value.until, range: undefined }
           : value === 'all'
@@ -507,6 +557,26 @@ function AuditPage() {
     return groups;
   }, [rows, dayLabel]);
 
+  // An entry opened by a link may be older than the loaded ones.
+  const loadedRow = loaded.find((row) => row.key === selectedKey);
+  const lookup = useAuditAt(
+    auditFilters,
+    selectedKey === null || loadedRow || isPending
+      ? null
+      : keySeconds(selectedKey),
+  );
+  const selected =
+    loadedRow ??
+    auditRows(lookup.data?.entries ?? [], maps).find(
+      (row) => row.key === selectedKey,
+    ) ??
+    null;
+  const lookupKey = selected ? null : selectedKey;
+
+  // The failure stays on screen while the page keeps trying by itself.
+  const lastFailure = useRef<string | null>(null);
+  if (audit.error) lastFailure.current = audit.error.message;
+
   if (isPermissionDenied(audit.error)) {
     return (
       <ConsoleFrame title="Audit">
@@ -515,12 +585,20 @@ function AuditPage() {
     );
   }
 
-  const selected = rows.find((row) => row.key === selectedKey) ?? null;
+  const lookupState = !lookupKey
+    ? null
+    : isPermissionDenied(lookup.error)
+      ? 'denied'
+      : lookup.isError
+        ? 'failed'
+        : isPending || lookup.isLoading
+          ? 'loading'
+          : 'missing';
   const step = (direction: 1 | -1) => {
     const at = rows.findIndex((row) => row.key === selectedKey);
     const next = rows[at + direction];
-    if (!next) return;
-    setSelectedKey(next.key);
+    if (at < 0 || !next) return;
+    openEntry(next.key);
     rowElement(next.key)?.scrollIntoView({ block: 'nearest' });
   };
 
@@ -538,7 +616,6 @@ function AuditPage() {
     : `Searched all ${exact(loaded.length)} ${noun(loaded.length)}${range === 'all' ? '' : ' in this range'}.`;
 
   const clearAll = () => {
-    setSelectedKey(null);
     // The root keeps `range` across pages unless it is named here.
     void navigate({ search: { range: undefined } });
     // The pressed button goes away with the filters.
@@ -565,14 +642,14 @@ function AuditPage() {
   }
 
   let body: ReactNode;
-  if (audit.isError && !audit.data) {
+  if (!audit.data && (audit.isError || isRecovering)) {
     body = (
       <Notice
         tone="danger"
         title="Could not load the audit entries"
         action={<Button onClick={restart}>Retry</Button>}
       >
-        {audit.error instanceof Error ? audit.error.message : null}
+        {lastFailure.current}
       </Notice>
     );
   } else if (isPending) {
@@ -592,7 +669,9 @@ function AuditPage() {
     ) : (
       <EmptyState
         headingLevel={2}
-        title={isDefault ? 'No changes yet' : `No ${plural} match`}
+        title={
+          isDefault ? 'No changes yet' : `No ${plural} match these filters`
+        }
         description={localTarget ? searched : undefined}
         action={
           isDefault ? undefined : (
@@ -741,7 +820,7 @@ function AuditPage() {
                 aria-disabled={isRefreshing || undefined}
                 onClick={() => {
                   if (isRefreshing) return;
-                  setSelectedKey(null);
+                  if (selectedKey !== null) select(null);
                   restart();
                 }}
               >
@@ -794,7 +873,7 @@ function AuditPage() {
         className="-mx-3 min-h-0 flex-1 px-3 md:overflow-y-auto md:[container-type:size] md:[&_aside]:top-0! md:[&_aside]:max-h-[calc(100cqh-1rem)]!"
       >
         <Inspector
-          open={selected !== null}
+          open={selectedKey !== null}
           onClose={() => select(null)}
           onStep={step}
           ariaLabel="Audit entry"
@@ -811,26 +890,25 @@ function AuditPage() {
             )
           }
           returnFocus={() =>
-            listRef.current?.querySelector<HTMLElement>(
-              'tr[data-selected="true"]',
-            )
+            lastKeyRef.current ? rowElement(lastKeyRef.current) : null
           }
           content={
             selected ? (
               <AuditInspectorContent
                 key={selected.key}
                 row={selected}
-                rows={loaded}
+                // Beside the loaded entries an older one has no place yet.
+                rows={loadedRow ? loaded : NO_ROWS}
                 maps={maps}
-                onSelect={setSelectedKey}
+                onSelect={openEntry}
                 onFilterTarget={
                   target
                     ? undefined
                     : (item) => {
-                        setSelectedKey(null);
                         void navigate({
                           search: (previous) => ({
                             ...previous,
+                            entry: undefined,
                             ...setTarget(item.kind, item.id ?? undefined),
                           }),
                         });
@@ -845,10 +923,10 @@ function AuditPage() {
                           actor_authority: authority,
                           actor_subject: subject,
                         } = selected.entry;
-                        setSelectedKey(null);
                         void navigate({
                           search: (previous) => ({
                             ...previous,
+                            entry: undefined,
                             actor_authority: authority ?? undefined,
                             actor_subject: subject ?? undefined,
                           }),
@@ -856,6 +934,13 @@ function AuditPage() {
                       }
                     : undefined
                 }
+              />
+            ) : lookupKey && lookupState ? (
+              <InspectorLookup
+                noun="entry"
+                id={lookupKey.replace(/~\d+(?:~\d+)?$/, '')}
+                state={lookupState}
+                onRetry={() => void lookup.refetch()}
               />
             ) : null
           }

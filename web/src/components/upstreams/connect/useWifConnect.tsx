@@ -24,6 +24,7 @@ import {
   type WifPreflightStagesData,
   type WifStage1InspectResponse,
 } from '../../../lib/api';
+import { isStaleRevision } from '../../../lib/errors';
 import {
   PROVIDER_LABELS,
   type ProviderFamily,
@@ -61,7 +62,7 @@ import {
 } from '../../ui/primitives';
 import { Select } from '../../ui/Select';
 import { FallbackLocationsField } from '../FallbackLocations';
-import { isStaleRevision, STALE_EDITOR_MESSAGE } from '../staleRevision';
+import { STALE_EDITOR_MESSAGE } from '../staleRevision';
 import {
   buildWifConfig,
   compatibleIdentitiesFor,

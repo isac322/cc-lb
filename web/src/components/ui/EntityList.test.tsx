@@ -143,10 +143,24 @@ describe('EntityList', () => {
     expect(screen.getByTestId('entity-list-result-line').textContent).toContain(
       'Showing 0 of 9',
     );
-    expect(screen.getByText('No things match "nope"')).toBeDefined();
+    expect(screen.getByText('No things match “nope”')).toBeDefined();
     expect(screen.queryByText('Nothing yet')).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Clear filters' }));
     expect(onClear).toHaveBeenCalledTimes(1);
+  });
+
+  test('the X clears only the search and keeps focus in it', async () => {
+    const user = createSdkUser();
+    const { onViewChange, onClear } = renderList(items(9), {
+      q: 'item',
+      filter: 'all',
+      sort: 'name',
+    });
+    await user.click(screen.getByRole('button', { name: 'Clear search' }));
+    expect(onViewChange.mock.calls).toEqual([[{ q: '' }]]);
+    expect(onClear).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(screen.getByRole('searchbox'));
+    expect(screen.queryByRole('button', { name: 'Clear search' })).toBeNull();
   });
 
   test('searches through the SDK and restores rows on Escape', async () => {

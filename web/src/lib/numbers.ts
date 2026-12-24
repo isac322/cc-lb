@@ -115,13 +115,63 @@ export function duration(secs: Maybe): string {
   return hours % 24 > 0 ? `${days}d${JOIN}${hours % 24}h` : `${days}d`;
 }
 
-/** Age in its largest unit: `just now`, `12 min ago`, `1d ago`. */
-export function ago(secs: Maybe): string {
-  if (!isAmount(secs)) return NONE;
-  if (secs < 60) return 'just now';
-  if (secs < 3_600) return `${Math.floor(secs / 60)} min ago`;
-  if (secs < 86_400) return `${Math.floor(secs / 3_600)}h ago`;
-  return `${Math.floor(secs / 86_400)}d ago`;
+const AGE_UNITS = [
+  [31_536_000, 'year'],
+  [2_592_000, 'month'],
+  [604_800, 'week'],
+  [86_400, 'day'],
+  [3_600, 'hour'],
+  [60, 'minute'],
+  [1, 'second'],
+] as const;
+const EN_UNIT: Record<string, string> = {
+  year: 'y',
+  month: 'mo',
+  week: 'w',
+  day: 'd',
+  hour: 'h',
+  minute: 'm',
+  second: 's',
+};
+const KO_UNIT: Record<string, string> = {
+  year: '년',
+  month: '개월',
+  week: '주',
+  day: '일',
+  hour: '시간',
+  minute: '분',
+  second: '초',
+};
+
+export function isKoreanLocale(locale: string): boolean {
+  return locale.toLowerCase().startsWith('ko');
+}
+
+/** `4m`, `2h`, or `4분` in Korean. */
+export function compactDuration(
+  value: number,
+  unit: string,
+  locale: string,
+): string {
+  return `${value}${(isKoreanLocale(locale) ? KO_UNIT : EN_UNIT)[unit] ?? unit}`;
+}
+
+/**
+ * The one relative time, in its largest unit: `just now`, `4m ago`, `1w ago`.
+ * A moment still to come (negative) reads `in 4m`. `RelativeTime` keeps it live.
+ */
+export function ago(
+  secs: Maybe,
+  { locale }: LocaleContext = DEFAULT_CONTEXT,
+): string {
+  if (secs == null || !Number.isFinite(secs)) return NONE;
+  const korean = isKoreanLocale(locale);
+  const distance = Math.round(Math.abs(secs));
+  const [size, unit] = AGE_UNITS.find(([size]) => distance >= size) ?? [];
+  if (!size || !unit) return korean ? '방금' : 'just now';
+  const age = compactDuration(Math.floor(distance / size), unit, locale);
+  if (korean) return secs < 0 ? `${age} 후` : `${age} 전`;
+  return secs < 0 ? `in ${age}` : `${age} ago`;
 }
 
 /** Request timing: `840 ms`, `4.2 s`, `2m 5s`. */
@@ -255,7 +305,7 @@ export function useNumbers() {
       percent,
       share,
       duration,
-      ago,
+      ago: (secs: Maybe) => ago(secs, context),
     };
   }, [locale, timeZone]);
 }

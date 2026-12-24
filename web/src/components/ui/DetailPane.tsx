@@ -451,7 +451,7 @@ export function DetailSection({
       <header className="flex min-h-8 flex-wrap items-center justify-between gap-x-4 gap-y-2">
         {heading}
         {action ? (
-          <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <div className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-2">
             {action}
           </div>
         ) : null}
@@ -518,7 +518,10 @@ export function DetailRow({
   );
 }
 
-/** A 2–4 column grid of small related facts. */
+/**
+ * A 2-4 column grid of small related facts. Its second column starts where the
+ * values of the setting rows below it start.
+ */
 export function DetailFacts({
   children,
   className,
@@ -527,7 +530,7 @@ export function DetailFacts({
   return (
     <dl
       className={cx(
-        'grid grid-cols-2 gap-x-6 gap-y-4 @2xl:grid-cols-3 @4xl:grid-cols-4',
+        'grid grid-cols-2 gap-x-4 gap-y-4 @xl:grid-cols-[minmax(0,15rem)_minmax(0,1fr)] @2xl:grid-cols-[minmax(0,15rem)_repeat(2,minmax(0,1fr))] @4xl:grid-cols-[minmax(0,15rem)_repeat(3,minmax(0,1fr))]',
         className,
       )}
       {...rest}

@@ -17,6 +17,8 @@ import { useCopyButton } from '../../../lib/useCopyButton';
 import { CodeBlock } from '../../kit/CopyField';
 import { DirtyGuardDialog, useDirtyGuard } from '../../kit/DirtyGuard';
 import { StepList } from '../../kit/StepList';
+import { filledCaps } from '../../principals/LimitsEditor';
+import { useZeroCapConfirm } from '../../principals/ZeroCapConfirm';
 import { DetailRow, DetailRows } from '../../ui/DetailPane';
 import { DocumentFrame } from '../../ui/PageFrame';
 import {
@@ -64,7 +66,7 @@ import {
   templateOf,
   ttlSecs,
 } from './drafts';
-import { RulePreview } from './EditorDrawers';
+import { NEW_PRINCIPALS, RulePreview } from './EditorDrawers';
 import { errorText } from './errors';
 import { IssuerFields } from './IssuerFields';
 import { Disclosure, focusFirstError, useShownErrors } from './parts';
@@ -75,6 +77,8 @@ import type { FederationData } from './useFederationData';
 type Step = 'provider' | 'details' | 'finish';
 type Ending = 'here' | 'commands';
 export type AddPath = 'agent' | 'manual';
+/** Its title takes focus when the page swaps to this view. */
+export const ADD_PROVIDER_TITLE_ID = 'add-provider-title';
 
 const STEPS: readonly { id: Step; label: string }[] = [
   { id: 'provider', label: 'Provider' },
@@ -215,7 +219,7 @@ function ProviderStep({
   return (
     <div className="flex flex-col gap-4">
       {notice}
-      <ul aria-label="Identity providers" className="-mx-3 flex flex-col">
+      <ul aria-label="Identity providers" className="flex flex-col">
         {PRESET_GUIDES.map((guide) => (
           <li
             key={guide.id}
@@ -225,7 +229,7 @@ function ProviderStep({
               type="button"
               aria-pressed={chosen === guide.id}
               onClick={() => onChoose(guide)}
-              className="flex min-h-14 w-full cursor-pointer items-center gap-4 rounded-sm px-3 py-2.5 text-left transition-colors hover:bg-hover-bg focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2"
+              className="flex min-h-14 w-full cursor-pointer items-center gap-4 rounded-sm py-2.5 text-left transition-colors hover:bg-hover-bg focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2"
             >
               <span className="min-w-0 flex-1">
                 <span className="block text-body font-medium text-text">
@@ -299,6 +303,7 @@ export function AddProvider({
   const createRule = useCreateFederationRule();
   const statusQuery = useStatus();
   const pending = createIssuer.isPending || createRule.isPending;
+  const zeroCaps = useZeroCapConfirm();
 
   const [path, setPath] = useState<AddPath>(initialPath);
   const [preset, setPreset] = useState<AdminIdpPreset | null>(
@@ -358,7 +363,7 @@ export function AddProvider({
   const issuers = data.issuersQuery.data?.issuers;
   const loadNotice = data.issuersQuery.isError ? (
     <Notice tone="warning">
-      The identity providers you already have could not be loaded.
+      Could not load the identity providers you already have.
     </Notice>
   ) : null;
   const knownIssuerUrl =
@@ -482,6 +487,13 @@ export function AddProvider({
     : null;
 
   const create = async () => {
+    if (
+      !ruleLater &&
+      rule.mode === 'jit_human' &&
+      !(await zeroCaps.confirm(NEW_PRINCIPALS, filledCaps(rule.limits)))
+    ) {
+      return;
+    }
     setError(null);
     let target = created;
     try {
@@ -565,6 +577,9 @@ export function AddProvider({
             !(presetId === 'custom_oidc' && key === 'issuerUrl'),
         ).map((key) => ISSUER_FIELD_LABELS[key]),
         ...(!ruleLater && typedRuleErrors.ttl ? [RULE_FIELD_LABELS.ttl] : []),
+        ...(!ruleLater && typedRuleErrors.limits
+          ? [RULE_FIELD_LABELS.limits]
+          : []),
         ...(!ruleLater && typedRuleErrors.fallback
           ? [RULE_FIELD_LABELS.allowFallbackSubject]
           : []),
@@ -650,6 +665,7 @@ export function AddProvider({
       ? []
       : [
           typedRuleErrors.ttl,
+          typedRuleErrors.limits,
           typedRuleErrors.fallback,
           // The preset's own condition is a question of step 2.
           ...(rule.conditions.length > 1 ||
@@ -929,7 +945,13 @@ export function AddProvider({
       }
     >
       <div className="flex flex-col gap-4">
-        <h2 className="text-title-page text-text">Add identity provider</h2>
+        <h2
+          id={ADD_PROVIDER_TITLE_ID}
+          tabIndex={-1}
+          className="self-start rounded-xs text-title-page text-text outline-none focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+        >
+          Add identity provider
+        </h2>
         <Tabs<AddPath>
           ariaLabel="How to add it"
           idPrefix="add-provider"
@@ -1192,6 +1214,7 @@ export function AddProvider({
         </div>
       )}
       <DirtyGuardDialog guard={guard} subject="the new identity provider" />
+      {zeroCaps.dialog}
     </DocumentFrame>
   );
 }

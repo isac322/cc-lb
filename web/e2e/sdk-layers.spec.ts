@@ -177,7 +177,7 @@ test('a failure toast is usable while a dialog is open', async ({ page }) => {
 
   // Upstreams are read behind the page, so only a toast tells about them.
   dialogOpen.resolve();
-  const toast = page.locator('[data-sonner-toast]').filter({ hasText: 'Could not refresh upstreams' });
+  const toast = page.locator('[data-sonner-toast]').filter({ hasText: 'Could not load upstreams' });
   await expect(toast).toBeInViewport({ ratio: 1 });
 
   // An ordinary pointer click: it fails if the backdrop covers the toast.

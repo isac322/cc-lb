@@ -578,6 +578,31 @@ describe('editing', () => {
     expect(screen.queryByText(/^Enter host:port/)).toBeNull();
   });
 
+  it('catches a wrong URL on Done, at its field', async () => {
+    const { user } = await openSettings();
+    const field = await edit(user, 'Public proxy URL', 'not a url');
+    await user.click(
+      screen.getByRole('button', { name: 'Done with Public proxy URL' }),
+    );
+    expect(document.activeElement).toBe(field);
+    expect(
+      within(row('listener.public_proxy_url')).getAllByText(
+        /^Enter a full URL/,
+      ),
+    ).toHaveLength(1);
+    await edit(user, 'Public proxy URL', 'https://user:pw@proxy.example.com');
+    expect(
+      await screen.findByText('Leave out the user name and password.'),
+    ).toBeDefined();
+    await edit(user, 'Public proxy URL', 'https://proxy.example.com/cc');
+    await user.click(
+      screen.getByRole('button', { name: 'Done with Public proxy URL' }),
+    );
+    expect(
+      screen.queryByRole('textbox', { name: 'Public proxy URL' }),
+    ).toBeNull();
+  });
+
   it('names limits in the units they are typed in', async () => {
     const { user } = await openSettings('/settings?category=data');
     await edit(user, 'Keep request history for', '-1');
@@ -783,6 +808,27 @@ describe('saving', () => {
     );
   });
 
+  it('says a problem once at its setting, without its code', async () => {
+    const message = 'public proxy URL must be reachable';
+    // The file and the running settings each report it.
+    server.problems = [
+      {
+        path: 'listener.public_proxy_url',
+        code: 'validation_failed',
+        message,
+        severity: 'error',
+      },
+    ];
+    const { user } = await openSettings();
+    await edit(user, 'Public proxy URL', 'https://proxy.example.com');
+    const dialog = await review(user);
+    expect(within(dialog).getAllByText(message)).toHaveLength(1);
+    expect(screen.queryByText('validation_failed')).toBeNull();
+    expect(
+      within(row('listener.public_proxy_url')).getAllByText(message),
+    ).toHaveLength(1);
+  });
+
   it('puts size limits of zero among the changes to check first', async () => {
     const { user } = await openSettings();
     await edit(user, 'Largest message request', '0');
@@ -810,6 +856,21 @@ describe('saving', () => {
     expect(
       await screen.findByText('Restart cc-lb to apply 1 change'),
     ).toBeDefined();
+  });
+
+  it('does not show a bare code when the file could not be written', async () => {
+    server.answers['POST /admin/v1/config/save'] = () =>
+      Response.json({ error: 'storage_error' }, { status: 500 });
+    const { user } = await openSettings();
+    await edit(user, 'Upstream total timeout', '20');
+    const dialog = await review(user);
+    await user.click(
+      within(dialog).getByRole('button', { name: 'Save 1 change' }),
+    );
+    expect(
+      await within(dialog).findByText('Your changes are kept.'),
+    ).toBeDefined();
+    expect(document.body.textContent).not.toContain('storage_error');
   });
 
   it('says which step failed when the draft could not be saved or checked', async () => {
@@ -1048,6 +1109,27 @@ describe('secrets', () => {
     expect(
       JSON.stringify(localStorage) + JSON.stringify(sessionStorage),
     ).not.toContain('hunter2');
+  });
+
+  it('names a wrong database URL at its field without showing it', async () => {
+    const { user } = await openSettings('/settings?category=data');
+    await user.click(screen.getByRole('button', { name: 'Edit Database URL' }));
+    const field = screen.getByLabelText('New Database URL');
+    await user.click(field);
+    await user.paste('db.internal:5432/hunter2');
+    await user.click(
+      screen.getByRole('button', { name: 'Done with Database URL' }),
+    );
+    expect(document.activeElement).toBe(field);
+    expect(
+      await screen.findByText('Enter a full URL, starting with postgres://.'),
+    ).toBeDefined();
+    const dialog = await review(user);
+    expect(
+      within(dialog).getByRole('button', { name: 'Save 1 change' }),
+    ).toHaveProperty('disabled', true);
+    expect(document.body.textContent).not.toContain('hunter2');
+    expect(writes()).toEqual([]);
   });
 
   it('stops a running save when its session ends', async () => {
@@ -1394,6 +1476,60 @@ describe('finding a setting', () => {
     });
   });
 
+  it.each([
+    ['jitter', /random delay/, 'Scheduling, Background jobs'],
+    ['Random delay up to', /random delay/, 'Scheduling, Background jobs'],
+    ['jwks_uri', /Identity providers in the file/, 'Sign-in, Client sign-in'],
+    ['token_env', /variable/, 'Sign-in, Admin sign-in'],
+    ['OpenAI sign-in URL', /OpenAI sign-in URL/, 'Sign-in, Provider sign-in'],
+    ['authorize_url', /Antigravity sign-in URL/, 'Sign-in, Provider sign-in'],
+  ])('finds %s inside the row that holds it', async (query, name, place) => {
+    const { user } = await openSettings();
+    await user.type(
+      screen.getByRole('combobox', { name: 'Search settings' }),
+      query,
+    );
+    const [option] = await screen.findAllByRole('option', { name });
+    expect(option?.textContent).toContain(place);
+  });
+
+  it('opens the job of a field and focuses the field', async () => {
+    const { user, router } = await openSettings();
+    await user.type(
+      screen.getByRole('combobox', { name: 'Search settings' }),
+      'jitter',
+    );
+    await user.keyboard('{ArrowDown}{Enter}');
+    await screen.findByRole('heading', { level: 2, name: 'Scheduling' });
+    await waitFor(() =>
+      expect(document.activeElement?.getAttribute('data-field-path')).toMatch(
+        /^scheduler\.recurring_jobs\..+\.jitter_secs$/,
+      ),
+    );
+    expect(router.state.location.search).toMatchObject({
+      field: document.activeElement?.getAttribute('data-field-path'),
+    });
+  });
+
+  it('lists a row once when its own name matches', async () => {
+    const { user } = await openSettings();
+    await user.type(
+      screen.getByRole('combobox', { name: 'Search settings' }),
+      'recurring_jobs',
+    );
+    const options = await screen.findAllByRole('option');
+    expect(
+      options.filter((option) => /random delay/.test(option.textContent ?? '')),
+    ).toEqual([]);
+  });
+
+  it('names the settings behind a switch that is off', async () => {
+    await openSettings('/settings?field=oauth.antigravity.authorize_url');
+    expect(row('oauth.antigravity').textContent).toContain(
+      'Antigravity sign-in URL',
+    );
+  });
+
   it('says when nothing matches', async () => {
     const { user } = await openSettings();
     await user.type(
@@ -1418,7 +1554,7 @@ describe('failed reads', () => {
     server.answers['GET /admin/v1/config/editor'] = () =>
       refusal(500, 'internal', 'unreadable');
     const { user } = await openSettings();
-    const notice = await screen.findByText('The settings could not be loaded');
+    const notice = await screen.findByText('Could not load the settings');
     server.answers = {};
     await user.click(
       within(notice.closest('[role]') as HTMLElement).getByRole('button', {
@@ -1436,9 +1572,7 @@ describe('failed reads', () => {
     const { user } = await openSettings();
     expect(screen.getByText('cc-lb may need a restart')).toBeDefined();
     await openPlace(user, 'History and backup');
-    expect(
-      screen.getByText('The saved versions could not be loaded'),
-    ).toBeDefined();
+    expect(screen.getByText('Could not load the saved versions')).toBeDefined();
     expect(
       screen.queryByText('Nothing saved from this console yet.'),
     ).toBeNull();
