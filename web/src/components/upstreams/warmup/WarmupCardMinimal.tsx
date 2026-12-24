@@ -1,5 +1,5 @@
 import { Button as SdkButton } from '@ui-sdk/react/button';
-import { useEffect, useId, useRef, useState } from 'react';
+import { type ReactNode, useEffect, useId, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { useOrdinaryPermission } from '../../../lib/authSession';
 import {
@@ -31,8 +31,6 @@ import {
 } from '../../../lib/queries';
 import { ImpactDialog } from '../../kit/ImpactDialog';
 import { undoToast } from '../../kit/undoToast';
-import { ValueRow } from '../../kit/ValueRow';
-import { DetailFacts, DetailSection } from '../../ui/DetailPane';
 import {
   Button,
   cx,
@@ -46,7 +44,7 @@ import { RelativeTime } from '../../ui/RelativeTime';
 import { Select } from '../../ui/Select';
 import { WindowSwatch } from '../../ui/WindowSwatch';
 import { ANCHOR_CLASS } from '../connect/parts';
-import { Fact } from '../Fact';
+import { SetupRow } from '../SetupRow';
 import { OUTCOME_LABEL, REASON_LABEL } from './parts/copy';
 import { laneFailureAttempt } from './parts/warmupViewModel';
 import { WarmupHistoryDrawer } from './WarmupHistoryDrawer';
@@ -217,8 +215,8 @@ function LaneFacts({
   const failure = lane ? laneFailureAttempt(lane) : null;
   const nextAt = lane?.next_scheduled_at_unix_secs;
   return (
-    <DetailFacts className="pb-4">
-      <Fact
+    <RunFacts>
+      <RunFact
         label="Last run"
         data-testid={`warmup-last${suffix}`}
         value={
@@ -240,7 +238,7 @@ function LaneFacts({
       />
       {/* A skipped run does not settle an earlier failure. */}
       {failure && failure.id !== last?.id ? (
-        <Fact
+        <RunFact
           label="Last failure"
           data-testid={`warmup-last-failure${suffix}`}
           value={<AttemptValue attempt={failure} />}
@@ -252,7 +250,7 @@ function LaneFacts({
           }
         />
       ) : null}
-      <Fact
+      <RunFact
         label="Next run"
         data-testid={`warmup-next-value${suffix}`}
         value={
@@ -265,8 +263,83 @@ function LaneFacts({
           )
         }
       />
-    </DetailFacts>
+    </RunFacts>
   );
+}
+
+function RunFacts({ children }: { children: ReactNode }) {
+  return (
+    <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 text-body @3xl:pt-1.5">
+      {children}
+    </dl>
+  );
+}
+
+function RunFact({
+  label,
+  value,
+  note,
+  'data-testid': testId,
+}: {
+  label: string;
+  value: ReactNode;
+  note?: ReactNode;
+  'data-testid'?: string;
+}) {
+  return (
+    <>
+      <dt className="text-text-faint">{label}</dt>
+      <dd className="flex min-w-0 flex-wrap items-center gap-x-2">
+        <span data-testid={testId} className="font-medium text-text">
+          {value}
+        </span>
+        {note ? (
+          <span className="text-body-sm text-text-faint">{note}</span>
+        ) : null}
+      </dd>
+    </>
+  );
+}
+
+/** The warm-up runs of an upstream and what they add up to, in one word. */
+export function useWarmupStatus(
+  upstream: Upstream,
+  credentialNoticeShown: boolean,
+) {
+  const summaryQ = useWarmupSummary(upstream.id);
+  const { byId } = useUpstreamStates();
+  const lanes: readonly WarmupLaneSummary[] = summaryQ.data?.lanes ?? [];
+  const applyError = upstream.status.last_apply_error;
+  const signInBroken =
+    applyError === 'status_400' ||
+    applyError === 'status_401' ||
+    applyError === 'refresh_token_expired' ||
+    Boolean(
+      byId
+        .get(upstream.id)
+        ?.faults.some((fault) => fault.effect?.startsWith('Not serving')),
+    );
+  const failedOnSignIn = lanes.some((lane) => {
+    const reason = laneFailureAttempt(lane)?.reason;
+    return reason != null && CREDENTIAL_FAILURE_REASONS[reason];
+  });
+  const needsSignIn = signInBroken || (credentialNoticeShown && failedOnSignIn);
+  return {
+    summaryQ,
+    lanes,
+    needsSignIn,
+    // An answer from before a failed read must not pass for current.
+    status:
+      summaryQ.data === undefined || summaryQ.isError
+        ? null
+        : !upstream.warmup_enabled
+          ? OFF
+          : !upstream.enabled
+            ? PAUSED
+            : needsSignIn
+              ? FAILING
+              : warmupState(lanes),
+  };
 }
 
 type WarmupCardProps = {
@@ -305,9 +378,11 @@ function WarmupCardMinimalInner({
   const clearPlugin = useClearUpstreamWarmupDialectPlugin();
   const fireWarmup = useFireNowUpstreamWarmup();
   const registry = usePluginRegistry();
-  const summaryQ = useWarmupSummary(upstream.id);
+  const { summaryQ, lanes, needsSignIn, status } = useWarmupStatus(
+    upstream,
+    credentialNoticeShown,
+  );
   const summary = summaryQ.data;
-  const lanes: readonly WarmupLaneSummary[] = summary?.lanes ?? [];
   const multiLane = lanes.length > 1;
   // Only multi-lane upstreams name lanes on the wire; a single-lane upstream
   // keeps the plain fire-now URL.
@@ -352,7 +427,6 @@ function WarmupCardMinimalInner({
   const [confirmFireOpen, setConfirmFireOpen] = useState(false);
   const [confirmClearPluginOpen, setConfirmClearPluginOpen] = useState(false);
   const runReasonId = useId();
-  const { byId } = useUpstreamStates();
   const unavailableFireLane =
     fireLaneChoice !== 'both' && !fireLaneChoices.includes(fireLaneChoice)
       ? fireLaneChoice
@@ -620,23 +694,8 @@ function WarmupCardMinimalInner({
 
   const provider = providerOf(upstream.kind);
 
-  const applyError = upstream.status.last_apply_error;
-  const signInBroken =
-    applyError === 'status_400' ||
-    applyError === 'status_401' ||
-    applyError === 'refresh_token_expired' ||
-    Boolean(
-      byId
-        .get(upstream.id)
-        ?.faults.some((fault) => fault.effect?.startsWith('Not serving')),
-    );
   // `lanes` may be empty (a degraded response).
   const primaryLane: WarmupLaneSummary | undefined = lanes[0];
-  const failedOnSignIn = lanes.some((lane) => {
-    const reason = laneFailureAttempt(lane)?.reason;
-    return reason != null && CREDENTIAL_FAILURE_REASONS[reason];
-  });
-  const needsSignIn = signInBroken || (credentialNoticeShown && failedOnSignIn);
   const runBlocked: string | null = !canFire
     ? 'Your role cannot run a warm-up.'
     : needsSignIn
@@ -657,34 +716,16 @@ function WarmupCardMinimalInner({
 
   return (
     <>
-      <DetailSection
+      <SetupRow
+        id="upstream-warmup"
         data-testid="warmup-card"
-        tabIndex={-1}
-        className="outline-none"
         title="Warm-up"
         titleAddon={
-          // An answer from before a failed read must not pass for current.
-          summary && !summaryQ.isError ? (
+          status ? (
             <span data-testid="warmup-status-value">
-              <StatusBadge
-                {...(!upstream.warmup_enabled
-                  ? OFF
-                  : !upstream.enabled
-                    ? PAUSED
-                    : needsSignIn
-                      ? FAILING
-                      : warmupState(lanes))}
-              />
+              <StatusBadge {...status} />
             </span>
           ) : undefined
-        }
-        // Only where it is about to be turned on for the first time.
-        description={
-          summary &&
-          !upstream.warmup_enabled &&
-          lanes.every((lane) => lane.last_attempt == null)
-            ? COPY.cardSubtitle
-            : undefined
         }
         action={
           <>
@@ -723,6 +764,14 @@ function WarmupCardMinimalInner({
           </>
         }
       >
+        {/* Only where it is about to be turned on for the first time. */}
+        {summary &&
+        !upstream.warmup_enabled &&
+        lanes.every((lane) => lane.last_attempt == null) ? (
+          <p className="text-body-sm text-text-faint @3xl:pt-1.5">
+            {COPY.cardSubtitle}
+          </p>
+        ) : null}
         {runBlocked ? (
           <p
             id={runReasonId}
@@ -777,7 +826,7 @@ function WarmupCardMinimalInner({
         ))}
 
         {summaryQ.isError && !summary ? null : multiLane ? (
-          <div data-testid="warmup-lanes" className="flex flex-col gap-6">
+          <div data-testid="warmup-lanes" className="flex flex-col gap-3">
             {lanes.map((lane) => (
               <section
                 key={lane.lane}
@@ -785,8 +834,8 @@ function WarmupCardMinimalInner({
                 data-testid={`warmup-lane-${lane.lane}`}
                 data-eligible={lane.eligible}
               >
-                <div className="flex flex-wrap items-baseline gap-x-3 border-b border-subtle pb-2 mb-3">
-                  <h4 className="text-title-card text-text">
+                <div className="flex flex-wrap items-baseline gap-x-3 @3xl:pt-1.5">
+                  <h4 className="text-body font-medium text-text">
                     {COPY.laneLabels[lane.lane]}
                   </h4>
                   <span className="flex flex-wrap gap-x-3 text-body-sm text-text-faint">
@@ -834,48 +883,51 @@ function WarmupCardMinimalInner({
 
         {/* Without a plugin that fits, there is nothing to choose. */}
         {storedPluginId || (!pluginRegistryPending && pluginEditable) ? (
-          <div data-testid="warmup-plugin-row">
-            <ValueRow
-              label="Request plugin"
-              value={
-                pluginRegistryPending ? (
-                  <Skeleton as="span" className="inline-block h-4 w-40" />
-                ) : pluginEditable ? (
-                  <div className="max-w-form">
-                    <Select
-                      id="dialect-plugin-select"
-                      data-testid="warmup-plugin-select"
-                      className="w-full"
-                      value={selectedPluginValue}
-                      onChange={(val) => void handlePluginChange(val)}
-                      disabled={settingsPending}
-                      aria-label={COPY.dialectPluginLabel}
-                      allLabel={COPY.defaultPluginOption}
-                      options={[
-                        ...(selectedPluginValue && !selectedPluginKnown
-                          ? [
-                              {
-                                value: selectedPluginValue,
-                                label: COPY.unknownPluginTemplate.replace(
-                                  '{id}',
-                                  selectedPluginValue,
-                                ),
-                              },
-                            ]
-                          : []),
-                        ...shapePlugins.map((p: PluginEntry) => ({
-                          value: p.id,
-                          label: p.name,
-                        })),
-                      ]}
-                    />
-                  </div>
-                ) : (
-                  pluginName
-                )
-              }
-              note={plugin?.config_set ? 'with its own settings' : undefined}
-            />
+          <div
+            data-testid="warmup-plugin-row"
+            className="flex flex-wrap items-center gap-x-4 gap-y-1 text-body"
+          >
+            <span className="text-text-faint">Request plugin</span>
+            {pluginRegistryPending ? (
+              <Skeleton as="span" className="inline-block h-4 w-40" />
+            ) : pluginEditable ? (
+              <div className="min-w-0 max-w-form flex-1">
+                <Select
+                  id="dialect-plugin-select"
+                  data-testid="warmup-plugin-select"
+                  className="w-full"
+                  value={selectedPluginValue}
+                  onChange={(val) => void handlePluginChange(val)}
+                  disabled={settingsPending}
+                  aria-label={COPY.dialectPluginLabel}
+                  allLabel={COPY.defaultPluginOption}
+                  options={[
+                    ...(selectedPluginValue && !selectedPluginKnown
+                      ? [
+                          {
+                            value: selectedPluginValue,
+                            label: COPY.unknownPluginTemplate.replace(
+                              '{id}',
+                              selectedPluginValue,
+                            ),
+                          },
+                        ]
+                      : []),
+                    ...shapePlugins.map((p: PluginEntry) => ({
+                      value: p.id,
+                      label: p.name,
+                    })),
+                  ]}
+                />
+              </div>
+            ) : (
+              <span className="font-medium text-text">{pluginName}</span>
+            )}
+            {plugin?.config_set ? (
+              <span className="text-body-sm text-text-faint">
+                with its own settings
+              </span>
+            ) : null}
           </div>
         ) : null}
 
@@ -935,7 +987,7 @@ function WarmupCardMinimalInner({
           onCancel={() => setConfirmClearPluginOpen(false)}
           onConfirm={() => void handleClearPlugin()}
         />
-      </DetailSection>
+      </SetupRow>
       <WarmupHistoryDrawer
         key={historyAttempt?.id ?? 'all'}
         initialAttempt={historyAttempt}

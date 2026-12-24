@@ -388,11 +388,24 @@ describe('RequestEventsTable', () => {
   });
 
   it.each([
-    ['OK 200', {}],
-    ['Cancelled 499', { status: 499, error_code: 'client_closed_request' }],
-    ['No result recorded', { status: 0, error_code: 'terminal_dropped' }],
-    ['Timed out in cc-lb 504', { status: 504, error_code: 'tower_timeout' }],
+    ['OK 200', 'OK 200', {}],
     [
+      'Cancelled 499',
+      'Cancelled 499',
+      { status: 499, error_code: 'client_closed_request' },
+    ],
+    [
+      'No result',
+      'No result recorded',
+      { status: 0, error_code: 'terminal_dropped' },
+    ],
+    [
+      'cc-lb timeout 504',
+      'Timed out in cc-lb 504',
+      { status: 504, error_code: 'tower_timeout' },
+    ],
+    [
+      'Rate limited 429',
       'Rate limited by Anthropic 429',
       {
         status: 429,
@@ -401,24 +414,34 @@ describe('RequestEventsTable', () => {
         upstream_error_type: 'rate_limit_error',
       },
     ],
-    ['Cap set in cc-lb 429', { status: 429, error_code: 'limit_rejected' }],
     [
+      'cc-lb cap 429',
+      'Cap set in cc-lb 429',
+      { status: 429, error_code: 'limit_rejected' },
+    ],
+    [
+      'Overloaded 200',
       'Overloaded 200',
       {
         error_code: 'upstream_stream_error',
         upstream_error_type: 'overloaded_error',
       },
     ],
-  ] as [string, Partial<RequestEventWithPhase>][])(
-    'says who refused or ended a request: %s',
-    (words, overrides) => {
+  ] as [string, string, Partial<RequestEventWithPhase>][])(
+    'says who refused or ended a request: %s for %s',
+    (short, full, overrides) => {
       render(
         <RequestEventsTable
           events={[event('a', overrides)]}
           principalNameMap={principalNameMap}
         />,
       );
-      expect(cellOf('a', 'Status').textContent).toBe(words);
+      const cell = cellOf('a', 'Status');
+      const shown = cell.querySelector('[aria-hidden="true"]') ?? cell;
+      expect(shown.textContent).toBe(short);
+      expect(within(cell).getByTitle(full)).toBeDefined();
+      const heard = cell.querySelector('.sr-only') ?? cell;
+      expect(heard.textContent).toBe(full);
     },
   );
 

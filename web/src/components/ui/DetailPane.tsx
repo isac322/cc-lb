@@ -22,7 +22,7 @@ import {
 /**
  * One object, laid out the same everywhere: header (mark, name, plan or kind,
  * switch, overflow menu), one status sentence, a notice that holds the fix,
- * then `DetailTabs` and sections 40px apart. The pane is the scroll container
+ * then sections 40px apart. The pane is the scroll container
  * and nothing in it is pinned, so focus is never covered. The body is the
  * `detail` size container.
  */

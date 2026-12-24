@@ -14,11 +14,11 @@ import {
 } from '../../lib/queries';
 import { useUpstreamType } from '../../lib/upstreamType';
 import { undoToast } from '../kit/undoToast';
-import { DetailSection } from '../ui/DetailPane';
 import { HelpIcon } from '../ui/HelpIcon';
 import { ProviderLogo } from '../ui/ProviderLogo';
 import { Button, Notice } from '../ui/primitives';
 import { Select } from '../ui/Select';
+import { SetupRow } from './SetupRow';
 
 /** Used when the peer itself is not in the inventory this role can read. */
 function peerModeLabel(link: UpstreamLink): string {
@@ -32,7 +32,37 @@ function peerModeLabel(link: UpstreamLink): string {
 
 function PeerType({ link }: { link: UpstreamLink }) {
   const words = useUpstreamType()(link.peer_id) ?? peerModeLabel(link);
-  return <span className="block text-body-sm text-text-faint">{words}</span>;
+  return <span className="text-body-sm text-text-faint">{words}</span>;
+}
+
+/** The links that concern this upstream, and what else it could link to. */
+export function linkingOf(
+  upstream: Upstream,
+  allUpstreams: readonly Upstream[],
+  canUpdate: boolean,
+) {
+  const isSubscription = upstreamAuthMode(upstream.kind) === 'subscription';
+  const provider = providerOf(upstream.kind);
+  const direction = isSubscription ? 'outgoing' : 'incoming';
+  const links = (upstream.links ?? []).filter(
+    (link) => link.direction === direction,
+  );
+  const linked = new Set(links.map((link) => link.peer_id));
+  const candidates = allUpstreams.filter(
+    ({ id, kind }) =>
+      id !== upstream.id &&
+      !linked.has(id) &&
+      providerOf(kind) === provider &&
+      (upstreamAuthMode(kind) === 'subscription') !== isSubscription,
+  );
+  return {
+    links,
+    candidates,
+    // A subscription always offers to link; others once there is one to link.
+    applies:
+      links.length > 0 ||
+      (canUpdate && (isSubscription || candidates.length > 0)),
+  };
 }
 
 export function UpstreamLinksSection({
@@ -62,7 +92,6 @@ export function UpstreamLinksSection({
 }) {
   const isSubscription = upstreamAuthMode(upstream.kind) === 'subscription';
   const provider = providerOf(upstream.kind);
-  const links = upstream.links ?? [];
   const typeOf = useUpstreamType();
   const createLink = useCreateUpstreamLink();
   const deleteLink = useDeleteUpstreamLink();
@@ -77,54 +106,24 @@ export function UpstreamLinksSection({
   const [selectedTargetId, setSelectedTargetId] = useState('');
   const [linkError, setLinkError] = useState<string | null>(null);
 
-  const relevantLinks = useMemo(
+  const {
+    links: relevantLinks,
+    candidates,
+    applies,
+  } = useMemo(
+    () => linkingOf(upstream, allUpstreams, canUpdate),
+    [upstream, allUpstreams, canUpdate],
+  );
+  const candidateOptions = useMemo(
     () =>
-      isSubscription
-        ? links.filter((link) => link.direction === 'outgoing')
-        : links.filter((link) => link.direction === 'incoming'),
-    [isSubscription, links],
-  );
-
-  const linkedPeerIds = useMemo(
-    () => new Set(relevantLinks.map((link) => link.peer_id)),
-    [relevantLinks],
-  );
-
-  const candidateOptions = useMemo(() => {
-    return allUpstreams
-      .filter((item) => {
-        if (item.id === upstream.id || linkedPeerIds.has(item.id)) return false;
-        if (providerOf(item.kind) !== provider) return false;
-        return isSubscription
-          ? upstreamAuthMode(item.kind) !== 'subscription'
-          : upstreamAuthMode(item.kind) === 'subscription';
-      })
-      .map((item) => ({
+      candidates.map((item) => ({
         value: item.id,
         label: item.name,
         hint: typeOf(item),
-      }));
-  }, [
-    allUpstreams,
-    isSubscription,
-    linkedPeerIds,
-    provider,
-    typeOf,
-    upstream.id,
-  ]);
-
-  // Subscriptions always show a quiet 1-line Linked API credits section when editable.
-  // Non-subscriptions show when linked or when editable subscriptions exist to link to.
-  const canLinkReverse =
-    !isSubscription && canUpdate && candidateOptions.length > 0;
-  if (
-    relevantLinks.length === 0 &&
-    !pickerOpen &&
-    !(isSubscription && canUpdate) &&
-    !canLinkReverse
-  ) {
-    return null;
-  }
+      })),
+    [candidates, typeOf],
+  );
+  if (!applies && !pickerOpen) return null;
 
   const effectiveTargetId = candidateOptions.some(
     (opt) => opt.value === selectedTargetId,
@@ -201,8 +200,8 @@ export function UpstreamLinksSection({
     hasCompatibleWifIdentity;
 
   return (
-    <DetailSection
-      span="full"
+    <SetupRow
+      id="upstream-links"
       title="Linked upstreams"
       titleAddon={
         isSubscription ? (
@@ -234,7 +233,7 @@ export function UpstreamLinksSection({
         ) : undefined
       }
     >
-      <div className="flex flex-col gap-2.5">
+      <div className="flex flex-col gap-2.5 @3xl:min-h-8 @3xl:justify-center">
         {linkError ? (
           <Notice tone="danger" role="alert">
             {linkError}
@@ -333,7 +332,7 @@ export function UpstreamLinksSection({
             {relevantLinks.map((link) => (
               <li
                 key={`${link.direction}:${link.peer_id}:${link.relation}`}
-                className="flex min-h-12 items-center justify-between gap-x-4 border-b border-subtle py-2 text-body"
+                className="flex min-h-11 items-center justify-between gap-x-4 text-body lg:min-h-8"
               >
                 <SdkButton
                   type="button"
@@ -341,20 +340,20 @@ export function UpstreamLinksSection({
                   onClick={() => {
                     onSelectUpstream(link.peer_id);
                   }}
-                  className="group/peer inline-flex min-w-0 items-start gap-2 rounded-xs text-left focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 max-lg:min-h-11"
+                  className="group/peer inline-flex min-w-0 items-center gap-2 rounded-xs text-left focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 max-lg:min-h-11"
                 >
-                  <span className="mt-0.5 flex shrink-0 text-text-muted">
+                  <span className="flex shrink-0 text-text-muted">
                     <ProviderLogo
                       provider={providerOf(link.peer_kind)}
                       size={16}
                     />
                   </span>
-                  <span className="min-w-0">
+                  <span className="flex min-w-0 flex-wrap items-baseline gap-x-2">
                     <span className="font-medium text-text wrap-anywhere group-hover/peer:underline">
                       {link.peer_name}
                     </span>
                     {!link.peer_enabled ? (
-                      <span className="ml-2 text-text-faint">Off</span>
+                      <span className="text-text-faint">Off</span>
                     ) : null}
                     <PeerType link={link} />
                   </span>
@@ -377,6 +376,6 @@ export function UpstreamLinksSection({
           </ul>
         )}
       </div>
-    </DetailSection>
+    </SetupRow>
   );
 }

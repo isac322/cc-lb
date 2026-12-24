@@ -24,13 +24,7 @@ import { DirtyGuardDialog, useDirtyGuard } from '../kit/DirtyGuard';
 import { undoToast } from '../kit/undoToast';
 import { ValueRow } from '../kit/ValueRow';
 import { DetailSection } from '../ui/DetailPane';
-import {
-  Button,
-  cx,
-  INPUT_SM_CLASS,
-  Notice,
-  StatusBadge,
-} from '../ui/primitives';
+import { Button, cx, INPUT_SM_CLASS, Notice } from '../ui/primitives';
 import { RelativeTime } from '../ui/RelativeTime';
 import { Select } from '../ui/Select';
 import { apiKeyNoticeOf, apiKeyUsable } from './ApiKeyNotice';
@@ -49,7 +43,8 @@ import {
 } from './connect/apiKeyCopy';
 import { ANCHOR_CLASS, ConsoleLink, WorkspaceIdHelp } from './connect/parts';
 import { errorMessage } from './connect/useOAuthConnectSession';
-import { EndpointRow } from './EndpointRow';
+import { credentialHealth } from './connectionHealth';
+import { SwitchToWif } from './SwitchToWif';
 import { isStaleRevision, STALE_EDITOR_MESSAGE } from './staleRevision';
 
 /** `Service account key`, `All workspaces key`, … or null when unknown. */
@@ -64,28 +59,31 @@ export function ApiKeyAccessSection({
   upstream,
   workspaceEditing,
   onWorkspaceEditingChange,
-  endpointEditing,
-  onEndpointEditingChange,
+  endpoint,
+  onEditEndpoint,
+  details,
   onReplace,
   onSwitchToWif,
+  wifBlocked,
   onOpenOpenaiReporting,
   usageReportsStopped = false,
   usageAttribution = 'api_key',
 }: {
   upstream: Upstream;
-  /**
-   * Controlled Workspace and Endpoint editors, so the pane's parent can keep
-   * one inline editor (and one primary Save) open at a time. Uncontrolled if
-   * omitted.
-   */
+  /** Controlled Workspace editor; uncontrolled if omitted. */
   workspaceEditing?: boolean;
   onWorkspaceEditingChange?: (editing: boolean) => void;
-  endpointEditing?: boolean;
-  onEndpointEditingChange?: (editing: boolean) => void;
+  /** The endpoint row, unless the page shows it elsewhere. */
+  endpoint?: ReactNode;
+  /** Opens the endpoint editor, wherever it is. */
+  onEditEndpoint: () => void;
+  details?: ReactNode;
   /** Opens the pane's Replace key dialog (one dialog for the whole pane). */
   onReplace: () => void;
   /** Switches a stored-secret upstream to two-stage WIF in place. */
   onSwitchToWif?: () => void;
+  /** Why the server cannot take that switch now. */
+  wifBlocked?: string;
   /** Opens the unified OpenAI reporting drawer from Access rows (RPT-3 A). */
   onOpenOpenaiReporting?: () => void;
   /** Anthropic usage reports worked before and now fail. */
@@ -103,30 +101,12 @@ export function ApiKeyAccessSection({
   const vertex = upstream.kind === 'vertex_api_key';
   const canEditVertexTarget =
     vertex && upstream.vertex?.express === false && canEdit;
-  const vendor =
-    !isAnthropicBaseUrl(upstream.base_url ?? '') && anthropic
-      ? 'your endpoint'
-      : anthropic
-        ? 'Anthropic'
-        : upstream.kind === 'openai_api_key'
-          ? 'OpenAI'
-          : vertex
-            ? 'Vertex AI'
-            : upstream.kind === 'xai_api_key'
-              ? 'xAI'
-              : 'Google';
   const recheck = useRecheckApiKey();
   const [ownEditing, setOwnEditing] = useState(false);
   const editing = canChangeWorkspace && (workspaceEditing ?? ownEditing);
   const setEditing = (next: boolean) => {
     setOwnEditing(next);
     onWorkspaceEditingChange?.(next);
-  };
-  const [ownEndpointEditing, setOwnEndpointEditing] = useState(false);
-  const editingEndpoint = endpointEditing ?? ownEndpointEditing;
-  const setEndpointEditing = (next: boolean) => {
-    setOwnEndpointEditing(next);
-    onEndpointEditingChange?.(next);
   };
   const fault = useConnectionFault(upstream);
   if (access === null) return null;
@@ -176,24 +156,20 @@ export function ApiKeyAccessSection({
     </SdkButton>
   );
   const fix = usageFix(access.key_class);
-  const [usageValue, usageNote]: [ReactNode, ReactNode] = usageReportsStopped
-    ? ['Reports stopped', 'showing the last report']
-    : access.usage_report === 'ok'
+  // The usage figures say themselves that they are reported, or stopped.
+  const [usageValue, usageNote]: [ReactNode, ReactNode] =
+    usageReportsStopped || access.usage_report === 'ok'
       ? [
-          <StatusBadge key="v" tone="ok" label="Reported by Anthropic" />,
-          usageAttribution === 'workspace'
-            ? 'for the whole workspace'
-            : undefined,
+          usageAttribution === 'workspace' ? 'For the whole workspace' : null,
+          null,
         ]
       : [
           'Estimated',
           foreignBase ? (
             canReplace ? (
               <span key="n" className="inline-flex flex-wrap gap-x-1">
-                {textAction("Use Anthropic's endpoint", () =>
-                  setEndpointEditing(true),
-                )}{' '}
-                to get reported usage.
+                {textAction("Use Anthropic's endpoint", onEditEndpoint)} to get
+                reported usage.
               </span>
             ) : (
               'Reported usage needs the Anthropic endpoint.'
@@ -222,11 +198,7 @@ export function ApiKeyAccessSection({
           ),
         ];
 
-  const shortId = ws.id ? (
-    <span title={ws.id}>{shortWorkspaceId(ws.id)}</span>
-  ) : null;
   const showRecheck = !missing && canRecheck;
-  const showSwitch = onSwitchToWif !== undefined && canReplace;
 
   return (
     <DetailSection
@@ -235,15 +207,7 @@ export function ApiKeyAccessSection({
         <ConnectionBadge
           upstream={upstream}
           fault={fault}
-          healthy={
-            missing
-              ? { tone: 'neutral', label: 'No key' }
-              : access.inference === 'denied'
-                ? { tone: 'neutral', label: 'Key rejected' }
-                : access.verified
-                  ? { tone: 'ok', label: `Accepted by ${vendor}` }
-                  : { tone: 'neutral', label: 'Not verified' }
-          }
+          healthy={credentialHealth(upstream)}
         />
       }
       description={
@@ -265,10 +229,8 @@ export function ApiKeyAccessSection({
       {...CONNECTION_ANCHOR}
       action={
         <>
-          {showSwitch ? (
-            <Button variant="ghost" onClick={onSwitchToWif}>
-              Switch to workload identity
-            </Button>
+          {onSwitchToWif && canReplace ? (
+            <SwitchToWif onSwitch={onSwitchToWif} blocked={wifBlocked} />
           ) : null}
           {showRecheck ? (
             <Button
@@ -293,20 +255,14 @@ export function ApiKeyAccessSection({
         </>
       }
     >
-      <ConnectionProblem code={fault?.detail ?? applyError}>
-        {problem}
-      </ConnectionProblem>
+      <ConnectionProblem>{problem}</ConnectionProblem>
       {recheck.error ? (
         <p role="alert" className="max-w-[65ch] text-body text-text">
           The check did not run: {errorMessage(recheck.error)}
         </p>
       ) : null}
       <div>
-        <EndpointRow
-          upstream={upstream}
-          editing={editingEndpoint}
-          onEditingChange={setEndpointEditing}
-        />
+        {endpoint}
         {/* Without a key only a Vertex target has anything to say. */}
         {upstream.kind === 'xai_api_key' ||
         (missing && !vertex) ? null : !anthropic ? (
@@ -347,35 +303,43 @@ export function ApiKeyAccessSection({
                 value={
                   ws.mode === 'required'
                     ? 'Not chosen'
-                    : (ws.name ?? shortId ?? 'Unknown')
+                    : // Details holds the ID of a workspace that has a name.
+                      (ws.name ??
+                      (ws.id ? (
+                        <span className="font-mono text-data font-normal break-all">
+                          {ws.id}
+                        </span>
+                      ) : (
+                        'Unknown'
+                      )))
                 }
                 note={
                   ws.mode === 'required'
                     ? 'choose the workspace requests are billed to'
                     : ws.mode === 'bound'
                       ? 'fixed by the key'
-                      : ws.name
-                        ? shortId
-                        : undefined
+                      : undefined
                 }
               />
             )}
-            <UsageRow>
-              <ValueRow
-                label="Usage figures"
-                editLabel="Usage figures"
-                value={usageValue}
-                note={usageNote}
-              />
-            </UsageRow>
+            {usageValue ? (
+              <UsageRow>
+                <ValueRow
+                  label="Usage figures"
+                  value={usageValue}
+                  note={usageNote}
+                />
+              </UsageRow>
+            ) : null}
           </>
         ) : null}
+        {details}
       </div>
     </DetailSection>
   );
 }
 
-/** "Get reported usage" in the usage figures leads here and focuses the row. */
+/** Why the usage figures are an estimate, and what would change that. */
 function UsageRow({ children }: { children: ReactNode }) {
   return (
     <div
@@ -403,7 +367,6 @@ function ProviderAccessRows({
   onOpenOpenaiReporting?: () => void;
 }) {
   const state = access.provider_report_state;
-  const projectId = vertex?.project_id ?? access.project_id;
   const projectNote =
     access.project_source === 'configured'
       ? 'not checked'
@@ -413,51 +376,45 @@ function ProviderAccessRows({
           ? 'not checked'
           : undefined;
   const canReport = provider === 'openai';
-  const value = !canReport
-    ? 'Estimated'
-    : state === 'reported'
-      ? 'Reported by OpenAI'
-      : state === 'stale'
-        ? 'Last report from OpenAI'
-        : state == null
-          ? 'Unknown'
-          : 'Estimated';
+  // The usage figures say themselves that they are reported.
+  const reported = canReport && (state === 'reported' || state === 'stale');
+  const value = canReport && state == null ? 'Unknown' : 'Estimated';
   const note =
     provider === 'vertex'
       ? 'Vertex AI keys have no usage reports.'
       : provider === 'gemini'
         ? 'Google AI Studio keys have no usage reports.'
-        : state === 'reported'
-          ? undefined
-          : state === 'stale'
-            ? 'the latest refresh did not succeed'
-            : state === 'denied'
-              ? 'The OpenAI reporting key may not read usage and costs.'
-              : state === 'not_applicable'
-                ? undefined
-                : state == null
-                  ? undefined
-                  : state === 'not_configured'
-                    ? 'OpenAI only reports usage to an organization admin key.'
-                    : 'Reports are not available right now.';
+        : state === 'denied'
+          ? 'The OpenAI reporting key may not read usage and costs.'
+          : state === 'not_applicable' || state == null
+            ? undefined
+            : state === 'not_configured'
+              ? 'OpenAI only reports usage to an organization admin key.'
+              : 'Reports are not available right now.';
   const actionable =
     canReport && (state === 'not_configured' || state === 'denied');
   return (
     <>
-      <ValueRow
-        label={vertex ? 'Project and location' : 'Project'}
-        editLabel="Edit project and location"
-        value={
-          vertex?.express ? 'Express, no project' : (projectId ?? 'Unknown')
-        }
-        note={
-          vertex?.express
-            ? undefined
-            : [vertex?.location, projectNote].filter(Boolean).join(', ') ||
-              undefined
-        }
-        onEdit={vertex?.express ? undefined : onEditTarget}
-      />
+      {vertex && !vertex.express ? (
+        <ValueRow
+          label="Location"
+          editLabel="Edit project and location"
+          value={vertex.location ?? 'global'}
+          // The header names the project.
+          note={
+            (vertex.project_id ?? access.project_id)
+              ? projectNote && `project ${projectNote}`
+              : 'project unknown'
+          }
+          onEdit={onEditTarget}
+        />
+      ) : (
+        <ValueRow
+          label="Project"
+          value={vertex ? 'None' : (access.project_id ?? 'Unknown')}
+          note={vertex ? undefined : projectNote}
+        />
+      )}
       {provider === 'vertex' ? (
         <ValueRow
           label="What this key can do"
@@ -465,33 +422,28 @@ function ProviderAccessRows({
           note="Caching, model list and Live need a Google credential."
         />
       ) : null}
-      <UsageRow>
-        <ValueRow
-          label="Usage figures"
-          editLabel="Usage figures"
-          value={
-            state === 'reported' ? (
-              <StatusBadge tone="ok" label={value} />
-            ) : (
-              value
-            )
-          }
-          note={
-            <span className="inline-flex flex-wrap items-center gap-x-2">
-              {note}
-              {actionable && onOpenOpenaiReporting ? (
-                <SdkButton
-                  type="button"
-                  className={cx(ANCHOR_CLASS, 'rounded-xs')}
-                  onClick={onOpenOpenaiReporting}
-                >
-                  Get reported usage
-                </SdkButton>
-              ) : null}
-            </span>
-          }
-        />
-      </UsageRow>
+      {reported ? null : (
+        <UsageRow>
+          <ValueRow
+            label="Usage figures"
+            value={value}
+            note={
+              <span className="inline-flex flex-wrap items-center gap-x-2">
+                {note}
+                {actionable && onOpenOpenaiReporting ? (
+                  <SdkButton
+                    type="button"
+                    className={cx(ANCHOR_CLASS, 'rounded-xs')}
+                    onClick={onOpenOpenaiReporting}
+                  >
+                    Get reported usage
+                  </SdkButton>
+                ) : null}
+              </span>
+            }
+          />
+        </UsageRow>
+      )}
     </>
   );
 }

@@ -20,7 +20,6 @@ vi.mock('../../../lib/queries', () => ({
   useUpdateUpstream: () => ({ isPending: false, mutateAsync: vi.fn() }),
   useUpstreamCatalog: () => ({}),
 }));
-vi.mock('../EndpointRow', () => ({ EndpointRow: () => null }));
 
 afterEach(() => {
   cleanup();
@@ -54,71 +53,12 @@ const upstream: Upstream = {
   },
 };
 
-function detail(
-  principal: NonNullable<Upstream['wif_principal']>,
-  onLinkUsageReports?: () => void,
-) {
-  return (
-    <WifDetailSection
-      upstream={{ ...upstream, wif_principal: principal }}
-      endpointEditing={false}
-      onEndpointEditingChange={vi.fn()}
-      onEditWif={vi.fn()}
-      onLinkUsageReports={onLinkUsageReports}
-    />
-  );
-}
-
-test('renders the granted scope and named Anthropic principal beside the target', () => {
-  render(
-    detail({
-      scopes: ['org:admin', 'workspace:developer'],
-      checked_at_unix_secs: 42,
-      service_account: {
-        id: 'svac_TestUsage',
-        name: 'Usage tests',
-        organization_role: 'admin',
-      },
-      organization: { id: 'org_test', name: 'Example Org' },
-      workspace: { id: 'wrkspc_TestUsage', name: 'Default' },
-    }),
-  );
-  expect(screen.getByText('org:admin, workspace:developer')).toBeDefined();
-  expect(screen.getByText('Usage tests')).toBeDefined();
-  expect(screen.getByText('role admin')).toBeDefined();
-  expect(screen.getByText('Example Org')).toBeDefined();
-  expect(screen.getByText('Default')).toBeDefined();
-  expect(screen.getByTitle('wrkspc_TestUsage')).toBeDefined();
-  expect(
-    screen.queryByRole('button', { name: 'Finish report setup' }),
-  ).toBeNull();
-});
-
-test('offers the report-link guide when the granted scope lacks org:admin', () => {
-  const open = vi.fn();
-  render(
-    detail({ scopes: ['workspace:developer'], checked_at_unix_secs: 42 }, open),
-  );
-  expect(screen.getByText('workspace:developer')).toBeDefined();
-  fireEvent.click(screen.getByRole('button', { name: 'Finish report setup' }));
-  expect(open).toHaveBeenCalledTimes(1);
-  expect(screen.queryByText('Organization')).toBeNull();
-});
-
 function checkableDetail(record: Upstream) {
   shown = [record];
-  return (
-    <WifDetailSection
-      upstream={record}
-      canRecheck
-      endpointEditing={false}
-      onEndpointEditingChange={vi.fn()}
-      onEditWif={vi.fn()}
-    />
-  );
+  return <WifDetailSection upstream={record} canRecheck onEditWif={vi.fn()} />;
 }
 
-test('a refused token exchange says what to check, with the server code behind Details', () => {
+test('a refused token exchange says what to check', () => {
   const { rerender } = render(
     checkableDetail({
       ...upstream,
@@ -132,9 +72,6 @@ test('a refused token exchange says what to check, with the server code behind D
   expect(
     screen.getByText(/Ask someone who can edit upstreams|Check the identity/),
   ).toBeDefined();
-  expect(
-    screen.getByText('wif_reconfiguration_required').closest('details')?.open,
-  ).toBe(false);
 
   rerender(checkableDetail(upstream));
   expect(screen.queryByText('Exchange refused')).toBeNull();

@@ -10,8 +10,8 @@ type Inline = 'everywhere' | RegExp | readonly RegExp[];
 
 const OVERVIEW = /^\/(?:$|\?|providers\/)/;
 const OVERVIEW_OR_UPSTREAMS = /^\/(?:$|\?|providers\/|upstreams)/;
-/** The usage tab is the default, so it is every address without another view. */
-const UPSTREAM_USAGE = /^\/upstreams(?!.*[?&]view=(?:requests|setup))/;
+/** An upstream's page says what it could not read, whichever part is open. */
+const UPSTREAMS = /^\/upstreams/;
 const PRINCIPAL_USAGE = /^\/principals/;
 const PRINCIPAL_KEYS = /^\/principals.*[?&]view=keys/;
 const PRINCIPAL_ROUTING = /^\/principals.*[?&]view=routing/;
@@ -37,7 +37,7 @@ const READS: readonly Read[] = [
   {
     key: ['usage'],
     what: 'usage',
-    inline: [OVERVIEW, UPSTREAM_USAGE, PRINCIPAL_USAGE],
+    inline: [OVERVIEW_OR_UPSTREAMS, PRINCIPAL_USAGE],
   },
   {
     key: ['principal-totals-by-provider'],
@@ -81,18 +81,18 @@ const READS: readonly Read[] = [
   {
     key: ['upstream-oauth-status'],
     what: 'the sign-in status',
-    inline: /^\/upstreams.*[?&]view=setup/,
+    inline: UPSTREAMS,
   },
   { key: ['config'], what: 'settings', inline: /^\/settings/ },
   {
     key: ['subscription-quota', 'latest'],
     what: 'limit readings',
-    inline: [OVERVIEW, UPSTREAM_USAGE],
+    inline: OVERVIEW_OR_UPSTREAMS,
   },
   {
     key: ['subscription-quota', 'series'],
     what: 'limit history',
-    inline: [OVERVIEW, UPSTREAM_USAGE],
+    inline: OVERVIEW_OR_UPSTREAMS,
   },
   {
     key: ['subscription-quota', 'pool-history'],

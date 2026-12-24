@@ -1,3 +1,4 @@
+import { REQUEST_ERROR_CODES } from '../src/lib/requestErrorCodes';
 import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
 import { expect, type Page, test } from './ui-sdk';
 import { catalogWithoutWif } from './upstreamCatalog';
@@ -26,6 +27,45 @@ const PARTIAL_EVENT = {
   source_kind: 'proxy',
   request_kind: 'unknown',
 };
+
+/** Every way a request can fail, one row each, as the longest status. */
+const FAILURES = [
+  ...REQUEST_ERROR_CODES.map((error_code) => ({ status: 503, error_code })),
+  ...[401, 403, 429].map((status) => ({ status, error_code: 'limit_rejected' })),
+  ...[400, 401, 403, 404, 429, 500, 529].map((status) => ({
+    status,
+    error_code: status < 500 ? 'upstream_4xx' : 'upstream_5xx',
+  })),
+  {
+    status: 101,
+    error_code: 'upstream_stream_error',
+    upstream_error_type: 'authentication_error',
+  },
+  {
+    status: 200,
+    error_code: 'upstream_stream_error',
+    upstream_error_type: 'invalid_request_error',
+  },
+  { status: 200, error_code: 'upstream_stream_error' },
+].map((failure, index) => ({
+  ...failure,
+  event_id: `evt-fail-${index}`,
+  request_id: `evt-fail-${index}`,
+  principal_id: 'p-1',
+  upstream_id: 'u-1',
+  upstream_name: 'runbear0001-max',
+  event_kind: 'messages',
+  model: 'claude-sonnet-5-5',
+  duration_ms: 300,
+  input_tokens: 1000,
+  output_tokens: 5,
+  cost_usd_micros: 1000,
+  cost_input_micros: 1000,
+  ts: NOW_SEC - 10 - index,
+  ts_ms: (NOW_SEC - 10 - index) * 1000,
+  source_kind: 'proxy',
+  request_kind: 'main',
+}));
 
 const FINAL_EVENTS = [
   {
@@ -98,6 +138,7 @@ const FINAL_EVENTS = [
     source_kind: 'proxy',
     request_kind: 'main',
   },
+  ...FAILURES,
   ...Array.from({ length: 30 }, (_, index) => ({
     event_id: `evt-fill-${index}`,
     request_id: `evt-fill-${index}`,
@@ -410,6 +451,7 @@ async function installMockAdmin(page: Page, theme: 'dark' | 'light') {
 
 const ROUTES = [
   { name: 'provider', url: '/providers/anthropic' },
+  { name: 'upstream', url: '/upstreams?selectedId=u-1' },
   { name: 'logs', url: '/logs?event_kind=all' },
 ] as const;
 
@@ -435,6 +477,8 @@ function clipped(table: Element): string[] {
       const range = document.createRange();
       range.selectNodeContents(node);
       const box = range.getBoundingClientRect();
+      // A collapsed space has no place.
+      if (box.width === 0) continue;
       const cut = parent.closest('.truncate')?.getBoundingClientRect().right;
       left = Math.min(left, box.left);
       right = Math.max(right, Math.min(box.right, cut ?? box.right));
@@ -465,6 +509,12 @@ function clipped(table: Element): string[] {
   if (table.querySelector('thead') && heights.size > 1) {
     failures.push(`rows of ${[...heights].join(' and ')}px`);
   }
+  const ok = table.querySelector('tr[data-request-id="evt-review"]');
+  const okHeight = ok?.getBoundingClientRect().height ?? 0;
+  for (const row of rows) {
+    if (row.getBoundingClientRect().height > okHeight + 0.5)
+      say('taller than a request that went well', row);
+  }
   return failures;
 }
 
@@ -487,17 +537,26 @@ for (const theme of ['dark', 'light'] as const) {
   }
 }
 
-test('the list scrolls in its own box under a header that stays', async ({ page }) => {
-  await page.setViewportSize({ width: 1440, height: 900 });
-  await installMockAdmin(page, 'dark');
-  await page.goto('/providers/anthropic');
-  const table = page.getByRole('table', { name: 'Requests' });
-  const row = table.locator('[data-request-id="evt-review"]');
-  await expect(row).toBeVisible();
-  await row.hover();
-  const head = table.locator('thead');
-  const before = (await head.boundingBox())!.y;
-  await page.mouse.wheel(0, 200);
-  await expect(row).not.toBeInViewport();
-  expect(Math.abs((await head.boundingBox())!.y - before)).toBeLessThan(2);
-});
+for (const { name, url } of ROUTES.filter(({ name }) => name !== 'logs')) {
+  test(`the list on ${name} scrolls in its own box and loads more`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await installMockAdmin(page, 'dark');
+    await page.goto(url);
+    const table = page.getByRole('table', { name: 'Requests' });
+    const row = table.locator('[data-request-id="evt-review"]');
+    await expect(row).toBeVisible();
+    const count = await table.locator('[data-request-id]').count();
+    await row.hover();
+    const head = table.locator('thead');
+    const before = (await head.boundingBox())!.y;
+    await page.mouse.wheel(0, 200);
+    await expect(row).not.toBeInViewport();
+    expect(Math.abs((await head.boundingBox())!.y - before)).toBeLessThan(2);
+    await page.mouse.wheel(0, 5000);
+    await expect
+      .poll(() => table.locator('[data-request-id]').count())
+      .toBeGreaterThan(count);
+  });
+}

@@ -23,7 +23,7 @@ The embedded admin web is where operators verify pool health, inspect quota move
 
 - Why each page is opened, in the owner's words:
   1. Pool usage (`/`, `/providers/$provider`): will it run out before the reset, is a subscription underused, buy or drop accounts, shift work to another provider, when and why usage spiked.
-  2. `/upstreams`: add accounts and change settings.
+  2. `/upstreams`: add accounts and change settings; on one upstream, first its limits and requests, then what is set up.
   3. `/principals`: see cost and keepalive, then set policy (models, upstreams, caps).
   4. `/logs`: watch what flows, live.
   5. `/connect`: a person who is not an admin adds cc-lb to their own tool, fast.

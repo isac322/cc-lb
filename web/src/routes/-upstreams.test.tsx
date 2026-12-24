@@ -814,8 +814,160 @@ describe('API usage', () => {
   });
 });
 
+const LAYOUTS = ['sections', 'tabs', 'summary'] as const;
+
+describe.each(LAYOUTS)('the %s layout', (layout) => {
+  beforeEach(() =>
+    window.localStorage.setItem(
+      'cclb.preview.variants',
+      JSON.stringify({ upstreamPage: layout }),
+    ),
+  );
+
+  test('a sign-in fault leads to Reconnect, a billing stop to billing', async () => {
+    fakeServer({
+      upstreams: [
+        upstreamOf('anthropic_oauth', 'main', { status: rejected }),
+        upstreamOf('openai_api_key', 'paid'),
+      ],
+      replies: {
+        'upstreams/id-paid/usage': keyUsage({
+          month: {
+            ...keyUsage().month,
+            billing_stop: {
+              kind: 'openai_credit_balance_exhausted',
+              observed_at_unix_secs: nowSecs() - 2 * HOUR,
+            },
+          } as never,
+        }),
+      },
+    });
+    await renderUpstreams('?selectedId=id-main');
+    // Told once: by the header, or by the strip under it.
+    const fault = await screen.findAllByRole('button', {
+      name: /Sign-in rejected, not serving$/,
+    });
+    expect(fault).toHaveLength(1);
+    fireEvent.click(fault[0] as HTMLElement);
+    const connection = await waitFor(() => {
+      const found = document.getElementById('upstream-connection');
+      if (!found) throw new Error('No Connection section');
+      return found;
+    });
+    expect(
+      within(connection).getByRole('button', { name: 'Reconnect' }),
+    ).toBeDefined();
+    cleanup();
+    await renderUpstreams('?selectedId=id-paid&view=requests');
+    fireEvent.click(await headerLink(/^Billing stopped, not serving since /));
+    await waitFor(() =>
+      expect(document.activeElement?.id).toBe('upstream-billing'),
+    );
+  });
+
+  test.each([
+    ['requests', 'upstream-requests'],
+    ['setup', 'upstream-connection'],
+    ['warmup', 'upstream-warmup'],
+    ['links', 'upstream-links'],
+    ['endpoint', 'upstream-endpoint'],
+  ])('?view=%s shows that part', async (view, id) => {
+    fakeServer({ upstreams: [upstreamOf('anthropic_oauth', 'main')] });
+    await renderUpstreams(`?selectedId=id-main&view=${view}`);
+    await waitFor(() => expect(document.getElementById(id)).not.toBeNull());
+    expect(document.querySelectorAll(`[id="${id}"]`)).toHaveLength(1);
+    const dialog = screen.queryByRole('dialog');
+    expect(dialog !== null).toBe(layout === 'summary' && view !== 'requests');
+  });
+});
+
+describe('Connection', () => {
+  test('the account is told once, and its IDs and codes wait in Details', async () => {
+    fakeServer({
+      upstreams: [upstreamOf('openai_oauth', 'main', { status: rejected })],
+      replies: {
+        'upstreams/id-main/subscription-metadata': {
+          account_email: 'ops@example.com',
+          account_name: 'Ops',
+          account_id: 'acct-123',
+          subscription_metadata: { organization_role: 'owner' },
+          organization_metadata: { organization_name: 'Example Org' },
+        },
+      },
+    });
+    await renderUpstreams('?selectedId=id-main');
+    const connection = await section('Connection');
+    await within(connection).findByText('Ops');
+    expect(within(connection).getByText('owner')).toBeDefined();
+    expect(screen.getAllByText('ops@example.com')).toHaveLength(1);
+    expect(screen.getAllByText('Example Org')).toHaveLength(1);
+    const details = within(connection).getByTestId('connection-details');
+    expect((details as HTMLDetailsElement).open).toBe(false);
+    for (const text of ['id-main', 'acct-123', 'status_401', 'openai_oauth']) {
+      expect(within(details).getByText(text)).toBeDefined();
+      expect(screen.getAllByText(text)).toHaveLength(1);
+    }
+  });
+
+  test('a workload identity goes by its names, with its IDs in Details', async () => {
+    fakeServer({
+      upstreams: [
+        upstreamOf('anthropic_api_key', 'main', {
+          credential_mode: 'wif',
+          api_key_access: null,
+          status: {
+            ...rejected,
+            last_apply_error: 'wif_reconfiguration_required',
+          },
+          wif_config: {
+            version: 1,
+            identity_id: 'cluster',
+            exchange: {
+              kind: 'anthropic_rfc7523',
+              federation_rule_id: 'fdrl_1',
+              organization_id: 'org_1',
+              service_account_id: 'svac_1',
+            },
+          },
+          wif_principal: {
+            scopes: ['org:admin'],
+            checked_at_unix_secs: nowSecs() - HOUR,
+            service_account: {
+              id: 'svac_1',
+              name: 'Usage tests',
+              organization_role: 'admin',
+            },
+            organization: { id: 'org_1', name: 'Example Org' },
+            workspace: { id: 'wrkspc_1', name: 'Default workspace' },
+          },
+        }),
+      ],
+    });
+    await renderUpstreams('?selectedId=id-main');
+    const connection = await section('Connection');
+    for (const text of ['cluster', 'Example Org', 'Default workspace']) {
+      expect(within(header()).getByText(text)).toBeDefined();
+      expect(within(connection).queryByText(text)).toBeNull();
+    }
+    expect(within(connection).getByText('Usage tests')).toBeDefined();
+    const details = within(
+      within(connection).getByTestId('connection-details'),
+    );
+    for (const text of [
+      'fdrl_1',
+      'org_1',
+      'svac_1',
+      'wrkspc_1',
+      'org:admin',
+      'wif_reconfiguration_required',
+    ]) {
+      expect(details.getByText(text)).toBeDefined();
+    }
+  });
+});
+
 describe('links into the page', () => {
-  test('?view=setup shows Settings and survives another choice', async () => {
+  test('?view=setup survives another choice', async () => {
     fakeServer({
       upstreams: [
         upstreamOf('anthropic_oauth', 'one'),

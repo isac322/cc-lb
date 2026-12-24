@@ -73,6 +73,15 @@ function isDefaultBaseUrl(baseUrl: string, defaultBaseUrl: string) {
   }
 }
 
+/** Where requests go in a word or two: the provider's own, or its own host. */
+export function endpointWords(upstream: Upstream): string {
+  const { base_url: url } = upstream;
+  if (url == null || isDefaultBaseUrl(url, endpointFor(upstream).baseUrl)) {
+    return 'Default';
+  }
+  return URL.canParse(url) ? new URL(url).host : url;
+}
+
 export function EndpointRow({
   upstream,
   editing: editingProp,

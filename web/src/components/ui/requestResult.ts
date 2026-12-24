@@ -24,9 +24,17 @@ export interface RequestResult {
   kind: RequestResultKind;
   /** The outcome in words: "OK", "Rate limited by Anthropic". */
   label: string;
+  /**
+   * The same in a row, where the provider's logo already names who answered:
+   * "Rate limited". cc-lb's own refusals never share words with a provider's.
+   * No wider than "Sign-in rejected"; the Status column is sized to that.
+   */
+  short: string;
   tone: 'good' | 'neutral' | 'bad';
   /** HTTP code, or the transport when the code says nothing. */
   code: string | null;
+  /** `code` in a row. */
+  shortCode: string | null;
   fix: RequestFix | null;
 }
 
@@ -36,35 +44,41 @@ export const RESULT_TONE_CLASS: Record<RequestResult['tone'], string> = {
   bad: 'text-danger-text',
 };
 
-/** Outcomes cc-lb decided itself, by `error_code`. */
-const OWN_RESULTS: Record<string, string> = {
-  authentication_failed: 'Key not accepted',
-  body_read_failed: 'Request not received',
-  body_too_large: 'Request too large',
-  compat_unsupported_parameter: 'Unsupported parameter',
-  drain_rejected: 'cc-lb was shutting down',
-  invalid_json: 'Invalid JSON',
-  key_expired: 'Key expired',
-  key_revoked: 'Key revoked',
-  limit_unavailable: 'Caps not checked',
-  limit_unsatisfiable: 'Larger than its cap',
-  method_not_allowed: 'Method not allowed',
-  model_not_allowed: 'Model not allowed',
-  operation_not_supported: 'Not supported',
-  output_cap_exceeded: 'Over the output cap',
-  principal_disabled: 'Principal is off',
-  principal_missing: 'Principal not found',
-  route_no_upstream_after_filter: 'No upstream allowed',
-  route_not_configured: 'No upstream available',
-  route_not_found: 'Unknown path',
-  router_pipeline_unavailable: 'Router plugin failed',
-  signer_failed: 'Upstream sign-in failed',
-  terminal_dropped: 'No result recorded',
-  tower_timeout: 'Timed out in cc-lb',
-  upstream_affinity_unavailable: 'Session upstream unavailable',
-  upstream_context_window_exceeded: 'Context too long',
-  upstream_dispatch_failed: 'Upstream unreachable',
-  upstream_refusal: 'Refused by the model',
+/** In full, and in a row where that is too long. */
+type Words = readonly [label: string, short?: string];
+
+/** Outcomes cc-lb decided itself, by `error_code`: in full, and in a row. */
+const OWN_RESULTS: Record<string, Words> = {
+  authentication_failed: ['Key not accepted', 'Unknown key'],
+  body_read_failed: ['Request not received', 'Not received'],
+  body_too_large: ['Request too large', 'Too large'],
+  compat_unsupported_parameter: ['Unsupported parameter', 'Bad parameter'],
+  drain_rejected: ['cc-lb was shutting down', 'cc-lb stopping'],
+  invalid_json: ['Invalid JSON'],
+  key_expired: ['Key expired'],
+  key_revoked: ['Key revoked'],
+  limit_unavailable: ['Caps not checked', 'Cap unchecked'],
+  limit_unsatisfiable: ['Larger than its cap', 'Over its cap'],
+  method_not_allowed: ['Method not allowed', 'Wrong method'],
+  model_not_allowed: ['Model not allowed', 'Model blocked'],
+  operation_not_supported: ['Not supported'],
+  output_cap_exceeded: ['Over the output cap', 'Output cap'],
+  principal_disabled: ['Principal is off'],
+  principal_missing: ['Principal not found', 'No principal'],
+  route_no_upstream_after_filter: ['No upstream allowed', 'No upstream'],
+  route_not_configured: ['No upstream available', 'No upstream'],
+  route_not_found: ['Unknown path'],
+  router_pipeline_unavailable: ['Router plugin failed', 'Router failed'],
+  signer_failed: ['Upstream sign-in failed', 'Signing failed'],
+  terminal_dropped: ['No result recorded', 'No result'],
+  tower_timeout: ['Timed out in cc-lb', 'cc-lb timeout'],
+  upstream_affinity_unavailable: [
+    'Session upstream unavailable',
+    'Session stuck',
+  ],
+  upstream_context_window_exceeded: ['Context too long', 'Context full'],
+  upstream_dispatch_failed: ['Upstream unreachable', 'Unreachable'],
+  upstream_refusal: ['Refused by the model', 'Model refused'],
 };
 
 /** The provider in running text: "xAI", without the product in brackets. */
@@ -91,33 +105,55 @@ function codeText(
 function providerFailure(
   event: RequestEventWithPhase & { _phase: 'final' },
   who: string,
-): Pick<RequestResult, 'kind' | 'label'> {
+): Pick<RequestResult, 'kind' | 'label' | 'short'> {
   const type = (event.upstream_error_type ?? '').toLowerCase();
   const { status } = event;
   if (type.includes('rate_limit') || type.includes('usage_limit')) {
-    return { kind: 'rate-limited', label: `Rate limited by ${who}` };
+    return {
+      kind: 'rate-limited',
+      label: `Rate limited by ${who}`,
+      short: 'Rate limited',
+    };
   }
   if (type.includes('overloaded') || status === 529) {
-    return { kind: 'overloaded', label: 'Overloaded' };
+    return { kind: 'overloaded', label: 'Overloaded', short: 'Overloaded' };
   }
   if (type.includes('invalid_request')) {
-    return { kind: 'error', label: 'Invalid request' };
+    return {
+      kind: 'error',
+      label: 'Invalid request',
+      short: 'Invalid request',
+    };
   }
   if (type.includes('authentication') || status === 401) {
-    return { kind: 'error', label: `Sign-in rejected by ${who}` };
+    return {
+      kind: 'error',
+      label: `Sign-in rejected by ${who}`,
+      short: 'Sign-in rejected',
+    };
   }
   if (type.includes('permission') || status === 403) {
-    return { kind: 'error', label: `Refused by ${who}` };
+    return { kind: 'error', label: `Refused by ${who}`, short: 'Refused' };
   }
   if (type.includes('not_found') || status === 404) {
-    return { kind: 'error', label: `Not found at ${who}` };
+    return { kind: 'error', label: `Not found at ${who}`, short: 'Not found' };
   }
   if (status === 429) {
-    return { kind: 'rate-limited', label: `Rate limited by ${who}` };
+    return {
+      kind: 'rate-limited',
+      label: `Rate limited by ${who}`,
+      short: 'Rate limited',
+    };
   }
-  if (status >= 500) return { kind: 'error', label: `Error at ${who}` };
-  if (status >= 400) return { kind: 'error', label: `Rejected by ${who}` };
-  return { kind: 'error', label: 'Failed mid-response' };
+  if (status >= 500)
+    return { kind: 'error', label: `Error at ${who}`, short: 'Provider error' };
+  if (status >= 400)
+    return { kind: 'error', label: `Rejected by ${who}`, short: 'Rejected' };
+  return {
+    kind: 'error',
+    label: 'Failed mid-response',
+    short: 'Failed midway',
+  };
 }
 
 /**
@@ -129,31 +165,33 @@ export function requestResult(
   provider: ProviderFamily | null,
 ): RequestResult {
   const protocol = resolveRequestProtocol(event);
-  if (event._phase === 'partial') {
-    return {
-      kind: 'progress',
-      label: 'In progress',
-      tone: 'neutral',
-      code: protocol === 'websocket' ? 'WebSocket' : null,
-      fix: null,
-    };
-  }
-  const code = codeText(event.status, protocol) || null;
-  if (isCancelled(event)) {
-    return {
-      kind: 'cancelled',
-      label: 'Cancelled',
-      tone: 'neutral',
-      code,
-      fix: null,
-    };
-  }
+  const partial = event._phase === 'partial';
+  const websocket = protocol === 'websocket';
+  const code = partial
+    ? websocket
+      ? 'WebSocket'
+      : null
+    : codeText(event.status, protocol) || null;
+  const shortCode = websocket ? 'WS' : code;
+  const codes = { code, shortCode };
+  const plain = (
+    kind: RequestResultKind,
+    label: string,
+    tone: RequestResult['tone'],
+  ): RequestResult => ({
+    kind,
+    label,
+    short: label,
+    tone,
+    ...codes,
+    fix: null,
+  });
+  if (partial) return plain('progress', 'In progress', 'neutral');
+  if (isCancelled(event)) return plain('cancelled', 'Cancelled', 'neutral');
   const errorCode = event.error_code || null;
   const failed =
     event.status >= 400 || errorCode != null || !!event.upstream_error_type;
-  if (!failed) {
-    return { kind: 'ok', label: 'OK', tone: 'good', code, fix: null };
-  }
+  if (!failed) return plain('ok', 'OK', 'good');
   const target =
     errorCode == null ? null : explainErrorCode(errorCode, event.status).target;
   const fix: RequestFix | null =
@@ -166,21 +204,29 @@ export function requestResult(
     errorCode === 'limit_rejected' &&
     ![400, 401, 403, 503].includes(event.status)
   ) {
-    return { kind: 'cap', label: 'Cap set in cc-lb', tone: 'bad', code, fix };
+    return {
+      kind: 'cap',
+      label: 'Cap set in cc-lb',
+      short: 'cc-lb cap',
+      tone: 'bad',
+      ...codes,
+      fix,
+    };
   }
-  const ownLabel =
+  const own: Words | undefined =
     errorCode === 'limit_rejected'
       ? event.status === 401
-        ? 'Key expired or revoked'
-        : 'Refused by cc-lb'
+        ? ['Key expired or revoked', 'Key not valid']
+        : ['Refused by cc-lb', 'cc-lb refused']
       : errorCode
         ? OWN_RESULTS[errorCode]
         : undefined;
-  if (ownLabel) {
-    return { kind: 'error', label: ownLabel, tone: 'bad', code, fix };
+  if (own) {
+    const [label, short = label] = own;
+    return { kind: 'error', label, short, tone: 'bad', ...codes, fix };
   }
   const who = provider ? providerName(provider) : 'the upstream';
-  return { ...providerFailure(event, who), tone: 'bad', code, fix };
+  return { ...providerFailure(event, who), tone: 'bad', ...codes, fix };
 }
 
 /** Whether the provider, rather than cc-lb or the client, ended the request. */

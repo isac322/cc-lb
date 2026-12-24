@@ -179,14 +179,12 @@ describe('usage reports', () => {
     expect(await within(card).findByText('Last report')).toBeDefined();
     expect(card.textContent).toContain('Usage reports stopped.');
     expect(card.textContent).toContain('role to Admin');
-    expect(
-      within(connection).getByTestId('api-key-usage-mode').textContent,
-    ).toContain('Reports stopped');
+    expect(within(connection).queryByTestId('api-key-usage-mode')).toBeNull();
     expect(connection.textContent).not.toContain('role to Admin');
   });
 
   test('an outage at the provider asks for no key or role change', async () => {
-    const { connection } = await openPane(
+    await openPane(
       'anthropic_api_key',
       {},
       { 'upstreams/id-k/usage': keyUsage({ stale: true }) },
@@ -195,9 +193,6 @@ describe('usage reports', () => {
     expect(await within(card).findByText('Last report')).toBeDefined();
     expect(document.body.textContent).not.toContain('role to Admin');
     expect(document.body.textContent).not.toContain('Usage reports stopped');
-    expect(
-      within(connection).getByTestId('api-key-usage-mode').textContent,
-    ).toContain('Reported');
   });
 
   test('before the first report the card says when it comes', async () => {
@@ -253,17 +248,17 @@ describe('Vertex AI', () => {
     last_warmup_at_unix_secs: null,
   });
 
-  test('only an Express key says what it cannot do', async () => {
-    await openPane(
+  test('an Express key says that it has no project and what it can do', async () => {
+    const { connection } = await openPane(
       'vertex_api_key',
       vertex({}, { express: true, project_id: null, credential_type: null }),
     );
+    expect(within(connection).getByText('Project')).toBeDefined();
+    expect(within(connection).getByText('None')).toBeDefined();
+    expect(within(connection).queryByText('Location')).toBeNull();
     expect(
-      screen.getAllByText('Vertex Express key: generate and count only').length,
-    ).toBeGreaterThan(0);
-    cleanup();
-    await openPane('vertex_api_key', vertex({}, { credential_type: null }));
-    expect(screen.queryByText(/generate and count only/)).toBeNull();
+      within(connection).getByText('Generate, stream and count tokens'),
+    ).toBeDefined();
   });
 
   test('a refused credential is not serving and can be replaced', async () => {
@@ -321,6 +316,95 @@ describe('Vertex AI', () => {
       'https://console.cloud.google.com/billing/credits?project=runbear',
     );
   });
+});
+
+describe('switching to workload identity', () => {
+  const NAME = 'Switch to workload identity';
+  const catalog = (enabled: boolean, providers?: string[]) => ({
+    'upstreams/catalog': {
+      providers: [],
+      wif_runtime: {
+        enabled,
+        identities: providers
+          ? [
+              {
+                id: 'cluster',
+                label: 'Cluster',
+                available: true,
+                compatible_providers: providers,
+              },
+            ]
+          : [],
+      },
+    },
+  });
+
+  test.each(['sections', 'tabs', 'summary'])(
+    'in %s, a switch the server cannot take stays, with its reason',
+    async (upstreamPage) => {
+      window.localStorage.setItem(
+        'cclb.preview.variants',
+        JSON.stringify({ upstreamPage }),
+      );
+      for (const kind of [
+        'anthropic_api_key',
+        'openai_api_key',
+        'gemini_api_key',
+        'vertex_credential',
+      ] as const) {
+        for (const [replies, reason] of [
+          [catalog(false), /turned off in the server configuration/],
+          [catalog(true, ['other']), /No workload identity fits this provider/],
+        ] as const) {
+          const { connection } = await openPane(
+            kind,
+            { api_key_access: ACCEPTED },
+            replies,
+          );
+          const button = await waitFor(() => {
+            const found = within(connection).getByRole('button', {
+              name: NAME,
+            });
+            expect(found.getAttribute('aria-disabled')).toBe('true');
+            return found;
+          });
+          expect(connection.textContent).not.toMatch(reason);
+          fireEvent.click(button);
+          expect(await screen.findByText(reason)).toBeDefined();
+          expect(
+            screen.queryByRole('dialog', { name: /workload identity/i }),
+          ).toBeNull();
+          cleanup();
+        }
+      }
+    },
+  );
+
+  test('a switch the server can take opens the dialog', async () => {
+    const { connection } = await openPane(
+      'anthropic_api_key',
+      { api_key_access: ACCEPTED },
+      catalog(true, ['anthropic']),
+    );
+    const button = within(connection).getByRole('button', { name: NAME });
+    expect(button.getAttribute('aria-disabled')).toBeNull();
+    fireEvent.click(button);
+    expect(await screen.findByRole('dialog')).toBeDefined();
+  });
+
+  test.each(['vertex_api_key', 'xai_api_key'] as const)(
+    '%s has no such switch',
+    async (kind) => {
+      const { connection } = await openPane(
+        kind,
+        { api_key_access: ACCEPTED },
+        catalog(true, []),
+      );
+      expect(
+        within(connection).queryByRole('button', { name: NAME }),
+      ).toBeNull();
+    },
+  );
 });
 
 test('a subscription keeps its endpoint editable when its sign-in status fails', async () => {

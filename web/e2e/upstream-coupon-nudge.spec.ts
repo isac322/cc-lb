@@ -204,6 +204,28 @@ const ANTHROPIC_FLEET: MockUpstream[] = [
   },
 ];
 
+/** Resets that would expire unused; the button marks them and says when. */
+const EXPIRES_UNUSED: Record<string, 'within a day' | 'before the reset'> = {
+  'openai-isac': 'before the reset',
+  'openai-bh': 'before the reset',
+  'openai-urgent': 'within a day',
+  'claude-before-reset': 'before the reset',
+  'claude-expiry': 'within a day',
+};
+
+function resetButton(page: Page, { id, name, coupon }: MockUpstream) {
+  const expires = EXPIRES_UNUSED[id];
+  const warning = expires
+    ? `\\. One expires unused \\w{3} \\d{2}:\\d{2}${expires === 'before the reset' ? ', before the limits reset by themselves' : ''}`
+    : '';
+  const count = `${coupon.count} saved limit ${coupon.count === 1 ? 'reset' : 'resets'}`;
+  return page
+    .getByRole('button', {
+      name: new RegExp(`^${count} for ${name}, use one${warning}$`),
+    })
+    .filter({ visible: true });
+}
+
 async function installProviderFixture(
   page: Page,
   fleet: readonly MockUpstream[],
@@ -538,15 +560,12 @@ for (const theme of ['dark', 'light'] as const) {
       await installProviderFixture(page, OPENAI_FLEET, theme);
       await page.goto('/providers/openai');
 
-      for (const { name, coupon } of OPENAI_FLEET) {
-        await expect(
-          page
-            .getByRole('button', {
-              name: `${coupon.count} saved limit ${coupon.count === 1 ? 'reset' : 'resets'} for ${name}, use one`,
-              exact: true,
-            })
-            .filter({ visible: true }),
-        ).toHaveCount(1);
+      for (const upstream of OPENAI_FLEET) {
+        const button = resetButton(page, upstream);
+        await expect(button).toHaveCount(1);
+        await expect(button.locator('[data-slot="expires-soon"]')).toHaveCount(
+          EXPIRES_UNUSED[upstream.id] ? 1 : 0,
+        );
       }
       expect(
         await page.evaluate(
@@ -565,13 +584,14 @@ test('a saved reset opens the review for its own upstream', async ({ page }) => 
   await page.setViewportSize({ width: 1440, height: 900 });
   await installProviderFixture(page, ANTHROPIC_FLEET, 'dark');
   await page.goto('/providers/anthropic');
-  await page
-    .getByRole('button', {
-      name: '1 saved limit reset for Claude Max · before reset, use one',
-      exact: true,
-    })
-    .filter({ visible: true })
-    .click();
+  for (const upstream of ANTHROPIC_FLEET) {
+    await expect(resetButton(page, upstream)).toHaveCount(1);
+  }
+  const upstream = ANTHROPIC_FLEET.find(
+    ({ id }) => id === 'claude-before-reset',
+  );
+  if (!upstream) throw new Error('claude-before-reset is not in the fleet');
+  await resetButton(page, upstream).click();
 
   const title = 'Use a limit reset on Claude Max · before reset?';
   const dialog = page.getByRole('alertdialog', { name: title });

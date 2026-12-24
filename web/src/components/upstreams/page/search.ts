@@ -22,13 +22,24 @@ const STATUS_FILTERS = ['all', 'attention', 'near_limit', 'disabled'] as const;
 const AUTH_FILTERS = ['all', 'oauth', 'api_key', 'credential', 'wif'] as const;
 const PROVIDER_FILTERS = ['all', ...PROVIDER_FAMILIES] as const;
 const SORTS = ['attention', 'usage', 'name'] as const;
-const VIEWS = ['usage', 'requests', 'setup'] as const;
+const VIEWS = [
+  'usage',
+  'requests',
+  'setup',
+  'warmup',
+  'links',
+  'endpoint',
+] as const;
 
 export type StatusFilter = (typeof STATUS_FILTERS)[number];
 export type AuthFilter = (typeof AUTH_FILTERS)[number];
 export type ProviderFilter = (typeof PROVIDER_FILTERS)[number];
 export type UpstreamSort = (typeof SORTS)[number];
 export type UpstreamView = (typeof VIEWS)[number];
+/** The parts that are set up, not watched. */
+export type SetupView = Exclude<UpstreamView, 'usage' | 'requests'>;
+export const isSetupView = (view: UpstreamView): view is SetupView =>
+  view !== 'usage' && view !== 'requests';
 
 export const UPSTREAM_SEARCH_DEFAULTS = {
   q: '',

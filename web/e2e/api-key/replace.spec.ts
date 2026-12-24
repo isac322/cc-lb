@@ -190,9 +190,8 @@ test('UI-R-02: Replace from the bound-key usage nudge (FX-PW)', async ({
   access = orgAccess;
   await dialog.getByRole('button', { name: 'Save key' }).click();
   await expect(dialog).toBeHidden();
-  await expect(page.getByTestId('api-key-usage-mode')).toContainText(
-    'Reported',
-  );
+  // The row only says why figures are an estimate.
+  await expect(page.getByTestId('api-key-usage-mode')).toHaveCount(0);
 });
 
 test('UI-D-33 (replace): a key revoked before Save key stays on Key', async ({

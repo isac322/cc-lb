@@ -633,11 +633,6 @@
     width: auto;
     height: 3px;
   }
-  /* For an index inside a page: ink and the line, no surface. */
-  :root .gate-line {
-    --color-place: transparent;
-    --color-place-hover: transparent;
-  }
   /* Pressed: between hover and selected. */
   :root
     :is(.gate, .gate-quiet):is(a, button, [role], [tabindex]):active:not(

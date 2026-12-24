@@ -1,4 +1,5 @@
 import { KeyRound } from 'lucide-react';
+import type { ReactNode } from 'react';
 import { apiKeyAccessOf } from '../../../lib/api';
 import {
   classifyVertexCredential,
@@ -16,8 +17,9 @@ import {
   useConnectionFault,
 } from '../ConnectionFault';
 import { apiKeyRemediationMessage } from '../connect/apiKeyCopy';
-import { EndpointRow } from '../EndpointRow';
+import { credentialHealth } from '../connectionHealth';
 import { Fact } from '../Fact';
+import { SwitchToWif } from '../SwitchToWif';
 
 /** How a Vertex AI upstream with a stored Google credential signs in. */
 export function VertexConnection({
@@ -27,8 +29,9 @@ export function VertexConnection({
   mayEditTarget,
   onReplace,
   onSwitchToWif,
-  endpointEditing,
-  onEndpointEditingChange,
+  wifBlocked,
+  endpoint,
+  details,
 }: {
   upstream: Upstream;
   applyError: string | null;
@@ -36,10 +39,12 @@ export function VertexConnection({
   /** Project and location only, for roles that may not touch the credential. */
   mayEditTarget: boolean;
   onReplace: () => void;
-  /** Left out while workload identity is not available. */
-  onSwitchToWif: (() => void) | undefined;
-  endpointEditing: boolean;
-  onEndpointEditingChange: (editing: boolean) => void;
+  onSwitchToWif: () => void;
+  /** Why the server cannot take that switch now. */
+  wifBlocked?: string;
+  /** The endpoint row, unless the page shows it elsewhere. */
+  endpoint?: ReactNode;
+  details?: ReactNode;
 }) {
   const access = apiKeyAccessOf(upstream);
   const health = classifyVertexCredential(applyError);
@@ -71,11 +76,7 @@ export function VertexConnection({
         <ConnectionBadge
           upstream={upstream}
           fault={fault}
-          healthy={
-            access?.verified
-              ? { tone: 'ok', label: 'Credential accepted' }
-              : { tone: 'neutral', label: 'Not checked yet' }
-          }
+          healthy={credentialHealth(upstream)}
         />
       }
       description={
@@ -89,11 +90,7 @@ export function VertexConnection({
       action={
         mayReplace ? (
           <>
-            {onSwitchToWif ? (
-              <Button variant="ghost" onClick={onSwitchToWif}>
-                Switch to workload identity
-              </Button>
-            ) : null}
+            <SwitchToWif onSwitch={onSwitchToWif} blocked={wifBlocked} />
             <Button
               variant={
                 missing || health === 'rejected' ? 'primary' : 'secondary'
@@ -107,7 +104,7 @@ export function VertexConnection({
         ) : undefined
       }
     >
-      <ConnectionProblem code={fault?.detail ?? applyError}>
+      <ConnectionProblem>
         {[problem, remediation].filter(Boolean).join(' ')}
       </ConnectionProblem>
       <div>
@@ -120,21 +117,25 @@ export function VertexConnection({
           />
           <Fact
             label="Quota project"
-            value={vertex?.quota_project_id ?? 'Not set'}
+            value={
+              vertex?.quota_project_id == null
+                ? 'Not set'
+                : vertex.quota_project_id === vertex.project_id
+                  ? 'Same project'
+                  : vertex.quota_project_id
+            }
           />
         </DetailFacts>
         <ValueRow
-          label="Project and location"
+          label="Location"
           editLabel="Edit project and location"
-          value={vertex?.project_id ?? 'Not set'}
-          note={vertex?.location ?? 'global'}
+          value={vertex?.location ?? 'global'}
+          // The header names the project.
+          note={vertex?.project_id ? undefined : 'no project set'}
           onEdit={mayReplace || mayEditTarget ? onReplace : undefined}
         />
-        <EndpointRow
-          upstream={upstream}
-          editing={endpointEditing}
-          onEditingChange={onEndpointEditingChange}
-        />
+        {endpoint}
+        {details}
       </div>
     </DetailSection>
   );

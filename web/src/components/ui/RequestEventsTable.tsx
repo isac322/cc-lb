@@ -105,11 +105,12 @@ type Widths = Partial<Record<ColumnKey, readonly [min: number, wide: number]>>;
  */
 const LINE: Widths = {
   time: [4, 5.25],
-  principal: [7.5, 13],
+  principal: [6.375, 13],
   upstream: [10.3125, 16.5],
   session: [5.625, 7.5],
   model: [10.5625, 15.5],
-  result: [6.75, 10],
+  // "Sign-in rejected 401", the longest a row says.
+  result: [8.25, 10],
   tokens: [10.75, 11.75],
   cost: [3.8125, 5.75],
   took: [3.1875, 4.75],
@@ -120,6 +121,7 @@ const DOUBLE: Widths = {
   time: [4, 5.25],
   route: [9, 14],
   model: [10.5625, 15.5],
+  // The code goes under the words.
   result: [6.75, 10],
   tokens: [10.75, 11.75],
   cost: [3.8125, 5.75],
@@ -178,48 +180,62 @@ export interface RequestEventsTableProps {
   onSelect?: (id: string | null) => void;
 }
 
-/** Characters of a result that fit one line of the two-line rows. */
-const ONE_LINE_RESULT = 14;
-
+/**
+ * The short outcome on one line, with its code after it, or under it in rows
+ * of two lines. The full words are for the pointer and assistive technology.
+ */
 function ResultText({
   result,
-  stacked,
+  layout,
 }: {
   result: RequestResult;
-  stacked: boolean;
+  layout: Layout;
 }) {
-  // A label that needs two lines takes the code along on its second.
-  const inline = !stacked || result.label.length > ONE_LINE_RESULT;
+  // A card has no room for a code that only says all went well.
+  const withCode =
+    result.code !== null && (layout !== 'card' || result.kind !== 'ok');
+  const full = withCode ? `${result.label} ${result.code}` : result.label;
+  const row = withCode ? `${result.short} ${result.shortCode}` : result.short;
   const text = (
-    <span className={RESULT_TONE_CLASS[result.tone]}>
+    <>
       {result.kind === 'progress' ? (
         <Spinner className="mr-1.5 inline-block size-3 align-[-1px] motion-reduce:animate-none" />
       ) : null}
-      {result.label}
-    </span>
+      {result.short}
+      {withCode ? (
+        <>
+          {' '}
+          <span
+            className={cx(
+              'tabular-nums',
+              layout !== 'card' && 'text-caption text-text-faint',
+              layout === 'double' && 'block',
+            )}
+          >
+            {result.shortCode}
+          </span>
+        </>
+      ) : null}
+    </>
   );
-  const code = result.code ? (
-    <span
-      className={cx(
-        'whitespace-nowrap text-caption tabular-nums text-text-faint',
-        !inline && 'block',
-      )}
-    >
-      {result.code}
-    </span>
-  ) : null;
   return (
-    // As many lines as the row's fixed height holds.
     <span
       className={cx(
-        '[overflow-wrap:anywhere]',
-        stacked ? 'line-clamp-3 leading-[1.125rem]' : 'line-clamp-2 leading-4',
+        'relative whitespace-nowrap',
+        layout === 'double' ? 'block leading-[1.125rem]' : 'leading-4',
+        layout === 'card' && 'ml-auto shrink-0',
+        RESULT_TONE_CLASS[result.tone],
       )}
-      title={result.code ? `${result.label} ${result.code}` : result.label}
+      title={full}
     >
-      {text}
-      {inline && code ? ' ' : null}
-      {code}
+      {row === full ? (
+        text
+      ) : (
+        <>
+          <span aria-hidden="true">{text}</span>
+          <span className="sr-only">{full}</span>
+        </>
+      )}
     </span>
   );
 }
@@ -410,22 +426,16 @@ const RequestEventRow = memo(function RequestEventRow({
         )}
       >
         <td className="block p-0">
-          <span className="flex flex-wrap items-baseline justify-between gap-x-3">
-            <span className="min-w-0 font-medium text-text [overflow-wrap:anywhere]">
+          <span className="flex items-baseline gap-x-3">
+            <span
+              className="min-w-0 truncate font-medium text-text"
+              title={
+                (showPrincipal ? principalName : upstreamName) ?? undefined
+              }
+            >
               {showPrincipal ? principalText : upstreamText}
             </span>
-            <span
-              className={cx(
-                'ml-auto text-right',
-                RESULT_TONE_CLASS[result.tone],
-              )}
-            >
-              {result.kind === 'progress' ? (
-                <Spinner className="mr-1.5 inline-block size-3 align-[-1px] motion-reduce:animate-none" />
-              ) : null}
-              {result.label}
-              {result.kind === 'ok' || !result.code ? null : ` ${result.code}`}
-            </span>
+            <ResultText result={result} layout={layout} />
           </span>
           <span className="mt-0.5 flex flex-wrap items-baseline justify-between gap-x-3 text-text-muted">
             {both ? (
@@ -584,7 +594,7 @@ const RequestEventRow = memo(function RequestEventRow({
     ),
     result: () => (
       <TableCell key="result">
-        <ResultText result={result} stacked={layout === 'double'} />
+        <ResultText result={result} layout={layout} />
       </TableCell>
     ),
     took: () =>

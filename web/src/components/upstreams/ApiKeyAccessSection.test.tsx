@@ -33,7 +33,8 @@ import {
 } from '../../lib/test-utils/hook-results';
 import { createSdkTestAgent, createSdkUser } from '../../lib/test-utils/ui-sdk';
 import { upstreamStatesOf } from '../../lib/test-utils/upstream-states';
-import { ApiKeyAccessSection } from './ApiKeyAccessSection';
+import { ApiKeyAccessSection as Section } from './ApiKeyAccessSection';
+import { EndpointRow } from './EndpointRow';
 
 vi.mock('@tanstack/react-router', () => import('../../lib/test-utils/router'));
 
@@ -130,6 +131,26 @@ const failWith =
   (error: Error): UpdateMutation['mutate'] =>
   (vars, options) =>
     options?.onError?.(error, vars, undefined, mutationContext);
+
+/** The section with the endpoint row the page gives it. */
+function ApiKeyAccessSection(
+  props: Omit<ComponentProps<typeof Section>, 'endpoint' | 'onEditEndpoint'>,
+) {
+  const [editing, setEditing] = useState(false);
+  return (
+    <Section
+      {...props}
+      endpoint={
+        <EndpointRow
+          upstream={props.upstream}
+          editing={editing}
+          onEditingChange={setEditing}
+        />
+      }
+      onEditEndpoint={() => setEditing(true)}
+    />
+  );
+}
 
 const recheckMutate = vi.fn<RecheckMutation['mutate']>();
 const onReplace = vi.fn();
@@ -252,16 +273,14 @@ describe('ApiKeyAccessSection header', () => {
 });
 
 describe('ApiKeyAccessSection rows', () => {
-  test('Endpoint, Workspace and Usage data rows; no stored-literal or list rows', () => {
+  test('Endpoint and Workspace rows; the figures say themselves that they are reported', () => {
     const section = renderAccess(FULL);
 
     expect(
       within(section).getByTestId('upstream-endpoint-row').textContent,
     ).toContain('Anthropicdefault');
     expect(within(section).getByText('Production')).toBeDefined();
-    expect(within(section).getByText('wrkspc_…7c1e')).toBeDefined();
-    const usage = within(section).getByTestId('api-key-usage-mode');
-    expect(usage.textContent).toContain('Reported');
+    expect(within(section).queryByTestId('api-key-usage-mode')).toBeNull();
     expect(within(section).queryByText(/Literal value/)).toBeNull();
     expect(within(section).queryByText('Workspace list')).toBeNull();
     expect(within(section).queryByText('Inference')).toBeNull();
@@ -276,10 +295,10 @@ describe('ApiKeyAccessSection rows', () => {
       />,
     );
     const usage = screen.getByTestId('api-key-usage-mode');
-    expect(within(usage).getByText('for the whole workspace')).toBeDefined();
+    expect(within(usage).getByText('For the whole workspace')).toBeDefined();
   });
 
-  test('a bound key shows its short id; the fix replaces the key', () => {
+  test('a bound key without a name shows its id; the fix replaces the key', () => {
     const section = renderAccess({
       ...FULL,
       key_class: 'workspace_bound',
@@ -290,8 +309,8 @@ describe('ApiKeyAccessSection rows', () => {
     });
 
     expect(
-      within(section).getByText('wrkspc_…4f2a').getAttribute('title'),
-    ).toBe('wrkspc_01PreviewBound4f2a');
+      within(section).getByText('wrkspc_01PreviewBound4f2a'),
+    ).toBeDefined();
     expect(within(section).getByText('fixed by the key')).toBeDefined();
     expect(
       within(section).queryByRole('button', { name: 'Edit workspace' }),
@@ -350,12 +369,9 @@ describe('ApiKeyAccessSection rows', () => {
     expect(recheckMutate).toHaveBeenCalledWith('upstream-api-key');
   });
 
-  test('stopped reports read Stopped; the pane banner owns the fix', () => {
+  test('stopped reports are told beside the figures only', () => {
     const section = renderAccess(FULL, { stopped: true });
-    const usage = within(section).getByTestId('api-key-usage-mode');
-    expect(usage.textContent).toContain('Reports stopped');
-    expect(usage.textContent).toContain('showing the last report');
-    expect(usage.textContent).not.toContain('Reported by');
+    expect(within(section).queryByTestId('api-key-usage-mode')).toBeNull();
   });
 
   test('a rejected key keeps Endpoint but hides Workspace and Usage data', () => {
@@ -492,13 +508,12 @@ describe('UI-AC-01 Endpoint row in every state', () => {
 });
 
 describe('UI-AC-07 Workspace row states', () => {
-  test('id-only: mono short id with the full id as title, plus Change', () => {
+  test('id-only: the full id, plus Change', () => {
     const section = renderAccess({
       ...FULL,
       workspace: { mode: 'selected', id: 'wrkspc_01OnlyAnId9z9z' },
     });
-    const short = within(section).getByText('wrkspc_…9z9z');
-    expect(short.getAttribute('title')).toBe('wrkspc_01OnlyAnId9z9z');
+    expect(within(section).getByText('wrkspc_01OnlyAnId9z9z')).toBeDefined();
     expect(
       within(section).getByRole('button', { name: 'Edit workspace' }),
     ).toBeDefined();
@@ -896,7 +911,7 @@ describe('UI-AC-17 endpoint change outcomes', () => {
     );
   });
 
-  test('back on the default endpoint, the usage figures read Reported', () => {
+  test('back on the default endpoint, the figures are no longer estimated', () => {
     const view = render(
       <ApiKeyAccessSection
         upstream={upstreamWith(
@@ -912,8 +927,7 @@ describe('UI-AC-17 endpoint change outcomes', () => {
         onReplace={onReplace}
       />,
     );
-    const usage = screen.getByTestId('api-key-usage-mode');
-    expect(usage.textContent).toContain('Reported');
+    expect(screen.queryByTestId('api-key-usage-mode')).toBeNull();
     expect(screen.getByText('Production')).toBeDefined();
   });
 });
@@ -947,7 +961,7 @@ describe('ApiKeyAccessSection provider-native access', () => {
     return screen.getByTestId('api-key-access');
   }
 
-  test('an OpenAI key shows its confirmed project and reported usage', () => {
+  test('an OpenAI key shows its confirmed project', () => {
     const section = renderProvider('openai_api_key', {
       provider_report_state: 'reported',
       project_source: 'admin_resolved',
@@ -957,9 +971,7 @@ describe('ApiKeyAccessSection provider-native access', () => {
     expect(within(section).getByRole('status').textContent).toBe(
       'Accepted by OpenAI',
     );
-    expect(
-      within(section).getByTestId('api-key-usage-mode').textContent,
-    ).toContain('Reported by OpenAI');
+    expect(within(section).queryByTestId('api-key-usage-mode')).toBeNull();
     expect(section.textContent).not.toContain('Anthropic');
     expect(within(section).queryByText('Workspace')).toBeNull();
     expect(queries.useUpstreamWorkspaces).not.toHaveBeenCalled();

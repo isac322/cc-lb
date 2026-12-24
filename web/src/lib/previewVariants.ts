@@ -5,7 +5,7 @@ import { useSyncExternalStore } from 'react';
 export const PREVIEW_VARIANTS = {
   nav: ['rail', 'bar'],
   upstreams: ['split', 'table'],
-  detail: ['page', 'tabs'],
+  upstreamPage: ['sections', 'tabs', 'summary'],
   connect: ['guided', 'workbench'],
   settings: ['rows', 'form'],
 } as const;

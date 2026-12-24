@@ -4,7 +4,7 @@ import { useUpstreamStates } from '../../lib/hooks/useUpstreamStates';
 import type { Upstream } from '../../lib/queries';
 import type { UpstreamFault } from '../../lib/upstreamState';
 import { StatusBadge } from '../ui/primitives';
-import { NoticeDetails } from './page/NoticeDetails';
+import type { ConnectionHealth } from './connectionHealth';
 
 /** Where the header's status line jumps to; spread on the section. */
 export const CONNECTION_ANCHOR = {
@@ -32,7 +32,7 @@ export function ConnectionBadge({
   upstream: Upstream;
   fault: UpstreamFault | undefined;
   /** Said while nothing is wrong. */
-  healthy: { tone: 'ok' | 'neutral'; label: string };
+  healthy: ConnectionHealth;
   testId?: string;
 }) {
   const note = fault ? faultNote(fault, upstream) : null;
@@ -51,19 +51,10 @@ export function ConnectionBadge({
   );
 }
 
-/** What a fault needs beyond the badge and the button, and the server's code. */
-export function ConnectionProblem({
-  children,
-  code,
-}: {
-  children?: ReactNode;
-  code?: string | null;
-}) {
-  if (!children && !code) return null;
+/** What a fault needs beyond the badge and the button. */
+export function ConnectionProblem({ children }: { children?: ReactNode }) {
+  if (!children) return null;
   return (
-    <div className="max-w-[65ch] text-body text-text">
-      {children ? <p className="wrap-anywhere">{children}</p> : null}
-      <NoticeDetails code={code} />
-    </div>
+    <p className="max-w-[65ch] text-body text-text wrap-anywhere">{children}</p>
   );
 }

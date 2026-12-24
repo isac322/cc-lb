@@ -9,7 +9,6 @@ import {
 } from '../../../lib/api';
 import { useOrdinaryPermission } from '../../../lib/authSession';
 import type { OAuthReconnectNudge } from '../../../lib/oauthReconnect';
-import { providerPlanLabel } from '../../../lib/providerPlan';
 import { PROVIDER_LABELS, providerOf } from '../../../lib/providers';
 import {
   type Upstream,
@@ -17,6 +16,7 @@ import {
   useUpstreamOAuthStatus,
   useUpstreamSubscriptionMetadata,
 } from '../../../lib/queries';
+import { ValueRow } from '../../kit/ValueRow';
 import { DetailFacts, DetailSection } from '../../ui/DetailPane';
 import { PermissionState } from '../../ui/PermissionState';
 import { Button, cx, IconButton, Notice, Skeleton } from '../../ui/primitives';
@@ -28,36 +28,9 @@ import {
   useConnectionFault,
 } from '../ConnectionFault';
 import { ConsoleLink } from '../connect/parts';
-import { EndpointRow } from '../EndpointRow';
+import { signInHealth } from '../connectionHealth';
 import { Fact } from '../Fact';
 import { formatMinorUnits } from './money';
-import { NoticeDetails } from './NoticeDetails';
-
-/** The sign-in in words while nothing is wrong with it. */
-function signInStatus(
-  entry: UpstreamOAuthStatusResponse,
-  nowUnixSecs: number,
-): { tone: 'ok' | 'neutral'; label: string } {
-  if (entry.status === 'corrupted') {
-    return { tone: 'neutral', label: 'Sign-in unreadable' };
-  }
-  if (entry.status === 'wrong_kind') {
-    return { tone: 'neutral', label: 'Unknown' };
-  }
-  if (!entry.has_credentials || entry.status === 'missing') {
-    return { tone: 'neutral', label: 'Not connected' };
-  }
-  const accessEnded =
-    entry.expires_at_unix_secs != null &&
-    entry.expires_at_unix_secs <= nowUnixSecs;
-  if (accessEnded) {
-    return {
-      tone: 'neutral',
-      label: entry.can_refresh ? 'Renewing' : 'Sign-in expired',
-    };
-  }
-  return { tone: 'ok', label: 'Connected' };
-}
 
 const at = (unixSecs: number) => (
   <RelativeTime ts={new Date(unixSecs * 1000)} />
@@ -65,7 +38,7 @@ const at = (unixSecs: number) => (
 
 function SkeletonFacts({ count }: { count: number }) {
   return (
-    <DetailFacts className="pb-4">
+    <>
       {Array.from({ length: count }, (_, index) => (
         <Fact
           key={index}
@@ -73,7 +46,7 @@ function SkeletonFacts({ count }: { count: number }) {
           value={<Skeleton as="span" className="inline-block h-4 w-32" />}
         />
       ))}
-    </DetailFacts>
+    </>
   );
 }
 
@@ -199,7 +172,7 @@ function TokenFacts({
   const renewal = renewalFact(entry, nudge, applyError);
   const refresh = refreshFact(entry, nudge, provider, nowUnixSecs);
   return (
-    <DetailFacts className="pb-4">
+    <>
       <Fact label="Access token" value={access.value} note={access.note} />
       {renewal ? (
         <Fact
@@ -210,24 +183,25 @@ function TokenFacts({
         />
       ) : null}
       <Fact label="Refresh token" value={refresh.value} />
-    </DetailFacts>
+    </>
   );
 }
 
-/** How a subscription signs in, and where its requests go. */
+/** How a subscription signs in, whose it is, and where its requests go. */
 export function OAuthConnection({
   upstream,
   nudge,
   onConnect,
-  endpointEditing,
-  onEndpointEditingChange,
+  endpoint,
+  details,
 }: {
   upstream: Upstream;
   nudge: OAuthReconnectNudge | null;
   /** Left out for roles that cannot change credentials. */
   onConnect: (() => void) | undefined;
-  endpointEditing: boolean;
-  onEndpointEditingChange: (editing: boolean) => void;
+  /** The endpoint row, unless the page shows it elsewhere. */
+  endpoint?: ReactNode;
+  details?: ReactNode;
 }) {
   const statusQ = useUpstreamOAuthStatus(upstream.id);
   const entry = statusQ.data;
@@ -235,6 +209,7 @@ export function OAuthConnection({
   const pending = entry === undefined && statusQ.isPending && !denied;
   const connected = entry?.has_credentials === true;
   const nowUnixSecs = Date.now() / 1000;
+  const account = useAccount(upstream);
   const fault = useConnectionFault(upstream);
   const applyError = upstream.status.last_apply_error;
   // A role that cannot read the sign-in status has the fault, not the nudge.
@@ -254,7 +229,7 @@ export function OAuthConnection({
             fault={fault}
             healthy={
               entry
-                ? signInStatus(entry, nowUnixSecs)
+                ? signInHealth(entry, nowUnixSecs)
                 : { tone: 'neutral', label: 'Unknown' }
             }
             testId="oauth-current-status"
@@ -269,20 +244,23 @@ export function OAuthConnection({
       data-testid="provider-oauth-connection"
       {...CONNECTION_ANCHOR}
       action={
-        onConnect ? (
-          <Button
-            variant={needsAction ? 'primary' : 'secondary'}
-            iconLeft={<KeyRound />}
-            onClick={onConnect}
-          >
-            {/* An unread status must not pass for a missing sign-in. */}
-            {nudge?.actionLabel ??
-              (entry && !connected ? 'Connect' : 'Reconnect')}
-          </Button>
-        ) : undefined
+        <>
+          <RefreshAccount upstream={upstream} onConnect={onConnect} />
+          {onConnect ? (
+            <Button
+              variant={needsAction ? 'primary' : 'secondary'}
+              iconLeft={<KeyRound />}
+              onClick={onConnect}
+            >
+              {/* An unread status must not pass for a missing sign-in. */}
+              {nudge?.actionLabel ??
+                (entry && !connected ? 'Connect' : 'Reconnect')}
+            </Button>
+          ) : null}
+        </>
       }
     >
-      <ConnectionProblem code={fault?.detail ?? applyError}>
+      <ConnectionProblem>
         {[
           nudge?.reason === 'long_lived_expired' &&
             'A one-year sign-in cannot renew itself.',
@@ -295,22 +273,28 @@ export function OAuthConnection({
           .join(' ')}
       </ConnectionProblem>
       <div data-testid="oauth-status-card-body">
-        {pending ? (
-          <SkeletonFacts count={3} />
-        ) : denied ? (
+        {denied ? (
           <PermissionState headingLevel={4} />
-        ) : entry === undefined ? (
+        ) : entry === undefined && !pending ? (
           <Notice
             title="Could not load the sign-in status"
             className="mb-3"
             action={
               <Button onClick={() => void statusQ.refetch()}>Retry</Button>
             }
-          >
-            <NoticeDetails code={statusQ.error?.message} />
-          </Notice>
-        ) : (
-          connected && (
+          />
+        ) : null}
+        {account.failed ? (
+          <Notice
+            title="Could not load account details"
+            className="mb-3"
+            action={<Button onClick={account.retry}>Retry</Button>}
+          />
+        ) : null}
+        <DetailFacts className="pb-4 empty:hidden">
+          {pending ? (
+            <SkeletonFacts count={3} />
+          ) : entry && connected ? (
             <TokenFacts
               entry={entry}
               nudge={nudge}
@@ -319,13 +303,21 @@ export function OAuthConnection({
               nowUnixSecs={nowUnixSecs}
               serving={fault?.serving ?? null}
             />
-          )
-        )}
-        <EndpointRow
-          upstream={upstream}
-          editing={endpointEditing}
-          onEditingChange={onEndpointEditingChange}
-        />
+          ) : null}
+          {account.pending ? (
+            <SkeletonFacts count={3} />
+          ) : (
+            account.facts.map(([label, value, note]) => (
+              <Fact key={label} label={label} value={value} note={note} />
+            ))
+          )}
+        </DetailFacts>
+        {/* One lock is enough when neither may be read. */}
+        {account.denied && !denied ? (
+          <ValueRow label="Account" value="Permission required" />
+        ) : null}
+        {endpoint}
+        {details}
       </div>
     </DetailSection>
   );
@@ -355,18 +347,13 @@ function promoCredits(org: OrganizationMetadataInner): ReactNode {
   return `${text}, ${state.toLowerCase()}`;
 }
 
-/** Who the subscription belongs to, as its provider reports it. */
-export function AccountSection({
-  upstream,
-  onConnect,
-}: {
-  upstream: Upstream;
-  onConnect: (() => void) | undefined;
-}) {
+type AccountFact = [label: string, value: ReactNode, note?: ReactNode];
+
+/** What its provider reports of the account, beyond the page header. */
+function useAccount(upstream: Upstream) {
   const can = useOrdinaryPermission();
   const provider = providerOf(upstream.kind);
   const metadataQ = useUpstreamSubscriptionMetadata(upstream.id);
-  const refresh = useTriggerSubscriptionMetadataRefresh();
   const data = metadataQ.data;
   const denied =
     !can('upstreams:read_account') || isPermissionDenied(metadataQ.error);
@@ -377,14 +364,10 @@ export function AccountSection({
   const name = org?.account_display_name || data?.account_name;
   const billing = org?.billing_type;
   const invoice = org?.payment_auth_hosted_invoice_url;
-  const facts: [label: string, value: ReactNode, note?: ReactNode][] = [
-    ['Account', email],
-    ['Account name', name],
-    ['Organization', org?.organization_name],
-    ['Team', provider === 'xai' ? data?.account_team_name : null],
-    ['Workspace', provider === 'openai' ? data?.account_id : null],
+  const facts: AccountFact[] = [
+    // The header goes by the email, or by the name when there is none.
+    ['Account name', email && name !== email ? name : null],
     ['Google Cloud project', provider === 'gemini' ? data?.project_id : null],
-    ['Plan', data ? providerPlanLabel(provider, data) : null],
     ['Role', role?.organization_role],
     ['Seat', role?.workspace_role],
     [
@@ -417,76 +400,73 @@ export function AccountSection({
     ['Promo credits', org ? promoCredits(org) : null],
   ];
   const shown = facts.filter(([, value]) => value != null && value !== '');
+  if (
+    data &&
+    shown.length === 0 &&
+    !email &&
+    !name &&
+    !org?.organization_name &&
+    !data.account_team_name
+  ) {
+    shown.push(['Account', 'Not reported yet']);
+  }
+  return {
+    denied,
+    pending,
+    failed: data === undefined && !denied && !pending,
+    retry: () => void metadataQ.refetch(),
+    facts: denied ? [] : shown,
+  };
+}
+
+/** Reads the account again; only Anthropic offers it. */
+function RefreshAccount({
+  upstream,
+  onConnect,
+}: {
+  upstream: Upstream;
+  onConnect: (() => void) | undefined;
+}) {
+  const can = useOrdinaryPermission();
+  const refresh = useTriggerSubscriptionMetadataRefresh();
+  if (
+    providerOf(upstream.kind) !== 'anthropic' ||
+    !can('upstreams:probe_stored')
+  ) {
+    return null;
+  }
   return (
-    <DetailSection
-      title="Account"
-      data-testid="upstream-metadata-strip"
-      id="upstream-account"
-      className="scroll-mt-16 outline-none"
-      tabIndex={-1}
-      action={
-        provider === 'anthropic' && can('upstreams:probe_stored') ? (
-          <IconButton
-            label="Refresh account details"
-            disabled={refresh.isPending}
-            onClick={() =>
-              refresh.mutate(upstream.id, {
-                onSuccess: () => toast.success('Account details refreshed'),
-                onError: (error) => {
-                  if (
-                    error instanceof ApiError &&
-                    error.status === 409 &&
-                    error.code === 'stale_oauth_credential'
-                  ) {
-                    toast.error(
-                      'Reconnect this upstream to refresh its account details.',
-                      onConnect
-                        ? { action: { label: 'Reconnect', onClick: onConnect } }
-                        : undefined,
-                    );
-                    return;
-                  }
-                  toast.error(
-                    `Could not refresh account details: ${error.message}`,
-                  );
-                },
-              })
+    <IconButton
+      label="Refresh account details"
+      disabled={refresh.isPending}
+      onClick={() =>
+        refresh.mutate(upstream.id, {
+          onSuccess: () => toast.success('Account details refreshed'),
+          onError: (error) => {
+            if (
+              error instanceof ApiError &&
+              error.status === 409 &&
+              error.code === 'stale_oauth_credential'
+            ) {
+              toast.error(
+                'Reconnect this upstream to refresh its account details.',
+                onConnect
+                  ? { action: { label: 'Reconnect', onClick: onConnect } }
+                  : undefined,
+              );
+              return;
             }
-          >
-            <RefreshCw
-              strokeWidth={1.75}
-              className={cx(
-                refresh.isPending && 'animate-spin motion-reduce:animate-none',
-              )}
-            />
-          </IconButton>
-        ) : undefined
+            toast.error(`Could not refresh account details: ${error.message}`);
+          },
+        })
       }
     >
-      {denied ? (
-        <PermissionState headingLevel={4} />
-      ) : pending ? (
-        <div data-testid="upstream-metadata-loading">
-          <SkeletonFacts count={3} />
-        </div>
-      ) : data === undefined ? (
-        <Notice
-          title="Could not load account details"
-          action={
-            <Button onClick={() => void metadataQ.refetch()}>Retry</Button>
-          }
-        >
-          <NoticeDetails code={metadataQ.error?.message} />
-        </Notice>
-      ) : shown.length > 0 ? (
-        <DetailFacts>
-          {shown.map(([label, value, note]) => (
-            <Fact key={label} label={label} value={value} note={note} />
-          ))}
-        </DetailFacts>
-      ) : (
-        <p className="text-body text-text-muted">Not reported yet</p>
-      )}
-    </DetailSection>
+      <RefreshCw
+        strokeWidth={1.75}
+        className={cx(
+          refresh.isPending && 'animate-spin motion-reduce:animate-none',
+        )}
+      />
+    </IconButton>
   );
 }
