@@ -661,9 +661,9 @@ async fn run_gate(pool: &PgPool) -> Result<()> {
         .execute(pool)
         .await?;
 
-    // Autocommitted batches: the xmin horizon is cluster-wide, so one long
-    // 200k-row transaction would hold back xmin-guarded reads (tail cursor,
-    // delta, usage rollup) in every concurrently running test process.
+    // Autocommitted batches: one long 200k-row transaction
+    // would hold back the tail cursor, delta reads and usage rollup of every
+    // test that shares this database.
     for batch_start in (1..=ROWS).step_by(usize::try_from(SEED_BATCH_ROWS)?) {
         let batch_end = (batch_start + SEED_BATCH_ROWS - 1).min(ROWS);
         let mut tx = pool.begin().await?;

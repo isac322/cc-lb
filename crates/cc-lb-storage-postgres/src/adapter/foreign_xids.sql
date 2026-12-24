@@ -1,3 +1,5 @@
+-- Joining the running list is required: it proves the transaction still held its
+-- backend slot when both columns were read.
 SELECT COALESCE(array_agg(s.x::text), '{}')
 FROM pg_snapshot_xip(pg_current_snapshot()) AS s(x)
 JOIN (

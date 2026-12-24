@@ -284,8 +284,8 @@ impl CrashFixture {
         .into())
     }
 
-    // The rollup only consumes events whose tx_id has fallen below the snapshot
-    // xmin horizon, and a concurrent transaction elsewhere in the cluster can
+    // The rollup only consumes events whose tx_id has fallen below the event
+    // horizon, and a concurrent transaction in this database can
     // hold that horizon back. Wait until every seeded event is eligible so the
     // rollup deterministically reaches its checkpoint write instead of
     // committing an empty no-op (which would starve the crash injection below).

@@ -1288,8 +1288,8 @@ async fn assert_event_kind_filters(pool: &PgPool) -> Result<()> {
     );
 
     // The delta/cursor path applies the same effective-kind filter.
-    // `current_request_event_cursor` is capped at the snapshot xmin horizon,
-    // which is cluster-wide: an open transaction in ANY schema or database
+    // `current_request_event_cursor` is capped at the event horizon:
+    // an open transaction in any schema of this database
     // (a sibling test process) hides these freshly committed rows. Wait for
     // the horizon to pass them instead of assuming no concurrent writer.
     wait_until_rows_below_xmin(storage.pool()).await?;
@@ -1379,8 +1379,8 @@ impl Fixture {
 }
 
 /// Waits (bounded) until every row in this schema's `request_events_v1` is
-/// below the cluster-wide snapshot xmin horizon, i.e. visible to the
-/// xmin-guarded cursor and delta reads.
+/// below the event horizon, i.e. visible to the guarded
+/// cursor and delta reads.
 async fn wait_until_rows_below_xmin(pool: &PgPool) -> Result<()> {
     for _ in 0..1_200 {
         let settled = sqlx::query_scalar::<_, bool>(concat!(
@@ -1576,6 +1576,10 @@ async fn preparing_a_foreign_transaction_does_not_move_the_horizon_back() -> Res
         .await?;
     let seq = storage
         .append_request_event(&horizon_event("prepared"))
+        .await?;
+    // Waits out unrelated local transactions such as autovacuum.
+    storage
+        .request_event_stable_seq_ceiling(std::time::Duration::from_secs(10))
         .await?;
     let cursor = storage.current_request_event_cursor().await?;
     let gid = Uuid::new_v4();
