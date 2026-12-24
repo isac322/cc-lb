@@ -88,13 +88,14 @@ impl DynamicView {
 }
 
 fn vertex_location_records(record: &UpstreamRecord) -> Option<Box<[UpstreamRecord]>> {
-    let config = record
-        .vertex
-        .as_ref()
-        .filter(|config| !config.fallback_locations.is_empty())?;
+    let config = record.vertex.as_ref()?;
+    let choices = record.vertex_location_choices();
+    if choices.is_empty() {
+        return None;
+    }
     Some(
-        config
-            .locations()
+        choices
+            .into_iter()
             .filter_map(|location| {
                 Some(UpstreamRecord {
                     vertex: Some(config.at(location)?),

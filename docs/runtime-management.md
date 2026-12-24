@@ -903,11 +903,11 @@ For regional Vertex, specify `project_id` and `location`. `api_version` is `v1` 
 }
 ```
 
-To also serve models that the primary `location` does not offer, set `fallback_locations` to an ordered list such as `["us", "eu"]`.
+A `global` upstream also serves models that only `us` or `eu` offers. For any other primary `location`, set `fallback_locations` to an ordered list such as `["us", "eu"]`.
 
 #### Vertex fallback locations
 
-Vertex offers different models in different locations. `fallback_locations` lists the locations cc-lb may use, in order, when the primary `location` does not serve the requested model. The list is empty by default, which keeps every request in the primary location. cc-lb never adds a location itself. Google may process requests in any location you list, so include only locations that meet your data-residency requirements.
+Vertex offers different models in different locations. `fallback_locations` lists the locations cc-lb may use, in order, when the primary `location` does not serve the requested model. The list is empty by default. An upstream whose `location` is `global` then also uses `us` and `eu`, in that order, unless it has a custom `base_url`. Any other location stays the only one. A list that you set replaces this default. To keep requests in one area, set `location` to `us`, `eu` or a region instead of `global`. Google may process requests in any location you list, so include only locations that meet your data-residency requirements.
 
 - List up to eight distinct locations, without the primary. Express targets and upstreams with a custom `base_url` do not accept a non-empty list. Clear the list before you set a custom `base_url`.
 - cc-lb moves a request only when Google reports that the location does not serve the model: an HTTP `404` that names the model, or a Live close with code `1008` before `setupComplete`. Permission, quota, and server errors do not change the location. cc-lb remembers the refusal for a while, so later requests for that model skip the location.

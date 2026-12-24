@@ -77,24 +77,37 @@ pub struct VertexUpstreamConfig {
     #[serde(default)]
     pub api_version: VertexApiVersion,
     /// Additional locations allowed when the primary does not serve a model,
-    /// in order of preference. Empty keeps every request on the primary.
+    /// in order of preference. Empty leaves the choice to [`Self::locations`].
     #[serde(default)]
     pub fallback_locations: Vec<Box<str>>,
 }
+
+/// Multi-regions tried after `global`. Google decides where `global` requests
+/// run, so moving one crosses no boundary that the operator chose.
+const GLOBAL_FALLBACKS: [&str; 2] = ["us", "eu"];
 
 /// Bounds operator input, not the number of attempts a request makes.
 pub const MAX_FALLBACK_LOCATIONS: usize = 8;
 
 impl VertexUpstreamConfig {
-    /// Returns the allowed locations, primary first. Express has none.
+    /// Returns the allowed locations, primary first. Express has none. Without
+    /// a configured list, `global` also allows the multi-regions, and any other
+    /// location stays the only one.
     pub fn locations(&self) -> impl Iterator<Item = &str> {
         let primary = match &self.target {
             VertexTarget::Express => None,
             VertexTarget::Regional { location, .. } => Some(location.as_ref()),
         };
+        let automatic: &[&str] = if primary == Some("global") && self.fallback_locations.is_empty()
+        {
+            &GLOBAL_FALLBACKS
+        } else {
+            &[]
+        };
         primary
             .into_iter()
             .chain(self.fallback_locations.iter().map(AsRef::as_ref))
+            .chain(automatic.iter().copied())
     }
 
     /// Narrows this configuration to one allowed location. Returns `None` for
@@ -230,6 +243,27 @@ mod tests {
         VertexApiVersion, VertexCredentialType, VertexTarget, VertexUpstreamConfig,
         VertexValidationError, validate_location, validate_project_id,
     };
+
+    #[test]
+    fn only_global_without_a_list_allows_more_locations() {
+        for (location, list, expected) in [
+            ("global", &[][..], &["global", "us", "eu"][..]),
+            ("global", &["us"], &["global", "us"]),
+            ("us", &[], &["us"]),
+            ("eu", &[], &["eu"]),
+            ("us-central1", &[], &["us-central1"]),
+        ] {
+            let config = VertexUpstreamConfig {
+                target: VertexTarget::Regional {
+                    project_id: "project-123".into(),
+                    location: location.into(),
+                },
+                api_version: VertexApiVersion::V1Beta1,
+                fallback_locations: list.iter().map(|name| Box::from(*name)).collect(),
+            };
+            assert_eq!(config.locations().collect::<Vec<_>>(), expected);
+        }
+    }
 
     #[test]
     fn qa_sto_3_vertex_validators_accept_positive_location_list_and_reject_hostile_values() {

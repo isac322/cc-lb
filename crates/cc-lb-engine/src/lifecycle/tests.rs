@@ -11803,7 +11803,7 @@ async fn http_admission_prices_audio_at_the_selected_platform_rate() {
             upstream.vertex = Some(cc_lb_domain::VertexUpstreamConfig {
                 target: cc_lb_domain::VertexTarget::Regional {
                     project_id: "project-1".into(),
-                    location: "global".into(),
+                    location: "us".into(),
                 },
                 api_version: Default::default(),
                 fallback_locations: Vec::new(),

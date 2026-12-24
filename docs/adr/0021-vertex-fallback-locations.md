@@ -10,13 +10,17 @@ ADR 0015 gives each regional Vertex upstream one location. Vertex serves differe
 
 The publisher model list does not settle the question. It differs by location, can name models that the location refuses, and is unavailable to API keys. The authoritative signal is Google's own refusal: HTTP `404` naming the publisher model, or a Live close with code `1008` naming it before `setupComplete`.
 
-The location also decides where Google processes a request, so cc-lb cannot choose one the operator has not allowed.
+The location also decides where Google processes a request, so cc-lb must not leave a location that the operator picked on purpose. `global` is not such a pick: Google already decides where those requests run.
 
 ## Decision
 
 ### Configuration
 
-`location` stays the primary location. A regional Vertex upstream gains `fallback_locations`, an ordered list of up to eight additional locations. The list is empty by default, and cc-lb never fills it in. An empty list keeps the behavior of ADR 0015.
+`location` stays the primary location. A regional Vertex upstream gains `fallback_locations`, an ordered list of up to eight additional locations. The list is empty by default. With an empty list, a `global` upstream also allows the multi-regions `us` and then `eu`, so it serves models that `global` lacks without any setup. Every other location stays the only one, as in ADR 0015. A configured list replaces the automatic one. To keep requests in one area, set `location` to `us`, `eu` or a region.
+
+cc-lb adds nothing to a `global` upstream with a custom `base_url`, because that host serves one location.
+
+An upstream on the automatic list always tries `global` first and leaves it only after Google refuses the model there. A model list that omits the model is not enough, because lists can be incomplete and a regional price or quota may differ.
 
 The list cannot repeat a location or contain the primary. Express has no location, and a custom `base_url` fixes the host, so both reject a non-empty list. Create, update, and every route that can set `base_url` enforce the same rules.
 
@@ -42,11 +46,13 @@ A Live session can start in any allowed location, and its resumption handles wor
 
 ### Model lists
 
-For `vertex_credential` upstreams with fallbacks, the scheduler reads the list for each allowed location outside the request path. `GET /v1beta/models` returns their union in location order without duplicates. Vertex API keys cannot list models, so those upstreams learn only from refusals.
+For `vertex_credential` upstreams with more than one allowed location, the scheduler reads the list for each allowed location outside the request path. `GET /v1beta/models` returns their union in location order without duplicates. Vertex API keys cannot list models, so those upstreams learn only from refusals.
 
 Refusals are kept per operation, because a location can serve a model over HTTP and refuse it over Live. A refusal removes a model from the merged list only when the location refuses the model's own metadata, or refuses both generation and Live. Otherwise one client's mistaken call would hide a working model from every client.
 
 ## Upgrade and downgrade rule
+
+During a rolling upgrade, an older replica still sends every request of a `global` upstream to `global`. It cannot resume a Live session that a newer replica started in `us` or `eu`, or continue a model-list page from it. The client has to start again.
 
 Upgrade every replica before setting `fallback_locations`. An older replica ignores the list and sends every request to the primary. It can also move the primary to a location that the list already contains. Clear the lists before a downgrade. Handles that an older replica delivers have no binding.
 
@@ -54,7 +60,9 @@ Upgrade every replica before setting `fallback_locations`. An older replica igno
 
 | Alternative | Reason |
 |---|---|
-| Try well-known locations automatically | Moves processing to a location the operator did not approve. |
+| Require a list for `global` too | Models that `global` lacks fail until each operator finds the cause and configures it. |
+| Leave `us`, `eu` or a region automatically | Moves processing out of the area that the operator chose. |
+| Add single regions to the automatic list | Their model lists name many models that Google then refuses, and the multi-regions cover the models `global` lacks. |
 | Trust the publisher model list | It includes models the location refuses, and API keys cannot read it. |
 | Record a location for each cached-content binding | Needs an affinity schema change and is unsafe while replicas run mixed versions. |
 | Pin every resumed Live session to the primary | A session that started in a fallback location could never resume. |

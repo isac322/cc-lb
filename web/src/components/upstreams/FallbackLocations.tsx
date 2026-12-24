@@ -28,7 +28,7 @@ export function FallbackLocationsField({
       hint={
         customBaseUrl
           ? 'Not available with a custom base URL.'
-          : `Optional. Separate with commas, most preferred first. ${PROCESSING_NOTICE}`
+          : `Optional. Separate with commas, most preferred first. ${PROCESSING_NOTICE} If empty, global also uses us and eu; any other location is the only one used.`
       }
     >
       <Input
