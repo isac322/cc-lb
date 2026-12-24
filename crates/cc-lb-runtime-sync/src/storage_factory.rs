@@ -399,7 +399,7 @@ async fn open_postgres(
     );
     storage.initialize().await.map_err(init_error)?;
     record_postgres_pool_metrics(storage.pool());
-    tokio::spawn(build_error_index(
+    tokio::spawn(build_background_indexes(
         listener_pool.connect_options(),
         Arc::downgrade(&storage),
     ));
@@ -425,30 +425,41 @@ async fn open_postgres(
     })
 }
 
-/// Retries until the index is ready, or until this storage is closed. The first
-/// attempt waits too: on a small database the build can take the capacity that
+/// Retries until every index is ready, or until this storage is closed. The first
+/// attempt waits too: on a small database a build can take the capacity that
 /// startup queries need.
 #[cfg(feature = "postgres")]
-async fn build_error_index(
+async fn build_background_indexes(
     options: Arc<sqlx::postgres::PgConnectOptions>,
     storage: std::sync::Weak<cc_lb_storage_postgres::PostgresStorage>,
 ) {
+    use cc_lb_storage_postgres::adapter::background_index::{BACKGROUND_INDEXES, build};
     use std::time::Duration;
 
+    let mut pending = BACKGROUND_INDEXES.iter().collect::<Vec<_>>();
     let mut delay = Duration::from_secs(60);
     loop {
         tokio::time::sleep(delay).await;
-        if storage.strong_count() == 0 {
+        let mut unfinished = Vec::new();
+        for index in pending {
+            if storage.strong_count() == 0 {
+                return;
+            }
+            match build(&options, index).await {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(error) => tracing::warn!(
+                    %error,
+                    index = index.name,
+                    "background index is not ready; queries that use it stay slower",
+                ),
+            }
+            unfinished.push(index);
+        }
+        if unfinished.is_empty() {
             return;
         }
-        match cc_lb_storage_postgres::adapter::error_index::build(&options).await {
-            Ok(true) => return,
-            Ok(false) => {}
-            Err(error) => tracing::warn!(
-                %error,
-                "request-log error index is not ready; error filters stay slower",
-            ),
-        }
+        pending = unfinished;
         delay = (delay * 2).min(Duration::from_secs(3_600));
     }
 }
