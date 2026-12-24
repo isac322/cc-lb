@@ -691,6 +691,7 @@ pub(super) async fn oauth_usage_handler(
     let mut response = match cc_lb_control::subscription_quotas::build_cc_lb_oauth_usage_response(
         state.storage.as_ref(),
         &state.dynamic_view,
+        &state.aead,
         &*state.clock,
     )
     .await

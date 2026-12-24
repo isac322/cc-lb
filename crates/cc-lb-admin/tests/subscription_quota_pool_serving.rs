@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use cc_lb_aead::{EncryptedOAuthTokens, MuseMintedKey, OAuthTokenBundle};
 use cc_lb_clock::TestClock;
 use cc_lb_config::Config;
 use cc_lb_control::DynamicViewHolder;
@@ -12,9 +13,9 @@ use cc_lb_control::subscription_quotas::{
     record_provider_pool_quota_snapshots_now,
 };
 use cc_lb_storage_api::{
-    MetaStore as _, Provider, Storage, SubscriptionQuotaSample, SubscriptionQuotaSourceMerge,
-    SubscriptionQuotaWindow, UpstreamCreate, UpstreamKind, UpstreamStatusUpdate, UpstreamStore,
-    UpstreamUpdate,
+    MetaStore as _, OAuthTokensCreate, Provider, Storage, SubscriptionQuotaSample,
+    SubscriptionQuotaSourceMerge, SubscriptionQuotaWindow, UpstreamCreate, UpstreamKind,
+    UpstreamStatusUpdate, UpstreamStore, UpstreamUpdate,
 };
 use cc_lb_storage_postgres::PostgresStorage;
 use serde_json::json;
@@ -39,9 +40,46 @@ fn rounded(value: Option<f64>) -> Option<f64> {
     value.map(|value| (value * 1e6).round() / 1e6)
 }
 
+/// A sign-in as the admin API stores it: a Muse login always has its key.
+fn sealed_sign_in(id: Uuid, kind: UpstreamKind) -> OAuthTokensCreate {
+    if kind != UpstreamKind::MuseOauth {
+        return admin_test_common::sealed_oauth_tokens(id);
+    }
+    let bundle = OAuthTokenBundle::for_muse(
+        "muse-oauth-test".to_owned(),
+        None,
+        Some("muse-account".to_owned()),
+        MuseMintedKey {
+            api_key: "LLM_1_test".to_owned(),
+            minted_at_unix_secs: NOW as i64,
+            api_origin: "https://api.meta.ai/".to_owned(),
+        },
+    );
+    OAuthTokensCreate {
+        tokens: EncryptedOAuthTokens::encrypt(
+            &admin_test_common::test_aead(),
+            &bundle,
+            id.as_bytes(),
+        )
+        .unwrap(),
+        never_refresh: true,
+    }
+}
+
 impl Pool {
     async fn create(&self, name: &str, kind: UpstreamKind) -> Uuid {
         let id = Uuid::new_v4();
+        self.create_with(id, name, kind, sealed_sign_in(id, kind))
+            .await
+    }
+
+    async fn create_with(
+        &self,
+        id: Uuid,
+        name: &str,
+        kind: UpstreamKind,
+        tokens: OAuthTokensCreate,
+    ) -> Uuid {
         UpstreamStore::create(
             self.storage.as_ref(),
             UpstreamCreate {
@@ -50,7 +88,7 @@ impl Pool {
                 kind,
                 base_url: None,
                 api_key_ciphertext: None,
-                oauth_tokens: Some(admin_test_common::sealed_oauth_tokens(id)),
+                oauth_tokens: Some(tokens),
                 warmup_enabled: false,
                 warmup_dialect_plugin: None,
                 workspace_id: None,
@@ -82,13 +120,17 @@ impl Pool {
 
     async fn upstream(&self, name: &str, kind: UpstreamKind, utilization: f64, reset: u64) -> Uuid {
         let id = self.create(name, kind).await;
+        self.record_usage(id, utilization, reset).await;
+        id
+    }
+
+    async fn record_usage(&self, id: Uuid, utilization: f64, reset: u64) {
         self.record(json!({
             "upstream_id": id,
             "utilization": utilization,
             "resets_at_unix_secs": reset,
         }))
         .await;
-        id
     }
 
     async fn set_error(&self, id: Uuid, error: &str) {
@@ -128,6 +170,7 @@ impl Pool {
         let snapshots = build_provider_pool_quota_snapshots(
             self.storage.as_ref(),
             &self.view,
+            &admin_test_common::test_aead(),
             self.provider,
             &[self.window],
             self.clock.as_ref(),
@@ -148,6 +191,7 @@ impl Pool {
         let aggregate = build_cc_lb_aggregate_response_for_provider(
             self.storage.as_ref(),
             &self.view,
+            &admin_test_common::test_aead(),
             AggregateBuildParams {
                 upstream_ids: None,
                 windows: vec![self.window],
@@ -185,6 +229,7 @@ impl Pool {
         record_provider_pool_quota_snapshots_now(
             self.storage.as_ref(),
             &self.view,
+            &admin_test_common::test_aead(),
             self.provider,
             self.clock.as_ref(),
         )
@@ -215,7 +260,7 @@ impl Pool {
 }
 
 async fn pool_counts_only_serving_upstreams(storage: Arc<dyn Storage>, clock: Arc<TestClock>) {
-    use SubscriptionQuotaWindow::{FiveHour, GeminiFiveHour, XaiMonthly, XaiWeekly};
+    use SubscriptionQuotaWindow::{FiveHour, GeminiFiveHour, MuseFiveHour, XaiMonthly, XaiWeekly};
 
     let view = admin_test_common::dynamic_view_holder(&Config::default());
     for (provider, kind, window, period_secs) in [
@@ -243,6 +288,12 @@ async fn pool_counts_only_serving_upstreams(storage: Arc<dyn Storage>, clock: Ar
             XaiWeekly,
             Some(604_800),
         ),
+        (
+            Provider::Muse,
+            UpstreamKind::MuseOauth,
+            MuseFiveHour,
+            Some(18_000),
+        ),
         // A month has no fixed length, so its pace is unknown; its reset is not.
         (Provider::Xai, UpstreamKind::XaiOauth, XaiMonthly, None),
     ] {
@@ -268,6 +319,17 @@ async fn pool_counts_only_serving_upstreams(storage: Arc<dyn Storage>, clock: Ar
         let dropped = pool
             .upstream(&name("dropped"), kind, 0.8, NOW + 3_600)
             .await;
+        // Sealed for another upstream, so it fails to open the way every
+        // sign-in does after the master key changes. It is never counted.
+        let unreadable = Uuid::new_v4();
+        pool.create_with(
+            unreadable,
+            &name("unreadable"),
+            kind,
+            sealed_sign_in(Uuid::new_v4(), kind),
+        )
+        .await;
+        pool.record_usage(unreadable, 0.9, NOW + 1_800).await;
 
         let both = (Some(0.5), pace(&[7_200, 3_600]), Some(NOW + 3_600), 2, 2, 0);
         assert_eq!(pool.read().await, both, "{provider:?}");
@@ -311,7 +373,7 @@ async fn pool_counts_only_serving_upstreams(storage: Arc<dyn Storage>, clock: Ar
         );
 
         // Do not count toward the next window of the same provider.
-        for id in [kept, dropped] {
+        for id in [kept, dropped, unreadable] {
             UpstreamStore::hard_delete(storage.as_ref(), id)
                 .await
                 .unwrap();

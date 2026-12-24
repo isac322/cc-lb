@@ -441,6 +441,7 @@ async fn build_pool_history_response(
                 .map_err(storage_error)?,
             None,
             UpstreamKind::AnthropicOauth,
+            &state.aead,
         );
         let ids = upstreams
             .iter()
@@ -497,6 +498,7 @@ async fn build_pool_history_response(
         build_provider_pool_quota_snapshots(
             storage,
             &state.dynamic_view,
+            &state.aead,
             provider,
             &windows,
             &*state.clock,
@@ -572,6 +574,7 @@ async fn build_pool_history_response(
             list_all_upstreams(storage).await?,
             None,
             UpstreamKind::OpenaiOauth,
+            &state.aead,
         );
         Some(
             credits::build_history(
@@ -647,6 +650,7 @@ async fn build_overview_pool_history(
         list_all_upstreams(storage).await?,
         None,
         pool_provider_kind(provider),
+        &state.aead,
     );
     let mut current = build_provider_pool_quota_snapshots_for_upstreams(
         storage,
@@ -1201,6 +1205,7 @@ async fn build_aggregate_response(
     build_cc_lb_aggregate_response_for_provider(
         storage,
         &state.dynamic_view,
+        &state.aead,
         AggregateBuildParams {
             upstream_ids,
             windows,

@@ -201,7 +201,7 @@ pub(super) async fn build_history(
         // inspected in lists but never contribute to the current pool lens.
         // Accounts that report no credits stay members, but each point records
         // whether the account was eligible at that time.
-        if is_pool_quota_member(&upstream) {
+        if is_pool_quota_member(&upstream, &state.aead) {
             pool_indices.push(histories.len());
         }
         histories.push(CreditUpstreamHistory {

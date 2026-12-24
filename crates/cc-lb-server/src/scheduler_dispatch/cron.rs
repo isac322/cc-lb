@@ -275,6 +275,7 @@ impl SchedulerDispatch {
             if let Err(error) = record_provider_pool_quota_snapshots_now(
                 self.storage.as_ref(),
                 self.dynamic_view.as_ref(),
+                self.aead.as_ref(),
                 provider,
                 &*self.clock,
             )

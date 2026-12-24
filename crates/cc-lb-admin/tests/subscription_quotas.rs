@@ -303,6 +303,7 @@ async fn subscription_quota_aggregate_refreshes_observed_at_from_latest_when_che
     let initial_aggregate = cc_lb_control::subscription_quotas::build_cc_lb_aggregate_response(
         server.storage.as_ref(),
         &server.dynamic_view,
+        &admin_test_common::test_aead(),
         Some(vec![upstream_id]),
         vec![
             SubscriptionQuotaWindow::FiveHour,
@@ -340,6 +341,7 @@ async fn subscription_quota_aggregate_refreshes_observed_at_from_latest_when_che
     let second_aggregate = cc_lb_control::subscription_quotas::build_cc_lb_aggregate_response(
         server.storage.as_ref(),
         &server.dynamic_view,
+        &admin_test_common::test_aead(),
         Some(vec![upstream_id]),
         vec![
             SubscriptionQuotaWindow::FiveHour,
@@ -818,6 +820,7 @@ async fn subscription_quota_anthropic_absent_five_hour_is_excluded_from_pool_agg
     let aggregate = cc_lb_control::subscription_quotas::build_cc_lb_aggregate_response(
         server.storage.as_ref(),
         &server.dynamic_view,
+        &admin_test_common::test_aead(),
         None,
         vec![SubscriptionQuotaWindow::FiveHour],
         cc_lb_storage_api::SubscriptionQuotaSourceMerge::Merged,
@@ -893,6 +896,7 @@ async fn subscription_quota_anthropic_all_absent_five_hour_drops_from_pool_outpu
     let oauth = cc_lb_control::subscription_quotas::build_cc_lb_oauth_usage_response(
         server.storage.as_ref(),
         &server.dynamic_view,
+        &admin_test_common::test_aead(),
         &TestClock::new_at_secs(CHECKPOINT_TEST_NOW_UNIX_SECS),
     )
     .await
@@ -1108,6 +1112,7 @@ async fn subscription_quota_openai_pool_uses_equal_mean_and_provider_isolation()
     cc_lb_control::subscription_quotas::record_provider_pool_quota_snapshots_now(
         server.storage.as_ref(),
         &server.dynamic_view,
+        &admin_test_common::test_aead(),
         Provider::Openai,
         &TestClock::new_at_secs(CHECKPOINT_TEST_NOW_UNIX_SECS),
     )
@@ -1240,6 +1245,7 @@ async fn subscription_quota_gemini_pool_uses_equal_mean() {
     cc_lb_control::subscription_quotas::record_provider_pool_quota_snapshots_now(
         server.storage.as_ref(),
         &server.dynamic_view,
+        &admin_test_common::test_aead(),
         Provider::Gemini,
         &TestClock::new_at_secs(CHECKPOINT_TEST_NOW_UNIX_SECS),
     )
@@ -1623,6 +1629,7 @@ async fn provider_pool_history_freshness_boundary_recovery_and_projection() {
         cc_lb_control::subscription_quotas::record_provider_pool_quota_snapshots_now(
             server.storage.as_ref(),
             &server.dynamic_view,
+            &admin_test_common::test_aead(),
             provider,
             clock.as_ref(),
         )
@@ -1644,6 +1651,7 @@ async fn provider_pool_history_freshness_boundary_recovery_and_projection() {
         cc_lb_control::subscription_quotas::record_provider_pool_quota_snapshots_now(
             server.storage.as_ref(),
             &server.dynamic_view,
+            &admin_test_common::test_aead(),
             provider,
             clock.as_ref(),
         )
@@ -1686,6 +1694,7 @@ async fn provider_pool_history_freshness_boundary_recovery_and_projection() {
         cc_lb_control::subscription_quotas::record_provider_pool_quota_snapshots_now(
             server.storage.as_ref(),
             &server.dynamic_view,
+            &admin_test_common::test_aead(),
             provider,
             clock.as_ref(),
         )
@@ -2213,6 +2222,7 @@ async fn pool_history_overview_separates_anthropic_live_and_recorded() {
     record_provider_pool_quota_snapshots_now(
         server.storage.as_ref(),
         &server.dynamic_view,
+        &admin_test_common::test_aead(),
         Provider::Anthropic,
         clock.as_ref(),
     )
@@ -2239,6 +2249,7 @@ async fn pool_history_overview_separates_anthropic_live_and_recorded() {
     record_provider_pool_quota_snapshots_now(
         server.storage.as_ref(),
         &server.dynamic_view,
+        &admin_test_common::test_aead(),
         Provider::Anthropic,
         clock.as_ref(),
     )
@@ -2664,6 +2675,7 @@ async fn absence_eligibility_matrix() {
     let oauth = cc_lb_control::subscription_quotas::build_cc_lb_oauth_usage_response(
         empty.storage.as_ref(),
         &empty.dynamic_view,
+        &admin_test_common::test_aead(),
         &TestClock::new_at_secs(CHECKPOINT_TEST_NOW_UNIX_SECS),
     )
     .await
@@ -2950,6 +2962,7 @@ async fn absence_tombstone_and_recovery() {
             let oauth = cc_lb_control::subscription_quotas::build_cc_lb_oauth_usage_response(
                 server.storage.as_ref(),
                 &server.dynamic_view,
+                &admin_test_common::test_aead(),
                 &TestClock::new_at_secs(CHECKPOINT_TEST_NOW_UNIX_SECS),
             )
             .await
@@ -3157,6 +3170,7 @@ async fn absence_anthropic_pool_history_and_snapshots() {
     cc_lb_control::subscription_quotas::record_provider_pool_quota_snapshots_now(
         server.storage.as_ref(),
         &server.dynamic_view,
+        &admin_test_common::test_aead(),
         Provider::Anthropic,
         clock.as_ref(),
     )
@@ -3208,6 +3222,7 @@ async fn absence_anthropic_pool_history_and_snapshots() {
     cc_lb_control::subscription_quotas::record_provider_pool_quota_snapshots_now(
         server.storage.as_ref(),
         &server.dynamic_view,
+        &admin_test_common::test_aead(),
         Provider::Anthropic,
         clock.as_ref(),
     )

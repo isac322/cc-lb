@@ -14,13 +14,13 @@ use crate::anthropic_api_key::credential::{ApiKeyResolutionError, resolve_api_ke
 /// Shortest AEAD envelope: a 12-byte nonce, a 16-byte tag, and one byte of data.
 const MIN_OAUTH_CIPHERTEXT_LEN: usize = 29;
 
-/// Whether an OAuth credential is stored and long enough to be an AEAD
-/// envelope. Does not decrypt it.
-pub(crate) fn has_well_formed_oauth_credential(upstream: &UpstreamRecord) -> bool {
+/// Whether an OAuth credential is stored and opens with this server's master
+/// key. The proxy cannot build a signer for an upstream where this is false.
+pub fn has_decryptable_oauth_credential(upstream: &UpstreamRecord, aead: &AeadService) -> bool {
     upstream
         .oauth_credentials
         .as_ref()
-        .is_some_and(|credentials| credentials.ciphertext().len() >= MIN_OAUTH_CIPHERTEXT_LEN)
+        .is_some_and(|credentials| credentials.decrypt(aead, upstream.id.as_bytes()).is_ok())
 }
 
 /// Validates that `upstream` has a well-formed, decryptable credential for its kind and mode.
@@ -119,12 +119,12 @@ pub fn validate_upstream(upstream: &UpstreamRecord, aead: &AeadService) -> Resul
                 UpstreamKind::MuseOauth => "muse",
                 _ => unreachable!("oauth arm restricts upstream kind"),
             };
-            if upstream.oauth_credentials.is_none() {
-                return Err(format!(
-                    "{provider} oauth upstream missing oauth credentials"
-                ));
-            }
-            if !has_well_formed_oauth_credential(upstream) {
+            let ciphertext = upstream
+                .oauth_credentials
+                .as_ref()
+                .ok_or_else(|| format!("{provider} oauth upstream missing oauth credentials"))?
+                .ciphertext();
+            if ciphertext.len() < MIN_OAUTH_CIPHERTEXT_LEN {
                 return Err(format!(
                     "{provider} oauth credentials ciphertext is corrupt"
                 ));

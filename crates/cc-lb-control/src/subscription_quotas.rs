@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+use cc_lb_aead::AeadService;
 use cc_lb_clock::Clock;
 use cc_lb_domain::{SubscriptionQuotaCandidateSnapshot, SubscriptionQuotaDataState};
 use cc_lb_quota::plan_capacity::{PRO_CAPACITY_RATIO, plan_capacity_ratio};
@@ -180,11 +181,13 @@ pub const POOLED_HISTORY_WINDOWS: &[SubscriptionQuotaWindow] = &[
 pub async fn build_cc_lb_oauth_usage_response(
     storage: &dyn Storage,
     dynamic_view: &DynamicViewHolder,
+    aead: &AeadService,
     clock: &dyn Clock,
 ) -> Result<CcLbOAuthUsageResponse, StorageError> {
     let aggregate = build_cc_lb_aggregate_response(
         storage,
         dynamic_view,
+        aead,
         None,
         vec![
             SubscriptionQuotaWindow::FiveHour,
@@ -213,9 +216,11 @@ pub async fn build_cc_lb_oauth_usage_response(
     Ok(response)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn build_cc_lb_aggregate_response(
     storage: &dyn Storage,
     dynamic_view: &DynamicViewHolder,
+    aead: &AeadService,
     upstream_ids: Option<Vec<Uuid>>,
     windows: Vec<SubscriptionQuotaWindow>,
     source: SubscriptionQuotaSourceMerge,
@@ -225,6 +230,7 @@ pub async fn build_cc_lb_aggregate_response(
     build_cc_lb_aggregate_response_for_provider(
         storage,
         dynamic_view,
+        aead,
         AggregateBuildParams {
             upstream_ids,
             windows,
@@ -240,6 +246,7 @@ pub async fn build_cc_lb_aggregate_response(
 pub async fn build_cc_lb_aggregate_response_for_provider(
     storage: &dyn Storage,
     dynamic_view: &DynamicViewHolder,
+    aead: &AeadService,
     params: AggregateBuildParams,
     clock: &dyn Clock,
 ) -> Result<AggregateResponse, StorageError> {
@@ -264,6 +271,7 @@ pub async fn build_cc_lb_aggregate_response_for_provider(
         list_all_upstreams_storage(storage).await?,
         requested.as_ref(),
         provider_kind,
+        aead,
     );
     upstreams.sort_by_key(|upstream| upstream.id);
 
@@ -904,6 +912,7 @@ pub struct ProviderPoolSnapshot {
 pub async fn build_provider_pool_quota_snapshots(
     storage: &dyn Storage,
     dynamic_view: &DynamicViewHolder,
+    aead: &AeadService,
     provider: PoolQuotaProvider,
     windows: &[SubscriptionQuotaWindow],
     clock: &dyn Clock,
@@ -912,6 +921,7 @@ pub async fn build_provider_pool_quota_snapshots(
         list_all_upstreams_storage(storage).await?,
         None,
         pool_provider_kind(provider),
+        aead,
     );
     build_provider_pool_quota_snapshots_for_upstreams(
         storage,
@@ -1175,6 +1185,7 @@ async fn collect_live_pool_quota_snapshots(
 pub async fn record_provider_pool_quota_snapshots_now(
     storage: &dyn Storage,
     dynamic_view: &DynamicViewHolder,
+    aead: &AeadService,
     provider: PoolQuotaProvider,
     clock: &dyn Clock,
 ) -> Result<(), StorageError> {
@@ -1184,6 +1195,7 @@ pub async fn record_provider_pool_quota_snapshots_now(
         list_all_upstreams_storage(storage).await?,
         None,
         provider_kind,
+        aead,
     );
     let windows = provider_quota_windows(provider_kind)
         .iter()
@@ -1891,15 +1903,15 @@ pub fn provider_supports_window(kind: UpstreamKind, window: &str) -> bool {
 /// Whether the server would route requests to this subscription upstream, so
 /// its quota is part of the pool. Mirrors the router's credential exclusions;
 /// a stale reading, a full window, or a temporary refresh error keeps it in.
-pub fn is_pool_quota_member(upstream: &UpstreamRecord) -> bool {
+pub fn is_pool_quota_member(upstream: &UpstreamRecord, aead: &AeadService) -> bool {
     upstream.enabled
         && upstream.deleted_at_unix_secs.is_none()
-        && crate::upstream_validation::has_well_formed_oauth_credential(upstream)
         && !cc_lb_storage_api::credential_failure_is_terminal_for_mode(
             upstream.kind,
             upstream.credential_mode,
             upstream.last_apply_error.as_deref(),
         )
+        && crate::has_decryptable_oauth_credential(upstream, aead)
 }
 
 /// The serving subscription upstreams of one provider.
@@ -1907,14 +1919,14 @@ pub fn pool_quota_upstreams(
     upstreams: Vec<UpstreamRecord>,
     requested: Option<&HashSet<Uuid>>,
     provider_kind: UpstreamKind,
+    aead: &AeadService,
 ) -> Vec<UpstreamRecord> {
     upstreams
         .into_iter()
-        .filter(|upstream| upstream.kind == provider_kind && is_pool_quota_member(upstream))
         .filter(|upstream| {
-            requested
-                .map(|ids| ids.contains(&upstream.id))
-                .unwrap_or(true)
+            upstream.kind == provider_kind
+                && requested.is_none_or(|ids| ids.contains(&upstream.id))
+                && is_pool_quota_member(upstream, aead)
         })
         .collect()
 }
@@ -2284,11 +2296,17 @@ mod tests {
                             28
                         ]));
                 }),
+                record("sealed with another key", |record| {
+                    record.oauth_credentials = Some(
+                        stored_oauth_tokens(&AeadService::from_master_key([8; 32]), record.id)
+                            .tokens,
+                    );
+                }),
                 record("API key", |record| {
                     record.kind = UpstreamKind::AnthropicApiKey;
                 }),
             ];
-            let names = pool_quota_upstreams(upstreams, None, kind)
+            let names = pool_quota_upstreams(upstreams, None, kind, &test_aead())
                 .into_iter()
                 .map(|upstream| upstream.name)
                 .collect::<Vec<_>>();
@@ -2741,9 +2759,26 @@ mod tests {
         }
     }
 
-    fn stored_oauth_tokens() -> cc_lb_storage_api::OAuthTokensCreate {
+    fn test_aead() -> AeadService {
+        AeadService::from_master_key([7; 32])
+    }
+
+    fn stored_oauth_tokens(aead: &AeadService, id: Uuid) -> cc_lb_storage_api::OAuthTokensCreate {
+        let bundle = cc_lb_aead::OAuthTokenBundle {
+            access_token: "access".to_owned(),
+            refresh_token: "refresh".to_owned(),
+            expires_at_unix_secs: 4_000_000_000,
+            refresh_token_expires_at_unix_secs: None,
+            account_id: None,
+            project_id: None,
+            oauth_profile: Default::default(),
+            scopes: Vec::new(),
+            never_refresh: false,
+            muse: None,
+        };
         cc_lb_storage_api::OAuthTokensCreate {
-            tokens: cc_lb_aead::EncryptedOAuthTokens::from_ciphertext(vec![0; 29]),
+            tokens: cc_lb_aead::EncryptedOAuthTokens::encrypt(aead, &bundle, id.as_bytes())
+                .expect("seal test sign-in"),
             never_refresh: false,
         }
     }
@@ -2754,7 +2789,7 @@ mod tests {
             name: "oauth-upstream".to_owned(),
             kind: UpstreamKind::AnthropicOauth,
             enabled: true,
-            oauth_credentials: Some(stored_oauth_tokens().tokens),
+            oauth_credentials: Some(stored_oauth_tokens(&test_aead(), id).tokens),
             revision: 1,
             oauth_token_generation: 0,
             created_at_unix_secs: 0,
@@ -2961,7 +2996,7 @@ mod tests {
                     kind: UpstreamKind::AnthropicOauth,
                     base_url: None,
                     api_key_ciphertext: None,
-                    oauth_tokens: Some(stored_oauth_tokens()),
+                    oauth_tokens: Some(stored_oauth_tokens(&test_aead(), id)),
                     warmup_enabled: false,
                     warmup_dialect_plugin: None,
                     workspace_id: None,
@@ -2999,6 +3034,7 @@ mod tests {
         let aggregate = build_cc_lb_aggregate_response_for_provider(
             &storage,
             &holder,
+            &test_aead(),
             AggregateBuildParams {
                 upstream_ids: None,
                 windows: vec![SubscriptionQuotaWindow::FiveHour],
@@ -3268,7 +3304,7 @@ mod tests {
                 kind: UpstreamKind::AnthropicOauth,
                 base_url: None,
                 api_key_ciphertext: None,
-                oauth_tokens: Some(stored_oauth_tokens()),
+                oauth_tokens: Some(stored_oauth_tokens(&test_aead(), upstream_id)),
                 warmup_enabled: false,
                 warmup_dialect_plugin: None,
                 workspace_id: None,
@@ -3302,9 +3338,10 @@ mod tests {
         // 1. Empty slice (NoopSubscriptionQuotaCache).
         let noop_holder =
             dynamic_view_holder_with_quota_cache(Arc::new(crate::NoopSubscriptionQuotaCache));
-        let noop_resp = build_cc_lb_oauth_usage_response(&storage, &noop_holder, clock.as_ref())
-            .await
-            .expect("oauth usage with noop cache");
+        let noop_resp =
+            build_cc_lb_oauth_usage_response(&storage, &noop_holder, &test_aead(), clock.as_ref())
+                .await
+                .expect("oauth usage with noop cache");
         let extra = noop_resp.extra_usage.expect("extra_usage from durable row");
         assert_eq!(extra.enabled, Some(true));
         assert_eq!(extra.monthly_limit, Some(500.0));
@@ -3319,9 +3356,10 @@ mod tests {
         let cold_holder = dynamic_view_holder_with_quota_cache(Arc::new(FixedQuotaCache(
             cold_unobserved.clone(),
         )));
-        let cold_resp = build_cc_lb_oauth_usage_response(&storage, &cold_holder, clock.as_ref())
-            .await
-            .expect("oauth usage with cold unobserved cache");
+        let cold_resp =
+            build_cc_lb_oauth_usage_response(&storage, &cold_holder, &test_aead(), clock.as_ref())
+                .await
+                .expect("oauth usage with cold unobserved cache");
         let extra = cold_resp
             .extra_usage
             .expect("extra_usage when cache only has Unobserved candidates");
@@ -3341,10 +3379,14 @@ mod tests {
         }
         let partial_holder =
             dynamic_view_holder_with_quota_cache(Arc::new(FixedQuotaCache(partial.clone())));
-        let partial_resp =
-            build_cc_lb_oauth_usage_response(&storage, &partial_holder, clock.as_ref())
-                .await
-                .expect("oauth usage with partial cache");
+        let partial_resp = build_cc_lb_oauth_usage_response(
+            &storage,
+            &partial_holder,
+            &test_aead(),
+            clock.as_ref(),
+        )
+        .await
+        .expect("oauth usage with partial cache");
         let extra = partial_resp
             .extra_usage
             .expect("extra_usage when Overage is Unobserved in cache");
@@ -3365,9 +3407,10 @@ mod tests {
             }
         }
         let warm_holder = dynamic_view_holder_with_quota_cache(Arc::new(FixedQuotaCache(warm)));
-        let warm_resp = build_cc_lb_oauth_usage_response(&storage, &warm_holder, clock.as_ref())
-            .await
-            .expect("oauth usage with warm overage cache");
+        let warm_resp =
+            build_cc_lb_oauth_usage_response(&storage, &warm_holder, &test_aead(), clock.as_ref())
+                .await
+                .expect("oauth usage with warm overage cache");
         let extra = warm_resp.extra_usage.expect("extra_usage from warm cache");
         assert_eq!(extra.enabled, Some(true));
         assert_eq!(extra.monthly_limit, Some(900.0));
@@ -3389,7 +3432,7 @@ mod tests {
                 kind: UpstreamKind::OpenaiOauth,
                 base_url: None,
                 api_key_ciphertext: None,
-                oauth_tokens: Some(stored_oauth_tokens()),
+                oauth_tokens: Some(stored_oauth_tokens(&test_aead(), upstream_id)),
                 warmup_enabled: false,
                 warmup_dialect_plugin: None,
                 workspace_id: None,
@@ -3429,6 +3472,7 @@ mod tests {
             let aggregate = build_cc_lb_aggregate_response_for_provider(
                 &storage,
                 &holder,
+                &test_aead(),
                 AggregateBuildParams {
                     upstream_ids: None,
                     windows: vec![SubscriptionQuotaWindow::FiveHour],
@@ -3450,6 +3494,7 @@ mod tests {
         let header_only = build_cc_lb_aggregate_response_for_provider(
             &storage,
             &holder,
+            &test_aead(),
             AggregateBuildParams {
                 upstream_ids: None,
                 windows: vec![SubscriptionQuotaWindow::FiveHour],

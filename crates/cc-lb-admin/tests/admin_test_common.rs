@@ -222,7 +222,7 @@ pub async fn spawn_admin_server_with_config_clock_and_auth(
         startup_config_overrides: Default::default(),
         storage: Some(storage.clone()),
         key_store: Some(key_store(storage.clone())),
-        aead: Arc::new(cc_lb_aead::AeadService::from_master_key([0; 32])),
+        aead: Arc::new(test_aead()),
         lifecycle: None,
         lazy_refresher: None,
         runtime: None,
@@ -340,6 +340,11 @@ pub async fn templated_sqlite_storage(path: &std::path::Path, clock: ClockHandle
         .expect("admin templated sqlite opens")
 }
 
+/// The key every admin test server seals credentials with.
+pub fn test_aead() -> cc_lb_aead::AeadService {
+    cc_lb_aead::AeadService::from_master_key([0; 32])
+}
+
 /// A stored sign-in that opens with the admin test key.
 pub fn sealed_oauth_tokens(upstream_id: uuid::Uuid) -> cc_lb_storage_api::OAuthTokensCreate {
     let bundle = cc_lb_aead::OAuthTokenBundle {
@@ -356,7 +361,7 @@ pub fn sealed_oauth_tokens(upstream_id: uuid::Uuid) -> cc_lb_storage_api::OAuthT
     };
     cc_lb_storage_api::OAuthTokensCreate {
         tokens: cc_lb_aead::EncryptedOAuthTokens::encrypt(
-            &cc_lb_aead::AeadService::from_master_key([0; 32]),
+            &test_aead(),
             &bundle,
             upstream_id.as_bytes(),
         )

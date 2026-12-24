@@ -740,7 +740,7 @@ pub(crate) fn compute_upstream_readiness_summary(
             | UpstreamKind::GeminiOauth
             | UpstreamKind::XaiOauth
             | UpstreamKind::MuseOauth => {
-                let decryptable = oauth_credentials_decryptable(aead, upstream);
+                let decryptable = cc_lb_control::has_decryptable_oauth_credential(upstream, aead);
                 if !decryptable {
                     oauth_credentials_broken = true;
                 } else if applied
@@ -771,13 +771,6 @@ pub(crate) fn compute_upstream_readiness_summary(
 
 fn upstream_live(upstream: &UpstreamRecord) -> bool {
     upstream.enabled && upstream.deleted_at_unix_secs.is_none()
-}
-
-fn oauth_credentials_decryptable(aead: &AeadService, upstream: &UpstreamRecord) -> bool {
-    upstream
-        .oauth_credentials
-        .as_ref()
-        .is_some_and(|credentials| credentials.decrypt(aead, upstream.id.as_bytes()).is_ok())
 }
 
 #[derive(Clone, Copy)]
