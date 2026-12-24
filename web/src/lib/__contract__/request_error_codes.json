@@ -21,6 +21,7 @@
   "upstream_stream_error",
   "upstream_refusal",
   "upstream_context_window_exceeded",
+  "upstream_abnormal_stop",
   "tower_timeout",
   "terminal_dropped",
   "client_closed_request",

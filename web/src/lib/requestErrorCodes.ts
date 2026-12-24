@@ -119,6 +119,11 @@ const KNOWN: Record<string, ErrorCodeCopy> = {
       'Shorten the conversation or switch to a model with a larger context.',
     target: null,
   },
+  upstream_abnormal_stop: {
+    summary: 'The model stopped before it completed the response.',
+    nextStep: 'See the upstream error below for the model’s stop reason.',
+    target: null,
+  },
   tower_timeout: {
     nextStep: 'Retry; check the upstream’s latency if it repeats.',
     target: null,

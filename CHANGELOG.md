@@ -196,6 +196,7 @@ All notable changes to this project will be documented in this file.
 ### Fixed
 
 - When older requests fail to load in the admin web, the list waits for **Retry** instead of requesting them again without end.
+- Gemini responses that reach the request's `maxOutputTokens` are now recorded as completed, and their tokens and cost count toward key and principal limits. They were recorded as `upstream_context_window_exceeded` and refunded in full. Safety and policy stops are recorded as `upstream_refusal`, and other abnormal stops, such as an invalid tool call, as the new error code `upstream_abnormal_stop`.
 - A client that disconnects before the provider starts to answer is now recorded as `499 client_closed_request` instead of `0 terminal_dropped`, like a disconnect during the response. These requests now count toward the Overview error rate as other `499` rows do. Their limit reservation is still refunded in full.
 - When a client ends a Gemini Live or OpenAI Realtime session before the last turn or transcript is final, the request log explains that under **Session ended early** instead of showing `websocket close code=1000 reason=` as an upstream failure.
 - OpenAI transcription now records usage and cost for models billed by audio duration, such as `gpt-transcribe`, and for every transcript of a Realtime session, including transcripts of a conversation's input. Audio tokens of `gpt-4o-transcribe` models are priced at the audio rate instead of the lower text rate. Totals recorded before the upgrade are not recalculated.

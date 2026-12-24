@@ -11252,10 +11252,7 @@ impl Lifecycle {
                         retry_after: None,
                     },
                 );
-                let code = match stop.stop_reason.as_str() {
-                    "refusal" => UpstreamErrorCode::Refusal,
-                    _ => UpstreamErrorCode::ContextWindowExceeded,
-                };
+                let code = usage_parser::abnormal_stop_code(&stop.stop_reason);
                 o.set_upstream_error(client_status, code);
             } else if let Some((
                 converted_status,
