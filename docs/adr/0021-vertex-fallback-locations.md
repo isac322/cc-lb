@@ -20,7 +20,7 @@ The location also decides where Google processes a request, so cc-lb must not le
 
 cc-lb adds nothing to a `global` upstream with a custom `base_url`, because that host serves one location.
 
-An upstream on the automatic list always tries `global` first and leaves it only after Google refuses the model there. A model list that omits the model is not enough, because lists can be incomplete and a regional price or quota may differ.
+An upstream on the automatic list always tries `global` first and leaves it only after Google refuses the model there. A model list that omits the model is not enough, because lists can be incomplete and a regional price or quota may differ. A rate limit on `global` is not enough either. After the refusal, cc-lb tries `us` before `eu`, unless only `eu` lists the model.
 
 The list cannot repeat a location or contain the primary. Express has no location, and a custom `base_url` fixes the host, so both reject a non-empty list. Create, update, and every route that can set `base_url` enforce the same rules.
 

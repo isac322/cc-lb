@@ -184,7 +184,11 @@ async fn probe(api: &AnthropicOrgApi, target: Target<'_>, model: &str) -> Option
             return Some(result);
         }
         // Traffic may have used another allowed Vertex location for this model.
+        let mut refused = refuses_vertex_model(&body, model);
         for location in record.vertex_location_choices().into_iter().skip(1) {
+            if !refused {
+                break;
+            }
             let elsewhere = UpstreamRecord {
                 vertex: Some(record.vertex.as_ref()?.at(location)?),
                 ..record.clone()
@@ -200,6 +204,7 @@ async fn probe(api: &AnthropicOrgApi, target: Target<'_>, model: &str) -> Option
             if result != ProbeResult::Inconclusive || !model_rejected(record.kind, status, &body) {
                 return Some(result);
             }
+            refused = refuses_vertex_model(&body, model);
         }
     }
     let (status, body) = send(api, target.discovery()?).await?;
@@ -418,6 +423,17 @@ fn safe_model(kind: UpstreamKind, model: &str) -> bool {
                 | UpstreamKind::VertexApiKey
                 | UpstreamKind::VertexCredential
         ) || model_id(model).is_ok())
+}
+
+/// Whether Google says that this location does not serve `model`.
+fn refuses_vertex_model(body: &[u8], model: &str) -> bool {
+    sonic_rs::from_slice::<serde_json::Value>(body).is_ok_and(|error| {
+        error
+            .pointer("/error/message")
+            .and_then(serde_json::Value::as_str)
+            .zip(model_id(model).ok())
+            .is_some_and(|(message, id)| cc_lb_vertex_rewrite::rejects_publisher_model(message, id))
+    })
 }
 
 /// True only for the provider's specific "this model does not exist or is
@@ -1132,6 +1148,38 @@ mod tests {
             ["global", "us"].map(|location| format!(
                 "/v1/projects/probe-project/locations/{location}/publishers/google/models/gemini-2.5-flash:generateContent"
             ))
+        );
+    }
+
+    #[tokio::test]
+    async fn vertex_probe_stays_put_when_another_resource_is_missing() {
+        let other = r#"{"error":{"code":404,"message":"Tuned model resource was not found.","status":"NOT_FOUND"}}"#;
+        let (base, log) = serve(
+            script(&[
+                (StatusCode::NOT_FOUND, other),
+                (StatusCode::FORBIDDEN, "{}"),
+            ]),
+            None,
+        )
+        .await;
+        let aead = aead();
+        let mut record = record(&aead, UpstreamKind::VertexApiKey, Some(base));
+        record.vertex = Some(VertexUpstreamConfig {
+            target: VertexTarget::Regional {
+                project_id: "probe-project".into(),
+                location: "global".into(),
+            },
+            api_version: VertexApiVersion::V1,
+            fallback_locations: vec!["us".into(), "eu".into()],
+        });
+
+        check(&api(), &aead, &record, "gemini-2.5-flash").await;
+        let seen = log.lock().expect("log lock");
+        assert!(!seen.is_empty());
+        assert!(
+            seen.iter()
+                .all(|seen| !seen.path_and_query.contains("/locations/us/")),
+            "only a refusal of the model moves the probe"
         );
     }
 

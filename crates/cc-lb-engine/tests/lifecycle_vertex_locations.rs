@@ -919,6 +919,23 @@ async fn qa_loc_failover_budget_and_cooldown_use_the_actual_location() {
 }
 
 #[tokio::test]
+async fn qa_loc_a_rate_limited_global_never_moves_to_an_automatic_location() {
+    // Both credentials share one project, so they share its rate limit.
+    let proxy = Proxy::new(vec![
+        record(1, "project-1", "global", &[]),
+        record(2, "project-1", "global", &[]),
+    ]);
+    proxy.google.reply(
+        "project-1",
+        "global",
+        429,
+        error(429, "Resource exhausted."),
+    );
+    assert_eq!(proxy.generate().await.0, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(proxy.google.take_calls(), ["project-1/global"]);
+}
+
+#[tokio::test]
 async fn qa_loc_next_request_avoids_the_location_that_is_cooling_down() {
     let limited = record(1, "project-1", "global", &["us"]);
     let healthy = record(2, "project-2", "global", &[]);
