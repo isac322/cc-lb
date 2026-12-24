@@ -678,6 +678,13 @@ pub(crate) fn band_floor(
         .map_or(0, |(threshold, _)| *threshold)
 }
 
+/// Counts a catalog entry that has no usable price. Catalogs list thousands of
+/// them and few are ever requested, so the model is named only when a request
+/// needs its price: see [`record_missing_price_field`].
+pub(crate) fn record_skipped_catalog_entry(field: &'static str) {
+    record_missing_price_field("__catalog__", field);
+}
+
 pub(crate) fn record_missing_price_field(model: &str, field: &'static str) {
     metrics::counter!(
         "cclb_price_catalog_missing_field_total",
