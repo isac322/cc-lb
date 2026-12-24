@@ -183,6 +183,8 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- A client that disconnects before the provider starts to answer is now recorded as `499 client_closed_request` instead of `0 terminal_dropped`, like a disconnect during the response. These requests now count toward the Overview error rate as other `499` rows do. Their limit reservation is still refunded in full.
+- When a client ends a Gemini Live or OpenAI Realtime session before the last turn or transcript is final, the request log explains that under **Session ended early** instead of showing `websocket close code=1000 reason=` as an upstream failure.
 - OpenAI transcription now records usage and cost for models billed by audio duration, such as `gpt-transcribe`, and for every transcript of a Realtime session, including transcripts of a conversation's input. Audio tokens of `gpt-4o-transcribe` models are priced at the audio rate instead of the lower text rate. Totals recorded before the upgrade are not recalculated.
 - OpenAI Realtime transcription sessions that end normally are recorded as completed instead of `client_closed_request`, and show the model that OpenAI confirmed.
 - On PostgreSQL, a long transaction in another database on the same server no longer delays usage rollups or the live request log. A long transaction in the cc-lb database still delays rollups; it delays the live log only if it writes request events.

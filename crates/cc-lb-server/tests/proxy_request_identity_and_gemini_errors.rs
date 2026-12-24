@@ -18,9 +18,9 @@ use cc_lb_control::api_keys::key_store::{CreateParams, KeyStore};
 use cc_lb_server::App;
 use cc_lb_server::app::build_app_with_storage;
 use cc_lb_storage_api::{
-    MetaStore, PrincipalCreate, PrincipalKind, PrincipalStore, RequestEvent, RequestEventKind,
-    RequestEventStore, RequestEventStreamFilters, StorageResult, UpstreamCreate, UpstreamKind,
-    UpstreamStore, UpstreamUpdate,
+    Limit, LimitKind, MetaStore, PrincipalCreate, PrincipalKind, PrincipalStore, RequestEvent,
+    RequestEventKind, RequestEventStore, RequestEventStreamFilters, StorageResult, UpstreamCreate,
+    UpstreamKind, UpstreamStore, UpstreamUpdate,
 };
 use cc_lb_storage_sqlite::{SqliteStorage, open_sqlite};
 use futures_util::{SinkExt, StreamExt};
@@ -131,6 +131,14 @@ impl Drop for Harness {
 
 impl Harness {
     async fn new(mode: ProviderMode) -> TestResult<Self> {
+        Self::with_options(mode, 1, Vec::new()).await
+    }
+
+    async fn with_options(
+        mode: ProviderMode,
+        timeout_secs: u64,
+        default_limits: Vec<Limit>,
+    ) -> TestResult<Self> {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("storage.sqlite");
@@ -219,7 +227,7 @@ impl Harness {
                 kind: PrincipalKind::Machine,
                 allowed_models: Vec::new(),
                 allowed_upstreams: Vec::new(),
-                default_limits: Vec::new(),
+                default_limits,
                 cache_keepalive: None,
                 openai_oauth_compat: None,
             },
@@ -251,7 +259,7 @@ impl Harness {
             id: "fixture".to_owned(),
             token_env: "CARGO_PKG_NAME".to_owned(),
         }];
-        config.timeouts.upstream_total_secs = 1;
+        config.timeouts.upstream_total_secs = timeout_secs;
         config.timeouts.upstream_connect_secs = 1;
         let app =
             build_app_with_storage(config, None, storage.clone(), storage.clone(), aead, clock)
@@ -800,5 +808,56 @@ async fn gemini_live_provider_503_and_healthy_upgrade_controls_hold() -> TestRes
     assert_eq!(rows[0].status, 101);
     assert_eq!(rows[0].error_code.as_deref(), Some("client_closed_request"));
     healthy.assert_no_upstream_accepts();
+    Ok(())
+}
+
+/// A client that leaves while the provider has not answered yet is recorded
+/// like one that leaves later, and its limits are still refunded in full.
+#[tokio::test]
+async fn client_that_leaves_before_the_response_is_recorded_and_refunded() -> TestResult<()> {
+    let one_request = Limit {
+        kind: LimitKind::Requests,
+        window_secs: 3_600,
+        cap_micros: 1,
+    };
+    let harness = Harness::with_options(ProviderMode::Held, 60, vec![one_request]).await?;
+    let body = r#"{"contents":[{"parts":[{"text":"hello"}]}]}"#;
+    let mut client = TcpStream::connect(harness.address).await?;
+    client
+        .write_all(
+            format!(
+                "POST {GEMINI_HTTP} HTTP/1.1\r\nhost: proxy\r\nx-goog-api-key: {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                harness.key,
+                body.len(),
+            )
+            .as_bytes(),
+        )
+        .await?;
+    let deadline = Instant::now() + WAIT;
+    while harness.upstream_accepts.load(Ordering::SeqCst) == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the provider never got a request"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    drop(client);
+
+    let rows = wait_for_row_count(&harness, 1).await?;
+    assert_eq!(rows[0].status, 499);
+    assert_eq!(rows[0].error_code.as_deref(), Some("client_closed_request"));
+    assert_eq!(rows[0].output_tokens, None);
+
+    if let Some(release) = &harness.release {
+        assert!(release.is_closed(), "the held request must be cancelled");
+    }
+    let response = harness.send(harness.post(GEMINI_HTTP, true)?).await?;
+    assert_eq!(
+        response.status,
+        StatusCode::OK,
+        "the abandoned request must not consume the limit"
+    );
+    let response = harness.send(harness.post(GEMINI_HTTP, true)?).await?;
+    assert_eq!(response.status, StatusCode::TOO_MANY_REQUESTS);
     Ok(())
 }

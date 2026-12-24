@@ -933,6 +933,23 @@ pub(super) fn json_response(status: StatusCode, value: impl Serialize) -> Respon
     }
 }
 
+/// Recognizes a client that disconnects while its request is still handled: the
+/// server then drops the handler future instead of completing it.
+struct ClientLeftGuard {
+    observer: cc_lb_engine::LifecycleContext,
+    drain: cc_lb_engine::DrainController,
+    pending: bool,
+}
+
+impl Drop for ClientLeftGuard {
+    fn drop(&mut self) {
+        // A panic or a forced shutdown ends the future too.
+        if self.pending && !std::thread::panicking() && !self.drain.is_force_closed() {
+            self.observer.mark_client_left();
+        }
+    }
+}
+
 pub(super) async fn lifecycle_middleware(
     State(state): State<ProxyState>,
     mut request: Request<Body>,
@@ -969,7 +986,15 @@ pub(super) async fn lifecycle_middleware(
     if let Some(c) = ctx.as_ref() {
         request.extensions_mut().insert(c.clone());
     }
+    let mut client_left = ctx.clone().map(|observer| ClientLeftGuard {
+        observer,
+        drain: state.drain_controller.clone(),
+        pending: true,
+    });
     let mut response = next.run(request).await;
+    if let Some(guard) = client_left.as_mut() {
+        guard.pending = false;
+    }
     // Only a response carrying an explicit terminal marker is finalized here.
     // A streaming proxy response returns headers long before its body
     // finishes, so terminating unconditionally would finalize every stream at

@@ -136,11 +136,15 @@ function RequestDetail({
   const hasLatencyTimelineData = isPartial
     ? (merged.elapsed_ms ?? 0) > 0
     : merged._phase === 'final' && merged.duration_ms > 0;
-  const hasUpstreamFailure = Boolean(
-    merged.upstream_error_type ||
-      merged.upstream_error_code ||
-      merged.upstream_error_message,
-  );
+  // The connection to the client ended first, so nothing failed upstream.
+  const endedEarly = merged.upstream_error_type === 'client_closed_request';
+  const hasUpstreamFailure =
+    !endedEarly &&
+    Boolean(
+      merged.upstream_error_type ||
+        merged.upstream_error_code ||
+        merged.upstream_error_message,
+    );
 
   const hasAnyToken =
     (merged.input_tokens ?? 0) > 0 ||
@@ -281,6 +285,16 @@ function RequestDetail({
           isDetailPending={isDetailPending}
           provider={upstreamProvider}
         />
+
+        {merged._phase === 'final' &&
+        endedEarly &&
+        merged.upstream_error_message ? (
+          <DetailSection title="Session ended early">
+            <p className="min-w-0 whitespace-pre-wrap break-words text-text-muted select-text">
+              {merged.upstream_error_message}
+            </p>
+          </DetailSection>
+        ) : null}
 
         {merged._phase === 'final' && hasUpstreamFailure ? (
           <DetailSection title="Upstream failure">

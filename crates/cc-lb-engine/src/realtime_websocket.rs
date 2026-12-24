@@ -160,6 +160,37 @@ impl RealtimeWebSocketDiagnostics {
     }
 }
 
+/// Explains a session that its client ended early. `None` when nothing shows
+/// that the client ended it, as when the server shuts down.
+fn client_left_message(
+    termination: RealtimeWebSocketTermination,
+    diagnostics: &RealtimeWebSocketDiagnostics,
+    metrics: &RealtimeStreamMetrics,
+) -> Option<String> {
+    let when = match metrics.turn_complete() {
+        Some(true) => "while it was idle",
+        _ if metrics.live.transcribes => "before the last transcript was final",
+        Some(false) => "before the last turn finished",
+        None => "before the first turn finished",
+    };
+    let message = match (&diagnostics.close, &diagnostics.relay_error) {
+        (Some((code, reason)), _) if reason.is_empty() => {
+            format!("The client closed the session {when} (close code {code}).")
+        }
+        (Some((code, reason)), _) => {
+            format!("The client closed the session {when} (close code {code}: {reason}).")
+        }
+        (None, Some(error)) => {
+            format!("The client disconnected {when}: {}", error.redacted_chain)
+        }
+        (None, None) if termination == RealtimeWebSocketTermination::DownstreamClosed => {
+            format!("The client closed the session {when}.")
+        }
+        (None, None) => return None,
+    };
+    Some(truncate_reason(&message))
+}
+
 fn realtime_stream_complete(
     termination: RealtimeWebSocketTermination,
     usage_complete: bool,
@@ -1977,7 +2008,20 @@ impl RealtimeWebSocketSession {
             )
         };
         let diagnostic_message = diagnostics.message();
-        let error_message = diagnostic_message.as_deref().or(error_message);
+        let client_message = (matches!(
+            termination,
+            RealtimeWebSocketTermination::DownstreamClosed
+                | RealtimeWebSocketTermination::DownstreamCancelled
+        ) && matches!(
+            self.kind,
+            RealtimeWebSocketKind::Openai | RealtimeWebSocketKind::Gemini
+        ))
+        .then(|| client_left_message(termination, &diagnostics, &metrics))
+        .flatten();
+        let error_message = client_message
+            .as_deref()
+            .or(diagnostic_message.as_deref())
+            .or(error_message);
         if let Some((code, reason)) = &diagnostics.close {
             self.stream_span
                 .record("websocket.close.code", i64::from(*code));
@@ -3552,6 +3596,81 @@ mod tests {
             }
         }
         panic!("no terminal event");
+    }
+
+    #[test]
+    fn early_client_close_is_explained_without_blaming_the_provider() {
+        use RealtimeWebSocketTermination::{DownstreamCancelled, DownstreamClosed, ProviderClosed};
+        const INTERIM: &str = r#"{"serverContent":{"interimInputTranscription":{"text":"Hi"}}}"#;
+        const SETUP: &str = r#"{"setupComplete":{}}"#;
+        const NEXT: &str = concat!(
+            r#"{"serverContent":{"modelTurn":{"parts":[{"text":"hi"}]},"turnComplete":true}}"#,
+            "\n",
+            r#"{"serverContent":{"modelTurn":{"parts":[{"text":"more"}]}}}"#
+        );
+        let close = |code, reason: &str| {
+            super::RealtimeWebSocketDiagnostics::default().with_close(code, reason)
+        };
+        let reset = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+        for (frames, termination, diagnostics, expected) in [
+            (
+                INTERIM,
+                DownstreamClosed,
+                close(1000, ""),
+                "The client closed the session before the last transcript was final (close code 1000).",
+            ),
+            (
+                NEXT,
+                DownstreamCancelled,
+                close(1001, "bye"),
+                "The client closed the session before the last turn finished (close code 1001: bye).",
+            ),
+            (
+                SETUP,
+                DownstreamCancelled,
+                super::RealtimeWebSocketDiagnostics::default().with_relay_error(&reset),
+                "The client disconnected before the first turn finished: ",
+            ),
+            (
+                r#"{"serverContent":{"turnComplete":true}}"#,
+                DownstreamCancelled,
+                close(1001, ""),
+                "The client closed the session while it was idle (close code 1001).",
+            ),
+            // `session.close()` of the JavaScript Gemini SDK sends no code.
+            (
+                INTERIM,
+                DownstreamClosed,
+                super::RealtimeWebSocketDiagnostics::default(),
+                "The client closed the session before the last transcript was final.",
+            ),
+            // A forced shutdown has no close from the client to explain.
+            (
+                INTERIM,
+                DownstreamCancelled,
+                super::RealtimeWebSocketDiagnostics::default(),
+                "realtime WebSocket stream ended before completion",
+            ),
+            (
+                INTERIM,
+                ProviderClosed,
+                close(1011, "internal"),
+                "websocket close code=1011 reason=internal",
+            ),
+        ] {
+            let (observer, mut events) = timing_observer();
+            let (usage, metrics) = replay(frames);
+            live_session(observer).finish(usage, metrics, termination, diagnostics);
+            let message = std::iter::from_fn(|| events.try_recv().ok())
+                .find_map(|event| match event {
+                    cc_lb_lifecycle::LifecycleEvent::StreamCompleted { result, .. } => {
+                        Some(result.expect_err("unfinished session").error_message)
+                    }
+                    _ => None,
+                })
+                .expect("stream result");
+            assert!(message.starts_with(expected), "{message} != {expected}");
+        }
     }
 
     #[test]
