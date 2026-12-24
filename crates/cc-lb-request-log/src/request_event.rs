@@ -360,6 +360,19 @@ pub struct RequestEvent {
     pub keepalive_session_key_hash: Option<String>,
 }
 
+impl RequestEvent {
+    /// Whether the request counts as an error in usage totals. A WebSocket keeps
+    /// its `101` upgrade status, so only its error code tells that it failed.
+    pub fn is_error(&self) -> bool {
+        self.status >= 400
+            || (self.status == 101
+                && self
+                    .error_code
+                    .as_deref()
+                    .is_some_and(|code| code != "client_closed_request"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::RequestEvent;

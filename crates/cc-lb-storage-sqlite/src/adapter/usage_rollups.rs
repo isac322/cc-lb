@@ -124,7 +124,7 @@ impl RollupDelta {
         self.effective_cache_write_input_tokens = self
             .effective_cache_write_input_tokens
             .saturating_add(event_effective_writes);
-        if event.status >= 400 {
+        if event.is_error() {
             self.error_count = self.error_count.saturating_add(1);
         }
         self.latency_count = self.latency_count.saturating_add(1);
