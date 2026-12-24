@@ -7,8 +7,8 @@ use cc_lb_storage_api::{
     StorageError, StorageResult, model_filter_like_patterns,
 };
 use chrono::{DateTime, Utc};
-use sqlx::{Postgres, QueryBuilder, Row};
-use std::time::Duration;
+use sqlx::{Arguments as _, Postgres, QueryBuilder, Row, postgres::PgArguments};
+use std::{sync::atomic::Ordering, time::Duration};
 
 use super::request_event_list_sql::{
     self, parse_audio_activity, parse_event_kind, parse_ingress_provider, parse_protocol,
@@ -26,9 +26,49 @@ pub(super) mod row;
 
 const KEY_SEQUENCE_SCALE: u64 = 1_000_000;
 
-/// Poll interval while waiting for the snapshot xmin horizon to pass the
+/// Poll interval while waiting for the event horizon to pass the
 /// stable-ceiling snapshot's xmax.
 const STABLE_SEQ_CEILING_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+/// Lowest transaction that may still commit a request event. Bind
+/// [`foreign_xids`] as `$1`.
+///
+/// Without foreign transactions this is `pg_snapshot_xmin`. When the oldest
+/// running transaction belongs to another database, it is the oldest running
+/// one that does not. It never decreases: an xid stays in one database for
+/// life, and every unidentified xid still blocks. A standby lists no running
+/// xids separately, so it keeps `pg_snapshot_xmin`.
+///
+/// Never use it inside a transaction that writes request events: a snapshot
+/// omits its own xid from the running list.
+macro_rules! event_horizon {
+    () => {
+        include_str!("event_horizon.sql")
+    };
+}
+pub(super) use event_horizon;
+
+/// Running transactions that PostgreSQL shows belong to another database.
+///
+/// Read this before the snapshot that applies [`event_horizon`]. A transaction
+/// that ends in between no longer runs, and one that starts in between is not
+/// listed and blocks.
+pub(super) async fn foreign_xids(storage: &PostgresStorage) -> StorageResult<Vec<String>> {
+    if storage.foreign_xids_denied.load(Ordering::Relaxed) {
+        return Ok(Vec::new());
+    }
+    match sqlx::query_scalar(include_str!("foreign_xids.sql"))
+        .fetch_one(&storage.pool)
+        .await
+    {
+        // Without access nothing is provably foreign, so every xid blocks.
+        Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("42501") => {
+            storage.foreign_xids_denied.store(true, Ordering::Relaxed);
+            Ok(Vec::new())
+        }
+        other => other.map_err(map_sqlx_error),
+    }
+}
 
 #[async_trait]
 impl CacheKeepaliveProjectionStore for PostgresStorage {
@@ -126,24 +166,30 @@ impl RequestEventStore for PostgresStorage {
     /// Returns the highest `seq` that is safe to treat as "current" for a
     /// subsequent `query_request_events_between_cursors` call.
     ///
-    /// Uses the same `pg_snapshot_xmin` horizon as that query. A plain
+    /// Uses the same event horizon as that query. A plain
     /// `MAX(seq)` is unsound here: `BIGSERIAL` values are allocated by
     /// `nextval()` before commit, so a transaction with a lower xid can
     /// commit *after* one with a higher xid whose row already counts toward
     /// `MAX(seq)`. If callers advance a "last seen" bookmark to that
     /// uncapped `MAX(seq)`, the lower-xid row can still be behind
-    /// `pg_snapshot_xmin` at query time, be excluded by the between-cursors
+    /// the event horizon at query time, be excluded by the between-cursors
     /// filter, and then be permanently skipped once the bookmark moves past
-    /// it. Capping the max to rows already below the xmin horizon keeps the
+    /// it. Capping the max to rows already below the horizon keeps the
     /// two queries consistent: anything counted here is guaranteed to be
     /// returned by a between-cursors call using an equal-or-later snapshot,
-    /// because `pg_snapshot_xmin` never decreases over time.
+    /// because the horizon never decreases over time.
     async fn current_request_event_cursor(&self) -> StorageResult<u64> {
-        let cursor = sqlx::query_scalar::<_, i64>(include_str!("current_request_event_cursor.sql"))
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(map_sqlx_error)?
-            .unwrap_or(0);
+        let foreign = foreign_xids(self).await?;
+        let cursor = sqlx::query_scalar::<_, i64>(concat!(
+            "SELECT seq FROM request_events_v1 WHERE tx_id < ",
+            event_horizon!(),
+            " ORDER BY seq DESC LIMIT 1"
+        ))
+        .bind(foreign)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_error)?
+        .unwrap_or(0);
         i64_to_u64(cursor, "request event cursor")
     }
 
@@ -159,11 +205,17 @@ impl RequestEventStore for PostgresStorage {
         if limit == 0 || until <= after {
             return Ok(Vec::new());
         }
-        let mut builder = QueryBuilder::<Postgres>::new(row::CURSOR_SQL_PREFIX);
+        let mut arguments = PgArguments::default();
+        // Bound first: `event_horizon.sql` reads `$1`.
+        arguments
+            .add(foreign_xids(self).await?)
+            .map_err(sqlx::Error::Encode)
+            .map_err(map_sqlx_error)?;
+        let mut builder = QueryBuilder::with_arguments(row::CURSOR_SQL_PREFIX, arguments);
         builder.push_bind(u64_to_i64(after, "request event cursor after")?);
         builder.push(" AND seq <= ");
         builder.push_bind(u64_to_i64(until, "request event cursor until")?);
-        builder.push(" AND tx_id < pg_snapshot_xmin(pg_current_snapshot())");
+        builder.push(concat!(" AND tx_id < ", event_horizon!()));
 
         if let Some(principal_id) = filters.principal_id.as_deref() {
             builder.push(" AND principal_id = ");
@@ -297,13 +349,13 @@ impl RequestEventStore for PostgresStorage {
     /// `S`, so every transaction in flight at `S` has an xid `< N`. (Note
     /// that `pg_snapshot_xmax` is `latestCompletedXid + 1`, not "first
     /// unassigned xid", so it cannot bound running writers.) The call then
-    /// waits until `pg_snapshot_xmin > N`: once `N` has committed, any xid
+    /// waits until the event horizon passes `N`: once `N` has committed, any xid
     /// `< N` still running lies below xmax and in xip, keeping xmin at or
     /// below it; with none running, xmin moves past `N`. Appends assign their
     /// xid before `nextval()` (`insert_request_event_in_tx`), so a row with
     /// `seq <= MAX(seq)` not visible in `S` belonged to a transaction in
     /// flight at `S`. When the wait ends, every row at or below the returned
-    /// ceiling is final and lies below the export's xmin guard: paging
+    /// ceiling is final and lies below the export's horizon guard: paging
     /// `seq > after` up to this ceiling never steps past a lower seq that
     /// commits later.
     async fn request_event_stable_seq_ceiling(&self, max_wait: Duration) -> StorageResult<u64> {
@@ -331,9 +383,12 @@ impl RequestEventStore for PostgresStorage {
             tx.commit().await.map_err(map_sqlx_error)?;
             let ceiling = i64_to_u64(ceiling, "request event stable seq ceiling")?;
             loop {
-                let settled = sqlx::query_scalar::<_, bool>(
-                    "SELECT pg_snapshot_xmin(pg_current_snapshot()) > $1::text::xid8",
-                )
+                let settled = sqlx::query_scalar::<_, bool>(concat!(
+                    "SELECT ",
+                    event_horizon!(),
+                    " > $2::text::xid8"
+                ))
+                .bind(foreign_xids(self).await?)
                 .bind(&marker_xid)
                 .fetch_one(&self.pool)
                 .await

@@ -181,11 +181,9 @@ impl ConformanceBackend for PostgresConformanceBackend {
     ) -> anyhow::Result<()> {
         for _ in 0..600 {
             let eligible = sqlx::query_scalar::<_, bool>(
-                "SELECT NOT EXISTS ( \
-                     SELECT 1 FROM request_events_v1 \
-                     WHERE COALESCE(tx_id, '0'::xid8) >= pg_snapshot_xmin(pg_current_snapshot()) \
-                 )",
+                concat!("SELECT NOT EXISTS (SELECT 1 FROM request_events_v1 WHERE COALESCE(tx_id, '0'::xid8) >= ", include_str!("../../cc-lb-storage-postgres/src/adapter/event_horizon.sql"), ")"),
             )
+            .bind(sqlx::query_scalar::<_, Vec<String>>(include_str!("../../cc-lb-storage-postgres/src/adapter/foreign_xids.sql")).fetch_one(storage.pool()).await?)
             .fetch_one(storage.pool())
             .await?;
 

@@ -57,6 +57,8 @@ pub struct PostgresStorage {
     pub(crate) gemini_hint_tx: tokio::sync::broadcast::Sender<GeminiCacheHint>,
     pub(crate) model_cooldown_tx: tokio::sync::broadcast::Sender<ModelCooldownNotice>,
     pub(crate) notifier_running: Arc<AtomicBool>,
+    /// The role may not read other sessions, so stop asking.
+    pub(crate) foreign_xids_denied: Arc<AtomicBool>,
     pub(crate) notifier_connection_state: Arc<NotifierConnectionState>,
 }
 
@@ -74,6 +76,7 @@ impl PostgresStorage {
             gemini_hint_tx: notifier::sender(),
             model_cooldown_tx: notifier::sender(),
             notifier_running: Arc::new(AtomicBool::new(false)),
+            foreign_xids_denied: Arc::new(AtomicBool::new(false)),
             notifier_connection_state: Arc::new(NotifierConnectionState::new_disconnected()),
         }
     }
