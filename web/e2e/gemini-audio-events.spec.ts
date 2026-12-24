@@ -173,6 +173,12 @@ for (const width of [1440, 390]) {
     await expect(drawer.getByText('List price unavailable')).toBeVisible();
     await expect(drawer.getByText('No cost', { exact: true })).toHaveCount(0);
     await expect(drawer.getByText('First response')).toBeVisible();
+    // A turning chevron is wider than its box: measure the settled drawer.
+    await drawer.evaluate((root) =>
+      Promise.all(
+        root.getAnimations({ subtree: true }).map(({ finished }) => finished),
+      ),
+    );
     const overflow = await drawer.evaluate((root) =>
       [root, ...root.querySelectorAll('table, section')].some(
         (element) => element.scrollWidth > element.clientWidth + 1,

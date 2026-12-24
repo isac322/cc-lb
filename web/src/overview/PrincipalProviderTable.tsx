@@ -152,10 +152,9 @@ export const PrincipalProviderTable = memo(function PrincipalProviderTable({
     () => PROVIDER_FAMILIES.filter((provider) => providers.includes(provider)),
     [providers],
   );
-  // The widths fit four providers; every further column needs its own room.
-  const extra = Math.max(0, activeProviders.length - 4) * 110;
-  const wide = width === 0 || width >= 780 + extra;
-  const narrow = !wide && width < 680 + extra;
+  // What the columns need: each provider's figures, then the fixed ones.
+  const wide = width === 0 || width >= 380 + activeProviders.length * 120;
+  const narrow = !wide && width < 248 + activeProviders.length * 108;
   const medium = !wide && !narrow;
   const columnProviders = narrow ? [] : activeProviders;
   const sortedRows = useMemo(() => {
