@@ -16,7 +16,6 @@ import {
   configSettingName,
 } from '../../lib/configEditorModel';
 import { useLocale } from '../../lib/locale';
-import { usePreviewVariant } from '../../lib/previewVariants';
 import { useConfigEditor, useConfigHistory } from '../../lib/queries';
 import { useElementWidth } from '../kit/useElementWidth';
 import { PermissionState } from '../ui/PermissionState';
@@ -125,7 +124,6 @@ export function SettingsPage({
 }) {
   const can = useOrdinaryPermission();
   const canEdit = can('config:update');
-  const form = usePreviewVariant('settings') === 'form';
   const { effective: locale } = useLocale();
   const editor = useConfigEditor();
   const history = useConfigHistory();
@@ -328,7 +326,6 @@ export function SettingsPage({
             replacements: draft.replacements,
             issues: reported,
             canEdit,
-            form,
             isOpen: (path) => openRows.has(path),
             setOpen,
             typing,
@@ -341,7 +338,6 @@ export function SettingsPage({
       canEdit,
       data,
       draft,
-      form,
       openRows,
       reported,
       setOpen,

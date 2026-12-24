@@ -622,7 +622,10 @@ function PaletteBody({ onClose }: { onClose: (leaving: boolean) => void }) {
               icon: <ProviderLogo provider={provider} size={16} />,
               target: {
                 to: '/upstreams',
-                search: { selectedId: upstream.id },
+                search: {
+                  selectedId: upstream.id,
+                  view: fault?.action?.search.view,
+                },
               },
             };
           }),

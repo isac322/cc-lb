@@ -465,8 +465,14 @@ export async function openUpstreams(page: Page): Promise<void> {
   ).toBeVisible();
 }
 
-export async function openUpstream(page: Page, id: string): Promise<void> {
-  await page.goto(`/upstreams?selectedId=${encodeURIComponent(id)}&view=setup`);
+export async function openUpstream(
+  page: Page,
+  id: string,
+  view: 'usage' | 'setup' = 'setup',
+): Promise<void> {
+  await page.goto(
+    `/upstreams?selectedId=${encodeURIComponent(id)}&view=${view}`,
+  );
 }
 
 /** Opens Add upstream and walks to the API-key Key step. */

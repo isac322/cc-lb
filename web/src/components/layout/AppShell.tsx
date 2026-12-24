@@ -18,7 +18,6 @@ import {
   type AdminSession,
   useAuthSessionContext,
 } from '../../lib/authSession';
-import { usePreviewVariant } from '../../lib/previewVariants';
 import { PROVIDER_LABELS } from '../../lib/providers';
 import { cx } from '../ui/primitives';
 import { useConnection } from './connection';
@@ -28,7 +27,7 @@ import { PhoneBar } from './PhoneBar';
 import { PAGE_TITLE_ID } from './pageTitle';
 import { RolePreviewBar } from './RolePreviewBar';
 import { useRegisteredShellTitle } from './shellTitle';
-import { NavBar, type ShellLayout, TitleBar, TitleRow } from './TopBar';
+import { TitleBar } from './TopBar';
 import { DESKTOP_QUERY, SHORT_QUERY, useMediaQuery } from './useMediaQuery';
 import { useShellMetrics } from './useShellMetrics';
 
@@ -120,10 +119,8 @@ export function AppShell({
   children: ReactNode;
   onCommandPalette: () => void;
 }) {
-  const navigation = usePreviewVariant('nav');
   const desktop = useMediaQuery(DESKTOP_QUERY);
   const short = useMediaQuery(SHORT_QUERY);
-  const layout: ShellLayout = desktop ? navigation : 'phone';
   const { collapsed, toggle } = useRailCollapsed();
   const { current, provider } = useDesignNavigation();
   const registered = useRegisteredShellTitle();
@@ -139,14 +136,13 @@ export function AppShell({
 
   const roleRef = useRef<HTMLDivElement>(null);
   const topRef = useRef<HTMLDivElement>(null);
-  const titleRef = useRef<HTMLDivElement>(null);
   const tabsRef = useRef<HTMLElement>(null);
   useShellMetrics(
-    { role: roleRef, top: topRef, title: titleRef, tabs: tabsRef },
-    { short, layoutKey: `${layout}:${previewing}` },
+    { role: roleRef, top: topRef, tabs: tabsRef },
+    { short, layoutKey: `${desktop}:${previewing}` },
   );
   return (
-    <div data-shell={layout} className="min-h-dvh bg-ground text-text">
+    <div className="min-h-dvh bg-ground text-text">
       <a
         href={`#${MAIN_ID}`}
         onClick={(event) => {
@@ -160,7 +156,7 @@ export function AppShell({
       </a>
       <RolePreviewBar ref={roleRef} />
       <div className="flex">
-        {layout === 'rail' ? (
+        {desktop ? (
           <NavRail
             collapsed={collapsed}
             onToggleCollapsed={toggle}
@@ -168,20 +164,13 @@ export function AppShell({
           />
         ) : null}
         <div className="flex min-h-[calc(100dvh-var(--shell-role,0px))] min-w-0 flex-1 flex-col">
-          {layout === 'bar' ? (
-            <>
-              <NavBar ref={topRef} onCommandPalette={onCommandPalette} />
-              <TitleRow ref={titleRef} title={title} />
-            </>
-          ) : (
-            <TitleBar
-              ref={topRef}
-              title={title}
-              layout={layout}
-              onCommandPalette={onCommandPalette}
-            />
-          )}
-          {layout === 'phone' ? <PhoneBar ref={tabsRef} /> : null}
+          <TitleBar
+            ref={topRef}
+            title={title}
+            desktop={desktop}
+            onCommandPalette={onCommandPalette}
+          />
+          {desktop ? null : <PhoneBar ref={tabsRef} />}
           {/* The document scrolls; the sheet grows with its page and clears
               the phone bar. */}
           <main
@@ -189,10 +178,9 @@ export function AppShell({
             tabIndex={-1}
             className={cx(
               'flex min-w-0 flex-1 flex-col bg-bg outline-none',
-              layout === 'phone'
-                ? 'pb-[var(--shell-bottom)]'
-                : 'mb-[var(--shell-inset)] mr-[var(--shell-inset)] rounded-b-[10px]',
-              layout === 'bar' && 'ml-[var(--shell-inset)]',
+              desktop
+                ? 'mb-[var(--shell-inset)] mr-[var(--shell-inset)] rounded-b-[10px]'
+                : 'pb-[var(--shell-bottom)]',
             )}
           >
             {children}

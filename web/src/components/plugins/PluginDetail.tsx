@@ -157,7 +157,7 @@ function ReferenceRow({
             <Link
               key="link"
               to="/upstreams"
-              search={{ selectedId: reference.upstream_id }}
+              search={{ selectedId: reference.upstream_id, view: 'setup' }}
               className={link}
             >
               {reference.upstream_name ?? reference.upstream_id}

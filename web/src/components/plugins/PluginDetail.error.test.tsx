@@ -239,7 +239,7 @@ test('every use links to the place that holds it', async () => {
   expect(defaults.getAttribute('href')).toBe('/plugins?tab=defaults');
   expect(
     screen.getByRole('link', { name: 'claude-max' }).getAttribute('href'),
-  ).toBe('/upstreams?selectedId=upstream-1');
+  ).toBe('/upstreams?selectedId=upstream-1&view=setup');
 });
 
 test('Add to defaults appends the plugin', async () => {

@@ -49,6 +49,13 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+const connectionSection = () =>
+  waitFor(() => {
+    const section = document.getElementById('upstream-connection');
+    if (!section) throw new Error('No Connection section');
+    return section;
+  });
+
 async function openPane(
   kind: Upstream['kind'],
   overrides: Partial<Upstream> = {},
@@ -59,15 +66,15 @@ async function openPane(
     replies,
   });
   await renderUpstreams('?selectedId=id-k&view=setup');
-  const connection = await waitFor(() => {
-    const section = document.getElementById('upstream-connection');
-    if (!section) throw new Error('No Connection section');
-    return section;
-  });
-  return { server, connection };
+  return { server, connection: await connectionSection() };
 }
 
-const usageCard = () => screen.findByTestId('api-usage-card');
+const openTab = async (name: 'Usage' | 'Connection') =>
+  fireEvent.click(await screen.findByRole('tab', { name }));
+const usageCard = async () => {
+  await openTab('Usage');
+  return screen.findByTestId('api-usage-card');
+};
 
 describe('key check', () => {
   test.each([
@@ -165,7 +172,7 @@ describe('key check', () => {
 
 describe('usage reports', () => {
   test('stopped reports name the fix once, beside the figures', async () => {
-    const { connection } = await openPane(
+    await openPane(
       'anthropic_api_key',
       {},
       {
@@ -179,8 +186,10 @@ describe('usage reports', () => {
     expect(await within(card).findByText('Last report')).toBeDefined();
     expect(card.textContent).toContain('Usage reports stopped.');
     expect(card.textContent).toContain('role to Admin');
-    expect(within(connection).queryByTestId('api-key-usage-mode')).toBeNull();
-    expect(connection.textContent).not.toContain('role to Admin');
+    await openTab('Connection');
+    await connectionSection();
+    expect(screen.queryByTestId('api-key-usage-mode')).toBeNull();
+    expect(document.body.textContent).not.toContain('role to Admin');
   });
 
   test('an outage at the provider asks for no key or role change', async () => {
@@ -191,6 +200,10 @@ describe('usage reports', () => {
     );
     const card = await usageCard();
     expect(await within(card).findByText('Last report')).toBeDefined();
+    expect(document.body.textContent).not.toContain('role to Admin');
+    expect(document.body.textContent).not.toContain('Usage reports stopped');
+    await openTab('Connection');
+    await connectionSection();
     expect(document.body.textContent).not.toContain('role to Admin');
     expect(document.body.textContent).not.toContain('Usage reports stopped');
   });
@@ -339,46 +352,39 @@ describe('switching to workload identity', () => {
     },
   });
 
-  test.each(['sections', 'tabs', 'summary'])(
-    'in %s, a switch the server cannot take stays, with its reason',
-    async (upstreamPage) => {
-      window.localStorage.setItem(
-        'cclb.preview.variants',
-        JSON.stringify({ upstreamPage }),
-      );
-      for (const kind of [
-        'anthropic_api_key',
-        'openai_api_key',
-        'gemini_api_key',
-        'vertex_credential',
+  test('a switch the server cannot take stays, with its reason', async () => {
+    for (const kind of [
+      'anthropic_api_key',
+      'openai_api_key',
+      'gemini_api_key',
+      'vertex_credential',
+    ] as const) {
+      for (const [replies, reason] of [
+        [catalog(false), /turned off in the server configuration/],
+        [catalog(true, ['other']), /No workload identity fits this provider/],
       ] as const) {
-        for (const [replies, reason] of [
-          [catalog(false), /turned off in the server configuration/],
-          [catalog(true, ['other']), /No workload identity fits this provider/],
-        ] as const) {
-          const { connection } = await openPane(
-            kind,
-            { api_key_access: ACCEPTED },
-            replies,
-          );
-          const button = await waitFor(() => {
-            const found = within(connection).getByRole('button', {
-              name: NAME,
-            });
-            expect(found.getAttribute('aria-disabled')).toBe('true');
-            return found;
+        const { connection } = await openPane(
+          kind,
+          { api_key_access: ACCEPTED },
+          replies,
+        );
+        const button = await waitFor(() => {
+          const found = within(connection).getByRole('button', {
+            name: NAME,
           });
-          expect(connection.textContent).not.toMatch(reason);
-          fireEvent.click(button);
-          expect(await screen.findByText(reason)).toBeDefined();
-          expect(
-            screen.queryByRole('dialog', { name: /workload identity/i }),
-          ).toBeNull();
-          cleanup();
-        }
+          expect(found.getAttribute('aria-disabled')).toBe('true');
+          return found;
+        });
+        expect(connection.textContent).not.toMatch(reason);
+        fireEvent.click(button);
+        expect(await screen.findByText(reason)).toBeDefined();
+        expect(
+          screen.queryByRole('dialog', { name: /workload identity/i }),
+        ).toBeNull();
+        cleanup();
       }
-    },
-  );
+    }
+  });
 
   test('a switch the server can take opens the dialog', async () => {
     const { connection } = await openPane(

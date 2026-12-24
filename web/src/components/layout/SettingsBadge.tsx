@@ -3,12 +3,12 @@ import { cx } from '../ui/primitives';
 
 /**
  * Settings edits that are not saved, or saved but not running yet. The words
- * where there is room, else a dot: on the corner of an icon, or after a name.
+ * where there is room, else a dot on the corner of an icon.
  */
 export function SettingsBadge({
   form = 'words',
 }: {
-  form?: 'words' | 'corner' | 'dot';
+  form?: 'words' | 'corner';
 }) {
   const { label, tone, srLabel } = useSettingsMarker();
   if (label === null) return null;
@@ -21,9 +21,7 @@ export function SettingsBadge({
               'ml-auto whitespace-nowrap text-caption font-medium',
               warn ? 'text-warn-text' : 'text-text-muted',
             )
-          : form === 'corner'
-            ? 'shell-corner pt-0.5'
-            : undefined
+          : 'shell-corner pt-0.5'
       }
     >
       {form === 'words' ? (

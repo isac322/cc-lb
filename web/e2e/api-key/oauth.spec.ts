@@ -120,13 +120,14 @@ test.describe('OAuth pane', () => {
     toasts,
   }) => {
     await serveOAuth(routeEnvelope, oauthUpstream(null));
-    await openUpstream(page, OAUTH_ID);
+    await openUpstream(page, OAUTH_ID, 'usage');
 
     await expect(page.getByRole('heading', { name: 'Limits', exact: true })).toBeVisible();
     await expect(page.getByTestId('api-usage-card')).toHaveCount(0);
     await expect(page.getByTestId('api-key-credits')).toHaveCount(0);
-    await expect(page.getByTestId('api-key-access')).toHaveCount(0);
+    await page.getByRole('tab', { name: 'Connection' }).click();
     await expect(endpointRow(page)).toContainText(/Anthropic\s*default/);
+    await expect(page.getByTestId('api-key-access')).toHaveCount(0);
     await expect(
       endpointRow(page).getByRole('button', { name: 'Change endpoint' }),
     ).toBeVisible();

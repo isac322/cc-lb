@@ -184,7 +184,7 @@ test.describe('API usage card', () => {
               },
             }),
           );
-          await openUpstream(page, upstream.id);
+          await openUpstream(page, upstream.id, 'usage');
           await expect(cell(page, 'Cost')).toContainText(figure);
           await expect(cell(page, 'Cost')).toContainText(caption);
           await card(page).getByRole('radio', { name: 'Cost' }).click();
@@ -214,7 +214,7 @@ test.describe('API usage card', () => {
   }) => {
     const upstream = await seedApiKeyUpstream({ key: apiKey('reported') });
     await serve(routeEnvelope, upstream, ORG_OK, 200, usage());
-    await openUpstream(page, upstream.id);
+    await openUpstream(page, upstream.id, 'usage');
     await expect(cell(page, 'Tokens')).toContainText('48.2');
     await expect(cell(page, 'Tokens')).toContainText(
       /includes traffic outside cc.lb/,
@@ -239,7 +239,7 @@ test.describe('API usage card', () => {
     await serve(routeEnvelope, upstream, ORG_OK, 500, {
       error: 'storage_unavailable',
     });
-    await openUpstream(page, upstream.id);
+    await openUpstream(page, upstream.id, 'usage');
     await expect(
       card(page).getByText('This month could not be loaded'),
     ).toBeVisible();
@@ -254,7 +254,7 @@ test.describe('API usage card', () => {
     toasts,
   }) => {
     const upstream = await seedApiKeyUpstream({ key: apiKey('custom-zero') });
-    await openUpstream(page, upstream.id);
+    await openUpstream(page, upstream.id, 'usage');
     await expect(cell(page, 'Tokens')).toContainText('0');
     await expect(cell(page, 'Tokens')).toContainText('cc-lb traffic only');
     await expect(cell(page, 'Cost')).toContainText('$0.00');

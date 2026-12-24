@@ -302,10 +302,7 @@ function RunFact({
 }
 
 /** The warm-up runs of an upstream and what they add up to, in one word. */
-export function useWarmupStatus(
-  upstream: Upstream,
-  credentialNoticeShown: boolean,
-) {
+function useWarmupStatus(upstream: Upstream, credentialNoticeShown: boolean) {
   const summaryQ = useWarmupSummary(upstream.id);
   const { byId } = useUpstreamStates();
   const lanes: readonly WarmupLaneSummary[] = summaryQ.data?.lanes ?? [];
@@ -717,7 +714,6 @@ function WarmupCardMinimalInner({
   return (
     <>
       <SetupRow
-        id="upstream-warmup"
         data-testid="warmup-card"
         title="Warm-up"
         titleAddon={

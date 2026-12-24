@@ -12,7 +12,6 @@ import { isPermissionDenied } from '../../../lib/api';
 import { useOrdinaryPermission } from '../../../lib/authSession';
 import { useUpstreamStates } from '../../../lib/hooks/useUpstreamStates';
 import { useNumbers } from '../../../lib/numbers';
-import { usePreviewVariant } from '../../../lib/previewVariants';
 import { providerOf } from '../../../lib/providers';
 import {
   type Upstream,
@@ -193,8 +192,7 @@ export function UpstreamsPage() {
   const navigate = upstreamsRoute.useNavigate();
   const { cost } = useNumbers();
   const measured = useSplitLayout();
-  const tableOnly = usePreviewVariant('upstreams') === 'table';
-  const comparing = tableOnly || search.compare === true;
+  const comparing = search.compare === true;
 
   const inventory = useUpstreams();
   const { byId, limitsPending, billing, settling } = useUpstreamStates();
@@ -343,7 +341,7 @@ export function UpstreamsPage() {
           title="Upstreams"
           data-testid="upstreams-compare"
           actions={
-            ready && states.length > 0 && !tableOnly ? (
+            ready && states.length > 0 ? (
               <Button onClick={() => patch({ compare: false })}>
                 Back to list
               </Button>

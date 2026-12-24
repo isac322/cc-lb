@@ -85,8 +85,8 @@ export function WifDetailSection({
   canRecheck?: boolean;
   canSwitchToStoredSecret?: boolean;
   applyErrorOverride?: string | null;
-  /** The endpoint row, unless the page shows it elsewhere. */
-  endpoint?: ReactNode;
+  /** The endpoint row; the page holds its editing state. */
+  endpoint: ReactNode;
   details?: ReactNode;
   /** Left out for roles that cannot change credentials. */
   onEditWif: (() => void) | undefined;

@@ -1,6 +1,6 @@
 import { Link } from '@tanstack/react-router';
 import { Input } from '@ui-sdk/react/input';
-import { ChevronDown, TriangleAlert } from 'lucide-react';
+import { TriangleAlert } from 'lucide-react';
 import { type ReactNode, useId, useState } from 'react';
 import type { ConfigValidationIssue } from '../../lib/api';
 import {
@@ -192,10 +192,7 @@ function withValue(
 /** The pressed button disappears with its reason; the keyboard stays here. */
 function keepFocus(button: HTMLElement) {
   const row = button.closest('[data-config-path]');
-  (
-    row?.querySelector<HTMLElement>('[data-row-done]') ??
-    row?.querySelector<HTMLElement>('[data-field-path]')
-  )?.focus();
+  row?.querySelector<HTMLElement>('[data-row-done]')?.focus();
 }
 
 /** Buttons of an opened row. Enter does what Done does. */
@@ -220,21 +217,18 @@ function RowActions({
   onReset: () => void;
   onUnset?: () => void;
 }) {
-  const { form, setOpen } = useSettings();
-  if (form && !changed && !isSet) return null;
+  const { setOpen } = useSettings();
   return (
-    <div className={cx('flex flex-wrap items-center gap-1', !form && '-ml-3')}>
-      {form ? null : (
-        <Button
-          variant="ghost"
-          className="!text-text"
-          aria-label={`Done with ${name}`}
-          data-row-done=""
-          onClick={onDone ?? (() => setOpen(path, false))}
-        >
-          Done
-        </Button>
-      )}
+    <div className="-ml-3 flex flex-wrap items-center gap-1">
+      <Button
+        variant="ghost"
+        className="!text-text"
+        aria-label={`Done with ${name}`}
+        data-row-done=""
+        onClick={onDone ?? (() => setOpen(path, false))}
+      >
+        Done
+      </Button>
       {changed ? (
         <Button
           variant="ghost"
@@ -269,55 +263,6 @@ function RowActions({
   );
 }
 
-function RowFooter({ children }: { children: ReactNode }) {
-  const { form } = useSettings();
-  return (
-    <div
-      className={
-        form ? '-ml-3 flex flex-wrap items-center gap-1' : 'flex flex-col gap-2'
-      }
-    >
-      {children}
-    </div>
-  );
-}
-
-/** Help and facts: open in a row being edited, on demand in the form. */
-function RowDetails({ name, children }: { name: string; children: ReactNode }) {
-  const { form } = useSettings();
-  const [open, setOpen] = useState(false);
-  const id = useId();
-  if (!form) return children;
-  return (
-    <>
-      <Button
-        variant="ghost"
-        aria-expanded={open}
-        aria-controls={open ? id : undefined}
-        aria-label={`${name}, details`}
-        iconRight={
-          <ChevronDown
-            aria-hidden="true"
-            strokeWidth={1.75}
-            className={cx(
-              'transition-transform motion-reduce:transition-none',
-              open && 'rotate-180',
-            )}
-          />
-        }
-        onClick={() => setOpen((shown) => !shown)}
-      >
-        Details
-      </Button>
-      {open ? (
-        <div id={id} className="order-last basis-full pb-1 pl-3">
-          {children}
-        </div>
-      ) : null}
-    </>
-  );
-}
-
 /**
  * Keeps typing simple in an opened row: Enter closes it, Escape puts back what
  * was there when it opened.
@@ -331,15 +276,13 @@ function EditorFrame({
   onDone?: () => void;
   children: ReactNode;
 }) {
-  const { form, value, setOpen, setTyping, leaveField, onChange } =
-    useSettings();
+  const { value, setOpen, setTyping, leaveField, onChange } = useSettings();
   const [opened] = useState(() => getConfigValue(value, path));
   return (
     <div
       onBlur={leaveField}
       onKeyDown={(event) => {
         if (
-          form ||
           event.defaultPrevented ||
           !(event.target instanceof HTMLInputElement) ||
           !event.currentTarget.contains(event.target)
@@ -454,7 +397,7 @@ function detailFacts(
 
 function ScalarRow({ row }: { row: Extract<SettingRow, { kind: 'value' }> }) {
   const settings = useSettings();
-  const { data, value, canEdit, form, isOpen, setOpen, onChange } = settings;
+  const { data, value, canEdit, isOpen, setOpen, onChange } = settings;
   const { typing, setTyping } = settings;
   const { effective: locale } = useLocale();
   const errorId = useId();
@@ -511,7 +454,7 @@ function ScalarRow({ row }: { row: Extract<SettingRow, { kind: 'value' }> }) {
         : null,
   );
   const editable = canEdit && info.type !== 'unknown';
-  const editing = editable && (form || isOpen(path));
+  const editing = editable && isOpen(path);
   return (
     <ValueRow
       label={name}
@@ -551,29 +494,25 @@ function ScalarRow({ row }: { row: Extract<SettingRow, { kind: 'value' }> }) {
         <>
           {risk ? <Risk>{risk}</Risk> : null}
           <OverrideHelp reading={reading} />
-          <RowFooter>
-            <RowDetails name={name}>
-              <Facts rows={facts} />
-            </RowDetails>
-            {canEdit ? (
-              <RowActions
-                name={name}
-                path={path}
-                changed={reading.changed}
-                isSet={!reading.isDefault}
-                defaultText={fallbackText(path, reading, locale)}
-                onDone={done}
-                onReset={() => {
-                  write(cloneJson(reading.file));
-                  setTyping(null);
-                }}
-                onUnset={() => {
-                  write(undefined);
-                  setTyping(null);
-                }}
-              />
-            ) : null}
-          </RowFooter>
+          <Facts rows={facts} />
+          {canEdit ? (
+            <RowActions
+              name={name}
+              path={path}
+              changed={reading.changed}
+              isSet={!reading.isDefault}
+              defaultText={fallbackText(path, reading, locale)}
+              onDone={done}
+              onReset={() => {
+                write(cloneJson(reading.file));
+                setTyping(null);
+              }}
+              onUnset={() => {
+                write(undefined);
+                setTyping(null);
+              }}
+            />
+          ) : null}
         </>
       }
     />
@@ -588,7 +527,6 @@ function SecretRow({ path }: { path: SecretPath }) {
     replacements,
     issues,
     canEdit,
-    form,
     isOpen,
     setOpen,
     onChange,
@@ -612,7 +550,7 @@ function SecretRow({ path }: { path: SecretPath }) {
           ? `Set by ${overrideSource(reading.override)}`
           : `No ${word} stored`;
   const removed = !stored && reading.file !== undefined;
-  const editing = canEdit && (form || isOpen(path));
+  const editing = canEdit && isOpen(path);
   return (
     <ValueRow
       label={name}
@@ -658,42 +596,38 @@ function SecretRow({ path }: { path: SecretPath }) {
       details={
         <>
           {risk ? <Risk>{risk}</Risk> : null}
-          <RowFooter>
-            <RowDetails name={name}>
-              <Facts
-                rows={[
-                  { label: 'Config key', value: <ConfigKey path={path} /> },
-                  ...(format ? [{ label: 'Format', value: format }] : []),
-                ]}
-              />
-            </RowDetails>
-            {canEdit ? (
-              <RowActions
-                name={name}
-                path={path}
-                changed={replacement !== null || reading.changed}
-                isSet={stored}
-                defaultText={null}
-                onReset={() => {
-                  replaceSecret(path, null);
-                  if (reading.changed)
-                    onChange(
-                      (reading.file === undefined
-                        ? unsetConfigValue(value, path)
-                        : setConfigValue(
-                            value,
-                            path,
-                            reading.file,
-                          )) as JsonObject,
-                    );
-                }}
-                onUnset={() => {
-                  replaceSecret(path, null);
-                  onChange(unsetConfigValue(value, path) as JsonObject);
-                }}
-              />
-            ) : null}
-          </RowFooter>
+          <Facts
+            rows={[
+              { label: 'Config key', value: <ConfigKey path={path} /> },
+              ...(format ? [{ label: 'Format', value: format }] : []),
+            ]}
+          />
+          {canEdit ? (
+            <RowActions
+              name={name}
+              path={path}
+              changed={replacement !== null || reading.changed}
+              isSet={stored}
+              defaultText={null}
+              onReset={() => {
+                replaceSecret(path, null);
+                if (reading.changed)
+                  onChange(
+                    (reading.file === undefined
+                      ? unsetConfigValue(value, path)
+                      : setConfigValue(
+                          value,
+                          path,
+                          reading.file,
+                        )) as JsonObject,
+                  );
+              }}
+              onUnset={() => {
+                replaceSecret(path, null);
+                onChange(unsetConfigValue(value, path) as JsonObject);
+              }}
+            />
+          ) : null}
         </>
       }
     />
@@ -702,7 +636,7 @@ function SecretRow({ path }: { path: SecretPath }) {
 
 /** An optional block such as TLS: on and off, its settings are rows below. */
 function BlockRow({ path }: { path: string }) {
-  const { data, value, issues, canEdit, form, isOpen, setOpen, onChange } =
+  const { data, value, issues, canEdit, isOpen, setOpen, onChange } =
     useSettings();
   const name = configSettingName(path);
   const { text } = configSettingText(path);
@@ -710,7 +644,7 @@ function BlockRow({ path }: { path: string }) {
   const on = isJsonObject(reading.draft);
   const wasOn = isJsonObject(reading.file);
   const messages = toMessages(issues.filter((issue) => issue.path === path));
-  const editing = canEdit && (form || isOpen(path));
+  const editing = canEdit && isOpen(path);
   const note =
     on !== wasOn
       ? `was ${wasOn ? 'On' : 'Off'}`
@@ -765,31 +699,25 @@ function BlockRow({ path }: { path: string }) {
       details={
         <>
           <OverrideHelp reading={reading} />
-          <RowFooter>
-            <RowDetails name={name}>
-              <Facts
-                rows={[
-                  { label: 'Config key', value: <ConfigKey path={path} /> },
-                ]}
-              />
-            </RowDetails>
-            {canEdit ? (
-              <RowActions
-                name={name}
-                path={path}
-                changed={on !== wasOn}
-                isSet={false}
-                defaultText={null}
-                onReset={() =>
-                  onChange(
-                    (wasOn
-                      ? setConfigValue(value, path, cloneJson(reading.file))
-                      : unsetConfigValue(value, path)) as JsonObject,
-                  )
-                }
-              />
-            ) : null}
-          </RowFooter>
+          <Facts
+            rows={[{ label: 'Config key', value: <ConfigKey path={path} /> }]}
+          />
+          {canEdit ? (
+            <RowActions
+              name={name}
+              path={path}
+              changed={on !== wasOn}
+              isSet={false}
+              defaultText={null}
+              onReset={() =>
+                onChange(
+                  (wasOn
+                    ? setConfigValue(value, path, cloneJson(reading.file))
+                    : unsetConfigValue(value, path)) as JsonObject,
+                )
+              }
+            />
+          ) : null}
         </>
       }
     />
@@ -798,7 +726,7 @@ function BlockRow({ path }: { path: string }) {
 
 /** The choice between alternatives; the others' settings leave the file. */
 function ChoiceRow({ row }: { row: Extract<SettingRow, { kind: 'choice' }> }) {
-  const { data, value, issues, canEdit, form, isOpen, setOpen, onChange } =
+  const { data, value, issues, canEdit, isOpen, setOpen, onChange } =
     useSettings();
   const { effective: locale } = useLocale();
   const { path, block, variants } = row;
@@ -807,7 +735,7 @@ function ChoiceRow({ row }: { row: Extract<SettingRow, { kind: 'choice' }> }) {
   const reading = readSetting(data, value, path);
   const risk = settingRisk(path);
   const messages = toMessages(issues.filter((issue) => issue.path === path));
-  const editing = canEdit && (form || isOpen(path));
+  const editing = canEdit && isOpen(path);
   const choose = (kind: string) => {
     const variant = variants.find((candidate) => candidate.kind === kind);
     if (!variant || kind === reading.shown) return;
@@ -867,33 +795,29 @@ function ChoiceRow({ row }: { row: Extract<SettingRow, { kind: 'choice' }> }) {
         <>
           {risk ? <Risk>{risk}</Risk> : null}
           <OverrideHelp reading={reading} />
-          <RowFooter>
-            <RowDetails name={name}>
-              <Facts rows={detailFacts(path, reading, locale, canEdit, null)} />
-            </RowDetails>
-            {canEdit ? (
-              <RowActions
-                name={name}
-                path={path}
-                changed={reading.changed}
-                isSet={false}
-                defaultText={null}
-                onReset={() => {
-                  if (block === 'storage') forgetDatabaseUrls();
-                  const filed = getConfigValue(data.file_config, block);
-                  onChange(
-                    (filed === undefined
-                      ? unsetConfigValue(value, block)
-                      : setConfigValue(
-                          value,
-                          block,
-                          cloneJson(filed),
-                        )) as JsonObject,
-                  );
-                }}
-              />
-            ) : null}
-          </RowFooter>
+          <Facts rows={detailFacts(path, reading, locale, canEdit, null)} />
+          {canEdit ? (
+            <RowActions
+              name={name}
+              path={path}
+              changed={reading.changed}
+              isSet={false}
+              defaultText={null}
+              onReset={() => {
+                if (block === 'storage') forgetDatabaseUrls();
+                const filed = getConfigValue(data.file_config, block);
+                onChange(
+                  (filed === undefined
+                    ? unsetConfigValue(value, block)
+                    : setConfigValue(
+                        value,
+                        block,
+                        cloneJson(filed),
+                      )) as JsonObject,
+                );
+              }}
+            />
+          ) : null}
         </>
       }
     />
@@ -907,7 +831,7 @@ const JOB_FIELD_LABELS: Record<string, string> = {
 };
 
 function JobRow({ row }: { row: Extract<SettingRow, { kind: 'job' }> }) {
-  const { data, value, issues, canEdit, form, isOpen, setOpen, onChange } =
+  const { data, value, issues, canEdit, isOpen, setOpen, onChange } =
     useSettings();
   const { typing, setTyping } = useSettings();
   const { effective: locale } = useLocale();
@@ -990,7 +914,7 @@ function JobRow({ row }: { row: Extract<SettingRow, { kind: 'job' }> }) {
     if (broken) focusField(broken.path);
     else setOpen(path, false);
   };
-  const editing = canEdit && (form || isOpen(path));
+  const editing = canEdit && isOpen(path);
   return (
     <ValueRow
       label={name}
@@ -1049,60 +973,56 @@ function JobRow({ row }: { row: Extract<SettingRow, { kind: 'job' }> }) {
       details={
         <>
           <OverrideHelp reading={reading} />
-          <RowFooter>
-            <RowDetails name={name}>
-              <Facts
-                rows={[
-                  { label: 'Config key', value: <ConfigKey path={path} /> },
-                  ...(canEdit || reading.fallback === undefined
-                    ? []
-                    : [
-                        {
-                          label: 'Default',
-                          value: summarize((entry) => entry.fallback),
-                        },
-                      ]),
-                  ...(override
-                    ? [
-                        { label: 'In the file', value: before },
-                        { label: 'Running', value: running },
-                      ]
-                    : []),
-                ]}
-              />
-            </RowDetails>
-            {canEdit ? (
-              <RowActions
-                name={name}
-                path={path}
-                changed={reading.changed}
-                isSet={!reading.isDefault}
-                defaultText={
-                  reading.fallback === undefined
-                    ? null
-                    : summarize((entry) => entry.fallback).replace(
-                        /^Every/,
-                        'every',
-                      )
-                }
-                onDone={done}
-                onReset={() =>
-                  onChange(
-                    (reading.file === undefined
-                      ? unsetConfigValue(value, path)
-                      : setConfigValue(
-                          value,
-                          path,
-                          cloneJson(reading.file),
-                        )) as JsonObject,
-                  )
-                }
-                onUnset={() =>
-                  onChange(unsetConfigValue(value, path) as JsonObject)
-                }
-              />
-            ) : null}
-          </RowFooter>
+          <Facts
+            rows={[
+              { label: 'Config key', value: <ConfigKey path={path} /> },
+              ...(canEdit || reading.fallback === undefined
+                ? []
+                : [
+                    {
+                      label: 'Default',
+                      value: summarize((entry) => entry.fallback),
+                    },
+                  ]),
+              ...(override
+                ? [
+                    { label: 'In the file', value: before },
+                    { label: 'Running', value: running },
+                  ]
+                : []),
+            ]}
+          />
+          {canEdit ? (
+            <RowActions
+              name={name}
+              path={path}
+              changed={reading.changed}
+              isSet={!reading.isDefault}
+              defaultText={
+                reading.fallback === undefined
+                  ? null
+                  : summarize((entry) => entry.fallback).replace(
+                      /^Every/,
+                      'every',
+                    )
+              }
+              onDone={done}
+              onReset={() =>
+                onChange(
+                  (reading.file === undefined
+                    ? unsetConfigValue(value, path)
+                    : setConfigValue(
+                        value,
+                        path,
+                        cloneJson(reading.file),
+                      )) as JsonObject,
+                )
+              }
+              onUnset={() =>
+                onChange(unsetConfigValue(value, path) as JsonObject)
+              }
+            />
+          ) : null}
         </>
       }
     />

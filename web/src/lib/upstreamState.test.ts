@@ -171,6 +171,26 @@ describe('faults follow the router', () => {
     });
   });
 
+  test('a fault leads to the tab that fixes it', () => {
+    const of = upstream('openai_api_key');
+    const billingStop = {
+      kind: 'openai_credit_balance_exhausted',
+      observed_at_unix_secs: NOW,
+    } as UpstreamFaultInput['billingStop'];
+    expect(faults(of, { billingStop })[0]?.action?.search).toEqual({
+      selectedId: 'u',
+      view: 'usage',
+    });
+    expect(
+      faults(upstream('openai_api_key', 'boom'))[0]?.action?.search,
+    ).toEqual({ selectedId: 'u', view: 'setup' });
+    expect(
+      faults(upstream('anthropic_oauth', 'status_401'), {
+        nudge: nudge('renewal_rejected'),
+      })[0]?.action?.search,
+    ).toEqual({ selectedId: 'u', view: 'setup', action: 'reconnect' });
+  });
+
   test('one stop is enough to not serve; one doubt is enough to not know', () => {
     const serving = (of: Upstream, input = {}) =>
       isServing(upstreamState(of, faults(of, input), []));

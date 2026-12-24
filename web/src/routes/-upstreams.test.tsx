@@ -541,7 +541,9 @@ describe('turning off and deleting', () => {
     fakeServer({
       upstreams: [upstreamOf('anthropic_oauth', 'main', { status: rejected })],
     });
-    await renderUpstreams('?selectedId=id-main', { permissions: VIEWER });
+    await renderUpstreams('?selectedId=id-main&view=setup', {
+      permissions: VIEWER,
+    });
     expect(
       within(await section('Connection')).getByText(
         /Ask someone who can edit upstreams/,
@@ -814,17 +816,10 @@ describe('API usage', () => {
   });
 });
 
-const LAYOUTS = ['sections', 'tabs', 'summary'] as const;
+describe('tabs', () => {
+  const tab = (name: string) => screen.findByRole('tab', { name });
 
-describe.each(LAYOUTS)('the %s layout', (layout) => {
-  beforeEach(() =>
-    window.localStorage.setItem(
-      'cclb.preview.variants',
-      JSON.stringify({ upstreamPage: layout }),
-    ),
-  );
-
-  test('a sign-in fault leads to Reconnect, a billing stop to billing', async () => {
+  test('a fault is told once and opens the tab that fixes it', async () => {
     fakeServer({
       upstreams: [
         upstreamOf('anthropic_oauth', 'main', { status: rejected }),
@@ -843,22 +838,18 @@ describe.each(LAYOUTS)('the %s layout', (layout) => {
       },
     });
     await renderUpstreams('?selectedId=id-main');
-    // Told once: by the header, or by the strip under it.
-    const fault = await screen.findAllByRole('button', {
+    const faults = await screen.findAllByRole('button', {
       name: /Sign-in rejected, not serving$/,
     });
-    expect(fault).toHaveLength(1);
-    fireEvent.click(fault[0] as HTMLElement);
-    const connection = await waitFor(() => {
-      const found = document.getElementById('upstream-connection');
-      if (!found) throw new Error('No Connection section');
-      return found;
-    });
+    expect(faults).toHaveLength(1);
+    fireEvent.click(faults[0] as HTMLElement);
     expect(
-      within(connection).getByRole('button', { name: 'Reconnect' }),
+      within(await section('Connection')).getByRole('button', {
+        name: 'Reconnect',
+      }),
     ).toBeDefined();
     cleanup();
-    await renderUpstreams('?selectedId=id-paid&view=requests');
+    await renderUpstreams('?selectedId=id-paid&view=setup');
     fireEvent.click(await headerLink(/^Billing stopped, not serving since /));
     await waitFor(() =>
       expect(document.activeElement?.id).toBe('upstream-billing'),
@@ -866,18 +857,18 @@ describe.each(LAYOUTS)('the %s layout', (layout) => {
   });
 
   test.each([
-    ['requests', 'upstream-requests'],
-    ['setup', 'upstream-connection'],
-    ['warmup', 'upstream-warmup'],
-    ['links', 'upstream-links'],
-    ['endpoint', 'upstream-endpoint'],
-  ])('?view=%s shows that part', async (view, id) => {
-    fakeServer({ upstreams: [upstreamOf('anthropic_oauth', 'main')] });
-    await renderUpstreams(`?selectedId=id-main&view=${view}`);
+    ['', 'Usage', 'upstream-requests'],
+    ['&view=requests', 'Usage', 'upstream-requests'],
+    ['&view=setup', 'Connection', 'upstream-connection'],
+    ['&action=reconnect', 'Connection', 'upstream-connection'],
+  ])('?selectedId=id-main%s opens %s', async (query, name, id) => {
+    fakeServer({ upstreams: [upstreamOf('anthropic_api_key', 'main')] });
+    await renderUpstreams(`?selectedId=id-main${query}`);
     await waitFor(() => expect(document.getElementById(id)).not.toBeNull());
-    expect(document.querySelectorAll(`[id="${id}"]`)).toHaveLength(1);
-    const dialog = screen.queryByRole('dialog');
-    expect(dialog !== null).toBe(layout === 'summary' && view !== 'requests');
+    expect((await tab(name)).getAttribute('aria-selected')).toBe('true');
+    expect(vi.mocked(Element.prototype.scrollIntoView).mock.contexts).toEqual(
+      query === '&view=requests' ? [document.getElementById(id)] : [],
+    );
   });
 });
 
@@ -895,7 +886,7 @@ describe('Connection', () => {
         },
       },
     });
-    await renderUpstreams('?selectedId=id-main');
+    await renderUpstreams('?selectedId=id-main&view=setup');
     const connection = await section('Connection');
     await within(connection).findByText('Ops');
     expect(within(connection).getByText('owner')).toBeDefined();
@@ -943,7 +934,7 @@ describe('Connection', () => {
         }),
       ],
     });
-    await renderUpstreams('?selectedId=id-main');
+    await renderUpstreams('?selectedId=id-main&view=setup');
     const connection = await section('Connection');
     for (const text of ['cluster', 'Example Org', 'Default workspace']) {
       expect(within(header()).getByText(text)).toBeDefined();
@@ -993,6 +984,7 @@ describe('links into the page', () => {
     );
     await screen.findByRole('dialog', { name: 'Reconnect main' });
     expect(router.state.location.search).not.toHaveProperty('action');
+    expect(router.state.location.search).toMatchObject({ view: 'setup' });
     cleanup();
     await renderUpstreams('?selectedId=id-main&action=reconnect', {
       permissions: ['upstreams:read'],

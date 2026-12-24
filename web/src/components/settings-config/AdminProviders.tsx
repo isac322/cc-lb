@@ -80,7 +80,7 @@ function LabelledField({
 
 /** How administrators sign in: an ordered list, each entry one row. */
 export function AdminProviders() {
-  const { data, value, issues, canEdit, form, isOpen, setOpen, onChange } =
+  const { data, value, issues, canEdit, isOpen, setOpen, onChange } =
     useSettings();
   const { typing, setTyping, leaveField } = useSettings();
   const { effective: locale } = useLocale();
@@ -192,7 +192,7 @@ export function AdminProviders() {
                   error: issue.severity === 'error',
                 })),
             ];
-            const editing = canEdit && (form || isOpen(path));
+            const editing = canEdit && isOpen(path);
             return (
               <div
                 key={index}
@@ -317,23 +317,21 @@ export function AdminProviders() {
                       </p>
                       {canEdit ? (
                         <div className="-ml-3 flex flex-wrap items-center gap-1">
-                          {form ? null : (
-                            <Button
-                              variant="ghost"
-                              className="!text-text"
-                              aria-label={`Done with ${name}`}
-                              onClick={() => {
-                                setTyping(null);
-                                const broken = changed
-                                  ? fields.find((field) => field.error)
-                                  : undefined;
-                                if (broken) focusField(broken.path);
-                                else setOpen(path, false);
-                              }}
-                            >
-                              Done
-                            </Button>
-                          )}
+                          <Button
+                            variant="ghost"
+                            className="!text-text"
+                            aria-label={`Done with ${name}`}
+                            onClick={() => {
+                              setTyping(null);
+                              const broken = changed
+                                ? fields.find((field) => field.error)
+                                : undefined;
+                              if (broken) focusField(broken.path);
+                              else setOpen(path, false);
+                            }}
+                          >
+                            Done
+                          </Button>
                           <Button
                             variant="ghost"
                             disabled={index === 0}

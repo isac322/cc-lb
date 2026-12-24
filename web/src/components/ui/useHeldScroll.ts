@@ -39,5 +39,5 @@ export function useHeldScroll(bodyRef: RefObject<HTMLElement | null>) {
     };
   }, [bodyRef]);
 
-  return { hold, held };
+  return hold;
 }

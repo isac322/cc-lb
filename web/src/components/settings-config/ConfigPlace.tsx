@@ -96,7 +96,7 @@ export function ConfigPlace({
   openGroups: Readonly<Record<string, boolean>>;
   onToggleGroup: (id: string, open: boolean) => void;
 }) {
-  const { issues, form } = useSettings();
+  const { issues } = useSettings();
   const canEdit = useOrdinaryPermission()('config:update');
   return (
     <>
@@ -130,7 +130,7 @@ export function ConfigPlace({
             changes.some((change) => pathContains(row.path, change.path)) ||
             issues.some((issue) => pathContains(row.path, issue.path)),
         );
-        if (group.quiet && !form)
+        if (group.quiet)
           return (
             <QuietGroup
               key={group.id}

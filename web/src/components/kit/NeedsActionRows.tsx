@@ -33,7 +33,7 @@ export function NeedsActionRows({
             <div className="min-w-0">
               <Link
                 to="/upstreams"
-                search={{ selectedId: upstream.id }}
+                search={{ selectedId: upstream.id, view: action?.search.view }}
                 className="touch-target min-w-0 justify-self-start rounded-sm text-body font-medium text-text no-underline wrap-break-word hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
               >
                 {upstream.name}

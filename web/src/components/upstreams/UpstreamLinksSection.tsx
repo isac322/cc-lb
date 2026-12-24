@@ -36,7 +36,7 @@ function PeerType({ link }: { link: UpstreamLink }) {
 }
 
 /** The links that concern this upstream, and what else it could link to. */
-export function linkingOf(
+function linkingOf(
   upstream: Upstream,
   allUpstreams: readonly Upstream[],
   canUpdate: boolean,
@@ -201,7 +201,6 @@ export function UpstreamLinksSection({
 
   return (
     <SetupRow
-      id="upstream-links"
       title="Linked upstreams"
       titleAddon={
         isSubscription ? (

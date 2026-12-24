@@ -7,12 +7,9 @@ import type { ConnectClientId } from './connectGenerators';
 export function ToolPicker({
   value,
   onChange,
-  compact = false,
 }: {
   value: ConnectClientId;
   onChange: (client: ConnectClientId) => void;
-  /** Two columns, for the narrow options column of the workbench. */
-  compact?: boolean;
 }) {
   return (
     <div className="@container">
@@ -23,10 +20,7 @@ export function ToolPicker({
           if (isConnectClientId(next) && next !== value) onChange(next);
         }}
         loop
-        className={cx(
-          'grid grid-cols-1 gap-2 @[15rem]:grid-cols-2',
-          !compact && '@xl:grid-cols-3',
-        )}
+        className="grid grid-cols-1 gap-2 @[15rem]:grid-cols-2 @xl:grid-cols-3"
       >
         {CONNECT_CLIENTS.map((client) => (
           <Radio

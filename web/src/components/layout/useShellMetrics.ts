@@ -12,8 +12,6 @@ interface ShellParts {
   role: RefObject<HTMLElement | null>;
   /** Pinned top bar, including the sheet's top inset. */
   top: RefObject<HTMLElement | null>;
-  /** Title row that scrolls with the page (bar navigation only). */
-  title: RefObject<HTMLElement | null>;
   /** Phone bar. */
   tabs: RefObject<HTMLElement | null>;
 }
@@ -24,7 +22,7 @@ interface ShellParts {
  * `layoutKey` names the set of bars on screen, so a new set is observed again.
  */
 export function useShellMetrics(
-  { role, top, title, tabs }: ShellParts,
+  { role, top, tabs }: ShellParts,
   { short, layoutKey }: { short: boolean; layoutKey: string },
 ) {
   // biome-ignore lint/correctness/useExhaustiveDependencies: `layoutKey` mounts and unmounts the measured elements.
@@ -40,9 +38,7 @@ export function useShellMetrics(
         `${roleHeight}px`,
         `${pinned}px`,
         `${bottom}px`,
-        short
-          ? '0px'
-          : `calc(${pinned + height(title) + bottom}px + var(--shell-inset))`,
+        short ? '0px' : `calc(${pinned + bottom}px + var(--shell-inset))`,
       ];
       VARIABLES.forEach((name, index) => {
         const value = values[index] ?? '';
@@ -56,12 +52,12 @@ export function useShellMetrics(
       typeof ResizeObserver === 'undefined'
         ? undefined
         : new ResizeObserver(publish);
-    for (const ref of [role, top, title, tabs]) {
+    for (const ref of [role, top, tabs]) {
       if (ref.current) observer?.observe(ref.current);
     }
     return () => {
       observer?.disconnect();
       for (const name of VARIABLES) root.style.removeProperty(name);
     };
-  }, [role, top, title, tabs, short, layoutKey]);
+  }, [role, top, tabs, short, layoutKey]);
 }

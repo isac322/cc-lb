@@ -608,9 +608,8 @@
    The current place is a tinted surface, a clear step above hover, with full
    ink and one accent mark: an upright at the start of a stacked place (rail,
    list row, tile, table row), a line under a place in a row (`gate-across`:
-   tabs, top bar, phone bar). `gate` is the shell's own navigation, `gate-quiet`
-   places inside a page. Only for places; never on buttons, filters or as
-   decoration. */
+   tabs, phone bar). `gate` is the shell's own navigation, `gate-quiet` places
+   inside a page. Only for places; never on buttons, filters or as decoration. */
 @layer utilities {
   .gate,
   .gate-quiet {

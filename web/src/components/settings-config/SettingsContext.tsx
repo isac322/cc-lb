@@ -13,8 +13,6 @@ export interface SettingsContextValue {
   replacements: Replacements;
   issues: readonly ConfigValidationIssue[];
   canEdit: boolean;
-  /** Every editor is open at once (the `form` alternative). */
-  form: boolean;
   isOpen: (path: string) => boolean;
   setOpen: (path: string, open: boolean) => void;
   /**

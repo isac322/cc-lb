@@ -18,7 +18,6 @@ import { ToolPicker } from '../components/connect/ToolPicker';
 import { useConnectSetup } from '../components/connect/useConnectSetup';
 import { DocumentFrame } from '../components/ui/PageFrame';
 import { Button, cx, Skeleton } from '../components/ui/primitives';
-import { usePreviewVariant } from '../lib/previewVariants';
 
 export const Route = createFileRoute('/connect')({
   validateSearch: (
@@ -55,7 +54,6 @@ function ConnectPage() {
         resetScroll: false,
       }),
   });
-  const workbench = usePreviewVariant('connect') === 'workbench';
   const [format, setFormat] = useState<SetupFormat>('prompt');
   const optionsId = useId();
   const optionsRef = useRef<HTMLDivElement>(null);
@@ -69,64 +67,6 @@ function ConnectPage() {
 
   const focusOption = (selector: string) =>
     optionsRef.current?.querySelector<HTMLElement>(selector)?.focus();
-
-  const fields = (
-    <SignInFields setup={setup} format={format} onFormatChange={setFormat} />
-  );
-  const endpoints = (
-    <ProviderEndpoints origin={setup.errors.origin ? '' : setup.origin} />
-  );
-  const output = setup.loading ? (
-    <div aria-busy="true">
-      <span className="sr-only">Loading sign-in settings</span>
-      <Skeleton className="h-96 w-full" />
-    </div>
-  ) : (
-    <>
-      <SetupProblem
-        setup={setup}
-        // The button goes away with its notice, so the focus moves on.
-        onUseFederation={() => {
-          flushSync(() => {
-            setup.selectAuth('federation');
-            setOpen(true);
-          });
-          focusOption('[role=radio][aria-checked=true]');
-        }}
-      />
-      {setup.input ? (
-        <SetupText
-          input={setup.input}
-          format={format}
-          invalidField={setup.invalidField}
-          onInvalid={() => focusOption('[aria-invalid=true]')}
-        />
-      ) : null}
-    </>
-  );
-
-  if (workbench) {
-    return (
-      <DocumentFrame title="Connect" width="wide">
-        <div className="@container">
-          <div className="grid grid-cols-1 gap-10 @4xl:grid-cols-[21rem_minmax(0,1fr)] @4xl:gap-12">
-            <div className="flex min-w-0 flex-col gap-7">
-              <ToolPicker
-                compact
-                value={setup.client}
-                onChange={setup.selectClient}
-              />
-              <div ref={optionsRef}>{fields}</div>
-            </div>
-            <div className="flex min-w-0 flex-col gap-5">
-              {output}
-              <div className="mt-5">{endpoints}</div>
-            </div>
-          </div>
-        </div>
-      </DocumentFrame>
-    );
-  }
 
   return (
     <DocumentFrame title="Connect" width="narrow">
@@ -169,16 +109,49 @@ function ConnectPage() {
             ref={optionsRef}
             className="mt-2 border-t border-subtle pt-5"
           >
-            {fields}
+            <SignInFields
+              setup={setup}
+              format={format}
+              onFormatChange={setFormat}
+            />
           </div>
         ) : null}
         <div className={cx('flex flex-col gap-5', shown ? 'mt-5' : 'mt-2')}>
-          {output}
+          {setup.loading ? (
+            <div aria-busy="true">
+              <span className="sr-only">Loading sign-in settings</span>
+              <Skeleton className="h-96 w-full" />
+            </div>
+          ) : (
+            <>
+              <SetupProblem
+                setup={setup}
+                // The button goes away with its notice, so the focus moves on.
+                onUseFederation={() => {
+                  flushSync(() => {
+                    setup.selectAuth('federation');
+                    setOpen(true);
+                  });
+                  focusOption('[role=radio][aria-checked=true]');
+                }}
+              />
+              {setup.input ? (
+                <SetupText
+                  input={setup.input}
+                  format={format}
+                  invalidField={setup.invalidField}
+                  onInvalid={() => focusOption('[aria-invalid=true]')}
+                />
+              ) : null}
+            </>
+          )}
         </div>
         {/* Below the text, so that the open options keep it in view. */}
         {shown ? (
           <div id={`${optionsId}-endpoints`} className="mt-10">
-            {endpoints}
+            <ProviderEndpoints
+              origin={setup.errors.origin ? '' : setup.origin}
+            />
           </div>
         ) : null}
       </div>

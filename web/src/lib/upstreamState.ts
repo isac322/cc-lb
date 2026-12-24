@@ -55,7 +55,12 @@ export interface FaultAction {
   kind: 'reconnect' | 'connect' | 'open';
   label: string;
   to: '/upstreams';
-  search: { selectedId: string; action?: 'reconnect' };
+  /** `setup` is the Connection tab, where sign-in and keys are fixed. */
+  search: {
+    selectedId: string;
+    view: 'usage' | 'setup';
+    action?: 'reconnect';
+  };
 }
 
 export interface UpstreamFault {
@@ -160,11 +165,14 @@ export function upstreamFaults({
   const accessEnded = accessEndsAt != null && accessEndsAt <= nowUnixSecs;
   const notServingSince = (at: number) =>
     `Not serving since ${formatMoment(at)}`;
-  const open = (label: string): FaultAction => ({
+  const open = (
+    label: string,
+    view: 'usage' | 'setup' = 'setup',
+  ): FaultAction => ({
     kind: 'open',
     label,
     to: '/upstreams',
-    search: { selectedId: upstream.id },
+    search: { selectedId: upstream.id, view },
   });
   const seeOnly = (label: string) => ({ action: open(label), ask: null });
   // A role that cannot apply the fix is told whom to ask, not sent to a
@@ -191,7 +199,11 @@ export function upstreamFaults({
             kind: nudge.actionLabel === 'Connect' ? 'connect' : 'reconnect',
             label: nudge.actionLabel,
             to: '/upstreams',
-            search: { selectedId: upstream.id, action: 'reconnect' },
+            search: {
+              selectedId: upstream.id,
+              view: 'setup',
+              action: 'reconnect',
+            },
           }
         : open('Open upstream'),
       ask: canReconnect
@@ -290,7 +302,8 @@ export function upstreamFaults({
       effect: notServingSince(billingStop.observed_at_unix_secs),
       serving: false,
       detail: billingStop.kind,
-      ...seeOnly('See remedy'),
+      action: open('See remedy', 'usage'),
+      ask: null,
     });
   }
 

@@ -42,8 +42,8 @@ export function VertexConnection({
   onSwitchToWif: () => void;
   /** Why the server cannot take that switch now. */
   wifBlocked?: string;
-  /** The endpoint row, unless the page shows it elsewhere. */
-  endpoint?: ReactNode;
+  /** The endpoint row; the page holds its editing state. */
+  endpoint: ReactNode;
   details?: ReactNode;
 }) {
   const access = apiKeyAccessOf(upstream);

@@ -73,9 +73,9 @@ export function ApiKeyAccessSection({
   /** Controlled Workspace editor; uncontrolled if omitted. */
   workspaceEditing?: boolean;
   onWorkspaceEditingChange?: (editing: boolean) => void;
-  /** The endpoint row, unless the page shows it elsewhere. */
-  endpoint?: ReactNode;
-  /** Opens the endpoint editor, wherever it is. */
+  /** The endpoint row; the page holds its editing state. */
+  endpoint: ReactNode;
+  /** Opens the editor of the endpoint row. */
   onEditEndpoint: () => void;
   details?: ReactNode;
   /** Opens the pane's Replace key dialog (one dialog for the whole pane). */

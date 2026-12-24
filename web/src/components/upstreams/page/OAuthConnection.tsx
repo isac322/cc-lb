@@ -199,8 +199,8 @@ export function OAuthConnection({
   nudge: OAuthReconnectNudge | null;
   /** Left out for roles that cannot change credentials. */
   onConnect: (() => void) | undefined;
-  /** The endpoint row, unless the page shows it elsewhere. */
-  endpoint?: ReactNode;
+  /** The endpoint row; the page holds its editing state. */
+  endpoint: ReactNode;
   details?: ReactNode;
 }) {
   const statusQ = useUpstreamOAuthStatus(upstream.id);

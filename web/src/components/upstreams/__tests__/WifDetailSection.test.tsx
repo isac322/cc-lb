@@ -55,7 +55,14 @@ const upstream: Upstream = {
 
 function checkableDetail(record: Upstream) {
   shown = [record];
-  return <WifDetailSection upstream={record} canRecheck onEditWif={vi.fn()} />;
+  return (
+    <WifDetailSection
+      upstream={record}
+      canRecheck
+      endpoint={null}
+      onEditWif={vi.fn()}
+    />
+  );
 }
 
 test('a refused token exchange says what to check', () => {

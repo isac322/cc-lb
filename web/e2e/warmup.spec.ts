@@ -359,7 +359,7 @@ async function installAppFixtures(
 
 async function openUpstreams(page: Page, selectedId = 'oauth-healthy') {
   await page.goto(`/upstreams?selectedId=${selectedId}&view=setup`);
-  await expect(page.getByTestId('warmup-card').or(page.getByTestId('api-usage-card'))).toBeVisible();
+  await expect(page.locator('#upstream-connection')).toBeVisible();
 }
 
 async function confirmFireNow(page: Page) {
@@ -640,6 +640,7 @@ test.describe('WarmupCard', () => {
     await openUpstreams(page, 'api-key-id');
 
     await expect(page.locator('[data-testid="warmup-card"]')).toHaveCount(0);
+    await page.getByRole('tab', { name: 'Usage' }).click();
     await expect(page.getByTestId('api-usage-card')).toBeVisible();
     await expect
       .poll(() => uiSdkFor(page).read({ component: 'switch', label: 'Warm-up' }))

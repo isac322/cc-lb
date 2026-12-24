@@ -223,7 +223,10 @@ function UpstreamName({ state }: { state: UpstreamState }) {
     <>
       <Link
         to="/upstreams"
-        search={{ selectedId: upstream.id }}
+        search={{
+          selectedId: upstream.id,
+          view: faults[0]?.action?.search.view,
+        }}
         className={cx(
           'touch-target rounded-sm font-medium wrap-anywhere hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2',
           off ? 'text-text-faint' : 'text-text',

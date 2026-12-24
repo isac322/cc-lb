@@ -10,17 +10,11 @@ export function modShortcut(key: string): string {
 /** Moves focus to the notification list, where Undo is. */
 export const NOTIFICATIONS_HOTKEY = ['altKey', 'KeyT'];
 
-export const SHORTCUTS: readonly {
-  keys: string;
-  does: string;
-  /** Only while the side navigation exists. */
-  railOnly?: boolean;
-}[] = [
+export const SHORTCUTS: readonly { keys: string; does: string }[] = [
   { keys: modShortcut('K'), does: 'Search or jump to anything' },
   {
     keys: modShortcut('B'),
     does: 'Collapse or expand the side navigation',
-    railOnly: true,
   },
   {
     keys: APPLE ? '⌥T' : 'Alt T',

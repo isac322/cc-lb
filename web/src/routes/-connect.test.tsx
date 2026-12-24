@@ -684,22 +684,3 @@ test('a failed read offers Retry and is not shown as unconfigured', () => {
   expect(screen.getByText('Permission required')).toBeDefined();
   expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
 });
-
-test('the workbench shows the same fields and text without opening anything', () => {
-  localStorage.setItem(
-    'cclb.preview.variants',
-    JSON.stringify({ connect: 'workbench' }),
-  );
-  mockFederation([HEADER_ISSUER], [ACCESS_RULE]);
-  renderConnect();
-  expect(screen.queryByRole('button', { name: 'Options' })).toBeNull();
-  expect(screen.getByLabelText('Proxy origin')).toBeDefined();
-  expect(
-    screen.getByRole('combobox', { name: 'Federation auth mode' }),
-  ).toBeDefined();
-  expect(shownText()).toBe(
-    buildConnectAgentPrompt(
-      defaults({ authMode: 'proxy_header', issuer: HEADER_ISSUER }),
-    ),
-  );
-});

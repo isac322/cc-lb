@@ -1,5 +1,4 @@
-import { type HTMLAttributes, type ReactNode, useId } from 'react';
-import { cx } from '../ui/primitives';
+import { type ReactNode, useId } from 'react';
 
 /** Rows of what is set up beside the connection, in one ruled group. */
 export function SetupRows({ children }: { children: ReactNode }) {
@@ -16,24 +15,20 @@ export function SetupRow({
   titleAddon,
   action,
   children,
-  className,
-  ...rest
+  'data-testid': testId,
 }: {
   title: string;
   titleAddon?: ReactNode;
   action?: ReactNode;
   children: ReactNode;
-} & Omit<HTMLAttributes<HTMLElement>, 'title' | 'children'>) {
+  'data-testid'?: string;
+}) {
   const headingId = useId();
   return (
     <section
       aria-labelledby={headingId}
-      {...rest}
-      tabIndex={-1}
-      className={cx(
-        '@container scroll-mt-16 border-b border-subtle outline-none',
-        className,
-      )}
+      data-testid={testId}
+      className="@container border-b border-subtle"
     >
       <div className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-x-4 gap-y-1 py-3 @3xl:grid-cols-[minmax(0,15rem)_minmax(0,1fr)_auto]">
         <div className="flex min-h-11 min-w-0 flex-wrap items-center gap-x-2.5 gap-y-0.5 lg:min-h-8">

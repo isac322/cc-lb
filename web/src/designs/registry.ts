@@ -39,7 +39,7 @@ export function usePageAccess(): (item: NavItem) => PageAccess {
         : 'locked';
 }
 
-/** One navigation model drives the rail, the bar, the phone bar and titles. */
+/** One navigation model drives the rail, the phone bar and titles. */
 export function useDesignNavigation() {
   const installation = usePreviewInstallation();
   const pathname = useRouterState({

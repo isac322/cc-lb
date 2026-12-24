@@ -1,6 +1,6 @@
 import { useCallback, useSyncExternalStore } from 'react';
 
-/** The width at which the rail or the bar replaces the phone layout. */
+/** The width at which the rail replaces the phone layout. */
 export const DESKTOP_QUERY = '(min-width: 64rem)';
 /** Screens too short to spend on pinned bars. */
 export const SHORT_QUERY = '(max-height: 499.98px)';

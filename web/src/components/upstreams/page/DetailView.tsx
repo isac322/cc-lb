@@ -1,12 +1,5 @@
 import { ClipboardList, Copy, Power, ScrollText, Trash2 } from 'lucide-react';
-import {
-  type ReactNode,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-} from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import {
   apiKeyAccessOf,
@@ -19,7 +12,6 @@ import type { FaultNote } from '../../../lib/faultNote';
 import { useUpstreamStates } from '../../../lib/hooks/useUpstreamStates';
 import { auditLink, logsLink } from '../../../lib/links';
 import { useOAuthReconnectNudges } from '../../../lib/oauthReconnect';
-import { usePreviewVariant } from '../../../lib/previewVariants';
 import { providerPlanLabel } from '../../../lib/providerPlan';
 import {
   capabilitiesOf,
@@ -53,7 +45,7 @@ import {
 import { DetailTabBar } from '../../ui/DetailTabs';
 import { PermissionState } from '../../ui/PermissionState';
 import { ProviderLogo } from '../../ui/ProviderLogo';
-import { cx, Drawer, Skeleton } from '../../ui/primitives';
+import { cx, Skeleton } from '../../ui/primitives';
 import { useHeldScroll } from '../../ui/useHeldScroll';
 import { ApiKeyAccessSection } from '../ApiKeyAccessSection';
 import { ApiUsageCard } from '../ApiUsageCard';
@@ -64,7 +56,7 @@ import { InlineNameEditor } from '../InlineNameEditor';
 import { LimitResetAction } from '../LimitResetAction';
 import { OpenAiReportingDrawer } from '../OpenAiReportingDrawer';
 import { SetupRows } from '../SetupRow';
-import { linkingOf, UpstreamLinksSection } from '../UpstreamLinksSection';
+import { UpstreamLinksSection } from '../UpstreamLinksSection';
 import {
   FinishUsageReportSetup,
   needsUsageReportScope,
@@ -76,15 +68,8 @@ import { WarmupCardMinimal } from '../warmup/WarmupCardMinimal';
 import { ConnectionDetails } from './ConnectionDetails';
 import { OAuthConnection } from './OAuthConnection';
 import { RequestsTab } from './RequestsTab';
-import { SetupStrip } from './SetupStrip';
 import { SubscriptionUsage } from './SubscriptionUsage';
-import {
-  isSetupView,
-  type SetupView,
-  type UpstreamView,
-  upstreamsRoute,
-  useUpstreamsRange,
-} from './search';
+import { upstreamsRoute, useUpstreamsRange } from './search';
 import {
   type RiskyAction,
   UpstreamImpactDialog,
@@ -99,15 +84,6 @@ type ConnectChange = 'replace' | 'to-wif' | 'from-wif';
 
 const CONNECTION = '#upstream-connection';
 const BILLING = '#upstream-billing';
-
-/** Where each `view` of the address is on the page; usage is its top. */
-const PLACE: Record<Exclude<UpstreamView, 'usage'>, string> = {
-  requests: '#upstream-requests',
-  setup: CONNECTION,
-  warmup: '#upstream-warmup',
-  links: '#upstream-links',
-  endpoint: '#upstream-endpoint',
-};
 
 interface StatusLink {
   tone: FaultNote['tone'];
@@ -270,9 +246,9 @@ export function DetailView({
       : void navigate({ search: (previous) => ({ ...previous, selectedId }) });
 
   // ─── Layout ────────────────────────────────────────────────────────────────
-  const layout = usePreviewVariant('upstreamPage');
-  const view = search.view ?? 'usage';
-  const setView = (next: UpstreamView) =>
+  const { view } = search;
+  const tab = view === 'setup' ? 'setup' : 'usage';
+  const setTab = (next: 'usage' | 'setup') =>
     void navigate({
       replace: true,
       resetScroll: false,
@@ -282,44 +258,30 @@ export function DetailView({
   const [endpointEditing, setEndpointEditing] = useState(false);
   const [budgetEditing, setBudgetEditing] = useState(false);
   const bodyRef = useRef<HTMLDivElement>(null);
-  const { hold } = useHeldScroll(bodyRef);
-  // An address that names a part lands on it. A tab starts with Connection,
-  // and a drawer needs no scrolling.
+  const hold = useHeldScroll(bodyRef);
+  // `?view=requests` lands on the requests, further down the Usage tab.
   useLayoutEffect(() => {
-    if (view === 'usage') return;
-    if (layout === 'tabs' && view === 'setup') return;
-    if (layout === 'summary' && isSetupView(view)) return;
-    const place = bodyRef.current?.querySelector<HTMLElement>(PLACE[view]);
+    if (view !== 'requests') return;
+    const place =
+      bodyRef.current?.querySelector<HTMLElement>('#upstream-requests');
     if (place) hold(place);
-  }, [view, layout, hold]);
+  }, [view, hold]);
   // A link to a place in the other tab opens that tab first.
-  const inSetupTab = isSetupView(view);
   const [seek, setSeek] = useState<StatusLink['target'] | null>(null);
   useEffect(() => {
     if (!seek) return;
-    if (layout === 'tabs' && (seek === CONNECTION) !== inSetupTab) return;
+    if ((seek === CONNECTION) !== (tab === 'setup')) return;
     const place = bodyRef.current?.querySelector<HTMLElement>(seek);
     if (!place) return;
     setSeek(null);
     hold(place);
     place.focus({ preventScroll: true });
-  }, [seek, layout, inSetupTab, hold]);
+  }, [seek, tab, hold]);
   const goTo = (target: StatusLink['target']) => {
     setSeek(target);
-    if (layout !== 'tabs') return;
-    const toSetup = target === CONNECTION;
-    if (toSetup !== inSetupTab) setView(toSetup ? 'setup' : 'usage');
+    const next = target === CONNECTION ? 'setup' : 'usage';
+    if (next !== tab) setTab(next);
   };
-  const drawer = layout === 'summary' && isSetupView(view) ? view : null;
-  // What the drawer shows while it slides out.
-  const [lastDrawer, setLastDrawer] = useState<SetupView>('setup');
-  if (drawer && drawer !== lastDrawer) setLastDrawer(drawer);
-  // Closed for good, past any question about a draft: no editor stays open.
-  useEffect(() => {
-    if (layout !== 'summary' || drawer) return;
-    setWorkspaceEditing(false);
-    setEndpointEditing(false);
-  }, [layout, drawer]);
 
   // ─── Dialogs ───────────────────────────────────────────────────────────────
   const [change, setChange] = useState<ConnectChange | null>(null);
@@ -341,7 +303,11 @@ export function DetailView({
     handledReconnect.current = true;
     void navigate({
       replace: true,
-      search: (previous) => ({ ...previous, action: undefined }),
+      search: (previous) => ({
+        ...previous,
+        action: undefined,
+        view: 'setup',
+      }),
     });
     if (isSubscription && canReplace) onConnect();
   }, [action, canReplace, isSubscription, navigate, onConnect]);
@@ -525,17 +491,14 @@ export function DetailView({
     />
   );
 
-  const endpointRow = (
-    <div id="upstream-endpoint" className="scroll-mt-16">
+  const shared = {
+    endpoint: (
       <EndpointRow
         upstream={upstream}
         editing={endpointEditing}
         onEditingChange={setEndpointEditing}
       />
-    </div>
-  );
-  const shared = {
-    endpoint: layout === 'summary' ? null : endpointRow,
+    ),
     details: <ConnectionDetails state={state} applyError={applyError} />,
   };
   const openReporting =
@@ -586,51 +549,35 @@ export function DetailView({
       onOpenOpenaiReporting={openReporting}
       usageReportsStopped={provenance?.stopped === true}
       usageAttribution={provenance?.attribution}
-      onEditEndpoint={() => {
-        setEndpointEditing(true);
-        if (layout === 'summary') setView('endpoint');
-      }}
+      onEditEndpoint={() => setEndpointEditing(true)}
       {...shared}
     />
   );
-  const links = (
-    <UpstreamLinksSection
-      upstream={upstream}
-      allUpstreams={upstreams ?? []}
-      canUpdate={canEdit}
-      canCreate={can('upstreams:create')}
-      wifRuntimeEnabled={wif.enabled}
-      hasCompatibleWifIdentity={wif.compatible}
-      onSelectUpstream={(selectedId) =>
-        // The other upstream opens as a page, not behind this drawer.
-        layout === 'summary'
-          ? void navigate({
-              search: (previous) => ({
-                ...previous,
-                selectedId,
-                view: 'usage',
-              }),
-            })
-          : select(selectedId)
-      }
-      onCreateAndLinkWif={(source) => onCreateAndLinkWif?.(source)}
-      onCreateAndLinkApiKey={
-        isSubscription ? (source) => onCreateAndLinkApiKey?.(source) : undefined
-      }
-    />
-  );
-  const warmup = capabilities.warmup ? (
-    <WarmupCardMinimal
-      upstream={upstream}
-      credentialNoticeShown={nudge !== null}
-    />
-  ) : null;
   const setup = (
     <>
       {connection}
       <SetupRows>
-        {warmup}
-        {links}
+        {capabilities.warmup ? (
+          <WarmupCardMinimal
+            upstream={upstream}
+            credentialNoticeShown={nudge !== null}
+          />
+        ) : null}
+        <UpstreamLinksSection
+          upstream={upstream}
+          allUpstreams={upstreams ?? []}
+          canUpdate={canEdit}
+          canCreate={can('upstreams:create')}
+          wifRuntimeEnabled={wif.enabled}
+          hasCompatibleWifIdentity={wif.compatible}
+          onSelectUpstream={select}
+          onCreateAndLinkWif={(source) => onCreateAndLinkWif?.(source)}
+          onCreateAndLinkApiKey={
+            isSubscription
+              ? (source) => onCreateAndLinkApiKey?.(source)
+              : undefined
+          }
+        />
       </SetupRows>
     </>
   );
@@ -642,13 +589,6 @@ export function DetailView({
       </div>
     </>
   );
-  const drawerContent: Record<SetupView, ReactNode> = {
-    setup: connection,
-    warmup,
-    links,
-    endpoint: endpointRow,
-  };
-
   const headerActions = capabilities.limitReset ? (
     <LimitResetAction
       key={upstream.id}
@@ -657,12 +597,6 @@ export function DetailView({
       quotaWindows={limitsError ? [] : state.windows}
     />
   ) : undefined;
-
-  // The summary strip tells the connection's faults itself.
-  const headerLinks =
-    layout === 'summary'
-      ? statusLinks.filter(({ target }) => target === BILLING)
-      : statusLinks;
 
   return (
     <>
@@ -677,9 +611,9 @@ export function DetailView({
             titleId={TITLE_ID}
             kind={identity.type}
             statusSentence={
-              headerLinks.length > 0 ? (
+              statusLinks.length > 0 ? (
                 <span className="flex flex-wrap items-center gap-x-4 gap-y-1">
-                  {headerLinks.map(({ tone, words, target }) => (
+                  {statusLinks.map(({ tone, words, target }) => (
                     <button
                       key={words}
                       type="button"
@@ -720,51 +654,18 @@ export function DetailView({
           />
         }
       >
-        <div ref={bodyRef} className="flex min-w-0 flex-col gap-10">
-          {layout === 'tabs' ? (
-            <DetailTabBar<'usage' | 'setup'>
-              ariaLabel={`Parts of ${upstream.name}`}
-              items={[
-                { id: 'usage', label: 'Usage', content: watched },
-                { id: 'setup', label: 'Connection', content: setup },
-              ]}
-              value={inSetupTab ? 'setup' : 'usage'}
-              onChange={setView}
-            />
-          ) : (
-            <>
-              {layout === 'summary' ? (
-                <SetupStrip
-                  upstream={upstream}
-                  applyError={applyError}
-                  faults={statusLinks.filter(
-                    ({ target }) => target === CONNECTION,
-                  )}
-                  credentialNoticeShown={nudge !== null}
-                  linking={linkingOf(upstream, upstreams ?? [], canEdit)}
-                  onOpen={setView}
-                />
-              ) : null}
-              {watched}
-              {layout === 'sections' ? setup : null}
-            </>
-          )}
+        <div ref={bodyRef} className="min-w-0">
+          <DetailTabBar<'usage' | 'setup'>
+            ariaLabel={`Parts of ${upstream.name}`}
+            items={[
+              { id: 'usage', label: 'Usage', content: watched },
+              { id: 'setup', label: 'Connection', content: setup },
+            ]}
+            value={tab}
+            onChange={setTab}
+          />
         </div>
       </DetailPane>
-      {layout === 'summary' ? (
-        <Drawer
-          open={drawer !== null}
-          onOpenChange={(open) => {
-            if (!open) setView('usage');
-          }}
-          title={upstream.name}
-          width="lg"
-        >
-          <div className="@container/detail px-4 py-4">
-            {drawerContent[drawer ?? lastDrawer]}
-          </div>
-        </Drawer>
-      ) : null}
       {isSubscription ? null : (
         <UpstreamConnectDialog
           target={
@@ -837,6 +738,10 @@ export function DetailViewSkeleton() {
       header={<DetailHeaderSkeleton />}
     >
       <div className="flex flex-col">
+        <div className="mb-6 box-content flex h-11 items-center gap-8 border-b border-subtle px-3.5 pb-2.5 lg:h-8">
+          <Skeleton className="h-4 w-10" />
+          <Skeleton className="h-4 w-20" />
+        </div>
         <Skeleton className="mb-3 h-6 w-24" />
         {Array.from({ length: 3 }, (_, index) => (
           <div
