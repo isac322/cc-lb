@@ -26,7 +26,7 @@ For the full CLI flags, Windows PowerShell setup, TOML bootstrap schema, and cop
    - `audiences_any` requires at least one listed value in the verified token's `aud`, whether it is a string or an array. Every entry must be listed on the issuer. An empty list adds no restriction.
    - During rolling upgrades, upgrade all proxy and admin replicas before creating or editing rules with `audiences_any`. Older replicas match without the audience restriction, and older admin replicas can drop it on `PATCH`. Before downgrading, disable affected rules or replace their audience filters with restrictions the older version supports.
 4. On a fresh deployment, the first active Ed25519 signing key is minted on demand during the first exchange or proactively via `POST /admin/v1/federation/signing-keys/rotate`.
-5. Open **Connect** (`/connect`), choose the coding tool, and copy the setup for a coding agent or follow **Set it up by hand**. **Options and details** → **Sign-in and address** selects **Federated sign-in** and the identity provider (no client helper when the issuer configures `proxy_header`, or `cc-lb-auth` otherwise).
+5. Open **Connect** (`/connect`), choose the coding tool, and use **Copy prompt** for a coding agent. **Options** selects **Federation**, the issuer and the auth mode, and switches to **Manual snippets** (no client helper when the issuer configures `proxy_header`, or `cc-lb-auth` otherwise).
 
 ### Rule selection
 

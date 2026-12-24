@@ -1,11 +1,8 @@
 import { describe, expect, test } from 'vitest';
 import type { FederationIssuer, FederationRule } from '../../lib/api';
 import {
-  authHelperInstallMethod,
   buildConnectAgentPrompt,
-  buildConnectHandoverGuide,
   buildConnectManualSnippets,
-  buildConnectPlan,
   buildProviderEndpointRows,
   type ConnectClientId,
   type ConnectSnippet,
@@ -113,109 +110,18 @@ describe('connectGenerators', () => {
     ).toMatch(/brackets/i);
   });
 
-  test('buildProviderEndpointRows returns every provider, and Codex, with prefixed paths', () => {
+  test('buildProviderEndpointRows returns all four providers with prefixed paths', () => {
     const rows = buildProviderEndpointRows('https://proxy.example.com///');
-    expect(rows.map((r) => [r.id, r.provider, r.baseUrl])).toEqual([
-      ['anthropic', 'Anthropic', 'https://proxy.example.com/anthropic'],
-      ['openai', 'OpenAI', 'https://proxy.example.com/openai/v1'],
-      ['codex', 'OpenAI', 'https://proxy.example.com/openai/backend-api/codex'],
-      ['gemini', 'Gemini', 'https://proxy.example.com/gemini'],
-      ['xai', 'xAI', 'https://proxy.example.com/xai/v1'],
+    expect(rows.map((r) => r.provider)).toEqual([
+      'Anthropic',
+      'OpenAI',
+      'Gemini',
+      'xAI',
     ]);
-  });
-
-  test('installs the helper with the method the server release supports', () => {
-    expect(
-      ['2.2.1', 'v2.1.9', '2.2.2', '2.3.0-rc.1', '3.0.0', undefined, 'dev'].map(
-        authHelperInstallMethod,
-      ),
-    ).toEqual([
-      'cargo',
-      'cargo',
-      'installer',
-      'installer',
-      'installer',
-      'either',
-      'either',
-    ]);
-    const install = (serverVersion: string) =>
-      snippetCode(
-        buildConnectManualSnippets({ ...fedInput('claude'), serverVersion }),
-        'install-auth',
-      );
-    expect(install('2.2.1')).toContain('cargo install');
-    expect(install('2.2.1')).not.toContain('install-auth.sh');
-    expect(install('3.0.0')).toContain('install-auth.sh');
-    expect(install('3.0.0')).not.toContain('cargo install');
-  });
-
-  test('the plan names every credential the prompt removes, and none when it keeps them', () => {
-    const removes = (client: ConnectClientId) =>
-      buildConnectPlan(fedInput(client))
-        .flatMap((step) => step.replaces ?? [])
-        .join(' ');
-    expect(removes('claude')).toContain('ANTHROPIC_API_KEY');
-    expect(removes('claude')).toContain('ANTHROPIC_AUTH_TOKEN');
-    expect(removes('codex')).toContain('CC_LB_PROXY_KEY');
-    for (const client of ['gemini', 'omp', 'opencode'] as const) {
-      expect(removes(client)).not.toBe('');
-    }
-    expect(removes('sdk')).toBe('');
-  });
-
-  test('the guide for someone else has every step by hand and no admin address', () => {
-    const input = {
-      ...fedInput('sdk'),
-      authKind: 'static' as const,
-      audience: 'other' as const,
-      adminOrigin: 'https://admin.example.com',
-    };
-    const guide = buildConnectHandoverGuide(input);
-    for (const step of buildConnectManualSnippets(input)) {
-      expect(guide).toContain(step.title);
-      expect(guide).toContain(step.code);
-    }
-    expect(guide).toContain('Ask your cc-lb admin');
-    expect(guide).not.toContain('admin.example.com');
-  });
-
-  test('the browser sign-in profile matches the client the identity provider registered', () => {
-    const profile = (
-      issuer_url: string,
-      match_claims: FederationRule['match_claims'] = {},
-    ) =>
-      snippetCode(
-        buildConnectManualSnippets({
-          ...fedInput('claude'),
-          federation: {
-            ...baseFederation,
-            issuer: { ...sampleIssuer, issuer_url },
-            rule: { ...sampleRule, match_claims },
-          },
-        }),
-        'auth-toml',
-      );
-    const google = profile('https://accounts.google.com');
-    expect(google).not.toContain('redirect_port');
-    expect(google).not.toContain('scopes =');
-
-    const offline = 'scopes = ["openid", "profile", "email", "offline_access"';
-    const entra = profile('https://login.microsoftonline.com/tenant/v2.0');
-    expect(entra).toContain('redirect_port = 8400');
-    expect(entra).toContain(`${offline}]`);
-
-    const groups = { groups_any: ['eng'] };
-    expect(profile('https://acme.okta.com', groups)).toContain(
-      `${offline}, "groups"]`,
-    );
-    // A custom authorization server refuses a `groups` scope it does not have.
-    expect(profile('https://id.acme.com/oauth2/default', groups)).toContain(
-      `${offline}]`,
-    );
-
-    const other = profile('https://sso.example.com');
-    expect(other).toContain('redirect_port = 8400');
-    expect(other).not.toContain('scopes =');
+    expect(rows[0]?.baseUrl).toBe('https://proxy.example.com/anthropic');
+    expect(rows[1]?.baseUrl).toContain('https://proxy.example.com/openai/v1');
+    expect(rows[2]?.baseUrl).toBe('https://proxy.example.com/gemini');
+    expect(rows[3]?.baseUrl).toBe('https://proxy.example.com/xai/v1');
   });
 
   test('buildConnectAgentPrompt covers all six clients with zero-token verification in both static and federation modes', () => {

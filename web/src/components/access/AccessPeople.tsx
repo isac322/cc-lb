@@ -154,7 +154,7 @@ export function AccessPeople({
         }
       >
         <div className="flex flex-wrap items-center gap-x-3 gap-y-3">
-          <div className="relative min-w-0 flex-1 basis-60 sm:max-w-80">
+          <div className="relative min-w-0 flex-1 basis-60 sm:max-w-form">
             <Search
               className="pointer-events-none absolute inset-y-0 left-2.5 my-auto size-4 text-text-faint"
               strokeWidth={1.75}

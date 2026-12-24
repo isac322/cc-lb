@@ -11,7 +11,8 @@ import {
   SegmentedControl,
 } from '../../ui/primitives';
 import { Select } from '../../ui/Select';
-import { type AdminIdpPreset, accountHost } from '../setupGenerators';
+import { accountHost } from '../consoleSteps';
+import type { AdminIdpPreset } from '../setupGenerators';
 import {
   type Condition,
   type ConditionField,
@@ -170,6 +171,7 @@ export function AgentQuestions({
   ruleShown,
   ruleLater,
   principals,
+  addresses,
 }: {
   preset: AdminIdpPreset;
   account: string;
@@ -184,6 +186,8 @@ export function AgentQuestions({
   ruleShown: ShownErrors;
   ruleLater: boolean;
   principals: readonly { id: string; name: string }[] | null;
+  /** The addresses of cc-lb that the page could not work out by itself. */
+  addresses: ReactNode;
 }) {
   const who = { rule, onRule, errors: ruleErrors, shown: ruleShown };
   const shared = rule.mode === 'explicit_principal';
@@ -313,7 +317,7 @@ export function AgentQuestions({
   const content = questions();
 
   return (
-    <Section title="What only you know (optional)">
+    <Section title="2. Fill in what you know (optional)">
       <div className="flex flex-col gap-5">
         {preset === 'custom_oidc' && !ruleLater ? (
           <SegmentedControl
@@ -339,9 +343,10 @@ export function AgentQuestions({
             ]}
           />
         ) : null}
-        {content ? (
+        {content || addresses ? (
           <div className="grid grid-cols-1 gap-x-4 gap-y-5 sm:grid-cols-2">
             {content}
+            {addresses}
           </div>
         ) : (
           <p className="text-body text-text-muted">Nothing.</p>

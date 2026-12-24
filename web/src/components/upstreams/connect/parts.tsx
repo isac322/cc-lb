@@ -32,6 +32,7 @@ import type {
   DraftCompleteResponse,
   OAuthProvider,
 } from '../../../lib/api';
+import { copyText } from '../../../lib/copyText';
 import { providerPlanLabel } from '../../../lib/providerPlan';
 import { PROVIDER_LABELS } from '../../../lib/providers';
 import { StepList, type StepListItem } from '../../kit/StepList';
@@ -220,37 +221,7 @@ export function BrowserSignInPanel({
 }
 
 // ─── Copy link ───────────────────────────────────────────────────────────────
-// For operators signed into Claude in another browser profile. The admin web
-// is often served over plain http, where navigator.clipboard is undefined, so
-// fall back to the legacy selection-based copy.
-export function copyText(text: string): Promise<boolean> {
-  if (navigator.clipboard?.writeText) {
-    return navigator.clipboard.writeText(text).then(
-      () => true,
-      () => copyViaSelection(text),
-    );
-  }
-  return Promise.resolve(copyViaSelection(text));
-}
-
-function copyViaSelection(text: string): boolean {
-  const area = document.createElement('textarea');
-  area.value = text;
-  area.setAttribute('readonly', '');
-  area.style.position = 'fixed';
-  area.style.opacity = '0';
-  document.body.appendChild(area);
-  area.select();
-  let ok = false;
-  try {
-    ok = document.execCommand('copy');
-  } catch {
-    ok = false;
-  }
-  area.remove();
-  return ok;
-}
-
+// For operators signed into Claude in another browser profile.
 export function CopyLinkButton({
   authorizeUrl,
   label = 'Copy link',

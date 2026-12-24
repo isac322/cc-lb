@@ -166,7 +166,7 @@ export function CreditBudgetEditor({
   return (
     <form
       noValidate
-      className="flex max-w-2xl flex-col gap-4"
+      className="flex max-w-form flex-col gap-4"
       data-testid="credit-budget-editor"
       onSubmit={(event) => {
         event.preventDefault();

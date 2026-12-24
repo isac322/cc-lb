@@ -121,7 +121,7 @@ function RoleItem({
       aria-labelledby={headingId}
       className="grid gap-x-6 gap-y-1.5 pt-4 pb-2.5 @2xl:grid-cols-[minmax(0,1fr)_auto]"
     >
-      <div className="min-w-0 max-w-[70ch]">
+      <div className="min-w-0 max-w-[65ch]">
         <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
           <h2
             id={headingId}

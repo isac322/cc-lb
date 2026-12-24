@@ -35,8 +35,8 @@ export interface FrameTabsConfig<T extends string> {
   trailingLink?: FrameTrailingLink;
 }
 
-/** Content measure: 1240px, 860px for reading and forms, or the whole sheet. */
-export type FrameWidth = 'wide' | 'reading' | 'full';
+/** `wide` holds at most 1440px of content, `narrow` 860px for one task. */
+export type FrameWidth = 'wide' | 'narrow';
 
 type DocumentFrameBaseProps = {
   /** Names the page in the shell's h1; nothing repeats it in the page. */
@@ -74,7 +74,7 @@ export type DocumentFrameProps<T extends string = string> =
 /**
  * Every page sits in the same frame: `page-frame` (shell.css) sets its measure,
  * its centring and its padding, and the shell puts the title on its left edge.
- * `reading` keeps the frame and gives text and forms a shorter line inside it.
+ * `narrow` keeps the left edge and holds a single task on a shorter line.
  */
 const FRAME_CLASS = 'page-frame px-[var(--page-pad)]';
 
@@ -153,10 +153,7 @@ export function DocumentFrame<T extends string = string>(
           </div>
           <div
             {...tabPanelProps(tabs.idPrefix, tabs.value)}
-            className={cx(
-              'min-w-0 space-y-10 rounded-xs',
-              width === 'reading' && 'page-reading',
-            )}
+            className="min-w-0 space-y-10 rounded-xs"
           >
             {children}
           </div>

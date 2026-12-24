@@ -552,7 +552,7 @@ export function WifDetailSection({
             }
             editor={
               scopeEditing && canEditScope ? (
-                <div className="flex max-w-lg flex-col gap-3">
+                <div className="flex max-w-form flex-col gap-3">
                   <Field label="OpenAI organization ID">
                     <Input
                       className={INPUT_CLASS}

@@ -69,7 +69,7 @@ function QuietGroup({
       {open ? (
         <div id={`${id}-rows`}>
           {group.description ? (
-            <p className="max-w-[75ch] border-b border-subtle py-3 text-body-sm text-text-muted">
+            <p className="max-w-[65ch] border-b border-subtle py-3 text-body-sm text-text-muted">
               {group.description}
             </p>
           ) : null}

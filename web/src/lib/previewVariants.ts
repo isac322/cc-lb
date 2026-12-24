@@ -6,7 +6,6 @@ export const PREVIEW_VARIANTS = {
   nav: ['rail', 'bar'],
   upstreams: ['split', 'table'],
   detail: ['page', 'tabs'],
-  width: ['frame', 'fill'],
   connect: ['guided', 'workbench'],
   settings: ['rows', 'form'],
 } as const;

@@ -1,5 +1,5 @@
 import { Input } from '@ui-sdk/react/input';
-import { ArrowUpRight, TriangleAlert } from 'lucide-react';
+import { ArrowUpRight } from 'lucide-react';
 import { useId, useRef, useState } from 'react';
 import { resolveDefaultProxyOrigin } from '../../../lib/proxyOrigin';
 import { useIssueKey, useStatus } from '../../../lib/queries';
@@ -10,7 +10,6 @@ import {
 } from '../../connect/clients';
 import {
   buildConnectAgentPrompt,
-  buildConnectPlan,
   type ConnectClientId,
   type ConnectGeneratorInput,
 } from '../../connect/connectGenerators';
@@ -38,17 +37,13 @@ function saveCommand(key: string): string {
 
 function setupInput(
   client: ConnectClientId,
-  target: Target,
   proxyOrigin: string,
-  serverVersion: string | undefined,
 ): ConnectGeneratorInput {
   return {
     authKind: 'static',
     client,
     proxyOrigin,
     adminOrigin: window.location.origin,
-    audience: target === 'other' ? 'other' : 'self',
-    serverVersion,
     federation: {
       authMode: 'oidc',
       profileName: '',
@@ -63,43 +58,17 @@ function setupInput(
 }
 
 /** What to do with the new key: finish here, or give it to someone else. */
-function KeyHandoff({
-  plaintext,
-  name,
-  initialTool,
-}: {
-  plaintext: string;
-  name: string;
-  initialTool: ConnectClientId;
-}) {
+function KeyHandoff({ plaintext, name }: { plaintext: string; name: string }) {
   const status = useStatus();
   const [target, setTarget] = useState<Target>('this');
-  const [client, setClient] = useState<ConnectClientId>(initialTool);
+  const [client, setClient] = useState<ConnectClientId>('claude');
   const toolLabelId = useId();
   const tool = connectClient(client).label;
   const input = setupInput(
     client,
-    target,
     resolveDefaultProxyOrigin(status.data?.public_proxy_url),
-    status.data?.version,
   );
   const prompt = buildConnectAgentPrompt(input);
-  // What the setup takes away is said before the text that does it.
-  const replaces = buildConnectPlan(input).flatMap(
-    (step) => step.replaces ?? [],
-  );
-  const warning =
-    replaces.length > 0 ? (
-      <p className="flex items-start gap-2 text-body text-text">
-        <TriangleAlert
-          aria-hidden="true"
-          strokeWidth={1.75}
-          className="mt-0.5 size-4 shrink-0 text-warn-text"
-        />
-        <span className="min-w-0 wrap-anywhere">{replaces.join(' ')}</span>
-      </p>
-    ) : null;
-
   return (
     <div className="flex flex-col gap-6">
       <div data-agent-secret>
@@ -152,7 +121,6 @@ function KeyHandoff({
                 ? '2. Give this to a coding agent in your project'
                 : `2. Paste this into ${tool}`}
             </p>
-            {warning}
             <CodeBlock
               label={`Setup for ${tool}`}
               code={prompt}
@@ -171,7 +139,6 @@ function KeyHandoff({
             <p className="text-body text-text">
               2. Send this setup text. It contains no secret.
             </p>
-            {warning}
             <CodeBlock
               label={`Setup text for ${tool}`}
               code={prompt}
@@ -208,13 +175,11 @@ export function IssueKeyDialog({
   principal,
   onClose,
   onIssued,
-  initialTool = 'claude',
 }: {
   open: boolean;
   principal: { id: string; name: string };
   onClose: () => void;
   onIssued?: (key: { key_id: string }) => void;
-  initialTool?: ConnectClientId;
 }) {
   const issue = useIssueKey();
   // The mutation publishes `isPending` a render late; a second click in the
@@ -316,11 +281,7 @@ export function IssueKeyDialog({
             ) : null}
           </form>
         ) : (
-          <KeyHandoff
-            plaintext={plaintext}
-            name={principal.name}
-            initialTool={initialTool}
-          />
+          <KeyHandoff plaintext={plaintext} name={principal.name} />
         )}
       </Modal>
       <ConfirmDialog

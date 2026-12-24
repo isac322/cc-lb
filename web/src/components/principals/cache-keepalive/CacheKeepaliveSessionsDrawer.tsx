@@ -266,7 +266,7 @@ function DrawerSummary({
               {horizon === 'all' ? 'in all time' : `in ${horizon}`}
             </p>
             {detail ? (
-              <p className="mt-0.5 max-w-[70ch] text-body text-text-muted">
+              <p className="mt-0.5 max-w-[65ch] text-body text-text-muted">
                 {detail}
               </p>
             ) : null}

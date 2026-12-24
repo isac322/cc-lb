@@ -2,6 +2,7 @@ import { useNumbers } from '../../lib/numbers';
 import type { RequestEventWithPhase } from '../../lib/RequestEventTypes';
 import { BreakdownPopover } from './BreakdownPopover';
 import { EmptyMetricCell, MetricCell } from './MetricCell';
+import { cx } from './primitives';
 import { promptTokens } from './requestResult';
 import { USAGE_CATEGORIES, type UsageCategoryKey } from './usage/sliceColors';
 
@@ -91,7 +92,12 @@ export function TokenCell({
       <span aria-hidden="true" className="px-1 text-text-faint">
         →
       </span>
-      <span className="inline-block min-w-[4.5ch]">{n.compact(output)}</span>
+      <span className="inline-block min-w-[4.5ch]">{n.compact(output)}</span>{' '}
+      {/* The word stays in the cell: a header "Tokens" does not name it. */}
+      <span className={cx('ml-1', hit == null && 'invisible')}>
+        <span className="inline-block min-w-[4ch]">{hit}</span>
+        <span className="text-caption text-text-faint"> hit</span>
+      </span>
     </MetricCell>
   );
 }

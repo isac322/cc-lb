@@ -247,7 +247,7 @@ export function DisplaySettings() {
           editLabel="Edit language and region"
           editor={
             <Select
-              className="w-full max-w-md"
+              className="w-full max-w-form"
               aria-label="Language and region"
               value={locale}
               onChange={setLocale}
@@ -261,7 +261,7 @@ export function DisplaySettings() {
           editLabel="Edit time zone"
           editor={
             <Select
-              className="w-full max-w-md"
+              className="w-full max-w-form"
               aria-label="Time zone"
               value={timezone}
               onChange={setTimezone}

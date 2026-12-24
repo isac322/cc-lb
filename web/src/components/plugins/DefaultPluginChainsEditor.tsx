@@ -232,7 +232,7 @@ export function DefaultPluginChainsEditor({
   };
 
   return (
-    <div className="flex max-w-[45rem] flex-col gap-6">
+    <div className="flex max-w-form flex-col gap-6">
       <p className="text-body text-pretty text-text-muted">
         Existing principals keep what they have.
         {canEdit ? null : ` ${NO_EDIT}`}

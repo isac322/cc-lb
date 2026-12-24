@@ -57,7 +57,7 @@ function Row({ label, children }: { label: ReactNode; children: ReactNode }) {
   return (
     <div className="grid gap-x-4 gap-y-0.5 border-b border-row py-3 sm:grid-cols-[15rem_minmax(0,1fr)]">
       <dt className="text-body text-text-muted">{label}</dt>
-      <dd className="min-w-0 max-w-[70ch] text-body text-text wrap-anywhere">
+      <dd className="min-w-0 max-w-[65ch] text-body text-text wrap-anywhere">
         {children}
       </dd>
     </div>
@@ -476,12 +476,12 @@ function Technical({ plugin }: { plugin: PluginEntry }) {
                     </div>
                     {hook.description &&
                     hook.description !== plugin.description ? (
-                      <p className="mt-0.5 max-w-[70ch] text-body text-text-muted">
+                      <p className="mt-0.5 max-w-[65ch] text-body text-text-muted">
                         {hook.description}
                       </p>
                     ) : null}
                     {hook.usage && hook.usage !== plugin.usage ? (
-                      <p className="mt-0.5 max-w-[70ch] text-body text-text-muted">
+                      <p className="mt-0.5 max-w-[65ch] text-body text-text-muted">
                         {hook.usage}
                       </p>
                     ) : null}
@@ -573,7 +573,7 @@ export function PluginDetail({
             ]}
           />
         </div>
-        <p className="mt-1.5 max-w-[75ch] text-body text-pretty text-text-muted">
+        <p className="mt-1.5 max-w-[65ch] text-body text-pretty text-text-muted">
           {pluginSummary(plugin)}
           {(refs.data?.references.length ?? plugin.refcount) === 0 ? (
             <span className="text-text"> Not used anywhere.</span>

@@ -597,7 +597,7 @@ describe('federation setupGenerators', () => {
     expect(snippets[1]?.code).toContain('allow_fallback_subject = true');
   });
 
-  describe('buildAdminSetupPrompt', () => {
+  describe('what the prompt adds before its steps', () => {
     const base = {
       adminUrl: 'https://admin.example.com',
       proxyUrl: 'https://proxy.example.com',
@@ -632,27 +632,7 @@ describe('federation setupGenerators', () => {
         expect(prompt).not.toContain('undefined');
       },
     );
-
-    test('the client it registers is the one Connect configures', () => {
-      const prompt = buildAdminSetupPrompt({
         ...base,
-        idpPreset: 'okta',
-        account: 'https://acme-admin.okta.com/admin/apps',
-      });
-      const issuerUrl = 'https://acme.okta.com/oauth2/default';
-      expect(prompt).toContain(`"issuer_url": "${issuerUrl}"`);
-      const profile = buildAuthCliConfigToml({
-        proxyUrl: base.proxyUrl,
-        authMode: 'oidc',
-        issuer: { ...googleIssuer, issuer_url: issuerUrl },
-      });
-      const port = profile.match(/^redirect_port = (\d+)$/m)?.[1];
-      const scopes = profile.match(/^scopes = .*$/m)?.[0];
-      expect(port).toBeDefined();
-      expect(prompt).toContain(`http://127.0.0.1:${port}/callback`);
-      expect(prompt).toContain(`redirect_port = ${port}`);
-      expect(scopes).toContain('offline_access');
-      expect(prompt).toContain(scopes);
     });
 
     test('Entra tokens never verify an email, so the tenant is matched', () => {
@@ -669,53 +649,23 @@ describe('federation setupGenerators', () => {
       expect(prompt).not.toContain('"email_domain"');
     });
 
-    test('a provider that starts off, or without a rule, is not tried out', () => {
+    test('a provider that starts off, or without a rule, stays that way', () => {
       const off = buildAdminSetupPrompt({
         ...base,
         idpPreset: 'okta',
         issuerEnabled: false,
       });
       expect(off).toContain('"enabled": false');
-      expect(off).toContain('Do not enable anything');
-      expect(off).not.toContain('cc-lb-auth login');
+      expect(off).toContain('the rule would take effect immediately');
+      expect(off).not.toContain('show `enabled: true`');
 
       const later = buildAdminSetupPrompt({
         ...base,
         idpPreset: 'okta',
         rule: null,
       });
-      expect(later).toContain('Do not create a rule');
+      expect(later).toContain('Do not create a mapping rule');
       expect(later).not.toContain('"match_claims"');
-      expect(later).not.toContain('cc-lb-auth login');
-    });
-
-    test('Cloudflare hands people a link with the Access application', () => {
-      const prompt = buildAdminSetupPrompt({
-        ...base,
-        idpPreset: 'cloudflare_access',
-      });
-      expect(prompt).toContain(
-        '/connect?auth=federation&issuer=<issuer id>&accessApp=',
-      );
-      const behindProxy = buildAdminSetupPrompt({
-        ...base,
-        idpPreset: 'cloudflare_access',
-        proxyHeader: 'cf-access-jwt-assertion',
-      });
-      expect(behindProxy).not.toContain('accessApp=');
-      expect(behindProxy).not.toContain('cloudflared access login');
-    });
-
-    test('the GitHub recipe asks for the audience the issuer accepts', () => {
-      const prompt = buildAdminSetupPrompt({
-        ...base,
-        idpPreset: 'github_actions',
-        mappingMode: 'explicit_principal',
-      });
-      const audience = 'https://proxy.example.com';
-      expect(prompt).toContain(`"${audience}"`);
-      expect(prompt).toContain(`&audience=${encodeURIComponent(audience)}`);
-      expect(prompt).toContain('::add-mask::$token');
     });
   });
 
@@ -728,6 +678,7 @@ describe('federation setupGenerators', () => {
     } as const;
     const code = (id: string, snippets: { id: string; code: string }[]) =>
       snippets.find((snippet) => snippet.id === id)?.code;
+
     const later = buildAdminManualSnippets({ ...input, rule: null });
     expect(code('admin-api', later)).not.toContain('/federation/rules');
     expect(code('toml-seed', later)).not.toContain('[[federation.rules]]');

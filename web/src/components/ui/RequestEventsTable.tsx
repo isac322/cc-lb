@@ -70,7 +70,6 @@ type ColumnKey =
   | 'model'
   | 'result'
   | 'took'
-  | 'cached'
   | 'tokens'
   | 'cost';
 
@@ -83,7 +82,6 @@ const COLUMNS: Record<ColumnKey, { label: string; numeric?: boolean }> = {
   model: { label: 'Model' },
   result: { label: 'Status' },
   took: { label: 'Took', numeric: true },
-  cached: { label: 'Cache hit', numeric: true },
   tokens: { label: 'Tokens', numeric: true },
   cost: { label: 'Cost', numeric: true },
 };
@@ -96,36 +94,37 @@ const COLUMNS: Record<ColumnKey, { label: string; numeric?: boolean }> = {
  */
 type Layout = 'line' | 'double' | 'card';
 
-type Widths = Partial<Record<ColumnKey, number>>;
+/** Narrowest width in rem, and the width in a full 90rem page. */
+type Widths = Partial<Record<ColumnKey, readonly [min: number, wide: number]>>;
 
 /**
- * Column widths in rem, so a larger text size moves on earlier. They never
- * follow the content: columns stay put while requests come in, and a long name
- * is cut short, so every row keeps one height.
+ * A larger text size moves on to the next layout earlier, because widths are in
+ * rem. They never follow the content: columns stay put while requests come in,
+ * and a long name is cut short, so every row keeps one height. Spare room goes
+ * to names and status first; figures only need a little.
  */
 const LINE: Widths = {
-  time: 4,
-  principal: 7.5,
-  upstream: 10.3125,
-  session: 5.625,
-  model: 10.5625,
-  result: 6.75,
-  tokens: 6.75,
-  cached: 3.875,
-  cost: 3.8125,
-  took: 3.1875,
+  time: [4, 5.25],
+  principal: [7.5, 13],
+  upstream: [10.3125, 16.5],
+  session: [5.625, 7.5],
+  model: [10.5625, 15.5],
+  result: [6.75, 10],
+  tokens: [10.75, 11.75],
+  cost: [3.8125, 5.75],
+  took: [3.1875, 4.75],
 };
 const { took: _took, ...LINE_NO_TOOK } = LINE;
 const { session: _session, ...LINE_NO_SESSION } = LINE_NO_TOOK;
 const DOUBLE: Widths = {
-  time: 4,
-  route: 8,
-  model: 10.5625,
-  result: 6.75,
-  tokens: 6.75,
-  cached: 3.875,
-  cost: 3.8125,
+  time: [4, 5.25],
+  route: [8, 14],
+  model: [10.5625, 15.5],
+  result: [6.75, 10],
+  tokens: [10.75, 11.75],
+  cost: [3.8125, 5.75],
 };
+
 const STEPS: readonly { layout: Layout; widths: Widths }[] = [
   { layout: 'line', widths: LINE },
   { layout: 'line', widths: LINE_NO_TOOK },
@@ -589,11 +588,6 @@ const RequestEventRow = memo(function RequestEventRow({
       ) : (
         <LatencyCell key="took" event={event} />
       ),
-    cached: () => (
-      <TableCell key="cached" numeric>
-        {cached == null ? <EmptyValue label="No prompt" /> : n.share(cached)}
-      </TableCell>
-    ),
     tokens: () => <TokenCell key="tokens" event={event} />,
     cost: () => <CostCell key="cost" event={event} isPartial={isPartial} />,
   };
@@ -727,13 +721,22 @@ export const RequestEventsTable = memo(function RequestEventsTable({
     const step =
       STEPS.find(
         (candidate) =>
-          own(candidate).reduce((sum, [, value]) => sum + value, 0) <= widthRem,
+          own(candidate).reduce((sum, [, [min]]) => sum + min, 0) <= widthRem,
       ) ?? CARD;
-    const columnWidths = own(step);
+    const columns = own(step);
+    let spare = widthRem;
+    let growth = 0;
+    for (const [, [min, wide]] of columns) {
+      spare -= min;
+      growth += wide - min;
+    }
+    const grown = Number.isFinite(spare) ? spare / growth : 0;
     return {
       layout: step.layout,
-      visible: columnWidths.map(([key]) => key),
-      widths: columnWidths,
+      visible: columns.map(([key]) => key),
+      widths: columns.map(
+        ([key, [min, wide]]) => [key, min + (wide - min) * grown] as const,
+      ),
     };
   }, [showPrincipal, showUpstream, widthRem]);
 

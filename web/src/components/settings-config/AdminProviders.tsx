@@ -127,7 +127,7 @@ export function AdminProviders() {
   return (
     <div data-config-path={ADMIN_PROVIDERS_PATH} tabIndex={-1}>
       {override ? (
-        <p className="max-w-[75ch] pb-3 text-body-sm text-text-muted">
+        <p className="max-w-[65ch] pb-3 text-body-sm text-text-muted">
           {`cc-lb runs with ${overrideSource(override)}; the list here applies only after you remove that.`}
         </p>
       ) : null}
@@ -230,10 +230,10 @@ export function AdminProviders() {
                   onEdit={canEdit ? () => setOpen(path, true) : undefined}
                   editor={
                     editing ? (
-                      <div className="flex max-w-lg flex-col gap-3">
+                      <div className="flex max-w-form flex-col gap-3">
                         <LabelledField label="Type">
                           <Select
-                            className="w-full max-w-xs"
+                            className="w-full"
                             data-field-path={`${path}.${variant?.property ?? 'kind'}`}
                             aria-label={`${name}, type`}
                             value={variant?.kind ?? ''}

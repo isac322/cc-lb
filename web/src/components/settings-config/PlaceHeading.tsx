@@ -18,7 +18,7 @@ export function PlaceHeading({
         {title}
       </h2>
       {description ? (
-        <p className="max-w-[75ch] text-body text-text-muted">{description}</p>
+        <p className="max-w-[65ch] text-body text-text-muted">{description}</p>
       ) : null}
     </header>
   );
@@ -51,7 +51,7 @@ export function PlaceGroup({
             {title}
           </h3>
           {description ? (
-            <p className="mt-0.5 max-w-[75ch] text-body-sm text-text-muted">
+            <p className="mt-0.5 max-w-[65ch] text-body-sm text-text-muted">
               {description}
             </p>
           ) : null}

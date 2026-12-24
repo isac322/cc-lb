@@ -385,7 +385,7 @@ describe('automated setup', () => {
       expect(await prompt(user)).toContain('https://proxy.example.com'),
     );
     const text = await prompt(user);
-    expect(text).toContain(`Admin API: \`${window.location.origin}\``);
+    expect(text).toContain(`Admin API base URL: \`${window.location.origin}\``);
     expect(text).toContain('"email_domain": "acme.com"');
     expect(text).toContain('CC_LB_ADMIN_TOKEN');
     expect(server.writes).toEqual([]);
@@ -408,9 +408,9 @@ describe('automated setup', () => {
     );
     const repository = await screen.findByLabelText('Repository');
     await fill(user, repository, 'acme');
-    expect(
-      screen.queryByRole('button', { name: 'Copy setup prompt' }),
-    ).toBeNull();
+    const asking = await prompt(user);
+    expect(asking).toContain('"repository": "<owner>/<repo>"');
+    expect(asking).toContain('`<owner>/<repo>`: ask me for this value');
     await fill(user, repository, 'https://github.com/acme/app.git');
     expect(await prompt(user)).toContain('"repository": "acme/app"');
   });

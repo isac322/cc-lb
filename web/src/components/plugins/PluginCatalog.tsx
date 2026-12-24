@@ -123,7 +123,7 @@ function PluginTable({
                     </span>
                   ) : null}
                 </div>
-                <div className="mt-0.5 max-w-[75ch] text-text-muted">
+                <div className="mt-0.5 max-w-[65ch] text-text-muted">
                   {pluginSummary(plugin)}
                 </div>
                 <div className="mt-1 text-body-sm text-text-faint sm:hidden">

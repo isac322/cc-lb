@@ -1,36 +1,19 @@
 import { Braces } from 'lucide-react';
-import type { ProviderFamily } from '../../lib/providers';
 import { ProviderLogo } from '../ui/ProviderLogo';
-import type { ConnectClientId, ProviderEndpointRow } from './connectGenerators';
+import type { ConnectClientId } from './connectGenerators';
 
 export interface ConnectClient {
   id: ConnectClientId;
   label: string;
-  /** Harness id in Logs, when cc-lb recognises the tool. */
-  harness?: string;
-  /** Narrows Logs when the tool itself is not recognised there. */
-  provider?: ProviderFamily;
-  /** The one address the tool talks to; absent when it uses all of them. */
-  endpoint?: ProviderEndpointRow['id'];
 }
 
 export const CONNECT_CLIENTS: readonly ConnectClient[] = [
-  {
-    id: 'claude',
-    label: 'Claude Code',
-    harness: 'claude_code',
-    endpoint: 'anthropic',
-  },
-  { id: 'codex', label: 'Codex CLI', harness: 'codex', endpoint: 'codex' },
-  {
-    id: 'gemini',
-    label: 'Gemini CLI',
-    provider: 'gemini',
-    endpoint: 'gemini',
-  },
-  { id: 'omp', label: 'oh-my-pi', harness: 'omp' },
-  { id: 'opencode', label: 'OpenCode', harness: 'opencode' },
-  { id: 'sdk', label: 'SDK or curl' },
+  { id: 'claude', label: 'Claude Code' },
+  { id: 'codex', label: 'Codex CLI' },
+  { id: 'gemini', label: 'Gemini CLI' },
+  { id: 'omp', label: 'oh-my-pi' },
+  { id: 'opencode', label: 'OpenCode' },
+  { id: 'sdk', label: 'SDK / curl' },
 ];
 
 export function isConnectClientId(value: unknown): value is ConnectClientId {

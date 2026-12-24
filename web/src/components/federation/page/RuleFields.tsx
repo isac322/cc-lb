@@ -356,6 +356,8 @@ export interface RuleFieldsProps {
   errors: RuleErrors;
   shown: ShownErrors;
   issuerName: string;
+  /** What a blank name becomes, when that is not the suggested name. */
+  blankName?: string;
   /** `null` while the list is loading or cannot be read. */
   principals: readonly { id: string; name: string; kind: string }[] | null;
   disabled?: boolean;
@@ -379,6 +381,7 @@ export function RuleFields({
   errors,
   shown,
   issuerName,
+  blankName,
   principals,
   disabled = false,
   nameRequired = false,
@@ -643,7 +646,7 @@ export function RuleFields({
         </div>
         {jit ? (
           <>
-            <p className="max-w-[60ch] text-body-sm text-text-muted">
+            <p className="max-w-[65ch] text-body-sm text-text-muted">
               Existing principals keep theirs.
             </p>
             <Field
@@ -705,9 +708,10 @@ export function RuleFields({
             nameRequired
               ? undefined
               : // A condition's value is hidden from page agents; a placeholder is not.
-                draft.conditions.some(hasConditionValue)
-                ? 'Named after its condition'
-                : suggestedRuleName(draft, issuerName)
+                (blankName ??
+                (draft.conditions.some(hasConditionValue)
+                  ? 'Named after its condition'
+                  : suggestedRuleName(draft, issuerName)))
           }
           value={draft.name}
           onBlur={(event) => shown.touch('name', event)}

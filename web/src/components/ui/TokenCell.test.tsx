@@ -46,6 +46,7 @@ describe('TokenCell totals and cache hit', () => {
     expect(trigger.getAttribute('aria-label')).toBe(
       'Tokens 400 in, 50 out, cache hit 25%, show breakdown',
     );
+    expect(trigger.textContent).toBe('400→50 25% hit');
     fireEvent.click(trigger);
     expect(breakdownRow('Tool-use prompt').textContent).toContain('200');
   });

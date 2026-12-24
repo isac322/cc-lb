@@ -669,7 +669,7 @@ function LogsPage() {
 
   if (isPermissionDenied(feed.error)) {
     return (
-      <DocumentFrame title="Logs" width="full">
+      <DocumentFrame title="Logs">
         <PermissionState />
       </DocumentFrame>
     );
@@ -711,7 +711,7 @@ function LogsPage() {
   } as const;
 
   return (
-    <DocumentFrame title="Logs" width="full">
+    <DocumentFrame title="Logs">
       <RequestEventInspector
         event={openEvent}
         lookup={

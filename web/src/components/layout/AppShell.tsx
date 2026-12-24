@@ -121,7 +121,6 @@ export function AppShell({
   onCommandPalette: () => void;
 }) {
   const navigation = usePreviewVariant('nav');
-  const pageWidth = usePreviewVariant('width');
   const desktop = useMediaQuery(DESKTOP_QUERY);
   const short = useMediaQuery(SHORT_QUERY);
   const layout: ShellLayout = desktop ? navigation : 'phone';
@@ -149,7 +148,6 @@ export function AppShell({
   return (
     <div
       data-shell={layout}
-      data-page-width={pageWidth}
       className="min-h-dvh bg-ground text-text"
     >
       <a

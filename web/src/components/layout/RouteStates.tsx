@@ -28,7 +28,7 @@ function StatePage({
 }) {
   const inShell = useContext(OpenSearchContext) !== null;
   const content = (
-    <div className="max-w-[60ch]">
+    <div className="max-w-[65ch]">
       {message ? (
         <p className="mb-5 text-body text-text-muted">{message}</p>
       ) : null}
@@ -37,7 +37,7 @@ function StatePage({
     </div>
   );
   return inShell ? (
-    <DocumentFrame title={title} width="reading">
+    <DocumentFrame title={title} width="narrow">
       {content}
     </DocumentFrame>
   ) : (

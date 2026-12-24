@@ -1,8 +1,8 @@
 import { Link } from '@tanstack/react-router';
 import { Input } from '@ui-sdk/react/input';
-import { ChevronDown } from 'lucide-react';
-import { type ReactNode, useId, useRef, useState } from 'react';
+import { useId, useRef, useState } from 'react';
 import type { UserAuthMode } from '../federation/setupGenerators';
+import { HelpIcon } from '../ui/HelpIcon';
 import {
   Button,
   cx,
@@ -12,77 +12,45 @@ import {
   SegmentedControl,
 } from '../ui/primitives';
 import { Select, type SelectOption } from '../ui/Select';
-import type { ConnectSetup } from './useConnectSetup';
+import type { SetupFormat } from './SetupText';
+import type { ConnectField, ConnectSetup } from './useConnectSetup';
 
 const AUTH_MODE_OPTIONS: readonly (SelectOption & { value: UserAuthMode })[] = [
-  {
-    value: 'proxy_header',
-    label: 'Through an access proxy, nothing to install',
-  },
-  { value: 'cloudflare_access', label: 'With Cloudflare Access (cloudflared)' },
-  { value: 'oidc', label: 'In the browser (OIDC)' },
-  { value: 'workload_file', label: 'With a token file, for CI and servers' },
+  { value: 'proxy_header', label: 'Proxy header (Zero-CLI)' },
+  { value: 'cloudflare_access', label: 'Cloudflare Access (cloudflared)' },
+  { value: 'oidc', label: 'OIDC browser SSO (PKCE / Device)' },
+  { value: 'workload_file', label: 'Workload token file (OIDC)' },
 ];
 
 function isAuthMode(value: string): value is UserAuthMode {
   return AUTH_MODE_OPTIONS.some((option) => option.value === value);
 }
 
-/** One line that says how the reader signs in, and where. */
-export function SignInSentence({ setup }: { setup: ConnectSetup }) {
-  const other = setup.audience === 'other';
-  const name = (
-    <strong className="font-medium">
-      {setup.issuer?.name ?? 'your identity provider'}
-    </strong>
-  );
-  let method: ReactNode;
-  if (setup.authKind === 'static') {
-    method = (
-      <>
-        {other ? 'They use' : 'You use'}{' '}
-        <strong className="font-medium">a proxy key</strong> saved on{' '}
-        {other ? 'their' : 'this'} machine
-      </>
-    );
-  } else if (!setup.issuer) {
-    method = other
-      ? 'They sign in with your identity provider'
-      : 'You sign in with your identity provider';
-  } else if (setup.authMode === 'proxy_header') {
-    method = (
-      <>
-        Your access proxy signs {other ? 'them' : 'you'} in with {name}
-      </>
-    );
-  } else if (setup.authMode === 'cloudflare_access') {
-    method = (
-      <>
-        {other ? 'They' : 'You'} sign in with {name} through Cloudflare Access
-      </>
-    );
-  } else if (setup.authMode === 'workload_file') {
-    method = <>The machine signs in with its {name} token</>;
-  } else {
-    method = (
-      <>
-        {other ? 'They' : 'You'} sign in with {name}
-      </>
-    );
-  }
-  return (
-    <>
-      {method} at {setup.shownOrigin}
-      {setup.changes.length > 0 ? `, with ${setup.changes.join(', ')}` : null}
-    </>
-  );
+const MODE_WORDS: Record<UserAuthMode, string> = {
+  proxy_header: 'proxy header',
+  cloudflare_access: 'Cloudflare Access',
+  oidc: 'browser SSO',
+  workload_file: 'workload token file',
+};
+
+/** How the tool signs in: "Company SSO, proxy header". */
+export function signInSummary(setup: ConnectSetup): string {
+  if (setup.authKind === 'static') return 'Static proxy key';
+  return setup.issuer
+    ? `${setup.issuer.name}, ${MODE_WORDS[setup.authMode]}`
+    : 'Federation';
+}
+
+export function fieldErrorId(field: ConnectField): string {
+  return `connect-${field}-error`;
 }
 
 /** A text field that reports its problem once the reader leaves it. */
-export function TextField({
+function TextField({
   label,
-  hint,
+  labelHelp,
   value,
+  field,
   error = null,
   type = 'text',
   placeholder,
@@ -91,8 +59,10 @@ export function TextField({
   onCommit,
 }: {
   label: string;
-  hint?: string;
+  labelHelp?: string;
   value: string;
+  /** Set when the value can be wrong; names the error. */
+  field?: ConnectField;
   error?: string | null;
   type?: 'text' | 'url';
   placeholder?: string;
@@ -102,7 +72,8 @@ export function TextField({
 }) {
   const [typing, setTyping] = useState(false);
   const before = useRef(value);
-  const errorId = useId();
+  const fallbackId = useId();
+  const errorId = field ? fieldErrorId(field) : fallbackId;
   const shownError = typing ? null : error;
   const commit = () => {
     setTyping(false);
@@ -111,7 +82,7 @@ export function TextField({
   return (
     <Field
       label={label}
-      hint={hint}
+      labelHelp={labelHelp}
       error={shownError ?? undefined}
       errorId={errorId}
     >
@@ -151,218 +122,197 @@ export function TextField({
   );
 }
 
-function AdvancedFields({ setup }: { setup: ConnectSetup }) {
-  const [open, setOpen] = useState(false);
-  const contentId = useId();
-  const proxyHeader = setup.authMode === 'proxy_header';
-  const advancedError = setup.errors.profile ?? setup.errors.configPath;
-  const shown = open || advancedError !== null;
-  const summary = proxyHeader
-    ? `Header ${setup.issuer?.proxy_header?.trim() ?? ''}`
-    : setup.changes.length > 0
-      ? `Changed: ${setup.changes.join(', ')}`
-      : null;
+function FederationFields({ setup }: { setup: ConnectSetup }) {
   return (
-    <div className="flex flex-col gap-3">
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-        <Button
-          variant="ghost"
-          className="-ml-3"
-          aria-expanded={shown}
-          aria-controls={shown ? contentId : undefined}
-          onClick={() => setOpen((value) => !value)}
-          iconRight={
-            <ChevronDown
-              aria-hidden="true"
-              strokeWidth={1.75}
-              className={cx(
-                'transition-transform motion-reduce:transition-none',
-                shown && 'rotate-180',
-              )}
-            />
+    <>
+      <Field label="Federation Issuer">
+        <Select
+          aria-label="Federation issuer"
+          value={setup.issuer?.id ?? ''}
+          options={setup.issuers.map(({ id, name }) => ({
+            value: id,
+            label: name,
+          }))}
+          onChange={setup.selectIssuer}
+        />
+      </Field>
+      <Field label="Auth mode">
+        <Select
+          aria-label="Federation auth mode"
+          value={setup.authMode}
+          options={
+            setup.supportsProxyHeader
+              ? AUTH_MODE_OPTIONS
+              : AUTH_MODE_OPTIONS.filter(
+                  (option) => option.value !== 'proxy_header',
+                )
           }
-        >
-          Advanced options
-        </Button>
-        {shown || !summary ? null : (
-          <span className="min-w-0 text-body-sm text-text-faint [overflow-wrap:anywhere]">
-            {summary}
-          </span>
-        )}
-        {setup.changes.length > 0 ? (
-          <Button variant="ghost" onClick={setup.resetAdvanced}>
-            Reset options
-          </Button>
-        ) : null}
-      </div>
-      {shown ? (
-        <div
-          id={contentId}
-          className="grid grid-cols-1 items-start gap-x-4 gap-y-4 @xl:grid-cols-2"
-        >
-          {proxyHeader ? (
+          onChange={(next) => {
+            if (isAuthMode(next)) setup.setAuthMode(next);
+          }}
+        />
+      </Field>
+      {setup.authMode === 'proxy_header' ? (
+        <TextField
+          label="Proxy header"
+          value={setup.issuer?.proxy_header?.trim() ?? ''}
+          readOnly
+        />
+      ) : (
+        <>
+          <Field
+            label="Mapping rule (optional)"
+            hint="By default, the server picks the single most specific matching rule and denies access if it cannot pick one."
+          >
+            <Select
+              aria-label="Mapping rule"
+              value={setup.ruleId}
+              allLabel="Auto-match on exchange"
+              options={setup.issuerRules.map((rule) => ({
+                value: rule.id,
+                label: `${rule.name} (${rule.mapping_mode})`,
+              }))}
+              onChange={setup.setRuleId}
+            />
+          </Field>
+          {setup.authMode === 'cloudflare_access' ? (
             <TextField
-              label="Proxy header"
-              value={setup.issuer?.proxy_header?.trim() ?? ''}
-              readOnly
+              label="Access application URL"
+              type="url"
+              field="cfAppUrl"
+              value={setup.cfAppUrl}
+              error={setup.errors.cfAppUrl}
+              onChange={setup.setCfAppUrl}
+            />
+          ) : setup.authMode === 'oidc' ? (
+            <TextField
+              label="OIDC client ID (optional)"
+              value={setup.oidcClientId}
+              placeholder={
+                setup.issuer?.audiences[0] ?? '<your-oidc-client-id>'
+              }
+              onChange={setup.setOidcClientId}
             />
           ) : (
-            <>
-              <Field label="Rule">
-                <Select
-                  aria-label="Mapping rule"
-                  value={setup.ruleId}
-                  allLabel="Picked by the server"
-                  options={setup.issuerRules.map((rule) => ({
-                    value: rule.id,
-                    label: rule.name,
-                  }))}
-                  onChange={setup.setRuleId}
-                />
-              </Field>
-              {setup.authMode === 'oidc' ? (
-                <TextField
-                  label="OIDC client ID"
-                  hint="Leave empty to use the identity provider's first audience."
-                  value={setup.oidcClientId}
-                  placeholder={
-                    setup.issuer?.audiences[0] ?? '<your-oidc-client-id>'
-                  }
-                  onChange={setup.setOidcClientId}
-                />
-              ) : setup.authMode === 'workload_file' ? (
-                <TextField
-                  label="Token file"
-                  value={setup.assertionFile}
-                  onChange={setup.setAssertionFile}
-                />
-              ) : null}
-              <TextField
-                label="Profile name"
-                value={setup.profileName}
-                error={setup.errors.profile}
-                onChange={setup.setProfileName}
-              />
-              <TextField
-                label="Config file (macOS, Linux)"
-                value={setup.configPath}
-                error={setup.errors.configPath}
-                onChange={setup.setConfigPath}
-              />
-            </>
+            <TextField
+              label="Assertion token file path"
+              value={setup.assertionFile}
+              onChange={setup.setAssertionFile}
+            />
           )}
-        </div>
-      ) : null}
-    </div>
+          <TextField
+            label="Profile name"
+            field="profile"
+            value={setup.profileName}
+            error={setup.errors.profile}
+            onChange={setup.setProfileName}
+          />
+          <TextField
+            label="Config path (Unix)"
+            field="configPath"
+            value={setup.configPath}
+            error={setup.errors.configPath}
+            onChange={setup.setConfigPath}
+          />
+        </>
+      )}
+    </>
   );
 }
 
-export function SignInFields({ setup }: { setup: ConnectSetup }) {
+/** Everything that changes the generated text, except the tool. */
+export function SignInFields({
+  setup,
+  format,
+  onFormatChange,
+}: {
+  setup: ConnectSetup;
+  format: SetupFormat;
+  onFormatChange: (format: SetupFormat) => void;
+}) {
   const federated = setup.authKind === 'federation';
+  const configured =
+    federated && !setup.loading && setup.problem !== 'federation-missing';
   return (
-    <div className="@container flex flex-col gap-5">
-      <Field label="Sign-in method">
-        <SegmentedControl
-          ariaLabel="Authentication method"
-          className="self-start"
-          value={setup.authKind}
-          onChange={setup.selectAuth}
-          options={[
-            { value: 'federation', label: 'Federated sign-in' },
-            { value: 'static', label: 'Proxy key' },
-          ]}
-        />
-      </Field>
-      {federated && setup.issuers.length > 0 ? (
-        <>
-          <div className="grid grid-cols-1 gap-4 @xl:grid-cols-2">
-            <Field label="Identity provider">
-              <Select
-                aria-label="Federation issuer"
-                value={setup.issuer?.id ?? ''}
-                placeholder="Choose a provider"
-                options={setup.issuers.map((issuer) => ({
-                  value: issuer.id,
-                  label: issuer.name,
-                }))}
-                onChange={setup.selectIssuer}
-              />
-            </Field>
-            {setup.issuer ? (
-              <Field label="How to sign in">
-                <Select
-                  aria-label="Federation auth mode"
-                  value={setup.authMode}
-                  options={
-                    setup.supportsProxyHeader
-                      ? AUTH_MODE_OPTIONS
-                      : AUTH_MODE_OPTIONS.filter(
-                          (option) => option.value !== 'proxy_header',
-                        )
-                  }
-                  onChange={(next) => {
-                    if (isAuthMode(next)) setup.setAuthMode(next);
-                  }}
-                />
-              </Field>
-            ) : null}
-          </div>
-          {setup.issuer ? <AdvancedFields setup={setup} /> : null}
-        </>
-      ) : null}
-      <div className="flex flex-col items-start gap-1">
-        <div className="w-full">
+    <div className="@container min-w-0">
+      <div className="grid grid-cols-1 items-start gap-x-4 gap-y-4 @xl:grid-cols-2">
+        <Field
+          label="Authentication method"
+          labelHelp="Both federated JWTs and static proxy keys work across Anthropic, OpenAI, Gemini, and xAI."
+        >
+          <SegmentedControl
+            ariaLabel="Authentication method"
+            className="self-start"
+            value={setup.authKind}
+            onChange={setup.selectAuth}
+            options={[
+              { value: 'federation', label: 'Federation' },
+              { value: 'static', label: 'Static proxy key' },
+            ]}
+          />
+        </Field>
+        <div
+          className="flex min-w-0 flex-col items-stretch gap-1"
+          data-testid="connect-proxy-origin-inline"
+        >
           <TextField
-            label="Public proxy URL"
+            label="Proxy origin"
+            labelHelp="Defaults to listener.public_proxy_url (CC_LB_LISTENER__PUBLIC_PROXY_URL) when set, or this browser origin."
             type="url"
-            hint="Changes only the text on this page."
+            field="origin"
             value={setup.origin}
             placeholder={setup.defaultOrigin}
             error={setup.errors.origin}
             onChange={setup.setOrigin}
             onCommit={setup.commitOrigin}
           />
-        </div>
-        {setup.defaultOriginSource === 'unset' ? (
-          <p className="w-full text-caption text-text-faint">
-            Not set in{' '}
-            <Link
-              to="/settings"
-              search={{
-                category: 'network',
-                field: 'listener.public_proxy_url',
-                q: undefined,
-              }}
-              className="touch-target rounded-xs text-accent-text underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+          {setup.origin !== setup.defaultOrigin ? (
+            <Button
+              variant="ghost"
+              className="-ml-3 self-start"
+              onClick={setup.resetOrigin}
             >
-              Settings
-            </Link>
-            ; this page’s address is used.
-          </p>
+              Reset
+            </Button>
+          ) : null}
+        </div>
+        {configured && setup.issuers.length > 0 ? (
+          <FederationFields setup={setup} />
         ) : null}
-        {setup.origin !== setup.defaultOrigin ? (
-          <Button
-            variant="ghost"
-            className="-ml-3 h-auto! whitespace-normal! py-1.5 text-left [overflow-wrap:anywhere]"
-            onClick={setup.resetOrigin}
-          >
-            Reset to {setup.defaultOrigin}
-          </Button>
-        ) : null}
+        <Field label="Output">
+          <SegmentedControl
+            ariaLabel="Setup output format"
+            className="self-start"
+            value={format}
+            onChange={onFormatChange}
+            options={[
+              { value: 'prompt', label: 'Agent prompt' },
+              { value: 'manual', label: 'Manual snippets' },
+            ]}
+          />
+        </Field>
       </div>
       {federated ? (
-        <Link to="/federation" className={cx(SECTION_LINK_CLASS, 'self-start')}>
-          Manage identity providers
+        <Link to="/federation" className={cx(SECTION_LINK_CLASS, 'mt-4')}>
+          Manage issuers in Federation
         </Link>
-      ) : null}
+      ) : setup.problem === 'keys-off' ? null : (
+        <p className="mt-4 flex flex-wrap items-center gap-x-4 gap-y-1 text-body-sm text-text-muted">
+          <span className="inline-flex flex-wrap items-center gap-1.5">
+            Key file:{' '}
+            <code className="font-mono text-data text-text">
+              ~/.config/cc-lb/proxy-key
+            </code>
+            <HelpIcon
+              label="Static proxy key file help"
+              text="Store an issued sk-cclb-... key in ~/.config/cc-lb/proxy-key (mode 0600). If missing when you paste the prompt, your agent will pause and guide you."
+            />
+          </span>
+          <Link to="/principals" className={SECTION_LINK_CLASS}>
+            Issue key in Principals
+          </Link>
+        </p>
+      )}
     </div>
   );
-}
-
-/** Focuses what needs attention in the open form: a wrong field, else the first control. */
-export function focusSignInForm(form: HTMLElement | null) {
-  const target =
-    form?.querySelector<HTMLElement>('[aria-invalid=true]') ??
-    form?.querySelector<HTMLElement>('[role=radio][aria-checked=true]');
-  target?.focus();
 }

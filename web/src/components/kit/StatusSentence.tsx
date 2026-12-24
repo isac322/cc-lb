@@ -23,7 +23,7 @@ export function StatusSentence({
 }) {
   if (parts.length === 0) return null;
   return (
-    <p className={cx('max-w-[75ch] text-body text-text-muted', className)}>
+    <p className={cx('max-w-[65ch] text-body text-text-muted', className)}>
       {parts.map((part, index) => (
         <Fragment key={index}>
           {index > 0 ? ' ' : null}

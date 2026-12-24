@@ -2,6 +2,7 @@ import { Button as SdkButton } from '@ui-sdk/react/button';
 import type { Ref } from 'react';
 import { toast } from 'sonner';
 import { useOrdinaryPermission } from '../../lib/authSession';
+import { copyText } from '../../lib/copyText';
 import { OverflowMenu, type OverflowMenuItem } from '../kit/OverflowMenu';
 import { Button } from '../ui/primitives';
 import { currentDraft } from './draftStore';
@@ -96,10 +97,10 @@ export function SaveBar({
       onSelect: () => {
         const state = currentDraft();
         if (!state) return;
-        navigator.clipboard
-          .writeText(JSON.stringify(state.value, null, 2))
-          .then(() => toast.success('Draft copied as JSON'))
-          .catch(() => toast.error('The draft could not be copied'));
+        void copyText(JSON.stringify(state.value, null, 2)).then((ok) => {
+          if (ok) toast.success('Draft copied as JSON');
+          else toast.error('The draft could not be copied');
+        });
       },
     },
     ...(compact && count > 0 && !busy
@@ -131,7 +132,7 @@ export function SaveBar({
       ref={ref}
       aria-label="Unsaved settings"
       data-testid="settings-save-bar"
-      className="shell-sticky sticky bottom-[calc(var(--shell-bottom,0px)+var(--shell-inset,0px))] z-20 mt-7 bg-bg pb-3 @2xl:ml-[13.875rem] @2xl:max-w-[47.5rem] @4xl:ml-[14.625rem]"
+      className="shell-sticky sticky bottom-[calc(var(--shell-bottom,0px)+var(--shell-inset,0px))] z-20 mt-7 max-w-narrow bg-bg pb-3 @2xl:ml-[13.875rem] @4xl:ml-[14.625rem]"
     >
       <div className="surface-overlay flex flex-col gap-x-4 gap-y-2 rounded-md px-4 py-3 @xl:flex-row @xl:items-center">
         <div className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-3 text-body text-text-muted">

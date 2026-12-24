@@ -144,7 +144,7 @@ export function FirstRunChecklist() {
       title="Set up cc-lb"
       subtitle={`${done} of ${steps.length} done`}
     >
-      <ol className="max-w-3xl" data-testid="first-run">
+      <ol data-testid="first-run">
         {steps.map((step, index) => {
           const active = index === current;
           const action = step.done
@@ -191,7 +191,7 @@ export function FirstRunChecklist() {
                     {step.done ? <span className="sr-only">, done</span> : null}
                   </p>
                   {step.done || !step.detail ? null : (
-                    <p className="max-w-[60ch] text-body text-text-muted">
+                    <p className="max-w-[65ch] text-body text-text-muted">
                       {step.detail}
                     </p>
                   )}

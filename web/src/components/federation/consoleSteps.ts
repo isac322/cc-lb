@@ -1,14 +1,41 @@
 // What the setup prompt says about each identity provider: the steps in the
-// provider's own console and the client settings those steps lead to. Console
+// provider's own console, which come before the steps in cc-lb. Console
 // wording follows the official pages listed in `docs`. Anything those pages do
 // not confirm is phrased as something for the agent to look up.
 import type { FederationMatchClaims } from '../../lib/api';
-import {
-  type BrowserSignInClient,
-  browserSignInClient,
-  REDIRECT_URI,
-} from './browserClient';
 import type { AdminIdpPreset } from './setupGenerators';
+
+const REDIRECT_PORT = 8400;
+const REDIRECT_URI = `http://127.0.0.1:${REDIRECT_PORT}/callback`;
+
+const UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** The host of an account address, however it was pasted. */
+export function accountHost(raw: string | undefined): string {
+  return (
+    (raw ?? '')
+      .trim()
+      .replace(/^https?:\/\//i, '')
+      .replace(/[/?#].*$/, '')
+      .toLowerCase()
+      // Okta's admin console has its own address; tokens never come from it.
+      .replace(/-admin(?=\.(okta|oktapreview|okta-emea)\.com$)/, '')
+  );
+}
+
+/** The issuer URL that follows from the account, or null when it does not. */
+export function accountIssuerUrl(
+  preset: AdminIdpPreset,
+  rawAccount: string | undefined,
+): string | null {
+  const account = accountHost(rawAccount);
+  if (account && preset === 'okta') return `https://${account}/oauth2/default`;
+  if (preset === 'entra_id' && UUID_PATTERN.test(account)) {
+    return `https://login.microsoftonline.com/${account}/v2.0`;
+  }
+  return null;
+}
 
 export interface ConsoleStepsInput {
   preset: AdminIdpPreset;
@@ -28,21 +55,11 @@ export interface ConsoleStepsInput {
 export interface ConsoleSteps {
   steps: string[];
   docs: string[];
-  /** Settings of a `cc-lb-auth` sign-in; null when nobody signs in with it. */
-  client: BrowserSignInClient | null;
   /** Whether the steps happen on web pages. */
   browser: boolean;
 }
 
 const CLIENT_NAME = '`cc-lb`';
-
-/** The client for an address that may still have open parts in it. */
-function clientFor({
-  issuerUrl,
-  claims,
-}: Pick<ConsoleStepsInput, 'issuerUrl' | 'claims'>): BrowserSignInClient {
-  return browserSignInClient(issuerUrl.replace(/<[^>]*>/g, 'open'), [claims]);
-}
 
 function reuseClient(what: string, hasAudience: boolean): string {
   return hasAudience
@@ -51,13 +68,12 @@ function reuseClient(what: string, hasAudience: boolean): string {
 }
 
 function googleSteps({
-  issuerUrl,
   hasAudience,
   claims,
 }: ConsoleStepsInput): ConsoleSteps {
   return {
     steps: [
-      'Before anything else, tell me about this risk and ask whether to go on: Google documents the client secret of desktop clients as optional, but developers report that its token endpoint answers "client_secret is missing" without one. `cc-lb-auth` cannot send a client secret, so people may not be able to sign in after all of this. Step 5 shows whether they can.',
+      'Before anything else, tell me about this risk and ask whether to go on: Google documents the client secret of desktop clients as optional, but developers report that its token endpoint answers "client_secret is missing" without one. `cc-lb-auth` cannot send a client secret, so people may not be able to sign in after all of this.',
       'Open https://console.cloud.google.com/auth/clients. Ask me which Google Cloud project to use; do not create a project without asking.',
       'If Google Auth Platform is not configured yet, configure it. Under Audience, choose the user type "Internal" when the project belongs to our organization: then only its members can sign in. If "Internal" is not available, stop and ask me, because "External" lets any Google account reach the sign-in page.',
       reuseClient('OAuth client of the type "Desktop app"', hasAudience),
@@ -75,7 +91,6 @@ function googleSteps({
       'https://support.google.com/cloud/answer/15549945',
       'https://developers.google.com/identity/openid-connect/openid-connect',
     ],
-    client: clientFor({ issuerUrl, claims }),
     browser: true,
   };
 }
@@ -94,12 +109,12 @@ function oktaSteps({
       reuseClient('native OpenID Connect app integration', hasAudience),
       `To create it: Applications and Resources > Applications > "Create App Integration" > "Classic experience" (Okta Integrator Free Plan organizations do not show this choice) > "OIDC - OpenID Connect" > "Native Application" > name ${CLIENT_NAME}.`,
       `Grant types: Authorization Code and Refresh Token. Ask me whether people also sign in on machines without a browser; only then add Device Authorization. Client authentication: None, with PKCE required.`,
-      `Sign-in redirect URI: \`${REDIRECT_URI}\`. The port is part of the match in Okta, so the client uses this fixed port.`,
+      `Sign-in redirect URI: \`${REDIRECT_URI}\`. The port is part of the match in Okta, so every \`cc-lb-auth\` profile needs \`redirect_port = ${REDIRECT_PORT}\` in its \`oidc\` table. Tell me this at the end.`,
       'Ask me who gets access: everyone, or selected groups. Do not decide it for me.',
-      'With a custom authorization server, check on its "Access Policies" tab that a policy and rule allow this client, the grant types above and the scopes below. Show me any change first.',
+      'With a custom authorization server, check on its "Access Policies" tab that a policy and rule allow this client, the grant types above and the scopes `openid`, `profile`, `email` and `offline_access`. Show me any change first.',
       ...(groups
         ? [
-            'The rule matches groups, so the ID token must carry a `groups` claim. Custom server: its Claims tab, for the ID token and "Always". Organization server: the Sign On tab of the app, and add `"groups"` to `scopes` in step 5. Follow the groups claim page below, and limit the filter to the groups in the rule.',
+            'The rule matches groups, so the ID token must carry a `groups` claim. Custom server: its Claims tab, for the ID token and "Always". Organization server: the Sign On tab of the app, and every `cc-lb-auth` profile needs `"groups"` in its `scopes`. Follow the groups claim page below, and limit the filter to the groups in the rule.',
           ]
         : []),
       'Copy the client ID into `audiences`.',
@@ -114,7 +129,6 @@ function oktaSteps({
           ]
         : []),
     ],
-    client: clientFor({ issuerUrl, claims }),
     browser: true,
   };
 }
@@ -130,7 +144,7 @@ function entraSteps({
   return {
     steps: [
       `Open https://entra.microsoft.com and switch to ${account ? `the tenant \`${account}\`` : 'the right tenant; ask me which one if there are several'}.`,
-      ...(issuerUrl.includes('<')
+      ...(issuerUrl.includes('<') || claims.exact_claims?.tid?.includes('<')
         ? [
             `Find the Directory (tenant) ID of ${account ? `\`${account}\`` : 'our tenant'} and confirm it with me. Put it in place of \`<tenant-id>\` everywhere below.`,
           ]
@@ -163,7 +177,6 @@ function entraSteps({
           ]
         : []),
     ],
-    client: clientFor({ issuerUrl, claims }),
     browser: true,
   };
 }
@@ -182,7 +195,7 @@ function cloudflareSteps({
       proxyHeader
         ? `I chose sign-in by the header \`${proxyHeader}\`. It needs case A. In the other cases stop and tell me.`
         : 'Tell me which case it is, and how you know, before you go on:',
-      'Case A: an application covers the proxy, and cc-lb itself answers (JSON, a 401 is fine). Devices already pass Access, for example through the Cloudflare One Client. Use that application, and in step 3 add `"proxy_header": "cf-access-jwt-assertion"` to the issuer. People then need no helper and no token exchange.',
+      'Case A: an application covers the proxy, and cc-lb itself answers (JSON, a 401 is fine). Devices already pass Access, for example through the Cloudflare One Client. Use that application, and in step 2 add `"proxy_header": "cf-access-jwt-assertion"` to the issuer. People then need no helper and no token exchange.',
       'Case B: no application covers the proxy, so clients reach it directly. People then use `cc-lb-auth`, which gets its token from an Access application. Ask me which application to use; it does not have to cover the proxy. Leave `proxy_header` out. Do not put Access in front of a running proxy: that blocks every client that does not sign in through Access.',
       'Case C: an application covers the proxy, and the answer is a redirect to `cloudflareaccess.com`. Coding tools cannot pass that page. Stop and tell me; do not weaken the application or its policies to get through.',
       ...(hasAudience
@@ -212,7 +225,6 @@ function cloudflareSteps({
       'https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/validating-json/',
       'https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/application-token/',
     ],
-    client: null,
     browser: true,
   };
 }
@@ -239,7 +251,6 @@ function githubSteps({
       'https://docs.github.com/en/actions/reference/security/oidc',
       'https://docs.github.com/en/actions/how-tos/secure-your-work/security-harden-deployments/oidc-in-cloud-providers',
     ],
-    client: null,
     browser: false,
   };
 }
@@ -247,7 +258,6 @@ function githubSteps({
 function customSteps({
   issuerUrl,
   hasAudience,
-  claims,
   workload,
 }: ConsoleStepsInput): ConsoleSteps {
   const known = !issuerUrl.includes('<');
@@ -266,7 +276,6 @@ function customSteps({
       docs: [
         'https://kubernetes.io/docs/tasks/configure-pod-container/configure-service-account/',
       ],
-      client: null,
       browser: false,
     };
   }
@@ -274,12 +283,11 @@ function customSteps({
     steps: [
       `${discovery} Read that product's official documentation on public (native) OpenID Connect clients before you change anything, and follow it instead of guessing menu names.`,
       reuseClient('public OpenID Connect client', hasAudience),
-      `It needs: Authorization Code with PKCE, no client secret, the redirect address \`${REDIRECT_URI}\`, and refresh tokens if the product offers them. Add Device Authorization only if I say that people sign in on machines without a browser.`,
+      `It needs: Authorization Code with PKCE, no client secret, the redirect address \`${REDIRECT_URI}\` (if the product compares the port, every \`cc-lb-auth\` profile needs \`redirect_port = ${REDIRECT_PORT}\` in its \`oidc\` table), and refresh tokens if the product offers them. Add Device Authorization only if I say that people sign in on machines without a browser.`,
       'Find out what the ID token contains: which value is in `aud`, and whether `email` and `email_verified` are present. cc-lb refuses an email rule when `email_verified` is not true.',
       'Copy the value of `aud`, normally the client ID, into `audiences`.',
     ],
     docs: [],
-    client: clientFor({ issuerUrl, claims }),
     browser: true,
   };
 }

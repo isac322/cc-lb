@@ -142,7 +142,6 @@ export function PluginsPage() {
     return (
       <DocumentFrame
         title="Plugins"
-        width="reading"
         back={
           <button
             type="button"
@@ -205,7 +204,6 @@ export function PluginsPage() {
   return (
     <DocumentFrame<'library' | 'defaults'>
       title="Plugins"
-      width={activeTab === 'library' ? 'wide' : 'reading'}
       actions={
         activeTab === 'library' && (canUpload || canClean) ? (
           <div className="flex flex-wrap items-center gap-2 max-sm:mt-2">

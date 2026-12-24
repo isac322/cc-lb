@@ -141,7 +141,7 @@ function ListEditor({
     onChange(next);
   };
   return (
-    <div className="flex max-w-md flex-col items-start gap-2">
+    <div className="flex max-w-form flex-col items-start gap-2">
       {items.map((item, index) => (
         <div key={index} className="flex w-full min-w-0 items-center gap-0.5">
           <Input
@@ -207,7 +207,7 @@ function ChoiceOrTextEditor({
   const [typing, setTyping] = useState(false);
   const other = typing || !Object.hasOwn(choices.options, text);
   return (
-    <div className="flex max-w-md flex-col gap-2">
+    <div className="flex max-w-form flex-col gap-2">
       <Select
         className="w-full"
         data-field-path={path}
@@ -271,7 +271,7 @@ export function ScalarEditor(props: EditorProps) {
   if (info.type === 'enum')
     return (
       <Select
-        className="w-full max-w-md"
+        className="w-full max-w-form"
         data-field-path={path}
         aria-label={label}
         aria-describedby={describedBy}
@@ -305,7 +305,7 @@ export function ScalarEditor(props: EditorProps) {
       aria-label={label}
       aria-describedby={describedBy}
       aria-invalid={invalid || undefined}
-      className={cx(INPUT_CLASS, 'max-w-md')}
+      className={cx(INPUT_CLASS, 'max-w-form')}
       placeholder="Not set"
       value={typeof shown === 'string' ? shown : ''}
       onChange={(event) =>

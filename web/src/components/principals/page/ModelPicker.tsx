@@ -112,7 +112,7 @@ export function ModelPicker({
 
   return (
     <div className="flex min-w-0 flex-col gap-2">
-      <label className="relative block max-w-md">
+      <label className="relative block max-w-form">
         <span className="sr-only">Search or add a model</span>
         <Search
           aria-hidden="true"

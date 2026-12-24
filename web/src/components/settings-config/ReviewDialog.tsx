@@ -229,7 +229,7 @@ export function ReviewDialog({
             </section>
           ))}
         </div>
-        <p className="max-w-[70ch] text-body-sm text-text-muted">
+        <p className="max-w-[65ch] text-body-sm text-text-muted">
           {writable
             ? file.exists
               ? 'Comments and formatting in the file are lost. '

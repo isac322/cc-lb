@@ -204,7 +204,7 @@ export function EndpointRow({
         editor={
           editing ? (
             <div
-              className="flex max-w-lg flex-col gap-2"
+              className="flex max-w-form flex-col gap-2"
               aria-busy={update.isPending}
             >
               <Input

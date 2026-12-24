@@ -203,7 +203,7 @@ export function RuleSentence({
 }: RuleSentenceProps) {
   const source = template?.name_source;
   return (
-    <p className={cx('max-w-[75ch] text-body text-text', className)}>
+    <p className={cx('max-w-[65ch] text-body text-text', className)}>
       <WhoWords claims={claims} />{' '}
       {mode === 'jit_human' ? (
         <>

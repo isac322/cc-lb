@@ -137,7 +137,7 @@ export function UnitNumberField({
         <p
           id={messageId}
           className={cx(
-            'max-w-[60ch] text-body-sm',
+            'max-w-[65ch] text-body-sm',
             error ? 'text-danger-text' : 'text-text-faint',
           )}
         >

@@ -642,7 +642,7 @@ function SecretRow({ path }: { path: SecretPath }) {
               aria-invalid={
                 messages.some((message) => message.error) || undefined
               }
-              className={cx(INPUT_CLASS, 'max-w-md')}
+              className={cx(INPUT_CLASS, 'max-w-form')}
               placeholder={
                 stored ? `New ${word}, replaces the stored one` : `New ${word}`
               }
@@ -848,7 +848,7 @@ function ChoiceRow({ row }: { row: Extract<SettingRow, { kind: 'choice' }> }) {
         editing ? (
           <EditorFrame path={path}>
             <Select
-              className="w-full max-w-xs"
+              className="w-full max-w-form"
               data-field-path={path}
               aria-label={name}
               value={String(reading.shown ?? '')}
@@ -1011,7 +1011,7 @@ function JobRow({ row }: { row: Extract<SettingRow, { kind: 'job' }> }) {
       editor={
         editing ? (
           <EditorFrame path={path} onDone={done}>
-            <div className="grid max-w-md grid-cols-1 gap-x-3 gap-y-2 @md:grid-cols-[7.75rem_minmax(0,1fr)] @md:items-center">
+            <div className="grid max-w-form grid-cols-1 gap-x-3 gap-y-2 @md:grid-cols-[7.75rem_minmax(0,1fr)] @md:items-center">
               {fields.map((entry) => {
                 const label =
                   JOB_FIELD_LABELS[entry.field] ?? configKeyLabel(entry.field);

@@ -341,14 +341,14 @@ describe('RequestEventsTable', () => {
         principalNameMap={principalNameMap}
       />,
     );
-    expect(cellOf('none', 'Cache hit').textContent).toBe('—No prompt');
+    expect(headers()).not.toContain('Cache hit');
     expect(cellOf('none', 'Tokens').textContent).toBe('—No tokens');
     expect(cellOf('none', 'Cost').textContent).toBe('—No cost recorded');
     expect(cellOf('none', 'Session').textContent).toBe('—No session');
-    expect(cellOf('some', 'Cache hit').textContent).toBe('75%');
-    expect(cellOf('zero', 'Cache hit').textContent).toBe('0%');
+    expect(cellOf('some', 'Tokens').textContent).toMatch(/ 75% hit$/);
+    expect(cellOf('zero', 'Tokens').textContent).toMatch(/ 0% hit$/);
     // A partial hit never reads as a full one.
-    expect(cellOf('almost', 'Cache hit').textContent).toBe('99%');
+    expect(cellOf('almost', 'Tokens').textContent).toMatch(/ 99% hit$/);
   });
 
   it('marks requests of one session alike and others differently', () => {
@@ -609,6 +609,38 @@ describe('RequestEventsTable', () => {
       const cols = container.querySelectorAll('colgroup > col');
       expect(cols).toHaveLength(headers.length);
     });
+  });
+
+  it('fills the table exactly and gives spare room to names before figures', () => {
+    const rect = vi.spyOn(Element.prototype, 'getBoundingClientRect');
+    const widthsAt = (px: number) => {
+      rect.mockReturnValue(new DOMRect(0, 0, px, 0));
+      const view = render(
+        <RequestEventsTable
+          events={[event('a')]}
+          principalNameMap={principalNameMap}
+        />,
+      );
+      const labels = headers();
+      const widths = Array.from(
+        view.container.querySelectorAll<HTMLElement>('colgroup > col'),
+        (col) => Number.parseFloat(col.style.width) * 16,
+      );
+      view.unmount();
+      return new Map(labels.map((name, index) => [name, widths[index] ?? 0]));
+    };
+    const total = (widths: Map<string, number>) =>
+      [...widths.values()].reduce((sum, value) => sum + value, 0);
+    const laptop = widthsAt(1152);
+    const full = widthsAt(1440);
+    rect.mockRestore();
+    expect(total(laptop)).toBeCloseTo(1152, 1);
+    expect(total(full)).toBeCloseTo(1440, 1);
+    const gain = (name: string) =>
+      (full.get(name) ?? 0) - (laptop.get(name) ?? 0);
+    for (const name of ['Principal', 'Upstream', 'Model'])
+      for (const figure of ['Tokens', 'Cost', 'Took'])
+        expect(gain(name)).toBeGreaterThan(gain(figure));
   });
 
   it('names empty principal, upstream and model cells for screen readers', () => {

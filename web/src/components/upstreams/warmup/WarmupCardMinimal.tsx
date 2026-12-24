@@ -841,7 +841,7 @@ function WarmupCardMinimalInner({
                 pluginRegistryPending ? (
                   <Skeleton as="span" className="inline-block h-4 w-40" />
                 ) : pluginEditable ? (
-                  <div className="max-w-xs">
+                  <div className="max-w-form">
                     <Select
                       id="dialect-plugin-select"
                       data-testid="warmup-plugin-select"

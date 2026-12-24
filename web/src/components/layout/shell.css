@@ -63,9 +63,8 @@ html {
   line-height: 1.333;
 }
 
-/* One frame for every page: the same left edge and the same widest content,
-   centred in the sheet. Only Logs fills the sheet, because its table gains
-   columns with width. `data-page-width="fill"` lets every page fill it. */
+/* Every page shares one left edge, centred in the sheet. `wide` pages hold up to
+   1440px of content, `narrow` ones (a single task) stop at 860px. */
 :root {
   --page-pad: 1rem;
   --page-content: 90rem;
@@ -80,17 +79,13 @@ html {
     --page-pad: 1.75rem;
   }
 }
-[data-page-width="fill"],
-[data-shell]:has([data-frame][data-width="full"]) {
-  --page-content: 999rem;
-}
 .page-frame {
   width: 100%;
   max-width: calc(var(--page-content) + 2 * var(--page-pad));
   margin-inline: auto;
 }
-[data-page-width="frame"] .page-reading {
-  max-width: 53.75rem;
+.page-frame[data-width="narrow"] > * {
+  max-width: var(--container-narrow);
 }
 /* The title starts on the frame's left edge, while the tools beside it stay in
    the sheet's corner on every page. */

@@ -14,6 +14,11 @@
   --radius-md: 0.5rem;
   --radius-lg: 0.625rem;
 
+  /* `max-w-form`: the one width of form columns and single fields in a page. */
+  --container-form: 36rem;
+  /* `max-w-narrow`: one task, or the value rows beside a list of places. */
+  --container-narrow: 53.75rem;
+
   /* Type roles, all in rem so the browser font size scales them. Each
      `text-<role>` utility sets size, line height, weight and tracking.
      12px is the floor. */

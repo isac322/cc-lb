@@ -392,7 +392,7 @@ export function EmptyState({
         {title}
       </Heading>
       {description ? (
-        <p className="mt-1 text-body-sm text-text-muted max-w-md">
+        <p className="mt-1 text-body-sm text-text-muted max-w-[65ch]">
           {description}
         </p>
       ) : null}
@@ -993,7 +993,7 @@ export function PageHeader({
   return (
     <header className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
       {description ? (
-        <div className="min-w-0 max-w-[70ch] text-body text-text-muted">
+        <div className="min-w-0 max-w-[65ch] text-body text-text-muted">
           {description}
         </div>
       ) : (

@@ -607,7 +607,7 @@ function WorkspaceEditor({
     searchKeys: ['selectedId', 'view'],
   });
   const editor = (
-    <div className="flex max-w-lg flex-col gap-2">
+    <div className="flex max-w-form flex-col gap-2">
       {manual ? (
         <>
           <Input

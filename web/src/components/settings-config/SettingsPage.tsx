@@ -622,9 +622,8 @@ export function SettingsPage({
       <div
         className={cx(
           'grid grid-cols-1',
-          denied
-            ? 'max-w-[47.5rem]'
-            : 'gap-x-8 @2xl:grid-cols-[11.875rem_minmax(0,47.5rem)] @4xl:gap-x-11',
+          !denied &&
+            'gap-x-8 @2xl:grid-cols-[11.875rem_minmax(0,1fr)] @4xl:gap-x-11',
         )}
       >
         {denied ? null : (
@@ -651,7 +650,7 @@ export function SettingsPage({
         )}
         <div
           className={cx(
-            'min-w-0 @2xl:block',
+            'min-w-0 max-w-narrow @2xl:block',
             requested === null && !denied && 'hidden',
           )}
         >

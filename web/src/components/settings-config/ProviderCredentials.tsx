@@ -98,7 +98,7 @@ function WorkloadIdentities() {
     if (!runtime?.enabled || identities.length === 0)
       return (
         <div className="flex flex-col gap-3">
-          <p className="max-w-[75ch] text-body text-text-muted">
+          <p className="max-w-[65ch] text-body text-text-muted">
             {runtime?.enabled
               ? 'None configured. Add one in cc-lb.toml or the Helm values, then restart.'
               : 'Turned off in this deployment. Turn it on in cc-lb.toml or the Helm values and restart cc-lb.'}

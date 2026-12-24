@@ -3,7 +3,7 @@
 import { Link } from '@tanstack/react-router';
 import { Input } from '@ui-sdk/react/input';
 import { Check, ChevronLeft, ChevronRight, Copy } from 'lucide-react';
-import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
+import { type ReactNode, useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import type { FederationIssuer } from '../../../lib/api';
 import { normalizeAuthorityUrl } from '../../../lib/federationRuleSummary';
@@ -31,10 +31,10 @@ import {
 } from '../../ui/primitives';
 import { EmptyValue } from '../../ui/Table';
 import { Tabs, tabPanelProps } from '../../ui/Tabs';
+import { accountIssuerUrl } from '../consoleSteps';
 import {
   type AdminIdpPreset,
   type AdminSetupInput,
-  accountIssuerUrl,
   buildAdminManualSnippets,
   buildAdminSetupPrompt,
   IDP_PRESETS,
@@ -49,12 +49,15 @@ import {
   createRuleBody,
   hasConditionValue,
   hasRuleErrors,
+  ISSUER_FIELD_LABELS,
   type IssuerDraft,
   issuerBody,
   issuerErrors,
   mergeDraft,
   newCondition,
+  RULE_FIELD_LABELS,
   type RuleDraft,
+  type RuleErrors,
   ruleErrors,
   sameValue,
   splitList,
@@ -142,21 +145,58 @@ const OPEN_CLAIM_VALUES: Record<string, string> = {
   repository: '<owner>/<repo>',
 };
 
-/** The claims as the generators take them; what is blank stays visibly open. */
+const OPEN_ISSUER_URL = 'https://<your-identity-provider>';
+const OPEN_AUDIENCE = '<client-id-or-audience>';
+const OPEN_PROXY_URL = 'https://<your-cc-lb-host>';
+
+/** Typed settings that have no placeholder of their own in the prompt. */
+const NAMED_WHEN_UNUSABLE = [
+  'issuerUrl',
+  'jwksUri',
+  'inlineJwks',
+  'proxyHeader',
+  'fallbackSubjectClaim',
+] as const;
+
+/** Starting values of a provider, the way each path asks for them. */
+function draftsFor(id: AdminIdpPreset, path: AddPath) {
+  const drafts = presetDrafts(id);
+  if (path === 'manual') return drafts;
+  return {
+    // Blank: the prompt names it.
+    issuer: { ...drafts.issuer, name: '' },
+    // The agent path asks for the email domain, not for a subject.
+    rule:
+      id === 'cloudflare_access'
+        ? { ...drafts.rule, conditions: [newCondition('email_domain')] }
+        : drafts.rule,
+  };
+}
+
+/**
+ * The claims as the generators take them; what is blank or unusable stays
+ * visibly open.
+ */
 function claimInput(
   rule: RuleDraft,
+  errors: RuleErrors,
+  tenant: string | undefined,
 ): Pick<AdminSetupInput, 'matchHint' | 'allowUnrestricted'> {
   if (rule.conditions.length === 0) return { allowUnrestricted: true };
   const claims = claimsOf({
     ...rule,
+    allowFallbackSubject: rule.allowFallbackSubject && !errors.fallback,
     conditions: rule.conditions.map((row) =>
-      hasConditionValue(row)
+      hasConditionValue(row) && !errors.conditions[row.id]
         ? row
         : {
             ...row,
             claim: row.claim.trim() || '<claim>',
+            values: [],
             value:
-              OPEN_CLAIM_VALUES[row.claim.trim()] ?? OPEN_VALUES[row.field],
+              (row.claim.trim() === 'tid' ? tenant : undefined) ??
+              OPEN_CLAIM_VALUES[row.claim.trim()] ??
+              OPEN_VALUES[row.field],
           },
     ),
   });
@@ -279,7 +319,7 @@ export function AddProvider({
   const [step, setStep] = useState<Step>('provider');
   const [ending, setEnding] = useState<Ending>(canCreate ? 'here' : 'commands');
   const [start, setStart] = useState(() =>
-    presetDrafts(preset ?? 'custom_oidc'),
+    draftsFor(preset ?? 'custom_oidc', initialPath),
   );
   const [issuer, setIssuer] = useState<IssuerDraft>(start.issuer);
   const [rule, setRule] = useState<RuleDraft>(start.rule);
@@ -291,9 +331,10 @@ export function AddProvider({
   const [handedOver, setHandedOver] = useState(false);
   const [adminUrl, setAdminUrl] = useState(() => window.location.origin);
   const [typedProxyUrl, setProxyUrl] = useState<string | null>(null);
-  const proxyUrl =
-    typedProxyUrl ??
-    resolveDefaultProxyOrigin(statusQuery.data?.public_proxy_url);
+  const defaultProxyUrl = resolveDefaultProxyOrigin(
+    statusQuery.data?.public_proxy_url,
+  );
+  const proxyUrl = typedProxyUrl ?? defaultProxyUrl;
 
   const issuerShown = useShownErrors();
   const ruleShown = useShownErrors();
@@ -344,14 +385,7 @@ export function AddProvider({
   // Conditions stay only between providers that are asked the same question.
   const pick = (id: AdminIdpPreset, by: AddPath = path) => {
     if (id === preset) return;
-    const next = presetDrafts(id);
-    // The agent path asks for the email domain, not for a subject.
-    if (by === 'agent' && id === 'cloudflare_access') {
-      next.rule = {
-        ...next.rule,
-        conditions: [newCondition('email_domain')],
-      };
-    }
+    const next = draftsFor(id, by);
     const merged = {
       ...mergeDraft(start.rule, rule, next.rule).draft,
       // Accepted for one provider, never for the next one.
@@ -379,10 +413,20 @@ export function AddProvider({
     setStep('details');
   };
   const switchPath = (next: AddPath) => {
-    // By hand there is no question about the account, only the issuer URL.
-    const issuerUrl = preset && accountIssuerUrl(preset, account);
-    if (next === 'manual' && issuerUrl && !issuer.issuerUrl.trim()) {
-      setIssuer({ ...issuer, issuerUrl });
+    if (preset && next !== path) {
+      const { name } = draftsFor(preset, next).issuer;
+      const untouched = issuer.name === start.issuer.name;
+      // By hand there is no question about the account, only the issuer URL.
+      const issuerUrl =
+        next === 'manual' && !issuer.issuerUrl.trim()
+          ? accountIssuerUrl(preset, account)
+          : null;
+      setIssuer({
+        ...issuer,
+        ...(untouched ? { name } : {}),
+        ...(issuerUrl ? { issuerUrl } : {}),
+      });
+      setStart({ ...start, issuer: { ...start.issuer, name } });
     }
     if (next === 'agent') {
       if (!preset) pick('google_workspace', next);
@@ -493,35 +537,62 @@ export function AddProvider({
       allowClusterHttp: true,
     }),
   };
-  const setupInput = useMemo<AdminSetupInput>(
-    () => ({
-      adminUrl,
-      proxyUrl,
+  // Unusable values never reach a prompt or a command. Above all, an admin URL
+  // on plain http would send the admin token in clear text.
+  const setupInput = (): AdminSetupInput => {
+    const usable = (key: (typeof NAMED_WHEN_UNUSABLE)[number]) =>
+      typedIssuerErrors[key] ? '' : issuer[key];
+    const usableAccount = accountError(presetId, account) ? '' : account;
+    const custom = presetId === 'custom_oidc';
+    const issuerUrl =
+      usable('issuerUrl').trim() ||
+      accountIssuerUrl(presetId, usableAccount) ||
+      (custom ? OPEN_ISSUER_URL : '');
+    return {
+      adminUrl: urlErrors.admin ? '' : adminUrl,
+      proxyUrl: urlErrors.proxy ? OPEN_PROXY_URL : proxyUrl,
       idpPreset: presetId,
       mappingMode: rule.mode,
-      customIssuerUrl: issuer.issuerUrl,
-      customAudiences: issuer.audiences,
-      proxyHeader: issuer.proxyHeader,
-      fallbackSubjectClaim: issuer.fallbackSubjectClaim,
-      account,
+      customIssuerUrl: issuerUrl,
+      customAudiences:
+        audiences.length > 0 || !custom ? issuer.audiences : OPEN_AUDIENCE,
+      proxyHeader: usable('proxyHeader'),
+      fallbackSubjectClaim: usable('fallbackSubjectClaim'),
+      account: usableAccount,
       issuerName: issuer.name,
-      jwksUri: issuer.jwksUri,
-      inlineJwks: issuer.inlineJwks,
+      jwksUri: usable('jwksUri'),
+      inlineJwks: usable('inlineJwks'),
       issuerEnabled: issuer.enabled,
-      ...claimInput(rule),
+      ...claimInput(
+        rule,
+        typedRuleErrors,
+        issuerUrl.match(/microsoftonline\.com\/([0-9a-f-]{36})\//i)?.[1],
+      ),
       rule: ruleLater
         ? null
         : {
-            name: rule.name.trim() || suggestedRuleName(rule, issuer.name),
-            tokenTtlSecs: ttlSecs(rule),
+            name:
+              rule.name.trim() ||
+              (path === 'manual'
+                ? suggestedRuleName(rule, issuer.name)
+                : undefined),
+            tokenTtlSecs: typedRuleErrors.ttl ? undefined : ttlSecs(rule),
             targetPrincipalId: rule.targetPrincipalId || undefined,
             jitTemplate:
               rule.mode === 'jit_human' ? templateOf(rule) : undefined,
             enabled: rule.enabled,
           },
-    }),
-    [adminUrl, proxyUrl, presetId, account, issuer, rule, ruleLater],
-  );
+      unusable: [
+        ...NAMED_WHEN_UNUSABLE.filter(
+          (key) => typedIssuerErrors[key] && !(custom && key === 'issuerUrl'),
+        ).map((key) => ISSUER_FIELD_LABELS[key]),
+        ...(!ruleLater && typedRuleErrors.ttl ? [RULE_FIELD_LABELS.ttl] : []),
+        ...(!ruleLater && typedRuleErrors.fallback
+          ? [RULE_FIELD_LABELS.allowFallbackSubject]
+          : []),
+      ],
+    };
+  };
   const ruleIsOff = !ruleLater && !rule.enabled;
   const startsLive = issuer.enabled && !ruleLater && !ruleIsOff;
   const turnOn = created ? null : (
@@ -556,35 +627,58 @@ export function AddProvider({
       Set up a client in Connect
     </Link>
   );
-  const canGenerate = !urlErrors.admin && !urlErrors.proxy;
-
-  const addresses = (
-    <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-      <Field label="Admin URL" error={urlErrors.admin ?? undefined}>
-        <Input
-          type="url"
-          className={cx(INPUT_CLASS, 'font-mono text-data')}
-          placeholder="https://admin.example.com"
-          value={adminUrl}
-          onChange={(event) => setAdminUrl(event.target.value)}
-        />
-      </Field>
-      <Field label="Public proxy URL" error={urlErrors.proxy ?? undefined}>
-        <Input
-          type="url"
-          className={cx(INPUT_CLASS, 'font-mono text-data')}
-          placeholder="https://proxy.example.com"
-          value={proxyUrl}
-          onChange={(event) => setProxyUrl(event.target.value)}
-        />
-      </Field>
-    </div>
+  const adminField = (
+    <Field label="Admin URL" error={urlErrors.admin ?? undefined}>
+      <Input
+        type="url"
+        className={cx(INPUT_CLASS, 'font-mono text-data')}
+        placeholder="https://admin.example.com"
+        value={adminUrl}
+        onChange={(event) => setAdminUrl(event.target.value)}
+      />
+    </Field>
   );
-  const canCopy = canGenerate && !mistyped && !accountError(presetId, account);
-  const showPromptMistakes = () => {
-    if (mistyped || !canGenerate) setOptionsOpen(true);
-    showMistakes();
-  };
+  const proxyField = (
+    <Field label="Public proxy URL" error={urlErrors.proxy ?? undefined}>
+      <Input
+        type="url"
+        className={cx(INPUT_CLASS, 'font-mono text-data')}
+        placeholder="https://proxy.example.com"
+        value={proxyUrl}
+        onChange={(event) => setProxyUrl(event.target.value)}
+      />
+    </Field>
+  );
+  const addressGrid = (fields: ReactNode) => (
+    <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">{fields}</div>
+  );
+  // An address the page could not work out is asked for in view. That depends
+  // on the starting value only, so a field does not move while it is edited.
+  const askAdmin = validateEndpointInput(window.location.origin, '') !== null;
+  const askProxy =
+    !statusQuery.isPending &&
+    validateEndpointInput(defaultProxyUrl, '', { allowClusterHttp: true }) !==
+      null;
+  /** The first problem inside "More options", shown on its closed line. */
+  const optionsError = [
+    askAdmin ? null : urlErrors.admin,
+    askProxy ? null : urlErrors.proxy,
+    ...NAMED_WHEN_UNUSABLE.map((key) =>
+      presetId === 'custom_oidc' && key === 'issuerUrl'
+        ? null
+        : typedIssuerErrors[key],
+    ),
+    ...(ruleLater
+      ? []
+      : [
+          typedRuleErrors.ttl,
+          typedRuleErrors.fallback,
+          // A single condition is a question of step 2.
+          ...(rule.conditions.length > 1
+            ? Object.values(typedRuleErrors.conditions)
+            : []),
+        ]),
+  ].find(Boolean);
 
   // These two never say in a token whether an email was verified.
   const emailChoice =
@@ -619,7 +713,7 @@ export function AddProvider({
   const commands = (
     <div className="flex flex-col gap-8" data-agent-secret="">
       {emailChoice}
-      {buildAdminManualSnippets(setupInput).map(({ id, title, code }) => {
+      {buildAdminManualSnippets(setupInput()).map(({ id, title, code }) => {
         const words =
           (ruleLater ? RULE_LATER_WORDS[id] : undefined) ??
           (startsLive ? undefined : NOT_LIVE_WORDS[id]) ??
@@ -664,6 +758,13 @@ export function AddProvider({
         errors={strict ? allRuleErrors : typedRuleErrors}
         shown={ruleShown}
         issuerName={issuer.name.trim() || 'this provider'}
+        blankName={
+          path === 'manual'
+            ? undefined
+            : rule.mode === 'jit_human'
+              ? 'default-human-jit'
+              : 'default-explicit'
+        }
         principals={data.principalsQuery.data?.principals ?? null}
         disabled={pending}
         showEnabled
@@ -687,14 +788,13 @@ export function AddProvider({
     presetId === 'github_actions' ||
     (presetId === 'custom_oidc' && rule.mode === 'explicit_principal')
   );
-  const prompt = canCopy ? buildAdminSetupPrompt(setupInput) : null;
-  const agentPath = () => (
+  const agentPath = (prompt: string) => (
     <div
       ref={detailsRef}
       {...tabPanelProps('add-provider', 'agent')}
-      className={cx('flex max-w-[48rem] flex-col gap-10', PANEL_FOCUS_CLASS)}
+      className={cx('flex flex-col gap-10', PANEL_FOCUS_CLASS)}
     >
-      <Section title="Identity provider">
+      <Section title="1. Pick your identity provider">
         {loadNotice}
         <ProviderTiles value={presetId} onChange={(id) => pick(id)} />
       </Section>
@@ -713,6 +813,14 @@ export function AddProvider({
         ruleShown={ruleShown}
         ruleLater={ruleLater}
         principals={data.principalsQuery.data?.principals ?? null}
+        addresses={
+          askAdmin || askProxy ? (
+            <>
+              {askAdmin ? adminField : null}
+              {askProxy ? proxyField : null}
+            </>
+          ) : null
+        }
       />
       {twin ? (
         <Notice
@@ -724,54 +832,55 @@ export function AddProvider({
           }
         ></Notice>
       ) : null}
-      <Section title="Prompt for your coding agent">
+      <Section title="3. Copy the prompt and paste it into your coding agent">
         <div className="flex flex-col gap-4">
-          {prompt ? (
-            <CopyButton
-              text={prompt}
-              label="Copy setup prompt"
-              noun="Setup prompt"
-              onCopied={() => setHandedOver(true)}
-            />
-          ) : (
-            <Notice
-              tone="warning"
-              action={<Button onClick={showPromptMistakes}>Show</Button>}
-            >
-              Correct the marked value to get the prompt.
-            </Notice>
-          )}
+          <CopyButton
+            text={prompt}
+            label="Copy setup prompt"
+            noun="Setup prompt"
+            onCopied={() => setHandedOver(true)}
+          />
           <p className="max-w-[65ch] text-body-sm text-text-muted">
             Needs {agentBrowses ? 'a browser tool and ' : ''}
             <code className="font-mono text-data">CC_LB_ADMIN_TOKEN</code>, your
             server’s admin token.
           </p>
-          {prompt ? (
-            <div data-agent-secret="">
-              <CodeBlock
-                label="Setup prompt"
-                copyLabel="Copy prompt text"
-                code={prompt}
-                wrap
-                // 14 whole lines under the top padding.
-                maxLines={14.4}
-                // The heading and the button above already name and copy it.
-                className="[&>figcaption]:hidden [&>section]:pt-4"
-              />
-            </div>
-          ) : null}
+          <div data-agent-secret="">
+            <CodeBlock
+              label="Setup prompt"
+              copyLabel="Copy prompt text"
+              code={prompt}
+              wrap
+              // 14 whole lines under the top padding.
+              maxLines={14.4}
+              // The heading and the button above already name and copy it.
+              className="[&>figcaption]:hidden [&>section]:pt-4"
+            />
+          </div>
         </div>
       </Section>
       <div className="flex flex-col gap-3 border-t border-subtle pt-5">
         <Disclosure
           title="More options"
+          summary={
+            optionsError ? (
+              <span className="text-danger-text">{optionsError}</span>
+            ) : undefined
+          }
           open={optionsOpen}
           onOpenChange={setOptionsOpen}
         >
-          <div className="flex max-w-[40rem] flex-col gap-10 pb-6">
+          <div className="flex max-w-form flex-col gap-10 pb-6">
             <Section title="cc-lb">
               <div className="flex flex-col gap-5">
-                {addresses}
+                {askAdmin && askProxy
+                  ? null
+                  : addressGrid(
+                      <>
+                        {askAdmin ? null : adminField}
+                        {askProxy ? null : proxyField}
+                      </>,
+                    )}
                 {turnOn}
               </div>
             </Section>
@@ -781,7 +890,7 @@ export function AddProvider({
                 onChange={(patch) => setIssuer({ ...issuer, ...patch })}
                 errors={typedIssuerErrors}
                 shown={issuerShown}
-                namePlaceholder={guide?.name}
+                namePlaceholder={`${presetId}-default`}
                 placeholders={{
                   issuerUrl:
                     accountIssuerUrl(presetId, account) ??
@@ -819,7 +928,7 @@ export function AddProvider({
               {commandsMatching ? ` ${commandsMatching}` : ''} Replace every
               {' <angle bracket>.'}
             </p>
-            {canCopy ? commands : null}
+            {commands}
           </div>
         </Disclosure>
       </div>
@@ -830,7 +939,7 @@ export function AddProvider({
   return (
     <DocumentFrame
       title="Federation"
-      width="reading"
+      width="narrow"
       back={
         <Button
           variant="ghost"
@@ -856,7 +965,7 @@ export function AddProvider({
         />
       </div>
       {path === 'agent' ? (
-        agentPath()
+        agentPath(buildAdminSetupPrompt(setupInput()))
       ) : (
         <div
           {...tabPanelProps('add-provider', 'manual')}
@@ -1071,7 +1180,12 @@ export function AddProvider({
                       <p className="max-w-[65ch] text-body text-text-muted">
                         Reads the admin token from CC_LB_ADMIN_TOKEN.
                       </p>
-                      {addresses}
+                      {addressGrid(
+                        <>
+                          {adminField}
+                          {proxyField}
+                        </>,
+                      )}
                       {turnOn}
                       {missing.length > 0 ? (
                         <Notice
@@ -1082,7 +1196,7 @@ export function AddProvider({
                           {`Replace the values in <angle brackets> first: ${missing.join(', ')}.`}
                         </Notice>
                       ) : null}
-                      {canGenerate ? commands : null}
+                      {commands}
                       <div className="flex flex-wrap items-center gap-2 border-t border-subtle pt-5">
                         <Button onClick={() => onLeave()}>
                           Done, show identity providers
