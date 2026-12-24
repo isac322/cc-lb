@@ -18,7 +18,7 @@ import {
   useValidateConfig,
 } from '../../lib/queries';
 import { undoToast } from '../kit/undoToast';
-import { currentDraft, type Replacements } from './draftState';
+import { currentDraft, draftOwner, type Replacements } from './draftState';
 import {
   discardEdits,
   draftStored,
@@ -74,6 +74,20 @@ function reportFrom(error: unknown): ConfigValidationReport | null {
   return null;
 }
 
+/** The session a save began in is over; nothing of it may go on. */
+class SessionEnded extends Error {}
+
+/** Waits for one request, and stops the save if its session ended meanwhile. */
+async function inSession<T>(request: Promise<T>): Promise<T> {
+  const owner = draftOwner();
+  try {
+    return await request;
+  } finally {
+    // biome-ignore lint/correctness/noUnsafeFinally: it replaces any outcome.
+    if (owner !== draftOwner()) throw new SessionEnded();
+  }
+}
+
 /**
  * The one save path: store the draft, check it, let a person review it, write
  * the file. Every step can fail; the edits stay in the draft store either way.
@@ -106,6 +120,7 @@ export function useSettingsSave(data: ConfigEditorResponse | undefined) {
         setStage(next);
       });
     } catch (error) {
+      if (error instanceof SessionEnded) return;
       const report = reportFrom(error);
       const state = currentDraft();
       if (report && state) reportReceived(report, state.replacements);
@@ -133,10 +148,12 @@ export function useSettingsSave(data: ConfigEditorResponse | undefined) {
     if (state.onServer && isSameJson(state.value, state.base)) return;
     enter('draft');
     const submitted = normalizeConfigDraft(data.schema, state.value);
-    const saved = await saveDraft.mutateAsync({
-      draft: submitted,
-      expected_revision: state.revision,
-    });
+    const saved = await inSession(
+      saveDraft.mutateAsync({
+        draft: submitted,
+        expected_revision: state.revision,
+      }),
+    );
     draftStored(
       state.value,
       submitted,
@@ -149,10 +166,12 @@ export function useSettingsSave(data: ConfigEditorResponse | undefined) {
     const state = currentDraft();
     if (!state) return null;
     enter('check');
-    const report = await validate.mutateAsync({
-      expected_revision: state.revision,
-      ...secretFields(state.replacements),
-    });
+    const report = await inSession(
+      validate.mutateAsync({
+        expected_revision: state.revision,
+        ...secretFields(state.replacements),
+      }),
+    );
     reportReceived(report, state.replacements);
     return report;
   };
@@ -229,12 +248,14 @@ export function useSettingsSave(data: ConfigEditorResponse | undefined) {
         const state = currentDraft();
         if (!state || !data) return;
         enter('write');
-        const saved = await saveFile.mutateAsync({
-          expected_revision: state.revision,
-          expected_fingerprint: data.file.fingerprint,
-          ...secretFields(state.replacements),
-          confirm_self_lockout: acknowledged,
-        });
+        const saved = await inSession(
+          saveFile.mutateAsync({
+            expected_revision: state.revision,
+            expected_fingerprint: data.file.fingerprint,
+            ...secretFields(state.replacements),
+            confirm_self_lockout: acknowledged,
+          }),
+        );
         updateSettingsMarker({ savedAtUnixSecs: saved.saved_at_unix_secs });
         const latest = queryClient.getQueryData<ConfigEditorResponse>(
           qk.configEditor,

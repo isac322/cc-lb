@@ -22,7 +22,14 @@ import {
 import type { UserEvent } from '@testing-library/user-event';
 import { Toaster, toast } from 'sonner';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { restartFrom } from '../components/settings-config/draftStore';
+import {
+  currentDraft,
+  forgetSettingsDraft,
+} from '../components/settings-config/draftState';
+import {
+  adoptServerVersion,
+  restartFrom,
+} from '../components/settings-config/draftStore';
 import {
   updateSettingsMarker,
   useSettingsMarker,
@@ -1041,6 +1048,38 @@ describe('secrets', () => {
     expect(
       JSON.stringify(localStorage) + JSON.stringify(sessionStorage),
     ).not.toContain('hunter2');
+  });
+
+  it('stops a running save when its session ends', async () => {
+    const { user } = await openSettings('/settings?category=data');
+    await user.click(screen.getByRole('button', { name: 'Edit Database URL' }));
+    await user.click(screen.getByLabelText('New Database URL'));
+    await user.paste(NEW_URL);
+    let answer = (_: Response) => {};
+    server.answers['PUT /admin/v1/config/draft'] = () =>
+      new Promise((resolve) => {
+        answer = resolve;
+      });
+    await user.click(
+      within(saveBar()).getByRole('button', { name: /^Review and/ }),
+    );
+    await waitFor(() => expect(writes()).toHaveLength(1));
+
+    // Someone else signs in and gets the server's version.
+    const theirs = { ...server.editor, revision: 20 };
+    act(() => {
+      forgetSettingsDraft();
+      adoptServerVersion(theirs);
+    });
+    const draft = currentDraft();
+    await act(async () => {
+      answer(Response.json({ revision: 8, saved_at_unix_secs: 1 }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    // No check goes out under their name, and their draft is untouched.
+    expect(writes()).toHaveLength(1);
+    expect(currentDraft()).toBe(draft);
+    expect(screen.queryByRole('dialog', { name: /^Review/ })).toBeNull();
   });
 
   it('forgets a typed URL when another database is chosen', async () => {
