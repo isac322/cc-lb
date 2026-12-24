@@ -1348,6 +1348,42 @@ async fn summary_error_rate_excludes_client_navigation_statuses() {
     assert_eq!(body["totals"]["error_rate"], 0.2);
 }
 
+async fn summary_counts_failed_websocket_sessions_as_errors() {
+    let clock = test_clock();
+    let (_dir, storage) = temp_storage_with_clock(clock.clone()).await;
+    for (request_id, error_code) in [
+        ("live-ok", None),
+        ("live-client-left", Some("client_closed_request")),
+        ("live-provider-failed", Some("upstream_5xx")),
+        ("live-limit", Some("limit_exceeded")),
+    ] {
+        let mut event = usage_event(
+            TEST_NOW_UNIX_SECS - 120,
+            request_id,
+            Uuid::from_u128(0x130004),
+            "live",
+            0,
+        );
+        event.status = 101;
+        event.error_code = error_code.map(str::to_owned);
+        storage.append_request_event(&event).await.unwrap();
+    }
+    storage.rollup_usage_once().await.unwrap();
+    let admin_app = app(test_state_with_clock(
+        Config::default(),
+        Some(storage),
+        clock,
+    ));
+    for range in ["1h", "24h"] {
+        let uri = format!("/admin/v1/dashboard/summary?range={range}");
+        let (status, _, body, _) = authed_json(admin_app.clone(), "GET", &uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{uri}");
+        assert_eq!(body["totals"]["request_count"], 4, "{uri}");
+        assert_eq!(body["totals"]["error_count"], 2, "{uri}");
+        assert_eq!(body["totals"]["error_rate"], 0.5, "{uri}");
+    }
+}
+
 async fn summary_captured_provider_scope_matches_global_error_oracle() {
     let clock = test_clock();
     let (_dir, storage) = temp_storage_with_clock(clock.clone()).await;
@@ -2542,5 +2578,6 @@ async fn dashboard_usage_suite_part_2() {
 #[tokio::test]
 async fn dashboard_usage_suite_part_3() {
     summary_anthropic_without_excluded_statuses_is_unchanged().await;
+    summary_counts_failed_websocket_sessions_as_errors().await;
     summary_captured_provider_scope_matches_global_error_oracle().await;
 }
