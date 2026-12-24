@@ -268,6 +268,7 @@ pub mod error_codes {
     pub const UPSTREAM_STREAM_ERROR: &str = "upstream_stream_error";
     pub const UPSTREAM_REFUSAL: &str = "upstream_refusal";
     pub const UPSTREAM_CONTEXT_WINDOW_EXCEEDED: &str = "upstream_context_window_exceeded";
+    pub const UPSTREAM_ABNORMAL_STOP: &str = "upstream_abnormal_stop";
     pub const TOWER_TIMEOUT: &str = "tower_timeout";
     pub const TERMINAL_DROPPED: &str = "terminal_dropped";
     pub const CLIENT_CLOSED_REQUEST: &str = "client_closed_request";
@@ -305,6 +306,7 @@ pub mod error_codes {
         UPSTREAM_STREAM_ERROR,
         UPSTREAM_REFUSAL,
         UPSTREAM_CONTEXT_WINDOW_EXCEEDED,
+        UPSTREAM_ABNORMAL_STOP,
         TOWER_TIMEOUT,
         TERMINAL_DROPPED,
         CLIENT_CLOSED_REQUEST,
@@ -455,6 +457,9 @@ pub enum UpstreamErrorCode {
     Refusal,
     /// Upstream rejected the request for exceeding the context window.
     ContextWindowExceeded,
+    /// Upstream ended the response early for another reason, such as an
+    /// invalid tool call.
+    AbnormalStop,
 }
 
 impl UpstreamErrorCode {
@@ -466,6 +471,7 @@ impl UpstreamErrorCode {
             Self::StreamError => error_codes::UPSTREAM_STREAM_ERROR,
             Self::Refusal => error_codes::UPSTREAM_REFUSAL,
             Self::ContextWindowExceeded => error_codes::UPSTREAM_CONTEXT_WINDOW_EXCEEDED,
+            Self::AbnormalStop => error_codes::UPSTREAM_ABNORMAL_STOP,
         }
     }
 }
