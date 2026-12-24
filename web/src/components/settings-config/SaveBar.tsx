@@ -5,7 +5,7 @@ import { useOrdinaryPermission } from '../../lib/authSession';
 import { copyText } from '../../lib/copyText';
 import { OverflowMenu, type OverflowMenuItem } from '../kit/OverflowMenu';
 import { Button } from '../ui/primitives';
-import { currentDraft } from './draftStore';
+import { currentDraft } from './draftState';
 import type { SaveStage, SettingsSave } from './useSettingsSave';
 
 const STAGE_TEXT: Record<SaveStage, string> = {

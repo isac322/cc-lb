@@ -3,7 +3,7 @@ import type {
   ConfigEditorResponse,
   ConfigValidationIssue,
 } from '../../lib/api';
-import type { Replacements } from './draftStore';
+import type { Replacements } from './draftState';
 import type { JsonObject } from './schema';
 
 /** What every row of the config file needs. */

@@ -20,7 +20,7 @@ import {
   TableHeadCell,
   TableRow,
 } from '../ui/Table';
-import type { SettingsDraft } from './draftStore';
+import type { SettingsDraft } from './draftState';
 import { PlaceGroup, PlaceHeading } from './PlaceHeading';
 import { ConfigKey } from './SettingRowView';
 import { reportIssues, reportIsValid } from './settingRows';

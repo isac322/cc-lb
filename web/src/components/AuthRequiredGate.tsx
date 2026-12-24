@@ -34,6 +34,7 @@ import {
 import { BrandMark } from './layout/BrandMark';
 import { ADMIN_TOKEN_DOCS } from './layout/glossary';
 import { PageHeading } from './layout/PageHeading';
+import { forgetSettingsDraft } from './settings-config/draftState';
 import { Button, cx, INPUT_CLASS, Spinner } from './ui/primitives';
 
 /** Phones: the one action spans the column. */
@@ -90,6 +91,11 @@ function oauthCacheScope({
   ]);
 }
 
+/** One signed-in person; what they typed must not outlive their session. */
+function personOf({ authority, subject, kind }: AuthSession): string {
+  return JSON.stringify([authority, subject, kind]);
+}
+
 function evictOAuthQueries() {
   queryClient.removeQueries({ queryKey: qk.upstreams, exact: true });
   queryClient.removeQueries({ queryKey: qk.upstreamOauthStatuses });
@@ -119,8 +125,11 @@ export function AuthRequiredGate({ children }: { children: ReactNode }) {
   const previousOAuthScope = useRef<string | null>(null);
   const previousViewAsRole = useRef<string | null | undefined>(undefined);
   const previousEventDetailAllowed = useRef<boolean | null>(null);
+  const previousPerson = useRef<string | null>(null);
   const endOAuthSession = useCallback(() => {
     if (previousOAuthScope.current == null) return;
+    forgetSettingsDraft();
+    previousPerson.current = null;
     evictOAuthQueries();
     queryClient.removeQueries({ queryKey: ['request-event-detail'] });
     previousOAuthScope.current = null;
@@ -155,6 +164,13 @@ export function AuthRequiredGate({ children }: { children: ReactNode }) {
           const session = await getAuthSession();
           if (requestId !== requestSequence.current) return 'loading';
           const scope = oauthCacheScope(session);
+          const person = personOf(session);
+          if (
+            previousPerson.current !== null &&
+            previousPerson.current !== person
+          )
+            forgetSettingsDraft();
+          previousPerson.current = person;
           const nextViewAs = session.view_as?.role_id ?? null;
           const nextEventDetail = effectiveEventDetailAllowed(session);
           if (
@@ -301,6 +317,8 @@ export function AuthRequiredGate({ children }: { children: ReactNode }) {
   if (sessionState.status === 'authenticated') {
     return (
       <AuthSessionProvider
+        // Another person starts with fresh pages, not with half-filled forms.
+        key={personOf(sessionState.session)}
         session={sessionState.session}
         refreshSession={refreshSession}
         setViewAsRole={setViewAsRole}

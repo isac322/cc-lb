@@ -4,10 +4,17 @@ import type {
   ConfigValidationReport,
 } from '../../lib/api';
 import { ANTIGRAVITY_CLIENT_SECRET_PATH } from '../../lib/configEditorModel';
+import {
+  currentDraft,
+  draft,
+  draftOwner,
+  publish,
+  type Replacements,
+  type SettingsDraft,
+  subscribeDraft,
+} from './draftState';
 import { cloneJson, isJsonObject, isSameJson, type JsonObject } from './schema';
 import { rebase, SECRET_PATHS, type SecretPath } from './settingRows';
-
-export type Replacements = Readonly<Record<SecretPath, string | null>>;
 
 const NO_REPLACEMENTS: Replacements = {
   'storage.url': null,
@@ -15,48 +22,8 @@ const NO_REPLACEMENTS: Replacements = {
   [ANTIGRAVITY_CLIENT_SECRET_PATH]: null,
 };
 
-/**
- * The edited config file. It lives outside React so that edits survive a visit
- * to another page; typed secrets are part of it and therefore never reach
- * browser storage.
- */
-export interface SettingsDraft {
-  /** The server version the edits started from. */
-  readonly base: JsonObject;
-  readonly value: JsonObject;
-  readonly revision: number;
-  /** `base` is a draft kept by the server, not the config file. */
-  readonly onServer: boolean;
-  readonly savedAtUnixSecs: number | null;
-  readonly replacements: Replacements;
-  /** Result of the latest check, valid until the next edit. */
-  readonly report: ConfigValidationReport | null;
-}
-
-let draft: SettingsDraft | null = null;
-const listeners = new Set<() => void>();
-
-function publish(next: SettingsDraft | null) {
-  if (next === draft) return;
-  draft = next;
-  for (const listener of listeners) listener();
-}
-
-export function currentDraft(): SettingsDraft | null {
-  return draft;
-}
-
 export function useSettingsDraft(): SettingsDraft | null {
-  return useSyncExternalStore(
-    (listener) => {
-      listeners.add(listener);
-      return () => {
-        listeners.delete(listener);
-      };
-    },
-    currentDraft,
-    currentDraft,
-  );
+  return useSyncExternalStore(subscribeDraft, currentDraft, currentDraft);
 }
 
 function hasReplacement(replacements: Replacements): boolean {
@@ -175,9 +142,13 @@ export function reportReceived(
     publish({ ...draft, report });
 }
 
-/** Back to the config file. Returns a function that restores the edits. */
-export function discardEdits(data: ConfigEditorResponse): () => void {
+/**
+ * Back to the config file. Returns a function that restores the edits, or says
+ * no when the session they belonged to is over.
+ */
+export function discardEdits(data: ConfigEditorResponse): () => boolean {
   const previous = draft;
+  const owner = draftOwner();
   if (draft)
     publish({
       ...draft,
@@ -186,13 +157,14 @@ export function discardEdits(data: ConfigEditorResponse): () => void {
       report: null,
     });
   return () => {
-    if (draft && previous)
-      publish({
-        ...draft,
-        value: previous.value,
-        replacements: previous.replacements,
-        report: null,
-      });
+    if (!draft || !previous || owner !== draftOwner()) return false;
+    publish({
+      ...draft,
+      value: previous.value,
+      replacements: previous.replacements,
+      report: null,
+    });
+    return true;
   };
 }
 

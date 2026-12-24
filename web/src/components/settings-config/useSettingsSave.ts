@@ -18,12 +18,11 @@ import {
   useValidateConfig,
 } from '../../lib/queries';
 import { undoToast } from '../kit/undoToast';
+import { currentDraft, type Replacements } from './draftState';
 import {
-  currentDraft,
   discardEdits,
   draftStored,
   isLocallyEdited,
-  type Replacements,
   reportReceived,
   restartFrom,
 } from './draftStore';
@@ -255,9 +254,9 @@ export function useSettingsSave(data: ConfigEditorResponse | undefined) {
       undoToast({
         message: `${count} ${count === 1 ? 'change' : 'changes'} discarded`,
         onUndo: () => {
-          restore();
           // Undo also works from another page, where nothing recounts.
-          updateSettingsMarker({ unsaved: count, onlyInThisTab: true });
+          if (restore())
+            updateSettingsMarker({ unsaved: count, onlyInThisTab: true });
         },
       });
       const state = currentDraft();
