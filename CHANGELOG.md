@@ -279,6 +279,7 @@ All notable changes to this project will be documented in this file.
 
 ### Security
 
+- Provider routes reject ambiguous request paths. Gemini requests, key checks, and warm-up now validate model references more consistently.
 - Set `[proxy_keys].disabled = true` (or `CC_LB_PROXY_KEYS__DISABLED=true`) to block static proxy-key authentication and new key issuance without revoking stored keys. Federated token and trusted proxy-header authentication remain available. The setting defaults to `false`. ([#1506](https://github.com/isac322/cc-lb/pull/1506))
 - After authentication, cc-lb strips inbound CDN and reverse-proxy headers and Cloudflare Access cookies before forwarding HTTP requests and WebSocket handshakes. Unrelated cookies are preserved, and upstream providers no longer receive the caller's Cloudflare Access credentials. ([#1431](https://github.com/isac322/cc-lb/pull/1431))
 - Admin authentication bounds Cloudflare Access signing-key refetches and throttles bursts of failed authentication attempts so they cannot crowd out normal admin traffic. ([#1421](https://github.com/isac322/cc-lb/pull/1421))

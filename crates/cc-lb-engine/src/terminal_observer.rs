@@ -667,7 +667,7 @@ impl LifecycleContext {
         scope: Option<cc_lb_domain::Provider>,
     ) {
         let provider = scope.or_else(|| {
-            crate::provider_capability::classify(method, path, None)
+            crate::provider_capability::classify_spelling(method, path, None)
                 .map(crate::provider_capability::ProviderCapability::provider)
         });
         let mut state = self.lock_state();
@@ -2812,6 +2812,11 @@ mod tests {
             ("/v1/messages", None, Some(Provider::Anthropic)),
             ("/v1/responses", None, Some(Provider::Openai)),
             ("/v1/chat/completions", None, None),
+            (
+                "/v1beta/models/a/../b:generateContent",
+                None,
+                Some(Provider::Gemini),
+            ),
         ] {
             let bus = Arc::new(InMemoryBus::new());
             let mut rx = subscribe(&bus);

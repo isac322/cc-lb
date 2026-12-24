@@ -112,7 +112,16 @@ async fn known_resources_pin_every_operation_to_their_owner() {
             })),
         ),
     ];
-    for (path, body, reply) in cases {
+    let wrapped = cases
+        .iter()
+        .filter(|(path, _, _)| *path == GENERATE)
+        .map(|(path, body, _)| {
+            let body = json!({"model": "gemini-2.5-flash", "request": body});
+            (*path, body, generated())
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(wrapped.len(), 5);
+    for (path, body, reply) in cases.into_iter().chain(wrapped) {
         let store = owned(&[
             (UpstreamAffinityKind::GeminiFileId, "files/abc", SECOND),
             (UpstreamAffinityKind::GeminiVoice, "voice_mine", SECOND),

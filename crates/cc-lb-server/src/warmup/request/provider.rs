@@ -132,6 +132,9 @@ pub(crate) async fn build_provider_warmup_request(
         }
         _ => return Err("provider warmup requires OpenAI or Gemini OAuth".to_owned()),
     };
+    if !cc_lb_engine::is_forwardable_path(&path) {
+        return Err("configured warm-up model is not valid in a request path".to_owned());
+    }
     let mut headers = HeaderMap::new();
     headers.insert("content-type", HeaderValue::from_static("application/json"));
     if upstream.kind == UpstreamKind::OpenaiOauth {

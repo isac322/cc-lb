@@ -1710,7 +1710,11 @@ pub(super) fn unsupported_operation_response(
     method: &Method,
     path: &str,
 ) -> Response<Body> {
-    let Some(provider) = scope else {
+    let unscoped_gemini = || {
+        crate::provider_capability::is_unscoped_gemini_http_route(method, path)
+            .then_some(cc_lb_domain::Provider::Gemini)
+    };
+    let Some(provider) = scope.or_else(unscoped_gemini) else {
         return anthropic_error_response(
             StatusCode::NOT_FOUND,
             "operation_not_supported",
