@@ -119,6 +119,16 @@ impl Lifecycle {
             url::form_urlencoded::parse(query.as_bytes())
                 .any(|(key, value)| key == "intent" && !value.trim().is_empty())
         });
+        // OpenAI rejects a `model` here; the client names it in `session.update`.
+        let public_transcription = matches!(kind, RealtimeWebSocketKind::Openai)
+            && !codex_backend
+            && path == "/v1/realtime"
+            && query.is_some_and(|query| {
+                url::form_urlencoded::parse(query.as_bytes())
+                    .filter(|(key, _)| key == "intent")
+                    .map(|(_, value)| value)
+                    .eq(["transcription"])
+            });
         let RealtimeWebSocketObservation {
             observer,
             completion_observer,
@@ -218,7 +228,9 @@ impl Lifecycle {
             }
             let allow_modelless = matches!(kind, RealtimeWebSocketKind::Openai)
                 && (call_id.is_some()
-                    || ((path == "/v1/live" || (codex_backend && has_intent))
+                    || ((path == "/v1/live"
+                        || public_transcription
+                        || (codex_backend && has_intent))
                         && !view.principal_view.has_model_allowlist(auth.principal_id())));
             if requested_model.is_none() && !allow_modelless {
                 return Err(WebSocketError::new(
@@ -368,9 +380,20 @@ impl Lifecycle {
                 &mut candidates,
                 unix_secs(self.clock.now()),
             );
+            // The operator decides whether public transcriptions may send audio
+            // to a subscription account.
+            let api_key_only = public_transcription
+                && effective_policy(
+                    &self.config.openai_oauth_compat,
+                    cached.openai_oauth_compat(),
+                )
+                .transcription
+                    == cc_lb_domain::EnabledOrDisabled::Disabled;
             let openai_kind_eligible = |candidate_kind: CandidateUpstreamKind| {
                 if codex_backend {
                     candidate_kind == CandidateUpstreamKind::OpenaiOauth
+                } else if api_key_only {
+                    candidate_kind == CandidateUpstreamKind::OpenaiApiKey
                 } else {
                     matches!(
                         candidate_kind,

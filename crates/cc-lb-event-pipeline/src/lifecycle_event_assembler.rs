@@ -653,6 +653,7 @@ impl Partial {
 ///   committed as terminal causes by the producer; no partial update.
 /// - `AuthenticationCompleted`: principal identity is already carried by
 ///   `AuthCompleted`; its timing is published with the final write.
+/// - `ModelResolved`: the model is published with the usage that follows.
 /// - `LimitDecision`: quota decisions do not change the published row shape.
 /// - `UpstreamAttempt`: attempt counters are internal bookkeeping.
 /// - `RequestLogUpstreamErrorObserved`: merged into `stream_error_*` fields
@@ -681,6 +682,7 @@ fn partial_emit_trigger(event: &LifecycleEvent) -> Option<PartialTrigger> {
         LifecycleEvent::ParseCompleted { result: Err(_), .. }
         | LifecycleEvent::AuthCompleted { result: Err(_), .. }
         | LifecycleEvent::AuthenticationCompleted { .. }
+        | LifecycleEvent::ModelResolved { .. }
         | LifecycleEvent::LimitDecision { .. }
         | LifecycleEvent::UpstreamAttempt { .. }
         | LifecycleEvent::RequestLogUpstreamErrorObserved { .. }
@@ -1627,6 +1629,14 @@ fn merge(partial: &mut Partial, event: LifecycleEvent) {
                     .clone()
                     .or_else(|| info.routing_trace.clone());
                 partial.route = Some(info);
+            }
+        }
+        LifecycleEvent::ModelResolved { model, .. } => {
+            if let Some(parse) = &mut partial.parse {
+                parse.model = Some(model.clone());
+            }
+            if let Some(route) = &mut partial.route {
+                route.model = Some(model);
             }
         }
         LifecycleEvent::LimitDecision {

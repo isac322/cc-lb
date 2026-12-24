@@ -415,7 +415,7 @@ fn accumulate_sse_usage_value(
         merge_gemini_grounding(usage, value);
     }
     if let Some(shape) = shape {
-        merge_muse_event(usage, value, event_type, shape);
+        merge_media_event(usage, value, event_type, shape);
     }
     let Some(reported) = usage_value_for_shape(value, shape).filter(|value| !value.is_null())
     else {
@@ -488,7 +488,7 @@ fn usage_value_for_shape(value: &Value, shape: Option<UsageShape>) -> Option<&Va
         Some(UsageShape::OpenaiImages | UsageShape::XaiImages | UsageShape::MuseImages) => {
             value.get("usage")
         }
-        // Billed in seconds, which `merge_muse_body` reads.
+        // Billed in seconds, which `merge_media_body` reads.
         Some(UsageShape::MuseVideo | UsageShape::MuseTranscribe) => None,
         Some(
             UsageShape::AnthropicMessages
@@ -619,8 +619,8 @@ fn record_muse_images(usage: &mut UsageCounts, images: u64) {
     usage.media_usage.get_or_insert_default().images = Some(images);
 }
 
-/// Reads billed units from one Muse stream event.
-fn merge_muse_event(
+/// Reads usage billed in units other than tokens from one stream event.
+fn merge_media_event(
     usage: &mut UsageCounts,
     value: &Value,
     event_type: Option<&str>,
@@ -668,17 +668,17 @@ fn merge_muse_event(
         | UsageShape::XaiChatCompletions
         | UsageShape::OpenaiCompletions
         | UsageShape::OpenaiEmbeddings
-        | UsageShape::OpenaiAudio
         | UsageShape::OpenaiImages
         | UsageShape::XaiImages
         | UsageShape::GeminiGenerateContent
         | UsageShape::GeminiEmbed
         | UsageShape::None => {}
+        UsageShape::OpenaiAudio => merge_openai_audio_seconds(usage, value),
     }
 }
 
-/// Reads billed units from a complete Muse response body.
-fn merge_muse_body(usage: &mut UsageCounts, value: &Value, shape: UsageShape) {
+/// Reads usage billed in units other than tokens from a complete response body.
+fn merge_media_body(usage: &mut UsageCounts, value: &Value, shape: UsageShape) {
     match shape {
         UsageShape::MuseMessages => {
             for block in value
@@ -706,13 +706,28 @@ fn merge_muse_body(usage: &mut UsageCounts, value: &Value, shape: UsageShape) {
         | UsageShape::XaiChatCompletions
         | UsageShape::OpenaiCompletions
         | UsageShape::OpenaiEmbeddings
-        | UsageShape::OpenaiAudio
         | UsageShape::OpenaiImages
         | UsageShape::XaiImages
         | UsageShape::GeminiGenerateContent
         | UsageShape::GeminiEmbed
         | UsageShape::None => {}
+        UsageShape::OpenaiAudio => merge_openai_audio_seconds(usage, value),
     }
+}
+
+/// Transcription models billed by duration report
+/// `{"type": "duration", "seconds": 4}` instead of tokens.
+fn merge_openai_audio_seconds(usage: &mut UsageCounts, value: &Value) {
+    let Some(seconds) = value
+        .get("usage")
+        .filter(|usage| usage.get("type").and_then(Value::as_str) == Some("duration"))
+        .and_then(|usage| usage.get("seconds")?.as_f64())
+        .filter(|seconds| *seconds >= 0.0)
+    else {
+        return;
+    };
+    mark_billable(usage);
+    usage.media_usage.get_or_insert_default().audio_seconds = Some(seconds);
 }
 
 fn merge_muse_server_tool(usage: &mut UsageCounts, block: &Value) {
@@ -839,8 +854,9 @@ fn merge_muse_audio_ms(usage: &mut UsageCounts, processed_ms: Option<&Value>) {
         return;
     };
     mark_billable(usage);
+    let seconds = (processed_ms / 1_000) as f64;
     let media = usage.media_usage.get_or_insert_default();
-    media.audio_seconds = media.audio_seconds.max(Some(processed_ms / 1_000));
+    media.audio_seconds = Some(media.audio_seconds.map_or(seconds, |sum| sum.max(seconds)));
 }
 
 pub(crate) fn observe_non_stream_json_value_for_shape(
@@ -860,7 +876,7 @@ pub(crate) fn observe_non_stream_json_value_for_shape_with_policy(
     policy: ServiceTierMergePolicy,
 ) -> NonStreamObservation {
     let mut usage = usage_from_value_for_shape_with_policy(value, Some(shape), policy);
-    merge_muse_body(&mut usage, value, shape);
+    merge_media_body(&mut usage, value, shape);
     NonStreamObservation {
         usage,
         canonical_error: canonical_upstream_error_from_value(value),
@@ -1381,6 +1397,16 @@ pub(crate) fn merge_usage_value_for_shape_with_policy(
         if let Some(image_tokens) = output_image_tokens {
             usage.output_image_tokens = Some(image_tokens);
         }
+    }
+    if shape == Some(UsageShape::OpenaiAudio)
+        && let Some(details) = reported
+            .get("input_token_details")
+            .or_else(|| reported.get("input_tokens_details"))
+    {
+        let count = |name: &str| details.get(name).and_then(Value::as_u64);
+        let input = &mut usage.modalities.get_or_insert_default().input;
+        input.text = count("text_tokens");
+        input.audio = count("audio_tokens");
     }
     if shape == Some(UsageShape::GeminiGenerateContent) {
         usage.gemini_partial_details |= reported.get("cacheTokensDetails").is_some()
@@ -5304,11 +5330,47 @@ mod tests {
             "text": "transcribed",
             "usage": {"type": "duration", "seconds": 12.5}
         });
-        assert!(
-            !observe_non_stream_json_value_for_shape(&duration_audio, UsageShape::OpenaiAudio)
-                .usage
-                .present
+        let duration_usage =
+            observe_non_stream_json_value_for_shape(&duration_audio, UsageShape::OpenaiAudio).usage;
+        assert!(duration_usage.present && duration_usage.billable_present);
+        assert_eq!(
+            duration_usage.media_usage.unwrap().audio_seconds,
+            Some(12.5)
         );
+        for seconds in [serde_json::json!(-1), serde_json::json!("4"), Value::Null] {
+            let malformed = serde_json::json!({"usage": {"type": "duration", "seconds": seconds}});
+            assert!(
+                !observe_non_stream_json_value_for_shape(&malformed, UsageShape::OpenaiAudio)
+                    .usage
+                    .present
+            );
+        }
+        let split_audio = serde_json::json!({
+            "text": "transcribed",
+            "usage": {"type": "tokens", "input_tokens": 38, "output_tokens": 20,
+                "input_token_details": {"text_tokens": 1, "audio_tokens": 37}}
+        });
+        let split = observe_non_stream_json_value_for_shape(&split_audio, UsageShape::OpenaiAudio)
+            .usage
+            .modalities
+            .unwrap()
+            .input;
+        assert_eq!((split.text, split.audio), (Some(1), Some(37)));
+        let mut streamed = UsageCounts::default();
+        for event in [
+            serde_json::json!({"type": "transcript.text.delta", "delta": "hi"}),
+            serde_json::json!({"type": "transcript.text.done", "text": "hi",
+                "usage": {"type": "duration", "seconds": 4}}),
+        ] {
+            let _ = accumulate_sse_usage_value_for_shape_with_policy(
+                &event,
+                None,
+                &mut streamed,
+                UsageShape::OpenaiAudio,
+                ServiceTierMergePolicy::Standard,
+            );
+        }
+        assert_eq!(streamed.media_usage.unwrap().audio_seconds, Some(4.0));
         let non_image = serde_json::json!({
             "usage": {
                 "input_tokens": 11,
@@ -6754,7 +6816,7 @@ mod tests {
                 .as_ref()
                 .and_then(|media| media.audio_seconds)
         };
-        for (ms, expected) in [(8_240, Some(8)), (999, Some(0)), (1_000, Some(1))] {
+        for (ms, expected) in [(8_240, Some(8.0)), (999, Some(0.0)), (1_000, Some(1.0))] {
             let usage = observe_muse(
                 &serde_json::json!({"transcript": "hi", "audioDurationMs": ms}),
                 UsageShape::MuseTranscribe,
@@ -6769,7 +6831,7 @@ mod tests {
             ],
             UsageShape::MuseTranscribe,
         );
-        assert_eq!(seconds(&streamed), Some(4));
+        assert_eq!(seconds(&streamed), Some(4.0));
 
         let unreported = stream_muse(
             &[serde_json::json!({"type": "transcript", "transcript": "hi"})],

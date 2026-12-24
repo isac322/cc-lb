@@ -334,6 +334,7 @@ impl InMemoryBus {
             | LifecycleEvent::AuthCompleted { .. }
             | LifecycleEvent::AuthenticationCompleted { .. }
             | LifecycleEvent::RouteCompleted { .. }
+            | LifecycleEvent::ModelResolved { .. }
             | LifecycleEvent::LimitDecision { .. }
             | LifecycleEvent::UpstreamAttempt { .. }
             | LifecycleEvent::UpstreamResponseStarted { .. }

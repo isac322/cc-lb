@@ -47,6 +47,9 @@ pub struct ModalityUsage {
 /// chat fan-out).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct UsagePricingSlice {
+    /// Model that produced this usage, when it is not the request's own model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     pub input_tokens: u64,
     pub output_tokens: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]

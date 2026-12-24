@@ -353,6 +353,9 @@ pub(crate) fn parse_litellm_json(
         let Some(object) = value.as_object() else {
             continue;
         };
+        if let Some(rates) = crate::OpenaiAudioRates::parse(object) {
+            snapshot.openai_audio_rates.insert(model.clone(), rates);
+        }
         if let Some(row) = parse_row(&model, object)? {
             row.install(&mut snapshot, model);
         }

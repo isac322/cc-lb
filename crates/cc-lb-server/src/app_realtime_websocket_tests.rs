@@ -493,6 +493,12 @@ async fn realtime_requires_an_allowed_model_before_provider_selection() {
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
         ),
+        // The later `session.update` could name any model.
+        (
+            "/openai/v1/realtime?intent=transcription",
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+        ),
         (
             "/openai/v1/realtime?model=blocked-model",
             StatusCode::FORBIDDEN,
@@ -4104,7 +4110,7 @@ async fn muse_sockets_record_media_usage_on_the_request_event() {
         assert_eq!(observed.len(), 1, "settled units are published once");
         let media = &observed[0];
         if path == MUSE_ASR {
-            assert_eq!(media.audio_seconds, Some(2));
+            assert_eq!(media.audio_seconds, Some(2.0));
             assert_eq!(media.session_seconds, None);
         } else {
             assert_eq!(media.audio_seconds, None);
@@ -4254,4 +4260,156 @@ async fn muse_frame_plugins_never_see_a_credential() {
         assert!(seen.get("authorization").is_none());
         task.abort();
     }
+}
+
+/// Removes the fixture's `*` allowlist, which counts as a restriction.
+fn allow_any_model(state: &ProxyState) {
+    let view = state.dynamic_view.load();
+    let principal_view = Arc::new(PrincipalView::for_tests(
+        TEST_PRINCIPAL,
+        true,
+        Vec::new(),
+        Vec::new(),
+        HashMap::from([(
+            TEST_PRINCIPAL.to_owned(),
+            (
+                Some(Arc::new(RouterPipelineCache {
+                    user_filters: Vec::new(),
+                    terminal: TerminalStrategy::FirstPick,
+                    instantiation_error: None,
+                    provider_filters: None,
+                })),
+                DialectCache::Inherit,
+            ),
+        )]),
+    ));
+    state.dynamic_view.store(
+        cc_lb_control::DynamicViewBuilder::from_view(&view)
+            .principal_view(principal_view)
+            .build(),
+    );
+}
+
+#[tokio::test]
+async fn public_transcription_session_records_model_and_audio_seconds() {
+    use cc_lb_request_log::RequestEventUpdate;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (query_tx, query_rx) = tokio::sync::oneshot::channel();
+    let provider = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut query_tx = Some(query_tx);
+        #[allow(clippy::result_large_err)]
+        let mut socket = tokio_tungstenite::accept_hdr_async(
+            stream,
+            |request: &tokio_tungstenite::tungstenite::handshake::server::Request, response| {
+                let _ = query_tx.take().unwrap().send(request.uri().to_string());
+                Ok(response)
+            },
+        )
+        .await
+        .unwrap();
+        socket
+            .send(UpstreamMessage::Text(
+                r#"{"type":"session.created","session":{"type":"transcription","id":"sess_1","audio":{"input":{"transcription":null}}}}"#.into(),
+            ))
+            .await
+            .unwrap();
+        assert!(socket.next().await.unwrap().unwrap().is_text());
+        for frame in [
+            r#"{"type":"session.updated","session":{"type":"transcription","audio":{"input":{"transcription":{"model":"gpt-live-transcribe"}}}}}"#,
+            r#"{"type":"input_audio_buffer.committed","item_id":"a"}"#,
+            r#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"a","transcript":"hi","usage":{"type":"duration","seconds":4}}"#,
+        ] {
+            socket.send(UpstreamMessage::Text(frame.into())).await.unwrap();
+        }
+        while let Some(Ok(message)) = socket.next().await {
+            if message.is_close() {
+                break;
+            }
+        }
+    });
+    let bus = Arc::new(cc_lb_control::InMemoryBus::new());
+    let mut updates = bus.subscribe();
+    let state = native_websocket_observed_state(address, false, bus.clone(), None).await;
+    allow_any_model(&state);
+    let assembler = cc_lb_event_pipeline::spawn_request_event_assembler(
+        bus.attach_lifecycle_assembler(128),
+        state.storage.clone(),
+        Some(bus),
+        Arc::new(cc_lb_observability::NoopMetricsHook),
+    );
+    let (proxy, proxy_task) = spawn_proxy_router(proxy_router(state, 30)).await;
+
+    for refused in [
+        "/openai/v1/realtime?intent=quicksilver",
+        "/openai/v1/realtime?intent=transcription&intent=quicksilver",
+    ] {
+        let error = connect_async(realtime_request(proxy, refused)).await.unwrap_err();
+        assert!(error.to_string().contains("400"), "{refused}: {error}");
+    }
+
+    let path = "/openai/v1/realtime?intent=transcription";
+    let (mut client, _) = connect_async(realtime_request(proxy, path)).await.unwrap();
+    assert_eq!(query_rx.await.unwrap(), "/v1/realtime?intent=transcription");
+    client
+        .send(UpstreamMessage::Text(r#"{"type":"session.update"}"#.into()))
+        .await
+        .unwrap();
+    loop {
+        let message = client.next().await.unwrap().unwrap().into_text().unwrap();
+        if message.contains("transcription.completed") {
+            break;
+        }
+    }
+    client
+        .send(UpstreamMessage::Close(Some(
+            tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Normal,
+                reason: "done".into(),
+            },
+        )))
+        .await
+        .unwrap();
+    let row = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let RequestEventUpdate::Final(update) = updates.recv().await.unwrap()
+                && update.event.status == 101
+            {
+                break update.event;
+            }
+        }
+    })
+    .await
+    .expect("the session is recorded");
+    assert_eq!(row.model.as_deref(), Some("gpt-live-transcribe"));
+    assert_eq!(row.error_code, None);
+    assert_eq!(row.media_usage.unwrap().audio_seconds, Some(4.0));
+    provider.await.unwrap();
+    assembler.shutdown().await;
+    proxy_task.abort();
+}
+
+#[tokio::test]
+async fn public_transcription_avoids_subscriptions_unless_enabled() {
+    let mut upstream = websocket_upstream(
+        1,
+        "subscription",
+        Url::parse("http://127.0.0.1:1/").unwrap(),
+    );
+    upstream.kind = UpstreamKind::OpenaiOauth;
+    let bus = Arc::new(cc_lb_control::InMemoryBus::new());
+    let state =
+        observed_websocket_state(upstream, Arc::new(RealtimeKeySignerFactory), bus, None).await;
+    allow_any_model(&state);
+    let (proxy, proxy_task) = spawn_proxy_router(proxy_router(state, 30)).await;
+    let error = connect_async(realtime_request(
+        proxy,
+        "/openai/v1/realtime?intent=transcription",
+    ))
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("503"), "{error}");
+    proxy_task.abort();
 }

@@ -14,9 +14,9 @@ pub struct MediaUsage {
     pub output_video_seconds: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input_video_seconds: Option<f64>,
-    /// Transcribed audio, rounded down to whole seconds.
+    /// Transcribed audio in seconds, as the provider bills it.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub audio_seconds: Option<u64>,
+    pub audio_seconds: Option<f64>,
     /// Wall-clock time a realtime voice session was connected.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_seconds: Option<u64>,

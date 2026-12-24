@@ -3355,6 +3355,7 @@ async fn install_test_pricing() -> GlobalCatalogTestGuard {
         cache_creation_per_million_usd_by_tier: std::collections::HashMap::new(),
         cache_read_per_million_usd_by_tier: std::collections::HashMap::new(),
         above_tokens_rates: std::collections::HashMap::new(),
+        openai_audio_rates: Default::default(),
         xai_model_metadata: std::collections::HashMap::new(),
         status: CatalogStatus::Ok,
     })
@@ -6926,6 +6927,7 @@ async fn openai_oauth_renewal_exempts_272k_surcharge_while_api_key_applies_thres
                 },
             )]),
         )]),
+        openai_audio_rates: Default::default(),
         xai_model_metadata: HashMap::new(),
         status: CatalogStatus::Ok,
     })

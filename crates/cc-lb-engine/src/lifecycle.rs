@@ -90,7 +90,6 @@ pub(crate) use self::streaming::{
     abnormal_stop_error_message, keepalive_event_reaches_upstream_terminal,
     sse_event_completes_response,
 };
-pub(crate) use self::types::to_usage_snapshot;
 use self::types::{
     AttemptFailure, AttemptRateLimit, AttemptResponse, ConcurrentAttemptFuture,
     ConcurrentAttemptInputs, FanoutAttemptResponse, GeminiOwner, LimitRejectionErr,
@@ -113,6 +112,7 @@ pub use self::types::{
     LimitCostEstimator, LimitSubjectProvider, ProxyError, RequestKind, UpstreamDispatch,
     is_multipart_operation,
 };
+pub(crate) use self::types::{to_usage_snapshot, usage_counts_to_pricing_slice};
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, hash_map::DefaultHasher};
@@ -9439,6 +9439,18 @@ impl Lifecycle {
                 }
             })
         };
+        // A model billed by duration has no token estimate. The upload does not
+        // state its length, so assume the lowest bitrate common for speech.
+        let cost_estimate = cost_estimate.or_else(|| {
+            const MIN_SPEECH_BYTES_PER_SECOND: f64 = 1_000.0;
+            (capability == Some(ProviderCapability::OpenaiAudioTranscriptions))
+                .then_some(self.limit_cost_estimator.as_ref())
+                .flatten()?
+                .estimate_openai_audio_seconds(
+                    &limit_request.model,
+                    ctx.body_bytes.len() as f64 / MIN_SPEECH_BYTES_PER_SECOND,
+                )
+        });
         let cost_estimate = match (cost_estimate, self.limit_cost_estimator.as_ref()) {
             (Some(tokens), Some(estimator)) => {
                 let model = &limit_request.model;

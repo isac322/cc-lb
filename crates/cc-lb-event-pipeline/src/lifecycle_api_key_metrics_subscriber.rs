@@ -238,6 +238,7 @@ fn merge(partial: &mut Partial, event: LifecycleEvent) {
                 partial.model = Some(model);
             }
         }
+        LifecycleEvent::ModelResolved { model, .. } => partial.model = Some(model),
         LifecycleEvent::UsageObserved { usage, .. } => {
             partial.input_tokens = usage.input_tokens;
             partial.output_tokens = usage.output_tokens;
