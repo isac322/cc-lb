@@ -949,6 +949,8 @@ pub(super) struct FailoverRouter<'v, 'a> {
     pub(super) warm_entries: &'a HashMap<Uuid, Vec<WarmCacheEntry>>,
     pub(super) cache_bundles: &'a PromptCacheBundles,
     pub(super) gemini_prefixes: &'a [provider_cache::GeminiPrefix],
+    /// Scores from the first pick. Gemini generation looks its own up again.
+    pub(super) native_cache_scores: &'a HashMap<Uuid, CacheScore>,
     pub(super) has_session_key: bool,
     pub(super) request_kind: RequestKind,
     pub(super) feature_pinned_api_key: bool,
@@ -1015,7 +1017,11 @@ impl<'v, 'a> FailoverRouter<'v, 'a> {
                 &ctx.cache_breakpoints,
                 self.warm_entries,
                 Some(self.cache_bundles),
-                &gemini_matches.scores,
+                if self.request_kind == RequestKind::GeminiGenerateContent {
+                    &gemini_matches.scores
+                } else {
+                    self.native_cache_scores
+                },
                 &*lifecycle.clock,
             );
         candidates.retain(|candidate| {

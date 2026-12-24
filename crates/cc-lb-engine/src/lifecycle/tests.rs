@@ -8710,6 +8710,187 @@ async fn invalid_uri_and_request_build_record_relay_config_error() {
     }
 }
 
+struct NativeCacheStore(Vec<(Uuid, u64)>);
+
+#[async_trait]
+impl cc_lb_storage_api::PromptCacheObservationStore for NativeCacheStore {
+    async fn list_active_provider_observations_for_candidates(
+        &self,
+        upstream_ids: &[Uuid],
+        provider: &str,
+        canonical_model_id: &str,
+        mode: &str,
+        isolation_scope: &str,
+        identity_hash: &str,
+        required_retention_secs: Option<u64>,
+        not_expired_at_unix_secs: u64,
+    ) -> cc_lb_storage_api::StorageResult<
+        Vec<cc_lb_storage_api::ProviderPromptCacheObservationRecord>,
+    > {
+        Ok(self
+            .0
+            .iter()
+            .filter(|(id, _)| upstream_ids.contains(id))
+            .map(
+                |&(upstream_id, tokens)| cc_lb_storage_api::ProviderPromptCacheObservationRecord {
+                    upstream_id,
+                    provider: provider.to_owned(),
+                    canonical_model_id: canonical_model_id.to_owned(),
+                    mode: mode.to_owned(),
+                    isolation_scope: isolation_scope.to_owned(),
+                    identity_hash: identity_hash.to_owned(),
+                    boundary: "opaque_provider_boundary".to_owned(),
+                    evidence_source: "test".to_owned(),
+                    observed_cached_tokens: Some(tokens),
+                    observed_write_tokens: None,
+                    retention_secs: required_retention_secs,
+                    expires_at_unix_secs: Some(not_expired_at_unix_secs + 60),
+                    last_observed_at_unix_secs: not_expired_at_unix_secs,
+                },
+            )
+            .collect())
+    }
+}
+
+/// Records the predicted read of every candidate and keeps them all.
+#[derive(Default)]
+struct RecordReads(Mutex<Vec<Vec<(Uuid, u32)>>>);
+
+impl FilterPlugin for RecordReads {
+    fn filter(
+        &self,
+        _ctx: &cc_lb_routing::RoutingContext,
+        _principal: &Principal,
+        candidates: &[UpstreamCandidate],
+    ) -> Result<FilterOutput, FilterError> {
+        self.0.lock().expect("reads lock").push(
+            candidates
+                .iter()
+                .map(|candidate| {
+                    let read = candidate
+                        .cache_score
+                        .as_ref()
+                        .map_or(0, |score| score.predicted_cache_read_tokens);
+                    (candidate.upstream_id, read)
+                })
+                .collect(),
+        );
+        Ok(FilterOutput {
+            kept_upstream_ids: candidates
+                .iter()
+                .map(|candidate| candidate.upstream_id)
+                .collect(),
+            reason: "recorded".to_owned(),
+            per_candidate_reasons: Vec::new(),
+            subscription_preference: None,
+        })
+    }
+
+    fn plugin_id(&self) -> Uuid {
+        Uuid::from_u128(0x3602)
+    }
+
+    fn plugin_name(&self) -> &str {
+        "record-reads"
+    }
+}
+
+#[tokio::test]
+async fn websocket_failover_keeps_provider_native_cache_scores() {
+    let [failed, cold, warm] = [1, 2, 3].map(Uuid::from_u128);
+    let reads = Arc::new(RecordReads::default());
+    let pipeline = cc_lb_control::api_keys::principal_view::RouterPipelineCache {
+        user_filters: vec![reads.clone()],
+        terminal: TerminalStrategy::FirstPick,
+        instantiation_error: None,
+        provider_filters: None,
+    };
+    let view = provenance_view(
+        failure_principal_view(
+            "principal-test",
+            (
+                Some(Arc::new(pipeline)),
+                cc_lb_control::api_keys::principal_view::DialectCache::Inherit,
+            ),
+        ),
+        Arc::new(TestSignerFactory),
+        [failed, cold, warm]
+            .map(|id| UpstreamRecord {
+                id,
+                name: id.to_string(),
+                kind: StorageRecordKind::OpenaiApiKey,
+                base_url: Some(Url::parse("http://openai.invalid/").expect("test URL parses")),
+                enabled: true,
+                revision: 1,
+                ..UpstreamRecord::default()
+            })
+            .to_vec(),
+    );
+    let view = cc_lb_control::DynamicViewBuilder::from_view(&view)
+        .prompt_cache_observation_store(Arc::new(NativeCacheStore(vec![
+            (failed, 9_000),
+            (warm, 8_000),
+        ])))
+        .build();
+    let bus = Arc::new(cc_lb_control::event_bus::InMemoryBus::new());
+    let lifecycle = provenance_lifecycle(view, Arc::new(QueueDispatch::new(Vec::new())), &bus);
+    let mut request = failure_request(Bytes::new());
+    for (name, value) in [
+        ("openai-organization", "org-test"),
+        ("openai-processing-region", "us"),
+    ] {
+        request
+            .headers_mut()
+            .insert(name, HeaderValue::from_static(value));
+    }
+    let auth = lifecycle
+        .authenticate(request.headers())
+        .await
+        .expect("request authenticates");
+    let body = Arc::new(json!({
+        "model": "gpt-5.4", "store": false,
+        "prompt_cache_key": "k", "prompt_cache_retention": "24h",
+    }));
+    let frame = Bytes::from(serde_json::to_vec(body.as_ref()).expect("test frame serializes"));
+    let ingress = || WebSocketIngress {
+        headers: request.headers(),
+        frame: &frame,
+        query: None,
+    };
+    let (observer, request_id) = lifecycle.websocket_observer("/v1/responses");
+    let turn = lifecycle
+        .prepare_websocket_turn_with_surface(
+            &auth,
+            ingress(),
+            body.clone(),
+            WebSocketTurnOwner::None,
+            observer,
+            &request_id,
+            false,
+        )
+        .await
+        .expect("an eligible OpenAI upstream should be selected");
+    let all = vec![(failed, 9_000), (cold, 0), (warm, 8_000)];
+    assert_eq!(reads.0.lock().expect("reads lock")[0], all);
+    reads.0.lock().expect("reads lock").clear();
+
+    let fallbacks = lifecycle
+        .filter_available_ws_owner_failover_candidates(
+            &auth,
+            ingress(),
+            &body,
+            &turn.candidates,
+            false,
+            false,
+            OpenaiReasoningPool::Any,
+            &HashSet::from([failed]),
+        )
+        .await;
+
+    assert_eq!(fallbacks.len(), 2);
+    assert_eq!(reads.0.lock().expect("reads lock")[0], all[1..]);
+}
+
 /// WS-RED-01: WebSocket setup must honor the resolved terminal strategy
 /// instead of silently falling back to list order.
 #[tokio::test]
