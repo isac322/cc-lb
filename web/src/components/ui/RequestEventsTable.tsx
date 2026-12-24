@@ -713,7 +713,7 @@ export const RequestEventsTable = memo(function RequestEventsTable({
   const widthRem = width === 0 ? Number.POSITIVE_INFINITY : width / rem;
   const { layout, visible, widths } = useMemo(() => {
     const own = ({ widths: all }: (typeof STEPS)[number]) =>
-      (Object.entries(all) as [ColumnKey, number][]).filter(
+      (Object.entries(all) as [ColumnKey, readonly [number, number]][]).filter(
         ([key]) =>
           (key !== 'principal' || showPrincipal) &&
           (key !== 'upstream' || showUpstream),

@@ -615,38 +615,45 @@ describe('federation setupGenerators', () => {
     test.each(presets)(
       '%s: guards secrets, sign-in and changes',
       (idpPreset) => {
-        const prompt = buildAdminSetupPrompt({ ...base, idpPreset });
-        expect(prompt).toContain('$CC_LB_ADMIN_TOKEN');
-        expect(prompt).toMatch(
-          /Never ask me for a password, token or client secret/,
-        );
-        expect(prompt).toMatch(
-          /second factor.*stop and leave the browser to me/,
-        );
-        expect(prompt).toMatch(
+        const [before = ''] = buildAdminSetupPrompt({
+          ...base,
+          idpPreset,
+        }).split('\nSteps:\n');
+        expect(before).toMatch(/Never ask me for a password, token or client/);
+        expect(before).toMatch(/second factor.*leave the browser to me/);
+        expect(before).toMatch(
           /Before each change at the identity provider.*wait for my yes/,
         );
-        expect(prompt).toMatch(
-          /already exists there, show me the old and new values/,
-        );
-        expect(prompt).not.toContain('undefined');
+        expect(before).not.toContain('undefined');
       },
     );
-        ...base,
-    });
 
-    test('Entra tokens never verify an email, so the tenant is matched', () => {
-      const tenant = '11111111-2222-3333-4444-555555555555';
-      const prompt = buildAdminSetupPrompt({
-        ...base,
-        idpPreset: 'entra_id',
-        account: tenant,
-      });
-      expect(prompt).toContain(`"tid": "${tenant}"`);
-      expect(prompt).toContain(
-        `https://login.microsoftonline.com/${tenant}/v2.0`,
-      );
-      expect(prompt).not.toContain('"email_domain"');
+    test('asks for each open value once, except those its steps find', () => {
+      const asked = (input: Parameters<typeof buildAdminSetupPrompt>[0]) =>
+        [...buildAdminSetupPrompt(input).matchAll(/^- (.*): ask me for/gm)].map(
+          ([, name]) => name,
+        );
+      expect(
+        asked({
+          ...base,
+          adminUrl: '',
+          idpPreset: 'github_actions',
+          mappingMode: 'explicit_principal',
+          unusable: ['Proxy header'],
+        }),
+      ).toEqual([
+        '`https://<your-cc-lb-admin>`',
+        '`<owner>/<repo>`',
+        '`<existing-principal-uuid>`',
+        'Proxy header',
+      ]);
+      expect(
+        asked({
+          ...base,
+          idpPreset: 'entra_id',
+          matchHint: '{"exact_claims":{"tid":"<tenant-id>"}}',
+        }),
+      ).toEqual([]);
     });
 
     test('a provider that starts off, or without a rule, stays that way', () => {

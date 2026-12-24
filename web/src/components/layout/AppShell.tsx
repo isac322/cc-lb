@@ -146,10 +146,7 @@ export function AppShell({
     { short, layoutKey: `${layout}:${previewing}` },
   );
   return (
-    <div
-      data-shell={layout}
-      className="min-h-dvh bg-ground text-text"
-    >
+    <div data-shell={layout} className="min-h-dvh bg-ground text-text">
       <a
         href={`#${MAIN_ID}`}
         onClick={(event) => {

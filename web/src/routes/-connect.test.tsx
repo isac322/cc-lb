@@ -232,11 +232,7 @@ function shownText(title: string | RegExp = / prompt$/): string {
   return heading.closest('section')?.querySelector('pre')?.textContent ?? '';
 }
 
-async function choose(
-  user: ReturnType<typeof createSdkUser>,
-  select: string,
-  option: string,
-) {
+async function choose(user: UserEvent, select: string, option: string) {
   await user.click(screen.getByRole('combobox', { name: select }));
   await user.click(await screen.findByRole('option', { name: option }));
 }
@@ -389,9 +385,23 @@ test('a wrong proxy origin is marked at its field with the options open', () => 
   expect(writeText).not.toHaveBeenCalled();
   expect(document.activeElement).toBe(origin);
 
-  fireEvent.change(url, { target: { value: '' } });
-  fireEvent.keyDown(url, { key: 'Enter' });
-  expect(url.value).toBe('https://proxy.example.com');
+  // A proxy key takes plain http.
+  fireEvent.click(screen.getByRole('radio', { name: 'Static proxy key' }));
+  expect(shownText()).toContain('http://192.168.1.50:8080/anthropic');
+  expect(
+    screen.getByText('http://192.168.1.50:8080/anthropic', {
+      selector: 'li *',
+    }),
+  ).toBeDefined();
+
+  fireEvent.click(screen.getByRole('radio', { name: 'Federation' }));
+  fireEvent.change(origin, { target: { value: 'https://llm.example.com' } });
+  fireEvent.blur(origin);
+  expect(shownText()).toContain('https://llm.example.com/anthropic');
+  // The field that was just fixed does not disappear.
+  expect(origin.isConnected).toBe(true);
+  fireEvent.click(button('Reset'));
+  expect(origin.value).toBe('http://192.168.1.50:8080');
 });
 
 test('leaving the proxy origin empty returns to the server address, and Escape undoes typing', () => {

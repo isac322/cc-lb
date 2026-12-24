@@ -44,4 +44,3 @@ export function useCopyButton(resetMs = 1500) {
 
   return { copied, copy };
 }
-

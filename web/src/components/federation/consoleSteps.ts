@@ -67,10 +67,7 @@ function reuseClient(what: string, hasAudience: boolean): string {
     : `Look for an existing ${what} made for cc-lb and show it to me before you reuse it. Otherwise create a new one. Never repurpose a client that another product uses.`;
 }
 
-function googleSteps({
-  hasAudience,
-  claims,
-}: ConsoleStepsInput): ConsoleSteps {
+function googleSteps({ hasAudience, claims }: ConsoleStepsInput): ConsoleSteps {
   return {
     steps: [
       'Before anything else, tell me about this risk and ask whether to go on: Google documents the client secret of desktop clients as optional, but developers report that its token endpoint answers "client_secret is missing" without one. `cc-lb-auth` cannot send a client secret, so people may not be able to sign in after all of this.',

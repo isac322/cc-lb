@@ -998,10 +998,7 @@ export function AddProvider({
                 onChoose={choose}
               />
             ) : step === 'details' ? (
-              <div
-                ref={detailsRef}
-                className="flex max-w-[40rem] flex-col gap-10"
-              >
+              <div ref={detailsRef} className="flex max-w-form flex-col gap-10">
                 {guide ? (
                   <Section
                     title={`At ${guide.name === 'Another provider' ? 'your provider' : guide.name}`}

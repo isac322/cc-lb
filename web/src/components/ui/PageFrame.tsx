@@ -159,14 +159,7 @@ export function DocumentFrame<T extends string = string>(
           </div>
         </>
       ) : (
-        <div
-          className={cx(
-            'min-w-0 space-y-10',
-            width === 'reading' && 'page-reading',
-          )}
-        >
-          {children}
-        </div>
+        <div className="min-w-0 space-y-10">{children}</div>
       )}
     </div>
   );

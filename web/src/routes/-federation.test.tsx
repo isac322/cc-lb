@@ -401,7 +401,73 @@ describe('automated setup', () => {
     expect(await prompt(user)).toContain('"repository": "<owner>/<repo>"');
   });
 
-  test('a wrong answer withholds the prompt until it is corrected', async () => {
+  describe('from an address on plain http', () => {
+    const { jsdom } = globalThis as unknown as {
+      jsdom: { reconfigure: (settings: { url: string }) => void };
+    };
+    const before = window.location.href;
+    beforeEach(() =>
+      jsdom.reconfigure({ url: 'http://console.example.test:8840/' }),
+    );
+    afterEach(() => jsdom.reconfigure({ url: before }));
+
+    test.each([
+      'Google Workspace',
+      'Okta',
+      'Microsoft Entra ID',
+      'Cloudflare Access',
+      'GitHub Actions',
+      'Another provider',
+    ])('%s: shows a prompt that asks for the admin URL', async (name) => {
+      const { user } = await open('/federation?tab=setup');
+      await user.click(await screen.findByRole('radio', { name }));
+      const text = await prompt(user);
+      expect(
+        screen.getByRole('region', { name: 'Setup prompt' }).textContent,
+      ).toBe(text);
+      expect(text).not.toContain('console.example.test');
+      expect(text).toContain(
+        '`https://<your-cc-lb-admin>`: ask me for this value',
+      );
+      const field = screen.getByLabelText('Admin URL');
+      expect(field.closest('details')).toBeNull();
+      expect(screen.getByText(/^Admin URL must use https/)).toBeDefined();
+    });
+
+    test('takes the admin URL typed instead, without moving the field', async () => {
+      const { user } = await open('/federation?tab=setup');
+      await fill(
+        user,
+        await screen.findByLabelText('Admin URL'),
+        'https://admin.example.com',
+      );
+      const text = await prompt(user);
+      expect(text).toContain('`https://admin.example.com`');
+      expect(text).not.toContain('<your-cc-lb-admin>');
+      expect(screen.getByLabelText('Admin URL').closest('details')).toBeNull();
+    });
+  });
+
+  test('a wrong option is left out, asked for, and named on the closed line', async () => {
+    const { user } = await open('/federation?tab=setup');
+    await user.click(await screen.findByText('More options'));
+    await fill(
+      user,
+      screen.getByRole('spinbutton', { name: 'Token lifetime' }),
+      '99999',
+    );
+    await user.click(screen.getByText('More options'));
+    expect(
+      within(
+        screen.getByText('More options').closest('summary') as HTMLElement,
+      ).getByText('Enter a time between 1 second and 1 hour'),
+    ).toBeDefined();
+    const text = await prompt(user);
+    expect(text).toContain('Token lifetime: ask me for this value');
+    expect(text).toContain('"token_ttl_secs": 900');
+  });
+
+  test('a wrong answer stays out of the prompt, which asks for it', async () => {
     const { user } = await open('/federation?tab=setup');
     await user.click(
       await screen.findByRole('radio', { name: 'GitHub Actions' }),
