@@ -1217,6 +1217,7 @@ async fn rollup_usage_once_inner(storage: &PostgresStorage) -> StorageResult<Usa
     if let Some(run) = reconcile_gemini_model_identity(storage).await? {
         return Ok(run);
     }
+    let foreign = super::request_events::foreign_xids(storage).await?;
     let mut tx = storage.pool.begin().await.map_err(map_sqlx_error)?;
 
     let locked = sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_xact_lock($1)")
@@ -1287,11 +1288,11 @@ async fn rollup_usage_once_inner(storage: &PostgresStorage) -> StorageResult<Usa
         };
     let backfill_has_work = (upper_seq > 0 || upper_xid != "0")
         && (backfill_xid.as_str(), backfill_seq) != (upper_xid.as_str(), upper_seq);
-    // Page by the composite (tx_id, seq) cursor below the snapshot xmin horizon,
+    // Page by the composite (tx_id, seq) cursor below the event horizon,
     // never by seq alone: a lower seq can COMMIT after a higher seq (BIGSERIAL is
     // assigned at INSERT, visible at COMMIT), so a seq high-water-mark would skip
-    // it forever. xmin never advances past an in-flight txn, so tx_id order does not.
-    let rows = sqlx::query(
+    // it forever. The horizon never advances past an in-flight txn, so tx_id order does not.
+    let rows = sqlx::query(concat!(
         "SELECT seq, tx_id::text AS tx_id_text, EXTRACT(EPOCH FROM ts)::bigint AS ts_secs, \
           source_kind, event_kind, list_ts_ms, principal_id, upstream_id, upstream_name, model, \
           list_status, input_tokens, tool_use_prompt_tokens, output_tokens, cache_creation_input_tokens, \
@@ -1301,10 +1302,12 @@ async fn rollup_usage_once_inner(storage: &PostgresStorage) -> StorageResult<Usa
           list_cost_cache_read_micros, list_cost_cache_write_30m_micros, list_cost_cache_write_12h_micros, \
           duration_ms, proxy_setup_ms, shape_ms, sign_ms, upstream_ttfb_ms, upstream_body_ms, error_code \
           FROM request_events_v1 \
-          WHERE (tx_id, seq) > ($1::xid8, $2) \
-            AND tx_id < pg_snapshot_xmin(pg_current_snapshot()) \
-          ORDER BY tx_id ASC, seq ASC LIMIT $3",
-    )
+          WHERE (tx_id, seq) > ($2::xid8, $3) \
+            AND tx_id < ",
+        super::request_events::event_horizon!(),
+        " ORDER BY tx_id ASC, seq ASC LIMIT $4",
+    ))
+    .bind(foreign)
     .bind(&previous_xid)
     .bind(previous_seq)
     .bind(ROLLUP_BATCH_LIMIT)

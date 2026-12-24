@@ -627,11 +627,21 @@ async fn rollup_coalesces_upstream_renames_within_same_bucket_batch() -> TestRes
 async fn wait_until_xid_below_xmin(pool: &PgPool, xid: &str) -> TestResult {
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
-            let visible: bool =
-                sqlx::query_scalar("SELECT pg_snapshot_xmin(pg_current_snapshot()) > $1::xid8")
-                    .bind(xid)
-                    .fetch_one(pool)
-                    .await?;
+            let visible: bool = sqlx::query_scalar(concat!(
+                "SELECT ",
+                include_str!("../src/adapter/event_horizon.sql"),
+                " > $2::xid8"
+            ))
+            .bind(
+                sqlx::query_scalar::<_, Vec<String>>(include_str!(
+                    "../src/adapter/foreign_xids.sql"
+                ))
+                .fetch_one(pool)
+                .await?,
+            )
+            .bind(xid)
+            .fetch_one(pool)
+            .await?;
             if visible {
                 return Ok::<(), sqlx::Error>(());
             }
