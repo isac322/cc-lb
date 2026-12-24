@@ -51,7 +51,6 @@ cc-lb-runtime-sync = { workspace = true, default-features = false }
 cc-lb-runtime-wasmtime = { workspace = true }
 cc-lb-signer-anthropic-oauth = { path = "../cc-lb-signer-anthropic-oauth" }
 cc-lb-vertex-auth = { path = "../cc-lb-vertex-auth" }
-cc-lb-vertex-rewrite.workspace = true
 cc-lb-wif.workspace = true
 cc-lb-wif-runtime.workspace = true
 tracing.workspace = true

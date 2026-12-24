@@ -683,7 +683,6 @@ dependencies = [
  "cc-lb-storage-sqlite",
  "cc-lb-upstream",
  "cc-lb-vertex-auth",
- "cc-lb-vertex-rewrite",
  "cc-lb-wif",
  "cc-lb-wif-runtime",
  "cc-lb-workspace-hack",

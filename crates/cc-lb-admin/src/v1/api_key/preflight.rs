@@ -1603,7 +1603,7 @@ fn provider_model_candidates(kind: UpstreamKind, body: &[u8]) -> ProviderModelDi
         };
         saw_model_entry = true;
         let compatible = !is_non_generating_model(name)
-            && (kind != UpstreamKind::GeminiApiKey || cc_lb_vertex_rewrite::model_id(name).is_ok())
+            && (kind != UpstreamKind::GeminiApiKey || is_probeable_gemini_model(name))
             && (kind != UpstreamKind::OpenaiApiKey || !is_openai_chat_incompatible_model(name))
             && (kind != UpstreamKind::MuseApiKey || !is_muse_non_text_model(name));
         if compatible && !candidates.iter().any(|candidate| candidate == name) {
@@ -1635,8 +1635,7 @@ fn provider_model_candidates(kind: UpstreamKind, body: &[u8]) -> ProviderModelDi
         else {
             continue;
         };
-        if cc_lb_vertex_rewrite::model_id(name).is_ok()
-            && !candidates.iter().any(|candidate| candidate == name)
+        if is_probeable_gemini_model(name) && !candidates.iter().any(|candidate| candidate == name)
         {
             candidates.push(name.to_owned());
         }
@@ -1654,6 +1653,17 @@ fn provider_model_candidates(kind: UpstreamKind, body: &[u8]) -> ProviderModelDi
     } else {
         ProviderModelDiscovery::InvalidPayload
     }
+}
+
+/// Whether a catalog name can be placed in a probe path unchanged. Custom base
+/// URLs may list names with several segments or a tag.
+fn is_probeable_gemini_model(name: &str) -> bool {
+    name.split('/').all(|segment| {
+        !matches!(segment, "" | "." | "..")
+            && segment
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'@'))
+    })
 }
 
 fn is_non_generating_model(model: &str) -> bool {
@@ -3227,6 +3237,15 @@ mod tests {
                     "/v1beta/models",
                     "/v1beta/models/gemini-2.5-flash:generateContent",
                     "/v1beta/models/gemini-2.5-flash:countTokens",
+                ],
+                WireInference::Ok,
+            ),
+            (
+                r#"{"models":[{"name":"models/team/model:tag"}]}"#,
+                vec![
+                    "/v1beta/models",
+                    "/v1beta/models/team/model:tag:generateContent",
+                    "/v1beta/models/team/model:tag:countTokens",
                 ],
                 WireInference::Ok,
             ),
