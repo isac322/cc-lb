@@ -999,7 +999,7 @@ export function PageHeader({
 
 // ─── Section (used in pages) ─────────────────────────────────────────────────
 export const SECTION_LINK_CLASS =
-  'inline-flex items-center gap-1 rounded-sm text-body font-medium text-accent-text hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 max-lg:min-h-11';
+  'inline-flex items-center gap-1 rounded-sm text-body font-medium text-accent-text hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 min-h-6 max-lg:min-h-11';
 
 /**
  * A titled page region with no box: the title, a faint context sentence on

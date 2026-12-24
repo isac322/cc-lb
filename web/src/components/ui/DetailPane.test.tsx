@@ -43,24 +43,6 @@ function renderPane(onEnabledChange = vi.fn()) {
 }
 
 describe('DetailPane', () => {
-  test('the sticky header gains its bottom line only once the pane scrolls', () => {
-    const { container } = renderPane();
-    const pane = container.querySelector('[data-detail-pane]') as HTMLElement;
-    const header = container.querySelector(
-      '[data-detail-header]',
-    ) as HTMLElement;
-    expect(header.className).toContain('border-transparent');
-
-    pane.scrollTop = 120;
-    fireEvent.scroll(pane);
-    expect(header.dataset.scrolled).toBe('true');
-    expect(header.className).toContain('border-subtle');
-
-    pane.scrollTop = 0;
-    fireEvent.scroll(pane);
-    expect(header.dataset.scrolled).toBeUndefined();
-  });
-
   test('secondary sections start collapsed unless opened by default', () => {
     renderPane();
     const secondary = screen

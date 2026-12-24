@@ -35,27 +35,32 @@ export function PrincipalProviders({
   return (
     <PageSection
       title="Principal usage"
-      subtitle={`${RANGE_WORDS[range].replace('last', 'Last')}, cost at list price / cache hit`}
+      subtitle={
+        <>
+          {`${RANGE_WORDS[range].replace('last', 'Last')}, `}
+          <span className="max-sm:hidden">cost at </span>list price / cache hit
+        </>
+      }
+      tools={
+        rows.length > 8 ? (
+          <Input
+            aria-label="Filter principals by name"
+            type="search"
+            placeholder="Filter by name"
+            className={cx(INPUT_SM_CLASS, 'w-32! sm:w-56!')}
+            value={filter}
+            onChange={(event) => setFilter(event.target.value)}
+          />
+        ) : undefined
+      }
       action={
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
-          {rows.length > 8 ? (
-            <Input
-              aria-label="Filter principals by name"
-              type="search"
-              placeholder="Filter by name"
-              className={cx(INPUT_SM_CLASS, 'w-40! sm:w-56!')}
-              value={filter}
-              onChange={(event) => setFilter(event.target.value)}
-            />
-          ) : null}
-          <Link
-            to="/principals"
-            search={{ sort: 'active' }}
-            className={SECTION_LINK_CLASS}
-          >
-            View all<span className="max-sm:sr-only"> principals</span>
-          </Link>
-        </div>
+        <Link
+          to="/principals"
+          search={{ sort: 'active' }}
+          className={SECTION_LINK_CLASS}
+        >
+          View all<span className="max-sm:sr-only"> principals</span>
+        </Link>
       }
     >
       {denied ? (

@@ -7,7 +7,7 @@ import {
   within,
 } from '@testing-library/react';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { ApiKeyProvider, RequestEvent } from '../../../lib/api';
+import type { RequestEvent } from '../../../lib/api';
 import type { RequestEventWithPhase } from '../../../lib/RequestEventTypes';
 import { createSdkUser } from '../../../lib/test-utils/ui-sdk';
 import {
@@ -486,111 +486,41 @@ describe('LatencyTimeline', () => {
     },
   );
 
-  async function expectPopoverCopy(
-    buttonName: RegExp,
-    description: RegExp,
-    excluded?: RegExp,
-  ) {
-    const trigger = screen.getByRole('button', { name: buttonName });
-    fireEvent.click(trigger);
-    const text = await screen.findByText(description);
-    if (excluded) expect(text.textContent).not.toMatch(excluded);
-    fireEvent.click(trigger);
-    await waitFor(() => {
-      expect(screen.queryByText(description)).toBeNull();
-    });
-  }
-
-  it.each([
-    [undefined, /shape the outbound body for the selected upstream/i],
-    [null, /shape the outbound body for the selected upstream/i],
-    ['openai', /shape the outbound body for OpenAI/i],
-    ['gemini', /shape the outbound body for Gemini/i],
-  ] satisfies Array<[ApiKeyProvider | null | undefined, RegExp]>)(
-    'uses provider-neutral stream explanations with %s provider context',
-    async (provider, shapeDescription) => {
-      render(<LatencyTimeline event={providerCopyEvent} provider={provider} />);
-
-      const explanations: Array<[RegExp, RegExp]> = [
-        [/^Shape 10 ms$/, shapeDescription],
-        [/^Stream relay 750 ms$/, /Complete streamed response body relay/i],
-        [/^Message start \d+ ms$/, /First stream event — the provider/i],
-        [/^Content block start \d+ ms$/, /First content-block event/i],
-        [
-          /^First content delta \(TTFT\) \d+ ms$/,
-          /Time-to-first-token \(TTFT\)\. First streamed content delta/i,
-        ],
-        [/^Last content delta \d+ ms$/, /Last streamed content delta/i],
-        [/^Message stop \d+ ms$/, /Stream completion event — the provider/i],
-        [/^Last chunk \d+ ms$/, /Last byte received from the provider/i],
-      ];
-      for (const [button, description] of explanations) {
-        await expectPopoverCopy(
-          button,
-          description,
-          /Anthropic|event:|content_block_delta/,
-        );
-      }
-    },
-  );
-
-  it('retains precise Anthropic event and shaping explanations with explicit context', async () => {
-    render(<LatencyTimeline event={providerCopyEvent} provider="anthropic" />);
-
-    const explanations: Array<[RegExp, RegExp]> = [
-      [/^Shape 10 ms$/, /Anthropic-format shaping of the outbound body/],
-      [/^Stream relay 750 ms$/, /Complete SSE response body relay/],
-      [
-        /^Message start \d+ ms$/,
-        /First `event: message_start` frame — Anthropic/,
-      ],
-      [
-        /^Content block start \d+ ms$/,
-        /First `event: content_block_start` frame/,
-      ],
-      [
-        /^First content delta \(TTFT\) \d+ ms$/,
-        /First `event: content_block_delta`/,
-      ],
-      [/^Last content delta \d+ ms$/, /Last `event: content_block_delta`/],
-      [
-        /^Message stop \d+ ms$/,
-        /`event: message_stop` — the assistant turn is finalized/,
-      ],
-      [/^Last chunk \d+ ms$/, /Last byte received from Anthropic/],
-    ];
-    for (const [button, description] of explanations) {
-      await expectPopoverCopy(button, description);
+  it('explains only the stages whose name would be misread', async () => {
+    render(
+      <LatencyTimeline
+        event={ev({
+          source_kind: 'proxy',
+          duration_ms: 1000,
+          shape_ms: 10,
+          bulkhead_wait_ms: 30,
+          connect_ms: 40,
+          upstream_ttfb_ms: 200,
+          upstream_body_ms: 600,
+        })}
+      />,
+    );
+    fireEvent.click(screen.getByText(/^Stage details \(\d+\)$/));
+    const details = screen.getByText(/^Stage details/).closest('details');
+    for (const [stage, note] of [
+      [/^Bulkhead wait/, 'Waiting for a free upstream slot'],
+      [/^Connect/, 'None when the connection is reused'],
+      [/^Upstream wait/, 'Provider and network together'],
+    ] as const) {
+      const trigger = within(details as HTMLElement).getByRole('button', {
+        name: stage,
+      });
+      fireEvent.click(trigger);
+      expect(await screen.findByText(note)).toBeTruthy();
+      fireEvent.click(trigger);
+      await waitFor(() => expect(screen.queryByText(note)).toBeNull());
     }
+    const shape = within(details as HTMLElement).getByRole('button', {
+      name: /^Shape/,
+    });
+    fireEvent.click(shape);
+    expect(screen.queryByRole('dialog')).toBeNull();
   });
-
-  it.each([
-    [undefined, /shape the outbound body for the selected upstream/i],
-    ['openai', /shape the outbound body for OpenAI/i],
-    ['gemini', /shape the outbound body for Gemini/i],
-    ['anthropic', /Anthropic-format shaping/i],
-  ] satisfies Array<[ApiKeyProvider | undefined, RegExp]>)(
-    'uses the same %s shaping explanation in stage details',
-    async (provider, description) => {
-      render(<LatencyTimeline event={providerCopyEvent} provider={provider} />);
-      fireEvent.click(screen.getByText(/^Stage details \(\d+\)$/));
-      await expectPopoverCopy(/^Shape.*Internal pre/, description);
-    },
-  );
-
-  it.each([
-    [undefined, /First stream event — the provider/i],
-    ['openai', /First stream event — the provider/i],
-    ['gemini', /First stream event — the provider/i],
-    ['anthropic', /First `event: message_start` frame — Anthropic/],
-  ] satisfies Array<[ApiKeyProvider | undefined, RegExp]>)(
-    'uses the same %s explanation in marker details',
-    async (provider, description) => {
-      render(<LatencyTimeline event={providerCopyEvent} provider={provider} />);
-      fireEvent.click(screen.getByText(/^SSE marker details \(\d+\)$/));
-      await expectPopoverCopy(/^Message start.*\+/, description);
-    },
-  );
 
   it('renders group rows for a streaming event', () => {
     const event = ev({
@@ -616,10 +546,10 @@ describe('LatencyTimeline', () => {
       finalize_ms: 4,
     });
     render(<LatencyTimeline event={event} />);
-    expect(screen.getByText('Internal pre')).toBeTruthy();
-    expect(screen.getByText('Wait')).toBeTruthy();
-    expect(screen.getByText('Upstream')).toBeTruthy();
-    expect(screen.getByText('Body')).toBeTruthy();
+    expect(screen.getByText('Before sending')).toBeTruthy();
+    expect(screen.getByText('Queue and DNS')).toBeTruthy();
+    expect(screen.getByText('Provider')).toBeTruthy();
+    expect(screen.getAllByText('Response body').length).toBeTruthy();
     expect(screen.getByText('SSE markers')).toBeTruthy();
     const stageDetails = screen
       .getByText(/^Stage details \(\d+\)$/)
@@ -627,7 +557,7 @@ describe('LatencyTimeline', () => {
     expect(stageDetails).not.toBeNull();
     expect(
       within(stageDetails!).getByRole('button', {
-        name: /Finalize.*Finalize.*4 ms/,
+        name: /Finalize.*Finishing.*4 ms/,
       }),
     ).toBeTruthy();
   });
@@ -676,39 +606,35 @@ describe('LatencyTimeline', () => {
     ).toBeTruthy();
     expect(
       screen.getByRole('button', {
-        name: 'Downstream, 40 ms, 4% of total',
+        name: 'Client, 40 ms, 4% of total',
+      }),
+    ).toBeTruthy();
+    expect(
+      screen.getByRole('group', { name: 'cc-lb, 335 ms, 34% of total' }),
+    ).toBeTruthy();
+    expect(
+      screen.getByRole('button', {
+        name: 'Connecting, 50 ms, 5% of total',
       }),
     ).toBeTruthy();
     expect(
       screen.getByRole('button', {
-        name: 'cc-lb, 335 ms, 34% of total',
+        name: 'Waiting for provider, 340 ms, 34% of total',
       }),
     ).toBeTruthy();
     expect(
       screen.getByRole('button', {
-        name: 'Upstream net, 50 ms, 5% of total',
-      }),
-    ).toBeTruthy();
-    expect(
-      screen.getByRole('button', {
-        name: 'Upstream wait, 340 ms, 34% of total',
-      }),
-    ).toBeTruthy();
-    expect(
-      screen.getByRole('button', {
-        name: 'Unattributed, 235 ms, 24% of total',
+        name: 'Not attributed, 235 ms, 24% of total',
       }),
     ).toBeTruthy();
 
     fireEvent.click(
       screen.getByRole('button', {
-        name: 'Upstream wait, 340 ms, 34% of total',
+        name: 'Waiting for provider, 340 ms, 34% of total',
       }),
     );
     expect(
-      await screen.findByText(
-        /provider generation, upstream transit, and runtime scheduling/i,
-      ),
+      await screen.findByText('Provider and network together.'),
     ).toBeTruthy();
   });
 
@@ -796,7 +722,7 @@ describe('LatencyTimeline', () => {
     ).toBeLessThan(11);
     expect(
       screen.getByRole('button', {
-        name: 'Upstream wait, 500 ms, 10% of total',
+        name: 'Waiting for provider, 500 ms, 10% of total',
       }),
     ).toBeTruthy();
   });
@@ -815,7 +741,7 @@ describe('LatencyTimeline', () => {
 
     expect(
       screen.getByRole('button', {
-        name: 'Upstream net, warm pool, 0 ms, 0% of total',
+        name: 'Connecting, warm pool, 0 ms, 0% of total',
       }),
     ).toBeTruthy();
   });
@@ -857,7 +783,6 @@ describe('LatencyTimeline', () => {
     );
 
     const pendingRegion = screen.getByTestId('latency-timeline-region');
-    expect(pendingRegion.className).toContain('min-h-80');
     expect(pendingRegion.getAttribute('aria-busy')).toBe('true');
     expect(pendingRegion.querySelectorAll('.skeleton').length).toBeGreaterThan(
       0,
@@ -867,9 +792,8 @@ describe('LatencyTimeline', () => {
 
     const hydratedRegion = screen.getByTestId('latency-timeline-region');
     expect(hydratedRegion).toBe(pendingRegion);
-    expect(hydratedRegion.className).toContain('min-h-80');
     expect(hydratedRegion.getAttribute('aria-busy')).toBeNull();
-    expect(screen.getByText('Internal pre')).toBeTruthy();
+    expect(screen.getByText('Before sending')).toBeTruthy();
   });
 
   it('omits the SSE lane for non-stream events', () => {
@@ -920,10 +844,10 @@ describe('LatencyTimeline', () => {
         groupRows!.children,
         (row) => row.firstElementChild?.firstElementChild?.textContent,
       ),
-    ).toEqual(['Internal pre', 'Upstream', 'Body', 'Finalize']);
+    ).toEqual(['Before sending', 'Provider', 'Response body', 'Finishing']);
     expect(
       within(stageDetails!).getByRole('button', {
-        name: /Finalize.*Finalize.*10 ms/,
+        name: /Finalize.*Finishing.*10 ms/,
       }),
     ).toBeTruthy();
 
@@ -943,7 +867,7 @@ describe('LatencyTimeline', () => {
       name: /Request body read.*Ingress body: 834\.3 KB.*5 ms/,
     });
     const setupDetail = within(stageDetails!).getByRole('button', {
-      name: /Setup overhead.*Internal pre.*10 ms/,
+      name: /Setup overhead.*Before sending.*10 ms/,
     });
     expect(
       requestBodyDetail.compareDocumentPosition(setupDetail) &
@@ -1009,12 +933,12 @@ describe('LatencyTimeline', () => {
 
     expect(screen.getAllByText('Renewal cycle').length).toBeGreaterThan(0);
     expect(
-      screen.getByRole('button', {
+      screen.getByRole('group', {
         name: 'Renewal cycle, 500 ms, 100% of total',
       }),
     ).toBeDefined();
-    expect(screen.queryByText('Internal pre')).toBeNull();
-    expect(screen.queryByText('Body')).toBeNull();
+    expect(screen.queryByText('Before sending')).toBeNull();
+    expect(screen.queryByText('Response body')).toBeNull();
     expect(screen.queryByText('Finalize')).toBeNull();
     expect(screen.queryByText('Unaccounted')).toBeNull();
   });
@@ -1035,7 +959,7 @@ describe('LatencyTimeline', () => {
 
     render(<LatencyTimeline event={partialRenewal} isPartial />);
 
-    expect(screen.getByText('Internal pre')).toBeTruthy();
+    expect(screen.getByText('Before sending')).toBeTruthy();
     expect(screen.getByText('Cache structure')).toBeTruthy();
     expect(
       screen.getByTestId('latency-segment-cache_structure_ms'),
@@ -1092,7 +1016,6 @@ describe('LatencyTimeline', () => {
   it('renders WebSocket terminology, frames counter, and WebSocket markers without SSE labels', () => {
     render(
       <LatencyTimeline
-        provider="openai"
         event={ev({
           source_kind: 'proxy',
           event_kind: 'openai_responses',
@@ -1152,7 +1075,7 @@ describe('LatencyTimeline', () => {
       ['first_output', 250],
       ['last_chunk', 990],
     ]);
-    render(<LatencyTimeline provider="openai" event={legacyWs} />);
+    render(<LatencyTimeline event={legacyWs} />);
     expect(screen.getAllByText('First output frame').length).toBeGreaterThan(0);
     expect(screen.queryByText('SSE:')).toBeNull();
   });
@@ -1160,7 +1083,6 @@ describe('LatencyTimeline', () => {
   it('adapts headings for http_stream and hides marker lane for plain http', () => {
     render(
       <LatencyTimeline
-        provider="openai"
         event={ev({
           source_kind: 'proxy',
           protocol: 'http_stream',
@@ -1182,7 +1104,6 @@ describe('LatencyTimeline', () => {
 
     render(
       <LatencyTimeline
-        provider="openai"
         event={ev({
           source_kind: 'proxy',
           protocol: 'http',

@@ -119,68 +119,66 @@ function RoleItem({
   return (
     <li
       aria-labelledby={headingId}
-      className="flex flex-col gap-1.5 pt-4 pb-2.5"
+      className="grid gap-x-6 gap-y-1.5 pt-4 pb-2.5 @2xl:grid-cols-[minmax(0,1fr)_auto]"
     >
-      <div className="flex flex-col gap-x-6 gap-y-2 @2xl:flex-row @2xl:items-start @2xl:justify-between">
-        <div className="min-w-0 max-w-[70ch]">
-          <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
-            <h2
-              id={headingId}
-              className="min-w-0 text-title-card text-text wrap-break-word"
+      <div className="min-w-0 max-w-[70ch]">
+        <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
+          <h2
+            id={headingId}
+            className="min-w-0 text-title-card text-text wrap-break-word"
+          >
+            {name}
+          </h2>
+          <span className="text-body-sm text-text-faint">
+            {role.kind === 'builtin' ? 'Built-in' : 'Custom'}
+          </span>
+          {isDefault ? (
+            <span
+              className={cx(
+                'text-body-sm',
+                risk.accessManagement.length > 0
+                  ? 'text-danger-text'
+                  : risk.starred.length > 0
+                    ? 'text-warn-text'
+                    : 'text-text-muted',
+              )}
             >
-              {name}
-            </h2>
-            <span className="text-body-sm text-text-faint">
-              {role.kind === 'builtin' ? 'Built-in' : 'Custom'}
+              Given to new people
             </span>
-            {isDefault ? (
-              <span
-                className={cx(
-                  'text-body-sm',
-                  risk.accessManagement.length > 0
-                    ? 'text-danger-text'
-                    : risk.starred.length > 0
-                      ? 'text-warn-text'
-                      : 'text-text-muted',
-                )}
-              >
-                Given to new people
-              </span>
-            ) : null}
-          </div>
-          {summary ? (
-            <p className="mt-1 text-body text-text-muted">{summary}</p>
           ) : null}
         </div>
-        <div className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1">
-          {holders === undefined ? null : holders.length > 0 ? (
-            <button
-              type="button"
-              aria-label={`Show who has ${name}: ${headcount(holders)}`}
-              onClick={onShowHolders}
-              className={SECTION_LINK_CLASS}
-            >
-              {headcount(holders)}
-            </button>
-          ) : (
-            <span className="text-body text-text-faint">Nobody has it</span>
-          )}
-          {viewing ? (
-            <span className="text-body text-warn-text">Previewing</span>
-          ) : (
-            <Button
-              iconLeft={<Eye aria-hidden="true" strokeWidth={1.75} />}
-              aria-label={`View as ${name}`}
-              loading={switching}
-              disabled={disabled}
-              onClick={onViewAs}
-            >
-              View as
-            </Button>
-          )}
-        </div>
+        {summary ? (
+          <p className="mt-1 text-body text-text-muted">{summary}</p>
+        ) : null}
       </div>
-      {update ? <div className="my-1.5">{update}</div> : null}
+      {/* Spans the line below too, so a short first line leaves no gap. */}
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 self-start @2xl:row-span-2">
+        {holders === undefined ? null : holders.length > 0 ? (
+          <button
+            type="button"
+            aria-label={`Show who has ${name}: ${headcount(holders)}`}
+            onClick={onShowHolders}
+            className={SECTION_LINK_CLASS}
+          >
+            {headcount(holders)}
+          </button>
+        ) : (
+          <span className="text-body text-text-faint">Nobody has it</span>
+        )}
+        {viewing ? (
+          <span className="text-body text-warn-text">Previewing</span>
+        ) : (
+          <Button
+            iconLeft={<Eye aria-hidden="true" strokeWidth={1.75} />}
+            aria-label={`View as ${name}`}
+            loading={switching}
+            disabled={disabled}
+            onClick={onViewAs}
+          >
+            View as
+          </Button>
+        )}
+      </div>
       <div>
         <button
           type="button"
@@ -200,24 +198,25 @@ function RoleItem({
           />
           {count(role.permissions.length, 'permission')}
         </button>
-        {open ? (
-          <div id={listId} className="pt-3 pb-4 pl-5.5">
-            {role.permissions.length > 0 ? (
-              <PermissionAreas
-                permissions={role.permissions}
-                starred={starred}
-                headingLevel={3}
-                code
-                columns
-              />
-            ) : (
-              <p className="text-body text-text-muted">
-                This role allows nothing.
-              </p>
-            )}
-          </div>
-        ) : null}
       </div>
+      {open ? (
+        <div id={listId} className="min-w-0 pt-1.5 pb-4 pl-5.5 @2xl:col-span-2">
+          {role.permissions.length > 0 ? (
+            <PermissionAreas
+              permissions={role.permissions}
+              starred={starred}
+              headingLevel={3}
+              code
+              columns
+            />
+          ) : (
+            <p className="text-body text-text-muted">
+              This role allows nothing.
+            </p>
+          )}
+        </div>
+      ) : null}
+      {update ? <div className="my-1.5 @2xl:col-span-2">{update}</div> : null}
     </li>
   );
 }

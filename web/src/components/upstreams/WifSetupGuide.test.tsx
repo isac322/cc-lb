@@ -8,6 +8,10 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+/** One preflight stage as it reads: "Workload token passed". */
+const stage = (label: string) =>
+  screen.getByText(label).closest('li')?.textContent;
+
 describe('WifSetupGuide & WifPreflightStages', () => {
   test('auto-expands CLI block for private cluster and ignores stale out-of-order responses', async () => {
     let resolveFirst!: (val: api.WifStage1InspectResponse) => void;
@@ -61,7 +65,7 @@ describe('WifSetupGuide & WifPreflightStages', () => {
 
     await waitFor(() => {
       expect(
-        screen.getByText(/Step 1 · Issuer \(Custom OIDC · Inline keys\)/),
+        screen.getByText(/^Issuer \(Custom OIDC · Inline keys\)/),
       ).toBeTruthy();
     });
     expect(screen.getByText('kubectl get --raw /openid/v1/jwks')).toBeTruthy();
@@ -259,15 +263,13 @@ describe('WifSetupGuide & WifPreflightStages', () => {
 
     await waitFor(() => {
       expect(
-        screen.getByText(
-          'Step 1 · Create Workload Identity Provider (Azure Entra ID)',
-        ),
+        screen.getByText('Create Workload Identity Provider (Azure Entra ID)'),
       ).toBeTruthy();
     });
     expect(screen.getByText('api://<AZURE_APP_ID>')).toBeTruthy();
   });
 
-  test('renders 3-stage WifPreflightStages as compact pill strip without duplicating failing detail', () => {
+  test('renders 3-stage WifPreflightStages one line each without repeating the failing detail', () => {
     render(
       <WifPreflightStages
         verdict="failed"
@@ -291,20 +293,14 @@ describe('WifSetupGuide & WifPreflightStages', () => {
         }}
       />,
     );
-    expect(screen.getByText('Workload token').className).toContain(
-      'text-traffic-success-text',
-    );
-    expect(screen.getByText('Provider exchange').className).toContain(
-      'text-danger-text',
-    );
-    expect(screen.getByText('API probe').className).toContain(
-      'text-text-faint',
-    );
+    expect(stage('Workload token')).toContain('passed');
+    expect(stage('Provider exchange')).toContain('failed');
+    expect(stage('Test request')).toContain('skipped');
     expect(screen.getAllByText(/invalid_grant from Stage 2/)).toHaveLength(1);
     expect(screen.getByRole('alert')).toBeTruthy();
   });
 
-  test('renders skipped Stage 3 pill cleanly when verdict is ok without Vertex target', () => {
+  test('says that the test request was skipped when verdict is ok without Vertex target', () => {
     render(
       <WifPreflightStages
         verdict="ok"
@@ -329,15 +325,11 @@ describe('WifSetupGuide & WifPreflightStages', () => {
         }}
       />,
     );
-    expect(screen.getByText('Workload token').className).toContain(
-      'text-traffic-success-text',
-    );
-    expect(screen.getByText('API probe').className).toContain(
-      'text-text-faint',
-    );
+    expect(stage('Workload token')).toContain('passed');
+    expect(stage('Test request')).toContain('skipped');
   });
 
-  test('renders unverified Stage 3 pill with warn-text styling and honors targetProvider override', async () => {
+  test('explains an unverified test request and honors the targetProvider override', async () => {
     render(
       <WifPreflightStages
         verdict="ok"
@@ -361,8 +353,7 @@ describe('WifSetupGuide & WifPreflightStages', () => {
         }}
       />,
     );
-    const stage3Pill = screen.getByText('API probe');
-    expect(stage3Pill.className).toContain('text-warn-text');
+    expect(stage('Test request')).toContain('not verified');
     expect(screen.getByText(/Stage 3 probe returned 404/)).toBeTruthy();
 
     const inspectSpy = vi.spyOn(api, 'inspectWifStage1').mockResolvedValueOnce({

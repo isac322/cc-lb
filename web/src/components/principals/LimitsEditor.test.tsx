@@ -1,4 +1,4 @@
-import { cleanup, render, screen } from '@testing-library/react';
+import { cleanup, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { useState } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -33,127 +33,172 @@ function renderEditor(initial: PrincipalDefaultLimit = initialLimit) {
   }
 
   render(<Editor />);
+  async function expectSavedAll(limits: PrincipalDefaultLimit[]) {
+    await user.click(screen.getByRole('button', { name: 'Save limits' }));
+    expect(onSave).toHaveBeenCalledExactlyOnceWith(limits);
+  }
   return {
     user,
-    windowInput: screen.getByLabelText<HTMLInputElement>('Window (sec)'),
-    async expectSaved(patch: Partial<PrincipalDefaultLimit>) {
-      await user.click(screen.getByRole('button', { name: 'Save limits' }));
-      expect(onSave).toHaveBeenCalledExactlyOnceWith([
-        { ...initial, ...patch },
-      ]);
-    },
+    windowInput: screen.queryByLabelText<HTMLInputElement>(
+      'Every (up to 7 days)',
+    )!,
+    expectSaved: (patch: Partial<PrincipalDefaultLimit>) =>
+      expectSavedAll([{ ...initial, ...patch }]),
+    expectSavedAll,
   };
 }
 
-const windowEntries = [
-  { text: '0', seconds: 1 },
-  { text: '999999', seconds: 604_800 },
-  { text: `1${decimal}9`, seconds: 1 },
-];
+const unit = () =>
+  screen.getByRole('combobox', { name: 'Every (up to 7 days), unit' });
+const cap = () => screen.getByLabelText<HTMLInputElement>('At most');
+
+async function choose(
+  user: ReturnType<typeof userEvent.setup>,
+  select: HTMLElement,
+  name: string,
+) {
+  await user.click(select);
+  await user.click(await screen.findByRole('option', { name }));
+}
 
 afterEach(cleanup);
 
 describe('LimitsEditor', () => {
-  it.each(windowEntries)(
-    'keeps "$text" visible on Enter until the window field blurs',
-    async ({ text, seconds }) => {
+  // The field starts at "1 minute", so the typed number counts minutes.
+  it.each([
+    { text: '0', seconds: 1, shown: '1', shownUnit: 'second' },
+    { text: '1.5', seconds: 90, shown: '90', shownUnit: 'seconds' },
+    { text: '120', seconds: 7200, shown: '2', shownUnit: 'hours' },
+    { text: '999999', seconds: 604_800, shown: '7', shownUnit: 'days' },
+  ])(
+    'keeps the typed period "$text" until blur, then shows what is saved',
+    async ({ text, seconds, shown, shownUnit }) => {
       const { user, windowInput, expectSaved } = renderEditor();
+      expect(windowInput.value).toBe('1');
+      expect(unit().textContent).toBe('minute');
       await user.clear(windowInput);
       await user.type(windowInput, text);
-      expect(windowInput.value).toBe(text);
-
       await user.keyboard('{Enter}');
       expect(document.activeElement).toBe(windowInput);
       expect(windowInput.value).toBe(text);
 
-      await expectSaved({ window_secs: seconds });
-      expect(windowInput.value).toBe(formatter.format(seconds));
-    },
-  );
-
-  it.each(windowEntries)(
-    'formats "$text" to the saved window on blur without Enter',
-    async ({ text, seconds }) => {
-      const { user, windowInput, expectSaved } = renderEditor();
-      await user.clear(windowInput);
-      await user.type(windowInput, text);
-      expect(windowInput.value).toBe(text);
-
       await user.tab();
-      expect(document.activeElement).not.toBe(windowInput);
-      expect(windowInput.value).toBe(formatter.format(seconds));
+      expect(windowInput.value).toBe(shown);
+      expect(unit().textContent).toBe(shownUnit);
       await expectSaved({ window_secs: seconds });
     },
   );
 
-  it.each(windowEntries)(
-    'jumps straight to the window minimum with Home after typing "$text"',
-    async ({ text }) => {
-      const { user, windowInput, expectSaved } = renderEditor();
-      await user.clear(windowInput);
-      await user.type(windowInput, text);
-
-      await user.keyboard('{Home}');
-      expect(windowInput.value).toBe(formatter.format(1));
-      await expectSaved({ window_secs: 1 });
-    },
-  );
-
-  it.each([
-    { keys: '{Alt>}{ArrowUp}{/Alt}', text: `1${decimal}9`, seconds: 2 },
-    { keys: '{Alt>}{ArrowDown}{/Alt}', text: '2', seconds: 1 },
-    { keys: '{Shift>}{ArrowUp}{/Shift}', text: `1${decimal}9`, seconds: 11 },
-    { keys: '{Shift>}{ArrowDown}{/Shift}', text: `21${decimal}9`, seconds: 11 },
-  ])(
-    'steps the typed window "$text" with $keys before normalizing it',
-    async ({ keys, text, seconds }) => {
-      const { user, windowInput, expectSaved } = renderEditor();
-      await user.clear(windowInput);
-      await user.type(windowInput, text);
-
-      await user.keyboard(keys);
-      expect(windowInput.value).toBe(formatter.format(seconds));
-      await expectSaved({ window_secs: seconds });
-    },
-  );
-
-  it('keeps the window between one second and seven days when stepping', async () => {
+  it('keeps the number when the unit of the period changes', async () => {
     const { user, windowInput, expectSaved } = renderEditor();
-    await user.click(windowInput);
-
-    await user.keyboard('{Home}{ArrowDown}');
-    expect(windowInput.value).toBe(formatter.format(1));
-    await user.keyboard('{ArrowUp}');
-    expect(windowInput.value).toBe(formatter.format(2));
-
-    await user.keyboard('{End}{Shift>}{ArrowUp}{/Shift}');
-    expect(windowInput.value).toBe(formatter.format(604_800));
-    await user.keyboard('{ArrowDown}');
-    expect(windowInput.value).toBe(formatter.format(604_799));
-    await expectSaved({ window_secs: 604_799 });
+    await choose(user, unit(), 'day');
+    expect(windowInput.value).toBe('1');
+    await expectSaved({ window_secs: 86_400 });
   });
 
-  it('changes the window through the SDK and saves the resulting limit', async () => {
+  it('sends no empty period', async () => {
+    const { user, windowInput, expectSaved } = renderEditor();
+    await user.clear(windowInput);
+    expect(windowInput.value).toBe('');
+    await expectSaved({ window_secs: 1 });
+    expect(windowInput.value).toBe('1');
+  });
+
+  it.each([
+    { from: 'requests', cap: 60, to: 'Cost (USD)', saved: 60_000_000 },
+    { from: 'cost_usd', cap: 2_500_000, to: 'Requests', saved: 2 },
+    { from: 'input_tokens', cap: 60, to: 'Output tokens', saved: 60 },
+  ] as const)(
+    'keeps the number on screen when $from becomes $to',
+    async ({ from, cap: amount, to, saved }) => {
+      const { user } = renderEditor({
+        kind: from,
+        window_secs: 60,
+        cap_micros: amount,
+      });
+      const kind = screen.getByRole('combobox', { name: 'Limits' });
+      await choose(user, kind, to);
+      const shown = to === 'Cost (USD)' ? 'At most (USD)' : 'At most';
+      expect(screen.getByLabelText<HTMLInputElement>(shown).value).toBe(
+        formatter.format(to === 'Cost (USD)' ? saved / 1_000_000 : saved),
+      );
+    },
+  );
+
+  it('asks no period for requests at once and stops at the server maximum', async () => {
+    const { user, expectSaved } = renderEditor({
+      kind: 'concurrent',
+      window_secs: 60,
+      cap_micros: 5,
+    });
+    expect(screen.queryByLabelText(/^Every/)).toBeNull();
+    await user.clear(cap());
+    await user.type(cap(), '9999999999');
+    await expectSaved({ cap_micros: 4_294_967_295 });
+  });
+
+  it('gives requests at once a valid period when it becomes a rate', async () => {
+    const { user } = renderEditor({
+      kind: 'concurrent',
+      window_secs: 0,
+      cap_micros: 5,
+    });
+    await choose(
+      user,
+      screen.getByRole('combobox', { name: 'Limits' }),
+      'Requests',
+    );
+    expect(
+      screen.getByLabelText<HTMLInputElement>('Every (up to 7 days)').value,
+    ).toBe('1');
+    expect(unit().textContent).toBe('minute');
+  });
+
+  it('adds caps and removes the chosen one', async () => {
+    const { user, expectSavedAll } = renderEditor();
+    await user.click(screen.getByRole('button', { name: 'Add cap' }));
+    expect(screen.getAllByRole('group')).toHaveLength(2);
+    await user.click(
+      within(screen.getByRole('group', { name: 'Cap 1' })).getByRole('button', {
+        name: 'Remove the requests cap',
+      }),
+    );
+    await expectSavedAll([
+      { kind: 'requests', window_secs: 60, cap_micros: 0 },
+    ]);
+  });
+
+  it.each([
+    { keys: '{Alt>}{ArrowUp}{/Alt}', text: `1${decimal}9`, saved: 2 },
+    { keys: '{Alt>}{ArrowDown}{/Alt}', text: '2', saved: 1 },
+    { keys: '{Shift>}{ArrowUp}{/Shift}', text: `1${decimal}9`, saved: 11 },
+    { keys: '{Shift>}{ArrowDown}{/Shift}', text: `21${decimal}9`, saved: 11 },
+    { keys: '{Home}', text: '25', saved: 0 },
+    { keys: '{Home}{ArrowDown}', text: '25', saved: 0 },
+  ])(
+    'steps the typed amount "$text" with $keys',
+    async ({ keys, text, saved }) => {
+      const { user, expectSaved } = renderEditor();
+      await user.clear(cap());
+      await user.type(cap(), text);
+      await user.keyboard(keys);
+      expect(cap().value).toBe(formatter.format(saved));
+      await expectSaved({ cap_micros: saved });
+    },
+  );
+
+  it('sets the amount through the SDK', async () => {
     const sdk = createSdkTestAgent();
     const { expectSaved } = renderEditor();
-    const [windowField] = await sdk.query({
-      kind: 'number-input',
-      text: 'Window (sec)',
-    });
-    expect(windowField).toMatchObject({ value: 60 });
-
-    await sdk.act([
-      { ref: windowField!.ref, action: 'setValue', args: [604_800] },
-    ]);
-    expect(sdk.snapshot()).toContainEqual(
-      expect.objectContaining({ ref: windowField!.ref, value: 604_800 }),
-    );
-    await expectSaved({ window_secs: 604_800 });
+    const [amount] = await sdk.query({ kind: 'number-input', text: 'At most' });
+    expect(amount).toMatchObject({ value: 100 });
+    await sdk.act([{ ref: amount!.ref, action: 'setValue', args: [250] }]);
+    await expectSaved({ cap_micros: 250 });
   });
 
   it('floors a fractional request cap when saving', async () => {
     const { user, expectSaved } = renderEditor();
-    const cap = screen.getByLabelText<HTMLInputElement>('Cap');
+    const cap = screen.getByLabelText<HTMLInputElement>('At most');
     const text = `1${decimal}9`;
     await user.clear(cap);
     await user.type(cap, text);
@@ -168,7 +213,7 @@ describe('LimitsEditor', () => {
       ...initialLimit,
       kind: 'cost_usd',
     });
-    const cap = screen.getByLabelText<HTMLInputElement>('Cap (USD)');
+    const cap = screen.getByLabelText<HTMLInputElement>('At most (USD)');
     const text = `1${decimal}234567`;
     await user.clear(cap);
     await user.type(cap, text);

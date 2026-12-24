@@ -1,558 +1,498 @@
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import {
   act,
-  cleanup,
   fireEvent,
-  type RenderOptions,
-  render as rtlRender,
   screen,
   waitFor,
   within,
 } from '@testing-library/react';
-import type { ReactElement } from 'react';
+import type { ComponentProps } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { RequestEventWithPhase } from '../../lib/RequestEventTypes';
-import { createSdkUser } from '../../lib/test-utils/ui-sdk';
-import { RequestEventDrawer } from './RequestEventDrawer';
+import { renderRouted } from '../../lib/test-utils/routed';
+import { upstreamStatesOf } from '../../lib/test-utils/upstream-states';
+import { RequestEventInspector } from './RequestEventDrawer';
 
-function render(ui: ReactElement, options?: RenderOptions) {
-  const queryClient = new QueryClient();
-  return rtlRender(ui, {
-    wrapper: ({ children }) => (
-      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
-    ),
-    ...options,
-  });
-}
+const states = vi.hoisted(() => ({ byId: new Map() }));
 
-function jsonResponse(body: unknown): Response {
-  return new Response(JSON.stringify(body), {
+vi.mock('../../lib/hooks/useUpstreamStates', () => ({
+  useUpstreamStates: () => ({ ...upstreamStatesOf(), byId: states.byId }),
+}));
+
+const TS = 1_718_553_120;
+
+function finalEvent(fields: object = {}): RequestEventWithPhase {
+  return {
+    _phase: 'final',
+    event_id: 'evt',
+    request_id: 'req',
+    ts: TS,
+    ts_ms: TS * 1000,
     status: 200,
-    headers: { 'Content-Type': 'application/json' },
-  });
+    duration_ms: 150,
+    ...fields,
+  } as RequestEventWithPhase;
 }
 
-describe('RequestEventDrawer', () => {
+type InspectorProps = Partial<ComponentProps<typeof RequestEventInspector>>;
+
+function inspector(event: RequestEventWithPhase | null, props: InspectorProps) {
+  return (
+    <RequestEventInspector
+      event={event}
+      principalName={null}
+      onClose={() => {}}
+      {...props}
+    />
+  );
+}
+
+function renderDetail(
+  event: RequestEventWithPhase | null,
+  props: InspectorProps = {},
+) {
+  const view = renderRouted(inspector(event, props));
+  return {
+    ...view,
+    show: (next: RequestEventWithPhase) =>
+      view.rerender(inspector(next, props)),
+  };
+}
+
+const panel = () => screen.getByRole('dialog');
+const title = () =>
+  within(panel()).getAllByRole('heading', { level: 2 })[0].textContent;
+const group = (name: RegExp) => within(panel()).getByRole('button', { name });
+const openGroup = (name: RegExp) => fireEvent.click(group(name));
+const fact = (label: string) =>
+  screen.queryByText(label, { selector: 'dt' })?.nextElementSibling
+    ?.textContent ?? null;
+
+/** Answers the detail request, which holds fields the list row has not. */
+function respondWithDetail() {
+  let answer: ((response: Response) => void) | undefined;
+  vi.stubGlobal(
+    'fetch',
+    vi.fn((input: RequestInfo | URL) =>
+      String(input).includes('/admin/v1/events/detail')
+        ? new Promise<Response>((resolve) => {
+            answer = resolve;
+          })
+        : new Promise<Response>(() => {}),
+    ),
+  );
+  return async (response: Response) => {
+    await waitFor(() => expect(answer).toBeDefined());
+    await act(async () => answer?.(response));
+  };
+}
+
+describe('RequestEventInspector', () => {
   beforeEach(() => {
+    states.byId = new Map();
     vi.stubGlobal(
       'fetch',
-      vi.fn(() => Promise.reject(new Error('network disabled in test'))),
+      vi.fn(() => new Promise<Response>(() => {})),
+    );
+    // Wide enough to be laid out, too narrow to dock beside the list.
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(
+      new DOMRect(0, 0, 400, 800),
     );
   });
 
   afterEach(() => {
-    cleanup();
+    vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
 
-  it('updates terminal-only sections when transitioning from partial to final', () => {
-    const partialEvent = {
-      event_id: 'evt_1',
-      request_id: 'req_1',
-      ts: 1718553120,
-      ts_ms: 1718553120000,
-      status: 200,
-      duration_ms: 0,
-      _phase: 'partial',
-    } satisfies RequestEventWithPhase;
+  describe('outcome', () => {
+    it.each([
+      ['OK200', {}],
+      [
+        'OKWebSocket',
+        { status: 101, protocol: 'websocket', event_kind: 'openai_responses' },
+      ],
+      ['Cancelled499', { status: 499, error_code: 'client_closed_request' }],
+      [
+        'CancelledWebSocket',
+        {
+          status: 101,
+          protocol: 'websocket',
+          error_code: 'client_closed_request',
+        },
+      ],
+      [
+        'Overloaded200',
+        {
+          error_code: 'upstream_stream_error',
+          upstream_error_type: 'overloaded_error',
+        },
+      ],
+      ['Timed out in cc-lb504', { status: 504, error_code: 'tower_timeout' }],
+      ['No result recorded', { status: 0, error_code: 'terminal_dropped' }],
+      ['Cap set in cc-lb429', { status: 429, error_code: 'limit_rejected' }],
+      [
+        'Rate limited by Anthropic429',
+        {
+          status: 429,
+          model: 'claude-sonnet-5-5',
+          upstream_error_type: 'rate_limit_error',
+        },
+      ],
+    ])('titles the request "%s"', (expected, fields) => {
+      renderDetail(finalEvent(fields));
+      expect(title()).toBe(expected);
+    });
 
-    const { rerender } = render(
-      <RequestEventDrawer
-        event={partialEvent}
-        principalName={null}
-        onClose={() => {}}
-      />,
-    );
+    it('turns a running request into its result when it ends', () => {
+      const partial = {
+        ...finalEvent(),
+        _phase: 'partial',
+        elapsed_ms: 120,
+      } as RequestEventWithPhase;
+      const { show } = renderDetail(partial);
+      expect(title()).toBe('In progress');
+      expect(fact('Took')).toMatch(/so far/);
 
-    // While partial, it should show "Live" badge and "In progress" status
-    expect(screen.getByText('Live')).toBeDefined();
-    expect(screen.getByText('In progress')).toBeDefined();
-
-    // Update to final event
-    const finalEvent = {
-      ...partialEvent,
-      _phase: 'final',
-      duration_ms: 150,
-      error_code: 'upstream_timeout',
-    } satisfies RequestEventWithPhase;
-
-    rerender(
-      <RequestEventDrawer
-        event={finalEvent}
-        principalName={null}
-        onClose={() => {}}
-      />,
-    );
-
-    // "Live" badge and "In progress" should be gone
-    expect(screen.queryByText('Live')).toBeNull();
-    expect(screen.queryByText('In progress')).toBeNull();
-
-    // Terminal sections should appear. A 2xx carrying an error_code is an
-    // abnormal outcome, so the code shows twice: once in the outcome badge and
-    // once as the KvRow value. Pin the count so losing either one fails here.
-    expect(screen.getAllByText('upstream_timeout')).toHaveLength(2);
-    expect(screen.getAllByText('150 ms').length).toBeGreaterThan(0);
+      show(finalEvent({ status: 503, error_code: 'drain_rejected' }));
+      expect(title()).toBe('cc-lb was shutting down503');
+      expect(fact('Took')).not.toMatch(/so far/);
+      expect(fact('Error code')).toBe('drain_rejected');
+    });
   });
 
-  it('keeps same-request timeline and thinking level visible until final detail arrives', async () => {
-    let resolveDetail: ((response: Response) => void) | undefined;
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(
-        () =>
-          new Promise<Response>((resolve) => {
-            resolveDetail = resolve;
+  describe('what to do next', () => {
+    it('links a routing failure to the routing of its principal', () => {
+      renderDetail(
+        finalEvent({
+          principal_id: 'principal-7',
+          status: 503,
+          error_code: 'route_no_upstream_after_filter',
+        }),
+      );
+      expect(title()).toBe('No upstream allowed503');
+      expect(panel().textContent).toMatch(/enable an upstream it allows/);
+      const link = screen.getByRole('link', { name: 'Open principal routing' });
+      expect(link.getAttribute('href')).toBe(
+        '/principals?selectedId=principal-7&view=policy#principal-router',
+      );
+    });
+
+    it.each([
+      [403, 'model_not_allowed', 'Model not allowed', /allowed models/],
+      [403, 'limit_rejected', 'Refused by cc-lb', /allowed models and enabled/],
+      [401, 'limit_rejected', 'Key expired or revoked', /reissue the client/],
+      [400, 'limit_rejected', 'Refused by cc-lb', /Lower max output tokens/],
+      [503, 'limit_rejected', 'Refused by cc-lb', /limit storage/],
+    ])(
+      'does not mistake HTTP %s %s for a full cap',
+      (status, errorCode, label, nextStep) => {
+        renderDetail(finalEvent({ status, error_code: errorCode }));
+        expect(title()).toBe(`${label}${status}`);
+        expect(panel().textContent).toMatch(nextStep);
+        expect(panel().textContent).not.toMatch(/window to reset/);
+      },
+    );
+
+    it('says that a cap, not the provider, refused the request', () => {
+      renderDetail(
+        finalEvent({
+          principal_id: 'p1',
+          status: 429,
+          error_code: 'limit_rejected',
+        }),
+        { principalName: 'emma.rossi' },
+      );
+      expect(
+        screen.getByText(
+          'Refused by a cap on emma.rossi, not by the provider.',
+        ),
+      ).toBeDefined();
+      expect(panel().textContent).toMatch(/window to reset, or raise the cap/);
+      expect(
+        screen
+          .getByRole('link', { name: 'Open principal caps' })
+          .getAttribute('href'),
+      ).toContain('#principal-default-limits');
+    });
+
+    it('names the limit that was last read when the provider refuses', () => {
+      states.byId = new Map([
+        [
+          'u1',
+          {
+            closest: {
+              usedPct: 99,
+              observedAt: TS - 60,
+              name: { full: 'Weekly limit' },
+            },
+          },
+        ],
+      ]);
+      renderDetail(
+        finalEvent({
+          upstream_id: 'u1',
+          upstream_name: 'claude-max',
+          status: 429,
+          upstream_error_type: 'rate_limit_error',
+        }),
+      );
+      expect(panel().textContent).toMatch(
+        /claude-max last read 99% of its weekly limit at/,
+      );
+      expect(
+        screen
+          .getByRole('link', { name: 'Open upstream limits' })
+          .getAttribute('href'),
+      ).toBe('/upstreams?selectedId=u1');
+    });
+
+    it('keeps an unknown error code visible', () => {
+      renderDetail(finalEvent({ status: 500, error_code: 'brand_new' }));
+      expect(fact('Error code')).toBe('brand_new');
+      expect(panel().textContent).toMatch(/no description for/);
+    });
+  });
+
+  describe('provider error', () => {
+    it('shows what the provider said, also for a cancelled request', () => {
+      for (const status of [429, 499]) {
+        const { unmount } = renderDetail(
+          finalEvent({
+            status,
+            error_code:
+              status === 499 ? 'client_closed_request' : 'upstream_4xx',
+            upstream_error_type: 'rate_limit_error',
+            upstream_error_code: 'resource-exhausted',
+            upstream_error_message: 'slow down <markup>',
           }),
-      ),
-    );
-    const partialEvent = {
-      event_id: 'evt_progressive_detail',
-      request_id: 'req_progressive_detail',
-      ts: 1718553120,
-      ts_ms: 1718553120000,
-      elapsed_ms: 120,
-      auth_ms: 10,
-      route_ms: 5,
-      upstream_ttfb_ms: 80,
-      thinking_level: 'low',
-      thinking_budget_tokens: 18000,
-      _phase: 'partial',
-    } satisfies RequestEventWithPhase;
-    const { rerender } = render(
-      <RequestEventDrawer
-        event={partialEvent}
-        principalName={null}
-        onClose={() => {}}
-      />,
-    );
+        );
+        expect(group(/said/).getAttribute('aria-expanded')).toBe('true');
+        expect(screen.getByText('slow down <markup>')).toBeDefined();
+        expect(
+          screen.getByText(/rate_limit_error, resource-exhausted/),
+        ).toBeDefined();
+        unmount();
+      }
+    });
 
-    const partialTimeline = screen.getByTestId('latency-timeline-region');
-    expect(screen.getByText('Internal pre')).toBeDefined();
-    expect(partialTimeline.textContent).toContain('Upstream');
+    it.each([
+      { upstream_error_type: 'rate_limit_error' },
+      { upstream_error_message: 'slow down' },
+    ])('shows a provider error that records only %j', (fields) => {
+      renderDetail(
+        finalEvent({ status: 429, error_code: 'upstream_4xx', ...fields }),
+      );
+      expect(group(/said/)).toBeDefined();
+      expect(panel().textContent).toContain(Object.values(fields)[0]);
+    });
 
-    const finalSlimEvent = {
-      event_id: 'evt_progressive_detail',
-      request_id: 'req_progressive_detail',
-      ts: 1718553120,
-      ts_ms: 1718553120000,
-      status: 200,
-      duration_ms: 150,
-      _phase: 'final',
-    } satisfies RequestEventWithPhase;
-    rerender(
-      <RequestEventDrawer
-        event={finalSlimEvent}
-        principalName={null}
-        onClose={() => {}}
-      />,
-    );
+    it('does not claim one while only the list row is known', () => {
+      renderDetail(finalEvent({ status: 502, error_code: 'upstream_5xx' }));
+      expect(
+        within(panel()).queryByRole('button', { name: /said/ }),
+      ).toBeNull();
+      expect(fact('Error code')).toBe('upstream_5xx');
+    });
+  });
 
-    const pendingTimeline = screen.getByTestId('latency-timeline-region');
-    expect(pendingTimeline).toBe(partialTimeline);
-    expect(pendingTimeline.querySelectorAll('.skeleton')).toHaveLength(0);
-    expect(screen.getByText('Internal pre')).toBeDefined();
-    expect(pendingTimeline.textContent).toContain('Upstream');
-    expect(screen.getByText('Reasoning').parentElement?.textContent).toContain(
-      'low',
-    );
+  describe('full request', () => {
+    it('shows the row at once and adds the detail to the same view', async () => {
+      const respond = respondWithDetail();
+      const row = finalEvent({ auth_ms: 10, upstream_ttfb_ms: 80 });
+      renderDetail(row);
+      openGroup(/^Timing/);
+      openGroup(/^Client(?!,)/);
+      const timeline = screen.getByTestId('latency-timeline-region');
+      expect(timeline.getAttribute('aria-busy')).toBeNull();
+      expect(screen.queryByText(/response body 2/)).toBeNull();
 
-    await waitFor(() => expect(resolveDetail).toBeDefined());
-    const resolvePendingDetail = resolveDetail;
-    if (!resolvePendingDetail) throw new Error('Expected detail request');
-    await act(async () => {
-      resolvePendingDetail(
-        jsonResponse({
-          ...finalSlimEvent,
+      await respond(
+        Response.json({
+          ...row,
           duration_ms: 200,
-          auth_ms: 20,
-          route_ms: 5,
           upstream_ttfb_ms: 90,
-          upstream_body_ms: 40,
           body_bytes: 2048,
           thinking_level: 'high',
           thinking_tokens: 8200,
           service_tier: 'priority',
         }),
       );
-      await Promise.resolve();
+      await waitFor(() => expect(fact('Took')).toMatch(/^200/));
+      expect(screen.getByTestId('latency-timeline-region')).toBe(timeline);
+      expect(timeline.textContent).toContain('90 ms');
+      expect(screen.getByText(/response body 2/)).toBeDefined();
+      expect(fact('Reasoning')).toBe('high · 8.2k');
+      expect(fact('Service tier')).toMatch(/priority/i);
     });
 
-    await waitFor(() => {
-      const finalTimeline = screen.getByTestId('latency-timeline-region');
-      expect(finalTimeline).toBe(partialTimeline);
-      expect(finalTimeline.textContent).toContain('90 ms');
-      expect(finalTimeline.textContent).toContain('40 ms');
-    });
-    expect(screen.getAllByText('200 ms').length).toBeGreaterThan(0);
-    const bodyRow = screen.getByText('Body bytes').parentElement;
-    expect(bodyRow?.querySelectorAll('.skeleton')).toHaveLength(0);
-    expect(bodyRow?.textContent).toContain('2.0 KB');
-    expect(screen.queryByText('Thinking level')).toBeNull();
-    expect(screen.getByText('Reasoning').parentElement?.textContent).toContain(
-      'high · 8.2k',
-    );
-    expect(
-      screen.getByText('Service tier').parentElement?.textContent,
-    ).toContain('priority');
-  });
-
-  it('does not speculate upstream failure while detail-only fields are pending', () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(() => new Promise<Response>(() => {})),
-    );
-    const event = {
-      event_id: 'evt_pending_detail',
-      request_id: 'req_pending_detail',
-      ts: 1718553120,
-      ts_ms: 1718553120000,
-      principal_id: 'principal-1',
-      upstream_name: 'anthropic',
-      model: 'claude-sonnet',
-      status: 502,
-      duration_ms: 150,
-      error_code: 'upstream_5xx',
-      _phase: 'final',
-    } satisfies RequestEventWithPhase;
-
-    render(
-      <RequestEventDrawer
-        event={event}
-        principalName="Principal One"
-        onClose={() => {}}
-      />,
-    );
-
-    expect(screen.getByText('req_pending_detail')).toBeDefined();
-    expect(screen.getAllByText('Principal One').length).toBeGreaterThan(0);
-    expect(screen.getByText('anthropic')).toBeDefined();
-    expect(screen.getByText('claude-sonnet')).toBeDefined();
-    expect(screen.getAllByText('150 ms').length).toBeGreaterThan(0);
-
-    const principalRow = screen.getByText('Principal').parentElement;
-    expect(principalRow?.querySelectorAll('.skeleton')).toHaveLength(1);
-
-    const keyRow = screen.getByText('Key ID').parentElement;
-    expect(keyRow?.querySelectorAll('.skeleton')).toHaveLength(1);
-    expect(keyRow?.textContent).not.toContain('—');
-
-    expect(
-      screen.queryByRole('heading', { name: 'Upstream failure' }),
-    ).toBeNull();
-
-    const bodyRow = screen.getByText('Body bytes').parentElement;
-    expect(bodyRow?.querySelectorAll('.skeleton')).toHaveLength(1);
-
-    const latency = screen.getByTestId('latency-timeline-region');
-    expect(latency.getAttribute('aria-busy')).toBeNull();
-    expect(latency.querySelectorAll('.skeleton')).toHaveLength(0);
-    expect(screen.queryByText('No latency data recorded.')).toBeNull();
-
-    const dialog = screen.getByRole('dialog', { name: 'Request detail' });
-    expect(dialog.className).toContain('w-full');
-    expect(dialog.className).toContain('max-w-lg');
-  });
-
-  it('does not reuse a previous request timeline for a new request', () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(() => new Promise<Response>(() => {})),
-    );
-    const firstEvent = {
-      event_id: 'evt_first',
-      request_id: 'req_first',
-      ts: 1718553120,
-      ts_ms: 1718553120000,
-      status: 200,
-      duration_ms: 400,
-      auth_ms: 20,
-      upstream_ttfb_ms: 200,
-      _phase: 'final',
-    } satisfies RequestEventWithPhase;
-    const { rerender } = render(
-      <RequestEventDrawer
-        event={firstEvent}
-        principalName={null}
-        onClose={() => {}}
-      />,
-    );
-    expect(screen.getByText('Internal pre')).toBeDefined();
-
-    const newEvent = {
-      event_id: 'evt_new',
-      request_id: 'req_new',
-      ts: 1718553130,
-      ts_ms: 1718553130000,
-      status: 200,
-      duration_ms: 0,
-      _phase: 'final',
-    } satisfies RequestEventWithPhase;
-    rerender(
-      <RequestEventDrawer
-        event={newEvent}
-        principalName={null}
-        onClose={() => {}}
-      />,
-    );
-
-    const latency = screen.getByTestId('latency-timeline-region');
-    expect(latency.getAttribute('aria-busy')).toBe('true');
-    expect(latency.querySelectorAll('.skeleton').length).toBeGreaterThan(0);
-    expect(screen.queryByText('Internal pre')).toBeNull();
-  });
-
-  it('renders known upstream failure details immediately while detail is pending', () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(() => new Promise<Response>(() => {})),
-    );
-
-    const event = {
-      event_id: 'evt_2',
-      request_id: 'req_2',
-      ts: 1718553120,
-      ts_ms: 1718553120000,
-      status: 429,
-      duration_ms: 150,
-      error_code: 'upstream_4xx',
-      upstream_error_type: 'rate_limit_error',
-      upstream_error_message: 'forced fake rate limit response <markup>',
-      _phase: 'final',
-    } satisfies RequestEventWithPhase;
-
-    render(
-      <RequestEventDrawer
-        event={event}
-        principalName={null}
-        onClose={() => {}}
-      />,
-    );
-
-    expect(screen.getByText('Upstream failure')).toBeDefined();
-    expect(screen.getByText('rate_limit_error')).toBeDefined();
-    expect(
-      screen.getByText('forced fake rate limit response <markup>'),
-    ).toBeDefined();
-    expect(screen.getByText('upstream_4xx')).toBeDefined();
-    expect(screen.getByText('429')).toBeDefined();
-  });
-
-  it('explains a known error code with a next step linking to the principal router', () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(() => new Promise<Response>(() => {})),
-    );
-    const event = {
-      event_id: 'evt_route',
-      request_id: 'req_route',
-      principal_id: 'principal-7',
-      ts: 1718553120,
-      ts_ms: 1718553120000,
-      status: 503,
-      duration_ms: 3,
-      error_code: 'route_no_upstream_after_filter',
-      _phase: 'final',
-    } satisfies RequestEventWithPhase;
-
-    render(
-      <RequestEventDrawer
-        event={event}
-        principalName={null}
-        onClose={() => {}}
-      />,
-    );
-
-    expect(
-      screen.getByText(
-        'The router’s filters removed every upstream, so none could serve the request.',
-      ),
-    ).toBeDefined();
-    const link = screen.getByRole('link', { name: 'Open principal router' });
-    expect(link.getAttribute('href')).toBe(
-      '/principals?selectedId=principal-7#principal-router',
-    );
-    expect(screen.getByTestId('request-error-code').textContent).toBe(
-      'route_no_upstream_after_filter',
-    );
-  });
-
-  it.each([
-    {
-      status: 403,
-      errorCode: 'model_not_allowed',
-      summary:
-        'The requested model is not in this principal’s allowed models list.',
-      nextStep:
-        'Add the model to the principal’s allowed models, or switch the client to an allowed model.',
-    },
-    {
-      status: 403,
-      errorCode: 'limit_rejected',
-      summary:
-        'A principal policy or access check rejected the request (such as an unallowed model or disabled principal).',
-      nextStep: 'Check the principal’s allowed models and enabled status.',
-    },
-    {
-      status: 401,
-      errorCode: 'limit_rejected',
-      summary: 'The proxy key used for this request was expired or revoked.',
-      nextStep: 'Rotate or reissue the client’s proxy key.',
-    },
-    {
-      status: 400,
-      errorCode: 'limit_rejected',
-      summary: 'The request violated a configured output-token cap.',
-      nextStep:
-        'Send a non-negative output token bound within the principal’s configured cap. If you need more output, raise the cap.',
-    },
-    {
-      status: 503,
-      errorCode: 'limit_rejected',
-      summary: 'A limit backend or cost-estimation check was unavailable.',
-      nextStep:
-        'Retry shortly; if it persists, check limit storage or pricing catalog health.',
-    },
-    {
-      status: 429,
-      errorCode: 'limit_rejected',
-      summary: 'A rate limit on this principal or key rejected the request.',
-      nextStep:
-        'Wait for the window to reset, or raise the principal’s limits.',
-    },
-  ])(
-    'explains $errorCode with HTTP $status',
-    ({ status, errorCode, summary, nextStep }) => {
-      const event = {
-        event_id: 'evt_admission_rejection',
-        request_id: 'req_admission_rejection',
-        ts: 1718553120,
-        status,
-        duration_ms: 3,
-        error_code: errorCode,
-        _phase: 'final',
-      } satisfies RequestEventWithPhase;
-
-      render(
-        <RequestEventDrawer
-          event={event}
-          principalName={null}
-          onClose={() => {}}
-        />,
+    it('never shows the figures of the request that was open before', () => {
+      const { show } = renderDetail(
+        finalEvent({ duration_ms: 400, auth_ms: 20, upstream_ttfb_ms: 200 }),
       );
+      openGroup(/^Timing/);
+      expect(screen.getByText('Before sending')).toBeDefined();
 
-      expect(screen.getByText(summary)).toBeDefined();
-      expect(screen.getByText(nextStep)).toBeDefined();
-      if (status !== 429) {
-        expect(screen.queryByText(/rate limit on this principal/i)).toBeNull();
-        expect(screen.queryByText(/wait for the window to reset/i)).toBeNull();
+      show(finalEvent({ event_id: 'evt_2', request_id: 'r2', duration_ms: 0 }));
+      if (group(/^Timing/).getAttribute('aria-expanded') !== 'true') {
+        openGroup(/^Timing/);
       }
-    },
-  );
+      expect(
+        screen.getByTestId('latency-timeline-region').getAttribute('aria-busy'),
+      ).toBe('true');
+      expect(screen.queryByText('Before sending')).toBeNull();
+    });
 
-  it('keeps an unknown error code visible behind a generic sentence', () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(() => new Promise<Response>(() => {})),
-    );
-    const event = {
-      event_id: 'evt_unknown',
-      request_id: 'req_unknown',
-      ts: 1718553120,
-      ts_ms: 1718553120000,
-      status: 500,
-      duration_ms: 40,
-      error_code: 'brand_new_failure',
-      _phase: 'final',
-    } satisfies RequestEventWithPhase;
+    it('keeps the row and offers a retry when the detail fails', async () => {
+      const respond = respondWithDetail();
+      renderDetail(finalEvent({ model: 'claude-sonnet' }));
+      await respond(new Response('{}', { status: 500 }));
+      expect(
+        await screen.findByText('The full request could not be loaded.'),
+      ).toBeDefined();
+      expect(fact('Model')).toBe('claude-sonnet');
+      expect(screen.getByRole('button', { name: 'Retry' })).toBeDefined();
+    });
 
-    render(
-      <RequestEventDrawer
-        event={event}
-        principalName={null}
-        onClose={() => {}}
-      />,
-    );
-
-    expect(
-      screen.getByText(
-        'The request ended with an error the dashboard has no description for.',
-      ),
-    ).toBeDefined();
-    expect(screen.getByTestId('request-error-code').textContent).toBe(
-      'brand_new_failure',
-    );
-    expect(screen.queryByRole('link')).toBeNull();
+    it('explains an ID that is not recorded', () => {
+      renderDetail(null, { lookup: { id: 'gone-1', state: 'missing' } });
+      expect(panel().textContent).toMatch(/No request with this ID.*gone-1/);
+    });
   });
 
-  it('shows a final SSE error as the outcome while preserving HTTP 200', () => {
-    const event = {
-      event_id: 'evt_stream_error',
-      request_id: 'req_stream_error',
-      ts: 1718553120,
-      ts_ms: 1718553120000,
-      status: 200,
-      duration_ms: 12,
-      error_code: 'upstream_stream_error',
-      upstream_error_type: 'overloaded_error',
-      upstream_error_message: 'Overloaded',
-      _phase: 'final',
-    } satisfies RequestEventWithPhase;
+  describe('tokens and cost', () => {
+    it.each([
+      [null, 'Not recorded', 'List price unavailable'],
+      [0, null, 'No cost'],
+      [2_500_000, '$2.5000', 'Per-category cost not recorded'],
+    ])('tells an unknown cost from a free one: %s', (micros, text, note) => {
+      renderDetail(
+        finalEvent({
+          input_tokens: 100,
+          output_tokens: 10,
+          cost_usd_micros: micros,
+        }),
+      );
+      if (text) expect(fact('Cost')).toBe(text);
+      else expect(fact('Cost')).toMatch(/^\$0/);
+      openGroup(/^Tokens and cost/);
+      expect(screen.getByText(note)).toBeDefined();
+    });
 
-    render(
-      <RequestEventDrawer
-        event={event}
-        principalName={null}
-        onClose={() => {}}
-      />,
-    );
+    it('counts tool-use prompt tokens in the total', () => {
+      renderDetail(finalEvent({ tool_use_prompt_tokens: 42 }));
+      openGroup(/^Tokens and cost/);
+      expect(
+        screen.getByRole('row', { name: /Tool-use prompt 42/ }),
+      ).toBeDefined();
+      expect(screen.getByRole('row', { name: /Total 42/ })).toBeDefined();
+    });
 
-    expect(screen.getAllByText('overloaded_error').length).toBeGreaterThan(0);
-    expect(screen.getByText('HTTP status')).toBeDefined();
-    expect(screen.getByText('200')).toBeDefined();
-    expect(screen.getByText('upstream_stream_error')).toBeDefined();
-    expect(screen.getByText('Upstream failure')).toBeDefined();
-    expect(screen.getByText('Overloaded')).toBeDefined();
+    it('shows the provider total and server tools of a request without tokens', () => {
+      renderDetail(
+        finalEvent({
+          event_kind: 'images',
+          model: 'grok-imagine-image',
+          input_tokens: 0,
+          output_tokens: 0,
+          cost_usd_micros: 70_000,
+          cost_source: 'provider_total',
+          server_side_tool_usage: {
+            SERVER_SIDE_TOOL_WEB_SEARCH: 2,
+            SERVER_SIDE_TOOL_X_SEARCH: 1,
+          },
+        }),
+      );
+      expect(fact('Cost')).toBe('$0.0700');
+      expect(group(/^Tokens and cost/).textContent).toContain('No token usage');
+      openGroup(/^Tokens and cost/);
+      expect(screen.getByText('Provider-reported total')).toBeDefined();
+      expect(fact('Web search')).toBe('2');
+      expect(fact('X search')).toBe('1');
+    });
   });
 
-  it('omits structured upstream failure details when absent', () => {
-    const event = {
-      event_id: 'evt_3',
-      request_id: 'req_3',
-      ts: 1718553120,
-      ts_ms: 1718553120000,
-      status: 200,
-      duration_ms: 150,
-      _phase: 'final',
-    } satisfies RequestEventWithPhase;
+  describe('client', () => {
+    it.each([
+      [{ thinking_budget_tokens: 18_000 }, 'high'],
+      [
+        { thinking_budget_tokens: 18_000, thinking_tokens: 8200 },
+        'high · 8.2k',
+      ],
+      [{ reasoning_effort: 'max', thinking_tokens: 8200 }, 'max · 8.2k'],
+      [
+        {
+          thinking_level: 'MINIMAL',
+          thinking_budget_tokens: 18_000,
+          thinking_tokens: 8200,
+        },
+        'minimal · 8.2k',
+      ],
+      [{}, null],
+    ])('reads reasoning from %j', (fields, expected) => {
+      renderDetail(finalEvent(fields));
+      openGroup(/^Client(?!,)/);
+      expect(fact('Reasoning')).toBe(expected);
+    });
 
-    render(
-      <RequestEventDrawer
-        event={event}
-        principalName={null}
-        onClose={() => {}}
-      />,
-    );
+    it.each([
+      ['priority', /^priority$/i],
+      ['FLEX', /^flex$/i],
+      ['batch', /^batch$/i],
+      ['ultrafast', /^ultrafast$/i],
+      ['standard', null],
+      ['default', null],
+      ['auto', null],
+      [undefined, null],
+    ])('names a service tier only when it is special: %s', (tier, expected) => {
+      renderDetail(finalEvent({ service_tier: tier }));
+      openGroup(/^Client(?!,)/);
+      if (expected) expect(fact('Service tier')).toMatch(expected);
+      else expect(fact('Service tier')).toBeNull();
+    });
 
-    expect(screen.queryByText('Upstream failure')).toBeNull();
+    it('names the provider of the model', () => {
+      for (const [fields, props, expected] of [
+        [{ event_kind: 'gemini_predict' }, {}, 'Gemini'],
+        [{ event_kind: 'imagen_predict' }, {}, 'Gemini'],
+        [{ event_kind: 'veo_predict_long_running' }, {}, 'Gemini'],
+        [{ provider: 'google', event_kind: 'images' }, {}, 'Gemini'],
+        [{ provider: 'gemini', event_kind: 'embeddings' }, {}, 'Gemini'],
+        [
+          { upstream_id: 'u1', event_kind: 'chat_completions' },
+          { providerByUpstream: new Map([['u1', 'openai']]) },
+          'OpenAI',
+        ],
+        [{}, { providerScope: 'xai' }, 'xAI'],
+      ] as const) {
+        const { unmount } = renderDetail(
+          finalEvent({
+            status: 429,
+            upstream_error_type: 'rate_limit_error',
+            ...fields,
+          }),
+          props as InspectorProps,
+        );
+        expect(title()).toBe(`Rate limited by ${expected}429`);
+        unmount();
+      }
+    });
   });
 
-  it('keeps observed harness identity separate from the raw IDs and policy kind', () => {
-    const event = {
-      event_id: 'evt_harness_identity',
-      request_id: 'req_harness_identity',
-      ts: 1718553120,
-      ts_ms: 1718553120000,
-      principal_id: 'p1',
-      thread_id: 'api-raw',
-      observed_session_id: 'logical-session',
+  describe('identity', () => {
+    const subagent = finalEvent({
+      thread_id: 'raw-thread',
+      observed_session_id: 'main-session',
       request_kind: 'review',
+      claude_agent_id: 'agent-a',
+      claude_parent_agent_id: 'agent-parent',
+      session_id_source: 'x-claude-code-session-id',
+      client_app: 'cli-bg',
       harness_identity: {
         detection: 'identified',
         harness: 'opencode',
         version: '1.2.3',
         source: 'user_agent',
-        session_id: 'logical-session',
+        session_id: 'main-session',
         session_role: 'child',
         thread_id: 'child-thread',
         parent_thread_id: 'parent-thread',
@@ -560,1075 +500,110 @@ describe('RequestEventDrawer', () => {
         kind: 'subagent',
         kind_source: 'request_signature',
       },
-      _phase: 'partial',
-    } satisfies RequestEventWithPhase;
+    });
 
-    render(
-      <RequestEventDrawer
-        event={event}
-        principalName={null}
-        onClose={() => {}}
-      />,
+    it('filters by the session it shows, and by the thread separately', () => {
+      const onFilter = vi.fn();
+      renderDetail(subagent, { onFilter });
+      fireEvent.click(
+        screen.getByRole('button', { name: 'Filter by this session' }),
+      );
+      expect(onFilter).toHaveBeenLastCalledWith(
+        'session_id',
+        'main-session',
+        'this session',
+      );
+      fireEvent.click(
+        screen.getByRole('button', { name: 'Filter by this thread' }),
+      );
+      expect(onFilter).toHaveBeenLastCalledWith(
+        'session',
+        'raw-thread',
+        'this thread',
+      );
+    });
+
+    it('keeps the observed client apart from the policy kind', () => {
+      renderDetail(subagent);
+      openGroup(/^Client(?!,)/);
+      expect(fact('Client')).toBe('OpenCode 1.2.3');
+      expect(fact('Detection')).toBe('Identified from user_agent');
+      expect(fact('Request kind')).toBe('Subagent from request_signature');
+      expect(fact('Kind for policy')).toBe('Review');
+      expect(fact('Session role')).toMatch(/child/i);
+      expect(fact('Client app')).toBe('cli-bg');
+    });
+
+    it('lists every recorded ID with its own copy button', async () => {
+      const writeText = vi.fn(() => Promise.resolve());
+      vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } });
+      renderDetail(subagent);
+      openGroup(/^Identifiers/);
+      for (const id of [
+        'req',
+        'main-session',
+        'child-thread',
+        'parent-thread',
+        'api-session',
+        'raw-thread',
+        'agent-a',
+        'agent-parent',
+      ]) {
+        expect(panel().textContent).toContain(id);
+      }
+      expect(fact('Session source')).toBe('x-claude-code-session-id');
+      const agentRow = screen.getByText('Agent ID', { selector: 'dt' })
+        .parentElement as HTMLElement;
+      fireEvent.click(within(agentRow).getByRole('button', { name: /copy/i }));
+      await waitFor(() => expect(writeText).toHaveBeenCalledWith('agent-a'));
+    });
+
+    it('leaves out what was not recorded', () => {
+      renderDetail(finalEvent());
+      expect(fact('Session')).toBe('Not recorded');
+      openGroup(/^Client(?!,)/);
+      openGroup(/^Identifiers/);
+      for (const label of [
+        'Request kind',
+        'Client app',
+        'Session source',
+        'Parent session',
+        'Agent ID',
+        'Parent agent ID',
+      ]) {
+        expect(fact(label)).toBeNull();
+      }
+    });
+  });
+
+  it('steps with the arrow keys and narrows the page to the minutes around it', () => {
+    const onStep = vi.fn();
+    const onAnchorRange = vi.fn();
+    renderDetail(finalEvent(), {
+      onStep,
+      onAnchorRange,
+      canStep: { previous: false, next: true },
+    });
+    fireEvent.keyDown(
+      within(panel()).getAllByRole('heading', { level: 2 })[0],
+      { key: 'ArrowDown' },
     );
-
-    const valueFor = (label: string) =>
-      screen.getByText(label, { exact: true }).nextElementSibling;
-    expect(valueFor('Harness')?.textContent).toContain('OpenCode');
-    expect(valueFor('Harness')?.textContent).toContain('1.2.3');
-    expect(valueFor('Detection')?.textContent).toBe('Identified');
-    expect(valueFor('Harness source')?.textContent).toBe('user_agent');
+    expect(onStep).toHaveBeenCalledExactlyOnceWith(1);
     expect(
-      valueFor('Logical session')?.querySelector('[title="logical-session"]'),
-    ).not.toBeNull();
-    expect(valueFor('Session role')?.textContent).toBe('Child');
-    expect(valueFor('Harness thread')?.textContent).toBe('child-thread');
-    expect(valueFor('Parent harness thread')?.textContent).toBe(
-      'parent-thread',
+      screen.getByRole<HTMLButtonElement>('button', {
+        name: 'Previous request in the list',
+      }).disabled,
+    ).toBe(true);
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'Show 5 min before and after this request',
+      }),
     );
-    expect(valueFor('API session')?.textContent).toBe('api-session');
-    expect(valueFor('Raw thread')?.textContent).toBe('api-raw');
-    expect(valueFor('Observed request kind')?.textContent).toBe('sub');
-    expect(valueFor('Request kind source')?.textContent).toBe(
-      'request_signature',
-    );
-    expect(valueFor('Policy request kind')?.textContent).toBe('review');
-    expect(screen.queryByText('Observed session')).toBeNull();
+    expect(onAnchorRange).toHaveBeenCalledWith(TS * 1000, 300);
   });
 
-  it('renders Claude session identity and explicit request kind', () => {
-    const event = {
-      event_id: 'evt_identity',
-      request_id: 'req_identity',
-      ts: 1718553120,
-      status: 200,
-      duration_ms: 150,
-      thread_id: 'session-thread',
-      observed_session_id: 'session-observed',
-      request_kind: 'subagent',
-      claude_agent_id: 'agent-a',
-      claude_parent_agent_id: 'agent-parent',
-      parent_session_id: 'session-parent',
-      client_app: 'cli-bg',
-      session_id_source: 'x-claude-code-session-id',
-      _phase: 'final',
-    } satisfies RequestEventWithPhase;
-
-    render(
-      <RequestEventDrawer
-        event={event}
-        principalName={null}
-        onClose={() => {}}
-      />,
-    );
-
-    expect(screen.getByText('Observed session')).toBeDefined();
-    expect(screen.getByTitle('session-observed')).toBeDefined();
-    expect(screen.getByLabelText('Copy observed session id')).toBeDefined();
-    const sessionRow = screen.getByText('Session').parentElement;
-    expect(sessionRow?.textContent).not.toContain('sub');
-    const requestKindRow = screen.getByText('Request kind').parentElement;
-    expect(requestKindRow?.textContent).toContain('sub');
-    expect(screen.getByText('Session source')).toBeDefined();
-    expect(screen.getByText('x-claude-code-session-id')).toBeDefined();
-    expect(screen.getByText('Parent session')).toBeDefined();
-    expect(screen.getByTitle('session-parent')).toBeDefined();
-    expect(screen.getByLabelText('Copy parent session id')).toBeDefined();
-    expect(screen.getByText('Agent')).toBeDefined();
-    expect(screen.getByText('agent-a')).toBeDefined();
-    expect(screen.getByLabelText('Copy agent id')).toBeDefined();
-    expect(screen.getByText('Parent agent')).toBeDefined();
-    expect(screen.getByText('agent-parent')).toBeDefined();
-    expect(screen.getByLabelText('Copy parent agent id')).toBeDefined();
-    expect(screen.getByText('Client app')).toBeDefined();
-    expect(screen.getByText('cli-bg')).toBeDefined();
-  });
-
-  it('passes OpenAI provider context to latency explanations', async () => {
-    const event = {
-      event_id: 'evt_openai_latency',
-      request_id: 'req_openai_latency',
-      ts: 1718553120,
-      ts_ms: 1718553120000,
-      status: 200,
-      duration_ms: 1000,
-      source_kind: 'proxy',
-      event_kind: 'openai_responses',
-      shape_ms: 25,
-      upstream_ttfb_ms: 100,
-      stream_message_start_ms: 5,
-      stream_content_block_start_ms: 15,
-      stream_first_content_delta_ms: 20,
-      stream_last_content_delta_ms: 600,
-      stream_message_stop_ms: 650,
-      stream_last_chunk_ms: 700,
-      stream_total_ms: 750,
-      sse_event_count: 40,
-      content_delta_count: 30,
-      ping_count: 2,
-      inter_token_avg_ms: 20,
-      _phase: 'final',
-    } satisfies RequestEventWithPhase;
-
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(() => Promise.resolve(jsonResponse(event))),
-    );
-
-    render(
-      <RequestEventDrawer
-        event={event}
-        principalName={null}
-        onClose={() => {}}
-      />,
-    );
-
-    const user = createSdkUser();
-    const shapeButton = () =>
-      screen.getByRole('button', { name: /^Shape 25 ms$/ });
-    await user.click(shapeButton());
-    const shapeDescription = await screen.findByText(
-      /shape the outbound body for OpenAI/i,
-    );
-    expect(shapeDescription.textContent).not.toMatch(/Anthropic/i);
-    expect(shapeButton().getAttribute('aria-expanded')).toBe('true');
-    await user.click(shapeButton());
-    expect(shapeButton().getAttribute('aria-expanded')).toBe('false');
-    await waitFor(() =>
-      expect(
-        screen.queryByText(/shape the outbound body for OpenAI/i),
-      ).toBeNull(),
-    );
-
-    const markerButton = screen.getByRole('button', {
-      name: /^First content delta \(TTFT\) \d+ ms$/,
-    });
-    await user.click(markerButton);
-    const markerDescription = await screen.findByText(
-      /First streamed content delta/i,
-    );
-    expect(markerDescription.textContent).not.toMatch(/Anthropic|event:/i);
-  });
-
-  it('uses upstream provider context for shared latency event kinds', async () => {
-    const event = {
-      event_id: 'evt_shared_latency',
-      request_id: 'req_shared_latency',
-      ts: 1718553120,
-      ts_ms: 1718553120000,
-      upstream_id: 'upstream-shared',
-      status: 200,
-      duration_ms: 1000,
-      source_kind: 'proxy',
-      event_kind: 'chat_completions',
-      shape_ms: 25,
-      _phase: 'final',
-    } satisfies RequestEventWithPhase;
-
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(() => Promise.resolve(jsonResponse(event))),
-    );
-
-    render(
-      <RequestEventDrawer
-        event={event}
-        principalName={null}
-        onClose={() => {}}
-        providerByUpstream={new Map([['upstream-shared', 'openai']])}
-      />,
-    );
-
-    fireEvent.click(screen.getByRole('button', { name: /^Shape 25 ms$/ }));
-    const shapeDescription = await screen.findByText(
-      /shape the outbound body for OpenAI/i,
-    );
-    expect(shapeDescription.textContent).not.toMatch(/selected upstream/i);
-  });
-
-  it('omits Claude session identity rows when absent', () => {
-    const event = {
-      event_id: 'evt_identity_absent',
-      request_id: 'req_identity_absent',
-      ts: 1718553120,
-      status: 200,
-      duration_ms: 150,
-      _phase: 'final',
-    } satisfies RequestEventWithPhase;
-
-    render(
-      <RequestEventDrawer
-        event={event}
-        principalName={null}
-        onClose={() => {}}
-      />,
-    );
-
-    expect(screen.queryByText('Session source')).toBeNull();
-    expect(screen.getByText('Request kind').parentElement?.textContent).toBe(
-      'Request kind—',
-    );
-    expect(screen.queryByText('Parent session')).toBeNull();
-    expect(screen.queryByText('Agent')).toBeNull();
-    expect(screen.queryByText('Parent agent')).toBeNull();
-    expect(screen.queryByText('Client app')).toBeNull();
-  });
-
-  it('renders structured upstream failure details when only type is present', () => {
-    const event = {
-      event_id: 'evt_4',
-      request_id: 'req_4',
-      ts: 1718553120,
-      ts_ms: 1718553120000,
-      status: 429,
-      duration_ms: 150,
-      error_code: 'upstream_4xx',
-      upstream_error_type: 'rate_limit_error',
-      _phase: 'final',
-    } satisfies RequestEventWithPhase;
-
-    render(
-      <RequestEventDrawer
-        event={event}
-        principalName={null}
-        onClose={() => {}}
-      />,
-    );
-
-    expect(screen.getByText('Upstream failure')).toBeDefined();
-    expect(screen.getByText('rate_limit_error')).toBeDefined();
-    expect(screen.getByText('upstream_4xx')).toBeDefined();
-  });
-
-  it('renders structured upstream failure details when only message is present', () => {
-    const event = {
-      event_id: 'evt_5',
-      request_id: 'req_5',
-      ts: 1718553120,
-      ts_ms: 1718553120000,
-      status: 429,
-      duration_ms: 150,
-      error_code: 'upstream_4xx',
-      upstream_error_message: 'forced fake rate limit response',
-      _phase: 'final',
-    } satisfies RequestEventWithPhase;
-
-    render(
-      <RequestEventDrawer
-        event={event}
-        principalName={null}
-        onClose={() => {}}
-      />,
-    );
-
-    expect(screen.getByText('Upstream failure')).toBeDefined();
-    expect(screen.getByText('forced fake rate limit response')).toBeDefined();
-    expect(screen.getByText('upstream_4xx')).toBeDefined();
-  });
-
-  it('renders Client disconnected and preserves numeric status for 499 + client_closed_request', () => {
-    const event = {
-      event_id: 'evt_499',
-      request_id: 'req_499',
-      ts: 1718553120,
-      ts_ms: 1718553120000,
-      status: 499,
-      error_code: 'client_closed_request',
-      duration_ms: 150,
-      _phase: 'final',
-    } satisfies RequestEventWithPhase;
-
-    render(
-      <RequestEventDrawer
-        event={event}
-        principalName={null}
-        onClose={() => {}}
-      />,
-    );
-
-    expect(screen.getByText('Client disconnected')).toBeDefined();
-    expect(screen.getByText('499')).toBeDefined();
-    expect(screen.getByText('client_closed_request')).toBeDefined();
-  });
-
-  it('renders numeric status for 499 with other error code', () => {
-    const event = {
-      event_id: 'evt_499_other',
-      request_id: 'req_499_other',
-      ts: 1718553120,
-      ts_ms: 1718553120000,
-      status: 499,
-      error_code: 'other_error',
-      duration_ms: 150,
-      _phase: 'final',
-    } satisfies RequestEventWithPhase;
-
-    render(
-      <RequestEventDrawer
-        event={event}
-        principalName={null}
-        onClose={() => {}}
-      />,
-    );
-
-    expect(screen.queryByText('Client disconnected')).toBeNull();
-    expect(screen.getByText('499')).toBeDefined();
-    expect(screen.getByText('other_error')).toBeDefined();
-  });
-
-  it('renders numeric status for 0/terminal_dropped', () => {
-    const event = {
-      event_id: 'evt_0',
-      request_id: 'req_0',
-      ts: 1718553120,
-      ts_ms: 1718553120000,
-      status: 0,
-      error_code: 'terminal_dropped',
-      duration_ms: 150,
-      _phase: 'final',
-    } satisfies RequestEventWithPhase;
-
-    render(
-      <RequestEventDrawer
-        event={event}
-        principalName={null}
-        onClose={() => {}}
-      />,
-    );
-
-    expect(screen.queryByText('Client disconnected')).toBeNull();
-    expect(screen.getByText('0')).toBeDefined();
-    expect(screen.getByText('terminal_dropped')).toBeDefined();
-  });
-
-  it('renders numeric status for 504/tower_timeout', () => {
-    const event = {
-      event_id: 'evt_504',
-      request_id: 'req_504',
-      ts: 1718553120,
-      ts_ms: 1718553120000,
-      status: 504,
-      error_code: 'tower_timeout',
-      duration_ms: 150,
-      _phase: 'final',
-    } satisfies RequestEventWithPhase;
-
-    render(
-      <RequestEventDrawer
-        event={event}
-        principalName={null}
-        onClose={() => {}}
-      />,
-    );
-
-    expect(screen.queryByText('Client disconnected')).toBeNull();
-    expect(screen.getByText('504')).toBeDefined();
-    expect(screen.getByText('tower_timeout')).toBeDefined();
-  });
-
-  it('applies wrapping classes to long values in KvRow', () => {
-    const event = {
-      event_id: 'evt_long',
-      request_id: 'req_long_id_that_should_wrap_properly_in_narrow_viewports',
-      ts: 1718553120,
-      ts_ms: 1718553120000,
-      status: 200,
-      duration_ms: 150,
-      model: 'claude-3-5-sonnet-20240620-very-long-model-name-that-should-wrap',
-      upstream_name: 'anthropic-very-long-upstream-name-that-should-wrap',
-      error_code: 'very_long_error_code_that_should_wrap_properly',
-      _phase: 'final',
-    } satisfies RequestEventWithPhase;
-
-    render(
-      <RequestEventDrawer
-        event={event}
-        principalName={null}
-        onClose={() => {}}
-      />,
-    );
-
-    const modelSpan = screen.getByText(
-      'claude-3-5-sonnet-20240620-very-long-model-name-that-should-wrap',
-    );
-    expect(modelSpan.className).toContain('break-all');
-
-    const upstreamSpan = screen.getByText(
-      'anthropic-very-long-upstream-name-that-should-wrap',
-    );
-    expect(upstreamSpan.className).toContain('break-all');
-
-    // A 2xx row carrying an error_code now also renders the abnormal-outcome
-    // badge, so scope to the monospaced KvRow value this test is about.
-    const errorSpan = screen
-      .getAllByText('very_long_error_code_that_should_wrap_properly')
-      .find((el) => el.className.includes('font-mono'));
-    expect(errorSpan?.className).toContain('break-all');
-
-    const requestIdSpan = screen.getByText(
-      'req_long_id_that_should_wrap_properly_in_narrow_viewports',
-    );
-    expect(requestIdSpan.className).toContain('break-all');
-  });
-
-  it('hides Tokens and Cost when the request used no tokens (zero, not just null)', () => {
-    const event = {
-      event_id: 'evt_no_tokens',
-      request_id: 'req_no_tokens',
-      ts: 1718553120,
-      ts_ms: 1718553120000,
-      status: 400,
-      duration_ms: 5,
-      error_code: 'upstream_4xx',
-      upstream_error_message: 'temperature: range: 0..1',
-      input_tokens: 0,
-      output_tokens: 0,
-      cache_creation_input_tokens: 0,
-      cache_read_input_tokens: 0,
-      _phase: 'final',
-    } satisfies RequestEventWithPhase;
-
-    render(
-      <RequestEventDrawer
-        event={event}
-        principalName={null}
-        onClose={() => {}}
-      />,
-    );
-
-    expect(screen.queryByRole('heading', { name: 'Tokens' })).toBeNull();
-    expect(screen.queryByRole('heading', { name: 'Cost' })).toBeNull();
-  });
-
-  it('shows Tokens and Cost when the request used tokens', () => {
-    const event = {
-      event_id: 'evt_tokens',
-      request_id: 'req_tokens',
-      ts: 1718553120,
-      ts_ms: 1718553120000,
-      status: 200,
-      duration_ms: 150,
-      input_tokens: 12,
-      output_tokens: 3,
-      _phase: 'final',
-    } satisfies RequestEventWithPhase;
-
-    render(
-      <RequestEventDrawer
-        event={event}
-        principalName={null}
-        onClose={() => {}}
-      />,
-    );
-
-    expect(screen.getByRole('heading', { name: 'Tokens' })).toBeDefined();
-    expect(screen.getByRole('heading', { name: 'Cost' })).toBeDefined();
-    expect(screen.getByText('List price unavailable')).toBeDefined();
-    expect(screen.queryByText('No cost')).toBeNull();
-  });
-
-  it.each([
-    [null, 'List price unavailable'],
-    [0, 'No cost'],
-    [2_500_000, 'Per-category cost not recorded'],
-  ] as const)(
-    'preserves cost truth after fetching full request detail: %s',
-    async (cost_usd_micros, caption) => {
-      const event = {
-        event_id: 'pricing-detail',
-        request_id: 'pricing-detail',
-        ts: 1718553120,
-        status: 200,
-        duration_ms: 10,
-        input_tokens: 100,
-        output_tokens: 10,
-        cost_usd_micros,
-        _phase: 'final',
-      } satisfies RequestEventWithPhase;
-      vi.stubGlobal(
-        'fetch',
-        vi.fn(() => Promise.resolve(jsonResponse(event))),
-      );
-      render(
-        <RequestEventDrawer
-          event={event}
-          principalName={null}
-          onClose={() => {}}
-        />,
-      );
-      await waitFor(() => expect(screen.getByText(caption)).toBeDefined());
-      expect(screen.getByRole('heading', { name: /^Cost$/ })).toBeDefined();
-      if (cost_usd_micros == null) {
-        expect(screen.queryByText('$0.0000')).toBeNull();
-        expect(screen.queryByText('No cost')).toBeNull();
-      } else if (cost_usd_micros > 0) {
-        expect(screen.getByText('$2.5000')).toBeDefined();
-        expect(screen.queryByText('No cost')).toBeNull();
-      }
-    },
-  );
-
-  describe('Badges', () => {
-    it('renders reasoning badge when thinking_budget_tokens is set', () => {
-      const event = {
-        event_id: 'evt_reasoning',
-        request_id: 'req_reasoning',
-        ts: 1718553120,
-        ts_ms: 1718553120000,
-        status: 200,
-        duration_ms: 100,
-        model: 'claude-3-5-sonnet',
-        thinking_budget_tokens: 18000,
-        _phase: 'final',
-      } satisfies RequestEventWithPhase;
-
-      render(
-        <RequestEventDrawer
-          event={event}
-          principalName={null}
-          onClose={() => {}}
-        />,
-      );
-
-      expect(screen.getByText('high')).toBeDefined();
-    });
-
-    it('renders reasoning badge when reasoning_effort and thinking_tokens are set', () => {
-      const event = {
-        event_id: 'evt_reasoning_effort',
-        request_id: 'req_reasoning_effort',
-        ts: 1718553120,
-        ts_ms: 1718553120000,
-        status: 200,
-        duration_ms: 100,
-        model: 'claude-3-5-sonnet',
-        reasoning_effort: 'max',
-        thinking_tokens: 8200,
-        _phase: 'final',
-      } satisfies RequestEventWithPhase;
-
-      render(
-        <RequestEventDrawer
-          event={event}
-          principalName={null}
-          onClose={() => {}}
-        />,
-      );
-
-      expect(screen.getByText('max · 8.2k')).toBeDefined();
-    });
-
-    it('renders reasoning badge when thinking_budget_tokens and thinking_tokens are set', () => {
-      const event = {
-        event_id: 'evt_reasoning_budget_tokens',
-        request_id: 'req_reasoning_budget_tokens',
-        ts: 1718553120,
-        ts_ms: 1718553120000,
-        status: 200,
-        duration_ms: 100,
-        model: 'claude-3-5-sonnet',
-        thinking_budget_tokens: 18000,
-        thinking_tokens: 8200,
-        _phase: 'final',
-      } satisfies RequestEventWithPhase;
-
-      render(
-        <RequestEventDrawer
-          event={event}
-          principalName={null}
-          onClose={() => {}}
-        />,
-      );
-
-      expect(screen.getByText('high · 8.2k')).toBeDefined();
-    });
-    it('shows Gemini thinking level as the only reasoning tier and normalizes flex', () => {
-      const event = {
-        event_id: 'evt_gemini_metadata',
-        request_id: 'req_gemini_metadata',
-        ts: 1718553120,
-        ts_ms: 1718553120000,
-        status: 200,
-        duration_ms: 100,
-        model: 'gemini-2.5-pro',
-        thinking_level: 'MINIMAL',
-        thinking_budget_tokens: 18000,
-        thinking_tokens: 8200,
-        service_tier: 'FLEX',
-        _phase: 'final',
-      } satisfies RequestEventWithPhase;
-
-      render(
-        <RequestEventDrawer
-          event={event}
-          principalName={null}
-          onClose={() => {}}
-        />,
-      );
-
-      expect(screen.queryByText('Thinking level')).toBeNull();
-      expect(
-        screen.getByText('Reasoning').parentElement?.textContent,
-      ).toContain('minimal · 8.2k');
-      expect(
-        screen.getByText('Service tier').parentElement?.textContent,
-      ).toContain('flex');
-    });
-    it.each([
-      ['claude-sonnet-4-5', 'max', undefined],
-      ['gpt-5', 'high', undefined],
-      ['gemini-2.5-pro', undefined, null],
-    ] as const)(
-      'keeps existing reasoning for %s without inventing a thinking level',
-      (model, reasoningEffort, thinkingLevel) => {
-        const event = {
-          event_id: 'evt_no_level',
-          request_id: 'req_no_level',
-          ts: 1718553120,
-          status: 200,
-          duration_ms: 100,
-          model,
-          thinking_level: thinkingLevel,
-          reasoning_effort: reasoningEffort,
-          thinking_budget_tokens: 18000,
-          thinking_tokens: 8200,
-          _phase: 'final',
-        } satisfies RequestEventWithPhase;
-
-        render(
-          <RequestEventDrawer
-            event={event}
-            principalName={null}
-            onClose={() => {}}
-          />,
-        );
-
-        expect(screen.queryByText('Thinking level')).toBeNull();
-        expect(
-          screen.getByText('Reasoning').parentElement?.textContent,
-        ).toContain(`${reasoningEffort ?? 'high'} · 8.2k`);
-      },
-    );
-
-    it('renders no reasoning badge when thinking_budget_tokens, reasoning_effort, and thinking_tokens are omitted', () => {
-      const event = {
-        event_id: 'evt_no_reasoning',
-        request_id: 'req_no_reasoning',
-        ts: 1718553120,
-        ts_ms: 1718553120000,
-        status: 200,
-        duration_ms: 100,
-        model: 'claude-3-5-sonnet',
-        _phase: 'final',
-      } satisfies RequestEventWithPhase;
-
-      render(
-        <RequestEventDrawer
-          event={event}
-          principalName={null}
-          onClose={() => {}}
-        />,
-      );
-
-      expect(
-        screen.queryByText(/low ·|medium ·|high ·|xhigh ·|max ·/),
-      ).toBeNull();
-    });
-
-    it('renders priority badge when service_tier is priority', () => {
-      const event = {
-        event_id: 'evt_fast',
-        request_id: 'req_fast',
-        ts: 1718553120,
-        ts_ms: 1718553120000,
-        status: 200,
-        duration_ms: 100,
-        model: 'claude-3-5-sonnet',
-        service_tier: 'priority',
-        _phase: 'final',
-      } satisfies RequestEventWithPhase;
-
-      render(
-        <RequestEventDrawer
-          event={event}
-          principalName={null}
-          onClose={() => {}}
-        />,
-      );
-
-      expect(screen.getByText('priority')).toBeDefined();
-    });
-
-    it('does not render a badge when service_tier is standard', () => {
-      const event = {
-        event_id: 'evt_standard',
-        request_id: 'req_standard',
-        ts: 1718553120,
-        ts_ms: 1718553120000,
-        status: 200,
-        duration_ms: 100,
-        model: 'claude-3-5-sonnet',
-        service_tier: 'standard',
-        _phase: 'final',
-      } satisfies RequestEventWithPhase;
-
-      render(
-        <RequestEventDrawer
-          event={event}
-          principalName={null}
-          onClose={() => {}}
-        />,
-      );
-
-      expect(screen.queryByText('standard')).toBeNull();
-      expect(screen.queryByText('priority')).toBeNull();
-    });
-
-    it('renders batch badge when service_tier is batch', () => {
-      const event = {
-        event_id: 'evt_batch',
-        request_id: 'req_batch',
-        ts: 1718553120,
-        ts_ms: 1718553120000,
-        status: 200,
-        duration_ms: 100,
-        model: 'claude-3-5-sonnet',
-        service_tier: 'batch',
-        _phase: 'final',
-      } satisfies RequestEventWithPhase;
-
-      render(
-        <RequestEventDrawer
-          event={event}
-          principalName={null}
-          onClose={() => {}}
-        />,
-      );
-
-      expect(screen.getByText('batch')).toBeDefined();
-      expect(screen.queryByText('priority')).toBeNull();
-    });
-
-    it('renders flex badge when service_tier is flex', () => {
-      const event = {
-        event_id: 'evt_flex',
-        request_id: 'req_flex',
-        ts: 1718553120,
-        ts_ms: 1718553120000,
-        status: 200,
-        duration_ms: 100,
-        model: 'claude-3-5-sonnet',
-        service_tier: 'flex',
-        _phase: 'final',
-      } satisfies RequestEventWithPhase;
-
-      render(
-        <RequestEventDrawer
-          event={event}
-          principalName={null}
-          onClose={() => {}}
-        />,
-      );
-
-      expect(screen.getByText('flex')).toBeDefined();
-      expect(screen.queryByText('priority')).toBeNull();
-    });
-
-    it('omits Service tier row when service_tier is OpenAI default or auto', () => {
-      for (const tier of ['default', 'auto']) {
-        const event = {
-          event_id: `evt_${tier}`,
-          request_id: `req_${tier}`,
-          ts: 1718553120,
-          ts_ms: 1718553120000,
-          status: 200,
-          duration_ms: 100,
-          model: 'gpt-6.2-sol',
-          service_tier: tier,
-          _phase: 'final',
-        } satisfies RequestEventWithPhase;
-
-        const { unmount } = render(
-          <RequestEventDrawer
-            event={event}
-            principalName={null}
-            onClose={() => {}}
-          />,
-        );
-
-        expect(screen.queryByText('Service tier')).toBeNull();
-        expect(screen.queryByText(tier)).toBeNull();
-        unmount();
-      }
-    });
-
-    it('renders Service tier row when service_tier is ultrafast', () => {
-      const event = {
-        event_id: 'evt_ultrafast',
-        request_id: 'req_ultrafast',
-        ts: 1718553120,
-        ts_ms: 1718553120000,
-        status: 200,
-        duration_ms: 100,
-        model: 'gpt-6.2-sol',
-        service_tier: 'ultrafast',
-        _phase: 'final',
-      } satisfies RequestEventWithPhase;
-
-      render(
-        <RequestEventDrawer
-          event={event}
-          principalName={null}
-          onClose={() => {}}
-        />,
-      );
-
-      expect(
-        screen.getByText('Service tier').parentElement?.textContent,
-      ).toContain('ultrafast');
-    });
-
-    it('renders no priority badge when service_tier is omitted', () => {
-      const event = {
-        event_id: 'evt_no_tier',
-        request_id: 'req_no_tier',
-        ts: 1718553120,
-        ts_ms: 1718553120000,
-        status: 200,
-        duration_ms: 100,
-        model: 'claude-3-5-sonnet',
-        _phase: 'final',
-      } satisfies RequestEventWithPhase;
-
-      render(
-        <RequestEventDrawer
-          event={event}
-          principalName={null}
-          onClose={() => {}}
-        />,
-      );
-
-      expect(screen.queryByText('priority')).toBeNull();
-      expect(screen.queryByText('standard')).toBeNull();
-      expect(screen.queryByText('batch')).toBeNull();
-    });
-  });
-
-  describe('WebSocket status and protocol identity', () => {
-    it('shows Protocol WebSocket, Completed badge, and hides HTTP status 101 for completed WS turns', () => {
-      const event = {
-        event_id: 'evt_ws_ok',
-        request_id: 'req_ws_ok',
-        ts: 1718553120,
-        ts_ms: 1718553120000,
-        status: 101,
-        protocol: 'websocket',
-        duration_ms: 450,
-        event_kind: 'openai_responses',
-        _phase: 'final',
-      } satisfies RequestEventWithPhase;
-
-      render(
-        <RequestEventDrawer
-          event={event}
-          principalName={null}
-          onClose={() => {}}
-        />,
-      );
-
-      expect(screen.getByText('Protocol')).toBeDefined();
-      expect(screen.getByText('WebSocket')).toBeDefined();
-      expect(screen.getByText('Completed')).toBeDefined();
-      expect(screen.queryByText('101')).toBeNull();
-      expect(screen.queryByText('Status code')).toBeNull();
-      expect(screen.queryByText('HTTP status')).toBeNull();
-    });
-
-    it('suppresses Status code 101 on WebSocket client disconnects and semantic errors', () => {
-      const disconnected = {
-        event_id: 'evt_ws_disc',
-        request_id: 'req_ws_disc',
-        ts: 1718553120,
-        ts_ms: 1718553120000,
-        status: 101,
-        protocol: 'websocket',
-        error_code: 'client_closed_request',
-        duration_ms: 200,
-        _phase: 'final',
-      } satisfies RequestEventWithPhase;
-
-      render(
-        <RequestEventDrawer
-          event={disconnected}
-          principalName={null}
-          onClose={() => {}}
-        />,
-      );
-
-      expect(screen.getByText('Client disconnected')).toBeDefined();
-      expect(screen.queryByText('101')).toBeNull();
-      expect(screen.queryByText('Status code')).toBeNull();
-
-      cleanup();
-
-      const failed = {
-        event_id: 'evt_ws_err',
-        request_id: 'req_ws_err',
-        ts: 1718553120,
-        ts_ms: 1718553120000,
-        status: 101,
-        protocol: 'websocket',
-        error_code: 'upstream_5xx',
-        duration_ms: 200,
-        _phase: 'final',
-      } satisfies RequestEventWithPhase;
-
-      render(
-        <RequestEventDrawer
-          event={failed}
-          principalName={null}
-          onClose={() => {}}
-        />,
-      );
-
-      expect(screen.getByText('Error')).toBeDefined();
-      expect(screen.queryByText('101')).toBeNull();
-      expect(screen.queryByText('HTTP status')).toBeNull();
-    });
-  });
-
-  describe('Provider and usage', () => {
-    it('falls back to providerScope for /providers/xai without model or upstream_id and displays upstream_error_code', () => {
-      const event = {
-        event_id: 'evt_xai_scope',
-        request_id: 'req_xai_scope',
-        ts: 1718553120,
-        ts_ms: 1718553120000,
-        status: 429,
-        duration_ms: 120,
-        upstream_name: 'grok-upstream',
-        upstream_error_type: 'upstream_error',
-        upstream_error_code: 'resource-exhausted',
-        upstream_error_message: 'Rate limit exceeded',
-        _phase: 'final',
-      } satisfies RequestEventWithPhase;
-
-      render(
-        <RequestEventDrawer
-          event={event}
-          principalName="dev-user"
-          providerScope="xai"
-          onClose={() => {}}
-        />,
-      );
-
-      expect(
-        screen.getByRole('img', { name: 'xAI (Grok) provider' }),
-      ).toBeDefined();
-      expect(screen.getByText('Upstream failure')).toBeDefined();
-      expect(screen.getByText('upstream_error')).toBeDefined();
-      expect(screen.getByText('resource-exhausted')).toBeDefined();
-      expect(screen.getByText('Rate limit exceeded')).toBeDefined();
-    });
-
-    it.each([
-      { event_kind: 'gemini_predict' },
-      { event_kind: 'imagen_predict' },
-      { event_kind: 'veo_predict_long_running' },
-      { provider: 'google', event_kind: 'images' },
-      { provider: 'gemini', event_kind: 'embeddings' },
-    ] as const)(
-      'recognizes Gemini without upstream inventory: %j',
-      async (fields) => {
-        render(
-          <RequestEventDrawer
-            event={
-              {
-                request_id: 'req_google',
-                ts: 1718553120,
-                status: 200,
-                duration_ms: 120,
-                shape_ms: 25,
-                upstream_name: 'google-upstream',
-                _phase: 'final',
-                ...fields,
-              } as RequestEventWithPhase
-            }
-            principalName={null}
-            onClose={() => {}}
-          />,
-        );
-
-        expect(
-          screen.getByRole('img', { name: 'Gemini provider' }),
-        ).toBeDefined();
-        fireEvent.click(screen.getByRole('button', { name: /^Shape 25 ms$/ }));
-        expect(
-          await screen.findByText(/shape the outbound body for Gemini/i),
-        ).toBeDefined();
-      },
-    );
-
-    it('shows tool-use prompt tokens and includes them in the total', () => {
-      render(
-        <RequestEventDrawer
-          event={{
-            request_id: 'req_tool_prompt',
-            ts: 1718553120,
-            status: 200,
-            duration_ms: 120,
-            tool_use_prompt_tokens: 42,
-            _phase: 'final',
-          }}
-          principalName={null}
-          onClose={() => {}}
-        />,
-      );
-
-      expect(
-        screen.getByRole('row', { name: /Tool-use prompt 42/ }),
-      ).toBeDefined();
-      expect(screen.getByRole('row', { name: /Total 42/ })).toBeDefined();
-    });
-
-    it('renders Cost without Tokens for zero-token xAI image/TTS calls and shows provider_total + server_side_tool_usage', () => {
-      const event = {
-        event_id: 'evt_xai_image',
-        request_id: 'req_xai_image',
-        ts: 1718553120,
-        ts_ms: 1718553120000,
-        status: 200,
-        duration_ms: 420,
-        event_kind: 'images',
-        model: 'grok-imagine-image',
-        input_tokens: 0,
-        output_tokens: 0,
-        cost_usd_micros: 70_000,
-        cost_source: 'provider_total',
-        server_side_tool_usage: {
-          SERVER_SIDE_TOOL_WEB_SEARCH: 2,
-          SERVER_SIDE_TOOL_X_SEARCH: 1,
-        },
-        _phase: 'final',
-      } satisfies RequestEventWithPhase;
-
-      render(
-        <RequestEventDrawer
-          event={event}
-          principalName="dev-user"
-          onClose={() => {}}
-        />,
-      );
-
-      expect(screen.queryByRole('heading', { name: 'Tokens' })).toBeNull();
-      expect(screen.getByRole('heading', { name: 'Cost' })).toBeDefined();
-      expect(screen.getByText('$0.0700')).toBeDefined();
-      expect(screen.getByText('Provider-reported total')).toBeDefined();
-      expect(screen.queryByText('Per-category cost not recorded')).toBeNull();
-      const tools = screen.getByTestId('server-side-tool-usage');
-      expect(within(tools).getByText('Web search')).toBeDefined();
-      expect(within(tools).getByText('2')).toBeDefined();
-      expect(within(tools).getByText('X search')).toBeDefined();
-      expect(within(tools).getByText('1')).toBeDefined();
-    });
+  it('says when the open request is outside the filter', () => {
+    renderDetail(finalEvent(), { outsideFilter: true });
+    expect(panel().textContent).toMatch(/Outside the current filter/);
   });
 });

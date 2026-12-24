@@ -1,8 +1,6 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import type * as ReactRouterModule from '@tanstack/react-router';
 import {
   act,
-  cleanup,
   fireEvent,
   render,
   screen,
@@ -11,106 +9,50 @@ import {
 } from '@testing-library/react';
 import type React from 'react';
 import { useState } from 'react';
-import { afterEach, beforeEach, expect, test, vi } from 'vitest';
-
-vi.mock('sonner', () => ({
-  toast: {
-    error: vi.fn(),
-    success: vi.fn(),
-  },
-}));
-
-const fetchWithAuthMock = vi.hoisted(() => vi.fn());
-
-vi.mock('../lib/api', async () => {
-  const actual = await vi.importActual<typeof ApiModule>('../lib/api');
-  return {
-    ...actual,
-    fetchWithAuth: (...args: unknown[]) => fetchWithAuthMock(...args),
-  };
-});
-
 import { toast } from 'sonner';
-import {
-  poolUpstreams,
-  subscriptionPreference,
-  upstreamPools,
-} from '../../e2e/issue1297Fixture';
-import type * as ApiModule from '../lib/api';
-import { ApiError } from '../lib/api';
-import * as queries from '../lib/queries';
+import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { subscriptionPreference } from '../../e2e/issue1297Fixture';
+import type { AuthSession } from '../lib/api';
+import { AuthSessionProvider } from '../lib/authSession';
+import type { PluginEntry, PluginReference } from '../lib/queries';
+import { sessionWith } from '../lib/test-utils/sessionPolicy';
 import { createSdkUser } from '../lib/test-utils/ui-sdk';
 import { Route } from './plugins';
 
-type SearchState = {
-  readonly plugin?: string;
-  readonly action?: 'upload';
-};
+interface SearchState {
+  plugin?: string;
+  action?: 'upload';
+  tab?: 'defaults';
+}
+interface NavigateArgs {
+  replace?: boolean;
+  search: (previous: SearchState) => SearchState;
+}
 
-type NavigateArgs = {
-  readonly replace?: boolean;
-  readonly search?: SearchState | ((previous: SearchState) => SearchState);
-};
-
-const navigateMock = vi.fn();
-let initialSearch: SearchState = {};
+const navigateMock = vi.fn<(args: NavigateArgs) => void>();
 let currentSearch: SearchState = {};
-let setMockSearch: React.Dispatch<React.SetStateAction<SearchState>> | null =
-  null;
 
-vi.mock('@tanstack/react-router', async () => {
-  const actual = await vi.importActual<typeof ReactRouterModule>(
-    '@tanstack/react-router',
-  );
-  return {
-    ...actual,
-    Link: ({
-      to,
-      children,
-      className,
-    }: {
-      to?: string;
-      children?: React.ReactNode;
-      className?: string;
-    }) => (
-      <a href={typeof to === 'string' ? to : '#'} className={className}>
-        {children}
-      </a>
-    ),
-    useNavigate: () => (args: NavigateArgs) => {
-      navigateMock(args);
-      const search = args.search;
-      if (!setMockSearch || !search) return;
-      setMockSearch((previous) =>
-        typeof search === 'function' ? search(previous) : search,
-      );
-    },
-  };
-});
+vi.mock('sonner', () => ({
+  toast: { custom: vi.fn(), error: vi.fn(), success: vi.fn() },
+}));
 
-vi.mock('../lib/queries', async () => {
-  const actual = await vi.importActual<typeof queries>('../lib/queries');
-  return {
-    ...actual,
-    usePluginRegistry: vi.fn(),
-    useUploadWasm: vi.fn(),
-    useDeletePlugin: vi.fn(),
-    useGcPlugins: vi.fn(),
-    usePluginReferences: vi.fn(),
-    useUpstreams: vi.fn(),
-  };
-});
-
-const queryClient = new QueryClient({
-  defaultOptions: {
-    queries: { retry: false },
-    mutations: { retry: false },
-  },
-});
+vi.mock('@tanstack/react-router', async () => ({
+  ...(await vi.importActual<object>('@tanstack/react-router')),
+  Link: (await import('../lib/test-utils/router')).Link,
+  useNavigate: () => navigateMock,
+}));
 
 const Component = Route.options.component as React.ComponentType;
 
-const pluginEntry: queries.PluginEntry = {
+function Page() {
+  const [search, setSearch] = useState(currentSearch);
+  currentSearch = search;
+  navigateMock.mockImplementation((args) => setSearch(args.search));
+  Object.assign(Route, { useSearch: () => search });
+  return <Component />;
+}
+
+const pluginEntry: PluginEntry = {
   id: 'plugin-1',
   name: 'My Plugin',
   original_filename: 'my-plugin.wasm',
@@ -127,631 +69,319 @@ const pluginEntry: queries.PluginEntry = {
   supported_slots: ['router'],
 };
 
-function TestWrapper() {
-  const [search, setSearch] = useState<SearchState>(initialSearch);
-  currentSearch = search;
-  setMockSearch = setSearch;
-  Object.assign(Route, { useSearch: () => search });
-  return <Component />;
+const references: PluginReference[] = [
+  {
+    kind: 'plugin_chain',
+    principal_id: 'p-1',
+    principal_name: 'principal-1',
+    slot: 'router',
+    revision: 1,
+  },
+  {
+    kind: 'upstream_warmup_dialect',
+    upstream_id: 'u-1',
+    upstream_name: 'upstream-1',
+    revision: 2,
+  },
+];
+
+let entries: PluginEntry[];
+let writes: { url: string; body: BodyInit | null | undefined }[];
+/** Answers to the writes, in order. */
+let answers: Array<Response | Promise<Response>>;
+
+function json(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
 }
 
-function renderWithProviders() {
-  return render(
-    <QueryClientProvider client={queryClient}>
-      <TestWrapper />
+const uploaded = (id: string, filename: string, action = 'created') =>
+  json({
+    id,
+    sha256_hex: 'abcd',
+    size_bytes: 1,
+    original_filename: filename,
+    revision: 0,
+    idempotent: false,
+    action,
+  });
+
+const wasm = (name: string) =>
+  new File([name], name, { type: 'application/wasm' });
+
+const form = (index: number) => writes[index]?.body as FormData;
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  currentSearch = {};
+  entries = [pluginEntry];
+  writes = [];
+  answers = [];
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = input.toString();
+      if ((init?.method ?? 'GET') !== 'GET') {
+        writes.push({ url, body: init?.body });
+        const answer = answers.shift();
+        if (!answer) throw new Error(`Unexpected write: ${url}`);
+        return answer;
+      }
+      if (url === '/admin/v1/plugins/registry') return json({ entries });
+      if (url.endsWith('/references')) {
+        return json({
+          registry: pluginEntry,
+          refcount: references.length,
+          reference_fingerprint: 'fingerprint-123',
+          references,
+        });
+      }
+      if (url.startsWith('/admin/v1/plugins/default-chains?')) {
+        return json({ entries: [] });
+      }
+      throw new Error(`Unexpected read: ${url}`);
+    }),
+  );
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+function renderPage(search: SearchState = {}, session?: AuthSession) {
+  currentSearch = search;
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  });
+  render(
+    <QueryClientProvider client={client}>
+      {session ? (
+        <AuthSessionProvider session={session} refreshSession={async () => {}}>
+          <Page />
+        </AuthSessionProvider>
+      ) : (
+        <Page />
+      )}
     </QueryClientProvider>,
   );
 }
 
-beforeEach(() => {
-  vi.clearAllMocks();
-  initialSearch = {};
-  currentSearch = {};
-  setMockSearch = null;
-});
-
-afterEach(() => {
-  cleanup();
-  queryClient.clear();
-  vi.restoreAllMocks();
-});
-
-function mockPluginPageDependencies() {
-  vi.mocked(queries.usePluginRegistry).mockReturnValue({
-    data: { entries: [] },
-    isLoading: false,
-  } as never);
-  vi.mocked(queries.useDeletePlugin).mockReturnValue({
-    mutateAsync: vi.fn(),
-  } as never);
-  vi.mocked(queries.useGcPlugins).mockReturnValue({
-    mutate: vi.fn(),
-  } as never);
-  vi.mocked(queries.usePluginReferences).mockReturnValue({
-    data: null,
-    isLoading: false,
-  } as never);
-  vi.mocked(queries.useUpstreams).mockReturnValue({
-    data: { upstreams: [] },
-    isLoading: false,
-    isPending: false,
-  } as never);
-}
-
-function mockPluginPage(uploadPending = false) {
-  const mutate = vi.fn();
-  mockPluginPageDependencies();
-  vi.mocked(queries.useUploadWasm).mockReturnValue({
-    mutate,
-    isPending: uploadPending,
-  } as never);
-  return mutate;
-}
-
-async function mockPluginPageWithRealUpload() {
-  mockPluginPageDependencies();
-  const actual = await vi.importActual<typeof queries>('../lib/queries');
-  vi.mocked(queries.useUploadWasm).mockImplementation(actual.useUploadWasm);
-}
-
-function openUploadAction() {
-  const setSearch = setMockSearch;
-  if (!setSearch) throw new Error('Plugin route is not mounted');
-  act(() => {
-    setSearch((previous) => ({ ...previous, action: 'upload' }));
-  });
-}
-
-function deferred<T>() {
-  let resolve!: (value: T | PromiseLike<T>) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((promiseResolve, promiseReject) => {
-    resolve = promiseResolve;
-    reject = promiseReject;
-  });
-  return { promise, reject, resolve };
-}
-
-test('consumes the upload action once while preserving plugin selection', async () => {
-  initialSearch = { plugin: 'preserved-plugin', action: 'upload' };
-  const mutate = mockPluginPage();
-  const fileInputClick = vi.spyOn(HTMLInputElement.prototype, 'click');
-
-  renderWithProviders();
-
-  expect(
-    await screen.findByRole('dialog', { name: 'Upload plugin' }),
-  ).toBeDefined();
-  const browse = screen.getByRole('button', { name: 'Choose .wasm file' });
-  await waitFor(() => {
-    expect(document.activeElement).toBe(browse);
-  });
-  expect(mutate).not.toHaveBeenCalled();
-  expect(fileInputClick).not.toHaveBeenCalled();
-  await waitFor(() => {
-    expect(currentSearch.plugin).toBe('preserved-plugin');
-    expect(currentSearch.action).toBeUndefined();
-  });
-  expect(navigateMock).toHaveBeenCalledTimes(1);
-  expect(navigateMock.mock.calls[0]?.[0]).toMatchObject({ replace: true });
-
-  fireEvent.click(screen.getByRole('button', { name: 'Close dialog' }));
-  await waitFor(() => {
-    expect(screen.queryByRole('dialog', { name: 'Upload plugin' })).toBeNull();
-  });
-  expect(navigateMock).toHaveBeenCalledTimes(1);
-});
-
-test('keeps action-opened upload dialog locked while an upload is pending', async () => {
-  initialSearch = { action: 'upload' };
-  mockPluginPage(true);
-
-  renderWithProviders();
-
-  const dialog = await screen.findByRole('dialog', { name: 'Upload plugin' });
-  const uploadTarget = screen.getByRole('button', {
-    name: 'Uploading plugin',
-  });
-  expect(uploadTarget.getAttribute('aria-disabled')).toBe('true');
-  expect(uploadTarget.getAttribute('tabindex')).toBe('-1');
-
-  const close = screen.getByRole('button', { name: 'Close dialog' });
-  await waitFor(() => {
-    expect(close.hasAttribute('disabled')).toBe(true);
-  });
-  expect(currentSearch.action).toBe('upload');
-  expect(navigateMock).not.toHaveBeenCalled();
-  fireEvent.click(close);
-  expect(dialog.isConnected).toBe(true);
-});
-
-test('keeps modal upload observed and blocks a duplicate upload', async () => {
-  await mockPluginPageWithRealUpload();
-  const request = deferred<{
-    json: () => Promise<queries.UploadWasmResponse>;
-  }>();
-  fetchWithAuthMock.mockReturnValue(request.promise);
-
-  renderWithProviders();
-
-  openUploadAction();
-  const dialog = await screen.findByRole('dialog', { name: 'Upload plugin' });
-  const modalFileInput = within(dialog).getByLabelText(
-    'Plugin file',
-  ) as HTMLInputElement;
-
-  const file = new File(['first upload'], 'first.wasm', {
-    type: 'application/wasm',
-  });
-  fireEvent.change(modalFileInput, {
-    target: { files: [file] },
-  });
-  await waitFor(() => {
-    expect(fetchWithAuthMock).toHaveBeenCalledTimes(1);
-    expect(modalFileInput.disabled).toBe(true);
-  });
-
-  fireEvent.change(modalFileInput, {
-    target: {
-      files: [
-        new File(['duplicate upload'], 'duplicate.wasm', {
-          type: 'application/wasm',
-        }),
-      ],
-    },
-  });
-  expect(fetchWithAuthMock).toHaveBeenCalledTimes(1);
-
-  await act(async () => {
-    request.resolve({
-      json: async () => ({
-        id: 'uploaded-plugin',
-        sha256_hex: 'abcd',
-        size_bytes: file.size,
-        original_filename: file.name,
-        revision: 0,
-        idempotent: false,
-        action: 'created',
-      }),
-    });
-  });
-
-  await waitFor(() => {
-    expect(toast.success).toHaveBeenCalledWith('Uploaded first.wasm');
-    expect(currentSearch.plugin).toBe('uploaded-plugin');
-    expect(currentSearch.action).toBeUndefined();
-  });
-});
-
-test('reports a deferred modal upload failure', async () => {
-  await mockPluginPageWithRealUpload();
-  const request = deferred<{
-    json: () => Promise<queries.UploadWasmResponse>;
-  }>();
-  fetchWithAuthMock.mockReturnValue(request.promise);
-
-  renderWithProviders();
-
-  openUploadAction();
-  const dialog = await screen.findByRole('dialog', { name: 'Upload plugin' });
-  fireEvent.change(within(dialog).getByLabelText('Plugin file'), {
-    target: {
-      files: [
-        new File(['failed upload'], 'failed.wasm', {
-          type: 'application/wasm',
-        }),
-      ],
-    },
-  });
-  await waitFor(() => {
-    expect(fetchWithAuthMock).toHaveBeenCalledTimes(1);
-  });
-
-  await act(async () => {
-    request.reject(new Error('upload failed'));
-  });
-
-  await waitFor(() => {
-    expect(toast.error).toHaveBeenCalledWith('upload failed');
-    expect(currentSearch.action).toBeUndefined();
-  });
-});
-
-test('allows choosing the same plugin file again after an upload fails', async () => {
-  const user = createSdkUser();
-  await mockPluginPageWithRealUpload();
-  const firstRequest = deferred<{
-    json: () => Promise<queries.UploadWasmResponse>;
-  }>();
-  const file = new File(['retry upload'], 'retry.wasm', {
-    type: 'application/wasm',
-  });
-  fetchWithAuthMock
-    .mockReturnValueOnce(firstRequest.promise)
-    .mockResolvedValueOnce({
-      json: async () => ({
-        id: 'retried-plugin',
-        sha256_hex: 'abcd',
-        size_bytes: file.size,
-        original_filename: file.name,
-        revision: 0,
-        idempotent: false,
-        action: 'created',
-      }),
-    });
-
-  renderWithProviders();
-  openUploadAction();
+async function openUpload(search: SearchState = {}) {
+  renderPage({ ...search, action: 'upload' });
   const dialog = await screen.findByRole('dialog', { name: 'Upload plugin' });
   const input = within(dialog).getByLabelText<HTMLInputElement>('Plugin file');
-
-  await user.upload(input, file);
-  await waitFor(() => {
-    expect(fetchWithAuthMock).toHaveBeenCalledTimes(1);
-    expect(input.disabled).toBe(true);
-  });
-
-  await act(async () => {
-    firstRequest.reject(new Error('upload failed'));
-  });
-  await waitFor(() => {
-    expect(toast.error).toHaveBeenCalledWith('upload failed');
-    expect(input.disabled).toBe(false);
-  });
-
-  await user.upload(input, file);
-  await waitFor(() => {
-    expect(fetchWithAuthMock).toHaveBeenCalledTimes(2);
-    expect(currentSearch.plugin).toBe('retried-plugin');
-  });
-});
-
-test('keeps deferred modal replacement confirmation actionable', async () => {
-  await mockPluginPageWithRealUpload();
-  const initialRequest = deferred<{
-    json: () => Promise<queries.UploadWasmResponse>;
-  }>();
-  const replacementRequest = deferred<{
-    json: () => Promise<queries.UploadWasmResponse>;
-  }>();
-  fetchWithAuthMock
-    .mockReturnValueOnce(initialRequest.promise)
-    .mockReturnValueOnce(replacementRequest.promise);
-
-  renderWithProviders();
-
-  openUploadAction();
-  const dialog = await screen.findByRole('dialog', { name: 'Upload plugin' });
-  const file = new File(['replacement upload'], 'replacement.wasm', {
-    type: 'application/wasm',
-  });
-  fireEvent.change(within(dialog).getByLabelText('Plugin file'), {
-    target: { files: [file] },
-  });
-  await waitFor(() => {
-    expect(fetchWithAuthMock).toHaveBeenCalledTimes(1);
-  });
-
-  await act(async () => {
-    initialRequest.reject(
-      new ApiError(
-        409,
-        'replacement_confirmation_required',
-        {
-          name: 'replacement',
-          error: 'replacement_confirmation_required',
-          replace_registry_id: 'reg-1',
-          expected_revision: 7,
-          current_version: '1.0.0',
-          incoming_version: '1.1.0',
-          current_sha256_hex: 'aaaa',
-          incoming_sha256_hex: 'bbbb',
-        },
-        'replacement_confirmation_required',
-      ),
-    );
-  });
-
-  expect(await screen.findByText('Confirm plugin replacement')).toBeDefined();
-  fireEvent.click(screen.getByRole('button', { name: 'Replace' }));
-
-  await waitFor(() => {
-    expect(fetchWithAuthMock).toHaveBeenCalledTimes(2);
-  });
-  const replacementInit = fetchWithAuthMock.mock.calls[1]?.[1] as {
-    body: FormData;
-  };
-  expect(replacementInit.body.get('bytes')).toBe(file);
-  expect(replacementInit.body.get('confirm_replacement')).toBe('true');
-  expect(replacementInit.body.get('replace_registry_id')).toBe('reg-1');
-  expect(replacementInit.body.get('expected_revision')).toBe('7');
-
-  await act(async () => {
-    replacementRequest.resolve({
-      json: async () => ({
-        id: 'replaced-plugin',
-        sha256_hex: 'bbbb',
-        size_bytes: file.size,
-        original_filename: file.name,
-        revision: 8,
-        idempotent: false,
-        action: 'replaced',
-      }),
-    });
-  });
-
-  await waitFor(() => {
-    expect(toast.success).toHaveBeenCalledWith('Replaced replacement.wasm');
-    expect(currentSearch.plugin).toBe('replaced-plugin');
-  });
-});
-
-test('shows references, cascade deletes, and returns a deleted detail to catalog', async () => {
-  initialSearch = { plugin: pluginEntry.id };
-  const deleteMutateMock = vi.fn();
-  deleteMutateMock.mockResolvedValue(undefined);
-  vi.mocked(queries.usePluginRegistry).mockReturnValue({
-    data: {
-      entries: [
-        {
-          ...pluginEntry,
-        },
-      ],
-    },
-    isLoading: false,
-  } as unknown as ReturnType<typeof queries.usePluginRegistry>);
-  vi.mocked(queries.useUploadWasm).mockReturnValue({
-    mutate: vi.fn(),
-    isPending: false,
-  } as unknown as ReturnType<typeof queries.useUploadWasm>);
-  vi.mocked(queries.useDeletePlugin).mockReturnValue({
-    mutateAsync: deleteMutateMock,
-    isPending: false,
-  } as never);
-  vi.mocked(queries.useGcPlugins).mockReturnValue({
-    mutate: vi.fn(),
-  } as unknown as ReturnType<typeof queries.useGcPlugins>);
-  vi.mocked(queries.usePluginReferences).mockReturnValue({
-    data: {
-      registry: pluginEntry,
-      refcount: 2,
-      reference_fingerprint: 'fingerprint-123',
-      references: [
-        {
-          kind: 'plugin_chain',
-          principal_id: 'p-1',
-          principal_name: 'principal-1',
-          revision: 1,
-          slot: 'router',
-        },
-        {
-          kind: 'upstream_warmup_dialect',
-          revision: 2,
-          upstream_id: 'u-1',
-          upstream_name: 'upstream-1',
-        },
-      ],
-    },
-    isLoading: false,
-  } as unknown as ReturnType<typeof queries.usePluginReferences>);
-
-  renderWithProviders();
-
-  const deleteBtn = screen.getByRole('button', { name: 'Delete plugin' });
-  fireEvent.click(deleteBtn);
-
-  expect(
-    await screen.findByText('Delete plugin and remove references?'),
-  ).toBeDefined();
-  expect(screen.getByText('Principal principal-1 (router)')).toBeDefined();
-  expect(screen.getByText('Upstream upstream-1 warmup')).toBeDefined();
-
-  fireEvent.click(
-    screen.getByRole('button', { name: 'Delete and remove uses' }),
-  );
-
-  await waitFor(() => {
-    expect(deleteMutateMock).toHaveBeenCalledWith({
-      id: 'plugin-1',
-      revision: 1,
-      cascade: true,
-      referenceFingerprint: 'fingerprint-123',
-    });
-  });
-  await waitFor(() => {
-    expect(currentSearch.plugin).toBeUndefined();
-    expect(toast.success).toHaveBeenCalledWith('Plugin deleted');
-    expect(screen.getByText('Plugin library')).toBeDefined();
-  });
-});
-
-test('shows catalog and opens detail view', async () => {
-  vi.mocked(queries.usePluginRegistry).mockReturnValue({
-    data: {
-      entries: [
-        {
-          ...pluginEntry,
-          is_builtin: true,
-          description: 'Test description',
-          usage: 'Test usage',
-          hook_metadata: {
-            test_hook: {
-              wire_version: 1,
-              description: 'Test hook description',
-              usage: 'Test hook usage',
-            },
-          },
-        },
-      ],
-    },
-    isLoading: false,
-  } as unknown as ReturnType<typeof queries.usePluginRegistry>);
-  vi.mocked(queries.useUploadWasm).mockReturnValue({
-    mutate: vi.fn(),
-    isPending: false,
-  } as unknown as ReturnType<typeof queries.useUploadWasm>);
-  vi.mocked(queries.useDeletePlugin).mockReturnValue({
-    mutateAsync: vi.fn(),
-  } as never);
-  vi.mocked(queries.useGcPlugins).mockReturnValue({
-    mutate: vi.fn(),
-  } as unknown as ReturnType<typeof queries.useGcPlugins>);
-  vi.mocked(queries.usePluginReferences).mockReturnValue({
-    data: null,
-    isLoading: false,
-  } as unknown as ReturnType<typeof queries.usePluginReferences>);
-
-  renderWithProviders();
-
-  // Phones get their own two-line rows, so the desktop table is scoped.
-  const catalog = within(screen.getByRole('table'));
-  expect(catalog.getByText('My Plugin')).toBeDefined();
-  // The badge, plus the Added column: built-ins have no upload time.
-  expect(catalog.getAllByText('Built-in')).toHaveLength(2);
-  expect(catalog.getByText('Router')).toBeDefined();
-  expect(catalog.getByText('Test description')).toBeDefined();
-
-  fireEvent.click(catalog.getByText('My Plugin').closest('tr') as HTMLElement);
-
-  expect(
-    await screen.findByRole('button', { name: 'Back to plugins' }),
-  ).toBeDefined();
-  const headings = screen.getAllByRole('heading', { level: 1 });
-  expect(headings).toHaveLength(1);
-  expect(headings[0]?.textContent).toContain('My Plugin');
-  expect(screen.getByText('What this plugin does')).toBeDefined();
-  expect(screen.getByText('Test usage')).toBeDefined();
-  const hooks = within(screen.getByRole('table'));
-  expect(hooks.getByText('test_hook')).toBeDefined();
-  expect(hooks.getByText('Test hook description')).toBeDefined();
-  expect(screen.getByText('File details')).toBeDefined();
-  expect(screen.getByText('Used by')).toBeDefined();
-  expect(screen.getByText('Use this plugin')).toBeDefined();
-  expect(screen.queryByText('Manage this plugin')).toBeNull();
-});
-
-// These route tests supply only the query-result fields the component reads.
-// Keep the supplied fields checked against each hook's result contract.
-function partialQueryResult<T extends (...args: never[]) => unknown>(
-  _hook: T,
-  fields: { [K in keyof ReturnType<T>]?: ReturnType<T>[K] },
-): ReturnType<T> {
-  return fields as ReturnType<T>;
+  return { dialog, input };
 }
 
-// Render both catalog arrangements and Inspect: the registry, not the current
-// fleet (or availability of its query), owns this plugin's explanation.
-test.each([
-  ...Object.entries(upstreamPools).map(([name, kinds]) => ({
-    name,
-    query: {
-      data: { upstreams: poolUpstreams(kinds) },
-      isPending: false,
-      isLoading: false,
-      isError: false,
-    },
-  })),
-  {
-    name: 'pending',
-    query: {
-      data: undefined,
-      isPending: true,
-      isLoading: true,
-      isError: false,
-    },
-  },
-  {
-    name: 'error',
-    query: {
-      data: undefined,
-      isPending: false,
-      isLoading: false,
-      isError: true,
-      error: new Error('Upstreams unavailable'),
-    },
-  },
-])(
-  'preserves captured registry copy in catalog and Inspect with $name upstreams',
-  async ({ query }) => {
-    mockPluginPage();
-    vi.mocked(queries.usePluginRegistry).mockReturnValue(
-      partialQueryResult(queries.usePluginRegistry, {
-        data: { entries: [subscriptionPreference] },
-        isLoading: false,
-      }),
-    );
-    vi.mocked(queries.useUpstreams).mockReturnValue(
-      partialQueryResult(queries.useUpstreams, query),
-    );
-    renderWithProviders();
+const choose = (input: HTMLInputElement, file: File) =>
+  fireEvent.change(input, { target: { files: [file] } });
 
-    // jsdom renders both responsive catalog branches.
-    expect(
-      screen.getAllByText(subscriptionPreference.description, { exact: false }),
-    ).toHaveLength(2);
-    expect(screen.queryByText(/quota health is not checked\./)).toBeNull();
-    fireEvent.click(
-      within(screen.getByRole('table'))
-        .getByText(subscriptionPreference.name)
-        .closest('tr') as HTMLElement,
-    );
-    await screen.findByRole('button', { name: 'Back to plugins' });
-    expect(screen.getByText(subscriptionPreference.description)).toBeDefined();
-    for (const sentence of [
-      subscriptionPreference.metadata.purpose,
-      subscriptionPreference.metadata.keeps,
-      subscriptionPreference.metadata.drops,
-      subscriptionPreference.metadata.empty_behavior,
-      ...subscriptionPreference.metadata.examples,
-    ]) {
-      expect(screen.getByText(sentence)).toBeDefined();
-    }
-    expect(screen.queryByText(/quota health is not checked\./)).toBeNull();
-  },
-);
+test('?action=upload opens the dialog once and keeps the open plugin', async () => {
+  const { dialog } = await openUpload({ plugin: 'plugin-1' });
+  await waitFor(() =>
+    expect(dialog.contains(document.activeElement)).toBe(true),
+  );
+  expect(currentSearch).toEqual({ plugin: 'plugin-1', action: undefined });
+  expect(navigateMock).toHaveBeenCalledTimes(1);
+  expect(navigateMock.mock.lastCall?.[0]).toMatchObject({ replace: true });
+  expect(writes).toHaveLength(0);
 
-// The API contract says string; null deliberately exercises a malformed wire
-// response, while the empty string remains a valid, distinct contract input.
-type NullableDescriptionEntry = Omit<queries.PluginEntry, 'description'> & {
-  description: string | null;
-};
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Close dialog' }));
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  expect(navigateMock).toHaveBeenCalledTimes(1);
+});
 
-test.each([
-  { description: null, showsFallback: true },
-  { description: '', showsFallback: false },
-])(
-  'retains null versus empty registry description semantics: $description',
-  async ({ description, showsFallback }) => {
-    mockPluginPage();
-    const entry = {
-      ...subscriptionPreference,
-      description,
-      label: 'Registry fallback label',
-    } satisfies NullableDescriptionEntry;
-    vi.mocked(queries.usePluginRegistry).mockReturnValue(
-      partialQueryResult(queries.usePluginRegistry, {
-        // Intentionally cross the typed API boundary for the null wire case.
-        data: { entries: [entry as queries.PluginEntry] },
-        isLoading: false,
-      }),
+test('without the upload permission the link opens no dialog', async () => {
+  renderPage({ action: 'upload' }, sessionWith(['plugins:read']));
+  await screen.findByRole('row', { name: /My Plugin/ });
+  expect(currentSearch.action).toBeUndefined();
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Upload plugin' })).toBeNull();
+  expect(
+    screen.queryByRole('button', { name: 'More plugin actions' }),
+  ).toBeNull();
+});
+
+test('a running upload blocks a second one and then opens the plugin', async () => {
+  const request = Promise.withResolvers<Response>();
+  answers = [request.promise];
+  const { dialog, input } = await openUpload();
+  choose(input, wasm('first.wasm'));
+
+  await waitFor(() => expect(input.disabled).toBe(true));
+  const close = within(dialog).getByRole('button', { name: 'Close dialog' });
+  expect(close.hasAttribute('disabled')).toBe(true);
+  choose(input, wasm('duplicate.wasm'));
+  fireEvent.drop(
+    within(dialog).getByRole('button', { name: 'Uploading plugin' }),
+    { dataTransfer: { files: [wasm('dropped.wasm')] } },
+  );
+  fireEvent.click(close);
+  expect(dialog.isConnected).toBe(true);
+  expect(writes).toHaveLength(1);
+
+  entries = [{ ...pluginEntry, id: 'uploaded-plugin', name: 'First' }];
+  await act(async () =>
+    request.resolve(uploaded('uploaded-plugin', 'first.wasm')),
+  );
+  expect(await screen.findByRole('heading', { name: 'First' })).toBeDefined();
+  expect(currentSearch.plugin).toBe('uploaded-plugin');
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(toast.success).toHaveBeenCalledWith('Uploaded first.wasm');
+});
+
+test('a failed upload says why in the dialog and takes the same file again', async () => {
+  answers = [
+    json({ message: 'not a plugin' }, 400),
+    uploaded('plugin-1', 'retry.wasm'),
+  ];
+  const { dialog, input } = await openUpload();
+  const user = createSdkUser();
+  const file = wasm('retry.wasm');
+  await user.upload(input, file);
+  expect((await within(dialog).findByRole('alert')).textContent).toContain(
+    'not a plugin',
+  );
+  expect(input.disabled).toBe(false);
+
+  await user.upload(input, file);
+  await waitFor(() => expect(currentSearch.plugin).toBe('plugin-1'));
+  expect(form(1).get('bytes')).toEqual(form(0).get('bytes'));
+});
+
+test('replacing a plugin needs a second confirmation of what is replaced', async () => {
+  answers = [
+    json(
+      {
+        error: 'replacement_confirmation_required',
+        name: 'My Plugin',
+        replace_registry_id: 'plugin-1',
+        expected_revision: 7,
+        current_version: '1.0.0',
+        incoming_version: '1.1.0',
+        current_sha256_hex: 'aaaa',
+        incoming_sha256_hex: 'bbbb',
+      },
+      409,
+    ),
+    uploaded('plugin-1', 'replacement.wasm', 'replaced'),
+  ];
+  const { input } = await openUpload();
+  choose(input, wasm('replacement.wasm'));
+
+  const dialog = await screen.findByRole('dialog', {
+    name: 'Replace My Plugin?',
+  });
+  expect(dialog.textContent).toContain('It is in use 2 times.');
+  expect(dialog.textContent).toMatch(/Version 1\.0\.0.*Version 1\.1\.0/);
+  expect(form(0).has('confirm_replacement')).toBe(false);
+  expect(writes).toHaveLength(1);
+
+  fireEvent.click(
+    within(dialog).getByRole('button', { name: 'Replace My Plugin' }),
+  );
+  await waitFor(() => expect(currentSearch.plugin).toBe('plugin-1'));
+  expect(Object.fromEntries(form(1))).toMatchObject({
+    original_filename: 'replacement.wasm',
+    confirm_replacement: 'true',
+    replace_registry_id: 'plugin-1',
+    expected_revision: '7',
+  });
+  expect(toast.success).toHaveBeenCalledWith('Replaced My Plugin');
+});
+
+test('deleting an open plugin names what stops and returns to the library', async () => {
+  answers = [json({})];
+  renderPage({ plugin: 'plugin-1' });
+  const user = createSdkUser();
+  await user.click(
+    await screen.findByRole('button', { name: 'More actions for My Plugin' }),
+  );
+  await user.click(await screen.findByRole('menuitem', { name: 'Delete' }));
+  const dialog = await screen.findByRole('alertdialog', {
+    name: 'Delete My Plugin?',
+  });
+  await within(dialog).findByText('principal-1 loses this router filter');
+  within(dialog).getByText(
+    'Warm-up requests for upstream-1 are sent unchanged',
+  );
+
+  entries = [];
+  fireEvent.click(
+    within(dialog).getByRole('button', { name: 'Delete My Plugin' }),
+  );
+  expect(await screen.findByText('No plugins yet')).toBeDefined();
+  expect(currentSearch.plugin).toBeUndefined();
+  expect(toast.success).toHaveBeenCalledWith('Deleted My Plugin');
+});
+
+test('clean-up asks first, and a failure stays in the dialog', async () => {
+  answers = [
+    json({ message: 'storage is busy' }, 503),
+    json({ removed: ['a', 'b'], count: 2 }),
+  ];
+  renderPage();
+  const user = createSdkUser();
+  const open = async () => {
+    await user.click(
+      await screen.findByRole('button', { name: 'More plugin actions' }),
     );
-    renderWithProviders();
-    if (description === null) {
-      expect(screen.getAllByText(/Registry fallback label/)).toHaveLength(2);
-    } else {
-      expect(screen.getAllByText(/Registry fallback label/)).toHaveLength(1);
-    }
-    fireEvent.click(
-      within(screen.getByRole('table'))
-        .getByText(subscriptionPreference.name)
-        .closest('tr') as HTMLElement,
+    await user.click(
+      await screen.findByRole('menuitem', { name: 'Clean up old uploads' }),
     );
-    await screen.findByRole('button', { name: 'Back to plugins' });
-    if (showsFallback) {
-      expect(screen.getByText('Registry fallback label')).toBeDefined();
-    } else {
-      expect(screen.queryByText('Registry fallback label')).toBeNull();
-      expect(screen.queryByText('No description provided.')).toBeNull();
-    }
-  },
-);
+    return screen.findByRole('alertdialog', { name: 'Clean up old uploads?' });
+  };
+
+  let dialog = await open();
+  await user.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+  await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
+  expect(writes).toHaveLength(0);
+
+  dialog = await open();
+  const confirm = within(dialog).getByRole('button', {
+    name: 'Clean up old uploads',
+  });
+  await user.click(confirm);
+  expect(await within(dialog).findByText('storage is busy')).toBeDefined();
+  await user.click(confirm);
+  await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
+  expect(writes.map((write) => write.url)).toEqual([
+    '/admin/v1/plugins/wasm/gc',
+    '/admin/v1/plugins/wasm/gc',
+  ]);
+  expect(toast.success).toHaveBeenCalledWith('Deleted 2 old uploads');
+});
+
+test('a row opens the full explanation of its plugin', async () => {
+  entries = [subscriptionPreference];
+  renderPage();
+  const row = await screen.findByRole('row', {
+    name: /subscription-preference/,
+  });
+  // The built-in filter is explained in plain words, not in its own terms.
+  expect(row.textContent).toContain(
+    'API keys only when no subscription has quota left.',
+  );
+  fireEvent.click(row);
+
+  expect(
+    await screen.findByRole('heading', { name: 'subscription-preference' }),
+  ).toBeDefined();
+  const { metadata } = subscriptionPreference;
+  for (const text of [
+    metadata.purpose,
+    metadata.keeps,
+    metadata.drops,
+    metadata.empty_behavior,
+    ...metadata.examples,
+  ]) {
+    expect(screen.getByText(text)).toBeDefined();
+  }
+
+  fireEvent.click(screen.getByRole('button', { name: 'Back to plugins' }));
+  expect(
+    await screen.findByRole('row', { name: /subscription-preference/ }),
+  ).toBeDefined();
+});

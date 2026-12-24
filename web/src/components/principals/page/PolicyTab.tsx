@@ -125,7 +125,6 @@ export function PolicyTab({ principal }: { principal: Principal }) {
               ) : (
                 <ul className="flex flex-col gap-0.5">
                   {principal.default_limits.map((cap, index) => (
-                    // biome-ignore lint/suspicious/noArrayIndexKey: caps have no identity of their own.
                     <li key={index}>{capSentence(cap)}</li>
                   ))}
                 </ul>

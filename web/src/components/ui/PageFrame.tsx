@@ -58,22 +58,15 @@ export type DocumentFrameProps<T extends string = string> =
       | {
           /** Page-level places, first in the page. */
           tabs: FrameTabsConfig<T>;
-          /**
-           * Locks the desktop (`lg+`) frame to `h-shell` (with `min-h-[36rem]`
-           * short-window safety) so inner panes scroll independently.
-           */
-          fit?: boolean;
           back?: never;
         }
       | {
           /** Back-navigation control on its own row above the subtitle. */
           back: ReactNode;
           tabs?: never;
-          fit?: never;
         }
       | {
           tabs?: never;
-          fit?: never;
           back?: never;
         }
     );
@@ -103,7 +96,6 @@ export function DocumentFrame<T extends string = string>(
     back,
     'data-testid': testId,
   } = props;
-  const fit = Boolean(props.fit);
   const link = tabs?.trailingLink;
   const trailing =
     link || (tabs && actions) ? (
@@ -133,14 +125,11 @@ export function DocumentFrame<T extends string = string>(
     <div
       data-frame="document"
       data-width={width}
-      data-scroll-policy={fit ? 'panes-from-lg' : 'page'}
+      data-scroll-policy="page"
       data-testid={testId}
       className={cx(
-        'flex flex-col gap-5 pt-4 md:pt-6 lg:pt-7',
+        'flex flex-col gap-5 pt-4 pb-10 md:pt-6 lg:pt-7 lg:pb-14',
         FRAME_CLASS,
-        fit
-          ? 'pb-10 lg:h-shell lg:min-h-[36rem] lg:overflow-hidden lg:pb-6'
-          : 'pb-10 lg:pb-14',
       )}
     >
       {back}
@@ -165,9 +154,8 @@ export function DocumentFrame<T extends string = string>(
           <div
             {...tabPanelProps(tabs.idPrefix, tabs.value)}
             className={cx(
-              'min-w-0 rounded-xs',
+              'min-w-0 space-y-10 rounded-xs',
               width === 'reading' && 'page-reading',
-              fit ? 'flex flex-col lg:min-h-0 lg:flex-1' : 'space-y-10',
             )}
           >
             {children}

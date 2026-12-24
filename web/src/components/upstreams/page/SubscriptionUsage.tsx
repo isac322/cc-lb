@@ -62,7 +62,7 @@ function extraUsageRow(windows: readonly QuotaSnapshot[]): LimitRowData | null {
     name: 'Extra usage this month, paid on top of the plan',
     usedPct: used == null ? null : (used / cap) * 100,
     pacePct: null,
-    severity: limitSeverity(used == null ? null : (used / cap) * 100, null),
+    severity: limitSeverity(used == null ? null : (used / cap) * 100),
     resetsAt: extra.resets_at_unix_secs,
     ...(used == null
       ? { status: `No reading, ${formatMinorUnits(cap)} cap` }

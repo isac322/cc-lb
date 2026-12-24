@@ -185,7 +185,12 @@ export function PhoneBar({ ref }: { ref: RefObject<HTMLElement | null> }) {
                                   onClick={leave}
                                   className={SHEET_ROW}
                                 >
-                                  <ProviderLogo provider={id} size={16} />
+                                  <span
+                                    aria-hidden="true"
+                                    className="flex shrink-0"
+                                  >
+                                    <ProviderLogo provider={id} size={16} />
+                                  </span>
                                   {PROVIDER_LABELS[id]}
                                 </Link>
                               </li>

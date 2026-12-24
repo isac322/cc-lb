@@ -192,7 +192,7 @@ export function ApiKeyAccessSection({
               <span key="n" className="inline-flex flex-wrap gap-x-1">
                 {textAction("Use Anthropic's endpoint", () =>
                   setEndpointEditing(true),
-                )}
+                )}{' '}
                 to get reported usage.
               </span>
             ) : (
@@ -213,7 +213,7 @@ export function ApiKeyAccessSection({
                 <ConsoleLink href={fix.href}>{fix.action}</ConsoleLink>
               ) : (
                 fix.action
-              )}
+              )}{' '}
               to {fix.result}
               {!fix.inApp && canRecheck && !recheck.isPending
                 ? textAction('Re-check', recheckNow)
@@ -222,7 +222,9 @@ export function ApiKeyAccessSection({
           ),
         ];
 
-  const shortId = ws.id ? shortWorkspaceId(ws.id) : null;
+  const shortId = ws.id ? (
+    <span title={ws.id}>{shortWorkspaceId(ws.id)}</span>
+  ) : null;
   const showRecheck = !missing && canRecheck;
   const showSwitch = onSwitchToWif !== undefined && canReplace;
 

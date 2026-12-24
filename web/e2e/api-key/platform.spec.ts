@@ -7,7 +7,9 @@ import { fileURLToPath } from 'node:url';
 import type { Page } from '@playwright/test';
 import { uiSdkFor } from '../ui-sdk';
 import {
-  apiKey,
+    apiKey,
+  discardChanges,
+
   expect,
   keyField,
   openApiKeyDialog,
@@ -23,7 +25,7 @@ const webDir = path.resolve(here, '../..');
 function openWizard(page: Page) {
   return uiSdkFor(page).read({
     component: 'dialog',
-    label: 'New upstream',
+    label: 'Add upstream',
     state: { open: true },
   });
 }
@@ -141,6 +143,7 @@ test('SEC-11: the key never lands in web storage, the URL, the title or the cons
   await pasteInto(keyField(again), cancelled);
   await expect(again.getByText('Key verified')).toBeVisible();
   await again.getByRole('button', { name: 'Cancel' }).click();
+  await discardChanges(page);
   await expect(again).toBeHidden();
   await expect.poll(() => openWizard(page)).toHaveLength(0);
   expectNoKey(await clientTrace(page), consoleLines, cancelled);
@@ -159,14 +162,11 @@ test('OAU-01: the default path is still Sign in with Claude, custom endpoint inc
       new URL(response.url()).pathname === '/admin/v1/oauth/draft/start',
   );
   await page.getByRole('button', { name: 'Add upstream' }).first().click();
-  const dialog = page.getByRole('dialog', { name: 'New upstream' });
+  const dialog = page.getByRole('dialog', { name: 'Add upstream' });
   await expect.poll(() => openWizard(page)).toHaveLength(1);
-  // The choice buttons highlight the default and advance on click.
   const anthropic = dialog.getByRole('button', { name: /^Anthropic\b/ });
-  await expect(anthropic).toHaveClass(/\bborder-accent\b/);
   await anthropic.click();
   const subscription = dialog.getByRole('button', { name: /^Subscription\b/ });
-  await expect(subscription).toHaveClass(/\bborder-accent\b/);
   await subscription.click();
 
   // The real server's draft-start body (startOauthDraft's return type).

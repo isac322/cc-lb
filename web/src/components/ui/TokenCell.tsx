@@ -63,7 +63,8 @@ export function TokenCell({
 }) {
   const n = useNumbers();
   const { prompt, output, cached } = promptTokens(event);
-  if (prompt + output === 0) return <EmptyMetricCell className={className} />;
+  if (prompt + output === 0)
+    return <EmptyMetricCell label="No tokens" className={className} />;
   const segments = tokenSegments(event);
   const hit = cached == null ? null : n.share(cached);
 

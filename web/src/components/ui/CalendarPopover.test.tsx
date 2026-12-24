@@ -101,12 +101,9 @@ describe('CalendarPopover', () => {
     await user.click(trigger);
 
     const dialog = await screen.findByRole('dialog', { name: 'Choose date' });
-    expect(
-      within(dialog).getByRole('heading', { name: 'Choose date' }),
-    ).toBeDefined();
+    const title = within(dialog).getByRole('heading', { name: 'Choose date' });
     expect(within(dialog).getByRole('grid')).toBeDefined();
-    const close = within(dialog).getByRole('button', { name: 'Close dialog' });
-    await waitFor(() => expect(document.activeElement).toBe(close));
+    await waitFor(() => expect(document.activeElement).toBe(title));
 
     await user.keyboard('{Escape}');
     expect(onEscape).toHaveBeenCalledTimes(1);

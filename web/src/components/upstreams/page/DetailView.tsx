@@ -94,12 +94,21 @@ function useStatusLinks(state: UpstreamState): StatusLink[] {
   const { billing } = useUpstreamStates();
   if (state.off) return [];
   const isThis = ({ id }: Upstream) => id === state.upstream.id;
-  const links = faultNotes(state).map(
-    ({ code, tone, words }): StatusLink => ({
-      tone,
-      words,
-      target: code === 'billing_stopped' ? BILLING : CONNECTION,
-    }),
+  let told = false;
+  const links: StatusLink[] = faultNotes(state).map(
+    ({ code, stopped, tone, words }) => {
+      // One stop is enough to say, on the first fault that proves it.
+      const stop =
+        !told && stopped
+          ? `, ${stopped.charAt(0).toLowerCase()}${stopped.slice(1)}`
+          : '';
+      told ||= stopped !== null;
+      return {
+        tone,
+        words: `${words}${stop}`,
+        target: code === 'billing_stopped' ? BILLING : CONNECTION,
+      };
+    },
   );
   const unknown = billing.failed.some(isThis)
     ? 'Billing not checked'
@@ -620,7 +629,7 @@ export function DetailView({
             id={upstream.id}
             idLabel="Upstream ID"
             enabled={upstream.enabled}
-            switchLabel={`${upstream.name} serves requests`}
+            switchLabel={`Use ${upstream.name}`}
             onEnabledChange={(next) => (next ? setEnabled(true) : askTurnOff())}
             enabledDisabled={!canEdit || toggle.isPending}
             pendingLabel={

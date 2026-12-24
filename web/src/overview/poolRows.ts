@@ -39,7 +39,7 @@ export function poolRows(
       name: name.full,
       usedPct,
       pacePct,
-      severity: limitSeverity(usedPct, pacePct),
+      severity: limitSeverity(usedPct),
       resetsAt: limit.nextResetAt,
       status: status ?? (usedPct === null ? 'No reading' : undefined),
       caveat: caveat.length > 0 ? `${caveat.join('. ')}.` : undefined,

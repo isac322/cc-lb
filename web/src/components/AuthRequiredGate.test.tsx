@@ -1,5 +1,4 @@
 // @vitest-environment jsdom
-import { QueryClientProvider } from '@tanstack/react-query';
 import { act, cleanup, render, screen, within } from '@testing-library/react';
 import { observe } from '@ui-sdk/core/observe';
 import {
@@ -15,11 +14,17 @@ import { AUTH_TOKEN_KEY } from '../lib/auth';
 import { useAuthSessionContext } from '../lib/authSession';
 import { qk } from '../lib/queries';
 import { queryClient } from '../lib/queryClient';
+import { renderRouted } from '../lib/test-utils/routed';
 import { ENROLLED_SESSION_POLICY } from '../lib/test-utils/sessionPolicy';
 import { createSdkUser } from '../lib/test-utils/ui-sdk';
+import { upstreamStatesOf } from '../lib/test-utils/upstream-states';
 import { clearViewAsRoleId, setViewAsRoleId } from '../lib/viewAsRole';
 import { AuthRequiredGate } from './AuthRequiredGate';
-import { RequestEventDrawer } from './ui/RequestEventDrawer';
+import { RequestEventInspector } from './ui/RequestEventDrawer';
+
+vi.mock('../lib/hooks/useUpstreamStates', () => ({
+  useUpstreamStates: () => upstreamStatesOf(),
+}));
 
 function SessionConsumer() {
   const session = useAuthSessionContext();
@@ -54,6 +59,7 @@ describe('AuthRequiredGate', () => {
     queryClient.clear();
     localStorage.clear();
     vi.unstubAllGlobals();
+    vi.restoreAllMocks();
   });
 
   it('renders protected content with the authenticated session context', async () => {
@@ -162,12 +168,16 @@ describe('AuthRequiredGate', () => {
         }),
       ),
     );
+    // The panel opens once its frame has a width.
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(
+      new DOMRect(0, 0, 1280, 800),
+    );
     const slimRow = {
       event_id: 'evt-1',
       request_id: 'req-1',
       ts: 1718553120,
       ts_ms: 1718553120000,
-      status: 200,
+      status: 502,
       duration_ms: 100,
       _phase: 'final' as const,
     };
@@ -175,17 +185,16 @@ describe('AuthRequiredGate', () => {
       ...slimRow,
       upstream_error_message: 'secret-detail-payload',
     });
-    render(
-      <QueryClientProvider client={queryClient}>
-        <AuthRequiredGate>
-          <SessionConsumer />
-          <RequestEventDrawer
-            event={slimRow}
-            principalName={null}
-            onClose={() => {}}
-          />
-        </AuthRequiredGate>
-      </QueryClientProvider>,
+    renderRouted(
+      <AuthRequiredGate>
+        <SessionConsumer />
+        <RequestEventInspector
+          event={slimRow}
+          principalName={null}
+          onClose={() => {}}
+        />
+      </AuthRequiredGate>,
+      queryClient,
     );
     await screen.findByText('secret-detail-payload');
 
@@ -196,7 +205,7 @@ describe('AuthRequiredGate', () => {
     await vi.waitFor(() =>
       expect(screen.queryByText('secret-detail-payload')).toBeNull(),
     );
-    expect(screen.getByText('Full request detail')).toBeDefined();
+    expect(screen.getByText('Permission required')).toBeDefined();
     expect(
       queryClient.getQueryData(['request-event-detail', 'evt-1']),
     ).toBeUndefined();

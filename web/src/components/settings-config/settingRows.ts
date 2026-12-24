@@ -387,7 +387,8 @@ function rowsForLeaves(
         add({
           kind: 'job',
           path: `${RECURRING_JOBS_PATH}.${key}`,
-          known: !leaf.unknown,
+          // Every built-in job has defaults; the schema allows any name.
+          known: leaf.defaultValue !== undefined,
         });
       continue;
     }
@@ -581,9 +582,9 @@ export function localError(
     // Bounds are named in the units the value is typed in.
     if (typeof value === 'number') {
       if (minimum !== undefined && value < minimum)
-        return `Enter ${formatSetting(path, minimum, locale)} or more.`;
+        return `Enter ${formatBound(path, minimum, locale)} or more.`;
       if (maximum !== undefined && value > maximum)
-        return `Enter ${formatSetting(path, maximum, locale)} or less.`;
+        return `Enter ${formatBound(path, maximum, locale)} or less.`;
     }
     return checkConfigScalar(value, {
       kind: info.integer ? 'integer' : 'number',
@@ -695,6 +696,28 @@ function formatDuration(seconds: number, locale: string): string {
   return parts.join(' ');
 }
 
+/** A number of this setting with its unit, without the words zero may have. */
+export function formatBound(
+  path: string,
+  value: number,
+  locale: string,
+): string {
+  const { unit } = classifyConfigLeaf(path, 'integer');
+  // Not a valid value; it reads the way it was typed.
+  if (unit && (value < 0 || (unit === 'days' && value === 0)))
+    return formatAmount(value, UNIT_OPTIONS[unit], locale);
+  if (unit === 'secs') return formatDuration(value, locale);
+  if (unit === 'days') return formatDuration(value * 86_400, locale);
+  if (unit === 'ms')
+    return value < 1_000
+      ? `${value} ms`
+      : formatDuration(value / 1_000, locale);
+  if (unit === 'bytes') return formatAmount(value, UNIT_OPTIONS.bytes, locale);
+  return value < 0
+    ? new Intl.NumberFormat(locale).format(value)
+    : exact(value, { locale });
+}
+
 /** A stored value in words: "10 minutes", "32 MiB", "On". Never rounded. */
 export function formatSetting(
   path: string,
@@ -705,26 +728,13 @@ export function formatSetting(
   const { text } = configSettingText(path);
   if (typeof value === 'boolean')
     return (text?.inverted ? !value : value) ? 'On' : 'Off';
-  if (typeof value === 'number') {
-    const { unit } = classifyConfigLeaf(path, 'integer');
-    if (value === 0 && text?.zero?.label) return text.zero.label;
-    // Not a valid value; it reads the way it was typed.
-    if (unit && value < 0)
-      return formatAmount(value, UNIT_OPTIONS[unit], locale);
-    if (unit === 'secs') return formatDuration(value, locale);
-    if (unit === 'days') return formatDuration(value * 86_400, locale);
-    if (unit === 'ms')
-      return value < 1_000
-        ? `${value} ms`
-        : formatDuration(value / 1_000, locale);
-    if (unit === 'bytes')
-      return formatAmount(value, UNIT_OPTIONS.bytes, locale);
-    return value < 0
-      ? new Intl.NumberFormat(locale).format(value)
-      : exact(value, { locale });
-  }
+  if (typeof value === 'number')
+    return value === 0 && text?.zero?.label
+      ? text.zero.label
+      : formatBound(path, value, locale);
   if (typeof value === 'string') {
     if (value === '') return 'Empty';
+    if (text?.choices) return text.choices.options[value] ?? value;
     return text?.options
       ? (text.options[value] ?? configKeyLabel(value))
       : value;
@@ -824,6 +834,11 @@ export function settingRisk(path: string, value?: unknown): string | null {
   const { text } = configSettingText(path);
   return (
     (value === 0 ? text?.zero?.risk : undefined) ??
+    (text?.choices &&
+    typeof value === 'string' &&
+    !Object.hasOwn(text.choices.options, value)
+      ? text.choices.risk
+      : undefined) ??
     classifyConfigLeaf(path).dangerImpact
   );
 }

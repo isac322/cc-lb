@@ -13,9 +13,10 @@ import { cx } from './primitives';
 // ─── Keyboard: one Tab stop per table ────────────────────────────────────────
 const CONTROL_SELECTOR =
   'a[href], button, summary, input[type="checkbox"], [tabindex]';
-// These keep their own Tab stop or own arrow keys.
+// These keep their own Tab stop or own arrow keys. A help icon in the header
+// must not hold the stop the rows need.
 const EXCLUDED_SELECTOR =
-  'input:not([type="checkbox"]), select, textarea, [contenteditable="true"], [role="radio"], [role="tab"]';
+  'input:not([type="checkbox"]), select, textarea, [contenteditable="true"], [role="radio"], [role="tab"], thead [data-slot="help-hint"]';
 
 interface TableStops {
   row: HTMLTableRowElement;
@@ -43,6 +44,8 @@ function useTableKeyboard() {
     // "not reachable" and stays untouched.
     const managed = new WeakSet<HTMLElement>();
     let current: HTMLElement | null = null;
+    // Until someone focuses the table, the stop follows its first row.
+    let visited = false;
     let focused: { element: HTMLElement; rowIndex: number } | null = null;
 
     const collect = (): TableStops[] => {
@@ -68,7 +71,12 @@ function useTableKeyboard() {
     const sync = () => {
       const rows = collect();
       const stops = rows.flatMap((entry) => entry.stops);
-      if (!current || !stops.includes(current) || !isShown(current)) {
+      if (
+        !visited ||
+        !current ||
+        !stops.includes(current) ||
+        !isShown(current)
+      ) {
         const body = rows.filter((entry) => !entry.row.closest('thead'));
         const selected = body.find((entry) =>
           entry.row.matches(
@@ -95,6 +103,7 @@ function useTableKeyboard() {
 
     const moveTo = (element: HTMLElement | undefined) => {
       if (!element) return;
+      visited = true;
       current = element;
       sync();
       element.focus();
@@ -167,7 +176,8 @@ function useTableKeyboard() {
       if (!(target instanceof HTMLElement)) return;
       const row = target.closest('tr');
       focused = { element: target, rowIndex: row ? row.rowIndex : 0 };
-      if (managed.has(target) && target !== current) {
+      if (managed.has(target) && (!visited || target !== current)) {
+        visited = true;
         current = target;
         sync();
       }

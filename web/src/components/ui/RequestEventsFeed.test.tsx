@@ -1,0 +1,132 @@
+import { fireEvent, screen, within } from '@testing-library/react';
+import { expect, it, vi } from 'vitest';
+import type { RequestEventWithPhase } from '../../lib/RequestEventTypes';
+import { renderRouted } from '../../lib/test-utils/routed';
+import { upstreamStatesOf } from '../../lib/test-utils/upstream-states';
+import type { RequestEventsFeedState } from '../../lib/useRequestEventsFeed';
+import { RequestEventsFeed } from './RequestEventsFeed';
+
+vi.mock('../../lib/hooks/useUpstreamStates', () => ({
+  useUpstreamStates: () => upstreamStatesOf(),
+}));
+
+const event = (at: number, status = 200) =>
+  ({
+    event_id: `e${at}`,
+    request_id: `r${at}`,
+    ts: at,
+    ts_ms: at * 1000,
+    status,
+    duration_ms: 10,
+    _phase: 'final',
+  }) as RequestEventWithPhase;
+
+/** A live, growing feed that shows `rows`, newest first. */
+function feedOf(
+  rows: RequestEventWithPhase[],
+  overrides: Partial<RequestEventsFeedState> = {},
+): RequestEventsFeedState {
+  return {
+    mode: 'infinite',
+    rows,
+    filteredRows: rows,
+    pageRows: rows,
+    firstPageEvents: undefined,
+    historyFilters: {},
+    loading: false,
+    isFetching: false,
+    error: null,
+    page: 0,
+    pageCount: 1,
+    pageSize: 25,
+    visibleCount: 25,
+    maxRetained: 500,
+    totalRows: rows.length,
+    hasMore: false,
+    capped: false,
+    loadingNext: false,
+    previousPage: vi.fn(),
+    nextPage: vi.fn(),
+    loadMore: vi.fn(),
+    refresh: vi.fn(),
+    live: { permanentFailure: false } as RequestEventsFeedState['live'],
+    liveEnabled: true,
+    tailStatus: 'live',
+    statusLabel: 'Live',
+    statusColor: 'ok',
+    liveFlashIds: new Set(),
+    ...overrides,
+  };
+}
+
+const NAMES = new Map<string, string>();
+const ids = () =>
+  Array.from(
+    document.querySelectorAll<HTMLElement>('[data-request-id]'),
+    (row) => row.dataset.requestId,
+  );
+
+function show(first: RequestEventsFeedState) {
+  const onHeldChange = vi.fn();
+  const ui = (feed: RequestEventsFeedState) => (
+    <RequestEventsFeed
+      feed={feed}
+      boxed
+      principalNameMap={NAMES}
+      onHeldChange={onHeldChange}
+    />
+  );
+  const { rerender } = renderRouted(ui(first));
+  const box = screen
+    .getByRole('table', { name: 'Requests' })
+    .closest('.overflow-y-auto') as HTMLElement;
+  return {
+    box,
+    onHeldChange,
+    update: (feed: RequestEventsFeedState) => rerender(ui(feed)),
+  };
+}
+
+it('lets new requests in while nobody reads', () => {
+  const { update } = show(feedOf([event(2), event(1)]));
+  update(feedOf([event(3), event(2), event(1)]));
+  expect(ids()).toEqual(['e3', 'e2', 'e1']);
+});
+
+it('holds the order while someone points at the rows, but updates them', () => {
+  const { box, update, onHeldChange } = show(feedOf([event(2), event(1)]));
+  fireEvent.pointerMove(box);
+  update(feedOf([event(4), event(3), event(2, 500), event(1)]));
+  expect(ids()).toEqual(['e2', 'e1']);
+  expect(
+    document.querySelector('[data-request-id="e2"]')?.textContent,
+  ).toContain('500');
+  expect(onHeldChange).toHaveBeenLastCalledWith(true);
+
+  fireEvent.pointerLeave(box);
+  expect(ids()).toEqual(['e4', 'e3', 'e2', 'e1']);
+  expect(onHeldChange).toHaveBeenLastCalledWith(false);
+});
+
+it('holds the order while scrolled down, until the top or the count is chosen', () => {
+  const { box, update } = show(feedOf([event(2), event(1)]));
+  box.scrollTop = 200;
+  fireEvent.scroll(box);
+  update(feedOf([event(3), event(2), event(1)]));
+  fireEvent.pointerLeave(box);
+  expect(ids()).toEqual(['e2', 'e1']);
+
+  fireEvent.click(screen.getByRole('button', { name: '1 new request, show' }));
+  expect(ids()).toEqual(['e3', 'e2', 'e1']);
+  expect(box.scrollTop).toBe(0);
+});
+
+it('keeps the rows it has when a refresh fails, and offers a retry', () => {
+  const refresh = vi.fn();
+  show(feedOf([event(1)], { error: new Error('Server is away'), refresh }));
+  expect(ids()).toEqual(['e1']);
+  const notice = screen.getByRole('alert');
+  expect(notice.textContent).toContain('Server is away');
+  fireEvent.click(within(notice).getByRole('button', { name: 'Retry' }));
+  expect(refresh).toHaveBeenCalledOnce();
+});

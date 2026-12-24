@@ -854,63 +854,6 @@ export function checkConfigScalar(
   }
 }
 
-const DURATION_UNITS: readonly { label: string; ms: number }[] = [
-  { label: 'day', ms: 86_400_000 },
-  { label: 'hour', ms: 3_600_000 },
-  { label: 'minute', ms: 60_000 },
-  { label: 'second', ms: 1_000 },
-];
-
-const BYTE_UNITS = ['B', 'KiB', 'MiB', 'GiB', 'TiB'] as const;
-
-function humanizeDuration(totalMs: number): string | null {
-  if (!Number.isFinite(totalMs) || totalMs < 0) return null;
-  if (totalMs < 1_000) return `${Math.round(totalMs)} ms`;
-  const parts: string[] = [];
-  let remaining = Math.round(totalMs);
-  for (const { label, ms } of DURATION_UNITS) {
-    if (parts.length === 2) break;
-    const amount = Math.floor(remaining / ms);
-    if (amount === 0) continue;
-    remaining -= amount * ms;
-    parts.push(`${amount} ${label}${amount === 1 ? '' : 's'}`);
-  }
-  if (parts.length === 0) return `${Math.round(totalMs)} ms`;
-  return parts.join(' ');
-}
-
-function humanizeBytes(bytes: number): string | null {
-  if (!Number.isFinite(bytes) || bytes < 0) return null;
-  let value = bytes;
-  let unitIndex = 0;
-  while (value >= 1024 && unitIndex < BYTE_UNITS.length - 1) {
-    value /= 1024;
-    unitIndex += 1;
-  }
-  const rounded =
-    unitIndex === 0 ? Math.round(value) : Math.round(value * 10) / 10;
-  return `${rounded} ${BYTE_UNITS[unitIndex]}`;
-}
-
-export function humanizeConfigValue(
-  value: unknown,
-  unit: ConfigLeafUnit | null,
-): string | null {
-  if (typeof value !== 'number' || !Number.isFinite(value) || unit === null) {
-    return null;
-  }
-  switch (unit) {
-    case 'bytes':
-      return humanizeBytes(value);
-    case 'ms':
-      return humanizeDuration(value);
-    case 'secs':
-      return humanizeDuration(value * 1_000);
-    case 'days':
-      return humanizeDuration(value * 86_400_000);
-  }
-}
-
 function isConfigLeafActive(
   leaf: Pick<ConfigSchemaLeaf, 'variantAlternatives'>,
   source: unknown,
@@ -1002,74 +945,6 @@ export function configKeyLabel(key: string): string {
   return /^[a-z]/.test(text)
     ? text.charAt(0).toUpperCase() + text.slice(1)
     : text;
-}
-
-function configLeafLabel(
-  leaf: Pick<ConfigSchemaLeaf, 'path' | 'schema'>,
-): string {
-  const title = leaf.schema.title;
-  if (typeof title === 'string' && title) return title;
-  return configKeyLabel(String(leaf.path.at(-1) ?? 'value'));
-}
-
-export interface ConfigSearchResult {
-  leaf: ConfigEditorLeaf;
-  path: string;
-  label: string;
-  categoryId: string;
-  sectionId: string | null;
-  breadcrumb: string;
-  matched: 'label' | 'path' | 'section' | 'description';
-}
-
-export function searchConfigLeaves(
-  model: ConfigEditorModel,
-  query: string,
-): ConfigSearchResult[] {
-  const needle = query.trim().toLowerCase();
-  if (!needle) return [];
-  const results: { result: ConfigSearchResult; rank: number }[] = [];
-  for (const leaf of model.leaves) {
-    if (!leaf.active) continue;
-    const label = configLeafLabel(leaf);
-    const section = leaf.sectionId
-      ? CONFIG_EDITOR_SECTION_LIST.find((entry) => entry.id === leaf.sectionId)
-      : undefined;
-    const category = CONFIG_EDITOR_CATEGORIES.find(
-      (entry) => entry.id === leaf.categoryId,
-    );
-    const description =
-      typeof leaf.schema.description === 'string'
-        ? leaf.schema.description
-        : '';
-    const breadcrumb = section
-      ? `${category?.label ?? leaf.categoryId} › ${section.label}`
-      : `${category?.label ?? leaf.categoryId} › ${CONFIG_EDITOR_UNASSIGNED_LABEL}`;
-    const base = {
-      leaf,
-      path: leaf.pathString,
-      label,
-      categoryId: leaf.categoryId,
-      sectionId: leaf.sectionId,
-      breadcrumb,
-    };
-    if (label.toLowerCase().includes(needle)) {
-      results.push({ result: { ...base, matched: 'label' }, rank: 0 });
-    } else if (leaf.pathString.toLowerCase().includes(needle)) {
-      results.push({ result: { ...base, matched: 'path' }, rank: 1 });
-    } else if (section?.label.toLowerCase().includes(needle)) {
-      results.push({ result: { ...base, matched: 'section' }, rank: 2 });
-    } else if (description.toLowerCase().includes(needle)) {
-      results.push({ result: { ...base, matched: 'description' }, rank: 3 });
-    }
-  }
-  return results
-    .sort(
-      (left, right) =>
-        left.rank - right.rank ||
-        left.result.path.localeCompare(right.result.path),
-    )
-    .map((entry) => entry.result);
 }
 
 export interface ConfigSchemaVariant {
@@ -2003,6 +1878,15 @@ export interface ConfigSettingText {
   zero?: { label?: string; risk?: string };
   /** Words for enum values. */
   options?: Readonly<Record<string, string>>;
+  /** The usual values of a free text, offered as a list before typing one. */
+  choices?: {
+    options: Readonly<Record<string, string>>;
+    /** Name of the choice that opens the text field. */
+    other: string;
+    placeholder: string;
+    /** What a wrong text does. */
+    risk: string;
+  };
 }
 
 const COMPAT_OPTIONS = {
@@ -2134,7 +2018,7 @@ const CONFIG_SETTING_TEXT: readonly (readonly [
     'request_event_retention_days',
     {
       name: 'Keep request history for',
-      help: '0 keeps it forever.',
+      help: 'Older requests and audit records are deleted. 0 keeps them forever.',
       zero: { label: 'Forever' },
     },
   ],
@@ -2507,7 +2391,25 @@ const CONFIG_SETTING_TEXT: readonly (readonly [
     'subscription_quota.writer_channel_capacity',
     { name: 'Readings waiting to be written' },
   ],
-  ['observability.tracing_level', { name: 'Log level' }],
+  [
+    'observability.tracing_level',
+    {
+      name: 'Log level',
+      choices: {
+        options: {
+          error: 'Error',
+          warn: 'Warning',
+          info: 'Info',
+          debug: 'Debug',
+          trace: 'Trace',
+          off: 'Off',
+        },
+        other: 'Filter by module',
+        placeholder: 'info,cc_lb_engine=debug',
+        risk: 'A wrong filter stops cc-lb from starting.',
+      },
+    },
+  ],
   ['observability.log_redaction', { name: 'Hide secrets in logs' }],
   ['observability.user_prompt_redaction', { name: 'Hide prompts in logs' }],
   [

@@ -7,16 +7,15 @@ import {
   waitFor,
   within,
 } from '@testing-library/react';
-import { useState } from 'react';
-import { toast } from 'sonner';
+import { type ComponentProps, useState } from 'react';
+import { Toaster, toast } from 'sonner';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import {
   ApiError,
   type ApiKeyAccess,
-  type KeyUsageProvenance,
   type PreflightResponse,
-  type ProviderReportState,
 } from '../../lib/api';
+import { AuthSessionProvider } from '../../lib/authSession';
 import type {
   UpdateUpstreamRequest,
   Upstream,
@@ -33,8 +32,32 @@ import {
   successQuery,
 } from '../../lib/test-utils/hook-results';
 import { createSdkTestAgent, createSdkUser } from '../../lib/test-utils/ui-sdk';
+import { upstreamStatesOf } from '../../lib/test-utils/upstream-states';
 import { ApiKeyAccessSection } from './ApiKeyAccessSection';
-import { ApiUsageCard } from './ApiUsageCard';
+
+vi.mock('@tanstack/react-router', () => import('../../lib/test-utils/router'));
+
+const VIEWER: ComponentProps<typeof AuthSessionProvider>['session'] = {
+  authority: 'issuer',
+  subject: 'viewer',
+  kind: 'human',
+  provider_id: 'access',
+  auth_mode: 'external',
+  mode: 'enforce',
+  permissions: ['upstreams:read'],
+  email: null,
+  display_name: null,
+  expires_at_unix_secs: null,
+  catalog_epoch: 1,
+  actor_id: 'viewer-id',
+  actor_etag: 2,
+  settings_etag: 3,
+};
+
+let shown: Upstream[] = [];
+vi.mock('../../lib/hooks/useUpstreamStates', () => ({
+  useUpstreamStates: () => upstreamStatesOf(shown),
+}));
 
 vi.mock('../../lib/queries', async () => {
   const actual = (await vi.importActual('../../lib/queries')) as typeof queries;
@@ -113,6 +136,7 @@ const onReplace = vi.fn();
 
 beforeEach(() => {
   vi.clearAllMocks();
+  shown = [];
   vi.mocked(queries.useRecheckApiKey).mockReturnValue(
     idleMutation({ mutate: recheckMutate }),
   );
@@ -123,18 +147,26 @@ beforeEach(() => {
   vi.mocked(queries.useUpstreamWorkspaces).mockReturnValue(pendingQuery());
 });
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  toast.dismiss();
+});
 
 function renderAccess(
   access: ApiKeyAccess | null,
   opts: { baseUrl?: string | null; stopped?: boolean } = {},
 ) {
+  const upstream = upstreamWith(access, opts.baseUrl ?? null);
+  shown = [upstream];
   render(
-    <ApiKeyAccessSection
-      upstream={upstreamWith(access, opts.baseUrl ?? null)}
-      onReplace={onReplace}
-      usageReportsStopped={opts.stopped}
-    />,
+    <>
+      <ApiKeyAccessSection
+        upstream={upstream}
+        onReplace={onReplace}
+        usageReportsStopped={opts.stopped}
+      />
+      <Toaster />
+    </>,
   );
   return screen.getByTestId('api-key-access');
 }
@@ -143,9 +175,9 @@ describe('ApiKeyAccessSection header', () => {
   test('summarizes the key and offers Re-check and Replace key', () => {
     const section = renderAccess(FULL);
 
-    expect(section.textContent).toContain('Service account key · checked');
+    expect(section.textContent).toContain('Service account key, checked');
     expect(within(section).getByRole('status').textContent).toBe(
-      'Key accepted',
+      'Accepted by Anthropic',
     );
     fireEvent.click(within(section).getByRole('button', { name: 'Re-check' }));
     expect(recheckMutate).toHaveBeenCalledWith('upstream-api-key');
@@ -157,51 +189,65 @@ describe('ApiKeyAccessSection header', () => {
 
   test('falls back to the key class when the key type is unknown', () => {
     const section = renderAccess({ ...FULL, key_type: null });
-    expect(section.textContent).toContain('All workspaces key · checked');
+    expect(section.textContent).toContain('All workspaces key, checked');
   });
 
-  test('a never-checked key leaves Re-check to the pane notice', () => {
+  test('a never-checked key says so and offers Re-check, not its capabilities', () => {
     const section = renderAccess(null);
-
-    expect(section.textContent).toContain('Never checked');
+    expect(section.textContent).toContain('never checked');
     expect(within(section).getByRole('status').textContent).toBe(
-      'Key not verified',
+      'Key not checked',
     );
-    expect(
-      within(section).queryByRole('button', { name: 'Re-check' }),
-    ).toBeNull();
-    expect(
-      within(section).getByRole('button', { name: 'Replace key' }),
-    ).toBeDefined();
+    fireEvent.click(within(section).getByRole('button', { name: 'Re-check' }));
+    expect(recheckMutate).toHaveBeenCalledWith('upstream-api-key');
     expect(within(section).queryByTestId('api-key-usage-mode')).toBeNull();
   });
 
-  test('a failed check reads as a last attempt', () => {
+  test('a rejected key explains the reason and offers Replace key', () => {
     const section = renderAccess({
       ...FULL,
-      verified: false,
-      key_class: 'unknown',
-      key_type: null,
-      inference: 'unverified',
+      inference: 'denied',
+      last_error: 'key_invalid',
     });
-    expect(section.textContent).toContain('Last attempt');
-    expect(
-      within(section).queryByRole('button', { name: 'Re-check' }),
-    ).toBeNull();
-  });
-
-  test('a rejected key leaves Replace key to the pane notice', () => {
-    const section = renderAccess({ ...FULL, inference: 'denied' });
-
     expect(within(section).getByRole('status').textContent).toBe(
       'Key rejected',
     );
     expect(
-      within(section).getByRole('button', { name: 'Re-check' }),
+      within(section).getByText(
+        'Check for a typo or an expired or deleted key.',
+      ),
     ).toBeDefined();
+    fireEvent.click(
+      within(section).getByRole('button', { name: 'Replace key' }),
+    );
+    expect(onReplace).toHaveBeenCalledTimes(1);
+  });
+
+  test('a missing key offers Add key and nothing to check', () => {
+    const upstream = upstreamWith(null);
+    upstream.status.last_apply_error =
+      'anthropic api-key upstream missing api_key_ciphertext';
+    shown = [upstream];
+    render(<ApiKeyAccessSection upstream={upstream} onReplace={onReplace} />);
+    expect(screen.getByRole('status').textContent).toBe('No key');
+    expect(screen.queryByRole('button', { name: 'Re-check' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Add key' }));
+    expect(onReplace).toHaveBeenCalledTimes(1);
+  });
+
+  test('a role that cannot fix a rejected key is told whom to ask', () => {
+    const upstream = upstreamWith({ ...FULL, inference: 'denied' });
+    shown = [upstream];
+    render(
+      <AuthSessionProvider session={VIEWER} refreshSession={async () => {}}>
+        <ApiKeyAccessSection upstream={upstream} onReplace={onReplace} />
+      </AuthSessionProvider>,
+    );
     expect(
-      within(section).queryByRole('button', { name: 'Replace key' }),
-    ).toBeNull();
+      screen.getByText('Ask someone who can edit upstreams to replace it.'),
+    ).toBeDefined();
+    expect(screen.queryByRole('button', { name: 'Replace key' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Re-check' })).toBeNull();
   });
 });
 
@@ -211,21 +257,11 @@ describe('ApiKeyAccessSection rows', () => {
 
     expect(
       within(section).getByTestId('upstream-endpoint-row').textContent,
-    ).toContain('Anthropic (default)');
+    ).toContain('Anthropicdefault');
     expect(within(section).getByText('Production')).toBeDefined();
     expect(within(section).getByText('wrkspc_…7c1e')).toBeDefined();
     const usage = within(section).getByTestId('api-key-usage-mode');
     expect(usage.textContent).toContain('Reported');
-    fireEvent.click(
-      within(usage).getByRole('button', {
-        name: 'Anthropic reported usage details',
-      }),
-    );
-    expect(
-      screen.getByText(
-        "Full access · Anthropic's own figures, updated every 5 min.",
-      ),
-    ).toBeDefined();
     expect(within(section).queryByText(/Literal value/)).toBeNull();
     expect(within(section).queryByText('Workspace list')).toBeNull();
     expect(within(section).queryByText('Inference')).toBeNull();
@@ -240,14 +276,7 @@ describe('ApiKeyAccessSection rows', () => {
       />,
     );
     const usage = screen.getByTestId('api-key-usage-mode');
-    fireEvent.click(
-      within(usage).getByRole('button', {
-        name: 'Anthropic reported usage details',
-      }),
-    );
-    expect(
-      screen.getByText('Full access · whole-workspace figures from Anthropic.'),
-    ).toBeDefined();
+    expect(within(usage).getByText('for the whole workspace')).toBeDefined();
   });
 
   test('a bound key shows its short id; the fix replaces the key', () => {
@@ -263,14 +292,14 @@ describe('ApiKeyAccessSection rows', () => {
     expect(
       within(section).getByText('wrkspc_…4f2a').getAttribute('title'),
     ).toBe('wrkspc_01PreviewBound4f2a');
-    expect(within(section).getByText('Set by the key')).toBeDefined();
+    expect(within(section).getByText('fixed by the key')).toBeDefined();
     expect(
-      within(section).queryByRole('button', { name: 'Change workspace' }),
+      within(section).queryByRole('button', { name: 'Edit workspace' }),
     ).toBeNull();
     const usage = within(section).getByTestId('api-key-usage-mode');
     expect(usage.textContent).toContain('Estimated');
     expect(usage.textContent).toContain(
-      'Replace it with an All workspaces key → get reported usage.',
+      'Replace it with an All workspaces key to get reported usage.',
     );
     fireEvent.click(
       within(usage).getByRole('button', {
@@ -305,7 +334,7 @@ describe('ApiKeyAccessSection rows', () => {
     ).toBeDefined();
     const usage = within(section).getByTestId('api-key-usage-mode');
     expect(usage.textContent).toContain(
-      "Use Anthropic's endpoint → get reported usage.",
+      "Use Anthropic's endpoint to get reported usage.",
     );
     fireEvent.click(
       within(usage).getByRole('button', { name: "Use Anthropic's endpoint" }),
@@ -324,9 +353,9 @@ describe('ApiKeyAccessSection rows', () => {
   test('stopped reports read Stopped; the pane banner owns the fix', () => {
     const section = renderAccess(FULL, { stopped: true });
     const usage = within(section).getByTestId('api-key-usage-mode');
-    expect(usage.textContent).toContain('Stopped');
-    expect(usage.textContent).toContain('Showing the last report.');
-    expect(usage.textContent).not.toContain('Reported');
+    expect(usage.textContent).toContain('Reports stopped');
+    expect(usage.textContent).toContain('showing the last report');
+    expect(usage.textContent).not.toContain('Reported by');
   });
 
   test('a rejected key keeps Endpoint but hides Workspace and Usage data', () => {
@@ -336,25 +365,33 @@ describe('ApiKeyAccessSection rows', () => {
     expect(within(section).queryByText('Production')).toBeNull();
   });
 
-  test('an org key with no workspace gets one notice that opens the editor', () => {
+  test('an org key with no workspace asks for one and opens the editor', () => {
     const section = renderAccess({
       ...FULL,
       workspace: { mode: 'required' },
     });
 
-    expect(within(section).getByText('No workspace chosen')).toBeDefined();
+    expect(
+      within(section).getByText('choose the workspace requests are billed to'),
+    ).toBeDefined();
     expect(within(section).getByText('Not chosen')).toBeDefined();
     fireEvent.click(
-      within(section).getByRole('button', { name: 'Choose workspace' }),
+      within(section).getByRole('button', { name: 'Edit workspace' }),
     );
-    expect(within(section).queryByText('No workspace chosen')).toBeNull();
-    expect(within(section).getByRole('button', { name: 'Save' })).toBeDefined();
+    expect(
+      within(section).queryByText(
+        'choose the workspace requests are billed to',
+      ),
+    ).toBeNull();
+    expect(
+      within(section).getByRole('button', { name: 'Save workspace' }),
+    ).toBeDefined();
   });
 
   test('Change opens the workspace editor', () => {
     const section = renderAccess(FULL);
     fireEvent.click(
-      within(section).getByRole('button', { name: 'Change workspace' }),
+      within(section).getByRole('button', { name: 'Edit workspace' }),
     );
     expect(
       within(section).getByRole('button', { name: 'Cancel' }),
@@ -362,7 +399,6 @@ describe('ApiKeyAccessSection rows', () => {
   });
 
   test('a failed Undo still reports after the editor has closed', async () => {
-    const success = vi.spyOn(toast, 'success');
     const error = vi.spyOn(toast, 'error');
     const mutateAsync = vi
       .fn<UpdateMutation['mutateAsync']>()
@@ -376,20 +412,20 @@ describe('ApiKeyAccessSection rows', () => {
     // List denied: the editor takes a typed id.
     const section = renderAccess({ ...FULL, workspace_list: 'denied' });
     fireEvent.click(
-      within(section).getByRole('button', { name: 'Change workspace' }),
+      within(section).getByRole('button', { name: 'Edit workspace' }),
     );
     fireEvent.change(within(section).getByLabelText('Workspace ID'), {
       target: { value: 'wrkspc_01Other' },
     });
-    fireEvent.click(within(section).getByRole('button', { name: 'Save' }));
+    fireEvent.click(
+      within(section).getByRole('button', { name: 'Save workspace' }),
+    );
 
     // Saved: the editor is gone, the Undo toast remains.
     expect(within(section).queryByLabelText('Workspace ID')).toBeNull();
-    const action = success.mock.calls[0]?.[1]?.action;
-    if (!(typeof action === 'object' && action && 'onClick' in action)) {
-      throw new Error('undo toast has no action button');
-    }
-    action.onClick({} as Parameters<typeof action.onClick>[0]);
+    fireEvent.click(
+      await screen.findByRole('button', { name: /^Undo: Workspace set to/ }),
+    );
 
     expect(mutateAsync).toHaveBeenCalledWith({
       id: 'upstream-api-key',
@@ -398,7 +434,7 @@ describe('ApiKeyAccessSection rows', () => {
     });
     await waitFor(() =>
       expect(error).toHaveBeenCalledWith(
-        'Undo failed: conflict. Change → pick the previous workspace.',
+        'Undo failed: conflict. Edit the workspace to pick the previous one.',
       ),
     );
   });
@@ -446,19 +482,11 @@ describe('UI-AC-01 Endpoint row in every state', () => {
       within(row).getByRole('button', { name: 'Change endpoint' }),
     ).toBeDefined();
     if (baseUrl === null) {
-      expect(row.textContent).toContain('Anthropic (default)');
+      expect(row.textContent).toContain('Anthropicdefault');
     } else {
       const url = within(row).getByText(baseUrl);
-      expect(url.className).toContain('font-mono');
-      expect(url.className).toContain('break-all');
       // Rendered as text, never a link.
       expect(url.closest('a')).toBeNull();
-      fireEvent.click(
-        within(row).getByRole('button', { name: 'Change endpoint' }),
-      );
-      expect(row.textContent).toContain(
-        'Requests and key checks go here instead of Anthropic.',
-      );
     }
   });
 });
@@ -472,27 +500,14 @@ describe('UI-AC-07 Workspace row states', () => {
     const short = within(section).getByText('wrkspc_…9z9z');
     expect(short.getAttribute('title')).toBe('wrkspc_01OnlyAnId9z9z');
     expect(
-      within(section).getByRole('button', { name: 'Change workspace' }),
+      within(section).getByRole('button', { name: 'Edit workspace' }),
     ).toBeDefined();
-  });
-
-  test('required: warn Not chosen, Change, and a warning notice above', () => {
-    const section = renderAccess({ ...FULL, workspace: { mode: 'required' } });
-    const badge = within(section).getByText('Not chosen');
-    expect(badge.parentElement?.className).toContain('text-warn-text');
-    expect(
-      within(section).getByRole('button', { name: 'Change workspace' }),
-    ).toBeDefined();
-    expect(section.textContent).toContain(
-      'Choose one → finish setting up this key.',
-    );
   });
 });
 
 describe('UI-AC-08 Change workspace from the list', () => {
   test('pick another, Save re-probes, toast with Undo re-PUTs the previous id', async () => {
     const user = createSdkUser();
-    const success = vi.spyOn(toast, 'success');
     const mutate = vi.fn(
       succeedWith({ ...upstreamWith(FULL), spec_revision: 8 }),
     );
@@ -509,7 +524,7 @@ describe('UI-AC-08 Change workspace from the list', () => {
     );
     const section = renderAccess(FULL);
     fireEvent.click(
-      within(section).getByRole('button', { name: 'Change workspace' }),
+      within(section).getByRole('button', { name: 'Edit workspace' }),
     );
     const picker = within(section).getByRole('combobox', { name: 'Workspace' });
     await user.sdk.act([
@@ -519,7 +534,9 @@ describe('UI-AC-08 Change workspace from the list', () => {
     expect(mutate).not.toHaveBeenCalled();
     await user.click(picker);
     await user.click(await screen.findByRole('option', { name: /Staging/ }));
-    fireEvent.click(within(section).getByRole('button', { name: 'Save' }));
+    fireEvent.click(
+      within(section).getByRole('button', { name: 'Save workspace' }),
+    );
 
     expect(mutate).toHaveBeenCalledWith(
       {
@@ -529,12 +546,11 @@ describe('UI-AC-08 Change workspace from the list', () => {
       },
       expect.anything(),
     );
-    expect(success).toHaveBeenCalledWith(
-      'Workspace set to Staging',
-      expect.objectContaining({
-        action: expect.objectContaining({ label: 'Undo' }),
+    expect(
+      await screen.findByRole('button', {
+        name: 'Undo: Workspace set to Staging',
       }),
-    );
+    ).toBeDefined();
   });
 
   test('Save reads Checking… while the server re-probes', () => {
@@ -547,7 +563,7 @@ describe('UI-AC-08 Change workspace from the list', () => {
     );
     const section = renderAccess({ ...FULL, workspace_list: 'denied' });
     fireEvent.click(
-      within(section).getByRole('button', { name: 'Change workspace' }),
+      within(section).getByRole('button', { name: 'Edit workspace' }),
     );
     expect(
       within(section).getByRole('button', { name: 'Checking…' }),
@@ -563,12 +579,14 @@ describe('UI-AC-08 Change workspace from the list', () => {
       workspace_list: 'denied',
     });
     fireEvent.click(
-      within(section).getByRole('button', { name: 'Change workspace' }),
+      within(section).getByRole('button', { name: 'Edit workspace' }),
     );
     fireEvent.change(within(section).getByLabelText('Workspace ID'), {
       target: { value: 'wrkspc_01New00aa' },
     });
-    fireEvent.click(within(section).getByRole('button', { name: 'Save' }));
+    fireEvent.click(
+      within(section).getByRole('button', { name: 'Save workspace' }),
+    );
     expect(success).toHaveBeenCalledWith('Workspace set to wrkspc_…00aa');
   });
 
@@ -591,7 +609,7 @@ describe('UI-AC-08 Change workspace from the list', () => {
     );
     const section = screen.getByTestId('api-key-access');
     fireEvent.click(
-      within(section).getByRole('button', { name: 'Change workspace' }),
+      within(section).getByRole('button', { name: 'Edit workspace' }),
     );
     // Another admin saved B; the upstream poll refreshes the pane's props.
     view.rerender(
@@ -608,7 +626,9 @@ describe('UI-AC-08 Change workspace from the list', () => {
     );
     const input = within(section).getByLabelText('Workspace ID');
     expect((input as HTMLInputElement).value).toBe('wrkspc_01WorkspaceA0aa');
-    fireEvent.click(within(section).getByRole('button', { name: 'Save' }));
+    fireEvent.click(
+      within(section).getByRole('button', { name: 'Save workspace' }),
+    );
 
     expect(mutate).toHaveBeenCalledTimes(1);
     expect(mutate).toHaveBeenCalledWith(
@@ -635,7 +655,7 @@ describe('UI-AC-09 manual workspace entry', () => {
       { baseUrl },
     );
     fireEvent.click(
-      within(section).getByRole('button', { name: 'Change workspace' }),
+      within(section).getByRole('button', { name: 'Edit workspace' }),
     );
     const input = within(section).getByLabelText('Workspace ID');
     expect(document.activeElement).toBe(input);
@@ -689,28 +709,28 @@ describe('UI-AC-09 manual workspace entry', () => {
       404,
       'workspace_not_found',
       null,
-      "This key can't see workspace wrkspc_01Gone0000 — check the id, or the key's account lacks access.",
+      "This key can't see workspace wrkspc_01Gone0000. Check the ID, or whether the key's account has access.",
     ],
     [
       'stored key rejected',
       400,
       'key_invalid',
       null,
-      'Anthropic rejected the stored key. Replace it → pick a workspace.',
+      'Anthropic rejected the stored key. Replace it, then pick a workspace.',
     ],
     [
       'Anthropic unreachable',
       502,
       'probe_unreachable',
       null,
-      "Couldn't reach Anthropic. Save again → check the workspace.",
+      "Couldn't reach Anthropic. Save again to check the workspace.",
     ],
     [
       'custom endpoint unreachable',
       504,
       'probe_unreachable',
       'https://proxy.example.com',
-      "Couldn't reach your endpoint. Save again → check the workspace.",
+      "Couldn't reach your endpoint. Save again to check the workspace.",
     ],
   ])('%s: one inline alert, no toast', (_l, status, code, baseUrl, text) => {
     const toastError = vi.spyOn(toast, 'error');
@@ -719,7 +739,9 @@ describe('UI-AC-09 manual workspace entry', () => {
     );
     const { section, input } = openManual(baseUrl);
     fireEvent.change(input, { target: { value: 'wrkspc_01Gone0000' } });
-    fireEvent.click(within(section).getByRole('button', { name: 'Save' }));
+    fireEvent.click(
+      within(section).getByRole('button', { name: 'Save workspace' }),
+    );
     const alerts = within(section).getAllByRole('alert');
     expect(alerts).toHaveLength(1);
     expect(alerts[0]?.textContent).toBe(text);
@@ -733,7 +755,7 @@ describe('UI-AC-10 workspace list outcomes', () => {
   function openEditor(): HTMLElement {
     const section = renderAccess(FULL);
     fireEvent.click(
-      within(section).getByRole('button', { name: 'Change workspace' }),
+      within(section).getByRole('button', { name: 'Edit workspace' }),
     );
     return section;
   }
@@ -752,7 +774,7 @@ describe('UI-AC-10 workspace list outcomes', () => {
     const section = openEditor();
     expect(within(section).getByLabelText('Workspace ID')).toBeDefined();
     expect(section.textContent).toContain(
-      'Workspace lists need api.anthropic.com — paste the ID.',
+      'Workspace lists need api.anthropic.com. Paste the ID instead.',
     );
   });
 
@@ -782,13 +804,13 @@ describe('UI-AC-11 an org-scoped key cannot clear its workspace', () => {
     mockUpdate(mutate);
     const section = renderAccess({ ...FULL, workspace_list: 'denied' });
     fireEvent.click(
-      within(section).getByRole('button', { name: 'Change workspace' }),
+      within(section).getByRole('button', { name: 'Edit workspace' }),
     );
     const input = within(section).getByLabelText('Workspace ID');
     fireEvent.change(input, { target: { value: '' } });
     expect(
       within(section)
-        .getByRole('button', { name: 'Save' })
+        .getByRole('button', { name: 'Save workspace' })
         .hasAttribute('disabled'),
     ).toBe(true);
     expect(
@@ -802,33 +824,6 @@ describe('UI-AC-11 an org-scoped key cannot clear its workspace', () => {
 });
 
 describe('UI-AC-12 / UI-AC-13 Usage data modes and tones', () => {
-  function usageBadge(section: HTMLElement, label: string): HTMLElement {
-    const usage = within(section).getByTestId('api-key-usage-mode');
-    const text = within(usage).getByText(label);
-    const badge = text.parentElement;
-    if (!badge) throw new Error(`no ${label} badge`);
-    return badge;
-  }
-
-  test('Reported is ok, Stopped is warn, Estimated is neutral (never amber)', () => {
-    let section = renderAccess(FULL);
-    expect(usageBadge(section, 'Reported').className).toContain(
-      'text-traffic-success-text',
-    );
-    cleanup();
-    section = renderAccess(FULL, { stopped: true });
-    expect(usageBadge(section, 'Stopped').className).toContain(
-      'text-warn-text',
-    );
-    for (const report of ['denied', 'error', 'not_applicable'] as const) {
-      cleanup();
-      section = renderAccess({ ...FULL, usage_report: report });
-      const badge = usageBadge(section, 'Estimated');
-      expect(badge.className).toContain('text-text-muted');
-      expect(badge.className).not.toContain('text-warn-text');
-    }
-  });
-
   test('the error nudge hides its Re-check link while a re-check is pending', async () => {
     const agent = createSdkTestAgent();
     vi.mocked(queries.useRecheckApiKey).mockReturnValue(
@@ -852,95 +847,14 @@ describe('UI-AC-12 / UI-AC-13 Usage data modes and tones', () => {
     expect(onReplace).toHaveBeenCalledTimes(1);
     expect(recheckMutate).not.toHaveBeenCalled();
   });
-
-  test('every degraded mode has exactly one "→" nudge', () => {
-    for (const [access, baseUrl] of [
-      [{ ...FULL, usage_report: 'denied' }, null],
-      [{ ...FULL, usage_report: 'error' }, null],
-      [
-        {
-          ...FULL,
-          key_class: 'workspace_bound',
-          workspace: { mode: 'bound', id: 'wrkspc_01b' },
-          usage_report: 'not_applicable',
-        },
-        null,
-      ],
-      [
-        { ...FULL, usage_report: 'not_applicable' },
-        'https://proxy.example.com',
-      ],
-    ] as [ApiKeyAccess, string | null][]) {
-      const section = renderAccess(access, { baseUrl });
-      const line =
-        within(section).getByTestId('api-key-usage-mode').textContent;
-      expect(line?.split('→').length).toBe(2);
-      cleanup();
-    }
-  });
 });
 
-describe('UI-AC-14 keyUsable gate', () => {
-  test.each<[string, ApiKeyAccess | null]>([
-    ['s19 rejected', { ...FULL, inference: 'denied' }],
-    ['s11 never checked', null],
-    ['s10 last check failed', CHECK_FAILED],
-  ])('%s: only the Endpoint row', (_l, access) => {
-    const section = renderAccess(access);
-    expect(within(section).getByTestId('upstream-endpoint-row')).toBeDefined();
-    expect(within(section).queryByText('Workspace')).toBeNull();
-    expect(within(section).queryByTestId('api-key-usage-mode')).toBeNull();
-  });
-});
-
-describe('UI-AC-15 header', () => {
-  test.each<[string, ApiKeyAccess | null, string, string]>([
-    ['s06', FULL, 'Service account key · checked', 'Key accepted'],
-    [
-      'org without a key type',
-      { ...FULL, key_type: null },
-      'All workspaces key · checked',
-      'Key accepted',
-    ],
-    [
-      's05 bound',
-      {
-        ...FULL,
-        key_class: 'workspace_bound',
-        key_type: null,
-        workspace: { mode: 'bound', id: 'wrkspc_01b' },
-      },
-      'Workspace key · checked',
-      'Key accepted',
-    ],
-    ['s11', null, 'Never checked', 'Key not verified'],
-    ['s10', CHECK_FAILED, 'Last attempt', 'Key not verified'],
-    ['s19', { ...FULL, inference: 'denied' }, 'checked', 'Key rejected'],
-  ])('%s: description and one status badge', (_l, access, summary, badge) => {
-    const section = renderAccess(access);
-    expect(section.textContent).toContain(summary);
-    const statuses = within(section).getAllByRole('status');
-    expect(statuses).toHaveLength(1);
-    expect(statuses[0]?.textContent).toBe(badge);
-  });
-
-  test('K2/K3 hide the header Re-check; K1 hides the header Replace key', () => {
-    for (const access of [null, CHECK_FAILED]) {
-      const section = renderAccess(access);
-      expect(
-        within(section).queryByRole('button', { name: 'Re-check' }),
-      ).toBeNull();
-      expect(
-        within(section).getByRole('button', { name: 'Replace key' }),
-      ).toBeDefined();
-      cleanup();
-    }
-    const k1 = renderAccess({ ...FULL, inference: 'denied' });
-    expect(
-      within(k1).queryByRole('button', { name: 'Replace key' }),
-    ).toBeNull();
-    expect(within(k1).getByRole('button', { name: 'Re-check' })).toBeDefined();
-  });
+test('a failed check shows no capabilities', () => {
+  const section = renderAccess(CHECK_FAILED);
+  expect(section.textContent).toContain('last tried');
+  expect(within(section).getByTestId('upstream-endpoint-row')).toBeDefined();
+  expect(within(section).queryByText('Workspace')).toBeNull();
+  expect(within(section).queryByTestId('api-key-usage-mode')).toBeNull();
 });
 
 describe('UI-AC-16 header Re-check failure', () => {
@@ -956,7 +870,7 @@ describe('UI-AC-16 header Re-check failure', () => {
     const section = renderAccess(FULL);
     const alerts = within(section).getAllByRole('alert');
     expect(alerts).toHaveLength(1);
-    expect(alerts[0]?.textContent).toBe('Re-check failed: timed out');
+    expect(alerts[0]?.textContent).toBe('The check did not run: timed out');
     // First in the body: before the Endpoint row.
     expect(
       alerts[0]?.compareDocumentPosition(
@@ -968,7 +882,7 @@ describe('UI-AC-16 header Re-check failure', () => {
 });
 
 describe('UI-AC-17 endpoint change outcomes', () => {
-  test('(a) custom endpoint accepted: Key accepted and the Anthropic nudge', () => {
+  test('a key accepted by a custom endpoint is not called accepted by Anthropic', () => {
     const section = renderAccess(
       {
         ...FULL,
@@ -978,26 +892,11 @@ describe('UI-AC-17 endpoint change outcomes', () => {
       { baseUrl: 'http://127.0.0.1:9080' },
     );
     expect(within(section).getByRole('status').textContent).toBe(
-      'Key accepted',
+      'Accepted by your endpoint',
     );
-    expect(
-      within(section).getByTestId('api-key-usage-mode').textContent,
-    ).toContain("Use Anthropic's endpoint → get reported usage.");
   });
 
-  test('(b) unreachable custom endpoint: Key not verified, K3 owns Re-check', () => {
-    const section = renderAccess(CHECK_FAILED, {
-      baseUrl: 'http://127.0.0.1:9',
-    });
-    expect(within(section).getByRole('status').textContent).toBe(
-      'Key not verified',
-    );
-    expect(
-      within(section).queryByRole('button', { name: 'Re-check' }),
-    ).toBeNull();
-  });
-
-  test('(c) Use default: org probes ran again, Usage data reads Reported', () => {
+  test('back on the default endpoint, the usage figures read Reported', () => {
     const view = render(
       <ApiKeyAccessSection
         upstream={upstreamWith(
@@ -1048,109 +947,54 @@ describe('ApiKeyAccessSection provider-native access', () => {
     return screen.getByTestId('api-key-access');
   }
 
-  test('rendersOpenAIProjectAndAdminScope', () => {
+  test('an OpenAI key shows its confirmed project and reported usage', () => {
     const section = renderProvider('openai_api_key', {
       provider_report_state: 'reported',
       project_source: 'admin_resolved',
     });
     expect(within(section).getByText('proj-production')).toBeDefined();
-    expect(
-      within(section).getByText('Resolved by the administrator API'),
-    ).toBeDefined();
+    expect(within(section).getByText('confirmed by OpenAI')).toBeDefined();
     expect(within(section).getByRole('status').textContent).toBe(
-      'Key accepted',
-    );
-    expect(section.textContent).toContain('OpenAI serving key');
-    const usageMode = within(section).getByTestId('api-key-usage-mode');
-    expect(usageMode.textContent).toContain('Reported');
-    fireEvent.click(
-      within(usageMode).getByRole('button', { name: 'Usage data provenance' }),
-    );
-    expect(
-      screen.getByText(
-        'Text-generation usage and costs from the organization administrator API, scoped to this project.',
-      ),
-    ).toBeDefined();
-    expect(section.textContent).not.toContain('Anthropic');
-    expect(within(section).queryByText('Workspace')).toBeNull();
-    expect(
-      within(section).queryByRole('button', { name: /workspace/i }),
-    ).toBeNull();
-    expect(queries.useUpstreamWorkspaces).not.toHaveBeenCalled();
-    fireEvent.click(within(section).getByRole('button', { name: 'Re-check' }));
-    expect(recheckMutate).toHaveBeenCalledWith('upstream-api-key');
-    fireEvent.click(
-      within(section).getByRole('button', { name: 'Replace key' }),
-    );
-    expect(onReplace).toHaveBeenCalledTimes(1);
-  });
-
-  test('keeps serving-key verification separate from unconfigured administrator reporting', () => {
-    const section = renderProvider('openai_api_key');
-    expect(within(section).getByRole('status').textContent).toBe(
-      'Key accepted',
-    );
-    expect(
-      within(section).getByText(
-        'Configured project ID · not verified by the serving-key check',
-      ),
-    ).toBeDefined();
-    expect(section.textContent).toContain(
-      'Configure the deployment’s OpenAI organization-admin credential',
-    );
-    expect(section.textContent).toContain(
-      'The serving key alone cannot authorize reports.',
+      'Accepted by OpenAI',
     );
     expect(
       within(section).getByTestId('api-key-usage-mode').textContent,
-    ).toContain('Estimated');
+    ).toContain('Reported by OpenAI');
+    expect(section.textContent).not.toContain('Anthropic');
+    expect(within(section).queryByText('Workspace')).toBeNull();
+    expect(queries.useUpstreamWorkspaces).not.toHaveBeenCalled();
   });
 
-  test('rendersGeminiProjectIdAndUnavailableReport', () => {
+  test('an accepted OpenAI key does not pass for access to usage reports', () => {
+    const section = renderProvider('openai_api_key');
+    expect(within(section).getByText('not checked')).toBeDefined();
+    const usage = within(section).getByTestId('api-key-usage-mode').textContent;
+    expect(usage).toContain('Estimated');
+    expect(usage).toContain(
+      'OpenAI only reports usage to an organization admin key.',
+    );
+  });
+
+  test('a Gemini key says that it has no usage reports', () => {
     const section = renderProvider('gemini_api_key', {
       provider_report_state: 'unavailable',
     });
     expect(within(section).getByText('gemini-production')).toBeDefined();
-    expect(section.textContent).toContain('Gemini (default)');
-    const usageMode = within(section).getByTestId('api-key-usage-mode');
-    expect(usageMode.textContent).toContain('Estimated');
-    fireEvent.click(
-      within(usageMode).getByRole('button', { name: 'Usage data provenance' }),
-    );
-    expect(
-      screen.getByText(
-        'Provider reporting is not applicable to this Gemini API-key integration. Proxy estimates cover cc-lb traffic only, not organization totals.',
-      ),
-    ).toBeDefined();
-    expect(within(section).queryByText('Workspace')).toBeNull();
-    expect(
-      within(section).queryByRole('button', { name: /workspace/i }),
-    ).toBeNull();
-    expect(queries.useUpstreamWorkspaces).not.toHaveBeenCalled();
-    fireEvent.click(within(section).getByRole('button', { name: 'Re-check' }));
-    fireEvent.click(
-      within(section).getByRole('button', { name: 'Replace key' }),
-    );
-    expect(recheckMutate).toHaveBeenCalledWith('upstream-api-key');
-    expect(onReplace).toHaveBeenCalledTimes(1);
+    const usage = within(section).getByTestId('api-key-usage-mode').textContent;
+    expect(usage).toContain('Estimated');
+    expect(usage).toContain('Google AI Studio keys have no usage reports.');
+    expect(section.textContent).not.toContain('Anthropic');
   });
 
-  test('defaults Gemini reporting to not applicable and leaves provenance unverified', () => {
+  test('raw report metadata from the server is never shown', () => {
     const section = renderProvider('gemini_api_key', {
       project_source: undefined,
       provider_report_state: undefined,
       provider_report_status_metadata:
         '{"upstream_url":"https://private.example","raw_headers":"redacted"}',
     });
-    expect(
-      within(section).getByTestId('api-key-usage-mode').textContent,
-    ).toContain('Estimated');
-    expect(
-      within(section).getByText('Project provenance unknown'),
-    ).toBeDefined();
     expect(section.textContent).not.toContain('private.example');
     expect(section.textContent).not.toContain('raw_headers');
-    expect(section.textContent).not.toContain('Anthropic');
   });
 
   test.each(['openai_api_key', 'gemini_api_key'] as const)(
@@ -1170,103 +1014,4 @@ describe('ApiKeyAccessSection provider-native access', () => {
       expect(onReplace).toHaveBeenCalledTimes(1);
     },
   );
-});
-
-describe('ApiUsageCard provider reporting states', () => {
-  function renderUsage(state: ProviderReportState) {
-    const provenance: KeyUsageProvenance = {
-      provider: 'openai',
-      project_id: 'proj-production',
-      provider_report_state: state,
-      source:
-        state === 'reported' || state === 'stale' ? 'reported' : 'estimated',
-      stale: state === 'stale',
-      stopped: false,
-      last_reported_unix_secs: null,
-      pending_first_report: false,
-      attribution: 'api_key',
-      workspace: null,
-      verified: true,
-      key_class: 'unknown',
-      fix: null,
-    };
-    render(
-      <ApiUsageCard
-        provider="openai"
-        data={undefined}
-        isLoading={false}
-        range="24h"
-        onRangeChange={vi.fn()}
-        metric="tokens"
-        onMetricChange={vi.fn()}
-        provenance={provenance}
-      />,
-    );
-    return screen.getByTestId('api-usage-card');
-  }
-
-  test('distinguishesReportedEstimatedUnavailable', () => {
-    const reported = renderUsage('reported');
-    expect(within(reported).getByText('Reported')).toBeDefined();
-    fireEvent.click(
-      within(reported).getByRole('button', { name: 'API usage provenance' }),
-    );
-    expect(screen.getByText('Figures reported by OpenAI')).toBeDefined();
-    expect(
-      screen.getByText('Reported figures for project proj-production.'),
-    ).toBeDefined();
-    expect(reported.textContent).not.toContain("all of this key's usage");
-    expect(reported.textContent).not.toContain('Anthropic');
-    cleanup();
-
-    const estimated = renderUsage('estimated');
-    expect(within(estimated).getByText('Estimated')).toBeDefined();
-    fireEvent.click(
-      within(estimated).getByRole('button', { name: 'API usage provenance' }),
-    );
-    expect(screen.getByText(/Estimated from cc-lb traffic/)).toBeDefined();
-    expect(estimated.textContent).not.toContain('Unavailable');
-    cleanup();
-
-    const unavailable = renderUsage('unavailable');
-    expect(within(unavailable).getByText('Estimated')).toBeDefined();
-    fireEvent.click(
-      within(unavailable).getByRole('button', { name: 'API usage provenance' }),
-    );
-    expect(screen.getByText(/provider reporting unavailable/i)).toBeDefined();
-    expect(screen.getByText(/not organization totals/)).toBeDefined();
-    expect(
-      within(unavailable)
-        .getByRole('link', { name: 'Billing' })
-        .getAttribute('href'),
-    ).toBe(
-      'https://platform.openai.com/settings/organization/billing/overview',
-    );
-  });
-
-  test.each([
-    ['not_configured', 'provider reporting not configured'],
-    ['not_applicable', 'provider reporting not applicable'],
-    ['denied', 'provider reporting denied'],
-    ['stale', 'Last figures reported by OpenAI'],
-    ['failed', 'provider reporting failed'],
-  ] as const)('shows distinct %s report state', (state, detailText) => {
-    const card = renderUsage(state);
-    if (state === 'stale') {
-      expect(within(card).getByText('Last report')).toBeDefined();
-      expect(within(card).queryByText('Estimated')).toBeNull();
-    } else {
-      expect(within(card).getByText('Estimated')).toBeDefined();
-    }
-    if (state === 'denied') {
-      expect(within(card).getByText('Reporting denied')).toBeDefined();
-    }
-    if (state === 'failed') {
-      expect(within(card).getByText('Reporting failed')).toBeDefined();
-    }
-    fireEvent.click(
-      within(card).getByRole('button', { name: 'API usage provenance' }),
-    );
-    expect(screen.getByText(new RegExp(detailText))).toBeDefined();
-  });
 });

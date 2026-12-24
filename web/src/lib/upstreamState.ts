@@ -37,7 +37,7 @@ import {
   type ProviderFamily,
   providerOf,
 } from './providers';
-import { limitSeverity } from './quotaSeverity';
+import { isNearlyFull } from './quotaSeverity';
 
 export type FaultCode =
   | OAuthReconnectReason
@@ -510,17 +510,16 @@ export function isDeadline({ code }: UpstreamFault): boolean {
 }
 
 /** What `isNearLimit` is called in groups, filters and sentences. */
-export const NEAR_LIMIT_LABEL = 'Full or filling early';
+export const NEAR_LIMIT_LABEL = 'Nearly full';
 
 /** Any limit whose figure carries a warning, by the rule that draws the icon. */
 export function isNearLimit(state: UpstreamState): boolean {
   return (
     !state.off &&
-    state.limits.some(({ usedPct, verdict }) => {
-      if (verdict.kind === 'stale') return false;
-      const severity = limitSeverity(usedPct, verdict.pacePct);
-      return severity === 'warn' || severity === 'danger';
-    })
+    state.limits.some(
+      ({ usedPct, verdict }) =>
+        verdict.kind !== 'stale' && isNearlyFull(usedPct),
+    )
   );
 }
 

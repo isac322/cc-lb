@@ -136,7 +136,7 @@ test('keeps Check now without implicit polling when org:admin is present but SA 
   await settle();
   expect(mutateAsync).not.toHaveBeenCalled();
   expect(screen.getByTestId('usage-link-status').textContent).toContain(
-    'waiting for Admin role on service account',
+    'The service account still needs the Admin role.',
   );
   const checkNow = screen.getByRole('button', { name: 'Check now' });
   await act(async () => {
@@ -175,9 +175,9 @@ test('setup progress counts only live facts', () => {
     </>,
   );
   // Requests and the Admin role are a real head start; the scope is left.
-  expect(screen.getByText('Setup 2 of 3')).toBeDefined();
+  expect(screen.getByText(/2 of 3/)).toBeDefined();
   expect(
-    screen.getByRole('button', { name: 'Get reported usage · 1 left' }),
+    screen.getByRole('button', { name: /^Get reported usage, 1 step/ }),
   ).toBeDefined();
   unmount();
 
@@ -198,9 +198,9 @@ test('setup progress counts only live facts', () => {
       <FinishUsageReportSetup upstream={member} open={false} onOpen={vi.fn()} />
     </>,
   );
-  expect(screen.getByText('Setup 1 of 3')).toBeDefined();
+  expect(screen.getByText(/1 of 3/)).toBeDefined();
   expect(
-    screen.getByRole('button', { name: 'Get reported usage · 2 left' }),
+    screen.getByRole('button', { name: /^Get reported usage, 2 step/ }),
   ).toBeDefined();
 });
 
@@ -211,13 +211,14 @@ test('opening the guide gives setup instructions without checking the credential
   // The values to paste: the rule, and only the scope to add (the rule may
   // hold scopes the token lacks, so never a full replacement line).
   expect(
-    screen.getByRole('button', { name: 'Copy federation rule ID' }),
+    screen.getByRole('button', { name: 'Copy Federation rule ID' }),
   ).toBeDefined();
   expect(
-    screen.getByRole('button', { name: 'Copy scope to add' }).textContent,
-  ).toBe('org:admin');
+    screen.getByRole('button', { name: 'Copy Scope to add' }),
+  ).toBeDefined();
+  expect(screen.getByText('org:admin')).toBeDefined();
   // An Admin service account needs no instruction.
-  expect(screen.queryByText(/an Admin\./)).toBeNull();
+  expect(screen.queryByText(/the Admin role/)).toBeNull();
 
   await act(async () => {
     await vi.advanceTimersByTimeAsync(300_000);
@@ -234,7 +235,7 @@ test('Check now checks once and does not claim the scope was observed', async ()
     signal: expect.any(AbortSignal),
   });
   expect(screen.getByTestId('usage-link-status').textContent).toContain(
-    'The org:admin scope has not been observed yet.',
+    'the org:admin scope is not there yet',
   );
   await act(async () => {
     await vi.advanceTimersByTimeAsync(300_000);
@@ -281,7 +282,9 @@ test('without Re-check access the guide never calls it', async () => {
     await vi.advanceTimersByTimeAsync(60_000);
   });
   expect(mutateAsync).not.toHaveBeenCalled();
-  expect(screen.getByText(/Ask someone with Re-check access/)).toBeDefined();
+  expect(
+    screen.getByText(/Someone who may re-check upstreams has to verify/),
+  ).toBeDefined();
   expect(screen.queryByRole('button', { name: 'Check now' })).toBeNull();
 });
 
@@ -291,8 +294,8 @@ test('a slow report never points a viewer without Re-check at it', async () => {
     await vi.advanceTimersByTimeAsync(90_000);
   });
   const status = screen.getByTestId('usage-link-status').textContent;
-  expect(status).toContain('ask someone with Re-check access');
-  expect(status).not.toContain('Re-check in the Workload identity section');
+  expect(status).toContain('ask someone who may re-check upstreams');
+  expect(status).not.toContain('Re-check under Connection');
 });
 
 test('success waits for an observed report, however slow', async () => {
@@ -302,20 +305,18 @@ test('success waits for an observed report, however slow', async () => {
   rerender(guide({ onOpenChange, upstream: granted }));
   await settle();
   const status = () => screen.getByTestId('usage-link-status').textContent;
-  expect(status()).toContain('waiting for Anthropic’s first report');
+  expect(status()).toContain('Waiting for Anthropic’s first report');
   await act(async () => {
     await vi.advanceTimersByTimeAsync(90_000);
   });
   // The scope is in: no implicit re-check and no premature success.
   expect(mutateAsync).not.toHaveBeenCalled();
-  expect(status()).toContain(
-    'Re-check in the Upstream workload identity section',
-  );
+  expect(status()).toContain('Re-check under Connection shows why');
   expect(screen.queryByRole('button', { name: 'Done' })).toBeNull();
 
   rerender(guide({ onOpenChange, upstream: granted, provenance: reported }));
   await settle();
-  expect(status()).toContain('Reported');
+  expect(status()).toContain('Done');
   fireEvent.click(screen.getByRole('button', { name: 'Done' }));
   expect(onOpenChange).toHaveBeenCalledWith(false);
 });

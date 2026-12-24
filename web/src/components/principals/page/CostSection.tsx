@@ -287,12 +287,7 @@ export function CostSection({
         ) : (
           <ul className="grid min-w-0 flex-1 basis-80 grid-cols-1 items-start gap-x-8 gap-y-2 max-md:order-last max-md:basis-full @2xl:grid-cols-2">
             {caps.map((cap, index) => (
-              <CapUse
-                // biome-ignore lint/suspicious/noArrayIndexKey: caps have no identity of their own.
-                key={index}
-                cap={cap}
-                principalId={principal.id}
-              />
+              <CapUse key={index} cap={cap} principalId={principal.id} />
             ))}
           </ul>
         )}

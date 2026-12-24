@@ -1,1934 +1,1117 @@
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import {
-  QueryClient,
-  QueryClientProvider,
-  type UseQueryResult,
-} from '@tanstack/react-query';
-import {
-  cleanup,
-  fireEvent,
-  render,
-  screen,
-  waitFor,
-  within,
-} from '@testing-library/react';
-import { afterEach, beforeEach, expect, test, vi } from 'vitest';
-import {
-  ApiError,
-  type FederationExternalIdentity,
-  type FederationIssuer,
-  type FederationRule,
-  type FederationSigningKey,
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  Outlet,
+  RouterProvider,
+} from '@tanstack/react-router';
+import { render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { Toaster } from 'sonner';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import type {
+  AuthSession,
+  FederationExternalIdentity,
+  FederationIssuer,
+  FederationRule,
+  FederationSigningKey,
 } from '../lib/api';
-import * as queries from '../lib/queries';
-import {
-  failedQuery,
-  pendingQuery,
-  successQuery,
-} from '../lib/test-utils/hook-results';
-import {
-  createSdkTestAgent,
-  createSdkUser,
-  focusSdk,
-} from '../lib/test-utils/ui-sdk';
-import { type FederationTab, Route } from './federation';
+import { AuthSessionProvider } from '../lib/authSession';
+import { ENROLLED_SESSION_POLICY } from '../lib/test-utils/sessionPolicy';
+import { createSdkTestAgent } from '../lib/test-utils/ui-sdk';
+import { Route } from './federation';
 
-const routeMocks = vi.hoisted(() => ({
-  navigate: vi.fn(),
-  search: {} as { tab?: FederationTab },
-}));
+const ALICE = '00000000-0000-4000-8000-000000000001';
+const UPSTREAM = '00000000-0000-4000-8000-000000000077';
 
-vi.mock('@tanstack/react-router', async () => {
-  const actual = await vi.importActual('@tanstack/react-router');
+function issuer(patch: Partial<FederationIssuer> = {}): FederationIssuer {
   return {
-    ...actual,
-    Link: ({
-      children,
-      to,
-      search,
-      ...rest
-    }: {
-      children: React.ReactNode;
-      to: string;
-      search?: Record<string, string>;
-      [key: string]: unknown;
-    }) => (
-      <a
-        href={search ? `${to}?${new URLSearchParams(search).toString()}` : to}
-        {...rest}
-      >
-        {children}
-      </a>
-    ),
-    useNavigate: () => routeMocks.navigate,
+    id: 'fdis_1',
+    name: 'Google',
+    issuer_url: 'https://accounts.google.com',
+    audiences: ['cc-lb'],
+    enabled: true,
+    seeded_by_config: false,
+    revision: 1,
+    created_at_unix_secs: 1_700_000_000,
+    updated_at_unix_secs: 1_700_000_000,
+    ...patch,
   };
-});
+}
 
-vi.mock('../lib/queries', async () => {
-  const actual = await vi.importActual<typeof queries>('../lib/queries');
+function rule(patch: Partial<FederationRule> = {}): FederationRule {
   return {
-    ...actual,
-    useFederationIssuers: vi.fn(),
-    useFederationRules: vi.fn(),
-    useFederationIdentities: vi.fn(),
-    useFederationSigningKeys: vi.fn(),
-    usePrincipals: vi.fn(),
-    usePrincipalNameMap: vi.fn(),
-    useUpstreams: vi.fn(),
-    useStatus: vi.fn(),
-    useCreateFederationIssuer: vi.fn(),
-    useUpdateFederationIssuer: vi.fn(),
-    useDeleteFederationIssuer: vi.fn(),
-    useCreateFederationRule: vi.fn(),
-    useUpdateFederationRule: vi.fn(),
-    useDeleteFederationRule: vi.fn(),
-    useUnlinkFederationIdentity: vi.fn(),
-    useRotateFederationSigningKey: vi.fn(),
-    useRetireFederationSigningKey: vi.fn(),
+    id: 'rule_1',
+    issuer_id: 'fdis_1',
+    name: 'Engineering',
+    match_claims: {
+      email_domain: 'example.com',
+      allow_unverified_email: false,
+    },
+    mapping_mode: 'jit_human',
+    jit_template: {
+      name_prefix: 'eng',
+      allowed_models: [],
+      allowed_upstreams: [],
+      default_limits: [],
+    },
+    token_ttl_secs: 900,
+    enabled: true,
+    seeded_by_config: false,
+    revision: 1,
+    created_at_unix_secs: 1_700_000_000,
+    updated_at_unix_secs: 1_700_000_000,
+    ...patch,
   };
+}
+
+function signingKey(
+  patch: Partial<FederationSigningKey>,
+): FederationSigningKey {
+  return {
+    kid: 'fed-active',
+    algorithm: 'EdDSA',
+    public_key_b64: 'abc',
+    status: 'active',
+    created_at_unix_secs: 1_700_000_000,
+    ...patch,
+  };
+}
+
+function identity(
+  patch: Partial<FederationExternalIdentity> = {},
+): FederationExternalIdentity {
+  return {
+    id: 'feid_1',
+    authority: 'https://accounts.google.com',
+    subject: 'sub-1',
+    principal_id: ALICE,
+    email_snapshot: 'alice@example.com',
+    created_at_unix_secs: 1_700_000_000,
+    last_seen_unix_secs: 1_700_000_000,
+    ...patch,
+  };
+}
+
+interface Write {
+  method: string;
+  path: string;
+  body: Record<string, unknown> | null;
+  ifMatch: string | null;
+}
+
+type Answer = { status: number; body?: unknown } | 'never';
+
+/**
+ * The admin API as this page sees it. It keeps records and revisions, so a
+ * save on an old revision is refused the way the server refuses it.
+ */
+class FakeServer {
+  issuers: FederationIssuer[] = [];
+  rules: FederationRule[] = [];
+  identities: FederationExternalIdentity[] = [];
+  keys: FederationSigningKey[] = [];
+  principals: { id: string; name: string; kind: string }[] = [
+    { id: ALICE, name: 'alice', kind: 'human' },
+  ];
+  upstreams = [
+    { id: UPSTREAM, name: 'anthropic-main', kind: 'claude_api_key' },
+  ];
+  status: Record<string, unknown> = { uptime_secs: 120 };
+  writes: Write[] = [];
+  /** Consulted first; undefined falls through to the records. */
+  answer: (method: string, path: string) => Answer | undefined = () =>
+    undefined;
+
+  readonly fetch = async (
+    input: RequestInfo | URL,
+    init?: RequestInit,
+  ): Promise<Response> => {
+    const request = input instanceof Request ? input : null;
+    const url = new URL(request?.url ?? String(input), window.location.origin);
+    const method = init?.method ?? request?.method ?? 'GET';
+    const headers = new Headers(init?.headers ?? request?.headers);
+    const path = url.pathname.replace('/admin/v1/', '');
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) : null;
+    if (method !== 'GET') {
+      this.writes.push({
+        method,
+        path,
+        body,
+        ifMatch: headers.get('if-match'),
+      });
+    }
+    const answer =
+      this.answer(method, path) ??
+      this.records(method, path, body, headers.get('if-match'));
+    if (answer === 'never') return new Promise(() => {});
+    return new Response(
+      answer.status === 204 ? null : JSON.stringify(answer.body ?? {}),
+      {
+        status: answer.status,
+        headers: { 'content-type': 'application/json' },
+      },
+    );
+  };
+
+  private records(
+    method: string,
+    path: string,
+    body: Record<string, unknown> | null,
+    ifMatch: string | null,
+  ): Answer {
+    if (method === 'GET') {
+      const lists: Record<string, unknown> = {
+        'federation/issuers': { issuers: this.issuers },
+        'federation/rules': { rules: this.rules },
+        'federation/identities': { identities: this.identities },
+        'federation/signing-keys': { signing_keys: this.keys },
+        principals: { principals: this.principals },
+        upstreams: { upstreams: this.upstreams },
+        status: this.status,
+        'plugins/registry': { entries: [] },
+        'plugins/default-chains': { slot: 'router', entries: [], revision: 1 },
+      };
+      return path in lists
+        ? { status: 200, body: lists[path] }
+        : { status: 200, body: { entries: [], revision: 1 } };
+    }
+    const [, collection, id] = path.split('/');
+    if (collection === 'signing-keys' || collection === 'identities') {
+      return {
+        status: method === 'DELETE' ? 204 : 200,
+        body: { signing_key: signingKey({ kid: 'fed-new' }) },
+      };
+    }
+    const list: (FederationIssuer | FederationRule)[] =
+      collection === 'issuers' ? this.issuers : this.rules;
+    if (method === 'POST') {
+      const base = collection === 'issuers' ? issuer() : rule();
+      const created = {
+        ...base,
+        ...body,
+        id: collection === 'issuers' ? 'fdis_new' : 'rule_new',
+        revision: 0,
+      };
+      list.push(created);
+      return { status: 201, body: created };
+    }
+    const index = list.findIndex((item) => item.id === id);
+    const current = list[index];
+    if (!current) return { status: 404, body: { error: 'not_found' } };
+    if (!ifMatch?.includes(`"${current.revision}"`)) {
+      return { status: 409, body: { error: 'stale_revision' } };
+    }
+    if (method === 'DELETE') {
+      list.splice(index, 1);
+      return { status: 204 };
+    }
+    const saved = { ...current, ...body, revision: current.revision + 1 };
+    list[index] = saved;
+    return { status: 200, body: saved };
+  }
+
+  /** Someone else saves the record while this page has it open. */
+  changeIssuerElsewhere(patch: Partial<FederationIssuer>) {
+    this.issuers = this.issuers.map((item) => ({
+      ...item,
+      ...patch,
+      revision: item.revision + 1,
+    }));
+  }
+}
+
+let server: FakeServer;
+
+const rootRoute = createRootRoute({
+  component: () => (
+    <>
+      <h1 id="page-title">Federation</h1>
+      <Outlet />
+      <Toaster />
+    </>
+  ),
 });
+const elsewhere = ['/connect', '/principals', '/plugins', '/audit'].map(
+  (path) => createRoute({ getParentRoute: () => rootRoute, path }),
+);
+const federationRoute = Route.update({
+  id: '/federation',
+  path: '/federation',
+  getParentRoute: () => rootRoute,
+} as never);
 
-const queryClient = new QueryClient({
-  defaultOptions: { queries: { retry: false } },
-});
-
-const Component = Route.options.component as React.ComponentType;
-
-function renderPage() {
-  Object.assign(Route, { useSearch: () => routeMocks.search });
-  return render(
-    <QueryClientProvider client={queryClient}>
-      <Component />
+async function open(url: string, permissions?: string[]) {
+  const router = createRouter({
+    routeTree: rootRoute.addChildren([federationRoute as never, ...elsewhere]),
+    history: createMemoryHistory({ initialEntries: [url] }),
+  });
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  const page = <RouterProvider router={router as never} />;
+  render(
+    <QueryClientProvider client={client}>
+      {permissions ? (
+        <AuthSessionProvider
+          session={
+            {
+              ...ENROLLED_SESSION_POLICY,
+              mode: 'enforce',
+              permissions,
+            } as unknown as AuthSession
+          }
+          refreshSession={async () => {}}
+        >
+          {page}
+        </AuthSessionProvider>
+      ) : (
+        page
+      )}
     </QueryClientProvider>,
   );
+  return { router, user: userEvent.setup() };
+}
+
+const button = (name: string | RegExp) => screen.findByRole('button', { name });
+const PROVIDER = '/federation?selectedId=fdis_1';
+
+/** The open editor or question. */
+async function openDialog(): Promise<HTMLElement> {
+  return waitFor(() => {
+    const found =
+      screen.queryByRole('alertdialog') ?? screen.queryByRole('dialog');
+    if (!found) throw new Error('No dialog is open');
+    return found;
+  });
+}
+
+async function fill(
+  user: ReturnType<typeof userEvent.setup>,
+  field: HTMLElement,
+  value: string,
+) {
+  await user.clear(field);
+  if (value) await user.click(field).then(() => user.paste(value));
+}
+
+async function editProvider(user: ReturnType<typeof userEvent.setup>) {
+  await user.click(await button(/^More actions for Google/));
+  await user.click(
+    await screen.findByRole('menuitem', { name: /Edit settings/ }),
+  );
+  return within(await openDialog());
 }
 
 beforeEach(() => {
-  vi.clearAllMocks();
-  routeMocks.search = {};
-  queryClient.clear();
-  vi.mocked(queries.usePrincipals).mockReturnValue({
-    data: {
-      principals: [
-        {
-          id: '00000000-0000-4000-8000-000000000001',
-          name: 'alice',
-          kind: 'human',
-          enabled: true,
-          revision: 1,
-          allowed_models: [],
-          allowed_upstreams: [],
-          default_limits: [],
-        },
-      ],
-    },
-    isLoading: false,
-    refetch: vi.fn(),
-  } as never);
-  vi.mocked(queries.usePrincipalNameMap).mockReturnValue(
-    new Map([['00000000-0000-4000-8000-000000000001', 'alice']]),
-  );
-  vi.mocked(queries.useUpstreams).mockReturnValue({
-    data: { upstreams: [] },
-    isLoading: false,
-    refetch: vi.fn(),
-  } as never);
-  vi.mocked(queries.useStatus).mockReturnValue({
-    data: { uptime_secs: 120 },
-    isLoading: false,
-  } as never);
-
-  vi.mocked(queries.useFederationIssuers).mockReturnValue({
-    data: { issuers: [] },
-    isLoading: false,
-    refetch: vi.fn(),
-  } as never);
-  vi.mocked(queries.useFederationRules).mockReturnValue({
-    data: { rules: [] },
-    isLoading: false,
-    refetch: vi.fn(),
-  } as never);
-  vi.mocked(queries.useFederationIdentities).mockReturnValue({
-    data: { identities: [] },
-    isLoading: false,
-    refetch: vi.fn(),
-  } as never);
-  vi.mocked(queries.useFederationSigningKeys).mockReturnValue({
-    data: { signing_keys: [] },
-    isLoading: false,
-    refetch: vi.fn(),
-  } as never);
-
-  const idle = { mutate: vi.fn(), mutateAsync: vi.fn(), isPending: false };
-  vi.mocked(queries.useCreateFederationIssuer).mockReturnValue(idle as never);
-  vi.mocked(queries.useUpdateFederationIssuer).mockReturnValue(idle as never);
-  vi.mocked(queries.useDeleteFederationIssuer).mockReturnValue(idle as never);
-  vi.mocked(queries.useCreateFederationRule).mockReturnValue(idle as never);
-  vi.mocked(queries.useUpdateFederationRule).mockReturnValue(idle as never);
-  vi.mocked(queries.useDeleteFederationRule).mockReturnValue(idle as never);
-  vi.mocked(queries.useUnlinkFederationIdentity).mockReturnValue(idle as never);
-  vi.mocked(queries.useRotateFederationSigningKey).mockReturnValue(
-    idle as never,
-  );
-  vi.mocked(queries.useRetireFederationSigningKey).mockReturnValue(
-    idle as never,
-  );
+  server = new FakeServer();
+  vi.stubGlobal('fetch', server.fetch);
 });
 
 afterEach(() => {
-  cleanup();
+  vi.unstubAllGlobals();
 });
 
-test('renders empty states cleanly when federation is unconfigured', () => {
-  renderPage();
-
-  expect(screen.getByText('No OIDC issuers configured')).toBeDefined();
-  fireEvent.click(screen.getByRole('button', { name: /Signing keys/i }));
-  expect(
-    screen.getByText('No federated signing keys minted yet'),
-  ).toBeDefined();
-  // Can still add an issuer or return to issuer setup from the rail when 0 issuers exist
-  expect(screen.getByRole('button', { name: 'Add issuer' })).toBeDefined();
-  fireEvent.click(
-    screen.getByRole('button', { name: 'Issuer setup (0 configured)' }),
-  );
-  expect(screen.getByText('No OIDC issuers configured')).toBeDefined();
-});
-
-test('renders populated federation tables and submits create issuer modal', async () => {
-  const createMutateAsync = vi.fn().mockResolvedValue({
-    id: 'fdis_new',
-    name: 'Okta',
-    issuer_url: 'https://example.okta.com',
-    audiences: ['cc-lb'],
-    enabled: true,
-    seeded_by_config: false,
-    revision: 0,
-    created_at_unix_secs: 1700000000,
-    updated_at_unix_secs: 1700000000,
-  });
-  vi.mocked(queries.useCreateFederationIssuer).mockReturnValue({
-    mutateAsync: createMutateAsync,
-    isPending: false,
-  } as never);
-
-  renderPage();
-
-  fireEvent.click(
-    screen.getAllByRole('button', { name: 'Add issuer manually' })[0],
-  );
-  fireEvent.change(screen.getByLabelText('Display name'), {
-    target: { value: 'Okta' },
-  });
-  fireEvent.change(screen.getByLabelText('Issuer URL'), {
-    target: { value: 'https://example.okta.com' },
-  });
-  fireEvent.change(screen.getByLabelText('Accepted audiences'), {
-    target: { value: 'cc-lb, mcp' },
-  });
-
-  fireEvent.click(screen.getByRole('button', { name: 'Create issuer' }));
-
-  await waitFor(() => {
-    expect(createMutateAsync).toHaveBeenCalledWith({
-      name: 'Okta',
-      issuer_url: 'https://example.okta.com',
-      audiences: ['cc-lb', 'mcp'],
-      jwks_uri: null,
-      proxy_header: null,
-      fallback_subject_claim: null,
-      inline_jwks: null,
-      enabled: true,
+describe('getting started', () => {
+  test('offers both ways in when there is no provider', async () => {
+    const { router, user } = await open('/federation?selectedId=none');
+    const [setup] = await screen.findAllByRole('button', {
+      name: 'Automated setup',
     });
-  });
-});
-
-test('handles signing key rotate and retire confirmation dialogs and 409 conflict banner', async () => {
-  const rotateMutateAsync = vi.fn().mockResolvedValue({
-    signing_key: { kid: 'fed-2', status: 'active' },
-  });
-  const retireMutateAsync = vi.fn().mockResolvedValue({
-    signing_key: { kid: 'fed-old', status: 'retired' },
-  });
-  const updateIssuerMutateAsync = vi
-    .fn()
-    .mockRejectedValue(
-      new ApiError(409, 'conflict', { message: 'stale revision' }, 'Conflict'),
+    await user.click(setup as HTMLElement);
+    await waitFor(() =>
+      expect(router.state.location.search).toMatchObject({ tab: 'setup' }),
     );
+    expect(await button('Copy setup prompt')).toBeDefined();
+  });
 
-  vi.mocked(queries.useRotateFederationSigningKey).mockReturnValue({
-    mutateAsync: rotateMutateAsync,
-    isPending: false,
-  } as never);
-  vi.mocked(queries.useRetireFederationSigningKey).mockReturnValue({
-    mutateAsync: retireMutateAsync,
-    isPending: false,
-  } as never);
-  vi.mocked(queries.useUpdateFederationIssuer).mockReturnValue({
-    mutateAsync: updateIssuerMutateAsync,
-    isPending: false,
-  } as never);
+  test('does not claim an empty setup while providers load', async () => {
+    server.answer = (_, path) =>
+      path === 'federation/issuers' ? 'never' : undefined;
+    await open('/federation');
+    await screen.findAllByTestId('federation-row-skeleton');
+    expect(screen.queryByText('No identity provider yet')).toBeNull();
+  });
 
-  vi.mocked(queries.useFederationIssuers).mockReturnValue({
-    data: {
-      issuers: [
-        {
-          id: 'fdis_1',
-          name: 'Google',
-          issuer_url: 'https://accounts.google.com',
-          audiences: ['cc-lb'],
-          enabled: true,
-          seeded_by_config: false,
-          revision: 3,
-          created_at_unix_secs: 1700000000,
-          updated_at_unix_secs: 1700000000,
-        },
-      ],
-    },
-    isLoading: false,
-    refetch: vi.fn(),
-  } as never);
+  test('a failed provider list can be loaded again', async () => {
+    let down = true;
+    server.issuers = [issuer()];
+    server.answer = (_, path) =>
+      down && path === 'federation/issuers'
+        ? { status: 503, body: { message: 'database is down' } }
+        : undefined;
+    const { user } = await open('/federation?selectedId=fdis_1');
+    expect(
+      await screen.findByText('Could not load identity providers'),
+    ).toBeDefined();
+    expect(screen.queryByText('No identity provider yet')).toBeNull();
+    down = false;
+    await user.click(await button('Retry'));
+    expect(await button(/^More actions for Google/)).toBeDefined();
+  });
 
-  vi.mocked(queries.useFederationSigningKeys).mockReturnValue({
-    data: {
-      signing_keys: [
-        {
-          kid: 'fed-active',
-          algorithm: 'EdDSA',
-          public_key_b64: 'abc',
-          status: 'active',
-          created_at_unix_secs: 1700000100,
-        },
-        {
-          kid: 'fed-old',
-          algorithm: 'EdDSA',
-          public_key_b64: 'def',
-          status: 'verify_only',
-          created_at_unix_secs: 1700000000,
-          rotated_at_unix_secs: 1700000100,
-        },
-      ],
-    },
-    isLoading: false,
-  } as never);
-
-  renderPage();
-
-  // Open Signing keys pane from left rail
-  fireEvent.click(screen.getByRole('button', { name: /Signing keys/i }));
-
-  // Rotate signing key dialog
-  fireEvent.click(screen.getByRole('button', { name: 'Rotate signing key' }));
-  fireEvent.click(screen.getByRole('button', { name: 'Rotate key' }));
-  await waitFor(() => expect(rotateMutateAsync).toHaveBeenCalledTimes(1));
-
-  // Active key cannot be retired, verify_only key can
-  const retireButtons = screen.getAllByRole('button', { name: 'Retire' });
-  expect((retireButtons[0] as HTMLButtonElement).disabled).toBe(true);
-  expect((retireButtons[1] as HTMLButtonElement).disabled).toBe(false);
-  fireEvent.click(retireButtons[1]);
-  fireEvent.click(screen.getByRole('button', { name: 'Retire key' }));
-  await waitFor(() =>
-    expect(retireMutateAsync).toHaveBeenCalledWith('fed-old'),
-  );
-
-  // Switch back to Google issuer and trigger 409 conflict on editing issuer
-  fireEvent.click(screen.getByRole('button', { name: /Google/i }));
-  fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
-  fireEvent.click(screen.getByRole('button', { name: 'Save issuer' }));
-  await waitFor(() => {
-    expect(screen.getByText('Revision conflict')).toBeDefined();
+  test('a link to a deleted provider says so and shows no other one', async () => {
+    server.issuers = [issuer()];
+    await open('/federation?selectedId=gone');
+    expect(
+      await screen.findByText('This identity provider no longer exists'),
+    ).toBeDefined();
+    expect(
+      screen.queryByRole('button', { name: /^More actions for/ }),
+    ).toBeNull();
   });
 });
 
-test('editing an existing rule omits unexposed exact_claims, allowed_upstreams, and default_limits so storage preserves them losslessly', async () => {
-  const updateRuleMutateAsync = vi.fn().mockResolvedValue({
-    id: 'rule_1',
-    revision: 3,
-  });
-  vi.mocked(queries.useUpdateFederationRule).mockReturnValue({
-    mutate: vi.fn(),
-    mutateAsync: updateRuleMutateAsync,
-    isPending: false,
-  } as never);
-
-  vi.mocked(queries.useFederationIssuers).mockReturnValue({
-    data: {
-      issuers: [
-        {
-          id: 'fdis_1',
-          name: 'Google',
-          issuer_url: 'https://accounts.google.com',
-          audiences: ['cc-lb'],
-          enabled: true,
-          seeded_by_config: false,
-          revision: 1,
-          created_at_unix_secs: 1700000000,
-          updated_at_unix_secs: 1700000000,
-        },
-      ],
-    },
-    isLoading: false,
-    refetch: vi.fn(),
-  } as never);
-
-  vi.mocked(queries.useFederationRules).mockReturnValue({
-    data: {
-      rules: [
-        {
-          id: 'rule_1',
-          issuer_id: 'fdis_1',
-          name: 'Engineering JIT',
-          match_claims: {
-            email_domain: 'example.com',
-            groups_any: ['eng'],
-            exact_claims: { hd: 'example.com', department: 'core' },
-            allow_unverified_email: false,
-          },
-          mapping_mode: 'jit_human',
-          jit_template: {
-            name_prefix: 'eng',
-            allowed_models: ['claude-sonnet-4-5'],
-            allowed_upstreams: ['00000000-0000-4000-8000-000000000099'],
-            default_limits: [
-              { kind: 'requests', window_secs: 60, cap_micros: 120 },
-            ],
-          },
-          token_ttl_secs: 900,
-          enabled: true,
-          seeded_by_config: true,
-          revision: 2,
-          created_at_unix_secs: 1700000000,
-          updated_at_unix_secs: 1700000000,
-        },
-      ],
-    },
-    isLoading: false,
-    refetch: vi.fn(),
-  } as never);
-
-  renderPage();
-
-  fireEvent.click(screen.getByRole('button', { name: 'Edit Engineering JIT' }));
-  fireEvent.click(screen.getByRole('button', { name: 'Save rule' }));
-
-  await waitFor(() => expect(updateRuleMutateAsync).toHaveBeenCalledTimes(1));
-  const call = updateRuleMutateAsync.mock.calls[0]?.[0];
-  expect(call?.id).toBe('rule_1');
-  expect(call?.revision).toBe(2);
-  expect(call?.body?.match_claims?.exact_claims).toBeUndefined();
-  expect(call?.body?.jit_template?.allowed_upstreams).toBeUndefined();
-  expect(call?.body?.jit_template?.default_limits).toBeUndefined();
-});
-
-test('reloads latest revision inside open edit modal and distinguishes dependency 409 conflicts', async () => {
-  const initialIssuer = {
-    id: 'fdis_1',
-    name: 'Google',
-    issuer_url: 'https://accounts.google.com',
-    audiences: ['cc-lb'],
-    enabled: true,
-    seeded_by_config: false,
-    revision: 1,
-    created_at_unix_secs: 1700000000,
-    updated_at_unix_secs: 1700000000,
-  };
-  const refreshedIssuer = {
-    ...initialIssuer,
-    name: 'Google Updated',
-    revision: 2,
-  };
-  const refetchIssuers = vi
-    .fn()
-    .mockResolvedValue({ data: { issuers: [refreshedIssuer] } });
-
-  vi.mocked(queries.useFederationIssuers).mockReturnValue({
-    data: { issuers: [initialIssuer] },
-    isLoading: false,
-    isError: false,
-    refetch: refetchIssuers,
-  } as never);
-
-  const updateIssuerMutateAsync = vi
-    .fn()
-    .mockRejectedValueOnce(
-      new ApiError(
-        409,
-        'stale_revision',
-        {
-          error: 'stale_revision',
-          current_revision: 2,
-        },
-        'Conflict',
-      ),
-    )
-    .mockResolvedValueOnce(refreshedIssuer);
-  vi.mocked(queries.useUpdateFederationIssuer).mockReturnValue({
-    mutateAsync: updateIssuerMutateAsync,
-    isPending: false,
-  } as never);
-
-  const deleteIssuerMutateAsync = vi
-    .fn()
-    .mockRejectedValueOnce(
-      new ApiError(
-        409,
-        'conflict',
-        { message: 'FOREIGN KEY constraint failed' },
-        'Conflict',
-      ),
-    );
-  vi.mocked(queries.useDeleteFederationIssuer).mockReturnValue({
-    mutateAsync: deleteIssuerMutateAsync,
-    isPending: false,
-  } as never);
-
-  renderPage();
-
-  // 1. Trigger stale revision 409 inside edit modal -> Reload latest -> retry uses rev 2
-  fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
-  fireEvent.click(screen.getByRole('button', { name: 'Save issuer' }));
-  await waitFor(() => {
-    expect(screen.getByRole('button', { name: 'Reload latest' })).toBeDefined();
-  });
-  fireEvent.click(screen.getByRole('button', { name: 'Reload latest' }));
-  await waitFor(() => {
-    expect(screen.getByText('Latest revision loaded')).toBeDefined();
-  });
-  fireEvent.click(screen.getByRole('button', { name: 'Save issuer' }));
-  await waitFor(() => {
-    expect(updateIssuerMutateAsync).toHaveBeenLastCalledWith(
-      expect.objectContaining({ id: 'fdis_1', revision: 2 }),
-    );
-  });
-
-  // 2. Trigger dependency 409 inside delete dialog -> shows "Cannot delete issuer", not "Revision conflict"
-  fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
-  fireEvent.click(screen.getByRole('button', { name: 'Delete issuer' }));
-  await waitFor(() => {
-    expect(screen.getByText('Cannot delete issuer')).toBeDefined();
-    expect(screen.queryByText('Revision conflict')).toBeNull();
-  });
-});
-
-test('keeps Reload latest available on refetch error and ignores stale reload after dialog dismissal', async () => {
-  const initialIssuer = {
-    id: 'fdis_1',
-    name: 'Google',
-    issuer_url: 'https://accounts.google.com',
-    audiences: ['cc-lb'],
-    enabled: true,
-    seeded_by_config: false,
-    revision: 1,
-    created_at_unix_secs: 1700000000,
-    updated_at_unix_secs: 1700000000,
-  };
-  let resolveSecondRefetch!: (value: {
-    isError: boolean;
-    data: { issuers: (typeof initialIssuer)[] };
-  }) => void;
-  const secondRefetchPromise = new Promise<{
-    isError: boolean;
-    data: { issuers: (typeof initialIssuer)[] };
-  }>((resolve) => {
-    resolveSecondRefetch = resolve;
-  });
-
-  const refetchIssuers = vi
-    .fn()
-    .mockResolvedValueOnce({
-      isError: true,
-      data: { issuers: [initialIssuer] },
-    })
-    .mockReturnValueOnce(secondRefetchPromise);
-
-  vi.mocked(queries.useFederationIssuers).mockReturnValue({
-    data: { issuers: [initialIssuer] },
-    isLoading: false,
-    isError: false,
-    refetch: refetchIssuers,
-  } as never);
-
-  const updateIssuerMutateAsync = vi.fn().mockRejectedValueOnce(
-    new ApiError(
-      409,
-      'conflict',
-      {
-        message: 'federation issuer revision conflict; current revision is 2',
-      },
-      'Conflict',
-    ),
-  );
-  vi.mocked(queries.useUpdateFederationIssuer).mockReturnValue({
-    mutateAsync: updateIssuerMutateAsync,
-    isPending: false,
-  } as never);
-
-  renderPage();
-
-  fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
-  fireEvent.click(screen.getByRole('button', { name: 'Save issuer' }));
-  await waitFor(() => {
-    expect(screen.getByRole('button', { name: 'Reload latest' })).toBeDefined();
-  });
-
-  // 1. Failed refetch even with stale cached data keeps "Reload latest" and does NOT report success.
-  fireEvent.click(screen.getByRole('button', { name: 'Reload latest' }));
-  await waitFor(() => {
-    expect(screen.getByText(/Failed to load the latest issuer/)).toBeDefined();
-  });
-  expect(screen.queryByText('Latest revision loaded')).toBeNull();
-  expect(screen.getByRole('button', { name: 'Reload latest' })).toBeDefined();
-
-  // 2. Dismissing dialog while refetch is in-flight prevents stale async completion from reopening or restoring modal.
-  fireEvent.click(screen.getByRole('button', { name: 'Reload latest' }));
-  fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
-  await waitFor(() => {
-    expect(screen.queryByRole('button', { name: 'Save issuer' })).toBeNull();
-  });
-  resolveSecondRefetch({
-    isError: false,
-    data: { issuers: [{ ...initialIssuer, revision: 2 }] },
-  });
-  await Promise.resolve();
-  expect(screen.queryByRole('button', { name: 'Save issuer' })).toBeNull();
-  expect(screen.queryByText('Latest revision loaded')).toBeNull();
-});
-
-test('round-trips discrete group and audience matchers without patching untouched lists', async () => {
-  const dnGroup = 'CN=Engineering,OU=Groups,DC=example,DC=com';
-  const extraGroup = 'CN=Platform,OU=Teams,DC=example,DC=com';
-  const updateRuleMutateAsync = vi.fn().mockResolvedValue({
-    id: 'rule_dn',
-    revision: 2,
-  });
-  vi.mocked(queries.useUpdateFederationRule).mockReturnValue({
-    mutate: vi.fn(),
-    mutateAsync: updateRuleMutateAsync,
-    isPending: false,
-  } as never);
-  vi.mocked(queries.useFederationIssuers).mockReturnValue({
-    data: {
-      issuers: [
-        {
-          id: 'fdis_1',
-          name: 'Okta',
-          issuer_url: 'https://okta.example.com',
-          audiences: ['cc-lb', 'cc-lb-build'],
-          enabled: true,
-          seeded_by_config: false,
-          revision: 1,
-          created_at_unix_secs: 1700000000,
-          updated_at_unix_secs: 1700000000,
-        },
-      ],
-    },
-    isLoading: false,
-    isError: false,
-    refetch: vi.fn(),
-  } as never);
-  vi.mocked(queries.useFederationRules).mockReturnValue({
-    data: {
-      rules: [
-        {
-          id: 'rule_dn',
-          issuer_id: 'fdis_1',
-          name: 'Original DN Rule',
-          match_claims: {
-            email_domain: 'example.com',
-            groups_any: [dnGroup],
-            audiences_any: ['cc-lb'],
-            allow_unverified_email: false,
-          },
-          mapping_mode: 'jit_human',
-          jit_template: {
-            name_prefix: 'eng',
-            allowed_models: [],
-            allowed_upstreams: [],
-            default_limits: [],
-          },
-          token_ttl_secs: 900,
-          enabled: true,
-          seeded_by_config: false,
-          revision: 1,
-          created_at_unix_secs: 1700000000,
-          updated_at_unix_secs: 1700000000,
-        },
-      ],
-    },
-    isLoading: false,
-    isError: false,
-    refetch: vi.fn(),
-  } as never);
-
-  renderPage();
-  expect(screen.getByTitle('aud=cc-lb')).toBeDefined();
-
-  // 1. Clicking the "groups any" label does NOT trigger a remove-group button,
-  //    and renaming without touching groups_any omits groups_any from PATCH body.
-  fireEvent.click(
-    screen.getByRole('button', { name: 'Edit Original DN Rule' }),
-  );
-  fireEvent.click(screen.getByText('groups any'));
-  expect(screen.getByLabelText(`Remove group ${dnGroup}`)).toBeDefined();
-  expect(
-    screen.getByRole('button', { name: 'Remove audience cc-lb' }),
-  ).toBeDefined();
-  fireEvent.change(screen.getByDisplayValue('Original DN Rule'), {
-    target: { value: 'Renamed DN Rule' },
-  });
-  fireEvent.click(screen.getByRole('button', { name: 'Save rule' }));
-
-  await waitFor(() => expect(updateRuleMutateAsync).toHaveBeenCalledTimes(1));
-  const firstCall = updateRuleMutateAsync.mock.calls[0]?.[0];
-  expect(firstCall?.body?.name).toBe('Renamed DN Rule');
-  expect(firstCall?.body?.match_claims?.groups_any).toBeUndefined();
-  expect(firstCall?.body?.match_claims?.audiences_any).toBeUndefined();
-
-  // 2. Add a group containing commas via the discrete group input -> stored as a single intact element.
-  fireEvent.click(
-    screen.getByRole('button', { name: 'Edit Original DN Rule' }),
-  );
-  fireEvent.change(
-    screen.getByPlaceholderText('CN=Engineering,OU=Groups,DC=example,DC=com'),
-    {
-      target: { value: extraGroup },
-    },
-  );
-  fireEvent.click(screen.getByRole('button', { name: 'Add group' }));
-  fireEvent.click(
-    screen.getByRole('button', { name: 'Remove audience cc-lb' }),
-  );
-  fireEvent.change(screen.getByLabelText('audiences any'), {
-    target: { value: 'cc-lb-build' },
-  });
-  fireEvent.click(screen.getByRole('button', { name: 'Save rule' }));
-
-  await waitFor(() => expect(updateRuleMutateAsync).toHaveBeenCalledTimes(2));
-  const secondCall = updateRuleMutateAsync.mock.calls[1]?.[0];
-  expect(secondCall?.body?.match_claims?.groups_any).toEqual([
-    dnGroup,
-    extraGroup,
-  ]);
-  expect(secondCall?.body?.match_claims?.audiences_any).toEqual([
-    'cc-lb-build',
-  ]);
-});
-
-test('distinguishes signing-key load failure from empty key list and hides rotate when none loaded', () => {
-  const refetchKeys = vi.fn();
-  vi.mocked(queries.useFederationSigningKeys).mockReturnValue({
-    data: undefined,
-    isLoading: false,
-    isError: true,
-    error: new Error('network down'),
-    refetch: refetchKeys,
-  } as never);
-
-  renderPage();
-  fireEvent.click(screen.getByRole('button', { name: /Signing keys/i }));
-
-  expect(screen.getByText('Failed to load signing keys')).toBeDefined();
-  expect(screen.queryByText('Mint signing key')).toBeNull();
-  expect(
-    screen.queryByRole('button', { name: 'Rotate signing key' }),
-  ).toBeNull();
-  fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
-  expect(refetchKeys).toHaveBeenCalledTimes(1);
-});
-
-test('separates Configuration and Automated setup into tabs with Connect link in trailing slot', () => {
-  renderPage();
-
-  const tablist = screen.getByRole('tablist', { name: 'Federation sections' });
-  expect(
-    screen
-      .getByRole('tab', { name: /Configuration/ })
-      .getAttribute('aria-selected'),
-  ).toBe('true');
-  expect(
-    screen
-      .getByRole('tab', { name: 'Automated setup' })
-      .getAttribute('aria-selected'),
-  ).toBe('false');
-  expect(screen.queryByText('Admin federation setup prompt')).toBeNull();
-
-  const connectLink = screen.getByRole('link', {
-    name: /User onboarding in Connect/,
-  });
-  expect(connectLink.getAttribute('href')).toBe('/connect?auth=federation');
-  expect(tablist.contains(connectLink)).toBe(false);
-  expect(within(tablist).queryByRole('link')).toBeNull();
-
-  // Empty-state AI agent button switches to Automated setup tab and hides CRUD tables.
-  fireEvent.click(screen.getByRole('button', { name: 'Set up with AI agent' }));
-  expect(screen.getByText('Admin federation setup prompt')).toBeDefined();
-  expect(screen.queryByText('No OIDC issuers configured')).toBeNull();
-  expect(routeMocks.navigate).toHaveBeenCalledTimes(1);
-
-  // Handoff action returns to Configuration tab.
-  fireEvent.click(screen.getByRole('button', { name: /Open Configuration/ }));
-  expect(screen.getByText('No OIDC issuers configured')).toBeDefined();
-  expect(screen.queryByText('Admin federation setup prompt')).toBeNull();
-});
-
-test('opens Automated setup tab directly when ?tab=setup is present', () => {
-  routeMocks.search = { tab: 'setup' };
-  renderPage();
-
-  expect(
-    screen
-      .getByRole('tab', { name: 'Automated setup' })
-      .getAttribute('aria-selected'),
-  ).toBe('true');
-  expect(screen.getByText('Admin federation setup prompt')).toBeDefined();
-  expect(screen.queryByText('No OIDC issuers configured')).toBeNull();
-});
-
-test('suppresses Empty/zero claims on error or paused pending state, keeps unfiltered rule total, and refetches on Configuration handoff', async () => {
-  const networkError = new Error('network error');
-  const fullRules: FederationRule[] = [
-    {
-      id: 'rule_1',
-      issuer_id: 'fdis_1',
-      name: 'Google Rule',
-      match_claims: {
-        email_domain: 'example.com',
-        allow_unverified_email: false,
-      },
-      mapping_mode: 'jit_human',
-      jit_template: {
-        name_prefix: 'eng',
-        allowed_models: [],
-        allowed_upstreams: [],
-        default_limits: [],
-      },
-      token_ttl_secs: 900,
-      enabled: true,
-      seeded_by_config: false,
-      revision: 1,
-      created_at_unix_secs: 1700000000,
-      updated_at_unix_secs: 1700000000,
-    },
-    {
-      id: 'rule_2',
-      issuer_id: 'fdis_2',
-      name: 'Okta Rule',
-      match_claims: {
-        email_domain: 'example.com',
-        allow_unverified_email: false,
-      },
-      mapping_mode: 'jit_human',
-      jit_template: {
-        name_prefix: 'eng',
-        allowed_models: [],
-        allowed_upstreams: [],
-        default_limits: [],
-      },
-      token_ttl_secs: 900,
-      enabled: true,
-      seeded_by_config: false,
-      revision: 1,
-      created_at_unix_secs: 1700000000,
-      updated_at_unix_secs: 1700000000,
-    },
-  ];
-  const refetchIssuers = vi.fn(() =>
-    Promise.resolve(failedQuery<{ issuers: FederationIssuer[] }>(networkError)),
-  );
-  const refetchRules = vi.fn(() =>
-    Promise.resolve(successQuery({ rules: fullRules })),
-  );
-  const refetchIdentities = vi.fn(() =>
-    Promise.resolve(
-      successQuery<{ identities: FederationExternalIdentity[] }>({
-        identities: [],
-      }),
-    ),
-  );
-  const refetchKeys = vi.fn(() =>
-    Promise.resolve(
-      successQuery<{ signing_keys: FederationSigningKey[] }>({
-        signing_keys: [],
-      }),
-    ),
-  );
-  const refetchPrincipals = vi.fn(() =>
-    Promise.resolve(
-      successQuery<{ principals: queries.Principal[] }>({ principals: [] }),
-    ),
-  );
-
-  // 1a. Offline paused initial query (`isPending: true, isLoading: false, fetchStatus: 'paused', data: undefined`)
-  //     must suppress both `Empty` badge / `No OIDC issuers configured` and "No issuers registered yet".
-  const toPausedPending = <TData,>(
-    base: UseQueryResult<TData, Error>,
-  ): UseQueryResult<TData, Error> => {
-    if (base.status !== 'pending') {
-      throw new Error('expected pending query result');
-    }
-    return {
-      ...base,
-      isLoading: false,
-      isInitialLoading: false,
-      isFetching: false,
-      isPaused: true,
-      fetchStatus: 'paused',
-    };
-  };
-  const pausedIssuers = toPausedPending(
-    pendingQuery<{ issuers: FederationIssuer[] }>(),
-  );
-  const pausedRules = toPausedPending(
-    pendingQuery<{ rules: FederationRule[] }>(),
-  );
-  vi.mocked(queries.useFederationIssuers).mockReturnValue(pausedIssuers);
-  vi.mocked(queries.useFederationRules).mockReturnValue(pausedRules);
-  vi.mocked(queries.useFederationIdentities).mockReturnValue(
-    successQuery<{ identities: FederationExternalIdentity[] }>(
-      { identities: [] },
-      { refetch: refetchIdentities },
-    ),
-  );
-  vi.mocked(queries.useFederationSigningKeys).mockReturnValue(
-    successQuery<{ signing_keys: FederationSigningKey[] }>(
-      { signing_keys: [] },
-      { refetch: refetchKeys },
-    ),
-  );
-  vi.mocked(queries.usePrincipals).mockReturnValue(
-    successQuery<{ principals: queries.Principal[] }>(
-      { principals: [] },
-      { refetch: refetchPrincipals },
-    ),
-  );
-
-  routeMocks.search = { tab: 'setup' };
-  const pausedSetupRender = renderPage();
-  const pausedConfigTab = screen.getByRole('tab', { name: /Configuration/ });
-  expect(within(pausedConfigTab).queryByText('Empty')).toBeNull();
-  expect(
-    screen.getByText('Checking registered issuers and rules…'),
-  ).toBeDefined();
-  expect(screen.queryByText(/No issuers registered yet/)).toBeNull();
-  pausedSetupRender.unmount();
-
-  routeMocks.search = {};
-  const pausedConfigRender = renderPage();
-  expect(screen.queryByText('No OIDC issuers configured')).toBeNull();
-  expect(screen.queryByText('No mapping rules')).toBeNull();
-  pausedConfigRender.unmount();
-
-  // 1b. Issuer load error suppresses both Configuration `Empty` badge and setup empty text.
-  vi.mocked(queries.useFederationIssuers).mockReturnValue(
-    failedQuery<{ issuers: FederationIssuer[] }>(networkError, {
-      refetch: refetchIssuers,
-    }),
-  );
-  vi.mocked(queries.useFederationRules).mockImplementation(
-    (issuerId?: string) =>
-      successQuery(
-        {
-          rules: issuerId ? [fullRules[0]] : fullRules,
-        },
-        { refetch: refetchRules },
-      ),
-  );
-
-  routeMocks.search = { tab: 'setup' };
-  const errorRender = renderPage();
-  const configTab = screen.getByRole('tab', { name: /Configuration/ });
-  expect(within(configTab).queryByText('Empty')).toBeNull();
-  expect(
-    screen.getByText(
-      'Could not load registered issuers. Open Configuration to inspect or retry.',
-    ),
-  ).toBeDefined();
-  expect(screen.queryByText(/No issuers registered yet/)).toBeNull();
-
-  // 2. Open Configuration handoff triggers refetch across Federation queries.
-  fireEvent.click(screen.getByRole('button', { name: /Open Configuration/ }));
-  expect(refetchIssuers).toHaveBeenCalledTimes(1);
-  expect(refetchRules).toHaveBeenCalled();
-  expect(refetchIdentities).toHaveBeenCalledTimes(1);
-  expect(refetchKeys).toHaveBeenCalledTimes(1);
-  expect(refetchPrincipals).toHaveBeenCalledTimes(1);
-  errorRender.unmount();
-
-  // 3. Filtering rules to one issuer on Configuration keeps unfiltered rule total in Automated setup.
-  const twoIssuers: FederationIssuer[] = [
-    {
-      id: 'fdis_1',
-      name: 'Google',
-      issuer_url: 'https://accounts.google.com',
-      audiences: ['cc-lb'],
-      enabled: true,
-      seeded_by_config: false,
-      revision: 1,
-      created_at_unix_secs: 1700000000,
-      updated_at_unix_secs: 1700000000,
-    },
-    {
-      id: 'fdis_2',
-      name: 'Okta',
-      issuer_url: 'https://okta.example.com',
-      audiences: ['cc-lb'],
-      enabled: true,
-      seeded_by_config: false,
-      revision: 1,
-      created_at_unix_secs: 1700000000,
-      updated_at_unix_secs: 1700000000,
-    },
-  ];
-  vi.mocked(queries.useFederationIssuers).mockReturnValue(
-    successQuery({ issuers: twoIssuers }, { refetch: refetchIssuers }),
-  );
-  routeMocks.search = {};
-  const user = createSdkUser();
-  renderPage();
-
-  // First issuer (Google) is selected by default, scoping out Okta Rule.
-  expect(screen.queryByText('Okta Rule')).toBeNull();
-
-  // Automated setup still reports the unfiltered rule total after a keyboard switch.
-  focusSdk(screen.getByRole('tab', { name: /Configuration/ }));
-  await user.keyboard('{ArrowRight}');
-  expect(document.activeElement).toBe(
-    screen.getByRole('tab', { name: 'Automated setup' }),
-  );
-  expect(
-    screen.getByText('Live state: 2 issuers · 2 rules currently registered.'),
-  ).toBeDefined();
-});
-
-test('renders proxy_header badge on issuer row and submits proxy_header on create', async () => {
-  const createMutateAsync = vi.fn().mockResolvedValue({
-    id: 'fdis_cf',
-    name: 'Cloudflare Access',
-    issuer_url: 'https://runbear.cloudflareaccess.com',
-    proxy_header: 'cf-access-jwt-assertion',
-    audiences: ['aud-cf'],
-    enabled: true,
-    seeded_by_config: false,
-    revision: 0,
-    created_at_unix_secs: 1700000000,
-    updated_at_unix_secs: 1700000000,
-  });
-  vi.mocked(queries.useCreateFederationIssuer).mockReturnValue({
-    mutateAsync: createMutateAsync,
-    isPending: false,
-  } as never);
-  vi.mocked(queries.useFederationIssuers).mockReturnValue(
-    successQuery({
-      issuers: [
-        {
-          id: 'fdis_existing',
-          name: 'CF WARP',
-          issuer_url: 'https://team.cloudflareaccess.com',
-          proxy_header: 'cf-access-jwt-assertion',
-          audiences: ['aud-1'],
-          enabled: true,
-          seeded_by_config: false,
-          revision: 0,
-          created_at_unix_secs: 1700000000,
-          updated_at_unix_secs: 1700000000,
-        },
-      ],
-    }),
-  );
-
-  renderPage();
-
-  expect(screen.getByText('header: cf-access-jwt-assertion')).toBeDefined();
-
-  fireEvent.click(screen.getByRole('button', { name: 'Add issuer' }));
-  fireEvent.change(screen.getByLabelText('Display name'), {
-    target: { value: 'Cloudflare Access' },
-  });
-  fireEvent.change(screen.getByLabelText('Issuer URL'), {
-    target: { value: 'https://runbear.cloudflareaccess.com' },
-  });
-  fireEvent.change(screen.getByLabelText('Accepted audiences'), {
-    target: { value: 'aud-cf' },
-  });
-  fireEvent.change(screen.getByLabelText('Proxy header (optional)'), {
-    target: { value: 'cf-access-jwt-assertion' },
-  });
-  fireEvent.click(screen.getByRole('button', { name: 'Create issuer' }));
-
-  await waitFor(() => {
-    expect(createMutateAsync).toHaveBeenCalledWith({
-      name: 'Cloudflare Access',
-      issuer_url: 'https://runbear.cloudflareaccess.com',
-      audiences: ['aud-cf'],
-      jwks_uri: null,
-      proxy_header: 'cf-access-jwt-assertion',
-      fallback_subject_claim: null,
-      inline_jwks: null,
-      enabled: true,
+describe('automated setup', () => {
+  async function prompt(user: ReturnType<typeof userEvent.setup>) {
+    const copy = await screen.findByRole('button', {
+      name: /^(Copy setup prompt|Copied)$/,
     });
+    await user.click(copy);
+    return navigator.clipboard.readText();
+  }
+
+  test('copies a prompt with the server addresses and the answers', async () => {
+    server.status = { public_proxy_url: 'https://proxy.example.com' };
+    const { user } = await open('/federation?tab=setup');
+    await fill(
+      user,
+      await screen.findByLabelText('Company email domain'),
+      'acme.com',
+    );
+    await waitFor(async () =>
+      expect(await prompt(user)).toContain('https://proxy.example.com'),
+    );
+    const text = await prompt(user);
+    expect(text).toContain(`Admin API: \`${window.location.origin}\``);
+    expect(text).toContain('"email_domain": "acme.com"');
+    expect(text).toContain('CC_LB_ADMIN_TOKEN');
+    expect(server.writes).toEqual([]);
+  });
+
+  test('leaves unanswered questions open instead of blocking', async () => {
+    const { user } = await open('/federation?tab=setup');
+    await user.click(
+      await screen.findByRole('radio', { name: 'Microsoft Entra ID' }),
+    );
+    expect(await prompt(user)).toContain('"tid": "<tenant-id>"');
+    await user.click(screen.getByRole('radio', { name: 'GitHub Actions' }));
+    expect(await prompt(user)).toContain('"repository": "<owner>/<repo>"');
+  });
+
+  test('a wrong answer withholds the prompt until it is corrected', async () => {
+    const { user } = await open('/federation?tab=setup');
+    await user.click(
+      await screen.findByRole('radio', { name: 'GitHub Actions' }),
+    );
+    const repository = await screen.findByLabelText('Repository');
+    await fill(user, repository, 'acme');
+    expect(
+      screen.queryByRole('button', { name: 'Copy setup prompt' }),
+    ).toBeNull();
+    await fill(user, repository, 'https://github.com/acme/app.git');
+    expect(await prompt(user)).toContain('"repository": "acme/app"');
+  });
+
+  test('hides who may sign in from page agents, not from the prompt', async () => {
+    const sdk = createSdkTestAgent();
+    const { user } = await open('/federation?tab=setup');
+    await user.click(
+      await screen.findByRole('radio', { name: 'Another provider' }),
+    );
+    await user.click(screen.getByRole('radio', { name: 'Workloads' }));
+    await fill(
+      user,
+      screen.getByLabelText('Workload subject'),
+      'private-subject-fixture',
+    );
+    expect(await prompt(user)).toContain('private-subject-fixture');
+    await user.click(screen.getByText('More options'));
+    expect(
+      sdk
+        .snapshot()
+        .filter((node) =>
+          JSON.stringify(node).includes('private-subject-fixture'),
+        ),
+    ).toEqual([]);
+  });
+
+  test('accepting unverified email is not carried to another provider', async () => {
+    const { user } = await open('/federation?tab=setup');
+    await user.click(
+      await screen.findByRole('radio', { name: 'Cloudflare Access' }),
+    );
+    await fill(
+      user,
+      await screen.findByLabelText('Company email domain'),
+      'acme.com',
+    );
+    await user.click(screen.getByText('Commands instead of an agent'));
+    expect(
+      screen.getByText('As it is, this rule refuses everyone'),
+    ).toBeDefined();
+    const [accept] = screen.getAllByRole('switch', {
+      name: /Accept unverified email/,
+    });
+    await user.click(accept as HTMLElement);
+    expect(
+      screen.queryByText('As it is, this rule refuses everyone'),
+    ).toBeNull();
+    expect(await prompt(user)).toContain('"allow_unverified_email": true');
+
+    await user.click(screen.getByRole('radio', { name: 'Google Workspace' }));
+    const text = await prompt(user);
+    expect(text).toContain('"email_domain": "acme.com"');
+    expect(text).not.toContain('"allow_unverified_email": true');
   });
 });
 
-test('renders fallback_subject_claim badge and submits create/edit/clear payloads', async () => {
-  const createMutateAsync = vi.fn().mockResolvedValue({
-    id: 'fdis_svc',
-    name: 'CF Service Token',
-    issuer_url: 'https://svc.cloudflareaccess.com',
-    proxy_header: 'cf-access-jwt-assertion',
-    fallback_subject_claim: 'common_name',
-    audiences: ['aud-svc'],
-    enabled: true,
-    seeded_by_config: false,
-    revision: 0,
-    created_at_unix_secs: 1700000000,
-    updated_at_unix_secs: 1700000000,
-  });
-  const updateMutateAsync = vi.fn().mockResolvedValue({
-    id: 'fdis_existing',
-    name: 'CF WARP',
-    issuer_url: 'https://team.cloudflareaccess.com',
-    proxy_header: 'cf-access-jwt-assertion',
-    fallback_subject_claim: null,
-    audiences: ['aud-1'],
-    enabled: true,
-    seeded_by_config: false,
-    revision: 1,
-    created_at_unix_secs: 1700000000,
-    updated_at_unix_secs: 1700000010,
-  });
-  vi.mocked(queries.useCreateFederationIssuer).mockReturnValue({
-    mutateAsync: createMutateAsync,
-    isPending: false,
-  } as never);
-  vi.mocked(queries.useUpdateFederationIssuer).mockReturnValue({
-    mutateAsync: updateMutateAsync,
-    isPending: false,
-  } as never);
-  vi.mocked(queries.useFederationIssuers).mockReturnValue(
-    successQuery({
-      issuers: [
-        {
-          id: 'fdis_existing',
-          name: 'CF WARP',
-          issuer_url: 'https://team.cloudflareaccess.com',
-          proxy_header: 'cf-access-jwt-assertion',
-          fallback_subject_claim: 'common_name',
-          audiences: ['aud-1'],
-          enabled: true,
-          seeded_by_config: false,
-          revision: 0,
-          created_at_unix_secs: 1700000000,
-          updated_at_unix_secs: 1700000000,
-        },
-      ],
-    }),
-  );
+describe('adding by hand', () => {
+  async function fillDetails(user: ReturnType<typeof userEvent.setup>) {
+    await user.click(await button(/^Another provider/));
+    await fill(
+      user,
+      await screen.findByRole('textbox', { name: /^Name\W*$/ }),
+      'Acme',
+    );
+    await fill(
+      user,
+      screen.getByLabelText(/^Issuer URL/),
+      'https://idp.acme.com',
+    );
+    await fill(
+      user,
+      screen.getByLabelText(/^Accepted audiences/),
+      'cc-lb, mcp',
+    );
+    await fill(user, screen.getByPlaceholderText('example.com'), 'acme.com');
+  }
 
-  renderPage();
-
-  expect(screen.getByText('fallback sub: common_name')).toBeDefined();
-
-  // Create with fallback_subject_claim inside Advanced disclosure
-  fireEvent.click(screen.getByRole('button', { name: 'Add issuer' }));
-  fireEvent.change(screen.getByLabelText('Display name'), {
-    target: { value: 'CF Service Token' },
-  });
-  fireEvent.change(screen.getByLabelText('Issuer URL'), {
-    target: { value: 'https://svc.cloudflareaccess.com' },
-  });
-  fireEvent.change(screen.getByLabelText('Accepted audiences'), {
-    target: { value: 'aud-svc' },
-  });
-  fireEvent.change(screen.getByLabelText('Fallback subject claim (optional)'), {
-    target: { value: 'common_name' },
-  });
-  fireEvent.click(screen.getByRole('button', { name: 'Create issuer' }));
-
-  await waitFor(() => {
-    expect(createMutateAsync).toHaveBeenCalledWith({
-      name: 'CF Service Token',
-      issuer_url: 'https://svc.cloudflareaccess.com',
-      audiences: ['aud-svc'],
-      jwks_uri: null,
-      proxy_header: null,
-      fallback_subject_claim: 'common_name',
-      inline_jwks: null,
-      enabled: true,
-    });
-  });
-
-  // Edit existing issuer: Advanced disclosure opens automatically and clearing sends null
-  fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
-  const editInput = screen.getByLabelText(
-    'Fallback subject claim (optional)',
-  ) as HTMLInputElement;
-  expect(editInput.value).toBe('common_name');
-  expect(editInput.closest('details')?.open).toBe(true);
-  fireEvent.change(editInput, { target: { value: '' } });
-  expect(editInput.closest('details')?.open).toBe(true);
-  fireEvent.click(screen.getByRole('button', { name: 'Save issuer' }));
-
-  await waitFor(() => {
-    expect(updateMutateAsync).toHaveBeenCalledWith({
-      id: 'fdis_existing',
-      revision: 0,
+  test('saves the provider, then its rule, and opens it', async () => {
+    const { router, user } = await open('/federation?tab=manual');
+    await fillDetails(user);
+    await user.click(await button('Continue'));
+    await user.click(await button('Add Acme'));
+    await waitFor(() => expect(server.writes).toHaveLength(2));
+    expect(server.writes[0]).toMatchObject({
+      path: 'federation/issuers',
       body: {
-        name: 'CF WARP',
-        issuer_url: 'https://team.cloudflareaccess.com',
-        audiences: ['aud-1'],
+        name: 'Acme',
+        issuer_url: 'https://idp.acme.com',
+        audiences: ['cc-lb', 'mcp'],
         jwks_uri: null,
-        proxy_header: 'cf-access-jwt-assertion',
+        proxy_header: null,
         fallback_subject_claim: null,
         inline_jwks: null,
         enabled: true,
       },
     });
-  });
-});
-
-test('supports selecting JIT principal name source on create/edit and displays non-default source quietly', async () => {
-  const createRuleMutate = vi.fn().mockResolvedValue({
-    id: 'rule_new',
-    issuer_id: 'fdis_1',
-    name: 'warp-users',
-    match_claims: { email_domain: 'runbear.io', allow_unverified_email: true },
-    mapping_mode: 'jit_human',
-    jit_template: {
-      name_source: 'email_local',
-      allowed_models: [],
-      allowed_upstreams: [],
-      default_limits: [],
-    },
-    token_ttl_secs: 900,
-    enabled: true,
-    seeded_by_config: false,
-    revision: 0,
-    created_at_unix_secs: 1700000000,
-    updated_at_unix_secs: 1700000000,
-  });
-  vi.mocked(queries.useCreateFederationRule).mockReturnValue({
-    mutateAsync: createRuleMutate,
-    isPending: false,
-  } as never);
-  vi.mocked(queries.useFederationIssuers).mockReturnValue(
-    successQuery({
-      issuers: [
-        {
-          id: 'fdis_1',
-          name: 'Cloudflare Access',
-          issuer_url: 'https://runbear.cloudflareaccess.com',
-          proxy_header: 'cf-access-jwt-assertion',
-          audiences: ['aud-1'],
-          enabled: true,
-          seeded_by_config: false,
-          revision: 0,
-          created_at_unix_secs: 1700000000,
-          updated_at_unix_secs: 1700000000,
+    expect(server.writes[1]).toMatchObject({
+      path: 'federation/rules',
+      body: {
+        issuer_id: 'fdis_new',
+        match_claims: {
+          email_domain: 'acme.com',
+          allow_unverified_email: false,
         },
-      ],
-    }),
-  );
-  vi.mocked(queries.useFederationRules).mockReturnValue(
-    successQuery({
-      rules: [
-        {
-          id: 'rule_email_default',
-          issuer_id: 'fdis_1',
-          name: 'Default email rule',
-          match_claims: {
-            email_domain: 'example.com',
-            allow_unverified_email: false,
-          },
-          mapping_mode: 'jit_human',
-          jit_template: {
-            name_source: 'email',
-            allowed_models: [],
-            allowed_upstreams: [],
-            default_limits: [],
-          },
-          token_ttl_secs: 900,
-          enabled: true,
-          seeded_by_config: false,
-          revision: 0,
-          created_at_unix_secs: 1700000000,
-          updated_at_unix_secs: 1700000000,
-        },
-        {
-          id: 'rule_local_prefixed',
-          issuer_id: 'fdis_1',
-          name: 'Prefixed local rule',
-          match_claims: {
-            email_domain: 'example.org',
-            allow_unverified_email: false,
-          },
-          mapping_mode: 'jit_human',
-          jit_template: {
-            name_prefix: 'warp',
-            name_source: 'email_local',
-            allowed_models: [],
-            allowed_upstreams: [],
-            default_limits: [],
-          },
-          token_ttl_secs: 900,
-          enabled: true,
-          seeded_by_config: false,
-          revision: 0,
-          created_at_unix_secs: 1700000000,
-          updated_at_unix_secs: 1700000000,
-        },
-      ],
-    }),
-  );
-
-  renderPage();
-
-  // Default email source without prefix does not print redundant name metadata.
-  expect(screen.queryByText(/name: email\b/)).toBeNull();
-  expect(screen.getByText('prefix: warp · name: email_local')).toBeDefined();
-
-  const user = createSdkUser();
-  await user.click(screen.getByRole('button', { name: 'Add rule' }));
-  fireEvent.change(screen.getByLabelText('Rule name'), {
-    target: { value: 'warp-users' },
-  });
-  fireEvent.change(screen.getByLabelText('email domain'), {
-    target: { value: 'runbear.io' },
-  });
-  const sourceTrigger = document.getElementById('fed-rule-jit-name-source');
-  expect(sourceTrigger).not.toBeNull();
-  await user.click(sourceTrigger as HTMLElement);
-  await user.click(
-    await screen.findByRole('option', { name: 'Email local part (user)' }),
-  );
-  await user.click(screen.getByRole('button', { name: 'Create rule' }));
-
-  await waitFor(() => {
-    expect(createRuleMutate).toHaveBeenCalledWith(
-      expect.objectContaining({
-        name: 'warp-users',
         mapping_mode: 'jit_human',
+        target_principal_id: null,
+        enabled: true,
+      },
+    });
+    await waitFor(() =>
+      expect(router.state.location.search).toMatchObject({
+        selectedId: 'fdis_new',
+      }),
+    );
+  });
+
+  test('after a failed rule, trying again does not add the provider twice', async () => {
+    let refuse = true;
+    server.answer = (method, path) =>
+      refuse && method === 'POST' && path === 'federation/rules'
+        ? { status: 400, body: { message: 'token_ttl_secs is out of range' } }
+        : undefined;
+    const { user } = await open('/federation?tab=manual');
+    await fillDetails(user);
+    await user.click(await button('Continue'));
+    await user.click(await button('Add Acme'));
+    expect(
+      await screen.findByText(
+        /Acme was added, but its rule was not.*out of range/,
+      ),
+    ).toBeDefined();
+    refuse = false;
+    await user.click(await button('Try adding the rule again'));
+    await waitFor(() => expect(server.rules).toHaveLength(1));
+    expect(server.issuers).toHaveLength(1);
+  });
+
+  test('can add a provider that is off and has no rule', async () => {
+    const { user } = await open('/federation?tab=manual');
+    await fillDetails(user);
+    await user.click(await button('Continue'));
+    await user.click(await button('Add the rule later'));
+    await user.click(screen.getByRole('switch', { name: /Turn on now/ }));
+    await user.click(await button('Add Acme'));
+    await waitFor(() => expect(server.issuers).toHaveLength(1));
+    expect(server.issuers[0]?.enabled).toBe(false);
+    expect(server.rules).toEqual([]);
+  });
+});
+
+describe('editing a provider', () => {
+  beforeEach(() => {
+    server.issuers = [
+      issuer({
+        proxy_header: 'cf-access-jwt-assertion',
+        fallback_subject_claim: 'common_name',
+      }),
+    ];
+  });
+
+  test('a cleared field is saved as cleared, on the loaded revision', async () => {
+    const { user } = await open(PROVIDER);
+    const form = await editProvider(user);
+    await fill(user, form.getByLabelText(/^Fallback subject claim/), '');
+    await user.click(form.getByRole('button', { name: 'Save changes' }));
+    await waitFor(() => expect(server.issuers[0]?.revision).toBe(2));
+    expect(server.writes[0]?.ifMatch).toContain('"1"');
+    expect(server.issuers[0]).toMatchObject({
+      fallback_subject_claim: null,
+      proxy_header: 'cf-access-jwt-assertion',
+      audiences: ['cc-lb'],
+    });
+  });
+
+  test('keeps typed changes on top of a version saved elsewhere', async () => {
+    const { user } = await open(PROVIDER);
+    const form = await editProvider(user);
+    await fill(user, form.getByLabelText(/^Name/), 'Mine');
+    server.changeIssuerElsewhere({ audiences: ['cc-lb', 'theirs'] });
+    await user.click(form.getByRole('button', { name: 'Save changes' }));
+
+    await user.click(
+      await form.findByRole('button', {
+        name: 'Load latest and keep my changes',
+      }),
+    );
+    expect(server.issuers[0]?.name).toBe('Google');
+    await user.click(form.getByRole('button', { name: 'Save changes' }));
+    await waitFor(() => expect(server.issuers[0]?.name).toBe('Mine'));
+    expect(server.issuers[0]?.audiences).toEqual(['cc-lb', 'theirs']);
+  });
+
+  test('names a field that both sides changed, and can drop mine', async () => {
+    const { user } = await open(PROVIDER);
+    const form = await editProvider(user);
+    await fill(user, form.getByLabelText(/^Name/), 'Mine');
+    server.changeIssuerElsewhere({ name: 'Theirs' });
+    await user.click(form.getByRole('button', { name: 'Save changes' }));
+    expect(await form.findByText(/Both sides changed: Name/)).toBeDefined();
+    await user.click(form.getByRole('button', { name: 'Discard mine' }));
+    expect((form.getByLabelText(/^Name/) as HTMLInputElement).value).toBe(
+      'Theirs',
+    );
+  });
+
+  test('keeps the form when the latest version cannot be loaded', async () => {
+    const { user } = await open(PROVIDER);
+    const form = await editProvider(user);
+    await fill(user, form.getByLabelText(/^Name/), 'Mine');
+    server.changeIssuerElsewhere({ audiences: ['theirs'] });
+    server.answer = (method, path) =>
+      method === 'GET' && path === 'federation/issuers'
+        ? { status: 503 }
+        : undefined;
+    await user.click(form.getByRole('button', { name: 'Save changes' }));
+    expect(
+      await form.findByText(/latest version could not be loaded/),
+    ).toBeDefined();
+    expect((form.getByLabelText(/^Name/) as HTMLInputElement).value).toBe(
+      'Mine',
+    );
+
+    server.answer = () => undefined;
+    await user.click(form.getByRole('button', { name: 'Save changes' }));
+    expect(
+      await form.findByRole('button', {
+        name: 'Load latest and keep my changes',
+      }),
+    ).toBeDefined();
+  });
+
+  test('a refusal that is no conflict shows the reason of the server', async () => {
+    server.answer = (method) =>
+      method === 'PATCH'
+        ? { status: 409, body: { message: 'name is already taken' } }
+        : undefined;
+    const { user } = await open(PROVIDER);
+    const form = await editProvider(user);
+    await fill(user, form.getByLabelText(/^Name/), 'Okta');
+    await user.click(form.getByRole('button', { name: 'Save changes' }));
+    expect(await form.findByText('name is already taken')).toBeDefined();
+    expect(form.queryByText(/changed while you edited it/)).toBeNull();
+  });
+
+  test('asks before unsaved changes are lost', async () => {
+    const { user } = await open(PROVIDER);
+    const form = await editProvider(user);
+    await fill(user, form.getByLabelText(/^Name/), 'Mine');
+    await user.click(form.getByRole('button', { name: 'Cancel' }));
+    await user.click(await button('Keep editing'));
+    expect((form.getByLabelText(/^Name/) as HTMLInputElement).value).toBe(
+      'Mine',
+    );
+    await user.click(form.getByRole('button', { name: 'Cancel' }));
+    await user.click(await button('Discard changes'));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(server.writes).toEqual([]);
+  });
+});
+
+describe('rules', () => {
+  async function editRule(
+    user: ReturnType<typeof userEvent.setup>,
+    name: string,
+  ) {
+    await user.click(await button(`Edit rule ${name}`));
+    return within(await openDialog());
+  }
+
+  test('saving without touching a list leaves that list to the server', async () => {
+    server.issuers = [issuer()];
+    server.rules = [
+      rule({
+        match_claims: {
+          email_domain: 'example.com',
+          groups_any: ['eng'],
+          exact_claims: { hd: 'example.com' },
+          allow_unverified_email: false,
+        },
         jit_template: {
-          name_prefix: null,
-          name_source: 'email_local',
-          allowed_models: [],
-          allowed_upstreams: [],
-          default_limits: [],
+          name_prefix: 'eng',
+          allowed_models: ['claude-sonnet-4-5'],
+          allowed_upstreams: ['00000000-0000-4000-8000-000000000099'],
+          default_limits: [
+            { kind: 'requests', window_secs: 60, cap_micros: 120 },
+          ],
         },
       }),
+    ];
+    const { user } = await open(PROVIDER);
+    const form = await editRule(user, 'Engineering');
+    await fill(user, form.getByLabelText(/^Rule name/), 'Renamed');
+    await user.click(form.getByRole('button', { name: 'Save rule' }));
+    await waitFor(() => expect(server.writes).toHaveLength(1));
+    const body = server.writes[0]?.body as unknown as FederationRule;
+    expect(body.name).toBe('Renamed');
+    expect(body.match_claims.email_domain).toBe('example.com');
+    expect(body.match_claims.groups_any).toBeUndefined();
+    expect(body.match_claims.exact_claims).toBeUndefined();
+    expect(body.jit_template?.allowed_models).toEqual(['claude-sonnet-4-5']);
+    expect(body.jit_template?.allowed_upstreams).toBeUndefined();
+    expect(body.jit_template?.default_limits).toBeUndefined();
+  });
+
+  test('a group name with commas stays one group', async () => {
+    const first = 'CN=Engineering,OU=Groups,DC=example,DC=com';
+    const second = 'CN=Platform,OU=Teams,DC=example,DC=com';
+    server.issuers = [issuer()];
+    server.rules = [
+      rule({
+        match_claims: { groups_any: [first], allow_unverified_email: false },
+      }),
+    ];
+    const { user } = await open(PROVIDER);
+    const form = await editRule(user, 'Engineering');
+    await fill(user, form.getByPlaceholderText('Add another'), second);
+    await user.click(form.getByRole('button', { name: 'Add group' }));
+    await user.click(form.getByRole('button', { name: 'Save rule' }));
+    await waitFor(() => expect(server.writes).toHaveLength(1));
+    expect(server.writes[0]?.body).toMatchObject({
+      match_claims: { groups_any: [first, second] },
+    });
+  });
+
+  test('changes who matches, upstreams and caps of an existing rule', async () => {
+    server.issuers = [issuer()];
+    server.rules = [rule()];
+    const { user } = await open(PROVIDER);
+    const form = await editRule(user, 'Engineering');
+    await fill(user, form.getByPlaceholderText('example.com'), 'acme.com');
+    await user.click(form.getByText('With'));
+    await user.click(form.getByRole('checkbox', { name: 'anthropic-main' }));
+    await user.click(form.getByRole('button', { name: /Add (cap|limit)/ }));
+    await user.click(form.getByRole('button', { name: 'Save rule' }));
+    await waitFor(() => expect(server.writes).toHaveLength(1));
+    const body = server.writes[0]?.body as unknown as FederationRule;
+    expect(body.match_claims.email_domain).toBe('acme.com');
+    expect(body.jit_template?.allowed_upstreams).toEqual([UPSTREAM]);
+    expect(body.jit_template?.default_limits).toHaveLength(1);
+  });
+
+  test('a new rule can name principals by the part before the @', async () => {
+    server.issuers = [issuer()];
+    const { user } = await open(
+      '/federation?selectedId=fdis_1&dialog=add-rule',
+    );
+    const form = within(await openDialog());
+    await fill(user, form.getByPlaceholderText('example.com'), 'acme.com');
+    await user.click(form.getByLabelText('Name them by'));
+    await user.click(
+      await screen.findByRole('option', { name: 'Email name, before the @' }),
+    );
+    await user.click(form.getByRole('button', { name: 'Add rule' }));
+    await waitFor(() => expect(server.rules).toHaveLength(1));
+    expect(server.rules[0]).toMatchObject({
+      issuer_id: 'fdis_1',
+      name: 'acme.com',
+      jit_template: { name_source: 'email_local' },
+    });
+  });
+
+  test('the link to the rule form opens it once', async () => {
+    server.issuers = [issuer()];
+    const { router } = await open(
+      '/federation?selectedId=fdis_1&dialog=add-rule',
+    );
+    await openDialog();
+    await waitFor(() =>
+      expect(router.state.location.search).not.toHaveProperty(
+        'dialog',
+        'add-rule',
+      ),
+    );
+    expect(router.state.location.search).toMatchObject({
+      selectedId: 'fdis_1',
+    });
+  });
+
+  test('the fallback subject needs a shared principal and an exact subject', async () => {
+    server.issuers = [issuer({ fallback_subject_claim: 'common_name' })];
+    server.rules = [
+      rule({
+        name: 'service',
+        match_claims: { sub_exact: 'svc-123.access' },
+      }),
+    ];
+    const { user } = await open(PROVIDER);
+    const form = await editRule(user, 'service');
+    const fallback = form.getByRole('switch', {
+      name: /Accept the fallback subject/,
+    }) as HTMLInputElement;
+    expect(fallback.disabled).toBe(true);
+    await user.click(form.getByRole('radio', { name: 'One shared principal' }));
+    await user.click(fallback);
+    await user.click(form.getByRole('button', { name: 'Save rule' }));
+    await waitFor(() =>
+      expect(
+        form
+          .getByRole('combobox', { name: /^Principal/ })
+          .getAttribute('aria-invalid'),
+      ).toBe('true'),
+    );
+    expect(server.writes).toEqual([]);
+
+    await user.click(form.getByRole('combobox', { name: /^Principal/ }));
+    await user.click(await screen.findByRole('option', { name: /alice/ }));
+    const subject = form.getByDisplayValue('svc-123.access');
+    await user.clear(subject);
+    await user.click(form.getByRole('button', { name: 'Save rule' }));
+    expect(server.writes).toEqual([]);
+
+    await fill(user, subject, 'svc-456.access');
+    await user.click(form.getByRole('button', { name: 'Save rule' }));
+    await waitFor(() => expect(server.writes).toHaveLength(1));
+    expect(server.writes[0]?.body).toMatchObject({
+      mapping_mode: 'explicit_principal',
+      target_principal_id: ALICE,
+      match_claims: {
+        sub_exact: 'svc-456.access',
+        allow_fallback_subject: true,
+      },
+    });
+  });
+
+  test('warns when a rule lets everyone in or repeats another one', async () => {
+    server.issuers = [issuer()];
+    server.rules = [rule()];
+    const { user } = await open(
+      '/federation?selectedId=fdis_1&dialog=add-rule',
+    );
+    const form = within(await openDialog());
+    await fill(user, form.getByPlaceholderText('example.com'), 'example.com');
+    expect(
+      await form.findByText('“Engineering” has the same conditions'),
+    ).toBeDefined();
+    await user.click(form.getByRole('button', { name: /^Remove condition/ }));
+    expect(await form.findByText('Everyone is let in')).toBeDefined();
+  });
+
+  test('tells failed upstreams from no upstreams in the rule form', async () => {
+    let down = true;
+    server.issuers = [issuer()];
+    server.rules = [rule()];
+    server.answer = (_, path) =>
+      down && path === 'upstreams' ? { status: 503 } : undefined;
+    const { user } = await open(PROVIDER);
+    const form = await editRule(user, 'Engineering');
+    await user.click(form.getByText('With'));
+    expect(await form.findByText(/Could not load upstreams/)).toBeDefined();
+    expect(form.queryByText(/No upstreams yet/)).toBeNull();
+    down = false;
+    await user.click(form.getByRole('button', { name: 'Retry' }));
+    expect(
+      await form.findByRole('checkbox', { name: 'anthropic-main' }),
+    ).toBeDefined();
+  });
+
+  test('links the shared principal, but not one that was deleted', async () => {
+    const shared = {
+      mapping_mode: 'explicit_principal',
+      jit_template: null,
+    } as const;
+    server.issuers = [issuer()];
+    server.rules = [
+      rule({ ...shared, target_principal_id: ALICE }),
+      rule({
+        ...shared,
+        id: 'rule_2',
+        name: 'orphan',
+        target_principal_id: 'deleted-principal',
+      }),
+    ];
+    await open(PROVIDER);
+    const link = await screen.findByRole('link', { name: 'alice' });
+    expect(link.getAttribute('href')).toBe(`/principals?selectedId=${ALICE}`);
+    expect(await screen.findByText(/\(deleted principal\)/)).toBeDefined();
+    expect(
+      screen.queryByRole('link', { name: /deleted-principal/ }),
+    ).toBeNull();
+  });
+});
+
+describe('risky actions', () => {
+  test('turns a provider off after a question, and Undo turns it on', async () => {
+    server.issuers = [issuer()];
+    server.rules = [rule()];
+    const { user } = await open(PROVIDER);
+    await user.click(
+      await screen.findByRole('switch', { name: 'Sign-in through Google' }),
+    );
+    const question = within(await openDialog());
+    expect(
+      question.getByText(
+        'Tokens already handed out keep working until they expire, within 15 minutes.',
+      ),
+    ).toBeDefined();
+    expect(server.writes).toEqual([]);
+    await user.click(question.getByRole('button', { name: 'Turn off Google' }));
+    await waitFor(() => expect(server.issuers[0]?.enabled).toBe(false));
+    await user.click(await button(/^Undo/));
+    await waitFor(() => expect(server.issuers[0]?.enabled).toBe(true));
+  });
+
+  test('a provider with rules cannot be deleted, and says why', async () => {
+    server.issuers = [issuer()];
+    server.rules = [rule()];
+    const { user } = await open(PROVIDER);
+    await user.click(await button(/^More actions for Google/));
+    const remove = await screen.findByRole('menuitem', { name: /Delete/ });
+    expect(remove.textContent).toContain('Delete its 1 rule first');
+    await user.click(remove);
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(server.writes).toEqual([]);
+  });
+
+  test('a provider changed elsewhere is deleted only after asking again', async () => {
+    server.issuers = [issuer()];
+    const { router, user } = await open(PROVIDER);
+    await user.click(await button(/^More actions for Google/));
+    await user.click(await screen.findByRole('menuitem', { name: /Delete/ }));
+    const question = within(await openDialog());
+    server.changeIssuerElsewhere({ audiences: ['new'] });
+    await user.click(question.getByRole('button', { name: 'Delete Google' }));
+    expect(
+      await question.findByText(/changed elsewhere while this was open/),
+    ).toBeDefined();
+    expect(server.issuers).toHaveLength(1);
+    await user.click(question.getByRole('button', { name: 'Delete Google' }));
+    await waitFor(() => expect(server.issuers).toEqual([]));
+    await waitFor(() =>
+      expect(router.state.location.search).not.toMatchObject({
+        selectedId: 'fdis_1',
+      }),
+    );
+  });
+
+  test('deleting a rule offers to turn it off instead', async () => {
+    server.issuers = [issuer()];
+    server.rules = [rule()];
+    const { user } = await open(PROVIDER);
+    await user.click(await button('More actions for rule Engineering'));
+    await user.click(
+      await screen.findByRole('menuitem', { name: /Delete rule/ }),
+    );
+    await user.click(await button('Turn off instead'));
+    await user.click(await button('Turn off Engineering'));
+    await waitFor(() => expect(server.rules[0]?.enabled).toBe(false));
+    expect(server.rules).toHaveLength(1);
+  });
+
+  test('unlinks an identity whose provider is gone', async () => {
+    server.issuers = [issuer()];
+    server.identities = [
+      identity(),
+      identity({
+        id: 'feid_orphan',
+        authority: 'https://deleted-idp.example.com',
+        subject: 'sub-orphan',
+        email_snapshot: 'old@example.com',
+      }),
+    ];
+    const { user } = await open('/federation?selectedId=unmatched');
+    await screen.findByText(/old@example\.com/);
+    expect(screen.queryByText('alice@example.com')).toBeNull();
+    await user.click(await button(/^More actions for/));
+    await user.click(await screen.findByRole('menuitem', { name: /Unlink/ }));
+    await user.click(await button('Unlink old@example.com'));
+    await waitFor(() =>
+      expect(server.writes).toMatchObject([
+        { method: 'DELETE', path: 'federation/identities/feid_orphan' },
+      ]),
     );
   });
 });
 
-test('Automated setup defaults Proxy URL from status.public_proxy_url while keeping Admin URL on window origin', () => {
-  vi.mocked(queries.useStatus).mockReturnValue({
-    data: {
-      uptime_secs: 120,
-      public_proxy_url: 'https://proxy.example.com',
-    },
-    isLoading: false,
-  } as never);
-  routeMocks.search = { tab: 'setup' };
-  renderPage();
-
-  expect((screen.getByLabelText('Proxy URL') as HTMLInputElement).value).toBe(
-    'https://proxy.example.com',
-  );
-  expect((screen.getByLabelText('Admin URL') as HTMLInputElement).value).toBe(
-    window.location.origin,
-  );
-});
-
-test('explicit_principal mapping rule target links to the principal detail page and External identities explains jit_human scope', () => {
-  vi.mocked(queries.useFederationIssuers).mockReturnValue({
-    data: {
-      issuers: [
-        {
-          id: 'fdis_1',
-          name: 'k8s-demo',
-          issuer_url: 'https://issuer.example.test',
-          audiences: ['https://proxy.example.test'],
-          enabled: true,
-          seeded_by_config: false,
-          revision: 0,
-          created_at_unix_secs: 1700000000,
-          updated_at_unix_secs: 1700000000,
-        },
-      ],
-    },
-    isLoading: false,
-    refetch: vi.fn(),
-  } as never);
-  vi.mocked(queries.useFederationRules).mockReturnValue({
-    data: {
-      rules: [
-        {
-          id: 'rule_exp',
-          issuer_id: 'fdis_1',
-          name: 'worker-rule',
-          match_claims: { sub_exact: 'system:serviceaccount:ns:sa' },
-          mapping_mode: 'explicit_principal',
-          target_principal_id: '00000000-0000-4000-8000-000000000001',
-          jit_template: null,
-          token_ttl_secs: 900,
-          enabled: true,
-          seeded_by_config: false,
-          revision: 0,
-          created_at_unix_secs: 1700000000,
-          updated_at_unix_secs: 1700000000,
-        },
-      ],
-    },
-    isLoading: false,
-    refetch: vi.fn(),
-  } as never);
-
-  renderPage();
-
-  const targetLink = screen.getByRole('link', { name: '→ alice' });
-  expect(targetLink.getAttribute('href')).toBe(
-    '/principals?selectedId=00000000-0000-4000-8000-000000000001',
-  );
-  expect(
-    screen.getByRole('button', { name: 'External identities info' }),
-  ).toBeDefined();
-  expect(
-    screen.getByText(
-      'Identities appear automatically after a user signs in via a jit_human rule for this issuer. Fixed explicit_principal mappings are shown in Mapping rules above.',
-    ),
-  ).toBeDefined();
-});
-
-test('explicit_principal rule targeting a deleted or missing principal renders unavailable text without linking', () => {
-  const missingPrincipalId = '00000000-0000-4000-8000-000000000999';
-  vi.mocked(queries.useFederationIssuers).mockReturnValue({
-    data: {
-      issuers: [
-        {
-          id: 'fdis_1',
-          name: 'k8s-demo',
-          issuer_url: 'https://issuer.example.test',
-          audiences: ['https://proxy.example.test'],
-          enabled: true,
-          seeded_by_config: false,
-          revision: 0,
-          created_at_unix_secs: 1700000000,
-          updated_at_unix_secs: 1700000000,
-        },
-      ],
-    },
-    isLoading: false,
-    refetch: vi.fn(),
-  } as never);
-  vi.mocked(queries.useFederationRules).mockReturnValue({
-    data: {
-      rules: [
-        {
-          id: 'rule_orphan',
-          issuer_id: 'fdis_1',
-          name: 'orphan-rule',
-          match_claims: { sub_exact: 'system:serviceaccount:ns:old' },
-          mapping_mode: 'explicit_principal',
-          target_principal_id: missingPrincipalId,
-          jit_template: null,
-          token_ttl_secs: 900,
-          enabled: true,
-          seeded_by_config: false,
-          revision: 0,
-          created_at_unix_secs: 1700000000,
-          updated_at_unix_secs: 1700000000,
-        },
-      ],
-    },
-    isLoading: false,
-    refetch: vi.fn(),
-  } as never);
-
-  renderPage();
-
-  expect(
-    screen.queryByRole('link', { name: new RegExp(missingPrincipalId) }),
-  ).toBeNull();
-  expect(
-    screen.getByText(`→ ${missingPrincipalId} (unavailable)`),
-  ).toBeDefined();
-});
-
-test('gates Allow fallback subject claim behind explicit_principal + sub_exact and renders fallback sub badge', async () => {
-  const sdk = createSdkTestAgent();
-  const createRuleMutate = vi.fn().mockResolvedValue({
-    id: 'rule_fallback',
-    issuer_id: 'fdis_cf',
-    name: 'homelab-svc',
-    match_claims: {
-      sub_exact: 'svc-123.access',
-      allow_fallback_subject: true,
-    },
-    mapping_mode: 'explicit_principal',
-    target_principal_id: 'prin_1',
-    token_ttl_secs: 900,
-    enabled: true,
-    seeded_by_config: false,
-    revision: 0,
-    created_at_unix_secs: 1700000000,
-    updated_at_unix_secs: 1700000000,
-  });
-  vi.mocked(queries.useCreateFederationRule).mockReturnValue({
-    mutateAsync: createRuleMutate,
-    isPending: false,
-  } as never);
-  vi.mocked(queries.useFederationIssuers).mockReturnValue(
-    successQuery({
-      issuers: [
-        {
-          id: 'fdis_cf',
-          name: 'cloudflare-access',
-          issuer_url: 'https://team.cloudflareaccess.com',
-          proxy_header: 'cf-access-jwt-assertion',
-          fallback_subject_claim: 'common_name',
-          audiences: ['aud-1'],
-          enabled: true,
-          seeded_by_config: false,
-          revision: 0,
-          created_at_unix_secs: 1700000000,
-          updated_at_unix_secs: 1700000000,
-        },
-      ],
-    }),
-  );
-  vi.mocked(queries.usePrincipals).mockReturnValue(
-    successQuery({
-      principals: [
-        {
-          id: 'prin_1',
-          name: 'homelab-k3s',
-          kind: 'machine',
-          enabled: true,
-          revision: 0,
-          allowed_models: [],
-          allowed_upstreams: [],
-          default_limits: [],
-        },
-      ],
-    }),
-  );
-  vi.mocked(queries.useFederationRules).mockReturnValue(
-    successQuery({
-      rules: [
-        {
-          id: 'rule_existing',
-          issuer_id: 'fdis_cf',
-          name: 'existing-svc',
-          match_claims: {
-            sub_exact: 'existing-svc.access',
-            allow_fallback_subject: true,
-          },
-          mapping_mode: 'explicit_principal',
-          target_principal_id: 'prin_1',
-          token_ttl_secs: 900,
-          enabled: true,
-          seeded_by_config: false,
-          revision: 0,
-          created_at_unix_secs: 1700000000,
-          updated_at_unix_secs: 1700000000,
-        },
-      ],
-    }),
-  );
-
-  renderPage();
-  expect(screen.getByText('fallback sub')).toBeDefined();
-
-  const user = createSdkUser();
-  await user.click(screen.getByRole('button', { name: 'Add rule' }));
-  fireEvent.change(screen.getByLabelText('Rule name'), {
-    target: { value: 'homelab-svc' },
-  });
-
-  // Disabled under default jit_human mode.
-  const fallbackSwitch = screen.getByRole('checkbox', {
-    name: /Allow fallback subject claim/,
-  }) as HTMLInputElement;
-  expect(fallbackSwitch.disabled).toBe(true);
-  expect(fallbackSwitch.checked).toBe(false);
-
-  // Switch to explicit_principal -> switch unlocks.
-  const modeTrigger = document.getElementById('fed-rule-mode');
-  expect(modeTrigger).not.toBeNull();
-  await user.click(modeTrigger as HTMLElement);
-  await user.click(
-    await screen.findByRole('option', {
-      name: 'explicit_principal (fixed target)',
-    }),
-  );
-  expect(fallbackSwitch.disabled).toBe(false);
-
-  // The SDK's name includes the adjacent description, which can run into
-  // the label in jsdom. Match the full label prefix instead of whole words.
-  const switches = (await sdk.query({ kind: 'switch' })).filter(({ label }) =>
-    label?.startsWith('Allow fallback subject claim'),
-  );
-  expect(switches).toHaveLength(1);
-  const [fallback] = switches;
-  expect(fallback?.actions).toContain('setChecked');
-  await sdk.act([{ ref: fallback!.ref, action: 'setChecked', args: [true] }]);
-  expect(fallbackSwitch.checked).toBe(true);
-  await user.click(screen.getByRole('button', { name: 'Create rule' }));
-  expect(
-    screen.getByText('Allow fallback subject claim requires sub exact.'),
-  ).toBeDefined();
-  expect(createRuleMutate).not.toHaveBeenCalled();
-
-  // Supplying sub_exact allows submission with allow_fallback_subject: true.
-  fireEvent.change(screen.getByLabelText('sub exact'), {
-    target: { value: 'svc-123.access' },
-  });
-  await user.click(screen.getByRole('button', { name: 'Create rule' }));
-  await waitFor(() => {
-    expect(createRuleMutate).toHaveBeenCalledWith(
-      expect.objectContaining({
-        name: 'homelab-svc',
-        mapping_mode: 'explicit_principal',
-        target_principal_id: 'prin_1',
-        match_claims: expect.objectContaining({
-          sub_exact: 'svc-123.access',
-          allow_fallback_subject: true,
-        }),
+describe('signing keys', () => {
+  test('rotates, and retires only a key that no longer signs', async () => {
+    const now = Math.floor(Date.now() / 1000);
+    server.keys = [
+      signingKey({}),
+      signingKey({
+        kid: 'fed-old',
+        status: 'verify_only',
+        rotated_at_unix_secs: now - 60,
       }),
+    ];
+    const { user } = await open('/federation?selectedId=signing-keys');
+    const retire = await button('Retire key fed-old');
+    expect(
+      screen.queryByRole('button', { name: 'Retire key fed-active' }),
+    ).toBeNull();
+    await user.click(retire);
+    const question = within(await openDialog());
+    expect(
+      question.getByText('Tokens it signed stop working at once.'),
+    ).toBeDefined();
+    await user.click(question.getByRole('button', { name: 'Retire key' }));
+    await waitFor(() =>
+      expect(server.writes[0]?.path).toBe(
+        'federation/signing-keys/fed-old/retire',
+      ),
+    );
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
+    await user.click(await button('Rotate signing key'));
+    const rotate = within(await openDialog());
+    await user.click(
+      rotate.getByRole('button', { name: 'Rotate signing key' }),
+    );
+    await waitFor(() =>
+      expect(server.writes[1]?.path).toBe('federation/signing-keys/rotate'),
     );
   });
-});
 
-test('keeps issuer filter accessible when filtered issuer has zero rules and lets operator reset filter', async () => {
-  const issuerA = {
-    id: 'fdis_a',
-    name: 'Issuer Alpha',
-    issuer_url: 'https://alpha.example.com',
-    audiences: ['cc-lb'],
-    enabled: true,
-    seeded_by_config: false,
-    revision: 0,
-    created_at_unix_secs: 1700000000,
-    updated_at_unix_secs: 1700000000,
-  };
-  const issuerB = {
-    ...issuerA,
-    id: 'fdis_b',
-    name: 'Issuer Empty',
-    issuer_url: 'https://empty.example.com',
-  };
-  const ruleA = {
-    id: 'rule_a',
-    issuer_id: 'fdis_a',
-    name: 'alpha-rule',
-    match_claims: { email_domain: 'example.com' },
-    mapping_mode: 'jit_human' as const,
-    jit_template: {
-      allowed_models: [],
-      allowed_upstreams: [],
-      default_limits: [],
-    },
-    token_ttl_secs: 900,
-    enabled: true,
-    seeded_by_config: false,
-    revision: 0,
-    created_at_unix_secs: 1700000000,
-    updated_at_unix_secs: 1700000000,
-  };
-
-  vi.mocked(queries.useFederationIssuers).mockReturnValue(
-    successQuery({ issuers: [issuerA, issuerB] }),
-  );
-  vi.mocked(queries.useFederationRules).mockImplementation(((
-    issuerId?: string,
-  ) =>
-    successQuery({
-      rules: issuerId === 'fdis_b' ? [] : [ruleA],
-    })) as never);
-
-  renderPage();
-  const user = createSdkUser();
-
-  // Selecting an issuer with zero rules shows its scoped empty state with a single Add rule CTA
-  await user.click(screen.getByRole('button', { name: /Issuer Empty/i }));
-  expect(screen.getByText('No mapping rules for this issuer')).toBeDefined();
-  expect(screen.getAllByRole('button', { name: 'Add rule' })).toHaveLength(1);
-
-  // Switching back to Issuer Alpha shows its rule again
-  await user.click(screen.getByRole('button', { name: /Issuer Alpha/i }));
-  expect(screen.getByText('alpha-rule')).toBeDefined();
-});
-
-test('surfaces unmatched external identities in the rail so orphan bindings remain unlinkable', async () => {
-  const unlinkMutateAsync = vi.fn().mockResolvedValue({});
-  vi.mocked(queries.useUnlinkFederationIdentity).mockReturnValue({
-    mutateAsync: unlinkMutateAsync,
-    isPending: false,
-  } as never);
-  vi.mocked(queries.useFederationIssuers).mockReturnValue(
-    successQuery({
-      issuers: [
-        {
-          id: 'fdis_1',
-          name: 'Google',
-          issuer_url: 'https://accounts.google.com',
-          audiences: ['cc-lb'],
-          enabled: true,
-          seeded_by_config: false,
-          revision: 1,
-          created_at_unix_secs: 1700000000,
-          updated_at_unix_secs: 1700000000,
-        },
-      ],
-    }),
-  );
-  vi.mocked(queries.useFederationIdentities).mockReturnValue(
-    successQuery({
-      identities: [
-        {
-          id: 'feid_orphan',
-          authority: 'https://deleted-idp.example.com',
-          subject: 'sub-orphan-1',
-          email_snapshot: 'alice@example.com',
-          principal_id: '00000000-0000-4000-8000-000000000001',
-          last_seen_unix_secs: 1700000000,
-          created_at_unix_secs: 1700000000,
-        },
-      ],
-    }),
-  );
-
-  renderPage();
-  const user = createSdkUser();
-  await user.click(
-    screen.getByRole('button', { name: /Unmatched identities/i }),
-  );
-  expect(screen.getByText('https://deleted-idp.example.com')).toBeDefined();
-  await user.click(screen.getByRole('button', { name: 'Unlink alice' }));
-  await user.click(screen.getByRole('button', { name: 'Unlink' }));
-  await waitFor(() =>
-    expect(unlinkMutateAsync).toHaveBeenCalledWith('feid_orphan'),
-  );
-});
-
-test('rule modal allows editing exact_claims, allowed_upstreams, default_limits, guides empty principals, and disables inputs while pending', async () => {
-  const updateRuleMutateAsync = vi.fn().mockResolvedValue({
-    id: 'rule_1',
-    revision: 3,
+  test('says when retiring a key affects nobody any more', async () => {
+    server.keys = [
+      signingKey({
+        kid: 'fed-old',
+        status: 'verify_only',
+        rotated_at_unix_secs: 1_700_000_000,
+      }),
+    ];
+    const { user } = await open('/federation?selectedId=signing-keys');
+    await user.click(await button('Retire key fed-old'));
+    expect(
+      await screen.findByText(/has already expired, so no client notices/),
+    ).toBeDefined();
   });
-  vi.mocked(queries.useUpdateFederationRule).mockReturnValue({
-    mutate: vi.fn(),
-    mutateAsync: updateRuleMutateAsync,
-    isPending: false,
-  } as never);
-  vi.mocked(queries.usePrincipals).mockReturnValue(
-    successQuery({ principals: [] }) as never,
-  );
-  vi.mocked(queries.useUpstreams).mockReturnValue(
-    successQuery({
-      upstreams: [
-        {
-          id: '00000000-0000-4000-8000-000000000077',
-          name: 'anthropic-main',
-        },
-      ],
-    }) as never,
-  );
-  vi.mocked(queries.useFederationIssuers).mockReturnValue(
-    successQuery({
-      issuers: [
-        {
-          id: 'fdis_1',
-          name: 'Google',
-          issuer_url: 'https://accounts.google.com',
-          audiences: ['cc-lb'],
-          enabled: true,
-          seeded_by_config: false,
-          revision: 0,
-          created_at_unix_secs: 1700000000,
-          updated_at_unix_secs: 1700000000,
-        },
-      ],
-    }),
-  );
-  vi.mocked(queries.useFederationRules).mockReturnValue(
-    successQuery({
-      rules: [
-        {
-          id: 'rule_1',
-          issuer_id: 'fdis_1',
-          name: 'Editable JIT',
-          match_claims: { email_domain: 'example.com' },
-          mapping_mode: 'jit_human',
-          jit_template: {
-            name_source: 'email',
-            allowed_models: [],
-            allowed_upstreams: [],
-            default_limits: [],
-          },
-          token_ttl_secs: 900,
-          enabled: true,
-          seeded_by_config: false,
-          revision: 2,
-          created_at_unix_secs: 1700000000,
-          updated_at_unix_secs: 1700000000,
-        },
-      ],
-    }),
-  );
 
-  renderPage();
-  const user = createSdkUser();
-  await user.click(screen.getByRole('button', { name: 'Edit Editable JIT' }));
-
-  // Expand Advanced claims & JIT defaults and edit exact_claims, allowed_upstreams, default_limits.
-  await user.click(screen.getByText('Advanced claims & JIT defaults'));
-  fireEvent.change(screen.getByLabelText('Exact claim key'), {
-    target: { value: 'hd' },
+  test('a failed key list offers a retry, not a new key', async () => {
+    server.answer = (_, path) =>
+      path === 'federation/signing-keys' ? { status: 503 } : undefined;
+    await open('/federation?selectedId=signing-keys');
+    expect(
+      await screen.findByText('Could not load the signing keys'),
+    ).toBeDefined();
+    expect(await button('Retry')).toBeDefined();
+    expect(screen.queryByRole('button', { name: /signing key$/ })).toBeNull();
   });
-  fireEvent.change(screen.getByLabelText('Exact claim value'), {
-    target: { value: 'example.com' },
-  });
-  await user.click(screen.getByRole('button', { name: 'Add exact claim' }));
-  await user.click(screen.getByRole('button', { name: 'anthropic-main' }));
-  await user.click(screen.getByRole('button', { name: 'Add limit' }));
-  await user.click(screen.getByRole('button', { name: 'Save rule' }));
-
-  await waitFor(() => expect(updateRuleMutateAsync).toHaveBeenCalledTimes(1));
-  const payload = updateRuleMutateAsync.mock.calls[0]?.[0];
-  expect(payload?.body?.match_claims?.exact_claims).toEqual({
-    hd: 'example.com',
-  });
-  expect(payload?.body?.jit_template?.allowed_upstreams).toEqual([
-    '00000000-0000-4000-8000-000000000077',
-  ]);
-  expect(payload?.body?.jit_template?.default_limits).toEqual([
-    { kind: 'requests', window_secs: 60, cap_micros: 0 },
-  ]);
-
-  // Verify 0-principal guidance renders when switching to explicit_principal.
-  await user.click(screen.getByRole('button', { name: 'Add rule' }));
-  await user.click(document.getElementById('fed-rule-mode') as HTMLElement);
-  await user.click(
-    await screen.findByRole('option', {
-      name: 'explicit_principal (fixed target)',
-    }),
-  );
-  expect(screen.getByText('No principals available')).toBeDefined();
 });
 
-test('rule modal distinguishes upstream load failure from empty upstream configuration', async () => {
-  const refetch = vi.fn().mockResolvedValue(undefined);
-  vi.mocked(queries.useUpstreams).mockReturnValue({
-    data: undefined,
-    isLoading: false,
-    isError: true,
-    error: new Error('upstream list unavailable'),
-    refetch,
-  } as never);
-  vi.mocked(queries.useFederationIssuers).mockReturnValue(
-    successQuery({
-      issuers: [
-        {
-          id: 'fdis_1',
-          name: 'Google',
-          issuer_url: 'https://accounts.google.com',
-          audiences: ['cc-lb'],
-          enabled: true,
-          seeded_by_config: false,
-          revision: 0,
-          created_at_unix_secs: 1700000000,
-          updated_at_unix_secs: 1700000000,
-        },
-      ],
-    }),
-  );
-  vi.mocked(queries.useFederationRules).mockReturnValue(
-    successQuery({ rules: [] }),
-  );
+describe('permissions', () => {
+  const READ = [
+    'federation_issuers:read',
+    'federation_rules:read',
+    'federation_identities:read',
+    'federation_signing_keys:read',
+    'principals:read',
+    'upstreams:read',
+    'status:read',
+  ];
 
-  renderPage();
-  const user = createSdkUser();
-  await user.click(
-    screen.getAllByRole('button', { name: 'Add rule' })[0] as HTMLElement,
-  );
-  await user.click(screen.getByText('Advanced claims & JIT defaults'));
+  test('a role without any federation access sees only that', async () => {
+    await open('/federation', ['status:read']);
+    expect(await screen.findByText('Permission required')).toBeDefined();
+    expect(
+      screen.queryByRole('button', { name: 'Automated setup' }),
+    ).toBeNull();
+  });
 
-  expect(screen.getByText('Could not load upstreams.')).toBeDefined();
-  expect(
-    screen.queryByText('No upstreams configured (unrestricted by default).'),
-  ).toBeNull();
-  await user.click(screen.getByRole('button', { name: 'Retry' }));
-  expect(refetch).toHaveBeenCalledTimes(1);
-});
+  test('a read-only role sees everything and can change nothing', async () => {
+    server.issuers = [issuer()];
+    server.rules = [rule()];
+    server.keys = [signingKey({})];
+    const { user } = await open(PROVIDER, READ);
+    const edit = (await button('Edit rule Engineering')) as HTMLButtonElement;
+    expect(edit.disabled).toBe(true);
+    for (const name of ['Sign-in through Google', 'Rule Engineering']) {
+      const control = screen.getByRole('switch', { name }) as HTMLInputElement;
+      expect(control.disabled).toBe(true);
+    }
+    await user.click(await button(/^More actions for Google/));
+    for (const name of [/Edit settings/, /Delete/]) {
+      const item = await screen.findByRole('menuitem', { name });
+      expect(item.getAttribute('aria-disabled')).toBe('true');
+      expect(item.textContent).toContain(
+        'Your role cannot change identity providers',
+      );
+    }
+  });
 
-test('configuration tab pins viewport height with independent scroll panes and resets detail scroll on pane switch', async () => {
-  vi.mocked(queries.useFederationIssuers).mockReturnValue(
-    successQuery({
-      issuers: [
-        {
-          id: 'fdis_1',
-          name: 'gke-local',
-          issuer_url: 'https://container.googleapis.com/local',
-          audiences: ['cc-lb'],
-          enabled: true,
-          seeded_by_config: false,
-          revision: 0,
-          created_at_unix_secs: 1700000000,
-          updated_at_unix_secs: 1700000000,
-        },
-        {
-          id: 'fdis_2',
-          name: 'cloudflare-access',
-          issuer_url: 'https://runbear.cloudflareaccess.com',
-          audiences: ['cc-lb'],
-          enabled: true,
-          seeded_by_config: false,
-          revision: 0,
-          created_at_unix_secs: 1700000001,
-          updated_at_unix_secs: 1700000001,
-        },
-      ],
-    }),
-  );
-  vi.mocked(queries.useFederationRules).mockReturnValue(
-    successQuery({ rules: [] }),
-  );
-  vi.mocked(queries.useFederationIdentities).mockReturnValue(
-    successQuery({ identities: [] }),
-  );
-  vi.mocked(queries.useFederationSigningKeys).mockReturnValue(
-    successQuery({ signing_keys: [] }),
-  );
+  test('a read-only role cannot open the rule form through a link', async () => {
+    server.issuers = [issuer()];
+    server.rules = [rule()];
+    await open('/federation?selectedId=fdis_1&dialog=add-rule', READ);
+    await button('Edit rule Engineering');
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
 
-  renderPage();
-  const user = createSdkUser();
-
-  const issuerScroll = screen.getByTestId('federation-issuer-list-scroll');
-  const detailScroll = screen.getByTestId('federation-detail-scroll');
-  const railFooter = screen.getByTestId('federation-rail-footer');
-
-  expect(issuerScroll.className).toContain('lg:overflow-y-auto');
-  expect(issuerScroll.className).toContain('lg:overscroll-contain');
-  expect(detailScroll.className).toContain('lg:overflow-y-auto');
-  expect(detailScroll.className).toContain('lg:overscroll-contain');
-  expect(railFooter.className).toContain('shrink-0');
-
-  const rootContainer = screen
-    .getByTestId('federation-split')
-    .closest('div.max-w-\\[90rem\\]');
-  expect(rootContainer?.className).toContain('lg:h-shell');
-  expect(rootContainer?.className).toContain('lg:min-h-[36rem]');
-
-  const scrollToSpy = vi.fn();
-  detailScroll.scrollTo = scrollToSpy;
-
-  await user.click(screen.getByRole('button', { name: /cloudflare-access/i }));
-  expect(scrollToSpy).toHaveBeenCalledWith({ top: 0 });
-
-  await user.click(screen.getByRole('button', { name: /Signing keys/i }));
-  expect(scrollToSpy).toHaveBeenCalledTimes(2);
-
-  // Returning to the first issuer also resets detail scroll.
-  await user.click(screen.getByRole('button', { name: /gke-local/i }));
-  expect(scrollToSpy).toHaveBeenCalledTimes(3);
+  test('a read-only role can still copy the setup, but not add here', async () => {
+    const { user } = await open('/federation?tab=setup', READ);
+    expect(await button('Copy setup prompt')).toBeDefined();
+    await user.click(screen.getByRole('tab', { name: 'By hand' }));
+    await user.click(await button(/^Google Workspace/));
+    await user.click(await button('Continue'));
+    await user.click(await screen.findByRole('tab', { name: 'Add it here' }));
+    expect(
+      await screen.findByText('Your role cannot add identity providers'),
+    ).toBeDefined();
+    expect(
+      ((await button('Add Google Workspace')) as HTMLButtonElement).disabled,
+    ).toBe(true);
+  });
 });

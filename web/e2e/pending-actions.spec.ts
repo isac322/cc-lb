@@ -1,5 +1,6 @@
 import type { Principal } from '../src/lib/queries';
 import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
+import { quietUpstreamState } from './fixtures/upstreamState';
 import { expect, type Locator, type Page, test, uiSdkFor } from './ui-sdk';
 
 type ApiKeyRecord = {
@@ -294,6 +295,13 @@ async function installPrincipalFixtures(page: Page) {
       });
     }
 
+    // The shell reads these on every page.
+    if (method === 'GET' && pathname === '/admin/v1/config/history') {
+      return json(200, { entries: [] });
+    }
+    const quiet = method === 'GET' ? quietUpstreamState(pathname) : undefined;
+    if (quiet) return json(200, quiet);
+
     unexpectedRequests.push(`${method} ${pathname}${url.search}`);
     return json(501, { error: 'unmocked_e2e_request' });
   });
@@ -315,9 +323,7 @@ test.describe('pending admin actions', () => {
   }) => {
     const fixtures = await installPrincipalFixtures(page);
     await page.goto('/principals');
-    await page
-      .locator('aside button', { hasText: 'pending-actions-fixture' })
-      .click();
+    await page.locator(`[data-entity-id="${PRINCIPAL_ID}"]`).click();
 
     expect(fixtures.keepaliveSessionGetCount()).toBe(0);
     await page.getByRole('button', { name: 'Sessions' }).click();
@@ -343,19 +349,18 @@ test.describe('pending admin actions', () => {
     const fixtures = await installPrincipalFixtures(page);
     await page.goto('/principals');
 
-    await page
-      .locator('aside button', { hasText: 'pending-actions-fixture' })
-      .click();
+    await page.locator(`[data-entity-id="${PRINCIPAL_ID}"]`).click();
     await expect(
       page.getByRole('heading', { name: 'pending-actions-fixture' }),
     ).toBeVisible();
 
-    await page.getByRole('button', { name: 'Issue Key' }).click();
-    let dialog = page.getByRole('dialog', { name: 'Issue proxy key' });
+    await page.getByRole('tab', { name: 'Keys and sign-in' }).click();
+    await page.getByRole('button', { name: 'Issue key' }).click();
+    let dialog = page.getByRole('dialog', { name: 'Issue a key for pending-actions-fixture' });
     await expect(dialog).toBeVisible();
     await dialog.getByRole('textbox', { name: 'Label' }).fill('e2e-ci');
 
-    const issue = dialog.getByRole('button', { name: 'Issue' });
+    const issue = dialog.getByRole('button', { name: 'Issue key' });
     await issue.evaluate((button) => {
       const element = button as HTMLButtonElement;
       element.click();
@@ -379,7 +384,7 @@ test.describe('pending admin actions', () => {
       .poll(() =>
         uiSdkFor(page).read({
           component: 'dialog',
-          label: 'Issue proxy key',
+          label: 'Issue a key for pending-actions-fixture',
           state: { open: true },
         }),
       )
@@ -398,28 +403,22 @@ test.describe('pending admin actions', () => {
 
     fixtures.releaseIssue();
 
-    dialog = page.getByRole('dialog', { name: 'Proxy key issued' });
+    dialog = page.getByRole('dialog', { name: 'New key for pending-actions-fixture' });
     await expect(dialog).toBeVisible();
     await expect(dialog.getByText(ISSUED_PLAINTEXT, { exact: true })).toBeVisible();
-    await expect(
-      dialog.getByText(
-        'Copy the key now. It will not be shown again, so this dialog stays open until you choose Done.',
-      ),
-    ).toBeVisible();
+    await expect(dialog).toContainText('It is not shown again.');
     await tryModalDismissals(page, dialog);
     await expect(dialog.getByText(ISSUED_PLAINTEXT, { exact: true })).toBeVisible();
     const readRevealDialog = () =>
       uiSdkFor(page).read({
         component: 'dialog',
-        label: 'Proxy key issued',
+        label: 'New key for pending-actions-fixture',
         state: { open: true },
       });
     await expect.poll(readRevealDialog).toHaveLength(1);
 
     await expect(
-      page.getByTestId('api-keys-table-slot').getByText('key-new', {
-        exact: true,
-      }),
+      page.getByTestId('api-keys-table').getByText('e2e-ci', { exact: true }),
     ).toBeVisible();
     expect(fixtures.keyListGetCount()).toBeGreaterThan(1);
 
@@ -429,5 +428,4 @@ test.describe('pending admin actions', () => {
     await expect(page.getByText(ISSUED_PLAINTEXT, { exact: true })).toBeHidden();
     expect(fixtures.unexpectedRequests).toEqual([]);
   });
-
 });

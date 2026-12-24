@@ -23,10 +23,9 @@ describe('LogsPagination', () => {
     );
 
     const nav = screen.getByRole('navigation', { name: 'Log pagination' });
-    expect(nav.className).toContain('shrink-0');
     expect(nav.getAttribute('aria-busy')).toBe('true');
     expect(nav.querySelectorAll('.skeleton')).toHaveLength(1);
-    expect(screen.queryByText('Showing 0–0 of 0')).toBeNull();
+    expect(screen.queryByText('Showing 0 to 0 of 0')).toBeNull();
     expect(
       screen
         .getByRole('button', { name: 'Previous page' })
@@ -96,9 +95,8 @@ describe('LogsPagination', () => {
 
     const nav = screen.getByRole('navigation', { name: 'Log pagination' });
     expect(nav).toBeDefined();
-    expect(nav.className).toContain('shrink-0');
 
-    const statusText = screen.getByText('Showing 1–50 of 450');
+    const statusText = screen.getByText('Showing 1 to 50 of 450');
     expect(statusText).toBeDefined();
     expect(statusText.parentElement?.getAttribute('aria-live')).toBe('polite');
 
@@ -106,7 +104,7 @@ describe('LogsPagination', () => {
 
     const prevButton = screen.getByRole('button', { name: 'Previous page' });
     expect(prevButton.hasAttribute('disabled')).toBe(true);
-    expect(prevButton.textContent).toContain('Prev');
+    expect(prevButton.textContent).toContain('Previous');
 
     const nextButton = screen.getByRole('button', { name: 'Next page' });
     expect(nextButton.hasAttribute('disabled')).toBe(false);
@@ -129,11 +127,11 @@ describe('LogsPagination', () => {
       />,
     );
 
-    expect(screen.getByText('Showing 401–450 of 450')).toBeDefined();
+    expect(screen.getByText('Showing 401 to 450 of 450')).toBeDefined();
 
     const prevButton = screen.getByRole('button', { name: 'Previous page' });
     expect(prevButton.hasAttribute('disabled')).toBe(false);
-    expect(prevButton.textContent).toContain('Prev');
+    expect(prevButton.textContent).toContain('Previous');
 
     const nextButton = screen.getByRole('button', { name: 'Next page' });
     expect(nextButton.hasAttribute('disabled')).toBe(true);
@@ -153,7 +151,7 @@ describe('LogsPagination', () => {
       />,
     );
 
-    expect(screen.getByText('Showing 401–450 of 450+')).toBeDefined();
+    expect(screen.getByText('Showing 401 to 450 of 450+')).toBeDefined();
     expect(
       screen
         .getByRole('button', { name: 'Next page' })
@@ -174,7 +172,7 @@ describe('LogsPagination', () => {
       />,
     );
 
-    expect(screen.getByText('Showing 951–1000 of 1200+')).toBeDefined();
+    expect(screen.getByText('Showing 951 to 1000 of 1200+')).toBeDefined();
   });
 
   it('renders correctly on a single page', () => {
@@ -193,21 +191,18 @@ describe('LogsPagination', () => {
       />,
     );
 
-    expect(screen.getByText('Showing 1–30 of 30')).toBeDefined();
+    expect(screen.getByText('Showing 1 to 30 of 30')).toBeDefined();
 
     const prevButton = screen.getByRole('button', { name: 'Previous page' });
     expect(prevButton.hasAttribute('disabled')).toBe(true);
-    expect(prevButton.textContent).toContain('Prev');
+    expect(prevButton.textContent).toContain('Previous');
 
     const nextButton = screen.getByRole('button', { name: 'Next page' });
     expect(nextButton.hasAttribute('disabled')).toBe(true);
     expect(nextButton.textContent).toContain('Next');
   });
 
-  it('renders correctly with 0 rows', () => {
-    const onPrev = vi.fn();
-    const onNext = vi.fn();
-
+  it('leaves an empty list to say so itself', () => {
     render(
       <LogsPagination
         page={0}
@@ -215,22 +210,11 @@ describe('LogsPagination', () => {
         totalRows={0}
         pageSize={50}
         hasMore={false}
-        onPrev={onPrev}
-        onNext={onNext}
+        onPrev={vi.fn()}
+        onNext={vi.fn()}
       />,
     );
-
-    expect(screen.getByText('Showing 0–0 of 0')).toBeDefined();
-    const nav = screen.getByRole('navigation', { name: 'Log pagination' });
-    expect(nav.className).toContain('shrink-0');
-
-    const prevButton = screen.getByRole('button', { name: 'Previous page' });
-    expect(prevButton.hasAttribute('disabled')).toBe(true);
-    expect(prevButton.textContent).toContain('Prev');
-
-    const nextButton = screen.getByRole('button', { name: 'Next page' });
-    expect(nextButton.hasAttribute('disabled')).toBe(true);
-    expect(nextButton.textContent).toContain('Next');
+    expect(screen.queryByRole('navigation')).toBeNull();
   });
 
   it('calls onPrev and onNext when buttons are clicked', () => {

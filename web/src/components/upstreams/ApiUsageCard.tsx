@@ -112,6 +112,9 @@ function CreditGrant({ grant }: { grant: CreditGrantUsage }) {
           />
         </div>
       ) : null}
+      <p className="text-body-sm text-text-faint tabular-nums">
+        {cost(spent)} used
+      </p>
     </div>
   );
 }

@@ -39,13 +39,6 @@ function items(count: number): Item[] {
   }));
 }
 
-function setViewport(desktop: boolean) {
-  Object.defineProperty(window, 'matchMedia', {
-    writable: true,
-    value: vi.fn().mockReturnValue({ matches: desktop }),
-  });
-}
-
 function renderList(
   list: Item[],
   initialView: EntityListView<F, S>,
@@ -136,14 +129,12 @@ describe('applyEntityListView', () => {
 
 describe('EntityList', () => {
   test('hides the toolbar below eight items', () => {
-    setViewport(true);
     renderList(items(3), { q: '', filter: 'all', sort: 'name' });
     expect(screen.queryByTestId('entity-list-search')).toBeNull();
     expect(screen.queryByTestId('entity-list-result-line')).toBeNull();
   });
 
   test('shows the result line and a distinct no-match state when narrowed', () => {
-    setViewport(true);
     const { onClear } = renderList(items(9), {
       q: 'nope',
       filter: 'all',
@@ -159,7 +150,6 @@ describe('EntityList', () => {
   });
 
   test('searches through the SDK and restores rows on Escape', async () => {
-    setViewport(true);
     const user = createSdkUser();
     const { onViewChange } = renderList(items(9), {
       q: '',
@@ -236,73 +226,38 @@ describe('EntityList', () => {
     }
   });
 
-  test('the list is one tab stop and marks the selected row', () => {
-    setViewport(true);
+  test('the list is one tab stop, on the selected row', () => {
     renderList(items(3), { q: '', filter: 'all', sort: 'name' }, 'id-1');
-    const list = screen.getByRole('list', { name: 'Things' });
-    expect(list.tabIndex).toBe(0);
     const rows = screen.getAllByRole('button');
-    for (const row of rows) expect(row.tabIndex).toBe(-1);
-    const selected = rows.find((row) => row.getAttribute('aria-current'));
-    expect(selected?.textContent).toContain('Item b');
-    expect(selected?.getAttribute('aria-current')).toBe('true');
+    expect(rows.map((row) => row.tabIndex)).toEqual([-1, 0, -1]);
+    expect(rows.map((row) => row.getAttribute('aria-current'))).toEqual([
+      null,
+      'true',
+      null,
+    ]);
   });
 
-  test('arrow keys move the selection from md, clamped at the ends', () => {
-    setViewport(true);
+  test('arrows move focus between rows without opening one; Enter opens it', async () => {
+    const user = createSdkUser();
     const { onSelect } = renderList(
       items(3),
       { q: '', filter: 'all', sort: 'name' },
       'id-1',
     );
-    const list = screen.getByRole('list', { name: 'Things' });
-    fireEvent.keyDown(list, { key: 'ArrowDown' });
-    expect(onSelect).toHaveBeenLastCalledWith('id-2');
-    fireEvent.keyDown(list, { key: 'Home' });
-    expect(onSelect).toHaveBeenLastCalledWith('id-0');
-    fireEvent.keyDown(list, { key: 'End' });
-    expect(onSelect).toHaveBeenLastCalledWith('id-2');
-  });
-
-  test('the mobile list still scrolls to keyed rows across highlight changes', async () => {
-    setViewport(false);
-    const user = createSdkUser();
-    const { onSelect } = renderList(items(3), {
-      q: '',
-      filter: 'all',
-      sort: 'name',
-    });
-    const list = screen.getByRole('list', { name: 'Things' });
-    const [first, second] = within(list).getAllByRole('button');
-    first.scrollIntoView = vi.fn();
-    second.scrollIntoView = vi.fn();
-
-    fireEvent.keyDown(list, { key: 'ArrowDown' });
-    fireEvent.keyDown(list, { key: 'ArrowDown' });
-
-    expect(first.scrollIntoView).toHaveBeenCalledExactlyOnceWith({
-      block: 'nearest',
-    });
-    expect(second.scrollIntoView).toHaveBeenCalledExactlyOnceWith({
-      block: 'nearest',
-    });
+    const [first, second, third] = screen.getAllByRole('button');
+    second?.focus();
+    for (const [key, focused] of [
+      ['{ArrowDown}', third],
+      ['{ArrowDown}', third],
+      ['{Home}', first],
+      ['{ArrowUp}', first],
+      ['{End}', third],
+    ] as const) {
+      await user.keyboard(key);
+      expect(document.activeElement).toBe(focused);
+    }
     expect(onSelect).not.toHaveBeenCalled();
-    await user.click(second);
-    expect(onSelect).toHaveBeenCalledExactlyOnceWith('id-1');
-  });
-
-  test('on phones arrows only highlight and Enter opens the detail', () => {
-    setViewport(false);
-    const { onSelect } = renderList(items(3), {
-      q: '',
-      filter: 'all',
-      sort: 'name',
-    });
-    const list = screen.getByRole('list', { name: 'Things' });
-    fireEvent.keyDown(list, { key: 'ArrowDown' });
-    fireEvent.keyDown(list, { key: 'ArrowDown' });
-    expect(onSelect).not.toHaveBeenCalled();
-    fireEvent.keyDown(list, { key: 'Enter' });
-    expect(onSelect).toHaveBeenCalledWith('id-1');
+    await user.keyboard('{Enter}');
+    expect(onSelect).toHaveBeenCalledExactlyOnceWith('id-2');
   });
 });

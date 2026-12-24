@@ -9,7 +9,7 @@ import { ToggleSwitch } from './primitives';
 const label = 'Weekly digest';
 
 function checkbox() {
-  const control = screen.getByRole('checkbox', { name: label });
+  const control = screen.getByRole('switch', { name: label });
   if (!(control instanceof HTMLInputElement)) {
     throw new Error('The switch must be a native checkbox');
   }
@@ -122,7 +122,7 @@ describe('ToggleSwitch', () => {
     render(<ToggleSwitch label={label} />);
     const control = checkbox();
 
-    await checkPattern(control, 'checkbox');
+    await checkPattern(control, 'switch');
     expect(control.checked).toBe(false);
     expect(observed).toEqual([
       { reason: 'press', source: 'keyboard', value: true },

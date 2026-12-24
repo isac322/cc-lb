@@ -84,12 +84,22 @@ export function MetricCell({
 }
 
 /** A metric the request never recorded: a dash over an empty bar slot. */
-export function EmptyMetricCell({ className }: { className?: string }) {
+export function EmptyMetricCell({
+  label,
+  className,
+}: {
+  /** What is missing, for screen readers. */
+  label: string;
+  className?: string;
+}) {
   return (
     <td className={cx('p-0 text-right whitespace-nowrap', className)}>
       <span className="block min-w-18 px-3 py-1.5">
         <MetricStack segments={[]}>
-          <span className="text-text-faint">—</span>
+          <span className="text-text-faint">
+            <span aria-hidden="true">—</span>
+            <span className="sr-only">{label}</span>
+          </span>
         </MetricStack>
       </span>
     </td>

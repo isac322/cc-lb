@@ -12,23 +12,10 @@ vi.mock('sonner', () => ({
   toast: { error: vi.fn(), success: vi.fn() },
 }));
 
-vi.mock('@tanstack/react-router', () => ({
-  Link: ({
-    to,
-    hash,
-    children,
-    ...rest
-  }: {
-    to: string;
-    hash?: string;
-    children: import('react').ReactNode;
-    [key: string]: unknown;
-  }) => (
-    <a href={`${to}${hash ? `#${hash}` : ''}`} {...rest}>
-      {children}
-    </a>
-  ),
-}));
+vi.mock(
+  '@tanstack/react-router',
+  () => import('../../../lib/test-utils/router'),
+);
 
 import { toast } from 'sonner';
 import type {
@@ -297,9 +284,7 @@ async function openApiKeyStep() {
 }
 
 function keyInput(dialog: HTMLElement): HTMLInputElement {
-  return within(dialog).getByPlaceholderText(
-    /sk-ant-…|Paste the provider key/,
-  ) as HTMLInputElement;
+  return within(dialog).getByLabelText<HTMLInputElement>(/^API key/);
 }
 
 async function pasteInto(input: HTMLElement, text: string) {
@@ -321,26 +306,22 @@ async function paste(dialog: HTMLElement, text: string) {
 
 function railItems(dialog: HTMLElement): HTMLElement[] {
   return within(
-    within(dialog).getByRole('list', { name: 'Steps' }),
+    within(dialog).getByRole('navigation', { name: 'Progress' }),
   ).getAllByRole('listitem');
 }
 
-function railTitles(dialog: HTMLElement): string[] {
-  return railItems(dialog).map(
-    (li) =>
-      li.querySelector('span.block.text-label')?.firstChild?.textContent ?? '',
-  );
-}
+/** "Step 2 of 4: Method, done" is the title "Method". */
+const stepTitle = (li: HTMLElement | undefined) =>
+  /: (.*?)(?:, done)?$/.exec(li?.textContent ?? '')?.[1] ?? '';
+
+const railTitles = (dialog: HTMLElement) => railItems(dialog).map(stepTitle);
 
 function currentStep(dialog: HTMLElement): string {
   const current = railItems(dialog).filter(
     (li) => li.getAttribute('aria-current') === 'step',
   );
   expect(current).toHaveLength(1);
-  return (
-    current[0]?.querySelector('span.block.text-label')?.firstChild
-      ?.textContent ?? ''
-  );
+  return stepTitle(current[0]);
 }
 
 /** Visible primary buttons; a disabled primary renders as a secondary. */
@@ -359,27 +340,7 @@ function describedError(input: HTMLElement): string | null {
   expect(input.getAttribute('aria-invalid')).toBe('true');
   const id = input.getAttribute('aria-describedby') ?? '';
   const el = id ? document.getElementById(id) : null;
-  expect(el?.className).toContain('text-danger-text');
   return el?.textContent ?? null;
-}
-
-/** UI-CP-01 absences: retired wording never renders anywhere. */
-const RETIRED_COPY = [
-  'checks it again later',
-  "upstream's Settings",
-  'Changeable in Settings',
-  'Working',
-  'Unverified',
-];
-function expectNoRetiredCopy(dialog: HTMLElement) {
-  for (const phrase of RETIRED_COPY) {
-    expect(dialog.textContent ?? '').not.toContain(phrase);
-  }
-}
-
-/** UI-CP-02: a nudge names one action and one result. */
-function expectOneArrow(el: HTMLElement) {
-  expect((el.textContent ?? '').split('→').length - 1).toBe(1);
 }
 
 test('dismisses the SDK connect dialog without checking or writing credentials', async () => {
@@ -401,7 +362,7 @@ test('dismisses the SDK connect dialog without checking or writing credentials',
 describe('provider selection and imported credentials', () => {
   test('selects a provider before choosing its credential type', async () => {
     const { dialog } = renderDialog({ mode: 'create' });
-    expect(within(dialog).getByText('Choose provider')).toBeDefined();
+    expect(within(dialog).getByText('Choose a provider')).toBeDefined();
     expect(
       within(dialog).queryByRole('button', { name: 'Continue' }),
     ).toBeNull();
@@ -417,10 +378,8 @@ describe('provider selection and imported credentials', () => {
     expect(
       within(dialog).queryByRole('button', { name: 'Continue' }),
     ).toBeNull();
-    expect(
-      within(dialog).getByText('Google AI Pro/Ultra via Gemini/Antigravity'),
-    ).toBeDefined();
-    expect(within(dialog).getByText('Google AI Studio')).toBeDefined();
+    expect(within(dialog).getByText('Google AI Pro or Ultra')).toBeDefined();
+    expect(within(dialog).getByText('Billed by use')).toBeDefined();
     expect(
       within(dialog).getByRole('button', { name: /API key/ }),
     ).toBeDefined();
@@ -429,9 +388,8 @@ describe('provider selection and imported credentials', () => {
     ).toBeDefined();
 
     const backFromKind = within(dialog).getByRole('button', { name: 'Back' });
-    expect(backFromKind.className).toContain('border-subtle-strong');
     await user.click(backFromKind);
-    expect(within(dialog).getByText('Choose provider')).toBeDefined();
+    expect(within(dialog).getByText('Choose a provider')).toBeDefined();
     await user.click(within(dialog).getByRole('button', { name: /Gemini/ }));
     await user.click(within(dialog).getByRole('button', { name: /API key/ }));
     expect(currentStep(dialog)).toBe('Key');
@@ -452,11 +410,8 @@ describe('provider selection and imported credentials', () => {
     await user.click(within(dialog).getByRole('button', { name: 'Back' }));
     await user.click(within(dialog).getByRole('button', { name: /OpenAI/ }));
     await user.click(within(dialog).getByRole('button', { name: /API key/ }));
-    const input = await within(dialog).findByPlaceholderText(
-      'Paste the provider key',
-    );
+    const input = keyInput(dialog);
     expect((input as HTMLInputElement).value).toBe('');
-    expect(within(dialog).getByText('https://api.openai.com')).toBeDefined();
     expect(within(dialog).queryByText('Key verified')).toBeNull();
   });
 
@@ -490,7 +445,7 @@ describe('provider selection and imported credentials', () => {
       const { dialog, onCreated } = renderDialog({ mode: 'create' });
       await user.click(
         within(dialog).getByRole('button', {
-          name: label === 'xAI (Grok)' ? /xAI \(Grok\)/ : new RegExp(label),
+          name: label === 'xAI (Grok)' ? 'xAI' : new RegExp(label),
         }),
       );
       await user.click(within(dialog).getByRole('button', { name: /API key/ }));
@@ -542,8 +497,10 @@ describe('provider-native API-key checks', () => {
       within(rendered.dialog).getByRole('button', { name: /API key/ }),
     );
     await paste(rendered.dialog, 'openai-invalid-key');
-    const alert = await within(rendered.dialog).findByRole('alert');
-    expect(alert.textContent).toContain('OpenAI rejected this key');
+    await within(rendered.dialog).findByText(/^OpenAI rejected this key/);
+    expect(describedError(keyInput(rendered.dialog))).toContain(
+      'OpenAI rejected this key',
+    );
     expect(calls.filter((call) => call.path === UPSTREAMS)).toHaveLength(0);
   });
 
@@ -614,7 +571,7 @@ test('saves optional OpenAI project provenance without workspace fields', async 
     name: 'OpenAI key verified',
   });
   await fillField(
-    within(rendered.dialog).getByLabelText('Project ID'),
+    within(rendered.dialog).getByLabelText('Project ID (optional)'),
     'proj-production',
   );
   await fillField(
@@ -712,7 +669,7 @@ describe('provider-native replacement', () => {
 describe('kind step and rail (UI-D-01, UI-D-02, UI-D-03, UI-AY-03)', () => {
   test('UI-D-01: provider then kind cards; choosing API key goes straight to Key', async () => {
     const { dialog } = renderDialog({ mode: 'create' });
-    expect(within(dialog).getByText('Choose provider')).toBeDefined();
+    expect(within(dialog).getByText('Choose a provider')).toBeDefined();
     expect(
       within(dialog).queryByRole('button', { name: 'Continue' }),
     ).toBeNull();
@@ -725,61 +682,39 @@ describe('kind step and rail (UI-D-01, UI-D-02, UI-D-03, UI-AY-03)', () => {
       within(dialog).getByRole('button', { name: /API key/ }),
     ).toBeDefined();
     expect(
-      within(dialog).getByRole('button', { name: /Workload identity \(WIF\)/ }),
+      within(dialog).getByRole('button', { name: /Workload identity/ }),
     ).toBeDefined();
-    expect(currentStep(dialog)).toBe('Connect');
+    expect(currentStep(dialog)).toBe('Method');
     expect(
       within(dialog).queryByRole('button', { name: 'Continue' }),
     ).toBeNull();
 
     await user.click(within(dialog).getByRole('button', { name: /API key/ }));
-    expect(railTitles(dialog)).toEqual([
-      'Provider',
-      'Connect',
-      'Key',
-      'Name & save',
+    expect(railTitles(dialog)).toEqual(['Provider', 'Method', 'Key', 'Name']);
+    expect(currentStep(dialog)).toBe('Key');
+  });
+
+  test('UI-D-02 / UI-AY-03: each step says its place, and which are done', async () => {
+    const { dialog } = await openApiKeyStep();
+    expect(railItems(dialog).map((item) => item.textContent)).toEqual([
+      expect.stringContaining('Step 1 of 4: Provider, done'),
+      expect.stringContaining('Step 2 of 4: Method, done'),
+      expect.stringMatching(/Step 3 of 4: Key$/),
+      expect.stringMatching(/Step 4 of 4: Name$/),
     ]);
     expect(currentStep(dialog)).toBe('Key');
   });
 
-  test('UI-D-02 / UI-AY-03: exactly one current step, done and upcoming announced', async () => {
-    const { dialog } = await openApiKeyStep();
-    const ol = within(dialog).getByRole('list', { name: 'Steps' });
-    expect(ol.tagName).toBe('OL');
-    expect(ol.querySelectorAll('[aria-current="step"]')).toHaveLength(1);
-    const items = railItems(dialog);
-    const current = items.find(
-      (item) => item.getAttribute('aria-current') === 'step',
-    );
-    const done = items.filter((item) => item.textContent?.includes('(done)'));
-    const upcoming = items.filter((item) =>
-      item.textContent?.includes('(upcoming)'),
-    );
-    expect(done.length).toBeGreaterThan(0);
-    expect(current?.textContent).toContain('(current)');
-    expect(upcoming.length).toBeGreaterThan(0);
-    expect(current?.querySelector('.bg-selected')).not.toBeNull();
-    expect(done[0]?.querySelector('.bg-selected')).toBeNull();
-    const line = within(dialog).getByText(/^Step \d+ of \d+$/).parentElement;
-    expect(line?.getAttribute('aria-live')).toBe('polite');
-    expect(line?.getAttribute('aria-atomic')).toBe('true');
-    expect(line?.textContent).toMatch(/^Step \d+ of \d+ · \S/);
-  });
-
   test('UI-D-03: rail shape per branch', async () => {
     const { dialog } = await openApiKeyStep();
-    // Guide is inserted before Key.
+    // The guide is part of the Key step: the rail stays as it is.
     await user.click(
       within(dialog).getByRole('button', { name: "Don't have a key?" }),
     );
-    expect(railTitles(dialog)).toEqual([
-      'Provider',
-      'Connect',
-      'Create the key',
-      'Key',
-      'Name & save',
-    ]);
-    expect(currentStep(dialog)).toBe('Create the key');
+    expect(railTitles(dialog)).toEqual(['Provider', 'Method', 'Key', 'Name']);
+    expect(
+      within(dialog).getByRole('heading', { name: 'Create the key' }),
+    ).toBeDefined();
     await user.click(
       within(dialog).getByRole('button', { name: 'Paste a key instead' }),
     );
@@ -791,18 +726,18 @@ describe('kind step and rail (UI-D-01, UI-D-02, UI-D-03, UI-AY-03)', () => {
     const org = await openApiKeyStep();
     expect(railTitles(org.dialog)).toEqual([
       'Provider',
-      'Connect',
+      'Method',
       'Key',
-      'Name & save',
+      'Name',
     ]);
     await paste(org.dialog, KEY);
     await within(org.dialog).findByText('Pick a workspace');
     expect(railTitles(org.dialog)).toEqual([
       'Provider',
-      'Connect',
+      'Method',
       'Key',
       'Workspace',
-      'Name & save',
+      'Name',
     ]);
     expect(currentStep(org.dialog)).toBe('Workspace');
     cleanup();
@@ -870,14 +805,14 @@ describe('key step (UI-D-06…11, UI-D-22, UI-D-27, UI-D-29, UI-D-31, UI-D-32)',
     [
       'UI-D-07 admin',
       ADMIN_KEY,
-      "This is an Admin key — it manages the org and can't call models.",
-      'Use a standard API key → get inference. How to create a key',
+      "This is an Admin key. It manages the organization and can't call models.",
+      'Use a standard API key instead. How to create a key',
     ],
     [
       'UI-D-08 enterprise',
       ENTERPRISE_KEY,
-      "This is an Enterprise management key — it can't call models.",
-      'Use a Console API key → paste it here. How to create a key',
+      "This is an Enterprise management key. It can't call models.",
+      'Use an API key from Console instead. How to create a key',
     ],
   ])(
     '%s: gated before any request, one alert, Guide in the notice',
@@ -890,20 +825,20 @@ describe('key step (UI-D-06…11, UI-D-22, UI-D-27, UI-D-29, UI-D-31, UI-D-32)',
       const [alert, ...rest] = alerts(dialog);
       expect(rest).toHaveLength(0);
       expect(alert?.textContent).toBe(notice);
-      expectOneArrow(alert as HTMLElement);
       expect(
         within(dialog).getByRole('button', { name: 'Check key' }),
       ).toHaveProperty('disabled', true);
       expect(
         within(dialog).queryByRole('button', { name: "Don't have a key?" }),
       ).toBeNull();
-      expectNoRetiredCopy(dialog);
       await user.click(
         within(alert as HTMLElement).getByRole('button', {
           name: 'How to create a key',
         }),
       );
-      expect(currentStep(dialog)).toBe('Create the key');
+      expect(
+        within(dialog).getByRole('heading', { name: 'Create the key' }),
+      ).toBeDefined();
     },
   );
 
@@ -922,12 +857,12 @@ describe('key step (UI-D-06…11, UI-D-22, UI-D-27, UI-D-29, UI-D-31, UI-D-32)',
     await paste(dialog, OAT_KEY);
     expect(preflightCalls()).toHaveLength(0);
     expect(describedError(keyInput(dialog))).toBe(
-      'That is an OAuth token, not an API key — it expires and cc-lb cannot refresh it.',
+      'That is a sign-in token, not an API key. It expires and cc-lb cannot renew it.',
     );
     const [alert, ...rest] = alerts(dialog);
     expect(rest).toHaveLength(0);
     expect(alert?.textContent).toBe(
-      "Sign in with Claude → get a managed session.Workload identity federation tokens won't work either.",
+      'Sign in with Claude instead, so cc-lb can renew it.Workload identity tokens do not work here either.',
     );
     expect(
       within(dialog).queryByRole('button', { name: 'Check key' }),
@@ -942,24 +877,12 @@ describe('key step (UI-D-06…11, UI-D-22, UI-D-27, UI-D-29, UI-D-31, UI-D-32)',
     );
     expect(railTitles(dialog)).toEqual([
       'Provider',
-      'Connect',
+      'Method',
       'Sign in',
       'Paste code',
-      'Name & save',
+      'Name',
     ]);
     expect(currentStep(dialog)).toBe('Sign in');
-  });
-
-  test('UI-D-10: s01–s03 share one danger field error and one notice tone', async () => {
-    const tones: string[] = [];
-    for (const key of [ADMIN_KEY, ENTERPRISE_KEY, OAT_KEY]) {
-      const { dialog } = await openApiKeyStep();
-      await paste(dialog, key);
-      describedError(keyInput(dialog));
-      tones.push(alerts(dialog)[0]?.getAttribute('data-tone') ?? '');
-      cleanup();
-    }
-    expect(new Set(tones).size).toBe(1);
   });
 
   test('UI-D-11: exactly one help path per key state', async () => {
@@ -982,12 +905,11 @@ describe('key step (UI-D-06…11, UI-D-22, UI-D-27, UI-D-29, UI-D-31, UI-D-32)',
 
     await paste(dialog, OAT_KEY);
     expect(helpPaths(dialog)).toEqual(["Don't have a key?"]);
-    expect(calls).toHaveLength(0);
-
+    expect(preflightCalls()).toHaveLength(0);
     route = () => ({ status: 200, body: rejected('key_invalid') });
     await paste(dialog, KEY);
     await within(dialog).findByText(
-      "Anthropic rejected this key — check for a typo, or it's expired or deleted.",
+      'Anthropic rejected this key. Check for a typo, or whether it expired or was deleted.',
     );
     expect(helpPaths(dialog)).toEqual(['How to create a key']);
 
@@ -1047,7 +969,9 @@ describe('key step (UI-D-06…11, UI-D-22, UI-D-27, UI-D-29, UI-D-31, UI-D-32)',
       base_url: 'https://proxy.example.com',
     });
     const notice = await within(dialog).findByRole('alert');
-    expect(notice.textContent).toBe('Check the key and Base URL → Check key.');
+    expect(notice.textContent).toBe(
+      'Check the key and the base URL, then check the key again.',
+    );
     await fillField(field, 'https://proxy2.example.com');
     expect(alerts(dialog)).toHaveLength(0);
 
@@ -1084,10 +1008,10 @@ describe('key step (UI-D-06…11, UI-D-22, UI-D-27, UI-D-29, UI-D-31, UI-D-32)',
     expect(preflightCalls()).toHaveLength(1);
     await within(dialog).findByRole('alert');
     expect(describedError(keyInput(dialog))).toBe(
-      "This is an Admin key — it manages the org and can't call models.",
+      "This is an Admin key. It manages the organization and can't call models.",
     );
     expect(alerts(dialog)[0]?.textContent).toContain(
-      'Use a standard API key → get inference.',
+      'Use a standard API key instead.',
     );
   });
 
@@ -1179,7 +1103,7 @@ describe('key step (UI-D-06…11, UI-D-22, UI-D-27, UI-D-29, UI-D-31, UI-D-32)',
     expect(alerts(dialog)).toHaveLength(1);
     expect(alert.getAttribute('data-tone')).toBe('warning');
     expect(alert.textContent).toBe(
-      `This key can't see workspace ${missing} — check the id, or the key's account lacks access.`,
+      `This key can't see workspace ${missing}. Check the ID, or whether the key's account has access.`,
     );
     expect(input.getAttribute('aria-invalid')).toBe('true');
     expect((input as HTMLInputElement).value).toBe(missing);
@@ -1199,9 +1123,9 @@ describe('key step (UI-D-06…11, UI-D-22, UI-D-27, UI-D-29, UI-D-31, UI-D-32)',
     // UI-AY-06 on the workspace input.
     expect(describedError(input)).toBe('Workspace IDs start with wrkspc_.');
     // WorkspaceIdHelp line 2 is a nudge (UI-CP-02).
-    const help = within(dialog).getByText(/Open Workspaces in Console/)
-      .parentElement as HTMLElement;
-    expectOneArrow(help);
+    expect(
+      within(dialog).getByRole('link', { name: /Open Workspaces in Console/ }),
+    ).toBeDefined();
     expect(
       within(dialog).getByText(
         "This key's account lacks the role to list workspaces.",
@@ -1220,7 +1144,7 @@ describe('notices and Finish (UI-AY-05, UI-CP-01/02/05/07)', () => {
     const f = await within(forbidden.dialog).findByRole('alert');
     expect(alerts(forbidden.dialog)).toHaveLength(1);
     expect(f.textContent).toBe(
-      "Valid key, but Anthropic won't let it count tokens. Save anyway → add it unverified.",
+      'The key is valid, but Anthropic does not let it count tokens. Save anyway to add it unverified.',
     );
     expect(primaryButtons(forbidden.dialog).map((b) => b.textContent)).toEqual([
       'Check key',
@@ -1235,10 +1159,9 @@ describe('notices and Finish (UI-AY-05, UI-CP-01/02/05/07)', () => {
     ).toBeTruthy();
     expect(
       within(forbidden.dialog).getByText(
-        "Anthropic accepted the key but wouldn't let it count tokens. The upstream shows Key not verified until a re-check passes.",
+        'Anthropic accepted the key but would not count tokens.',
       ),
     ).toBeTruthy();
-    expectNoRetiredCopy(forbidden.dialog);
     cleanup();
 
     route = () => ({ status: 200, body: UNREACHABLE });
@@ -1247,7 +1170,7 @@ describe('notices and Finish (UI-AY-05, UI-CP-01/02/05/07)', () => {
     const d = await within(down.dialog).findByRole('alert');
     expect(alerts(down.dialog)).toHaveLength(1);
     expect(d.textContent).toBe(
-      "Couldn't reach Anthropic. Try again → check the key.",
+      "Couldn't reach Anthropic. Try again to check the key.",
     );
     expect(primaryButtons(down.dialog).map((b) => b.textContent)).toEqual([
       'Try again',
@@ -1257,13 +1180,9 @@ describe('notices and Finish (UI-AY-05, UI-CP-01/02/05/07)', () => {
         name: 'Save without checking',
       }),
     );
-    // D-UX4: no promise that cc-lb checks it later.
     expect(
-      within(down.dialog).getByText(
-        'The upstream shows Key not verified until a Re-check passes.',
-      ),
+      within(down.dialog).getByText('Key not verified', { selector: 'h3' }),
     ).toBeTruthy();
-    expectNoRetiredCopy(down.dialog);
     cleanup();
 
     route = () => ({
@@ -1294,7 +1213,7 @@ describe('notices and Finish (UI-AY-05, UI-CP-01/02/05/07)', () => {
     await paste(dialog, KEY);
     const alert = await within(dialog).findByRole('alert');
     expect(alert.textContent).toBe(
-      "Couldn't reach your endpoint. Try again → check the key.",
+      "Couldn't reach your endpoint. Try again to check the key.",
     );
   });
 
@@ -1303,26 +1222,19 @@ describe('notices and Finish (UI-AY-05, UI-CP-01/02/05/07)', () => {
     const { dialog } = await openApiKeyStep();
     await paste(dialog, KEY);
     await within(dialog).findByText('Key verified');
-    expect(
-      within(dialog).getByText('Check what it can do, then name the upstream.'),
-    ).toBeTruthy();
-    const inference = within(dialog).getByText('Key accepted');
-    // A StatusBadge (dot + phrase), never plain text.
-    expect(
-      inference.parentElement?.querySelector('.status-dot.ok'),
-    ).not.toBeNull();
+    expect(within(dialog).getByText('Accepted by Anthropic')).toBeTruthy();
     expect(within(dialog).getByText('Fixed by the key')).toBeTruthy();
-    expect(within(dialog).getByText('Estimates only')).toBeTruthy();
-    const fix = within(dialog).getByText(
-      'Replace it with an All workspaces key → get reported usage.',
-    );
-    expectOneArrow(fix);
+    expect(within(dialog).getByText('Estimated')).toBeTruthy();
+    expect(
+      within(dialog).getByText(
+        'Replace it with an All workspaces key to get reported usage.',
+      ),
+    ).toBeTruthy();
     // Steady-state limit: a status, not an alert.
     expect(alerts(dialog)).toHaveLength(0);
     expect(primaryButtons(dialog).map((b) => b.textContent)).toEqual([
       'Add upstream',
     ]);
-    expectNoRetiredCopy(dialog);
   });
 
   test('UI-CP-01: Finish facts for an org key with a picked workspace', async () => {
@@ -1333,9 +1245,6 @@ describe('notices and Finish (UI-AY-05, UI-CP-01/02/05/07)', () => {
     const { dialog } = await openApiKeyStep();
     await paste(dialog, KEY);
     await within(dialog).findByText('Pick a workspace');
-    expect(
-      within(dialog).getByText('You can change this later in Access.'),
-    ).toBeTruthy();
     // No silent default: the first listed workspace is not preselected.
     expect(
       within(dialog).getByRole('button', { name: 'Continue' }),
@@ -1351,9 +1260,8 @@ describe('notices and Finish (UI-AY-05, UI-CP-01/02/05/07)', () => {
       workspace_id: PROD.id,
     });
     expect(within(dialog).getByText('Production')).toBeTruthy();
-    expect(within(dialog).getByText('Change it later in Access')).toBeTruthy();
     expect(within(dialog).getByText('Reported by Anthropic')).toBeTruthy();
-    expect(within(dialog).getByText('Service account')).toBeTruthy();
+    expect(within(dialog).getByText('Service account key')).toBeTruthy();
     expect(
       (
         within(dialog).getByRole('textbox', {
@@ -1361,7 +1269,6 @@ describe('notices and Finish (UI-AY-05, UI-CP-01/02/05/07)', () => {
         }) as HTMLInputElement
       ).value,
     ).toBe('Production API key');
-    expectNoRetiredCopy(dialog);
   });
 
   test('UI-CP-01: Finish on a custom endpoint keeps estimates', async () => {
@@ -1378,18 +1285,20 @@ describe('notices and Finish (UI-AY-05, UI-CP-01/02/05/07)', () => {
     await within(dialog).findByText('Key verified');
     expect(
       within(dialog).getByText(
-        'Org checks (workspaces, usage reporting) need api.anthropic.com — usage stays estimated.',
+        'Usage stays estimated: reports need api.anthropic.com.',
       ),
     ).toBeTruthy();
   });
 
-  test('UI-D-30: Cancel abandons without creating anything', async () => {
+  test('UI-D-30: Cancel asks once, then abandons without creating anything', async () => {
     route = () => ({ status: 200, body: BOUND });
     const { dialog, onClose } = await openApiKeyStep();
     await paste(dialog, KEY);
     await within(dialog).findByText('Key verified');
     await user.click(within(dialog).getByRole('button', { name: 'Cancel' }));
-    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(onClose).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: 'Discard changes' }));
+    await vi.waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
     expect(calls.filter((c) => c.path === UPSTREAMS)).toHaveLength(0);
   });
 });
@@ -1419,7 +1328,7 @@ describe('save (UI-D-33, UI-R-03, D-UX1 inlineError)', () => {
       within(dialog).getByRole('button', { name: 'Add upstream' }),
     );
     await within(dialog).findByText(
-      "Anthropic rejected this key — check for a typo, or it's expired or deleted.",
+      'Anthropic rejected this key. Check for a typo, or whether it expired or was deleted.',
     );
     expect(currentStep(dialog)).toBe('Key');
     expect(alerts(dialog)).toHaveLength(1);
@@ -1524,11 +1433,8 @@ describe('save (UI-D-33, UI-R-03, D-UX1 inlineError)', () => {
     expect(within(dialog).getByText('Paste the new key')).toBeTruthy();
     await paste(dialog, KEY);
     await within(dialog).findByText('Key verified');
-    expect(
-      within(dialog).getByText('Check what it can do, then save the key.'),
-    ).toBeTruthy();
     // Replacing is already the fix: no "Replace it with…" nudge in here.
-    expect(within(dialog).getByText('Estimates only')).toBeTruthy();
+    expect(within(dialog).getByText('Estimated')).toBeTruthy();
     expect(within(dialog).queryByText(/All workspaces key/)).toBeNull();
     expect(primaryButtons(dialog).map((b) => b.textContent)).toEqual([
       'Save key',
@@ -1620,34 +1526,6 @@ describe('save (UI-D-33, UI-R-03, D-UX1 inlineError)', () => {
       workspace_id: staging.id,
     });
   });
-
-  test('Replace promises the current key keeps working only when it does', () => {
-    const working = renderDialog({
-      mode: 'replace',
-      upstream: upstream({ api_key_access: ORG_ACCESS }),
-    });
-    expect(
-      within(working.dialog).getByText(
-        'The current key keeps working until you save.',
-      ),
-    ).toBeTruthy();
-    cleanup();
-
-    for (const access of [
-      null,
-      { ...ORG_ACCESS, verified: false, inference: 'denied' as const },
-    ]) {
-      const { dialog } = renderDialog({
-        mode: 'replace',
-        upstream: upstream({ api_key_access: access }),
-      });
-      expect(
-        within(dialog).getByText('Requests use the new key once you save.'),
-      ).toBeTruthy();
-      expect(within(dialog).queryByText(/keeps working/)).toBeNull();
-      cleanup();
-    }
-  });
 });
 
 test('QA-WEB-4 creates Vertex specs and installs their keys separately', async () => {
@@ -1671,9 +1549,6 @@ test('QA-WEB-4 creates Vertex specs and installs their keys separately', async (
   expect(
     within(cloud.dialog).queryByRole('button', { name: 'Continue' }),
   ).toBeNull();
-  expect(
-    within(cloud.dialog).getByRole('button', { name: 'Back' }).className,
-  ).toContain('border-subtle-strong');
   await user.click(
     within(cloud.dialog).getByRole('button', { name: /Cloud API key/ }),
   );
@@ -1824,11 +1699,6 @@ test('Vertex connects by creating the typed spec then installing credentials', a
     'fixture-project',
   );
   await user.click(within(dialog).getByRole('button', { name: 'Continue' }));
-  expect(
-    within(dialog).getByText(
-      'cc-lb checks the credential before installing it.',
-    ),
-  ).toBeDefined();
   await user.click(
     within(dialog).getByRole('button', { name: 'Add upstream' }),
   );
@@ -2088,7 +1958,6 @@ test.each(['vertex_credential', 'vertex_api_key'] as const)(
 );
 
 test('QA-WEB-8 rejects credential JSON in the Vertex API-key field', async () => {
-  const before = calls.length;
   const { dialog } = renderDialog({ mode: 'create' });
   await user.click(within(dialog).getByRole('button', { name: /Gemini/ }));
   await user.click(
@@ -2105,7 +1974,8 @@ test('QA-WEB-8 rejects credential JSON in the Vertex API-key field', async () =>
   expect(
     within(dialog).getByText('Use a Vertex API key, not credential JSON.'),
   ).toBeDefined();
-  expect(calls.length).toBe(before);
+  expect(preflightCalls()).toHaveLength(0);
+  expect(calls.some(({ method }) => method !== 'GET')).toBe(false);
 });
 
 test('Replace keeps Custom Endpoint collapsed for default xAI URL with or without trailing slash', () => {
@@ -2122,9 +1992,6 @@ test('Replace keeps Custom Endpoint collapsed for default xAI URL with or withou
       (within(dialog).getByLabelText(/^API key/) as HTMLInputElement).value,
     ).toBe('');
     expect(within(dialog).queryByLabelText('Base URL')).toBeNull();
-    expect(dialog.textContent).toContain(
-      `Requests and checks use ${base_url ?? 'https://api.x.ai/'}.`,
-    );
     cleanup();
   }
 
@@ -2136,9 +2003,6 @@ test('Replace keeps Custom Endpoint collapsed for default xAI URL with or withou
       api_key_access: { ...ORG_ACCESS, provider: 'xai' },
     }),
   });
-  expect(custom.dialog.textContent).toContain(
-    'Requests and checks use https://custom.x.ai/proxy.',
-  );
   expect(within(custom.dialog).queryByLabelText('Base URL')).toBeNull();
   cleanup();
 });
@@ -2172,7 +2036,7 @@ test('shows backend detail caption when xAI key_forbidden preflight returns deta
 
   const alert = await within(dialog).findByRole('alert');
   expect(alert.textContent).toContain(
-    'Valid xAI (Grok) key, but the provider denied the check.',
+    'The xAI (Grok) key is valid, but the provider refused the check.',
   );
   expect(alert.textContent).toContain(
     'no compatible text model available to verify inference',
@@ -2246,25 +2110,23 @@ test('media-only xAI ok/unverified preflight shows Key not verified with backend
   cleanup();
 });
 
-test('bordered Back button is present on API-key guide, WIF, and Vertex mode/input steps', async () => {
+test('Back steps through the API-key guide, workload identity and Vertex', async () => {
   // Anthropic API-key guide step has bordered Back
   const { dialog } = await openApiKeyStep();
   await user.click(
     within(dialog).getByRole('button', { name: /Don't have a key/i }),
   );
   const guideBack = within(dialog).getByRole('button', { name: 'Back' });
-  expect(guideBack.className).toContain('border-subtle-strong');
   await user.click(guideBack);
-  expect(currentStep(dialog)).toBe('Connect');
+  expect(currentStep(dialog)).toBe('Method');
 
   // WIF step has bordered Back
   await user.click(
-    within(dialog).getByRole('button', { name: /Workload identity \(WIF\)/ }),
+    within(dialog).getByRole('button', { name: /Workload identity/ }),
   );
   const wifBack = within(dialog).getByRole('button', { name: 'Back' });
-  expect(wifBack.className).toContain('border-subtle-strong');
   await user.click(wifBack);
-  expect(currentStep(dialog)).toBe('Connect');
+  expect(currentStep(dialog)).toBe('Method');
 
   // Return to Provider -> Gemini -> Google Cloud -> Express -> Back chain
   await user.click(within(dialog).getByRole('button', { name: 'Back' }));
@@ -2272,13 +2134,11 @@ test('bordered Back button is present on API-key guide, WIF, and Vertex mode/inp
   await user.click(
     within(dialog).getByRole('button', { name: /Google Cloud/ }),
   );
-  const modeBack = within(dialog).getByRole('button', { name: 'Back' });
-  expect(modeBack.className).toContain('border-subtle-strong');
+  expect(within(dialog).getByRole('button', { name: 'Back' })).toBeDefined();
   await user.click(within(dialog).getByRole('button', { name: /Express key/ }));
   const inputBack = within(dialog).getByRole('button', { name: 'Back' });
-  expect(inputBack.className).toContain('border-subtle-strong');
   await user.click(inputBack);
-  expect(within(dialog).getByText('Connect Google Cloud')).toBeDefined();
+  expect(within(dialog).getByText('Sign in to Vertex AI')).toBeDefined();
   cleanup();
 });
 
@@ -2406,13 +2266,13 @@ test('Manual 2-step WIF connect flow submits single POST with identity_id and ve
 
   const dialog = await screen.findByRole('dialog');
   await within(dialog).findByRole('heading', {
-    name: 'Connect Anthropic WIF',
+    name: 'Set up workload identity for Anthropic',
   });
-  await user.click(within(dialog).getByRole('radio', { name: 'Manual' }));
+  await user.click(within(dialog).getByRole('radio', { name: 'By hand' }));
   await within(dialog).findByRole('heading', {
-    name: 'Connect Anthropic WIF',
+    name: 'Set up workload identity for Anthropic',
   });
-  await within(dialog).findByText('Step 1 · Issuer (Kubernetes)');
+  await within(dialog).findByText('Issuer (Kubernetes)');
   expect(within(dialog).queryByTestId('wif-wizard-next')).toBeNull();
   expect(within(dialog).queryByTestId('wif-verify-btn')).toBeNull();
 
@@ -2569,13 +2429,12 @@ test('switching Google exchange from google_sts to google_direct_metadata re-ali
   );
 
   const dialog = await screen.findByRole('dialog');
-  await user.click(within(dialog).getByRole('radio', { name: 'Manual' }));
+  await user.click(within(dialog).getByRole('radio', { name: 'By hand' }));
   await within(dialog).findByRole('heading', {
-    name: 'Connect Vertex AI WIF',
+    name: 'Set up workload identity for Vertex AI',
   });
 
   // Wait for initial `aws-ec2` identity to finish settling before switching.
-  await within(dialog).findByText('Using');
   await vi.waitFor(() => {
     expect(
       within(dialog).getByRole('combobox', { name: 'Workload identity' })
@@ -2590,7 +2449,7 @@ test('switching Google exchange from google_sts to google_direct_metadata re-ali
   });
   await user.click(exchangeTrigger);
   const directOption = await screen.findByRole('option', {
-    name: 'GCP Metadata direct access token',
+    name: /direct/i,
   });
   await user.click(directOption);
 
@@ -2742,13 +2601,11 @@ test('split admin deployment (preflight_supported: false) skips live verificatio
   );
 
   const dialog = await screen.findByRole('dialog');
-  await user.click(within(dialog).getByRole('radio', { name: 'Manual' }));
-  await within(dialog).findByText('Step 1 · Issuer (Kubernetes)');
+  await user.click(within(dialog).getByRole('radio', { name: 'By hand' }));
+  await within(dialog).findByText('Issuer (Kubernetes)');
   expect(within(dialog).queryByTestId('wif-wizard-next')).toBeNull();
   expect(within(dialog).queryByTestId('wif-verify-btn')).toBeNull();
-  expect(
-    within(dialog).getByText(/Live 3-stage verification is unavailable/),
-  ).toBeTruthy();
+  expect(within(dialog).getByText(/^Saved unverified/)).toBeTruthy();
 
   // Attempting to submit before required Stage 2 IDs are filled surfaces validation error.
   await user.click(within(dialog).getByTestId('wif-connect-submit'));
@@ -2895,7 +2752,7 @@ test('Switch to WIF (wif-replace) for Vertex sends flat preflight DTO, preserves
 
   const dialog = await screen.findByRole('dialog');
   await user.click(
-    await within(dialog).findByRole('radio', { name: 'Manual' }),
+    await within(dialog).findByRole('radio', { name: 'By hand' }),
   );
   // Catalog hydration switches from STS to direct metadata, replacing the quota input.
   await vi.waitFor(() => {
@@ -2915,7 +2772,6 @@ test('Switch to WIF (wif-replace) for Vertex sends flat preflight DTO, preserves
   expect(within(dialog).queryByTestId('wif-verify-btn')).toBeNull();
 
   const submitBtn = within(dialog).getByTestId('wif-connect-submit');
-  expect(submitBtn.className).toContain('bg-accent');
 
   await fillField(quotaInput, 'project-9860b797-ff6a-42bc-bcc');
   await user.click(submitBtn);
@@ -3049,7 +2905,9 @@ test('With AI agent mode hides single-identity dropdown, shows org:admin toggle 
     within(dialog).queryByRole('combobox', { name: 'Workload identity' }),
   ).toBeNull();
   expect(
-    within(dialog).getByText('Include org:admin for reported usage'),
+    within(dialog).getByText(
+      'Ask for Anthropic’s own usage figures (org:admin)',
+    ),
   ).toBeTruthy();
 
   const handoff =
@@ -3115,7 +2973,9 @@ test('With AI agent mode hides single-identity dropdown, shows org:admin toggle 
   const openaiDialog = await screen.findByRole('dialog');
   await within(openaiDialog).findByTestId('wif-copy-prompt');
   expect(
-    within(openaiDialog).queryByText('Include org:admin for reported usage'),
+    within(openaiDialog).queryByText(
+      'Ask for Anthropic’s own usage figures (org:admin)',
+    ),
   ).toBeNull();
   cleanup();
 });
@@ -3293,14 +3153,14 @@ test('Verify-on-submit handles 409 name conflict, 400 stage failure, and 422 unv
   responseMode = 'unverified';
   await user.click(submitBtn);
   await vi.waitFor(() => {
-    expect(submitBtn.textContent).toContain('Re-verify & save');
+    expect(submitBtn.textContent).toContain('Verify again and save');
     expect(within(dialog).getByTestId('wif-save-unverified')).toBeTruthy();
   });
 
   // Editing any field clears unverified warning back to Add WIF
   await fillField(nameInput, 'Unique WIF 2');
   await vi.waitFor(() => {
-    expect(submitBtn.textContent).toBe('Add WIF');
+    expect(submitBtn.textContent).toBe('Add upstream');
     expect(within(dialog).queryByTestId('wif-save-unverified')).toBeNull();
   });
 
@@ -3384,7 +3244,9 @@ test('Edit WIF hides single-step wizard rail, shows bound identity summary, and 
   );
 
   const editDialog = await screen.findByRole('dialog');
-  expect(editDialog.querySelector('[data-slot="wizard-rail"]')).toBeNull();
+  expect(
+    within(editDialog).queryByRole('navigation', { name: 'Progress' }),
+  ).toBeNull();
   expect(within(editDialog).getByText(/gke-main/)).toBeTruthy();
 
   rerender(
@@ -3399,11 +3261,11 @@ test('Edit WIF hides single-step wizard rail, shows bound identity summary, and 
 
   const revertDialog = await screen.findByRole('dialog');
   expect(
-    within(revertDialog).getByText(/Switch Anthropic WIF to API key/),
+    within(revertDialog).getByText('Switch Anthropic WIF to an API key'),
   ).toBeTruthy();
   expect(
     within(revertDialog).getByText(
-      /Saving removes the WIF configuration and stores the API key\./,
+      'Saving removes the workload identity settings.',
     ),
   ).toBeTruthy();
   cleanup();

@@ -84,7 +84,7 @@ describe('exact coupon scope and usage', () => {
     const presentation = presentCoupon(coupon, [quota('7d', 1)], FRESH);
     expect(presentation.hasFullTarget).toBe(true);
     expect(couponUsageLabel(presentation.targets[0])).toBe(
-      '100% used · coupon snapshot',
+      '100% used, from the reset offer',
     );
     expect(status.at_limit).toBe(false);
     expect(deriveCouponNudge(status, [quota('7d', 1)], NOW).kind).toBe('quiet');
@@ -121,10 +121,10 @@ describe('exact coupon scope and usage', () => {
       '7d_overage_included',
     ]);
     expect(presentation.fullNonTargets.map((reading) => reading.label)).toEqual(
-      ['Weekly'],
+      ['Weekly limit'],
     );
     expect(couponUsageLabel(presentation.targets[0])).toBe(
-      '0% used · coupon snapshot',
+      '0% used, from the reset offer',
     );
   });
 
@@ -134,10 +134,12 @@ describe('exact coupon scope and usage', () => {
       [quota('7d_fable', 1)],
       FRESH,
     );
-    expect(couponWindowLabel('7d_overage_included')).toBe('Weekly (Fable)');
+    expect(couponWindowLabel('7d_overage_included')).toBe(
+      'Weekly limit, Fable only',
+    );
     expect(presentation.targets[0]).toMatchObject({
       window: '7d_overage_included',
-      label: 'Weekly (Fable)',
+      label: 'Weekly limit, Fable only',
       percentUsed: 100,
       state: 'fresh',
       source: 'quota',
@@ -158,7 +160,7 @@ describe('exact coupon scope and usage', () => {
     expect(presentation.fullNonTargets).toHaveLength(1);
     expect(presentation.fullNonTargets[0]).toMatchObject({
       window: '7d_fable',
-      label: 'Weekly (Fable)',
+      label: 'Weekly limit, Fable only',
       percentUsed: 100,
     });
   });
@@ -171,7 +173,7 @@ describe('exact coupon scope and usage', () => {
       source: 'quota',
     });
     expect(couponUsageLabel(presentation.targets[0])).toBe(
-      '42% used · quota snapshot',
+      '42% used, from the last limit reading',
     );
   });
 
@@ -192,7 +194,7 @@ describe('exact coupon scope and usage', () => {
       FRESH,
     );
     expect(couponUsageLabel(presentation.targets[0])).toBe(
-      '100% used · stale quota snapshot',
+      '100% used, old reading from the last limit reading',
     );
     expect(presentation.hasFullTarget).toBe(false);
     expect(presentation.fullNonTargets).toEqual([]);
@@ -205,7 +207,7 @@ describe('exact coupon scope and usage', () => {
       { providerFresh: false },
     );
     expect(couponUsageLabel(presentation.targets[0])).toBe(
-      '100% used · stale coupon snapshot',
+      '100% used, old reading from the reset offer',
     );
     expect(presentation.hasFullTarget).toBe(false);
   });
@@ -218,7 +220,7 @@ describe('exact coupon scope and usage', () => {
         [quota('7d', 0, state)],
         FRESH,
       );
-      expect(couponUsageLabel(presentation.targets[0])).toBe('Usage unknown');
+      expect(couponUsageLabel(presentation.targets[0])).toBe('use unknown');
       expect(presentation.targets[0].percentUsed).toBeNull();
     },
   );
@@ -229,7 +231,7 @@ describe('exact coupon scope and usage', () => {
       [quota('7d', Number.POSITIVE_INFINITY)],
       FRESH,
     );
-    expect(couponUsageLabel(presentation.targets[0])).toBe('Usage unknown');
+    expect(couponUsageLabel(presentation.targets[0])).toBe('use unknown');
     expect(presentation.targets[0].percentUsed).toBeNull();
   });
 
@@ -247,12 +249,14 @@ describe('exact coupon scope and usage', () => {
       gives_back_weekly: true,
       clears: ['5h', '7d_overage_included'],
     });
-    expect(couponScopeLabel(full)).toBe('Weekly, Weekly (Fable)');
+    expect(couponScopeLabel(full)).toBe(
+      'Weekly limit, Weekly limit, Fable only',
+    );
     expect(couponScopeLabel(fableOnly)).toBe(
-      'Weekly (Fable portion), Weekly (Fable)',
+      'Weekly limit, Fable share, Weekly limit, Fable only',
     );
     expect(couponScopeLabel(fableWithFiveHour)).toBe(
-      '5-hour, Weekly (Fable portion), Weekly (Fable)',
+      '5-hour limit, Weekly limit, Fable share, Weekly limit, Fable only',
     );
     expect(couponScopeLabel(grant({ clears: [] }))).toBe('Scope not reported');
   });
@@ -476,9 +480,9 @@ describe('provider-specific reset semantics', () => {
       percent_used: { '7d_overage_included': 0, '7d': 100 },
     });
     expect(isFableRebateGrant(live)).toBe(true);
-    expect(couponProductLabel(live)).toBe('Fable usage reset');
+    expect(couponProductLabel(live)).toBe('Fable reset');
     expect(couponScopeLabel(live)).toBe(
-      'Weekly (Fable portion), Weekly (Fable)',
+      'Weekly limit, Fable share, Weekly limit, Fable only',
     );
     const observed = presentCoupon(live, [quota('7d_fable', 0)], FRESH);
     expect(observed.targets[0].window).toBe('7d_overage_included');
@@ -487,12 +491,14 @@ describe('provider-specific reset semantics', () => {
 
   it('does not infer a full-account reset from unknown taxonomy or unknown scopes', () => {
     const unknown = grant({ type: 'future', clears: ['future_window'] });
-    expect(couponProductLabel(unknown)).toBe('Reset coupon');
-    expect(couponScopeLabel(unknown)).toBe('Provider-defined scope');
+    expect(couponProductLabel(unknown)).toBe('Limit reset');
+    expect(couponScopeLabel(unknown)).toBe('Another limit of the provider');
     expect(
       presentCoupon(unknown, [quota('7d', 1)], FRESH).targets[0].state,
     ).toBe('unknown');
-    expect(couponProductLabel(grant({ type: 'weekly' }))).toBe('Weekly reset');
+    expect(couponProductLabel(grant({ type: 'weekly' }))).toBe(
+      'Weekly limit reset',
+    );
     expect(isFableRebateGrant(grant({ type: 'full' }))).toBe(false);
   });
 
@@ -587,15 +593,15 @@ describe('reset completion and quota refresh copy', () => {
       ...response,
       usage_refresh: 'refreshed',
     });
-    expect(copy).toContain('Usage reloaded from the provider');
+    expect(copy).toBe('The limits were reset.');
     expect(copy).not.toContain('routing');
   });
 
   it('preserves successful reset when quota refresh fails without urging another coupon', () => {
     const copy = couponClaimMessage({ ...response, usage_refresh: 'failed' });
-    expect(copy).toContain('Reset completed');
-    expect(copy).toContain('quota refresh failed');
-    expect(copy).not.toContain('another coupon');
+    expect(copy).toContain('The limits were reset');
+    expect(copy).toContain('could not be loaded');
+    expect(copy).not.toContain('another');
   });
 
   it('treats AlreadyRedeemed as success and NothingToReset as no consumption', () => {
@@ -609,13 +615,13 @@ describe('reset completion and quota refresh copy', () => {
     const data = openAIStatus();
     expect(
       couponClaimMessage({ ...response, result: 'not_limited' }),
-    ).toContain('No coupon was used');
+    ).toContain('No limit reset was spent');
     expect(data.openai?.available_count).toBe(2);
   });
 
   it.each([
-    ['not_limited', 'No coupon was used.'],
-    ['unavailable', 'The selected coupon is unavailable.'],
+    ['not_limited', 'No limit reset was spent.'],
+    ['unavailable', 'This limit reset is not available.'],
   ] as const)(
     'shows an OpenAI %s reason when available',
     (result, fallback) => {

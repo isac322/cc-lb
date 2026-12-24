@@ -151,7 +151,10 @@ export function TopPrincipals({
   const [query, setQuery] = useState('');
   const box = useRef<HTMLDivElement>(null);
   // The height the short list had, kept while it is longer or filtered.
-  const [height, setHeight] = useState<number | null>(null);
+  // The list itself ends half a row earlier, so a cut row says it scrolls.
+  const [height, setHeight] = useState<{ all: number; peek: number } | null>(
+    null,
+  );
 
   const all = useMemo(
     () =>
@@ -193,7 +196,10 @@ export function TopPrincipals({
       ? sorted
       : sorted.slice(0, TOP_ROWS);
   const keepHeight = () => {
-    if (height === null) setHeight(box.current?.offsetHeight ?? null);
+    if (height !== null || !box.current) return;
+    const all = box.current.offsetHeight;
+    const row = box.current.querySelector<HTMLElement>('tbody tr:last-child');
+    setHeight({ all, peek: (row?.offsetHeight ?? 0) / 2 });
   };
   const fixed = searchable && (showAll || needle !== '');
 
@@ -270,7 +276,14 @@ export function TopPrincipals({
           <div
             ref={box}
             className={cx(fixed && '-mx-3 overflow-y-auto px-3')}
-            style={fixed && height !== null ? { height } : undefined}
+            style={
+              fixed && height !== null
+                ? {
+                    height: height.all - height.peek,
+                    marginBottom: height.peek,
+                  }
+                : undefined
+            }
           >
             <Table className="@4xl/principals:table-fixed">
               <TableHead sticky={fixed}>
@@ -408,7 +421,7 @@ export function TopPrincipals({
               aria-expanded={showAll}
               onClick={() => {
                 keepHeight();
-                if (showAll) box.current?.scrollTo({ top: 0 });
+                if (showAll && box.current) box.current.scrollTop = 0;
                 setShowAll(!showAll);
                 setQuery('');
               }}

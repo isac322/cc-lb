@@ -1,18 +1,24 @@
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import {
-  cleanup,
-  fireEvent,
-  render,
-  screen,
-  waitFor,
-} from '@testing-library/react';
+import { cleanup, fireEvent, screen, waitFor } from '@testing-library/react';
+import { Toaster } from 'sonner';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ApiError } from '../../../../lib/api';
+import * as authSession from '../../../../lib/authSession';
 import * as queries from '../../../../lib/queries';
+import { cacheKeepaliveSummaryFixture } from '../../../../lib/test-utils/cacheKeepalive-fixtures';
+import {
+  failedQuery,
+  pendingQuery,
+  successQuery,
+} from '../../../../lib/test-utils/hook-results';
+import { renderRouted } from '../../../../lib/test-utils/routed';
 import { createSdkTestAgent } from '../../../../lib/test-utils/ui-sdk';
-import { cacheKeepaliveAnimationContract } from '../__fixtures__/cacheKeepaliveContract';
-import { CacheKeepaliveCard } from '../CacheKeepaliveCard';
+import {
+  CacheKeepaliveCard,
+  CacheKeepaliveUnavailable,
+} from '../CacheKeepaliveCard';
+import { DEFAULT_KEEPALIVE_CONFIG } from '../settingsDraft';
 
-const mockPrincipal: queries.Principal = {
+const principal: queries.Principal = {
   id: 'p-123',
   name: 'Test Principal',
   kind: 'machine',
@@ -22,214 +28,219 @@ const mockPrincipal: queries.Principal = {
   allowed_upstreams: [],
   default_limits: [],
   cache_keepalive: {
+    ...DEFAULT_KEEPALIVE_CONFIG,
     enabled: true,
-    refresh_lead_time_5m_secs: 45,
-    refresh_lead_time_1h_secs: 400,
     max_refreshes_per_session: 10,
-    max_total_duration_secs: 7200,
-    snapshot_max_bytes: 256000,
-    min_cache_tokens: 10000,
-    classifier: {
-      extra_wait_for_user_tools: [],
-      treat_end_turn_as_ambiguous: true,
-    },
   },
 };
+const off: queries.Principal = {
+  ...principal,
+  cache_keepalive: { ...principal.cache_keepalive!, enabled: false },
+};
 
-function renderWithProviders(ui: React.ReactElement) {
-  const queryClient = new QueryClient({
-    defaultOptions: { queries: { retry: false } },
-  });
-  return render(
-    <QueryClientProvider client={queryClient}>{ui}</QueryClientProvider>,
+type WriteCallbacks = {
+  onSuccess: (updated: queries.Principal) => void;
+  onError: (error: Error) => void;
+};
+
+const mutate = vi.fn();
+const mockSummary = (query: unknown) =>
+  vi.mocked(queries.useCacheKeepaliveSummary).mockReturnValue(query as never);
+const toggle = () =>
+  screen.getByRole('switch', { name: 'Cache keepalive' }) as HTMLInputElement;
+const lastWrite = () =>
+  mutate.mock.lastCall as [
+    { expected_revision: number; cache_keepalive: { enabled: boolean } },
+    WriteCallbacks,
+  ];
+
+function denyPermissions(...denied: string[]) {
+  vi.spyOn(authSession, 'useOrdinaryPermission').mockReturnValue(
+    (permission) => !denied.includes(permission),
   );
 }
 
+beforeEach(() => {
+  mutate.mockReset();
+  vi.spyOn(queries, 'useUpdatePrincipalCacheKeepalive').mockReturnValue({
+    mutate,
+    isPending: false,
+  } as never);
+  vi.spyOn(queries, 'usePrincipalWritePending').mockReturnValue(0);
+  vi.spyOn(queries, 'useCacheKeepaliveSummary').mockReturnValue(
+    successQuery(cacheKeepaliveSummaryFixture) as never,
+  );
+  vi.spyOn(queries, 'useCacheKeepaliveSessions').mockReturnValue({
+    data: undefined,
+    isLoading: true,
+  } as never);
+  vi.spyOn(queries, 'usePrincipals').mockReturnValue(pendingQuery() as never);
+});
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
+
 describe('CacheKeepaliveCard', () => {
-  afterEach(() => {
-    cleanup();
-    document.body.innerHTML = '';
-    window.PAUSE_ANIMATIONS = false;
-  });
-
-  beforeEach(() => {
-    vi.spyOn(queries, 'useUpdatePrincipalCacheKeepalive').mockReturnValue({
-      mutate: vi.fn(),
-      isPending: false,
-    } as unknown as ReturnType<
-      typeof queries.useUpdatePrincipalCacheKeepalive
-    >);
-    vi.spyOn(queries, 'usePrincipalWritePending').mockReturnValue(0);
-    vi.spyOn(queries, 'useCacheKeepaliveSummary').mockReturnValue({
-      data: {
-        renewing_now: 1,
-        sessions_last_5m: 2,
-        retained_successful_hits: 3,
-        cost_saved: 4.56,
-      },
-    } as unknown as ReturnType<typeof queries.useCacheKeepaliveSummary>);
-  });
-
-  it('renders four stable metric skeletons while the summary is loading', () => {
-    vi.spyOn(queries, 'useCacheKeepaliveSummary').mockReturnValue({
-      data: undefined,
-      isLoading: true,
-    } as never);
-
-    renderWithProviders(<CacheKeepaliveCard principal={mockPrincipal} />);
-
-    const card = screen.getByTestId('cache-keepalive-card');
-    const valueLines = card.querySelectorAll(
-      '[data-testid="cache-keepalive-metric-value"]',
-    );
-
-    expect(valueLines).toHaveLength(4);
-    expect(card.querySelectorAll('.skeleton')).toHaveLength(4);
-    valueLines.forEach((line) => {
-      expect(line.className).toContain('h-9');
-      expect(line.querySelectorAll('.skeleton')).toHaveLength(1);
-    });
-    expect(screen.queryAllByText('0')).toHaveLength(0);
-    expect(screen.queryByText('$0.00')).toBeNull();
-  });
-
-  it('renders exact card labels, subcaptions, caption, and tooltip text', async () => {
-    vi.spyOn(queries, 'useCacheKeepaliveSummary').mockReturnValue({
-      data: {
+  it('shows the figures of the range the page is on', () => {
+    mockSummary(
+      successQuery({
+        ...cacheKeepaliveSummaryFixture,
         renewing_now: 1000,
         sessions_last_5m: 2000,
         retained_successful_hits: 3182,
         cost_saved: 4.56,
-      },
-    } as unknown as ReturnType<typeof queries.useCacheKeepaliveSummary>);
-
-    renderWithProviders(<CacheKeepaliveCard principal={mockPrincipal} />);
-
-    expect(screen.getByText('Cache keepalive')).toBeDefined();
-
-    expect(screen.getByText('Renewing now')).toBeDefined();
-    expect(screen.getByLabelText('Renewing now info')).toBeDefined();
-    expect(screen.getByText('1,000')).toBeDefined();
-
-    expect(screen.getByText('Sessions (last 5m)')).toBeDefined();
-    expect(screen.getByText('2,000')).toBeDefined();
-
-    expect(screen.getByText('Successful renewals · 24h')).toBeDefined();
+        total_avoided: 8.74,
+        total_spent: 4.18,
+      }),
+    );
+    renderRouted(<CacheKeepaliveCard principal={principal} range="7d" />);
+    expect(queries.useCacheKeepaliveSummary).toHaveBeenLastCalledWith(
+      'p-123',
+      true,
+      '7d',
+    );
+    expect(screen.getByTestId('cache-keepalive-metric-value').textContent).toBe(
+      'Saved $4.56 in 7d',
+    );
     expect(
-      screen.getByLabelText('Successful renewals · 24h info'),
+      screen.getByText('$8.74 avoided, $4.18 spent on renewals'),
     ).toBeDefined();
-    expect(screen.getByText('3,182')).toBeDefined();
+    const figure = (label: string) =>
+      screen.getByText(label).nextElementSibling?.textContent;
+    expect(figure('Kept warm now')).toBe('1,000');
+    expect(figure('Active in 5 min')).toBe('2,000');
+    expect(figure('Renewals that hit in 7d')).toBe('3,182');
+  });
 
-    expect(screen.getByText('Cost saved · 24h')).toBeDefined();
-    expect(screen.getByLabelText('Cost saved · 24h info')).toBeDefined();
+  it('claims no figures before the first summary', () => {
+    mockSummary(pendingQuery());
+    renderRouted(<CacheKeepaliveCard principal={principal} />);
+    expect(screen.getByRole('status').textContent).toBe(
+      'Loading cache keepalive',
+    );
+    expect(screen.queryByTestId('cache-keepalive-metric-value')).toBeNull();
+  });
 
-    expect(screen.getByText('$4.56')).toBeDefined();
+  it('retries a summary that could not be read', () => {
+    const refetch = vi.fn();
+    mockSummary(failedQuery(new Error('unavailable'), { refetch }));
+    renderRouted(<CacheKeepaliveCard principal={principal} />);
+    expect(screen.queryByTestId('cache-keepalive-metric-value')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Retry summary' }));
+    expect(refetch).toHaveBeenCalledOnce();
+  });
 
-    const help = screen.getByLabelText('Cache keepalive help');
-    expect(help).toBeDefined();
-    expect(screen.queryByText(/OpenAI Responses keepalive is for/)).toBeNull();
-    fireEvent.focus(help);
+  it('keeps the last figures and says so when a refresh fails', () => {
+    const refetch = vi.fn();
+    mockSummary({
+      ...successQuery(
+        { ...cacheKeepaliveSummaryFixture, cost_saved: 2.5 },
+        { refetch },
+      ),
+      isError: true,
+      error: new Error('offline'),
+    });
+    renderRouted(<CacheKeepaliveCard principal={principal} />);
+    expect(screen.getByText('Saved $2.50')).toBeDefined();
+    expect(screen.getByText('Refresh failed.')).toBeDefined();
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(refetch).toHaveBeenCalledOnce();
+  });
 
-    await waitFor(() => {
-      expect(
-        screen.getByText(
-          'Keeps prompt caches warm during idle gaps. OpenAI Responses keepalive is for GPT-5.6+ models: 30m sessions may renew during idle gaps, while 12h retention is recorded without read re-anchoring.',
-        ),
-      ).toBeDefined();
+  it('keeps past sessions and settings reachable while it is off', () => {
+    renderRouted(<CacheKeepaliveCard principal={off} />);
+    expect(toggle().checked).toBe(false);
+    expect(queries.useCacheKeepaliveSummary).toHaveBeenLastCalledWith(
+      'p-123',
+      false,
+      '24h',
+    );
+    expect(screen.queryByTestId('cache-keepalive-metric-value')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Settings' })).toBeDefined();
+    expect(
+      screen.getByRole('button', { name: 'View past sessions' }),
+    ).toBeDefined();
+  });
+
+  it('sends the defaults when turned on for the first time', () => {
+    renderRouted(
+      <CacheKeepaliveCard
+        principal={{ ...principal, cache_keepalive: null }}
+      />,
+    );
+    fireEvent.click(toggle());
+    expect(lastWrite()[0]).toEqual({
+      id: 'p-123',
+      expected_revision: 42,
+      cache_keepalive: {
+        enabled: true,
+        refresh_lead_time_5m_secs: 10,
+        refresh_lead_time_1h_secs: 300,
+        max_refreshes_per_session: 4,
+        max_total_duration_secs: 14_400,
+        snapshot_max_bytes: 8_388_608,
+        min_cache_tokens: 10_000,
+        classifier: {
+          extra_wait_for_user_tools: [],
+          treat_end_turn_as_ambiguous: false,
+          openai_responses_enabled: false,
+        },
+      },
     });
   });
 
-  it('switch has role switch and reflects active state without redundant label text', () => {
-    renderWithProviders(<CacheKeepaliveCard principal={mockPrincipal} />);
-
-    const toggle = screen.getByRole('switch', {
-      name: 'Toggle cache keepalive',
-    }) as HTMLInputElement;
-    expect(toggle.checked).toBe(true);
-    expect(screen.queryByText('Off')).toBeNull();
+  it('turns off at once and undoes against the saved revision', async () => {
+    renderRouted(
+      <>
+        <CacheKeepaliveCard principal={principal} />
+        <Toaster />
+      </>,
+    );
+    fireEvent.click(toggle());
+    expect(lastWrite()[0]).toMatchObject({
+      expected_revision: 42,
+      cache_keepalive: { ...principal.cache_keepalive, enabled: false },
+    });
+    lastWrite()[1].onSuccess({ ...off, revision: 43 });
+    fireEvent.click(await screen.findByRole('button', { name: /^Undo/ }));
+    expect(mutate).toHaveBeenCalledTimes(2);
+    expect(lastWrite()[0]).toMatchObject({
+      expected_revision: 43,
+      cache_keepalive: principal.cache_keepalive,
+    });
   });
 
-  it('replaces the metric row with Off badge when keepalive is off', () => {
-    renderWithProviders(
-      <CacheKeepaliveCard
-        principal={{
-          ...mockPrincipal,
-          cache_keepalive: mockPrincipal.cache_keepalive && {
-            ...mockPrincipal.cache_keepalive,
-            enabled: false,
-          },
-        }}
-      />,
+  it.each([
+    [
+      new ApiError(409, 'storage_conflict', null, 'revision changed'),
+      /was changed somewhere else/,
+    ],
+    [new Error('database is busy'), /database is busy/],
+  ])('says why the switch did not change (%s)', async (error, message) => {
+    renderRouted(
+      <>
+        <CacheKeepaliveCard principal={principal} />
+        <Toaster />
+      </>,
     );
-
-    const toggle = screen.getByRole('switch', {
-      name: 'Toggle cache keepalive',
-    }) as HTMLInputElement;
-    expect(toggle.checked).toBe(false);
-    expect(screen.getByText('Off')).toBeDefined();
-    expect(screen.queryByText('Renewing now')).toBeNull();
-    expect(screen.queryByText('$4.56')).toBeNull();
-    expect(screen.getByRole('button', { name: 'Sessions' })).toBeDefined();
-    expect(screen.getByRole('button', { name: 'Settings' })).toBeDefined();
+    fireEvent.click(toggle());
+    lastWrite()[1].onError(error);
+    expect(await screen.findByText(message)).toBeDefined();
+    expect(toggle().checked).toBe(true);
   });
 
-  it('uses the current defaults when enabling keepalive for the first time', () => {
-    const mutate = vi.fn();
-    vi.mocked(queries.useUpdatePrincipalCacheKeepalive).mockReturnValue({
-      mutate,
-      isPending: false,
-    } as never);
-
-    renderWithProviders(
-      <CacheKeepaliveCard
-        principal={{ ...mockPrincipal, cache_keepalive: null }}
-      />,
-    );
-
-    fireEvent.click(
-      screen.getByRole('switch', { name: 'Toggle cache keepalive' }),
-    );
-
-    expect(mutate).toHaveBeenCalledWith(
-      expect.objectContaining({
-        cache_keepalive: expect.objectContaining({
-          max_refreshes_per_session: 4,
-          snapshot_max_bytes: 8_388_608,
-          min_cache_tokens: 10_000,
-          classifier: expect.objectContaining({
-            openai_responses_enabled: false,
-          }),
-        }),
-      }),
-      expect.any(Object),
-    );
-  });
-
-  it('locks the toggle during another write to the same principal', async () => {
+  it('locks the switch during another write to the same principal', async () => {
     const sdk = createSdkTestAgent();
-    const mutate = vi.fn();
     vi.mocked(queries.usePrincipalWritePending).mockReturnValue(1);
-    vi.mocked(queries.useUpdatePrincipalCacheKeepalive).mockReturnValue({
-      mutate,
-      isPending: false,
-    } as never);
-
-    renderWithProviders(<CacheKeepaliveCard principal={mockPrincipal} />);
-
+    renderRouted(<CacheKeepaliveCard principal={principal} />);
     expect(queries.usePrincipalWritePending).toHaveBeenCalledWith('p-123');
-
-    const toggle = screen.getByTestId('cache-keepalive-switch');
-    expect(toggle.hasAttribute('disabled')).toBe(true);
-    expect(toggle.getAttribute('aria-busy')).toBeNull();
-    fireEvent.click(toggle);
+    expect(toggle().disabled).toBe(true);
+    expect(toggle().getAttribute('aria-busy')).toBeNull();
     const [locked] = await sdk.query({
       kind: 'switch',
-      text: 'Toggle cache keepalive',
-    });
-    expect(locked).toMatchObject({
-      checked: true,
-      disabled: true,
-      actions: [],
+      text: 'Cache keepalive',
     });
     await expect(
       sdk.act([{ ref: locked!.ref, action: 'setChecked', args: [false] }]),
@@ -237,177 +248,61 @@ describe('CacheKeepaliveCard', () => {
     expect(mutate).not.toHaveBeenCalled();
   });
 
-  it('has no Active badge and no live dot text/element', () => {
-    const { container } = renderWithProviders(
-      <CacheKeepaliveCard principal={mockPrincipal} />,
-    );
-    expect(screen.queryByText('Active')).toBeNull();
-    expect(container.querySelector('.status-dot')).toBeNull();
-  });
-
-  it('Sessions and Settings buttons open separate drawers', () => {
-    renderWithProviders(<CacheKeepaliveCard principal={mockPrincipal} />);
-
-    const sessionsBtn = screen.getByRole('button', { name: 'Sessions' });
-    expect(sessionsBtn.querySelector('.lucide-history')).not.toBeNull();
-
-    const settingsBtn = screen.getByRole('button', { name: 'Settings' });
-    expect(
-      settingsBtn.querySelector('.lucide-sliders-horizontal'),
-    ).not.toBeNull();
-
-    fireEvent.click(sessionsBtn);
+  it('opens settings and sessions, and stops its own polling meanwhile', async () => {
+    renderRouted(<CacheKeepaliveCard principal={principal} range="7d" />);
+    fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+    const settings = screen.getByRole('dialog', {
+      name: 'Cache keepalive settings',
+    });
+    fireEvent.keyDown(settings, { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    fireEvent.click(screen.getByRole('button', { name: 'View sessions' }));
     expect(
       screen.getByRole('dialog', { name: 'Cache keepalive sessions' }),
     ).toBeDefined();
-
-    fireEvent.click(settingsBtn);
     expect(
-      screen.getByRole('dialog', { name: 'Cache keepalive settings' }),
+      screen.getByRole('radio', { name: '7d', checked: true }),
     ).toBeDefined();
-  });
-
-  it('Given metric change, When rendered, Then flashes ONLY when value changes', () => {
-    const { rerender } = renderWithProviders(
-      <CacheKeepaliveCard principal={mockPrincipal} />,
+    expect(queries.useCacheKeepaliveSummary).toHaveBeenLastCalledWith(
+      'p-123',
+      false,
+      '7d',
     );
-
-    let renewingNow = screen.getByText('1');
-    expect(renewingNow.className).not.toContain('flash-text-active');
-
-    vi.spyOn(queries, 'useCacheKeepaliveSummary').mockReturnValue({
-      data: {
-        renewing_now: 99,
-        sessions_last_5m: 2,
-        retained_successful_hits: 3,
-        cost_saved: 4.56,
-      },
-    } as unknown as ReturnType<typeof queries.useCacheKeepaliveSummary>);
-
-    rerender(
-      <QueryClientProvider
-        client={
-          new QueryClient({ defaultOptions: { queries: { retry: false } } })
-        }
-      >
-        <CacheKeepaliveCard principal={mockPrincipal} />
-      </QueryClientProvider>,
-    );
-
-    renewingNow = screen.getByText('99');
-    expect(renewingNow.className).toContain('flash-text-active');
-    // Compare longhands: shorthand serialization order is engine-defined.
-    const [flashDuration, flashTiming] =
-      cacheKeepaliveAnimationContract.metricFlash.split(' ');
-    expect(renewingNow.style.animationName).toBe('flash-text');
-    expect(renewingNow.style.animationDuration).toBe(flashDuration);
-    expect(renewingNow.style.animationTimingFunction).toBe(flashTiming);
-
-    const sessions = screen.getByText('2', {
-      selector: '[data-testid="cache-keepalive-metric-value"]',
-    });
-    expect(sessions.className).not.toContain('flash-text-active');
   });
 
-  it('Given PAUSE_ANIMATIONS=true, When metric changes, Then no flash animation is applied', () => {
-    window.PAUSE_ANIMATIONS = true;
-    const { rerender } = renderWithProviders(
-      <CacheKeepaliveCard principal={mockPrincipal} />,
-    );
-
-    vi.spyOn(queries, 'useCacheKeepaliveSummary').mockReturnValue({
-      data: {
-        renewing_now: 99,
-        sessions_last_5m: 2,
-        retained_successful_hits: 3,
-        cost_saved: 4.56,
-      },
-    } as unknown as ReturnType<typeof queries.useCacheKeepaliveSummary>);
-
-    rerender(
-      <QueryClientProvider
-        client={
-          new QueryClient({ defaultOptions: { queries: { retry: false } } })
-        }
-      >
-        <CacheKeepaliveCard principal={mockPrincipal} />
-      </QueryClientProvider>,
-    );
-
-    const renewingNow = screen.getByText('99');
-    expect(renewingNow.className).not.toContain('flash-text-active');
-    expect(renewingNow.style.animation).toBe('');
-  });
-  it('shows an inline retry surface when the summary cannot be loaded', () => {
-    const refetch = vi.fn();
-    vi.mocked(queries.useCacheKeepaliveSummary).mockReturnValue({
-      data: undefined,
-      isLoading: false,
-      isError: true,
-      error: new Error('summary unavailable'),
-      refetch,
-    } as unknown as ReturnType<typeof queries.useCacheKeepaliveSummary>);
-
-    renderWithProviders(<CacheKeepaliveCard principal={mockPrincipal} />);
-    expect(screen.getByRole('alert').textContent).toContain(
-      'Unable to load cache keepalive summary.',
-    );
-    const retry = screen.getByRole('button', { name: 'Retry summary' });
-    fireEvent.click(retry);
-    expect(refetch).toHaveBeenCalledTimes(1);
+  it('is read-only without cache_keepalive:update', () => {
+    denyPermissions('cache_keepalive:update');
+    renderRouted(<CacheKeepaliveCard principal={principal} />);
+    expect(toggle().disabled).toBe(true);
+    fireEvent.click(toggle());
+    expect(mutate).not.toHaveBeenCalled();
+    expect(screen.queryByRole('button', { name: 'Settings' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'View sessions' })).toBeDefined();
+    expect(screen.getByText(/your role cannot change this/)).toBeDefined();
   });
 
-  it('formats negative retained savings with a typographic minus', () => {
-    vi.mocked(queries.useCacheKeepaliveSummary).mockReturnValue({
-      data: {
-        renewing_now: 1,
-        sessions_last_5m: 2,
-        retained_successful_hits: 0,
-        cost_saved: -4.04,
-        total_spent: 4.04,
-        total_avoided: 0,
-        evidence_status: 'observed',
-        unknown_cycles: 0,
-        not_needed_cycles: 0,
-        retained_from_ms: null,
-      },
-      isLoading: false,
-      isError: false,
-    } as never);
-
-    renderWithProviders(<CacheKeepaliveCard principal={mockPrincipal} />);
-
-    expect(screen.getByText('−$4.04')).toBeDefined();
-    expect(screen.queryByText('$-4.04')).toBeNull();
+  it('shows no figures or sessions without cache_keepalive:read', () => {
+    denyPermissions('cache_keepalive:read');
+    renderRouted(<CacheKeepaliveCard principal={principal} />);
+    expect(screen.queryByTestId('cache-keepalive-metric-value')).toBeNull();
+    expect(screen.queryByRole('button', { name: /sessions/ })).toBeNull();
+    expect(toggle().disabled).toBe(false);
   });
 
-  it('keeps the last summary visible with an inline stale refresh error', () => {
-    const refetch = vi.fn();
-    vi.mocked(queries.useCacheKeepaliveSummary).mockReturnValue({
-      data: {
-        renewing_now: 7,
-        sessions_last_5m: 1,
-        retained_successful_hits: 9,
-        cost_saved: 2.5,
-        total_spent: 1,
-        total_avoided: 3.5,
-        evidence_status: 'observed',
-        unknown_cycles: 0,
-        not_needed_cycles: 0,
-        retained_from_ms: null,
-      },
-      isLoading: false,
-      isError: true,
-      refetch,
-    } as never);
-
-    renderWithProviders(<CacheKeepaliveCard principal={mockPrincipal} />);
-
-    expect(
-      screen.getByText('Refresh failed. Showing the last successful summary.'),
-    ).toBeDefined();
-    expect(screen.getByText('7')).toBeDefined();
-    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
-    expect(refetch).toHaveBeenCalledTimes(1);
-  });
+  it.each([
+    [true, true, /is on but has no effect/],
+    [false, true, /does not apply/],
+    [true, false, /could not be read/],
+  ])(
+    'explains why there is no block (on: %s, upstreams read: %s)',
+    (enabled, upstreamsKnown, text) => {
+      renderRouted(
+        <CacheKeepaliveUnavailable
+          enabled={enabled}
+          upstreamsKnown={upstreamsKnown}
+        />,
+      );
+      expect(screen.getByTestId('keepalive-none').textContent).toMatch(text);
+    },
+  );
 });

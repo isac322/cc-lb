@@ -5,7 +5,12 @@ import { Button, Notice } from '../ui/primitives';
 /** True when the server refused a write because the record moved on. */
 export function isEditConflict(error: unknown): boolean {
   if (!(error instanceof ApiError)) return false;
-  return error.status === 409 || error.status === 412;
+  // Other 409s, such as a record still in use, carry their own message.
+  return (
+    error.status === 412 ||
+    (error.status === 409 &&
+      (error.code === 'stale_revision' || error.code === 'storage_conflict'))
+  );
 }
 
 const same = (a: unknown, b: unknown) =>

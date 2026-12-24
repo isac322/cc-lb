@@ -41,7 +41,7 @@ interface Impact {
   title: string;
   stops: ReactNode[];
   lost?: ReactNode[];
-  alternative?: { label: string; description: string; onSelect: () => void };
+  alternative?: { label: string; description?: string; onSelect: () => void };
   confirmLabel: string;
   tone?: 'danger' | 'neutral';
   run: () => Promise<unknown>;
@@ -249,7 +249,7 @@ export function RiskDialogs({
             alternative: rule.enabled
               ? {
                   label: 'Turn off instead',
-                  description: 'Keeps the rule.',
+
                   onSelect: () =>
                     onSwitchTo({ kind: 'switch-rule', id: rule.id }),
                 }

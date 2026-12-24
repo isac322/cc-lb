@@ -195,7 +195,6 @@ function DetailIndex<T extends string>({
       {items.map((item, index) => (
         // Named for the focus a jump link moves here; not a landmark, because the
         // sections inside already are.
-        // biome-ignore lint/a11y/useSemanticElements: a fieldset is for form controls.
         <div
           key={item.id}
           role="group"

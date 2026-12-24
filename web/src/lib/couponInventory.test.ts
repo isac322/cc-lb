@@ -148,7 +148,7 @@ describe('couponInventoryForUpstream', () => {
       ]),
     ]);
     expect(result.groups[0]?.scope).toBe(
-      'Weekly (Fable portion), Weekly (Fable)',
+      'Weekly limit, Fable share, Weekly limit, Fable only',
     );
   });
 

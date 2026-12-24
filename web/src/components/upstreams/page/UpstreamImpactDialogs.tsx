@@ -1,6 +1,7 @@
 import { useMemo } from 'react';
 import { useUpstreamStates } from '../../../lib/hooks/useUpstreamStates';
 import {
+  capabilitiesOf,
   PROVIDER_LABELS,
   providerOf,
   upstreamAuthMode,
@@ -161,6 +162,12 @@ export function UpstreamImpactDialog({
       : principals.isError
         ? ['Which principals depend on it could not be checked.']
         : principalSentences(impact, label, serves)),
+    ...(!deleting &&
+    upstream.enabled &&
+    upstream.warmup_enabled &&
+    capabilitiesOf(upstream.kind).warmup
+      ? ['Its scheduled warm-up stops too.']
+      : []),
   ];
   const lost = deleting
     ? [

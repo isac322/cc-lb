@@ -466,17 +466,17 @@ export async function openUpstreams(page: Page): Promise<void> {
 }
 
 export async function openUpstream(page: Page, id: string): Promise<void> {
-  await page.goto(`/upstreams?selectedId=${encodeURIComponent(id)}`);
+  await page.goto(`/upstreams?selectedId=${encodeURIComponent(id)}&view=setup`);
 }
 
 /** Opens Add upstream and walks to the API-key Key step. */
 export async function openApiKeyDialog(page: Page): Promise<Locator> {
   await openUpstreams(page);
   await page.getByRole('button', { name: 'Add upstream' }).first().click();
-  const dialog = page.getByRole('dialog', { name: 'New upstream' });
+  const dialog = page.getByRole('dialog', { name: 'Add upstream' });
   await expect(dialog).toBeVisible();
   await expect.poll(() =>
-    uiSdkFor(page).read({ component: 'dialog', label: 'New upstream' }),
+    uiSdkFor(page).read({ component: 'dialog', label: 'Add upstream' }),
   ).toEqual([expect.objectContaining({ open: true })]);
   await dialog.getByRole('button', { name: /^Anthropic\b/ }).click();
   await dialog.getByRole('button', { name: /^API key\b/ }).click();
@@ -524,7 +524,9 @@ export function primaryButtons(scope: Locator): Locator {
 }
 
 export function currentRailStep(dialog: Locator): Locator {
-  return dialog.locator('ol[aria-label="Steps"] li[aria-current="step"]');
+  return dialog
+    .getByRole('navigation', { name: 'Progress' })
+    .locator('li[aria-current="step"]');
 }
 
 // ─── FX-PW preflight envelopes (plan §7 wire) ────────────────────────────────
@@ -620,4 +622,21 @@ export function recordPreflights(page: Page): unknown[] {
     }
   });
   return bodies;
+}
+
+export function railSteps(dialog: Locator): Locator {
+  return dialog.getByRole('navigation', { name: 'Progress' }).locator('li');
+}
+
+/** A pasted key makes the dialog ask before it closes. */
+export async function discardChanges(page: Page): Promise<void> {
+  await page
+    .getByRole('alertdialog')
+    .getByRole('button', { name: 'Discard changes' })
+    .click();
+}
+
+/** The Connection section of an upstream, where its key is checked and replaced. */
+export function connection(page: Page): Locator {
+  return page.locator('#upstream-connection');
 }

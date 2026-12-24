@@ -217,171 +217,100 @@ async function installAppFixtures(
   });
 }
 
+const PANE = '/upstreams?selectedId=oauth-healthy&view=setup';
+const connection = (page: Page) => page.locator('#upstream-connection');
+
 test.describe('OAuth long-lived credential display', () => {
-  test('Scenario: healthy long-lived credential shows the 365-day mode and an unused refresh token', async ({
-    page,
-  }) => {
-    const now = Math.floor(Date.now() / 1000);
-    await installAppFixtures(page, {
-      oauthStatus: longLivedStatus(now + 335 * DAY_SECS),
+  for (const [name, refreshExpiry] of [
+    ['a one-year sign-in reads as connected', null],
+    // The server still reports the stored refresh token's lapsed expiry; the
+    // access token has months left and is the only clock that counts.
+    ['a lapsed refresh token does not end a one-year sign-in', -5 * DAY_SECS],
+  ] as const) {
+    test(name, async ({ page }) => {
+      const now = Math.floor(Date.now() / 1000);
+      await installAppFixtures(page, {
+        oauthStatus: longLivedStatus(now + 335 * DAY_SECS, {
+          refresh_token_expires_at_unix_secs:
+            refreshExpiry === null ? null : now + refreshExpiry,
+        }),
+      });
+      await page.goto(PANE);
+      const section = connection(page);
+      await expect(section.getByText('Connected', { exact: true })).toBeVisible();
+      await expect(page.getByTestId('oauth-credential-mode')).toHaveText(
+        'One-year token, no renewal',
+      );
+      await expect(section).toContainText('Saved, not used');
+      await expect(page.getByTestId('oauth-refresh-token-expiry')).toHaveCount(0);
+      await expect(page.getByText(/expired|expires soon/i)).toHaveCount(0);
     });
-    await page.setViewportSize({ width: 1280, height: 800 });
-    await page.goto('/upstreams?selectedId=oauth-healthy');
+  }
 
-    await expect(page.getByTestId('oauth-status-loaded-grid')).toBeVisible();
-
-    // The card badge is driven by the access-token clock, not the refresh token.
-    await expect(page.getByText('Long-lived', { exact: true })).toBeVisible();
-
-    const credentialMode = page.getByTestId('oauth-credential-mode');
-    await expect(credentialMode).toContainText('365-day token');
-    await page.getByRole('button', { name: 'Credential mode details' }).click();
-    await expect(page.getByText(/Never refreshed/)).toBeVisible();
-    await expect.poll(() => uiSdkFor(page).read({
-      component: 'tooltip',
-      label: 'Credential mode details',
-      state: { open: true },
-    })).toHaveLength(1);
-
-    // The refresh token is stored but unusable, so its expiry row is hidden.
-    const cardBody = page.getByTestId('oauth-status-card-body');
-    await expect(cardBody).toContainText('Stored, unused');
-    await expect(page.getByTestId('oauth-refresh-token-expiry')).toHaveCount(0);
-
-    // No reconnect nudge while the access token is months out.
-    await expect(page.getByText('Long-lived token expiring soon')).toHaveCount(0);
-    await expect(page.getByText('Long-lived token expired')).toHaveCount(0);
-  });
-
-  test('Scenario: expired stored refresh token does not mark a long-lived credential expired', async ({
-    page,
-  }) => {
-    const now = Math.floor(Date.now() / 1000);
-    // Regression fixture: the backend still reports the stored refresh token's
-    // real (lapsed) expiry. The pre-feature UI read that clock and rendered the
-    // credential as Expired even though the access token has ~11 months left.
-    await installAppFixtures(page, {
-      oauthStatus: longLivedStatus(now + 335 * DAY_SECS, {
-        refresh_token_expires_at_unix_secs: now - 5 * DAY_SECS,
-      }),
-    });
-    await page.setViewportSize({ width: 1280, height: 800 });
-    await page.goto('/upstreams?selectedId=oauth-healthy');
-
-    await expect(page.getByTestId('oauth-status-loaded-grid')).toBeVisible();
-    await expect(page.getByText('Long-lived', { exact: true })).toBeVisible();
-
-    // No expired/danger state and no reconnect notice anywhere on the page.
-    await expect(page.getByText(/expired/i)).toHaveCount(0);
-    await expect(page.getByText('Reconnect required')).toHaveCount(0);
-    await expect(page.getByRole('alert')).toHaveCount(0);
-
-    const cardBody = page.getByTestId('oauth-status-card-body');
-    await expect(cardBody).toContainText('Stored, unused');
-    await expect(page.getByTestId('oauth-refresh-token-expiry')).toHaveCount(0);
-  });
-
-  test('Scenario: long-lived credential inside the 14-day window nudges reconnect off the access-token clock', async ({
+  test('a one-year sign-in near its end asks for a new one, from the inventory alone', async ({
     page,
   }) => {
     await page.clock.install();
     const statusRequests: string[] = [];
-    const successfulStatusRequests: string[] = [];
-    let successfulInventoryReads = 0;
+    let inventoryReads = 0;
     page.on('request', (request) => {
       const path = new URL(request.url()).pathname;
       if (path.endsWith('/oauth/status')) statusRequests.push(path);
     });
     page.on('response', (response) => {
-      if (response.status() !== 200) return;
-      const path = new URL(response.url()).pathname;
-      if (path.endsWith('/oauth/status')) successfulStatusRequests.push(path);
-      if (path === '/admin/v1/upstreams') successfulInventoryReads++;
+      if (new URL(response.url()).pathname === '/admin/v1/upstreams') {
+        inventoryReads += 1;
+      }
     });
     const now = Math.floor(Date.now() / 1000);
     await installAppFixtures(page, {
       oauthStatus: longLivedStatus(now + 10 * DAY_SECS),
     });
-    await page.setViewportSize({ width: 1280, height: 800 });
 
     await page.goto('/');
     await expect(
-      page.getByText('1 OAuth connection needs attention'),
-    ).toBeVisible();
-    await expect(
-      page.getByRole('link', { name: /1 OAuth account needs attention/ }),
+      page.getByText(/Sign-in expires/).filter({ visible: true }).first(),
     ).toBeVisible();
     expect(statusRequests).toEqual([]);
 
-    await page.goto('/upstreams?selectedId=oauth-healthy');
-    await expect(page.getByTestId('oauth-status-loaded-grid')).toBeVisible();
-    const detailStatus = '/admin/v1/upstreams/oauth-healthy/oauth/status';
-    expect([...new Set(statusRequests)]).toEqual([detailStatus]);
-    // The development mount may cancel and restart a fetch under StrictMode.
-    expect(successfulStatusRequests).toEqual([detailStatus]);
-    const initialStatusAttempts = statusRequests.length;
-    const initialInventoryReads = successfulInventoryReads;
+    await page.goto(PANE);
+    const section = connection(page);
+    await expect(section.getByRole('button', { name: 'Reconnect' })).toBeVisible();
+    await expect(section).toContainText('One-year token, no renewal');
+    const reads = statusRequests.length;
+    expect(new Set(statusRequests).size).toBe(1);
+
+    // The detail status is read once; polling stays on the shared inventory.
+    const before = inventoryReads;
     await page.clock.fastForward(31_000);
-    await expect
-      .poll(() => successfulInventoryReads)
-      .toBeGreaterThan(initialInventoryReads);
-    expect(statusRequests).toHaveLength(initialStatusAttempts);
-    expect(successfulStatusRequests).toEqual([detailStatus]);
-
-    const notice = page
-      .getByRole('status')
-      .filter({ hasText: 'Long-lived token expiring soon' });
-    await expect(notice).toBeVisible();
-    await expect(notice).toContainText('cannot be refreshed');
-    await expect(
-      notice.getByRole('button', { name: 'Reconnect' }),
-    ).toBeVisible();
-
-    // The badge warns off the same access-token deadline.
-    await expect(page.getByText('Login expiring', { exact: true })).toBeVisible();
-    await expect(page.getByTestId('oauth-refresh-token-expiry')).toHaveCount(0);
+    await expect.poll(() => inventoryReads).toBeGreaterThan(before);
+    expect(statusRequests).toHaveLength(reads);
   });
 
-  test('Scenario: refreshing credential still shows the refresh-token expiry', async ({
+  test('a renewing sign-in shows when its refresh token expires', async ({
     page,
   }) => {
     const now = Math.floor(Date.now() / 1000);
     await installAppFixtures(page, {
-      oauthStatus: {
-        upstream_id: 'oauth-healthy',
-        kind: 'anthropic_oauth',
-        has_credentials: true,
-        status: 'active',
-        expires_at_unix_secs: now + 3600,
-        refresh_token_present: true,
+      oauthStatus: longLivedStatus(now + 3600, {
         refresh_token_expires_at_unix_secs: now + 20 * DAY_SECS,
         mode: 'refreshing',
         can_refresh: true,
-        scopes: ['user:inference'],
-      },
+      }),
     });
-    await page.setViewportSize({ width: 1280, height: 800 });
-    await page.goto('/upstreams?selectedId=oauth-healthy');
-
-    await expect(page.getByTestId('oauth-status-loaded-grid')).toBeVisible();
-    await expect(page.getByText('Connected', { exact: true })).toBeVisible();
-
-    const credentialMode = page.getByTestId('oauth-credential-mode');
-    await expect(credentialMode).toContainText('Refreshing');
-    await page.getByRole('button', { name: 'Credential mode details' }).click();
-    await expect(page.getByText(/Auto-refreshes/)).toBeVisible();
-    await expect.poll(() => uiSdkFor(page).read({
-      component: 'tooltip',
-      label: 'Credential mode details',
-      state: { open: true },
-    })).toHaveLength(1);
-
-    const refreshExpiry = page.getByTestId('oauth-refresh-token-expiry');
-    await expect(refreshExpiry).toBeVisible();
-    await expect(refreshExpiry).toContainText(/expires/i);
+    await page.goto(PANE);
+    await expect(
+      connection(page).getByText('Connected', { exact: true }),
+    ).toBeVisible();
+    await expect(page.getByTestId('oauth-credential-mode')).toHaveText(
+      'Renews itself',
+    );
+    await expect(page.getByTestId('oauth-refresh-token-expiry')).toContainText(
+      /expires/i,
+    );
   });
 
-  test('Scenario: create dialog starts the OAuth flow without a credential-mode choice', async ({
+  test('adding a subscription starts one sign-in and never shows its secrets', async ({
     page,
   }) => {
     const draftStartRequests: unknown[] = [];
@@ -394,12 +323,10 @@ test.describe('OAuth long-lived credential display', () => {
     await page.goto('/upstreams');
 
     await page.getByRole('button', { name: 'Add upstream' }).first().click();
-    const dialog = page.getByRole('dialog', { name: 'New upstream' });
+    const dialog = page.getByRole('dialog', { name: 'Add upstream' });
     await expect(dialog).toBeVisible();
     await dialog.getByRole('button', { name: /^Anthropic\b/ }).click();
-    const subscription = dialog
-      .getByRole('group', { name: 'How to connect' })
-      .getByRole('button', { name: 'Subscription Claude Pro/Max' });
+    const subscription = dialog.getByRole('button', { name: /^Subscription/ });
     await expect(subscription).toBeVisible();
     expect(draftStartRequests).toEqual([]);
     await subscription.click();
@@ -427,7 +354,7 @@ test.describe('OAuth long-lived credential display', () => {
     const sdk = uiSdkFor(page);
     const openWizard = {
       component: 'dialog',
-      label: 'New upstream',
+      label: 'Add upstream',
       state: { open: true },
     };
     await expect.poll(() => sdk.read(openWizard)).toHaveLength(1);
@@ -444,7 +371,7 @@ test.describe('OAuth long-lived credential display', () => {
       ref, component: 'dialog', key: 'open', source: 'agent',
     }));
     await page.getByRole('button', { name: 'Add upstream' }).first().click();
-    await expect(dialog.getByRole('heading', { name: 'Choose provider' })).toBeVisible();
+    await expect(dialog.getByRole('heading', { name: 'Choose a provider' })).toBeVisible();
     expect(draftStartRequests).toEqual([{ provider: 'anthropic' }]);
   });
 });

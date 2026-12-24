@@ -37,7 +37,12 @@ export function ConnectionBadge({
 }) {
   const note = fault ? faultNote(fault, upstream) : null;
   return (
-    <span role="status" data-testid={testId}>
+    <span
+      role="status"
+      data-testid={testId}
+      // The header's status line already shows a fault in the same words.
+      className={note ? 'sr-only' : undefined}
+    >
       <StatusBadge
         tone={note?.tone ?? healthy.tone}
         label={note?.words ?? healthy.label}

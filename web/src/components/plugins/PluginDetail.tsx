@@ -575,7 +575,7 @@ export function PluginDetail({
         </div>
         <p className="mt-1.5 max-w-[75ch] text-body text-pretty text-text-muted">
           {pluginSummary(plugin)}
-          {plugin.refcount === 0 ? (
+          {(refs.data?.references.length ?? plugin.refcount) === 0 ? (
             <span className="text-text"> Not used anywhere.</span>
           ) : null}
         </p>

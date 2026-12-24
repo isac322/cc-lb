@@ -185,10 +185,13 @@ export function AccessPeople({
               ]}
             />
           </div>
-          <p role="status" className="text-body text-text-faint sm:ml-auto">
-            {filtered
-              ? `${shown.length} of ${headcount(people)}`
-              : 'People appear after their first sign-in.'}
+          <p
+            role="status"
+            className={
+              filtered ? 'text-body text-text-faint sm:ml-auto' : 'sr-only'
+            }
+          >
+            {filtered ? `${shown.length} of ${headcount(people)}` : null}
           </p>
         </div>
 

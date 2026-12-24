@@ -398,7 +398,7 @@ export function TrafficSection({
         sums.cacheHit == null ? (
           'No input tokens'
         ) : (
-          <span className="inline-flex items-center gap-1.5">
+          <span className="flex items-center gap-1.5">
             <span
               aria-hidden="true"
               className="w-4 border-t-[1.5px] border-dashed"
@@ -555,7 +555,12 @@ export function TrafficSection({
                           </span>
                         }
                         label={`${metric.label}, open in Logs`}
-                        className="min-w-0 rounded-sm text-body text-text-muted after:absolute after:inset-0 hover:text-text hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                        title={
+                          metric.exact === metric.figure
+                            ? undefined
+                            : metric.exact
+                        }
+                        className="inline-flex min-h-6 min-w-0 items-center rounded-sm text-body text-text-muted after:absolute after:inset-0 hover:text-text hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
                       >
                         {metric.label}
                       </LogsLink>
@@ -570,7 +575,7 @@ export function TrafficSection({
                     </div>
                     {data ? (
                       <p
-                        className="mt-1 text-figure text-text tabular-nums"
+                        className="mt-1 text-figure text-text tabular-nums [overflow-wrap:anywhere]"
                         title={
                           metric.exact === metric.figure
                             ? undefined
@@ -578,6 +583,9 @@ export function TrafficSection({
                         }
                       >
                         {metric.figure}
+                        {metric.exact && metric.exact !== metric.figure ? (
+                          <span className="sr-only">{` (${metric.exact})`}</span>
+                        ) : null}
                         {metric.aside ? (
                           <span className="ml-2 text-caption font-normal tracking-normal text-text-faint">
                             {metric.aside}

@@ -93,7 +93,7 @@ describe('inventory OAuth nudges', () => {
       'gemini_oauth',
     ]);
     for (const nudge of result.current.nudges.values())
-      expect(nudge.label).toBe('Sign-in rejected');
+      expect(nudge.reason).toBe('renewal_rejected');
     for (let i = 0; i < 13; i++) await advance(30_000);
     expect(vi.mocked(getJson).mock.calls.map(([path]) => path)).toEqual(
       Array(14).fill('/admin/v1/upstreams'),

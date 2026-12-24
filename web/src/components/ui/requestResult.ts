@@ -289,7 +289,16 @@ export function providerForEvent(
   if (upstreamProvider != null) return upstreamProvider;
   const inferred = providersForRequestEventKind(event.event_kind);
   if (inferred.length === 1) return inferred[0];
-  return providerScope ?? providerFromModel(event.model);
+  if (providerScope) return providerScope;
+  // Google endpoints that no upstream or model name identifies.
+  if (
+    event.provider === 'google' ||
+    event.provider === 'gemini' ||
+    /^(?:gemini|imagen|veo)_/.test(event.event_kind ?? '')
+  ) {
+    return 'gemini';
+  }
+  return providerFromModel(event.model);
 }
 
 export function eventIdentity(event: {

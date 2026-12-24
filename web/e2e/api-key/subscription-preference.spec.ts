@@ -5,16 +5,12 @@ import type {
   PluginEntry,
   Principal,
 } from '../../src/lib/queries';
-import { type APIRequestContext, expect, type Page, test, uiSdkFor } from '../ui-sdk';
+import { type APIRequestContext, expect, type Page, test } from '../ui-sdk';
 import { e2eState } from './harness';
 
 const PROVIDERS = ['anthropic', 'openai', 'gemini', 'xai'] as const;
 type Provider = (typeof PROVIDERS)[number];
 const WIDTHS = [390, 768, 1440] as const;
-const SWITCH_NAME = 'Prefer subscription upstreams';
-const PREFERENCE_SWITCH = { component: 'switch', label: SWITCH_NAME };
-const PRINCIPAL_WIDE_COPY =
-  "Provider scope only changes which controls are shown. Changing this setting affects this principal's router chain across all providers.";
 
 function adminUrl(path: string): string {
   return `${e2eState().adminUrl}/admin/v1${path}`;
@@ -151,271 +147,103 @@ async function withScenario(
   }
 }
 
-async function openPrincipal(
-  page: Page,
-  principalId: string,
-  provider: Provider,
-): Promise<void> {
-  await page.addInitScript((token) => {
-    localStorage.setItem('cc-lb-admin-token', token);
-    localStorage.setItem('cclb.locale', 'en-US');
-  }, e2eState().adminToken);
+async function openRouting(page: Page, principalId: string, provider: Provider) {
   const url = new URL('/principals', e2eState().webUrl);
   url.searchParams.set('provider', provider);
   url.searchParams.set('selectedId', principalId);
   await page.goto(url.toString());
-  await page.getByTestId('open-policy-drawer').click();
-  await expect(
-    page.getByRole('tab', { name: 'Basic', exact: true }),
-  ).toHaveAttribute('aria-selected', 'true');
-  const control = page.getByRole('switch', { name: SWITCH_NAME, exact: true });
-  await expect(control).toBeVisible();
-  await expect(control).toHaveAccessibleName(SWITCH_NAME);
-  await expect(control).toBeEnabled();
-  await expect(
-    page.getByText(PRINCIPAL_WIDE_COPY, { exact: true }),
-  ).toBeVisible();
-}
-
-function undoFor(page: Page, message: string) {
-  return page
-    .locator('[data-sonner-toast]')
-    .filter({ hasText: message })
-    .getByRole('button', { name: 'Undo', exact: true });
-}
-
-async function setPreference(page: Page, checked: boolean): Promise<void> {
-  await expect(page.getByRole('switch', { name: SWITCH_NAME, exact: true })).toBeEnabled();
-  const sdk = uiSdkFor(page);
-  const switches = await sdk.read(PREFERENCE_SWITCH);
-  expect(switches).toMatchObject([{ checked: !checked }]);
-  const ref = switches[0]!.ref;
-  const agentChecks = async () => (await sdk.changes()).filter(
-    (change) => change.ref === ref && change.key === 'checked' && change.source === 'agent',
-  ).length;
-  const before = await agentChecks();
-  expect(await sdk.act({
-    target: { ...PREFERENCE_SWITCH, ref },
-    action: 'setChecked',
-    args: [checked],
-  })).toMatchObject({ ok: true });
-  await expect.poll(agentChecks).toBeGreaterThan(before);
-}
-
-async function expectPersisted(
-  page: Page,
-  scenario: Scenario,
-  enabled: boolean,
-): Promise<void> {
-  await expect(
-    page.getByRole('switch', { name: SWITCH_NAME, exact: true }),
-  ).toBeChecked({ checked: enabled });
-  await expect.poll(() => uiSdkFor(page).read(PREFERENCE_SWITCH)).toEqual([
-    expect.objectContaining({ checked: enabled }),
-  ]);
-  const entries = await scenario.chain();
-  if (enabled) {
-    expect(entries).toHaveLength(1);
-    expect(entries[0]).toMatchObject({
-      principal_id: scenario.principal.id,
-      slot: 'router',
-      wasm_registry_id: scenario.pluginId,
-    });
-  } else {
-    expect(entries).toEqual([]);
-  }
+  await page.getByRole('tab', { name: 'Routing' }).click();
+  await page
+    .getByRole('button', { name: 'Edit how it picks an upstream' })
+    .click();
+  const drawer = page.getByRole('dialog', { name: 'Routing' });
+  await expect(drawer).toBeVisible();
+  return drawer;
 }
 
 async function expectNoHorizontalOverflow(page: Page): Promise<void> {
   const overflow = await page.evaluate(
-    () =>
-      document.documentElement.scrollWidth -
-      document.documentElement.clientWidth,
+    () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
   );
   expect(overflow, 'page has no horizontal overflow').toBeLessThanOrEqual(1);
 }
 
-async function seedEnabled(
-  request: APIRequestContext,
-  scenario: Scenario,
-): Promise<PluginChainEntry[]> {
-  await createJson<PluginChainEntry>(
-    request,
-    `/principals/${scenario.principal.id}/plugin-chain`,
-    { slot: 'router', wasm_registry_id: scenario.pluginId, order: 0 },
-  );
-  return scenario.chain();
-}
+test.beforeEach(async ({ page }) => {
+  await page.addInitScript((token) => {
+    localStorage.setItem('cc-lb-admin-token', token);
+    localStorage.setItem('cclb.locale', 'en-US');
+  }, e2eState().adminToken);
+});
 
 for (const provider of PROVIDERS) {
   for (const width of WIDTHS) {
-    test(`${provider} OAuth subscription preference persists and supports both Undo actions at ${width}px`, async ({
+    test(`${provider}: subscriptions first is saved, kept and removed at ${width}px`, async ({
       page,
       request,
-    }, testInfo) => {
+    }) => {
       await page.setViewportSize({ width, height: 1000 });
-      await withScenario(request, provider, async (scenario) => {
-        await openPrincipal(page, scenario.principal.id, provider);
-        const control = page.getByRole('switch', {
-          name: SWITCH_NAME,
-          exact: true,
-        });
-        await expectPersisted(page, scenario, false);
+      await withScenario(request, provider, async ({ principal, pluginId, chain }) => {
+        let drawer = await openRouting(page, principal.id, provider);
         await expectNoHorizontalOverflow(page);
-        await control.scrollIntoViewIfNeeded();
-        await page.screenshot({
-          path: testInfo.outputPath('subscription-off.png'),
+        await drawer.getByRole('button', { name: 'Use subscriptions first' }).click();
+        // A draft writes nothing until Save.
+        expect(await chain()).toEqual([]);
+        await drawer.getByRole('button', { name: /^Save/ }).click();
+        await expect(drawer).toBeHidden();
+        const saved = await chain();
+        expect(saved).toHaveLength(1);
+        expect(saved[0]).toMatchObject({
+          principal_id: principal.id,
+          slot: 'router',
+          wasm_registry_id: pluginId,
         });
-
-        await expect(control).toBeEnabled();
-        await control.press('Space');
-        await expectPersisted(page, scenario, true);
-        await undoFor(page, 'Subscription preference turned on').click();
-        await expectPersisted(page, scenario, false);
-
-        await setPreference(page, true);
-        await expectPersisted(page, scenario, true);
-        await setPreference(page, false);
-        await expectPersisted(page, scenario, false);
-        await undoFor(page, 'Subscription preference turned off').click();
-        await expectPersisted(page, scenario, true);
-        const persisted = await scenario.chain();
 
         await page.reload();
-        await page.getByTestId('open-policy-drawer').click();
-        await expectPersisted(page, scenario, true);
-        expect(await scenario.chain()).toEqual(persisted);
-        await expectNoHorizontalOverflow(page);
-        await control.scrollIntoViewIfNeeded();
-        await page.screenshot({
-          path: testInfo.outputPath('subscription-restored.png'),
-        });
+        await expect(
+          page.getByRole('main').getByText(/subscriptions first/i).first(),
+        ).toBeVisible();
+        drawer = await openRouting(page, principal.id, provider);
+        await expect(
+          drawer.getByRole('button', { name: 'Use subscriptions first' }),
+        ).toHaveCount(0);
+        await drawer
+          .getByRole('button', { name: 'Remove subscription-preference' })
+          .click();
+        await drawer.getByRole('button', { name: /^Save/ }).click();
+        await expect(drawer).toBeHidden();
+        expect(await chain()).toEqual([]);
       });
     });
   }
 }
 
-test('a pending DELETE keeps the real chain checked and disables the switch until it completes', async ({
+test('a failed save keeps the stored chain and says so', async ({
   page,
   request,
-}, testInfo) => {
-  await withScenario(request, 'openai', async (scenario) => {
-    const original = await seedEnabled(request, scenario);
-    await openPrincipal(page, scenario.principal.id, 'openai');
-    await expectPersisted(page, scenario, true);
-    const { promise: gate, resolve: release } = Promise.withResolvers<void>();
+}) => {
+  await withScenario(request, 'gemini', async (scenario) => {
+    await createJson<PluginChainEntry>(
+      request,
+      `/principals/${scenario.principal.id}/plugin-chain`,
+      { slot: 'router', wasm_registry_id: scenario.pluginId, order: 0 },
+    );
+    const original = await scenario.chain();
     const entryPath = `/admin/v1/plugin-chain-entries/${original[0]!.id}`;
+    // Only the write fails: every read still goes through the real backend.
     await page.route(`**${entryPath}`, async (route) => {
-      if (route.request().method() === 'DELETE') await gate;
-      await route.continue();
-    });
-    const pending = page.waitForRequest(
-      (outgoing) =>
-        new URL(outgoing.url()).pathname === entryPath &&
-        outgoing.method() === 'DELETE',
-    );
-    const completed = page.waitForResponse(
-      (response) =>
-        new URL(response.url()).pathname === entryPath &&
-        response.request().method() === 'DELETE',
-    );
-    const control = page.getByRole('switch', {
-      name: SWITCH_NAME,
-      exact: true,
-    });
-    try {
-      await control.press('Space');
-      await pending;
-      await expect(control).toBeDisabled();
-      await expect.poll(() => uiSdkFor(page).read(PREFERENCE_SWITCH)).toEqual([
-        expect.objectContaining({ checked: true, disabled: true }),
-      ]);
-      await expect(control).toHaveAttribute('aria-busy', 'true');
-      await expectPersisted(page, scenario, true);
-      expect(await scenario.chain()).toEqual(original);
-      await expect(
-        page.getByRole('status').filter({ hasText: 'Turning off...' }),
-      ).toBeVisible();
-      await page.screenshot({
-        path: testInfo.outputPath('subscription-delete-pending.png'),
+      if (route.request().method() !== 'DELETE') return route.continue();
+      await route.fulfill({
+        status: 500,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: 'storage_error' }),
       });
-    } finally {
-      release();
-    }
-    expect((await completed).status()).toBe(204);
-    await expectPersisted(page, scenario, false);
-    await expect(control).toBeEnabled();
-    await expect(control).not.toHaveAttribute('aria-busy', 'true');
+    });
+    const drawer = await openRouting(page, scenario.principal.id, 'gemini');
+    await drawer
+      .getByRole('button', { name: 'Remove subscription-preference' })
+      .click();
+    await drawer.getByRole('button', { name: /^Save/ }).click();
+    await expect(drawer.getByText('Routing was not saved')).toBeVisible();
+    expect(await scenario.chain()).toEqual(original);
   });
 });
-
-for (const failure of [
-  {
-    status: 409,
-    code: 'stale_revision',
-    message: 'Concurrent update detected — please retry',
-  },
-  {
-    status: 500,
-    code: 'storage_error',
-    // The delete endpoint sends only the code, which the client prefers
-    // to the HTTP reason phrase (absent on HTTP/2).
-    message: 'storage_error',
-  },
-] as const) {
-  test(`a ${failure.code} DELETE failure preserves the checked state and real chain without success Undo`, async ({
-    page,
-    request,
-  }, testInfo) => {
-    await withScenario(request, 'gemini', async (scenario) => {
-      const original = await seedEnabled(request, scenario);
-      await openPrincipal(page, scenario.principal.id, 'gemini');
-      await expectPersisted(page, scenario, true);
-      const entryPath = `/admin/v1/plugin-chain-entries/${original[0]!.id}`;
-      // Explicit fault injection only: all reads, fixture writes, and successful
-      // mutations elsewhere in this file still go through the real backend.
-      await page.route(`**${entryPath}`, async (route) => {
-        if (route.request().method() !== 'DELETE') {
-          await route.continue();
-          return;
-        }
-        await route.fulfill({
-          status: failure.status,
-          contentType: 'application/json',
-          body: JSON.stringify({
-            error: failure.code,
-            ...(failure.status === 409
-              ? { current_revision: original[0]!.revision + 1 }
-              : {}),
-          }),
-        });
-      });
-      const failed = page.waitForResponse(
-        (response) =>
-          new URL(response.url()).pathname === entryPath &&
-          response.request().method() === 'DELETE',
-      );
-      const control = page.getByRole('switch', {
-        name: SWITCH_NAME,
-        exact: true,
-      });
-      await control.press('Space');
-      expect((await failed).status()).toBe(failure.status);
-      await expect(
-        page.getByText(failure.message, { exact: true }),
-      ).toBeVisible();
-      await expectPersisted(page, scenario, true);
-      expect(await scenario.chain()).toEqual(original);
-      await expect(control).toBeEnabled();
-      await expect(
-        page.getByRole('button', { name: 'Undo', exact: true }),
-      ).toHaveCount(0);
-      await expect(
-        page.locator('[data-sonner-toast][data-type="success"]'),
-      ).toHaveCount(0);
-      await page.screenshot({
-        path: testInfo.outputPath(`subscription-delete-${failure.code}.png`),
-      });
-    });
-  });
-}

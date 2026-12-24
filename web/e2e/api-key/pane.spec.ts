@@ -5,7 +5,7 @@
 
 import type { Page } from '@playwright/test';
 import type { ApiKeyAccess, Upstream } from '../../src/lib/api';
-import { apiKey, expect, openUpstream, test } from './harness';
+import { apiKey, connection, expect, openUpstream, test } from './harness';
 import { uiSdkFor } from '../ui-sdk';
 
 const UNAUTHORIZED = {
@@ -57,10 +57,10 @@ function access(page: Page) {
   return page.getByTestId('api-key-access');
 }
 
-test.describe('key notices', () => {
+test.describe('key check', () => {
   // UI-K-02 then UI-K-01: never checked, Re-check finds a revoked key. The
-  // fake is a custom base_url, so K2 and K1 name the endpoint, not Anthropic.
-  test('K2 Re-check turns into K1 when the endpoint rejects the key', async ({
+  // fake is a custom base_url, so nothing may blame Anthropic.
+  test('Re-check turns "not checked" into "rejected"', async ({
     page,
     fake,
     seedApiKeyUpstream,
@@ -69,33 +69,22 @@ test.describe('key notices', () => {
     const key = apiKey('revoked');
     const upstream = await seedApiKeyUpstream({ key, skipPreflight: true });
     await openUpstream(page, upstream.id);
-
-    const k2 = page.getByRole('status').filter({ hasText: 'Key not checked yet' });
-    await expect(k2).toContainText(
-      'Re-check → see what this key can do at your endpoint.',
-    );
-    await expect(access(page)).toContainText('Never checked');
-    await expect(access(page).getByRole('button', { name: 'Re-check' })).toHaveCount(0);
+    const section = connection(page);
+    await expect(section.getByText('Key not checked')).toBeVisible();
+    await expect(section).toContainText('never checked');
 
     await fake.setKeyPolicies({
       [key]: { models: UNAUTHORIZED, count_tokens: UNAUTHORIZED },
     });
-    await k2.getByRole('button', { name: 'Re-check' }).click();
+    await section.getByRole('button', { name: 'Re-check' }).click();
 
-    const k1 = page
-      .getByRole('alert')
-      .filter({ hasText: 'Your endpoint rejected this key' });
-    await expect(
-      k1.getByText('Your endpoint rejected this key', { exact: true }),
-    ).toBeVisible();
-    await expect(k1).toContainText(
-      'Check for a typo or an expired or deleted key. Replace the key → requests through this upstream succeed again.',
+    await expect(section.getByText('Key rejected')).toBeVisible();
+    await expect(section).toContainText(
+      'Check for a typo or an expired or deleted key.',
     );
-    await expect(k1).not.toContainText('Anthropic');
+    await expect(section).not.toContainText('Anthropic');
+    await expect(section).toContainText('last tried');
     await expect(page.getByRole('button', { name: 'Replace key' })).toHaveCount(1);
-    const section = access(page);
-    await expect(section.getByRole('status')).toHaveText('Key rejected');
-    await expect(section).toContainText('Last attempt');
     await expect(section.getByText('Endpoint', { exact: true })).toBeVisible();
     await expect(section.getByText('Workspace', { exact: true })).toHaveCount(0);
     await expect(section.getByTestId('api-key-usage-mode')).toHaveCount(0);
@@ -103,7 +92,7 @@ test.describe('key notices', () => {
   });
 
   // UI-K-03: saved without checking at a dead endpoint.
-  test('K3 names the endpoint, not Anthropic', async ({
+  test('a dead endpoint is named, not Anthropic', async ({
     page,
     seedApiKeyUpstream,
     toasts,
@@ -114,22 +103,16 @@ test.describe('key notices', () => {
       skipPreflight: true,
     });
     await openUpstream(page, upstream.id);
-    await page
-      .getByRole('status')
-      .filter({ hasText: 'Key not checked yet' })
-      .getByRole('button', { name: 'Re-check' })
-      .click();
-
-    const k3 = page.getByRole('status').filter({ hasText: 'Last check failed' });
-    // D-UX4: the remediation code maps to endpoint-neutral copy.
-    await expect(k3).toContainText('Could not reach the endpoint');
-    await expect(k3).toContainText('Re-check → confirm the key works.');
-    await expect(access(page)).toContainText('Last attempt');
+    const section = connection(page);
+    await section.getByRole('button', { name: 'Re-check' }).click();
+    await expect(section.getByText('Last check failed')).toBeVisible();
+    await expect(section).toContainText('Could not reach the endpoint');
+    await expect(section).not.toContainText('Anthropic');
     expect(await toasts.errorCount()).toBe(0);
   });
 });
 
-test.describe('Access', () => {
+test.describe('Connection', () => {
   // UI-AC-01, UI-AC-02, UI-AC-17 (a): a reachable custom endpoint.
   test('endpoint edit saves, toasts, and returns focus to Change', async ({
     page,
@@ -144,9 +127,6 @@ test.describe('Access', () => {
     await expect(row).toContainText(fake.url);
     const change = row.getByRole('button', { name: 'Change endpoint' });
     await change.click();
-    await expect(row).toContainText(
-      'Requests and key checks go here instead of Anthropic.',
-    );
     const field = row.getByLabel('Base URL');
     await expect(field).toBeFocused();
     const other = fake.url.replace('127.0.0.1', 'localhost');
@@ -154,7 +134,7 @@ test.describe('Access', () => {
     const destination = page.waitForResponse(
       (r) => r.request().method() === 'PUT' && r.url().endsWith(`/${upstream.id}/destination`),
     );
-    await row.getByRole('button', { name: 'Save' }).click();
+    await row.getByRole('button', { name: 'Save endpoint' }).click();
     const saved = await destination;
     expect(saved.status()).toBe(200);
     expect(saved.request().headers()['if-match']).toBe(`W/"${upstream.spec_revision}"`);
@@ -162,9 +142,9 @@ test.describe('Access', () => {
     await expect.poll(() => toasts.texts()).toContain('Custom endpoint saved');
     await expect(row.getByRole('button', { name: 'Change endpoint' })).toBeFocused();
     await expect(row).toContainText(other);
-    await expect(access(page).getByRole('status')).toHaveText('Key accepted');
+    await expect(connection(page).getByText('Accepted by your endpoint')).toBeVisible();
     await expect(access(page).getByTestId('api-key-usage-mode')).toContainText(
-      "Use Anthropic's endpoint → get reported usage.",
+      /Use Anthropic's endpoint\s*to get reported usage\./,
     );
     expect(await toasts.errorCount()).toBe(0);
   });
@@ -198,7 +178,7 @@ test.describe('Access', () => {
     );
     await row.getByRole('button', { name: 'Use default' }).click();
     expect((await put).postDataJSON()).toEqual({ clear_base_url: true });
-    await expect.poll(() => toasts.texts()).toContain('Using the default endpoint');
+    await expect.poll(() => toasts.texts()).toContainEqual(expect.stringContaining('Using the default endpoint'));
 
     const undo = page.waitForRequest(
       (r) => r.method() === 'PUT' && r.url().endsWith(`/${upstream.id}/destination`),
@@ -224,7 +204,7 @@ test.describe('Access', () => {
     );
     await openUpstream(page, upstream.id);
     await access(page).getByRole('button', { name: 'Re-check' }).click();
-    await expect(access(page).getByRole('alert')).toContainText('Re-check failed:');
+    await expect(access(page).getByRole('alert')).toContainText('The check did not run');
     expect(await toasts.errorCount()).toBe(0);
   });
 
@@ -256,7 +236,7 @@ test.describe('Access', () => {
     );
     await openUpstream(page, upstream.id);
 
-    await access(page).getByRole('button', { name: 'Change workspace' }).click();
+    await access(page).getByRole('button', { name: 'Edit workspace' }).click();
     await access(page).getByRole('combobox', { name: 'Workspace' }).click();
     await page.getByRole('option', { name: /Staging/ }).click();
     const sdk = uiSdkFor(page);
@@ -269,11 +249,11 @@ test.describe('Access', () => {
     const put = page.waitForRequest(
       (r) => r.method() === 'PUT' && r.url().endsWith(upstream.id),
     );
-    await access(page).getByRole('button', { name: 'Save' }).click();
+    await access(page).getByRole('button', { name: 'Save workspace' }).click();
     const request = await put;
     expect(request.postDataJSON()).toEqual({ workspace_id: 'wrkspc_01Stag00bb' });
     expect(request.headers()['if-match']).toBe(`W/"${upstream.spec_revision}"`);
-    await expect.poll(() => toasts.texts()).toContain('Workspace set to Staging');
+    await expect.poll(() => toasts.texts()).toContainEqual(expect.stringContaining('Workspace set to Staging'));
     await expect(page.getByRole('button', { name: 'Undo' })).toBeVisible();
     expect(await toasts.errorCount()).toBe(0);
   });
@@ -298,7 +278,7 @@ test.describe('Access', () => {
     );
     await openUpstream(page, upstream.id);
 
-    await access(page).getByRole('button', { name: 'Change workspace' }).click();
+    await access(page).getByRole('button', { name: 'Edit workspace' }).click();
     const field = access(page).getByLabel('Workspace ID');
     await expect(field).toBeFocused();
     await field.fill('ws_1');
@@ -308,9 +288,9 @@ test.describe('Access', () => {
     );
 
     await field.fill('wrkspc_01Gone0000');
-    await access(page).getByRole('button', { name: 'Save' }).click();
+    await access(page).getByRole('button', { name: 'Save workspace' }).click();
     await expect(access(page).getByRole('alert')).toHaveText(
-      "This key can't see workspace wrkspc_01Gone0000 — check the id, or the key's account lacks access.",
+      "This key can't see workspace wrkspc_01Gone0000. Check the ID, or whether the key's account has access.",
     );
     await expect(field).toHaveValue('wrkspc_01Gone0000');
     expect(await toasts.errorCount()).toBe(0);
@@ -328,7 +308,7 @@ test.describe('Access', () => {
       'custom host',
       403,
       { error: { code: 'non_anthropic_base_url', message: 'custom host' } },
-      'Workspace lists need api.anthropic.com — paste the ID.',
+      'Workspace lists need api.anthropic.com. Paste the ID instead.',
     ],
     [
       'upstream error',
@@ -352,7 +332,7 @@ test.describe('Access', () => {
         'GET',
       );
       await openUpstream(page, upstream.id);
-      await access(page).getByRole('button', { name: 'Change workspace' }).click();
+      await access(page).getByRole('button', { name: 'Edit workspace' }).click();
       await expect(access(page)).toContainText(expected);
       expect(await toasts.errorCount()).toBe(0);
     });

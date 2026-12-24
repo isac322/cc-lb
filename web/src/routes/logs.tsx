@@ -142,7 +142,7 @@ export const logsSearchSchema = z
     session_id: textSearchParam,
     /** One raw thread. Older links use it for sessions too. */
     session: textSearchParam,
-    harness: textSearchParam,
+    harness: z.string().min(1).optional().catch(undefined),
     thread_id: textSearchParam,
     harness_session_id: z.undefined().catch(undefined).optional(),
     request_kind: z.undefined().catch(undefined).optional(),
@@ -1003,8 +1003,39 @@ interface ZoomedView {
 const STRIP_TICK_MS = 5_000;
 /** Narrower bars than this many across the strip cannot be told apart. */
 const MAX_BARS = 170;
-/** What "All" frames; history has no cheap first request to start from. */
-const ALL_TIME_VIEW_MS = 7 * 86_400_000;
+const DAY_MS = 86_400_000;
+/** What "All" frames while the first request is not known. */
+const ALL_TIME_VIEW_MS = 7 * DAY_MS;
+/** Wide views count much of the store and gain little from fast refreshes. */
+const WIDE_VIEW_POLL_MS = 60_000;
+
+/**
+ * Start of the day of the oldest recorded request, whatever the filters, as
+ * far back as one daily histogram reaches. Null when that does not tell.
+ */
+function useOldestRequestMs(nowMs: number, enabled: boolean) {
+  const tomorrow = Math.floor(nowMs / DAY_MS) + 1;
+  const range = useMemo<EventsHistogramRange>(
+    () => ({
+      sinceSecs: ((tomorrow - MAX_HISTOGRAM_BUCKETS) * DAY_MS) / 1000,
+      untilSecs: (tomorrow * DAY_MS) / 1000 - 1,
+      bucketMs: DAY_MS,
+    }),
+    [tomorrow],
+  );
+  const { data, isPending } = useEventsHistogram({}, enabled ? range : null, {
+    poll: false,
+  });
+  const first = data?.buckets.findIndex((bucket) => bucket.total_count > 0);
+  return {
+    isPending: enabled && isPending,
+    // Requests on the first day may continue before it.
+    oldestMs:
+      data && first != null && first > 0
+        ? data.buckets[first].bucket_start_unix_secs * 1000
+        : null,
+  };
+}
 
 function LogsTimeStrip({
   filters,
@@ -1034,18 +1065,25 @@ function LogsTimeStrip({
     return () => clearInterval(timer);
   }, [follows]);
 
+  // Only a range without a start needs the first request.
+  const oldest = useOldestRequestMs(nowMs, sinceSecs == null);
+  const allTimeStart = oldest.oldestMs ?? nowMs - ALL_TIME_VIEW_MS;
+
   let view: TimeSpan;
   if (zoomed) {
     const width = zoomed.view.b - zoomed.view.a;
     view = zoomed.follow ? { a: nowMs - width, b: nowMs } : zoomed.view;
   } else if (preset === 'all') {
-    view = { a: nowMs - ALL_TIME_VIEW_MS, b: nowMs };
+    view = { a: allTimeStart, b: nowMs };
   } else if (preset) {
     view = { a: nowMs - TIME_PRESET_SECONDS[preset] * 1000, b: nowMs };
   } else {
     // A custom range sits inside a little context on both sides.
     const end = untilSecs == null ? nowMs : untilSecs * 1000;
-    const start = sinceSecs == null ? end - ALL_TIME_VIEW_MS : sinceSecs * 1000;
+    const start =
+      sinceSecs == null
+        ? Math.min(allTimeStart, end - DAY_MS)
+        : sinceSecs * 1000;
     const pad = Math.max(60_000, (end - start) * 0.15);
     view = { a: start - pad, b: Math.min(nowMs, end + pad) };
   }
@@ -1075,24 +1113,28 @@ function LogsTimeStrip({
     since_unix_secs: undefined,
     until_unix_secs: undefined,
   };
-  const options = { poll: follows };
+  const options = {
+    poll: follows && (bucketMs > 3_600_000 ? WIDE_VIEW_POLL_MS : true),
+  };
   // The status classes exclude each other. "errors" also holds responses that
   // failed after a 2xx, which is what remains once 4xx and 5xx are taken out.
   const split = status == null || status === 'errors';
-  const total = useEventsHistogram(base, range, options);
+  // The frame is not known yet, so its counts would be thrown away.
+  const waiting = oldest.isPending && !zoomed;
+  const total = useEventsHistogram(base, waiting ? null : range, options);
   const client = useEventsHistogram(
     { ...base, status_class: '4xx' },
-    split ? range : null,
+    split && !waiting ? range : null,
     options,
   );
   const server = useEventsHistogram(
     { ...base, status_class: '5xx' },
-    split ? range : null,
+    split && !waiting ? range : null,
     options,
   );
   const errors = useEventsHistogram(
     { ...base, status_class: 'errors' },
-    status == null ? range : null,
+    status == null && !waiting ? range : null,
     options,
   );
 
@@ -1156,12 +1198,18 @@ function LogsTimeStrip({
       buckets={buckets}
       bucketMs={bucketMs}
       view={view}
-      // The strip covers less than "All", which its axis alone does not say.
-      nameSpan={preset === 'all'}
+      // Without the first request the strip may cover less than "All".
+      nameSpan={preset === 'all' && oldest.oldestMs == null}
       selection={selection}
-      loading={total.data === undefined && total.isPending}
+      loading={waiting || (total.data === undefined && total.isPending)}
       failed={total.isError && total.data === undefined}
-      coverageNote={splitFailed ? '4xx responses not counted' : null}
+      coverageNote={
+        total.isError
+          ? 'Could not be refreshed'
+          : splitFailed
+            ? '4xx responses not counted'
+            : null
+      }
       onViewChange={(next) => {
         const now = Date.now();
         // The coarsest bucket still needs a bounded number of bars.

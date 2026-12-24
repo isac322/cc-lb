@@ -218,6 +218,7 @@ function PolicyDialog({
   const dirty = modeChanged || roleChanged;
   const conflict =
     dirty && draft !== null && draft.etag !== etag && !write.isPending;
+  const asking = reviewing && dirty && !conflict;
   const guard = useDirtyGuard({ dirty: dirty && !write.isPending });
 
   const target = roles.find(({ id }) => id === nextRoleId);
@@ -238,6 +239,10 @@ function PolicyDialog({
         ? 'You can only give roles you hold the permissions of.'
         : null;
 
+  const edit = (change: Pick<Draft, 'mode' | 'roleId'>) => {
+    setReviewing(false);
+    setDraft({ etag, ...(dirty ? draft : null), ...change });
+  };
   const save = () =>
     write.mutate({
       run: () => {
@@ -326,7 +331,7 @@ function PolicyDialog({
               aria-labelledby={`${roleLabelId}-mode`}
               onValueChange={(next) => {
                 const picked = MODES.find((option) => option === next);
-                if (picked) setDraft({ etag, ...draft, mode: picked });
+                if (picked) edit({ mode: picked });
               }}
               className="mt-1.5 flex flex-col divide-y divide-border-row border-y border-border-row"
             >
@@ -395,7 +400,7 @@ function PolicyDialog({
                     : options
                 }
                 disabled={roleReason !== null || write.isPending}
-                onChange={(roleId) => setDraft({ etag, ...draft, roleId })}
+                onChange={(roleId) => edit({ roleId })}
               />
               <p
                 id={roleHelpId}
@@ -425,7 +430,7 @@ function PolicyDialog({
               {settings ? describeDefault(settings, roles, starred).text : null}
             </EditConflict>
           ) : null}
-          {write.error && (!reviewing || conflict) ? (
+          {write.error && !asking ? (
             <Notice tone="danger" title="Not saved">
               {accessErrorMessage(write.error)}
             </Notice>
@@ -433,7 +438,7 @@ function PolicyDialog({
         </div>
       </Modal>
       <PolicyReview
-        open={reviewing && dirty && !conflict}
+        open={asking}
         from={mode}
         to={nextMode}
         newRoleName={

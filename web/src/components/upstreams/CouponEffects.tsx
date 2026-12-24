@@ -7,7 +7,7 @@ import type {
 import { useUpstreamStates } from '../../lib/hooks/useUpstreamStates';
 import { limitName } from '../../lib/limitNames';
 import type { ProviderFamily } from '../../lib/providers';
-import { formatQuotaPercent } from '../../lib/quotaSeverity';
+import { formatQuotaPercent, isNearlyFull } from '../../lib/quotaSeverity';
 import type { LimitView } from '../../lib/upstreamState';
 import { Lane } from '../ui/Lane';
 import { cx } from '../ui/primitives';
@@ -86,7 +86,6 @@ export function withPageReadings(
 const TONE_TEXT = {
   neutral: 'text-text-muted',
   warn: 'text-warn-text',
-  bad: 'text-danger-text',
 } as const;
 
 function LaneCell({
@@ -105,7 +104,7 @@ function LaneCell({
   label: string;
   usedPct: number | null;
   pacePct?: number | null;
-  tone?: 'neutral' | 'warn' | 'bad';
+  tone?: 'neutral' | 'warn';
   words: string;
   note?: ReactNode;
   strong?: boolean;
@@ -207,7 +206,7 @@ export function CouponEffects({
                 label={name}
                 usedPct={used}
                 pacePct={same?.verdict.pacePct}
-                tone={same?.verdict.tone}
+                tone={isNearlyFull(used) ? 'warn' : 'neutral'}
                 words={used == null ? 'No reading' : nowWords(row)}
               />
               <LaneCell

@@ -53,14 +53,6 @@ export const subscriptionPreference = {
   },
 } satisfies PluginEntry & Record<string, unknown>;
 
-export const upstreamPools = {
-  'Anthropic-only': ['anthropic_oauth'],
-  'OpenAI-only': ['openai_oauth'],
-  'Gemini-only': ['gemini_oauth'],
-  mixed: ['anthropic_oauth', 'openai_oauth', 'gemini_oauth', 'openai_api_key'],
-  'API-key-only': ['anthropic_api_key', 'openai_api_key', 'gemini_api_key'],
-} as const satisfies Record<string, readonly UpstreamKind[]>;
-
 export function poolUpstreams(kinds: readonly UpstreamKind[]): Upstream[] {
   return kinds.map((kind, index) => ({
     id: `fixture-upstream-${index}`, name: `Fixture ${kind}`, kind,

@@ -932,6 +932,7 @@ export function useApiKeyConnect({
     body = (
       <FinishStep
         provider={provider}
+        customEndpoint={!anthropicHost}
         projectId={projectId}
         onProjectIdChange={setProjectId}
         final={final}
@@ -1061,7 +1062,7 @@ function KeyProblemNotice({
       return (
         <Notice tone="warning" role="alert">
           {provider === 'anthropic'
-            ? 'The key is valid, but Anthropic does not let it count tokens. Save anyway to add it unverified.'
+            ? `The key is valid, but ${customEndpoint ? 'your endpoint' : 'Anthropic'} does not let it count tokens. Save anyway to add it unverified.`
             : `The ${PROVIDER_LABELS[provider]} key is valid, but the provider refused the check. Save without checking to add it unverified.`}
           {detail ? (
             <span className="mt-0.5 block text-body-sm text-text-faint">
@@ -1158,6 +1159,7 @@ function GuideStep({
 
 function FinishStep({
   provider,
+  customEndpoint,
   projectId,
   onProjectIdChange,
   final,
@@ -1170,6 +1172,8 @@ function FinishStep({
   onSubmit,
 }: {
   provider: ProviderFamily;
+  /** The key was checked at a proxy, so nothing was said by Anthropic. */
+  customEndpoint: boolean;
   projectId: string;
   onProjectIdChange: (value: string) => void;
   final: PreflightResponse | null;
@@ -1282,7 +1286,7 @@ function FinishStep({
           title="Key not verified"
           subtitle={
             inferenceDenied
-              ? 'Anthropic accepted the key but would not count tokens.'
+              ? `${customEndpoint ? 'Your endpoint' : 'Anthropic'} accepted the key but would not count tokens.`
               : undefined
           }
         />
@@ -1295,7 +1299,7 @@ function FinishStep({
             label: 'Key',
             value:
               final?.inference === 'ok' ? (
-                'Accepted by Anthropic'
+                `Accepted by ${customEndpoint ? 'your endpoint' : 'Anthropic'}`
               ) : (
                 <span className="text-warn-text">Not verified</span>
               ),
@@ -1329,9 +1333,7 @@ function FinishStep({
           },
         ]}
       />
-      {final &&
-      !unverified &&
-      final.remediation.some((r) => r.code === 'non_anthropic_base_url') ? (
+      {final && !unverified && customEndpoint ? (
         <Notice>Usage stays estimated: reports need api.anthropic.com.</Notice>
       ) : final && !unverified && final.usage_report === 'error' ? (
         <Notice>

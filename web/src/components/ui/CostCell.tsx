@@ -97,7 +97,7 @@ export function CostCell({
   const c = costBreakdown(event);
   const segments = costSegments(event);
   if (!isPartial && event.cost_usd_micros == null && !c.hasComponents) {
-    return <EmptyMetricCell className={className} />;
+    return <EmptyMetricCell label="No cost recorded" className={className} />;
   }
 
   const popover = (
@@ -122,19 +122,18 @@ export function CostCell({
       footer={{ label: 'Total', value: c.total, fmt: formatCostMicros }}
     />
   );
-  const text = isPartial
-    ? `Est. ${c.total > 0 ? formatCostMicros(c.total) : '—'}`
-    : formatCostMicros(c.total);
+  // The row says "In progress"; its cell has no room to repeat "Est.".
+  const amount = isPartial && c.total <= 0 ? '—' : formatCostMicros(c.total);
 
   return (
     <MetricCell
       className={className}
-      label={`Cost ${text}, show breakdown`}
+      label={`Cost ${isPartial ? 'Est. ' : ''}${amount}, show breakdown`}
       popover={popover}
       segments={segments}
       total={c.total}
     >
-      <CostFigure text={text} />
+      <CostFigure text={amount} />
     </MetricCell>
   );
 }

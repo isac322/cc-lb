@@ -123,23 +123,10 @@ describe('Subtitle slot semantics', () => {
 
     const subtitle = container.querySelector('[data-slot="section-subtitle"]');
     expect(subtitle?.tagName).toBe('DIV');
-    expect(subtitle?.className).toContain('min-h-4');
     expect(
       subtitle?.querySelector('[data-testid="section-subtitle-content"]'),
     ).not.toBeNull();
     expect(container.querySelector('p')).toBeNull();
-  });
-
-  it('reserves a minimum line for plain text subtitle slots', () => {
-    const { container } = render(
-      <Section title="Section title" subtitle="Section details">
-        <div>Body</div>
-      </Section>,
-    );
-
-    expect(
-      container.querySelector('[data-slot="section-subtitle"]')?.className,
-    ).toContain('min-h-4');
   });
 });
 

@@ -99,6 +99,8 @@ export interface RequestEventsFeedState {
   readonly totalRows: number;
   /** More rows are reachable via `nextPage` (paged) or `loadMore` (infinite). */
   readonly hasMore: boolean;
+  /** `infinite` only: older rows exist past `maxRetained`. */
+  readonly capped: boolean;
   /** A next page or older history request is in flight. */
   readonly loadingNext: boolean;
   readonly previousPage: () => void;
@@ -565,6 +567,12 @@ export function useRequestEventsFeed(
     renderLimit < maxRetained &&
     (retainedBeyondWindow || canFetchOlder);
 
+  // The rows end at the retention bound while the server may hold older ones.
+  const infiniteCapped =
+    infinite &&
+    !infiniteHasMore &&
+    (filteredRows.length > renderLimit ||
+      (!activeHistoryExhausted && historyTailCursor !== undefined));
   const loadOlder = useCallback(async () => {
     if (!infinite || loadInFlightRef.current) return;
     if (canRevealNextWindow) {
@@ -868,7 +876,9 @@ export function useRequestEventsFeed(
     loading:
       historyFilters.providers !== '' &&
       (recent.isPending ||
-        (recent.isFetching && activeHistoryEvents.length === 0)) &&
+        // A page that just arrived is merged by an effect, one render later.
+        (activeHistoryEvents.length === 0 &&
+          (recent.isFetching || !!historyPage?.events.length))) &&
       filteredRows.length === 0,
     isFetching: recent.isFetching || loadingNext,
     error: nextError ?? recent.error ?? null,
@@ -878,6 +888,7 @@ export function useRequestEventsFeed(
     visibleCount: infinite ? renderLimit : pageRows.length,
     maxRetained,
     totalRows,
+    capped: infiniteCapped,
     hasMore:
       mode === 'paged' ? pagedHasMore : mode === 'infinite' && infiniteHasMore,
     loadingNext,

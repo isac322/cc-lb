@@ -1,9 +1,11 @@
 import {
   MutationCache,
+  onlineManager,
   QueryClient,
   QueryClientProvider,
 } from '@tanstack/react-query';
 import {
+  act,
   cleanup,
   render,
   screen,
@@ -17,20 +19,19 @@ const fetchSpy = vi.hoisted(() => ({
 }));
 
 vi.mock('sonner', () => ({
-  toast: Object.assign(vi.fn(), {
-    success: vi.fn(),
-    error: vi.fn(),
-  }),
+  toast: { custom: vi.fn(), dismiss: vi.fn(), error: vi.fn() },
 }));
 
+import { type ReactNode, useState } from 'react';
 import { toast } from 'sonner';
+import { AuthSessionProvider } from '../../lib/authSession';
 import type { DefaultPluginChainEntry, PluginEntry } from '../../lib/queries';
+import { sessionWith } from '../../lib/test-utils/sessionPolicy';
 import { createSdkUser } from '../../lib/test-utils/ui-sdk';
 import {
   DefaultPluginChainsEditor,
   DefaultPluginChainsSummary,
 } from './DefaultPluginChainsEditor';
-import { PluginDetail } from './PluginDetail';
 
 const SUB_PREF: PluginEntry = {
   id: '00000000-0000-0000-0000-000000000002',
@@ -362,460 +363,348 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  onlineManager.setOnline(true);
   fetchSpy.spy?.mockRestore();
   fetchSpy.spy = null;
 });
 
-test('renders Router and Shape sections and inserts, reorders, and removes default router entries', async () => {
-  const user = createSdkUser();
-  const { sdk } = user;
-  const client = makeClient();
-  render(
-    <QueryClientProvider client={client}>
-      <DefaultPluginChainsEditor />
-    </QueryClientProvider>,
+type FetchedCall = (typeof recordedCalls)[number];
+
+function calls(method: string, url: string): FetchedCall[] {
+  return recordedCalls.filter(
+    (call) => call.method === method && call.url.startsWith(url),
   );
+}
 
-  await screen.findByText('subscription-preference');
-  expect(screen.getByText('Step 1')).toBeTruthy();
+const CHAINS = '/admin/v1/plugins/default-chains';
+const ENTRIES = '/admin/v1/plugins/default-chain-entries/';
 
-  const [addFilter] = await sdk.query({ kind: 'popover', text: 'Add filter' });
-  expect(addFilter).toMatchObject({ open: false });
-  await sdk.act([{ ref: addFilter!.ref, action: 'setOpen', args: [true] }]);
-  const review = screen.getByRole('dialog', { name: 'Add filter' });
+function Providers({ children }: { children: ReactNode }) {
+  const [client] = useState(makeClient);
+  return <QueryClientProvider client={client}>{children}</QueryClientProvider>;
+}
+
+async function renderEditor() {
+  const user = createSdkUser();
+  render(<DefaultPluginChainsEditor />, { wrapper: Providers });
+  await screen.findByRole('radiogroup', { name: 'Shape plugin' });
+  return user;
+}
+
+/** The filters a new principal gets, first to last. */
+function stepNames(): (string | undefined)[] {
+  return screen
+    .queryAllByRole('button', { name: /^Remove / })
+    .map((button) =>
+      button.getAttribute('aria-label')?.slice('Remove '.length),
+    );
+}
+
+/** Presses Undo in the newest toast, as the toaster would show it. */
+async function pressUndo(message: string) {
+  await waitFor(() => expect(toast.custom).toHaveBeenCalled());
+  const show = vi.mocked(toast.custom).mock.lastCall?.[0];
+  if (!show) throw new Error('No undo toast');
+  const view = render(show('undo'));
+  await createSdkUser().click(
+    screen.getByRole('button', { name: `Undo: ${message}` }),
+  );
+  view.unmount();
+}
+
+const threeSteps: DefaultPluginChainEntry[] = [
+  [SUB_PREF, {}],
+  [CACHE_AWARE, { keep_k: 2 }],
+  [MULTI_SLOT, {}],
+].map(([plugin, config], index) => ({
+  id: `default-r${index + 1}`,
+  slot: 'router',
+  order: (index + 1) * 100,
+  wasm_registry_id: (plugin as PluginEntry).id,
+  config: config as Record<string, unknown>,
+  revision: 0,
+}));
+
+test('adds a filter to the end, moves it and removes it', async () => {
+  const user = await renderEditor();
+  expect(stepNames()).toEqual(['subscription-preference']);
+
+  await user.click(screen.getByRole('button', { name: 'Add a filter' }));
+  const menu = await screen.findByRole('dialog', { name: 'Add a filter' });
   expect(
-    within(review)
+    within(menu)
       .getByRole('button', { name: /subscription-preference/ })
       .hasAttribute('disabled'),
   ).toBe(true);
-  await sdk.act([{ ref: addFilter!.ref, action: 'setOpen', args: [false] }]);
-  expect(screen.queryByRole('dialog', { name: 'Add filter' })).toBeNull();
-  expect(recordedCalls.some(({ method }) => method === 'POST')).toBe(false);
-
-  await user.click(screen.getByRole('button', { name: 'Add filter' }));
-  const picker = await screen.findByRole('dialog', { name: 'Add filter' });
-  const cacheOption = within(picker).getByRole('button', {
-    name: /cache-aware-router/,
-  });
-  await user.click(cacheOption);
-
-  await screen.findByText('Step 2');
-  await waitFor(() => {
-    expect(screen.queryByRole('dialog', { name: 'Add filter' })).toBeNull();
-  });
-  const insertCall = recordedCalls.find(
-    (c) => c.url === '/admin/v1/plugins/default-chains' && c.method === 'POST',
+  expect(calls('POST', CHAINS)).toHaveLength(0);
+  await user.click(
+    within(menu).getByRole('button', { name: /cache-aware-router/ }),
   );
-  expect(insertCall?.body).toEqual({
+
+  await waitFor(() =>
+    expect(stepNames()).toEqual([
+      'subscription-preference',
+      'cache-aware-router',
+    ]),
+  );
+  expect(screen.queryByRole('dialog', { name: 'Add a filter' })).toBeNull();
+  expect(calls('POST', CHAINS)[0]?.body).toEqual({
     slot: 'router',
     wasm_registry_id: CACHE_AWARE.id,
     position: 'last',
   });
 
-  const upButtons = screen.getAllByRole('button', { name: 'Move filter up' });
-  const secondUp = upButtons[1];
-  expect(secondUp).toBeTruthy();
-  if (secondUp) await user.click(secondUp);
-
-  await waitFor(() => {
-    const reorderCall = recordedCalls.find(
-      (c) => c.url === '/admin/v1/plugins/default-chains/reorder',
-    );
-    expect(reorderCall).toBeTruthy();
-    expect(reorderCall?.body).toEqual({
-      entries: [
-        { id: 'default-r-2', order: 100, expected_revision: 1 },
-        { id: 'default-r1', order: 200, expected_revision: 0 },
-      ],
-    });
-    expect(screen.getByText('Step 1').closest('li')?.textContent).toContain(
+  await user.click(
+    screen.getByRole('button', { name: 'Move cache-aware-router up' }),
+  );
+  await waitFor(() =>
+    expect(stepNames()).toEqual([
       'cache-aware-router',
-    );
+      'subscription-preference',
+    ]),
+  );
+  expect(calls('POST', `${CHAINS}/reorder`)[0]?.body).toEqual({
+    entries: [
+      { id: 'default-r-2', order: 100, expected_revision: 1 },
+      { id: 'default-r1', order: 200, expected_revision: 0 },
+    ],
   });
+  // The arrow that was pressed is gone at the top; focus stays on the step.
+  expect(document.activeElement).toBe(
+    screen.getByRole('button', { name: 'Move cache-aware-router down' }),
+  );
 
-  const removeButtons = screen.getAllByRole('button', {
-    name: 'Remove filter',
-  });
-  const firstRemove = removeButtons[0];
-  expect(firstRemove).toBeTruthy();
-  if (firstRemove) await user.click(firstRemove);
-
-  await waitFor(() => {
-    const deleteCall = recordedCalls.find(
-      (c) =>
-        c.url.startsWith('/admin/v1/plugins/default-chain-entries/') &&
-        c.method === 'DELETE',
-    );
-    expect(deleteCall).toBeTruthy();
-    expect(deleteCall?.ifMatch).not.toBeNull();
-    expect(screen.queryByText('cache-aware-router')).toBeNull();
+  await user.click(
+    screen.getByRole('button', { name: 'Remove cache-aware-router' }),
+  );
+  await waitFor(() => expect(stepNames()).toEqual(['subscription-preference']));
+  expect(calls('DELETE', ENTRIES)[0]).toMatchObject({
+    url: `${ENTRIES}default-r-2`,
+    ifMatch: expect.stringContaining('2'),
   });
 });
 
-test('selects, replaces, and clears default shape plugin atomically via PUT', async () => {
-  const user = createSdkUser();
-  const { sdk: agent } = user;
-  const client = makeClient();
-  render(
-    <QueryClientProvider client={client}>
-      <DefaultPluginChainsEditor />
-    </QueryClientProvider>,
+test('Undo puts a removed filter back in its place with its settings', async () => {
+  routerEntries = threeSteps;
+  const user = await renderEditor();
+  const order = [
+    'subscription-preference',
+    'cache-aware-router',
+    'multi-slot-shaper',
+  ];
+  expect(stepNames()).toEqual(order);
+
+  await user.click(
+    screen.getByRole('button', { name: 'Remove cache-aware-router' }),
+  );
+  await pressUndo('cache-aware-router removed');
+
+  await waitFor(() => expect(stepNames()).toEqual(order));
+  expect(calls('POST', CHAINS).at(-1)?.body).toEqual({
+    slot: 'router',
+    wasm_registry_id: CACHE_AWARE.id,
+    config: { keep_k: 2 },
+    position: { before: 'default-r3' },
+  });
+
+  // The last filter goes back after its neighbour; a conflict is reported.
+  vi.mocked(toast.custom).mockClear();
+  await user.click(
+    screen.getByRole('button', { name: 'Remove multi-slot-shaper' }),
+  );
+  await waitFor(() => expect(stepNames()).toHaveLength(2));
+  nextUndoError = { status: 400, body: { error: 'unknown_after_entry' } };
+  await pressUndo('multi-slot-shaper removed');
+  await waitFor(() => expect(toast.error).toHaveBeenCalled());
+  expect(calls('POST', CHAINS).at(-1)?.body).toMatchObject({
+    position: { after: expect.any(String) },
+  });
+  expect(stepNames()).toHaveLength(2);
+});
+
+test('Undo restores the order after a move', async () => {
+  routerEntries = threeSteps;
+  const user = await renderEditor();
+  await user.click(
+    screen.getByRole('button', { name: 'Move subscription-preference down' }),
+  );
+  await waitFor(() => expect(stepNames()[0]).toBe('cache-aware-router'));
+
+  await pressUndo('subscription-preference is now step 2');
+
+  await waitFor(() =>
+    expect(stepNames()).toEqual([
+      'subscription-preference',
+      'cache-aware-router',
+      'multi-slot-shaper',
+    ]),
+  );
+  expect(calls('POST', `${CHAINS}/reorder`).at(-1)?.body).toEqual({
+    entries: [
+      { id: 'default-r1', order: 100, expected_revision: 1 },
+      { id: 'default-r2', order: 200, expected_revision: 1 },
+      { id: 'default-r3', order: 300, expected_revision: 1 },
+    ],
+  });
+});
+
+test('chooses and clears the shape in one write, and Undo reverses it', async () => {
+  const user = await renderEditor();
+  await user.click(screen.getByRole('radio', { name: /multi-slot-shaper/ }));
+  await waitFor(() =>
+    expect(shapeEntries[0]?.wasm_registry_id).toBe(MULTI_SLOT.id),
+  );
+  expect(calls('PUT', `${CHAINS}/shape`)[0]?.body).toEqual({
+    expected_entry_id: null,
+    expected_revision: null,
+    wasm_registry_id: MULTI_SLOT.id,
+  });
+  await waitFor(() =>
+    expect(
+      screen
+        .getByRole('radio', { name: /multi-slot-shaper/ })
+        .getAttribute('aria-checked'),
+    ).toBe('true'),
   );
 
-  const shapeHeading = await screen.findByRole('heading', { name: 'Shape' });
-  const shapeSection = shapeHeading.closest('section');
-  expect(shapeSection).toBeTruthy();
-  if (!shapeSection) return;
+  await pressUndo('multi-slot-shaper set as shape');
+  await waitFor(() => expect(shapeEntries).toEqual([]));
+  expect(calls('DELETE', ENTRIES)).toHaveLength(0);
+});
 
-  await within(shapeSection).findByText('multi-slot-shaper');
-  const [shapePicker] = await agent.query({ kind: 'radio' });
-  if (!shapePicker) throw new Error('Expected the SDK shape picker');
-  await agent.act([
-    { ref: shapePicker.ref, action: 'setValue', args: [MULTI_SLOT.id] },
-  ]);
-
-  await waitFor(() => {
-    const putCall = recordedCalls.find(
-      (c) =>
-        c.url === '/admin/v1/plugins/default-chains/shape' &&
-        c.method === 'PUT',
-    );
-    expect(putCall?.body).toEqual({
-      expected_entry_id: null,
-      expected_revision: null,
-      wasm_registry_id: MULTI_SLOT.id,
-    });
-  });
-
-  await waitFor(() => {
-    expect(shapeEntries).toHaveLength(1);
-    expect(
-      within(shapeSection).getByText('Active default:', { exact: false })
-        .textContent,
-    ).toContain('multi-slot-shaper');
-  });
-
-  expect(
-    recordedCalls.some(
-      (c) =>
-        c.url.startsWith('/admin/v1/plugins/default-chain-entries/') &&
-        c.method === 'DELETE',
-    ),
-  ).toBe(false);
-
-  // Simulate concurrent update on server that rejects stale click and invalidates/refetches current state.
-  const serverUpdatedEntry: DefaultPluginChainEntry = {
+test('a shape changed elsewhere is reloaded before the next choice', async () => {
+  const user = await renderEditor();
+  const changedElsewhere: DefaultPluginChainEntry = {
     id: 'default-s-concurrent',
     slot: 'shape',
     order: 1000,
-    wasm_registry_id: CACHE_AWARE.id,
+    wasm_registry_id: MULTI_SLOT.id,
     config: {},
     revision: 3,
   };
-  let resolveDeferred!: () => void;
-  shapeGetDeferred = {
-    promise: new Promise<void>((resolve) => {
-      resolveDeferred = resolve;
-    }),
-    resolve: () => resolveDeferred(),
-  };
+  const reload = Promise.withResolvers<void>();
+  shapeGetDeferred = reload;
   nextShapeReplaceError = { status: 412, body: { error: 'stale_revision' } };
-  shapeEntries = [serverUpdatedEntry];
-  const shapeGetCountBefore = recordedCalls.filter(
-    (c) =>
-      c.url === '/admin/v1/plugins/default-chains?slot=shape' &&
-      c.method === 'GET',
-  ).length;
-  const noneRadio = within(shapeSection).getByText('None');
-  await user.click(noneRadio);
+  shapeEntries = [changedElsewhere];
 
+  await user.click(screen.getByRole('radio', { name: /multi-slot-shaper/ }));
+  await waitFor(() =>
+    expect(calls('GET', `${CHAINS}?slot=shape`)).toHaveLength(2),
+  );
+
+  // Until the current shape is known, another choice must not be sent.
+  const group = screen.getByRole('radiogroup', { name: 'Shape plugin' });
+  expect(group.getAttribute('aria-busy')).toBe('true');
+  await createSdkUser({ pointerEventsCheck: 0 }).click(
+    screen.getByRole('radio', { name: 'None' }),
+  );
+  expect(calls('PUT', `${CHAINS}/shape`)).toHaveLength(1);
+
+  reload.resolve();
   await waitFor(() => {
-    const shapeGetCountAfter = recordedCalls.filter(
-      (c) =>
-        c.url === '/admin/v1/plugins/default-chains?slot=shape' &&
-        c.method === 'GET',
-    ).length;
-    expect(shapeGetCountAfter).toBeGreaterThan(shapeGetCountBefore);
-  });
-  // While the recovery GET is still in flight, Shape controls stay disabled and ignore clicks.
-  const putCountBefore = recordedCalls.filter(
-    (c) =>
-      c.url === '/admin/v1/plugins/default-chains/shape' && c.method === 'PUT',
-  ).length;
-  const radioGroup = within(shapeSection).getByRole('radiogroup');
-  expect(radioGroup.getAttribute('aria-busy')).toBe('true');
-  for (const radio of within(shapeSection).getAllByRole('radio')) {
-    expect(radio.hasAttribute('data-disabled')).toBe(true);
-  }
-  // Exercise the interaction guard even if styles already block pointer input.
-  await createSdkUser({ pointerEventsCheck: 0 }).click(noneRadio);
-  expect(
-    recordedCalls.filter(
-      (c) =>
-        c.url === '/admin/v1/plugins/default-chains/shape' &&
-        c.method === 'PUT',
-    ).length,
-  ).toBe(putCountBefore);
-
-  resolveDeferred();
-  await waitFor(() => {
-    expect(toast.error).toHaveBeenCalled();
-    expect(radioGroup.getAttribute('aria-busy')).toBeNull();
-    for (const radio of within(shapeSection).getAllByRole('radio')) {
-      expect(radio.hasAttribute('data-disabled')).toBe(false);
-    }
-  });
-  expect(shapeEntries).toHaveLength(1);
-
-  // Next click uses the refreshed server entry's precondition and clears cleanly without DELETE.
-  await user.click(noneRadio);
-
-  await waitFor(() => {
-    const putCalls = recordedCalls.filter(
-      (c) =>
-        c.url === '/admin/v1/plugins/default-chains/shape' &&
-        c.method === 'PUT',
+    expect(toast.error).toHaveBeenCalledWith(
+      expect.stringContaining('The default shape was not changed.'),
     );
-    expect(putCalls.at(-1)?.body).toEqual({
-      expected_entry_id: serverUpdatedEntry.id,
-      expected_revision: serverUpdatedEntry.revision,
-      wasm_registry_id: null,
-    });
-    expect(shapeEntries).toHaveLength(0);
-    expect(
-      within(shapeSection).getByText('Active default:', { exact: false })
-        .textContent,
-    ).toContain('None');
+    expect(group.getAttribute('aria-busy')).toBeNull();
+  });
+
+  await user.click(screen.getByRole('radio', { name: 'None' }));
+  await waitFor(() => expect(shapeEntries).toEqual([]));
+  expect(calls('PUT', `${CHAINS}/shape`).at(-1)?.body).toEqual({
+    expected_entry_id: changedElsewhere.id,
+    expected_revision: changedElsewhere.revision,
+    wasm_registry_id: null,
   });
 });
 
-async function clickLatestToastUndo() {
-  const user = createSdkUser();
-  const calls = vi.mocked(toast.success).mock.calls;
-  const lastCall = calls.at(-1);
-  const action = lastCall?.[1]?.action;
-  if (!action || typeof action !== 'object' || !('onClick' in action)) {
-    throw new Error('Expected toast.success action with onClick handler');
-  }
-  const { onClick } = action;
-  const undoRender = render(
-    <button type="button" onClick={(e) => onClick(e)}>
-      Invoke Undo
-    </button>,
-  );
-  await user.click(undoRender.getByRole('button', { name: 'Invoke Undo' }));
-  undoRender.unmount();
-}
+test('a rejected filter change is reported and the current filters load', async () => {
+  routerEntries = threeSteps;
+  const user = await renderEditor();
 
-test('restores removed router filter at original neighbor position on Undo and reports conflict', async () => {
-  const user = createSdkUser();
-  routerEntries = [
-    {
-      id: 'default-r1',
-      slot: 'router',
-      order: 100,
-      wasm_registry_id: SUB_PREF.id,
-      config: {},
-      revision: 0,
-    },
-    {
-      id: 'default-r2',
-      slot: 'router',
-      order: 200,
-      wasm_registry_id: CACHE_AWARE.id,
-      config: {},
-      revision: 0,
-    },
-    {
-      id: 'default-r3',
-      slot: 'router',
-      order: 300,
-      wasm_registry_id: MULTI_SLOT.id,
-      config: {},
-      revision: 0,
-    },
-  ];
-  const client = makeClient();
-  render(
-    <QueryClientProvider client={client}>
-      <DefaultPluginChainsEditor />
-    </QueryClientProvider>,
-  );
-
-  await screen.findByText('subscription-preference');
-  const removeButtons = screen.getAllByRole('button', {
-    name: 'Remove filter',
-  });
-  // Remove the first entry (`subscription-preference`).
-  const firstBtn = removeButtons[0];
-  expect(firstBtn).toBeTruthy();
-  if (firstBtn) await user.click(firstBtn);
-
-  await waitFor(() => {
-    expect(vi.mocked(toast.success).mock.calls.length).toBeGreaterThan(0);
-  });
-  await clickLatestToastUndo();
-
-  await waitFor(() => {
-    const restoreCall = recordedCalls.find(
-      (c) =>
-        c.url === '/admin/v1/plugins/default-chains' && c.method === 'POST',
-    );
-    expect(restoreCall?.body).toEqual({
-      slot: 'router',
-      wasm_registry_id: SUB_PREF.id,
-      config: {},
-      position: { before: 'default-r2' },
-    });
-  });
-
-  await waitFor(() => {
-    expect(routerEntries.map((e) => e.wasm_registry_id)).toEqual([
-      SUB_PREF.id,
-      CACHE_AWARE.id,
-      MULTI_SLOT.id,
-    ]);
-  });
-
-  // Remove the last entry and simulate concurrent conflict when Undo runs.
-  const latestRemoves = screen.getAllByRole('button', {
-    name: 'Remove filter',
-  });
-  const lastBtn = latestRemoves[2];
-  expect(lastBtn).toBeTruthy();
-  const prevUndoCount = vi.mocked(toast.success).mock.calls.length;
-  if (lastBtn) await user.click(lastBtn);
-
-  await waitFor(() => {
-    expect(vi.mocked(toast.success).mock.calls.length).toBeGreaterThan(
-      prevUndoCount,
-    );
-  });
-  nextUndoError = { status: 400, body: { error: 'unknown_after_entry' } };
-  await clickLatestToastUndo();
-
-  await waitFor(() => {
-    expect(toast.error).toHaveBeenCalled();
-  });
-});
-
-test('renders DefaultPluginChainsSummary and PluginDetail default template reference', async () => {
-  const client = makeClient();
-  shapeEntries = [
-    {
-      id: 'default-s1',
-      slot: 'shape',
-      order: 0,
-      wasm_registry_id: MULTI_SLOT.id,
-      config: {},
-      revision: 0,
-    },
-  ];
-
-  render(
-    <QueryClientProvider client={client}>
-      <DefaultPluginChainsSummary
-        editAction={<a href="/plugins?tab=defaults">Edit defaults</a>}
-      />
-      <PluginDetail plugin={SUB_PREF} onBack={() => {}} />
-    </QueryClientProvider>,
-  );
-
-  await screen.findByText('multi-slot-shaper');
-  expect(screen.getAllByText('subscription-preference').length).toBeGreaterThan(
-    0,
-  );
-
-  const templateLink = await screen.findByRole('link', {
-    name: 'New principal defaults',
-  });
-  expect(templateLink.getAttribute('href')).toBe('/plugins?tab=defaults');
-});
-
-test('surfaces global errors on Router write failure and refreshes on concurrent removal', async () => {
-  const user = createSdkUser();
-  routerEntries = [
-    {
-      id: 'default-r1',
-      slot: 'router',
-      order: 100,
-      wasm_registry_id: SUB_PREF.id,
-      config: {},
-      revision: 0,
-    },
-    {
-      id: 'default-r2',
-      slot: 'router',
-      order: 200,
-      wasm_registry_id: CACHE_AWARE.id,
-      config: {},
-      revision: 0,
-    },
-  ];
-  const client = makeClient();
-  render(
-    <QueryClientProvider client={client}>
-      <DefaultPluginChainsEditor />
-    </QueryClientProvider>,
-  );
-
-  await screen.findByText('cache-aware-router');
-
-  // Reorder rejected with 400 entry_not_in_chain: surfaces toast.error AND refetches router list.
-  const getsBeforeReorder = recordedCalls.filter(
-    (c) =>
-      c.url === '/admin/v1/plugins/default-chains?slot=router' &&
-      c.method === 'GET',
-  ).length;
   nextRouterReorderError = {
     status: 400,
     body: { error: 'entry_not_in_chain' },
   };
-  routerEntries = routerEntries.slice(0, 1);
+  routerEntries = threeSteps.slice(0, 1);
+  await user.click(
+    screen.getByRole('button', { name: 'Move cache-aware-router up' }),
+  );
+  await waitFor(() => expect(stepNames()).toEqual(['subscription-preference']));
+  expect(toast.error).toHaveBeenCalledTimes(1);
 
-  const upButtons = screen.getAllByRole('button', { name: 'Move filter up' });
-  const secondUp = upButtons[1];
-  expect(secondUp).toBeTruthy();
-  if (secondUp) await user.click(secondUp);
-
-  await waitFor(() => {
-    expect(toast.error).toHaveBeenCalled();
-    const getsAfterReorder = recordedCalls.filter(
-      (c) =>
-        c.url === '/admin/v1/plugins/default-chains?slot=router' &&
-        c.method === 'GET',
-    ).length;
-    expect(getsAfterReorder).toBeGreaterThan(getsBeforeReorder);
-  });
-  await waitFor(() => {
-    expect(screen.queryByText('cache-aware-router')).toBeNull();
-  });
-
-  // Delete rejected with 404 unknown_default_plugin_chain_entry: surfaces toast.error AND refetches.
-  const getsBeforeDelete = recordedCalls.filter(
-    (c) =>
-      c.url === '/admin/v1/plugins/default-chains?slot=router' &&
-      c.method === 'GET',
-  ).length;
   nextRouterDeleteError = {
     status: 404,
     body: { error: 'unknown_default_plugin_chain_entry' },
   };
   routerEntries = [];
+  await user.click(
+    screen.getByRole('button', { name: 'Remove subscription-preference' }),
+  );
+  await waitFor(() => expect(stepNames()).toEqual([]));
+  expect(toast.error).toHaveBeenCalledTimes(2);
+  expect(toast.custom).not.toHaveBeenCalled();
+});
 
-  const removeBtn = screen.getByRole('button', { name: 'Remove filter' });
-  await user.click(removeBtn);
+test('without the permission the defaults are readable but not editable', async () => {
+  routerEntries = threeSteps;
+  render(
+    <AuthSessionProvider
+      session={sessionWith(['plugins:read', 'plugin_chains:read'])}
+      refreshSession={async () => {}}
+    >
+      <DefaultPluginChainsEditor />
+    </AuthSessionProvider>,
+    { wrapper: Providers },
+  );
+  const remove = await screen.findByRole('button', {
+    name: 'Remove subscription-preference',
+  });
+  const user = createSdkUser({ pointerEventsCheck: 0 });
+  await user.click(remove);
+  await user.click(
+    screen.getByRole('button', { name: 'Move subscription-preference down' }),
+  );
+  await user.click(screen.getByRole('radio', { name: /multi-slot-shaper/ }));
 
-  await waitFor(() => {
-    expect(vi.mocked(toast.error).mock.calls.length).toBeGreaterThanOrEqual(2);
-    const getsAfterDelete = recordedCalls.filter(
-      (c) =>
-        c.url === '/admin/v1/plugins/default-chains?slot=router' &&
-        c.method === 'GET',
-    ).length;
-    expect(getsAfterDelete).toBeGreaterThan(getsBeforeDelete);
-  });
-  await waitFor(() => {
-    expect(screen.queryByText('subscription-preference')).toBeNull();
-  });
+  expect(screen.queryByRole('button', { name: 'Add a filter' })).toBeNull();
+  expect(
+    screen.getByText(/You need permission to change plugin chains\./),
+  ).toBeDefined();
+  expect(recordedCalls.every((call) => call.method === 'GET')).toBe(true);
+});
+
+test('a session that cannot read the library still sees the defaults', async () => {
+  routerEntries = threeSteps.slice(0, 1);
+  render(
+    <AuthSessionProvider
+      session={sessionWith(['plugin_chains:read'])}
+      refreshSession={async () => {}}
+    >
+      <DefaultPluginChainsEditor />
+    </AuthSessionProvider>,
+    { wrapper: Providers },
+  );
+  expect(await screen.findByText(SUB_PREF.id)).toBeDefined();
+  expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+});
+
+test('an offline load does not claim that there are no defaults', async () => {
+  onlineManager.setOnline(false);
+  render(
+    <>
+      <DefaultPluginChainsEditor />
+      <DefaultPluginChainsSummary editAction={null} />
+    </>,
+    { wrapper: Providers },
+  );
+  expect(
+    screen.getByRole('status', { name: 'Loading defaults for new principals' }),
+  ).toBeDefined();
+  expect(screen.queryByText(/Router filters: none/)).toBeNull();
+
+  act(() => onlineManager.setOnline(true));
+  await screen.findByRole('button', { name: 'Remove subscription-preference' });
+  expect(screen.getByText(/^Router filters:/).textContent).toBe(
+    'Router filters: subscription-preference. Shape: none.',
+  );
 });

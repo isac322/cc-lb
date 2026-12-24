@@ -16,14 +16,12 @@ import {
   expandConfigSchema,
   getConfigSchemaVariants,
   getConfigValue,
-  humanizeConfigValue,
   isNullableConfigSchema,
   matchConfigPath,
   normalizeConfigDraft,
   OPAQUE_STORAGE_URL_SENTINEL,
   parseConfigPath,
   resolveConfigValue,
-  searchConfigLeaves,
   setConfigValue,
   unsetConfigValue,
 } from './configEditorModel';
@@ -657,18 +655,6 @@ describe('config editor information architecture', () => {
     });
   });
 
-  it('humanizes durations and byte counts for display', () => {
-    expect(humanizeConfigValue(600, 'secs')).toBe('10 minutes');
-    expect(humanizeConfigValue(90, 'secs')).toBe('1 minute 30 seconds');
-    expect(humanizeConfigValue(250, 'ms')).toBe('250 ms');
-    expect(humanizeConfigValue(90, 'days')).toBe('90 days');
-    expect(humanizeConfigValue(33_554_432, 'bytes')).toBe('32 MiB');
-    expect(humanizeConfigValue(104_857_600, 'bytes')).toBe('100 MiB');
-    expect(humanizeConfigValue(512, 'bytes')).toBe('512 B');
-    expect(humanizeConfigValue('nope', 'secs')).toBeNull();
-    expect(humanizeConfigValue(10, null)).toBeNull();
-  });
-
   it('groups model leaves into sections and counts advanced leaves from the active variant only', () => {
     const model = buildConfigEditorModel(editorResponse());
     const pool = model.sections.find(
@@ -720,33 +706,6 @@ describe('config editor information architecture', () => {
     expect(storage?.leaves.map((leaf) => leaf.pathString)).toEqual(
       expect.arrayContaining(['storage.kind', 'storage.path']),
     );
-  });
-
-  it('searches active leaves by label, path, section, and description', () => {
-    const model = buildConfigEditorModel(editorResponse());
-
-    const byPath = searchConfigLeaves(model, 'cert_path');
-    expect(byPath.map((result) => result.path)).toEqual([
-      'listener.tls.cert_path',
-    ]);
-    expect(byPath[0]).toMatchObject({
-      sectionId: 'tls',
-      categoryId: 'network',
-      matched: 'path',
-    });
-    expect(byPath[0]?.breadcrumb).toContain('TLS');
-
-    const bySection = searchConfigLeaves(model, 'database pool');
-    expect(bySection.length).toBeGreaterThan(0);
-    expect(
-      bySection.every((result) => result.sectionId === 'database-pool'),
-    ).toBe(true);
-
-    // Inactive union-variant leaves never appear in results.
-    expect(
-      searchConfigLeaves(model, 'team_domain').map((result) => result.path),
-    ).toEqual([]);
-    expect(searchConfigLeaves(model, '   ')).toEqual([]);
   });
 
   it.each([

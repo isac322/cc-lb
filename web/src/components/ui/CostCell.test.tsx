@@ -173,18 +173,14 @@ describe('CostCell breakdown', () => {
   });
 });
 
-describe('CostCell alignment', () => {
-  it('forwards caller padding classes without forcing *:pr-0!', () => {
+describe('CostCell trigger', () => {
+  it('is one button that names the amount', () => {
     const { container } = renderCostCell({
       ...baseEvent,
       cost_usd_micros: 4_000,
     });
 
     const cell = container.querySelector('td');
-    const classes = cell?.className.split(/\s+/) ?? [];
-    expect(classes).toContain('text-right');
-    expect(classes).not.toContain('*:pr-0!');
-
     const trigger = within(cell as HTMLElement).getByRole('button', {
       name: 'Cost $0.0040, show breakdown',
     });
@@ -192,12 +188,12 @@ describe('CostCell alignment', () => {
     expect(trigger.getAttribute('type')).toBe('button');
   });
 
-  it('keeps the empty placeholder without forcing *:pr-0!', () => {
+  it('names a missing cost and opens nothing', () => {
     const { container } = renderCostCell(baseEvent);
 
-    const cell = container.querySelector('td');
-    expect(cell?.className.split(/\s+/)).not.toContain('*:pr-0!');
-    expect(cell?.textContent).toBe('—');
+    expect(container.querySelector('td')?.textContent).toContain(
+      'No cost recorded',
+    );
     expect(screen.queryByRole('button')).toBeNull();
   });
 });

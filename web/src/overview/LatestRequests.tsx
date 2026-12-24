@@ -67,6 +67,11 @@ export function LatestRequests({ scope }: { scope: ProviderFamily }) {
         onHeldChange={setHeld}
         compact
         boxed
+        olderLink={
+          <LogsLink target={{ provider: scope }} className={SECTION_LINK_CLASS}>
+            Older requests in Logs
+          </LogsLink>
+        }
         reservedRowCount={11}
         principalNameMap={names}
         providerByUpstream={providerByUpstream}

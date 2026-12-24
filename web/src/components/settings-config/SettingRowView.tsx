@@ -31,6 +31,7 @@ import {
   objectProperties,
 } from './schema';
 import {
+  formatBound,
   formatSetting,
   isSecretPath,
   localError,
@@ -488,15 +489,15 @@ function ScalarRow({ row }: { row: Extract<SettingRow, { kind: 'value' }> }) {
     if (problem) focusField(path);
     else setOpen(path, false);
   };
+  const { minimum, maximum } = info.type === 'number' ? info : {};
   const range =
-    info.type === 'number' &&
-    (info.minimum !== undefined || info.maximum !== undefined)
-      ? info.minimum !== undefined && info.maximum !== undefined
-        ? `${formatSetting(path, info.minimum, locale)} to ${formatSetting(path, info.maximum, locale)}`
-        : info.minimum !== undefined
-          ? `${formatSetting(path, info.minimum, locale)} or more`
-          : `Up to ${formatSetting(path, info.maximum, locale)}`
-      : undefined;
+    minimum === undefined
+      ? maximum === undefined
+        ? undefined
+        : `Up to ${formatBound(path, maximum, locale)}`
+      : maximum === undefined
+        ? `${formatBound(path, minimum, locale)} or more`
+        : `${formatBound(path, minimum, locale)} to ${formatBound(path, maximum, locale)}`;
   const format = formatHint(path, leaf.kind);
   const facts = detailFacts(
     path,
@@ -979,7 +980,7 @@ function JobRow({ row }: { row: Extract<SettingRow, { kind: 'job' }> }) {
         : reading.isDefault
           ? 'default'
           : null;
-  const unknown = !row.known && !text;
+  const unknown = !row.known;
   const note = [unknown ? 'unknown key' : null, timing]
     .filter((part) => part !== null)
     .join(', ');

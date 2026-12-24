@@ -14,6 +14,8 @@ import {
   orgSelected,
   PRODUCTION_WORKSPACE,
   pasteInto,
+  railSteps,
+  connection,
   primaryButtons,
   STATUS_401,
   test,
@@ -104,19 +106,14 @@ test('UI-R-01: Replace from a rejected stored key (K1)', async ({
 
   await openUpstream(page, upstream.id);
   await page.getByRole('button', { name: 'Re-check' }).first().click();
-  await expect(
-    page.getByRole('alert').filter({ hasText: 'rejected this key' }),
-  ).toBeVisible();
+  await expect(connection(page).getByText('Key rejected')).toBeVisible();
   await page.getByRole('button', { name: 'Replace key' }).first().click();
 
   const dialog = page.getByRole('dialog', { name: 'Replace key for e2e-r01' });
   await expect(dialog.getByText('Paste the new key')).toBeVisible();
   // The stored key is rejected, so the dialog doesn't promise it keeps working.
-  await expect(
-    dialog.getByText('Requests use the new key once you save.'),
-  ).toBeVisible();
   await expect(dialog.getByText(/keeps working/)).toHaveCount(0);
-  await expect(dialog.locator('ol[aria-label="Steps"] li')).toHaveCount(2);
+  await expect(railSteps(dialog)).toHaveCount(2);
   await expect(currentRailStep(dialog)).toContainText('Key');
   await expect(
     dialog.getByRole('button', { name: 'Use a custom endpoint' }),
@@ -125,9 +122,6 @@ test('UI-R-01: Replace from a rejected stored key (K1)', async ({
   const newKey = apiKey('r01new');
   await pasteInto(keyField(dialog), newKey);
   await expect(dialog.getByText('Key verified')).toBeVisible();
-  await expect(
-    dialog.getByText('Check what it can do, then save the key.'),
-  ).toBeVisible();
   await expect(primaryButtons(dialog)).toHaveText(['Save key']);
   await dialog.getByRole('button', { name: 'Save key' }).click();
   await expect(dialog).toBeHidden();
@@ -139,10 +133,8 @@ test('UI-R-01: Replace from a rejected stored key (K1)', async ({
     expect.stringContaining('Key replaced on e2e-r01'),
   );
   expect(await toasts.errorCount()).toBe(0);
-  await expect(
-    page.getByRole('alert').filter({ hasText: 'rejected this key' }),
-  ).toHaveCount(0);
-  await expect(page.getByText('Key accepted').first()).toBeVisible();
+  await expect(page.getByText('Key rejected')).toHaveCount(0);
+  await expect(connection(page).getByText('Accepted by your endpoint')).toBeVisible();
 });
 
 test('UI-R-02: Replace from the bound-key usage nudge (FX-PW)', async ({
@@ -167,16 +159,13 @@ test('UI-R-02: Replace from the bound-key usage nudge (FX-PW)', async ({
     .click();
   const dialog = page.getByRole('dialog', { name: 'Replace key for e2e-r02' });
   await expect(dialog.getByText('Paste the new key')).toBeVisible();
-  await expect(
-    dialog.getByText('The current key keeps working until you save.'),
-  ).toBeVisible();
 
   await routeEnvelope(PREFLIGHT, 200, orgNeedsWorkspace('ok'), 'POST');
   await pasteInto(keyField(dialog), apiKey('r02new'));
   await expect(
     dialog.getByRole('heading', { name: 'Pick a workspace' }),
   ).toBeVisible();
-  await expect(dialog.locator('ol[aria-label="Steps"] li')).toHaveCount(3);
+  await expect(railSteps(dialog)).toHaveCount(3);
   // A bound key has no chosen workspace to carry over: pick one explicitly.
   await expect(dialog.getByRole('button', { name: 'Continue' })).toBeDisabled();
   const sdk = uiSdkFor(page);
@@ -253,19 +242,14 @@ test('UI-D-34: Replace on a dead custom endpoint', async ({
   ).toHaveCount(0);
   await pasteInto(keyField(dialog), apiKey('d34new'));
   await expect(dialog.getByRole('alert')).toHaveText(
-    "Couldn't reach your endpoint. Try again → check the key.",
+    "Couldn't reach your endpoint. Try again to check the key.",
   );
   await dialog.getByRole('button', { name: 'Save without checking' }).click();
   await dialog.getByRole('button', { name: 'Save key' }).click();
   await expect(dialog).toBeHidden();
   // Amended (CRT-08 wins): a skipped check makes zero outbound calls, so the
   // pane reads K2 "Key not checked yet", not K3.
-  await expect(
-    page.getByRole('status').filter({ hasText: 'Key not checked yet' }),
-  ).toBeVisible();
-  await expect(
-    page.getByTestId('api-key-access').getByRole('status'),
-  ).toHaveText('Key not verified');
+  await expect(connection(page).getByText('Key not checked')).toBeVisible();
   await expect(page.getByText('Last check failed')).toHaveCount(0);
   expect(await toasts.errorCount()).toBe(0);
 });

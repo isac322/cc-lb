@@ -32,6 +32,7 @@ import { WindowSwatch } from '../components/ui/WindowSwatch';
 import {
   FaultMark,
   faultSentences,
+  urgentLimit,
 } from '../components/upstreams/page/UpstreamRow';
 import { UpstreamCouponAction } from '../components/upstreams/UpstreamCouponAction';
 import { windowLabel } from '../lib/api';
@@ -40,9 +41,12 @@ import {
   type CouponInventory,
   useUpstreamCouponInventory,
 } from '../lib/couponInventory';
+import { deriveCouponNudge, useCouponNow } from '../lib/couponNudge';
+import { couponInventory } from '../lib/couponPresentation';
 import { formatCreditInteger } from '../lib/creditHistory';
 import { useUpstreamStates } from '../lib/hooks/useUpstreamStates';
 import { limitName } from '../lib/limitNames';
+import { loadPendingLimitResetOp } from '../lib/limitResets';
 import { resetText } from '../lib/limitVerdict';
 import { useNumbers } from '../lib/numbers';
 import {
@@ -63,24 +67,58 @@ import { RANGE_WORDS, stepFor } from './useOverviewRange';
 
 const RESETS_HELP = 'Each clears a used-up limit once, before its own reset.';
 
-/** Opens the shared dialog of limit resets; the count is what is left. */
+/** One opening of the reset dialog, as things stood at the click. */
+interface OpenReset {
+  id: number;
+  state: UpstreamState;
+  left: number;
+  trigger: HTMLButtonElement;
+}
+
+/** A saved reset that will expire unused unless it is used soon. */
+function useExpiringReset(
+  { upstream, windows }: UpstreamState,
+  observation: CouponInventory['observation'],
+): string | null {
+  const now = useCouponNow();
+  const { limitsPending, limitsError } = useUpstreamStates();
+  const { momentLabel } = useNumbers();
+  const resets = couponInventory(observation);
+  if (!observation || !resets) return null;
+  const unread = limitsPending || limitsError;
+  if (unread && upstream.kind !== 'openai_oauth') return null;
+  // A reset still being used says nothing about the others yet.
+  const pending = loadPendingLimitResetOp(upstream.id);
+  if (
+    pending?.account_id === observation.account_id &&
+    pending.organization_id === observation.organization_id
+  ) {
+    return null;
+  }
+  const { expiresSoonAt, beforeReset } = deriveCouponNudge(
+    resets,
+    unread ? [] : windows,
+    now,
+  );
+  if (expiresSoonAt === null) return null;
+  return `One expires unused ${momentLabel(expiresSoonAt / 1000)}${beforeReset ? ', before the limits reset by themselves' : ''}`;
+}
+
+/** Asks for the dialog of limit resets; the count is what is left. */
 function LimitResetButton({
   state,
+  onOpen,
   inventory,
   column,
 }: {
   state: UpstreamState;
+  onOpen: (left: number, trigger: HTMLButtonElement) => void;
   inventory: CouponInventory | undefined;
   /** Under a column header; without one the button names itself. */
   column: boolean;
 }) {
   const { upstream } = state;
-  const trigger = useRef<HTMLButtonElement>(null);
-  const [instance, setInstance] = useState(0);
-  const isOpen = useRef(false);
-  const onOpenChange = useCallback((open: boolean) => {
-    isOpen.current = open;
-  }, []);
+  const expiring = useExpiringReset(state, inventory?.observation);
   const left = inventory?.total ?? null;
   const groups = inventory?.groups
     .map((group) => `${group.label}: ${group.resets}`)
@@ -96,50 +134,53 @@ function LimitResetButton({
   const count =
     left === 1 ? '1 saved limit reset' : `${left} saved limit resets`;
   return (
-    <>
-      <Hint
-        label={
-          <span className="block max-w-72 whitespace-normal">
-            {groups ? `${count}. ${groups}.` : count}
-          </span>
-        }
+    <Hint
+      label={
+        <span className="block max-w-72 whitespace-normal">
+          {groups ? `${count}. ${groups}.` : `${count}.`}
+          {expiring ? ` ${expiring}.` : null}
+        </span>
+      }
+    >
+      <button
+        type="button"
+        aria-haspopup="dialog"
+        aria-label={`${count} for ${upstream.name}, use one${expiring ? `. ${expiring}` : ''}`}
+        className="touch-target inline-flex h-8 items-center gap-1.5 rounded-sm border border-border-strong px-2.5 text-body font-medium text-text tabular-nums hover:bg-hover-bg focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+        onClick={(event) => onOpen(left, event.currentTarget)}
       >
-        <button
-          ref={trigger}
-          type="button"
-          aria-haspopup="dialog"
-          aria-label={`${count} for ${upstream.name}, use one`}
-          className="touch-target inline-flex h-8 items-center gap-1.5 rounded-sm border border-border-strong px-2.5 text-body font-medium text-text tabular-nums hover:bg-hover-bg focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
-          onClick={() => {
-            if (isOpen.current) return;
-            isOpen.current = true;
-            setInstance((previous) => previous + 1);
-          }}
-        >
-          <Ticket
-            aria-hidden="true"
-            className="size-4 text-text-muted"
-            strokeWidth={1.75}
-          />
-          {column ? left : left === 1 ? '1 reset' : `${left} resets`}
-        </button>
-      </Hint>
-      {instance > 0 && trigger.current ? (
-        <UpstreamCouponAction
-          key={instance}
-          upstream={upstream}
-          windows={state.windows}
-          initialOwnedCount={left}
-          returnFocus={trigger.current}
-          onOpenChange={onOpenChange}
-        />
-      ) : null}
-    </>
+        <span aria-hidden="true" className="relative">
+          <Ticket className="size-4 text-text-muted" strokeWidth={1.75} />
+          {expiring ? (
+            <span
+              data-slot="expires-soon"
+              className="absolute -top-0.5 -right-0.5 size-1.5 rounded-full bg-warn forced-color-adjust-none"
+            />
+          ) : null}
+        </span>
+        {column ? left : left === 1 ? '1 reset' : `${left} resets`}
+      </button>
+    </Hint>
   );
 }
 
-function LimitCell({ limit }: { limit: LimitView | undefined }) {
-  const row = limit ? limitRowOf(limit) : undefined;
+/** A row of limits warns once, on the most urgent. */
+function limitRow(limit: LimitView, limits: readonly LimitView[]) {
+  const row = limitRowOf(limit);
+  return row.severity === 'warn' && limit !== urgentLimit(limits)
+    ? { ...row, severity: 'ok' as const }
+    : row;
+}
+
+function LimitCell({
+  limits,
+  window,
+}: {
+  limits: readonly LimitView[];
+  window: string;
+}) {
+  const limit = limits.find((candidate) => candidate.window === window);
+  const row = limit ? limitRow(limit, limits) : undefined;
   const { momentLabel } = useNumbers();
   if (!row || row.status || row.usedPct === null) {
     return (
@@ -205,8 +246,6 @@ function UpstreamName({ state }: { state: UpstreamState }) {
   );
 }
 
-const NO_LIMITS: readonly LimitView[] = [];
-
 /** Every upstream of one provider with all of its limits, or what it spent. */
 export function UpstreamLimits({
   states,
@@ -218,6 +257,13 @@ export function UpstreamLimits({
   range: TimePreset;
 }) {
   const numbers = useNumbers();
+  // Owned here, not by a row: polls may drop the row or its last reset while a
+  // reset runs, and its outcome must still show.
+  const [reset, setReset] = useState<OpenReset | null>(null);
+  const resetIsOpen = useRef(false);
+  const onResetOpenChange = useCallback((open: boolean) => {
+    resetIsOpen.current = open;
+  }, []);
   const [frameRef, frameWidth, scale] = useElementWidth<HTMLDivElement>();
   const { limitsPending, limitsError, limitsDenied } = useUpstreamStates();
   const canReset = useOrdinaryPermission()('upstreams:read_account');
@@ -304,6 +350,16 @@ export function UpstreamLimits({
     capabilitiesOf(state.upstream.kind).limitReset ? (
       <LimitResetButton
         state={state}
+        onOpen={(left, trigger) => {
+          if (resetIsOpen.current) return;
+          resetIsOpen.current = true;
+          setReset((last) => ({
+            id: (last?.id ?? 0) + 1,
+            state,
+            left,
+            trigger,
+          }));
+        }}
         inventory={inventories.get(state.upstream.id)}
         column={column}
       />
@@ -399,11 +455,7 @@ export function UpstreamLimits({
                 <>
                   {columns.map((window) => (
                     <TableCell key={window}>
-                      <LimitCell
-                        limit={state.limits.find(
-                          (limit) => limit.window === window,
-                        )}
-                      />
+                      <LimitCell limits={state.limits} window={window} />
                     </TableCell>
                   ))}
                   {hasCredits ? (
@@ -444,7 +496,9 @@ export function UpstreamLimits({
               ) : (
                 <LimitRows
                   legend={false}
-                  limits={(state.limits ?? NO_LIMITS).map(limitRowOf)}
+                  limits={state.limits.map((limit) =>
+                    limitRow(limit, state.limits),
+                  )}
                   credits={balance === null ? null : { balance }}
                 />
               )}
@@ -475,6 +529,20 @@ export function UpstreamLimits({
         />
       ) : null}
       <div ref={frameRef}>{body}</div>
+      {reset ? (
+        <UpstreamCouponAction
+          key={reset.id}
+          upstream={reset.state.upstream}
+          windows={
+            states.find(
+              ({ upstream }) => upstream.id === reset.state.upstream.id,
+            )?.windows ?? reset.state.windows
+          }
+          initialOwnedCount={reset.left}
+          returnFocus={reset.trigger}
+          onOpenChange={onResetOpenChange}
+        />
+      ) : null}
     </PageSection>
   );
 }

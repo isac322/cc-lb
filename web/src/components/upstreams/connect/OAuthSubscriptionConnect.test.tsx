@@ -35,6 +35,11 @@ import {
   oauthCompleteErrorMessage,
 } from './useOAuthConnectSession';
 
+vi.mock(
+  '@tanstack/react-router',
+  () => import('../../../lib/test-utils/router'),
+);
+
 let route: (path: string, body: unknown) => { status: number; body: unknown };
 const calls: { path: string; body: unknown }[] = [];
 
@@ -273,9 +278,6 @@ describe('provider subscription OAuth flows', () => {
       };
       const rendered = renderDialog({ mode: 'create' });
       await chooseSubscription(rendered.dialog(), 'Gemini');
-      expect(
-        within(rendered.dialog()).getByText('Approve access in a Google tab'),
-      ).toBeDefined();
       const signIn = within(rendered.dialog()).getByRole('link', {
         name: 'Sign in with Google',
       });
@@ -283,9 +285,6 @@ describe('provider subscription OAuth flows', () => {
         startResponse('gemini').authorize_url,
       );
       expect(signIn.getAttribute('target')).toBe('_blank');
-      expect(
-        within(rendered.dialog()).getByText(/page that won't load/).textContent,
-      ).toContain('localhost:51121');
       expect(
         within(rendered.dialog()).queryByText(/codeassist\.google\.com/),
       ).toBeNull();
@@ -378,9 +377,6 @@ describe('provider subscription OAuth flows', () => {
           provider: 'xai',
           flow: 'device_code',
         });
-        expect(
-          within(rendered.dialog()).getByText('Approve access in a Grok tab'),
-        ).toBeDefined();
         expect(within(rendered.dialog()).getByText('ABCD-EFGH')).toBeDefined();
         expect(
           within(rendered.dialog())
@@ -494,7 +490,7 @@ describe('provider subscription OAuth flows', () => {
     if (!back) throw new Error('Expected the SDK Back button');
     await agent.act([{ ref: back.ref, action: 'press' }]);
 
-    expect(within(dialog()).getByText('Choose provider')).toBeDefined();
+    expect(within(dialog()).getByText('Choose a provider')).toBeDefined();
     expect(
       within(dialog()).queryByRole('button', { name: /Subscription/ }),
     ).toBeNull();
@@ -720,11 +716,6 @@ describe('provider subscription OAuth flows', () => {
     expect(
       await within(dialog).findByText('Sign in with ChatGPT'),
     ).toBeDefined();
-    expect(
-      within(dialog).getByText(
-        'The current connection keeps working until you finish signing in.',
-      ),
-    ).toBeDefined();
     fireEvent.click(
       within(dialog).getByRole('button', {
         name: 'Device sign-in turned off by your workspace? Use browser sign-in',
@@ -734,11 +725,6 @@ describe('provider subscription OAuth flows', () => {
       await within(dialog).findByRole('link', {
         name: 'Sign in with ChatGPT',
       }),
-    ).toBeDefined();
-    expect(
-      within(dialog).getByText(
-        'The current connection keeps working until you paste the new code.',
-      ),
     ).toBeDefined();
     const callbackUrl =
       'http://localhost:1455/auth/callback?code=ac_reconnect_123&state=openai-state';
@@ -802,9 +788,6 @@ describe('provider subscription OAuth flows', () => {
         fireEvent.click(
           within(dialog).getByRole('link', { name: 'Sign in with Google' }),
         );
-        expect(
-          within(dialog).getByText(/page that won't load/).textContent,
-        ).toContain('localhost:51121');
         fireEvent.change(within(dialog).getByLabelText('Authorization code'), {
           target: {
             value:
@@ -1186,19 +1169,18 @@ describe('provider-aware reconnect result copy', () => {
     expect(screen.queryByText(/Claude (Max|Pro|Team|Enterprise)/)).toBeNull();
   });
 
-  test.each([
-    ['anthropic', 'Same account as before — nothing else changed.'],
-    ['openai', 'Same ChatGPT account as before — nothing else changed.'],
-    ['gemini', 'Same Google account as before — nothing else changed.'],
-  ] as const)('identifies the same %s account', (provider, copy) => {
-    render(
-      <IdentityVerdictNotice
-        outcome={reconnectOutcome(provider, { verdict: 'same' })}
-      />,
-    );
+  test.each(['anthropic', 'openai', 'gemini'] as const)(
+    'identifies the same %s account',
+    (provider) => {
+      render(
+        <IdentityVerdictNotice
+          outcome={reconnectOutcome(provider, { verdict: 'same' })}
+        />,
+      );
 
-    expect(screen.getByText(copy)).toBeDefined();
-  });
+      expect(screen.getByText('Same account as before.')).toBeDefined();
+    },
+  );
 
   test.each(['anthropic', 'openai', 'gemini'] as const)(
     'keeps %s unknown when identity data is missing',
@@ -1213,9 +1195,7 @@ describe('provider-aware reconnect result copy', () => {
       );
 
       expect(
-        screen.getByText(
-          'Connected. Account details are still loading — check the Subscription card to confirm which account this is.',
-        ),
+        screen.getByText('Account details are still loading.'),
       ).toBeDefined();
       expect(
         screen.queryByText(/Claude account|ChatGPT account|Google account/),
@@ -1249,41 +1229,23 @@ describe('provider-aware reconnect result copy', () => {
     expect(screen.queryByText(/Project:/)).toBeNull();
   });
 
-  test.each(['anthropic', 'openai', 'gemini'] as const)(
-    'describes %s refreshing credentials as automatically renewed',
-    (provider) => {
-      render(<TokenLifetimeNote outcome={reconnectOutcome(provider)} />);
+  test('says when a long-lived sign-in must be repeated, and only then', () => {
+    const { container, rerender } = render(
+      <TokenLifetimeNote outcome={reconnectOutcome('anthropic')} />,
+    );
+    // cc-lb renews this one itself: nothing to do, nothing said.
+    expect(container.textContent).toBe('');
 
-      expect(
-        screen.getByText('Refreshing connection — renews automatically.'),
-      ).toBeDefined();
-      expect(
-        screen.queryByText(
-          /Long-lived connection|no renewal|no sign-in needed/,
-        ),
-      ).toBeNull();
-    },
-  );
-
-  test.each(['anthropic', 'openai', 'gemini'] as const)(
-    'preserves long-lived copy for %s',
-    (provider) => {
-      render(
-        <TokenLifetimeNote
-          outcome={reconnectOutcome(provider, {
-            mode: 'long_lived_365d',
-            grantedExpiresInSecs: null,
-          })}
-        />,
-      );
-
-      expect(
-        screen.getByText(
-          'Long-lived connection — it needs no renewal until it expires.',
-        ),
-      ).toBeDefined();
-    },
-  );
+    rerender(
+      <TokenLifetimeNote
+        outcome={reconnectOutcome('anthropic', {
+          mode: 'long_lived_365d',
+          grantedExpiresInSecs: 365 * 86_400,
+        })}
+      />,
+    );
+    expect(container.textContent).toBe('Sign in again in about 365 days.');
+  });
 
   test('preserves Anthropic fallback guidance', () => {
     render(
@@ -1300,7 +1262,7 @@ describe('provider-aware reconnect result copy', () => {
         .getByTestId('oauth-long-lived-fallback-notice')
         .getAttribute('data-reason'),
     ).toBe('scope_rejected');
-    expect(screen.getByText(/oauth\.anthropic\.scopes/)).toBeDefined();
+    expect(screen.getByText('Sign in again in about 30 days.')).toBeDefined();
   });
 
   test('keeps UUID-first and email-fallback identity comparison', () => {

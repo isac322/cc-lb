@@ -2,6 +2,7 @@ import type { ReactNode } from 'react';
 import {
   isNearLimit,
   isServing,
+  NEAR_LIMIT_LABEL,
   type UpstreamState,
 } from '../../../lib/upstreamState';
 import { UpstreamType } from '../../ui/UpstreamType';
@@ -48,7 +49,7 @@ export function upstreamCondition(state: UpstreamState | undefined): ReactNode {
         : state.faults.length > 0
           ? ['Needs action', 'text-warn-text']
           : isNearLimit(state)
-            ? ['Full or filling early', 'text-warn-text']
+            ? [NEAR_LIMIT_LABEL, 'text-warn-text']
             : [];
   return text ? (
     <span className={`text-body-sm font-normal ${tone}`}>{text}</span>

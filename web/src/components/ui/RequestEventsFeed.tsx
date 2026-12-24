@@ -1,6 +1,7 @@
 import {
   type ComponentProps,
   type FocusEvent,
+  type ReactNode,
   useCallback,
   useEffect,
   useMemo,
@@ -26,6 +27,7 @@ export type RequestEventsFeedTableProps = Omit<
   | 'sentinelRef'
   | 'loadingMore'
   | 'hasMore'
+  | 'endNote'
 >;
 
 export interface RequestEventsFeedProps extends RequestEventsFeedTableProps {
@@ -44,6 +46,8 @@ export interface RequestEventsFeedProps extends RequestEventsFeedTableProps {
    * comes near. New ones enter while it is at the top and nobody reads.
    */
   readonly boxed?: boolean;
+  /** Leads to the older requests when the box holds no more of them. */
+  readonly olderLink?: ReactNode;
 }
 
 /**
@@ -167,6 +171,7 @@ export function RequestEventsFeed({
   onPageChange,
   onHeldChange,
   boxed = false,
+  olderLink,
   ...tableProps
 }: RequestEventsFeedProps) {
   const infinite = feed.mode === 'infinite';
@@ -185,7 +190,7 @@ export function RequestEventsFeed({
   );
   const showNew = () => {
     capture();
-    containerRef.current?.scrollTo({ top: 0 });
+    if (containerRef.current) containerRef.current.scrollTop = 0;
     // The button goes away with the count; keep focus in the rows.
     requestAnimationFrame(() =>
       containerRef.current
@@ -321,6 +326,7 @@ export function RequestEventsFeed({
             sentinelRef={growOnScroll ? sentinelRef : undefined}
             loadingMore={growOnScroll && loadingNext}
             hasMore={growOnScroll && hasMore}
+            endNote={feed.capped ? olderLink : undefined}
           />
         )}
       </div>

@@ -534,6 +534,9 @@ function ConnectDialogBody({
       (step === 'apikey' && apiKey.dirty) ||
       (step === 'vertex' && vertex.dirty) ||
       (step === 'wif' && wif.dirty),
+    // The dialog edits no listed upstream: the page may open the one it just
+    // created while its key is still being saved.
+    searchKeys: [],
   });
   const requestClose = () => {
     if (!busy) guard.guardClose(onClose);

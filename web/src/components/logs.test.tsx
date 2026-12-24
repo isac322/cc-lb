@@ -19,7 +19,6 @@ import {
   screen,
   waitFor,
 } from '@testing-library/react';
-import { checkPattern } from '@ui-sdk/core/testing';
 import {
   type ComponentProps,
   type ComponentType,
@@ -33,7 +32,6 @@ import type { RecentEventsPayload, RequestEvent } from '../lib/api';
 import { filterLogRows } from '../lib/logRows';
 import type * as queries from '../lib/queries';
 import type { RequestEventWithPhase } from '../lib/RequestEventTypes';
-import { createSdkTestAgent } from '../lib/test-utils/ui-sdk';
 import type { LiveEventMap } from '../lib/upsertReducer';
 import { Route } from '../routes/logs';
 import type * as RequestEventsTableModule from './ui/RequestEventsTable';
@@ -215,7 +213,7 @@ vi.mock('./ui/RequestEventsTable', async (importOriginal) => {
             {props.events.map((event) => {
               const eventKey = event.event_id ?? event.request_id;
               return (
-                <tr aria-label={`View request ${eventKey}`} key={eventKey}>
+                <tr data-request-id={eventKey} key={eventKey}>
                   <td>{eventKey}</td>
                 </tr>
               );
@@ -291,22 +289,23 @@ async function renderLogs(
     </LiveStoreContext.Provider>,
     { wrapper: options.wrapper },
   );
-  await screen.findByRole('heading', { name: 'Logs', level: 1 });
+  await screen.findByRole('combobox', { name: 'Filter requests' });
   return { ...view, router, publishLiveEvent: createLivePublisher(liveStore) };
 }
 
 function rowIds(table: HTMLElement) {
   return Array.from(
-    table.querySelectorAll<HTMLTableRowElement>(
-      'tbody tr[aria-label^="View request "]',
-    ),
-    (row) => row.getAttribute('aria-label'),
+    table.querySelectorAll<HTMLTableRowElement>('tbody tr[data-request-id]'),
+    (row) => row.dataset.requestId,
   );
 }
 
 function expectedRows(events: readonly RequestEvent[]) {
-  return events.map((event) => `View request ${event.request_id}`);
+  return events.map((event) => event.request_id);
 }
+
+// jsdom has no scrolling.
+Element.prototype.scrollIntoView ??= () => {};
 
 describe('LogsPage', () => {
   beforeEach(() => {
@@ -474,9 +473,7 @@ describe('LogsPage', () => {
     const { publishLiveEvent } = await renderLogs({ model: 'sonnet' });
 
     const table = screen.getByRole('table');
-    await waitFor(() =>
-      expect(rowIds(table)).toEqual(['View request historical-sonnet']),
-    );
+    await waitFor(() => expect(rowIds(table)).toEqual(['historical-sonnet']));
 
     publishLiveEvent({
       ...mockEvents[0],
@@ -494,10 +491,7 @@ describe('LogsPage', () => {
     });
 
     await waitFor(() =>
-      expect(rowIds(table)).toEqual([
-        'View request live-sonnet',
-        'View request historical-sonnet',
-      ]),
+      expect(rowIds(table)).toEqual(['live-sonnet', 'historical-sonnet']),
     );
   });
 
@@ -558,10 +552,10 @@ describe('LogsPage', () => {
 
     await waitFor(() =>
       expect(rowIds(screen.getByRole('table')).sort()).toEqual([
-        'View request different-logical-id',
-        'View request history',
-        'View request live',
-        'View request policy-only-kind',
+        'different-logical-id',
+        'history',
+        'live',
+        'policy-only-kind',
       ]),
     );
     const filters = queryMocks.fetchRecentEventsPage.mock.calls.at(-1)?.[0];
@@ -573,7 +567,7 @@ describe('LogsPage', () => {
     expect(filters).not.toHaveProperty('harness_session_id');
     expect(filters).not.toHaveProperty('request_kind');
     fireEvent.click(
-      screen.getByRole('button', { name: 'Remove session filter' }),
+      screen.getByRole('button', { name: /^Remove filter Thread/ }),
     );
     await waitFor(() =>
       expect(router.state.location.search.session).toBeUndefined(),
@@ -620,29 +614,25 @@ describe('LogsPage', () => {
     expect(filterLogRows(rows, { request_kind: 'main' })).toEqual([ambiguous]);
   });
 
-  it('shows applied filters as removable chips behind a collapsed panel', async () => {
+  it('removes one applied filter and keeps the others', async () => {
     const { router } = await renderLogs({ session: '123', status: '4xx' });
-    const filtersButton = screen.getByRole('button', { name: /^Filters/ });
-    expect(filtersButton.getAttribute('aria-expanded')).toBe('false');
-    expect(filtersButton.textContent).toContain('2');
 
     fireEvent.click(
-      screen.getByRole('button', { name: 'Remove session filter' }),
+      screen.getByRole('button', { name: 'Remove filter Thread: 123' }),
     );
     await waitFor(() => {
       expect(router.state.location.search.session).toBeUndefined();
       expect(
-        screen.queryByRole('button', { name: 'Remove session filter' }),
+        screen.queryByRole('button', { name: /^Remove filter Thread/ }),
       ).toBeNull();
     });
     expect(router.state.location.search.status).toBe('4xx');
-    fireEvent.click(filtersButton);
-    expect(filtersButton.getAttribute('aria-expanded')).toBe('true');
+    expect(
+      screen.getByRole('button', { name: 'Remove filter Status: 4xx' }),
+    ).toBeDefined();
   });
 
-  it('changes the status filter through the SDK and requests matching rows', async () => {
-    vi.useRealTimers();
-    const sdk = createSdkTestAgent();
+  it('changes the status filter and requests matching rows', async () => {
     const events = [
       { ...mockEvents[0], request_id: 'success' },
       { ...mockEvents[1], request_id: 'rejected', status: 404 },
@@ -650,64 +640,49 @@ describe('LogsPage', () => {
     queryMocks.fetchRecentEventsPage.mockImplementation((filters, pageParam) =>
       makeRecentPage(filters, pageParam, events),
     );
-
     const { router } = await renderLogs({ status: '4xx' });
     const table = screen.getByRole('table');
-    await waitFor(() =>
-      expect(rowIds(table)).toEqual(['View request rejected']),
-    );
-    const filtersButton = screen.getByRole('button', { name: /^Filters/ });
-    await checkPattern(filtersButton, 'disclosure');
-    fireEvent.click(filtersButton);
+    await waitFor(() => expect(rowIds(table)).toEqual(['rejected']));
 
-    const [status] = await sdk.query({ kind: 'select', text: 'Status' });
-    expect(status).toMatchObject({ label: 'Status', value: '4xx' });
-    await sdk.act([{ ref: status!.ref, action: 'setValue', args: ['2xx'] }]);
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Change filter Status: 4xx' }),
+    );
+    fireEvent.click(await screen.findByRole('option', { name: /^2xx/ }));
 
     await waitFor(() => {
       expect(router.state.location.search.status).toBe('2xx');
       expect(
         queryMocks.fetchRecentEventsPage.mock.calls.at(-1)?.[0],
       ).toMatchObject({ status_class: '2xx' });
-      expect(rowIds(table)).toEqual(['View request success']);
+      expect(rowIds(table)).toEqual(['success']);
     });
-    expect(await sdk.query({ kind: 'select', text: 'Status' })).toContainEqual(
-      expect.objectContaining({ ref: status!.ref, value: '2xx' }),
-    );
   });
 
-  it('commits the model filter once typing settles', async () => {
+  it('requests a typed model only once it is applied', async () => {
     const { router } = await renderLogs({ status: '4xx' });
-    const table = screen.getByRole('table');
-    await waitFor(() => expect(table.querySelector('tbody h2')).not.toBeNull());
-    vi.useFakeTimers();
-    fireEvent.click(screen.getByRole('button', { name: /^Filters/ }));
-    const modelInput = screen.getByRole('textbox', { name: 'Model' });
-    for (const value of ['c', 'cl', 'claude ']) {
-      fireEvent.change(modelInput, { target: { value } });
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(200);
-      });
+    const input = screen.getByRole('combobox', { name: 'Filter requests' });
+    fireEvent.click(input);
+    fireEvent.click(await screen.findByRole('option', { name: /^Model/ }));
+
+    for (const value of ['c', 'cl', 'claude']) {
+      fireEvent.change(input, { target: { value } });
     }
     expect(router.state.location.search.model).toBeUndefined();
-    expect(
-      queryMocks.fetchRecentEventsPage.mock.calls.filter(
-        ([filters]) => filters.model !== undefined,
-      ),
-    ).toEqual([]);
 
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(300);
-    });
-    expect(router.state.location.search).toMatchObject({
-      status: '4xx',
-      model: 'claude',
-    });
-    expect(
-      queryMocks.fetchRecentEventsPage.mock.calls
-        .map(([filters]) => filters.model)
-        .filter((model) => model !== undefined),
-    ).toEqual(['claude']);
+    fireEvent.keyDown(input, { key: 'Enter' });
+    await waitFor(() =>
+      expect(router.state.location.search).toMatchObject({
+        status: '4xx',
+        model: 'claude',
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        queryMocks.fetchRecentEventsPage.mock.calls
+          .map(([filters]) => filters.model)
+          .filter((model) => model !== undefined),
+      ).toEqual(['claude']),
+    );
   });
 
   it('paginates row identities and resets the page on a filter change', async () => {
@@ -723,33 +698,37 @@ describe('LogsPage', () => {
       name: 'Next page',
     }) as HTMLButtonElement;
     expect(prevBtn.disabled).toBe(true);
-    const scroller = table.closest<HTMLDivElement>(
-      'div.flex-1.overflow-auto.min-h-0',
+    // The list's start has left the screen.
+    const scrollIntoView = vi.fn();
+    vi.spyOn(Element.prototype, 'scrollIntoView').mockImplementation(
+      scrollIntoView,
     );
-    if (scroller === null) throw new Error('Expected log table scroller');
-    scroller.scrollTop = 100;
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(
+      new DOMRect(0, -100, 0, 0),
+    );
+    scrollIntoView.mockClear();
     fireEvent.click(nextBtn);
     await waitFor(() =>
       expect(rowIds(table)).toEqual(expectedRows(mockEvents.slice(50, 100))),
     );
-    expect(scroller.scrollTop).toBe(0);
+    expect(scrollIntoView).toHaveBeenCalledOnce();
 
     fireEvent.click(nextBtn);
     await waitFor(() =>
       expect(rowIds(table)).toEqual(expectedRows(mockEvents.slice(100))),
     );
     expect(nextBtn.disabled).toBe(true);
-    scroller.scrollTop = 100;
+    scrollIntoView.mockClear();
     fireEvent.click(prevBtn);
     expect(rowIds(table)).toEqual(expectedRows(mockEvents.slice(50, 100)));
     expect(nextBtn.disabled).toBe(false);
-    expect(scroller.scrollTop).toBe(0);
+    expect(scrollIntoView).toHaveBeenCalledOnce();
 
-    scroller.scrollTop = 100;
+    scrollIntoView.mockClear();
     fireEvent.click(nextBtn);
     expect(rowIds(table)).toEqual(expectedRows(mockEvents.slice(100)));
-    expect(scroller.scrollTop).toBe(0);
-    scroller.scrollTop = 100;
+    expect(scrollIntoView).toHaveBeenCalledOnce();
+    scrollIntoView.mockClear();
     await act(async () => {
       await router.navigate({
         to: '/logs',
@@ -765,7 +744,7 @@ describe('LogsPage', () => {
     );
     expect(prevBtn.disabled).toBe(true);
     expect(nextBtn.disabled).toBe(false);
-    expect(scroller.scrollTop).toBe(100);
+    expect(scrollIntoView).not.toHaveBeenCalled();
 
     fireEvent.click(nextBtn);
     await waitFor(() =>
@@ -814,7 +793,7 @@ describe('LogsPage', () => {
       ts_ms: 2_000,
     });
     expect(rowIds(table)).toEqual([
-      'View request live-new',
+      'live-new',
       ...expectedRows(mockEvents.slice(0, 49)),
     ]);
     fireEvent.click(screen.getByRole('button', { name: 'Next page' }));
@@ -857,7 +836,12 @@ describe('LogsPage', () => {
       return 'blob:test';
     });
     vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
-    fireEvent.click(screen.getByRole('button', { name: /Export/i }));
+    fireEvent.click(
+      screen.getByRole('button', { name: 'More actions for logs' }),
+    );
+    fireEvent.click(
+      await screen.findByRole('menuitem', { name: /^Export 120 loaded rows/ }),
+    );
     if (capturedBlob === undefined) throw new Error('Expected exported Blob');
     const exportedRows: RequestEvent[] = JSON.parse(await capturedBlob.text());
     expect(exportedRows.map((row) => row.request_id)).toEqual(

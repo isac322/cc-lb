@@ -62,7 +62,7 @@ function IdFact({
       label={label}
       value={
         name ?? (
-          <span className="font-mono text-[0.8125rem] font-normal">
+          <span className="font-mono text-[0.8125rem] font-normal" title={id}>
             {shortWorkspaceId(id)}
           </span>
         )
@@ -70,7 +70,7 @@ function IdFact({
       note={
         <span className="inline-flex items-center gap-1">
           {name ? (
-            <span className="font-mono text-caption">
+            <span className="font-mono text-caption" title={id}>
               {shortWorkspaceId(id)}
             </span>
           ) : null}

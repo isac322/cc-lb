@@ -173,6 +173,10 @@ function AttemptNote({
   );
 }
 
+const OFF = { tone: 'neutral', label: 'Off' } as const;
+const PAUSED = { tone: 'neutral', label: 'Paused' } as const;
+const FAILING = { tone: 'neutral', label: 'Failing' } as const;
+
 /** Every model group's newest result as one word beside the title. */
 function warmupState(lanes: readonly WarmupLaneSummary[]): {
   tone: 'ok' | 'neutral';
@@ -181,7 +185,7 @@ function warmupState(lanes: readonly WarmupLaneSummary[]): {
   const reported = lanes.filter((lane) => lane.eligible);
   const failures = reported.map(laneFailureAttempt).filter((a) => a !== null);
   if (failures.some((a) => a.status === 'permanent_failure')) {
-    return { tone: 'neutral', label: 'Failing' };
+    return FAILING;
   }
   if (failures.length > 0) return { tone: 'neutral', label: 'Retrying' };
   if (reported.some((lane) => lane.last_attempt?.status === 'success')) {
@@ -659,15 +663,29 @@ function WarmupCardMinimalInner({
         className="outline-none"
         title="Warm-up"
         titleAddon={
-          summary ? (
-            <StatusBadge
-              {...(upstream.warmup_enabled
-                ? warmupState(lanes)
-                : { tone: 'neutral' as const, label: 'Off' })}
-            />
+          // An answer from before a failed read must not pass for current.
+          summary && !summaryQ.isError ? (
+            <span data-testid="warmup-status-value">
+              <StatusBadge
+                {...(!upstream.warmup_enabled
+                  ? OFF
+                  : !upstream.enabled
+                    ? PAUSED
+                    : needsSignIn
+                      ? FAILING
+                      : warmupState(lanes))}
+              />
+            </span>
           ) : undefined
         }
-        description={COPY.cardSubtitle}
+        // Only where it is about to be turned on for the first time.
+        description={
+          summary &&
+          !upstream.warmup_enabled &&
+          lanes.every((lane) => lane.last_attempt == null)
+            ? COPY.cardSubtitle
+            : undefined
+        }
         action={
           <>
             <Button

@@ -104,12 +104,12 @@ function renewalFact(
   if (applyError && !nudge) {
     return { value: 'Failing' };
   }
+  if (nudge?.reason === 'refresh_token_expiring') {
+    return { value: 'Renews until the sign-in expires' };
+  }
   return {
     value: 'Renews itself',
-    note:
-      nudge?.reason === 'refresh_token_expiring'
-        ? undefined
-        : 'sign in again about every 30 days',
+    note: 'sign in again about every 30 days',
   };
 }
 

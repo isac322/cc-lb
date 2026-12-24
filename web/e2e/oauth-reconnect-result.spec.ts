@@ -74,7 +74,10 @@ function completionFor(current: CurrentCase) {
       : 'refreshing',
     long_lived_fallback: false,
     fallback_reason: null,
-    granted_expires_in_secs: null,
+    granted_expires_in_secs:
+      current.scenario === 'lifetime' && current.provider === 'anthropic'
+        ? 365 * 86_400
+        : null,
   };
 }
 
@@ -299,19 +302,13 @@ test('OAuth reconnect results stay readable at supported widths', async ({ page 
         } else if (current.scenario === 'unknown') {
           await expect(dialog).toContainText('Account details are still loading');
         } else if (current.scenario === 'same') {
-          const sameCopy =
-            current.provider === 'anthropic'
-              ? 'Same account as before — nothing else changed.'
-              : current.provider === 'openai'
-                ? 'Same ChatGPT account as before — nothing else changed.'
-                : 'Same Google account as before — nothing else changed.';
-          await expect(dialog).toContainText(sameCopy);
+          await expect(dialog).toContainText('Same account as before.');
           if (current.provider !== 'anthropic')
             await expect(dialog).not.toContainText('Claude');
         } else if (current.scenario === 'lifetime' && current.provider === 'anthropic') {
-          await expect(dialog).toContainText('Long-lived connection');
+          await expect(dialog).toContainText('Sign in again in about 365 days.');
         } else {
-          await expect(dialog).toContainText('Refreshing connection — renews automatically.');
+          await expect(dialog).not.toContainText('Sign in again');
         }
         await assertGeometry(page, dialog);
         await dialog.getByRole('button', { name: 'Done' }).click();
@@ -336,7 +333,7 @@ test('OAuth upstream cards open reconnect directly for Anthropic, OpenAI, and Ge
     for (const provider of ['anthropic', 'openai', 'gemini'] as const) {
       current.provider = provider;
       current.completed = false;
-      await page.goto(`/upstreams?selectedId=${UPSTREAM_ID}`);
+      await page.goto(`/upstreams?selectedId=${UPSTREAM_ID}&view=setup`);
       await expect(page.getByRole('alert')).toHaveCount(0);
       const reconnect = page.getByRole('button', { name: 'Reconnect', exact: true });
       await expect(reconnect).toBeVisible();

@@ -234,11 +234,13 @@ export function KeyUsageChart({
     );
   }, [rows, models, active]);
 
+  // Without one known amount there is no scale to draw.
+  const plotted = rows.some((row) =>
+    models.some((model) => (row[model.key] ?? 0) > 0),
+  );
   const short = metric === 'cost' ? cost : compact;
   const long = metric === 'cost' ? cost : exact;
   const latestLabel = `Latest ${data?.step === 'minute' ? 'minute' : 'hour'}`;
-  const total = models.reduce((sum, model) => sum + (model.total ?? 0), 0);
-  const unpriced = models.some((model) => model.total === null);
   return (
     <DetailSection
       title="Usage by model"
@@ -277,104 +279,107 @@ export function KeyUsageChart({
         </p>
       ) : (
         <>
-          <div ref={frameRef} className="h-56 w-full" aria-hidden="true">
-            <ResponsiveContainer width="100%" height="100%">
-              <AreaChart
-                data={rows}
-                accessibilityLayer={false}
-                margin={{ top: 8, right: 4, left: 0, bottom: 0 }}
-              >
-                <CartesianGrid {...CHART_GRID} />
-                <XAxis
-                  {...CHART_AXIS}
-                  dataKey="at"
-                  type="number"
-                  domain={['dataMin', 'dataMax']}
-                  tick={({ x, y, payload }) => {
-                    const at = Number(payload.value);
-                    const text = step >= 86_400 ? dayLabel(at) : clockTime(at);
-                    // A label that would leave the plot ends at its edge.
-                    const clipped =
-                      Number(x) + text.length * HALF_CHAR_PX > frameWidth;
-                    return (
-                      <text
-                        x={clipped ? frameWidth : x}
-                        y={y}
-                        dy="0.71em"
-                        textAnchor={clipped ? 'end' : 'middle'}
-                        {...CHART_AXIS.tick}
-                      >
-                        {text}
-                      </text>
-                    );
-                  }}
-                  ticks={ticks}
-                  interval={0}
-                />
-                <YAxis
-                  {...CHART_AXIS}
-                  tickFormatter={(value: number) => short(value)}
-                  domain={[0, top]}
-                  ticks={[0, top / 2, top]}
-                  width={56}
-                />
-                <Tooltip
-                  cursor={CHART_CURSOR}
-                  isAnimationActive={false}
-                  content={({ active: shown, payload, label }) =>
-                    shown && payload?.length ? (
-                      <div className="glass-strong min-w-48 rounded-md px-3 py-2 text-body-sm">
-                        <div className="mb-1 text-text-muted">
-                          {momentLabel(Number(label))}
-                        </div>
-                        {models
-                          .filter((model) =>
-                            payload.some(
-                              (entry) => entry.dataKey === model.key,
-                            ),
-                          )
-                          .map((model) => {
-                            const value = payload.find(
-                              (entry) => entry.dataKey === model.key,
-                            )?.value;
-                            return (
-                              <div
-                                key={model.key}
-                                className="flex items-center justify-between gap-4 py-px"
-                              >
-                                <span className="flex items-center gap-1.5 text-text-muted">
-                                  <Swatch color={model.color} />
-                                  {model.label}
-                                </span>
-                                <span className="text-text tabular-nums">
-                                  {value == null ? '—' : long(Number(value))}
-                                </span>
-                              </div>
-                            );
-                          })}
-                      </div>
-                    ) : null
-                  }
-                />
-                {models.map((model) => (
-                  <Area
-                    key={model.key}
-                    type="stepAfter"
-                    dataKey={model.key}
-                    name={model.label}
-                    stackId="models"
-                    hide={active !== null && active !== model.key}
-                    stroke="none"
-                    fill={model.color}
-                    fillOpacity={1}
-                    connectNulls={false}
-                    isAnimationActive={false}
-                    activeDot={false}
+          {plotted ? (
+            <div ref={frameRef} className="h-56 w-full" aria-hidden="true">
+              <ResponsiveContainer width="100%" height="100%">
+                <AreaChart
+                  data={rows}
+                  accessibilityLayer={false}
+                  margin={{ top: 8, right: 4, left: 0, bottom: 0 }}
+                >
+                  <CartesianGrid {...CHART_GRID} />
+                  <XAxis
+                    {...CHART_AXIS}
+                    dataKey="at"
+                    type="number"
+                    domain={['dataMin', 'dataMax']}
+                    tick={({ x, y, payload }) => {
+                      const at = Number(payload.value);
+                      const text =
+                        step >= 86_400 ? dayLabel(at) : clockTime(at);
+                      // A label that would leave the plot ends at its edge.
+                      const clipped =
+                        Number(x) + text.length * HALF_CHAR_PX > frameWidth;
+                      return (
+                        <text
+                          x={clipped ? frameWidth : x}
+                          y={y}
+                          dy="0.71em"
+                          textAnchor={clipped ? 'end' : 'middle'}
+                          {...CHART_AXIS.tick}
+                        >
+                          {text}
+                        </text>
+                      );
+                    }}
+                    ticks={ticks}
+                    interval={0}
                   />
-                ))}
-              </AreaChart>
-            </ResponsiveContainer>
-          </div>
+                  <YAxis
+                    {...CHART_AXIS}
+                    tickFormatter={(value: number) => short(value)}
+                    domain={[0, top]}
+                    ticks={[0, top / 2, top]}
+                    width={56}
+                  />
+                  <Tooltip
+                    cursor={CHART_CURSOR}
+                    isAnimationActive={false}
+                    content={({ active: shown, payload, label }) =>
+                      shown && payload?.length ? (
+                        <div className="glass-strong min-w-48 rounded-md px-3 py-2 text-body-sm">
+                          <div className="mb-1 text-text-muted">
+                            {momentLabel(Number(label))}
+                          </div>
+                          {models
+                            .filter((model) =>
+                              payload.some(
+                                (entry) => entry.dataKey === model.key,
+                              ),
+                            )
+                            .map((model) => {
+                              const value = payload.find(
+                                (entry) => entry.dataKey === model.key,
+                              )?.value;
+                              return (
+                                <div
+                                  key={model.key}
+                                  className="flex items-center justify-between gap-4 py-px"
+                                >
+                                  <span className="flex items-center gap-1.5 text-text-muted">
+                                    <Swatch color={model.color} />
+                                    {model.label}
+                                  </span>
+                                  <span className="text-text tabular-nums">
+                                    {value == null ? '—' : long(Number(value))}
+                                  </span>
+                                </div>
+                              );
+                            })}
+                        </div>
+                      ) : null
+                    }
+                  />
+                  {models.map((model) => (
+                    <Area
+                      key={model.key}
+                      type="stepAfter"
+                      dataKey={model.key}
+                      name={model.label}
+                      stackId="models"
+                      hide={active !== null && active !== model.key}
+                      stroke="none"
+                      fill={model.color}
+                      fillOpacity={1}
+                      connectNulls={false}
+                      isAnimationActive={false}
+                      activeDot={false}
+                    />
+                  ))}
+                </AreaChart>
+              </ResponsiveContainer>
+            </div>
+          ) : null}
           <TableScroll label={`Usage by model, ${PERIOD[range]}`}>
             <Table
               aria-label={`Usage by model, ${PERIOD[range]}`}
@@ -441,16 +446,16 @@ export function KeyUsageChart({
                   <tr className="h-10 font-medium">
                     <TableCell>Total</TableCell>
                     <TableCell numeric>
-                      {unpriced ? 'at least ' : ''}
-                      {long(total)}
+                      <Sum
+                        values={models.map((model) => model.total)}
+                        format={long}
+                      />
                     </TableCell>
                     <TableCell numeric>
-                      {long(
-                        models.reduce(
-                          (sum, model) => sum + (model.latest ?? 0),
-                          0,
-                        ),
-                      )}
+                      <Sum
+                        values={models.map((model) => model.latest)}
+                        format={long}
+                      />
                     </TableCell>
                   </tr>
                 ) : null}
@@ -461,6 +466,20 @@ export function KeyUsageChart({
       )}
     </DetailSection>
   );
+}
+
+/** A sum of what is known; nothing known is no sum, not zero. */
+function Sum({
+  values,
+  format,
+}: {
+  values: readonly (number | null)[];
+  format: (value: number) => string;
+}) {
+  const known = values.filter((value) => value !== null);
+  if (known.length === 0) return <EmptyValue label="Price unknown" />;
+  const sum = format(known.reduce((total, value) => total + value, 0));
+  return known.length < values.length ? `at least ${sum}` : sum;
 }
 
 function Swatch({ color }: { color: string }) {

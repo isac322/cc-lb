@@ -106,27 +106,27 @@ test('provider-aware API-key create flow at supported widths', async ({ page }) 
         spec_revision: 2,
       });
     }
-    return json({});
+    return json({ error: 'not_found' }, 404);
   });
 
   for (const width of [390, 768, 1440]) {
     await page.setViewportSize({ width, height: 900 });
     await page.goto('/upstreams');
     await page.getByRole('button', { name: 'Add upstream' }).first().click();
-    const dialog = page.getByRole('dialog', { name: 'New upstream' });
+    const dialog = page.getByRole('dialog', { name: 'Add upstream' });
     const sdk = uiSdkFor(page);
     const wizard = {
       component: 'dialog',
-      label: 'New upstream',
+      label: 'Add upstream',
       state: { open: true },
     };
     const readWizard = () => sdk.read(wizard);
     await expect(
-      dialog.getByRole('heading', { name: 'Choose provider' }),
+      dialog.getByRole('heading', { name: 'Choose a provider' }),
     ).toBeVisible();
     await dialog.getByRole('button', { name: /OpenAI/ }).click();
     await expect(
-      dialog.getByRole('heading', { name: 'How to connect' }),
+      dialog.getByRole('heading', { name: 'Sign in to OpenAI' }),
     ).toBeVisible();
 
     if (width === 1440) {
@@ -147,13 +147,11 @@ test('provider-aware API-key create flow at supported widths', async ({ page }) 
       expect(created).toHaveLength(2);
       expect(installs).toHaveLength(2);
       await page.getByRole('button', { name: 'Add upstream' }).first().click();
-      await expect(dialog.getByRole('heading', { name: 'Choose provider' })).toBeVisible();
+      await expect(dialog.getByRole('heading', { name: 'Choose a provider' })).toBeVisible();
       await dialog.getByRole('button', { name: /OpenAI/ }).click();
     }
-    await dialog.getByRole('button', { name: /API key.*OpenAI Platform/ }).click();
-    await expect(dialog).toContainText('https://api.openai.com');
-    await dialog
-      .getByPlaceholder('Paste the provider key')
+    await dialog.getByRole('button', { name: /^API key/ }).click();
+    await dialog.getByLabel('API key')
       .fill('sk-proj-browser-qa');
     await dialog.getByRole('button', { name: 'Check key' }).click();
     await expect(dialog).toContainText('OpenAI key verified');
@@ -165,7 +163,7 @@ test('provider-aware API-key create flow at supported widths', async ({ page }) 
         fullPage: true,
       });
     }
-    await dialog.getByLabel('Project ID').fill('proj-browser');
+    await dialog.getByLabel('Project ID (optional)').fill('proj-browser');
     await dialog.getByLabel('Upstream name').fill(`OpenAI browser ${width}`);
     await dialog.getByRole('button', { name: 'Add upstream' }).click();
     await expect(dialog).toBeHidden();

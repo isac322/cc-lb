@@ -167,6 +167,8 @@ export interface RequestEventsTableProps {
   sentinelRef?: React.RefObject<HTMLTableRowElement | null>;
   loadingMore?: boolean;
   hasMore?: boolean;
+  /** Closes the list; says the history ends here unless given. */
+  endNote?: React.ReactNode;
   /** Offers a filter button on principal, upstream, session and model cells. */
   onFilter?: OnRequestFilter;
   /**
@@ -217,7 +219,7 @@ function ResultText({
       title={result.code ? `${result.label} ${result.code}` : result.label}
     >
       {text}
-      {inline ? ' ' : null}
+      {inline && code ? ' ' : null}
       {code}
     </span>
   );
@@ -679,6 +681,7 @@ export const RequestEventsTable = memo(function RequestEventsTable({
   sentinelRef,
   loadingMore,
   hasMore,
+  endNote = 'No older requests',
   providerByUpstream,
   providerScope,
   onFilter,
@@ -770,7 +773,7 @@ export const RequestEventsTable = memo(function RequestEventsTable({
   const table = (
     <div ref={setRoot} className="min-w-0">
       {layout === 'card' && events.length > 0 ? (
-        <div className="flex items-center justify-end gap-1 text-caption text-text-faint">
+        <div className="flex items-center justify-end gap-1 pr-1 text-caption text-text-faint">
           Bar colours
           <BarLegend withTook={false} />
         </div>
@@ -926,7 +929,7 @@ export const RequestEventsTable = memo(function RequestEventsTable({
                   layout === 'card' && 'block',
                 )}
               >
-                {loadingMore ? 'Loading' : hasMore ? '' : 'No older requests'}
+                {loadingMore ? 'Loading' : hasMore ? '' : endNote}
               </td>
             </tr>
           ) : null}

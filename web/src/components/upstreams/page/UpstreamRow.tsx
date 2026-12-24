@@ -2,9 +2,9 @@ import { windowLabel } from '../../../lib/api';
 import { faultNote } from '../../../lib/faultNote';
 import type { LimitName } from '../../../lib/limitNames';
 import { isOAuthUpstreamKind } from '../../../lib/providers';
-import { formatQuotaPercent } from '../../../lib/quotaSeverity';
+import { formatQuotaPercent, isNearlyFull } from '../../../lib/quotaSeverity';
 import type { LimitView, UpstreamState } from '../../../lib/upstreamState';
-import { limitRowOf, UsedPercent } from '../../kit/LimitRows';
+import { UsedPercent } from '../../kit/LimitRows';
 import type { EntityListRowContent } from '../../ui/EntityList';
 import { ProviderLogo } from '../../ui/ProviderLogo';
 import { cx, Skeleton } from '../../ui/primitives';
@@ -16,7 +16,12 @@ const TONE_ORDER = { danger: 0, warn: 1, neutral: 2 } as const;
 /** The faults in short words, the one that costs most first. */
 export function faultNotes({ faults, upstream }: UpstreamState) {
   return faults
-    .map((fault) => ({ code: fault.code, ...faultNote(fault, upstream) }))
+    .map((fault) => ({
+      code: fault.code,
+      /** "Not serving since Tue 05:03"; null unless that is proven. */
+      stopped: fault.serving === false ? fault.effect : null,
+      ...faultNote(fault, upstream),
+    }))
     .sort((a, b) => TONE_ORDER[a.tone] - TONE_ORDER[b.tone]);
 }
 
@@ -39,14 +44,20 @@ export function FaultMark({ state }: { state: UpstreamState }) {
   );
 }
 
-/** What is used, with the severity in ink and as an icon. */
-function Used({ limit }: { limit: LimitView }) {
-  const { usedPct, severity } = limitRowOf(limit);
-  return <UsedPercent usedPct={usedPct} severity={severity} />;
+/** The one limit worth a warning: the fullest current reading, if nearly full. */
+export function urgentLimit(limits: readonly LimitView[]): LimitView | null {
+  let urgent: LimitView | null = null;
+  for (const limit of limits) {
+    if (limit.verdict.kind === 'stale' || !isNearlyFull(limit.usedPct))
+      continue;
+    if (!urgent || (limit.usedPct ?? 0) > (urgent.usedPct ?? 0)) urgent = limit;
+  }
+  return urgent;
 }
 
 /** Every limit of one subscription: colour, short name and what is used. */
 function WindowFigures({ limits }: { limits: readonly LimitView[] }) {
+  const urgent = urgentLimit(limits);
   return (
     <span className="flex flex-wrap gap-x-3 gap-y-0.5 tabular-nums">
       {limits.map((limit) => {
@@ -63,7 +74,10 @@ function WindowFigures({ limits }: { limits: readonly LimitView[] }) {
             {usedPct === null ? (
               <span>no reading</span>
             ) : (
-              <Used limit={limit} />
+              <UsedPercent
+                usedPct={usedPct}
+                severity={limit === urgent ? 'warn' : 'ok'}
+              />
             )}
           </span>
         );

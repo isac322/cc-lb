@@ -711,6 +711,10 @@ export function LimitResetAction({
             variant={
               buttonCount == null && !pendingView ? 'ghost' : 'secondary'
             }
+            // Without a box its words, not its padding, meet the page edge.
+            className={
+              buttonCount == null && !pendingView ? '@max-2xl:-ml-3' : undefined
+            }
             disabled={actionDisabled}
             loading={claimInFlight}
             onClick={openDialog}
@@ -859,9 +863,7 @@ export function LimitResetAction({
             </p>
           ) : null}
           {!inFlightView && !selected && selectedGroupKey != null ? (
-            <Notice tone="warning" title="That limit reset is gone">
-              Choose another one to continue.
-            </Notice>
+            <Notice tone="warning" title="That limit reset is gone" />
           ) : null}
 
           {displayGroups.length > 1 ||

@@ -44,7 +44,7 @@ type Summarised = Pick<
  * the plugin has none.
  */
 export function pluginSummary(plugin: Summarised | undefined): string {
-  if (!plugin) return 'This plugin is no longer in the library.';
+  if (!plugin) return 'Its details are not available.';
   const text =
     (plugin.is_builtin && BUILTIN_SUMMARY[plugin.name]) ||
     plugin.metadata?.purpose ||

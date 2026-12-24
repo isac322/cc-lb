@@ -2,6 +2,7 @@ import { Input } from '@ui-sdk/react/input';
 import { ChevronDown, ChevronUp, Plus, Trash2 } from 'lucide-react';
 import { useState } from 'react';
 import {
+  type ConfigSettingText,
   classifyConfigLeaf,
   configKeyLabel,
   configSettingText,
@@ -192,6 +193,61 @@ function ListEditor({
   );
 }
 
+const OTHER_CHOICE = 'other';
+
+/** A list of the usual values, with a text field for anything else. */
+function ChoiceOrTextEditor({
+  choices,
+  ...props
+}: EditorProps & { choices: NonNullable<ConfigSettingText['choices']> }) {
+  const { label, path, value, fallback, invalid, describedBy, onChange } =
+    props;
+  const shown = value ?? fallback;
+  const text = typeof shown === 'string' ? shown : '';
+  const [typing, setTyping] = useState(false);
+  const other = typing || !Object.hasOwn(choices.options, text);
+  return (
+    <div className="flex max-w-md flex-col gap-2">
+      <Select
+        className="w-full"
+        data-field-path={path}
+        aria-label={label}
+        aria-describedby={describedBy}
+        aria-invalid={(invalid && !other) || undefined}
+        value={other ? OTHER_CHOICE : text}
+        options={[
+          ...Object.entries(choices.options).map(([option, name]) => ({
+            value: option,
+            label: name,
+          })),
+          { value: OTHER_CHOICE, label: choices.other },
+        ]}
+        onChange={(next) => {
+          setTyping(next === OTHER_CHOICE);
+          if (next !== OTHER_CHOICE) onChange(next);
+        }}
+      />
+      {other ? (
+        <Input
+          type="text"
+          autoComplete="off"
+          spellCheck={false}
+          aria-label={`${label}, ${choices.other.toLowerCase()}`}
+          aria-describedby={describedBy}
+          aria-invalid={invalid || undefined}
+          className={INPUT_CLASS}
+          placeholder={choices.placeholder}
+          value={text}
+          onChange={(event) => {
+            setTyping(true);
+            onChange(event.currentTarget.value);
+          }}
+        />
+      ) : null}
+    </div>
+  );
+}
+
 /** The control for one value: switch, choice, number with unit, list or text. */
 export function ScalarEditor(props: EditorProps) {
   const { label, path, info, value, fallback, invalid, describedBy, onChange } =
@@ -236,6 +292,8 @@ export function ScalarEditor(props: EditorProps) {
     );
   if (info.type === 'number') return <NumberEditor {...props} />;
   if (info.type === 'strings') return <ListEditor {...props} />;
+  if (text?.choices)
+    return <ChoiceOrTextEditor {...props} choices={text.choices} />;
   const { presentation } = classifyConfigLeaf(path, 'string');
   return (
     <Input

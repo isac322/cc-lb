@@ -42,7 +42,9 @@ function RailProviderLink({
       aria-current={isCurrent ? 'page' : undefined}
       className={cx(railRow(isCurrent, collapsed), 'h-8', !collapsed && 'px-3')}
     >
-      <ProviderLogo provider={provider} size={16} className="size-4 shrink-0" />
+      <span aria-hidden="true" className="flex shrink-0">
+        <ProviderLogo provider={provider} size={16} />
+      </span>
       <span className={collapsed ? 'sr-only' : 'shell-label truncate'}>
         {label}
       </span>

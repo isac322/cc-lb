@@ -10,19 +10,26 @@ import { type LogsLinkTarget, logsLink } from '../lib/links';
 export function LogsLink({
   target,
   label,
+  title,
   className,
   plain = null,
   children,
 }: {
   target: LogsLinkTarget;
   label?: string;
+  title?: string | undefined;
   className: string;
   plain?: ReactNode;
   children: ReactNode;
 }) {
   if (!useOrdinaryPermission()('request_events:list')) return plain;
   return (
-    <Link {...logsLink(target)} aria-label={label} className={className}>
+    <Link
+      {...logsLink(target)}
+      aria-label={label}
+      title={title}
+      className={className}
+    >
       {children}
     </Link>
   );

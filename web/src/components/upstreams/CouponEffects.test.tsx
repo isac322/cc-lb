@@ -1,7 +1,23 @@
-import { cleanup, render, screen } from '@testing-library/react';
-import { afterEach, describe, expect, it } from 'vitest';
-import type { CouponEffectRow } from '../../lib/couponPresentation';
+import { cleanup, render, screen, within } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  type CouponEffectRow,
+  type CouponEffects as Effects,
+  presentCouponEffects,
+} from '../../lib/couponPresentation';
+import { upstreamStatesOf } from '../../lib/test-utils/upstream-states';
 import { CouponEffects } from './CouponEffects';
+
+vi.mock('../../lib/hooks/useUpstreamStates', () => ({
+  useUpstreamStates: () => upstreamStatesOf(),
+}));
+
+function show(effects: Effects) {
+  render(
+    <CouponEffects effects={effects} upstreamId="u" provider="anthropic" />,
+  );
+  return screen.getAllByRole('listitem').map((item) => item.textContent ?? '');
+}
 
 function row(overrides: Partial<CouponEffectRow> = {}): CouponEffectRow {
   return {
@@ -23,94 +39,79 @@ function row(overrides: Partial<CouponEffectRow> = {}): CouponEffectRow {
 
 afterEach(cleanup);
 
-describe('expected quota changes', () => {
-  it('shows current usage and an expected reset without presenting the future as observed usage', () => {
-    render(
-      <CouponEffects
-        effects={{ rows: [row()], otherLimitsUnchanged: false }}
-      />,
-    );
-    expect(screen.getByRole('definition').textContent).toContain('60% used');
-    expect(screen.getByRole('definition').textContent).toContain(
-      'After use: 0% used',
-    );
+describe('expected limit changes', () => {
+  it('shows the current use beside what the reset leaves', () => {
+    const [text] = show({ rows: [row()], otherLimitsUnchanged: false });
+    expect(text).toContain('5-hour limit');
+    expect(text).toContain('60% used');
+    expect(text).toContain('0% used');
   });
 
-  it('never labels an old stale percentage as current usage', () => {
-    render(
-      <CouponEffects
-        effects={{
-          rows: [
-            row({
-              current: {
-                window: '5h',
-                label: '5-hour',
-                percentUsed: 87,
-                state: 'stale',
-                source: 'quota',
-              },
-            }),
-          ],
-          otherLimitsUnchanged: false,
-        }}
-      />,
-    );
-    expect(screen.queryByText(/87%/)).toBeNull();
-    expect(screen.getByText('Unknown')).toBeDefined();
-    expect(screen.getByText('0% used')).toBeDefined();
+  it('never presents an old reading as current use', () => {
+    const [text] = show({
+      rows: [
+        row({
+          current: {
+            window: '5h',
+            label: '5-hour',
+            percentUsed: 87,
+            state: 'stale',
+            source: 'quota',
+          },
+        }),
+      ],
+      otherLimitsUnchanged: false,
+    });
+    expect(text).toContain('87% when last read');
+    expect(text).not.toContain('87% used');
   });
 
-  it('renders all visible windows deterministically with Weekly (Fable) reset and non-cleared models unchanged', () => {
-    const rows = [
-      row(),
-      row({
-        window: '7d',
-        label: 'Weekly',
-        effect: 'fable_weekly',
-        schedule: 'unchanged',
-      }),
-      row({
-        window: '7d_fable',
-        label: 'Weekly (Fable)',
-        effect: 'reset',
-        schedule: 'unchanged',
-        current: {
-          window: '7d_fable',
-          label: 'Weekly (Fable)',
-          percentUsed: 0,
-          state: 'fresh',
-          source: 'quota',
-        },
-      }),
-      row({
-        window: '7d_sonnet',
-        label: 'Weekly (Sonnet)',
-        effect: 'unchanged',
-        schedule: 'unchanged',
-      }),
-      row({
-        window: '7d_opus',
-        label: 'Weekly (Opus)',
-        effect: 'unchanged',
-        schedule: 'unchanged',
-      }),
-    ];
-    render(<CouponEffects effects={{ rows, otherLimitsUnchanged: false }} />);
-    expect(screen.getAllByRole('term')).toHaveLength(5);
-    expect(screen.getByText(/Fable portion restored/)).toBeDefined();
+  it('says when a limit has no reading instead of showing zero', () => {
+    show({
+      rows: [
+        row({
+          current: {
+            window: '5h',
+            label: '5-hour',
+            percentUsed: null,
+            state: 'unknown',
+            source: null,
+          },
+        }),
+      ],
+      otherLimitsUnchanged: false,
+    });
+    expect(screen.getByText('No reading')).toBeDefined();
+  });
+
+  it('separates the Fable share, the emptied limits and those that stay', () => {
+    show({
+      rows: [
+        row(),
+        row({ window: '7d', effect: 'fable_weekly', schedule: 'unchanged' }),
+        row({
+          window: '7d_sonnet',
+          effect: 'unchanged',
+          schedule: 'unchanged',
+        }),
+        row({ window: '7d_opus', effect: 'unchanged', schedule: 'unchanged' }),
+      ],
+      otherLimitsUnchanged: false,
+    });
+    expect(screen.getByText('Fable share given back')).toBeDefined();
+    expect(screen.getByText(/Use by other models stays counted/)).toBeDefined();
+    const kept = screen.getByText('Stays as it is').nextElementSibling;
     expect(
-      screen.getAllByText((_, el) => el?.textContent === 'After use: 0% used'),
-    ).toHaveLength(2);
-    expect(screen.getAllByText('Unchanged')).toHaveLength(2);
-    expect(
-      screen.getByText(/Other-model weekly usage unchanged/),
-    ).toBeDefined();
+      within(kept as HTMLElement)
+        .getAllByRole('listitem')
+        .map((item) => item.textContent),
+    ).toEqual([
+      'Weekly limit, Sonnet only60% used',
+      'Weekly limit, Opus only60% used',
+    ]);
   });
 
-  it('renders Weekly (Fable) as 0% used and non-cleared models as Unchanged for weekly coupons', async () => {
-    const { presentCouponEffects } = await import(
-      '../../lib/couponPresentation'
-    );
+  it('empties the weekly limits of a weekly grant and nothing else', () => {
     const effects = presentCouponEffects(
       {
         id: 'full-reset-2611',
@@ -157,37 +158,29 @@ describe('expected quota changes', () => {
       ],
       { provider: 'anthropic', providerFresh: true },
     );
-    const defs = render(<CouponEffects effects={effects} />).container;
-    const rows = Array.from(defs.querySelectorAll('dd')).map(
-      (el) => el.textContent,
-    );
+    const rows = show(effects);
     expect(rows).toHaveLength(4);
-    expect(rows[0]).toContain('20% used');
-    expect(rows[0]).toContain('After use: Unchanged');
-    expect(rows[1]).toContain('100% used');
-    expect(rows[1]).toContain('After use: 0% used');
-    expect(rows[2]).toContain('80% used');
-    expect(rows[2]).toContain('After use: 0% used');
-    expect(rows[3]).toContain('30% used');
-    expect(rows[3]).toContain('After use: Unchanged');
+    expect(rows[0]).toMatch(/^Weekly limit.*100% used.*0% used/);
+    expect(rows[1]).toMatch(/^Weekly limit, Fable only.*80% used.*0% used/);
+    expect(rows[2]).toBe('5-hour limit20% used');
+    expect(rows[3]).toBe('Weekly limit, Sonnet only30% used');
   });
 
-  it('does not invent a precise future reset timestamp for a restarted window', () => {
+  it('gives no reset time for a restarted window, only for an unchanged one', () => {
     const future = Date.now() / 1000 + 3600;
-    render(
-      <CouponEffects
-        effects={{
-          rows: [
-            row({ resetsAtUnixSecs: future, schedule: 'updated_after_use' }),
-          ],
-          otherLimitsUnchanged: true,
-        }}
-      />,
-    );
-    expect(screen.getByText(/Updated after use/)).toBeDefined();
-    expect(screen.queryByText(/Resets in/)).toBeNull();
+    const [text] = show({
+      rows: [row({ resetsAtUnixSecs: future, schedule: 'updated_after_use' })],
+      otherLimitsUnchanged: true,
+    });
+    expect(text).not.toMatch(/resets/i);
     expect(
-      screen.getByText(/Other model and feature limits unchanged/),
+      screen.getByText('Other model and feature limits stay as they are.'),
     ).toBeDefined();
+    cleanup();
+    const [kept] = show({
+      rows: [row({ resetsAtUnixSecs: future, schedule: 'unchanged' })],
+      otherLimitsUnchanged: false,
+    });
+    expect(kept).toContain('as before');
   });
 });

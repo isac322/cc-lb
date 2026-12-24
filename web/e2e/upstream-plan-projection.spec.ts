@@ -59,6 +59,8 @@ async function installFixtures(page: Page) {
       route.fulfill({ json: body, headers });
 
     switch (path) {
+      case '/admin/v1/config/editor':
+        return route.fulfill({ status: 404, json: { error: 'not_found' } });
       case '/admin/v1/auth/session':
         return json({
           authority: 'e2e',
@@ -171,7 +173,8 @@ for (const viewport of [
     // detail needs to load until the user selects one from the palette.
     await page.goto(mobile ? '/upstreams' : `/upstreams?selectedId=${KEY_ID}`);
 
-    const list = page.getByRole('list', { name: 'Upstreams', exact: true });
+    const list = page.getByRole('complementary', { name: 'Upstreams list' });
+    const rows = list.locator('[data-entity-id]');
     const row = (id: string) => list.locator(`[data-entity-id="${id}"]`);
     await expect(row(REGULAR_ID).getByText('ChatGPT Pro 200', { exact: true })).toBeVisible();
     await expect(row(LATE_ID).getByText('Subscription', { exact: true })).toBeVisible();
@@ -179,9 +182,9 @@ for (const viewport of [
 
     const sdk = uiSdkFor(page);
     const searchTarget = { component: 'input', label: 'Search upstreams' };
-    const search = page.getByPlaceholder('Search upstreams', { exact: true });
+    const search = page.getByRole('searchbox', { name: 'Search upstreams' });
     await search.fill('ChatGPT Pro 200');
-    await expect(list.getByRole('button')).toHaveCount(1);
+    await expect(rows).toHaveCount(1);
     await expect(row(REGULAR_ID)).toBeVisible();
 
     await search.fill(LATE_PLAN);
@@ -192,7 +195,7 @@ for (const viewport of [
     // Advance the real inventory polling timer without waiting 30 seconds.
     await page.clock.fastForward(31_000);
     await expect(row(LATE_ID).getByText(LATE_PLAN, { exact: true })).toBeVisible();
-    await expect(list.getByRole('button')).toHaveCount(1);
+    await expect(rows).toHaveCount(1);
     await expect(search).toHaveValue(LATE_PLAN);
     expect(metadataGets).toEqual([]);
 
@@ -209,7 +212,7 @@ for (const viewport of [
     await expect(search).toHaveValue('ChatGPT Pro 200');
     await expect(row(REGULAR_ID)).toBeVisible();
     await expect(row(LATE_ID)).toHaveCount(0);
-    await expect(list.getByRole('button')).toHaveCount(1);
+    await expect(rows).toHaveCount(1);
     expect(await sdk.changes()).toContainEqual(expect.objectContaining({
       ref, component: 'input', key: 'value', source: 'agent',
     }));
@@ -229,19 +232,19 @@ for (const viewport of [
       state: { open: true },
     };
     await expect.poll(() => sdk.read(openPalette)).toHaveLength(1);
-    const paletteSearch = palette.getByPlaceholder('Search resources or run commands…');
+    const paletteSearch = palette.getByPlaceholder('Search or paste a request ID');
     await paletteSearch.fill('East workspace');
-    await expect(palette.getByRole('option', { name: /East workspace/ })).toContainText('ChatGPT Pro 200');
+    await expect(palette.locator(`[data-value="upstream:${REGULAR_ID}"]`)).toContainText('ChatGPT Pro 200');
     await paletteSearch.fill('West workspace');
-    const result = palette.getByRole('option', { name: /West workspace/ });
+    const result = palette.locator(`[data-value="upstream:${LATE_ID}"]`);
     await expect(result).toContainText(LATE_PLAN);
     expect(metadataGets).toEqual([]);
 
     await result.click();
     await expect(palette).toBeHidden();
     await expect.poll(() => sdk.read(openPalette)).toHaveLength(0);
-    const detail = page.getByTestId('upstream-detail-pane');
-    await expect(detail.getByText(LATE_EMAIL, { exact: true })).toBeVisible();
+    const detail = page.locator('[data-detail-pane]');
+    await expect(detail.getByText(LATE_EMAIL, { exact: true }).first()).toBeVisible();
     expect(metadataGets).toEqual([LATE_ID]);
 
     if (mobile) {

@@ -130,6 +130,7 @@ function WhoField({
   return (
     <Field label={label} hint={hint} error={error}>
       <Input
+        data-agent-secret=""
         value={asked.value}
         placeholder={placeholder}
         spellCheck={false}
@@ -312,7 +313,7 @@ export function AgentQuestions({
   const content = questions();
 
   return (
-    <Section title="What only you know">
+    <Section title="What only you know (optional)">
       <div className="flex flex-col gap-5">
         {preset === 'custom_oidc' && !ruleLater ? (
           <SegmentedControl

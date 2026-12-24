@@ -716,7 +716,8 @@ export function useEventsHistogram(
   inputFilters: Record<string, string | undefined>,
   range: EventsHistogramRange | null,
   options?: {
-    readonly poll?: boolean;
+    /** False stops polling; a number of milliseconds replaces the interval. */
+    readonly poll?: boolean | number;
     readonly providers?: readonly ProviderFamily[];
   },
 ) {
@@ -737,7 +738,9 @@ export function useEventsHistogram(
     refetchInterval: (query) =>
       options?.poll === false || isPermissionDenied(query.state.error)
         ? false
-        : POLLING_INTERVALS.RECENT_EVENTS_MS,
+        : typeof options?.poll === 'number'
+          ? options.poll
+          : POLLING_INTERVALS.RECENT_EVENTS_MS,
     placeholderData: (previousData, previousQuery) =>
       previousQuery?.queryKey[0] === 'events' &&
       previousQuery.queryKey[1] === 'histogram' &&

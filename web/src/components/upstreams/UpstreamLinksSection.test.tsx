@@ -112,7 +112,7 @@ test('subscription upstream links existing API credit upstream inline, jumps, un
       />
     </QueryClientProvider>,
   );
-  expect(screen.getByText('No API credit upstreams linked yet.')).toBeTruthy();
+  expect(screen.getByText('None')).toBeTruthy();
 
   // Opening the picker exposes link + create actions and hides empty well.
   rerender(
@@ -131,9 +131,9 @@ test('subscription upstream links existing API credit upstream inline, jumps, un
       />
     </QueryClientProvider>,
   );
-  expect(screen.queryByText('No API credit upstreams linked yet.')).toBeNull();
+  expect(screen.queryByText('None')).toBeNull();
 
-  expect(screen.getByText('Linked API credits')).toBeTruthy();
+  expect(screen.getByText('Linked upstreams')).toBeTruthy();
   const panel = await screen.findByTestId('link-api-credits-panel');
   const picker = 'Credit upstream to link';
   expect(await agent.query({ kind: 'select', text: picker })).toEqual([
@@ -282,7 +282,7 @@ test('non-subscription upstream hides link section when unlinked and renders Lin
       />
     </QueryClientProvider>,
   );
-  expect(screen.getByText('Linked subscription')).toBeTruthy();
+  expect(screen.getByText('Linked upstreams')).toBeTruthy();
   fireEvent.click(screen.getByTestId('upstream-link-jump-u-sub-oa'));
   expect(onSelectUpstream).toHaveBeenCalledWith('u-sub-oa');
 });

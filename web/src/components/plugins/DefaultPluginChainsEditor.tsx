@@ -1,5 +1,6 @@
 import { type ReactNode, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
+import { isPermissionDenied } from '../../lib/api';
 import { useOrdinaryPermission } from '../../lib/authSession';
 import {
   type DefaultPluginChainEntry,
@@ -84,12 +85,11 @@ export function DefaultPluginChainsEditor({
   const byId = new Map(plugins.map((plugin) => [plugin.id, plugin]));
   const nameOf = (id: string) => byId.get(id)?.name ?? id;
 
-  const loading =
-    (router.isLoading && !router.data) ||
-    (shape.isLoading && !shape.data) ||
-    (registry.isLoading && !registry.data);
-  if (loading) return <PathSkeleton />;
-  const failed = [router, shape, registry].filter(
+  // Without the library the path still shows, with IDs for names.
+  const queries = isPermissionDenied(registry.error)
+    ? [router, shape]
+    : [router, shape, registry];
+  const failed = queries.filter(
     (query) => query.isError && query.data === undefined,
   );
   if (failed.length > 0) {
@@ -110,6 +110,11 @@ export function DefaultPluginChainsEditor({
         New principals still get them. Check the admin connection and try again.
       </Notice>
     );
+  }
+
+  // Also while offline: an empty path would claim there are no defaults.
+  if (queries.some((query) => query.data === undefined)) {
+    return <PathSkeleton />;
   }
 
   const busy = insert.isPending || reorder.isPending || remove.isPending;
@@ -309,10 +314,13 @@ export function DefaultPluginChainsSummary({
   const shape = useDefaultPluginChain('shape');
   const registry = usePluginRegistry();
 
-  const loading = router.isLoading || shape.isLoading || registry.isLoading;
-  const failed = [router, shape, registry].some(
+  const queries = isPermissionDenied(registry.error)
+    ? [router, shape]
+    : [router, shape, registry];
+  const failed = queries.some(
     (query) => query.isError && query.data === undefined,
   );
+  const loading = queries.some((query) => query.data === undefined);
   const byId = new Map(
     (registry.data?.entries ?? []).map((plugin) => [plugin.id, plugin]),
   );
@@ -327,7 +335,7 @@ export function DefaultPluginChainsSummary({
       <div className="min-w-0 flex-1 basis-56">
         <div className="text-label text-text">Starts with these plugins</div>
         <div className="mt-0.5 text-body-sm text-text-muted wrap-anywhere">
-          {loading ? (
+          {loading && !failed ? (
             <Skeleton className="mt-1 h-4 w-48" />
           ) : failed ? (
             'The defaults could not be loaded. They still apply.'

@@ -1,0 +1,851 @@
+// The Upstreams page over a fake admin server: what the list and the detail
+// tell the operator, and what their controls send.
+import {
+  cleanup,
+  fireEvent,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import type { Upstream } from '../lib/api';
+import {
+  Answer,
+  DAY,
+  type FakeServer,
+  fakeServer,
+  HOUR,
+  keyUsage,
+  nowSecs,
+  reading,
+  renderUpstreams,
+  upstreamOf,
+} from '../lib/test-utils/upstreamsPage';
+
+/** Search and filters start at eight upstreams. */
+const padding = () =>
+  Array.from({ length: 8 }, (_, index) =>
+    upstreamOf('xai_api_key', `other-${index}`),
+  );
+
+/** Side by side, as on a desktop. */
+const matchMedia = window.matchMedia;
+beforeEach(() => {
+  window.localStorage.clear();
+  window.scrollTo = vi.fn();
+  Element.prototype.scrollIntoView = vi.fn();
+  window.matchMedia = vi.fn((query: string) => ({
+    matches: /min-width/.test(query),
+    media: query,
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
+  })) as never;
+});
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+  window.matchMedia = matchMedia;
+});
+
+const list = () => screen.getByRole('complementary', { name: /Upstreams/ });
+/** Looked up again until it is there: loading replaces the whole list. */
+const row = (name: string) =>
+  waitFor(() => {
+    const found = document.querySelector<HTMLElement>(
+      `[data-entity-id="id-${name}"]`,
+    );
+    if (!found) throw new Error(`no row for ${name}`);
+    return found;
+  });
+const header = () =>
+  document.querySelector<HTMLElement>('[data-detail-header]') as HTMLElement;
+const headerLink = (name: string | RegExp) =>
+  waitFor(() => within(header()).getByRole('button', { name }));
+const section = (name: string) =>
+  waitFor(
+    () =>
+      screen
+        .getByRole('heading', { name, level: 3 })
+        .closest('section') as HTMLElement,
+  );
+const sent = (server: FakeServer, method: string) =>
+  server.requests.filter((request) => request.method === method);
+
+async function openMenu(name: string, item: string) {
+  fireEvent.click(
+    await screen.findByRole('button', { name: `More actions for ${name}` }),
+  );
+  fireEvent.click(
+    await screen.findByRole('menuitem', { name: new RegExp(`^${item}`) }),
+  );
+}
+
+const rejected = {
+  last_apply_error: 'status_401',
+  last_apply_at_unix_secs: null,
+  last_warmup_at_unix_secs: null,
+};
+
+describe('list', () => {
+  test('a turned-off upstream says so instead of showing its limits', async () => {
+    fakeServer({
+      upstreams: [upstreamOf('anthropic_oauth', 'resting', { enabled: false })],
+      latest: { resting: [reading('5h', 42)] },
+    });
+    await renderUpstreams();
+    const text = (await row('resting')).textContent;
+    expect(text).toContain('Off');
+    expect(text).not.toContain('No limit reading');
+  });
+
+  test('warns only about the fullest limit, and only once nearly full', async () => {
+    fakeServer({
+      upstreams: [
+        upstreamOf('anthropic_oauth', 'full'),
+        upstreamOf('anthropic_oauth', 'early'),
+      ],
+      latest: {
+        full: [reading('5h', 91), reading('7d', 97)],
+        // Far ahead of an even pace, but far from full.
+        early: [
+          reading('5h', 60, { resets_at_unix_secs: nowSecs() + 4.9 * HOUR }),
+        ],
+      },
+    });
+    await renderUpstreams();
+    const full = await row('full');
+    await within(full).findByText('91%');
+    const marks = within(full).getAllByText(/nearly full/);
+    expect(marks).toHaveLength(1);
+    expect(marks[0]?.parentElement?.textContent).toContain('97%');
+    expect((await row('early')).textContent).not.toContain('nearly full');
+  });
+
+  test('a stale reading never warns', async () => {
+    fakeServer({
+      upstreams: [upstreamOf('anthropic_oauth', 'old')],
+      latest: {
+        old: [
+          reading('5h', 99, {
+            state: 'stale',
+            observed_at_unix_millis: Date.now() - DAY * 1000,
+          }),
+        ],
+      },
+    });
+    await renderUpstreams();
+    const old = await row('old');
+    await within(old).findAllByText(/99%/);
+    expect(old.textContent).not.toContain('nearly full');
+  });
+
+  test('a fault is one mark, and every fault is told on focus', async () => {
+    fakeServer({
+      upstreams: [
+        upstreamOf('anthropic_api_key', 'broke', {
+          api_key_access: {
+            ...upstreamOf('anthropic_api_key', 'x').api_key_access,
+            inference: 'denied',
+          } as Upstream['api_key_access'],
+        }),
+      ],
+      replies: {
+        'upstreams/id-broke/usage': keyUsage({
+          month: {
+            ...keyUsage().month,
+            billing_stop: {
+              kind: 'credits_exhausted',
+              observed_at_unix_secs: nowSecs() - HOUR,
+            },
+          } as never,
+        }),
+      },
+    });
+    await renderUpstreams();
+    const broke = await row('broke');
+    await within(broke).findByText('Billing stopped');
+    expect(broke.textContent).not.toContain('Key rejected');
+    broke.focus();
+    const hint = await screen.findByText(/Billing stopped by Anthropic/);
+    expect(hint.textContent).toContain('Anthropic rejected this key');
+  });
+
+  test('finds an upstream by its plan without reading any account', async () => {
+    const server = fakeServer({
+      upstreams: [
+        upstreamOf('anthropic_oauth', 'team-a', {
+          subscription_plan: {
+            organization_metadata: {
+              organization_type: 'claude_max',
+              rate_limit_tier: 'default_claude_max_20x',
+            },
+          } as never,
+        }),
+        upstreamOf('openai_oauth', 'team-b', {
+          subscription_plan: { plan: 'pro' } as never,
+        }),
+        ...padding(),
+      ],
+    });
+    await renderUpstreams('?q=claude%20ultra');
+    await row('team-a');
+    expect(screen.queryByText('team-b')).toBeNull();
+    expect(
+      server.requests.some(({ path }) =>
+        path.endsWith('subscription-metadata'),
+      ),
+    ).toBe(false);
+  });
+
+  test('a role that cannot read accounts neither sees nor finds the plan', async () => {
+    fakeServer({
+      upstreams: [
+        upstreamOf('openai_oauth', 'secret-plan', {
+          subscription_plan: { plan: 'pro' } as never,
+        }),
+        ...padding(),
+      ],
+    });
+    await renderUpstreams('', {
+      permissions: ['upstreams:read', 'quotas:read'],
+    });
+    const text = (await row('secret-plan')).textContent;
+    expect(text).toContain('Subscription');
+    expect(document.body.textContent).not.toContain('ChatGPT');
+    cleanup();
+    await renderUpstreams('?q=chatgpt', {
+      permissions: ['upstreams:read', 'quotas:read'],
+    });
+    await screen.findByText(/No upstreams match/);
+  });
+
+  test('older ?filter= links and the nearly-full filter pick the same rows as today', async () => {
+    fakeServer({
+      upstreams: [
+        upstreamOf('anthropic_oauth', 'broken', { status: rejected }),
+        upstreamOf('anthropic_oauth', 'filling'),
+        upstreamOf('anthropic_oauth', 'calm'),
+        upstreamOf('anthropic_oauth', 'resting', { enabled: false }),
+        ...padding(),
+      ],
+      latest: { filling: [reading('7d', 95)], calm: [reading('7d', 60)] },
+    });
+    const names = () =>
+      [...document.querySelectorAll('[data-entity-id]')].map((node) =>
+        node.getAttribute('data-entity-id')?.slice(3),
+      );
+    await renderUpstreams('?filter=attention');
+    await waitFor(() => expect(names()).toEqual(['broken']));
+    cleanup();
+    await renderUpstreams('?filter=disabled');
+    await waitFor(() => expect(names()).toEqual(['resting']));
+    cleanup();
+    await renderUpstreams('?status=near_limit');
+    await waitFor(() => expect(names()).toEqual(['filling']));
+  });
+
+  test('opens the first row of the final order, not of a half-loaded one', async () => {
+    const status = Promise.withResolvers<object>();
+    const server = fakeServer({
+      upstreams: [
+        upstreamOf('anthropic_oauth', 'aaa'),
+        upstreamOf('anthropic_oauth', 'zzz'),
+      ],
+      latest: { aaa: [reading('7d', 10)], zzz: [reading('7d', 97)] },
+      replies: { 'subscription-quotas/latest': () => status.promise },
+    });
+    const { router } = await renderUpstreams();
+    await row('aaa');
+    expect(router.state.location.search).not.toHaveProperty('selectedId');
+    server.replies = {};
+    status.resolve({
+      now_unix_secs: nowSecs(),
+      max_staleness_secs: 1_800,
+      upstreams: [
+        {
+          upstream_id: 'id-aaa',
+          upstream_name: 'aaa',
+          windows: [reading('7d', 10)],
+        },
+        {
+          upstream_id: 'id-zzz',
+          upstream_name: 'zzz',
+          windows: [reading('7d', 97)],
+        },
+      ],
+    });
+    await waitFor(() =>
+      expect(router.state.location.search).toMatchObject({
+        selectedId: 'id-zzz',
+      }),
+    );
+  });
+
+  test('says when the opened upstream is gone', async () => {
+    fakeServer({ upstreams: [upstreamOf('anthropic_oauth', 'left')] });
+    await renderUpstreams('?selectedId=id-deleted');
+    await screen.findByText('This upstream no longer exists');
+    expect(header()).toBeNull();
+  });
+
+  test('a failed list can be retried and shows the server words on demand', async () => {
+    const server = fakeServer({
+      upstreams: [upstreamOf('anthropic_oauth', 'back')],
+      replies: { upstreams: new Answer(500, { error: 'store_down' }) },
+    });
+    await renderUpstreams();
+    await screen.findByText('Could not load upstreams');
+    server.replies = {};
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await row('back');
+  });
+
+  test('a first run offers Add upstream only to a role that may', async () => {
+    fakeServer();
+    await renderUpstreams();
+    await screen.findByText('No upstreams yet');
+    fireEvent.click(screen.getByRole('button', { name: 'Add upstream' }));
+    await screen.findByRole('dialog');
+    cleanup();
+    await renderUpstreams('', { permissions: ['upstreams:read'] });
+    await screen.findByText('No upstreams yet');
+    expect(screen.queryByRole('button', { name: 'Add upstream' })).toBeNull();
+  });
+});
+
+describe('detail header', () => {
+  test.each(['status_400', 'status_401', 'refresh_token_expired'])(
+    'after %s it says the upstream serves nothing, and links to the fix',
+    async (last_apply_error) => {
+      fakeServer({
+        upstreams: [
+          // The access token is still valid; the router stops all the same.
+          upstreamOf('anthropic_oauth', 'main', {
+            status: { ...rejected, last_apply_error },
+          }),
+        ],
+      });
+      await renderUpstreams('?selectedId=id-main');
+      const link = await headerLink(
+        /^Sign-in (rejected|expired), not serving$/,
+      );
+      fireEvent.click(link);
+      await waitFor(() =>
+        expect(document.activeElement?.id).toBe('upstream-connection'),
+      );
+      expect(
+        within(document.activeElement as HTMLElement).getByRole('button', {
+          name: 'Reconnect',
+        }),
+      ).toBeDefined();
+    },
+  );
+
+  test('a failing renewal is not called a stop', async () => {
+    fakeServer({
+      upstreams: [
+        upstreamOf('openai_oauth', 'main', {
+          status: { ...rejected, last_apply_error: 'network' },
+        }),
+      ],
+    });
+    await renderUpstreams('?selectedId=id-main');
+    await headerLink('Renewal failing');
+    expect(header().textContent).not.toContain('not serving');
+  });
+
+  test('a billing stop says since when and leads to billing', async () => {
+    fakeServer({
+      upstreams: [upstreamOf('openai_api_key', 'paid')],
+      replies: {
+        'upstreams/id-paid/usage': keyUsage({
+          month: {
+            ...keyUsage().month,
+            billing_stop: {
+              kind: 'openai_credit_balance_exhausted',
+              observed_at_unix_secs: nowSecs() - 2 * HOUR,
+            },
+          } as never,
+        }),
+      },
+    });
+    await renderUpstreams('?selectedId=id-paid');
+    const link = await headerLink(/^Billing stopped, not serving since /);
+    fireEvent.click(link);
+    await waitFor(() =>
+      expect(document.activeElement?.id).toBe('upstream-billing'),
+    );
+    const billing = within(document.activeElement as HTMLElement);
+    expect(billing.getByText(/Credit balance exhausted/)).toBeDefined();
+    expect(
+      billing
+        .getByRole('link', { name: /OpenAI billing/ })
+        .getAttribute('href'),
+    ).toContain('platform.openai.com');
+  });
+
+  test('says when billing could not be checked, until a retry succeeds', async () => {
+    const server = fakeServer({
+      upstreams: [upstreamOf('openai_api_key', 'paid')],
+      replies: { 'upstreams/id-paid/usage': new Answer(500) },
+    });
+    await renderUpstreams('?selectedId=id-paid');
+    await headerLink('Billing not checked');
+    server.replies = {};
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'Retry this month' }),
+    );
+    await waitFor(() =>
+      expect(header().textContent).not.toContain('Billing not checked'),
+    );
+  });
+});
+
+describe('turning off and deleting', () => {
+  const pool = () => [
+    upstreamOf('anthropic_oauth', 'main', { warmup_enabled: true }),
+    upstreamOf('anthropic_api_key', 'spare'),
+    upstreamOf('anthropic_oauth', 'broken', { status: rejected }),
+  ];
+
+  test('asks first, names who takes over, then turns warm-up off too', async () => {
+    const server = fakeServer({ upstreams: pool() });
+    await renderUpstreams('?selectedId=id-main');
+    fireEvent.click(await screen.findByRole('switch', { name: 'Use main' }));
+    const dialog = await screen.findByRole('alertdialog');
+    await within(dialog).findByText(
+      'New requests go to 1 other Anthropic upstream that is serving: spare.',
+    );
+    expect(dialog.textContent).toContain('Its scheduled warm-up stops too.');
+    expect(sent(server, 'PATCH')).toHaveLength(0);
+
+    const answer = Promise.withResolvers<object>();
+    server.replies['PATCH upstreams/id-main'] = () => answer.promise;
+    const confirm = within(dialog).getByRole('button', {
+      name: 'Turn off main',
+    });
+    fireEvent.click(confirm);
+    await waitFor(() => expect(sent(server, 'PATCH')).toHaveLength(1));
+    // Locked while it runs: no second change, no way out.
+    fireEvent.click(confirm);
+    fireEvent.keyDown(dialog, { key: 'Escape' });
+    expect(sent(server, 'PATCH')).toHaveLength(1);
+    expect(sent(server, 'PATCH')[0]?.body).toMatchObject({
+      enabled: false,
+      warmup_enabled: false,
+    });
+    expect(screen.getByRole('alertdialog')).toBeDefined();
+    const [main, ...others] = server.upstreams as [Upstream, ...Upstream[]];
+    const off = { ...main, enabled: false, warmup_enabled: false };
+    server.upstreams = [off, ...others];
+    answer.resolve(off);
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
+  });
+
+  test('names the principals left without an upstream', async () => {
+    fakeServer({
+      upstreams: pool(),
+      replies: {
+        principals: {
+          principals: [
+            {
+              id: 'p1',
+              name: 'only-main',
+              enabled: true,
+              // The other one it may use does not serve.
+              allowed_upstreams: ['id-main', 'id-broken'],
+            },
+          ],
+        },
+      },
+    });
+    await renderUpstreams('?selectedId=id-main');
+    fireEvent.click(await screen.findByRole('switch', { name: 'Use main' }));
+    await within(await screen.findByRole('alertdialog')).findByText(
+      /1 principal may use no other upstream that serves and will get errors: only-main/,
+    );
+  });
+
+  test('warns that every request fails when nothing else serves', async () => {
+    fakeServer({ upstreams: [upstreamOf('anthropic_oauth', 'only')] });
+    await renderUpstreams('?selectedId=id-only');
+    fireEvent.click(await screen.findByRole('switch', { name: 'Use only' }));
+    await within(await screen.findByRole('alertdialog')).findByText(
+      'No other upstream is serving. Every request will fail until one is.',
+    );
+  });
+
+  test('a failed delete keeps the dialog and says why; a successful one leaves', async () => {
+    const server = fakeServer({ upstreams: pool() });
+    server.replies['DELETE upstreams/id-main'] = new Answer(500, {
+      error: 'store_down',
+      message: 'Store is down',
+    });
+    await renderUpstreams('?selectedId=id-main');
+    await openMenu('main', 'Delete');
+    const dialog = await screen.findByRole('alertdialog');
+    expect(dialog.textContent).toContain('The saved sign-in.');
+    fireEvent.click(
+      within(dialog).getByRole('button', { name: 'Delete main' }),
+    );
+    await within(dialog).findByText(/Store is down/);
+
+    server.replies['DELETE upstreams/id-main'] = () => {
+      server.upstreams = server.upstreams.filter(({ id }) => id !== 'id-main');
+      return new Answer(204);
+    };
+    fireEvent.click(
+      within(dialog).getByRole('button', { name: 'Delete main' }),
+    );
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
+    await waitFor(() => expect(within(list()).queryByText('main')).toBeNull());
+  });
+
+  // What crates/cc-lb-admin/src/rbac/catalog.rs grants the built-in role.
+  const VIEWER = [
+    'usage:read',
+    'quotas:read',
+    'status:read',
+    'upstreams:read',
+    'principals:read',
+    'plugins:read',
+    'request_events:list',
+  ];
+
+  test.each([
+    'anthropic_oauth',
+    'anthropic_api_key',
+    'vertex_credential',
+  ] as const)(
+    'a Viewer cannot turn off or delete a %s upstream',
+    async (kind) => {
+      const server = fakeServer({ upstreams: [upstreamOf(kind, 'main')] });
+      await renderUpstreams('?selectedId=id-main', { permissions: VIEWER });
+      const toggle = await screen.findByRole('switch', { name: 'Use main' });
+      expect((toggle as HTMLInputElement).disabled).toBe(true);
+      await openMenu('main', 'Delete');
+      const item = screen.getByRole('menuitem', { name: /^Delete/ });
+      expect(item.getAttribute('aria-disabled')).toBe('true');
+      expect(item.textContent).toContain('Your role cannot delete upstreams');
+      const turnOff = screen.getByRole('menuitem', { name: /^Turn off/ });
+      expect(turnOff.getAttribute('aria-disabled')).toBe('true');
+      fireEvent.click(turnOff);
+      expect(screen.queryByRole('alertdialog')).toBeNull();
+      expect(
+        server.requests.filter(({ method }) => method !== 'GET'),
+      ).toHaveLength(0);
+    },
+  );
+
+  test('a read-only role is told whom to ask instead of offered Reconnect', async () => {
+    fakeServer({
+      upstreams: [upstreamOf('anthropic_oauth', 'main', { status: rejected })],
+    });
+    await renderUpstreams('?selectedId=id-main', { permissions: VIEWER });
+    expect(
+      within(await section('Connection')).getByText(
+        /Ask someone who can edit upstreams/,
+      ),
+    ).toBeDefined();
+    expect(screen.queryByRole('button', { name: 'Reconnect' })).toBeNull();
+  });
+});
+
+describe('limits', () => {
+  test('waits for a first reading without claiming there is none', async () => {
+    const latest = Promise.withResolvers<never>();
+    fakeServer({
+      upstreams: [upstreamOf('gemini_oauth', 'gem')],
+      replies: { 'subscription-quotas/latest': () => latest.promise },
+    });
+    await renderUpstreams('?selectedId=id-gem');
+    const limits = await section('Limits');
+    expect(within(limits).getByTestId('quota-snapshot-grid')).toBeDefined();
+    expect(limits.textContent).not.toMatch(/No limit reading|no limits to/);
+  });
+
+  test('tells no reading yet apart from a plan without limits', async () => {
+    const server = fakeServer({
+      upstreams: [upstreamOf('gemini_oauth', 'gem')],
+      latest: { gem: [] },
+    });
+    await renderUpstreams('?selectedId=id-gem');
+    await screen.findByText('No limit reading yet');
+    cleanup();
+    server.latest = {
+      gem: (
+        ['gemini_5h', 'gemini_7d', 'third_party_5h', 'third_party_7d'] as const
+      ).map((window) => reading(window, null, { state: 'absent' })),
+    };
+    await renderUpstreams('?selectedId=id-gem');
+    await screen.findByText('This plan has no limits to report');
+  });
+
+  test('a full weekly limit still shows that its 5-hour limit has no figure', async () => {
+    fakeServer({
+      upstreams: [upstreamOf('gemini_oauth', 'gem')],
+      latest: {
+        gem: [
+          reading('gemini_5h', null, { state: 'absent' }),
+          reading('gemini_7d', 100),
+        ],
+      },
+    });
+    await renderUpstreams('?selectedId=id-gem');
+    const limits = await section('Limits');
+    await waitFor(() =>
+      expect(
+        limits.querySelector('li[data-window="gemini_5h"]')?.textContent,
+      ).toContain('Not reported'),
+    );
+    expect(
+      limits.querySelector('li[data-window="gemini_7d"]')?.textContent,
+    ).toContain('100%');
+  });
+
+  test('a reading kept from an earlier poll shows its age, never as current', async () => {
+    fakeServer({
+      upstreams: [upstreamOf('gemini_oauth', 'gem')],
+      latest: {
+        gem: [
+          reading('gemini_5h', 20, {
+            observed_at_unix_millis: Date.now() - 2.5 * HOUR * 1000,
+          }),
+          reading('gemini_7d', 100),
+        ],
+      },
+    });
+    await renderUpstreams('?selectedId=id-gem');
+    const limits = await section('Limits');
+    const old = await waitFor(() => {
+      const found = limits.querySelector<HTMLElement>(
+        '[data-window="gemini_5h"]',
+      );
+      if (!found) throw new Error('no 5-hour row');
+      return found;
+    });
+    expect(old.textContent).toMatch(/Last read 2.?h.* ago/);
+    expect(
+      limits.querySelector('[data-window="gemini_7d"]')?.textContent,
+    ).not.toContain('Last read');
+  });
+
+  test('meters without a named window keep their own rows', async () => {
+    const meter = {
+      group: 'gemini',
+      model_id: 'gemini-pro',
+      bucket_id: null,
+      remaining_fraction: 0.4,
+      utilization: 0.6,
+      reset_time_unix_secs: null,
+      origin: 'retrieve_user_quota',
+      source: 'api',
+      state: 'fresh',
+      observed_at_unix_millis: Date.now(),
+      age_secs: 0,
+    };
+    fakeServer({
+      upstreams: [upstreamOf('gemini_oauth', 'gem')],
+      latest: { gem: [] },
+      latestExtra: {
+        gem: {
+          period_unknown_meters: [
+            { ...meter, known_period: '5h' },
+            { ...meter, known_period: '7d', remaining_fraction: 0.7 },
+          ],
+        },
+      },
+    });
+    await renderUpstreams('?selectedId=id-gem');
+    const limits = await section('Limits');
+    await waitFor(() =>
+      expect(
+        limits.querySelectorAll('li[data-window^="period_unknown"]'),
+      ).toHaveLength(2),
+    );
+    expect(limits.textContent).toContain('60%');
+    expect(limits.textContent).toContain('30%');
+  });
+
+  test('extra usage shows the money, not only a share', async () => {
+    fakeServer({
+      upstreams: [upstreamOf('anthropic_oauth', 'main')],
+      latest: {
+        main: [
+          reading('5h', 20),
+          reading('overage', 50, {
+            extra_usage_enabled: true,
+            extra_usage_monthly_limit: 4_000,
+            extra_usage_used_credits: 2_000,
+          }),
+        ],
+      },
+    });
+    await renderUpstreams('?selectedId=id-main');
+    await within(await section('Limits')).findByText('$20.00 of $40.00');
+  });
+
+  test('Grok credits stand beside its limits', async () => {
+    fakeServer({
+      upstreams: [upstreamOf('xai_oauth', 'grok')],
+      latest: { grok: [reading('xai_weekly', 53)] },
+      replies: {
+        'upstreams/id-grok/subscription-metadata': {
+          upstream_id: 'id-grok',
+          subscription_metadata: null,
+          organization_metadata: null,
+          account_email: 'grok@example.com',
+          account_team_name: 'Sample Team',
+          plan: 'SuperGrokPlus',
+          plan_name: 'SuperGrok Plus',
+          xai_credit_balances: {
+            prepaid_usd_cents: 1_234,
+            on_demand_used_usd_cents: 0,
+            on_demand_cap_usd_cents: 5_000,
+          },
+        },
+      },
+    });
+    await renderUpstreams('?selectedId=id-grok');
+    await screen.findByText('$12.34');
+    expect(screen.getByText('$0.00 of $50.00')).toBeDefined();
+    expect(header().textContent).toContain('SuperGrok Plus');
+    expect(header().textContent).toContain('grok@example.com');
+    expect(header().textContent).toContain('Sample Team');
+  });
+
+  test('the chosen range is kept, shared and asked of the server', async () => {
+    const server = fakeServer({
+      upstreams: [upstreamOf('anthropic_oauth', 'main')],
+      latest: { main: [reading('5h', 20)] },
+    });
+    const { router } = await renderUpstreams('?selectedId=id-main');
+    const control = await screen.findByTestId('quota-history-range-control');
+    fireEvent.click(within(control).getByRole('radio', { name: '6h' }));
+    await waitFor(() =>
+      expect(router.state.location.search).toMatchObject({ range: '6h' }),
+    );
+    expect(window.localStorage.getItem('cclb.timeRange')).toBe('6h');
+    await waitFor(() =>
+      expect(
+        server.requests.some(
+          ({ path, url }) =>
+            path === 'subscription-quotas/series' &&
+            Number(url.searchParams.get('until_unix_secs')) -
+              Number(url.searchParams.get('since_unix_secs')) ===
+              6 * HOUR,
+        ),
+      ).toBe(true),
+    );
+  });
+});
+
+describe('API usage', () => {
+  test('a new range keeps the old figures until the new ones arrive', async () => {
+    const series = (model: string) =>
+      keyUsage({
+        series: [
+          {
+            key: model,
+            buckets: [
+              {
+                bucket_start_unix_secs: nowSecs() - HOUR,
+                request_count: 1,
+                input_tokens: 100,
+                output_tokens: 0,
+                cache_creation_input_tokens: 0,
+                cache_read_input_tokens: 0,
+                error_count: 0,
+                virtual_cost_micros: 1_000,
+              },
+            ],
+          },
+        ] as never,
+      });
+    const next = Promise.withResolvers<object>();
+    fakeServer({
+      upstreams: [upstreamOf('anthropic_api_key', 'key')],
+      replies: {
+        'upstreams/id-key/usage': (_: Request, url: URL) =>
+          url.searchParams.get('range') === '1h'
+            ? next.promise
+            : series('old-model'),
+      },
+    });
+    await renderUpstreams('?selectedId=id-key');
+    const usage = await section('Usage by model');
+    await within(usage).findByText('old-model');
+    fireEvent.click(within(usage).getByRole('radio', { name: '1h' }));
+    expect(within(usage).getByText('old-model')).toBeDefined();
+    next.resolve(series('new-model'));
+    await within(usage).findByText('new-model');
+    expect(within(usage).queryByText('old-model')).toBeNull();
+  });
+
+  test('another upstream never shows the previous one’s figures', async () => {
+    const pending = Promise.withResolvers<never>();
+    fakeServer({
+      upstreams: [
+        upstreamOf('anthropic_api_key', 'one'),
+        upstreamOf('anthropic_api_key', 'two'),
+      ],
+      replies: {
+        'upstreams/id-one/usage': keyUsage({
+          month: { ...keyUsage().month, tokens: 987_654_321 } as never,
+        }),
+        'upstreams/id-two/usage': () => pending.promise,
+      },
+    });
+    await renderUpstreams('?selectedId=id-one');
+    await screen.findByText('987.7M');
+    fireEvent.click(await row('two'));
+    await waitFor(() => within(header()).getByText('two'));
+    expect(screen.queryByText('987.7M')).toBeNull();
+  });
+
+  test('a role without usage sees that, not zeros', async () => {
+    fakeServer({ upstreams: [upstreamOf('anthropic_api_key', 'key')] });
+    await renderUpstreams('?selectedId=id-key', {
+      permissions: ['upstreams:read'],
+    });
+    const usage = await section('API usage');
+    expect(within(usage).getByText('Permission required')).toBeDefined();
+    expect(usage.textContent).not.toContain('$0');
+  });
+});
+
+describe('links into the page', () => {
+  test('?view=setup shows Settings and survives another choice', async () => {
+    fakeServer({
+      upstreams: [
+        upstreamOf('anthropic_oauth', 'one'),
+        upstreamOf('anthropic_oauth', 'two'),
+      ],
+    });
+    const { router } = await renderUpstreams('?selectedId=id-one&view=setup');
+    fireEvent.click(await row('two'));
+    await waitFor(() =>
+      expect(router.state.location.search).toMatchObject({
+        selectedId: 'id-two',
+        view: 'setup',
+      }),
+    );
+  });
+
+  test('?action=reconnect opens the dialog once, for roles that may', async () => {
+    fakeServer({
+      upstreams: [upstreamOf('anthropic_oauth', 'main', { status: rejected })],
+    });
+    const { router } = await renderUpstreams(
+      '?selectedId=id-main&action=reconnect',
+    );
+    await screen.findByRole('dialog', { name: 'Reconnect main' });
+    expect(router.state.location.search).not.toHaveProperty('action');
+    cleanup();
+    await renderUpstreams('?selectedId=id-main&action=reconnect', {
+      permissions: ['upstreams:read'],
+    });
+    await waitFor(header);
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+});

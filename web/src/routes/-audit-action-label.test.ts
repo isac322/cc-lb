@@ -5,6 +5,9 @@ import {
   type NameMaps,
   parseAuditAction,
 } from '../components/audit/auditEntry';
+import { auditSentence } from '../components/audit/auditSentence';
+
+const UUID = '22222222-2222-4222-8222-222222222222';
 
 test.each([
   ['plugin_chain_update', 'Plugin chain updated'],
@@ -41,8 +44,6 @@ test('omits the placeholder upstream target for a federation token exchange', ()
     ),
   ).toBeNull();
 });
-
-const UUID = '22222222-2222-4222-8222-222222222222';
 
 function nameMaps(upstreams: Array<[string, string]>): NameMaps {
   return { principals: new Map(), upstreams: new Map(upstreams) };
@@ -85,4 +86,55 @@ test('auditTarget leaves the id null for an unknown upstream name', () => {
   );
   expect(target?.id).toBeNull();
   expect(target?.name).toBe('ghost');
+});
+
+// The sentence states only what the entry records.
+test.each([
+  [
+    'an unknown action keeps its own name',
+    { admin_action: 'gizmo_frobnicate' },
+    'ops: Gizmo frobnicate',
+  ],
+  [
+    'an upstream switch does not record its direction',
+    { admin_action: `upstream_update(id=${UUID}, fields=enabled)` },
+    'ops turned example-upstream on or off',
+  ],
+  [
+    'a principal switch records it in the route',
+    {
+      admin_action: 'principal_update(id=p-1, fields=enabled)',
+      route: '/admin/v1/principals/p-1/disable',
+    },
+    'ops turned off principal p-1',
+  ],
+  [
+    'a limit reset that did not happen is an attempt',
+    {
+      admin_action: 'upstream_limit_reset_claim',
+      upstream: 'example-upstream',
+      payload: { id: UUID, result: 'nothing_to_reset' },
+    },
+    'ops tried to use a limit reset on example-upstream (nothing to reset)',
+  ],
+  [
+    'a refused upload is an attempt',
+    { admin_action: 'plugin_registry_upload_attempt', status: 400 },
+    'ops tried to upload a plugin',
+  ],
+  [
+    'a rejected sign-in is an act of cc-lb, not of its sender',
+    { admin_action: 'auth_rejected', status: 401, actor: 'unknown' },
+    'cc-lb refused an admin request',
+  ],
+])('auditSentence: %s', (_name, fields, expected) => {
+  const entry = { request_id: 'req', status: 200, actor: 'ops', ...fields };
+  const parts = auditSentence(
+    entry,
+    parseAuditAction(entry),
+    nameMaps([[UUID, 'example-upstream']]),
+  );
+  expect(
+    parts.map((part) => (typeof part === 'string' ? part : part.name)).join(''),
+  ).toBe(expected);
 });

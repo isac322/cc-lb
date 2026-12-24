@@ -40,6 +40,12 @@ import {
   type NUMBER_KEYS,
 } from './settingsDraft';
 
+const ADVANCED_KEYS: readonly (keyof KeepaliveDraft)[] = [
+  'snapshotBytes',
+  'extraTools',
+  'treatAmbiguous',
+];
+
 interface Props {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -65,6 +71,8 @@ export function CacheKeepaliveSettingsDrawer({
   const [conflict, setConflict] = useState(false);
   const [latest, setLatest] = useState<Principal | null>(null);
   const [showErrors, setShowErrors] = useState(false);
+  /** How often a field under Advanced has called for attention. */
+  const [attention, setAttention] = useState(0);
   const [failure, setFailure] = useState<string | null>(null);
 
   const restart = (record: Principal) => {
@@ -79,7 +87,9 @@ export function CacheKeepaliveSettingsDrawer({
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: open and id define one editing session
   useEffect(() => {
-    if (open) restart(principal);
+    if (!open) return;
+    restart(principal);
+    setAttention(0);
   }, [open, principal.id]);
 
   const dirty = open && changedKeys(draftOf(base), draft).length > 0;
@@ -112,6 +122,7 @@ export function CacheKeepaliveSettingsDrawer({
     const config = configOf(draft, base.cache_keepalive);
     if (!config) {
       setShowErrors(true);
+      if (!((draft.snapshotBytes ?? -1) >= 0)) setAttention((n) => n + 1);
       requestAnimationFrame(() =>
         formRef.current
           ?.querySelector<HTMLElement>('[aria-invalid="true"]')
@@ -159,6 +170,9 @@ export function CacheKeepaliveSettingsDrawer({
     restart(latest);
     setDraft(merged.draft);
     setClashes(merged.clashes);
+    if (merged.clashes.some((key) => ADVANCED_KEYS.includes(key))) {
+      setAttention((n) => n + 1);
+    }
   };
 
   return (
@@ -272,21 +286,9 @@ export function CacheKeepaliveSettingsDrawer({
 
           <div className="border-t border-subtle">
             <InspectorGroup
-              // Reopened when a field in it needs attention.
-              key={
-                (showErrors && draft.snapshotBytes === null) ||
-                clashes.some((key) =>
-                  ['snapshotBytes', 'extraTools', 'treatAmbiguous'].includes(
-                    key,
-                  ),
-                )
-                  ? 'attention'
-                  : 'quiet'
-              }
-              defaultOpen={
-                (showErrors && draft.snapshotBytes === null) ||
-                clashes.length > 0
-              }
+              // Opens again each time a field in it needs attention.
+              key={attention}
+              defaultOpen={attention > 0}
               title="Advanced"
               summary={[
                 draft.snapshotBytes === null

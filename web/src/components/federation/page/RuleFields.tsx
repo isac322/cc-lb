@@ -31,6 +31,7 @@ import { Select } from '../../ui/Select';
 import {
   type Condition,
   type ConditionField,
+  hasConditionValue,
   isListField,
   listEntries,
   newCondition,
@@ -701,7 +702,12 @@ export function RuleFields({
           disabled={disabled}
           aria-invalid={shown.show('name', errors.name) ? true : undefined}
           placeholder={
-            nameRequired ? undefined : suggestedRuleName(draft, issuerName)
+            nameRequired
+              ? undefined
+              : // A condition's value is hidden from page agents; a placeholder is not.
+                draft.conditions.some(hasConditionValue)
+                ? 'Named after its condition'
+                : suggestedRuleName(draft, issuerName)
           }
           value={draft.name}
           onBlur={(event) => shown.touch('name', event)}

@@ -114,7 +114,7 @@ function endpointRow(page: Page) {
 
 test.describe('OAuth pane', () => {
   // OAU-02 + UI-O-01: Quota card as before, no API-key surfaces, Endpoint row.
-  test('no API usage card or Access; the Credential footer has Endpoint', async ({
+  test('no API usage card or Access; Connection has the Endpoint', async ({
     page,
     routeEnvelope,
     toasts,
@@ -122,11 +122,11 @@ test.describe('OAuth pane', () => {
     await serveOAuth(routeEnvelope, oauthUpstream(null));
     await openUpstream(page, OAUTH_ID);
 
-    await expect(page.getByRole('heading', { name: 'Quota', exact: true })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Limits', exact: true })).toBeVisible();
     await expect(page.getByTestId('api-usage-card')).toHaveCount(0);
     await expect(page.getByTestId('api-key-credits')).toHaveCount(0);
     await expect(page.getByTestId('api-key-access')).toHaveCount(0);
-    await expect(endpointRow(page)).toContainText('Anthropic (default)');
+    await expect(endpointRow(page)).toContainText(/Anthropic\s*default/);
     await expect(
       endpointRow(page).getByRole('button', { name: 'Change endpoint' }),
     ).toBeVisible();
@@ -157,7 +157,7 @@ test.describe('OAuth pane', () => {
     const put = page.waitForRequest(
       (r) => r.method() === 'PUT' && r.url().endsWith(`/${OAUTH_ID}/destination`),
     );
-    await endpointRow(page).getByRole('button', { name: 'Save' }).click();
+    await endpointRow(page).getByRole('button', { name: 'Save endpoint' }).click();
     const request = await put;
     expect(request.postDataJSON()).toEqual({ base_url: 'https://proxy.example.com' });
     expect(request.headers()['if-match']).toBe('W/"4"');
@@ -177,15 +177,12 @@ test.describe('OAuth pane', () => {
     await page.reload();
     await expect(endpointRow(page)).toContainText('https://proxy.example.com');
     await endpointRow(page).getByRole('button', { name: 'Change endpoint' }).click();
-    await expect(endpointRow(page)).toContainText(
-      'Requests go here instead of Anthropic.',
-    );
     const clear = page.waitForRequest(
       (r) => r.method() === 'PUT' && r.url().endsWith(`/${OAUTH_ID}/destination`),
     );
     await endpointRow(page).getByRole('button', { name: 'Use default' }).click();
     expect((await clear).postDataJSON()).toEqual({ clear_base_url: true });
-    await expect.poll(() => toasts.texts()).toContain('Using the default endpoint');
+    await expect.poll(() => toasts.texts()).toContainEqual(expect.stringContaining('Using the default endpoint'));
     const undo = page.waitForRequest(
       (r) => r.method() === 'PUT' && r.url().endsWith(`/${OAUTH_ID}/destination`),
     );
@@ -233,10 +230,10 @@ test.describe('OAuth pane', () => {
     await openUpstreams(page);
 
     await page.getByRole('button', { name: 'Add upstream' }).first().click();
-    const dialog = page.getByRole('dialog', { name: 'New upstream' });
+    const dialog = page.getByRole('dialog', { name: 'Add upstream' });
     const sdk = uiSdkFor(page);
     const openWizard = () =>
-      sdk.read({ component: 'dialog', label: 'New upstream', state: { open: true } });
+      sdk.read({ component: 'dialog', label: 'Add upstream', state: { open: true } });
     const connect = () => sdk.read({ component: 'button', label: 'Connect' });
     await expect.poll(openWizard).toHaveLength(1);
     await dialog.getByRole('button', { name: /^Anthropic\b/ }).click();

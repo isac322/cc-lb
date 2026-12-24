@@ -1,4 +1,4 @@
-import { CircleAlert, Coins, TriangleAlert } from 'lucide-react';
+import { Coins, TriangleAlert } from 'lucide-react';
 import { type ReactNode, useMemo } from 'react';
 import { windowLabel } from '../../lib/api';
 import { resetText } from '../../lib/limitVerdict';
@@ -50,18 +50,13 @@ export function limitRowOf(limit: LimitView): LimitRowData {
     name: name.full,
     usedPct: unread ? null : usedPct,
     pacePct: verdict.pacePct,
-    severity: limitSeverity(unread || stale ? null : usedPct, verdict.pacePct),
+    severity: limitSeverity(unread || stale ? null : usedPct),
     // A window that has not opened has no reset, whatever the provider says.
     resetsAt: verdict.kind === 'not_started' ? null : resetsAt,
     ...(unread ? { status: verdict.title } : {}),
     ...(stale ? { note: verdict.title } : {}),
   };
 }
-
-const SEVERITY_WORDS: Partial<Record<QuotaSeverity, string>> = {
-  warn: 'ahead of even pace',
-  danger: 'far ahead of even pace',
-};
 
 /** A used share in severity ink; an icon says the same without colour. */
 export function UsedPercent({
@@ -74,8 +69,11 @@ export function UsedPercent({
   className?: string;
 }) {
   const words =
-    usedPct !== null && usedPct >= 100 ? 'used up' : SEVERITY_WORDS[severity];
-  const Icon = severity === 'danger' ? CircleAlert : TriangleAlert;
+    usedPct !== null && usedPct >= 100
+      ? 'used up'
+      : severity === 'warn'
+        ? 'nearly full'
+        : undefined;
   return (
     <span
       className={cx(
@@ -88,7 +86,11 @@ export function UsedPercent({
       }
     >
       {words ? (
-        <Icon aria-hidden="true" className="size-3.5" strokeWidth={2} />
+        <TriangleAlert
+          aria-hidden="true"
+          className="size-3.5"
+          strokeWidth={2}
+        />
       ) : null}
       {formatQuotaPercent(usedPct)}
       <span className="sr-only">{` used${words ? `, ${words}` : ''}`}</span>
@@ -127,19 +129,24 @@ export function LimitRows({
 }) {
   const { momentLabel } = useNumbers();
   const now = Date.now() / 1000;
+  // As in the rows: an old reading's reset is left out.
+  const timed = limits.some(
+    ({ status, note, resetsAt }) =>
+      !status && !(note && resetsAt !== null && resetsAt <= now),
+  );
   const paced = useMemo(
     () => legend && limits.some(({ pacePct }) => pacePct !== null),
     [legend, limits],
   );
   return (
     <div className={cx('@container', className)}>
-      <div className="flex flex-col gap-x-3 text-body-sm tabular-nums @max-[18rem]:gap-y-2 @min-[18rem]:grid @min-[18rem]:grid-cols-[max-content_minmax(2.5rem,1fr)_max-content_max-content]">
+      <div className="flex flex-col gap-x-3 text-body-sm tabular-nums @max-[18rem]:gap-y-2 @min-[18rem]:grid @min-[18rem]:grid-cols-[fit-content(38%)_minmax(4rem,1fr)_max-content_max-content]">
         <div
           aria-hidden="true"
           className={cx(ROW, 'h-5 text-caption text-text-faint')}
         >
           <span className={COLUMNS_ONLY} />
-          <span className="inline-flex items-center gap-1.5">
+          <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
             {paced ? (
               <>
                 <span className="inline-block h-2.5 w-0.5 bg-text" />
@@ -148,7 +155,9 @@ export function LimitRows({
             ) : null}
           </span>
           <span className={cx(COLUMNS_ONLY, 'text-right')}>Used</span>
-          <span className={cx(COLUMNS_ONLY, 'text-right')}>Resets in</span>
+          <span className={cx(COLUMNS_ONLY, 'text-right')}>
+            {timed ? 'Resets in' : null}
+          </span>
         </div>
         <ul className="contents">
           {limits.map((limit) => {
@@ -157,7 +166,10 @@ export function LimitRows({
             const title = (
               <>
                 <WindowSwatch window={window} />
-                <span aria-hidden="true" className="whitespace-nowrap">
+                <span
+                  aria-hidden="true"
+                  className="min-w-0 text-left wrap-anywhere"
+                >
                   {label}
                 </span>
                 <span className="sr-only">{name}</span>

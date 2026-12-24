@@ -227,7 +227,9 @@ function BarProviders({
             }
             className="gate relative flex min-h-9 cursor-pointer items-center gap-2.5 rounded-sm px-2.5 text-body font-medium text-text no-underline outline-none data-[highlighted]:bg-raise-2"
           >
-            <ProviderLogo provider={provider} size={16} />
+            <span aria-hidden="true" className="flex shrink-0">
+              <ProviderLogo provider={provider} size={16} />
+            </span>
             {PROVIDER_LABELS[provider]}
           </MenuItem>
         ))}

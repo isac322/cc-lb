@@ -8,9 +8,6 @@ export type PoolQuotaChartRow = {
   unix: number;
   [window: string]: number | null;
 };
-/** Latest pool utilization per window (0-100 used), for legends. */
-export type PoolQuotaLatest = Record<PoolQuotaWindow, number | null>;
-
 /**
  * The default call ignores unknown provider windows; provider-specific callers
  * supply their own allowed window keys.
@@ -118,7 +115,7 @@ export function buildPoolQuotaChartData(
   }
   if (!hasValue) return [];
 
-  const values: PoolQuotaLatest = {};
+  const values: Record<PoolQuotaWindow, number | null> = {};
   for (const window of windows) values[window] = null;
   const rows = [...points.values()].sort((a, b) => a.unix - b.unix);
   for (const row of rows) {
@@ -156,74 +153,6 @@ function canCarryToNow(
   );
 }
 
-/** Step value at an instant; no backward fill before the first reading. */
-export function poolQuotaPointAt(
-  rows: readonly PoolQuotaChartRow[],
-  unix: number,
-): PoolQuotaChartRow | undefined {
-  let low = 0;
-  let high = rows.length;
-  while (low < high) {
-    const mid = (low + high) >>> 1;
-    if ((rows[mid]?.unix ?? Number.POSITIVE_INFINITY) <= unix) low = mid + 1;
-    else high = mid;
-  }
-  return rows[low - 1];
-}
-
-export function poolQuotaResponseLatest(
-  windows: readonly PoolHistoryWindowResponse[] | undefined,
-): PoolQuotaLatest {
-  const latest: PoolQuotaLatest = {};
-  for (const window of windows ?? []) {
-    latest[window.window] = window.current?.utilization_percent ?? null;
-  }
-  return latest;
-}
-
-/** "1 account's reading is" / "3 accounts' readings are". */
-export function accountsReadingPhrase(count: number): string {
-  return count === 1
-    ? "1 account's reading is"
-    : `${count} accounts' readings are`;
-}
-
-export function poolWindowStaleNotes(
-  history: readonly PoolHistoryWindowResponse[] | undefined,
-): Partial<Record<PoolQuotaWindow, string>> {
-  const notes: Partial<Record<PoolQuotaWindow, string>> = {};
-  for (const { window, current } of history ?? []) {
-    const count = current?.stale_upstreams ?? 0;
-    if (count > 0) notes[window] = `${accountsReadingPhrase(count)} stale`;
-  }
-  return notes;
-}
-
-/** Soonest account reset in each pool window, if reported. */
-export function poolWindowResets(
-  history: readonly PoolHistoryWindowResponse[] | undefined,
-): Record<PoolQuotaWindow, number | null> {
-  const resets: Record<PoolQuotaWindow, number | null> = {};
-  for (const { window, current } of history ?? []) {
-    const reset = current?.next_reset_unix_secs;
-    resets[window] = reset != null && Number.isFinite(reset) ? reset : null;
-  }
-  return resets;
-}
-
-/** Server-weighted elapsed account-window fractions as even pace (0-100). */
-export function poolWindowPace(
-  history: readonly PoolHistoryWindowResponse[] | undefined,
-): Record<PoolQuotaWindow, number | null> {
-  const paces: Record<PoolQuotaWindow, number | null> = {};
-  for (const { window, current } of history ?? []) {
-    const fraction = current?.pool_pace_fraction;
-    paces[window] =
-      fraction != null && Number.isFinite(fraction) ? fraction * 100 : null;
-  }
-  return paces;
-}
-
 /** Highest count of upstreams without sizing metadata across pool windows. */
 export function missingCapacityUpstreams(
   history: readonly PoolHistoryWindowResponse[] | undefined,
@@ -233,28 +162,4 @@ export function missingCapacityUpstreams(
     missing = Math.max(missing, current?.missing_metadata_upstreams ?? 0);
   }
   return missing;
-}
-
-/** "2d 4h" / "3h 12m" / "8m": the two largest units, rounded down, at least 1m. */
-export function formatDuration(secs: number): string {
-  const minutes = Math.max(1, Math.floor(secs / 60));
-  const days = Math.floor(minutes / 1440);
-  const hours = Math.floor((minutes % 1440) / 60);
-  const mins = minutes % 60;
-  if (days > 0) return `${days}d${hours > 0 ? ` ${hours}h` : ''}`;
-  if (hours > 0) return `${hours}h${mins > 0 ? ` ${mins}m` : ''}`;
-  return `${mins}m`;
-}
-
-/** Reset sentence, or only its countdown for a column headed "Resets in". */
-export function formatResetIn(
-  resetUnixSecs: number | null,
-  nowUnixSecs: number,
-  { compact = false }: { compact?: boolean } = {},
-): string | null {
-  if (resetUnixSecs == null) return null;
-  const secs = resetUnixSecs - nowUnixSecs;
-  if (secs <= 0) return compact ? 'Passed' : 'reset time passed';
-  const duration = formatDuration(secs);
-  return compact ? duration : `resets in ${duration}`;
 }

@@ -58,6 +58,7 @@ function row(
         requests: pricing.request_count,
         tokens: 100,
         promptTokens: 100,
+        costComponents: null,
       },
     },
   };

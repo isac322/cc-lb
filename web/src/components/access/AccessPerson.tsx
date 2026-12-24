@@ -169,12 +169,14 @@ export function AccessPerson({
   const oneWay = removedRoles.filter((role) => !mayAssign(role, session.can));
   const needsReview =
     risky.length > 0 || losesOwn || losesLastManager || oneWay.length > 0;
+  const asking = reviewing && dirty && !conflict;
 
   const toggle = (role: RbacRole, checked: boolean) => {
     const wanted = new Set(next);
     if (checked) pickRole(wanted, role.id, roles);
     else wanted.delete(role.id);
     write.reset();
+    setReviewing(false);
     onDraft(
       sameRoles(wanted, held)
         ? null
@@ -350,7 +352,7 @@ export function AccessPerson({
         </div>
       ) : null}
 
-      {write.error && (!reviewing || conflict) ? (
+      {write.error && !asking ? (
         <Notice tone="danger" title="Not saved">
           {accessErrorMessage(write.error)}
         </Notice>
@@ -410,7 +412,7 @@ export function AccessPerson({
       </div>
 
       <ImpactDialog
-        open={reviewing && dirty && !conflict}
+        open={asking}
         title={
           gainRisk.accessManagement.length > 0
             ? `Let ${name} manage console access?`
