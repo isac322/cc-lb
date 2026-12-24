@@ -1334,6 +1334,14 @@ fn default_fallback_contains_current_anthropic_pricing() {
             50_000_000,
         ),
         (
+            "claude-opus-5-6",
+            4_000_000,
+            5_000_000,
+            8_000_000,
+            200_000,
+            20_000_000,
+        ),
+        (
             "claude-opus-5-5",
             4_000_000,
             5_000_000,
@@ -1380,6 +1388,14 @@ fn default_fallback_contains_current_anthropic_pricing() {
             10_000_000,
             500_000,
             25_000_000,
+        ),
+        (
+            "claude-sonnet-5-6",
+            2_000_000,
+            2_500_000,
+            4_000_000,
+            100_000,
+            10_000_000,
         ),
         (
             "claude-sonnet-5-5",

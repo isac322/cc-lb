@@ -455,14 +455,11 @@ fn parse_row(model: &str, object: &Map<String, Value>) -> Result<Option<ParsedRo
         "input_cost_per_image_token",
         image_generation,
     ) else {
-        crate::cost::record_missing_price_field(
-            model,
-            if image_generation {
-                "input_cost_per_image_token"
-            } else {
-                "input_cost_per_token"
-            },
-        );
+        crate::cost::record_skipped_catalog_entry(if image_generation {
+            "input_cost_per_image_token"
+        } else {
+            "input_cost_per_token"
+        });
         return Ok(None);
     };
     let output = preferred_cost(
@@ -476,14 +473,11 @@ fn parse_row(model: &str, object: &Map<String, Value>) -> Result<Option<ParsedRo
         input_only.then_some((output_field, 0.0))
     });
     let Some((output_name, output_cost)) = output else {
-        crate::cost::record_missing_price_field(
-            model,
-            if image_generation {
-                "output_cost_per_image_token"
-            } else {
-                "output_cost_per_token"
-            },
-        );
+        crate::cost::record_skipped_catalog_entry(if image_generation {
+            "output_cost_per_image_token"
+        } else {
+            "output_cost_per_token"
+        });
         return Ok(None);
     };
 
@@ -972,6 +966,50 @@ mod tests {
         assert!(snapshot.cache_creation_per_million_usd.is_empty());
         assert!(snapshot.cache_creation_per_million_usd_by_tier.is_empty());
         assert!(snapshot.above_tokens_rates.is_empty());
+    }
+
+    #[test]
+    fn a_missing_price_names_its_model_only_once_a_request_needs_it() {
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let missing = || {
+            let mut missing = snapshotter
+                .snapshot()
+                .into_vec()
+                .into_iter()
+                .map(|(key, ..)| {
+                    key.key()
+                        .labels()
+                        .map(|label| label.value().to_owned())
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>();
+            missing.sort();
+            missing
+        };
+        metrics::with_local_recorder(&recorder, || {
+            let snapshot = parse_litellm_json(
+                br#"{
+                    "priced": {"input_cost_per_token": 0.000002, "output_cost_per_token": 0.00001},
+                    "unpriced-a": {"mode": "audio_transcription"},
+                    "unpriced-b": {"mode": "audio_transcription"}
+                }"#,
+                &cc_lb_clock::TestClock::new_at_secs(1_700_000_000),
+            )
+            .unwrap();
+            assert_eq!(missing(), [["__catalog__", "input_cost_per_token"]]);
+
+            let catalog = crate::PriceCatalog::new_empty();
+            catalog.install_snapshot(snapshot);
+            assert_eq!(catalog.estimate_max("unpriced-a", 1, 1, None), None);
+            assert_eq!(
+                missing(),
+                [
+                    ["__catalog__", "input_cost_per_token"],
+                    ["unpriced-a", "model"]
+                ]
+            );
+        });
     }
 
     #[test]

@@ -37,6 +37,72 @@ fn cache_keepalive_postgres_conformance() {
 }
 
 #[tokio::test]
+async fn an_unwanted_payload_is_not_uploaded() -> Result<()> {
+    let Some(url) = postgres_url() else {
+        return Ok(());
+    };
+    let isolated = crate::pg_test_support::IsolatedPg::create_templated(&url).await?;
+    let pool = isolated.pool(1).await?;
+    let storage = PostgresStorage::new(pool.clone(), Arc::new(SystemClock));
+    let result: Result<()> = async {
+        storage.initialize().await?;
+        let mut generations = Vec::new();
+        for key in ["replaced", "cancelled", "enqueued", "awaited"] {
+            let row = storage
+                .replace_from_real_request_fenced(&replace_request(key, b"", 100), None)
+                .await?
+                .expect("session row");
+            generations.push((key, row.generation));
+        }
+        storage
+            .replace_from_real_request_fenced(&replace_request("replaced", b"", 101), None)
+            .await?;
+        assert!(
+            storage
+                .mark_cache_keepalive_terminal(
+                    "cancelled",
+                    generations[1].1,
+                    CacheKeepaliveTerminalReason::Cancelled,
+                    None,
+                    101,
+                )
+                .await?
+        );
+        assert!(
+            storage
+                .mark_cache_keepalive_enqueued("enqueued", generations[2].1, 101)
+                .await?
+        );
+        generations.push(("missing", 1));
+        // A statement trigger also fires for an update that matches no row.
+        sqlx::raw_sql(
+            "CREATE TABLE uploads (n bigint);
+             CREATE FUNCTION count_upload() RETURNS trigger LANGUAGE plpgsql AS
+             $$ BEGIN INSERT INTO uploads VALUES (1); RETURN NULL; END $$;
+             CREATE TRIGGER count_upload AFTER UPDATE ON cache_keepalive_sessions
+             FOR EACH STATEMENT EXECUTE FUNCTION count_upload();",
+        )
+        .execute(&pool)
+        .await?;
+        for (key, generation) in generations {
+            let stored = storage
+                .update_cache_keepalive_payload(key, generation, b"payload", 102)
+                .await?;
+            assert_eq!(stored, key == "awaited", "{key}");
+        }
+        let uploads: i64 = sqlx::query_scalar("SELECT count(*) FROM uploads")
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(uploads, 1);
+        Ok(())
+    }
+    .await;
+    pool.close().await;
+    isolated.drop().await?;
+    result
+}
+
+#[tokio::test]
 async fn large_payloads_preserve_generation_and_connection_reuse() -> Result<()> {
     let Some(url) = postgres_url() else {
         return Ok(());

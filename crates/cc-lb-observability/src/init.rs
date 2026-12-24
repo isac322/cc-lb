@@ -25,6 +25,11 @@ type BoxedRegistryLayer = Box<dyn Layer<Registry> + Send + Sync>;
 const REQUEST_DURATION_BUCKETS: [f64; 12] = [
     0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
 ];
+/// Generation often streams for minutes, so completion times need a longer tail
+/// than header times.
+const REQUEST_COMPLETION_BUCKETS: [f64; 16] = [
+    0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0,
+];
 const RETRY_ATTEMPT_BUCKETS: [f64; 8] = [0.0, 1.0, 2.0, 3.0, 5.0, 8.0, 13.0, 21.0];
 const PLUGIN_CALL_DURATION_BUCKETS: [f64; 11] = [
     0.0005, 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5,
@@ -741,6 +746,15 @@ pub(crate) fn increment_panic_total() {
 }
 
 fn install_prometheus(cfg: &ObservabilityConfig) -> Result<(), InitError> {
+    prometheus_builder()?
+        .with_http_listener(cfg.metrics_addr)
+        .install()
+        .map_err(|source| InitError::Prometheus {
+            message: source.to_string(),
+        })
+}
+
+fn prometheus_builder() -> Result<PrometheusBuilder, InitError> {
     PrometheusBuilder::new()
         .set_buckets_for_metric(
             Matcher::Full("cc_lb_request_headers_duration_seconds".to_owned()),
@@ -751,7 +765,7 @@ fn install_prometheus(cfg: &ObservabilityConfig) -> Result<(), InitError> {
         })?
         .set_buckets_for_metric(
             Matcher::Full("cc_lb_request_completion_duration_seconds".to_owned()),
-            &REQUEST_DURATION_BUCKETS,
+            &REQUEST_COMPLETION_BUCKETS,
         )
         .map_err(|source| InitError::Prometheus {
             message: source.to_string(),
@@ -774,11 +788,6 @@ fn install_prometheus(cfg: &ObservabilityConfig) -> Result<(), InitError> {
             Matcher::Full("subscription_quota_writer_batch_size".to_owned()),
             &SUBSCRIPTION_QUOTA_BATCH_BUCKETS,
         )
-        .map_err(|source| InitError::Prometheus {
-            message: source.to_string(),
-        })?
-        .with_http_listener(cfg.metrics_addr)
-        .install()
         .map_err(|source| InitError::Prometheus {
             message: source.to_string(),
         })
@@ -861,6 +870,26 @@ mod tests {
                 .expect("recorded levels lock poisoned")
                 .push(*event.metadata().level());
         }
+    }
+
+    #[test]
+    fn slow_completions_are_told_apart_without_widening_header_buckets() {
+        let recorder = prometheus_builder().unwrap().build_recorder();
+        metrics::with_local_recorder(&recorder, || {
+            for seconds in [20.0, 200.0] {
+                metrics::histogram!("cc_lb_request_completion_duration_seconds").record(seconds);
+                metrics::histogram!("cc_lb_request_headers_duration_seconds").record(seconds);
+            }
+        });
+        let rendered = recorder.handle().render();
+        for (bound, count) in [("10", 0), ("30", 1), ("120", 1), ("300", 2), ("+Inf", 2)] {
+            let line = format!(
+                "cc_lb_request_completion_duration_seconds_bucket{{le=\"{bound}\"}} {count}\n"
+            );
+            assert!(rendered.contains(&line), "missing {line} in\n{rendered}");
+        }
+        assert!(rendered.contains("cc_lb_request_headers_duration_seconds_bucket{le=\"10\"} 0"));
+        assert!(!rendered.contains("cc_lb_request_headers_duration_seconds_bucket{le=\"30\"}"));
     }
 
     #[test]

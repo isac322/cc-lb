@@ -6,6 +6,8 @@ mod anthropic_wif_usage_migration;
 mod api_key_usage;
 #[path = "audit.rs"]
 mod audit;
+#[path = "background_index.rs"]
+mod background_index;
 #[path = "batch_lookup_50k_under_500ms.rs"]
 mod batch_lookup_50k_under_500ms;
 #[path = "cache_keepalive_result_ownership.rs"]
@@ -18,8 +20,6 @@ mod cache_keepalive_sessions;
 mod crash_recovery;
 #[path = "drop_redundant_indexes.rs"]
 mod drop_redundant_indexes;
-#[path = "error_index.rs"]
-mod error_index;
 #[path = "hook_metadata_mode_backfill.rs"]
 mod hook_metadata_mode_backfill;
 #[path = "migration_versions.rs"]

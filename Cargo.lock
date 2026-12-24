@@ -1193,6 +1193,7 @@ dependencies = [
  "hyper-rustls",
  "hyper-util",
  "metrics",
+ "metrics-util",
  "rustls",
  "serde",
  "serde_json",
