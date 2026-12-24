@@ -1416,8 +1416,9 @@ fn select_fanout_service_tier(calls: &[UsageCounts]) -> Option<String> {
         .map(str::to_owned)
 }
 
-pub(super) fn usage_counts_to_pricing_slice(u: &UsageCounts) -> cc_lb_lifecycle::UsagePricingSlice {
+pub(crate) fn usage_counts_to_pricing_slice(u: &UsageCounts) -> cc_lb_lifecycle::UsagePricingSlice {
     cc_lb_lifecycle::UsagePricingSlice {
+        model: None,
         input_tokens: u.input_tokens,
         modalities: u.modalities,
         output_tokens: u.output_tokens,

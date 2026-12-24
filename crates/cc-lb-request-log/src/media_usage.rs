@@ -14,9 +14,12 @@ pub struct MediaUsage {
     pub output_video_seconds: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input_video_seconds: Option<f64>,
-    /// Transcribed audio, rounded down to whole seconds.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub audio_seconds: Option<u64>,
+    /// Transcribed audio in seconds, as the provider bills it.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "whole_seconds_as_integer"
+    )]
+    pub audio_seconds: Option<f64>,
     /// Wall-clock time a realtime voice session was connected.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_seconds: Option<u64>,
@@ -31,6 +34,20 @@ pub struct MediaUsage {
     /// whose usage is not included here.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delegated: Option<bool>,
+}
+
+/// Earlier versions read this field as an integer. Whole values keep that form
+/// so that replicas of both versions can share a database.
+fn whole_seconds_as_integer<S: serde::Serializer>(
+    seconds: &Option<f64>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match seconds {
+        Some(seconds) if *seconds >= 0.0 && seconds.fract() == 0.0 => {
+            serializer.serialize_u64(*seconds as u64)
+        }
+        seconds => seconds.serialize(serializer),
+    }
 }
 
 impl MediaUsage {
@@ -56,5 +73,14 @@ mod tests {
         );
         assert!(!usage.is_empty());
         assert!(MediaUsage::default().is_empty());
+        for (json, seconds) in [
+            (r#"{"audio_seconds":4}"#, 4.0),
+            (r#"{"audio_seconds":0}"#, 0.0),
+            (r#"{"audio_seconds":12.5}"#, 12.5),
+        ] {
+            let usage: MediaUsage = serde_json::from_str(json).unwrap();
+            assert_eq!(usage.audio_seconds, Some(seconds));
+            assert_eq!(serde_json::to_string(&usage).unwrap(), json);
+        }
     }
 }

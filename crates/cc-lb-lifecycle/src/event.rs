@@ -198,6 +198,9 @@ pub enum LifecycleEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         routing_trace: Option<cc_lb_routing_trace::RoutingTrace>,
     },
+    /// The provider confirmed the model of a session that was opened without
+    /// one. The latest value names the request.
+    ModelResolved { event_id: EventId, model: String },
     /// Rate-limit / quota decision.
     LimitDecision {
         event_id: EventId,
@@ -388,6 +391,7 @@ impl LifecycleEvent {
             | Self::AuthCompleted { event_id, .. }
             | Self::AuthenticationCompleted { event_id, .. }
             | Self::RouteCompleted { event_id, .. }
+            | Self::ModelResolved { event_id, .. }
             | Self::LimitDecision { event_id, .. }
             | Self::UpstreamAttempt { event_id, .. }
             | Self::UpstreamResponseStarted { event_id, .. }
@@ -411,6 +415,7 @@ impl LifecycleEvent {
             Self::AuthCompleted { .. } => "auth_completed",
             Self::AuthenticationCompleted { .. } => "authentication_completed",
             Self::RouteCompleted { .. } => "route_completed",
+            Self::ModelResolved { .. } => "model_resolved",
             Self::LimitDecision { .. } => "limit_decision",
             Self::UpstreamAttempt { .. } => "upstream_attempt",
             Self::UpstreamResponseStarted { .. } => "upstream_response_started",

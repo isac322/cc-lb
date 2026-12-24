@@ -26,7 +26,7 @@ use cc_lb_upstream::{
 };
 use http::{HeaderMap, StatusCode};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::error::Error as StdError;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -794,7 +794,26 @@ pub struct RealtimeStreamMetrics {
     first_model_output_ms: Option<u64>,
     first_transcript_ms: Option<u64>,
     provider_wait: ProviderWait,
+    transcription: OpenaiTranscription,
 }
+
+/// Input transcription of an OpenAI Realtime connection.
+#[derive(Debug, Default)]
+struct OpenaiTranscription {
+    /// The session only transcribes, so transcripts are its answers.
+    dedicated: bool,
+    /// Model the provider last confirmed. `None` while transcription is off.
+    model: Option<String>,
+    /// Committed audio without a transcript, with the model it was committed
+    /// under. Transcripts may arrive in another order.
+    pending: HashMap<String, Option<String>>,
+    /// Further committed audio, once `pending` is full.
+    untracked: u64,
+}
+
+/// Bounds the memory of a client that commits audio without waiting. An item
+/// beyond it is billed to the model in effect when its transcript arrives.
+const MAX_PENDING_TRANSCRIPTIONS: usize = 256;
 
 impl RealtimeStreamMetrics {
     pub fn new() -> Self {
@@ -816,6 +835,7 @@ impl RealtimeStreamMetrics {
             first_model_output_ms: None,
             first_transcript_ms: None,
             provider_wait: ProviderWait::default(),
+            transcription: OpenaiTranscription::default(),
         }
     }
 
@@ -981,8 +1001,11 @@ impl RealtimeStreamMetrics {
         match kind {
             RealtimeWebSocketKind::Openai => {
                 // Audio deltas carry none of these and are never parsed.
-                let markers: [&[u8]; 6] = [
+                let markers: [&[u8]; 9] = [
                     b"response.created",
+                    b"session.updated",
+                    b"input_audio_buffer.committed",
+                    b"input_audio_transcription.",
                     b"response.done",
                     b"speech_stopped",
                     b"timeout_triggered",
@@ -1007,6 +1030,17 @@ impl RealtimeStreamMetrics {
                             value.pointer("/session/id"),
                             value.pointer("/session/connection_id"),
                         );
+                        self.observe_transcription_session(&value, usage);
+                    }
+                    Some("session.updated") => self.observe_transcription_session(&value, usage),
+                    Some("input_audio_buffer.committed") => {
+                        self.observe_transcription_commit(&value, now);
+                    }
+                    Some("conversation.item.input_audio_transcription.completed") => {
+                        self.observe_transcript(&value, true, now, usage);
+                    }
+                    Some("conversation.item.input_audio_transcription.failed") => {
+                        self.observe_transcript(&value, false, now, usage);
                     }
                     _ => {}
                 }
@@ -1104,6 +1138,64 @@ impl RealtimeStreamMetrics {
     fn first_meaningful_output_ms(&self) -> Option<u64> {
         self.first_model_output_ms
             .or(self.first_transcript_ms.filter(|_| self.live.transcribes))
+    }
+
+    fn observe_transcription_session(&mut self, value: &Value, usage: &mut RealtimeUsage) {
+        let state = &mut self.transcription;
+        state.dedicated =
+            value.pointer("/session/type").and_then(Value::as_str) == Some("transcription");
+        state.model = value
+            .pointer("/session/audio/input/transcription/model")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        if state.dedicated
+            && let Some(model) = &state.model
+        {
+            usage.resolve_model(model);
+        }
+    }
+
+    fn observe_transcription_commit(&mut self, value: &Value, now: Instant) {
+        let state = &mut self.transcription;
+        if !state.dedicated && state.model.is_none() {
+            return;
+        }
+        if let Some(item) = value.get("item_id").and_then(Value::as_str) {
+            if state.pending.len() < MAX_PENDING_TRANSCRIPTIONS {
+                state.pending.insert(item.to_owned(), state.model.clone());
+            } else {
+                state.untracked = state.untracked.saturating_add(1);
+            }
+        }
+        if state.dedicated {
+            self.turn_complete = Some(false);
+            self.provider_wait.begin(now);
+        }
+    }
+
+    fn observe_transcript(
+        &mut self,
+        value: &Value,
+        completed: bool,
+        now: Instant,
+        usage: &mut RealtimeUsage,
+    ) {
+        let state = &mut self.transcription;
+        let model = value
+            .get("item_id")
+            .and_then(Value::as_str)
+            .and_then(|item| state.pending.remove(item))
+            .unwrap_or_else(|| {
+                state.untracked = state.untracked.saturating_sub(1);
+                state.model.clone()
+            });
+        if completed {
+            usage.observe_openai_transcript(value, model);
+        }
+        if state.dedicated && state.pending.is_empty() && state.untracked == 0 {
+            self.turn_complete = Some(completed);
+            self.provider_wait.end(now);
+        }
     }
 
     fn observe_openai_wait(&mut self, value: &Value, now: Instant) {
@@ -1807,6 +1899,10 @@ impl RealtimeWebSocketSession {
         diagnostics: RealtimeWebSocketDiagnostics,
     ) {
         let status = StatusCode::SWITCHING_PROTOCOLS;
+        if let Some(model) = usage.resolved_model.take() {
+            self.stream_span.record("model", model.as_str());
+            self.model = model;
+        }
         let limit = usage
             .budget
             .as_ref()
@@ -2312,6 +2408,8 @@ pub struct RealtimeUsage {
     muse_server_delegation: bool,
     muse_transcript_seen: bool,
     muse_delegated: bool,
+    /// Model that the provider confirmed for a session opened without one.
+    resolved_model: Option<String>,
 }
 
 /// Distinct search queries remembered for one turn.
@@ -2373,6 +2471,52 @@ fn replace_tools(
         }
     }
     total.retain(|_, count| *count > 0);
+}
+
+fn add_audio_seconds(
+    total: &mut Option<cc_lb_lifecycle::MediaUsage>,
+    add: Option<&cc_lb_lifecycle::MediaUsage>,
+) {
+    if let Some(seconds) = add.and_then(|media| media.audio_seconds) {
+        *total
+            .get_or_insert_default()
+            .audio_seconds
+            .get_or_insert_default() += seconds;
+    }
+}
+
+/// Sums OpenAI Realtime usage per model, so a session holds one slice for its
+/// conversation and one for each transcription model.
+fn add_openai_slice(slices: &mut Vec<UsagePricingSlice>, add: UsagePricingSlice) {
+    let Some(slice) = slices.iter_mut().find(|slice| slice.model == add.model) else {
+        slices.push(add);
+        return;
+    };
+    slice.input_tokens = slice.input_tokens.saturating_add(add.input_tokens);
+    slice.output_tokens = slice.output_tokens.saturating_add(add.output_tokens);
+    slice.cache_read_input_tokens = slice
+        .cache_read_input_tokens
+        .saturating_add(add.cache_read_input_tokens);
+    for (total, add) in [
+        (&mut slice.input_image_tokens, add.input_image_tokens),
+        (&mut slice.output_image_tokens, add.output_image_tokens),
+        (
+            &mut slice.cache_write_input_tokens,
+            add.cache_write_input_tokens,
+        ),
+        (
+            &mut slice.cache_write_input_tokens_30m,
+            add.cache_write_input_tokens_30m,
+        ),
+        (
+            &mut slice.cache_write_input_tokens_12h,
+            add.cache_write_input_tokens_12h,
+        ),
+    ] {
+        add_optional(total, add);
+    }
+    add_modality_usage(&mut slice.modalities, add.modalities);
+    add_audio_seconds(&mut slice.media_usage, add.media_usage.as_ref());
 }
 
 fn add_optional(total: &mut Option<u64>, add: Option<u64>) {
@@ -2490,7 +2634,7 @@ impl RealtimeUsage {
                 .and_then(|counts| counts.media_usage.as_mut())
                 .and_then(|media| media.audio_seconds.as_mut())
         {
-            *audio_seconds = 0;
+            *audio_seconds = 0.0;
         }
     }
 
@@ -2701,6 +2845,58 @@ impl RealtimeUsage {
         self.search.counted = tools;
     }
 
+    /// Names the request after the provider's session when it had no model.
+    fn resolve_model(&mut self, model: &str) {
+        if self
+            .totals
+            .tariff
+            .as_ref()
+            .is_some_and(|(requested, _)| !requested.is_empty())
+            || self.resolved_model.as_deref() == Some(model)
+        {
+            return;
+        }
+        self.resolved_model = Some(model.to_owned());
+        if let Some(publisher) = &self.publisher {
+            publisher
+                .observer
+                .emit_lifecycle(LifecycleEvent::ModelResolved {
+                    event_id: publisher.observer.event_id().to_owned(),
+                    model: model.to_owned(),
+                });
+        }
+    }
+
+    /// Adds one transcript, which is billed at the transcription model's rate
+    /// whatever model the conversation uses.
+    fn observe_openai_transcript(&mut self, value: &Value, model: Option<String>) {
+        let report = crate::usage_parser::observe_non_stream_json_value_for_shape(
+            value,
+            crate::provider_capability::UsageShape::OpenaiAudio,
+        )
+        .usage;
+        if !report.present {
+            return;
+        }
+        // An unnamed model must stay unpriced instead of using the session's.
+        let model = Some(model.unwrap_or_default());
+        let mut slice = crate::lifecycle::usage_counts_to_pricing_slice(&report);
+        slice.model = model;
+        let counts = self.totals.counts.get_or_insert_default();
+        if counts.present && counts.pricing_slices.is_empty() {
+            let conversation = crate::lifecycle::usage_counts_to_pricing_slice(counts);
+            counts.pricing_slices.push(conversation);
+        }
+        add_openai_slice(&mut counts.pricing_slices, slice);
+        counts.present = true;
+        counts.billable_present = true;
+        counts.input_tokens = counts.input_tokens.saturating_add(report.input_tokens);
+        counts.output_tokens = counts.output_tokens.saturating_add(report.output_tokens);
+        add_modality_usage(&mut counts.modalities, report.modalities);
+        add_audio_seconds(&mut counts.media_usage, report.media_usage.as_ref());
+        self.publish();
+    }
+
     fn observe_openai(&mut self, value: &Value) {
         let Some(usage) = value
             .pointer("/response/usage")
@@ -2719,6 +2915,12 @@ impl RealtimeUsage {
             Some(crate::provider_capability::UsageShape::OpenaiResponses),
         );
         let counts = self.totals.counts.get_or_insert_with(UsageCounts::default);
+        if !counts.pricing_slices.is_empty() {
+            add_openai_slice(
+                &mut counts.pricing_slices,
+                crate::lifecycle::usage_counts_to_pricing_slice(&normalized),
+            );
+        }
         counts.present = true;
         counts.billable_present = true;
         counts.input_tokens = counts.input_tokens.saturating_add(normalized.input_tokens);
@@ -5055,15 +5257,15 @@ mod tests {
 
         let mut completed = observe(&[transcript, progress]);
         completed.settle_muse(&metrics, now, false);
-        assert_eq!(audio_seconds(&completed), Some(30));
+        assert_eq!(audio_seconds(&completed), Some(30.0));
 
         let mut failed_late = observe(&[transcript, progress]);
         failed_late.settle_muse(&metrics, now, true);
-        assert_eq!(audio_seconds(&failed_late), Some(30));
+        assert_eq!(audio_seconds(&failed_late), Some(30.0));
 
         let mut failed_early = observe(&[progress]);
         failed_early.settle_muse(&metrics, now, true);
-        assert_eq!(audio_seconds(&failed_early), Some(0));
+        assert_eq!(audio_seconds(&failed_early), Some(0.0));
 
         let mut unreported = RealtimeUsage::default();
         unreported.settle_muse(&metrics, now, true);
@@ -5362,5 +5564,195 @@ mod tests {
             (400, false, r#"{"type":"session.created"}"#),
         ];
         assert_eq!(provider_wait(O, &frames, 1_000), Some(600.0));
+    }
+
+    /// Provider frames of a transcription session, as captured from OpenAI.
+    const STT_CREATED: &str = r#"{"type":"session.created","session":{"type":"transcription","id":"sess_1","audio":{"input":{"transcription":null}}}}"#;
+
+    fn stt_model(kind: &str, model: &str) -> String {
+        format!(
+            r#"{{"type":"session.updated","session":{{"type":"{kind}","audio":{{"input":{{"transcription":{{"model":"{model}"}}}}}}}}}}"#
+        )
+    }
+
+    fn stt_commit(item: &str) -> String {
+        format!(r#"{{"type":"input_audio_buffer.committed","item_id":"{item}"}}"#)
+    }
+
+    fn stt_done(item: &str, seconds: f64) -> String {
+        format!(
+            r#"{{"type":"conversation.item.input_audio_transcription.completed","item_id":"{item}","transcript":"hi","usage":{{"type":"duration","seconds":{seconds}}}}}"#
+        )
+    }
+
+    fn stt_failed(item: &str) -> String {
+        format!(
+            r#"{{"type":"conversation.item.input_audio_transcription.failed","item_id":"{item}","error":{{}}}}"#
+        )
+    }
+
+    fn observe_openai_frames(frames: &[String]) -> (RealtimeStreamMetrics, RealtimeUsage) {
+        let mut metrics = RealtimeStreamMetrics::new();
+        let mut usage = RealtimeUsage::default();
+        for frame in frames {
+            metrics.observe_provider_frame_at(O, frame.as_bytes(), Instant::now(), &mut usage);
+        }
+        (metrics, usage)
+    }
+
+    fn slice_seconds(usage: &RealtimeUsage) -> Vec<(Option<String>, Option<f64>)> {
+        usage
+            .snapshot()
+            .pricing_slices
+            .into_iter()
+            .map(|slice| {
+                let seconds = slice.media_usage.and_then(|media| media.audio_seconds);
+                (slice.model, seconds)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn transcription_turns_add_up_and_complete_the_session() {
+        let mut frames = vec![
+            STT_CREATED.to_owned(),
+            stt_model("transcription", "gpt-live-transcribe"),
+        ];
+        let (metrics, usage) = observe_openai_frames(&frames);
+        assert_eq!(metrics.turn_complete(), None);
+        assert!(!usage.snapshot().media_usage.is_some());
+
+        frames.extend([stt_commit("a"), stt_done("a", 4.0), stt_commit("b")]);
+        let (metrics, _) = observe_openai_frames(&frames);
+        assert_eq!(metrics.turn_complete(), Some(false), "b is still owed");
+
+        frames.push(stt_done("b", 3.5));
+        let (metrics, usage) = observe_openai_frames(&frames);
+        assert_eq!(metrics.turn_complete(), Some(true));
+        assert_eq!(usage.resolved_model.as_deref(), Some("gpt-live-transcribe"));
+        assert_eq!(
+            usage.snapshot().media_usage.unwrap().audio_seconds,
+            Some(7.5)
+        );
+        assert_eq!(
+            slice_seconds(&usage),
+            [(Some("gpt-live-transcribe".to_owned()), Some(7.5))]
+        );
+
+        frames.extend([stt_commit("c"), stt_failed("c")]);
+        let (metrics, usage) = observe_openai_frames(&frames);
+        assert_eq!(metrics.turn_complete(), Some(false), "c has no transcript");
+        assert_eq!(
+            usage.snapshot().media_usage.unwrap().audio_seconds,
+            Some(7.5)
+        );
+    }
+
+    #[test]
+    fn a_transcript_is_billed_to_the_model_its_audio_was_committed_under() {
+        let (metrics, usage) = observe_openai_frames(&[
+            STT_CREATED.to_owned(),
+            stt_model("transcription", "x"),
+            stt_commit("a"),
+            stt_model("transcription", "y"),
+            stt_commit("b"),
+            stt_done("b", 2.0),
+            stt_done("a", 5.0),
+        ]);
+        assert_eq!(metrics.turn_complete(), Some(true));
+        assert_eq!(
+            slice_seconds(&usage),
+            [
+                (Some("y".to_owned()), Some(2.0)),
+                (Some("x".to_owned()), Some(5.0))
+            ]
+        );
+    }
+
+    #[test]
+    fn audio_beyond_the_tracked_items_still_keeps_the_session_open() {
+        let items: Vec<String> = (0..=super::MAX_PENDING_TRANSCRIPTIONS)
+            .map(|item| item.to_string())
+            .collect();
+        let mut frames = vec![STT_CREATED.to_owned(), stt_model("transcription", "x")];
+        frames.extend(items.iter().map(|item| stt_commit(item)));
+        let (last, first) = items.split_last().unwrap();
+        frames.extend(first.iter().map(|item| stt_done(item, 1.0)));
+        assert_eq!(
+            observe_openai_frames(&frames).0.turn_complete(),
+            Some(false)
+        );
+        frames.push(stt_done(last, 1.0));
+        let (metrics, usage) = observe_openai_frames(&frames);
+        assert_eq!(metrics.turn_complete(), Some(true));
+        assert_eq!(slice_seconds(&usage), [(Some("x".to_owned()), Some(257.0))]);
+    }
+
+    #[test]
+    fn a_conversation_keeps_its_own_usage_beside_its_transcripts() {
+        const DONE: &str = r#"{"type":"response.done","response":{"status":"completed","usage":{"input_tokens":10,"output_tokens":3}}}"#;
+        let transcript = [stt_commit("a"), stt_done("a", 4.0)];
+        let session = stt_model("realtime", "gpt-transcribe");
+        for frames in [
+            [
+                vec![session.clone(), DONE.to_owned()],
+                transcript.to_vec(),
+                vec![DONE.to_owned()],
+            ]
+            .concat(),
+            [
+                vec![session.clone()],
+                transcript.to_vec(),
+                vec![DONE.to_owned(), DONE.to_owned()],
+            ]
+            .concat(),
+        ] {
+            let (metrics, usage) = observe_openai_frames(&frames);
+            assert_eq!(metrics.turn_complete(), Some(true));
+            assert_eq!(usage.resolved_model, None, "the conversation names the row");
+            let snapshot = usage.snapshot();
+            assert_eq!((snapshot.input_tokens, snapshot.output_tokens), (20, 6));
+            assert_eq!(snapshot.pricing_slices.len(), 2);
+            for slice in &snapshot.pricing_slices {
+                let expected = if slice.model.is_none() {
+                    (20, 6)
+                } else {
+                    (0, 0)
+                };
+                assert_eq!((slice.input_tokens, slice.output_tokens), expected);
+            }
+        }
+        let (_, plain) = observe_openai_frames(&[DONE.to_owned()]);
+        assert!(plain.snapshot().pricing_slices.is_empty());
+    }
+
+    #[test]
+    fn token_billed_transcripts_keep_their_audio_split() {
+        let (_, usage) = observe_openai_frames(&[
+            stt_model("transcription", "gpt-4o-mini-transcribe"),
+            stt_commit("a"),
+            r#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"a","transcript":"hi","usage":{"type":"tokens","total_tokens":58,"input_tokens":38,"input_token_details":{"text_tokens":1,"audio_tokens":37},"output_tokens":20}}"#.to_owned(),
+        ]);
+        let snapshot = usage.snapshot();
+        assert_eq!((snapshot.input_tokens, snapshot.output_tokens), (38, 20));
+        assert_eq!(snapshot.modalities.unwrap().input.audio, Some(37));
+        assert_eq!(snapshot.media_usage, None);
+        assert_eq!(
+            snapshot.pricing_slices[0].modalities.unwrap().input.audio,
+            Some(37)
+        );
+    }
+
+    #[test]
+    fn transcription_wait_runs_from_commit_to_transcript() {
+        let updated = stt_model("transcription", "gpt-live-transcribe");
+        let (commit, done) = (stt_commit("a"), stt_done("a", 4.0));
+        let frames = [
+            (0, false, STT_CREATED),
+            (100, false, updated.as_str()),
+            (4_000, false, commit.as_str()),
+            (4_600, false, done.as_str()),
+        ];
+        assert_eq!(provider_wait(O, &frames, 9_000), Some(600.0));
     }
 }

@@ -273,6 +273,11 @@ impl RequestTimingAggregator {
                     }
                 }
             }
+            LifecycleEvent::ModelResolved { event_id, model } => {
+                if let Some(active) = self.active.get_mut(event_id.as_str()) {
+                    active.timing.model = Some(model.clone());
+                }
+            }
             LifecycleEvent::LimitDecision {
                 event_id, decision, ..
             } => {

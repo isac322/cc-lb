@@ -90,7 +90,6 @@ pub(crate) use self::streaming::{
     abnormal_stop_error_message, keepalive_event_reaches_upstream_terminal,
     sse_event_completes_response,
 };
-pub(crate) use self::types::to_usage_snapshot;
 use self::types::{
     AttemptFailure, AttemptRateLimit, AttemptResponse, ConcurrentAttemptFuture,
     ConcurrentAttemptInputs, FanoutAttemptResponse, GeminiOwner, LimitRejectionErr,
@@ -113,6 +112,7 @@ pub use self::types::{
     LimitCostEstimator, LimitSubjectProvider, ProxyError, RequestKind, UpstreamDispatch,
     is_multipart_operation,
 };
+pub(crate) use self::types::{to_usage_snapshot, usage_counts_to_pricing_slice};
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, hash_map::DefaultHasher};

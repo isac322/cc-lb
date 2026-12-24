@@ -57,6 +57,7 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- OpenAI realtime transcription works on the public path: `/openai/v1/realtime?intent=transcription`, without `model`. Principals with a model allowlist and keys with a cost limit cannot use it, because the model is named after the connection opens. ChatGPT subscriptions serve it only when `openai_oauth_compat.transcription` is `enabled`.
 - Gemini Live accepts Vertex AI's native WebSocket address (`/gemini/ws/google.cloud.aiplatform.v1.LlmBidiService/BidiGenerateContent`, and `v1beta1`) with a cc-lb key. A full model name must match a configured project and location; otherwise the session closes with `1008`.
 - Gemini Live accepts the proxy key in the `key` query parameter, so Google's JavaScript SDK can connect. A request whose `key` differs from its `x-goog-api-key` header is now rejected with `401`; previously the query parameter was ignored.
 - Request logs record audio input, cached, tool and output tokens when the provider reports them, and the time to the first response of a Gemini Live session. The `Audio` filter (`event_kind=audio`) also finds Gemini Live, transcription, translation, speech synthesis and audio-input requests, including embeddings; the new `audio_activity` field names the use. Older rows stay empty.
@@ -182,6 +183,8 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- OpenAI transcription now records usage and cost for models billed by audio duration, such as `gpt-transcribe`, and for every transcript of a Realtime session, including transcripts of a conversation's input. Audio tokens of `gpt-4o-transcribe` models are priced at the audio rate instead of the lower text rate. Totals recorded before the upgrade are not recalculated.
+- OpenAI Realtime transcription sessions that end normally are recorded as completed instead of `client_closed_request`, and show the model that OpenAI confirmed.
 - On PostgreSQL, a long transaction in another database on the same server no longer delays usage rollups or the live request log. A long transaction in the cc-lb database still delays rollups; it delays the live log only if it writes request events.
 - The live request log no longer misses an event on PostgreSQL when concurrent requests are saved out of order, or when the admin UI resumes after showing its own replica's event before an earlier one from another replica. Both the history and usage totals already included those events. Two cases can still leave an event out of an open live log until it is reloaded: a writer that stays open for more than 5 s while cc-lb starts, and an older replica during a rolling upgrade.
 - Gemini requests with `cached_content` and `generate_content_request` in snake case are pinned to the cache's upstream and accepted by Vertex AI, like their camelCase forms.

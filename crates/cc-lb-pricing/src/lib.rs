@@ -7,6 +7,7 @@ pub mod loader;
 mod loader_cache;
 mod modality;
 mod muse;
+mod openai_audio;
 mod subscription_rules;
 mod tier_resolver;
 pub mod xai_catalog_parser;
@@ -29,6 +30,7 @@ use cost::{
     record_missing_price_field, resolved_cache_creation_1h_price, virtual_cost_with_gemini_rates,
 };
 pub use muse::estimate_muse_media_cost;
+pub use openai_audio::OpenaiAudioRates;
 pub use subscription_rules::PricingContext;
 use tier_resolver::{resolve_optional_price, resolve_tier_rate};
 
@@ -162,36 +164,46 @@ pub(crate) fn compute_usage_slices_cost_in_snapshot(
                 funding: slice.funding,
             },
         };
+        let model = slice.model.as_deref().unwrap_or(model);
         let slice_cost = if pricing_context == PricingContext::Muse {
             muse_slice_cost(snapshot, model, slice, now_unix_secs())
         } else {
             let tool_input_tokens = slice.tool_use_prompt_tokens.unwrap_or_default();
-            compute_usage_fields_cost_in_snapshot(
+            openai_audio::openai_audio_cost(
                 snapshot,
                 model,
-                slice.input_tokens.saturating_add(tool_input_tokens),
-                slice.output_tokens,
-                slice.input_image_tokens,
-                slice.output_image_tokens,
-                slice.cache_creation_input_tokens,
-                slice.cache_creation_input_tokens_5m,
-                slice.cache_creation_input_tokens_1h,
-                slice.cache_read_input_tokens,
-                slice.cache_write_input_tokens,
-                slice.cache_write_input_tokens_30m,
-                slice.cache_write_input_tokens_12h,
-                slice.cache_write_evidence,
-                slice.service_tier.as_deref(),
-                true,
                 slice_context,
-                cost::GeminiCostOptions {
-                    model_rates: gemini_rates,
-                    regional_vertex: vertex_regional_endpoint,
-                    tools: slice.server_side_tool_usage.as_ref(),
-                    modalities: slice.modalities,
-                    tool_input_tokens,
-                    thinking_tokens: slice.thinking_tokens.unwrap_or_default(),
-                    context_tokens: slice.pricing_context_tokens,
+                slice.media_usage.as_ref(),
+                slice.modalities.as_ref(),
+                || {
+                    compute_usage_fields_cost_in_snapshot(
+                        snapshot,
+                        model,
+                        slice.input_tokens.saturating_add(tool_input_tokens),
+                        slice.output_tokens,
+                        slice.input_image_tokens,
+                        slice.output_image_tokens,
+                        slice.cache_creation_input_tokens,
+                        slice.cache_creation_input_tokens_5m,
+                        slice.cache_creation_input_tokens_1h,
+                        slice.cache_read_input_tokens,
+                        slice.cache_write_input_tokens,
+                        slice.cache_write_input_tokens_30m,
+                        slice.cache_write_input_tokens_12h,
+                        slice.cache_write_evidence,
+                        slice.service_tier.as_deref(),
+                        true,
+                        slice_context,
+                        cost::GeminiCostOptions {
+                            model_rates: gemini_rates,
+                            regional_vertex: vertex_regional_endpoint,
+                            tools: slice.server_side_tool_usage.as_ref(),
+                            modalities: slice.modalities,
+                            tool_input_tokens,
+                            thinking_tokens: slice.thinking_tokens.unwrap_or_default(),
+                            context_tokens: slice.pricing_context_tokens,
+                        },
+                    )
                 },
             )
         };
@@ -450,37 +462,47 @@ fn compute_usage_snapshot_cost_in_catalog(
         return muse_snapshot_cost(snapshot, model, usage, now_unix_secs());
     }
     let is_derived_variant = snapshot.is_derived_xai_variant(model, pricing_context);
-    let breakdown = compute_usage_fields_cost_in_snapshot(
+    let token_cost = || {
+        compute_usage_fields_cost_in_snapshot(
+            snapshot,
+            model,
+            usage
+                .input_tokens
+                .saturating_add(usage.tool_use_prompt_tokens.unwrap_or_default()),
+            usage.output_tokens,
+            usage
+                .input_image_tokens
+                .map(|tokens| tokens.min(usage.input_tokens)),
+            usage.output_image_tokens,
+            usage.cache_creation_input_tokens,
+            usage.cache_creation_input_tokens_5m,
+            usage.cache_creation_input_tokens_1h,
+            usage.cache_read_input_tokens,
+            usage.cache_write_input_tokens,
+            usage.cache_write_input_tokens_30m,
+            usage.cache_write_input_tokens_12h,
+            usage.cache_write_evidence,
+            usage.service_tier.as_deref(),
+            true,
+            pricing_context,
+            cost::GeminiCostOptions {
+                model_rates: Some(&installed.gemini_rates),
+                regional_vertex: vertex_regional_endpoint,
+                tools: usage.server_side_tool_usage.as_ref(),
+                modalities: usage.modalities,
+                tool_input_tokens: usage.tool_use_prompt_tokens.unwrap_or_default(),
+                thinking_tokens: usage.thinking_tokens,
+                context_tokens: None,
+            },
+        )
+    };
+    let breakdown = openai_audio::openai_audio_cost(
         snapshot,
         model,
-        usage
-            .input_tokens
-            .saturating_add(usage.tool_use_prompt_tokens.unwrap_or_default()),
-        usage.output_tokens,
-        usage
-            .input_image_tokens
-            .map(|tokens| tokens.min(usage.input_tokens)),
-        usage.output_image_tokens,
-        usage.cache_creation_input_tokens,
-        usage.cache_creation_input_tokens_5m,
-        usage.cache_creation_input_tokens_1h,
-        usage.cache_read_input_tokens,
-        usage.cache_write_input_tokens,
-        usage.cache_write_input_tokens_30m,
-        usage.cache_write_input_tokens_12h,
-        usage.cache_write_evidence,
-        usage.service_tier.as_deref(),
-        true,
         pricing_context,
-        cost::GeminiCostOptions {
-            model_rates: Some(&installed.gemini_rates),
-            regional_vertex: vertex_regional_endpoint,
-            tools: usage.server_side_tool_usage.as_ref(),
-            modalities: usage.modalities,
-            tool_input_tokens: usage.tool_use_prompt_tokens.unwrap_or_default(),
-            thinking_tokens: usage.thinking_tokens,
-            context_tokens: None,
-        },
+        usage.media_usage.as_ref(),
+        usage.modalities.as_ref(),
+        token_cost,
     );
     if breakdown.pricing_status == PricingStatus::Known {
         if is_derived_variant && let Some(ticks) = usage.provider_cost_usd_ticks {
@@ -943,6 +965,8 @@ pub struct CatalogSnapshot {
     pub above_tokens_rates: HashMap<String, BTreeMap<u64, ThresholdBand>>,
     #[serde(default)]
     pub xai_model_metadata: HashMap<String, XaiModelMetadata>,
+    #[serde(default)]
+    pub openai_audio_rates: HashMap<String, OpenaiAudioRates>,
     pub status: CatalogStatus,
 }
 
@@ -1034,6 +1058,7 @@ impl CatalogSnapshot {
             cache_read_per_million_usd_by_tier: HashMap::new(),
             above_tokens_rates: HashMap::new(),
             xai_model_metadata: HashMap::new(),
+            openai_audio_rates: HashMap::new(),
             status: CatalogStatus::CostDisabled,
         }
     }
@@ -2627,6 +2652,7 @@ mod tests {
             cache_creation_per_million_usd_by_tier: HashMap::new(),
             cache_read_per_million_usd_by_tier: HashMap::new(),
             above_tokens_rates: HashMap::new(),
+            openai_audio_rates: Default::default(),
             xai_model_metadata: HashMap::new(),
             status: CatalogStatus::Ok,
         }
@@ -3382,6 +3408,7 @@ mod tests {
             cache_creation_per_million_usd_by_tier: HashMap::new(),
             cache_read_per_million_usd_by_tier: HashMap::new(),
             above_tokens_rates: HashMap::new(),
+            openai_audio_rates: Default::default(),
             xai_model_metadata: HashMap::new(),
             status: CatalogStatus::Ok,
         };
@@ -3643,6 +3670,7 @@ mod tests {
             cache_creation_per_million_usd_by_tier: HashMap::new(),
             cache_read_per_million_usd_by_tier: HashMap::new(),
             above_tokens_rates: HashMap::new(),
+            openai_audio_rates: Default::default(),
             xai_model_metadata,
             status: CatalogStatus::Ok,
         };

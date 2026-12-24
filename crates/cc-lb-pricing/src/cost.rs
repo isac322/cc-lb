@@ -925,6 +925,7 @@ mod tests {
             cache_creation_per_million_usd_by_tier: HashMap::new(),
             cache_read_per_million_usd_by_tier: HashMap::new(),
             above_tokens_rates: HashMap::new(),
+            openai_audio_rates: Default::default(),
             xai_model_metadata: HashMap::new(),
             status: CatalogStatus::Ok,
         });
@@ -973,6 +974,7 @@ mod tests {
             cache_creation_per_million_usd_by_tier: HashMap::new(),
             cache_read_per_million_usd_by_tier: HashMap::new(),
             above_tokens_rates: HashMap::new(),
+            openai_audio_rates: Default::default(),
             xai_model_metadata: HashMap::new(),
             status: CatalogStatus::Ok,
         });
@@ -1046,6 +1048,7 @@ mod tests {
             cache_creation_per_million_usd_by_tier: HashMap::new(),
             cache_read_per_million_usd_by_tier: HashMap::new(),
             above_tokens_rates: HashMap::new(),
+            openai_audio_rates: Default::default(),
             xai_model_metadata: HashMap::new(),
             status: CatalogStatus::Ok,
         });
@@ -1099,6 +1102,7 @@ mod tests {
             cache_creation_per_million_usd_by_tier: HashMap::new(),
             cache_read_per_million_usd_by_tier: HashMap::new(),
             above_tokens_rates: HashMap::from([(model.to_owned(), bands)]),
+            openai_audio_rates: Default::default(),
             xai_model_metadata: HashMap::new(),
             status: CatalogStatus::Ok,
         });
@@ -1183,6 +1187,7 @@ mod tests {
                 BTreeMap::from([("priority".to_owned(), UsdPerMillion::from_whole_usd(2))]),
             )]),
             above_tokens_rates: HashMap::from([(model.to_owned(), bands)]),
+            openai_audio_rates: Default::default(),
             xai_model_metadata: HashMap::new(),
             status: CatalogStatus::Ok,
         });
@@ -1254,6 +1259,7 @@ mod tests {
             cache_creation_per_million_usd_by_tier: HashMap::new(),
             cache_read_per_million_usd_by_tier: HashMap::new(),
             above_tokens_rates: HashMap::new(),
+            openai_audio_rates: Default::default(),
             xai_model_metadata: HashMap::new(),
             status: CatalogStatus::Ok,
         });
@@ -1295,6 +1301,7 @@ mod tests {
             cache_creation_per_million_usd_by_tier: HashMap::new(),
             cache_read_per_million_usd_by_tier: HashMap::new(),
             above_tokens_rates: HashMap::new(),
+            openai_audio_rates: Default::default(),
             xai_model_metadata: HashMap::new(),
             status: CatalogStatus::Ok,
         });
@@ -1342,6 +1349,7 @@ mod tests {
             cache_creation_per_million_usd_by_tier: HashMap::new(),
             cache_read_per_million_usd_by_tier: HashMap::new(),
             above_tokens_rates: HashMap::new(),
+            openai_audio_rates: Default::default(),
             xai_model_metadata: HashMap::new(),
             status: CatalogStatus::Ok,
         };

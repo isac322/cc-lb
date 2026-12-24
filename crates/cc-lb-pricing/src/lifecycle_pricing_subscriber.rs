@@ -279,6 +279,7 @@ fn merge(partial: &mut Partial, event: LifecycleEvent) {
                 partial.model = Some(model);
             }
         }
+        LifecycleEvent::ModelResolved { model, .. } => partial.model = Some(model),
         LifecycleEvent::UpstreamAttempt { attempt_num, .. } => {
             partial.funding_attempt = attempt_num;
             partial.funding = None;
@@ -1522,6 +1523,7 @@ mod tests {
             cache_creation_per_million_usd_by_tier: HashMap::new(),
             cache_read_per_million_usd_by_tier: HashMap::new(),
             above_tokens_rates: HashMap::new(),
+            openai_audio_rates: Default::default(),
             xai_model_metadata: HashMap::new(),
             status: crate::CatalogStatus::Ok,
         });

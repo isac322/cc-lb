@@ -18,7 +18,7 @@ const IMAGE_MICROS: u64 = 10_000;
 /// $0.08 per second, for generated and for input video alike.
 const VIDEO_SECOND_MICROS: f64 = 80_000.0;
 /// $0.18 per hour of audio, metered in whole seconds.
-const AUDIO_SECOND_MICROS: u64 = 50;
+const AUDIO_SECOND_MICROS: f64 = 50.0;
 /// $0.02 per minute of session time, metered per second.
 const SESSION_MINUTE_MICROS: u64 = 20_000;
 /// $2.50 per 1,000 segmented images.
@@ -58,7 +58,11 @@ fn media_micros(unit: MediaUnit, media: &MediaUsage) -> Option<u64> {
             (seconds.is_finite() && seconds >= 0.0)
                 .then(|| (seconds * VIDEO_SECOND_MICROS).round() as u64)
         }
-        MediaUnit::Audio => Some(media.audio_seconds?.saturating_mul(AUDIO_SECOND_MICROS)),
+        MediaUnit::Audio => {
+            let seconds = media.audio_seconds?;
+            (seconds.is_finite() && seconds >= 0.0)
+                .then(|| (seconds * AUDIO_SECOND_MICROS).round() as u64)
+        }
         MediaUnit::Session => Some(
             media
                 .session_seconds?
@@ -416,7 +420,7 @@ mod tests {
             (
                 "muse-voice-transcribe-1.0",
                 MediaUsage {
-                    audio_seconds: Some(3_600),
+                    audio_seconds: Some(3_600.0),
                     ..media()
                 },
                 Some(180_000),
@@ -424,7 +428,7 @@ mod tests {
             (
                 "muse-voice-transcribe-1.0",
                 MediaUsage {
-                    audio_seconds: Some(8),
+                    audio_seconds: Some(8.0),
                     ..media()
                 },
                 Some(400),

@@ -115,7 +115,7 @@ impl MediaAdmission {
             images: self.images,
             output_video_seconds: self.output_video_seconds.map(|seconds| seconds as f64),
             input_video_seconds: self.input_video_seconds.map(|seconds| seconds as f64),
-            audio_seconds: self.audio_seconds,
+            audio_seconds: self.audio_seconds.map(|seconds| seconds as f64),
             session_seconds: self.session_seconds,
             segmented_images: self.segmented_images,
             segmented_frames: self.segmented_frames,
