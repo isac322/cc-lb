@@ -308,15 +308,17 @@ describe('useRequestEventsFeed', () => {
       Array.from({ length }, (_, offset) => newest - offset);
     const setup = (
       initial: RecentEventsPayload,
-      responses: readonly RecentEventsPayload[],
+      responses: readonly (RecentEventsPayload | Error)[],
       mode: 'paged' | 'infinite' = 'paged',
     ) => {
       mocks.recent.data = initial;
       const client = new QueryClient();
       const pending = [...responses];
-      client.fetchQuery = vi.fn(async () =>
-        pending.shift(),
-      ) as typeof client.fetchQuery;
+      client.fetchQuery = vi.fn(async () => {
+        const next = pending.shift();
+        if (next instanceof Error) throw next;
+        return next;
+      }) as typeof client.fetchQuery;
       return renderHook(
         () => useRequestEventsFeed({ initialHistoryLimit: 50, mode }),
         { wrapper: makeWrapper(client) },
@@ -344,6 +346,49 @@ describe('useRequestEventsFeed', () => {
       expect(result.current.searchedToMs).toBeNull();
       expect(result.current.hasMore).toBe(false);
     });
+
+    it('retries a failed search from the time it reached', async () => {
+      const { result } = setup(page([], 900), [
+        page([], 500),
+        new Error('Server is away'),
+        page([7], null),
+      ]);
+      await act(() => result.current.searchOlder());
+      await act(() => result.current.searchOlder());
+      expect(result.current.error?.message).toBe('Server is away');
+      expect(result.current.searchedToMs).toBe(500);
+
+      await act(async () => result.current.retry());
+      expect(mocks.recentEventsPageQueryOptions).toHaveBeenLastCalledWith(
+        {},
+        { kind: 'cursor', limit: 50, ts_ms: 500 },
+      );
+      expect(mocks.recent.refetch).not.toHaveBeenCalled();
+      expect(result.current.error).toBeNull();
+      expect(ids(result.current.pageRows)).toEqual(names([7]));
+    });
+
+    it.each(['paged', 'infinite'] as const)(
+      'retries a failed next page of a %s feed from its last row',
+      async (mode) => {
+        const { result } = setup(
+          page(range(500, 50), null),
+          [new Error('Server is away'), page([7], null)],
+          mode,
+        );
+        await act(() => result.current.loadMore());
+        expect(result.current.error?.message).toBe('Server is away');
+
+        await act(async () => result.current.retry());
+        expect(mocks.recentEventsPageQueryOptions).toHaveBeenLastCalledWith(
+          {},
+          { kind: 'cursor', limit: 50, ts_ms: 451, event_id: 'event-451' },
+        );
+        expect(mocks.recent.refetch).not.toHaveBeenCalled();
+        expect(result.current.error).toBeNull();
+        expect(ids(result.current.pageRows)).toContain('event-7');
+      },
+    );
 
     it('fills the open page first and leaves the rest to Next', async () => {
       const { result } = setup(page(range(500, 30), 460), [

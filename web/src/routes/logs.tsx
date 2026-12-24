@@ -25,6 +25,8 @@ import { ProviderLogo } from '../components/ui/ProviderLogo';
 import { Button, buttonClassName, cx, Hint } from '../components/ui/primitives';
 import { RequestEventInspector } from '../components/ui/RequestEventDrawer';
 import {
+  FeedErrorNotice,
+  feedUnread,
   liveStatus,
   RequestEventsFeed,
 } from '../components/ui/RequestEventsFeed';
@@ -860,15 +862,18 @@ function LogsPage() {
                 shown={slowest.length}
                 onExit={() => setSlowestFirst(false)}
               >
-                <RequestEventsTable
-                  {...tableProps}
-                  events={slowest}
-                  loading={feed.loading}
-                  searchedToMs={feed.searchedToMs}
-                  searchingOlder={feed.searchingOlder}
-                  onSearchOlder={() => void feed.searchOlder()}
-                  byDay={false}
-                />
+                <FeedErrorNotice feed={feed} rowCount={slowest.length} />
+                {feedUnread(feed, slowest.length) ? null : (
+                  <RequestEventsTable
+                    {...tableProps}
+                    events={slowest}
+                    loading={feed.loading}
+                    searchedToMs={feed.searchedToMs}
+                    searchingOlder={feed.searchingOlder}
+                    onSearchOlder={() => void feed.searchOlder()}
+                    byDay={false}
+                  />
+                )}
               </SlowestRows>
             ) : (
               <RequestEventsFeed
@@ -963,15 +968,18 @@ function SlowestRows({
     if (page < pageCount - 1) void nextPage();
   }, [nextPage, page, pageCount]);
   const loaded = feed.filteredRows.length;
+  const unread = feedUnread(feed, loaded);
   return (
     <>
       <div className="mb-1 flex flex-wrap items-center gap-x-1 gap-y-1 text-body text-text">
-        <span className="mr-2" role="status">
-          {loaded > shown
-            ? `Slowest ${shown} of ${loaded} loaded requests`
-            : `Slowest of ${loaded} loaded requests`}
-        </span>
-        {feed.searchedToMs === null ? (
+        {unread ? null : (
+          <span className="mr-2" role="status">
+            {loaded > shown
+              ? `Slowest ${shown} of ${loaded} loaded requests`
+              : `Slowest of ${loaded} loaded requests`}
+          </span>
+        )}
+        {feed.searchedToMs === null && !unread ? (
           <Button
             variant="ghost"
             loading={loadingNext}

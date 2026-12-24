@@ -540,6 +540,52 @@ describe('LogsPage', () => {
     expect(screen.queryByRole('button', { name: 'Search older' })).toBeNull();
   });
 
+  it('says when a read fails while slowest first, and retries that read', async () => {
+    const until: unknown[] = [];
+    let failing = true;
+    queryMocks.fetchRecentEventsPage.mockImplementation(
+      (_filters, pageParam) => {
+        const cursor = pageParam.kind === 'cursor' ? pageParam.ts_ms : null;
+        until.push(cursor);
+        if (failing) throw new Error('Server is away');
+        return {
+          events: [],
+          observed: true,
+          count: 0,
+          limit: pageParam.limit,
+          searched_to_ts_ms: cursor === null ? 9_000 : null,
+        };
+      },
+    );
+    await renderLogs({ event_kind: 'all' });
+    const user = userEvent.setup();
+    await screen.findByRole('button', { name: 'Retry' });
+    await user.click(
+      screen.getByRole('button', { name: 'More actions for logs' }),
+    );
+    await user.click(
+      await screen.findByRole('menuitem', { name: /Slowest first/ }),
+    );
+    expect(screen.getByText(/Server is away/)).toBeDefined();
+    expect(screen.queryByRole('table')).toBeNull();
+    expect(screen.queryByText('All loaded')).toBeNull();
+
+    failing = false;
+    await user.click(screen.getByRole('button', { name: 'Retry' }));
+    await screen.findByText(/^No matches since/);
+    expect(screen.queryByText(/Server is away/)).toBeNull();
+
+    failing = true;
+    await user.click(screen.getByRole('button', { name: 'Search older' }));
+    await screen.findByText(/Server is away/);
+    expect(screen.getByText(/^No matches since/)).toBeDefined();
+
+    failing = false;
+    await user.click(screen.getByRole('button', { name: 'Retry' }));
+    await screen.findByText('All loaded');
+    expect(until).toEqual([null, null, 9_000, 9_000]);
+  });
+
   it('uses the visible Session and Harness filters for live and historical requests opened from older links', async () => {
     const event = {
       ...mockEvents[0],

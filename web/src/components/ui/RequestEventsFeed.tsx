@@ -92,6 +92,45 @@ export function FeedLiveStatus({
   );
 }
 
+/**
+ * Nothing was read, so a table would claim there are no requests. A search
+ * that got somewhere still has its reached time and `Search older` to show.
+ */
+export function feedUnread(
+  feed: RequestEventsFeedState,
+  rowCount: number,
+): boolean {
+  return (
+    feed.error !== null &&
+    !feed.loading &&
+    rowCount === 0 &&
+    feed.searchedToMs === null
+  );
+}
+
+/** Says that a read of the feed failed, above whatever rows it still has. */
+export function FeedErrorNotice({
+  feed,
+  rowCount,
+}: {
+  feed: RequestEventsFeedState;
+  rowCount: number;
+}) {
+  if (!feed.error || feed.loading) return null;
+  return (
+    <Notice
+      tone="danger"
+      title="Unable to load request history"
+      className="mb-3"
+      action={<Button onClick={feed.retry}>Retry</Button>}
+    >
+      {rowCount > 0
+        ? `Last requests read. ${feed.error.message}`
+        : feed.error.message}
+    </Notice>
+  );
+}
+
 /** Start loading a little before the end of the table is visible. */
 const LOAD_MORE_MARGIN_PX = 160;
 
@@ -206,12 +245,12 @@ export function RequestEventsFeed({
   const visibleRowCount = rows.length;
   // The observer only reports transitions, so after each growth step check
   // again whether the sentinel is still in view and keep filling the slot.
+  // A failed read waits for Retry: the sentinel would repeat it without end.
+  const canLoadMore = growOnScroll && hasMore && !loadingNext && !feed.error;
   const loadMoreIfSentinelVisible = useCallback(() => {
     const sentinel = sentinelRef.current;
     const container = containerRef.current;
-    if (!growOnScroll || !hasMore || loadingNext || !sentinel || !container) {
-      return;
-    }
+    if (!canLoadMore || !sentinel || !container) return;
     const slot = container.getBoundingClientRect();
     const end = sentinel.getBoundingClientRect();
     if (
@@ -220,7 +259,7 @@ export function RequestEventsFeed({
     ) {
       void loadMore();
     }
-  }, [growOnScroll, hasMore, loadMore, loadingNext]);
+  }, [canLoadMore, loadMore]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: The sentinel row mounts and moves as rows render; re-observe when their count changes.
   useEffect(() => {
@@ -293,18 +332,7 @@ export function RequestEventsFeed({
           onRetry={feed.live.forceReconnect}
         />
       )}
-      {feed.error && !feed.loading && (
-        <Notice
-          tone="danger"
-          title="Unable to load request history"
-          className="mb-3"
-          action={<Button onClick={feed.refresh}>Retry</Button>}
-        >
-          {rows.length > 0
-            ? `Last requests read. ${feed.error.message}`
-            : feed.error.message}
-        </Notice>
-      )}
+      <FeedErrorNotice feed={feed} rowCount={rows.length} />
       <div
         ref={containerRef}
         // The side room keeps the mark of a selected row inside the box.
@@ -319,7 +347,7 @@ export function RequestEventsFeed({
         onFocus={captureOnce}
         onBlur={onBlur}
       >
-        {feed.error && !feed.loading && rows.length === 0 ? null : (
+        {feedUnread(feed, rows.length) ? null : (
           <RequestEventsTable
             {...tableProps}
             events={rows}

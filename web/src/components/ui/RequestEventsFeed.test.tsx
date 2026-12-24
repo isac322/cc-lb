@@ -52,6 +52,7 @@ function feedOf(
     nextPage: vi.fn(),
     loadMore: vi.fn(),
     refresh: vi.fn(),
+    retry: vi.fn(),
     live: { permanentFailure: false } as RequestEventsFeedState['live'],
     liveEnabled: true,
     tailStatus: 'live',
@@ -157,11 +158,44 @@ it('searches older requests only when asked, with or without matches', () => {
 });
 
 it('keeps the rows it has when a refresh fails, and offers a retry', () => {
-  const refresh = vi.fn();
-  show(feedOf([event(1)], { error: new Error('Server is away'), refresh }));
+  const retry = vi.fn();
+  show(feedOf([event(1)], { error: new Error('Server is away'), retry }));
   expect(ids()).toEqual(['e1']);
   const notice = screen.getByRole('alert');
   expect(notice.textContent).toContain('Server is away');
   fireEvent.click(within(notice).getByRole('button', { name: 'Retry' }));
-  expect(refresh).toHaveBeenCalledOnce();
+  expect(retry).toHaveBeenCalledOnce();
+});
+
+it('keeps how far an empty search got when its continuation fails', () => {
+  const searchOlder = vi.fn();
+  show(
+    feedOf([], {
+      error: new Error('Server is away'),
+      searchedToMs: Date.UTC(2020, 0, 14, 8),
+      searchOlder,
+    }),
+  );
+  expect(screen.getByRole('alert').textContent).toContain('Server is away');
+  expect(screen.getByText(/^No matches since/)).toBeDefined();
+  fireEvent.click(screen.getByRole('button', { name: 'Search older' }));
+  expect(searchOlder).toHaveBeenCalledOnce();
+});
+
+it('leaves a failed load of older requests to Retry', () => {
+  const loadMore = vi.fn();
+  const rows = [event(2), event(1)];
+  const { update } = show(feedOf(rows, { hasMore: true, loadMore }));
+  expect(loadMore).toHaveBeenCalledTimes(1);
+  update(feedOf(rows, { hasMore: true, loadMore, loadingNext: true }));
+  // The end of the list is still in view when the read fails.
+  const retry = vi.fn();
+  const failed = { hasMore: true, loadMore, retry, error: new Error('down') };
+  update(feedOf(rows, failed));
+  expect(loadMore).toHaveBeenCalledTimes(1);
+
+  fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+  expect(retry).toHaveBeenCalledOnce();
+  update(feedOf(rows, { hasMore: true, loadMore }));
+  expect(loadMore).toHaveBeenCalledTimes(2);
 });

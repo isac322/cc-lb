@@ -121,6 +121,11 @@ export interface RequestEventsFeedState {
    */
   readonly loadMore: () => Promise<void>;
   readonly refresh: () => void;
+  /**
+   * Repeats the read behind `error`: a failed continuation resumes where the
+   * feed stopped, anything else reads the newest rows again.
+   */
+  readonly retry: () => void;
   readonly live: LiveEventStreamState;
   readonly liveEnabled: boolean;
   readonly tailStatus: ConnectionStatus | 'failed';
@@ -613,6 +618,7 @@ export function useRequestEventsFeed(
       (activeHistoryEnd !== 'exhausted' && historyTailCursor !== undefined));
   const loadOlder = useCallback(async () => {
     if (!infinite || loadInFlightRef.current) return;
+    setNextError(null);
     if (canRevealNextWindow) {
       setVisibleCount(nextRenderLimit);
       return;
@@ -632,7 +638,6 @@ export function useRequestEventsFeed(
     requestGenerationRef.current = requestGeneration;
     loadInFlightRef.current = true;
     setLoadingNext(true);
-    setNextError(null);
     try {
       const older = await fetchHistoryPage({
         kind: 'cursor',
@@ -767,6 +772,7 @@ export function useRequestEventsFeed(
     // Leaving this page abandons its search, wherever the next rows come from.
     abandonHistoryRequest();
     setSearchingOlder(false);
+    setNextError(null);
     const nextPageIndex = clampedPage + 1;
     const cached = activeSnapshots[clampedPage];
     if (
@@ -794,7 +800,6 @@ export function useRequestEventsFeed(
     if (exhaustedCursorKeys.has(currentCursorKey)) return;
     const requestGeneration = requestGenerationRef.current;
     setLoadingNext(true);
-    setNextError(null);
     try {
       const next = await fetchHistoryPage({
         kind: 'cursor',
@@ -947,6 +952,13 @@ export function useRequestEventsFeed(
       setVisibleCount(pageSize);
     });
   }, [pageSize, recent.refetch, abandonHistoryRequest]);
+
+  const retry = useCallback(() => {
+    if (nextError !== null && searchedToMs !== null) void searchOlder();
+    else if (nextError !== null && hasMore) void loadMore();
+    else refresh();
+  }, [hasMore, loadMore, nextError, refresh, searchOlder, searchedToMs]);
+
   const flashStateRef = useRef<{
     filterKey: string | null;
     known: Set<string>;
@@ -1017,6 +1029,7 @@ export function useRequestEventsFeed(
     nextPage,
     loadMore,
     refresh,
+    retry,
     live,
     liveEnabled,
     ...status,

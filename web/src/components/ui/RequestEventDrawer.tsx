@@ -282,6 +282,19 @@ function verdictText({
   }
 }
 
+/** Whether the upstream's sign-in or endpoint, not its usage, needs a look. */
+function needsConnection(
+  event: RequestEventWithPhase,
+  result: RequestResult,
+): boolean {
+  return (
+    (event._phase === 'final' &&
+      (event.error_code === 'signer_failed' ||
+        event.error_code === 'upstream_dispatch_failed')) ||
+    result.short === 'Sign-in rejected'
+  );
+}
+
 function fixLink(
   event: RequestEventWithPhase,
   result: RequestResult,
@@ -304,7 +317,13 @@ function fixLink(
   return {
     label:
       result.kind === 'rate-limited' ? 'Open upstream limits' : 'Open upstream',
-    target: { to: '/upstreams', search: { selectedId: event.upstream_id } },
+    target: {
+      to: '/upstreams',
+      search: {
+        selectedId: event.upstream_id,
+        ...(needsConnection(event, result) && { view: 'setup' as const }),
+      },
+    },
   };
 }
 

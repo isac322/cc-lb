@@ -297,6 +297,31 @@ describe('RequestEventInspector', () => {
       ).toBe('/upstreams?selectedId=u1');
     });
 
+    it.each([
+      ['signer_failed', 502, undefined, '&view=setup'],
+      ['upstream_dispatch_failed', 502, undefined, '&view=setup'],
+      ['upstream_4xx', 401, 'authentication_error', '&view=setup'],
+      ['upstream_4xx', 429, 'rate_limit_error', ''],
+      ['upstream_5xx', 500, 'api_error', ''],
+    ])(
+      'links %s (%s) to the tab that can fix it',
+      (error_code, status, upstream_error_type, view) => {
+        renderDetail(
+          finalEvent({
+            upstream_id: 'u1',
+            status,
+            error_code,
+            upstream_error_type,
+          }),
+        );
+        expect(
+          screen
+            .getByRole('link', { name: /^Open upstream/ })
+            .getAttribute('href'),
+        ).toBe(`/upstreams?selectedId=u1${view}`);
+      },
+    );
+
     it('keeps an unknown error code visible', () => {
       renderDetail(finalEvent({ status: 500, error_code: 'brand_new' }));
       expect(fact('Error code')).toBe('brand_new');
