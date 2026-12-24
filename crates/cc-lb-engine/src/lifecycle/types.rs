@@ -935,12 +935,6 @@ pub trait LimitCostEstimator: Send + Sync {
         let _ = (model, usage);
         None
     }
-
-    /// Prices input audio of an OpenAI model that bills by duration.
-    fn estimate_openai_audio_seconds(&self, model: &str, seconds: f64) -> Option<i64> {
-        let _ = (model, seconds);
-        None
-    }
 }
 
 #[derive(Clone, Debug)]

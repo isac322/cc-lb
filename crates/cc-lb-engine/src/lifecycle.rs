@@ -9439,18 +9439,6 @@ impl Lifecycle {
                 }
             })
         };
-        // A model billed by duration has no token estimate. The upload does not
-        // state its length, so assume 6 kbit/s, the lowest Opus bitrate.
-        let cost_estimate = cost_estimate.or_else(|| {
-            const MIN_SPEECH_BYTES_PER_SECOND: f64 = 750.0;
-            (capability == Some(ProviderCapability::OpenaiAudioTranscriptions))
-                .then_some(self.limit_cost_estimator.as_ref())
-                .flatten()?
-                .estimate_openai_audio_seconds(
-                    &limit_request.model,
-                    ctx.body_bytes.len() as f64 / MIN_SPEECH_BYTES_PER_SECOND,
-                )
-        });
         let cost_estimate = match (cost_estimate, self.limit_cost_estimator.as_ref()) {
             (Some(tokens), Some(estimator)) => {
                 let model = &limit_request.model;

@@ -30,7 +30,7 @@ use cost::{
     record_missing_price_field, resolved_cache_creation_1h_price, virtual_cost_with_gemini_rates,
 };
 pub use muse::estimate_muse_media_cost;
-pub use openai_audio::{OpenaiAudioRates, estimate_openai_audio_seconds_cost};
+pub use openai_audio::OpenaiAudioRates;
 pub use subscription_rules::PricingContext;
 use tier_resolver::{resolve_optional_price, resolve_tier_rate};
 

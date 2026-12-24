@@ -10,7 +10,7 @@ use serde_json::{Map, Value};
 
 use crate::{
     CatalogSnapshot, ComputedCostBreakdown, PricingContext, PricingStatus, UsdPerMillion,
-    global_catalog, normalize_model_id,
+    normalize_model_id,
 };
 
 /// Catalog audio rates of one OpenAI model.
@@ -56,12 +56,6 @@ fn rates(snapshot: &CatalogSnapshot, model: &str) -> Option<OpenaiAudioRates> {
         .get(model)
         .or_else(|| snapshot.openai_audio_rates.get(&normalize_model_id(model)))
         .copied()
-}
-
-/// Cost in micro-USD of `seconds` of input audio, or `None` when the model does
-/// not bill by duration.
-pub fn estimate_openai_audio_seconds_cost(model: &str, seconds: f64) -> Option<i64> {
-    rates(&global_catalog().active().catalog, model)?.seconds_micros(seconds)
 }
 
 /// Prices one OpenAI call. `token_cost` runs only for models billed by token.

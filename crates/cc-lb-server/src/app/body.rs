@@ -345,10 +345,6 @@ impl cc_lb_engine::LimitCostEstimator for PricingLimitCostEstimator {
         cc_lb_pricing::estimate_muse_media_cost(model, usage)
             .map(|cost| cost.try_into().unwrap_or(i64::MAX))
     }
-
-    fn estimate_openai_audio_seconds(&self, model: &str, seconds: f64) -> Option<i64> {
-        cc_lb_pricing::estimate_openai_audio_seconds_cost(model, seconds)
-    }
 }
 pub(super) async fn lifecycle_handler(
     State(state): State<ProxyState>,
