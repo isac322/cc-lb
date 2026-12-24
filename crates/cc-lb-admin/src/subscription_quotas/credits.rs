@@ -197,11 +197,11 @@ pub(super) async fn build_history(
             end,
             now,
         );
-        // Match shipped OpenAI Pool quota membership. Disabled accounts can be
+        // Same membership as pool quota. Accounts that are not serving can be
         // inspected in lists but never contribute to the current pool lens.
         // Accounts that report no credits stay members, but each point records
         // whether the account was eligible at that time.
-        if upstream.enabled {
+        if is_pool_quota_member(&upstream) {
             pool_indices.push(histories.len());
         }
         histories.push(CreditUpstreamHistory {

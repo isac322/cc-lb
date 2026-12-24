@@ -11,6 +11,18 @@ use cc_lb_vertex_auth::{parse_credential, vertex_credential_aad};
 
 use crate::anthropic_api_key::credential::{ApiKeyResolutionError, resolve_api_key};
 
+/// Shortest AEAD envelope: a 12-byte nonce, a 16-byte tag, and one byte of data.
+const MIN_OAUTH_CIPHERTEXT_LEN: usize = 29;
+
+/// Whether an OAuth credential is stored and long enough to be an AEAD
+/// envelope. Does not decrypt it.
+pub(crate) fn has_well_formed_oauth_credential(upstream: &UpstreamRecord) -> bool {
+    upstream
+        .oauth_credentials
+        .as_ref()
+        .is_some_and(|credentials| credentials.ciphertext().len() >= MIN_OAUTH_CIPHERTEXT_LEN)
+}
+
 /// Validates that `upstream` has a well-formed, decryptable credential for its kind and mode.
 pub fn validate_upstream(upstream: &UpstreamRecord, aead: &AeadService) -> Result<(), String> {
     if upstream.credential_mode == CredentialMode::Wif {
@@ -101,12 +113,12 @@ pub fn validate_upstream(upstream: &UpstreamRecord, aead: &AeadService) -> Resul
                 UpstreamKind::XaiOauth => "xai",
                 _ => unreachable!("oauth arm restricts upstream kind"),
             };
-            let ciphertext = upstream
-                .oauth_credentials
-                .as_ref()
-                .ok_or_else(|| format!("{provider} oauth upstream missing oauth credentials"))?
-                .ciphertext();
-            if ciphertext.len() < 29 {
+            if upstream.oauth_credentials.is_none() {
+                return Err(format!(
+                    "{provider} oauth upstream missing oauth credentials"
+                ));
+            }
+            if !has_well_formed_oauth_credential(upstream) {
                 return Err(format!(
                     "{provider} oauth credentials ciphertext is corrupt"
                 ));

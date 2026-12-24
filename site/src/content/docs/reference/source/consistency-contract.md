@@ -385,6 +385,10 @@ Gemini usage polls persist period-unknown meters and successful provider respons
 
 `/aggregate`, Anthropic pool snapshots, Anthropic `/pool-history`, and `/api/oauth/usage` compare observation timestamps across the cache, durable `latest`, and raw checkpoints for each `(upstream_id, window)`. They select one newest whole observation (and `/api/oauth/usage` `extra_usage` falls back to committed durable `Overage` `latest` rows whenever the cache has no observed `Overage` entry). An explicitly `Absent` winner tombstones older numeric checkpoints for current reads without deleting historical checkpoint rows. All providers exclude absent windows from eligible and missing-observation counts; `Unobserved` windows remain eligible with a missing observation.
 
+A subscription upstream is a pool member only while the server would route to it: it is turned on, has a stored sign-in, and that sign-in has not failed terminally (`last_apply_error` is not `status_400`, `status_401`, or `refresh_token_expired`). Pool utilization, pace, next reset, and every upstream count leave out the others. Upstreams with stale readings, a full window, or a temporary refresh error remain members. This applies to every provider in `/aggregate`, current and newly recorded `/pool-history` values, and the usage windows in `/api/oauth/usage`. With no member left, utilization, pace, and next reset are `null` and `eligible_upstreams` is `0`.
+
+Recorded pool history keeps the membership of the time it was recorded. When an upstream leaves or rejoins, the series changes from the next one-minute snapshot onward; when the last member leaves, one `null` point ends the step.
+
 `/aggregate`, `/api/oauth/usage`, and Anthropic `/pool-history` omit a window when every member is explicitly absent. This includes Anthropic secondary windows exposed by `/api/oauth/usage` as `seven_day_sonnet`, `seven_day_opus`, and `limits`. Equal-weighted OpenAI and Gemini `/pool-history` retains all-absent windows with `eligible_upstreams = 0`.
 
 Codex credit observations use these same delivery boundaries. Usage polls store
@@ -471,8 +475,9 @@ heartbeat distinguishes steady usage from interrupted collection.
 
 `GET /admin/v1/subscription-quotas/pool-history` keeps the existing quota
 snapshot contract and, for OpenAI, may include a `credits` object. Credit
-history uses persisted balance state for the enabled OpenAI OAuth accounts in
-the same membership set as `pool_quota_upstreams`. Historical points
+history is computed from the persisted balance state of the OpenAI
+subscriptions that are pool members now, so a membership change applies to its
+whole range. Historical points
 step-hold recorded state through the requested range; checkpoint age is not
 historical polling freshness.
 

@@ -1,9 +1,7 @@
-use axum::http::StatusCode;
 use cc_lb_storage_api::{
     RequestEvent, SubscriptionQuotaSample, SubscriptionQuotaSampleKind, SubscriptionQuotaSource,
     SubscriptionQuotaStatus, SubscriptionQuotaWindow,
 };
-use serde_json::json;
 use uuid::Uuid;
 
 use crate::admin_test_common;
@@ -14,19 +12,7 @@ pub(crate) async fn create_oauth_upstream(
     server: &admin_test_common::SpawnedAdminServer,
     name: &str,
 ) -> Uuid {
-    let (status, _, body) = server
-        .client
-        .post_json(
-            "/admin/v1/upstreams",
-            json!({ "name": name, "kind": "anthropic_oauth" }),
-        )
-        .await;
-    assert_eq!(status, StatusCode::CREATED);
-    body["id"]
-        .as_str()
-        .expect("created upstream has id")
-        .parse()
-        .expect("created upstream id is uuid")
+    admin_test_common::create_connected_oauth_upstream(server, name).await
 }
 
 pub(crate) fn quota_sample(

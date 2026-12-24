@@ -340,6 +340,68 @@ pub async fn templated_sqlite_storage(path: &std::path::Path, clock: ClockHandle
         .expect("admin templated sqlite opens")
 }
 
+/// A stored sign-in that opens with the admin test key.
+pub fn sealed_oauth_tokens(upstream_id: uuid::Uuid) -> cc_lb_storage_api::OAuthTokensCreate {
+    let bundle = cc_lb_aead::OAuthTokenBundle {
+        access_token: "access".to_owned(),
+        refresh_token: "refresh".to_owned(),
+        expires_at_unix_secs: 4_000_000_000,
+        refresh_token_expires_at_unix_secs: None,
+        account_id: None,
+        project_id: Some("test-project".to_owned()),
+        oauth_profile: Default::default(),
+        scopes: Vec::new(),
+        never_refresh: false,
+    };
+    cc_lb_storage_api::OAuthTokensCreate {
+        tokens: cc_lb_aead::EncryptedOAuthTokens::encrypt(
+            &cc_lb_aead::AeadService::from_master_key([0; 32]),
+            &bundle,
+            upstream_id.as_bytes(),
+        )
+        .expect("seal test sign-in"),
+        never_refresh: false,
+    }
+}
+
+/// Creates an Anthropic subscription upstream that is able to serve.
+pub async fn create_connected_oauth_upstream(
+    server: &SpawnedAdminServer,
+    name: &str,
+) -> uuid::Uuid {
+    use cc_lb_storage_api::{UpstreamStore, UpstreamUpdate};
+
+    let (status, _, body) = server
+        .client
+        .post_json(
+            "/admin/v1/upstreams",
+            serde_json::json!({ "name": name, "kind": "anthropic_oauth" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let id: uuid::Uuid = body["id"]
+        .as_str()
+        .expect("created upstream has id")
+        .parse()
+        .expect("created upstream id is uuid");
+    let record = UpstreamStore::get_by_id(server.storage.as_ref(), id)
+        .await
+        .expect("read upstream")
+        .expect("upstream exists");
+    UpstreamStore::update(
+        server.storage.as_ref(),
+        id,
+        record.revision,
+        UpstreamUpdate {
+            oauth_tokens: Some(sealed_oauth_tokens(id)),
+            ..UpstreamUpdate::default()
+        },
+    )
+    .await
+    .expect("connect upstream");
+    id
+}
+
 pub async fn sqlite_storage_with_clock(
     dir: &std::path::Path,
     filename: &str,

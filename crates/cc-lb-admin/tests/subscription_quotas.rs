@@ -1297,18 +1297,19 @@ async fn create_kind_oauth_upstream(
         "xai_oauth" => UpstreamKind::XaiOauth,
         other => panic!("unexpected provider fixture kind: {other}"),
     };
+    let id = Uuid::new_v4();
     UpstreamStore::create(
         server.storage.as_ref(),
         UpstreamCreate {
             vertex: None,
             vertex_credential_type: None,
             vertex_quota_project_id: None,
-            id: Uuid::new_v4(),
+            id,
             name: name.to_owned(),
             kind,
             base_url: None,
             api_key_ciphertext: None,
-            oauth_tokens: None,
+            oauth_tokens: Some(admin_test_common::sealed_oauth_tokens(id)),
             warmup_enabled: false,
             warmup_dialect_plugin: None,
             workspace_id: None,
@@ -1321,19 +1322,7 @@ async fn create_kind_oauth_upstream(
 }
 
 async fn create_oauth_upstream(server: &admin_test_common::SpawnedAdminServer, name: &str) -> Uuid {
-    let (status, _, body) = server
-        .client
-        .post_json(
-            "/admin/v1/upstreams",
-            json!({ "name": name, "kind": "anthropic_oauth" }),
-        )
-        .await;
-    assert_eq!(status, StatusCode::CREATED);
-    body["id"]
-        .as_str()
-        .expect("created upstream has id")
-        .parse()
-        .expect("created upstream id is uuid")
+    admin_test_common::create_connected_oauth_upstream(server, name).await
 }
 
 fn quota_absent_observation(
@@ -3242,10 +3231,13 @@ async fn subscription_quotas_period_unknown_suite() {
     latest_meters_survive_credential_rotation().await;
 }
 
+/// Bound to the first sign-in of a fixture upstream.
 fn period_unknown_record(observed_at_unix_millis: u64) -> serde_json::Value {
+    use cc_lb_control::gemini_period_unknown_quota::GeminiRawQuotaBinding;
+
     json!({
         "version": 1,
-        "binding": {},
+        "binding": GeminiRawQuotaBinding::from_credential(None, Some("test-project"), 1),
         "gemini": {
             "observed_at_unix_millis": observed_at_unix_millis,
             "meters": [{

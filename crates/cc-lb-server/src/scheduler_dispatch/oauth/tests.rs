@@ -92,26 +92,9 @@ async fn pool_quota_snapshot_tick_records_provider_freshness_and_cache_recovery(
             SubscriptionQuotaWindow::GeminiFiveHour,
         ),
     ] {
-        let upstream = UpstreamStore::create(
-            fixture.storage.as_ref(),
-            UpstreamCreate {
-                vertex: None,
-                vertex_credential_type: None,
-                vertex_quota_project_id: None,
-                id: Uuid::new_v4(),
-                name: format!("snapshot-{kind:?}"),
-                kind,
-                base_url: None,
-                api_key_ciphertext: None,
-                oauth_tokens: None,
-                warmup_enabled: false,
-                warmup_dialect_plugin: None,
-                workspace_id: None,
-                api_key_access: None,
-            },
-        )
-        .await
-        .unwrap();
+        let upstream = scoped_refresh_probe_record(&fixture, kind, true)
+            .await
+            .unwrap();
         samples.push(SubscriptionQuotaSample {
             upstream_id: upstream.id,
             window,

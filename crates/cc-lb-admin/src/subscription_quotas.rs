@@ -19,8 +19,8 @@ use cc_lb_control::subscription_quotas::{
     AggregateBuildParams, AggregateResponse, POOL_SNAPSHOT_HEARTBEAT_SECS, ProviderPoolSnapshot,
     build_cc_lb_aggregate_response_for_provider, build_provider_pool_quota_snapshots,
     build_provider_pool_quota_snapshots_for_upstreams, current_quota_observation, data_state_str,
-    index_current_quota_samples, list_all_upstreams_storage, now_unix_millis, pool_provider_kind,
-    pool_provider_weighting, pool_quota_upstreams, provider_quota_windows,
+    index_current_quota_samples, is_pool_quota_member, list_all_upstreams_storage, now_unix_millis,
+    pool_provider_kind, pool_provider_weighting, pool_quota_upstreams, provider_quota_windows,
     provider_supports_window, snapshot_matches_source, sources_for_merge,
 };
 use cc_lb_domain::{
