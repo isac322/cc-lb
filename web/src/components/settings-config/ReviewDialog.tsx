@@ -1,7 +1,5 @@
-import { ArrowRight } from 'lucide-react';
 import { useId, useState } from 'react';
 import type { ConfigFileInfo } from '../../lib/api';
-import { useLocale } from '../../lib/locale';
 import { useOverlayHistory } from '../kit/useOverlayHistory';
 import { CheckboxInput } from '../ui/NativeControls';
 import {
@@ -10,80 +8,11 @@ import {
   Modal,
   Notice,
 } from '../ui/primitives';
-import { describeProviders } from './AdminProviders';
+import { ChangeList } from './ChangeList';
 import { IssueList, type ListedIssue } from './IssueList';
 import { ConfigKey, Risk } from './SettingRowView';
-import {
-  ADMIN_PROVIDERS_PATH,
-  CONFIG_PLACES,
-  formatSetting,
-  overrideSource,
-  type SettingChange,
-} from './settingRows';
+import { ADMIN_PROVIDERS_PATH, type SettingChange } from './settingRows';
 import type { SaveProblem, SettingsSave } from './useSettingsSave';
-
-function sideText(
-  change: SettingChange,
-  side: 'before' | 'after',
-  replaced: boolean,
-  locale: string,
-): string {
-  const value = change[side];
-  if (change.secret) {
-    if (side === 'after' && replaced) return 'New value, not shown';
-    return value === undefined || value === null || value === ''
-      ? 'Not set'
-      : 'Stored value, not shown';
-  }
-  if (change.path === ADMIN_PROVIDERS_PATH)
-    return describeProviders(value, locale);
-  if (value === undefined || value === null)
-    return change.fallback === undefined
-      ? 'Not set'
-      : `${formatSetting(change.path, change.fallback, locale)} (default)`;
-  return formatSetting(change.path, value, locale);
-}
-
-function ChangeItem({
-  change,
-  replaced,
-}: {
-  change: SettingChange;
-  replaced: boolean;
-}) {
-  const { effective: locale } = useLocale();
-  return (
-    <li className="flex flex-col gap-1 border-b border-subtle py-3 last:border-b-0">
-      <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
-        <span className="text-body font-medium text-text">{change.name}</span>
-        <span className="min-w-0 text-text-faint">
-          <ConfigKey path={change.path} />
-        </span>
-      </div>
-      <div className="flex flex-wrap items-baseline gap-x-2 text-body [overflow-wrap:anywhere]">
-        <span className="min-w-0 text-text-muted">
-          <span className="sr-only">From </span>
-          {sideText(change, 'before', replaced, locale)}
-        </span>
-        <ArrowRight
-          aria-hidden="true"
-          strokeWidth={1.75}
-          className="size-3.5 shrink-0 self-center text-text-faint"
-        />
-        <span className="min-w-0 text-text">
-          <span className="sr-only">to </span>
-          {sideText(change, 'after', replaced, locale)}
-        </span>
-      </div>
-      {change.override ? (
-        <p className="text-body-sm text-text-muted">
-          {`No effect while set by ${overrideSource(change.override)}`}
-        </p>
-      ) : null}
-      {change.risk ? <Risk>{change.risk}</Risk> : null}
-    </li>
-  );
-}
 
 /** The last look before the file changes. Errors stop here. */
 export function ReviewDialog({
@@ -134,20 +63,6 @@ export function ReviewDialog({
     : needsTick
       ? 'Tick the box to continue'
       : null;
-  const groups = [
-    {
-      id: 'risky',
-      label: 'Check these first',
-      items: changes.filter((change) => change.risk !== null),
-    },
-    ...CONFIG_PLACES.map((place) => ({
-      id: place.id as string,
-      label: place.label,
-      items: changes.filter(
-        (change) => change.risk === null && change.place === place.id,
-      ),
-    })),
-  ].filter((group) => group.items.length > 0);
   return (
     <Modal
       open={save.reviewing}
@@ -232,31 +147,11 @@ export function ReviewDialog({
             <IssueList issues={issues} onOpen={onOpenSetting} />
           </section>
         ) : null}
-        <div data-testid="config-review-list" className="flex flex-col gap-5">
-          {groups.map((group) => (
-            <section key={group.id} aria-labelledby={`${checkId}-${group.id}`}>
-              <h3
-                id={`${checkId}-${group.id}`}
-                className={
-                  group.id === 'risky'
-                    ? 'text-label text-warn-text'
-                    : 'text-label text-text-muted'
-                }
-              >
-                {group.label}
-              </h3>
-              <ul>
-                {group.items.map((change) => (
-                  <ChangeItem
-                    key={change.path}
-                    change={change}
-                    replaced={replacedPaths.includes(change.path)}
-                  />
-                ))}
-              </ul>
-            </section>
-          ))}
-        </div>
+        <ChangeList
+          data-testid="config-review-list"
+          changes={changes}
+          replacedPaths={replacedPaths}
+        />
         {count > 0 ? (
           <p className="max-w-[65ch] text-body-sm text-text-muted">
             {writable

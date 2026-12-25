@@ -14,6 +14,7 @@ use sha2::{Digest, Sha256};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use thiserror::Error;
+use tracing_subscriber::EnvFilter;
 
 use crate::{AdminState, StartupConfigOverrides};
 
@@ -37,6 +38,10 @@ pub enum SettingsError {
     FileNotWritable(String),
     #[error("config path is not configured")]
     ConfigPathMissing,
+    #[error("no saved version has this revision")]
+    VersionNotFound,
+    #[error("this version was saved without its contents")]
+    VersionWithoutConfig,
     #[error("{0} is deployment-owned and cannot be changed in the config editor")]
     DeploymentOwned(&'static str),
     #[error("configuration validation failed")]
@@ -188,6 +193,16 @@ pub struct ConfigHistoryResponse {
 pub struct ConfigHistoryItem {
     pub revision: u64,
     pub saved_at_unix_secs: u64,
+    /// Whether `GET /admin/v1/config/history/{revision}` returns its contents.
+    pub has_config: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConfigVersionResponse {
+    pub revision: u64,
+    pub saved_at_unix_secs: u64,
+    /// The saved file, with the same redaction marker as the editor.
+    pub config: Value,
 }
 
 struct FileSnapshot {
@@ -301,6 +316,7 @@ pub struct WrittenConfigFile {
     storage: Arc<dyn Storage>,
     expected_revision: u64,
     fingerprint: String,
+    redacted_config: Value,
 }
 
 impl WrittenConfigFile {
@@ -315,13 +331,13 @@ impl WrittenConfigFile {
             Ok(revision) => {
                 if let Err(error) = self
                     .storage
-                    .append_config_history(revision, saved_at_unix_secs)
+                    .append_config_history(revision, saved_at_unix_secs, &self.redacted_config)
                     .await
                 {
                     tracing::error!(
                         %error,
                         revision,
-                        "config file was saved but config history metadata could not be recorded"
+                        "config file was saved but its version could not be recorded in the history"
                     );
                 }
                 revision
@@ -385,7 +401,7 @@ pub async fn write_config_file(
         ));
     }
 
-    let materialized = materialize_and_validate(
+    let mut materialized = materialize_and_validate(
         state,
         draft,
         request.expected_revision,
@@ -407,11 +423,13 @@ pub async fn write_config_file(
         &materialized.bytes,
         request.expected_fingerprint.as_deref(),
     )?;
+    redact_config_secrets(&mut materialized.file_json);
 
     Ok(WrittenConfigFile {
         storage,
         expected_revision: request.expected_revision,
         fingerprint,
+        redacted_config: materialized.file_json,
     })
 }
 
@@ -453,6 +471,21 @@ pub async fn list_history(
         .map(history_item)
         .collect();
     Ok(ConfigHistoryResponse { entries })
+}
+
+pub async fn config_version(
+    storage: &dyn Storage,
+    revision: u64,
+) -> Result<ConfigVersionResponse, SettingsError> {
+    let version = storage
+        .get_config_version(revision)
+        .await?
+        .ok_or(SettingsError::VersionNotFound)?;
+    Ok(ConfigVersionResponse {
+        revision: version.revision,
+        saved_at_unix_secs: version.applied_at_unix_secs,
+        config: version.config.ok_or(SettingsError::VersionWithoutConfig)?,
+    })
 }
 
 fn config_storage(state: &AdminState) -> Result<&dyn Storage, SettingsError> {
@@ -577,7 +610,10 @@ fn materialize_and_validate(
     normalize_unknown_recurring_job_issues(&mut effective_validation, &draft_recurring_job_issues);
     let mut filesystem = validation_filesystem_capability_issues(state, &snapshot.info);
     if let Some(config) = effective_config.as_ref() {
-        filesystem.extend(config_filesystem_issues(config));
+        filesystem.extend(config_filesystem_issues(
+            config,
+            state.startup_config_overrides.split_mode_read_only_config,
+        ));
     }
     let report = ConfigValidationReport {
         revision,
@@ -610,6 +646,13 @@ fn validate_file_config(toml: &str, overrides: &[ConfigOverrideInfo]) -> ConfigV
                 pool.listener_url = Some("postgres://env-override.invalid/cc_lb".to_owned());
             }
             let mut result = validate_editor_config(&config);
+            // cc-lb never uses a file value that an override replaces.
+            for issue in &mut result.issues {
+                if overrides.iter().any(|source| source.path == issue.path) {
+                    issue.severity = ConfigValidationSeverity::Warning;
+                }
+            }
+            result.valid = !has_errors(&result.issues);
             if env_supplied_listener_url {
                 result.issues.push(warning_issue(
                     "storage.pool.listener_url",
@@ -634,9 +677,7 @@ fn validate_file_config(toml: &str, overrides: &[ConfigOverrideInfo]) -> ConfigV
                 }
             }
             ConfigValidationResult {
-                valid: !issues
-                    .iter()
-                    .any(|issue| issue.severity == ConfigValidationSeverity::Error),
+                valid: !has_errors(&issues),
                 issues,
             }
         }
@@ -650,7 +691,14 @@ fn validate_effective_config(
     match Config::from_stored_toml_with_env(toml) {
         Ok(mut config) => {
             apply_startup_overrides(&mut config, startup);
-            let result = validate_editor_config(&config);
+            let mut result = validate_editor_config(&config);
+            // Split processes may reuse an address: each binds only its own.
+            if !startup.split_mode_read_only_config
+                && let Some(issue) = shared_address_issue(&config)
+            {
+                result.issues.push(issue);
+                result.valid = false;
+            }
             let keep = result.valid.then_some(config);
             (result, keep)
         }
@@ -714,6 +762,7 @@ fn validate_editor_config(config: &Config) -> ConfigValidationResult {
         .err()
         .map(config_error_issues)
         .unwrap_or_default();
+    issues.extend(log_filter_issue(&config.observability.tracing_level));
     let known_jobs = Config::default().scheduler.recurring_jobs;
     for job in config.scheduler.recurring_jobs.keys() {
         if !known_jobs.contains_key(job) {
@@ -725,11 +774,64 @@ fn validate_editor_config(config: &Config) -> ConfigValidationResult {
         }
     }
     ConfigValidationResult {
-        valid: !issues
-            .iter()
-            .any(|issue| issue.severity == ConfigValidationSeverity::Error),
+        valid: !has_errors(&issues),
         issues,
     }
+}
+
+fn has_errors(issues: &[ConfigValidationIssue]) -> bool {
+    issues
+        .iter()
+        .any(|issue| issue.severity == ConfigValidationSeverity::Error)
+}
+
+/// Startup reads the configured filter only without a usable `RUST_LOG`, and
+/// stops when it cannot parse it.
+fn log_filter_issue(filter: &str) -> Option<ConfigValidationIssue> {
+    if EnvFilter::try_from_default_env().is_ok() {
+        return None;
+    }
+    EnvFilter::try_new(filter).err().map(|error| {
+        error_issue(
+            "observability.tracing_level",
+            "invalid_log_filter",
+            error.to_string(),
+        )
+    })
+}
+
+/// One process cannot bind an address twice. Port 0 is another port each time.
+fn shared_address_issue(config: &Config) -> Option<ConfigValidationIssue> {
+    let listener = &config.listener;
+    [
+        (
+            listener.metrics_addr,
+            listener.proxy_addr,
+            "listener.metrics_addr",
+            "proxy",
+        ),
+        (
+            listener.metrics_addr,
+            listener.admin_addr,
+            "listener.metrics_addr",
+            "admin",
+        ),
+        (
+            listener.proxy_addr,
+            listener.admin_addr,
+            "listener.proxy_addr",
+            "admin",
+        ),
+    ]
+    .into_iter()
+    .find(|(addr, other, ..)| addr == other && addr.port() != 0)
+    .map(|(addr, _, field, other)| {
+        error_issue(
+            field,
+            "address_in_use",
+            format!("{addr} is already the {other} address"),
+        )
+    })
 }
 
 fn config_error_issues(error: ConfigError) -> Vec<ConfigValidationIssue> {
@@ -815,12 +917,7 @@ fn warning_issue(
 }
 
 fn report_is_valid(report: &ConfigValidationReport) -> bool {
-    report.file.valid
-        && report.effective.valid
-        && !report
-            .filesystem
-            .iter()
-            .any(|issue| issue.severity == ConfigValidationSeverity::Error)
+    report.file.valid && report.effective.valid && !has_errors(&report.filesystem)
 }
 
 fn draft_missing_report(revision: u64) -> SettingsError {
@@ -1158,8 +1255,11 @@ fn filesystem_capability_issues(info: &ConfigFileInfo) -> Vec<ConfigValidationIs
     }
 }
 
-fn config_filesystem_issues(config: &Config) -> Vec<ConfigValidationIssue> {
+fn config_filesystem_issues(config: &Config, split_mode: bool) -> Vec<ConfigValidationIssue> {
     let mut issues = Vec::new();
+    if let Some(data_dir) = config.runtime.data_dir.as_deref() {
+        check_data_dir(&mut issues, data_dir, split_mode);
+    }
     if let Some(tls) = &config.listener.tls {
         check_required_file(
             &mut issues,
@@ -1178,6 +1278,32 @@ fn config_filesystem_issues(config: &Config) -> Vec<ConfigValidationIssue> {
         check_writable_file_path(&mut issues, "storage.path", path);
     }
     issues
+}
+
+/// Startup creates the data directory and its parents.
+fn check_data_dir(issues: &mut Vec<ConfigValidationIssue>, data_dir: &Path, split_mode: bool) {
+    const FIELD: &str = "runtime.data_dir";
+    if data_dir.as_os_str().is_empty() {
+        issues.push(error_issue(
+            FIELD,
+            "missing_path",
+            "required path is not configured",
+        ));
+        return;
+    }
+    // The proxy of a split deployment has a filesystem of its own.
+    if split_mode {
+        return;
+    }
+    if let Some(existing) = data_dir.ancestors().find(|path| path.exists())
+        && !existing.is_dir()
+    {
+        issues.push(error_issue(
+            FIELD,
+            "not_a_directory",
+            format!("not a directory: {}", existing.display()),
+        ));
+    }
 }
 
 fn check_required_file(issues: &mut Vec<ConfigValidationIssue>, field: &str, path: Option<&Path>) {
@@ -1515,6 +1641,7 @@ fn history_item(entry: HistoryEntry) -> ConfigHistoryItem {
     ConfigHistoryItem {
         revision: entry.revision,
         saved_at_unix_secs: entry.applied_at_unix_secs,
+        has_config: entry.has_config,
     }
 }
 

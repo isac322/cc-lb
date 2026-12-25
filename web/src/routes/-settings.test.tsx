@@ -29,6 +29,7 @@ import {
 } from '../components/settings-config/draftState';
 import {
   adoptServerVersion,
+  editSettings,
   restartFrom,
 } from '../components/settings-config/draftStore';
 import {
@@ -112,7 +113,13 @@ const refusal = (status: number, error: string, message: string) =>
 
 interface FakeServer {
   editor: ConfigEditorResponse;
-  history: { revision: number; saved_at_unix_secs: number }[];
+  history: {
+    revision: number;
+    saved_at_unix_secs: number;
+    has_config?: boolean;
+  }[];
+  /** Saved contents by revision; a version without them has none here. */
+  versions: Record<number, Config>;
   uptimeSecs: number;
   /** What the check finds. */
   problems: ConfigValidationReport['file']['issues'];
@@ -150,6 +157,7 @@ function createServer(): FakeServer {
   return {
     editor,
     history: [],
+    versions: {},
     uptimeSecs: 600,
     problems: [],
     identities: [],
@@ -184,6 +192,13 @@ async function respond(input: RequestInfo | URL, init?: RequestInit) {
     body.expected_revision === editor.revision
       ? null
       : refusal(409, 'stale_revision', 'stale draft revision');
+  const revision = /^GET \/admin\/v1\/config\/history\/(\d+)$/.exec(route)?.[1];
+  if (revision !== undefined)
+    return Response.json({
+      revision: Number(revision),
+      saved_at_unix_secs: 1_700_000_000,
+      config: server.versions[Number(revision)],
+    });
   switch (route) {
     case 'GET /admin/v1/config/editor':
       return Response.json(editor);
@@ -696,10 +711,15 @@ describe('editing', () => {
     ).toBeNull();
   });
 
-  it('refuses values cc-lb cannot start or work with', async () => {
+  it('refuses values cc-lb cannot start with, and no others', async () => {
     const { user } = await openSettings('/settings?category=scheduling');
+    await user.click(
+      screen.getByRole('button', { name: /^Database connections for jobs/ }),
+    );
+    await edit(user, 'Wait for a connection', '0');
+    expect(await screen.findByText('Enter 1 second or more.')).toBeDefined();
+    // Unwise, but cc-lb runs with these.
     await edit(user, 'Maintenance jobs at the same time', '0');
-    expect(await screen.findByText('Enter 1 or more.')).toBeDefined();
     await user.click(
       screen.getByRole('button', { name: 'Edit Summarize usage' }),
     );
@@ -709,13 +729,40 @@ describe('editing', () => {
     await user.clear(every);
     await user.type(every, '0');
     await user.tab();
-    expect(
-      await screen.findByText(/^Every: Enter 1 second or more/),
-    ).toBeDefined();
+    expect(within(saveBar()).getByText(/^1 error/)).toBeDefined();
     await openPlace(user, 'Storage');
     const path = await edit(user, 'Database file', '');
     expect(path.getAttribute('aria-invalid')).toBe('true');
-    expect(within(saveBar()).getByText(/^3 errors/)).toBeDefined();
+    expect(within(saveBar()).getByText(/^2 errors/)).toBeDefined();
+  });
+
+  it('checks a trace address and a callback the way cc-lb uses them', async () => {
+    server.setFile(config({ 'oauth.anthropic': { client_id: 'x' } }));
+    restartFrom(server.editor);
+    const { user } = await openSettings('/settings?category=runtime');
+    await edit(user, 'OpenTelemetry address', 'https://otel:4317');
+    expect(
+      await screen.findByText('Enter a URL starting with http://.'),
+    ).toBeDefined();
+    await edit(user, 'OpenTelemetry address', 'http://otel:4317');
+    expect(
+      within(saveBar()).queryByRole('button', { name: /error/ }),
+    ).toBeNull();
+    act(() =>
+      editSettings(
+        setConfigValue(
+          currentDraft()?.value,
+          'oauth.anthropic.redirect_uri',
+          'com.example.app:/callback',
+        ) as Config,
+      ),
+    );
+    await waitFor(() =>
+      expect(within(saveBar()).getByText('2 changes')).toBeDefined(),
+    );
+    expect(
+      within(saveBar()).queryByRole('button', { name: /error/ }),
+    ).toBeNull();
   });
 
   it('keeps empty list items out of the file and moves focus to a new one', async () => {
@@ -1777,6 +1824,288 @@ describe('a file managed elsewhere, and downloads', () => {
   });
 });
 
+describe('saved versions', () => {
+  const save = (revision: number, contents?: Config) => {
+    server.history.push({
+      revision,
+      saved_at_unix_secs: 1_700_000_000 + revision,
+      has_config: contents !== undefined,
+    });
+    if (contents) server.versions[revision] = contents;
+  };
+  const versionRow = (revision: number) =>
+    within(screen.getByTestId('config-history')).getByRole('row', {
+      name: new RegExp(`\\b${revision}$`),
+    });
+  async function openVersion(user: User, revision: number) {
+    await user.click(versionRow(revision));
+    const dialog = await screen.findByRole('dialog', {
+      name: `Revision ${revision}`,
+    });
+    await waitFor(() =>
+      expect(dialog.querySelector('[aria-busy="true"]')).toBeNull(),
+    );
+    return dialog;
+  }
+  const HISTORY = '/settings?category=history';
+
+  it('shows what a version changes and restores it through the review', async () => {
+    save(6, config({ 'timeouts.drain_secs': 45 }));
+    const { user } = await openSettings(HISTORY);
+    const dialog = await openVersion(user, 6);
+    const difference = within(dialog)
+      .getByText('Wait for requests at shutdown')
+      .closest('li');
+    expect(difference?.textContent).toMatch(/30 seconds.*45 seconds/);
+    expect(within(dialog).getAllByRole('listitem')).toHaveLength(1);
+
+    await user.click(within(dialog).getByRole('button', { name: 'Restore' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(writes()).toEqual([]);
+    expect(within(saveBar()).getByText('1 change')).toBeDefined();
+
+    const reviewed = await review(user);
+    expect(writes().map(({ route }) => route)).toEqual([
+      'PUT /admin/v1/config/draft',
+      'POST /admin/v1/config/draft/validate',
+    ]);
+    await user.click(
+      within(reviewed).getByRole('button', { name: 'Save 1 change' }),
+    );
+    await waitFor(() =>
+      expect(server.editor.file_config).toMatchObject({
+        timeouts: { drain_secs: 45 },
+      }),
+    );
+  });
+
+  it('asks before it replaces a draft', async () => {
+    save(6, config({ 'timeouts.drain_secs': 45 }));
+    const { user } = await openSettings();
+    await edit(user, 'Upstream total timeout', '20');
+    const edited = currentDraft()?.value;
+    await openPlace(user, 'History and backup');
+    const dialog = await openVersion(user, 6);
+    const restore = within(dialog).getByRole('button', { name: 'Restore' });
+    await user.click(restore);
+    await user.click(
+      await screen.findByRole('button', { name: 'Keep editing' }),
+    );
+    expect(currentDraft()?.value).toBe(edited);
+
+    await user.click(restore);
+    await user.click(
+      await screen.findByRole('button', { name: 'Discard changes' }),
+    );
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(currentDraft()?.value).toMatchObject({
+      timeouts: { upstream_total_secs: 600, drain_secs: 45 },
+    });
+    expect(writes()).toEqual([]);
+  });
+
+  it('closes a version with Back and leaves the draft alone', async () => {
+    save(6, config({ 'timeouts.drain_secs': 45 }));
+    const { user, router } = await openSettings(HISTORY);
+    await openVersion(user, 6);
+    await waitFor(() =>
+      expect(router.history.location.state.overlayEntry).toBeDefined(),
+    );
+    await act(async () => router.history.back());
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(router.state.location.search).toMatchObject({ category: 'history' });
+    expect(
+      screen.queryByRole('region', { name: 'Unsaved settings' }),
+    ).toBeNull();
+  });
+
+  it('lists a version without contents, but does not open it', async () => {
+    save(5);
+    save(6, config());
+    const { user } = await openSettings(HISTORY);
+    await user.click(versionRow(5));
+    expect(versionRow(5).getAttribute('tabindex')).toBeNull();
+    expect(screen.queryByRole('dialog')).toBeNull();
+    const dialog = await openVersion(user, 6);
+    expect(within(dialog).getByText('Same as the config file')).toBeDefined();
+    expect(
+      within(dialog).queryByRole('button', { name: 'Restore' }),
+    ).toBeNull();
+  });
+
+  it('says when a version cannot be loaded', async () => {
+    save(6, config());
+    const path = 'GET /admin/v1/config/history/6';
+    server.answers[path] = () => refusal(500, 'internal', 'unreadable');
+    const { user } = await openSettings(HISTORY);
+    await user.click(versionRow(6));
+    expect(
+      await screen.findByText('Could not load this version'),
+    ).toBeDefined();
+    server.answers = {};
+    await user.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(await screen.findByText('Same as the config file')).toBeDefined();
+  });
+
+  it('keeps what only the deployment may change', async () => {
+    const pool = (listener: string | undefined, connections: number) => ({
+      max_connections: connections,
+      ...(listener ? { listener_url: listener } : {}),
+    });
+    server.setFile(
+      config({
+        storage: {
+          kind: 'postgres',
+          url: HIDDEN_URL,
+          pool: pool(undefined, 4),
+        },
+      }),
+    );
+    restartFrom(server.editor);
+    const file = server.editor.file_config;
+    save(6, {
+      listener: { proxy_addr: '0.0.0.0:8080', admin_addr: '127.0.0.1:9999' },
+      timeouts: { upstream_total_secs: 600, drain_secs: 30 },
+      body: { messages_cap_bytes: 33_554_432 },
+      storage: {
+        kind: 'postgres',
+        url: HIDDEN_URL,
+        pool: pool(HIDDEN_URL, 9),
+      },
+      upstream_wif: { enabled: true },
+      admin: {
+        auth: {
+          providers: [
+            { kind: 'static_token', id: 'old', token_env: 'CC_LB_ADMIN_TOKEN' },
+          ],
+        },
+      },
+    });
+    const { user } = await openSettings(HISTORY);
+    const dialog = await openVersion(user, 6);
+    const kept = within(dialog).getByRole('region', { name: 'Not restored' });
+    expect(within(kept).getByText('Admin listens on')).toBeDefined();
+    expect(within(kept).queryByText('Most open connections')).toBeNull();
+    await user.click(within(dialog).getByRole('button', { name: 'Restore' }));
+    await waitFor(() => expect(currentDraft()?.value).not.toEqual(file));
+    expect(currentDraft()?.value).toEqual({
+      ...file,
+      storage: { kind: 'postgres', url: HIDDEN_URL, pool: pool(undefined, 9) },
+    });
+  });
+
+  it('keeps the storage of another kind of database as it is', async () => {
+    save(6, {
+      ...config({ 'timeouts.drain_secs': 45 }),
+      storage: {
+        kind: 'postgres',
+        url: HIDDEN_URL,
+        pool: { max_connections: 9 },
+      },
+    });
+    const { user } = await openSettings(HISTORY);
+    const dialog = await openVersion(user, 6);
+    await user.click(within(dialog).getByRole('button', { name: 'Restore' }));
+    await waitFor(() =>
+      expect(currentDraft()?.value).toEqual(
+        config({ 'timeouts.drain_secs': 45 }),
+      ),
+    );
+  });
+
+  it('keeps a stored secret and asks for one that is gone', async () => {
+    const antigravity = { client_id: 'old', client_secret: HIDDEN_URL };
+    save(6, config({ 'oauth.antigravity': antigravity }));
+    const secret = 'oauth.antigravity.client_secret';
+    server.setFile(
+      config({ 'oauth.antigravity': { ...antigravity, client_id: 'new' } }),
+    );
+    restartFrom(server.editor);
+    const { user } = await openSettings(HISTORY);
+    let dialog = await openVersion(user, 6);
+    expect(dialog.querySelectorAll('li')).toHaveLength(1);
+    await user.click(within(dialog).getByRole('button', { name: 'Close' }));
+
+    // The stored secret is removed in the meantime.
+    act(() => {
+      server.setFile(config());
+      restartFrom(server.editor);
+      queryClient.setQueryData(['config', 'editor'], { ...server.editor });
+    });
+    dialog = await openVersion(user, 6);
+    expect(within(dialog).getByText('Needs a value')).toBeDefined();
+    await user.click(within(dialog).getByRole('button', { name: 'Restore' }));
+    await waitFor(() =>
+      expect(within(saveBar()).getByText(/^1 error/)).toBeDefined(),
+    );
+    await user.click(
+      within(saveBar()).getByRole('button', { name: /^1 error/ }),
+    );
+    await waitFor(() =>
+      expect(row(secret).textContent).toContain('Enter a value.'),
+    );
+    expect(writes()).toEqual([]);
+    const field = row(secret).querySelector('input');
+    if (!field) throw new Error('no field for the secret');
+    await user.click(field);
+    await user.paste('typed-secret');
+    await user.tab();
+    expect(
+      within(saveBar()).queryByRole('button', { name: /error/ }),
+    ).toBeNull();
+  });
+
+  it.each<[string, Config]>([
+    ['has no Antigravity sign-in', {}],
+    ['has no secret', { 'oauth.antigravity': { client_id: 'old' } }],
+    [
+      'has an empty secret',
+      { 'oauth.antigravity': { client_id: 'old', client_secret: '' } },
+    ],
+  ])('never drops a stored secret when the version %s', async (_, old) => {
+    save(6, config({ ...old, 'timeouts.drain_secs': 45 }));
+    server.setFile(
+      config({
+        'oauth.antigravity': { client_id: 'new', client_secret: HIDDEN_URL },
+      }),
+    );
+    restartFrom(server.editor);
+    const { user } = await openSettings(HISTORY);
+    const dialog = await openVersion(user, 6);
+    const secret = 'oauth.antigravity.client_secret';
+    const kept = within(dialog).getByRole('region', { name: 'Not restored' });
+    expect(within(kept).getByText(secret)).toBeDefined();
+    expect(within(dialog).getAllByText(secret)).toHaveLength(1);
+
+    await user.click(within(dialog).getByRole('button', { name: 'Restore' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    const reviewed = await review(user);
+    expect(within(reviewed).queryByText(secret)).toBeNull();
+    // The server puts the secret back only where it finds this marker.
+    expect(writes()[0]?.body).toMatchObject({
+      draft: {
+        oauth: { antigravity: { client_secret: HIDDEN_URL } },
+        timeouts: { drain_secs: 45 },
+      },
+    });
+    expect(
+      within(reviewed).getByRole('button', { name: /^Save \d changes$/ }),
+    ).toHaveProperty('disabled', false);
+  });
+
+  it('shows a version to a role that may only read', async () => {
+    save(6, config({ 'timeouts.drain_secs': 45 }));
+    const { user } = await openSettings(HISTORY, {
+      permissions: ['config:read'],
+    });
+    const dialog = await openVersion(user, 6);
+    expect(within(dialog).getByText('45 seconds')).toBeDefined();
+    expect(
+      within(dialog).queryByRole('button', { name: 'Restore' }),
+    ).toBeNull();
+  });
+});
+
 describe('permissions', () => {
   it('shows values without any way to change them', async () => {
     server.editor.draft = config({ 'timeouts.upstream_total_secs': 1_200 });
@@ -2081,6 +2410,40 @@ describe('finding a setting', () => {
       await user.click(await screen.findByRole('option', { name }));
       expect(JSON.stringify(localStorage)).toContain(stored);
     }
+  });
+
+  it('closes the time zone list with Back and stays on the page', async () => {
+    const { user, router } = await openSettings('/settings?category=network');
+    await act(() =>
+      router.navigate({ to: '/settings', search: { category: 'display' } }),
+    );
+    const place = () => router.history.location.state.__TSR_index;
+    const base = place();
+    const zone = await screen.findByRole<HTMLInputElement>('combobox', {
+      name: 'Time zone',
+    });
+    const name = zone.value;
+    const stored = JSON.stringify(localStorage);
+    await user.click(zone);
+    await user.keyboard('new york');
+    await screen.findByRole('option', { name: 'America/New York' });
+    await waitFor(() => expect(place()).toBe(base + 1));
+    await act(async () => router.history.back());
+    await waitFor(() => expect(screen.queryByRole('listbox')).toBeNull());
+    expect(place()).toBe(base);
+    expect(router.state.location.search).toMatchObject({ category: 'display' });
+    expect(document.activeElement).toBe(zone);
+    // Nothing was chosen, so the field shows the current zone again.
+    await waitFor(() => expect(zone.value).toBe(name));
+    expect(JSON.stringify(localStorage)).toBe(stored);
+
+    // Closed any other way, the list leaves no entry behind.
+    await user.keyboard('new york');
+    await screen.findByRole('option', { name: 'America/New York' });
+    await waitFor(() => expect(place()).toBe(base + 1));
+    await user.click(screen.getByRole('option', { name: 'America/New York' }));
+    await waitFor(() => expect(place()).toBe(base));
+    expect(zone.value).toBe('America/New York');
   });
 
   it('keeps a letter typed before the next frame', async () => {

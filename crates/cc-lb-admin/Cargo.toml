@@ -54,6 +54,7 @@ cc-lb-vertex-auth = { path = "../cc-lb-vertex-auth" }
 cc-lb-wif.workspace = true
 cc-lb-wif-runtime.workspace = true
 tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
 http.workspace = true
 http-body-util.workspace = true
 figment.workspace = true
@@ -85,7 +86,6 @@ cc-lb-workspace-hack.workspace = true
 opentelemetry.workspace = true
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 tracing-opentelemetry.workspace = true
-tracing-subscriber.workspace = true
 wat.workspace = true
 rkyv = { workspace = true, features = ["std", "bytecheck"] }
 insta.workspace = true

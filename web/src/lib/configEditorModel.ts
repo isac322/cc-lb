@@ -799,9 +799,9 @@ const ADDRESS_FORMAT_MESSAGE =
   'Enter an IP address and port, e.g. 127.0.0.1:8080 or [::1]:8080.';
 
 /**
- * Local check for a socket address: IPv4 or bracketed IPv6 with a port in
- * 1–65535. The server resolves no host names here. Returns an error message,
- * or null.
+ * Local check for a socket address: IPv4 or bracketed IPv6 with a port, where
+ * 0 lets the system choose one. The server resolves no host names here.
+ * Returns an error message, or null.
  */
 function checkSocketAddress(input: string): string | null {
   let host: string;
@@ -820,11 +820,7 @@ function checkSocketAddress(input: string): string | null {
     if (!isValidIpv4(host)) return ADDRESS_FORMAT_MESSAGE;
   }
   if (!/^\d{1,5}$/.test(port)) return ADDRESS_FORMAT_MESSAGE;
-  const portNumber = Number(port);
-  if (portNumber < 1 || portNumber > 65535) {
-    return 'Port must be between 1 and 65535.';
-  }
-  return null;
+  return Number(port) > 65535 ? 'Port must be between 0 and 65535.' : null;
 }
 
 /**
@@ -2117,12 +2113,27 @@ const CONFIG_SETTING_TEXT: readonly (readonly [
       help: 'Must start with claude- or gpt-oss-. An older model may answer without starting the window.',
     },
   ],
-  ['scheduler.entity_concurrency', { name: 'Upstream jobs at the same time' }],
+  [
+    'scheduler.entity_concurrency',
+    {
+      name: 'Upstream jobs at the same time',
+      zero: { risk: '0 stops them, token refresh included.' },
+    },
+  ],
   [
     'scheduler.singleton_concurrency',
-    { name: 'Maintenance jobs at the same time' },
+    {
+      name: 'Maintenance jobs at the same time',
+      zero: { risk: '0 stops them, cleanup included.' },
+    },
   ],
-  ['scheduler.keepalive_concurrency', { name: 'Keepalives at the same time' }],
+  [
+    'scheduler.keepalive_concurrency',
+    {
+      name: 'Keepalives at the same time',
+      zero: { risk: '0 stops all keepalives.' },
+    },
+  ],
   [
     'scheduler.keepalive_dispatch_timeout_secs',
     { name: 'Keepalive timeout', help: 'Must stay below 60 seconds.' },
@@ -2503,24 +2514,13 @@ const CONFIG_SETTING_TEXT: readonly (readonly [
 ];
 
 /**
- * Smallest values cc-lb can work with, where the schema and the server's own
- * check accept less. First match wins.
+ * A minimum the server enforces but the schema cannot name: there every job
+ * has the same shape.
  */
-const CONFIG_MINIMUMS: readonly (readonly [ConfigPathMatcher, number])[] = [
-  ['scheduler.recurring_jobs.api_key_usage_poll.interval_secs', 60],
-  ['scheduler.recurring_jobs.*.interval_secs', 1],
-  ['scheduler.*_concurrency', 1],
-  ['scheduler.separate_pool.max_connections', 1],
-  ['scheduler.separate_pool.acquire_timeout_secs', 1],
-  ['storage.pool.max_connections', 1],
-  ['storage.pool.acquire_timeout_secs', 1],
-];
-
 export function configMinimum(path: string): number | undefined {
-  const segments = parseConfigPath(path);
-  return CONFIG_MINIMUMS.find(([pattern]) =>
-    matchPathSegments(pattern.split('.'), segments),
-  )?.[1];
+  return path === 'scheduler.recurring_jobs.api_key_usage_poll.interval_secs'
+    ? 60
+    : undefined;
 }
 
 const CONFIG_JOB_FIELD_NAMES: Readonly<Record<string, string>> = {

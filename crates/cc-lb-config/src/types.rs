@@ -545,16 +545,19 @@ pub const DEFAULT_PGBOUNCER_STATEMENT_CACHE_CAPACITY: usize = 100;
 #[serde(default, deny_unknown_fields)]
 pub struct PostgresPoolConfig {
     #[serde(default = "default_max_connections")]
+    #[schemars(range(min = 1))]
     pub max_connections: u32,
     #[serde(default = "default_min_connections")]
     pub min_connections: u32,
     #[serde(default = "default_acquire_timeout_secs")]
+    #[schemars(range(min = 1))]
     pub acquire_timeout_secs: u64,
     #[serde(default = "default_idle_timeout_secs")]
     pub idle_timeout_secs: u64,
     #[serde(default = "default_max_lifetime_secs")]
     pub max_lifetime_secs: u64,
     #[serde(default = "default_statement_timeout_secs")]
+    #[schemars(range(max = 2_147_483))]
     pub statement_timeout_secs: u64,
     #[serde(default = "default_test_before_acquire")]
     pub test_before_acquire: bool,
@@ -688,6 +691,7 @@ pub struct SchedulerPoolConfig {
     #[serde(default = "default_scheduler_pool_min_connections")]
     pub min_connections: u32,
     #[serde(default = "default_acquire_timeout_secs")]
+    #[schemars(range(min = 1))]
     pub acquire_timeout_secs: u64,
     #[serde(default = "default_idle_timeout_secs")]
     pub idle_timeout_secs: u64,

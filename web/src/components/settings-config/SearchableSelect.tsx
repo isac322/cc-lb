@@ -7,9 +7,11 @@ import {
   ComboboxItemIndicator,
   ComboboxList,
   ComboboxTrigger,
+  createComboboxController,
 } from '@ui-sdk/react/combobox';
 import { Check, ChevronDown } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
+import { usePopupHistory } from '../kit/usePopupHistory';
 import { cx, INPUT_CLASS } from '../ui/primitives';
 
 export interface SearchableOption {
@@ -33,6 +35,7 @@ export function SearchableSelect({
   // The chosen name stands in the field; only typed text narrows the list.
   const [typed, setTyped] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const popup = usePopupHistory(createComboboxController<string>);
   // Typing replaces the chosen name, also right after a choice.
   // biome-ignore lint/correctness/useExhaustiveDependencies: a choice counts too.
   useEffect(() => {
@@ -50,6 +53,7 @@ export function SearchableSelect({
   });
   return (
     <Combobox<string>
+      {...popup}
       value={value}
       query={typed ?? chosen?.label ?? value}
       filter={false}

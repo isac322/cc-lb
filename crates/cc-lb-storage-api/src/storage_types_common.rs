@@ -231,6 +231,20 @@ pub struct ConfigDraftState {
 pub struct HistoryEntry {
     pub revision: u64,
     pub applied_at_unix_secs: u64,
+    /// Whether the saved configuration was stored with this entry.
+    #[serde(default)]
+    pub has_config: bool,
+}
+
+/// One saved version of the config file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigVersion {
+    pub revision: u64,
+    pub applied_at_unix_secs: u64,
+    /// The file with its secrets redacted. `None` for a version written by a
+    /// release that recorded only its time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<serde_json::Value>,
 }
 
 const UNKNOWN_USAGE_DIMENSION: &str = "unknown";

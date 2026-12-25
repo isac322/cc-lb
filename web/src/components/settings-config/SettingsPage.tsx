@@ -69,7 +69,7 @@ import {
   SECRET_PATHS,
   scalarInfo,
   searchSettings,
-  secretError,
+  secretProblem,
 } from './settingRows';
 import { useSettingsSave } from './useSettingsSave';
 
@@ -266,7 +266,12 @@ export function SettingsPage({
         )
       : [];
     const secrets = SECRET_PATHS.flatMap((path): ListedIssue[] => {
-      const message = secretError(path, replacements?.[path] ?? null);
+      const message = secretProblem(
+        data,
+        model.source as JsonObject,
+        path,
+        replacements?.[path] ?? null,
+      );
       return message
         ? [{ path, message, severity: 'error', code: 'local' }]
         : [];
@@ -605,6 +610,7 @@ export function SettingsPage({
       return (
         <HistoryBackup
           data={data}
+          latest={latest}
           draft={draft}
           changeCount={changes.length}
           validation={validation}
@@ -612,6 +618,11 @@ export function SettingsPage({
           configError={editor.error}
           retrying={editor.isFetching}
           onRetry={() => void editor.refetch()}
+          onRestored={() => {
+            save.clearProblem();
+            setOpenRows(new Set());
+            setConflicts([]);
+          }}
         />
       );
     if (denied)

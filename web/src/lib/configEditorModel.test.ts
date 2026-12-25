@@ -928,14 +928,19 @@ describe('checkConfigScalar', () => {
     );
   });
 
-  it.each(['127.0.0.1:0', '127.0.0.1:65536', '[::1]:0', '[::1]:65536'])(
+  it.each(['127.0.0.1:65536', '[::1]:65536'])(
     'rejects the out-of-range port in %s',
     (value) => {
       expect(checkConfigScalar(value, address)).toBe(
-        'Port must be between 1 and 65535.',
+        'Port must be between 0 and 65535.',
       );
     },
   );
+
+  it('takes port 0, with which the system chooses one', () => {
+    expect(checkConfigScalar('127.0.0.1:0', address)).toBeNull();
+    expect(checkConfigScalar('[::1]:0', address)).toBeNull();
+  });
 
   it('never flags an unset value, which inherits', () => {
     expect(checkConfigScalar(undefined, address)).toBeNull();

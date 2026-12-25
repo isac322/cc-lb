@@ -3,7 +3,12 @@ import type {
   ConfigEditorResponse,
   ConfigValidationReport,
 } from '../../lib/api';
-import { ANTIGRAVITY_CLIENT_SECRET_PATH } from '../../lib/configEditorModel';
+import {
+  ANTIGRAVITY_CLIENT_SECRET_PATH,
+  getConfigValue,
+  setConfigValue,
+  unsetConfigValue,
+} from '../../lib/configEditorModel';
 import {
   currentDraft,
   draft,
@@ -16,7 +21,7 @@ import {
 import { cloneJson, isJsonObject, isSameJson, type JsonObject } from './schema';
 import { rebase, SECRET_PATHS, type SecretPath } from './settingRows';
 
-const NO_REPLACEMENTS: Replacements = {
+export const NO_REPLACEMENTS: Replacements = {
   'storage.url': null,
   'storage.pool.listener_url': null,
   [ANTIGRAVITY_CLIENT_SECRET_PATH]: null,
@@ -196,6 +201,57 @@ export function discardEdits(data: ConfigEditorResponse): () => boolean {
     });
     return true;
   };
+}
+
+/**
+ * The file as `version` had it, with the secrets of `file`. What only the
+ * deployment may change keeps its current value too, because the server
+ * refuses to save anything else.
+ */
+export function restoredFile(file: JsonObject, version: JsonObject) {
+  let value: unknown = version;
+  const keepCurrent = (path: string) => {
+    const current = getConfigValue(file, path);
+    value =
+      current === undefined || current === null
+        ? unsetConfigValue(value, path)
+        : setConfigValue(value, path, current);
+  };
+  keepCurrent('admin.auth');
+  keepCurrent('upstream_wif');
+  keepCurrent('listener.admin_addr');
+  // Of the storage settings only the PostgreSQL pool is not the deployment's.
+  keepCurrent('storage');
+  const isPostgres = (config: JsonObject) =>
+    getConfigValue(config, 'storage.kind') === 'postgres';
+  if (isPostgres(file) && isPostgres(version)) {
+    value = setConfigValue(
+      value,
+      'storage.pool',
+      getConfigValue(version, 'storage.pool') ?? {},
+    );
+    keepCurrent('storage.pool.listener_url');
+  }
+  // A stored secret cannot be read back, so no version takes it away. The
+  // server fills it in only where the draft has its marker.
+  for (const path of SECRET_PATHS)
+    if (getConfigValue(file, path)) keepCurrent(path);
+  return cloneJson(value as JsonObject);
+}
+
+/** Replaces the draft with a saved version; nothing is sent. */
+export function restoreVersion(
+  data: ConfigEditorResponse,
+  version: JsonObject,
+) {
+  const from = draft && !isBehind(draft, data) ? draft : fromServer(data);
+  publish({
+    ...from,
+    value: restoredFile(data.file_config, version),
+    generation: ++generation,
+    replacements: NO_REPLACEMENTS,
+    report: null,
+  });
 }
 
 /** Starts from the server's version. */

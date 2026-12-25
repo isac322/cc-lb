@@ -48,6 +48,7 @@ import {
   formatBound,
   formatInterval,
   formatSetting,
+  isSecretMissing,
   isSecretPath,
   JOB_FIELD_LABELS,
   localError,
@@ -60,7 +61,7 @@ import {
   type SettingRow,
   scalarInfo,
   schemaAtPath,
-  secretError,
+  secretProblem,
   settingRisk,
 } from './settingRows';
 
@@ -630,8 +631,9 @@ function SecretRow({ path }: { path: SecretPath }) {
   const replacement = replacements[path];
   const format = formatHint(path, 'string');
   const word = path === ANTIGRAVITY_CLIENT_SECRET_PATH ? 'secret' : 'URL';
-  const stored = reading.draft !== undefined;
-  const problem = secretError(path, replacement);
+  const missing = isSecretMissing(data, value, path);
+  const stored = reading.draft !== undefined && !missing;
+  const problem = secretProblem(data, value, path, replacement);
   const local = typing === path ? null : problem;
   const messages = local
     ? [{ text: local, error: true }]
@@ -712,7 +714,7 @@ function SecretRow({ path }: { path: SecretPath }) {
               name={name}
               path={path}
               changed={replacement !== null || reading.changed}
-              isSet={stored}
+              isSet={reading.draft !== undefined}
               defaultText={null}
               onDone={done}
               onReset={() => {

@@ -20,6 +20,7 @@ import {
   getConfigValue,
   isNullableConfigSchema,
   isRetiredSetting,
+  OPAQUE_STORAGE_URL_SENTINEL,
   parseConfigPath,
   resolveConfigSchema,
   setConfigValue,
@@ -602,7 +603,7 @@ export function scalarInfo(
   return info;
 }
 
-/** What is wrong with a web address, by the rules the server applies. */
+/** What is wrong with a web address, by the rules cc-lb works with. */
 function webUrlError(
   path: string,
   info: ScalarInfo,
@@ -612,6 +613,14 @@ function webUrlError(
   const isProxyUrl = path === 'listener.public_proxy_url';
   // Where the server takes any text, an empty one turns the setting off.
   if (text === '' && !info.uri && !isProxyUrl) return null;
+  // The exporter has no TLS, but takes more than URLs; the server checks those.
+  if (path === 'observability.otlp_endpoint')
+    return /\s|^https:/i.test(text)
+      ? 'Enter a URL starting with http://.'
+      : null;
+  // An app may be called back at an address of its own scheme.
+  if (path.endsWith('redirect_uri') && !/\s/.test(text) && URL.canParse(text))
+    return null;
   if (/\s/.test(text) || !/^https?:\/\/[^/]/i.test(text) || !URL.canParse(text))
     return 'Enter a full URL, starting with https:// or http://.';
   if (!isProxyUrl) return null;
@@ -633,6 +642,31 @@ export function secretError(
   return /^postgres(ql)?:\/\/[^/?#]/i.test(text) && URL.canParse(text)
     ? null
     : 'Enter a full URL, starting with postgres://.';
+}
+
+/** The draft keeps "the stored secret", as after a restore, but none is stored. */
+export function isSecretMissing(
+  data: ConfigEditorResponse,
+  value: JsonObject,
+  path: string,
+): boolean {
+  return (
+    isSecretPath(path) &&
+    getConfigValue(value, path) === OPAQUE_STORAGE_URL_SENTINEL &&
+    !getConfigValue(data.file_config, path)
+  );
+}
+
+/** What is wrong with a secret of the draft. */
+export function secretProblem(
+  data: ConfigEditorResponse,
+  value: JsonObject,
+  path: SecretPath,
+  replacement: string | null,
+): string | null {
+  return replacement === null && isSecretMissing(data, value, path)
+    ? 'Enter a value.'
+    : secretError(path, replacement);
 }
 
 /** The range cc-lb works with; the schema alone allows more. */
@@ -673,7 +707,10 @@ export function localError(
   if (info.type !== 'text') return null;
   const options = configSettingText(path).text?.options;
   if (options)
-    return typeof value !== 'string' || Object.hasOwn(options, value)
+    return typeof value !== 'string' ||
+      Object.hasOwn(options, value) ||
+      (path.endsWith('.sslmode') &&
+        Object.hasOwn(options, value.toLowerCase().replaceAll('_', '-')))
       ? null
       : 'Choose one of the listed values.';
   const { presentation } = classifyConfigLeaf(path, 'string');
@@ -685,9 +722,12 @@ export function localError(
       ? { kind: 'address' }
       : {
           kind: 'string',
-          // The server opens or reads these at startup.
+          // The server opens or reads these at startup. Without a cache file
+          // it only downloads the prices again.
           required:
-            info.required || presentation === 'path' || presentation === 'env',
+            info.required ||
+            presentation === 'env' ||
+            (presentation === 'path' && path !== 'price_catalog.cache_path'),
         },
   );
 }
@@ -849,7 +889,8 @@ export function formatInterval(
   seconds: unknown,
   locale: string,
 ): string {
-  const unit = SECOND_UNITS.find(({ factor }) => factor === seconds);
+  // The scheduler takes 0 for 1.
+  const unit = SECOND_UNITS.find(({ factor }) => factor === (seconds || 1));
   return `Every ${unit ? unit.label.slice(0, -1) : formatSetting(path, seconds, locale)}`;
 }
 
@@ -1012,6 +1053,8 @@ export interface SettingChange {
   /** Used where a side leaves the setting out. */
   fallback: unknown;
   secret: boolean;
+  /** The secret is said to stay, but the file has none. */
+  missing: boolean;
   /** Why this change needs a second look; null for an ordinary one. */
   risk: string | null;
   /** Set outside the file, so the file's value has no effect. */
@@ -1085,6 +1128,7 @@ export function listChanges(
         after: getConfigValue(value, path),
         fallback,
         secret: isSecretPath(path) || Boolean(override?.sensitive),
+        missing: isSecretMissing(data, value, path),
         risk: settingRisk(path, draft ?? fallback),
         override,
       };

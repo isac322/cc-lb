@@ -9,22 +9,15 @@ import {
 } from '../../lib/api';
 import { useOrdinaryPermission } from '../../lib/authSession';
 import { reportFailure } from '../../lib/errors';
-import { useConfigHistory } from '../../lib/queries';
 import { ValueRow } from '../kit/ValueRow';
 import { LoadFailure } from '../ui/LoadFailure';
 import { PermissionState } from '../ui/PermissionState';
-import { Button, Notice, Skeleton } from '../ui/primitives';
+import { Button, Notice } from '../ui/primitives';
 import { RelativeTime } from '../ui/RelativeTime';
-import {
-  Table,
-  TableCell,
-  TableHead,
-  TableHeadCell,
-  TableRow,
-} from '../ui/Table';
 import type { SettingsDraft } from './draftState';
 import { isLocallyEdited } from './draftStore';
 import { PlaceGroup, PlaceHeading } from './PlaceHeading';
+import { SavedVersions } from './SavedVersions';
 import { ConfigKey } from './SettingRowView';
 import { reportIssues, reportIsValid } from './settingRows';
 import type { SettingsSave } from './useSettingsSave';
@@ -175,59 +168,6 @@ function ConfigFile({
   );
 }
 
-function SavedVersions() {
-  const history = useConfigHistory();
-  const entries = history.data?.entries ?? [];
-  if (isPermissionDenied(history.error)) return null;
-  return (
-    <PlaceGroup title="Saved versions">
-      {history.isError ? (
-        <LoadFailure
-          className="mb-3"
-          what="the saved versions"
-          stale={history.data !== undefined}
-          error={history.error}
-          retrying={history.isFetching}
-          onRetry={() => void history.refetch()}
-        />
-      ) : null}
-      {history.isPending ? (
-        <div aria-busy="true" className="flex flex-col gap-4 py-2">
-          <Skeleton className="h-4 w-48" />
-          <Skeleton className="h-4 w-44" />
-        </div>
-      ) : entries.length > 0 ? (
-        <Table data-testid="config-history">
-          <TableHead sticky={false}>
-            <tr>
-              <TableHeadCell>Saved</TableHeadCell>
-              <TableHeadCell numeric>Revision</TableHeadCell>
-            </tr>
-          </TableHead>
-          <tbody>
-            {entries.map((entry) => (
-              <TableRow key={entry.revision}>
-                <TableCell>
-                  <RelativeTime
-                    ts={new Date(entry.saved_at_unix_secs * 1000)}
-                  />
-                </TableCell>
-                <TableCell className="text-right text-text-muted tabular-nums">
-                  {entry.revision}
-                </TableCell>
-              </TableRow>
-            ))}
-          </tbody>
-        </Table>
-      ) : history.isError ? null : (
-        <p className="text-body text-text-muted">
-          Nothing saved from this console yet.
-        </p>
-      )}
-    </PlaceGroup>
-  );
-}
-
 function ExportConfiguration() {
   const [pending, setPending] = useState(false);
   // Rejects a second press that lands before the button renders as busy.
@@ -270,6 +210,7 @@ function ExportConfiguration() {
 
 export function HistoryBackup({
   data,
+  latest,
   draft,
   changeCount,
   validation,
@@ -277,8 +218,11 @@ export function HistoryBackup({
   configError,
   retrying,
   onRetry,
+  onRestored,
 }: {
   data: ConfigEditorResponse | undefined;
+  /** `data` compares with the file the draft was made on; this never does. */
+  latest: ConfigEditorResponse | undefined;
   draft: SettingsDraft | null;
   changeCount: number;
   /** Result of the check of exactly this draft, if it was checked. */
@@ -287,6 +231,8 @@ export function HistoryBackup({
   configError: unknown;
   retrying: boolean;
   onRetry: () => void;
+  /** A saved version took the place of the draft. */
+  onRestored: () => void;
 }) {
   const canExportResources = useOrdinaryPermission()('resources:export');
   return (
@@ -314,7 +260,12 @@ export function HistoryBackup({
           />
         </PlaceGroup>
       ) : null}
-      <SavedVersions />
+      <SavedVersions
+        data={latest}
+        hasDraft={changeCount > 0}
+        busy={save.stage !== null}
+        onRestored={onRestored}
+      />
       {canExportResources ? <ExportConfiguration /> : null}
     </>
   );
