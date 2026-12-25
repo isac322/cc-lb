@@ -33,6 +33,22 @@ pub(crate) enum CompatResponseKind {
     Transcription { format: TranscriptFormat },
 }
 
+impl CompatResponseKind {
+    /// Returns `true` when the translated upstream call expects an SSE stream,
+    /// including plans whose downstream client asked for a buffered response
+    /// aggregated locally by cc-lb.
+    pub(crate) fn streams_upstream_sse(&self) -> bool {
+        matches!(
+            self,
+            Self::ResponsesAggregate { .. }
+                | Self::ResponsesStream { .. }
+                | Self::Compact
+                | Self::Chat { .. }
+                | Self::ImagesStream { .. }
+        )
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct PreparedCompatRequest {
     pub path: String,
