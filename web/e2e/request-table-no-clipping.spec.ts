@@ -549,12 +549,12 @@ for (const { name, url } of ROUTES.filter(({ name }) => name !== 'logs')) {
     await expect(row).toBeVisible();
     const count = await table.locator('[data-request-id]').count();
     // Until the whole box is on screen the wheel moves the page.
-    await page
-      .locator('section')
-      .filter({ has: table })
-      .last()
-      .evaluate((box) => box.scrollIntoView({ block: 'end' }));
-    await row.hover();
+    const box = page.locator('section').filter({ has: table }).last();
+    await box.evaluate((element) => element.scrollIntoView({ block: 'end' }));
+    await expect(box).toHaveCSS('overflow-y', 'auto');
+    // `hover` may scroll the page on a second try, and the box off the screen.
+    const { x, y, width, height } = (await row.boundingBox())!;
+    await page.mouse.move(x + width / 2, y + height / 2);
     const head = table.locator('thead');
     const before = (await head.boundingBox())!.y;
     await page.mouse.wheel(0, 200);

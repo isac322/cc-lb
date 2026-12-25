@@ -269,7 +269,6 @@ function useBoxScroll(ref: RefObject<HTMLElement | null>, boxed: boolean) {
       const whole = rect.bottom <= bottom + 1 || rect.top <= top + 1;
       // Until then the wheel and a finger move the page.
       box.style.overflowY = whole ? '' : 'hidden';
-      box.style.scrollbarGutter = overflows ? 'stable' : '';
       if (overflows) box.tabIndex = 0;
       else box.removeAttribute('tabindex');
     };
@@ -509,8 +508,10 @@ export function RequestEventsFeed({
           onKeyDown={pageThroughRows}
           className={
             // The side room keeps the mark of a selected row inside the box.
+            // The scrollbar has its place from the start: a list that starts or
+            // stops to overflow would get another width, and with it other rows.
             boxed
-              ? '-mx-3 max-h-[min(30rem,60vh)] overflow-y-auto rounded-xs px-3 outline-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent [--shell-bottom:0px] [--shell-top:0px]'
+              ? '-mx-3 max-h-[min(30rem,60vh)] overflow-y-auto [scrollbar-gutter:stable] rounded-xs px-3 outline-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent [--shell-bottom:0px] [--shell-top:0px]'
               : undefined
           }
           {...reading}

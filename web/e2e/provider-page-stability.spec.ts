@@ -77,6 +77,11 @@ async function watchHeadings(page: Page) {
   });
 }
 
+const frames = (page: Page, count: number) =>
+  page.evaluate(async (left) => {
+    for (let i = left; i > 0; i -= 1) await new Promise(requestAnimationFrame);
+  }, count);
+
 const places = (page: Page) =>
   page.evaluate(() => (window as unknown as { places: Record<string, string[]> }).places);
 
@@ -156,13 +161,9 @@ async function open(
       release[name]?.();
       await answered;
     } else release[name]?.();
-    await page.evaluate(
-      () =>
-        new Promise((resolve) => {
-          requestAnimationFrame(() => requestAnimationFrame(resolve));
-        }),
-    );
+    await frames(page, 2);
   }
+  return release;
 }
 
 const CASES = [
@@ -184,11 +185,40 @@ for (const width of [1440, 768, 390]) {
           Math.min(page_.principals, 10),
         );
         await expect(page.getByTestId('problem-line')).toHaveCount(page_.notice ? 1 : 0);
+        await expect(page.getByRole('heading', { name: 'No requests yet' })).toBeVisible();
+        // What a new size of something changes is drawn some frames later.
+        await frames(page, 5);
         for (const [heading, tops] of Object.entries(await places(page)))
           expect(tops, heading).toHaveLength(1);
       });
     }
   }
+
+  test(`an empty list of requests stays in place at ${width}px when it answers last`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width, height: 900 });
+    const release = await open(page, '/providers/anthropic', {
+      principals: 3,
+      notice: true,
+      order: ORDER.filter((name) => name !== 'events'),
+    });
+    // The loading rows are on show, and more of them than the box can hold.
+    await expect(page.getByRole('heading', { name: 'Latest requests' })).toBeVisible();
+    await frames(page, 5);
+    // Not every run draws the frame between two shapes, so compare them too.
+    const shape = () =>
+      page
+        .getByRole('region', { name: 'Latest requests' })
+        .locator('[data-rows]')
+        .evaluate((rows) => [rows.getAttribute('data-rows'), rows.getBoundingClientRect().width]);
+    const loading = await shape();
+    release.events?.();
+    await expect(page.getByRole('heading', { name: 'No requests yet' })).toBeVisible();
+    await frames(page, 5);
+    expect(await shape()).toEqual(loading);
+    expect((await places(page))['No requests yet']).toHaveLength(1);
+  });
 
   for (const [direction, order] of [
     ['first to last', ORDER],
