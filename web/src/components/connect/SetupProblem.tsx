@@ -6,6 +6,31 @@ import type { ConnectSetup } from './useConnectSetup';
 const TEXT_LINK_CLASS =
   'touch-target rounded-xs text-accent-text underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2';
 
+/** What a link brought along that the reader should know before copying. */
+export function LinkNotices({ setup }: { setup: ConnectSetup }) {
+  return (
+    <>
+      {setup.linkedHosts.length > 0 ? (
+        <Notice
+          tone="warning"
+          title={`This link uses ${setup.linkedHosts.join(' and ')}, not this server’s address`}
+          action={
+            <Button onClick={setup.useServerAddress}>
+              Use this server’s address
+            </Button>
+          }
+        />
+      ) : null}
+      {setup.linkOutdated ? (
+        <Notice
+          tone="warning"
+          title={`This link names ${setup.linkOutdated} that is no longer available`}
+        />
+      ) : null}
+    </>
+  );
+}
+
 /** What the server is missing before the chosen sign-in can work. */
 export function SetupProblem({
   setup,

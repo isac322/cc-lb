@@ -12,7 +12,6 @@ import {
   SegmentedControl,
 } from '../ui/primitives';
 import { Select, type SelectOption } from '../ui/Select';
-import type { SetupFormat } from './SetupText';
 import type { ConnectField, ConnectSetup } from './useConnectSetup';
 
 const AUTH_MODE_OPTIONS: readonly (SelectOption & { value: UserAuthMode })[] = [
@@ -183,6 +182,7 @@ function FederationFields({ setup }: { setup: ConnectSetup }) {
               value={setup.cfAppUrl}
               error={setup.errors.cfAppUrl}
               onChange={setup.setCfAppUrl}
+              onCommit={() => setup.commit('access_url')}
             />
           ) : setup.authMode === 'oidc' ? (
             <TextField
@@ -191,13 +191,19 @@ function FederationFields({ setup }: { setup: ConnectSetup }) {
               placeholder={
                 setup.issuer?.audiences[0] ?? '<your-oidc-client-id>'
               }
+              field="clientId"
+              error={setup.errors.clientId}
               onChange={setup.setOidcClientId}
+              onCommit={() => setup.commit('client_id')}
             />
           ) : (
             <TextField
               label="Assertion token file path"
               value={setup.assertionFile}
+              field="tokenFile"
+              error={setup.errors.tokenFile}
               onChange={setup.setAssertionFile}
+              onCommit={() => setup.commit('token_file')}
             />
           )}
           <TextField
@@ -206,6 +212,7 @@ function FederationFields({ setup }: { setup: ConnectSetup }) {
             value={setup.profileName}
             error={setup.errors.profile}
             onChange={setup.setProfileName}
+            onCommit={() => setup.commit('profile')}
           />
           <TextField
             label="Config path (Unix)"
@@ -213,6 +220,7 @@ function FederationFields({ setup }: { setup: ConnectSetup }) {
             value={setup.configPath}
             error={setup.errors.configPath}
             onChange={setup.setConfigPath}
+            onCommit={() => setup.commit('config')}
           />
         </>
       )}
@@ -221,15 +229,7 @@ function FederationFields({ setup }: { setup: ConnectSetup }) {
 }
 
 /** Everything that changes the generated text, except the tool. */
-export function SignInFields({
-  setup,
-  format,
-  onFormatChange,
-}: {
-  setup: ConnectSetup;
-  format: SetupFormat;
-  onFormatChange: (format: SetupFormat) => void;
-}) {
+export function SignInFields({ setup }: { setup: ConnectSetup }) {
   const federated = !setup.undecided && setup.authKind === 'federation';
   const configured =
     federated && !setup.loading && setup.problem !== 'federation-missing';
@@ -267,7 +267,7 @@ export function SignInFields({
             placeholder={setup.defaultOrigin}
             error={setup.errors.origin}
             onChange={setup.setOrigin}
-            onCommit={setup.commitOrigin}
+            onCommit={() => setup.commit('origin')}
           />
           {setup.origin !== setup.defaultOrigin ? (
             <Button
@@ -286,8 +286,8 @@ export function SignInFields({
           <SegmentedControl
             ariaLabel="Setup output format"
             className="self-start"
-            value={format}
-            onChange={onFormatChange}
+            value={setup.format}
+            onChange={setup.setFormat}
             options={[
               { value: 'prompt', label: 'Agent prompt' },
               { value: 'manual', label: 'Manual snippets' },

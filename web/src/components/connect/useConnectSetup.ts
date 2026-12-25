@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   type FederationIssuer,
   type FederationRule,
@@ -26,6 +26,7 @@ import {
   type ConnectGeneratorInput,
   validateStaticProxyOrigin,
 } from './connectGenerators';
+import type { SetupFormat } from './SetupText';
 
 const LAST_TOOL_KEY = 'cclb.connect.tool';
 
@@ -104,9 +105,16 @@ export interface ConnectSetup {
   origin: string;
   defaultOrigin: string;
   setOrigin: (origin: string) => void;
-  /** Leaving the field: an empty one returns to the default. */
-  commitOrigin: () => void;
   resetOrigin: () => void;
+  /** Leaving a text field: a valid value goes into the address. */
+  commit: (field: TypedChoice) => void;
+  /** Other hosts that the opened link, not the reader, put into the setup. */
+  linkedHosts: readonly string[];
+  useServerAddress: () => void;
+  /** What the opened link names and the server no longer offers. */
+  linkOutdated: 'an identity provider' | 'a mapping rule' | null;
+  format: SetupFormat;
+  setFormat: (format: SetupFormat) => void;
   issuers: readonly FederationIssuer[];
   issuer: FederationIssuer | null;
   selectIssuer: (id: string) => void;
@@ -131,20 +139,16 @@ export interface ConnectSetup {
 
 /**
  * Every choice behind the generated setup. The sign-in is worked out from the
- * server's own settings until the reader picks something else; nothing here is
- * saved on the server.
+ * server's own settings until the reader picks something else. Every choice is
+ * in the address, so its link opens the same setup; nothing is saved on the
+ * server.
  */
-export function useConnectSetup({
-  auth,
-  tool,
-  onAuthChange,
-  onToolChange,
-}: {
-  auth: ConnectAuthKind | undefined;
-  tool: ConnectClientId | undefined;
-  onAuthChange: (auth: ConnectAuthKind) => void;
-  onToolChange: (tool: ConnectClientId) => void;
-}): ConnectSetup {
+export function useConnectSetup(
+  /** The choices in the address. */
+  search: ConnectSearch,
+  /** Writes changed choices to the address. */
+  onChange: (change: ConnectSearch) => void,
+): ConnectSetup {
   const status = useStatus();
   const issuersQuery = useFederationIssuers();
   const rulesQuery = useFederationRules();
@@ -152,33 +156,45 @@ export function useConnectSetup({
   const connectQuery = useFederationConnect();
   const principalsQuery = usePrincipals();
 
-  const [pickedAuth, setPickedAuth] = useState(auth);
-  const [client, setClient] = useState<ConnectClientId>(
-    () => tool ?? readLastTool(),
-  );
+  // The address follows a moment later, and typed text only on leaving.
+  const [choices, setChoices] = useState(search);
+  const seen = useRef(search);
   useEffect(() => {
-    if (auth) setPickedAuth(auth);
-  }, [auth]);
+    // Back, or another link to this page: take over what changed there.
+    const before = seen.current;
+    seen.current = search;
+    const keys = new Set([
+      ...Object.keys(before),
+      ...Object.keys(search),
+    ]) as Set<keyof ConnectSearch>;
+    const changed = [...keys].filter((key) => before[key] !== search[key]);
+    if (changed.length === 0) return;
+    setChoices((current) => ({
+      ...current,
+      ...Object.fromEntries(changed.map((key) => [key, search[key]])),
+    }));
+  }, [search]);
+  const typedHere = useRef(new Set<TypedChoice>());
+
+  const client = choices.tool ?? readLastTool();
+  // The last tool is remembered here only, so the link has to name it.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: runs when the address names no tool.
   useEffect(() => {
-    if (tool) setClient(tool);
-  }, [tool]);
+    if (!search.tool) onChange({ tool: client });
+  }, [search.tool]);
 
-  const [issuerId, setIssuerId] = useState('');
-  const [ruleId, setRuleId] = useState('');
-  const [pickedMode, setPickedMode] = useState<UserAuthMode | null>(null);
-  const [profileName, setProfileName] = useState(DEFAULT_PROFILE);
-  const [configPath, setConfigPath] = useState(DEFAULT_CONFIG_PATH);
-  const [oidcClientId, setOidcClientId] = useState('');
-  const [assertionFile, setAssertionFile] = useState(DEFAULT_ASSERTION_FILE);
+  const pickedAuth = choices.auth;
+  const profileName = choices.profile ?? DEFAULT_PROFILE;
+  const configPath = choices.config ?? DEFAULT_CONFIG_PATH;
+  const oidcClientId = choices.client_id ?? '';
+  const assertionFile = choices.token_file ?? DEFAULT_ASSERTION_FILE;
 
-  // Null until typed: both follow the server's address.
+  // Until chosen, both follow the server's address.
   const defaultOrigin = resolveDefaultProxyOrigin(
     status.data?.public_proxy_url,
   );
-  const [typedOrigin, setTypedOrigin] = useState<string | null>(null);
-  const [typedCfAppUrl, setCfAppUrl] = useState<string | null>(null);
-  const origin = typedOrigin ?? defaultOrigin;
-  const cfAppUrl = typedCfAppUrl ?? defaultOrigin;
+  const origin = choices.origin ?? defaultOrigin;
+  const cfAppUrl = choices.access_url ?? defaultOrigin;
 
   const keysDisabled = status.data?.proxy_keys_disabled === true;
   const connect = connectQuery.data;
@@ -221,7 +237,7 @@ export function useConnectSetup({
       ? 'federation'
       : 'static');
   const issuer =
-    issuers.find((candidate) => candidate.id === issuerId) ??
+    issuers.find((candidate) => candidate.id === choices.issuer) ??
     workingIssuer ??
     issuers[0] ??
     null;
@@ -235,8 +251,8 @@ export function useConnectSetup({
     Boolean(issuer?.proxy_header?.trim()) && issuerRules.length > 0;
   const inferredMode = inferAuthModeForIssuer(issuer);
   const authMode: UserAuthMode =
-    pickedMode && (pickedMode !== 'proxy_header' || supportsProxyHeader)
-      ? pickedMode
+    choices.mode && (choices.mode !== 'proxy_header' || supportsProxyHeader)
+      ? choices.mode
       : inferredMode === 'proxy_header' && !supportsProxyHeader
         ? 'cloudflare_access'
         : inferredMode;
@@ -249,6 +265,14 @@ export function useConnectSetup({
     cfAppUrl:
       usesHelper && authMode === 'cloudflare_access'
         ? validateEndpointInput(cfAppUrl, 'Access application URL')
+        : null,
+    clientId:
+      usesHelper && authMode === 'oidc'
+        ? lineError(oidcClientId, 'OIDC client ID')
+        : null,
+    tokenFile:
+      usesHelper && authMode === 'workload_file'
+        ? lineError(assertionFile, 'Assertion token file path')
         : null,
   };
 
@@ -280,9 +304,11 @@ export function useConnectSetup({
   const hasSetup = !loading && !undecided && !WITHOUT_SETUP.includes(problem);
   const fields: readonly ConnectField[] = [
     'origin',
+    'cfAppUrl',
+    'clientId',
+    'tokenFile',
     'profile',
     'configPath',
-    'cfAppUrl',
   ];
   const invalidField = hasSetup
     ? (fields.find((field) => errors[field] !== null) ?? null)
@@ -301,24 +327,74 @@ export function useConnectSetup({
           issuer,
           rule: authMode === 'proxy_header' ? null : rule,
           cfAppUrl: errors.cfAppUrl ? '' : cfAppUrl,
-          oidcClientId,
-          assertionFilePath: assertionFile,
+          oidcClientId: errors.clientId ? '' : oidcClientId,
+          assertionFilePath: errors.tokenFile ? '' : assertionFile,
         },
       }
     : null;
 
+  const write = (change: ConnectSearch) => {
+    setChoices((current) => ({ ...current, ...change }));
+    onChange(change);
+  };
+  /**
+   * A choice under Options also names what it was made for, so the link keeps
+   * its meaning when the server's default sign-in changes.
+   */
+  const choose = (change: ConnectSearch) =>
+    write({
+      ...(loading || undecided
+        ? {}
+        : authKind === 'static'
+          ? { auth: authKind }
+          : { auth: authKind, issuer: issuer?.id }),
+      ...change,
+    });
+  const type = (field: TypedChoice) => (value: string) => {
+    typedHere.current.add(field);
+    setChoices((current) => ({ ...current, [field]: value }));
+  };
+  const typed: Record<
+    TypedChoice,
+    { fallback: string; error: string | null; optional?: boolean }
+  > = {
+    origin: { fallback: defaultOrigin, error: errors.origin, optional: true },
+    access_url: { fallback: defaultOrigin, error: errors.cfAppUrl },
+    client_id: { fallback: '', error: errors.clientId },
+    token_file: { fallback: DEFAULT_ASSERTION_FILE, error: errors.tokenFile },
+    profile: { fallback: DEFAULT_PROFILE, error: errors.profile },
+    config: { fallback: DEFAULT_CONFIG_PATH, error: errors.configPath },
+  };
+  const fromLink = (field: 'origin' | 'access_url', value: string) =>
+    choices[field] !== undefined &&
+    value !== defaultOrigin &&
+    !typedHere.current.has(field);
+  const linkedHosts =
+    hasSetup && !status.isPending
+      ? [
+          ...(fromLink('origin', origin) && !errors.origin ? [origin] : []),
+          ...(usesHelper &&
+          authMode === 'cloudflare_access' &&
+          fromLink('access_url', cfAppUrl) &&
+          !errors.cfAppUrl
+            ? [cfAppUrl]
+            : []),
+        ].map((url) => new URL(url).host)
+      : [];
+
   return {
     client,
     selectClient(next) {
-      setClient(next);
       storeLastTool(next);
-      onToolChange(next);
+      write({ tool: next });
     },
     authKind,
     undecided,
     selectAuth(next) {
-      setPickedAuth(next);
-      onAuthChange(next);
+      choose({
+        auth: next,
+        ...(next === 'federation' ? { issuer: issuer?.id } : {}),
+      });
     },
     loading,
     problem,
@@ -333,37 +409,63 @@ export function useConnectSetup({
     invalidField,
     origin,
     defaultOrigin,
-    setOrigin: setTypedOrigin,
-    commitOrigin() {
-      if (typedOrigin === null) return;
-      const trimmed = typedOrigin.trim();
-      setTypedOrigin(trimmed && trimmed !== defaultOrigin ? trimmed : null);
-    },
+    setOrigin: type('origin'),
     resetOrigin() {
-      setTypedOrigin(null);
+      choose({ origin: undefined });
+    },
+    commit(field) {
+      const value = choices[field]?.trim();
+      if (value === undefined) return;
+      const { fallback, error, optional } = typed[field];
+      const next = value && value !== fallback ? value : undefined;
+      // A wrong value stays in its field, where its error is.
+      if (error && (value || !optional)) return;
+      if (next === search[field]) {
+        setChoices((current) => ({ ...current, [field]: next }));
+        return;
+      }
+      choose({ [field]: next });
+    },
+    linkedHosts: [...new Set(linkedHosts)],
+    useServerAddress() {
+      choose({ origin: undefined, access_url: undefined });
+    },
+    linkOutdated:
+      !hasSetup || authKind !== 'federation'
+        ? null
+        : choices.issuer && issuer?.id !== choices.issuer
+          ? 'an identity provider'
+          : choices.rule && authMode !== 'proxy_header' && !rule
+            ? 'a mapping rule'
+            : null,
+    format: choices.output ?? 'prompt',
+    setFormat(next) {
+      choose({ output: next === 'prompt' ? undefined : next });
     },
     issuers,
     issuer,
     selectIssuer(next) {
-      setIssuerId(next);
-      setRuleId('');
-      setPickedMode(null);
+      choose({ issuer: next, rule: undefined, mode: undefined });
     },
     issuerRules,
     ruleId: rule?.id ?? '',
-    setRuleId,
+    setRuleId(next) {
+      choose({ rule: next || undefined });
+    },
     supportsProxyHeader,
     authMode,
-    setAuthMode: setPickedMode,
+    setAuthMode(next) {
+      choose({ mode: next });
+    },
     profileName,
-    setProfileName,
+    setProfileName: type('profile'),
     configPath,
-    setConfigPath,
+    setConfigPath: type('config'),
     cfAppUrl,
-    setCfAppUrl,
+    setCfAppUrl: type('access_url'),
     oidcClientId,
-    setOidcClientId,
+    setOidcClientId: type('client_id'),
     assertionFile,
-    setAssertionFile,
+    setAssertionFile: type('token_file'),
   };
 }

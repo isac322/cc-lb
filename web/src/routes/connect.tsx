@@ -2,14 +2,10 @@ import { createFileRoute, Link, useNavigate } from '@tanstack/react-router';
 import { ChevronDown } from 'lucide-react';
 import { useEffect, useId, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
-import { isConnectClientId } from '../components/connect/clients';
-import type {
-  ConnectAuthKind,
-  ConnectClientId,
-} from '../components/connect/connectGenerators';
+import { parseConnectSearch } from '../components/connect/connectSearch';
 import { ProviderEndpoints } from '../components/connect/ProviderEndpoints';
-import { SetupProblem } from '../components/connect/SetupProblem';
-import { type SetupFormat, SetupText } from '../components/connect/SetupText';
+import { LinkNotices, SetupProblem } from '../components/connect/SetupProblem';
+import { SetupText } from '../components/connect/SetupText';
 import {
   SignInFields,
   signInSummary,
@@ -25,41 +21,22 @@ import {
 } from '../components/ui/primitives';
 
 export const Route = createFileRoute('/connect')({
-  validateSearch: (
-    search: Record<string, unknown>,
-  ): {
-    auth?: ConnectAuthKind;
-    tool?: ConnectClientId;
-  } => ({
-    auth:
-      search.auth === 'federation' || search.auth === 'static'
-        ? search.auth
-        : undefined,
-    tool: isConnectClientId(search.tool) ? search.tool : undefined,
-  }),
+  validateSearch: parseConnectSearch,
   component: ConnectPage,
 });
 
 function ConnectPage() {
   const search = Route.useSearch();
   const navigate = useNavigate({ from: Route.fullPath });
-  const setup = useConnectSetup({
-    auth: search.auth,
-    tool: search.tool,
-    onAuthChange: (auth) =>
+  const setup = useConnectSetup(
+    search,
+    (change) =>
       void navigate({
-        search: (prev) => ({ ...prev, auth }),
+        search: (prev) => ({ ...prev, ...change }),
         replace: true,
         resetScroll: false,
       }),
-    onToolChange: (tool) =>
-      void navigate({
-        search: (prev) => ({ ...prev, tool }),
-        replace: true,
-        resetScroll: false,
-      }),
-  });
-  const [format, setFormat] = useState<SetupFormat>('prompt');
+  );
   const optionsId = useId();
   const optionsRef = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
@@ -126,11 +103,7 @@ function ConnectPage() {
             ref={optionsRef}
             className="mt-2 border-t border-subtle pt-5"
           >
-            <SignInFields
-              setup={setup}
-              format={format}
-              onFormatChange={setFormat}
-            />
+            <SignInFields setup={setup} />
           </div>
         ) : null}
         <div className={cx('flex flex-col gap-5', shown ? 'mt-5' : 'mt-2')}>
@@ -152,10 +125,11 @@ function ConnectPage() {
                   focusOption('[role=radio][aria-checked=true]');
                 }}
               />
+              <LinkNotices setup={setup} />
               {setup.input ? (
                 <SetupText
                   input={setup.input}
-                  format={format}
+                  format={setup.format}
                   invalidField={setup.invalidField}
                   onInvalid={() => focusOption('[aria-invalid=true]')}
                 />
