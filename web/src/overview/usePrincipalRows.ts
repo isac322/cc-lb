@@ -1,9 +1,11 @@
 import { useMemo } from 'react';
 import { isPermissionDenied } from '../lib/api';
 import { useShownRange } from '../lib/hooks/useShownRange';
+import { isAwaited } from '../lib/isAwaited';
 import type { ProviderFamily } from '../lib/providers';
 import {
   usePrincipalNameMap,
+  usePrincipals,
   usePrincipalTotalsByProvider,
 } from '../lib/queries';
 import type { TimePreset } from '../lib/timePresets';
@@ -16,6 +18,8 @@ export function usePrincipalRows(
   providers: readonly ProviderFamily[],
 ) {
   const names = usePrincipalNameMap();
+  // Without the names no row is final, and nobody would seem to exist.
+  const naming = isAwaited(usePrincipals());
   const usage = usePrincipalTotalsByProvider(range, stepFor(range), providers);
   const shownRange = useShownRange(range, usage.isPlaceholderData);
   const results = usage.data?.providers;
@@ -58,7 +62,9 @@ export function usePrincipalRows(
     isError:
       (usage.isError && !results) ||
       (failed.length > 0 && failed.length === providers.length),
-    isPending: !results && !usage.isError,
+    isPending: (!results && !usage.isError) || naming,
+    /** Whether the rows may still change their number. */
+    settled: !naming && !isAwaited(usage),
     /** Principals that exist, with or without requests. */
     known: names.size,
     error: usage.error,

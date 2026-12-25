@@ -1,7 +1,6 @@
 import { useQueryClient } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
 import { Input } from '@ui-sdk/react/input';
-import { Menu, MenuContent, MenuItem, MenuTrigger } from '@ui-sdk/react/menu';
 import { ChevronDown, Copy, ScrollText, Trash2 } from 'lucide-react';
 import {
   type ReactNode,
@@ -43,6 +42,7 @@ import { undoToast } from '../kit/undoToast';
 import { ValueRow } from '../kit/ValueRow';
 import { OpenSearchContext } from '../layout/RouteStates';
 import { LoadFailure } from '../ui/LoadFailure';
+import { Menu, MenuContent, MenuItem, MenuTrigger } from '../ui/Menu';
 import { PermissionState } from '../ui/PermissionState';
 import {
   Button,

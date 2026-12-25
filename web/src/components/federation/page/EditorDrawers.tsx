@@ -1,4 +1,5 @@
 import { type ReactNode, useId, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import { toast } from 'sonner';
 import type { FederationIssuer, FederationRule } from '../../../lib/api';
 import { useNumbers } from '../../../lib/numbers';
@@ -179,7 +180,8 @@ export function useTaken<D extends { name: string }>(draft: D) {
       const field = takenField(error);
       if (!field || !(field in draft)) return false;
       const key = field as TakenField & keyof D;
-      setTaken({ field: key, value: draft[key] });
+      // This runs after a request, so React would draw the mark only later.
+      flushSync(() => setTaken({ field: key, value: draft[key] }));
       return true;
     },
   };

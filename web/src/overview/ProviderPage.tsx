@@ -1,21 +1,22 @@
-import { useMemo } from 'react';
-import { PageSection, SectionStack } from '../components/kit/PageSection';
+import { useCallback, useMemo, useState } from 'react';
+import { PageSection } from '../components/kit/PageSection';
 import { PresetRange } from '../components/kit/PresetRange';
 import { QuotaPanel } from '../components/kit/QuotaPanel';
+import { Settled } from '../components/kit/Settled';
 import { PHONE_QUERY } from '../components/kit/useElementWidth';
 import { useMediaQuery } from '../components/layout/useMediaQuery';
 import { FirstRunChecklist } from '../components/onboarding/FirstRunChecklist';
 import { DocumentFrame } from '../components/ui/PageFrame';
 import { PermissionState } from '../components/ui/PermissionState';
 import { useUpstreamStates } from '../lib/hooks/useUpstreamStates';
+import { isAwaited } from '../lib/isAwaited';
 import { PROVIDER_LABELS, type ProviderFamily } from '../lib/providers';
 import { useSummary } from '../lib/queries';
 import { scopeBilling } from './BillingNotice';
 import { InventoryNotice } from './InventoryNotice';
 import { LatestRequests } from './LatestRequests';
-import { ProblemLine } from './ProblemLine';
-import { poolRows } from './poolRows';
-import { ReservedHeight } from './ReservedHeight';
+import { ProblemLine, useProblemsSettled } from './ProblemLine';
+import { poolRowCount, poolRows } from './poolRows';
 import { TopPrincipals } from './TopPrincipals';
 import { TrafficSection } from './TrafficSection';
 import { UpstreamLimits } from './UpstreamLimits';
@@ -45,18 +46,26 @@ export function ProviderPage({
     () => (pool ? poolRows(pool, states) : []),
     [pool, states],
   );
-  const totals = useSummary(range, { providers: scope }).data?.totals;
+  // The same answer as in the Traffic section.
+  const summary = useSummary(range, { providers: scope });
+  const totals = summary.data?.totals;
   const neverSucceeded =
     totals !== undefined && totals.request_count <= totals.error_count;
+  const checks = scopeBilling(billing, provider, byId);
+  const problemsSettled = useProblemsSettled(provider);
+  // Asked only while nothing ever succeeded; what follows waits for its steps.
+  const [stepsKnown, setStepsKnown] = useState(false);
+  const onStepsKnown = useCallback(() => setStepsKnown(true), []);
+  const requests = <LatestRequests scope={provider} />;
   return (
     <DocumentFrame title={title} data-testid="provider-overview">
-      <SectionStack>
+      <ProblemLine
+        states={needsAction.filter((state) => state.provider === provider)}
+        billing={checks}
+        settling={settling}
+      />
+      <Settled when={problemsSettled}>
         <InventoryNotice />
-        <ProblemLine
-          states={needsAction.filter((state) => state.provider === provider)}
-          billing={scopeBilling(billing, provider, byId)}
-          settling={settling}
-        />
         <PageSection
           title="Pool usage"
           subtitle={
@@ -70,15 +79,14 @@ export function ProviderPage({
           {denied ? (
             <PermissionState headingLevel={3} />
           ) : pool ? (
-            <ReservedHeight id={`${provider}:pool`} loading={pool.isPending}>
-              <QuotaPanel
-                limits={limits}
-                credits={credits}
-                history={pool}
-                height={phone ? 200 : 300}
-                ariaLabel={`${PROVIDER_LABELS[provider]} pool history`}
-              />
-            </ReservedHeight>
+            <QuotaPanel
+              limits={limits}
+              credits={credits}
+              history={pool}
+              rows={poolRowCount(pool)}
+              height={phone ? 200 : 300}
+              ariaLabel={`${PROVIDER_LABELS[provider]} pool history`}
+            />
           ) : (
             <p className="text-body text-text-muted">
               {states.length > 0
@@ -87,14 +95,20 @@ export function ProviderPage({
             </p>
           )}
         </PageSection>
-        {neverSucceeded ? <FirstRunChecklist /> : null}
         <TrafficSection range={range} provider={provider} />
-        <TopPrincipals range={range} provider={provider} />
-        {states.length > 0 ? (
-          <UpstreamLimits states={states} provider={provider} range={range} />
-        ) : null}
-        <LatestRequests scope={provider} />
-      </SectionStack>
+        {neverSucceeded ? <FirstRunChecklist onSettled={onStepsKnown} /> : null}
+        <Settled when={!isAwaited(summary) && (!neverSucceeded || stepsKnown)}>
+          <TopPrincipals range={range} provider={provider}>
+            {states.length > 0 ? (
+              <UpstreamLimits states={states} provider={provider} range={range}>
+                {requests}
+              </UpstreamLimits>
+            ) : (
+              requests
+            )}
+          </TopPrincipals>
+        </Settled>
+      </Settled>
     </DocumentFrame>
   );
 }

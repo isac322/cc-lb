@@ -75,7 +75,12 @@ import {
 import { NEW_PRINCIPALS, RulePreview, useTaken } from './EditorDrawers';
 import { errorText } from './errors';
 import { IssuerFields } from './IssuerFields';
-import { Disclosure, focusFirstError, useShownErrors } from './parts';
+import {
+  Disclosure,
+  focusFirstError,
+  focusMarkedField,
+  useShownErrors,
+} from './parts';
 import { PRESET_GUIDES, type PresetGuide, presetDrafts } from './presets';
 import { RuleFields } from './RuleFields';
 import type { FederationData } from './useFederationData';
@@ -374,7 +379,7 @@ export function AddProvider({
     }
     if (showErrors.current) {
       showErrors.current = false;
-      focusFirstError(detailsRef.current);
+      focusMarkedField(detailsRef.current);
       return;
     }
     stepRef.current?.focus({ preventScroll: true });

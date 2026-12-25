@@ -2,14 +2,30 @@ import { ChevronDown, CircleAlert, TriangleAlert } from 'lucide-react';
 import { useId } from 'react';
 import { NeedsActionRows } from '../components/kit/NeedsActionRows';
 import { Button, cx } from '../components/ui/primitives';
+import { useStatesAwaited } from '../lib/hooks/useStatesAwaited';
 import type { BillingChecks } from '../lib/hooks/useUpstreamStates';
+import type { ProviderFamily } from '../lib/providers';
 import type { UpstreamState } from '../lib/upstreamState';
 import { billingGap, billingGapShort } from './BillingNotice';
 import { useOverviewParam } from './overviewSearch';
 
+/** The place of the line, mostly in the page's own space above its sections. */
+const PLACE = 'first:-mt-2 md:first:-mt-4';
+
+/**
+ * Whether the line has its final height. Closed it always has; opened by a
+ * link, its list still grows with each answer.
+ */
+export function useProblemsSettled(provider?: ProviderFamily): boolean {
+  const awaited = useStatesAwaited(provider);
+  const [shown] = useOverviewParam('problems');
+  return shown !== 'open' || !awaited;
+}
+
 /**
  * The one line about upstreams that need an operator. Opening it lists them
- * with their fixes in place; without a problem there is no line.
+ * with their fixes in place. Without a problem only its place is left: the line
+ * may come with any answer, and what is under it must not move then.
  */
 export function ProblemLine({
   states,
@@ -27,7 +43,9 @@ export function ProblemLine({
   const listId = useId();
   const count = states.length;
   const failed = billing.failed.length > 0;
-  if (count === 0 && !failed) return null;
+  if (count === 0 && !failed) {
+    return <div className={cx(PLACE, 'mb-2 min-h-11 lg:min-h-9')} />;
+  }
   const gap = billingGap(billing);
   const bad = states.some(({ faults }) =>
     faults.some(({ severity }) => severity === 'bad'),
@@ -43,7 +61,7 @@ export function ProblemLine({
   return (
     <section
       aria-label="Problems"
-      className="surface-raise rounded-md"
+      className={cx(PLACE, 'surface-raise rounded-md', open ? 'mb-8' : 'mb-2')}
       data-testid="problem-line"
     >
       <h2>
@@ -52,7 +70,7 @@ export function ProblemLine({
           aria-expanded={open}
           aria-controls={open ? listId : undefined}
           onClick={() => setShown(open ? undefined : 'open')}
-          className="press flex min-h-11 w-full items-center gap-3 rounded-md px-4 py-1.5 text-left text-body hover:bg-overlay-5 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+          className="press flex min-h-11 w-full items-center gap-3 rounded-md px-4 text-left text-body hover:bg-overlay-5 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 max-sm:text-body-sm lg:min-h-9"
         >
           <Icon
             aria-hidden="true"

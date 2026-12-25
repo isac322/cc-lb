@@ -7,6 +7,7 @@ import { LoadFailure } from '../components/ui/LoadFailure';
 import { PermissionState } from '../components/ui/PermissionState';
 import {
   Button,
+  cx,
   Notice,
   SECTION_LINK_CLASS,
 } from '../components/ui/primitives';
@@ -17,6 +18,8 @@ import { sortOf, sortParam, useOverviewParam } from './overviewSearch';
 import { PrincipalProviderTable } from './PrincipalProviderTable';
 import { RANGE_WORDS } from './useOverviewRange';
 import { usePrincipalRows } from './usePrincipalRows';
+
+const FILTER_WIDTH = 'w-36 sm:w-56';
 
 /** Who used which provider: cost and cache hit of every pair, and totals. */
 export function PrincipalProviders({
@@ -86,7 +89,14 @@ export function PrincipalProviders({
           <span className="max-sm:hidden">cost at </span>list price / cache hit
         </>
       }
-      tools={filterable && !narrow ? filterField('w-36 sm:w-56') : undefined}
+      tools={
+        narrow ? undefined : filterable ? (
+          filterField(FILTER_WIDTH)
+        ) : (
+          // Its room: the heading must not move when a long list arrives.
+          <div className={cx(FILTER_WIDTH, 'h-8 max-lg:h-11')} />
+        )
+      }
       action={
         <Link
           to="/principals"

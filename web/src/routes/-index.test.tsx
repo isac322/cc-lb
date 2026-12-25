@@ -1,5 +1,12 @@
-import { keepPreviousData } from '@tanstack/react-query';
-import { screen, waitFor, within } from '@testing-library/react';
+import { keepPreviousData, onlineManager } from '@tanstack/react-query';
+import {
+  act,
+  cleanup,
+  getConfig,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { savePendingLimitResetOp } from '../lib/limitResets';
@@ -61,6 +68,7 @@ vi.mock('../lib/useRequestEventsFeed', async (importActual) => {
 
 const claude = upstreamOf('anthropic_oauth', 'claude');
 const codex = upstreamOf('openai_oauth', 'codex');
+const openaiKey = upstreamOf('openai_api_key', 'openai-key');
 const claudeKey = upstreamOf('anthropic_api_key', 'claude-key');
 
 /** Every element is as wide as a desktop table; jsdom measures nothing. */
@@ -844,27 +852,98 @@ describe('Provider page', () => {
     await waitFor(() => expect(router.state.location.pathname).toBe('/logs'));
   });
 
-  it('reserves the room that the principals took last time', async () => {
-    const heights = vi
-      .spyOn(HTMLElement.prototype, 'offsetHeight', 'get')
-      .mockReturnValue(370);
+  it('shows a section once those above it have their length', async () => {
     const server = overviewServer({
       upstreams: [claude],
       principals: { a: 'Ada' },
       use: { anthropic: { a: { request_count: 1 } } },
     });
-    const { unmount } = await openPage();
-    await screen.findByTestId('top-principal-row');
-    unmount();
-    heights.mockReturnValue(480);
-    server.replies['dashboard/usage'] = () => new Promise(() => {});
-    await openPage();
-    const loading = await screen.findByRole('status', {
-      name: 'Loading principals',
+    const usage = server.replies['dashboard/usage'] as (
+      request: Request,
+      url: URL,
+    ) => unknown;
+    let release = () => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
     });
-    expect(
-      loading.closest<HTMLElement>('[style*="height"]')?.style.height,
-    ).toBe('370px');
+    server.replies['dashboard/usage'] = async (request: Request, url: URL) => {
+      if (url.searchParams.has('by_provider')) await held;
+      return usage(request, url);
+    };
+    await openPage();
+    await screen.findByRole('heading', { name: 'Top principals' });
+    // Out of sight, the next ones ask for their data already.
+    await waitFor(() =>
+      expect(asked(server, 'events/recent')).not.toHaveLength(0),
+    );
+    expect(screen.queryByRole('heading', { name: 'Upstreams' })).toBeNull();
+    release();
+    await screen.findByRole('heading', { name: 'Upstreams' });
+    await screen.findByRole('heading', { name: 'Latest requests' });
+  });
+
+  it('waits for nothing that failed or that the role may not read', async () => {
+    overviewServer({
+      upstreams: [codex],
+      replies: {
+        'dashboard/summary': new Answer(500, { error: 'internal' }),
+        'dashboard/usage': new Answer(500, { error: 'internal' }),
+        'upstreams/limit-resets': new Answer(500, { error: 'internal' }),
+      },
+    });
+    await renderOverview('/', {
+      permissions: ['upstreams:read', 'usage:read'],
+    });
+    await screen.findByRole('heading', { name: 'Latest requests' });
+  });
+
+  it.each([
+    ['the list of open problems', 'upstreams', '?problems=open'],
+    // Nothing ever succeeded, so the setup steps are asked for.
+    ['the setup steps', 'dashboard/summary', ''],
+  ])(
+    'waits for no read of %s that is paused offline',
+    async (_, last, search) => {
+      const server = overviewServer({
+        upstreams: [codex, claudeKey, openaiKey],
+        summary: summary({ request_count: 0 }),
+      });
+      const answer = server.replies[last];
+      // Whatever is asked for after this answer is paused.
+      server.replies[last] = (request: Request, url: URL) => {
+        onlineManager.setOnline(false);
+        return typeof answer === 'function'
+          ? answer(request, url)
+          : { upstreams: server.upstreams };
+      };
+      try {
+        await renderOverview(`/providers/openai${search}`);
+        await screen.findByRole('heading', { name: 'Latest requests' });
+      } finally {
+        // Back online, a page still open would ask again.
+        cleanup();
+        onlineManager.setOnline(true);
+      }
+    },
+  );
+
+  it('hides nothing for longer than a few seconds', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      overviewServer({
+        upstreams: [codex],
+        replies: { 'dashboard/usage': () => new Promise(() => {}) },
+      });
+      await renderOverview();
+      await screen.findByRole('heading', { name: 'Top principals' });
+      expect(
+        screen.queryByRole('heading', { name: 'Latest requests' }),
+      ).toBeNull();
+      await act(() => vi.advanceTimersByTimeAsync(5_000));
+      await screen.findByRole('heading', { name: 'Latest requests' });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   describe('what the address keeps', () => {
@@ -1088,8 +1167,11 @@ describe('Provider page', () => {
       ])('marks one that expires %s and says when', async (_, endsIn, name) => {
         withReset(endsIn);
         await openPage();
-        await waitFor(async () => expect(dot(await ticket())).not.toBeNull());
+        // One step at a time: a search by role reads the whole page, too much
+        // to repeat within the second that also has to open it.
+        await screen.findByText('60%');
         const button = await ticket();
+        await waitFor(() => expect(dot(button)).not.toBeNull());
         expect(button.getAttribute('aria-label')).toMatch(name);
         await userEvent.setup().hover(button);
         expect(
@@ -1156,16 +1238,30 @@ describe('Provider page', () => {
         duration_ms: 10,
         event_kind: 'messages',
       }));
-    /** Serves `all` in pages, as the server does. */
-    const paged =
-      (all: ReturnType<typeof events>) => (_request: Request, url: URL) => {
+    /**
+     * Serves `all` in pages, as the server does. `older` resolves once the
+     * page after the first is served. jsdom has no layout, so the list draws
+     * all it has before it asks for that one: far more than one `findBy`, which
+     * waits a second, can count on when the machine is busy.
+     */
+    const paged = (all: ReturnType<typeof events>) => {
+      let served = () => {};
+      const older = new Promise<void>((resolve) => {
+        served = resolve;
+      });
+      const reply = (_request: Request, url: URL) => {
         const limit = Number(url.searchParams.get('limit'));
-        const after = all.findIndex(
-          ({ event_id }) => event_id === url.searchParams.get('until_event_id'),
-        );
+        const last = url.searchParams.get('until_event_id');
+        const after = all.findIndex(({ event_id }) => event_id === last);
         const page = all.slice(after + 1, after + 1 + limit);
+        if (last !== null) served();
         return { events: page, count: page.length, limit, observed: true };
       };
+      return { reply, older };
+    };
+    /** Waits as `findBy` does, with React drawing meanwhile, but by no clock. */
+    const rendering = (event: Promise<void>) =>
+      getConfig().asyncWrapper(() => event);
 
     it('asks for this provider’s model requests only, newest 50 first', async () => {
       const server = overviewServer({ upstreams: [claude] });
@@ -1180,26 +1276,30 @@ describe('Provider page', () => {
     });
 
     it('ends where the history ends', async () => {
+      const { reply, older } = paged(events(60));
       overviewServer({
         upstreams: [claude],
-        replies: { 'events/recent': paged(events(60)) },
+        replies: { 'events/recent': reply },
       });
       await openPage();
+      await rendering(older);
       expect(await screen.findByText('No older requests')).toBeDefined();
       expect(document.querySelectorAll('[data-request-id]')).toHaveLength(60);
     }, 20_000);
 
     it('leads to Logs when it holds no more, instead of calling it the end', async () => {
       retention.max = 60;
+      const { reply, older } = paged(events(61));
       overviewServer({
         upstreams: [claude],
-        replies: { 'events/recent': paged(events(61)) },
+        replies: { 'events/recent': reply },
       });
       await openPage();
-      const older = await screen.findByRole('link', {
+      await rendering(older);
+      const link = await screen.findByRole('link', {
         name: 'Older requests in Logs',
       });
-      expect(older.getAttribute('href')).toBe('/logs?provider=anthropic');
+      expect(link.getAttribute('href')).toBe('/logs?provider=anthropic');
       expect(document.querySelectorAll('[data-request-id]')).toHaveLength(60);
       expect(screen.queryByText('No older requests')).toBeNull();
     });

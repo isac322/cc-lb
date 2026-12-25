@@ -4,6 +4,7 @@ import {
   type DashboardUsageResponse,
   isPermissionDenied,
 } from '../../../lib/api';
+import { isAwaited } from '../../../lib/isAwaited';
 import { logsLink } from '../../../lib/links';
 import { useNumbers } from '../../../lib/numbers';
 import { useProviderScope } from '../../../lib/previewControls';
@@ -14,6 +15,7 @@ import {
 import { PROVIDER_FAMILIES, PROVIDER_LABELS } from '../../../lib/providers';
 import { type Principal, useUsage } from '../../../lib/queries';
 import type { TimePreset } from '../../../lib/timePresets';
+import { Settled } from '../../kit/Settled';
 import { DetailSection } from '../../ui/DetailPane';
 import { HelpIcon } from '../../ui/HelpIcon';
 import { LoadFailure } from '../../ui/LoadFailure';
@@ -75,10 +77,16 @@ export function CostSection({
   principal,
   onEditCaps,
   usedBy,
+  usedByKnown,
+  children,
 }: {
   principal: Principal;
   /** Whose use is summed: "all keys together"; undefined for just one. */
   usedBy: string | undefined;
+  /** Whether that is known. */
+  usedByKnown: boolean;
+  /** The sections below, which wait for the length of this one. */
+  children: ReactNode;
   onEditCaps?: (() => void) | undefined;
 }) {
   const numbers = useNumbers();
@@ -295,47 +303,55 @@ export function CostSection({
     );
   };
 
+  const settled = !queries.some(isAwaited);
   return (
-    <DetailSection
-      title="Cost"
-      action={<UsageRangeControl />}
-      data-testid="principal-cost"
-    >
-      {usage()}
-      <section
-        aria-labelledby={`caps-use-${principal.id}`}
-        className="mt-2 flex flex-wrap items-center gap-x-6 gap-y-1"
+    <>
+      <DetailSection
+        title="Cost"
+        action={<UsageRangeControl />}
+        data-testid="principal-cost"
       >
-        <div>
-          <h4
-            id={`caps-use-${principal.id}`}
-            className="text-body-sm font-medium text-text-muted"
+        {usage()}
+        <Settled when={settled && usedByKnown} className="">
+          <section
+            aria-labelledby={`caps-use-${principal.id}`}
+            className="mt-2 flex flex-wrap items-center gap-x-6 gap-y-1"
           >
-            Use against caps
-          </h4>
-          {caps.length > 0 && usedBy ? (
-            <p className="text-body-sm text-text-faint">{usedBy}</p>
-          ) : null}
-        </div>
-        {caps.length === 0 ? (
-          <p className="flex-1 text-body text-text-muted">None set</p>
-        ) : (
-          <ul className="grid min-w-0 flex-1 basis-80 grid-cols-1 items-start gap-x-8 gap-y-2 max-md:order-last max-md:basis-full @2xl:grid-cols-2">
-            {caps.map((cap, index) => (
-              <CapUse key={index} cap={cap} principalId={principal.id} />
-            ))}
-          </ul>
-        )}
-        {onEditCaps ? (
-          <Button
-            variant="ghost"
-            className="-mr-3 ml-auto"
-            onClick={onEditCaps}
-          >
-            {caps.length > 0 ? 'Edit caps' : 'Add a cap'}
-          </Button>
-        ) : null}
-      </section>
-    </DetailSection>
+            <div>
+              <h4
+                id={`caps-use-${principal.id}`}
+                className="text-body-sm font-medium text-text-muted"
+              >
+                Use against caps
+              </h4>
+              {caps.length > 0 && usedBy ? (
+                <p className="text-body-sm text-text-faint">{usedBy}</p>
+              ) : null}
+            </div>
+            {caps.length === 0 ? (
+              <p className="flex-1 text-body text-text-muted">None set</p>
+            ) : (
+              <ul className="grid min-w-0 flex-1 basis-80 grid-cols-1 items-start gap-x-8 gap-y-2 max-md:order-last max-md:basis-full @2xl:grid-cols-2">
+                {caps.map((cap, index) => (
+                  <CapUse key={index} cap={cap} principalId={principal.id} />
+                ))}
+              </ul>
+            )}
+            {onEditCaps ? (
+              <Button
+                variant="ghost"
+                className="-mr-3 ml-auto"
+                onClick={onEditCaps}
+              >
+                {caps.length > 0 ? 'Edit caps' : 'Add a cap'}
+              </Button>
+            ) : null}
+          </section>
+        </Settled>
+      </DetailSection>
+      <Settled when={settled && usedByKnown} className="gap-10">
+        {children}
+      </Settled>
+    </>
   );
 }

@@ -68,7 +68,7 @@ export function CapUse({
   const numbers = useNumbers();
   const range = recordedRange(cap);
   return (
-    <li className="flex min-w-0 flex-col gap-1">
+    <li className="@container flex min-w-0 flex-col gap-1">
       {range ? (
         <RecordedUse cap={cap} range={range} principalId={principalId} />
       ) : (
@@ -211,16 +211,29 @@ function RecordedUse({
   const head = (figure: ReactNode) => (
     <span className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-4">
       <span className="text-body text-text">{capSentence(cap, numbers)}</span>
-      <span className="text-body text-text-muted tabular-nums">{figure}</span>
+      {/* A line of its own where the longest figure might need it. */}
+      <span className="text-body text-text-muted tabular-nums @max-[27rem]:basis-full">
+        {figure}
+      </span>
     </span>
   );
   if (used == null) {
-    return head(
-      used === null ? (
-        <Skeleton as="span" className="inline-block h-3 w-24" />
-      ) : (
-        'Use unavailable'
-      ),
+    return (
+      <>
+        {head(
+          used === null ? (
+            <Skeleton as="span" className="inline-block h-3 w-24" />
+          ) : (
+            'Use unavailable'
+          ),
+        )}
+        {/* The room of the bar. */}
+        {cap.cap_micros > 0 ? (
+          <span className="invisible">
+            <ShareBar fraction={0} />
+          </span>
+        ) : null}
+      </>
     );
   }
   const fraction = cap.cap_micros > 0 ? used / cap.cap_micros : null;

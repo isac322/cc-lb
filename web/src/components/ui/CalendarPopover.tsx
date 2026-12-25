@@ -10,11 +10,11 @@ import {
   CalendarWeekdays,
   CalendarWeeks,
 } from '@ui-sdk/react/calendar';
-import { Popover, PopoverContent, PopoverTrigger } from '@ui-sdk/react/popover';
 import { Calendar as CalendarIcon } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { formatDatePart, parseDatePart } from '../../lib/calendarDate';
 import { useLocale } from '../../lib/locale';
+import { Popover, PopoverContent, PopoverTrigger } from './Popover';
 import { cx } from './primitives';
 
 interface CalendarPopoverProps {

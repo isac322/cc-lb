@@ -1,10 +1,10 @@
+import { ArrowUpRight, ChevronRight, HelpCircle } from 'lucide-react';
 import {
   Popover,
   PopoverContent,
   PopoverTitle,
   PopoverTrigger,
-} from '@ui-sdk/react/popover';
-import { ArrowUpRight, ChevronRight, HelpCircle } from 'lucide-react';
+} from '../ui/Popover';
 import { cx, Hint } from '../ui/primitives';
 import { DOCS_LINKS, GLOSSARY } from './glossary';
 import { SHORTCUTS } from './shortcuts';

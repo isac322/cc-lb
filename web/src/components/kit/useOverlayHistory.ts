@@ -1,9 +1,10 @@
 import {
   type AnyRouter,
+  type ParsedLocation,
   type RouterHistory,
   useRouter,
 } from '@tanstack/react-router';
-import { useEffect, useLayoutEffect, useRef } from 'react';
+import { type RefObject, useEffect, useLayoutEffect, useRef } from 'react';
 import { flushSync } from 'react-dom';
 
 declare module '@tanstack/react-router' {
@@ -58,9 +59,7 @@ function removeEntry(router: AnyRouter, page: string): void {
       stop();
       leavingEntry = undefined;
       resolve();
-      if (state.overlayEntry !== undefined || location.search === search) {
-        return;
-      }
+      if (location.search === search) return;
       const chosen = router.options.parseSearch(search);
       // A key left out would be kept from the entry before.
       for (const key of Object.keys(
@@ -87,8 +86,13 @@ function removeEntry(router: AnyRouter, page: string): void {
  * ask about unsaved work or do nothing while a save runs: an overlay that
  * stays open gets its entry again. Closed any other way, the entry goes too,
  * and a link inside the overlay takes its place (`manageOverlayEntries`).
+ *
+ * Returns the position of the entry while there is one.
  */
-export function useOverlayHistory(open: boolean, close: () => void): void {
+export function useOverlayHistory(
+  open: boolean,
+  close: () => void,
+): RefObject<number | null> {
   const router: AnyRouter | undefined = useRouter({ warn: false });
   const latest = useRef(close);
   const entry = useRef<number | null>(null);
@@ -164,6 +168,7 @@ export function useOverlayHistory(open: boolean, close: () => void): void {
       closing.set(mine, timer);
     };
   }, [open, router]);
+  return entry;
 }
 
 /** Runs `next` once the entry of an overlay that is closing now has gone. */
@@ -173,6 +178,21 @@ export function afterOverlayEntry(next: () => void): void {
     if (leavingEntry) void leavingEntry.then(next);
     else next();
   }, 0);
+}
+
+/** The scroll key of the page below, by the scroll key of an overlay's entry. */
+const pageBelow = new Map<string, string>();
+
+/**
+ * For the router's `getScrollRestorationKey`. An overlay's entry shows the page
+ * below it, which may scroll meanwhile: both keep one position.
+ */
+export function overlayScrollKey({
+  state,
+  href,
+}: Pick<ParsedLocation, 'state' | 'href'>): string {
+  const own = state.__TSR_key ?? href;
+  return pageBelow.get(own) ?? own;
 }
 
 /** Long enough for the browser to move one entry forward. */
@@ -193,10 +213,21 @@ export function manageOverlayEntries({
 }): () => void {
   const push = history.push;
   const replace = history.replace;
+  /** Runs a navigation to an entry that shows the same page. */
+  const keepingPage = (go: () => void) => {
+    const page = overlayScrollKey(history.location);
+    go();
+    const { __TSR_key: key } = history.location.state;
+    if (key !== undefined && key !== page) pageBelow.set(key, page);
+  };
+  const samePage = (path: string) =>
+    new URL(path, window.location.origin).pathname ===
+    history.location.pathname;
   history.push = (path, state, options) => {
     const go = () => {
-      const { overlayEntry } = history.location.state;
-      if (overlayEntry === undefined || state?.overlayEntry !== undefined) {
+      if (state?.overlayEntry !== undefined) {
+        keepingPage(() => push(path, state, options));
+      } else if (history.location.state.overlayEntry === undefined) {
         push(path, state, options);
       } else {
         replace(path, { ...state, fromOverlay: true }, options);
@@ -206,7 +237,16 @@ export function manageOverlayEntries({
     else go();
   };
   history.replace = (path, state, options) => {
-    const go = () => replace(path, state, options);
+    const go = () => {
+      const { state: from } = history.location;
+      // Still the overlay's entry, with what was chosen in it.
+      if (from.overlayEntry !== undefined && samePage(path)) {
+        const { overlayEntry } = from;
+        keepingPage(() => replace(path, { ...state, overlayEntry }, options));
+      } else {
+        replace(path, state, options);
+      }
+    };
     if (leavingEntry) void leavingEntry.then(go);
     else go();
   };
@@ -227,6 +267,19 @@ export function manageOverlayEntries({
       }
     }, FORWARD_MS);
   };
+  // A reload closed the overlay, but not what was chosen in it.
+  const before = history.location;
+  const settle = history.subscribe(({ location }) => {
+    if (location.state.overlayEntry !== undefined) return;
+    settle();
+    if (
+      before.state.overlayEntry !== undefined &&
+      location.pathname === before.pathname &&
+      location.search !== before.search
+    ) {
+      replace(before.href, {}, { ignoreBlocker: true });
+    }
+  });
   skip(false);
   const stop = history.subscribe(({ action, location }) => {
     clearTimeout(stuck);
@@ -239,6 +292,7 @@ export function manageOverlayEntries({
     );
   });
   return () => {
+    settle();
     stop();
     clearTimeout(stuck);
     history.push = push;

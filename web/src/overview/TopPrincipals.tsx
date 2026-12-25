@@ -1,7 +1,8 @@
 import { Link } from '@tanstack/react-router';
 import { ArrowDown, ArrowUp } from 'lucide-react';
-import { useMemo, useRef, useState } from 'react';
+import { type ReactNode, useMemo, useRef, useState } from 'react';
 import { PageSection } from '../components/kit/PageSection';
+import { Settled } from '../components/kit/Settled';
 import { OnboardingLink } from '../components/onboarding/OnboardingLink';
 import { BreakdownPopover } from '../components/ui/BreakdownPopover';
 import { CostFigure } from '../components/ui/CostFigure';
@@ -45,7 +46,6 @@ import {
   useOverviewParam,
 } from './overviewSearch';
 import type { PrincipalProviderMetric } from './principalMerge';
-import { ReservedHeight } from './ReservedHeight';
 import { RANGE_WORDS } from './useOverviewRange';
 import { usePrincipalRows } from './usePrincipalRows';
 
@@ -138,14 +138,26 @@ function CostCell({ row: { name, use }, max }: { row: Row; max: number }) {
 export function TopPrincipals({
   range: chosenRange,
   provider,
+  children,
 }: {
   range: TimePreset;
   provider: ProviderFamily;
+  /** The sections below, which wait for the length of this one. */
+  children: ReactNode;
 }) {
   const numbers = useNumbers();
   const scope = useMemo(() => [provider], [provider]);
-  const { rows, range, denied, isError, isPending, known, error, refetch } =
-    usePrincipalRows(chosenRange, scope);
+  const {
+    rows,
+    range,
+    denied,
+    isError,
+    isPending,
+    settled,
+    known,
+    error,
+    refetch,
+  } = usePrincipalRows(chosenRange, scope);
   const [sort, setSort] = useOverviewParam('sort');
   const { key: sortKey, descending } = sortOf(sort);
   const [showAll, setShowAll] = useState(false);
@@ -207,58 +219,59 @@ export function TopPrincipals({
   const fixed = searchable && (showAll || needle !== '');
 
   return (
-    <PageSection
-      title="Top principals"
-      tools={
-        isPending || all.length > 1 ? (
-          <div className="flex gap-2 max-sm:w-full">
-            {searchable ? (
-              <SearchInput
-                ref={field}
-                aria-label="Filter principals by name"
-                placeholder="Filter by name"
-                className="min-w-0 flex-1 sm:w-56 sm:flex-none"
-                value={query}
-                onValueChange={(next) => {
-                  keepHeight();
-                  setQuery(next || undefined);
-                }}
-              />
-            ) : null}
-            {/* Phones have no room for the column headers that sort. */}
-            <div className="min-w-0 flex-1 sm:hidden">
-              <Select
-                aria-label="Sort principals"
-                value={sortKey}
-                options={COLUMNS.map(({ key, label }) => ({
-                  value: key,
-                  label,
-                }))}
-                onChange={(next) => {
-                  const column = COLUMNS.find(({ key }) => key === next);
-                  if (column) setSort(sortParam(column.key, true));
-                }}
-              />
+    <>
+      <PageSection
+        title="Top principals"
+        tools={
+          isPending || all.length > 1 ? (
+            // As high as the filter field that may come with the answer.
+            <div className="flex min-h-8 gap-2 max-sm:w-full">
+              {searchable ? (
+                <SearchInput
+                  ref={field}
+                  aria-label="Filter principals by name"
+                  placeholder="Filter by name"
+                  className="min-w-0 flex-1 sm:w-56 sm:flex-none"
+                  value={query}
+                  onValueChange={(next) => {
+                    keepHeight();
+                    setQuery(next || undefined);
+                  }}
+                />
+              ) : null}
+              {/* Phones have no room for the column headers that sort. */}
+              <div className="min-w-0 flex-1 sm:hidden">
+                <Select
+                  aria-label="Sort principals"
+                  value={sortKey}
+                  options={COLUMNS.map(({ key, label }) => ({
+                    value: key,
+                    label,
+                  }))}
+                  onChange={(next) => {
+                    const column = COLUMNS.find(({ key }) => key === next);
+                    if (column) setSort(sortParam(column.key, true));
+                  }}
+                />
+              </div>
             </div>
-          </div>
-        ) : undefined
-      }
-      action={
-        <Link
-          to="/principals"
-          search={{ sort: 'cost' }}
-          className={SECTION_LINK_CLASS}
-        >
-          View all<span className="max-sm:sr-only"> principals</span>
-        </Link>
-      }
-    >
-      {denied ? (
-        <PermissionState headingLevel={3} />
-      ) : isError ? (
-        <LoadFailure what="principal usage" error={error} onRetry={refetch} />
-      ) : isPending ? (
-        <ReservedHeight id={`${provider}:principals`} loading>
+          ) : undefined
+        }
+        action={
+          <Link
+            to="/principals"
+            search={{ sort: 'cost' }}
+            className={SECTION_LINK_CLASS}
+          >
+            View all<span className="max-sm:sr-only"> principals</span>
+          </Link>
+        }
+      >
+        {denied ? (
+          <PermissionState headingLevel={3} />
+        ) : isError ? (
+          <LoadFailure what="principal usage" error={error} onRetry={refetch} />
+        ) : isPending ? (
           <div role="status" aria-label="Loading principals" aria-busy="true">
             {Array.from({ length: TOP_ROWS }, (_, index) => (
               <div
@@ -271,30 +284,22 @@ export function TopPrincipals({
               </div>
             ))}
           </div>
-        </ReservedHeight>
-      ) : all.length === 0 ? (
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-body text-text-muted">
-          {known === 0 ? (
-            <>
-              <p>Nobody can send requests yet.</p>
-              <OnboardingLink target="new-principal">
-                Add principal
-              </OnboardingLink>
-            </>
-          ) : (
-            <p>
-              {`No requests through ${PROVIDER_LABELS[provider]} upstreams in the ${RANGE_WORDS[range]}.`}
-            </p>
-          )}
-        </div>
-      ) : (
-        <ReservedHeight
-          id={`${provider}:principals`}
-          loading={false}
-          measured={!fixed}
-          // A very short list would leave a hole.
-          keep={all.length >= TOP_ROWS / 2}
-        >
+        ) : all.length === 0 ? (
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-body text-text-muted">
+            {known === 0 ? (
+              <>
+                <p>Nobody can send requests yet.</p>
+                <OnboardingLink target="new-principal">
+                  Add principal
+                </OnboardingLink>
+              </>
+            ) : (
+              <p>
+                {`No requests through ${PROVIDER_LABELS[provider]} upstreams in the ${RANGE_WORDS[range]}.`}
+              </p>
+            )}
+          </div>
+        ) : (
           <div className="@container/principals flex flex-col gap-2">
             <div
               ref={box}
@@ -478,8 +483,9 @@ export function TopPrincipals({
               </Button>
             ) : null}
           </div>
-        </ReservedHeight>
-      )}
-    </PageSection>
+        )}
+      </PageSection>
+      <Settled when={settled}>{children}</Settled>
+    </>
   );
 }

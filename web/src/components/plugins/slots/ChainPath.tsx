@@ -1,8 +1,8 @@
-import { Popover, PopoverContent, PopoverTrigger } from '@ui-sdk/react/popover';
 import { Radio, RadioGroup, RadioIndicator } from '@ui-sdk/react/radio';
 import { ArrowDown, ArrowUp, Plus, X } from 'lucide-react';
 import { type ReactNode, useEffect, useRef, useState } from 'react';
 import type { PluginEntry } from '../../../lib/queries';
+import { Popover, PopoverContent, PopoverTrigger } from '../../ui/Popover';
 import { buttonClassName, cx, IconButton, Spinner } from '../../ui/primitives';
 import { pluginSummary } from './model';
 

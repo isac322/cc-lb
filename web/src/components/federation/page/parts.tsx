@@ -1,6 +1,7 @@
 import { Radio, RadioGroup, RadioIndicator } from '@ui-sdk/react/radio';
 import { Check, ChevronRight, Copy } from 'lucide-react';
 import { type FocusEvent, Fragment, type ReactNode, useState } from 'react';
+import { flushSync } from 'react-dom';
 import { useCopyButton } from '../../../lib/useCopyButton';
 import { cx, IconButton } from '../../ui/primitives';
 
@@ -180,9 +181,13 @@ export function useShownErrors() {
 
 export type ShownErrors = ReturnType<typeof useShownErrors>;
 
-/** After a refused save: open what hides the first bad field and focus it. */
+/** Focuses the first field that is marked on screen. */
+export function focusMarkedField(root: HTMLElement | null) {
+  root?.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus();
+}
+
+/** After a refused save: draws the marks just set, then focuses the first. */
 export function focusFirstError(root: HTMLElement | null) {
-  requestAnimationFrame(() => {
-    root?.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus();
-  });
+  flushSync(() => {});
+  focusMarkedField(root);
 }

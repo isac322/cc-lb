@@ -1,15 +1,22 @@
 import {
+  createSelectController,
   SelectContent,
   SelectItem,
   SelectItemIndicator,
   SelectList,
+  type SelectProps,
   Select as SelectRoot,
   SelectTrigger,
   SelectValue,
 } from '@ui-sdk/react/select';
 import { Check, ChevronDown } from 'lucide-react';
 import { isValidElement, type ReactNode, useMemo, useRef } from 'react';
+import { usePopupHistory } from '../kit/usePopupHistory';
 import { cx, INPUT_CLASS, INPUT_SM_CLASS } from './primitives';
+
+type SelectChange = Parameters<
+  NonNullable<SelectProps<string>['onOpenChange']>
+>[1];
 
 export type SelectOption = {
   value: string;
@@ -136,6 +143,24 @@ export function Select({
   }, [allLabel, options]);
   const selectedItem = items.find((item) => item.value === value);
 
+  const popup = usePopupHistory(createSelectController<string>, {
+    onOpenChange: (open: boolean, details: SelectChange) => {
+      // The SDK skips onValueChange when the same option is picked again.
+      // A pick still counts (for example, re-applying a rejected draft).
+      if (
+        !open &&
+        details.reason === 'item-press' &&
+        details.event &&
+        details.event !== changedByItem.current &&
+        selectedItem &&
+        !selectedItem.disabled
+      ) {
+        onChange(value);
+      }
+      changedByItem.current = undefined;
+    },
+  });
+
   return (
     <SelectRoot<string>
       value={value}
@@ -146,21 +171,7 @@ export function Select({
         }
         onChange(next ?? '');
       }}
-      onOpenChange={(open, details) => {
-        // The SDK skips onValueChange when the same option is picked again.
-        // A pick still counts (for example, re-applying a rejected draft).
-        if (
-          !open &&
-          details.reason === 'item-press' &&
-          details.event &&
-          details.event !== changedByItem.current &&
-          selectedItem &&
-          !selectedItem.disabled
-        ) {
-          onChange(value);
-        }
-        changedByItem.current = undefined;
-      }}
+      {...popup}
       disabled={disabled}
       required={required}
       name={name}

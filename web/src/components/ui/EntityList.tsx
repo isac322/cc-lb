@@ -6,7 +6,6 @@
 
 import type { LinkProps } from '@tanstack/react-router';
 import { Button as SdkButton } from '@ui-sdk/react/button';
-import { Popover, PopoverContent, PopoverTrigger } from '@ui-sdk/react/popover';
 import { Radio, RadioGroup } from '@ui-sdk/react/radio';
 import { ArrowUpDown, Check, SlidersHorizontal, X } from 'lucide-react';
 import {
@@ -25,6 +24,7 @@ import {
 import { focusDetailTitle } from './DetailPane';
 import { NoMatches } from './NoMatches';
 import { SplitPaneContext } from './PageFrame';
+import { Popover, PopoverContent, PopoverTrigger } from './Popover';
 import {
   buttonClassName,
   cx,

@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { useOrdinaryPermission } from '../../../lib/authSession';
 import { failureText, reportFailure } from '../../../lib/errors';
+import { isAwaited } from '../../../lib/isAwaited';
 import { auditLink, logsLink } from '../../../lib/links';
 import { useNumbers } from '../../../lib/numbers';
 import { useProviderScope } from '../../../lib/previewControls';
@@ -343,7 +344,12 @@ export function PrincipalDetail({
           title={principal.name}
           titleId={titleId}
           kind={KIND_LABEL[principal.kind]}
-          statusSentence={<StatusSentence parts={status} />}
+          statusSentence={
+            // The line keeps its place until it is known, and without it.
+            <div className="min-h-5">
+              <StatusSentence parts={status} />
+            </div>
+          }
           id={principal.id}
           idLabel="Principal ID"
           enabled={principal.enabled}
@@ -383,15 +389,17 @@ export function PrincipalDetail({
                   principal={principal}
                   onEditCaps={canEdit ? editCaps : undefined}
                   usedBy={usedBy}
-                />
-                {supportsKeepalive ? (
-                  <CacheKeepaliveCard principal={principal} range={range} />
-                ) : inventory.isLoading ? null : (
-                  <CacheKeepaliveUnavailable
-                    enabled={principal.cache_keepalive?.enabled ?? false}
-                    upstreamsKnown={inventory.data !== undefined}
-                  />
-                )}
+                  usedByKnown={!isAwaited(keys) && !isAwaited(identities)}
+                >
+                  {supportsKeepalive ? (
+                    <CacheKeepaliveCard principal={principal} range={range} />
+                  ) : inventory.isLoading ? null : (
+                    <CacheKeepaliveUnavailable
+                      enabled={principal.cache_keepalive?.enabled ?? false}
+                      upstreamsKnown={inventory.data !== undefined}
+                    />
+                  )}
+                </CostSection>
               </>
             ),
           },
@@ -403,7 +411,8 @@ export function PrincipalDetail({
           {
             id: 'keys',
             label: 'Keys and sign-in',
-            count: activeKeys || undefined,
+            // A blank of its size, or the tabs after it would move.
+            count: activeKeys || '\u2007',
             content: <KeysTab principal={principal} issueKey={issueKey} />,
           },
           {

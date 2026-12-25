@@ -17,6 +17,11 @@ function staleNames(window: string, states: readonly UpstreamState[]) {
     .map(({ upstream }) => upstream.name);
 }
 
+/** The most rows a pool can have. Only OpenAI's has one for its credits. */
+export function poolRowCount({ provider, windowCount }: PoolHistory): number {
+  return windowCount + (provider === 'openai' ? 1 : 0);
+}
+
 /** Every limit of a pool, as rows. `states` are the provider's upstreams. */
 export function poolRows(
   { current }: PoolHistory,

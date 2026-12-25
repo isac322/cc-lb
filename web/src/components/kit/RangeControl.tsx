@@ -1,8 +1,8 @@
-import { Popover, PopoverContent, PopoverTrigger } from '@ui-sdk/react/popover';
 import { ChevronDown } from 'lucide-react';
 import { useState } from 'react';
 import { type Numbers, useNumbers } from '../../lib/numbers';
 import { useMediaQuery } from '../layout/useMediaQuery';
+import { Popover, PopoverContent, PopoverTrigger } from '../ui/Popover';
 import { cx, Modal, SegmentedControl } from '../ui/primitives';
 import { Select } from '../ui/Select';
 import { TimeRangeBounds } from '../ui/TimeRangeBounds';

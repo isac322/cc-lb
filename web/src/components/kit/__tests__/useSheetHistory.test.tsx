@@ -16,6 +16,7 @@ import {
 } from '@testing-library/react';
 import { useState } from 'react';
 import { afterEach, expect, it } from 'vitest';
+import { useOverlayHistory } from '../useOverlayHistory';
 import { useSheetHistory } from '../useSheetHistory';
 
 function Page() {
@@ -82,3 +83,72 @@ it.each(['Show results', 'Back'])(
     expect(router.history.location.state.__TSR_index).toBe(index);
   },
 );
+
+/** A sheet that may open in place of a plain overlay, and one over it. */
+function Layers() {
+  const navigate = useNavigate();
+  const [shown, setShown] = useState<'plain' | 'sheet' | null>(null);
+  const [inner, setInner] = useState(false);
+  useOverlayHistory(shown === 'plain', () => setShown(null));
+  useSheetHistory(shown === 'sheet', () => setShown(null));
+  useOverlayHistory(inner, () => setInner(false));
+  return (
+    <>
+      <button type="button" onClick={() => setShown('plain')}>
+        Plain
+      </button>
+      <button type="button" onClick={() => setShown('sheet')}>
+        Sheet
+      </button>
+      <button type="button" onClick={() => setInner(true)}>
+        Inner
+      </button>
+      <button type="button" onClick={() => setInner(false)}>
+        Close inner
+      </button>
+      <button
+        type="button"
+        onClick={() =>
+          void navigate({
+            to: '.',
+            search: { model: 'sonnet' } as never,
+            replace: true,
+          })
+        }
+      >
+        Choose
+      </button>
+      <output>{shown}</output>
+    </>
+  );
+}
+
+it.each([
+  ['took the entry of another overlay', ['Plain', 'Sheet']],
+  ['had another overlay over it', ['Sheet', 'Inner', 'Close inner']],
+])('keeps the choice of a sheet that %s', async (_, presses) => {
+  window.history.pushState(null, '', '/layers');
+  const rootRoute = createRootRoute();
+  const router = createRouter({
+    routeTree: rootRoute.addChildren([
+      createRoute({
+        getParentRoute: () => rootRoute,
+        path: '/layers',
+        component: Layers,
+      }),
+    ]),
+    history: createBrowserHistory(),
+  });
+  render(<RouterProvider router={router as never} />);
+  await screen.findByText('Sheet');
+  const index = router.history.location.state.__TSR_index;
+  for (const name of [...presses, 'Choose']) {
+    fireEvent.click(screen.getByText(name));
+    await settle();
+  }
+  act(() => window.history.back());
+  await waitFor(() => expect(screen.getByRole('status').textContent).toBe(''));
+  await settle();
+  expect(router.history.location.href).toBe('/layers?model=sonnet');
+  expect(router.history.location.state.__TSR_index).toBe(index);
+});

@@ -1,13 +1,13 @@
 import { Link, type LinkProps } from '@tanstack/react-router';
+import { Ellipsis } from 'lucide-react';
+import { type ReactNode, useCallback, useState } from 'react';
 import {
   Menu,
   MenuContent,
   MenuItem,
   MenuItemIcon,
   MenuTrigger,
-} from '@ui-sdk/react/menu';
-import { Ellipsis } from 'lucide-react';
-import { type ReactNode, useCallback, useState } from 'react';
+} from '../ui/Menu';
 import { cx, Hint } from '../ui/primitives';
 
 export type OverflowMenuItem = {

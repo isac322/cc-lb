@@ -1,13 +1,14 @@
 import { useQueries } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
 import { Check } from 'lucide-react';
-import type { ReactNode } from 'react';
+import { type ReactNode, useLayoutEffect } from 'react';
 import {
   getJson,
   isPermissionDenied,
   type KeyListResponse,
 } from '../../lib/api';
 import { useOrdinaryPermission } from '../../lib/authSession';
+import { isAwaited } from '../../lib/isAwaited';
 import {
   type Principal,
   qk,
@@ -55,6 +56,7 @@ function useLiveKey(principals: readonly Principal[] | undefined) {
           : (results.find(({ isError, data }) => isError && !data)?.error ??
             null),
         isPending: !found && results.some(({ isPending }) => isPending),
+        awaited: !found && results.some(isAwaited),
         refetch: () => {
           for (const result of results) if (!result.data) void result.refetch();
         },
@@ -68,21 +70,30 @@ function useLiveKey(principals: readonly Principal[] | undefined) {
  * while there is no upstream or no success is known; it asks once whether there
  * ever was one and then renders nothing.
  */
-export function FirstRunChecklist() {
+export function FirstRunChecklist({
+  onSettled,
+}: {
+  /** Called once it is known whether there are steps to show. */
+  onSettled?: () => void;
+}) {
   const upstreamsQuery = useUpstreams();
   const principalsQuery = usePrincipals();
   const principals = principalsQuery.data?.principals;
   const succeeded = useRecentEventsPage(FIRST_SUCCESS, ONE_EVENT);
   const liveKey = useLiveKey(principals);
   const can = useOrdinaryPermission();
-  if (
+  const pending =
     upstreamsQuery.isPending ||
     principalsQuery.isPending ||
     succeeded.isPending ||
-    liveKey.isPending
-  ) {
-    return null;
-  }
+    liveKey.isPending;
+  const awaited =
+    [upstreamsQuery, principalsQuery, succeeded].some(isAwaited) ||
+    liveKey.awaited;
+  useLayoutEffect(() => {
+    if (!awaited) onSettled?.();
+  }, [awaited, onSettled]);
+  if (pending) return null;
   // The page itself reports an upstream list that it could not read.
   if (!upstreamsQuery.data && !isPermissionDenied(upstreamsQuery.error))
     return null;

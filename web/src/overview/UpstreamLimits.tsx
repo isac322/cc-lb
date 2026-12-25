@@ -1,8 +1,9 @@
 import { Link } from '@tanstack/react-router';
 import { Ticket } from 'lucide-react';
-import { useCallback, useMemo, useRef, useState } from 'react';
+import { type ReactNode, useCallback, useMemo, useRef, useState } from 'react';
 import { LimitRows, LimitRowsSkeleton } from '../components/kit/LimitRows';
 import { PageSection } from '../components/kit/PageSection';
+import { Settled } from '../components/kit/Settled';
 import { useElementWidth } from '../components/kit/useElementWidth';
 import { HelpIcon } from '../components/ui/HelpIcon';
 import { LoadFailure } from '../components/ui/LoadFailure';
@@ -36,13 +37,16 @@ import { windowLabel } from '../lib/api';
 import { useOrdinaryPermission } from '../lib/authSession';
 import {
   type CouponInventory,
+  useCouponInventory,
   useUpstreamCouponInventory,
 } from '../lib/couponInventory';
 import { deriveCouponNudge, useCouponNow } from '../lib/couponNudge';
 import { couponInventory } from '../lib/couponPresentation';
 import { formatCreditInteger } from '../lib/creditHistory';
 import { useShownRange } from '../lib/hooks/useShownRange';
+import { useStatesAwaited } from '../lib/hooks/useStatesAwaited';
 import { useUpstreamStates } from '../lib/hooks/useUpstreamStates';
+import { isAwaited } from '../lib/isAwaited';
 import { LIMIT_WINDOWS, limitName } from '../lib/limitNames';
 import { loadPendingLimitResetOp } from '../lib/limitResets';
 import { useNumbers } from '../lib/numbers';
@@ -56,7 +60,6 @@ import { useCreditHistory, useUsage } from '../lib/queries';
 import { TIME_PRESET_SECONDS, type TimePreset } from '../lib/timePresets';
 import { compareNames, type UpstreamState } from '../lib/upstreamState';
 import { LogsLink } from './LogsLink';
-import { ReservedHeight } from './ReservedHeight';
 import { RANGE_WORDS, stepFor } from './useOverviewRange';
 
 const RESETS_HELP = 'Each clears a used-up limit once, before its own reset.';
@@ -207,10 +210,13 @@ export function UpstreamLimits({
   states,
   provider,
   range,
+  children,
 }: {
   states: readonly UpstreamState[];
   provider: ProviderFamily;
   range: TimePreset;
+  /** The sections below, which wait for the length of this one. */
+  children?: ReactNode;
 }) {
   const numbers = useNumbers();
   // Owned here, not by a row: polls may drop the row or its last reset while a
@@ -222,6 +228,7 @@ export function UpstreamLimits({
   }, []);
   const [frameRef, frameWidth, scale] = useElementWidth<HTMLDivElement>();
   const { limitsPending, limitsDenied } = useUpstreamStates();
+  const statesAwaited = useStatesAwaited(provider);
   const { failed: limitsFailed } = useQuotaLatest();
   const canReset = useOrdinaryPermission()('upstreams:read_account');
   const sorted = useMemo(
@@ -291,6 +298,8 @@ export function UpstreamLimits({
   const hasResets =
     canReset &&
     subscriptions.some(({ kind }) => capabilitiesOf(kind).limitReset);
+  // Only its progress; `inventories` holds the answer.
+  const resets = useCouponInventory(hasResets);
   const balanceOf = (state: UpstreamState): string | null => {
     const latest = credits.data?.upstreams.find(
       ({ upstream_id }) => upstream_id === state.upstream.id,
@@ -488,53 +497,54 @@ export function UpstreamLimits({
       </ul>
     );
   }
+  // All that adds a line to a row or a column to the table.
+  const settled =
+    !statesAwaited &&
+    !isAwaited(resets) &&
+    !isAwaited(credits) &&
+    !isAwaited(usage);
   return (
-    <PageSection
-      title="Upstreams"
-      subtitle={numbers.exact(states.length)}
-      action={
-        <Link
-          to="/upstreams"
-          search={{ providerFilter: provider }}
-          className={SECTION_LINK_CLASS}
-        >
-          Manage upstreams
-        </Link>
-      }
-    >
-      <LimitsNotice stale={states.some(({ limits }) => limits.length > 0)} />
-      {credits.isError ? (
-        <LoadFailure
-          what="credit balances"
-          error={credits.error}
-          onRetry={() => void credits.refetch()}
-          stale={credits.data !== undefined}
-        />
-      ) : null}
-      <div ref={frameRef}>
-        <ReservedHeight
-          id={`${provider}:limits`}
-          loading={loading}
-          measured={body !== null}
-        >
-          {body}
-        </ReservedHeight>
-      </div>
-      {reset ? (
-        <UpstreamCouponAction
-          key={reset.id}
-          upstream={reset.state.upstream}
-          windows={
-            states.find(
-              ({ upstream }) => upstream.id === reset.state.upstream.id,
-            )?.windows ?? reset.state.windows
-          }
-          initialOwnedCount={reset.left}
-          returnFocus={reset.trigger}
-          onOpenChange={onResetOpenChange}
-        />
-      ) : null}
-    </PageSection>
+    <>
+      <PageSection
+        title="Upstreams"
+        subtitle={numbers.exact(states.length)}
+        action={
+          <Link
+            to="/upstreams"
+            search={{ providerFilter: provider }}
+            className={SECTION_LINK_CLASS}
+          >
+            Manage upstreams
+          </Link>
+        }
+      >
+        <LimitsNotice stale={states.some(({ limits }) => limits.length > 0)} />
+        {credits.isError ? (
+          <LoadFailure
+            what="credit balances"
+            error={credits.error}
+            onRetry={() => void credits.refetch()}
+            stale={credits.data !== undefined}
+          />
+        ) : null}
+        <div ref={frameRef}>{body}</div>
+        {reset ? (
+          <UpstreamCouponAction
+            key={reset.id}
+            upstream={reset.state.upstream}
+            windows={
+              states.find(
+                ({ upstream }) => upstream.id === reset.state.upstream.id,
+              )?.windows ?? reset.state.windows
+            }
+            initialOwnedCount={reset.left}
+            returnFocus={reset.trigger}
+            onOpenChange={onResetOpenChange}
+          />
+        ) : null}
+      </PageSection>
+      {children ? <Settled when={settled}>{children}</Settled> : null}
+    </>
   );
 }
 

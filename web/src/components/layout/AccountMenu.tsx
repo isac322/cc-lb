@@ -1,11 +1,5 @@
 import { Link } from '@tanstack/react-router';
 import { Button as SdkButton } from '@ui-sdk/react/button';
-import {
-  Popover,
-  PopoverContent,
-  PopoverTitle,
-  PopoverTrigger,
-} from '@ui-sdk/react/popover';
 import { ChevronRight, KeyRound, LogOut } from 'lucide-react';
 import type { ReactNode } from 'react';
 import {
@@ -14,6 +8,12 @@ import {
 } from '../../lib/authSession';
 import { useLocale, useTimezone } from '../../lib/locale';
 import { ThemeToggle } from '../ThemeToggle';
+import {
+  Popover,
+  PopoverContent,
+  PopoverTitle,
+  PopoverTrigger,
+} from '../ui/Popover';
 import { cx } from '../ui/primitives';
 import { CONNECTION_COPY, type Connection } from './connection';
 import { useSignOut } from './signOut';

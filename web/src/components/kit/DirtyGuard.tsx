@@ -123,8 +123,14 @@ function resume(
     to: pathname,
     search,
     hash,
-    state: nextLocation.state,
-    replace: action === 'REPLACE',
+    // A link in an overlay was to take the place of the overlay's entry, which
+    // may be gone by now: `manageOverlayEntries` decides again.
+    state: {
+      ...nextLocation.state,
+      fromOverlay: undefined,
+      overlayEntry: undefined,
+    },
+    replace: action === 'REPLACE' && !nextLocation.state.fromOverlay,
     resetScroll: pathname !== currentLocation.pathname,
     ignoreBlocker: true,
   } as Parameters<AnyRouter['navigate']>[0]);

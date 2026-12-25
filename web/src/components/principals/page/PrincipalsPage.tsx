@@ -139,7 +139,7 @@ export function PrincipalsPage() {
     () => ({
       searchText: (p) => [p.name, p.id, KIND_LABEL[p.kind], p.kind],
       defaultFilter: 'all',
-      alwaysShowToolbar: all.length > 0,
+      alwaysShowToolbar: all.length > 0 || principals.isLoading,
       filters: {
         all: (p) =>
           (status === 'all' || p.enabled === (status === 'enabled')) &&
@@ -159,7 +159,7 @@ export function PrincipalsPage() {
             (totals.get(a.id)?.requests ?? 0) || compareNames(a, b),
       },
     }),
-    [status, kind, policy, totals, all.length],
+    [status, kind, policy, totals, all.length, principals.isLoading],
   );
   const listView = { q: search.q, filter: 'all', sort: search.sort } as const;
   const listed = useEntityListView(all, listView, viewConfig);
@@ -297,6 +297,7 @@ export function PrincipalsPage() {
         noun="principals"
         action={addButton}
         loading={principals.isLoading}
+        toolbarWhileLoading
         totalCount={all.length}
         result={result}
         toolbar={{

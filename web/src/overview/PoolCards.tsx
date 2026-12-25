@@ -7,7 +7,7 @@ import { cx } from '../components/ui/primitives';
 import type { PoolHistory } from '../lib/hooks/useLimitHistory';
 import { PROVIDER_LABELS, type ProviderFamily } from '../lib/providers';
 import type { UpstreamState } from '../lib/upstreamState';
-import { poolRows } from './poolRows';
+import { poolRowCount, poolRows } from './poolRows';
 import type { PoolCredits } from './usePoolExtras';
 
 function PoolCard({
@@ -56,6 +56,7 @@ function PoolCard({
           legend={legend}
           credits={credits}
           history={pool}
+          rows={poolRowCount(pool)}
           ariaLabel={`${PROVIDER_LABELS[provider]} pool history`}
         />
       ) : (

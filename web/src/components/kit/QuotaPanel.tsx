@@ -15,6 +15,7 @@ export function QuotaPanel({
   history,
   ariaLabel,
   height,
+  rows,
   legend,
   failureShown = false,
   className,
@@ -25,6 +26,11 @@ export function QuotaPanel({
   /** Names the chart, e.g. "Anthropic pool history". */
   ariaLabel: string;
   height?: number;
+  /**
+   * How many rows there can be. The panel then has the height of all of them
+   * from the start, whichever the answers bring.
+   */
+  rows?: number;
   /** Whether this panel names the pace mark. */
   legend?: boolean;
   /** The section above already says that readings could not be loaded. */
@@ -35,9 +41,10 @@ export function QuotaPanel({
   const size = height === undefined ? {} : { height };
   const failed = history.isError && history.series.length === 0;
   // One sentence for both: without a limit there is no line to miss either.
+  const unread = limits.length === 0 && !credits;
   if (
-    limits.length === 0 &&
-    !credits &&
+    rows === undefined &&
+    unread &&
     history.series.length === 0 &&
     !history.isPending &&
     !failed &&
@@ -48,8 +55,13 @@ export function QuotaPanel({
         No limit reading yet.
       </p>
     );
-  return (
-    <div className={cx('flex min-w-0 grow flex-col', className)}>
+  const panel = (
+    <div
+      className={cx(
+        'flex min-w-0 grow flex-col',
+        rows === undefined ? className : '[grid-area:1/1]',
+      )}
+    >
       <div className="flex min-w-0 grow flex-col gap-4">
         {limits.length > 0 || credits ? (
           <LimitRows
@@ -60,8 +72,8 @@ export function QuotaPanel({
             onIsolate={setIsolated}
           />
         ) : history.isPending ? (
-          <LimitRowsSkeleton />
-        ) : failed || failureShown ? null : (
+          <LimitRowsSkeleton count={rows} />
+        ) : failed || failureShown || rows !== undefined ? null : (
           <p className="text-body-sm text-text-muted">No limit reading yet.</p>
         )}
         <div className="mt-auto min-w-0">
@@ -83,11 +95,30 @@ export function QuotaPanel({
               range={history}
               isolated={isolated}
               ariaLabel={ariaLabel}
+              emptyText={
+                rows !== undefined && unread
+                  ? 'No limit reading yet.'
+                  : undefined
+              }
               {...size}
             />
           )}
         </div>
       </div>
+    </div>
+  );
+  // A failure is one line; nothing of the size of a chart is to come.
+  if (rows === undefined || failed) return panel;
+  return (
+    <div className={cx('grid min-w-0 grow', className)}>
+      <div
+        aria-hidden="true"
+        className="invisible flex min-w-0 flex-col gap-4 [grid-area:1/1]"
+      >
+        <LimitRowsSkeleton count={rows} />
+        <QuotaChartSkeleton {...size} />
+      </div>
+      {panel}
     </div>
   );
 }

@@ -10,7 +10,10 @@ import { createRoot } from 'react-dom/client';
 import { Toaster } from 'sonner';
 
 import { useToastClearance } from './components/kit/toastClearance';
-import { manageOverlayEntries } from './components/kit/useOverlayHistory';
+import {
+  manageOverlayEntries,
+  overlayScrollKey,
+} from './components/kit/useOverlayHistory';
 import { PageError } from './components/layout/RouteStates';
 import { NOTIFICATIONS_HOTKEY } from './components/layout/shortcuts';
 import { initLocale, initTimezone } from './lib/locale';
@@ -28,6 +31,7 @@ const router = createRouter({
   defaultPreload: 'intent',
   defaultPreloadStaleTime: 0,
   scrollRestoration: true,
+  getScrollRestorationKey: overlayScrollKey,
   defaultErrorComponent: PageError,
 });
 

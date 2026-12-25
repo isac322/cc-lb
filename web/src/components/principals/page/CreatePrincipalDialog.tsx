@@ -1,7 +1,7 @@
 import { Link } from '@tanstack/react-router';
 import { Input } from '@ui-sdk/react/input';
 import { ChevronRight } from 'lucide-react';
-import { useId, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { ApiError } from '../../../lib/api';
 import { useNumbers } from '../../../lib/numbers';
@@ -61,6 +61,10 @@ export function CreatePrincipalDialog({
   const [missing, setMissing] = useState(false);
   const saving = create.isPending;
   const taken = create.error instanceof ApiError && create.error.status === 409;
+  // The field is locked until the failure is on screen.
+  useEffect(() => {
+    if (taken) nameRef.current?.focus();
+  }, [taken]);
 
   const close = () => {
     setName('');
@@ -106,11 +110,6 @@ export function CreatePrincipalDialog({
           guard.release();
           close();
           onCreated(created);
-        },
-        onError: (error) => {
-          if (!(error instanceof ApiError && error.status === 409)) return;
-          // The field is locked until the failure is on screen.
-          requestAnimationFrame(() => nameRef.current?.focus());
         },
         onSettled: () => {
           inFlight.current = false;
