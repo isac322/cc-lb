@@ -446,6 +446,8 @@ describe('credit grant', () => {
     fireEvent.change(screen.getByLabelText('Grant total (USD)'), {
       target: { value: '300' },
     });
+    // Two clicks at once are one save.
+    fireEvent.click(screen.getByRole('button', { name: 'Save grant' }));
     fireEvent.click(screen.getByRole('button', { name: 'Save grant' }));
     await waitFor(() => expect(calls).toHaveLength(1));
     expect(calls[0]).toEqual({

@@ -825,6 +825,39 @@ const consoleScroll = (page: Page) =>
     };
   });
 
+/**
+ * Rows are loaded, and the layout and scroll position stood still for three
+ * frames: a new size, then the rows' answer to it, each take one.
+ */
+const consoleSettled = (page: Page) =>
+  page.waitForFunction(
+    ({ width, height }) =>
+      new Promise<boolean>((resolve) => {
+        let last = '';
+        let still = 0;
+        const look = () => {
+          const pane = document.querySelector('[data-console-pane]');
+          if (!pane || document.querySelector('[data-frame="console"] [aria-busy="true"]')) {
+            resolve(false);
+            return;
+          }
+          const box = pane.getBoundingClientRect();
+          const root = document.scrollingElement!;
+          const now = [
+            innerWidth === width && innerHeight === height,
+            root.scrollHeight, root.scrollTop, pane.scrollHeight, pane.scrollTop,
+            box.top, box.width, box.height,
+          ].join();
+          still = now === last && now.startsWith('true') ? still + 1 : 0;
+          last = now;
+          if (still === 3) resolve(true);
+          else requestAnimationFrame(look);
+        };
+        look();
+      }),
+    page.viewportSize()!,
+  );
+
 const CONSOLE_SCREENS: readonly [number, number, 'rows' | 'page'][] = [
   [1920, 1080, 'rows'],
   [1440, 900, 'rows'],
@@ -858,28 +891,28 @@ test('S1: Logs and Audit scroll the rows, or on a low screen the page, never bot
       for (const [width, height, scrolls] of CONSOLE_SCREENS) {
         await page.setViewportSize({ width, height });
         const at = `${url} @ ${width}x${height}, text ${scale * 100}%`;
-        // The browser reports new sizes with its next frame.
-        await expect(async () => {
-          const now = await consoleScroll(page);
-          expect(Math.min(now.pageRoom, now.paneRoom), `S1 one thing scrolls ${at}`).toBeLessThanOrEqual(1);
-          expect(now.sideways, `N1 ${at}`).toBeLessThanOrEqual(1);
-          if (now.pageRoom <= 1) {
-            expect(now.end, `S1 inside the sheet ${at}`).toBeLessThanOrEqual(1);
-          }
-          if (now.paneRoom > 0) {
-            // About five rows, or the page would scroll.
-            expect(now.paneHeight, `S1 room for rows ${at}`).toBeGreaterThanOrEqual(
-              Math.floor(15 * now.rem),
-            );
-          }
-          if (url === '/logs?range=7d' && scale === 1) {
-            expect(now.paneRoom > 0 ? 'rows' : 'page', at).toBe(scrolls);
-          }
-        }).toPass({ timeout: 5_000 });
+        await consoleSettled(page);
+        const now = await consoleScroll(page);
+        expect(Math.min(now.pageRoom, now.paneRoom), `S1 one thing scrolls ${at}`).toBeLessThanOrEqual(1);
+        expect(now.sideways, `N1 ${at}`).toBeLessThanOrEqual(1);
+        if (now.pageRoom <= 1) {
+          expect(now.end, `S1 inside the sheet ${at}`).toBeLessThanOrEqual(1);
+        }
+        if (now.paneRoom > 0) {
+          // About five rows, or the page would scroll.
+          expect(now.paneHeight, `S1 room for rows ${at}`).toBeGreaterThanOrEqual(
+            Math.floor(15 * now.rem),
+          );
+        }
+        if (url === '/logs?range=7d' && scale === 1) {
+          expect(now.paneRoom > 0 ? 'rows' : 'page', at).toBe(scrolls);
+        }
         // The end of the page stands clear of the phone bar.
         await page.evaluate(() => scrollTo(0, document.body.scrollHeight));
+        await consoleSettled(page);
         expect((await consoleScroll(page)).end, `S1 end ${at}`).toBeLessThanOrEqual(1);
         await page.evaluate(() => scrollTo(0, 0));
+        await consoleSettled(page);
       }
     }
   }
@@ -934,6 +967,16 @@ test('S1: the switch between rows and page happens once and keeps the reading pl
       .poll(async () => Math.abs((await firstShown()) - before), { message: `${width}px` })
       .toBeLessThanOrEqual(1);
   }
+
+  // A scroll right after that, by find in page or a screen reader, holds too.
+  await consoleSettled(page);
+  await page.evaluate(() => {
+    document.querySelector('[data-console-pane]')!.scrollTop = 0;
+  });
+  await consoleSettled(page);
+  await page.setViewportSize({ width: 1000, height: 900 });
+  await consoleSettled(page);
+  expect(await firstShown()).toBe(0);
 });
 
 test('FR3/H1: on a wide window pages share one left edge, with 1440px of content or 860px for a single task', async ({
@@ -1043,7 +1086,9 @@ test('S1/S2: list and detail scroll on their own and the page never does', async
 });
 
 /** A dialog with its fixed parts and scrolling body, once its entry has ended. */
-function measureDialog(page: Page) {
+async function measureDialog(page: Page) {
+  // Until its entry starts it stands small, with no animation to finish.
+  await expect(page.getByRole('dialog')).not.toHaveAttribute('data-starting-style');
   return page.getByRole('dialog').evaluate((dialog) => {
     for (const animation of dialog.getAnimations()) animation.finish();
     const box = (selector: string) => {

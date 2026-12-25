@@ -8,7 +8,6 @@ import type { Page } from '@playwright/test';
 import { uiSdkFor } from '../ui-sdk';
 import {
     apiKey,
-  discardChanges,
 
   expect,
   keyField,
@@ -143,7 +142,6 @@ test('SEC-11: the key never lands in web storage, the URL, the title or the cons
   await pasteInto(keyField(again), cancelled);
   await expect(again.getByText('Key verified')).toBeVisible();
   await again.getByRole('button', { name: 'Cancel' }).click();
-  await discardChanges(page);
   await expect(again).toBeHidden();
   await expect.poll(() => openWizard(page)).toHaveLength(0);
   expectNoKey(await clientTrace(page), consoleLines, cancelled);

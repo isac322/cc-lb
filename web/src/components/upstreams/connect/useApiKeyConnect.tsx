@@ -61,6 +61,7 @@ import {
   KindOption,
   QUIET_LINK_CLASS,
   SavingNote,
+  StepBackButton,
   StepHeading,
   SuccessHeader,
   UnfinishedNote,
@@ -583,9 +584,7 @@ export function useApiKeyConnect({
     </Button>
   );
   const backButton = (onClick: () => void) => (
-    <Button className="mr-auto" disabled={busy} onClick={onClick}>
-      Back
-    </Button>
+    <StepBackButton busy={busy} onClick={onClick} />
   );
   // An upstream that waits for its key keeps its provider and method.
   const backFromKey =

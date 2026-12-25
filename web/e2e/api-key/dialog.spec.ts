@@ -974,6 +974,8 @@ test.describe('accessibility, toasts, layout', () => {
     await dialog.getByRole('button', { name: 'Continue' }).click();
     await expect(dialog.getByRole('alert')).toBeVisible();
     await dialog.getByRole('button', { name: 'Cancel' }).click();
+    // The dialog's history entry goes too; a load started before is aborted.
+    await expect.poll(() => page.evaluate(() => window.history.state?.overlayEntry)).toBeUndefined();
 
     // Unreachable (FX-DEAD) and a save-time rejection (UI-D-33).
     await page.unrouteAll({ behavior: 'wait' });

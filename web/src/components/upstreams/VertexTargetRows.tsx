@@ -18,6 +18,7 @@ import { DirtyGuardDialog, useDirtyGuard } from '../kit/DirtyGuard';
 import { undoToast } from '../kit/undoToast';
 import { ValueRow } from '../kit/ValueRow';
 import { Button, Field, INPUT_CLASS } from '../ui/primitives';
+import { useSingleFlight } from './connect/saving';
 import {
   FallbackLocationsField,
   fallbackLocationsWords,
@@ -49,6 +50,7 @@ function TargetEditor({
   children: (saving: boolean) => ReactNode;
 }) {
   const update = useUpdateUpstream({ inlineError: true });
+  const once = useSingleFlight();
   const undoUpstream = useUndoUpstream();
   // A newer save by someone else must be refused, not overwritten.
   const [openedRevision] = useState(upstream.spec_revision);
@@ -59,7 +61,7 @@ function TargetEditor({
   });
 
   const save = async () => {
-    if (change === null || invalid || update.isPending) return;
+    if (change === null || invalid) return;
     const { next, previous } = change;
     try {
       const saved = await update.mutateAsync({
@@ -104,7 +106,7 @@ function TargetEditor({
       className="flex max-w-form flex-col gap-4"
       onSubmit={(event) => {
         event.preventDefault();
-        void save();
+        void once(save);
       }}
       onKeyDown={(event) => {
         if (

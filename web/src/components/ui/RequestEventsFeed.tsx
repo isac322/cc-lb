@@ -184,7 +184,8 @@ interface Hold {
 /**
  * Keeps rows still while someone points at or moves through them: requests
  * that arrive meanwhile are counted, not inserted. Updates to rows already
- * listed still show.
+ * listed still show. The first page also stays as it was left for the next one,
+ * so the two still meet on the way back.
  */
 function useHeldRows(feed: RequestEventsFeedState) {
   const [hold, setHold] = useState<Hold | null>(null);
@@ -227,6 +228,11 @@ function useHeldRows(feed: RequestEventsFeedState) {
       newestMs: timestampMs(filteredRows[0]),
     });
   };
+  const [lastPage, setLastPage] = useState(page);
+  if (page !== lastPage) {
+    setLastPage(page);
+    if (lastPage === 0 && hold?.filterKey !== filterKey) capture();
+  }
   return {
     ...held,
     capture,
@@ -344,6 +350,17 @@ export function RequestEventsFeed({
 
   const belowTop = (container: HTMLElement) =>
     fill ? isBelowTop(container) : container.scrollTop > 0;
+  /** Nobody reads the first page any more; on another it waits as it was. */
+  const letGo = () => {
+    if (feed.page === 0) release();
+  };
+  const hasOpenRow = tableProps.selectedId != null;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: runs once for each page.
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container || hasOpenRow || belowTop(container)) return;
+    if (!container.matches(':hover')) letGo();
+  }, [feed.page]);
   // The rows scroll in their box, or on a console page also with the page.
   const onScrollRef = useRef(() => {});
   useLayoutEffect(() => {
@@ -351,7 +368,7 @@ export function RequestEventsFeed({
       const container = containerRef.current;
       if (!container || !(boxed || fill)) return;
       if (belowTop(container)) captureOnce();
-      else if (!keyedRef.current && !container.matches(':hover')) release();
+      else if (!keyedRef.current && !container.matches(':hover')) letGo();
     };
   });
   useEffect(() => {
@@ -425,7 +442,7 @@ export function RequestEventsFeed({
   const onPointerLeave = () => {
     keyedRef.current = false;
     const container = containerRef.current;
-    if (container && !belowTop(container)) release();
+    if (container && !belowTop(container)) letGo();
   };
   const onBlur = ({ currentTarget, relatedTarget }: FocusEvent) => {
     if (currentTarget.contains(relatedTarget)) return;
@@ -434,7 +451,7 @@ export function RequestEventsFeed({
       !belowTop(currentTarget as HTMLElement) &&
       !currentTarget.matches(':hover')
     ) {
-      release();
+      letGo();
     }
   };
   const content = feedUnread(feed, rows.length) ? null : (

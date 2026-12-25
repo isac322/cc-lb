@@ -204,6 +204,8 @@ test('OpenAI keepalive controls remain reachable across responsive principal det
     await expect(page.getByRole('dialog', { name: 'Cache keepalive sessions' })).toBeVisible();
     await expect(page.getByText(/Principal-wide|All providers/)).toHaveCount(0);
     await page.keyboard.press('Escape');
+    // Closing leaves the drawer's history entry, which would abort the next goto.
+    await expect(page.getByRole('dialog')).toHaveCount(0);
   }
 });
 

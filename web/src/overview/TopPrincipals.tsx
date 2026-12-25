@@ -1,6 +1,6 @@
 import { Link } from '@tanstack/react-router';
 import { ArrowDown, ArrowUp } from 'lucide-react';
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { PageSection } from '../components/kit/PageSection';
 import { OnboardingLink } from '../components/onboarding/OnboardingLink';
 import { BreakdownPopover } from '../components/ui/BreakdownPopover';
@@ -45,6 +45,7 @@ import {
   useOverviewParam,
 } from './overviewSearch';
 import type { PrincipalProviderMetric } from './principalMerge';
+import { ReservedHeight } from './ReservedHeight';
 import { RANGE_WORDS } from './useOverviewRange';
 import { usePrincipalRows } from './usePrincipalRows';
 
@@ -133,58 +134,6 @@ function CostCell({ row: { name, use }, max }: { row: Row; max: number }) {
   );
 }
 
-const HEIGHTS_KEY = 'cclb.topPrincipals.heights';
-
-/** The last height of each provider's list, by the width it had. */
-function readHeights(): Record<string, readonly [number, number]> {
-  try {
-    const stored: unknown = JSON.parse(
-      window.localStorage.getItem(HEIGHTS_KEY) ?? '{}',
-    );
-    return stored && typeof stored === 'object'
-      ? (stored as Record<string, readonly [number, number]>)
-      : {};
-  } catch {
-    return {};
-  }
-}
-
-/**
- * Room for the list while it loads: as much as it took last time, so that the
- * sections below stay where they are when it arrives.
- */
-function useReservedHeight(
-  provider: ProviderFamily,
-  loading: boolean,
-  /** Filtered or longer than usual, which says nothing about the next visit. */
-  unusual: boolean,
-) {
-  const body = useRef<HTMLDivElement>(null);
-  const [reserved, setReserved] = useState<number>();
-  useLayoutEffect(() => {
-    if (!loading || !body.current) return;
-    const { offsetWidth, offsetHeight } = body.current;
-    const last = readHeights()[provider];
-    setReserved(last?.[0] === offsetWidth ? last[1] : offsetHeight);
-  }, [loading, provider]);
-  useEffect(() => {
-    if (loading || unusual || !body.current) return;
-    const { offsetWidth, offsetHeight } = body.current;
-    const heights = readHeights();
-    const last = heights[provider];
-    if (last?.[0] === offsetWidth && last[1] === offsetHeight) return;
-    try {
-      window.localStorage.setItem(
-        HEIGHTS_KEY,
-        JSON.stringify({ ...heights, [provider]: [offsetWidth, offsetHeight] }),
-      );
-    } catch {
-      // Storage can be unavailable; the next visit reserves the usual room.
-    }
-  });
-  return { body, reserved };
-}
-
 /** Who uses one provider: requests, tokens, cache hit and cost side by side. */
 export function TopPrincipals({
   range: chosenRange,
@@ -256,7 +205,6 @@ export function TopPrincipals({
     setHeight({ all, peek: (row?.offsetHeight ?? 0) / 2 });
   };
   const fixed = searchable && (showAll || needle !== '');
-  const { body, reserved } = useReservedHeight(provider, isPending, fixed);
 
   return (
     <PageSection
@@ -310,24 +258,20 @@ export function TopPrincipals({
       ) : isError ? (
         <LoadFailure what="principal usage" error={error} onRetry={refetch} />
       ) : isPending ? (
-        <div
-          ref={body}
-          role="status"
-          aria-label="Loading principals"
-          aria-busy="true"
-          className="overflow-hidden"
-          style={reserved === undefined ? undefined : { height: reserved }}
-        >
-          {Array.from({ length: TOP_ROWS }, (_, index) => (
-            <div
-              key={index}
-              className="flex h-12 items-center gap-6 border-b border-row"
-            >
-              <Skeleton className="h-4 w-32" />
-              <Skeleton className="ml-auto h-4 w-48" />
-            </div>
-          ))}
-        </div>
+        <ReservedHeight id={`${provider}:principals`} loading>
+          <div role="status" aria-label="Loading principals" aria-busy="true">
+            {Array.from({ length: TOP_ROWS }, (_, index) => (
+              <div
+                key={index}
+                // On phones the figures wrap under the name.
+                className="flex h-12 items-center gap-6 border-b border-row max-sm:h-17"
+              >
+                <Skeleton className="h-4 w-32" />
+                <Skeleton className="ml-auto h-4 w-48" />
+              </div>
+            ))}
+          </div>
+        </ReservedHeight>
       ) : all.length === 0 ? (
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-body text-text-muted">
           {known === 0 ? (
@@ -344,14 +288,14 @@ export function TopPrincipals({
           )}
         </div>
       ) : (
-        <div
-          style={
-            // A shorter list keeps the room it was given; a very short one would
-            // leave a hole.
-            all.length >= TOP_ROWS / 2 ? { minHeight: reserved } : undefined
-          }
+        <ReservedHeight
+          id={`${provider}:principals`}
+          loading={false}
+          measured={!fixed}
+          // A very short list would leave a hole.
+          keep={all.length >= TOP_ROWS / 2}
         >
-          <div ref={body} className="@container/principals flex flex-col gap-2">
+          <div className="@container/principals flex flex-col gap-2">
             <div
               ref={box}
               {...(fixed
@@ -534,7 +478,7 @@ export function TopPrincipals({
               </Button>
             ) : null}
           </div>
-        </div>
+        </ReservedHeight>
       )}
     </PageSection>
   );

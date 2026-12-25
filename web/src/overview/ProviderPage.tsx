@@ -15,6 +15,7 @@ import { InventoryNotice } from './InventoryNotice';
 import { LatestRequests } from './LatestRequests';
 import { ProblemLine } from './ProblemLine';
 import { poolRows } from './poolRows';
+import { ReservedHeight } from './ReservedHeight';
 import { TopPrincipals } from './TopPrincipals';
 import { TrafficSection } from './TrafficSection';
 import { UpstreamLimits } from './UpstreamLimits';
@@ -69,13 +70,15 @@ export function ProviderPage({
           {denied ? (
             <PermissionState headingLevel={3} />
           ) : pool ? (
-            <QuotaPanel
-              limits={limits}
-              credits={credits}
-              history={pool}
-              height={phone ? 200 : 300}
-              ariaLabel={`${PROVIDER_LABELS[provider]} pool history`}
-            />
+            <ReservedHeight id={`${provider}:pool`} loading={pool.isPending}>
+              <QuotaPanel
+                limits={limits}
+                credits={credits}
+                history={pool}
+                height={phone ? 200 : 300}
+                ariaLabel={`${PROVIDER_LABELS[provider]} pool history`}
+              />
+            </ReservedHeight>
           ) : (
             <p className="text-body text-text-muted">
               {states.length > 0

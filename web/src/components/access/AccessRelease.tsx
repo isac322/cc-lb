@@ -10,6 +10,7 @@ import {
   updateRbac,
 } from '../../lib/rbac';
 import { ImpactDialog } from '../kit/ImpactDialog';
+import { useOverlayHistory } from '../kit/useOverlayHistory';
 import { Button, Modal, Notice } from '../ui/primitives';
 import {
   accessErrorMessage,
@@ -37,6 +38,14 @@ export function AccessRelease({
   const write = useAccessWrite(session.refreshSession);
   const writing = useAccessWriting();
   const proposal = review.proposal;
+  const allowed = mayApply(role, review, session.can);
+  const appliable = allowed && !proposal?.requires_clear_default;
+  const close = () => {
+    write.reset();
+    setOpen(false);
+  };
+  // The question of an update that can be applied brings its own entry.
+  useOverlayHistory(open && proposal !== null && !appliable, close);
   if (!proposal) return null;
 
   const { release, additions, removals } = proposal;
@@ -44,11 +53,6 @@ export function AccessRelease({
   const holders = actors?.filter((record) =>
     heldRoleIds(record).includes(role.id),
   );
-  const allowed = mayApply(role, review, session.can);
-  const close = () => {
-    write.reset();
-    setOpen(false);
-  };
   const title = `Update the ${name} role to ${release}?`;
   const unused =
     holders?.length === 0 ? 'Nobody has this role now.' : undefined;
@@ -102,7 +106,7 @@ export function AccessRelease({
           ? 'It changes no permissions.'
           : missesOut}
       </Notice>
-      {allowed && !proposal.requires_clear_default ? (
+      {appliable ? (
         <ImpactDialog
           open={open}
           title={title}

@@ -6,7 +6,7 @@ import {
 } from '@ui-sdk/core';
 import { Button as SdkButton } from '@ui-sdk/react/button';
 import { createParts } from '@ui-sdk/react/primitive';
-import type { ReactNode } from 'react';
+import { type ReactNode, useLayoutEffect, useRef } from 'react';
 import { cx } from './primitives';
 
 /** A cross-route trailing link in a page-level `Tabs` bar, as tall as a tab. */
@@ -177,6 +177,27 @@ export function Tabs<T extends string>({
   className?: string;
   'data-testid'?: string;
 }) {
+  // Back changes the tab from outside. Focus inside the old panel would be lost
+  // with it, so it goes to the tab that is open now.
+  const shown = useRef(value);
+  const inPanel = useRef(false);
+  if (idPrefix && value !== shown.current && typeof document !== 'undefined') {
+    inPanel.current =
+      document
+        .getElementById(`${idPrefix}-panel-${shown.current}`)
+        ?.contains(document.activeElement) ?? false;
+  }
+  useLayoutEffect(() => {
+    if (value === shown.current) return;
+    shown.current = value;
+    const active = document.activeElement;
+    if (inPanel.current && (!active || active === document.body)) {
+      document
+        .getElementById(`${idPrefix}-tab-${value}`)
+        ?.focus({ preventScroll: true });
+    }
+    inPanel.current = false;
+  }, [value, idPrefix]);
   const activeIndex = items.findIndex((item) => item.value === value);
   const isTabs = mode === 'tabs';
   const listClassName = 'flex flex-wrap items-center gap-1';

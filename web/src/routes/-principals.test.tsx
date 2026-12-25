@@ -537,6 +537,7 @@ describe('list and address', () => {
       { name: 'Retry' },
       { timeout: 4000 },
     );
+    expect(screen.getByRole('button', { name: 'Add principal' })).toBeDefined();
     server.off('GET /admin/v1/principals');
     await user.click(retry);
     await shown('ada');

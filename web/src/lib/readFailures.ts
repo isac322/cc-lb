@@ -200,14 +200,17 @@ function list(names: readonly string[]): string {
 
 function retry() {
   const queries = [...failed.values()].flatMap((set) => [...set]);
+  stopWatching();
   // Told again if it still fails.
   failed.clear();
   for (const query of queries) void query.fetch().catch(() => undefined);
 }
 
-/** The corner a notification takes: bottom right, all of a phone's width. */
+/** The corner a notification takes, at the bottom right. */
 const TOAST_WIDTH = 380;
 const TOAST_HEIGHT = 140;
+/** Below `lg` the phone bar lifts it into the reach of any dialog. */
+const LG_WIDTH = 1024;
 
 /** An open dialog stands where the notification would be. */
 function dialogInTheWay(): boolean {
@@ -215,33 +218,39 @@ function dialogInTheWay(): boolean {
     (dialog) => {
       const { right, bottom } = dialog.getBoundingClientRect();
       return (
-        right > window.innerWidth - TOAST_WIDTH &&
-        bottom > window.innerHeight - TOAST_HEIGHT
+        window.innerWidth < LG_WIDTH ||
+        (right > window.innerWidth - TOAST_WIDTH &&
+          bottom > window.innerHeight - TOAST_HEIGHT)
       );
     },
   );
 }
 
-let waiting: MutationObserver | undefined;
+let watching: MutationObserver | undefined;
 
-/** A notification must not lie over an open dialog and its buttons. */
-function whenClear(show: () => void) {
-  if (waiting) return;
-  if (!dialogInTheWay()) return show();
-  waiting = new MutationObserver(() => {
-    if (dialogInTheWay()) return;
-    stopWaiting();
-    show();
+/** Runs `then` as soon as a dialog is, or is no longer, in the way. */
+function whenDialog(inTheWay: boolean, then: () => void) {
+  stopWatching();
+  if (dialogInTheWay() === inTheWay) return then();
+  watching = new MutationObserver(() => {
+    if (dialogInTheWay() !== inTheWay) return;
+    stopWatching();
+    then();
   });
-  waiting.observe(document.body, { childList: true, subtree: true });
+  watching.observe(document.body, { childList: true, subtree: true });
 }
 
-function stopWaiting() {
-  waiting?.disconnect();
-  waiting = undefined;
+function stopWatching() {
+  watching?.disconnect();
+  watching = undefined;
 }
 
+/** A notification never lies over an open dialog and its buttons. */
 function announce() {
+  let mine: MutationObserver | undefined;
+  const gone = () => {
+    if (watching === mine) stopWatching();
+  };
   const queries = [...failed.values()].flatMap((set) => [...set]);
   const old = queries.some(({ state }) => state.data !== undefined);
   const missing = queries.some(({ state }) => state.data === undefined);
@@ -252,8 +261,16 @@ function announce() {
       description: old ? 'What you see may be old or incomplete.' : undefined,
       duration: 10_000,
       action: { label: 'Retry', onClick: retry },
+      onDismiss: gone,
+      onAutoClose: gone,
     },
   );
+  // One that opens later sends it away until it closes.
+  whenDialog(true, () => {
+    toast.dismiss(TOAST_ID);
+    whenDialog(false, announce);
+  });
+  mine = watching;
 }
 
 /**
@@ -280,7 +297,7 @@ export function reportReadFailure(error: unknown, query: AnyQuery) {
     return;
   }
   failed.set(what, new Set([query]));
-  whenClear(announce);
+  whenDialog(false, announce);
 }
 
 /** Withdraws the notification once everything it named has loaded. */
@@ -288,6 +305,6 @@ export function reportReadSuccess(query: AnyQuery) {
   if (failed.size === 0) return;
   failed.delete(nameOf(query, readOf(query)));
   if (failed.size > 0) return;
-  stopWaiting();
+  stopWatching();
   toast.dismiss(TOAST_ID);
 }

@@ -36,6 +36,29 @@ describe('undoToast', () => {
     expect(second).toHaveBeenCalledOnce();
     expect(first).not.toHaveBeenCalled();
   });
+
+  it('Alt+T then Undo returns to the element in use, not to a closed dialog', async () => {
+    const view = (dialog: boolean) => (
+      <>
+        <Toaster />
+        <button type="button">Switch</button>
+        {dialog ? <button type="button">Turn off</button> : null}
+      </>
+    );
+    const { rerender } = render(view(true));
+    screen.getByText('Turn off').focus();
+    act(() => {
+      undoToast({ key: 'a:enabled', message: 'a is off', onUndo: vi.fn() });
+    });
+    const undo = await screen.findByRole('button', { name: 'Undo: a is off' });
+    rerender(view(false));
+    const control = screen.getByText('Switch');
+    control.focus();
+    fireEvent.keyDown(control, { altKey: true, code: 'KeyT', key: 't' });
+    await waitFor(() => expect(document.activeElement).toBe(undo));
+    fireEvent.click(undo);
+    expect(document.activeElement).toBe(control);
+  });
 });
 
 describe('toastLift', () => {

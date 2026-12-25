@@ -175,4 +175,27 @@ describe('queryClient query error handling (D-UX1)', () => {
     dialog.remove();
     await vi.waitFor(() => expect(toast.error).toHaveBeenCalledOnce());
   });
+
+  test('on a phone it makes way for any dialog, also one that opens later', async () => {
+    vi.stubGlobal('innerWidth', 390);
+    onTestFinished(() => {
+      vi.unstubAllGlobals();
+    });
+    await expect(
+      queryClient.fetchQuery({
+        queryKey: ['before-a-dialog'],
+        meta: { what: 'something' },
+        retry: false,
+        queryFn: () => Promise.reject(new Error('down')),
+      }),
+    ).rejects.toThrow('down');
+    expect(toast.error).toHaveBeenCalledOnce();
+    const dialog = document.createElement('div');
+    dialog.setAttribute('aria-modal', 'true');
+    document.body.append(dialog);
+    onTestFinished(() => dialog.remove());
+    await vi.waitFor(() => expect(toast.dismiss).toHaveBeenCalledOnce());
+    dialog.remove();
+    await vi.waitFor(() => expect(toast.error).toHaveBeenCalledTimes(2));
+  });
 });

@@ -25,6 +25,7 @@ import {
 } from '../../lib/configEditorModel';
 import { useLocale } from '../../lib/locale';
 import { CodeBlock } from '../kit/CopyField';
+import { useOverlayHistory } from '../kit/useOverlayHistory';
 import { ValueRow } from '../kit/ValueRow';
 import { Button, ConfirmDialog, cx, INPUT_CLASS } from '../ui/primitives';
 import { Select } from '../ui/Select';
@@ -230,6 +231,8 @@ export function RowEscape({
   children: ReactNode;
 } & Omit<React.ComponentProps<'div'>, 'onKeyDown'>) {
   const [asking, setAsking] = useState(false);
+  // Back answers the question with "Keep editing".
+  useOverlayHistory(asking, () => setAsking(false));
   const cameFrom = useRef<HTMLElement | null>(null);
   const rowRef = useRef<HTMLDivElement>(null);
   const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {

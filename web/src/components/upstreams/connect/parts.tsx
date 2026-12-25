@@ -385,31 +385,27 @@ export function SessionStartError({
 // cleanly submits immediately; typing requires Enter/Connect.
 export function CodePasteField({
   session,
+  value,
+  onChange: setValue,
   onSubmit,
-  onDirtyChange,
   autoFocus = true,
   compact = false,
   placeholder = 'Paste the code from the Claude page',
 }: {
   session: OAuthConnectSession;
+  /** Kept by the dialog, so that a step back does not lose it. */
+  value: string;
+  onChange: (value: string) => void;
   onSubmit: (code: string) => void;
-  /** Whether the field holds something that closing would lose. */
-  onDirtyChange?: (dirty: boolean) => void;
   autoFocus?: boolean;
   compact?: boolean;
   placeholder?: string;
 }) {
-  const [value, setValue] = useState('');
   const inputRef = useRef<HTMLInputElement>(null);
   const feedbackId = useId();
   const parsed: ParsedOAuthPaste = parseOAuthPaste(value);
   const match = matchPasteToSession(parsed, session.oauthState);
   const disabled = session.phase !== 'ready';
-  const typed = value !== '';
-  useEffect(() => {
-    onDirtyChange?.(typed);
-    return () => onDirtyChange?.(false);
-  }, [onDirtyChange, typed]);
   const invalid =
     session.completeError !== null ||
     parsed.kind === 'invalid' ||
@@ -1204,6 +1200,26 @@ export type WizardStep = { title: string };
 const ENTER_FIELDS =
   'input:not([type="file"], [type="checkbox"], [type="radio"])';
 
+/** To the previous step; the browser's Back presses it too. */
+export function StepBackButton({
+  busy,
+  onClick,
+}: {
+  busy: boolean;
+  onClick: () => void;
+}) {
+  return (
+    <Button
+      className="mr-auto"
+      data-step-back=""
+      disabled={busy}
+      onClick={onClick}
+    >
+      Back
+    </Button>
+  );
+}
+
 /**
  * The dialog of every connect path: numbered progress on top, a step as tall
  * as its content, an optional status line pinned above the actions. Enter in
@@ -1242,8 +1258,16 @@ export function WizardDialog({
   onClose: () => void;
   children: ReactNode;
 }) {
-  useOverlayHistory(true, onClose);
   const contentRef = useRef<HTMLDivElement>(null);
+  // Back goes one step back, and closes from the first one.
+  useOverlayHistory(true, () => {
+    if (busy) return;
+    const back = contentRef.current
+      ?.closest('[role="dialog"]')
+      ?.querySelector<HTMLElement>('[data-step-back]');
+    if (back) back.click();
+    else onClose();
+  });
   const focused = useRef<HTMLElement | null>(null);
   const followFocus = useCallback((content: HTMLDivElement | null) => {
     contentRef.current = content;

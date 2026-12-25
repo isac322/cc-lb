@@ -385,6 +385,8 @@ describe('Vertex AI', () => {
         name: label,
       });
       fireEvent.change(field, { target: { value: typed } });
+      // Two at once are one save.
+      fireEvent.submit(field);
       fireEvent.submit(field);
       await waitFor(() =>
         expect(undoToast).toHaveBeenCalledWith(

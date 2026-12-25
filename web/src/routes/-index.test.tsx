@@ -862,7 +862,9 @@ describe('Provider page', () => {
     const loading = await screen.findByRole('status', {
       name: 'Loading principals',
     });
-    expect(loading.style.height).toBe('370px');
+    expect(
+      loading.closest<HTMLElement>('[style*="height"]')?.style.height,
+    ).toBe('370px');
   });
 
   describe('what the address keeps', () => {

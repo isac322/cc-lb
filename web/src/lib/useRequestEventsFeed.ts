@@ -62,6 +62,11 @@ export interface UseRequestEventsFeedOptions {
   readonly live?: boolean;
   readonly mode?: RequestEventsFeedMode;
   /**
+   * `paged` only: the last row the first page shows while it is held still.
+   * The next page follows it, not the rows that new requests pushed on.
+   */
+  readonly firstPageEnd?: RequestEventWithPhase | undefined;
+  /**
    * Number of historical rows requested first. Defaults to 500. In
    * `infinite` mode it never exceeds `maxRetained`.
    */
@@ -707,12 +712,13 @@ export function useRequestEventsFeed(
     rowFilters,
     rows,
   ]);
+  const pageEnd =
+    (clampedPage === 0 ? options.firstPageEnd : undefined) ??
+    pageRows[pageRows.length - 1];
   const currentCursor = useMemo(
     () =>
-      mode === 'paged' && pageRows.length
-        ? getRecentEventsCursor(pageRows[pageRows.length - 1])
-        : undefined,
-    [mode, pageRows],
+      mode === 'paged' && pageEnd ? getRecentEventsCursor(pageEnd) : undefined,
+    [mode, pageEnd],
   );
   const currentCursorTs = currentCursor?.ts_ms;
   const currentCursorEventId = currentCursor?.event_id;

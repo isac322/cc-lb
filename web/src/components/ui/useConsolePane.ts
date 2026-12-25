@@ -95,9 +95,19 @@ export function useConsolePanes(
       typeof ResizeObserver === 'undefined'
         ? null
         : new ResizeObserver(() => measure());
+    /** How far the rows are scrolled, and in which layout. */
+    const position = () => {
+      const box = pane && 'panes' in frame.dataset ? pane : pageBox();
+      return {
+        top: box.scrollTop,
+        layout: `${box.clientWidth} ${box.clientHeight} ${box.scrollHeight}`,
+      };
+    };
+    let kept = position();
     const keepPlace = () => {
-      if (!pane || !reading || settling === undefined) return;
-      restorePlace(pane, 'panes' in frame.dataset, reading);
+      if (!pane || settling === undefined) return;
+      if (reading) restorePlace(pane, 'panes' in frame.dataset, reading);
+      kept = position();
     };
     const measure = () => {
       if (!pane?.isConnected) {
@@ -138,6 +148,7 @@ export function useConsolePanes(
       setPanes(next);
       if (!pane) return;
       restorePlace(pane, next, reading);
+      kept = position();
       // Rows take their new width one frame later.
       cancelAnimationFrame(settle);
       settle = requestAnimationFrame(keepPlace);
@@ -156,10 +167,15 @@ export function useConsolePanes(
       attributeFilter: ['data-rows'],
     });
     const onScroll = ({ target }: Event) => {
-      if (!pane || settling !== undefined) return;
-      if (target === pane || target === document) {
+      if (!pane || (target !== pane && target !== document)) return;
+      if (settling === undefined) {
         reading = placeOf(pane, 'panes' in frame.dataset);
+        return;
       }
+      // A scroll that no new layout explains is the reader's, also without an
+      // input event: find in page, a screen reader, a scrollbar.
+      const { top, layout } = position();
+      if (layout === kept.layout && Math.abs(top - kept.top) > 1) endSettling();
     };
     const onInput = () => {
       if (settling !== undefined) endSettling();

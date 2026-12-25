@@ -31,11 +31,5 @@ export function Link({
   );
 }
 
-export const useBlocker = () => ({
-  status: 'idle' as const,
-  proceed: undefined,
-  reset: undefined,
-});
-
-/** No history to add entries to. */
+/** No history to add entries to, or to hold navigations of. */
 export const useRouter = () => undefined;

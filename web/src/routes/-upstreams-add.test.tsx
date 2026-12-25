@@ -149,6 +149,37 @@ describe('API key', () => {
   });
 });
 
+describe('the browser Back', () => {
+  test('goes one step back, keeps what was typed and asks before closing', async () => {
+    fakeServer();
+    const { router } = await renderUpstreams('?action=new');
+    const dialog = await openDialog();
+    // The entry that Back takes follows the opening.
+    const back = async () => {
+      await waitFor(() =>
+        expect(router.history.location.state.overlayEntry).toBeDefined(),
+      );
+      router.history.back();
+    };
+    await press(dialog, /Anthropic/);
+    await press(dialog, /^API key/);
+    type(await field(dialog, /^API key/), KEY);
+
+    await back();
+    await press(dialog, /^API key/);
+    expect((await field(dialog, /^API key/)).value).toBe(KEY);
+
+    await back();
+    await within(dialog).findByRole('button', { name: /Subscription/ });
+    await back();
+    await within(dialog).findByRole('button', { name: /xAI/ });
+    await back();
+    await screen.findByRole('button', { name: 'Keep editing' });
+    fireEvent.click(screen.getByRole('button', { name: /^Discard/ }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  });
+});
+
 describe('Google Cloud', () => {
   test('a refused JSON is marked at the text box, not at the file picker', async () => {
     fakeServer();
@@ -334,6 +365,21 @@ describe('subscription', () => {
     expect(document.activeElement).toBe(again);
   });
 
+  test('a code typed before going back is still there', async () => {
+    fakeServer({ replies: { 'POST oauth/draft/start': start } });
+    await renderUpstreams('?action=new');
+    const dialog = await openDialog();
+    await press(dialog, /Anthropic/);
+    await press(dialog, /Subscription/);
+    await press(dialog, 'I already have a code');
+    type(await field(dialog, 'Authorization code'), 'half-a-code');
+    await press(dialog, 'Back');
+    await press(dialog, 'I already have a code');
+    expect((await field(dialog, 'Authorization code')).value).toBe(
+      'half-a-code',
+    );
+  });
+
   test('no sign-in starts, or goes on, before a method is chosen', async () => {
     const server = fakeServer({
       replies: {
@@ -366,6 +412,46 @@ describe('subscription', () => {
     await new Promise((resolve) => setTimeout(resolve, 1_300));
     expect(posted(server, 'oauth/draft/start')).toHaveLength(1);
     expect(posted(server, 'oauth/draft/complete')).toHaveLength(asked);
+  });
+
+  test('a sign-in that finished on its own is not lost without a question', async () => {
+    let approved = false;
+    const server = fakeServer({
+      replies: {
+        'POST oauth/draft/start': {
+          authorize_url: null,
+          state_token: 'device',
+          provider: 'xai',
+          flow: 'device_code',
+          verification_url: 'https://auth.x.ai/device',
+          user_code: 'CODE-1',
+          poll_interval_secs: 1,
+          expires_at_unix_secs: nowSecs() + 900,
+        },
+        'POST oauth/draft/complete': () =>
+          approved ? signedIn : { status: 'pending', poll_interval_secs: 1 },
+      },
+    });
+    await renderUpstreams('?action=new');
+    const dialog = await openDialog();
+    await press(dialog, /xAI/);
+    await press(dialog, /Subscription/);
+    await within(dialog).findByText('CODE-1');
+    await press(dialog, 'Back');
+    approved = true;
+    const asked = posted(server, 'oauth/draft/complete').length;
+    await waitFor(
+      () =>
+        expect(posted(server, 'oauth/draft/complete').length).toBeGreaterThan(
+          asked,
+        ),
+      { timeout: 3_000 },
+    );
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    fireEvent.keyDown(document.activeElement ?? dialog, { key: 'Escape' });
+    expect(
+      await screen.findByRole('button', { name: 'Keep editing' }),
+    ).toBeDefined();
   });
 
   test('a new link keeps the browser sign-in that was chosen', async () => {

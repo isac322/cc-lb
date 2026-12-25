@@ -8,6 +8,7 @@ import { ArrowUpRight, ChevronRight, HelpCircle } from 'lucide-react';
 import { cx, Hint } from '../ui/primitives';
 import { DOCS_LINKS, GLOSSARY } from './glossary';
 import { SHORTCUTS } from './shortcuts';
+import { usePageMenu } from './usePageMenu';
 
 const ROW =
   'press flex min-h-11 w-full items-center gap-2 rounded-sm px-2.5 text-body text-text transition-colors hover:bg-overlay-5 lg:min-h-8 ' +
@@ -101,8 +102,9 @@ export function HelpContent({ shortcuts }: { shortcuts: boolean }) {
 }
 
 export function HelpMenu() {
+  const { menu, finalFocus } = usePageMenu();
   return (
-    <Popover>
+    <Popover {...menu}>
       <Hint label="Help" side="bottom" showsName>
         <PopoverTrigger
           aria-label="Help"
@@ -120,6 +122,7 @@ export function HelpMenu() {
         align="end"
         sideOffset={6}
         collisionPadding={8}
+        finalFocus={finalFocus}
         className="surface-overlay z-50 max-h-[var(--available-height)] w-88 max-w-[calc(100vw-1rem)] overflow-y-auto overscroll-contain rounded-[10px] p-1.5 outline-none"
       >
         <PopoverTitle className="sr-only">Help</PopoverTitle>

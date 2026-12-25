@@ -17,7 +17,6 @@ import * as queries from '../../lib/queries';
 import {
   failedMutation,
   idleMutation,
-  mutationContext,
   pendingMutation,
 } from '../../lib/test-utils/hook-results';
 import { createSdkTestAgent } from '../../lib/test-utils/ui-sdk';
@@ -71,15 +70,10 @@ const mutateAsync = vi.fn<UpdateMutation['mutateAsync']>();
 const fns = { mutate, mutateAsync };
 let updateMutation: UpdateMutation = idleMutation(fns);
 
-/** A `mutate` that settles with `updated` as the server's answer. */
-const succeedWith =
-  (updated: Upstream): UpdateMutation['mutate'] =>
-  (vars, options) =>
-    options?.onSuccess?.(updated, vars, undefined, mutationContext);
-
 beforeEach(() => {
   vi.clearAllMocks();
   updateMutation = idleMutation(fns);
+  mutateAsync.mockReturnValue(new Promise(() => {}));
   vi.mocked(queries.useUpdateUpstreamDestination).mockImplementation(
     () => updateMutation,
   );
@@ -180,8 +174,10 @@ describe('EndpointRow default', () => {
       fireEvent.change(input(), { target: { value: baseUrl } });
       fireEvent.click(screen.getByRole('button', { name: 'Save endpoint' }));
 
-      expect(mutate).toHaveBeenCalledTimes(1);
-      expect(mutate.mock.calls[0][0].body).toEqual({ clear_base_url: true });
+      expect(mutateAsync).toHaveBeenCalledTimes(1);
+      expect(mutateAsync.mock.calls[0][0].body).toEqual({
+        clear_base_url: true,
+      });
     },
   );
 
@@ -222,7 +218,7 @@ describe('EndpointRow default', () => {
     expect(document.activeElement).toBe(
       screen.getByRole('button', { name: 'Change endpoint' }),
     );
-    expect(mutate).not.toHaveBeenCalled();
+    expect(mutateAsync).not.toHaveBeenCalled();
 
     fireEvent.click(screen.getByRole('button', { name: 'Change endpoint' }));
     fireEvent.change(input(), {
@@ -243,7 +239,7 @@ describe('EndpointRow default', () => {
     expect(document.activeElement).toBe(
       screen.getByRole('button', { name: 'Change endpoint' }),
     );
-    expect(mutate).not.toHaveBeenCalled();
+    expect(mutateAsync).not.toHaveBeenCalled();
   });
 });
 
@@ -302,8 +298,8 @@ describe('EndpointRow custom', () => {
       target: { value: 'https://api.anthropic.com/v1/' },
     });
     fireEvent.keyDown(input(), { key: 'Enter' });
-    expect(mutate).toHaveBeenCalledTimes(1);
-    expect(mutate.mock.calls[0][0].body).toEqual({
+    expect(mutateAsync).toHaveBeenCalledTimes(1);
+    expect(mutateAsync.mock.calls[0][0].body).toEqual({
       base_url: 'https://api.anthropic.com/v1/',
     });
   });
@@ -317,17 +313,14 @@ describe('EndpointRow custom', () => {
     });
     fireEvent.keyDown(input(), { key: 'Enter' });
 
-    expect(mutate).toHaveBeenCalledTimes(1);
-    expect(mutate).toHaveBeenCalledWith(
-      {
-        id: upstream.id,
-        body: { base_url: 'https://other.example.com' },
-        spec_revision: upstream.spec_revision,
-      },
-      expect.anything(),
-    );
+    expect(mutateAsync).toHaveBeenCalledTimes(1);
+    expect(mutateAsync).toHaveBeenCalledWith({
+      id: upstream.id,
+      body: { base_url: 'https://other.example.com' },
+      spec_revision: upstream.spec_revision,
+    });
 
-    updateMutation = pendingMutation(mutate.mock.calls[0][0], fns);
+    updateMutation = pendingMutation(mutateAsync.mock.calls[0][0], fns);
     view.rerender(<EndpointRow upstream={upstream} />);
 
     const saving = screen.getByRole('button', { name: 'Save endpoint' });
@@ -337,7 +330,16 @@ describe('EndpointRow custom', () => {
     ).toBe(true);
 
     fireEvent.click(saving);
-    expect(mutate).toHaveBeenCalledTimes(1);
+    expect(mutateAsync).toHaveBeenCalledTimes(1);
+  });
+
+  test('two submits at once save once', () => {
+    render(<EndpointRow upstream={upstream} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Change endpoint' }));
+    fireEvent.change(input(), { target: { value: 'https://other.example' } });
+    fireEvent.keyDown(input(), { key: 'Enter' });
+    fireEvent.keyDown(input(), { key: 'Enter' });
+    expect(mutateAsync).toHaveBeenCalledTimes(1);
   });
 
   test('Save stays disabled while the value is unchanged or empty', () => {
@@ -356,7 +358,7 @@ describe('EndpointRow custom', () => {
         .getByRole('button', { name: 'Save endpoint' })
         .hasAttribute('disabled'),
     ).toBe(true);
-    expect(mutate).not.toHaveBeenCalled();
+    expect(mutateAsync).not.toHaveBeenCalled();
   });
 
   test('saving the Anthropic URL clears instead of storing it as custom', () => {
@@ -368,8 +370,8 @@ describe('EndpointRow custom', () => {
     });
     fireEvent.click(screen.getByRole('button', { name: 'Save endpoint' }));
 
-    expect(mutate).toHaveBeenCalledTimes(1);
-    expect(mutate.mock.calls[0][0].body).toEqual({ clear_base_url: true });
+    expect(mutateAsync).toHaveBeenCalledTimes(1);
+    expect(mutateAsync.mock.calls[0][0].body).toEqual({ clear_base_url: true });
   });
 
   test('does not change the URL when props refetch under an untouched edit', () => {
@@ -391,7 +393,7 @@ describe('EndpointRow custom', () => {
         .getByRole('button', { name: 'Save endpoint' })
         .hasAttribute('disabled'),
     ).toBe(true);
-    expect(mutate).not.toHaveBeenCalled();
+    expect(mutateAsync).not.toHaveBeenCalled();
   });
 
   test('a refresh under an open editor keeps the opening revision: no silent overwrite', () => {
@@ -416,8 +418,8 @@ describe('EndpointRow custom', () => {
       body: { base_url: 'https://mine.example.com' },
       spec_revision: 1,
     };
-    expect(mutate).toHaveBeenCalledTimes(1);
-    expect(mutate).toHaveBeenCalledWith(sent, expect.anything());
+    expect(mutateAsync).toHaveBeenCalledTimes(1);
+    expect(mutateAsync).toHaveBeenCalledWith(sent);
 
     // The server refuses the older revision; the draft stays with the reason.
     updateMutation = failedMutation(
@@ -445,9 +447,11 @@ describe('EndpointRow custom', () => {
 
   test('"Use default" clears and offers Undo; a failed Undo reports', async () => {
     const error = vi.spyOn(toast, 'error');
-    mutate.mockImplementationOnce(
-      succeedWith({ ...upstream, base_url: null, spec_revision: 8 }),
-    );
+    mutateAsync.mockResolvedValueOnce({
+      ...upstream,
+      base_url: null,
+      spec_revision: 8,
+    });
     mutateAsync.mockRejectedValueOnce(new Error('conflict'));
     render(
       <>
@@ -459,8 +463,8 @@ describe('EndpointRow custom', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Change endpoint' }));
     fireEvent.click(screen.getByRole('button', { name: 'Use default' }));
 
-    expect(mutate).toHaveBeenCalledTimes(1);
-    expect(mutate.mock.calls[0][0].body).toEqual({ clear_base_url: true });
+    expect(mutateAsync).toHaveBeenCalledTimes(1);
+    expect(mutateAsync.mock.calls[0][0].body).toEqual({ clear_base_url: true });
     fireEvent.click(
       await screen.findByRole('button', {
         name: 'Undo: Endpoint for API Key Primary set to the default',
@@ -485,9 +489,10 @@ describe('EndpointRow custom', () => {
 
 describe('UI-AC-02 / UI-O-02 endpoint edit to custom', () => {
   test('Save PUTs with the revision, returns focus to Change, and offers Undo', async () => {
-    mutate.mockImplementationOnce(
-      succeedWith({ ...upstream, base_url: 'http://127.0.0.1:9080' }),
-    );
+    mutateAsync.mockResolvedValueOnce({
+      ...upstream,
+      base_url: 'http://127.0.0.1:9080',
+    });
     mutateAsync.mockResolvedValueOnce(upstream);
     render(
       <>
@@ -504,16 +509,15 @@ describe('UI-AC-02 / UI-O-02 endpoint edit to custom', () => {
     fireEvent.change(field, { target: { value: 'http://127.0.0.1:9080' } });
     fireEvent.keyDown(field, { key: 'Enter' });
 
-    expect(mutate).toHaveBeenCalledWith(
-      {
-        id: upstream.id,
-        body: { base_url: 'http://127.0.0.1:9080' },
-        spec_revision: upstream.spec_revision,
-      },
-      expect.anything(),
-    );
-    expect(document.activeElement).toBe(
-      screen.getByRole('button', { name: 'Change endpoint' }),
+    expect(mutateAsync).toHaveBeenCalledWith({
+      id: upstream.id,
+      body: { base_url: 'http://127.0.0.1:9080' },
+      spec_revision: upstream.spec_revision,
+    });
+    await waitFor(() =>
+      expect(document.activeElement).toBe(
+        screen.getByRole('button', { name: 'Change endpoint' }),
+      ),
     );
     fireEvent.click(
       await screen.findByRole('button', {

@@ -1,7 +1,7 @@
 import { Link } from '@tanstack/react-router';
 import { Ticket } from 'lucide-react';
 import { useCallback, useMemo, useRef, useState } from 'react';
-import { LimitRows } from '../components/kit/LimitRows';
+import { LimitRows, LimitRowsSkeleton } from '../components/kit/LimitRows';
 import { PageSection } from '../components/kit/PageSection';
 import { useElementWidth } from '../components/kit/useElementWidth';
 import { HelpIcon } from '../components/ui/HelpIcon';
@@ -43,7 +43,7 @@ import { couponInventory } from '../lib/couponPresentation';
 import { formatCreditInteger } from '../lib/creditHistory';
 import { useShownRange } from '../lib/hooks/useShownRange';
 import { useUpstreamStates } from '../lib/hooks/useUpstreamStates';
-import { limitName } from '../lib/limitNames';
+import { LIMIT_WINDOWS, limitName } from '../lib/limitNames';
 import { loadPendingLimitResetOp } from '../lib/limitResets';
 import { useNumbers } from '../lib/numbers';
 import {
@@ -56,6 +56,7 @@ import { useCreditHistory, useUsage } from '../lib/queries';
 import { TIME_PRESET_SECONDS, type TimePreset } from '../lib/timePresets';
 import { compareNames, type UpstreamState } from '../lib/upstreamState';
 import { LogsLink } from './LogsLink';
+import { ReservedHeight } from './ReservedHeight';
 import { RANGE_WORDS, stepFor } from './useOverviewRange';
 
 const RESETS_HELP = 'Each clears a used-up limit once, before its own reset.';
@@ -344,20 +345,40 @@ export function UpstreamLimits({
   };
 
   const width = frameWidth / scale;
-  const wide = width >= 200 + columns.length * 150;
+  const fits = (count: number) => width >= 200 + count * 150;
+  const wide = fits(columns.length);
+  const loading = limitsPending && !limitsFailed && subscriptions.length > 0;
   let body = null;
   if (limitsDenied && subscriptions.length > 0) {
     body = <PermissionState headingLevel={3} />;
-  } else if (limitsPending && !limitsFailed && subscriptions.length > 0) {
-    body = (
+  } else if (loading) {
+    const usual = Math.min(3, LIMIT_WINDOWS[provider].length);
+    body = fits(usual) ? (
       <div role="status" aria-label="Loading limits" aria-busy="true">
+        <div className="h-8 border-b border-border" />
         {sorted.map(({ upstream }) => (
           <div
             key={upstream.id}
-            className="grid h-16 grid-cols-[1fr_2fr] items-center gap-6 border-b border-row"
+            className="grid h-18 grid-cols-[1fr_2fr] items-center gap-6 border-b border-row"
           >
             <Skeleton className="h-4 w-36 max-w-full" />
             <Skeleton className="h-2" />
+          </div>
+        ))}
+      </div>
+    ) : (
+      <div role="status" aria-label="Loading limits" aria-busy="true">
+        {sorted.map((state) => (
+          <div
+            key={state.upstream.id}
+            className="flex flex-col gap-1.5 border-b border-row py-3"
+          >
+            <Skeleton className="h-10 w-36 max-w-full" />
+            {isKey(state) ? (
+              <Skeleton className="h-5 w-48 max-w-full" />
+            ) : (
+              <LimitRowsSkeleton count={usual} />
+            )}
           </div>
         ))}
       </div>
@@ -490,7 +511,15 @@ export function UpstreamLimits({
           stale={credits.data !== undefined}
         />
       ) : null}
-      <div ref={frameRef}>{body}</div>
+      <div ref={frameRef}>
+        <ReservedHeight
+          id={`${provider}:limits`}
+          loading={loading}
+          measured={body !== null}
+        >
+          {body}
+        </ReservedHeight>
+      </div>
       {reset ? (
         <UpstreamCouponAction
           key={reset.id}

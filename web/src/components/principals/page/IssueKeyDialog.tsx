@@ -18,7 +18,6 @@ import { DirtyGuardDialog, useDirtyGuard } from '../../kit/DirtyGuard';
 import { useOverlayHistory } from '../../kit/useOverlayHistory';
 import {
   Button,
-  ConfirmDialog,
   cx,
   Field,
   INPUT_CLASS,
@@ -290,23 +289,16 @@ export function IssueKeyDialog({
           <KeyHandoff plaintext={plaintext} name={principal.name} />
         )}
       </Modal>
-      {minted ? (
-        <ConfirmDialog
-          open={guard.asking}
-          onOpenChange={(next) => {
-            if (!next) guard.keepEditing();
-          }}
-          title="Leave without the key?"
-          description="It is not shown again. If you did not save it, revoke it."
-          cancelLabel="Stay"
-          confirmLabel="Leave"
-          destructive
-          closeOnConfirm={false}
-          onConfirm={guard.discard}
-        />
-      ) : (
-        <DirtyGuardDialog guard={guard} />
-      )}
+      <DirtyGuardDialog
+        guard={guard}
+        {...(minted && {
+          title: 'Leave without the key?',
+          description:
+            'It is not shown again. If you did not save it, revoke it.',
+          cancelLabel: 'Stay',
+          confirmLabel: 'Leave',
+        })}
+      />
     </>
   );
 }

@@ -8,6 +8,7 @@ import {
 import { DirtyGuardDialog, useDirtyGuard } from '../kit/DirtyGuard';
 import { undoToast } from '../kit/undoToast';
 import { Button, Notice } from '../ui/primitives';
+import { useSingleFlight } from './connect/saving';
 import {
   type CreditGrantDraft,
   CreditGrantFields,
@@ -55,6 +56,7 @@ export function CreditBudgetEditor({
   const [initial] = useState(() => draftOf(creditGrant));
   const [draft, setDraft] = useState(initial);
   const [tried, setTried] = useState(false);
+  const once = useSingleFlight();
   const [failure, setFailure] = useState<string | null>(null);
   const formId = useId();
   const dirty = (Object.keys(initial) as (keyof CreditGrantDraft)[]).some(
@@ -151,7 +153,7 @@ export function CreditBudgetEditor({
       data-testid="credit-budget-editor"
       onSubmit={(event) => {
         event.preventDefault();
-        void submit();
+        void once(submit);
       }}
       onKeyDown={(event) => {
         if (event.key !== 'Escape') return;
@@ -194,7 +196,7 @@ export function CreditBudgetEditor({
             className="@lg:ml-auto"
             loading={remove.isPending}
             disabled={save.isPending}
-            onClick={() => void clear()}
+            onClick={() => void once(clear)}
           >
             Remove grant
           </Button>

@@ -281,7 +281,6 @@ export function UpstreamsPage() {
   const selected = selectedId ? byId.get(selectedId) : undefined;
   useShellTitle(null, selected?.upstream.name);
   const openId = selected?.upstream.id;
-  useDetailSwapFocus(openId);
   const view = JSON.stringify([query, sort, facets, search.column]);
   const detailWay = useWayBack(view);
   const compareWay = useWayBack(view);
@@ -362,6 +361,8 @@ export function UpstreamsPage() {
     if (active && active !== document.body) return;
     (comparing ? backRef : compareRef).current?.focus({ preventScroll: true });
   }, [comparing]);
+  // After it: the button that leads back comes before the detail's title.
+  useDetailSwapFocus(openId);
 
   // Back from a detail that replaced the table: return to its row.
   const openedFromTable = useRef<string | null>(null);
@@ -557,7 +558,12 @@ export function UpstreamsPage() {
       >
         Compare limits
       </button>
-      {toolbar(false)}
+      {inventory.isLoading ? (
+        // Where it stands beside the search once the list is there.
+        <div className="flex justify-end">{addButton}</div>
+      ) : (
+        toolbar(false)
+      )}
     </div>
   );
   return (
@@ -566,8 +572,8 @@ export function UpstreamsPage() {
         <EntityList<UpstreamState, 'all', UpstreamSort>
           title="Upstreams"
           noun="upstreams"
-          // Once loaded it stands beside the search.
-          action={inventory.isLoading ? addButton : null}
+          action={null}
+          toolbarWhileLoading
           groupLabel={groupLabels(result.visible, sort)}
           loading={inventory.isLoading}
           totalCount={states.length}
@@ -581,7 +587,11 @@ export function UpstreamsPage() {
             onClear: clear,
           }}
           toolbarSlot={
-            states.length > 0 ? purpose : notLoaded ? addButton : null
+            inventory.isLoading || states.length > 0
+              ? purpose
+              : notLoaded
+                ? addButton
+                : null
           }
           getId={stateId}
           renderRow={(state) => {

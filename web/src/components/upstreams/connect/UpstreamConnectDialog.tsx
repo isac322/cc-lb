@@ -63,6 +63,7 @@ import {
   SessionStartError,
   SessionTimer,
   SignInLink,
+  StepBackButton,
   StepHeading,
   SuccessHeader,
   TokenLifetimeNote,
@@ -406,7 +407,7 @@ function ConnectDialogBody({
   // from then on closing loses something.
   const sessionId = `${session.authorizeUrl ?? session.verificationUrl}|${session.userCode}`;
   const [openedSession, setOpenedSession] = useState<string | null>(null);
-  const [codeTyped, setCodeTyped] = useState(false);
+  const [code, setCode] = useState('');
   const signInOpened = () => setOpenedSession(sessionId);
 
   const [oauthName, setOauthName] = useState('');
@@ -489,8 +490,9 @@ function ConnectDialogBody({
   const signingIn =
     (step === 'signin' || step === 'paste') && session.phase === 'ready';
   const losesSignIn =
-    (isCreate && step === 'finish' && outcome !== null && !draftExpired) ||
-    (signingIn && (openedSession === sessionId || codeTyped));
+    // Whatever step is open: a device sign-in finishes on its own.
+    (isCreate && outcome !== null && session.phase !== 'expired') ||
+    (signingIn && (openedSession === sessionId || code !== ''));
 
   const usesPaste =
     provider !== 'xai' &&
@@ -577,8 +579,11 @@ function ConnectDialogBody({
     }
     setKind(`${next}_oauth` as UpstreamKind);
     setCredentialMode('oauth');
-    // A sign-in starts once its method is chosen again.
-    setSessionWanted(false);
+    if (next !== provider) {
+      setCode('');
+      // A sign-in starts once its method is chosen again.
+      setSessionWanted(false);
+    }
     setStep('kind');
   };
 
@@ -671,9 +676,7 @@ function ConnectDialogBody({
 
   // Back and Cancel are sibling actions: same variant and size.
   const backButton = (to: StepId) => (
-    <Button className="mr-auto" disabled={busy} onClick={() => setStep(to)}>
-      Back
-    </Button>
+    <StepBackButton busy={busy} onClick={() => setStep(to)} />
   );
   const cancelButton = (
     <Button disabled={busy} onClick={closeNow}>
@@ -718,6 +721,7 @@ function ConnectDialogBody({
         <Button
           variant="primary"
           onClick={() => {
+            setCode('');
             void session.restart();
             setStep('signin');
           }}
@@ -945,7 +949,8 @@ function ConnectDialogBody({
                     : undefined
               }
               onSubmit={(code) => void submitCode(code)}
-              onDirtyChange={setCodeTyped}
+              value={code}
+              onChange={setCode}
             />
             {session.phase === 'ready' && session.authorizeUrl ? (
               <a
@@ -1066,6 +1071,7 @@ function ConnectDialogBody({
                 <SessionTimer
                   session={session}
                   onRestart={() => {
+                    setCode('');
                     void session.restart();
                     setStep('signin');
                   }}

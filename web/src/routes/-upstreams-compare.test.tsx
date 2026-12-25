@@ -236,6 +236,34 @@ describe('the list', () => {
     );
   });
 
+  test('Forward to an upstream opened from Compare puts focus on its title', async () => {
+    pool();
+    const { router } = await renderUpstreams('?compare=true&sort=name');
+    fireEvent.click(await screen.findByRole('link', { name: 'beta' }));
+    await waitFor(() =>
+      expect(document.activeElement?.textContent).toBe('beta'),
+    );
+    router.history.back();
+    await waitFor(() => expect(rows()).toContain('beta'));
+    router.history.forward();
+    await waitFor(() =>
+      expect(document.activeElement?.textContent).toBe('beta'),
+    );
+  });
+
+  test('the way to Compare is there before the list is', async () => {
+    const server = pool();
+    server.replies.upstreams = () => new Promise(() => {});
+    await renderUpstreams();
+    const pane = await screen.findByRole('complementary', {
+      name: 'Upstreams list',
+    });
+    const names = within(pane)
+      .getAllByRole('button')
+      .map((button) => button.textContent);
+    expect(names).toEqual(['Compare limits', 'Add upstream']);
+  });
+
   test('a list that did not load says so in its own pane', async () => {
     const server = pool();
     server.replies.upstreams = new Answer(500, {

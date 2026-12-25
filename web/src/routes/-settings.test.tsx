@@ -22,6 +22,7 @@ import {
 import type { UserEvent } from '@testing-library/user-event';
 import { Toaster, toast } from 'sonner';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { manageOverlayEntries } from '../components/kit/useOverlayHistory';
 import {
   currentDraft,
   forgetSettingsDraft,
@@ -165,6 +166,7 @@ function createServer(): FakeServer {
 }
 
 let server: FakeServer;
+let stopEntries = () => {};
 
 function writes() {
   return server.calls.filter(({ route }) => !route.startsWith('GET'));
@@ -307,6 +309,7 @@ async function openSettings(
     history: createMemoryHistory({ initialEntries: [url] }),
   });
   await router.load();
+  stopEntries = manageOverlayEntries(router);
   const page = (
     <QueryClientProvider client={queryClient}>
       <RouterProvider router={router} />
@@ -419,6 +422,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  stopEntries();
+  stopEntries = () => {};
   toast.dismiss();
   queryClient.clear();
   vi.unstubAllGlobals();
@@ -627,6 +632,23 @@ describe('editing', () => {
     await user.clear(field);
     await user.type(field, '7{Escape}');
     expect(await screen.findByRole('alertdialog')).toBeDefined();
+  });
+
+  it('keeps editing a row when Back answers its question', async () => {
+    const { user, router } = await openSettings('/settings?category=runtime');
+    await openPlace(user, 'Network');
+    const field = await edit(user, 'Upstream total timeout', '20');
+    act(() => field.focus());
+    await user.keyboard('{Escape}');
+    await screen.findByRole('alertdialog');
+    await waitFor(() =>
+      expect(router.history.location.state.overlayEntry).toBeDefined(),
+    );
+    await act(async () => router.history.back());
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
+    expect(router.state.location.search).toMatchObject({ category: 'network' });
+    await waitFor(() => expect(document.activeElement).toBe(field));
+    expect(field).toHaveProperty('value', '20');
   });
 
   it('leaves a saved row with Escape as it was saved', async () => {
@@ -1207,6 +1229,47 @@ describe('saving', () => {
         screen.getByRole('heading', { level: 2, name: 'Network' }),
       ),
     );
+  });
+
+  it('closes the review with Back, but not while it saves', async () => {
+    const { user, router } = await openSettings('/settings?category=runtime');
+    await openPlace(user, 'Network');
+    await edit(user, 'Upstream total timeout', '20');
+    const back = () => act(async () => router.history.back());
+    // Its history entry follows once the review is on screen.
+    const entry = () =>
+      waitFor(() =>
+        expect(router.history.location.state.overlayEntry).toBeDefined(),
+      );
+    await review(user);
+    await entry();
+    await back();
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(router.state.location.search).toMatchObject({ category: 'network' });
+    expect(saveBar().textContent).toContain('1 change');
+
+    const written = Promise.withResolvers<Response>();
+    server.answers['POST /admin/v1/config/save'] = () => written.promise;
+    const dialog = await review(user);
+    await entry();
+    await user.click(
+      within(dialog).getByRole('button', { name: 'Save 1 change' }),
+    );
+    await back();
+    await entry();
+    expect(screen.getByRole('dialog')).toBe(dialog);
+    expect(router.state.location.search).toMatchObject({ category: 'network' });
+    written.resolve(refusal(500, 'io_error', 'disk full'));
+    await within(dialog).findByText('The config file could not be saved');
+    await back();
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+    // Nothing of the reviews is left in the way out.
+    await waitFor(() =>
+      expect(router.history.location.state.overlayEntry).toBeUndefined(),
+    );
+    await back();
+    await screen.findByRole('heading', { level: 2, name: 'Runtime' });
   });
 
   it('says in the review that an override wins, in plain words', async () => {
@@ -2002,13 +2065,18 @@ describe('finding a setting', () => {
 
   it('chooses a time zone by its city, and UTC', async () => {
     const { user } = await openSettings('/settings?category=display');
-    const zone = screen.getByRole('combobox', { name: 'Time zone' });
+    const zone = screen.getByRole<HTMLInputElement>('combobox', {
+      name: 'Time zone',
+    });
     for (const [typed, name, stored] of [
       ['new york', 'America/New York', 'America/New_York'],
       ['utc', 'UTC', 'UTC'],
     ] as const) {
       // The field keeps the focus after a choice; typing starts over.
       await user.click(zone);
+      await waitFor(() =>
+        expect(zone.selectionEnd).not.toBe(zone.selectionStart),
+      );
       await user.keyboard(typed);
       await user.click(await screen.findByRole('option', { name }));
       expect(JSON.stringify(localStorage)).toContain(stored);

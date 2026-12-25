@@ -276,7 +276,9 @@ export function PrincipalsPage() {
   const failed = principals.isError && !denied;
   const offCount = all.filter((p) => !p.enabled).length;
   const addButton =
-    mayCreate && !denied && (all.length > 0 || principals.isLoading) ? (
+    mayCreate &&
+    !denied &&
+    (all.length > 0 || principals.isLoading || failed) ? (
       <Button
         id="btn-new-principal"
         variant="primary"

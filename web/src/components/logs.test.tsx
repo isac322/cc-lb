@@ -732,6 +732,63 @@ describe('LogsPage', () => {
     );
   });
 
+  describe('while new requests arrive', () => {
+    /** Reads the last row of the first page while three requests arrive. */
+    const readTheEnd = async () => {
+      vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(
+        new DOMRect(0, 0, 400, 800),
+      );
+      const page = await renderLogs();
+      await waitFor(() => expect(tableRows()).toHaveLength(50));
+      const last = document.querySelector(
+        'tr[data-request-id="req-49"]',
+      ) as HTMLElement;
+      fireEvent.pointerMove(last);
+      const arrive = (from: number) => {
+        for (let index = from; index < from + 3; index += 1) {
+          page.publishLiveEvent({
+            ...mockEvents[0],
+            request_id: `newer-${index}`,
+            ts: 2 + index,
+            ts_ms: 2_000 + index * 1000,
+          });
+        }
+      };
+      arrive(0);
+      return { ...page, last, arrive };
+    };
+
+    it('goes on to the next page without repeating a row', async () => {
+      await readTheEnd();
+      fireEvent.click(screen.getByRole('button', { name: 'Next page' }));
+      await waitFor(() =>
+        expect(tableRows()).toEqual(expectedRows(mockEvents.slice(50, 100))),
+      );
+    });
+
+    it('steps from the last row to the next older request, and back', async () => {
+      const { router, last, arrive } = await readTheEnd();
+      fireEvent.click(last);
+      await screen.findByRole('dialog');
+      const step = async (name: RegExp, request: string, page?: number) => {
+        fireEvent.click(screen.getByRole('button', { name }));
+        await waitFor(() =>
+          expect(router.state.location.search).toEqual({
+            request,
+            ...(page && { page }),
+          }),
+        );
+      };
+      await step(/^Next request/, 'req-50', 2);
+      arrive(3);
+      await step(/^Previous request/, 'req-49');
+      await step(/^Previous request/, 'req-48');
+      await step(/^Next request/, 'req-49');
+      await step(/^Next request/, 'req-50', 2);
+      await step(/^Next request/, 'req-51', 2);
+    });
+  });
+
   it('opens a pasted request ID instead of filtering by it', async () => {
     const events = mockEvents.map((event) => ({
       ...event,

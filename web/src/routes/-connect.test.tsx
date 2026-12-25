@@ -1215,7 +1215,6 @@ describe('the address names the setup on screen', () => {
   test.each([
     ['loading', LOADING],
     ['failed', failed(new Error('boom'))],
-    ['denied', DENIED],
   ])('names no sign-in while the reads are %s', (_state, result) => {
     mockIssuers(result);
     mockRules(result);
@@ -1285,4 +1284,52 @@ test('a path with a space works here, and its field says that links leave it out
   expect(
     screen.getByText('Not usable in this link: Config path'),
   ).toBeDefined();
+});
+
+describe('a setup that rests on a fallback is named too', () => {
+  const link = '?tool=claude&auth=static';
+
+  test('the static key of a role without access opens as such for an admin', () => {
+    mockIssuers(DENIED);
+    mockRules(DENIED);
+    mockConnect(DENIED);
+    openLink('');
+    const text = shownText();
+    expect(text).toContain('Static proxy key');
+    expect(sharedLink()).toBe(link);
+
+    mockFederation([HEADER_ISSUER], [ACCESS_RULE]);
+    mockConnect(choice(null));
+    openLink(link);
+    expect(shownText()).toBe(text);
+  });
+
+  test('the first provider, when the chosen default cannot be read', () => {
+    mockFederation([HEADER_ISSUER], [ACCESS_RULE]);
+    mockConnect(failed(new Error('boom')));
+    openLink('');
+    expect(shownText()).toContain('Direct IAP proxy header');
+    expect(sharedLink()).toBe(
+      '?tool=claude&auth=federation&issuer=fdis_access',
+    );
+  });
+});
+
+test('a config path in the home folder is one that the quoted commands find', async () => {
+  mockFederation([ISSUER], [RULE]);
+  const user = createUser();
+  openLink('?tool=claude&auth=federation&issuer=fdis_1');
+  const original = shownText();
+  openOptions();
+  await retype(user, 'Config path (Unix)', '~/x.toml');
+  expect(shownText()).toContain('"$HOME/x.toml"');
+  expect(shownText()).not.toContain('~/x.toml');
+  const sent = shownText();
+  openLink(sharedLink());
+  expect(shownText()).toBe(sent);
+
+  openLink(
+    `?tool=claude&auth=federation&issuer=fdis_1&config=${encodeURIComponent('~/.config/cc-lb-auth/config.toml')}`,
+  );
+  expect(shownText()).toBe(original);
 });

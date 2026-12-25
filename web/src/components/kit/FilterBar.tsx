@@ -50,6 +50,11 @@ export interface FilterValue {
   field: string;
   value: string;
   label: string;
+  /**
+   * What the small filter button of a phone says for it, `label` by default;
+   * null when a control beside the button says it already.
+   */
+  brief?: string | null | undefined;
 }
 
 export interface FilterBarProps {
@@ -719,8 +724,8 @@ function FilterSheet({
         }}
       >
         <span className="block truncate">
-          {only?.label ??
-            (value.length > 0 ? `Filter (${value.length})` : 'Filter')}
+          {(only?.brief === undefined ? only?.label : only.brief) ??
+            (value.length > 1 ? `Filter (${value.length})` : 'Filter')}
         </span>
       </Button>
       <Modal

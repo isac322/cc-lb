@@ -888,17 +888,27 @@ describe('roles tab', () => {
     'shows but does not offer an update %s',
     async (_case, patch, permissions, reason) => {
       proposal(patch);
-      const { user } = await openAccess({
-        url: '/access?tab=roles',
+      const { user, router } = await openAccess({
+        url: '/access',
         permissions,
       });
-      await user.click(await screen.findByRole('button', review));
+      await act(() =>
+        router.navigate({ to: '/access', search: { tab: 'roles' } }),
+      );
+      const opener = await screen.findByRole('button', review);
+      await user.click(opener);
       const dialog = await screen.findByRole('dialog');
       expect(within(dialog).getByText(reason)).toBeDefined();
       expect(within(dialog).getByText('plugins:upload')).toBeDefined();
       expect(
         within(dialog).queryByRole('button', { name: /^(Apply|Update)/ }),
       ).toBeNull();
+      // The dialog adds its own entry just after it opens.
+      await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
+      await act(async () => router.history.back());
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+      expect(router.state.location.search).toMatchObject({ tab: 'roles' });
+      await waitFor(() => expect(document.activeElement).toBe(opener));
     },
   );
 

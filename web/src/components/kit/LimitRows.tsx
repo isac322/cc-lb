@@ -355,7 +355,10 @@ export function LimitRowsSkeleton({ count = 3 }: { count?: number }) {
     <div aria-hidden="true" className="flex flex-col">
       <div className="h-5" />
       {Array.from({ length: count }, (_, index) => (
-        <div key={index} className="flex h-[1.625rem] items-center gap-3">
+        <div
+          key={index}
+          className="flex h-[1.625rem] max-lg:h-11 items-center gap-3"
+        >
           <Skeleton className="h-3.5 w-12" />
           <Skeleton className="h-1 flex-1" />
           <Skeleton className="h-3.5 w-20" />

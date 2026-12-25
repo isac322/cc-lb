@@ -1,4 +1,5 @@
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -286,4 +287,33 @@ describe('Tabs', () => {
     await user.keyboard('{Enter}');
     expect(onChange).toHaveBeenCalledExactlyOnceWith('b');
   });
+});
+
+it('a tab changed from outside keeps the focus that was inside its panel', () => {
+  const view = (value: 'one' | 'two') => (
+    <>
+      <Tabs
+        items={[
+          { value: 'one', label: 'One' },
+          { value: 'two', label: 'Two' },
+        ]}
+        value={value}
+        onChange={() => {}}
+        ariaLabel="Views"
+        idPrefix="view"
+      />
+      <div key={value} {...tabPanelProps('view', value)}>
+        <button type="button">Inside {value}</button>
+      </div>
+    </>
+  );
+  const { rerender } = render(view('two'));
+  screen.getByText('Inside two').focus();
+  rerender(view('one'));
+  expect(document.activeElement).toBe(screen.getByRole('tab', { name: 'One' }));
+
+  // Nothing had focus: nothing takes it.
+  act(() => (document.activeElement as HTMLElement).blur());
+  rerender(view('two'));
+  expect(document.activeElement).toBe(document.body);
 });

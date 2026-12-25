@@ -209,7 +209,7 @@ Shared pieces live in `src/components/ui/` and `src/components/kit/`. The UI SDK
 ## 6. Motion, keyboard and touch
 
 - 150ms for hover, focus and dialogs, 200ms for drawers. Animate only colour, opacity and transform. Honour `prefers-reduced-motion`.
-- Every stop shows a `focus-visible` outline that no bar covers. Opening a page puts focus on its title, and a button that swaps the view inside a page moves it to that view's title or way back; closing a dialog, a detail or an inline editor returns it to what opened it. Escape, an outside press, Back and leaving ask once for all unsaved editors; an explicit `Cancel` does not ask. Back closes one dialog, drawer or confirmation at a time (`useOverlayHistory`).
+- Every stop shows a `focus-visible` outline that no bar covers. Opening a page puts focus on its title, and a button that swaps the view inside a page moves it to that view's title or way back; closing a dialog, a detail or an inline editor returns it to what opened it. Escape, an outside press, Back and leaving ask once for all unsaved editors; an explicit `Cancel` does not ask. Back closes one dialog, drawer or confirmation at a time (`useOverlayHistory`), goes one step back in a dialog with steps, and means `Keep editing` on a question about unsaved changes.
 - **Address**: tabs and opened items add a history entry; filters, sorts, searches and ranges replace it. What two people should see alike is in the URL. The browser tab names the open object.
 - Nothing depends on hover or colour alone: hover details also open on focus, or stand in the detail. Forced colours keep the current place, switches and meters visible.
 - Tooltips hold no controls. Icons are Lucide at `1.75` stroke; no emoji.

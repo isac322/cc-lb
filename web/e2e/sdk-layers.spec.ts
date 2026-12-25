@@ -192,7 +192,7 @@ test('a failure toast beside an open dialog is usable', async ({ page }) => {
 });
 
 test('a failure toast waits for the dialog it would cover', async ({ page }) => {
-  await page.setViewportSize({ width: 390, height: 420 });
+  await page.setViewportSize({ width: 390, height: 844 });
   const dialogOpen = Promise.withResolvers<void>();
   const failed = page.waitForResponse((response) =>
     new URL(response.url()).pathname === '/admin/v1/upstreams' && response.status() === 500,

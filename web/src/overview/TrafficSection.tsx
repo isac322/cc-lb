@@ -292,18 +292,22 @@ const TOKEN_KINDS = [
   ['output_tokens', 'Output', 'var(--color-series-output)'],
 ] as const;
 
-/** The tokens of the range by kind, under the bar they add up to. */
-function TokenKinds({ totals }: { totals: SummaryTotals }) {
+/** The tokens of the range by kind, under the bar they add up to; without them its room. */
+function TokenKinds({ totals }: { totals: SummaryTotals | undefined }) {
   const numbers = useNumbers();
   return (
     <div className="mt-5">
-      <StackedBar
-        size="sm"
-        segments={TOKEN_KINDS.map(([key, , color]) => ({
-          value: totals[key],
-          color,
-        }))}
-      />
+      {totals ? (
+        <StackedBar
+          size="sm"
+          segments={TOKEN_KINDS.map(([key, , color]) => ({
+            value: totals[key],
+            color,
+          }))}
+        />
+      ) : (
+        <Skeleton className="h-1.5 w-full" />
+      )}
       <dl className="mt-2 flex flex-wrap gap-x-8 gap-y-1 text-body tabular-nums">
         {TOKEN_KINDS.map(([key, label, color]) => (
           <div key={key} className="flex items-center gap-2">
@@ -314,10 +318,14 @@ function TokenKinds({ totals }: { totals: SummaryTotals }) {
             />
             <dt className="text-text-muted">{label}</dt>
             <dd className="text-text">
-              <ExactFigure
-                text={numbers.compact(totals[key])}
-                exact={numbers.exact(totals[key])}
-              />
+              {totals ? (
+                <ExactFigure
+                  text={numbers.compact(totals[key])}
+                  exact={numbers.exact(totals[key])}
+                />
+              ) : (
+                <Skeleton className="h-4 w-11" />
+              )}
             </dd>
           </div>
         ))}
@@ -623,7 +631,7 @@ export function TrafficSection({
                     </>
                   ) : (
                     <div role="status" aria-label={`Loading ${metric.label}`}>
-                      <Skeleton className="mt-1 h-7 w-24 max-w-full" />
+                      <Skeleton className="mt-1 h-7.5 w-24 max-w-full" />
                       <Skeleton className="mt-1 h-4 w-28 max-w-full" />
                       <Skeleton className="mt-3 h-8" />
                     </div>
@@ -654,13 +662,8 @@ export function TrafficSection({
           ) : null}
         </div>
       )}
-      {none || (!totals && summary.isError) ? null : totals ? (
+      {none || (!totals && summary.isError) ? null : (
         <TokenKinds totals={totals} />
-      ) : (
-        <div className="mt-5" aria-hidden="true">
-          <Skeleton className="h-1.5 w-full" />
-          <Skeleton className="mt-2 h-5 w-96 max-w-full" />
-        </div>
       )}
     </PageSection>
   );

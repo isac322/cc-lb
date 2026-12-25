@@ -2,6 +2,7 @@ import { ArrowRight } from 'lucide-react';
 import { useId, useState } from 'react';
 import type { ConfigFileInfo } from '../../lib/api';
 import { useLocale } from '../../lib/locale';
+import { useOverlayHistory } from '../kit/useOverlayHistory';
 import { CheckboxInput } from '../ui/NativeControls';
 import {
   Button,
@@ -125,6 +126,9 @@ export function ReviewDialog({
     changes.some((change) => change.path === ADMIN_PROVIDERS_PATH);
   const needsTick = writable && signInChanges && !acknowledged;
   const busy = save.stage === 'write' || save.stage === 'download';
+  useOverlayHistory(save.reviewing, () => {
+    if (!busy) save.closeReview();
+  });
   const reason = !valid
     ? 'Fix the errors first'
     : needsTick

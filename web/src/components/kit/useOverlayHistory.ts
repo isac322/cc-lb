@@ -126,6 +126,7 @@ export function useOverlayHistory(open: boolean, close: () => void): void {
           fromOverlay: undefined,
         }),
         resetScroll: false,
+        ignoreBlocker: true,
       } as Parameters<AnyRouter['navigate']>[0]);
     };
     // Later than a navigation started together with the opening, such as the
@@ -163,6 +164,15 @@ export function useOverlayHistory(open: boolean, close: () => void): void {
       closing.set(mine, timer);
     };
   }, [open, router]);
+}
+
+/** Runs `next` once the entry of an overlay that is closing now has gone. */
+export function afterOverlayEntry(next: () => void): void {
+  // Later than the timer that starts to leave the entry.
+  setTimeout(() => {
+    if (leavingEntry) void leavingEntry.then(next);
+    else next();
+  }, 0);
 }
 
 /** Long enough for the browser to move one entry forward. */

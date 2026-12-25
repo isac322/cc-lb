@@ -30,11 +30,21 @@ function UndoToast({
     const onKeyDown = (event: KeyboardEvent) => {
       if (!event.altKey || event.code !== 'KeyT') return;
       event.preventDefault();
+      // The element of the change may be gone with its dialog.
+      const active = document.activeElement;
+      if (
+        active instanceof HTMLElement &&
+        active !== document.body &&
+        !active.closest('[data-sonner-toaster]')
+      ) {
+        returnTo.current = active;
+      }
       // After sonner's own Alt+T handler, which focuses the whole list.
       setTimeout(() => undoRef.current?.focus(), 0);
     };
-    document.addEventListener('keydown', onKeyDown);
-    return () => document.removeEventListener('keydown', onKeyDown);
+    // Before sonner's handler takes the focus.
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
   }, []);
 
   useEffect(() => {

@@ -55,6 +55,7 @@ import {
 import {
   eventIdentity,
   providerForEvent,
+  shortModel,
 } from '../components/ui/requestResult';
 import {
   type StripBucket,
@@ -499,8 +500,13 @@ function LogsPage() {
     since_unix_secs: sinceSecs,
     until_unix_secs: until,
   };
+  /** While someone reads, the list holds what it had and not the latest. */
+  const [heldRows, setHeldRows] = useState<
+    readonly RequestEventWithPhase[] | null
+  >(null);
   const feed = useRequestEventsFeed({
     filters: feedFilters,
+    firstPageEnd: order === 'newest' ? heldRows?.at(-1) : undefined,
     live: wantsTail,
     initialHistoryLimit: LOGS_PAGE_SIZE,
     pageSize: LOGS_PAGE_SIZE,
@@ -586,10 +592,6 @@ function LogsPage() {
 
   // ── Order ────────────────────────────────────────────────────────────────
   const resumeRef = useRef<(() => void) | null>(null);
-  /** While someone reads, the list holds what it had and not the latest. */
-  const [heldRows, setHeldRows] = useState<
-    readonly RequestEventWithPhase[] | null
-  >(null);
   // Only the first page of the newest rows takes in new ones.
   const held = heldRows !== null || feed.page > 0 || order !== 'newest';
   const setOrder = (next: RowOrder) => {
@@ -704,7 +706,12 @@ function LogsPage() {
     if (!pendingStep) return;
     if (feed.error || requestId === null) setPendingStep(null);
     else if (feed.page === pendingStep.page && feed.pageRows.length > 0) {
-      const row = feed.pageRows.at(pendingStep.direction === 1 ? 0 : -1);
+      const isOpen = (row: RequestEventWithPhase) => isRequest(row, requestId);
+      // Older: after the open request if it moved on to this page, else first.
+      const row =
+        pendingStep.direction === 1
+          ? feed.pageRows[feed.pageRows.findIndex(isOpen) + 1]
+          : feed.filteredRows[feed.filteredRows.findIndex(isOpen) - 1];
       setPendingStep(null);
       if (row) openRequest(eventIdentity(row));
     }
@@ -715,6 +722,7 @@ function LogsPage() {
     feed.error,
     feed.page,
     feed.pageRows,
+    feed.filteredRows,
   ]);
 
   // Pages on to the sought request, then puts it in the middle.
@@ -897,6 +905,11 @@ function LogsPage() {
   ]);
 
   const scope = filters.provider === 'all' ? undefined : filters.provider;
+  const brief = (field: string, value: string) => {
+    if (field === 'model') return shortModel(value);
+    // The Errors button beside it says it.
+    return field === 'status' && value === 'errors' ? null : undefined;
+  };
   const values = (
     [
       [
@@ -922,7 +935,9 @@ function LogsPage() {
       ],
     ] satisfies [string, string | undefined, (value: string) => string][]
   ).flatMap<FilterValue>(([field, value, label]) =>
-    value ? [{ field, value, label: label(value) }] : [],
+    value
+      ? [{ field, value, label: label(value), brief: brief(field, value) }]
+      : [],
   );
   const setValues = (next: readonly FilterValue[]) => {
     const of = (field: string) =>

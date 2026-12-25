@@ -1,13 +1,20 @@
-import { useBlocker } from '@tanstack/react-router';
+import {
+  type AnyRouter,
+  type RouterHistory,
+  useRouter,
+} from '@tanstack/react-router';
 import {
   type ReactNode,
   useCallback,
+  useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from 'react';
+import { flushSync } from 'react-dom';
 import { ConfirmDialog } from '../ui/primitives';
+import { afterOverlayEntry, useOverlayHistory } from './useOverlayHistory';
 
 type Search = Record<string, unknown>;
 interface Place {
@@ -95,6 +102,34 @@ export interface DirtyGuard {
   readonly discard: () => void;
 }
 
+type Blocked = Parameters<
+  Parameters<RouterHistory['block']>[0]['blockerFn']
+>[0];
+
+/** Does what was held back, after the question has left the history. */
+function resume(
+  router: AnyRouter,
+  { action, currentLocation, nextLocation }: Blocked,
+) {
+  if (action !== 'PUSH' && action !== 'REPLACE') {
+    router.history.go(
+      nextLocation.state.__TSR_index - currentLocation.state.__TSR_index,
+      { ignoreBlocker: true },
+    );
+    return;
+  }
+  const { pathname, search, hash } = router.parseLocation(nextLocation);
+  void router.navigate({
+    to: pathname,
+    search,
+    hash,
+    state: nextLocation.state,
+    replace: action === 'REPLACE',
+    resetScroll: pathname !== currentLocation.pathname,
+    ignoreBlocker: true,
+  } as Parameters<AnyRouter['navigate']>[0]);
+}
+
 const DEFAULT_SEARCH_KEYS = ['selectedId'] as const;
 
 /**
@@ -116,6 +151,8 @@ export function useDirtyGuard({
   /** Decides it from the whole search instead of `searchKeys`. */
   leaves?: (before: Search, after: Search) => boolean;
 }): DirtyGuard {
+  const router: AnyRouter | undefined = useRouter({ warn: false });
+  // What to do once the changes may go; the question shows while it is set.
   const [leave, setLeave] = useState<(() => void) | null>(null);
   const [several, setSeveral] = useState(false);
   const self = useRef<Editor>({
@@ -124,7 +161,6 @@ export function useDirtyGuard({
     leaves: () => false,
     released: false,
   });
-  const passage = useRef<{ current: Place; next: Place } | null>(null);
 
   useLayoutEffect(() => {
     const editor = self.current;
@@ -144,31 +180,43 @@ export function useDirtyGuard({
   });
   useLayoutEffect(() => addEditor(self.current), []);
 
-  const shouldBlockFn = useCallback(
-    ({ current, next }: { current: Place; next: Place }) => {
-      const editor = self.current;
-      if (!isLeft(editor, current, next)) return false;
-      if (editor.released) {
-        editor.released = false;
-        return false;
-      }
-      passage.current = { current, next };
-      let left = 0;
-      for (const other of editors) {
-        if (!other.released && isLeft(other, current, next)) left += 1;
-      }
-      setSeveral(left > 1);
-      return true;
-    },
-    [],
+  // The navigation is refused and made again after "Discard", so that the
+  // question can have a history entry like every other dialog.
+  useEffect(
+    () =>
+      router &&
+      (router.history as RouterHistory).block({
+        enableBeforeUnload: () => self.current.dirty,
+        blockerFn: (blocked) => {
+          const editor = self.current;
+          const current = router.parseLocation(blocked.currentLocation);
+          const next = router.parseLocation(blocked.nextLocation);
+          if (!isLeft(editor, current, next)) return false;
+          if (editor.released) {
+            editor.released = false;
+            return false;
+          }
+          const left = [...editors].filter(
+            (other) => !other.released && isLeft(other, current, next),
+          );
+          const ask = () => {
+            setSeveral(left.length > 1);
+            setLeave(() => () => {
+              // The answer holds for every editor this navigation leaves.
+              for (const other of left) {
+                if (other !== editor) other.onDiscard?.();
+              }
+              resume(router, blocked);
+            });
+          };
+          if (blocked.action === 'PUSH' || blocked.action === 'REPLACE') ask();
+          // The browser has moved already and is now sent back.
+          else window.addEventListener('popstate', ask, { once: true });
+          return true;
+        },
+      }),
+    [router],
   );
-  const enableBeforeUnload = useCallback(() => self.current.dirty, []);
-  const blocker = useBlocker({
-    shouldBlockFn,
-    enableBeforeUnload,
-    withResolver: true,
-  });
-  const { status, proceed, reset } = blocker;
 
   const release = useCallback(() => {
     self.current.released = true;
@@ -178,37 +226,20 @@ export function useDirtyGuard({
     setSeveral(false);
     setLeave(() => next);
   }, []);
-  const keepEditing = useCallback(() => {
-    setLeave(null);
-    reset?.();
-  }, [reset]);
+  const keepEditing = useCallback(() => setLeave(null), []);
   const discard = useCallback(() => {
-    setLeave(null);
-    if (proceed) {
-      // The answer holds for every editor this navigation leaves.
-      const { current, next } = passage.current ?? {};
-      for (const editor of [...editors]) {
-        const left =
-          editor === self.current ||
-          (current && next && isLeft(editor, current, next));
-        if (!left) continue;
-        if (editor !== self.current) editor.released = true;
-        editor.onDiscard?.();
-      }
-      proceed();
-      return;
-    }
-    self.current.onDiscard?.();
-    if (!leave) return;
     // Let the question close and hand focus back to the editor first. Closing
     // both at once leaves focus on the page body instead of the opener.
-    setTimeout(() => {
+    flushSync(() => setLeave(null));
+    self.current.onDiscard?.();
+    if (!leave) return;
+    afterOverlayEntry(() => {
       self.current.released = true;
       leave();
-    }, 0);
-  }, [leave, proceed]);
+    });
+  }, [leave]);
 
-  const asking = leave !== null || status === 'blocked';
+  const asking = leave !== null;
   return useMemo(
     () => ({ asking, several, guardClose, release, keepEditing, discard }),
     [asking, several, guardClose, release, keepEditing, discard],
@@ -217,13 +248,14 @@ export function useDirtyGuard({
 
 /**
  * Asks once before unsaved work is lost. Focus starts on "Keep editing", which
- * returns to the field that was changed last.
+ * returns to the field that was changed last. Back keeps editing too.
  */
 export function DirtyGuardDialog({
   guard,
   subject,
   title,
   description,
+  cancelLabel = 'Keep editing',
   confirmLabel = 'Discard changes',
 }: {
   guard: DirtyGuard;
@@ -232,16 +264,20 @@ export function DirtyGuardDialog({
   /** Replaces the question, e.g. "Leave without a rule?". */
   title?: string;
   description?: ReactNode;
+  cancelLabel?: string;
   confirmLabel?: string;
 }) {
   const field = useRef<HTMLElement | null>(null);
+  const keep = () => {
+    field.current = editedField?.isConnected ? editedField : null;
+    guard.keepEditing();
+  };
+  useOverlayHistory(guard.asking, keep);
   return (
     <ConfirmDialog
       open={guard.asking}
       onOpenChange={(open) => {
-        if (open) return;
-        field.current = editedField?.isConnected ? editedField : null;
-        guard.keepEditing();
+        if (!open) keep();
       }}
       title={
         guard.several
@@ -252,7 +288,7 @@ export function DirtyGuardDialog({
               : 'Discard unsaved changes?'))
       }
       description={description}
-      cancelLabel="Keep editing"
+      cancelLabel={cancelLabel}
       confirmLabel={guard.several ? 'Discard changes' : confirmLabel}
       destructive
       closeOnConfirm={false}

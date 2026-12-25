@@ -7,7 +7,7 @@ import {
   PopoverTrigger,
 } from '@ui-sdk/react/popover';
 import { ChevronRight, KeyRound, LogOut } from 'lucide-react';
-import { type ReactNode, useState } from 'react';
+import type { ReactNode } from 'react';
 import {
   type AdminSession,
   useAuthSessionContext,
@@ -16,8 +16,8 @@ import { useLocale, useTimezone } from '../../lib/locale';
 import { ThemeToggle } from '../ThemeToggle';
 import { cx } from '../ui/primitives';
 import { CONNECTION_COPY, type Connection } from './connection';
-import { PAGE_TITLE_SELECTOR } from './pageTitle';
 import { useSignOut } from './signOut';
+import { usePageMenu } from './usePageMenu';
 
 const SESSION_KIND: Record<
   Exclude<AdminSession['kind'], 'break_glass'>,
@@ -56,8 +56,7 @@ export function AccountMenu({
   const signOut = useSignOut();
   const { effective: locale } = useLocale();
   const { effective: timezone } = useTimezone();
-  const [open, setOpen] = useState(false);
-  const [leaving, setLeaving] = useState(false);
+  const { menu, leave, finalFocus } = usePageMenu();
   const shared = session?.kind === 'break_glass';
   const identity =
     session?.email ??
@@ -65,13 +64,7 @@ export function AccountMenu({
     session?.subject ??
     'Unknown administrator';
   return (
-    <Popover
-      open={open}
-      onOpenChange={(next) => {
-        if (next) setLeaving(false);
-        setOpen(next);
-      }}
-    >
+    <Popover {...menu}>
       <PopoverTrigger
         aria-label={`${shared ? 'Shared token. ' : ''}Signed in as ${identity}`}
         className={cx(
@@ -101,7 +94,7 @@ export function AccountMenu({
         align="end"
         sideOffset={6}
         collisionPadding={8}
-        finalFocus={leaving ? PAGE_TITLE_SELECTOR : 'trigger'}
+        finalFocus={finalFocus}
         className="surface-overlay z-50 max-h-[var(--available-height)] w-88 max-w-[calc(100vw-1rem)] overflow-y-auto overscroll-contain rounded-[10px] p-1.5 outline-none"
       >
         <PopoverTitle className="sr-only">Account</PopoverTitle>
@@ -122,10 +115,7 @@ export function AccountMenu({
           <Link
             to="/settings"
             search={{ category: 'display', field: undefined, q: undefined }}
-            onClick={() => {
-              setLeaving(true);
-              setOpen(false);
-            }}
+            onClick={leave}
             className="press flex min-h-11 items-center gap-2 rounded-sm px-2.5 py-1.5 text-body-sm transition-colors hover:bg-overlay-5 focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2"
           >
             <span className="shrink-0 text-text-faint">Dates and times</span>

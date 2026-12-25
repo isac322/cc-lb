@@ -16,6 +16,7 @@ import { undoToast } from '../kit/undoToast';
 import { ValueRow } from '../kit/ValueRow';
 import { Button, cx, INPUT_SM_CLASS } from '../ui/primitives';
 import { isAnthropicBaseUrl } from './connect/apiKeyCopy';
+import { useSingleFlight } from './connect/saving';
 import { STALE_EDITOR_MESSAGE } from './staleRevision';
 import { useUndoUpstream } from './undoUpstream';
 
@@ -111,6 +112,21 @@ export function EndpointRow({
   const revisionBaseline = useRef(upstream.spec_revision);
   // Failures render next to the input; Undo reports its own.
   const update = useUpdateUpstreamDestination();
+  const once = useSingleFlight();
+  const send = (
+    body: Parameters<typeof update.mutateAsync>[0]['body'],
+    onSaved: (updated: Upstream) => void,
+  ) =>
+    once(() =>
+      update
+        .mutateAsync({
+          id: upstream.id,
+          body,
+          spec_revision: revisionBaseline.current,
+        })
+        // A refusal is shown below the field.
+        .then(onSaved, () => undefined),
+    );
 
   // Opening (from Edit or from the usage section) starts from the stored URL.
   const wasEditing = useRef(editing);
@@ -167,42 +183,30 @@ export function EndpointRow({
   /** Switch back to the provider default; undo restores the custom URL. */
   const switchToDefault = () => {
     const previous = custom ? upstream.base_url : null;
-    update.mutate(
-      {
-        id: upstream.id,
-        body: { clear_base_url: true },
-        spec_revision: revisionBaseline.current,
-      },
-      {
-        onSuccess: previous
-          ? offerUndo(
-              `Endpoint for ${upstream.name} set to the default`,
-              previous,
-            )
-          : () => setEditing(false),
-      },
+    void send(
+      { clear_base_url: true },
+      previous
+        ? offerUndo(
+            `Endpoint for ${upstream.name} set to the default`,
+            previous,
+          )
+        : () => setEditing(false),
     );
   };
 
   const save = () => {
-    if (trimmed === '' || unchanged || update.isPending) return;
+    if (trimmed === '' || unchanged) return;
     // A provider's own URL is the default, never stored as a custom value.
     if (isDefaultBaseUrl(trimmed, endpoint.baseUrl)) {
       switchToDefault();
       return;
     }
-    update.mutate(
-      {
-        id: upstream.id,
-        body: { base_url: trimmed },
-        spec_revision: revisionBaseline.current,
-      },
-      {
-        onSuccess: offerUndo(
-          `Endpoint for ${upstream.name} set to ${trimmed}`,
-          custom ? (upstream.base_url ?? null) : null,
-        ),
-      },
+    void send(
+      { base_url: trimmed },
+      offerUndo(
+        `Endpoint for ${upstream.name} set to ${trimmed}`,
+        custom ? (upstream.base_url ?? null) : null,
+      ),
     );
   };
 

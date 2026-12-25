@@ -94,6 +94,11 @@ function charsError(value: string): string | null {
     : null;
 }
 
+/** The commands quote the path, and no shell expands a quoted `~`. */
+function fromHome(path: string): string {
+  return path.trim().replace(/^~\//, '$HOME/');
+}
+
 /** What is missing for the chosen sign-in. */
 export type ConnectProblem =
   | 'federation-denied'
@@ -454,7 +459,7 @@ export function useConnectSetup(
         federation: {
           authMode,
           profileName: errors.profile ? '' : profileName,
-          configPath: errors.configPath ? '' : configPath,
+          configPath: errors.configPath ? '' : fromHome(configPath),
           issuer,
           rule: authMode === 'proxy_header' ? null : rule,
           cfAppUrl: errors.cfAppUrl ? '' : cfAppUrl,
@@ -468,9 +473,9 @@ export function useConnectSetup(
   // whose role or last tool would lead to another one.
   const settled =
     input !== null &&
-    status.data !== undefined &&
-    connect !== undefined &&
-    !federationError;
+    ![status, issuersQuery, rulesQuery, connectQuery].some(
+      ({ isPending }) => isPending,
+    );
   const unnamed = (key: ConnectKey) =>
     address[key] === undefined && choices[key] === undefined;
   const toolToName = unnamed('tool') ? client : undefined;
@@ -530,7 +535,8 @@ export function useConnectSetup(
   const isDefault = (field: TypedChoice, value: string) =>
     field === 'origin' || field === 'access_url'
       ? sameAddress(value, defaultOrigin)
-      : value === typed[field].fallback;
+      : (field === 'config' ? fromHome(value) : value) ===
+        typed[field].fallback;
   /** The value works here, but no link may hold it. */
   const leftOut = (field: TypedChoice) =>
     inUse[field] &&

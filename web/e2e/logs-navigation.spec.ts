@@ -10,7 +10,7 @@ const EVENTS = Array.from({ length: 150 }, (_, index) => ({
   model: index % 2 ? 'claude-opus-5-5' : 'claude-sonnet-5-5',
   ts: NEWEST - index,
   ts_ms: (NEWEST - index) * 1000,
-  status: 200,
+  status: index === 1 ? 500 : 200,
   error_code: null,
   duration_ms: 1200,
 }));
@@ -126,10 +126,17 @@ test('a failed refresh is told once, beside the rows it kept', async ({ page }) 
 
 test('on a phone filters and a lost stream leave the controls in one row', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
-  for (const search of ['', '?model=claude-opus-5-5', '?model=claude-opus-5-5&status=2xx']) {
+  for (const [search, says] of [
+    ['', 'Filter'],
+    ['?model=claude-opus-5-5', 'opus-5-5'],
+    ['?model=claude-opus-5-5&status=2xx', 'Filter (2)'],
+    // The Errors button beside it says the rest.
+    ['?status=errors', 'Filter'],
+  ] as const) {
     await page.unrouteAll();
     await openLogs(page, search);
     await expect(page.getByRole('button', { name: 'Live updates' })).toHaveText(/Reconnecting/);
+    await expect(page.getByRole('button', { name: /^Filters?\b/ }).first()).toHaveText(says);
     const top = async (name: RegExp) =>
       (await page.getByRole('button', { name }).first().boundingBox())!.y;
     expect(await top(/^Filters?\b/), search).toBe(await top(/^More actions for logs/));

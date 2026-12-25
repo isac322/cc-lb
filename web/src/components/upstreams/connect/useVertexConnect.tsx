@@ -31,6 +31,7 @@ import {
   ChoiceList,
   ChoiceRow,
   SavingNote,
+  StepBackButton,
   StepHeading,
   UnfinishedNote,
   WizardFacts,
@@ -724,31 +725,23 @@ export function useVertexConnect({
     footer: (
       <>
         {!revertingFromWif && step === 'finish' ? (
-          <Button
-            className="mr-auto"
-            disabled={busy}
+          <StepBackButton
+            busy={busy}
             onClick={() => {
               setRequestError(null);
               setStep('input');
             }}
-          >
-            Back
-          </Button>
+          />
         ) : !revertingFromWif && step === 'input' && !lockedSpec ? (
-          <Button
-            className="mr-auto"
-            disabled={busy}
+          <StepBackButton
+            busy={busy}
             onClick={() => {
               setRequestError(null);
               setStep('mode');
             }}
-          >
-            Back
-          </Button>
+          />
         ) : !revertingFromWif && step === 'mode' && !opened && onBackToKind ? (
-          <Button className="mr-auto" disabled={busy} onClick={onBackToKind}>
-            Back
-          </Button>
+          <StepBackButton busy={busy} onClick={onBackToKind} />
         ) : null}
         <Button disabled={busy} onClick={onCancel}>
           Cancel

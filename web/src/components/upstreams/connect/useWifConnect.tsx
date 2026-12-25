@@ -92,6 +92,7 @@ import {
   ANCHOR_CLASS,
   endpointProblem,
   SavingNote,
+  StepBackButton,
   StepHeading,
   WizardFacts,
   type WizardStep,
@@ -2242,9 +2243,7 @@ export function useWifConnect({
         </p>
       ) : null}
       {onBackToKind ? (
-        <Button className="mr-auto" disabled={busy} onClick={onBackToKind}>
-          Back
-        </Button>
+        <StepBackButton busy={busy} onClick={onBackToKind} />
       ) : null}
       <Button disabled={busy} onClick={onCancel}>
         Cancel
