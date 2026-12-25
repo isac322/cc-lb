@@ -37,6 +37,8 @@ export function isLocallyEdited(state: SettingsDraft): boolean {
   );
 }
 
+let generation = 0;
+
 function serverVersion(data: ConfigEditorResponse): JsonObject {
   const source = data.draft ?? data.file_config;
   return isJsonObject(source) ? source : {};
@@ -61,6 +63,7 @@ function fromServer(data: ConfigEditorResponse): SettingsDraft {
   return {
     base,
     value: base,
+    generation: ++generation,
     file: data.file_config,
     revision: data.revision,
     onServer: data.draft !== null,
@@ -168,6 +171,7 @@ export function discardEdits(data: ConfigEditorResponse): () => boolean {
     : {
         ...previous,
         value: cloneJson(data.file_config),
+        generation: ++generation,
         replacements: NO_REPLACEMENTS,
         report: null,
       };
@@ -186,6 +190,7 @@ export function discardEdits(data: ConfigEditorResponse): () => boolean {
     publish({
       ...draft,
       value: rebase(data.schema, cleared.value, draft.value, restored).value,
+      generation: ++generation,
       replacements: typed,
       report: null,
     });

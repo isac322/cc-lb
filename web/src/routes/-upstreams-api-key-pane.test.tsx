@@ -8,6 +8,7 @@ import {
   within,
 } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { undoToast } from '../components/kit/undoToast';
 import type { Upstream } from '../lib/api';
 import {
   Answer,
@@ -18,6 +19,8 @@ import {
   renderUpstreams,
   upstreamOf,
 } from '../lib/test-utils/upstreamsPage';
+
+vi.mock('../components/kit/undoToast', () => ({ undoToast: vi.fn() }));
 
 type Access = NonNullable<Upstream['api_key_access']>;
 
@@ -336,6 +339,62 @@ describe('Vertex AI', () => {
       });
       expect(document.activeElement).toBe(field);
       expect(screen.queryByRole('dialog')).toBeNull();
+    },
+  );
+
+  test.each([
+    [
+      'Edit project and location',
+      /^Location/,
+      ' us-central1 ',
+      { location: 'us-central1' },
+      { location: 'global' },
+      'Project and location for k changed',
+    ],
+    [
+      'Edit fallback locations',
+      /^Fallback locations/,
+      'eu us',
+      { fallback_locations: ['eu', 'us'] },
+      { fallback_locations: [] },
+      'Fallback locations for k changed',
+    ],
+  ])(
+    '%s saves only what changed, and Undo puts it back',
+    async (edit, label, typed, body, previous, message) => {
+      const { server, connection } = await openPane('vertex_api_key', vertex());
+      const bodies: unknown[] = [];
+      const write = globalThis.fetch;
+      vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
+        if (init?.method === 'PUT') bodies.push(JSON.parse(String(init.body)));
+        return write(input, init);
+      });
+      server.replies['PUT upstreams/id-k'] = () => {
+        const [current] = server.upstreams as [Upstream];
+        const { vertex: target } = current;
+        const saved = {
+          ...current,
+          spec_revision: current.spec_revision + 1,
+          vertex: { ...target, ...(bodies.at(-1) as object) },
+        } as Upstream;
+        server.upstreams = [saved];
+        return saved;
+      };
+      fireEvent.click(within(connection).getByRole('button', { name: edit }));
+      const field = await within(connection).findByRole('textbox', {
+        name: label,
+      });
+      fireEvent.change(field, { target: { value: typed } });
+      fireEvent.submit(field);
+      await waitFor(() =>
+        expect(undoToast).toHaveBeenCalledWith(
+          expect.objectContaining({ message }),
+        ),
+      );
+      expect(bodies).toEqual([body]);
+      expect(screen.queryByRole('textbox', { name: label })).toBeNull();
+      vi.mocked(undoToast).mock.lastCall?.[0].onUndo();
+      await waitFor(() => expect(bodies).toEqual([body, previous]));
     },
   );
 

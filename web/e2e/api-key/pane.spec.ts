@@ -84,7 +84,8 @@ test.describe('key check', () => {
     );
     await expect(section).not.toContainText('Anthropic');
     await expect(section).toContainText('last tried');
-    await expect(page.getByRole('button', { name: 'Replace key' })).toHaveCount(1);
+    // The header repeats the action beside the state, as a link.
+    await expect(section.getByRole('button', { name: 'Replace key' })).toHaveCount(1);
     await expect(section.getByText('Endpoint', { exact: true })).toBeVisible();
     await expect(section.getByText('Workspace', { exact: true })).toHaveCount(0);
     await expect(section.getByTestId('api-key-usage-mode')).toHaveCount(0);
@@ -139,7 +140,7 @@ test.describe('Connection', () => {
     expect(saved.status()).toBe(200);
     expect(saved.request().headers()['if-match']).toBe(`W/"${upstream.spec_revision}"`);
 
-    await expect.poll(() => toasts.texts()).toContain('Custom endpoint saved');
+    await expect.poll(() => toasts.texts()).toContainEqual(expect.stringMatching(/^Endpoint for .+ set to http/));
     await expect(row.getByRole('button', { name: 'Change endpoint' })).toBeFocused();
     await expect(row).toContainText(other);
     await expect(connection(page).getByText('Accepted by your endpoint')).toBeVisible();
@@ -178,7 +179,7 @@ test.describe('Connection', () => {
     );
     await row.getByRole('button', { name: 'Use default' }).click();
     expect((await put).postDataJSON()).toEqual({ clear_base_url: true });
-    await expect.poll(() => toasts.texts()).toContainEqual(expect.stringContaining('Using the default endpoint'));
+    await expect.poll(() => toasts.texts()).toContainEqual(expect.stringMatching(/^Endpoint for .+ set to the default/));
 
     const undo = page.waitForRequest(
       (r) => r.method() === 'PUT' && r.url().endsWith(`/${upstream.id}/destination`),
@@ -253,7 +254,7 @@ test.describe('Connection', () => {
     const request = await put;
     expect(request.postDataJSON()).toEqual({ workspace_id: 'wrkspc_01Stag00bb' });
     expect(request.headers()['if-match']).toBe(`W/"${upstream.spec_revision}"`);
-    await expect.poll(() => toasts.texts()).toContainEqual(expect.stringContaining('Workspace set to Staging'));
+    await expect.poll(() => toasts.texts()).toContainEqual(expect.stringMatching(/^Workspace for .+ set to Staging/));
     await expect(page.getByRole('button', { name: 'Undo' })).toBeVisible();
     expect(await toasts.errorCount()).toBe(0);
   });
@@ -279,7 +280,7 @@ test.describe('Connection', () => {
     await openUpstream(page, upstream.id);
 
     await access(page).getByRole('button', { name: 'Edit workspace' }).click();
-    const field = access(page).getByLabel('Workspace ID');
+    const field = access(page).getByLabel('Workspace ID', { exact: true });
     await expect(field).toBeFocused();
     await field.fill('ws_1');
     await field.press('Enter');
@@ -314,7 +315,7 @@ test.describe('Connection', () => {
       'upstream error',
       502,
       { error: { code: 'probe_unreachable', message: 'unreachable' } },
-      'Could not load workspaces:',
+      'Could not load workspaces',
     ],
   ] as const) {
     test(`workspace list ${label}`, async ({

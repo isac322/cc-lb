@@ -9,6 +9,7 @@ import {
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import type { Upstream } from '../lib/api';
 import {
+  Answer,
   fakeServer,
   nowSecs,
   reading,
@@ -170,6 +171,12 @@ describe('Compare limits', () => {
 });
 
 describe('the list', () => {
+  const rowOf = (id: string) =>
+    waitFor(() => {
+      const row = document.querySelector(`[data-entity-id="${id}"]`);
+      if (!row) throw new Error(`no row ${id}`);
+      return row;
+    });
   const listed = () =>
     [...document.querySelectorAll('[data-entity-id]')].map((row) =>
       row.getAttribute('data-entity-id')?.replace('id-', ''),
@@ -213,6 +220,41 @@ describe('the list', () => {
     pool();
     await renderUpstreams(`?q=${encodeURIComponent(query)}`);
     await waitFor(() => expect(listed().sort()).toEqual([...names].sort()));
+  });
+
+  test('Back between two upstreams puts focus on the title of the one that opens', async () => {
+    pool();
+    const { router } = await renderUpstreams('?selectedId=id-alpha');
+    await screen.findByRole('heading', { name: 'alpha' });
+    fireEvent.click(await rowOf('id-beta'));
+    await waitFor(() =>
+      expect(document.activeElement?.textContent).toBe('beta'),
+    );
+    router.history.back();
+    await waitFor(() =>
+      expect(document.activeElement?.textContent).toBe('alpha'),
+    );
+  });
+
+  test('a list that did not load says so in its own pane', async () => {
+    const server = pool();
+    server.replies.upstreams = new Answer(500, {
+      error: 'x',
+      message: 'database is down',
+    });
+    await renderUpstreams();
+    const pane = await screen.findByRole('complementary', {
+      name: 'Upstreams list',
+    });
+    expect(
+      await within(pane).findByText('Could not load upstreams'),
+    ).toBeDefined();
+    expect(
+      within(pane).getByRole('button', { name: 'Add upstream' }),
+    ).toBeDefined();
+    server.replies = {};
+    fireEvent.click(within(pane).getByRole('button', { name: 'Retry' }));
+    await waitFor(() => expect(listed()).toContain('alpha'));
   });
 
   test('after a deletion the next upstream opens and takes focus', async () => {

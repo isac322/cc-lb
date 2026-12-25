@@ -221,6 +221,9 @@ function createServer() {
       return json(created, 201);
     }
     if (!stored) return failure(404, 'not_found');
+    if (call.ifMatch !== null && call.ifMatch !== stored.revision) {
+      return failure(409, 'storage_conflict', 'revision changed');
+    }
     if (action === 'keys') {
       return path.endsWith('/revoke')
         ? json({})
@@ -492,6 +495,38 @@ describe('list and address', () => {
       expect(screen.queryByRole('dialog', { name: 'Routing' })).toBeNull(),
     );
     expect(search()).toMatchObject({ selectedId: 'p-ben', view: 'routing' });
+  });
+
+  test('Back answers the transcription question with no and keeps the drawer', async () => {
+    server.state.upstreams = [upstreamOf({ kind: 'openai_oauth' })];
+    server.on('GET /admin/v1/config/editor', () =>
+      json({ effective_config: { openai_oauth_compat: {} } }),
+    );
+    const { user, back, position } = await openPage(
+      '/principals?selectedId=p-ada&view=routing',
+    );
+    await user.click(
+      await screen.findByRole('button', { name: 'Open OpenAI compatibility' }),
+    );
+    await user.click(
+      await screen.findByRole('button', { name: /^Chat, compact and audio/ }),
+    );
+    await user.click(
+      screen.getByRole('button', { name: 'Edit Audio transcription' }),
+    );
+    await user.click(screen.getByRole('radio', { name: 'On' }));
+    await screen.findByRole('alertdialog', {
+      name: 'Turn on audio transcription for ada?',
+    });
+    await waitFor(() => expect(position()).toBe(2));
+    back();
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
+    expect(
+      screen.getByRole('dialog', { name: 'OpenAI compatibility' }),
+    ).toBeDefined();
+    expect(
+      screen.getByRole('radio', { name: 'On' }).getAttribute('aria-checked'),
+    ).toBe('false');
   });
 
   test('a failed read offers a retry that brings the list back', async () => {
@@ -1473,7 +1508,7 @@ describe('policy', () => {
     const cancel = screen.getByRole('button', { name: 'Cancel' });
     expect((cancel as HTMLButtonElement).disabled).toBe(true);
     const power = screen.getByRole('switch', { name: 'Requests from ada' });
-    expect((power as HTMLInputElement).disabled).toBe(true);
+    expect(power.getAttribute('aria-disabled')).toBe('true');
     await user.click(saving);
 
     answer.release(json(principalOf({ allowed_models: ['old', 'mine'] })));
@@ -1657,6 +1692,107 @@ describe('turn off and delete', () => {
     await waitFor(() => expect(document.activeElement).toBe(next));
   });
 
+  describe('Undo later', () => {
+    const elsewhere = (change: Partial<queries.Principal>) => {
+      server.state.principals = server.state.principals.map((item) =>
+        item.id === 'p-ada'
+          ? { ...item, ...change, revision: item.revision + 1 }
+          : item,
+      );
+    };
+    const turnOff = async (user: ReturnType<typeof createSdkUser>) => {
+      await user.click(power());
+      await user.click(
+        await screen.findByRole('button', { name: 'Turn off ada' }),
+      );
+      return screen.findByRole('button', { name: 'Undo: ada is off' });
+    };
+
+    test('works after someone else edited it and another one is open', async () => {
+      server.state.principals = [
+        principalOf(),
+        principalOf({ id: 'p-ben', name: 'ben' }),
+      ];
+      const { user } = await openPage();
+      await shown('ada');
+      const undo = await turnOff(user);
+      await user.click(row('ben'));
+      await shown('ben');
+      elsewhere({ allowed_models: ['claude-opus-4-5'] });
+      await user.click(undo);
+      expect((await screen.findAllByText('ada is on')).length).toBeGreaterThan(
+        0,
+      );
+      expect(server.state.principals[0]).toMatchObject({
+        enabled: true,
+        allowed_models: ['claude-opus-4-5'],
+      });
+    });
+
+    test('says so when it fails after another one was opened', async () => {
+      server.state.principals = [
+        principalOf(),
+        principalOf({ id: 'p-ben', name: 'ben' }),
+      ];
+      const { user } = await openPage();
+      await shown('ada');
+      const undo = await turnOff(user);
+      await user.click(row('ben'));
+      await shown('ben');
+      server.on('POST /admin/v1/principals/p-ada/enable', () =>
+        failure(500, 'storage_error', 'Undo was refused'),
+      );
+      await user.click(undo);
+      expect(
+        (await screen.findAllByText(/ada was not turned on/)).length,
+      ).toBeGreaterThan(0);
+    });
+
+    test('of keepalive keeps settings saved since, from another tab', async () => {
+      const { user } = await openPage();
+      await user.click(
+        await screen.findByRole('switch', { name: 'Cache keepalive' }),
+      );
+      const undo = await screen.findByRole('button', {
+        name: 'Undo: Cache keepalive for ada is on',
+      });
+      await user.click(screen.getByRole('tab', { name: 'Policy' }));
+      const config = server.state.principals[0]!.cache_keepalive!;
+      elsewhere({
+        cache_keepalive: { ...config, max_refreshes_per_session: 9 },
+      });
+      await user.click(undo);
+      expect(
+        (await screen.findAllByText('Cache keepalive for ada is off')).length,
+      ).toBeGreaterThan(0);
+      expect(server.state.principals[0]!.cache_keepalive).toEqual({
+        ...config,
+        enabled: false,
+        max_refreshes_per_session: 9,
+      });
+    });
+  });
+
+  test('the switch keeps focus while it is saved and ignores presses', async () => {
+    server.state.principals = [principalOf({ enabled: false })];
+    const answer = held();
+    server.on('POST /admin/v1/principals/p-ada/enable', () => answer.reply);
+    const { user } = await openPage();
+    await shown('ada');
+    act(() => power().focus());
+    await user.keyboard(' ');
+    await waitFor(() =>
+      expect(power().getAttribute('aria-disabled')).toBe('true'),
+    );
+    await user.keyboard(' ');
+    expect(document.activeElement).toBe(power());
+    expect(server.writes()).toHaveLength(1);
+    server.state.principals = [principalOf({ revision: 8 })];
+    answer.release(json(principalOf({ revision: 8 })));
+    await screen.findByRole('button', { name: 'Undo: ada is on' });
+    expect(document.activeElement).toBe(power());
+  });
+
   test('the opposite change replaces the older Undo', async () => {
     const { user } = await openPage();
     await shown('ada');
@@ -1666,7 +1802,7 @@ describe('turn off and delete', () => {
     );
     await screen.findByRole('button', { name: 'Undo: ada is off' });
     await waitFor(() =>
-      expect((power() as HTMLInputElement).disabled).toBe(false),
+      expect(power().getAttribute('aria-disabled')).not.toBe('true'),
     );
     await user.click(power());
     await screen.findByRole('button', { name: 'Undo: ada is on' });
@@ -1873,6 +2009,8 @@ describe('proxy keys', () => {
     expect(box.checked).toBe(true);
     await user.click(box);
     expect(box.checked).toBe(false);
+    // Right after a click on the row, not only from a focused box.
+    await user.click(screen.getByText('CI'));
     await user.keyboard('{Escape}');
     expect(screen.queryByRole('checkbox')).toBeNull();
     expect(document.activeElement).toBe(

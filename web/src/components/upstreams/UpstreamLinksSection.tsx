@@ -19,6 +19,7 @@ import {
   useDeleteUpstreamLink,
 } from '../../lib/queries';
 import { useUpstreamType } from '../../lib/upstreamType';
+import { DirtyGuardDialog, useDirtyGuard } from '../kit/DirtyGuard';
 import { undoToast } from '../kit/undoToast';
 import { focusDetailTitle } from '../ui/DetailPane';
 import { HelpIcon } from '../ui/HelpIcon';
@@ -103,10 +104,9 @@ export function UpstreamLinksSection({
 
   const [ownPickerOpen, setOwnPickerOpen] = useState(false);
   const pickerOpen = pickerOpenControlled ?? ownPickerOpen;
-  const setPickerOpen = (next: boolean | ((prev: boolean) => boolean)) => {
-    const resolved = typeof next === 'function' ? next(pickerOpen) : next;
-    setOwnPickerOpen(resolved);
-    onPickerOpenChange?.(resolved);
+  const setPickerOpen = (next: boolean) => {
+    setOwnPickerOpen(next);
+    onPickerOpenChange?.(next);
   };
   const [selectedTargetId, setSelectedTargetId] = useState('');
   const [linkError, setLinkError] = useState<string | null>(null);
@@ -149,9 +149,9 @@ export function UpstreamLinksSection({
     }
   }, [linkCount]);
 
-  if (!applies && !pickerOpen) return null;
-
-  const target = candidates.find(({ id }) => id === selectedTargetId);
+  const target = pickerOpen
+    ? candidates.find(({ id }) => id === selectedTargetId)
+    : undefined;
 
   /** Focus inside the picker goes back to the button that opened it. */
   const closePicker = () => {
@@ -159,8 +159,16 @@ export function UpstreamLinksSection({
     if (active === document.body || panelRef.current?.contains(active)) {
       triggerRef.current?.focus();
     }
+    setSelectedTargetId('');
     setPickerOpen(false);
   };
+  const guard = useDirtyGuard({
+    dirty: target !== undefined && !createLink.isPending,
+    onDiscard: closePicker,
+    searchKeys: ['selectedId', 'view'],
+  });
+
+  if (!applies && !pickerOpen) return null;
 
   const closeOnEscape = (event: KeyboardEvent<HTMLElement>) => {
     const { currentTarget, target } = event;
@@ -169,7 +177,11 @@ export function UpstreamLinksSection({
     if (!(target instanceof Element) || !currentTarget.contains(target)) return;
     if (target.getAttribute('aria-expanded') === 'true') return;
     event.stopPropagation();
-    closePicker();
+    guard.guardClose(() => {
+      closePicker();
+      // After the question the focus is no longer inside the picker.
+      triggerRef.current?.focus({ preventScroll: true });
+    });
   };
 
   const peerKey = (peerId: string) => `upstream:${upstream.id}:link:${peerId}`;
@@ -192,14 +204,13 @@ export function UpstreamLinksSection({
       await link(id, 'subscription_credits');
       undoToast({
         key: peerKey(id),
-        message: `Linked ${upstream.name} and ${name}`,
+        message: `${name} linked to ${upstream.name}`,
         onUndo: () => {
           unlink(id, 'subscription_credits').catch((err: unknown) =>
             reportFailure(`${name} was not unlinked again`, err),
           );
         },
       });
-      setSelectedTargetId('');
       closePicker();
     } catch (err) {
       setLinkError(failureText('The upstream was not linked', err));
@@ -218,7 +229,7 @@ export function UpstreamLinksSection({
       await unlink(id, relation);
       undoToast({
         key: peerKey(id),
-        message: `Unlinked ${upstream.name} and ${name}`,
+        message: `${name} unlinked from ${upstream.name}`,
         onUndo: () => {
           link(id, relation).catch((err: unknown) =>
             reportFailure(`${name} was not linked again`, err),
@@ -261,7 +272,8 @@ export function UpstreamLinksSection({
             onClick={() => {
               if (busy) return;
               setLinkError(null);
-              setPickerOpen((prev) => !prev);
+              if (pickerOpen) closePicker();
+              else setPickerOpen(true);
             }}
           >
             {pickerOpen
@@ -429,6 +441,10 @@ export function UpstreamLinksSection({
             ))}
           </ul>
         )}
+        <DirtyGuardDialog
+          guard={guard}
+          subject={`the links of ${upstream.name}`}
+        />
       </div>
     </SetupRow>
   );

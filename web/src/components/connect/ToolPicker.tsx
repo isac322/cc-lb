@@ -26,6 +26,10 @@ export function ToolPicker({
           <Radio
             key={client.id}
             value={client.id}
+            // The shown one can be a stand-in for what a link got wrong.
+            onClick={() => {
+              if (client.id === value) onChange(value);
+            }}
             className={cx(
               'gate-quiet flex min-h-13 min-w-0 items-center gap-3 rounded-xs bg-raise px-4 py-2 text-left text-body font-medium transition-colors',
               'focus-visible:z-10 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2',

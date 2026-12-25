@@ -18,9 +18,10 @@ import {
 import { isServing } from '../../../lib/upstreamState';
 import { ImpactDialog } from '../../kit/ImpactDialog';
 import { ENTITY_LIST_TOOLBAR_MIN_ITEMS } from '../../ui/EntityList';
+import { LoadFailure } from '../../ui/LoadFailure';
 import { CheckboxInput } from '../../ui/NativeControls';
 import { ProviderLogo } from '../../ui/ProviderLogo';
-import { Button, Notice, Skeleton } from '../../ui/primitives';
+import { Notice, Skeleton } from '../../ui/primitives';
 import { SearchInput } from '../../ui/SearchInput';
 import { UpstreamType } from '../../ui/UpstreamType';
 import {
@@ -410,14 +411,10 @@ export function UpstreamsEditor({
                 <Skeleton className="h-4 w-52" />
               </div>
             ) : (
-              <Notice
-                tone="danger"
-                title="Could not load upstreams"
-                action={
-                  <Button onClick={() => void inventory.refetch()}>
-                    Retry
-                  </Button>
-                }
+              <LoadFailure
+                what="upstreams"
+                error={inventory.error}
+                onRetry={() => void inventory.refetch()}
               />
             )
           ) : (

@@ -57,6 +57,8 @@ export interface RequestEventsFeedProps extends RequestEventsFeedTableProps {
   readonly onPageChange?: (page: number) => void;
   /** Names the box of the rows. */
   readonly label?: string;
+  /** Told the rows on show while they are held still, else null. */
+  readonly onHeldRows?: (rows: readonly RequestEventWithPhase[] | null) => void;
   /** Goes to the newest rows and lets new ones in again. */
   readonly resumeRef?: RefObject<(() => void) | null>;
   /** Told when reading starts or stops holding the rows still. */
@@ -286,6 +288,7 @@ export function RequestEventsFeed({
   showPagination = true,
   onPageChange,
   onHeldChange,
+  onHeldRows,
   label = 'Requests',
   resumeRef,
   boxed = false,
@@ -300,6 +303,7 @@ export function RequestEventsFeed({
   const { rows, newCount, held, revealed, capture, captureOnce, release } =
     useHeldRows(feed);
   useEffect(() => onHeldChange?.(held), [held, onHeldChange]);
+  useEffect(() => onHeldRows?.(held ? rows : null), [held, rows, onHeldRows]);
   const flashIds = useMemo(
     () =>
       revealed.size === 0
@@ -322,8 +326,8 @@ export function RequestEventsFeed({
   });
   // Other rows start at their beginning.
   const filterKey = JSON.stringify(feed.historyFilters);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: runs for each new set of filters.
-  useLayoutEffect(toTop, [filterKey]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: runs for each new set of filters and each page.
+  useLayoutEffect(toTop, [filterKey, feed.page]);
   useBoxScroll(containerRef, boxed);
   const showNew = () => {
     keyedRef.current = false;
@@ -456,7 +460,6 @@ export function RequestEventsFeed({
     onBlur,
   };
   const goToPage = (page: number) => {
-    toTop();
     if (onPageChange) onPageChange(page);
     else if (page > feed.page) void feed.nextPage();
     else feed.previousPage();

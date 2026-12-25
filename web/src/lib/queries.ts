@@ -677,6 +677,8 @@ export function usePrincipalKeys(id: string | null) {
     queryKey: qk.principalKeys(id ?? ''),
     queryFn: () => getJson<KeyListResponse>(`/admin/v1/principals/${id}/keys`),
     enabled: !!id,
+    // Another object's data must not stand in for this one's.
+    placeholderData: undefined,
   });
 }
 export function usePluginRegistry() {
@@ -695,6 +697,8 @@ export function usePluginChain(principalId: string | null, slot?: ChainSlot) {
       );
     },
     enabled: !!principalId,
+    // Another object's data must not stand in for this one's.
+    placeholderData: undefined,
   });
 }
 export function useDefaultPluginChain(slot: ChainSlot) {
@@ -714,6 +718,8 @@ export function useRouterTerminalStrategy(principalId: string | null) {
         `/admin/v1/principals/${principalId}/router-terminal`,
       ),
     enabled: !!principalId,
+    // Another object's data must not stand in for this one's.
+    placeholderData: undefined,
   });
 }
 
@@ -735,6 +741,8 @@ export function useEventsHistogram(
       }
       return fetchEventsHistogram(filters, range);
     },
+    // The chart says itself what it lacks.
+    meta: { inlineError: true },
     enabled: range !== null && filters.providers !== '',
     // The bucket-snapped range keeps the key stable, so without a poll the
     // trailing bucket would only grow when a bucket boundary rolls over.
@@ -765,6 +773,8 @@ export function useRequestEventDetail(eventId: string | null) {
       );
     },
     enabled: !!eventId,
+    // Another object's data must not stand in for this one's.
+    placeholderData: undefined,
     staleTime: Infinity,
     // The inspector says what is missing; a toast would repeat it.
     meta: { inlineError: true },
@@ -848,6 +858,8 @@ export function recentEventsPageQueryOptions(
       cursorEventId,
     ],
     queryFn: ({ signal }) => fetchRecentEventsPage(filters, pageParam, signal),
+    // Every list says itself that it could not be loaded or refreshed.
+    meta: { inlineError: true },
     enabled: filters.providers !== '',
   });
 }
@@ -1782,6 +1794,8 @@ export function useUpstreamWorkspaces(upstreamId: string | null) {
   const query = useQuery({
     queryKey: qk.upstreamWorkspaces(upstreamId ?? ''),
     enabled: allowed && upstreamId !== null,
+    // Another object's data must not stand in for this one's.
+    placeholderData: undefined,
     retry: false,
     meta: { inlineError: true },
     queryFn: async ({ signal }): Promise<UpstreamWorkspacesResult> => {
@@ -2298,6 +2312,8 @@ export function usePluginReferences(id: string | null) {
         `/admin/v1/plugins/registry/${id}/references`,
       ),
     enabled: !!id,
+    // Another object's data must not stand in for this one's.
+    placeholderData: undefined,
     gcTime: 0,
     // Every reader shows the failure beside the list.
     meta: { inlineError: true },
@@ -2814,6 +2830,8 @@ export function useWarmupSummary(upstreamId: string) {
       queryFn: () =>
         getJson<WarmupSummary>(`/admin/v1/upstreams/${upstreamId}/warmup`),
       enabled: Boolean(upstreamId),
+      // Another object's data must not stand in for this one's.
+      placeholderData: undefined,
       staleTime: 15_000,
     },
     POLLING_INTERVALS.WARMUP_SUMMARY_MS,
@@ -2828,6 +2846,13 @@ export function useWarmupAttempts(
   return usePermittedInfiniteQuery('upstreams:read', {
     queryKey: warmupKeys.attempts(upstreamId, filters),
     enabled: enabled && Boolean(upstreamId),
+    // Other filters keep the attempts on show; another upstream does not.
+    placeholderData: (
+      previousData:
+        | InfiniteData<WarmupHistoryPage, string | undefined>
+        | undefined,
+      previousQuery,
+    ) => (previousQuery?.queryKey[2] === upstreamId ? previousData : undefined),
     initialPageParam: undefined as string | undefined,
     queryFn: async ({ pageParam }) => {
       const params = new URLSearchParams();

@@ -13,7 +13,7 @@ import { type Upstream, useUpdateUpstream } from '../../lib/queries';
 import { DirtyGuardDialog, useDirtyGuard } from '../kit/DirtyGuard';
 import { undoToast } from '../kit/undoToast';
 import { cx, Spinner } from '../ui/primitives';
-import { useUndoRevision } from './undoRevision';
+import { useUndoUpstream } from './undoUpstream';
 
 type Props = {
   upstream: Upstream;
@@ -45,7 +45,7 @@ export function InlineNameEditor({ upstream, className }: Props) {
   const [saving, setSaving] = useState(false);
   const mountedRef = useRef(true);
   const updateUpstream = useUpdateUpstream({ inlineError: true });
-  const undoRevision = useUndoRevision();
+  const undoUpstream = useUndoUpstream();
 
   useEffect(() => {
     mountedRef.current = true;
@@ -94,17 +94,20 @@ export function InlineNameEditor({ upstream, className }: Props) {
       });
       undoToast({
         key: `upstream:${upstream.id}:name`,
-        message: `Renamed ${previous} to ${newName}`,
+        message: `${previous} renamed to ${newName}`,
         onUndo: () => {
-          updateUpstream
-            .mutateAsync({
-              id: upstream.id,
-              body: { name: previous },
-              spec_revision: undoRevision(saved, (now) => now.name === newName),
-            })
-            .catch((error: unknown) =>
-              reportFailure(`${newName} was not renamed back`, error),
-            );
+          undoUpstream(
+            saved,
+            (now) => now.name === newName,
+            (spec_revision) =>
+              updateUpstream.mutateAsync({
+                id: upstream.id,
+                body: { name: previous },
+                spec_revision,
+              }),
+          ).catch((error: unknown) =>
+            reportFailure(`${newName} was not renamed back`, error),
+          );
         },
       });
       setSaving(false);

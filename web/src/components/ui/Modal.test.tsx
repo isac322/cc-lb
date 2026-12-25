@@ -3,6 +3,7 @@ import { checkPattern, settle } from '@ui-sdk/core/testing';
 import { useState } from 'react';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { createSdkUser } from '../../lib/test-utils/ui-sdk';
+import { OverflowMenu } from '../kit/OverflowMenu';
 import { Button, ConfirmDialog, Modal } from './primitives';
 
 afterEach(cleanup);
@@ -174,6 +175,38 @@ describe('Modal geometry and slots (D1-D6)', () => {
     await act(settle);
     await user.keyboard('{Escape}');
     await waitFor(() => expect(document.activeElement).toBe(opener));
+  });
+
+  it('opened from a menu item, it returns focus to the button of the menu', async () => {
+    function Page() {
+      const [open, setOpen] = useState(false);
+      return (
+        <main>
+          <OverflowMenu
+            label="More actions"
+            items={[
+              { id: 'x', label: 'Delete', onSelect: () => setOpen(true) },
+            ]}
+          />
+          <ConfirmDialog
+            open={open}
+            onOpenChange={setOpen}
+            title="Delete?"
+            onConfirm={() => {}}
+            finalFocus={() => true}
+          />
+        </main>
+      );
+    }
+    const user = createSdkUser();
+    render(<Page />);
+    const button = screen.getByRole('button', { name: 'More actions' });
+    await user.click(button);
+    await user.click(await screen.findByRole('menuitem', { name: 'Delete' }));
+    await screen.findByRole('alertdialog');
+    await act(settle);
+    await user.click(screen.getByRole('button', { name: 'Cancel' }));
+    await waitFor(() => expect(document.activeElement).toBe(button));
   });
 
   it('blocks Escape, outside press, and the close control until dismissal unlocks', async () => {

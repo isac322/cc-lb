@@ -280,9 +280,7 @@ describe('limit reset opened from the provider page', () => {
           ).toBe(0),
         );
         if (result === 'reset') {
-          expect(
-            await screen.findByText('The limits were reset.'),
-          ).toBeTruthy();
+          expect(await screen.findByText(/^Limits for .+ reset$/)).toBeTruthy();
           expect(loadPendingLimitResetOp(TARGET)).toBeNull();
           await waitFor(() =>
             expect(screen.queryByRole('alertdialog')).toBeNull(),

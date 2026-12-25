@@ -12,7 +12,7 @@ import {
 } from '@testing-library/react';
 import type { UserEvent } from '@testing-library/user-event';
 import type React from 'react';
-import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { CONNECT_CLIENTS } from '../components/connect/clients';
 import {
   buildConnectAgentPrompt,
@@ -372,21 +372,23 @@ test('starts with the default issuer, unless nobody can sign in through it', () 
       buildConnectAgentPrompt(defaults({ authMode, issuer })),
     );
   mockFederation([ISSUER, ACCESS_ISSUER], [RULE, ACCESS_RULE]);
-  const view = renderConnect();
+  renderConnect();
   startsWith(ACCESS_ISSUER, 'cloudflare_access');
 
   mockFederation(
     [ISSUER, { ...ACCESS_ISSUER, enabled: false }],
     [RULE, ACCESS_RULE],
   );
-  view.rerender(page());
+  cleanup();
+  renderConnect();
   startsWith(ISSUER, 'oidc');
 
   mockFederation(
     [ISSUER, ACCESS_ISSUER],
     [RULE, { ...ACCESS_RULE, enabled: false }],
   );
-  view.rerender(page());
+  cleanup();
+  renderConnect();
   startsWith(ISSUER, 'oidc');
 });
 
@@ -512,7 +514,7 @@ test.each([
     fireEvent.change(field, { target: { value: wrong } });
     const errorId = field.getAttribute('aria-describedby');
     expect(document.getElementById(errorId!)?.textContent).toMatch(
-      /must|may|^Enter a full URL/,
+      /must|contain only|backticks|^Enter a full URL/,
     );
     expect(button('Copy prompt').getAttribute('aria-describedby')).toBe(
       errorId,
@@ -825,7 +827,8 @@ function openLink(link: string) {
 async function retype(user: UserEvent, label: string, text: string) {
   const field = screen.getByLabelText(label);
   await user.clear(field);
-  await user.type(field, text);
+  await user.click(field);
+  await user.paste(text);
   await user.tab();
 }
 
@@ -1174,4 +1177,112 @@ test('a role that cannot issue keys is not sent to do so', () => {
   expect(
     screen.queryByRole('link', { name: 'Issue key in Principals' }),
   ).toBeNull();
+});
+
+describe('the address names the setup on screen', () => {
+  beforeEach(() =>
+    mockFederation([HEADER_ISSUER, ISSUER], [ACCESS_RULE, RULE]),
+  );
+
+  test('a link nobody touched still tells a role without access what is missing', () => {
+    openLink('');
+    expect(shownText()).toContain('Direct IAP proxy header');
+    const link = sharedLink();
+    expect(link).toBe('?tool=claude&auth=federation&issuer=fdis_access');
+    for (const [options] of routeMocks.navigate.mock.calls)
+      expect(options.replace).toBe(true);
+
+    mockIssuers(DENIED);
+    mockRules(DENIED);
+    mockConnect(DENIED);
+    openLink(link);
+    expect(screen.getByText('Permission required')).toBeDefined();
+    expect(document.querySelector('pre')).toBeNull();
+  });
+
+  test('a bare address starts from the default of the server again', () => {
+    mockConnect(choice(ISSUER.id));
+    openLink('?tool=codex&auth=static&profile=work');
+    cleanup();
+    const view = renderConnect();
+    routeMocks.navigate.mockClear();
+    routeMocks.search = {};
+    view.rerender(page());
+    expect(shownText('Claude Code prompt')).toContain('google-corp');
+    expect(sharedLink()).toBe('?tool=claude&auth=federation&issuer=fdis_1');
+  });
+
+  test.each([
+    ['loading', LOADING],
+    ['failed', failed(new Error('boom'))],
+    ['denied', DENIED],
+  ])('names no sign-in while the reads are %s', (_state, result) => {
+    mockIssuers(result);
+    mockRules(result);
+    openLink('');
+    expect(sharedLink()).toBe('?tool=claude');
+  });
+
+  test('keeps what a link got wrong in the address until it is dismissed', () => {
+    openLink('?auth=foo&profile=two%20words');
+    expect(
+      screen.getByText(
+        'Not usable in this link: Authentication method, Profile name',
+      ),
+    ).toBeDefined();
+    fireEvent.click(button('Dismiss'));
+    expect(document.activeElement).toBe(button('Copy prompt'));
+    const link = sharedLink();
+    openLink(link);
+    expect(screen.queryByText(/^Not usable/)).toBeNull();
+  });
+});
+
+test('pressing the shown tool answers a link with an unknown one', () => {
+  openLink('?tool=vim');
+  fireEvent.click(screen.getByRole('radio', { name: 'Claude Code' }));
+  expect(sharedLink()).toContain('tool=claude');
+});
+
+test('makes no claim about an address it cannot compare', () => {
+  vi.mocked(queries.useStatus).mockReturnValue({
+    refetch: refetchStatus,
+    ...DENIED,
+  } as never);
+  openLink('?tool=claude&auth=static&origin=https%3A%2F%2Fllm.example.com');
+  expect(screen.getByRole('definition').textContent).toBe(
+    'https://llm.example.com',
+  );
+  expect(screen.queryByText(/not use this server/)).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Use defaults' })).toBeNull();
+  expect(shownText()).toContain('https://llm.example.com/anthropic');
+});
+
+test('a path with a space works here, and its field says that links leave it out', async () => {
+  const path = '$HOME/Library/Application Support/x.toml';
+  mockFederation([ISSUER], [RULE]);
+  const user = createUser();
+  openLink('?tool=claude&auth=federation&issuer=fdis_1&config=%2Fa.toml');
+  openOptions();
+  await retype(user, 'Config path (Unix)', path);
+  expect(shownText()).toContain(`"$HOME/"'Library/Application Support/x.toml'`);
+  const field = screen.getByLabelText('Config path (Unix)');
+  expect(
+    document.getElementById(field.getAttribute('aria-describedby')!)
+      ?.textContent,
+  ).toBe('The link leaves this out.');
+  const link = sharedLink();
+  expect(link).not.toContain('config');
+
+  // The address that follows does not take the value away.
+  const search = parseConnectSearch(defaultParseSearch(link));
+  routeMocks.search = search as typeof routeMocks.search;
+  await user.click(screen.getByRole('radio', { name: 'Codex CLI' }));
+  expect(screen.getByDisplayValue(path)).toBeDefined();
+
+  openLink(`${link}&config=${encodeURIComponent(path)}`);
+  expect(shownText()).not.toContain('Application Support');
+  expect(
+    screen.getByText('Not usable in this link: Config path'),
+  ).toBeDefined();
 });

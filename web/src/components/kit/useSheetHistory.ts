@@ -26,6 +26,11 @@ export function useSheetHistory(open: boolean, close: () => void): void {
     // Runs on past the closing, until the entry of the sheet is gone.
     const unsubscribe = history.subscribe(({ location }) => {
       const index = location.state.__TSR_index;
+      // A link in the sheet led on; there is no choice to keep.
+      if (index === own && location.state.fromOverlay) {
+        stop.current?.();
+        return;
+      }
       if (index === own) {
         entered = true;
         chosen = location.search;

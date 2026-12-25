@@ -22,9 +22,12 @@ import { usePrincipalRows } from './usePrincipalRows';
 export function PrincipalProviders({
   range: chosenRange,
   providers,
+  listed,
 }: {
   range: TimePreset;
   providers: readonly ProviderFamily[];
+  /** False while it is not known which of them are set up. */
+  listed: boolean;
 }) {
   const {
     rows,
@@ -52,8 +55,13 @@ export function PrincipalProviders({
   };
   const field = useRef<HTMLInputElement>(null);
   const loaded = useMemo(
-    () => providers.filter((provider) => !failed.includes(provider)),
-    [providers, failed],
+    () =>
+      providers.filter(
+        (provider) =>
+          !failed.includes(provider) &&
+          (listed || rows.some((row) => row.providers[provider])),
+      ),
+    [providers, failed, listed, rows],
   );
   const filterable = rows.length > 8;
   // Large text on a phone: beside the field the range would break every word.

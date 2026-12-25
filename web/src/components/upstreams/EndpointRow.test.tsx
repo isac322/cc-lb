@@ -463,18 +463,22 @@ describe('EndpointRow custom', () => {
     expect(mutate.mock.calls[0][0].body).toEqual({ clear_base_url: true });
     fireEvent.click(
       await screen.findByRole('button', {
-        name: 'Undo: API Key Primary uses the default endpoint',
+        name: 'Undo: Endpoint for API Key Primary set to the default',
       }),
     );
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalled());
     expect(mutateAsync).toHaveBeenCalledWith({
       id: upstream.id,
       body: { base_url: 'https://proxy.example.com' },
       spec_revision: 8,
     });
     await waitFor(() =>
-      expect(error).toHaveBeenCalledWith('The endpoint was not changed back', {
-        description: undefined,
-      }),
+      expect(error).toHaveBeenCalledWith(
+        'Endpoint for API Key Primary was not changed back',
+        {
+          description: undefined,
+        },
+      ),
     );
   });
 });
@@ -513,9 +517,10 @@ describe('UI-AC-02 / UI-O-02 endpoint edit to custom', () => {
     );
     fireEvent.click(
       await screen.findByRole('button', {
-        name: 'Undo: API Key Primary uses a custom endpoint',
+        name: 'Undo: Endpoint for API Key Primary set to http://127.0.0.1:9080',
       }),
     );
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalled());
     expect(mutateAsync).toHaveBeenCalledWith(
       expect.objectContaining({ body: { clear_base_url: true } }),
     );

@@ -1,6 +1,6 @@
 import { Link } from '@tanstack/react-router';
 import { ArrowDown, ArrowUp } from 'lucide-react';
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { PageSection } from '../components/kit/PageSection';
 import { OnboardingLink } from '../components/onboarding/OnboardingLink';
 import { BreakdownPopover } from '../components/ui/BreakdownPopover';
@@ -133,6 +133,58 @@ function CostCell({ row: { name, use }, max }: { row: Row; max: number }) {
   );
 }
 
+const HEIGHTS_KEY = 'cclb.topPrincipals.heights';
+
+/** The last height of each provider's list, by the width it had. */
+function readHeights(): Record<string, readonly [number, number]> {
+  try {
+    const stored: unknown = JSON.parse(
+      window.localStorage.getItem(HEIGHTS_KEY) ?? '{}',
+    );
+    return stored && typeof stored === 'object'
+      ? (stored as Record<string, readonly [number, number]>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Room for the list while it loads: as much as it took last time, so that the
+ * sections below stay where they are when it arrives.
+ */
+function useReservedHeight(
+  provider: ProviderFamily,
+  loading: boolean,
+  /** Filtered or longer than usual, which says nothing about the next visit. */
+  unusual: boolean,
+) {
+  const body = useRef<HTMLDivElement>(null);
+  const [reserved, setReserved] = useState<number>();
+  useLayoutEffect(() => {
+    if (!loading || !body.current) return;
+    const { offsetWidth, offsetHeight } = body.current;
+    const last = readHeights()[provider];
+    setReserved(last?.[0] === offsetWidth ? last[1] : offsetHeight);
+  }, [loading, provider]);
+  useEffect(() => {
+    if (loading || unusual || !body.current) return;
+    const { offsetWidth, offsetHeight } = body.current;
+    const heights = readHeights();
+    const last = heights[provider];
+    if (last?.[0] === offsetWidth && last[1] === offsetHeight) return;
+    try {
+      window.localStorage.setItem(
+        HEIGHTS_KEY,
+        JSON.stringify({ ...heights, [provider]: [offsetWidth, offsetHeight] }),
+      );
+    } catch {
+      // Storage can be unavailable; the next visit reserves the usual room.
+    }
+  });
+  return { body, reserved };
+}
+
 /** Who uses one provider: requests, tokens, cache hit and cost side by side. */
 export function TopPrincipals({
   range: chosenRange,
@@ -204,12 +256,13 @@ export function TopPrincipals({
     setHeight({ all, peek: (row?.offsetHeight ?? 0) / 2 });
   };
   const fixed = searchable && (showAll || needle !== '');
+  const { body, reserved } = useReservedHeight(provider, isPending, fixed);
 
   return (
     <PageSection
       title="Top principals"
       tools={
-        all.length > 1 ? (
+        isPending || all.length > 1 ? (
           <div className="flex gap-2 max-sm:w-full">
             {searchable ? (
               <SearchInput
@@ -257,11 +310,18 @@ export function TopPrincipals({
       ) : isError ? (
         <LoadFailure what="principal usage" error={error} onRetry={refetch} />
       ) : isPending ? (
-        <div role="status" aria-label="Loading principals" aria-busy="true">
+        <div
+          ref={body}
+          role="status"
+          aria-label="Loading principals"
+          aria-busy="true"
+          className="overflow-hidden"
+          style={reserved === undefined ? undefined : { height: reserved }}
+        >
           {Array.from({ length: TOP_ROWS }, (_, index) => (
             <div
               key={index}
-              className="flex h-11 items-center gap-6 border-b border-row"
+              className="flex h-12 items-center gap-6 border-b border-row"
             >
               <Skeleton className="h-4 w-32" />
               <Skeleton className="ml-auto h-4 w-48" />
@@ -284,181 +344,196 @@ export function TopPrincipals({
           )}
         </div>
       ) : (
-        <div className="@container/principals flex flex-col gap-2">
-          <div
-            ref={box}
-            {...(fixed
-              ? { role: 'region', 'aria-label': 'Top principals', tabIndex: 0 }
-              : {})}
-            className={cx(
-              fixed &&
-                '-mx-3 overflow-y-auto rounded-xs px-3 focus-visible:outline-2 focus-visible:outline-accent',
-            )}
-            style={
-              fixed && height !== null
+        <div
+          style={
+            // A shorter list keeps the room it was given; a very short one would
+            // leave a hole.
+            all.length >= TOP_ROWS / 2 ? { minHeight: reserved } : undefined
+          }
+        >
+          <div ref={body} className="@container/principals flex flex-col gap-2">
+            <div
+              ref={box}
+              {...(fixed
                 ? {
-                    height: height.all - height.peek,
-                    marginBottom: height.peek,
+                    role: 'region',
+                    'aria-label': 'Top principals',
+                    tabIndex: 0,
                   }
-                : undefined
-            }
-          >
-            {shown.length === 0 ? (
-              <NoMatches
-                headingLevel={3}
-                noun="principals"
-                query={query}
-                clearLabel="Clear search"
-                onClear={() => {
-                  setQuery(undefined);
-                  field.current?.focus();
-                }}
-              />
-            ) : (
-              <Table className="@4xl/principals:table-fixed">
-                <TableHead sticky={fixed}>
-                  <tr>
-                    <TableHeadCell>Principal</TableHeadCell>
-                    {COLUMNS.map(({ key, label }) => {
-                      const active = key === sortKey;
-                      const Arrow = descending ? ArrowDown : ArrowUp;
-                      return (
-                        <TableHeadCell
-                          key={key}
-                          numeric
-                          aria-sort={
-                            active
-                              ? descending
-                                ? 'descending'
-                                : 'ascending'
-                              : 'none'
-                          }
-                          className={cx(
-                            '@4xl/principals:w-36',
-                            key !== 'cost' && 'max-sm:hidden',
-                          )}
-                        >
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setSort(
-                                sortParam(key, active ? !descending : true),
-                              );
-                            }}
+                : {})}
+              className={cx(
+                fixed &&
+                  '-mx-3 overflow-y-auto rounded-xs px-3 focus-visible:outline-2 focus-visible:outline-accent',
+              )}
+              style={
+                fixed && height !== null
+                  ? {
+                      height: height.all - height.peek,
+                      marginBottom: height.peek,
+                    }
+                  : undefined
+              }
+            >
+              {shown.length === 0 ? (
+                <NoMatches
+                  headingLevel={3}
+                  noun="principals"
+                  query={query}
+                  clearLabel="Clear search"
+                  onClear={() => {
+                    setQuery(undefined);
+                    field.current?.focus();
+                  }}
+                />
+              ) : (
+                <Table className="@4xl/principals:table-fixed">
+                  <TableHead sticky={fixed}>
+                    <tr>
+                      <TableHeadCell>Principal</TableHeadCell>
+                      {COLUMNS.map(({ key, label }) => {
+                        const active = key === sortKey;
+                        const Arrow = descending ? ArrowDown : ArrowUp;
+                        return (
+                          <TableHeadCell
+                            key={key}
+                            numeric
+                            aria-sort={
+                              active
+                                ? descending
+                                  ? 'descending'
+                                  : 'ascending'
+                                : 'none'
+                            }
                             className={cx(
-                              'inline-flex min-h-11 items-center gap-1 rounded-sm hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 lg:min-h-8',
-                              active && 'text-text',
+                              '@4xl/principals:w-36',
+                              key !== 'cost' && 'max-sm:hidden',
                             )}
                           >
-                            {active ? (
-                              <Arrow
-                                aria-hidden="true"
-                                className="size-3"
-                                strokeWidth={1.75}
-                              />
-                            ) : null}
-                            {label}
-                          </button>
-                        </TableHeadCell>
-                      );
-                    })}
-                    <TableHeadCell
-                      numeric
-                      className={cx(
-                        '@max-[20rem]/principals:hidden',
-                        partial
-                          ? '@4xl/principals:w-36'
-                          : '@4xl/principals:w-24',
-                      )}
-                    >
-                      {partial ? 'Known-cost share' : 'Share'}
-                    </TableHeadCell>
-                  </tr>
-                </TableHead>
-                <tbody>
-                  {shown.map((row) => {
-                    const { id, name, use } = row;
-                    const hit =
-                      use.cacheHitRatio === null
-                        ? null
-                        : numbers.share(use.cacheHitRatio);
-                    const cost = knownCost(row);
-                    return (
-                      <TableRow
-                        key={id}
-                        link={{ to: '/principals', search: { selectedId: id } }}
-                        data-testid="top-principal-row"
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSort(
+                                  sortParam(key, active ? !descending : true),
+                                );
+                              }}
+                              className={cx(
+                                'press inline-flex min-h-11 items-center gap-1 rounded-sm hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 lg:min-h-8',
+                                active && 'text-text',
+                              )}
+                            >
+                              {active ? (
+                                <Arrow
+                                  aria-hidden="true"
+                                  className="size-3"
+                                  strokeWidth={1.75}
+                                />
+                              ) : null}
+                              {label}
+                            </button>
+                          </TableHeadCell>
+                        );
+                      })}
+                      <TableHeadCell
+                        numeric
+                        className={cx(
+                          '@max-[20rem]/principals:hidden',
+                          partial
+                            ? '@4xl/principals:w-36'
+                            : '@4xl/principals:w-24',
+                        )}
                       >
-                        <TableCell>
-                          <TableRowLink className="inline-flex items-center font-medium text-text wrap-anywhere hover:underline lg:min-h-6">
-                            {name}
-                          </TableRowLink>
-                          <span className="block text-caption text-text-faint sm:hidden">
-                            {`${numbers.exact(use.requests)} ${use.requests === 1 ? 'request' : 'requests'}, `}
+                        {partial ? 'Known-cost share' : 'Share'}
+                      </TableHeadCell>
+                    </tr>
+                  </TableHead>
+                  <tbody>
+                    {shown.map((row) => {
+                      const { id, name, use } = row;
+                      const hit =
+                        use.cacheHitRatio === null
+                          ? null
+                          : numbers.share(use.cacheHitRatio);
+                      const cost = knownCost(row);
+                      return (
+                        <TableRow
+                          key={id}
+                          link={{
+                            to: '/principals',
+                            search: { selectedId: id },
+                          }}
+                          data-testid="top-principal-row"
+                        >
+                          <TableCell>
+                            <TableRowLink className="inline-flex items-center font-medium text-text wrap-anywhere hover:underline lg:min-h-6">
+                              {name}
+                            </TableRowLink>
+                            <span className="block text-caption text-text-faint sm:hidden">
+                              {`${numbers.exact(use.requests)} ${use.requests === 1 ? 'request' : 'requests'}, `}
+                              <ExactFigure
+                                inRow
+                                text={numbers.compact(use.tokens)}
+                                exact={numbers.exact(use.tokens)}
+                              />
+                              {' tokens, '}
+                              {hit === null
+                                ? 'no input tokens'
+                                : `${hit} cache hit`}
+                              {cost === null || totalCost === 0 ? null : (
+                                <span className="@min-[20rem]/principals:hidden">
+                                  {`, ${numbers.share(cost / totalCost)} of cost`}
+                                </span>
+                              )}
+                            </span>
+                          </TableCell>
+                          <TableCell numeric className="max-sm:hidden">
+                            {numbers.exact(use.requests)}
+                          </TableCell>
+                          <TableCell numeric className="max-sm:hidden">
                             <ExactFigure
                               inRow
                               text={numbers.compact(use.tokens)}
                               exact={numbers.exact(use.tokens)}
                             />
-                            {' tokens, '}
-                            {hit === null
-                              ? 'no input tokens'
-                              : `${hit} cache hit`}
-                            {cost === null || totalCost === 0 ? null : (
-                              <span className="@min-[20rem]/principals:hidden">
-                                {`, ${numbers.share(cost / totalCost)} of cost`}
-                              </span>
+                          </TableCell>
+                          <TableCell numeric className="max-sm:hidden">
+                            {hit ?? <EmptyValue label="No input tokens" />}
+                          </TableCell>
+                          <CostCell row={row} max={maxCost} />
+                          <TableCell
+                            numeric
+                            className="text-text-muted @max-[20rem]/principals:hidden"
+                          >
+                            {cost === null || totalCost === 0 ? (
+                              <EmptyValue label="Not known" />
+                            ) : (
+                              numbers.share(cost / totalCost)
                             )}
-                          </span>
-                        </TableCell>
-                        <TableCell numeric className="max-sm:hidden">
-                          {numbers.exact(use.requests)}
-                        </TableCell>
-                        <TableCell numeric className="max-sm:hidden">
-                          <ExactFigure
-                            inRow
-                            text={numbers.compact(use.tokens)}
-                            exact={numbers.exact(use.tokens)}
-                          />
-                        </TableCell>
-                        <TableCell numeric className="max-sm:hidden">
-                          {hit ?? <EmptyValue label="No input tokens" />}
-                        </TableCell>
-                        <CostCell row={row} max={maxCost} />
-                        <TableCell
-                          numeric
-                          className="text-text-muted @max-[20rem]/principals:hidden"
-                        >
-                          {cost === null || totalCost === 0 ? (
-                            <EmptyValue label="Not known" />
-                          ) : (
-                            numbers.share(cost / totalCost)
-                          )}
-                        </TableCell>
-                      </TableRow>
-                    );
-                  })}
-                </tbody>
-              </Table>
-            )}
+                          </TableCell>
+                        </TableRow>
+                      );
+                    })}
+                  </tbody>
+                </Table>
+              )}
+            </div>
+            {searchable ? (
+              <Button
+                variant="ghost"
+                // A filter already shows every match; the button keeps its room.
+                className={cx('-mr-3 self-end', needle && 'invisible')}
+                aria-expanded={showAll}
+                onClick={() => {
+                  keepHeight();
+                  if (showAll && box.current) box.current.scrollTop = 0;
+                  setShowAll(!showAll);
+                }}
+              >
+                {showAll
+                  ? `Show top ${TOP_ROWS}`
+                  : `Show all ${numbers.exact(sorted.length)} principals`}
+              </Button>
+            ) : null}
           </div>
-          {searchable ? (
-            <Button
-              variant="ghost"
-              // A filter already shows every match; the button keeps its room.
-              className={cx('-mr-3 self-end', needle && 'invisible')}
-              aria-expanded={showAll}
-              onClick={() => {
-                keepHeight();
-                if (showAll && box.current) box.current.scrollTop = 0;
-                setShowAll(!showAll);
-              }}
-            >
-              {showAll
-                ? `Show top ${TOP_ROWS}`
-                : `Show all ${numbers.exact(sorted.length)} principals`}
-            </Button>
-          ) : null}
         </div>
       )}
     </PageSection>

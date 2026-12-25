@@ -472,7 +472,9 @@ export function TableRowLink({
       onClick={(event) => {
         if (wantsNewTab(event)) return;
         event.preventDefault();
-        if (!hasSelectedText(event.currentTarget)) target.open();
+        if (event.detail === 0 || !hasSelectedText(event.currentTarget)) {
+          target.open();
+        }
       }}
     >
       {children}

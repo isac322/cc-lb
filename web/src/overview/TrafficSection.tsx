@@ -346,13 +346,9 @@ export function TrafficSection({
   provider,
 }: {
   range: TimePreset;
-  /** Every provider without one. */
-  provider?: ProviderFamily | undefined;
+  provider: ProviderFamily;
 }) {
-  const providers = useMemo(
-    () => (provider ? [provider] : undefined),
-    [provider],
-  );
+  const providers = useMemo(() => [provider], [provider]);
   const numbers = useNumbers();
   const [frameRef, pixelWidth, scale] = useElementWidth<HTMLDivElement>();
   const frameWidth = pixelWidth / scale;
@@ -467,7 +463,7 @@ export function TrafficSection({
       id: 'errors',
       label: 'Errors',
       logs: { status: 'errors' },
-      help: `Without ${provider ? '401, 403, 404 and requests cc-lb refused' : '401, 403 and 404'}; Logs counts those too.`,
+      help: 'Without 401, 403, 404 and requests cc-lb refused; Logs counts those too.',
       figure: !totals
         ? '—'
         : `${numbers.decimal((totals.error_count / totals.request_count) * 100, 1)}%`,

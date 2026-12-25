@@ -11,7 +11,14 @@ import {
   Loader2,
   Pencil,
 } from 'lucide-react';
-import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  type ReactNode,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { toast } from 'sonner';
 import {
   ApiError,
@@ -61,6 +68,13 @@ import {
   ToggleSwitch,
 } from '../../ui/primitives';
 import { Select } from '../../ui/Select';
+import {
+  type CreditGrantDraft,
+  CreditGrantFields,
+  checkCreditGrant,
+  grantMicros,
+  utcMidnight,
+} from '../creditGrantForm';
 import { FallbackLocationsField } from '../FallbackLocations';
 import {
   buildWifConfig,
@@ -87,6 +101,7 @@ import {
   nameConflict,
   saveErrorMessage,
   takenUpstreamNames,
+  useSingleFlight,
 } from './saving';
 
 const EMPTY_IDENTITIES: WifDeploymentIdentity[] = [];
@@ -407,6 +422,19 @@ function revealOnMount(element: HTMLElement | null) {
   element?.scrollIntoView?.({ block: 'start' });
 }
 
+function grantDraftOf(
+  grant: WifCreditGrantInput | null | undefined,
+): CreditGrantDraft | null {
+  if (!grant) return null;
+  return {
+    total: String(grant.total_amount_usd),
+    spent: grant.baseline_spent_usd ? String(grant.baseline_spent_usd) : '',
+    start: grant.tracking_start ?? '',
+    expires: grant.expires_at ?? '',
+    label: grant.label ?? '',
+  };
+}
+
 export function useWifConnect({
   replace,
   provider,
@@ -453,7 +481,10 @@ export function useWifConnect({
     useState<ParsedWifHandoff | null>(null);
   const [lastValidHandoffRaw, setLastValidHandoffRaw] = useState('');
   const [creditGrantDraft, setCreditGrantDraft] =
-    useState<WifCreditGrantInput | null>(null);
+    useState<CreditGrantDraft | null>(null);
+  const [grantRefused, setGrantRefused] = useState(false);
+  const grantId = useId();
+  const once = useSingleFlight();
   const [editingPaste, setEditingPaste] = useState(true);
   const [reviewFieldsOpen, setReviewFieldsOpen] = useState(false);
   const [editStage1Open, setEditStage1Open] = useState(false);
@@ -599,15 +630,18 @@ export function useWifConnect({
     useState<WifStage1InspectResponse | null>(null);
   const nameInputRef = useRef<HTMLInputElement>(null);
   const pasteRef = useRef<HTMLTextAreaElement>(null);
-  /** The field to go to once it is on screen. */
-  const focusNext = useRef<'name' | 'paste' | null>(null);
+  const pasteAgainRef = useRef<HTMLButtonElement>(null);
+  /** The control to go to once it is on screen. */
+  const focusNext = useRef<'name' | 'paste' | 'pasteAgain' | null>(null);
   useEffect(() => {
     const field =
       focusNext.current === 'name'
         ? nameInputRef.current
         : focusNext.current === 'paste'
           ? pasteRef.current
-          : null;
+          : focusNext.current === 'pasteAgain'
+            ? pasteAgainRef.current
+            : null;
     if (!field) return;
     focusNext.current = null;
     field.focus();
@@ -966,7 +1000,8 @@ export function useWifConnect({
     setParsedHandoff(data);
     setLastValidHandoff(data);
     setLastValidHandoffRaw(raw);
-    setCreditGrantDraft(data.credit_grant ?? null);
+    setCreditGrantDraft(grantDraftOf(data.credit_grant));
+    setGrantRefused(false);
     if (options?.collapse) {
       setEditingPaste(false);
       setPromptOpen(false);
@@ -1032,7 +1067,7 @@ export function useWifConnect({
     options?: Parameters<typeof applyValidatedHandoff>[1],
   ) => {
     if (applyValidatedHandoff(raw, { ...options, collapse: true })) {
-      focusNext.current = isReplace ? null : 'name';
+      focusNext.current = isReplace ? 'pasteAgain' : 'name';
     }
   };
 
@@ -1123,28 +1158,22 @@ export function useWifConnect({
     labelName: string,
   ) => {
     if (!creditGrantDraft) return;
-    const g = creditGrantDraft;
-    const trackingStart = g.tracking_start
-      ? Math.floor(Date.parse(g.tracking_start) / 1000)
-      : undefined;
-    const expiresAt = g.expires_at
-      ? Math.floor(Date.parse(g.expires_at) / 1000)
-      : null;
+    const { total, spent, start, expires, label } = creditGrantDraft;
+    const startSecs = start ? utcMidnight(start) : null;
+    const expiresSecs = expires ? utcMidnight(expires) : null;
     try {
       await upsertCreditGrant.mutateAsync({
         id: upstreamId,
         body: {
-          total_amount_usd_micros: Math.round(g.total_amount_usd * 1_000_000),
-          baseline_spent_usd_micros: Math.round(
-            (g.baseline_spent_usd ?? 0) * 1_000_000,
-          ),
-          ...(trackingStart && Number.isFinite(trackingStart)
-            ? { tracking_start_unix_secs: trackingStart }
+          total_amount_usd_micros: grantMicros(total),
+          baseline_spent_usd_micros: grantMicros(spent || '0'),
+          ...(startSecs !== null
+            ? { tracking_start_unix_secs: startSecs }
             : {}),
-          ...(expiresAt !== null && Number.isFinite(expiresAt)
-            ? { expires_at_unix_secs: expiresAt }
+          ...(expiresSecs !== null
+            ? { expires_at_unix_secs: expiresSecs }
             : {}),
-          ...(g.label ? { label: g.label } : {}),
+          ...(label.trim() ? { label: label.trim() } : {}),
         },
       });
     } catch (err) {
@@ -1156,7 +1185,7 @@ export function useWifConnect({
     }
   };
 
-  const submit = async (forceAllowUnverified?: boolean) => {
+  const save = async (forceAllowUnverified?: boolean) => {
     if (busy) return;
     const refuse = (errors: typeof fieldErrors) => {
       setFieldErrors(errors);
@@ -1191,6 +1220,16 @@ export function useWifConnect({
         : null;
     if (endpointError) {
       setError(`Base URL: ${endpointError}`);
+      if (needsOnboarding && setupMode === 'ai') setReviewFieldsOpen(true);
+      setAttempt((count) => count + 1);
+      return;
+    }
+
+    if (
+      creditGrantDraft &&
+      Object.keys(checkCreditGrant(creditGrantDraft)).length > 0
+    ) {
+      setGrantRefused(true);
       if (needsOnboarding && setupMode === 'ai') setReviewFieldsOpen(true);
       setAttempt((count) => count + 1);
       return;
@@ -1326,6 +1365,9 @@ export function useWifConnect({
       setError(saveErrorMessage(err));
     }
   };
+
+  const submit = (forceAllowUnverified?: boolean) =>
+    once(() => save(forceAllowUnverified));
 
   const effectivePreflightActive =
     preflightSupported && !(isEditWif && draft.skipPreflight);
@@ -1588,7 +1630,7 @@ export function useWifConnect({
 
   const displayTarget = targetDisplayLabel(effectiveProvider, geminiTargetKind);
   const creditGrantEditor = creditGrantDraft ? (
-    <div className="flex flex-col gap-3 border-t border-subtle pt-4">
+    <div className="@container flex flex-col gap-3 border-t border-subtle pt-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <span className="text-title-card text-text">
           Credit grant to track (optional)
@@ -1602,94 +1644,18 @@ export function useWifConnect({
           Remove credit grant
         </Button>
       </div>
-      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-        <Field label="Total USD">
-          <Input
-            aria-label="Credit grant total USD"
-            type="number"
-            step="0.01"
-            min="0"
-            className={INPUT_CLASS}
-            disabled={busy}
-            value={String(creditGrantDraft.total_amount_usd)}
-            onChange={(e) =>
-              setCreditGrantDraft((prev) =>
-                prev
-                  ? {
-                      ...prev,
-                      total_amount_usd: Number(e.target.value) || 0,
-                    }
-                  : prev,
-              )
-            }
-          />
-        </Field>
-        <Field label="Baseline spent USD">
-          <Input
-            aria-label="Credit grant baseline spent USD"
-            type="number"
-            step="0.01"
-            min="0"
-            className={INPUT_CLASS}
-            disabled={busy}
-            value={String(creditGrantDraft.baseline_spent_usd ?? 0)}
-            onChange={(e) =>
-              setCreditGrantDraft((prev) =>
-                prev
-                  ? {
-                      ...prev,
-                      baseline_spent_usd: Number(e.target.value) || 0,
-                    }
-                  : prev,
-              )
-            }
-          />
-        </Field>
-        <Field label="Tracking start">
-          <Input
-            aria-label="Credit grant tracking start"
-            type="date"
-            className={INPUT_CLASS}
-            disabled={busy}
-            value={creditGrantDraft.tracking_start ?? ''}
-            onChange={(e) =>
-              setCreditGrantDraft((prev) =>
-                prev
-                  ? { ...prev, tracking_start: e.target.value || null }
-                  : prev,
-              )
-            }
-          />
-        </Field>
-        <Field label="Expires at">
-          <Input
-            aria-label="Credit grant expires at"
-            type="date"
-            className={INPUT_CLASS}
-            disabled={busy}
-            value={creditGrantDraft.expires_at ?? ''}
-            onChange={(e) =>
-              setCreditGrantDraft((prev) =>
-                prev ? { ...prev, expires_at: e.target.value || null } : prev,
-              )
-            }
-          />
-        </Field>
-      </div>
-      <Field label="Label">
-        <Input
-          aria-label="Credit grant label"
-          className={INPUT_CLASS}
-          disabled={busy}
-          value={creditGrantDraft.label ?? ''}
-          placeholder="e.g. Monthly subscription credit"
-          onChange={(e) =>
-            setCreditGrantDraft((prev) =>
-              prev ? { ...prev, label: e.target.value || null } : prev,
-            )
-          }
-        />
-      </Field>
+      <CreditGrantFields
+        id={grantId}
+        draft={creditGrantDraft}
+        errors={checkCreditGrant(creditGrantDraft)}
+        showErrors={grantRefused}
+        busy={busy}
+        onChange={(change) =>
+          setCreditGrantDraft(
+            (previous) => previous && { ...previous, ...change },
+          )
+        }
+      />
     </div>
   ) : null;
 
@@ -2054,6 +2020,7 @@ export function useWifConnect({
                         {reviewFieldsOpen ? 'Hide fields' : 'Edit fields'}
                       </Button>
                       <Button
+                        ref={pasteAgainRef}
                         iconLeft={<Pencil />}
                         disabled={busy}
                         onClick={() => {
@@ -2084,7 +2051,7 @@ export function useWifConnect({
                               {
                                 label: 'Credit grant',
                                 value: cost(
-                                  creditGrantDraft.total_amount_usd * 1e6,
+                                  grantMicros(creditGrantDraft.total),
                                 ),
                               },
                             ]
@@ -2126,6 +2093,7 @@ export function useWifConnect({
                           onClick={() => {
                             setHandoffError(null);
                             setHandoffRaw(lastValidHandoffRaw);
+                            focusNext.current = 'pasteAgain';
                             setEditingPaste(false);
                           }}
                         >

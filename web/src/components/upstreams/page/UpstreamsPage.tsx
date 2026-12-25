@@ -41,6 +41,7 @@ import {
 } from '../../ui/PageFrame';
 import { PermissionState } from '../../ui/PermissionState';
 import { Button, EmptyState, Notice, Skeleton } from '../../ui/primitives';
+import { useDetailSwapFocus } from '../../ui/useDetailSwapFocus';
 import {
   UpstreamConnectDialog,
   type UpstreamConnectTarget,
@@ -177,7 +178,7 @@ function useConnectFlow(onCreated: (id: string) => void) {
                 relation: 'subscription_credits',
               },
             });
-            toast.success(`Linked to ${source.name}`);
+            toast.success(`${created.name} linked to ${source.name}`);
           } catch (error) {
             reportFailure(
               `${created.name} was added, but not linked to ${source.name}`,
@@ -192,6 +193,7 @@ function useConnectFlow(onCreated: (id: string) => void) {
   return {
     mayCreate,
     dialog,
+    open: target !== null,
     create: () => setTarget({ mode: 'create' }),
     reconnect: (upstream: Upstream) =>
       setTarget({ mode: 'reconnect', upstream }),
@@ -278,6 +280,8 @@ export function UpstreamsPage() {
   const { selectedId } = search;
   const selected = selectedId ? byId.get(selectedId) : undefined;
   useShellTitle(null, selected?.upstream.name);
+  const openId = selected?.upstream.id;
+  useDetailSwapFocus(openId);
   const view = JSON.stringify([query, sort, facets, search.column]);
   const detailWay = useWayBack(view);
   const compareWay = useWayBack(view);
@@ -295,10 +299,22 @@ export function UpstreamsPage() {
       change({ q: '', ...NO_FACETS });
     }
   }, [createdId, byId, result, change]);
+  const [landingId, setLandingId] = useState<string | null>(null);
   const connect = useConnectFlow((id) => {
     setCreatedId(id);
+    setLandingId(id);
     select(id);
   });
+  // Its opener is gone where the detail takes the list's place, so focus goes
+  // to the new upstream once the dialog has let go of it.
+  useEffect(() => {
+    if (landingId === null || connect.open || openId !== landingId) return;
+    const timer = setTimeout(() => {
+      setLandingId(null);
+      focusDetailTitle(landingId);
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [landingId, connect.open, openId]);
   // A link to an upstream that is gone says so; it never opens another one.
   // The one being deleted here is no such link.
   const [deletingId, setDeletingId] = useState<string | null>(null);
@@ -372,18 +388,10 @@ export function UpstreamsPage() {
   const denied = isPermissionDenied(inventory.error);
   const failed = inventory.isError && !denied;
   const retry = () => void inventory.refetch();
-  const unavailable = denied ? (
-    <PermissionState />
-  ) : failed && inventory.data === undefined ? (
-    <LoadFailure
-      what="upstreams"
-      error={inventory.error}
-      retrying={inventory.isFetching}
-      onRetry={retry}
-    />
-  ) : undefined;
+  const unavailable = denied ? <PermissionState /> : undefined;
+  const notLoaded = failed && inventory.data === undefined;
   const staleNotice =
-    failed && !unavailable ? (
+    failed && !notLoaded ? (
       <LoadFailure
         stale
         what="upstreams"
@@ -417,14 +425,23 @@ export function UpstreamsPage() {
       onChange={change}
     />
   );
-  const empty = (
+  const empty = notLoaded ? (
+    <LoadFailure
+      what="upstreams"
+      error={inventory.error}
+      retrying={inventory.isFetching}
+      onRetry={retry}
+    />
+  ) : (
     <UpstreamsListEmpty
       onCreate={connect.mayCreate ? connect.create : undefined}
     />
   );
   const clear = () => change({ q: '', ...NO_FACETS });
   // One column while there is nothing to open beside the list.
-  const alone = !!unavailable || (!inventory.isLoading && states.length === 0);
+  const alone =
+    !!unavailable ||
+    (!inventory.isLoading && !notLoaded && states.length === 0);
   const layout: SplitLayout =
     comparing || alone
       ? { frameRef: measured.frameRef, sideBySide: false }
@@ -438,13 +455,15 @@ export function UpstreamsPage() {
         <DocumentFrame title="Upstreams" data-testid="upstreams-compare">
           {unavailable}
           {staleNotice}
-          {ready ? <BillingNotice billing={billingChecks} /> : null}
+          {ready && !notLoaded ? (
+            <BillingNotice billing={billingChecks} />
+          ) : null}
           <div className="flex flex-col gap-3">
             <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
               <SdkButton
                 ref={backRef}
                 type="button"
-                className="-ml-1 flex min-h-11 w-fit items-center gap-1 rounded-sm px-1 text-body text-text-muted hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 lg:min-h-8"
+                className="press -ml-1 flex min-h-11 w-fit items-center gap-1 rounded-sm px-1 text-body text-text-muted hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 lg:min-h-8"
                 onClick={() => {
                   if (!compareWay.goBack()) patch({ compare: false }, true);
                 }}
@@ -452,7 +471,7 @@ export function UpstreamsPage() {
                 <ChevronLeft className="size-4" strokeWidth={1.75} /> All
                 upstreams
               </SdkButton>
-              {ready ? (
+              {ready && !notLoaded ? (
                 <p className="text-body-sm text-text-faint tabular-nums">
                   {`${states.length} ${states.length === 1 ? 'upstream' : 'upstreams'}`}
                 </p>
@@ -530,7 +549,7 @@ export function UpstreamsPage() {
       <button
         ref={compareRef}
         type="button"
-        className="touch-target min-h-6 w-fit rounded-xs text-body-sm font-medium text-accent-text hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+        className="press touch-target min-h-6 w-fit rounded-xs text-body-sm font-medium text-accent-text hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
         onClick={() => {
           compareWay.mark();
           patch({ compare: true, selectedId: undefined, request: undefined });
@@ -561,7 +580,9 @@ export function UpstreamsPage() {
             onViewChange: change,
             onClear: clear,
           }}
-          toolbarSlot={states.length > 0 ? purpose : null}
+          toolbarSlot={
+            states.length > 0 ? purpose : notLoaded ? addButton : null
+          }
           getId={stateId}
           renderRow={(state) => {
             const used = usage?.get(state.upstream.id);

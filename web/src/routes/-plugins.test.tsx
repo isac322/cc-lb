@@ -455,6 +455,22 @@ test('a newer version of a plugin in use is not replaced without asking', async 
   expect(dialog.textContent).toContain('It is in use 2 times.');
   expect(dialog.textContent).toMatch(/Version 0\.1\.0.*Version 0\.2\.0/);
 
+  // Escape and Back leave the question, not the upload.
+  const next = { name: 'My Plugin', version: '0.2.0' };
+  for (const leave of [
+    async () => fireEvent.keyDown(dialog, { key: 'Escape', code: 'Escape' }),
+    () => act(async () => router.history.back()),
+  ]) {
+    await leave();
+    await screen.findByRole('dialog', { name: 'Upload plugin' });
+    choose(
+      within(dialog).getByLabelText<HTMLInputElement>('Plugin file'),
+      wasm('any-name.wasm', next),
+    );
+    await screen.findByRole('dialog', { name: 'Replace My Plugin?' });
+  }
+  expect(writes).toHaveLength(0);
+
   fireEvent.click(
     within(dialog).getByRole('button', { name: 'Replace My Plugin' }),
   );
@@ -504,7 +520,9 @@ test('a changed label is not lost without asking, and saves after a conflict', a
   await user.type(input(), 'canary');
 
   await user.keyboard('{Escape}');
-  await user.click(await screen.findByRole('button', { name: 'Keep editing' }));
+  // The key that opened the question must not answer it as well.
+  await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+  await user.click(screen.getByRole('button', { name: 'Keep editing' }));
   await user.click(screen.getByRole('link', { name: 'All plugins' }));
   await user.click(await screen.findByRole('button', { name: 'Keep editing' }));
   expect(address().plugin).toBe('plugin-1');
@@ -529,4 +547,27 @@ test('the way back names the list it goes to', async () => {
     await screen.findByRole('link', { name: 'Defaults for new principals' }),
   );
   await waitFor(() => expect(address()).toEqual({ tab: 'defaults' }));
+});
+
+test('leaving the delete question returns to the menu it came from', async () => {
+  renderPage();
+  const user = createSdkUser();
+  const menu = await screen.findByRole('button', {
+    name: 'More actions for My Plugin',
+  });
+  for (const leave of [
+    () => user.keyboard('{Escape}'),
+    () => act(async () => router.history.back()),
+  ]) {
+    await user.click(menu);
+    await user.click(await screen.findByRole('menuitem', { name: 'Delete' }));
+    await screen.findByRole('alertdialog', { name: 'Delete My Plugin?' });
+    // The question adds its own entry just after it opens.
+    await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
+    await leave();
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
+    await waitFor(() => expect(document.activeElement).toBe(menu));
+    expect(router.state.location.pathname).toBe('/plugins');
+  }
+  expect(writes).toHaveLength(0);
 });

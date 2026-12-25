@@ -152,7 +152,7 @@ export function CacheKeepaliveSettingsDrawer({
       },
       {
         onSuccess: () => {
-          toast.success(`Cache keepalive settings saved for ${principal.name}`);
+          toast.success(`Cache keepalive settings of ${principal.name} saved`);
           guard.release();
           onOpenChange(false);
         },

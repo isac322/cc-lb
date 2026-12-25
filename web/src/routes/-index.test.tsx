@@ -156,6 +156,29 @@ describe('Overview', () => {
     await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
   });
 
+  it('invents no provider and no section when nothing can be read', async () => {
+    const broken = new Answer(500, { error: 'internal' });
+    overviewServer({
+      replies: {
+        upstreams: broken,
+        principals: broken,
+        'dashboard/summary': broken,
+        'dashboard/usage': broken,
+        'subscription-quotas/pool-history': broken,
+      },
+    });
+    await renderOverview();
+    const pools = within(await section('Pool usage'));
+    expect(await pools.findAllByText('Could not load pool usage')).toHaveLength(
+      1,
+    );
+    const usage = within(await section('Principal usage'));
+    await usage.findByText('Could not load principal usage');
+    for (const label of Object.values(PROVIDER_LABELS))
+      expect(screen.queryByText(label)).toBeNull();
+    expect(screen.queryByRole('heading', { name: 'Traffic' })).toBeNull();
+  });
+
   it('shows pools to a role that may not list upstreams, without an error', async () => {
     overviewServer({
       pools: { anthropic: pool([poolWindow('5h', 40)]) },
@@ -819,6 +842,27 @@ describe('Provider page', () => {
     await waitFor(() => expect(router.state.location.pathname).toBe('/'));
     router.history.back();
     await waitFor(() => expect(router.state.location.pathname).toBe('/logs'));
+  });
+
+  it('reserves the room that the principals took last time', async () => {
+    const heights = vi
+      .spyOn(HTMLElement.prototype, 'offsetHeight', 'get')
+      .mockReturnValue(370);
+    const server = overviewServer({
+      upstreams: [claude],
+      principals: { a: 'Ada' },
+      use: { anthropic: { a: { request_count: 1 } } },
+    });
+    const { unmount } = await openPage();
+    await screen.findByTestId('top-principal-row');
+    unmount();
+    heights.mockReturnValue(480);
+    server.replies['dashboard/usage'] = () => new Promise(() => {});
+    await openPage();
+    const loading = await screen.findByRole('status', {
+      name: 'Loading principals',
+    });
+    expect(loading.style.height).toBe('370px');
   });
 
   describe('what the address keeps', () => {

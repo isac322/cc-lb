@@ -341,7 +341,7 @@ describe('getting started', () => {
   test('offers both ways in when there is no provider', async () => {
     const { router, user } = await open('/federation?selectedId=none');
     const [setup] = await screen.findAllByRole('button', {
-      name: 'Automated setup',
+      name: 'Add provider',
     });
     await user.click(setup as HTMLElement);
     await waitFor(() =>
@@ -355,6 +355,8 @@ describe('getting started', () => {
       path === 'federation/issuers' ? 'never' : undefined;
     await open('/federation');
     await screen.findAllByTestId('federation-row-skeleton');
+    expect(await button('Add provider')).toBeDefined();
+    expect(await button('Add by hand')).toBeDefined();
     expect(screen.queryByText('No identity provider yet')).toBeNull();
   });
 
@@ -701,6 +703,39 @@ describe('the list', () => {
     expect(await button(/^More actions for Google/)).toBeDefined();
   });
 
+  test('Back between two providers puts focus on the title', async () => {
+    server.issuers.push(issuer({ id: 'fdis_okta', name: 'Okta' }));
+    const { router, user } = await open(PROVIDER);
+    await user.click(await screen.findByRole('link', { name: /^Okta/ }));
+    const okta = await screen.findByRole('heading', { name: 'Okta' });
+    await waitFor(() => expect(document.activeElement).toBe(okta));
+    for (const [step, name] of [
+      ['back', 'Google'],
+      ['forward', 'Okta'],
+    ] as const) {
+      await act(async () => router.history[step]());
+      const title = await screen.findByRole('heading', { name });
+      await waitFor(() => expect(document.activeElement).toBe(title));
+    }
+  });
+
+  test('a failed list is told once, in the list, and the keys still open', async () => {
+    server.answer = (_, path) =>
+      path === 'federation/issuers' ? { status: 503 } : undefined;
+    const { user } = await open(PROVIDER);
+    const list = await screen.findByRole('complementary', {
+      name: 'Federation list',
+    });
+    await within(list).findByText('Could not load identity providers');
+    expect(
+      screen.getAllByText('Could not load identity providers'),
+    ).toHaveLength(1);
+    await user.click(within(list).getByRole('link', { name: /^Signing keys/ }));
+    expect(
+      await screen.findByRole('heading', { name: 'Signing keys' }),
+    ).toBeDefined();
+  });
+
   test('opening the signing keys moves focus to their title', async () => {
     const { user } = await open(PROVIDER);
     await user.click(
@@ -714,7 +749,7 @@ describe('the list', () => {
 test('swapping between the list and adding moves focus to the new title', async () => {
   server.issuers = [issuer()];
   const { user } = await open(PROVIDER);
-  for (const name of ['Automated setup', 'Add by hand']) {
+  for (const name of ['Add provider', 'Add by hand']) {
     await user.click(await button(name));
     await waitFor(() =>
       expect(document.activeElement?.textContent).toBe('Add identity provider'),
@@ -1494,6 +1529,68 @@ describe('risky actions', () => {
     }
   });
 
+  test('after a provider is deleted, focus is on the page and Back skips it', async () => {
+    server.issuers = [issuer(), issuer({ id: 'fdis_okta', name: 'Okta' })];
+    const { router, user } = await open(PROVIDER);
+    await user.click(await screen.findByRole('link', { name: /^Okta/ }));
+    await user.click(await button(/^More actions for Okta/));
+    await user.click(await screen.findByRole('menuitem', { name: /Delete/ }));
+    await user.click(await button('Delete Okta'));
+    await waitFor(() => expect(server.issuers).toHaveLength(1));
+    await waitFor(() =>
+      expect(document.activeElement?.textContent).toBe('Federation'),
+    );
+    await act(async () => router.history.back());
+    await waitFor(() =>
+      expect(router.state.location.search).toMatchObject({
+        selectedId: 'fdis_1',
+      }),
+    );
+  });
+
+  test('after the last rule is deleted, focus is on adding one', async () => {
+    server.issuers = [issuer()];
+    server.rules = [rule()];
+    const { user } = await open(PROVIDER);
+    await user.click(await button('More actions for rule Engineering'));
+    await user.click(
+      await screen.findByRole('menuitem', { name: /Delete rule/ }),
+    );
+    await user.click(await button('Delete rule Engineering'));
+    await screen.findByText('No rules yet');
+    await waitFor(() =>
+      expect(document.activeElement).toBe(
+        screen.getByRole('button', { name: 'Add rule' }),
+      ),
+    );
+  });
+
+  test('Back leaves only the question, and focus returns to its menu', async () => {
+    server.issuers = [issuer()];
+    server.rules = [rule()];
+    const { router, user } = await open(PROVIDER);
+    const menu = await button('More actions for rule Engineering');
+    for (const leave of [
+      () => user.keyboard('{Escape}'),
+      () => act(async () => router.history.back()),
+    ]) {
+      await user.click(menu);
+      await user.click(
+        await screen.findByRole('menuitem', { name: /Delete rule/ }),
+      );
+      await openDialog();
+      // The question adds its own entry just after it opens.
+      await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
+      await leave();
+      await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
+      await waitFor(() => expect(document.activeElement).toBe(menu));
+      expect(router.state.location.search).toMatchObject({
+        selectedId: 'fdis_1',
+      });
+    }
+    expect(server.writes).toEqual([]);
+  });
+
   test('a provider with rules cannot be deleted, and says why', async () => {
     server.issuers = [issuer()];
     server.rules = [rule()];
@@ -1645,9 +1742,7 @@ describe('permissions', () => {
   test('a role without any federation access sees only that', async () => {
     await open('/federation', ['status:read']);
     expect(await screen.findByText('Permission required')).toBeDefined();
-    expect(
-      screen.queryByRole('button', { name: 'Automated setup' }),
-    ).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Add provider' })).toBeNull();
   });
 
   test('a read-only role sees everything and can change nothing', async () => {

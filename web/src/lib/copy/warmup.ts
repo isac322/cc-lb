@@ -21,8 +21,6 @@ export const COPY = {
   fireNowButtonLabel: 'Run now',
   confirmFireConfirmLabel: 'Run warm-up',
   confirmClearPluginConfirmLabel: 'Remove plugin',
-  fireSuccess: 'Warm-up sent',
-  fireSuccessLaneTemplate: 'Warm-up sent for {lane}',
   leaseHeldTemplate:
     'Another cc-lb server ({heldBy}) is running this warm-up. Try again in about 30 seconds.',
   staleRevisionHint:

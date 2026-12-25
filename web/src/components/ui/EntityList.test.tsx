@@ -1,4 +1,5 @@
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -7,7 +8,7 @@ import {
   within,
 } from '@testing-library/react';
 import { useState } from 'react';
-import { afterEach, describe, expect, test, vi } from 'vitest';
+import { afterEach, describe, expect, onTestFinished, test, vi } from 'vitest';
 import { createSdkUser } from '../../lib/test-utils/ui-sdk';
 import {
   applyEntityListView,
@@ -307,5 +308,113 @@ describe('EntityList', () => {
     expect(onSelect).not.toHaveBeenCalled();
     await user.keyboard('{Enter}');
     expect(onSelect).toHaveBeenCalledExactlyOnceWith('id-2');
+  });
+
+  test('keeps the open row in view while rows grow, until the reader scrolls', () => {
+    let grow = () => {};
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        constructor(callback: () => void) {
+          grow = callback;
+        }
+        observe() {}
+        disconnect() {
+          grow = () => {};
+        }
+      },
+    );
+    onTestFinished(() => {
+      vi.unstubAllGlobals();
+    });
+    const scroll = vi.fn();
+    Element.prototype.scrollIntoView = scroll;
+    renderList(items(9), { q: '', filter: 'all', sort: 'name' }, 'id-8');
+    expect(scroll).toHaveBeenCalledTimes(1);
+    grow();
+    expect(scroll).toHaveBeenCalledTimes(2);
+    fireEvent.wheel(screen.getByRole('list', { name: 'Things' }));
+    grow();
+    expect(scroll).toHaveBeenCalledTimes(2);
+  });
+
+  test('counts one item in the singular', () => {
+    render(
+      <EntityList<Item, F, S>
+        title="Things"
+        noun="things"
+        action={null}
+        loading={false}
+        totalCount={1}
+        result={{ visible: items(1), narrowed: false, toolbar: true }}
+        toolbar={{
+          view: { q: '', filter: 'all', sort: 'name' },
+          filterOptions: [],
+          sortOptions: [],
+          onViewChange: vi.fn(),
+          onClear: vi.fn(),
+        }}
+        toolbarSlot={
+          <EntityToolbar
+            entity="upstream"
+            query=""
+            onSearch={vi.fn()}
+            activeFilters={[]}
+            sort={{
+              value: 'name',
+              label: 'Name',
+              options: [],
+              onChange: vi.fn(),
+            }}
+          >
+            {null}
+          </EntityToolbar>
+        }
+        getId={(item) => item.id}
+        renderRow={(item) => ({ name: item.name })}
+        selectedId={undefined}
+        onSelect={vi.fn()}
+        empty={null}
+        skeletonTestId="thing-skeleton"
+      />,
+    );
+    expect(screen.getByTestId('entity-list-result-line').textContent).toBe(
+      '1 thing',
+    );
+  });
+
+  test('a focused row that a reload removes hands focus to the next one', async () => {
+    const list = (all: Item[]) => (
+      <EntityList<Item, F, S>
+        title="Things"
+        noun="things"
+        action={null}
+        loading={false}
+        totalCount={all.length}
+        result={{ visible: all, narrowed: false, toolbar: false }}
+        toolbar={{
+          view: { q: '', filter: 'all', sort: 'name' },
+          filterOptions: [],
+          sortOptions: [],
+          onViewChange: vi.fn(),
+          onClear: vi.fn(),
+        }}
+        getId={(item) => item.id}
+        renderRow={(item) => ({ name: item.name })}
+        selectedId={undefined}
+        onSelect={vi.fn()}
+        empty={null}
+        skeletonTestId="thing-skeleton"
+      />
+    );
+    const all = items(3);
+    const { rerender } = render(list(all));
+    act(() => screen.getByRole('button', { name: /Item b/ }).focus());
+    rerender(list(all.filter((item) => item.id !== 'id-1')));
+    await waitFor(() =>
+      expect(document.activeElement?.getAttribute('data-entity-id')).toBe(
+        'id-2',
+      ),
+    );
   });
 });

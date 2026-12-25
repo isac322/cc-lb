@@ -162,6 +162,8 @@ export interface EntityListProps<T, F extends string, S extends string> {
   toolbar: EntityListToolbarProps<F, S>;
   /** Optional custom toolbar (e.g. faceted Filter + Sort popovers). */
   toolbarSlot?: ReactNode;
+  /** Shows it from the start, so that what it holds is never mounted twice. */
+  toolbarWhileLoading?: boolean;
   getId: (item: T) => string;
   renderRow: (item: T) => EntityListRowContent;
   selectedId: string | undefined;
@@ -509,6 +511,7 @@ export function EntityList<T, F extends string, S extends string>({
   result,
   toolbar,
   toolbarSlot,
+  toolbarWhileLoading = false,
   getId,
   renderRow,
   selectedId,
@@ -550,14 +553,51 @@ export function EntityList<T, F extends string, S extends string>({
     open.current = selectedId && index >= 0 ? { id: selectedId, index } : null;
   }, [ids, selectedId]);
 
-  // A row opened from elsewhere (a link, Back, a new object) comes into view;
-  // one that was clicked is in view already.
+  // A focused row that leaves the list hands focus to the one in its place.
+  const held = useRef<{ id: string; index: number } | null>(null);
+  useLayoutEffect(() => {
+    const before = held.current;
+    if (before && !ids.includes(before.id)) {
+      const active = document.activeElement;
+      if (!active || active === document.body) {
+        const next = ids[Math.min(before.index, ids.length - 1)];
+        if (next) rowRefs.current.get(next)?.focus();
+      }
+    }
+    const index = focusId === null ? -1 : ids.indexOf(focusId);
+    held.current =
+      focusId !== null && index >= 0 ? { id: focusId, index } : null;
+  }, [ids, focusId]);
+
+  // A row opened from elsewhere (a link, Back, a new object) comes into view,
+  // and stays there while figures that arrive later make the rows above it
+  // taller, until the reader scrolls. One that was clicked is in view already.
   const openedHere = useRef<string | null>(null);
+  const listRef = useRef<HTMLElement>(null);
   const present = selectedId !== undefined && ids.includes(selectedId);
   useLayoutEffect(() => {
     if (!present || openedHere.current === selectedId) return;
     openedHere.current = null;
-    rowRefs.current.get(selectedId)?.scrollIntoView?.({ block: 'nearest' });
+    const show = () =>
+      rowRefs.current.get(selectedId)?.scrollIntoView?.({ block: 'nearest' });
+    show();
+    const list = listRef.current;
+    const rows = list?.querySelector('[data-entity-rows]');
+    if (!list || !rows || typeof ResizeObserver === 'undefined') return;
+    const sizes = new ResizeObserver(show);
+    sizes.observe(rows);
+    const reader = new AbortController();
+    const stop = () => {
+      sizes.disconnect();
+      reader.abort();
+    };
+    for (const type of ['wheel', 'touchmove', 'pointerdown', 'keydown']) {
+      list.addEventListener(type, stop, {
+        passive: true,
+        signal: reader.signal,
+      });
+    }
+    return stop;
   }, [present, selectedId]);
 
   const openRow = (id: string) => {
@@ -611,7 +651,7 @@ export function EntityList<T, F extends string, S extends string>({
     if (target) rowRefs.current.get(target)?.focus();
   };
 
-  const showToolbar = result.toolbar && !loading;
+  const showToolbar = result.toolbar && (!loading || toolbarWhileLoading);
   const actionInToolbar = countLine === undefined;
   const clear = toolbar.onClear;
   const query = toolbar.view.q.trim();
@@ -716,7 +756,10 @@ export function EntityList<T, F extends string, S extends string>({
         onClick={(event) => {
           if (wantsNewTab(event)) return;
           event.preventDefault();
-          if (!hasSelectedText(event.currentTarget)) openRow(id);
+          // Enter opens the row whatever is selected in it.
+          if (event.detail === 0 || !hasSelectedText(event.currentTarget)) {
+            openRow(id);
+          }
         }}
       >
         {content}
@@ -747,12 +790,13 @@ export function EntityList<T, F extends string, S extends string>({
     >
       {narrowed
         ? `Showing ${visible.length} of ${totalCount}`
-        : `${totalCount} ${noun}`}
+        : `${totalCount} ${totalCount === 1 ? noun.replace(/s$/, '') : noun}`}
     </span>
   );
 
   return (
     <aside
+      ref={listRef}
       aria-label={`${title} list`}
       onKeyDown={onSearchKeyDown}
       className={cx(

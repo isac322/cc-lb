@@ -18,6 +18,7 @@ import { type LocaleContext, useNumbers } from '../../../lib/numbers';
 import { useUpstreams } from '../../../lib/queries';
 import { DefaultPluginChainsSummary } from '../../plugins/DefaultPluginChainsEditor';
 import { LimitsEditor } from '../../principals/LimitsEditor';
+import { LoadFailureLine } from '../../ui/LoadFailure';
 import { CheckboxInput } from '../../ui/NativeControls';
 import {
   Button,
@@ -307,16 +308,11 @@ function UpstreamPicker({
         Upstreams they may use
       </span>
       {query.isError ? (
-        <span className="flex flex-wrap items-center gap-x-2 text-body-sm text-danger-text">
-          Could not load upstreams.
-          <Button
-            variant="ghost"
-            disabled={disabled}
-            onClick={() => void query.refetch()}
-          >
-            Retry
-          </Button>
-        </span>
+        <LoadFailureLine
+          what="upstreams"
+          onRetry={query.refetch}
+          retrying={query.isFetching}
+        />
       ) : query.isLoading ? (
         <span className="text-body-sm text-text-muted">Loading upstreams…</span>
       ) : upstreams.length === 0 && unknown.length === 0 ? (

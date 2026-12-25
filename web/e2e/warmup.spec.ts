@@ -434,8 +434,7 @@ test.describe('WarmupCard', () => {
     await expect(dialog).toBeVisible();
     await expect(dialog).not.toContainText(fiveHourWording);
     await dialog.getByRole('button', { name: COPY.confirmFireConfirmLabel, exact: true }).click();
-    await expect(page.getByText(COPY.fireSuccess, { exact: true })).toBeVisible();
-    expect(COPY.fireSuccess).not.toMatch(fiveHourWording);
+    await expect(page.getByText('Warm-up for oauth-healthy sent', { exact: true })).toBeVisible();
   });
 
   test('Scenario 1b: History data loads only after opening the drawer', async ({
@@ -474,7 +473,7 @@ test.describe('WarmupCard', () => {
 
     await expect(page.getByTestId('warmup-fire-now')).toBeDisabled();
     await page.screenshot({ path: testInfo.outputPath('scenario-2-fire-success.png'), fullPage: true });
-    await expect(page.getByText(COPY.fireSuccess)).toBeVisible();
+    await expect(page.getByText('Warm-up for oauth-healthy sent', { exact: true })).toBeVisible();
     await expect(page.getByTestId('warmup-fire-now')).toBeEnabled({ timeout: 2_000 });
   });
 
@@ -556,7 +555,7 @@ test.describe('WarmupCard', () => {
     expect(ifMatch).toBe(`W/"${specRevision}"`);
     await testInfo.attach('scenario-6-patch-body.json', { body: JSON.stringify(patchBody, null, 2), contentType: 'application/json' });
     await expect(page.getByTestId('warmup-plugin-select')).toContainText('anthropic-shape-v2');
-    await expect(page.getByText('Warm-up of oauth-healthy uses anthropic-shape-v2', { exact: true })).toBeVisible();
+    await expect(page.getByText('Warm-up for oauth-healthy uses anthropic-shape-v2', { exact: true })).toBeVisible();
     await expect(page.getByText('with its own settings', { exact: true })).toBeVisible();
     await expect(page.getByRole('button', { name: 'View plugin config' })).toHaveCount(0);
     await page.screenshot({ path: testInfo.outputPath('scenario-6-plugin-save.png'), fullPage: true });
@@ -587,7 +586,7 @@ test.describe('WarmupCard', () => {
     await expect.poll(() => deleteUrl).toBe('/admin/v1/upstreams/oauth-healthy/warmup-dialect-plugin');
     expect(ifMatch).toBe(`W/"${specRevision}"`);
     await expect(page.getByTestId('warmup-plugin-select')).toContainText(COPY.defaultPluginOption);
-    await expect(page.getByText('Warm-up of oauth-healthy uses the default request', { exact: true })).toBeVisible();
+    await expect(page.getByText('Warm-up for oauth-healthy uses the default request', { exact: true })).toBeVisible();
     await expect(page.getByRole('button', { name: 'View plugin config' })).toHaveCount(0);
     await page.screenshot({ path: testInfo.outputPath('scenario-7-plugin-clear.png'), fullPage: true });
   });

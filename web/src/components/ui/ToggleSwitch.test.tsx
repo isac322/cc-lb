@@ -1,4 +1,10 @@
-import { act, cleanup, render, screen } from '@testing-library/react';
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+} from '@testing-library/react';
 import { type ObservedChange, observe } from '@ui-sdk/core/observe';
 import { checkPattern } from '@ui-sdk/core/testing';
 import { useState } from 'react';
@@ -406,5 +412,29 @@ describe('ToggleSwitch', () => {
     expect(observed).toEqual([
       { reason: 'imperative', source: 'agent', value: true },
     ]);
+  });
+
+  it('keeps focus and ignores presses while its write runs', () => {
+    const onChange = vi.fn();
+    const view = (loading: boolean) => (
+      <ToggleSwitch
+        aria-label="Keepalive"
+        checked
+        loading={loading}
+        onChange={onChange}
+      />
+    );
+    const { rerender } = render(view(false));
+    const input = screen.getByRole<HTMLInputElement>('switch');
+    input.focus();
+    rerender(view(true));
+    expect(document.activeElement).toBe(input);
+    expect(input.getAttribute('aria-disabled')).toBe('true');
+    fireEvent.click(input);
+    expect(onChange).not.toHaveBeenCalled();
+    expect(input.checked).toBe(true);
+    rerender(view(false));
+    fireEvent.click(input);
+    expect(onChange).toHaveBeenCalledOnce();
   });
 });

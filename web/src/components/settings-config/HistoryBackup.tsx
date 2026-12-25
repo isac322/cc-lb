@@ -8,6 +8,7 @@ import {
   isPermissionDenied,
 } from '../../lib/api';
 import { useOrdinaryPermission } from '../../lib/authSession';
+import { reportFailure } from '../../lib/errors';
 import { useConfigHistory } from '../../lib/queries';
 import { ValueRow } from '../kit/ValueRow';
 import { LoadFailure } from '../ui/LoadFailure';
@@ -242,9 +243,7 @@ function ExportConfiguration() {
       );
       toast.success('Configuration exported');
     } catch (error) {
-      toast.error(
-        `The export failed: ${error instanceof Error ? error.message : String(error)}`,
-      );
+      reportFailure('Could not export the configuration', error);
     } finally {
       lock.current = false;
       setPending(false);

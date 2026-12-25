@@ -68,7 +68,7 @@ import {
   UsageReportLinkGuide,
   UsageReportSetupProgress,
 } from '../UsageReportLink';
-import { useUndoRevision } from '../undoRevision';
+import { useUndoUpstream } from '../undoUpstream';
 import { WifDetailSection } from '../WifDetailSection';
 import { WarmupCardMinimal } from '../warmup/WarmupCardMinimal';
 import { ConnectionDetails } from './ConnectionDetails';
@@ -391,7 +391,7 @@ export function DetailView({
 
   // ─── On, off, delete ───────────────────────────────────────────────────────
   const toggle = useUpdateUpstreamWarmupSettings();
-  const undoRevision = useUndoRevision();
+  const undoUpstream = useUndoUpstream();
   const remove = useDeleteUpstream();
   const [risky, setRisky] = useState<RiskyAction | null>(null);
   const saveEnabled = (
@@ -422,15 +422,12 @@ export function DetailView({
           warmup ? `, and its warm-up is ${enabled ? 'on' : 'off'} too` : ''
         }`,
         onUndo: () => {
-          saveEnabled(
-            !enabled,
-            warmup,
-            undoRevision(
-              updated,
-              (now) =>
-                now.enabled === enabled &&
-                (!warmup || now.warmup_enabled === enabled),
-            ),
+          undoUpstream(
+            updated,
+            (now) =>
+              now.enabled === enabled &&
+              (!warmup || now.warmup_enabled === enabled),
+            (specRevision) => saveEnabled(!enabled, warmup, specRevision),
           ).catch((error: unknown) =>
             reportFailure(notSwitched(!enabled), error),
           );
@@ -715,7 +712,8 @@ export function DetailView({
             onEnabledChange={(next) =>
               next ? void setEnabled(true) : askTurnOff()
             }
-            enabledDisabled={!canEdit || toggle.isPending}
+            enabledDisabled={!canEdit}
+            enabledLoading={toggle.isPending}
             pendingLabel={
               toggle.isPending
                 ? (toggle.variables?.body.enabled ?? !upstream.enabled)

@@ -261,14 +261,15 @@ test('enroll, stage, hand off, enforce, and recover against the real admin API',
     const review = policy.getByRole('button', { name: 'Review and save' });
     await review.focus();
     await managerPage.keyboard.press('Enter');
-    const confirmation = managerPage.getByRole('alertdialog');
+    // The review is a step of the same dialog.
+    const confirmation = managerPage.getByRole('dialog', { name: /\?$/ });
     await expect(confirmation).toContainText('Audit records what Enforce would refuse.');
     await managerPage.keyboard.press('Escape');
     await expect(confirmation).toHaveCount(0);
     await expect(review).toBeFocused();
     await review.click();
     await confirmation.getByRole('button', { name: 'Switch to Shadow' }).click();
-    await expect(policy).toHaveCount(0);
+    await expect(managerPage.getByRole('dialog')).toHaveCount(0);
     await expect(sentence(managerPage)).toContainText('Permissions are checked but not enforced.');
     expect(sqlite('SELECT mode FROM rbac_settings;', true)).toBe('shadow');
 
@@ -277,7 +278,7 @@ test('enroll, stage, hand off, enforce, and recover against the real admin API',
     await policy.getByRole('radio', { name: /^Enforce/ }).click();
     await policy.getByRole('button', { name: 'Review and save' }).click();
     await confirmation.getByRole('button', { name: 'Enforce permissions' }).click();
-    await expect(policy).toHaveCount(0);
+    await expect(managerPage.getByRole('dialog')).toHaveCount(0);
     await expect(sentence(managerPage)).toContainText('Permissions are enforced.');
     expect(sqlite('SELECT mode FROM rbac_settings;', true)).toBe('enforce');
     if (people) {
@@ -348,12 +349,12 @@ test('enroll, stage, hand off, enforce, and recover against the real admin API',
     await expect(policy.getByRole('radio', { name: /^Off/ })).toBeEnabled();
     await policy.getByRole('radio', { name: /^Shadow/ }).click();
     await policy.getByRole('button', { name: 'Review and save' }).click();
-    const warning = emergency.getByRole('alertdialog', { name: 'Switch to Shadow?' });
+    const warning = emergency.getByRole('dialog', { name: 'Switch to Shadow?' });
     await expect(warning).toContainText('can use the whole console again, whatever their role.');
-    await expect(warning.getByRole('button', { name: 'Cancel' })).toBeFocused();
+    await expect(warning.getByRole('button', { name: 'Back' })).toBeFocused();
     await emergency.screenshot({ animations: 'disabled', path: testInfo.outputPath('loosen-mobile-dark.png') });
     await warning.getByRole('button', { name: 'Switch to Shadow' }).click();
-    await expect(policy).toHaveCount(0);
+    await expect(emergency.getByRole('dialog')).toHaveCount(0);
     await expect(sentence(emergency)).toContainText('Permissions are checked but not enforced.');
     expect(sqlite('SELECT mode FROM rbac_settings;', true)).toBe('shadow');
     if (people) expect(await api('/audit', { auth: people.viewer })).toBeDefined();

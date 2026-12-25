@@ -109,6 +109,7 @@ export function OpenaiOauthCompatDrawer({
     guard.guardClose(() => onOpenChange(false));
   };
   useOverlayHistory(open, close);
+  useOverlayHistory(confirmAudio, () => setConfirmAudio(false));
 
   const setValue = (key: CompatKey, value: string) => {
     if (
@@ -142,7 +143,7 @@ export function OpenaiOauthCompatDrawer({
       },
       {
         onSuccess: () => {
-          toast.success(`OpenAI compatibility saved for ${principal.name}`);
+          toast.success(`OpenAI compatibility of ${principal.name} saved`);
           guard.release();
           onOpenChange(false);
         },

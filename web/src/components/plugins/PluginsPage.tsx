@@ -110,8 +110,9 @@ export function PluginsPage() {
   const [cleanUpOpen, setCleanUpOpen] = useState(false);
 
   const select = useCallback(
-    (id: string | undefined) =>
+    (id: string | undefined, { replace = false } = {}) =>
       void navigate({
+        replace,
         search: (previous) => ({ ...previous, plugin: id }),
         // Going back, focus brings the row left into view.
         resetScroll: id !== undefined,
@@ -179,7 +180,11 @@ export function PluginsPage() {
         }
       >
         {selected ? (
-          <PluginDetail plugin={selected} onBack={() => select(undefined)} />
+          <PluginDetail
+            plugin={selected}
+            // Nothing is left to come back to.
+            onDeleted={() => select(undefined, { replace: true })}
+          />
         ) : isPermissionDenied(registry.error) ? (
           <PermissionState />
         ) : registry.data ? (
@@ -272,14 +277,14 @@ export function PluginsPage() {
     >
       {activeTab === 'library' ? (
         <PluginCatalog
-          onSelectPlugin={select}
+          onSelectPlugin={(id) => select(id)}
           onUpload={canUpload ? () => setUploadOpen(true) : undefined}
         />
       ) : isPermissionDenied(router.error) ||
         isPermissionDenied(shape.error) ? (
         <PermissionState />
       ) : (
-        <DefaultPluginChainsEditor onNavigateToPlugin={select} />
+        <DefaultPluginChainsEditor onNavigateToPlugin={(id) => select(id)} />
       )}
       {uploadDialog}
       <CleanUpDialog open={cleanUpOpen} onClose={() => setCleanUpOpen(false)} />

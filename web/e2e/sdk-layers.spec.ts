@@ -160,8 +160,8 @@ test('a pending confirmation traps dismissal and its failure stays reachable', a
   expect(submissions, 'one confirmation sends one write').toHaveLength(1);
 });
 
-test('a failure toast is usable while a dialog is open', async ({ page }) => {
-  await page.setViewportSize({ width: 1440, height: 900 });
+test('a failure toast beside an open dialog is usable', async ({ page }) => {
+  await page.setViewportSize({ width: 1600, height: 900 });
   const dialogOpen = Promise.withResolvers<void>();
   let failing = true;
   await page.route('**/admin/v1/upstreams', async (route) => {
@@ -189,4 +189,31 @@ test('a failure toast is usable while a dialog is open', async ({ page }) => {
   await reread;
   await expect(toast).toBeHidden();
   await expect(dialog).toBeVisible();
+});
+
+test('a failure toast waits for the dialog it would cover', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 420 });
+  const dialogOpen = Promise.withResolvers<void>();
+  const failed = page.waitForResponse((response) =>
+    new URL(response.url()).pathname === '/admin/v1/upstreams' && response.status() === 500,
+  );
+  await page.route('**/admin/v1/upstreams', async (route) => {
+    await dialogOpen.promise;
+    await route.fulfill({ status: 500, json: { message: 'storage is down' } });
+  });
+
+  await page.goto('/plugins');
+  await page.getByRole('button', { name: 'Upload plugin', exact: true }).first().click();
+  const dialog = page.getByRole('dialog', { name: 'Upload plugin', exact: true });
+  await expect(dialog).toBeVisible();
+  dialogOpen.resolve();
+  await failed;
+  // One retry follows the first failure before the read counts as failed.
+  await page.waitForTimeout(2_500);
+  const toast = page.locator('[data-sonner-toast]').filter({ hasText: 'Could not load upstreams' });
+  await expect(toast).toHaveCount(0);
+
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+  await expect(toast).toBeInViewport({ ratio: 1 });
 });

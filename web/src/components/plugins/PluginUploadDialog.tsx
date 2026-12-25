@@ -126,9 +126,17 @@ export function PluginUploadDialog({
     onOpenChange(false);
   };
 
-  useOverlayHistory(open, () => {
-    if (!uploading) close();
-  });
+  const leaveQuestion = () => {
+    setError(null);
+    setReplacement(null);
+  };
+  // Back, Escape and a press outside go one step back; Close leaves.
+  const requestClose = (reason?: string) => {
+    if (uploading) return;
+    if (replacement && reason !== 'close-press') leaveQuestion();
+    else close();
+  };
+  useOverlayHistory(open, requestClose);
 
   const library = async (): Promise<readonly PluginEntry[]> => {
     const { data, error: failure } = await registry.refetch();
@@ -262,9 +270,9 @@ export function PluginUploadDialog({
   return (
     <Modal
       open={open}
-      onOpenChange={(next) => {
+      onOpenChange={(next, { reason }) => {
         if (next) onOpenChange(true);
-        else close();
+        else requestClose(reason);
       }}
       preventDismiss={uploading}
       size="md"
@@ -275,14 +283,7 @@ export function PluginUploadDialog({
       footer={
         replacement ? (
           <>
-            <Button
-              ref={backRef}
-              disabled={uploading}
-              onClick={() => {
-                setError(null);
-                setReplacement(null);
-              }}
-            >
+            <Button ref={backRef} disabled={uploading} onClick={leaveQuestion}>
               Back
             </Button>
             <Button

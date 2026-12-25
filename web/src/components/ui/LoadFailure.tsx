@@ -1,6 +1,6 @@
 import { ApiError, apiErrorDetail } from '../../lib/api';
 import { NoticeDetails } from './NoticeDetails';
-import { Button, Notice } from './primitives';
+import { Button, cx, Notice } from './primitives';
 
 /**
  * A read that failed, where its data would stand. `stale` when older data is
@@ -40,5 +40,35 @@ export function LoadFailure({
     >
       {words ? <NoticeDetails code={words} /> : null}
     </Notice>
+  );
+}
+
+/** The same in one line, inside a field, a menu or a chart. */
+export function LoadFailureLine({
+  what,
+  onRetry,
+  retrying = false,
+  className,
+}: {
+  what: string;
+  onRetry?: (() => void) | undefined;
+  retrying?: boolean;
+  className?: string;
+}) {
+  return (
+    <span
+      role="alert"
+      className={cx(
+        'flex flex-wrap items-center gap-x-2 text-body-sm text-text-muted',
+        className,
+      )}
+    >
+      {`Could not load ${what}.`}
+      {onRetry ? (
+        <Button size="sm" variant="ghost" loading={retrying} onClick={onRetry}>
+          Retry
+        </Button>
+      ) : null}
+    </span>
   );
 }

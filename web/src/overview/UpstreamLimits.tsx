@@ -138,7 +138,7 @@ function LimitResetButton({
         type="button"
         aria-haspopup="dialog"
         aria-label={`${count} for ${upstream.name}, use one${expiring ? `. ${expiring}` : ''}`}
-        className="touch-target inline-flex h-8 items-center gap-1.5 rounded-sm border border-border-strong px-2.5 text-body font-medium text-text tabular-nums hover:bg-hover-bg focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+        className="press touch-target inline-flex h-8 items-center gap-1.5 rounded-sm border border-border-strong px-2.5 text-body font-medium text-text tabular-nums hover:bg-hover-bg focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
         onClick={(event) => onOpen(left, event.currentTarget)}
       >
         <span aria-hidden="true" className="relative">

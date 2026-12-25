@@ -10,7 +10,6 @@ import {
 import { type Upstream, usePrincipals } from '../../../lib/queries';
 import { isServing, type UpstreamState } from '../../../lib/upstreamState';
 import { ImpactDialog } from '../../kit/ImpactDialog';
-import { useOverlayHistory } from '../../kit/useOverlayHistory';
 import { type ServingImpact, servingImpact } from './servingImpact';
 
 export type RiskyAction = 'turn-off' | 'delete';
@@ -128,9 +127,6 @@ export function UpstreamImpactDialog({
   const provider = providerOf(upstream.kind);
   const { byId, billing } = useUpstreamStates();
   const principals = usePrincipals(action !== null);
-  useOverlayHistory(action !== null, () => {
-    if (!pending) onCancel();
-  });
   const impact = useMemo(
     () =>
       servingImpact(

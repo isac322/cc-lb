@@ -98,7 +98,7 @@ export function StepList({
               {canSelect ? (
                 <button
                   type="button"
-                  className="flex min-h-11 min-w-0 items-center gap-2 rounded-sm hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 @max-lg:min-w-11 @max-lg:justify-center lg:min-h-8"
+                  className="press flex min-h-11 min-w-0 items-center gap-2 rounded-sm hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 @max-lg:min-w-11 @max-lg:justify-center lg:min-h-8"
                   onClick={() => onSelect(step.id)}
                 >
                   {content}

@@ -73,6 +73,7 @@ import {
   nameConflict,
   saveErrorMessage,
   takenUpstreamNames,
+  useSingleFlight,
 } from './saving';
 import { errorMessage } from './useOAuthConnectSession';
 
@@ -180,6 +181,7 @@ export function useApiKeyConnect({
   onDone: (upstream: Upstream) => void;
 }): ApiKeyConnect {
   const queryClient = useQueryClient();
+  const once = useSingleFlight();
   const preflight = usePreflightApiKey();
   const createUpstream = useCreateUpstream();
   const installKey = useInstallUpstreamApiKey();
@@ -716,7 +718,7 @@ export function useApiKeyConnect({
       </>
     );
   } else {
-    if (isReplace || name.trim() !== '') submit = () => void save();
+    if (isReplace || name.trim() !== '') submit = () => void once(save);
     footer = (
       <>
         {backButton(() =>

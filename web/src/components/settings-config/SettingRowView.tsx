@@ -2,8 +2,10 @@ import { Link } from '@tanstack/react-router';
 import { Input } from '@ui-sdk/react/input';
 import { TriangleAlert } from 'lucide-react';
 import {
+  createContext,
   type KeyboardEvent,
   type ReactNode,
+  useContext,
   useId,
   useRef,
   useState,
@@ -251,7 +253,13 @@ export function RowEscape({
     setAsking(true);
   };
   return (
-    <div {...rest} ref={rowRef} onKeyDown={onKeyDown}>
+    // A toast covers neither the fields nor the buttons of an opened row.
+    <div
+      {...rest}
+      ref={rowRef}
+      data-toast-clear={open ? '' : undefined}
+      onKeyDown={onKeyDown}
+    >
       {children}
       <ConfirmDialog
         open={asking}
@@ -281,6 +289,9 @@ function keepFocus(button: HTMLElement) {
   row?.querySelector<HTMLElement>('[data-row-done]')?.focus();
 }
 
+/** Makes the values of now the ones Escape goes back to. */
+const RenewOpened = createContext<() => void>(() => {});
+
 /** Buttons of an opened row. Enter does what Done does. */
 function RowActions({
   name,
@@ -304,6 +315,7 @@ function RowActions({
   onUnset?: () => void;
 }) {
   const { setOpen } = useSettings();
+  const renewOpened = useContext(RenewOpened);
   return (
     <div className="-ml-3 flex flex-wrap items-center gap-1">
       <Button
@@ -321,6 +333,7 @@ function RowActions({
           aria-label={`Undo change to ${name}`}
           onClick={(event) => {
             onReset();
+            renewOpened();
             keepFocus(event.currentTarget);
           }}
         >
@@ -337,6 +350,7 @@ function RowActions({
           }
           onClick={(event) => {
             onUnset();
+            renewOpened();
             keepFocus(event.currentTarget);
           }}
         >
@@ -1261,18 +1275,20 @@ export function SettingRowView({
 }: {
   row: Exclude<SettingRow, { kind: 'providers' }>;
 }) {
-  const { value, replacements, canEdit, isOpen, setOpen, setTyping, onChange } =
-    useSettings();
+  const { value, replacements, generation, canEdit } = useSettings();
+  const { isOpen, setOpen, setTyping, onChange } = useSettings();
   const { path } = row;
   // Another choice replaces its whole block.
   const block = row.kind === 'choice' ? row.block : path;
   const open = canEdit && isOpen(path);
   const [opened, setOpened] = useState<{
+    generation: number;
     value: unknown;
     secrets: Partial<typeof replacements>;
   } | null>(null);
-  if (open && !opened)
+  if (open && opened?.generation !== generation)
     setOpened({
+      generation,
       value: getConfigValue(value, block),
       secrets: Object.fromEntries(
         SECRET_PATHS.filter((secret) => pathContains(block, secret)).map(
@@ -1336,7 +1352,7 @@ export function SettingRowView({
         setOpen(path, false);
       }}
     >
-      {content()}
+      <RenewOpened value={() => setOpened(null)}>{content()}</RenewOpened>
     </RowEscape>
   );
 }

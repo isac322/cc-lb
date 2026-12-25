@@ -343,6 +343,7 @@ describe('changing the request plugin', () => {
       screen.getByRole('combobox', { name: 'Request plugin' }),
     );
     vi.mocked(undoToast).mock.lastCall?.[0].onUndo();
+    await vi.waitFor(() => expect(clear).toHaveBeenCalled());
     expect(clear).toHaveBeenCalledWith({ id: upstream.id, spec_revision: 9 });
   });
 
@@ -352,6 +353,7 @@ describe('changing the request plugin', () => {
     await vi.waitFor(() => expect(undoToast).toHaveBeenCalledTimes(1));
     expect(clear).toHaveBeenCalledTimes(1);
     vi.mocked(undoToast).mock.lastCall?.[0].onUndo();
+    await vi.waitFor(() => expect(put).toHaveBeenCalled());
     expect(put).toHaveBeenCalledWith(
       expect.objectContaining({
         body: {

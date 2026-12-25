@@ -162,7 +162,7 @@ test.describe('OAuth pane', () => {
     const request = await put;
     expect(request.postDataJSON()).toEqual({ base_url: 'https://proxy.example.com' });
     expect(request.headers()['if-match']).toBe('W/"4"');
-    await expect.poll(() => toasts.texts()).toContain('Custom endpoint saved');
+    await expect.poll(() => toasts.texts()).toContainEqual(expect.stringMatching(/^Endpoint for .+ set to http/));
     await expect(
       endpointRow(page).getByRole('button', { name: 'Change endpoint' }),
     ).toBeFocused();
@@ -183,7 +183,7 @@ test.describe('OAuth pane', () => {
     );
     await endpointRow(page).getByRole('button', { name: 'Use default' }).click();
     expect((await clear).postDataJSON()).toEqual({ clear_base_url: true });
-    await expect.poll(() => toasts.texts()).toContainEqual(expect.stringContaining('Using the default endpoint'));
+    await expect.poll(() => toasts.texts()).toContainEqual(expect.stringMatching(/^Endpoint for .+ set to the default/));
     const undo = page.waitForRequest(
       (r) => r.method() === 'PUT' && r.url().endsWith(`/${OAUTH_ID}/destination`),
     );
@@ -272,6 +272,7 @@ test.describe('OAuth pane', () => {
     });
     await expect(dialog).toBeHidden();
     await expect.poll(openWizard).toHaveLength(0);
+    await page.getByRole('tab', { name: 'Connection', exact: true }).click();
     await expect(endpointRow(page)).toContainText('https://proxy.example.com');
   });
 });

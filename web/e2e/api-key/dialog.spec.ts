@@ -288,6 +288,7 @@ test.describe('key step', () => {
     ).toBeVisible();
     await dialog.getByRole('button', { name: 'Add upstream' }).click();
     await expect(dialog).toBeHidden();
+    await page.getByRole('tab', { name: 'Connection', exact: true }).click();
     await expect(connection(page).getByText('Key not checked')).toBeVisible();
     expect(await toasts.errorCount()).toBe(0);
   });
@@ -317,6 +318,7 @@ test.describe('key step', () => {
     await expect(dialog).toBeHidden();
     // Amended (CRT-08 wins): a skipped check makes zero outbound calls, so
     // the pane reads K2 "Key not checked yet", not K3.
+    await page.getByRole('tab', { name: 'Connection', exact: true }).click();
     await expect(connection(page).getByText('Key not checked')).toBeVisible();
     await expect(page.getByText('Last check failed')).toHaveCount(0);
     expect(await toasts.errorCount()).toBe(0);
@@ -709,6 +711,7 @@ test.describe('workspace step and Finish', () => {
       .poll(() => toasts.texts())
       .toContainEqual(expect.stringContaining('e2e-d26-key added'));
     expect(await toasts.errorCount()).toBe(0);
+    await page.getByRole('tab', { name: 'Connection', exact: true }).click();
     await expect(page.getByText('Accepted by your endpoint').first()).toBeVisible();
     const row = (await liveUpstreams(adminApi)).find(
       (u) => u.name === 'e2e-d26-key',
@@ -900,6 +903,7 @@ test.describe('accessibility, toasts, layout', () => {
       .fill('e2e-ts01');
     await dialog.getByRole('button', { name: 'Add upstream' }).click();
     await expect(dialog).toBeHidden();
+    await page.getByRole('tab', { name: 'Connection', exact: true }).click();
     await page.getByRole('button', { name: 'Replace key' }).first().click();
     const replace = page.getByRole('dialog');
     await pasteInto(keyField(replace), apiKey('ts01b'));

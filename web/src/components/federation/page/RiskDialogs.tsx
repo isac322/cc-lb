@@ -1,9 +1,10 @@
 import type { ReactNode } from 'react';
 import { useRef, useState } from 'react';
 import { toast } from 'sonner';
-import type {
-  FederationExternalIdentity,
-  FederationSigningKey,
+import {
+  ApiError,
+  type FederationExternalIdentity,
+  type FederationSigningKey,
 } from '../../../lib/api';
 import { useNumbers } from '../../../lib/numbers';
 import {
@@ -14,6 +15,7 @@ import {
   useUnlinkFederationIdentity,
 } from '../../../lib/queries';
 import { ImpactDialog } from '../../kit/ImpactDialog';
+import { PAGE_TITLE_ID } from '../../layout/pageTitle';
 import { MAX_TTL_SECS } from './drafts';
 import { classifySaveError } from './errors';
 import { durationWords, signInAgo, usageSentence } from './ruleWords';
@@ -259,7 +261,11 @@ export function RiskDialogs({
     }
   };
 
-  const impact = action ? impactOf(action) : null;
+  // A deleted record leaves the lists before its question closes. The question
+  // stays until then, so it can hand focus to what is left.
+  const lastImpact = useRef<Impact | null>(null);
+  lastImpact.current = action ? (impactOf(action) ?? lastImpact.current) : null;
+  const impact = lastImpact.current;
   const close = () => {
     setError(null);
     onClose();
@@ -279,7 +285,8 @@ export function RiskDialogs({
         cause,
         'The change was not saved.',
       );
-      if (!stale || !action || !('id' in action)) {
+      const missing = cause instanceof ApiError && cause.status === 404;
+      if (!(stale || missing) || !action || !('id' in action)) {
         setError(message);
         return;
       }
@@ -293,6 +300,7 @@ export function RiskDialogs({
       if (now && !now.some(({ id }) => id === action.id)) {
         toast.info(current.goneMessage ?? 'It was deleted elsewhere');
         close();
+        if (action.kind.endsWith('issuer')) onIssuerDeleted();
         return;
       }
       setError(
@@ -318,6 +326,13 @@ export function RiskDialogs({
       error={error}
       // The menu that opened it is deleted with its rule or identity.
       finalFocus={() => {
+        const title = () =>
+          document.querySelector<HTMLElement>('[data-detail-title]') ??
+          document.getElementById(PAGE_TITLE_ID);
+        if (action?.kind === 'delete-issuer') {
+          // The next provider, or the list on a phone, took its place.
+          return issuers.some(({ id }) => id === action.id) ? true : title();
+        }
         if (action?.kind === 'delete-rule') {
           return rules.some(({ id }) => id === action.id)
             ? true
@@ -329,7 +344,7 @@ export function RiskDialogs({
             (identity) => identity.id === id,
           )
             ? true
-            : document.querySelector<HTMLElement>('[data-detail-title]');
+            : title();
         }
         return true;
       }}

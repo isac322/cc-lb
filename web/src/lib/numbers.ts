@@ -318,6 +318,17 @@ export function momentLabel(
     : `${day}, ${clock}`;
 }
 
+/** The whole moment, for a hint: `Today, 21:05:04`, `Dec 24, 21:05:04`. */
+export function exactMoment(
+  unixSecs: Maybe,
+  nowUnixSecs: number,
+  context = DEFAULT_CONTEXT,
+): string {
+  if (!isAmount(unixSecs)) return NONE;
+  const clock = clockTime(unixSecs, context, { seconds: true });
+  return `${dayLabel(unixSecs, nowUnixSecs, context)}, ${clock}`;
+}
+
 /** The formatter family bound to the operator's locale and timezone. */
 export function useNumbers() {
   const { effective: locale } = useLocale();
@@ -344,6 +355,8 @@ export function useNumbers() {
         dayLabel(unixSecs, nowUnixSecs, context),
       momentLabel: (unixSecs: Maybe, nowUnixSecs = Date.now() / 1000) =>
         momentLabel(unixSecs, nowUnixSecs, context),
+      exactMoment: (unixSecs: Maybe, nowUnixSecs = Date.now() / 1000) =>
+        exactMoment(unixSecs, nowUnixSecs, context),
       percent,
       share,
       duration,

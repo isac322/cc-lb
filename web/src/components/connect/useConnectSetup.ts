@@ -15,7 +15,6 @@ import {
 import {
   inferAuthModeForIssuer,
   type UserAuthMode,
-  validateConfigPath,
   validateEndpointInput,
   validateProfileName,
 } from '../federation/setupGenerators';
@@ -32,6 +31,7 @@ import {
   type ConnectSearch,
   isLinkable,
   readConnectAddress,
+  sameChoices,
   type TypedChoice,
 } from './connectSearch';
 import type { SetupFormat } from './SetupText';
@@ -59,18 +59,39 @@ const DEFAULT_PROFILE = 'default';
 const DEFAULT_CONFIG_PATH = '$HOME/.config/cc-lb-auth/config.toml';
 const DEFAULT_ASSERTION_FILE = '/var/run/secrets/oidc/token';
 
-/** The generators' own checks, with a short answer to what is no URL at all. */
-function originError(raw: string, auth: ConnectAuthKind): string | null {
+/** The generators' own checks, in words that fit one line at the field. */
+function urlError(
+  raw: string,
+  check: (raw: string, label: string) => string | null,
+  /** What to say about plain http where only https works. */
+  httpsOnly: string,
+): string | null {
   const text = raw.trim();
   if (text && !(/^https?:\/\/[^/]/i.test(text) && URL.canParse(text)))
-    return 'Enter a full URL, starting with https:// or http://.';
-  if (auth === 'static') return validateStaticProxyOrigin(raw, 'Proxy origin');
-  const error = validateEndpointInput(raw, 'Proxy origin', {
-    allowClusterHttp: true,
-  });
-  return error?.includes('loopback')
-    ? 'Federation requires https:// (http:// is allowed only for loopback hosts or Kubernetes Service names such as cc-lb.<namespace>.svc.cluster.local). Use Static proxy key for plain HTTP IP/LAN endpoints.'
+    return 'Enter a full URL with https:// or http://.';
+  const error = check(raw, 'The URL') ?? charsError(raw);
+  if (error?.includes('loopback')) return httpsOnly;
+  return error?.includes('brackets')
+    ? 'The URL must not contain brackets.'
     : error;
+}
+
+function originError(raw: string, auth: ConnectAuthKind): string | null {
+  return urlError(
+    raw,
+    auth === 'static'
+      ? validateStaticProxyOrigin
+      : (value, label) =>
+          validateEndpointInput(value, label, { allowClusterHttp: true }),
+    'Federation requires https:// here.',
+  );
+}
+
+/** What would break out of its line or its quotes in the generated text. */
+function charsError(value: string): string | null {
+  return /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}`]/u.test(value.trim())
+    ? 'Remove backticks and hidden characters.'
+    : null;
 }
 
 /** What is missing for the chosen sign-in. */
@@ -120,13 +141,6 @@ const CHOICE_NAMES: Record<ConnectKey, string> = {
   output: 'Output',
 };
 
-function charsError(field: TypedChoice, value: string): string | null {
-  const text = value.trim();
-  return !text || isLinkable(field, text)
-    ? null
-    : `${CHOICE_NAMES[field]} must not contain spaces or special characters.`;
-}
-
 /** Whether two addresses lead to the same place: case and a last slash do not count. */
 function sameAddress(left: string, right: string): boolean {
   const plain = (url: string) =>
@@ -174,6 +188,8 @@ export interface ConnectSetup {
    */
   input: ConnectGeneratorInput | null;
   errors: Record<ConnectField, string | null>;
+  /** Values that a copied link will not hold. */
+  leftOut: Record<ConnectField, boolean>;
   /** The first field in `errors` that blocks the copy. */
   invalidField: ConnectField | null;
   /** What the address field holds, valid or not. */
@@ -187,11 +203,15 @@ export interface ConnectSetup {
   linkValues: readonly { name: string; value: string }[];
   /** One of them is another address than this server's. */
   linkAddress: boolean;
+  /** False when no address would be left. */
+  canDropLinkValues: boolean;
   dropLinkValues: () => void;
   /** What the opened link names and the server no longer offers. */
   linkOutdated: 'an identity provider' | 'a mapping rule' | null;
   /** Names of what the opened link holds and Connect cannot use. */
   linkUnusable: readonly string[];
+  /** Takes those out of the address; the setup stays as it is. */
+  dropUnusable: () => void;
   format: SetupFormat;
   setFormat: (format: SetupFormat) => void;
   issuers: readonly FederationIssuer[];
@@ -239,33 +259,36 @@ export function useConnectSetup(
     () => readConnectAddress(address),
     [address],
   );
-  // The address follows a moment later, and typed text only on leaving.
+  // The address follows a moment later, and typed text only on leaving. Text
+  // that no link may hold stays here alone.
   const [choices, setChoices] = useState(search);
   const seen = useRef(search);
+  // Written here and not seen in the address yet.
+  const sent = useRef<ConnectSearch[]>([]);
   useEffect(() => {
-    // Back, or another link to this page: take over what changed there.
-    const before = seen.current;
+    if (sameChoices(seen.current, search)) return;
     seen.current = search;
-    const keys = new Set([
-      ...Object.keys(before),
-      ...Object.keys(search),
-    ]) as Set<keyof ConnectSearch>;
-    const changed = [...keys].filter((key) => before[key] !== search[key]);
-    if (changed.length === 0) return;
-    setChoices((current) => ({
-      ...current,
-      ...Object.fromEntries(changed.map((key) => [key, search[key]])),
-    }));
+    const own = sent.current
+      .map((entry) => sameChoices(entry, search))
+      .lastIndexOf(true);
+    if (own >= 0) {
+      sent.current.splice(0, own + 1);
+      return;
+    }
+    // Back, or another link to this page: start from what it says.
+    sent.current = [];
+    setChoices(search);
   }, [search]);
+  const write = (change: ConnectSearch) => {
+    const before = sent.current.at(-1) ?? search;
+    const after = { ...before, ...change };
+    if (!sameChoices(before, after)) sent.current.push(after);
+    setChoices((current) => ({ ...current, ...change }));
+    onChange(change);
+  };
   const [typedHere, setTypedHere] = useState(readTyped);
 
   const client = choices.tool ?? readLastTool();
-  // The last tool is remembered here only, so the link has to name it.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: runs when the address names no tool.
-  useEffect(() => {
-    if (address.tool === undefined) onChange({ tool: client });
-  }, [address.tool]);
-
   const pickedAuth = choices.auth;
   const profileName = choices.profile ?? DEFAULT_PROFILE;
   const configPath = choices.config ?? DEFAULT_CONFIG_PATH;
@@ -357,25 +380,24 @@ export function useConnectSetup(
     Boolean(origin.trim()) && (!inUse.access_url || Boolean(cfAppUrl.trim()));
   const addressUnknown = !status.data && !hasAddress;
   const errors: ConnectSetup['errors'] = {
-    origin: addressUnknown
-      ? null
-      : (originError(origin, authKind) ??
-        (choices.origin === undefined ? null : charsError('origin', origin))),
-    profile: inUse.profile ? validateProfileName(profileName) : null,
-    configPath: inUse.config
-      ? (validateConfigPath(configPath) ?? charsError('config', configPath))
-      : null,
+    origin: addressUnknown ? null : originError(origin, authKind),
+    profile:
+      inUse.profile && validateProfileName(profileName) !== null
+        ? profileName.trim()
+          ? 'May contain only letters, digits, ., _ and -.'
+          : 'Profile name is required.'
+        : null,
+    configPath: inUse.config ? charsError(configPath) : null,
     cfAppUrl:
       inUse.access_url && !addressUnknown
-        ? (validateEndpointInput(cfAppUrl, 'Access application URL') ??
-          (own.access_url === undefined
-            ? null
-            : charsError('access_url', cfAppUrl)))
+        ? urlError(
+            cfAppUrl,
+            validateEndpointInput,
+            'The URL must start with https://.',
+          )
         : null,
-    clientId: inUse.client_id ? charsError('client_id', oidcClientId) : null,
-    tokenFile: inUse.token_file
-      ? charsError('token_file', assertionFile)
-      : null,
+    clientId: inUse.client_id ? charsError(oidcClientId) : null,
+    tokenFile: inUse.token_file ? charsError(assertionFile) : null,
   };
 
   const loading =
@@ -442,10 +464,31 @@ export function useConnectSetup(
       }
     : null;
 
-  const write = (change: ConnectSearch) => {
-    setChoices((current) => ({ ...current, ...change }));
-    onChange(change);
-  };
+  // The address names the setup on screen, so that it says the same to someone
+  // whose role or last tool would lead to another one.
+  const settled =
+    input !== null &&
+    status.data !== undefined &&
+    connect !== undefined &&
+    !federationError;
+  const unnamed = (key: ConnectKey) =>
+    address[key] === undefined && choices[key] === undefined;
+  const toolToName = unnamed('tool') ? client : undefined;
+  const authToName = settled && unnamed('auth') ? authKind : undefined;
+  const issuerToName =
+    settled && authKind === 'federation' && unnamed('issuer')
+      ? issuer?.id
+      : undefined;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: runs when something has no name yet.
+  useEffect(() => {
+    if (!toolToName && !authToName && !issuerToName) return;
+    write({
+      ...(toolToName && { tool: toolToName }),
+      ...(authToName && { auth: authToName }),
+      ...(issuerToName && { issuer: issuerToName }),
+    });
+  }, [toolToName, authToName, issuerToName]);
+
   /**
    * A choice under Options also names what it was made for, so the link keeps
    * its meaning when the server's default sign-in changes.
@@ -488,6 +531,13 @@ export function useConnectSetup(
     field === 'origin' || field === 'access_url'
       ? sameAddress(value, defaultOrigin)
       : value === typed[field].fallback;
+  /** The value works here, but no link may hold it. */
+  const leftOut = (field: TypedChoice) =>
+    inUse[field] &&
+    !typed[field].error &&
+    values[field].trim() !== '' &&
+    !isDefault(field, values[field].trim()) &&
+    !isLinkable(field, values[field].trim());
   // In the address, and not put there by this reader.
   const fromLink = (Object.keys(values) as TypedChoice[]).filter(
     (field) =>
@@ -499,6 +549,8 @@ export function useConnectSetup(
       !isDefault(field, values[field]) &&
       !typedHere.includes(`${field}=${values[field]}`),
   );
+  const linksAddress =
+    fromLink.includes('origin') || fromLink.includes('access_url');
   const ruleGone =
     authMode !== 'proxy_header' &&
     !rule &&
@@ -509,7 +561,7 @@ export function useConnectSetup(
     client,
     selectClient(next) {
       storeLastTool(next);
-      write({ tool: next });
+      if (next !== search.tool) write({ tool: next });
     },
     authKind,
     undecided,
@@ -544,22 +596,31 @@ export function useConnectSetup(
       const next = value && !isDefault(field, value) ? value : undefined;
       // A wrong value stays in its field, where its error is.
       if (error && (value || !optional)) return;
-      if (next === search[field]) {
-        setChoices((current) => ({ ...current, [field]: next }));
-        return;
+      const linked = next && isLinkable(field, next) ? next : undefined;
+      if (linked !== search[field] || unusable.includes(field)) {
+        if (linked) {
+          const typedNow = [...typedHere.slice(-19), `${field}=${linked}`];
+          setTypedHere(typedNow);
+          storeTyped(typedNow);
+        }
+        choose({ [field]: linked });
       }
-      if (next) {
-        const typedNow = [...typedHere.slice(-19), `${field}=${next}`];
-        setTypedHere(typedNow);
-        storeTyped(typedNow);
-      }
-      choose({ [field]: next });
+      setChoices((current) => ({ ...current, [field]: next }));
+    },
+    leftOut: {
+      origin: leftOut('origin'),
+      cfAppUrl: leftOut('access_url'),
+      clientId: leftOut('client_id'),
+      tokenFile: leftOut('token_file'),
+      profile: false,
+      configPath: leftOut('config'),
     },
     linkValues: fromLink.map((field) => ({
       name: CHOICE_NAMES[field],
       value: values[field],
     })),
-    linkAddress: fromLink.includes('origin') || fromLink.includes('access_url'),
+    linkAddress: status.data !== undefined && linksAddress,
+    canDropLinkValues: status.data !== undefined || !linksAddress,
     dropLinkValues() {
       choose(Object.fromEntries(fromLink.map((field) => [field, undefined])));
     },
@@ -585,6 +646,12 @@ export function useConnectSetup(
           ...(modeGone && authKind === 'federation' ? ['mode' as const] : []),
         ].map((key) => CHOICE_NAMES[key])
       : [],
+    dropUnusable() {
+      write({
+        ...Object.fromEntries(unusable.map((key) => [key, undefined])),
+        ...(modeGone ? { mode: undefined } : {}),
+      });
+    },
     format: choices.output ?? 'prompt',
     setFormat(next) {
       choose({ output: next === 'prompt' ? undefined : next });

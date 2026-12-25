@@ -4,7 +4,8 @@ import {
   type CouponQuotaWindow,
   chooseCouponGrant,
   chooseCouponGroupGrant,
-  couponClaimMessage,
+  couponClaimToast,
+  couponDeclineMessage,
   couponGroupKey,
   couponInventory,
   couponScopeLabel,
@@ -582,35 +583,31 @@ describe('reset completion and quota refresh copy', () => {
     windows_reset: 1,
   };
 
-  it('reports a reloaded provider sample without promising all routing is ready', () => {
-    const copy = couponClaimMessage({
-      ...response,
-      usage_refresh: 'refreshed',
+  it('names the upstream and says when the readings are old', () => {
+    expect(
+      couponClaimToast({ ...response, usage_refresh: 'refreshed' }, 'main'),
+    ).toEqual({
+      title: 'Limits for main reset',
+      description: undefined,
+      failed: false,
     });
-    expect(copy).toBe('The limits were reset.');
-    expect(copy).not.toContain('routing');
+    expect(
+      couponClaimToast({ ...response, usage_refresh: 'failed' }, 'main'),
+    ).toEqual({
+      title: 'Limits for main reset',
+      description: 'The new readings could not be loaded yet.',
+      failed: true,
+    });
   });
 
-  it('preserves successful reset when quota refresh fails without urging another coupon', () => {
-    const copy = couponClaimMessage({ ...response, usage_refresh: 'failed' });
-    expect(copy).toContain('The limits were reset');
-    expect(copy).toContain('could not be loaded');
-    expect(copy).not.toContain('another');
-  });
-
-  it('treats AlreadyRedeemed as success and NothingToReset as no consumption', () => {
+  it('treats an already used reset as success that spent no other', () => {
     expect(
-      couponClaimMessage({
-        ...response,
-        result: 'already_used',
-        usage_refresh: 'refreshed',
-      }),
-    ).toContain('already applied');
-    const data = openAIStatus();
-    expect(
-      couponClaimMessage({ ...response, result: 'not_limited' }),
-    ).toContain('No limit reset was spent');
-    expect(data.openai?.available_count).toBe(2);
+      couponClaimToast({ ...response, result: 'already_used' }, 'main'),
+    ).toMatchObject({
+      title: 'Limits for main were already reset',
+      description: 'No other limit reset was spent.',
+      failed: false,
+    });
   });
 
   it.each([
@@ -619,14 +616,13 @@ describe('reset completion and quota refresh copy', () => {
   ] as const)(
     'shows an OpenAI %s reason when available',
     (result, fallback) => {
-      expect(couponClaimMessage({ ...response, result }, 'openai')).toBe(
-        fallback,
-      );
+      expect(couponDeclineMessage({ ...response, result })).toBe(fallback);
       expect(
-        couponClaimMessage(
-          { ...response, result, reason: 'No reset credits remain.' },
-          'openai',
-        ),
+        couponDeclineMessage({
+          ...response,
+          result,
+          reason: 'No reset credits remain.',
+        }),
       ).toBe('No reset credits remain.');
     },
   );

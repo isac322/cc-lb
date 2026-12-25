@@ -913,7 +913,7 @@ function PaletteBody({
         />
         <DialogClose
           aria-label="Close"
-          className="inline-flex size-11 shrink-0 items-center justify-center rounded-md text-text-muted transition-colors hover:bg-overlay-5 hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2 lg:size-8"
+          className="press inline-flex size-11 shrink-0 items-center justify-center rounded-md text-text-muted transition-colors hover:bg-overlay-5 hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2 lg:size-8"
         >
           <X className="size-4" strokeWidth={1.75} aria-hidden="true" />
         </DialogClose>

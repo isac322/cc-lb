@@ -150,6 +150,22 @@ describe('API key', () => {
 });
 
 describe('Google Cloud', () => {
+  test('a refused JSON is marked at the text box, not at the file picker', async () => {
+    fakeServer();
+    await renderUpstreams('?action=new');
+    const dialog = await openDialog();
+    await press(dialog, /Gemini/);
+    await press(dialog, /Google Cloud/);
+    await press(dialog, /Credential file/);
+    const box = await field(dialog, 'Paste credential JSON');
+    type(box, '{"type":"service_acc');
+    await press(dialog, 'Continue');
+    await waitFor(() => expect(document.activeElement).toBe(box));
+    expect(described(box)).toContain('valid Google credential');
+    const picker = await field(dialog, 'Credential JSON file');
+    expect(picker.getAttribute('aria-invalid')).not.toBe('true');
+  });
+
   test('Enter goes on, a missing project is marked, and the name is filled in', async () => {
     const server = fakeServer({
       upstreams: [upstreamOf('vertex_api_key', 'Vertex API key')],
@@ -248,6 +264,162 @@ describe('subscription', () => {
     enter(name);
     await waitFor(() => expect(described(name)).toContain('already exists'));
     expect(document.activeElement).toBe(name);
+  });
+
+  const signedIn = {
+    state_token: 'state',
+    suggested_name: 'qa',
+    subscription_metadata: null,
+    organization_metadata: null,
+    mode: 'long_lived_365d',
+    long_lived_fallback: false,
+    fallback_reason: null,
+    granted_expires_in_secs: null,
+  };
+  const pasteCode = async (dialog: HTMLElement) => {
+    await press(dialog, 'I already have a code');
+    const code = await field(dialog, 'Authorization code');
+    type(code, 'oauthcode-1234567890abcdef');
+    enter(code);
+  };
+
+  test('two clicks at once add one upstream, whose title takes focus', async () => {
+    const made = upstreamOf('anthropic_oauth', 'made');
+    const server = fakeServer({
+      upstreams: [upstreamOf('anthropic_oauth', 'other')],
+      replies: {
+        'POST oauth/draft/start': start,
+        'POST oauth/draft/complete': signedIn,
+        'POST upstreams/from-oauth-draft': () => {
+          server.upstreams = [...server.upstreams, made];
+          return made;
+        },
+      },
+    });
+    // The detail takes the place of the page the dialog was opened on.
+    await renderUpstreams('?compare=true&action=new');
+    const dialog = await openDialog();
+    await press(dialog, /Anthropic/);
+    await press(dialog, /Subscription/);
+    await pasteCode(dialog);
+    const add = await within(dialog).findByRole('button', {
+      name: 'Add upstream',
+    });
+    fireEvent.click(add);
+    fireEvent.click(add);
+    await waitFor(() =>
+      expect(document.activeElement?.textContent).toBe('made'),
+    );
+    expect(posted(server, 'upstreams/from-oauth-draft')).toHaveLength(1);
+  });
+
+  test('a used code leads to the button for a new link', async () => {
+    fakeServer({
+      replies: {
+        'POST oauth/draft/start': start,
+        'POST oauth/draft/complete': new Answer(400, {
+          error: 'invalid_state',
+          detail: 'already used, restart',
+        }),
+      },
+    });
+    await renderUpstreams('?action=new');
+    const dialog = await openDialog();
+    await press(dialog, /Anthropic/);
+    await press(dialog, /Subscription/);
+    await pasteCode(dialog);
+    const again = await within(dialog).findByRole('button', {
+      name: 'Get a new link',
+    });
+    expect(document.activeElement).toBe(again);
+  });
+
+  test('no sign-in starts, or goes on, before a method is chosen', async () => {
+    const server = fakeServer({
+      replies: {
+        'POST oauth/draft/start': {
+          authorize_url: null,
+          state_token: 'device',
+          provider: 'xai',
+          flow: 'device_code',
+          verification_url: 'https://auth.x.ai/device',
+          user_code: 'CODE-1',
+          poll_interval_secs: 1,
+          expires_at_unix_secs: nowSecs() + 900,
+        },
+        'POST oauth/draft/complete': {
+          status: 'pending',
+          poll_interval_secs: 1,
+        },
+      },
+    });
+    await renderUpstreams('?action=new');
+    const dialog = await openDialog();
+    await press(dialog, /xAI/);
+    await press(dialog, /Subscription/);
+    await within(dialog).findByText('CODE-1');
+    await press(dialog, 'Back');
+    await press(dialog, 'Back');
+    await press(dialog, /OpenAI/);
+    await within(dialog).findByRole('button', { name: /Subscription/ });
+    const asked = posted(server, 'oauth/draft/complete').length;
+    await new Promise((resolve) => setTimeout(resolve, 1_300));
+    expect(posted(server, 'oauth/draft/start')).toHaveLength(1);
+    expect(posted(server, 'oauth/draft/complete')).toHaveLength(asked);
+  });
+
+  test('a new link keeps the browser sign-in that was chosen', async () => {
+    const server = fakeServer({
+      replies: {
+        'POST oauth/draft/start': async (request: Request) => {
+          const { flow } = (await request.json()) as { flow?: string };
+          return flow === 'browser'
+            ? {
+                authorize_url: 'https://auth.openai.com/authorize?state=s',
+                state_token: 'browser',
+                provider: 'openai',
+                flow: 'paste_code',
+              }
+            : {
+                authorize_url: null,
+                state_token: 'device',
+                provider: 'openai',
+                flow: 'device_code',
+                verification_url: 'https://auth.openai.com/device',
+                user_code: 'CODE-1',
+                poll_interval_secs: 30,
+                expires_at_unix_secs: nowSecs() + 900,
+              };
+        },
+        'POST oauth/draft/complete': async (request: Request) => {
+          const { code } = (await request.json()) as { code?: string };
+          return code
+            ? new Answer(400, { error: 'expired', detail: 'expired' })
+            : { status: 'pending', poll_interval_secs: 30 };
+        },
+      },
+    });
+    await renderUpstreams('?action=new');
+    const dialog = await openDialog();
+    await press(dialog, /OpenAI/);
+    await press(dialog, /Subscription/);
+    await press(dialog, /Use browser sign-in/);
+    await press(dialog, 'I already have the address');
+    const code = await field(dialog, 'Authorization code');
+    type(
+      code,
+      'http://localhost:1455/auth/callback?code=ac_test-code_123&state=s',
+    );
+    enter(code);
+    await press(dialog, 'Get a new link');
+    await waitFor(() =>
+      expect(
+        posted(server, 'oauth/draft/start').map(
+          ({ body }) => (body as { flow?: string }).flow,
+        ),
+      ).toEqual([undefined, 'browser', 'browser']),
+    );
+    expect(within(dialog).queryByText('CODE-1')).toBeNull();
   });
 
   test('closing asks once the sign-in page was opened', async () => {
@@ -395,6 +567,38 @@ describe('workload identity', () => {
     expect(
       within(dialog).getByRole('button', { name: 'Keep current' }),
     ).toBeDefined();
+  });
+
+  test('keeping the current answer returns focus to Paste again', async () => {
+    serve();
+    const dialog = await open('one');
+    paste(await field(dialog, 'Agent handoff JSON'), answer('fdrl_first_01'));
+    await press(dialog, 'Paste again');
+    await press(dialog, 'Keep current');
+    expect(document.activeElement).toBe(
+      within(dialog).getByRole('button', { name: 'Paste again' }),
+    );
+  });
+
+  test('an impossible credit grant is refused at its field', async () => {
+    const server = serve();
+    const dialog = await open('one');
+    paste(await field(dialog, 'Agent handoff JSON'), answer('fdrl_first_01'));
+    await press(dialog, 'Edit fields');
+    // Text, so that the wheel cannot change it.
+    expect((await field(dialog, 'Grant total (USD)')).type).toBe('text');
+    type(await field(dialog, 'Already spent (USD)'), '900');
+    await press(dialog, 'Hide fields');
+    enter(await field(dialog, 'Upstream name'));
+
+    const spent = await field(dialog, 'Already spent (USD)');
+    await waitFor(() => expect(document.activeElement).toBe(spent));
+    expect(described(spent)).toBe('Cannot be above the total.');
+    expect(posted(server, 'upstreams')).toHaveLength(0);
+
+    type(spent, '2.5');
+    enter(spent);
+    await waitFor(() => expect(posted(server, 'upstreams')).toHaveLength(1));
   });
 
   test('an identity the server does not know is never replaced', async () => {

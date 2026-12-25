@@ -1,11 +1,29 @@
 // What every connect path needs when it names and saves an upstream.
 
 import type { QueryClient } from '@tanstack/react-query';
+import { useCallback, useRef } from 'react';
 import { ApiError, apiErrorDetail, type Upstream } from '../../../lib/api';
 import { isStaleRevision, withFieldNames } from '../../../lib/errors';
 import { qk } from '../../../lib/queries';
 import { STALE_EDITOR_MESSAGE } from '../staleRevision';
 import { errorMessage } from './useOAuthConnectSession';
+
+/**
+ * Runs one save at a time. `isPending` is published a render late, so the
+ * second of two quick clicks would otherwise create a second upstream.
+ */
+export function useSingleFlight() {
+  const running = useRef(false);
+  return useCallback(async (task: () => Promise<void>) => {
+    if (running.current) return;
+    running.current = true;
+    try {
+      await task();
+    } finally {
+      running.current = false;
+    }
+  }, []);
+}
 
 /** `base`, or `base 2`, `base 3`… when upstreams already carry it. */
 export function freeName(base: string, taken: ReadonlySet<string>): string {

@@ -2,8 +2,10 @@ import { useMemo } from 'react';
 import { PageSection, SectionStack } from '../../components/kit/PageSection';
 import { PresetRange } from '../../components/kit/PresetRange';
 import { FirstRunChecklist } from '../../components/onboarding/FirstRunChecklist';
+import { LoadFailure } from '../../components/ui/LoadFailure';
 import { DocumentFrame } from '../../components/ui/PageFrame';
 import { PermissionState } from '../../components/ui/PermissionState';
+import { Skeleton } from '../../components/ui/primitives';
 import { useUpstreamStates } from '../../lib/hooks/useUpstreamStates';
 import { usePreviewInstallation } from '../../lib/previewControls';
 import { PROVIDER_FAMILIES } from '../../lib/providers';
@@ -14,7 +16,6 @@ import { PoolCards } from '../../overview/PoolCards';
 import { PrincipalProviders } from '../../overview/PrincipalProviders';
 import { ProblemLine } from '../../overview/ProblemLine';
 import { ProviderPage } from '../../overview/ProviderPage';
-import { TrafficSection } from '../../overview/TrafficSection';
 import { useOverviewRange } from '../../overview/useOverviewRange';
 import { usePoolPage } from '../../overview/usePoolPage';
 
@@ -50,8 +51,15 @@ function Pools() {
   const totals = useSummary(range).data?.totals;
   const neverSucceeded =
     totals !== undefined && totals.request_count <= totals.error_count;
-  // Without the upstream list the pools themselves say which providers exist.
-  const shown = known ? providers : pools.map(({ provider }) => provider);
+  // Without the upstream list only a pool with limits proves that its provider
+  // is set up; one that failed or is still loading does not.
+  const shown = known
+    ? providers
+    : pools
+        .filter(({ current }) => current.length > 0)
+        .map(({ provider }) => provider);
+  const loading = !known && pools.some(({ isPending }) => isPending);
+  const failed = known ? [] : pools.filter(({ isError }) => isError);
   return (
     <DocumentFrame title="Overview" data-testid="overview">
       <SectionStack>
@@ -68,20 +76,42 @@ function Pools() {
         >
           {denied ? (
             <PermissionState headingLevel={3} />
-          ) : shown.length === 0 ? (
-            <p className="text-body text-text-muted">No pool has a reading.</p>
           ) : (
-            <PoolCards
-              providers={shown}
-              pools={pools}
-              states={states}
-              credits={credits}
-            />
+            <>
+              {failed.length > 0 ? (
+                <LoadFailure
+                  what={shown.length > 0 ? 'the other pools' : 'pool usage'}
+                  error={failed[0]?.error}
+                  onRetry={() => {
+                    for (const pool of failed) pool.refetch();
+                  }}
+                />
+              ) : null}
+              {shown.length > 0 ? (
+                <PoolCards
+                  providers={shown}
+                  pools={pools}
+                  states={states}
+                  credits={credits}
+                />
+              ) : loading ? (
+                <div role="status" aria-label="Loading pool usage">
+                  <Skeleton className="h-96" />
+                </div>
+              ) : failed.length === 0 ? (
+                <p className="text-body text-text-muted">
+                  No pool has a reading.
+                </p>
+              ) : null}
+            </>
           )}
         </PageSection>
         {neverSucceeded ? <FirstRunChecklist /> : null}
-        {known ? null : <TrafficSection range={range} />}
-        <PrincipalProviders range={range} providers={providers} />
+        <PrincipalProviders
+          range={range}
+          providers={providers}
+          listed={known}
+        />
       </SectionStack>
     </DocumentFrame>
   );

@@ -112,9 +112,9 @@ function renderDetail(
     },
   });
   clients.push(client);
-  const onBack = vi.fn();
+  const onDeleted = vi.fn();
   const detail = (
-    <PluginDetail plugin={{ ...plugin, ...overrides }} onBack={onBack} />
+    <PluginDetail plugin={{ ...plugin, ...overrides }} onDeleted={onDeleted} />
   );
   render(
     <QueryClientProvider client={client}>
@@ -127,7 +127,7 @@ function renderDetail(
       )}
     </QueryClientProvider>,
   );
-  return { client, onBack };
+  return { client, onDeleted };
 }
 
 const user = () => screen.queryByRole('link', { name: 'Production principal' });
@@ -329,7 +329,7 @@ test('delete waits for the list of uses, then removes exactly those', async () =
   stubApi(() => usage.promise);
   const deletion = Promise.withResolvers<Response>();
   write = () => deletion.promise;
-  const { onBack } = renderDetail();
+  const { onDeleted } = renderDetail();
   const dialog = await openDeleteDialog();
   const confirm = within(dialog).getByRole('button', {
     name: 'Delete First plugin',
@@ -357,23 +357,23 @@ test('delete waits for the list of uses, then removes exactly those', async () =
   fireEvent.keyDown(dialog, { key: 'Escape', code: 'Escape' });
   expect(dialog.isConnected).toBe(true);
   expect(writes).toHaveLength(1);
-  expect(onBack).not.toHaveBeenCalled();
+  expect(onDeleted).not.toHaveBeenCalled();
 
   await act(async () => deletion.resolve(new Response(null, { status: 204 })));
-  await waitFor(() => expect(onBack).toHaveBeenCalledTimes(1));
+  await waitFor(() => expect(onDeleted).toHaveBeenCalledTimes(1));
 });
 
 test('a failed delete stays open with the reason', async () => {
   stubApi(async () => usageResponse());
   write = async () => json({ message: 'The database is busy' }, 503);
-  const { onBack } = renderDetail();
+  const { onDeleted } = renderDetail();
   const dialog = await openDeleteDialog();
   await within(dialog).findByText(/loses this router filter/);
   fireEvent.click(
     within(dialog).getByRole('button', { name: 'Delete First plugin' }),
   );
   expect(await within(dialog).findByText('The database is busy')).toBeDefined();
-  expect(onBack).not.toHaveBeenCalled();
+  expect(onDeleted).not.toHaveBeenCalled();
 });
 
 test('when the uses changed meanwhile, delete lists them again and then works', async () => {
@@ -389,7 +389,7 @@ test('when the uses changed meanwhile, delete lists them again and then works', 
       : usageResponse(),
   );
   write = async () => json({ error: 'references_changed' }, 409);
-  const { onBack } = renderDetail();
+  const { onDeleted } = renderDetail();
   const dialog = await openDeleteDialog();
   await within(dialog).findByText(/^Production principal loses/);
   changed = true;
@@ -403,7 +403,7 @@ test('when the uses changed meanwhile, delete lists them again and then works', 
 
   write = async () => json({});
   fireEvent.click(confirm);
-  await waitFor(() => expect(onBack).toHaveBeenCalledTimes(1));
+  await waitFor(() => expect(onDeleted).toHaveBeenCalledTimes(1));
   expect(writes[1]?.headers.get('X-Reference-Fingerprint')).toBe(
     'references-v2',
   );

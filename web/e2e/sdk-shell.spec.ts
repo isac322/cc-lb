@@ -158,14 +158,14 @@ for (const viewport of [
     for (const change of changes) {
       expect(Object.keys(change).sort()).toEqual(['component', 'key', 'reason', 'ref', 'source']);
     }
-    await expect(page).toHaveURL(/\/connect\?tool=claude$/);
+    await expect(page).toHaveURL(/\/connect\?tool=claude&auth=\w+/);
     await search.fill('zzzz-no-matching-command');
     await expect(palette.getByText('No matches found.', { exact: true })).toBeVisible();
     await expect(options).toHaveCount(0);
     await page.keyboard.press('Escape');
     await expectClosedPalette();
     await expect(searchTrigger).toBeFocused();
-    await expect(page).toHaveURL(/\/connect\?tool=claude$/);
+    await expect(page).toHaveURL(/\/connect\?tool=claude&auth=\w+/);
 
     await page.keyboard.press('ControlOrMeta+k');
     await expectOpenPalette();

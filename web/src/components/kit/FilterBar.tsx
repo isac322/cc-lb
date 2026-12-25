@@ -11,7 +11,7 @@ import {
   useState,
 } from 'react';
 import { useMediaQuery } from '../layout/useMediaQuery';
-import { Button, cx, IconButton, Modal, Spinner } from '../ui/primitives';
+import { Button, cx, IconButton, Modal } from '../ui/primitives';
 import { PHONE_QUERY } from './useElementWidth';
 import { useSheetHistory } from './useSheetHistory';
 
@@ -31,11 +31,6 @@ export interface FilterField {
   /** What to type, shown in the empty input; `description` by default. */
   placeholder?: string;
   options?: readonly FilterOption[];
-  /** Loads options for the typed text. Reject to show the error with Retry. */
-  loadOptions?: (
-    query: string,
-    signal: AbortSignal,
-  ) => Promise<readonly FilterOption[]>;
   /** Accept any typed text as the value. */
   free?: boolean;
   /**
@@ -87,76 +82,15 @@ function matches(option: FilterOption, query: string): boolean {
 
 const hintOf = (field: FilterField) => field.placeholder ?? field.description;
 
-type AsyncOptions = {
-  options: readonly FilterOption[];
-  loading: boolean;
-  failed: boolean;
-  retry: () => void;
-};
-
-/** Options of `field` for `query`; an async field loads 200 ms after typing. */
-function useFieldOptions(
+/** Options of `field` that match `query`. */
+function fieldOptions(
   field: FilterField | undefined,
   query: string,
-): AsyncOptions {
-  const load = field?.loadOptions;
-  const [attempt, setAttempt] = useState(0);
-  const [result, setResult] = useState<{
-    load: FilterField['loadOptions'];
-    query: string;
-    attempt: number;
-    options: readonly FilterOption[];
-    failed: boolean;
-  } | null>(null);
-
-  useEffect(() => {
-    if (!load) return;
-    const controller = new AbortController();
-    const settle = (options: readonly FilterOption[], failed: boolean) => {
-      if (controller.signal.aborted) return;
-      setResult({ load, query, attempt, options, failed });
-    };
-    const timer = setTimeout(
-      () => {
-        load(query, controller.signal).then(
-          (options) => settle(options, false),
-          () => settle([], true),
-        );
-      },
-      query === '' ? 0 : 200,
-    );
-    return () => {
-      clearTimeout(timer);
-      controller.abort();
-    };
-  }, [load, query, attempt]);
-
-  const retry = () => setAttempt((count) => count + 1);
-  if (!load) {
-    const all = field?.options ?? [];
-    return {
-      options: (query === ''
-        ? all
-        : all.filter((option) => matches(option, query))
-      ).slice(0, MAX_VALUES),
-      loading: false,
-      failed: false,
-      retry,
-    };
-  }
-  const current =
-    result?.load === load &&
-    result.query === query &&
-    result.attempt === attempt;
-  return {
-    options:
-      result?.load === load && !result.failed
-        ? result.options.slice(0, MAX_VALUES)
-        : [],
-    loading: !current,
-    failed: current && result.failed,
-    retry,
-  };
+): readonly FilterOption[] {
+  const all = field?.options ?? [];
+  return (
+    query === '' ? all : all.filter((option) => matches(option, query))
+  ).slice(0, MAX_VALUES);
 }
 
 /** Typed text as a value of `field`, or null when the field refuses it. */
@@ -254,7 +188,7 @@ function InlineFilterBar({
   const ownRow = useOwnRow(rootRef, value);
   const field = fields.find((entry) => entry.id === fieldId);
   const query = text.trim();
-  const loaded = useFieldOptions(field, query);
+  const options = useMemo(() => fieldOptions(field, query), [field, query]);
 
   const suggestions = useMemo<Suggestion[]>(() => {
     const readValue = (
@@ -270,12 +204,10 @@ function InlineFilterBar({
     });
     if (field) {
       const typed = typedOption(field, query);
-      const exact = loaded.options.some(
-        (option) => option.value === typed?.value,
-      );
+      const exact = options.some((option) => option.value === typed?.value);
       return [
         ...(typed && !exact ? [readValue(field, typed, true)] : []),
-        ...loaded.options.map((option) => readValue(field, option)),
+        ...options.map((option) => readValue(field, option)),
       ];
     }
     if (query === '') {
@@ -319,7 +251,7 @@ function InlineFilterBar({
         .filter((entry) => entry.free && !entry.parse)
         .map((entry) => readValue(entry, { value: query, label: query }, true)),
     ];
-  }, [field, fields, loaded.options, query]);
+  }, [field, fields, options, query]);
 
   // Opened on a chip, the list starts at the value that applies.
   const applied = suggestions.findIndex(
@@ -421,11 +353,9 @@ function InlineFilterBar({
 
   const status = !open
     ? ''
-    : loaded.loading && field
-      ? 'Loading'
-      : suggestions.length === 0
-        ? 'No matches'
-        : `${suggestions.length} suggestions`;
+    : suggestions.length === 0
+      ? 'No matches'
+      : `${suggestions.length} suggestions`;
 
   return (
     <div
@@ -631,21 +561,7 @@ function InlineFilterBar({
               })
             : null}
         </div>
-        {field && loaded.loading ? (
-          <div className="flex items-center gap-2 px-2.5 py-2 text-body-sm text-text-muted">
-            <Spinner className="size-3.5" />
-            Loading
-          </div>
-        ) : null}
-        {field && loaded.failed ? (
-          <div className="flex items-center justify-between gap-3 px-2.5 py-1 text-body-sm text-danger-text">
-            {`Could not load ${field.label.toLowerCase()} values.`}
-            <Button variant="ghost" onClick={loaded.retry}>
-              Retry
-            </Button>
-          </div>
-        ) : null}
-        {suggestions.length === 0 && !loaded.loading && !loaded.failed ? (
+        {suggestions.length === 0 ? (
           <p className="px-2.5 py-2 text-body-sm text-text-muted">
             {field && query === '' && (field.free || field.parse)
               ? (hintOf(field) ?? `Type a ${field.label.toLowerCase()}`)
@@ -670,16 +586,13 @@ function SheetFieldValues({
 }) {
   const [text, setText] = useState('');
   const query = text.trim();
-  const loaded = useFieldOptions(field, query);
+  const options = fieldOptions(field, query);
   const typed = typedOption(field, query);
   const applied = value.filter((entry) => entry.field === field.id);
   const isApplied = (option: FilterOption) =>
     applied.some((entry) => entry.value === option.value);
   const searchable =
-    field.free ||
-    field.parse != null ||
-    field.loadOptions != null ||
-    (field.options?.length ?? 0) > 8;
+    field.free || field.parse != null || (field.options?.length ?? 0) > 8;
   const row = (option: FilterOption, label: string, key: string) => (
     <li key={key}>
       <button
@@ -713,7 +626,7 @@ function SheetFieldValues({
         <form
           onSubmit={(event) => {
             event.preventDefault();
-            const option = typed ?? loaded.options[0];
+            const option = typed ?? options[0];
             if (option) onPick(option);
           }}
         >
@@ -742,32 +655,12 @@ function SheetFieldValues({
             </button>
           </li>
         ) : null}
-        {typed && !loaded.options.some((option) => option.value === typed.value)
+        {typed && !options.some((option) => option.value === typed.value)
           ? row(typed, `Use “${typed.label}”`, 'typed')
           : null}
-        {loaded.options.map((option) =>
-          row(option, option.label, option.value),
-        )}
+        {options.map((option) => row(option, option.label, option.value))}
       </ul>
-      {loaded.loading ? (
-        <p role="status" className="py-3 text-body-sm text-text-muted">
-          Loading
-        </p>
-      ) : null}
-      {loaded.failed ? (
-        <div
-          role="alert"
-          className="flex items-center justify-between gap-3 py-2 text-body-sm text-danger-text"
-        >
-          {`Could not load ${field.label.toLowerCase()} values.`}
-          <Button onClick={loaded.retry}>Retry</Button>
-        </div>
-      ) : null}
-      {!loaded.loading &&
-      !loaded.failed &&
-      loaded.options.length === 0 &&
-      !typed &&
-      query !== '' ? (
+      {options.length === 0 && !typed && query !== '' ? (
         <p role="status" className="py-3 text-body-sm text-text-muted">
           {`Nothing matches “${query}”.`}
         </p>
@@ -815,7 +708,9 @@ function FilterSheet({
   return (
     <>
       <Button
-        className="min-h-11"
+        // Takes the room the other controls leave, and no more: a long value is
+        // cut instead of pushing them to a second row.
+        className="min-h-11 min-w-0! max-w-max! shrink! grow basis-18 px-2.5!"
         aria-haspopup="dialog"
         aria-label={only ? `Filter, ${onlyLabel}` : undefined}
         onClick={() => {
@@ -823,8 +718,8 @@ function FilterSheet({
           setOpen(true);
         }}
       >
-        <span className="block max-w-40 truncate">
-          {onlyLabel ??
+        <span className="block truncate">
+          {only?.label ??
             (value.length > 0 ? `Filter (${value.length})` : 'Filter')}
         </span>
       </Button>

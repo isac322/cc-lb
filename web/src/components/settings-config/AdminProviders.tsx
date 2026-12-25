@@ -86,8 +86,8 @@ type KeptFields = Record<string, JsonObject>;
 
 /** How administrators sign in: an ordered list, each entry one row. */
 export function AdminProviders() {
-  const { data, value, issues, canEdit, isOpen, setOpen, onChange } =
-    useSettings();
+  const { data, value, generation, issues, canEdit } = useSettings();
+  const { isOpen, setOpen, onChange } = useSettings();
   const { typing, setTyping, leaveField } = useSettings();
   const errorId = useId();
   const listSchema = schemaAtPath(data.schema, ADMIN_PROVIDERS_PATH);
@@ -117,6 +117,7 @@ export function AdminProviders() {
   const [opened, setOpened] = useState<(JsonObject | 'added' | undefined)[]>(
     [],
   );
+  const [openedIn, setOpenedIn] = useState(generation);
   /** Finds the control that takes focus once the list has changed. */
   const focusNext = useRef<((root: HTMLElement) => HTMLElement | null) | null>(
     null,
@@ -131,7 +132,12 @@ export function AdminProviders() {
     onChange(setConfigValue(value, ADMIN_PROVIDERS_PATH, next) as JsonObject);
   const rowPath = (index: number) => `${ADMIN_PROVIDERS_PATH}[${index}]`;
   const open = providers.map((_, index) => canEdit && isOpen(rowPath(index)));
-  if (
+  if (openedIn !== generation) {
+    setOpenedIn(generation);
+    setOpened(
+      open.map((isOpened, index) => (isOpened ? providers[index] : undefined)),
+    );
+  } else if (
     open.length !== opened.length ||
     open.some((isOpened, index) => isOpened !== (opened[index] !== undefined))
   )
@@ -504,6 +510,8 @@ export function AdminProviders() {
               variant="ghost"
               onClick={() => {
                 kept.current = [];
+                for (const index of providers.keys())
+                  setOpen(rowPath(index), false);
                 focusNext.current = addButton;
                 onChange(
                   (filed === undefined

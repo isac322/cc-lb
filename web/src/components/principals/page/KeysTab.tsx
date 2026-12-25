@@ -155,6 +155,8 @@ export function ProxyKeysSection({
           // The checkbox and its label tick on their own.
           if ((event.target as Element).closest('label')) return;
           togglePicked(key.key_id);
+          // Keys work from here on, and Escape leaves the selection.
+          event.currentTarget.querySelector('input')?.focus();
         }}
         className={cx(
           '@max-2xl:flex @max-2xl:h-auto @max-2xl:min-h-14 @max-2xl:flex-wrap @max-2xl:items-center @max-2xl:gap-x-3 @max-2xl:gap-y-0.5 @max-2xl:py-2.5',

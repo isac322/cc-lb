@@ -288,6 +288,8 @@ export function useOAuthConnectSession(
   const [outcome, setOutcome] = useState<ConnectOutcome | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const generation = useRef(0);
+  /** The way the running sign-in was asked for; a new link keeps it. */
+  const lastFlow = useRef<OAuthStartFlow | undefined>(undefined);
   const pollIntervalMsRef = useRef(0);
   const completeRef = useRef<OAuthConnectSession['complete'] | null>(null);
   const phaseRef = useRef<SessionPhase>(phase);
@@ -303,6 +305,7 @@ export function useOAuthConnectSession(
       notice: string | null = null,
     ): Promise<void> => {
       const mine = ++generation.current;
+      lastFlow.current = requestedFlow;
       setPhase('starting');
       setStartError(null);
       setStartNotice(notice);
@@ -340,9 +343,11 @@ export function useOAuthConnectSession(
           ) {
             throw error;
           }
+          if (mine !== generation.current) return;
           setStartNotice(
             'Device sign-in is turned off by this workspace, so browser sign-in is ready instead.',
           );
+          lastFlow.current = 'browser';
           res = await requestStart('browser');
         }
         if (mine !== generation.current) return;
@@ -375,9 +380,10 @@ export function useOAuthConnectSession(
   );
 
   useEffect(() => {
-    if (!enabled) return;
+    // Also when it is given up: its code must not be asked about any more.
     setOutcome(null);
     setSession(null);
+    if (!enabled) return;
     void start();
     return () => {
       generation.current++;
@@ -599,7 +605,7 @@ export function useOAuthConnectSession(
     remainingMs,
     startError,
     startNotice,
-    restart: () => start(),
+    restart: () => start(lastFlow.current),
     startBrowser: () => start('browser'),
     complete,
     completing,

@@ -70,7 +70,7 @@ import {
   WizardDialog,
   type WizardStep,
 } from './parts';
-import { nameConflict, saveErrorMessage } from './saving';
+import { nameConflict, saveErrorMessage, useSingleFlight } from './saving';
 import { useApiKeyConnect } from './useApiKeyConnect';
 import {
   formatRemaining,
@@ -401,6 +401,7 @@ function ConnectDialogBody({
     { previousAccount, enabled: sessionWanted },
   );
   const createFromDraft = useCreateFromOauthDraft();
+  const once = useSingleFlight();
   // Which sign-in page was opened, and whether a code waits in the field:
   // from then on closing loses something.
   const sessionId = `${session.authorizeUrl ?? session.verificationUrl}|${session.userCode}`;
@@ -576,6 +577,8 @@ function ConnectDialogBody({
     }
     setKind(`${next}_oauth` as UpstreamKind);
     setCredentialMode('oauth');
+    // A sign-in starts once its method is chosen again.
+    setSessionWanted(false);
     setStep('kind');
   };
 
@@ -663,7 +666,7 @@ function ConnectDialogBody({
           : null;
   const submitOauth =
     isCreate && step === 'finish' && !draftExpired && oauthName.trim()
-      ? () => void saveOauth()
+      ? () => void once(saveOauth)
       : undefined;
 
   // Back and Cancel are sibling actions: same variant and size.
@@ -738,7 +741,7 @@ function ConnectDialogBody({
     );
   } else {
     footer = (
-      <Button variant="primary" autoFocus onClick={() => onClose()}>
+      <Button variant="primary" data-step-focus="" onClick={() => onClose()}>
         Done
       </Button>
     );

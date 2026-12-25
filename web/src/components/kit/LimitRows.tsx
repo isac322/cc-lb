@@ -106,7 +106,7 @@ const ROW =
   'flex flex-wrap items-center gap-x-3 @min-[18rem]:col-span-full @min-[18rem]:grid @min-[18rem]:grid-cols-subgrid';
 const COLUMNS_ONLY = 'hidden @min-[18rem]:block';
 
-/** The time left; the exact moment on hover, focus or a tap. */
+/** The time left; the exact moment on hover, focus or a tap when `at` is set. */
 function ResetTime({
   at,
   children,
@@ -122,7 +122,7 @@ function ResetTime({
         type="button"
         className={cx(
           className,
-          'relative z-1 cursor-help rounded-xs focus-visible:outline-2 focus-visible:outline-accent max-lg:min-h-11',
+          'cursor-help rounded-xs focus-visible:outline-2 focus-visible:outline-accent max-lg:min-h-11',
         )}
       >
         {children}
@@ -198,6 +198,12 @@ export function LimitRows({
           {limits.map((limit) => {
             const { window, label, name, usedPct, pacePct, resetsAt } = limit;
             const chosen = isolated === window;
+            const resets =
+              limit.status ||
+              resetsAt === null ||
+              (limit.note && resetsAt <= now)
+                ? null
+                : `Resets ${momentLabel(resetsAt)}`;
             const title = (
               <>
                 <WindowSwatch window={window} />
@@ -223,9 +229,14 @@ export function LimitRows({
                 <span className="mr-auto inline-flex items-center gap-1.5 @min-[18rem]:mr-0">
                   {onIsolate ? (
                     <Hint
+                      // A tap shows it too: the exact reset is only here.
+                      openOnActivate
                       label={
                         <>
                           {name}
+                          {resets ? (
+                            <span className="block">{resets}</span>
+                          ) : null}
                           <span className="block text-text-muted">
                             {chosen
                               ? 'Show all limits alike'
@@ -240,7 +251,7 @@ export function LimitRows({
                         onClick={() => onIsolate(chosen ? null : window)}
                         className={cx(
                           // The whole row answers.
-                          'inline-flex items-center gap-2 rounded-xs text-text-muted after:absolute after:inset-0 group-hover/limit:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 lg:min-h-6',
+                          'inline-flex items-center gap-2 rounded-xs text-text-muted after:absolute after:inset-0 after:z-1 group-hover/limit:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 group-active/limit:text-text lg:min-h-6',
                           'underline decoration-text-faint underline-offset-4 group-hover/limit:decoration-solid',
                           chosen
                             ? 'font-medium text-text decoration-solid'
@@ -259,7 +270,7 @@ export function LimitRows({
                     </span>
                   )}
                   {limit.caveat ? (
-                    <span className="relative z-1 inline-flex">
+                    <span className="relative z-2 inline-flex">
                       <HelpIcon
                         label={`${name}, about this figure`}
                         text={limit.caveat}
@@ -290,13 +301,7 @@ export function LimitRows({
                         .join(', ')}
                     />
                     <UsedPercent usedPct={usedPct} severity={limit.severity} />
-                    <ResetTime
-                      at={
-                        resetsAt === null || (limit.note && resetsAt <= now)
-                          ? null
-                          : `Resets ${momentLabel(resetsAt)}`
-                      }
-                    >
+                    <ResetTime at={onIsolate ? null : resets}>
                       {resetsAt !== null && resetsAt > now ? (
                         <span className="@min-[18rem]:sr-only">resets in </span>
                       ) : null}

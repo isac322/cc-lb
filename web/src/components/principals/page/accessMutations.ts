@@ -5,6 +5,7 @@ import {
   type Principal,
   qk,
 } from '../../../lib/queries';
+import { undoOnCurrent } from '../../../lib/undoOnCurrent';
 import { isEditConflict } from '../draft';
 
 export function useSetAllowedUpstreams() {
@@ -44,6 +45,19 @@ export function useSingleWrite(principalId: string) {
     });
     if (running === 0) write();
   };
+}
+
+/** Undoes one setting of a principal, keeping every later edit of the others. */
+export function useUndoOnPrincipal() {
+  const client = useQueryClient();
+  return (saved: Principal, write: (now: Principal) => Promise<unknown>) =>
+    undoOnCurrent<{ principals: Principal[] }, Principal>({
+      client,
+      queryKey: qk.principals,
+      find: ({ principals }) => principals.find(({ id }) => id === saved.id),
+      saved,
+      write,
+    });
 }
 
 /** One sentence for the form that failed to save. */

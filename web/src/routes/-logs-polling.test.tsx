@@ -388,7 +388,7 @@ describe('logs polling surfaces', () => {
     };
     view.rerenderLogs();
 
-    expect(screen.getByText('Could not load the chart.')).toBeDefined();
+    expect(screen.getByText('Could not load the request chart.')).toBeDefined();
     expect(screen.queryByText('Could not be refreshed')).toBeNull();
     expect(screen.queryByTestId('time-range-strip-loading')).toBeNull();
   });

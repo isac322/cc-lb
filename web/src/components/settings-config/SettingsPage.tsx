@@ -394,6 +394,7 @@ export function SettingsPage({
             data,
             value: draft.value,
             replacements: draft.replacements,
+            generation: draft.generation,
             issues: reported,
             canEdit,
             isOpen: (path) => openRows.has(path),
@@ -417,12 +418,17 @@ export function SettingsPage({
     ],
   );
 
-  // The bar appears, grows or an error is added below the field: the row being
+  // The bar appears, grows, an error or "Undo change" is added: the row being
   // edited stays readable in full.
   const bar = useSaveBarRoom();
   const errorPaths = shownErrors.map((issue) => issue.path).join();
   // biome-ignore lint/correctness/useExhaustiveDependencies: each of them moves the row or the bar.
-  useLayoutEffect(keepEditedRowInView, [bar.height, openRows, errorPaths]);
+  useLayoutEffect(keepEditedRowInView, [
+    bar.height,
+    openRows,
+    errorPaths,
+    changes.length,
+  ]);
   // A row that opens gets its focus only after that.
   // biome-ignore lint/correctness/useExhaustiveDependencies: each opened row counts.
   useEffect(keepEditedRowInView, [openRows]);

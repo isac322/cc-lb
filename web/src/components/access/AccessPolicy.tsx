@@ -303,9 +303,13 @@ function PolicyDialog({
     write.reset();
     setReviewing(false);
   };
-  useOverlayHistory(true, () => {
-    if (!write.isPending) guard.guardClose(onClose);
-  });
+  // Back, Escape and a press outside go one step back; Close leaves.
+  const requestClose = (reason?: string) => {
+    if (write.isPending) return;
+    if (asking && reason !== 'close-press') leaveReview();
+    else guard.guardClose(onClose);
+  };
+  useOverlayHistory(true, requestClose);
   // The pressed button goes away with its step.
   const backRef = useRef<HTMLButtonElement>(null);
   const saveRef = useRef<HTMLButtonElement>(null);
@@ -319,8 +323,8 @@ function PolicyDialog({
     <>
       <Modal
         open
-        onOpenChange={(open) => {
-          if (!open && !write.isPending) guard.guardClose(onClose);
+        onOpenChange={(open, { reason }) => {
+          if (!open) requestClose(reason);
         }}
         preventDismiss={write.isPending}
         title={

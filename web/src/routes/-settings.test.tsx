@@ -598,6 +598,69 @@ describe('editing', () => {
     expect(saveBar().textContent).toContain('3 changes');
   });
 
+  it('does not bring an undone or defaulted value back with Escape', async () => {
+    const { user } = await openSettings();
+    const name = 'Wait for requests at shutdown';
+    await edit(user, name, '44');
+    await user.click(screen.getByRole('button', { name: `Done with ${name}` }));
+    for (const [press, stored] of [
+      [`Undo change to ${name}`, 30],
+      [`Use default for ${name}: 1 minute`, undefined],
+    ] as const) {
+      await user.click(screen.getByRole('button', { name: `Edit ${name}` }));
+      await user.click(screen.getByRole('button', { name: press }));
+      await user.keyboard('{Escape}');
+      expect(screen.queryByRole('alertdialog')).toBeNull();
+      expect(screen.queryByRole('textbox', { name })).toBeNull();
+      expect(currentDraft()?.value).toHaveProperty(
+        'timeouts',
+        stored === undefined
+          ? { upstream_total_secs: 600 }
+          : { upstream_total_secs: 600, drain_secs: stored },
+      );
+    }
+    // What is typed after that is asked about as ever.
+    const field = await edit(user, name, '50');
+    await user.click(
+      screen.getByRole('button', { name: `Undo change to ${name}` }),
+    );
+    await user.clear(field);
+    await user.type(field, '7{Escape}');
+    expect(await screen.findByRole('alertdialog')).toBeDefined();
+  });
+
+  it('leaves a saved row with Escape as it was saved', async () => {
+    const { user } = await openSettings();
+    const name = 'Wait for requests at shutdown';
+    await edit(user, name, '44');
+    const dialog = await review(user);
+    await user.click(
+      within(dialog).getByRole('button', { name: 'Save 1 change' }),
+    );
+    expect(
+      await screen.findByText('1 change saved. Restart cc-lb to apply it.'),
+    ).toBeDefined();
+    await user.click(screen.getByRole('textbox', { name }));
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(row('timeouts.drain_secs').textContent).toContain('44 seconds');
+    expect(
+      screen.queryByRole('region', { name: 'Unsaved settings' }),
+    ).toBeNull();
+  });
+
+  it('keeps toasts off the field and the buttons of an opened row', async () => {
+    const { user } = await openSettings();
+    await user.click(
+      screen.getByRole('button', { name: 'Edit Upstream total timeout' }),
+    );
+    for (const control of [
+      screen.getByRole('textbox', { name: 'Upstream total timeout' }),
+      screen.getByRole('button', { name: 'Done with Upstream total timeout' }),
+    ])
+      expect(control.closest('[data-toast-clear]')).not.toBeNull();
+  });
+
   it('takes pasted spaces and the number format of the page', async () => {
     const { user } = await openSettings();
     await edit(user, 'Public proxy URL', ' https://proxy.example.com ');
@@ -1331,6 +1394,26 @@ describe('sign-in changes', () => {
     );
   });
 
+  it('closes the providers whose list is put back', async () => {
+    const { user } = await openSettings('/settings?category=identity');
+    await user.click(
+      screen.getByRole('button', { name: 'Edit sign-in provider primary' }),
+    );
+    await edit(user, 'primary, token variable', 'OTHER_TOKEN');
+    await user.click(
+      screen.getByRole('button', { name: 'Undo changes to this list' }),
+    );
+    expect(
+      screen.queryByRole('textbox', { name: 'primary, token variable' }),
+    ).toBeNull();
+    await user.click(
+      screen.getByRole('button', { name: 'Edit sign-in provider primary' }),
+    );
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(JSON.stringify(currentDraft()?.value)).not.toContain('OTHER_TOKEN');
+  });
+
   it('takes an added provider away with Escape', async () => {
     const { user } = await openSettings('/settings?category=identity');
     await user.click(
@@ -1924,11 +2007,29 @@ describe('finding a setting', () => {
       ['new york', 'America/New York', 'America/New_York'],
       ['utc', 'UTC', 'UTC'],
     ] as const) {
-      await user.clear(zone);
-      await user.type(zone, typed);
+      // The field keeps the focus after a choice; typing starts over.
+      await user.click(zone);
+      await user.keyboard(typed);
       await user.click(await screen.findByRole('option', { name }));
       expect(JSON.stringify(localStorage)).toContain(stored);
     }
+  });
+
+  it('keeps a letter typed before the next frame', async () => {
+    const { user } = await openSettings('/settings?category=display');
+    const zone = screen.getByRole<HTMLInputElement>('combobox', {
+      name: 'Time zone',
+    });
+    const frames: FrameRequestCallback[] = [];
+    const later = vi
+      .spyOn(window, 'requestAnimationFrame')
+      .mockImplementation((frame) => frames.push(frame));
+    await user.click(zone);
+    await user.keyboard('s');
+    later.mockRestore();
+    for (const frame of frames) act(() => frame(0));
+    expect(zone.value).toBe('s');
+    expect(zone.selectionStart).toBe(zone.selectionEnd);
   });
 
   it('says when nothing matches', async () => {

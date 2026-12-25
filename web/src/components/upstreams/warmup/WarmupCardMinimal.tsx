@@ -49,7 +49,7 @@ import { Select } from '../../ui/Select';
 import { WindowSwatch } from '../../ui/WindowSwatch';
 import { ANCHOR_CLASS } from '../connect/parts';
 import { SetupRow } from '../SetupRow';
-import { useUndoRevision } from '../undoRevision';
+import { useUndoUpstream } from '../undoUpstream';
 import { OUTCOME_LABEL, REASON_LABEL } from './parts/copy';
 import { laneFailureAttempt } from './parts/warmupViewModel';
 import { WarmupHistoryDrawer } from './WarmupHistoryDrawer';
@@ -422,7 +422,7 @@ function WarmupCardMinimalInner({
   // Asked only when the plugin in use has settings that would be lost.
   const [confirmPluginOpen, setConfirmPluginOpen] = useState(false);
   const [confirmPluginValue, setConfirmPluginValue] = useState('');
-  const undoRevision = useUndoRevision();
+  const undoUpstream = useUndoUpstream();
   const runReasonId = useId();
   const unavailableFireLane =
     fireLaneChoice !== 'both' && !fireLaneChoices.includes(fireLaneChoice)
@@ -474,20 +474,20 @@ function WarmupCardMinimalInner({
       setRevisionOverride(null);
       undoToast({
         key: `upstream:${upstream.id}:warmup`,
-        message: `Warm-up turned ${wasOn ? 'off' : 'on'} for ${upstream.name}`,
+        message: `Warm-up for ${upstream.name} is ${wasOn ? 'off' : 'on'}`,
         onUndo: () => {
-          updateSettings
-            .mutateAsync({
-              id: upstream.id,
-              spec_revision: undoRevision(
-                updated,
-                (now) => now.warmup_enabled === !wasOn,
-              ),
-              body: { warmup_enabled: wasOn },
-            })
-            .catch((err: unknown) =>
-              reportFailure('The change was not undone', err),
-            );
+          undoUpstream(
+            updated,
+            (now) => now.warmup_enabled === !wasOn,
+            (spec_revision) =>
+              updateSettings.mutateAsync({
+                id: upstream.id,
+                spec_revision,
+                body: { warmup_enabled: wasOn },
+              }),
+          ).catch((err: unknown) =>
+            reportFailure(`Warm-up for ${upstream.name} not changed back`, err),
+          );
         },
       });
     } catch (err) {
@@ -495,7 +495,10 @@ function WarmupCardMinimalInner({
         setStaleRevisionVisible(true);
         setRevisionOverride(currentRevisionFromError(err));
       } else {
-        reportFailure('Warm-up was not changed', err);
+        reportFailure(
+          `Warm-up for ${upstream.name} was not turned ${wasOn ? 'off' : 'on'}`,
+          err,
+        );
       }
     }
   };
@@ -524,7 +527,7 @@ function WarmupCardMinimalInner({
         next,
         revisionOverride ?? upstream.spec_revision,
       );
-      const message = `Warm-up of ${upstream.name} uses ${
+      const message = `Warm-up for ${upstream.name} uses ${
         next ? pluginNameOf(next) : 'the default request'
       }`;
       if (settingsLost) toast.success(message);
@@ -533,15 +536,16 @@ function WarmupCardMinimalInner({
           key: `upstream:${upstream.id}:warmup-plugin`,
           message,
           onUndo: () => {
-            putPlugin(
-              previous,
-              undoRevision(
-                updated,
-                (now) =>
-                  (now.warmup_dialect_plugin?.wasm_registry_id ?? '') === next,
-              ),
+            undoUpstream(
+              updated,
+              (now) =>
+                (now.warmup_dialect_plugin?.wasm_registry_id ?? '') === next,
+              (specRevision) => putPlugin(previous, specRevision),
             ).catch((err: unknown) =>
-              reportFailure('The change was not undone', err),
+              reportFailure(
+                `Warm-up for ${upstream.name} not changed back`,
+                err,
+              ),
             );
           },
         });
@@ -555,7 +559,7 @@ function WarmupCardMinimalInner({
         return;
       }
       setPendingPluginValue(null);
-      reportFailure('The request plugin was not changed', err);
+      reportFailure(`Request plugin for ${upstream.name} was not changed`, err);
     } finally {
       setConfirmPluginOpen(false);
     }
@@ -601,10 +605,8 @@ function WarmupCardMinimalInner({
         const lane = targets[index];
         const name = laneName(lane);
         if (result.status === 'rejected') {
-          const message = 'The warm-up did not run';
-          const laneMessage = name ? `${name}: ${message}` : message;
           reportFailure(
-            mounted ? laneMessage : `${upstreamName}: ${laneMessage}`,
+            `Warm-up for ${upstreamName} did not run${name ? ` for ${name}` : ''}`,
             result.reason,
           );
           return;
@@ -612,10 +614,8 @@ function WarmupCardMinimalInner({
         const res: FireNowResponse = result.value;
         if (res.fired) {
           firedAny = true;
-          const message = name
-            ? COPY.fireSuccessLaneTemplate.replace('{lane}', name)
-            : COPY.fireSuccess;
-          toast.success(mounted ? message : `${upstreamName}: ${message}`, {
+          const sent = `Warm-up for ${upstreamName} sent`;
+          toast.success(name ? `${sent} to ${name}` : sent, {
             duration: TOAST_DURATIONS.success,
           });
         } else if (res.reason === 'lease_held') {
@@ -765,6 +765,7 @@ function WarmupCardMinimalInner({
               checked={upstream.warmup_enabled}
               data-testid="warmup-switch"
               disabled={!canEdit}
+              loading={settingsPending}
               title={canEdit ? undefined : 'Your role cannot change warm-up'}
               onChange={() => void handleToggle()}
               className="ml-1"

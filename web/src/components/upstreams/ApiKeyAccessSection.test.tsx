@@ -490,10 +490,11 @@ describe('ApiKeyAccessSection rows', () => {
     expect(within(section).queryByLabelText('Workspace ID')).toBeNull();
     fireEvent.click(
       await screen.findByRole('button', {
-        name: /^Undo: Workspace of API Key Primary set to/,
+        name: /^Undo: Workspace for API Key Primary set to/,
       }),
     );
 
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalled());
     expect(mutateAsync).toHaveBeenCalledWith({
       id: 'upstream-api-key',
       body: { workspace_id: 'wrkspc_01PreviewProd7c1e' },
@@ -501,7 +502,8 @@ describe('ApiKeyAccessSection rows', () => {
     });
     await waitFor(() =>
       expect(error).toHaveBeenCalledWith(
-        'Undo failed: conflict. Edit the workspace to pick the previous one.',
+        'Workspace for API Key Primary was not changed back',
+        { description: undefined },
       ),
     );
   });
@@ -614,7 +616,7 @@ describe('UI-AC-08 Change workspace from the list', () => {
     );
     expect(
       await screen.findByRole('button', {
-        name: 'Undo: Workspace of API Key Primary set to Staging',
+        name: 'Undo: Workspace for API Key Primary set to Staging',
       }),
     ).toBeDefined();
   });
@@ -654,7 +656,7 @@ describe('UI-AC-08 Change workspace from the list', () => {
       within(section).getByRole('button', { name: 'Save workspace' }),
     );
     expect(success).toHaveBeenCalledWith(
-      'Workspace of API Key Primary set to wrkspc_…00aa',
+      'Workspace for API Key Primary set to wrkspc_…00aa',
     );
   });
 
@@ -857,10 +859,10 @@ describe('UI-AC-10 workspace list outcomes', () => {
     );
     const section = openEditor();
     const alert = within(section).getByRole('alert');
-    expect(alert.textContent).toContain('Could not load workspaces:');
+    expect(alert.textContent).toContain('Could not load workspaces');
     fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }));
     expect(refetch).toHaveBeenCalledTimes(1);
-    fireEvent.click(within(alert).getByRole('button', { name: 'Enter ID' }));
+    fireEvent.click(within(section).getByRole('button', { name: 'Enter ID' }));
     expect(within(section).getByLabelText('Workspace ID')).toBeDefined();
     expect(toastError).not.toHaveBeenCalled();
   });
@@ -938,7 +940,7 @@ describe('UI-AC-16 header Re-check failure', () => {
     const section = renderAccess(FULL);
     const alerts = within(section).getAllByRole('alert');
     expect(alerts).toHaveLength(1);
-    expect(alerts[0]?.textContent).toBe('The check did not run: timed out');
+    expect(alerts[0]?.textContent).toBe('The check did not run. timed out');
     // First in the body: before the Endpoint row.
     expect(
       alerts[0]?.compareDocumentPosition(

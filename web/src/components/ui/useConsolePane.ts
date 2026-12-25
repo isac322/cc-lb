@@ -6,6 +6,17 @@ import {
   useState,
 } from 'react';
 import { scrollParentOf } from '../kit/scrollParent';
+import { SHORT_QUERY } from '../layout/useMediaQuery';
+import {
+  PANE_SELECTOR,
+  type Place,
+  pageBox,
+  placeOf,
+  ROW_SELECTOR,
+  restorePlace,
+  rowOf,
+  shellTop,
+} from './readingPlace';
 
 /** Five one-line rows and their header, so larger text asks for more room. */
 const MIN_ROWS_REM = 15;
@@ -13,20 +24,9 @@ const MIN_ROWS_REM = 15;
 const MIN_CARDS_REM = 23.5;
 /** Room beyond that before the page stands still again. */
 const SPARE_PX = 8;
-const PANE_SELECTOR = '[data-console-pane]';
-/** Rows that open something; a pinned day heading keeps no place. */
-const ROW_SELECTOR = 'tr[tabindex]';
+/** How long rows may take to settle after the page got another width. */
+const REFLOW_MS = 500;
 const LINE_PX = 40;
-
-interface Place {
-  row: Element;
-  offset: number;
-}
-
-const shellTop = () =>
-  Number.parseFloat(
-    getComputedStyle(document.documentElement).getPropertyValue('--shell-top'),
-  ) || 0;
 
 /** The height left for rows once everything else of the frame has its own. */
 function rowsRoom(frame: HTMLElement, pane: HTMLElement, room: number): number {
@@ -57,35 +57,12 @@ function rowsRoom(frame: HTMLElement, pane: HTMLElement, room: number): number {
   );
 }
 
-/** The first row on screen, unless the list is at its top. */
-function placeOf(pane: HTMLElement, panes: boolean): Place | null {
-  const top = pane.getBoundingClientRect().top;
-  const edge = panes ? top : shellTop();
-  if (panes ? pane.scrollTop <= 0 : top >= edge) return null;
-  for (const row of pane.querySelectorAll(ROW_SELECTOR)) {
-    const rect = row.getBoundingClientRect();
-    if (rect.bottom > edge) return { row, offset: rect.top - edge };
-  }
-  return null;
-}
-
-function restorePlace(pane: HTMLElement, panes: boolean, place: Place | null) {
-  if (place && !place.row.isConnected) return;
-  const page = document.scrollingElement ?? document.documentElement;
-  if (panes) page.scrollTop = 0;
-  if (!place) {
-    if (panes) pane.scrollTop = 0;
-    return;
-  }
-  const edge = panes ? pane.getBoundingClientRect().top : shellTop();
-  (panes ? pane : page).scrollTop +=
-    place.row.getBoundingClientRect().top - edge - place.offset;
-}
-
 /**
  * Decides what scrolls on a console page: only the rows while they have a
- * useful height, else the page. `data-panes` on the frame carries the answer.
- * It is set before the browser paints, so neither state is ever half shown.
+ * useful height, else the page, as always on a short screen, where the shell's
+ * bars scroll away with it. `data-panes` on the frame carries the answer.
+ * It is set before the browser paints, so neither state is ever half shown. The
+ * row being read stays in place when the window changes.
  * `room` is an element as tall as the screen between the shell's bars.
  */
 export function useConsolePanes(
@@ -100,10 +77,28 @@ export function useConsolePanes(
     if (!frame || !room) return;
     let pane: HTMLElement | null = null;
     let settle = 0;
+    let width = frame.clientWidth;
+    /** The place of the reader's last scroll: a reflow moves the rows first. */
+    let reading: Place | null = null;
+    let settling: ReturnType<typeof setTimeout> | undefined;
+    const endSettling = () => {
+      clearTimeout(settling);
+      settling = undefined;
+      // Whatever scrolled meanwhile was not taken for reading.
+      if (pane) reading = placeOf(pane, 'panes' in frame.dataset);
+    };
+    const startSettling = () => {
+      clearTimeout(settling);
+      settling = setTimeout(endSettling, REFLOW_MS);
+    };
     const observer =
       typeof ResizeObserver === 'undefined'
         ? null
         : new ResizeObserver(() => measure());
+    const keepPlace = () => {
+      if (!pane || !reading || settling === undefined) return;
+      restorePlace(pane, 'panes' in frame.dataset, reading);
+    };
     const measure = () => {
       if (!pane?.isConnected) {
         if (pane) observer?.unobserve(pane);
@@ -119,21 +114,33 @@ export function useConsolePanes(
         ? MIN_CARDS_REM
         : MIN_ROWS_REM;
       const wanted = least * rem + (now ? 0 : SPARE_PX);
+      const isShort =
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia(SHORT_QUERY).matches;
       const next =
-        pane !== null && rowsRoom(frame, pane, room.offsetHeight) >= wanted;
-      if (next === now) return;
-      const place = pane && placeOf(pane, now);
+        !isShort &&
+        pane !== null &&
+        rowsRoom(frame, pane, room.offsetHeight) >= wanted;
+      if (frame.clientWidth !== width) {
+        width = frame.clientWidth;
+        startSettling();
+      }
+      if (next === now) {
+        keepPlace();
+        return;
+      }
+      if (pane && !(reading && rowOf(pane, reading))) {
+        reading = placeOf(pane, now);
+      }
+      startSettling();
       if (next) frame.dataset.panes = '';
       else delete frame.dataset.panes;
       setPanes(next);
       if (!pane) return;
-      const target = pane;
-      restorePlace(target, next, place);
+      restorePlace(pane, next, reading);
       // Rows take their new width one frame later.
       cancelAnimationFrame(settle);
-      if (place) {
-        settle = requestAnimationFrame(() => restorePlace(target, next, place));
-      }
+      settle = requestAnimationFrame(keepPlace);
     };
     measure();
     observer?.observe(frame);
@@ -141,13 +148,36 @@ export function useConsolePanes(
     const swaps = new MutationObserver((changes) => {
       const layout = changes.some(({ type }) => type === 'attributes');
       if (layout || !pane?.isConnected) measure();
+      else keepPlace();
     });
     swaps.observe(frame, {
       childList: true,
       subtree: true,
       attributeFilter: ['data-rows'],
     });
+    const onScroll = ({ target }: Event) => {
+      if (!pane || settling !== undefined) return;
+      if (target === pane || target === document) {
+        reading = placeOf(pane, 'panes' in frame.dataset);
+      }
+    };
+    const onInput = () => {
+      if (settling !== undefined) endSettling();
+    };
+    const inputs = ['wheel', 'touchmove', 'keydown', 'pointerdown'] as const;
+    document.addEventListener('scroll', onScroll, {
+      capture: true,
+      passive: true,
+    });
+    for (const type of inputs) {
+      window.addEventListener(type, onInput, { capture: true, passive: true });
+    }
     return () => {
+      clearTimeout(settling);
+      document.removeEventListener('scroll', onScroll, { capture: true });
+      for (const type of inputs) {
+        window.removeEventListener(type, onInput, { capture: true });
+      }
       observer?.disconnect();
       swaps.disconnect();
       cancelAnimationFrame(settle);
@@ -254,8 +284,7 @@ export function isBelowTop(pane: HTMLElement): boolean {
 export function scrollToFirstRow(pane: HTMLElement) {
   pane.scrollTop = 0;
   const above = pane.getBoundingClientRect().top - shellTop();
-  const page = document.scrollingElement;
-  if (above < 0 && page) page.scrollTop += above;
+  if (above < 0) pageBox().scrollTop += above;
 }
 
 /**

@@ -201,7 +201,8 @@ export function PluginCatalog({
 }) {
   const registry = usePluginRegistry();
   const [pendingDelete, setPendingDelete] = useState<PluginEntry | null>(null);
-  const deletedRow = useRef(0);
+  /** Whose deletion was asked last, and its row; kept while the dialog closes. */
+  const asked = useRef({ id: '', row: 0 });
   const rows = () => [
     ...document.querySelectorAll<HTMLElement>('tr[data-plugin-id]'),
   ];
@@ -280,9 +281,12 @@ export function PluginCatalog({
               plugins={group.plugins}
               onSelect={onSelectPlugin}
               onDelete={(plugin) => {
-                deletedRow.current = rows().findIndex(
-                  (row) => row.dataset.pluginId === plugin.id,
-                );
+                asked.current = {
+                  id: plugin.id,
+                  row: rows().findIndex(
+                    (row) => row.dataset.pluginId === plugin.id,
+                  ),
+                };
                 setPendingDelete(plugin);
               }}
             />
@@ -298,9 +302,9 @@ export function PluginCatalog({
         // Back to the menu; without it, to the row that took its place.
         finalFocus={() => {
           const left = rows();
-          return left.some((row) => row.dataset.pluginId === pendingDelete?.id)
+          return left.some((row) => row.dataset.pluginId === asked.current.id)
             ? true
-            : (left[Math.min(deletedRow.current, left.length - 1)] ??
+            : (left[Math.min(asked.current.row, left.length - 1)] ??
                 document.getElementById(PAGE_TITLE_ID));
         }}
       />

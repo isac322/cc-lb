@@ -1,4 +1,10 @@
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from '@testing-library/react';
 import { useState } from 'react';
 import { afterEach, expect, it } from 'vitest';
 import { type LimitRowData, LimitRows } from '../LimitRows';
@@ -26,15 +32,26 @@ function Rows() {
   );
 }
 
-it('Escape puts all limits back, and the reset moment opens without a mouse', async () => {
+it('a press on a row marks its limit and shows when it resets', async () => {
   render(<Rows />);
   const weekly = screen.getByRole('button', { name: /Weekly limit/ });
   fireEvent.click(weekly);
   expect(weekly.getAttribute('aria-pressed')).toBe('true');
+  expect(await screen.findByText(/^Resets .*\d/)).toBeDefined();
+  fireEvent.click(weekly);
+  await waitFor(() => expect(screen.queryByText(/^Resets .*\d/)).toBeNull());
+});
+
+it('Escape puts all limits back', () => {
+  render(<Rows />);
+  const weekly = screen.getByRole('button', { name: /Weekly limit/ });
+  fireEvent.click(weekly);
   fireEvent.keyDown(weekly, { key: 'Escape' });
   expect(weekly.getAttribute('aria-pressed')).toBe('false');
+});
 
-  const [reset] = screen.getAllByRole('button', { name: /resets in/ });
-  fireEvent.click(reset as HTMLElement);
+it('rows without a chart still tell the reset moment without a mouse', async () => {
+  render(<LimitRows limits={[limit('5h', 'Session limit')]} />);
+  fireEvent.click(screen.getByRole('button', { name: /resets in/ }));
   expect(await screen.findByText(/^Resets .*\d/)).toBeDefined();
 });

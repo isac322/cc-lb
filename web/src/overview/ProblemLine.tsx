@@ -52,7 +52,7 @@ export function ProblemLine({
           aria-expanded={open}
           aria-controls={open ? listId : undefined}
           onClick={() => setShown(open ? undefined : 'open')}
-          className="flex min-h-11 w-full items-center gap-3 rounded-md px-4 py-1.5 text-left text-body hover:bg-overlay-5 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+          className="press flex min-h-11 w-full items-center gap-3 rounded-md px-4 py-1.5 text-left text-body hover:bg-overlay-5 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
         >
           <Icon
             aria-hidden="true"

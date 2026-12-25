@@ -1,6 +1,7 @@
 import { getRouteApi, useLocation } from '@tanstack/react-router';
 import { Copy, FileClock, KeyRound, List, Power, Trash2 } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { toast } from 'sonner';
 import { useOrdinaryPermission } from '../../../lib/authSession';
 import { failureText, reportFailure } from '../../../lib/errors';
 import { auditLink, logsLink } from '../../../lib/links';
@@ -36,7 +37,11 @@ import {
   CacheKeepaliveUnavailable,
 } from '../cache-keepalive/CacheKeepaliveCard';
 import { routerPreferenceOf } from '../routing/model';
-import { useRefreshOnConflict, useSingleWrite } from './accessMutations';
+import {
+  useRefreshOnConflict,
+  useSingleWrite,
+  useUndoOnPrincipal,
+} from './accessMutations';
 import { CostSection } from './CostSection';
 import { KeysTab } from './KeysTab';
 import { KIND_LABEL, type PrincipalView } from './model';
@@ -134,7 +139,15 @@ export function PrincipalDetail({
   const once = useSingleWrite(principal.id);
   const refresh = useRefreshOnConflict();
   const writing = usePrincipalWritePending(principal.id) > 0;
+  const undoOnPrincipal = useUndoOnPrincipal();
   const [dialog, setDialog] = useState<'off' | 'delete' | null>(null);
+  const offDialogShown = useRef(false);
+  useEffect(() => {
+    offDialogShown.current = dialog === 'off';
+    return () => {
+      offDialogShown.current = false;
+    };
+  }, [dialog]);
 
   // What this principal can reach decides which provider features apply to it.
   const reachable = (inventory.data?.upstreams ?? []).filter(
@@ -191,35 +204,50 @@ export function PrincipalDetail({
       ? [{ text: `Last seen ${numbers.ago(Date.now() / 1000 - lastUsed)}` }]
       : [];
 
-  const setEnabled = (enabled: boolean, revision: number, undo: boolean) =>
-    once(() =>
-      toggle.mutate(
-        { id: principal.id, enabled, revision },
-        {
-          onSuccess: (saved) => {
-            setDialog(null);
-            if (!undo) return;
-            undoToast({
-              key: `principal:${principal.id}:enabled`,
-              message: enabled
-                ? `${principal.name} is on`
-                : `${principal.name} is off`,
-              onUndo: () => setEnabled(!enabled, saved.revision, false),
-            });
-          },
-          onError: (error) => {
-            refresh(error);
-            // Turning off shows the failure in its dialog.
-            if (enabled || !undo) {
-              reportFailure(
-                `${principal.name} was not turned ${enabled ? 'on' : 'off'}`,
-                error,
-              );
-            }
-          },
-        },
-      ),
+  // Results are taken from the promise: the callbacks of `mutate` do not run
+  // once another principal or page is open.
+  const notSwitched = (enabled: boolean, error: unknown) => {
+    refresh(error);
+    reportFailure(
+      `${principal.name} was not turned ${enabled ? 'on' : 'off'}`,
+      error,
     );
+  };
+  const undoEnabled = async (saved: Principal) => {
+    const enabled = !saved.enabled;
+    try {
+      await undoOnPrincipal(saved, (now) =>
+        toggle.mutateAsync({
+          id: saved.id,
+          enabled,
+          revision: now.revision,
+        }),
+      );
+      toast.success(`${principal.name} is ${enabled ? 'on' : 'off'}`);
+    } catch (error) {
+      notSwitched(enabled, error);
+    }
+  };
+  const setEnabled = (enabled: boolean) =>
+    once(async () => {
+      try {
+        const saved = await toggle.mutateAsync({
+          id: principal.id,
+          enabled,
+          revision: principal.revision,
+        });
+        setDialog((open) => (open === 'off' ? null : open));
+        undoToast({
+          key: `principal:${principal.id}:enabled`,
+          message: `${principal.name} is ${enabled ? 'on' : 'off'}`,
+          onUndo: () => void undoEnabled(saved),
+        });
+      } catch (error) {
+        // The dialog shows the failure itself while it is open.
+        if (offDialogShown.current) refresh(error);
+        else notSwitched(enabled, error);
+      }
+    });
 
   const noEdit = 'Your role cannot change principals.';
   const menu: OverflowMenuItem[] = [
@@ -269,10 +297,7 @@ export function PrincipalDetail({
           ? 'Wait for the change in progress.'
           : undefined
         : noEdit,
-      onSelect: () =>
-        principal.enabled
-          ? setDialog('off')
-          : setEnabled(true, principal.revision, true),
+      onSelect: () => (principal.enabled ? setDialog('off') : setEnabled(true)),
     },
     {
       id: 'delete',
@@ -324,9 +349,10 @@ export function PrincipalDetail({
           enabled={principal.enabled}
           switchLabel={`Requests from ${principal.name}`}
           onEnabledChange={(next) =>
-            next ? setEnabled(true, principal.revision, true) : setDialog('off')
+            next ? setEnabled(true) : setDialog('off')
           }
-          enabledDisabled={!canEdit || writing}
+          enabledDisabled={!canEdit}
+          enabledLoading={writing}
           pendingLabel={
             toggle.isPending
               ? toggle.variables.enabled
@@ -406,7 +432,7 @@ export function PrincipalDetail({
           setDialog(null);
           toggle.reset();
         }}
-        onConfirm={() => setEnabled(false, principal.revision, true)}
+        onConfirm={() => setEnabled(false)}
       />
       <DeletePrincipalDialog
         open={canDelete && dialog === 'delete'}

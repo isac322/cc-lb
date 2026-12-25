@@ -97,7 +97,7 @@ function SortButton({
     <button
       type="button"
       className={cx(
-        'group inline-flex min-h-11 items-center gap-1 rounded-sm text-left hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 lg:min-h-6',
+        'press group inline-flex min-h-11 items-center gap-1 rounded-sm text-left hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 lg:min-h-6',
         // The arrow goes first so the words end where the figures end.
         numeric && 'flex-row-reverse',
         announce && active && 'text-text',
@@ -199,7 +199,7 @@ function PeerLink({
     <a
       href={linkHref(linkTo(id))}
       aria-label={label}
-      className="touch-target relative z-10 inline-block min-h-6 rounded-xs text-accent-text wrap-anywhere hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+      className="press touch-target relative z-10 inline-block min-h-6 rounded-xs text-accent-text wrap-anywhere hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
       onClick={(event) => {
         if (wantsNewTab(event)) return;
         event.preventDefault();

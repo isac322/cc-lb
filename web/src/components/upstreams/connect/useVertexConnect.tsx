@@ -1,5 +1,5 @@
 import { useQueryClient } from '@tanstack/react-query';
-import { Field as SdkField } from '@ui-sdk/react/field';
+import { FieldError, Field as SdkField } from '@ui-sdk/react/field';
 import { Input } from '@ui-sdk/react/input';
 import { Textarea } from '@ui-sdk/react/textarea';
 import { KeyRound, UserRound } from 'lucide-react';
@@ -41,6 +41,7 @@ import {
   nameConflict,
   saveErrorMessage,
   takenUpstreamNames,
+  useSingleFlight,
 } from './saving';
 
 type VertexConnectMode = 'express' | 'cloud_api_key' | 'credential';
@@ -120,7 +121,7 @@ export function useVertexConnect({
   const installCredential = useInstallUpstreamGoogleCredential();
   const credentialRead = useRef(0);
   const [pickerRevision, setPickerRevision] = useState(0);
-  const saveInFlight = useRef(false);
+  const once = useSingleFlight();
   const [opened] = useState(replace);
   const [savedUpstream, setSavedUpstream] = useState(replace);
   const [saving, setSaving] = useState(false);
@@ -313,8 +314,7 @@ export function useVertexConnect({
   };
 
   const save = async () => {
-    if (busy || saveInFlight.current || (!targetChanged && !hasSecret)) return;
-    saveInFlight.current = true;
+    if (busy || (!targetChanged && !hasSecret)) return;
     setSaving(true);
     setRequestError(null);
     setNameError(null);
@@ -374,7 +374,6 @@ export function useVertexConnect({
       if (conflict !== null) setNameError(conflict);
       else setRequestError(saveErrorMessage(error));
     } finally {
-      saveInFlight.current = false;
       setSaving(false);
     }
   };
@@ -521,7 +520,8 @@ export function useVertexConnect({
                 ? 'Leave blank to keep the current credential.'
                 : undefined
             }
-            error={fieldError ?? undefined}
+            // An error about typed text stands at the text box below.
+            error={(credentialText ? null : fieldError) ?? undefined}
             required={!(opened && canEditTarget)}
           >
             <FileInput
@@ -553,7 +553,10 @@ export function useVertexConnect({
               }}
             />
             {/* Keep the outer label bound to the file picker. */}
-            <SdkField className="contents">
+            <SdkField
+              className="contents"
+              invalid={fieldError !== null && credentialText !== ''}
+            >
               <Textarea
                 className={cx(INPUT_CLASS, 'mt-2 min-h-24 font-mono text-data')}
                 aria-label="Paste credential JSON"
@@ -576,6 +579,15 @@ export function useVertexConnect({
                   loadCredential(text);
                 }}
               />
+              {fieldError && credentialText ? (
+                <FieldError
+                  match
+                  render={<span />}
+                  className="text-caption text-danger-text"
+                >
+                  {fieldError}
+                </FieldError>
+              ) : null}
             </SdkField>
             {credential ? (
               <p className="mt-1 text-body-sm text-text">
@@ -689,13 +701,13 @@ export function useVertexConnect({
   const unfinished = opened ? null : savedUpstream;
   let submit: (() => void) | undefined;
   if (revertingFromWif) {
-    if (credential) submit = () => void save();
+    if (credential) submit = () => void once(save);
   } else if (step === 'input') {
     if (hasSecret || credentialText.trim() || targetChanged) {
       submit = () => void check();
     }
   } else if (step === 'finish' && (opened || name.trim())) {
-    submit = () => void save();
+    submit = () => void once(save);
   }
 
   return {

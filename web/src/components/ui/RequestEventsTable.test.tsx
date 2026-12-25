@@ -401,6 +401,28 @@ describe('RequestEventsTable', () => {
     expect(rowOf('a').getAttribute('aria-current')).toBe('true');
   });
 
+  it('opens a request in place by a click on its time, where ages tick', async () => {
+    const user = userEvent.setup();
+    render(
+      <RequestEventsTable
+        compact
+        events={[event('a')]}
+        principalNameMap={principalNameMap}
+      />,
+    );
+    let leaves = false;
+    const onClick = (click: MouseEvent) => {
+      leaves = !click.defaultPrevented;
+      click.preventDefault();
+    };
+    window.addEventListener('click', onClick);
+    const time = rowOf('a').querySelector('a [title]') as HTMLElement;
+    await user.click(time);
+    window.removeEventListener('click', onClick);
+    expect(leaves).toBe(false);
+    expect(rowOf('a').getAttribute('aria-current')).toBe('true');
+  });
+
   it('names missing values, and never a cache hit without a prompt', () => {
     render(
       <RequestEventsTable

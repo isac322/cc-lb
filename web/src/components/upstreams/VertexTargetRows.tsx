@@ -23,7 +23,7 @@ import {
   fallbackLocationsWords,
 } from './FallbackLocations';
 import { STALE_EDITOR_MESSAGE } from './staleRevision';
-import { useUndoRevision } from './undoRevision';
+import { useUndoUpstream } from './undoUpstream';
 
 type Target = Pick<
   UpdateUpstreamRequest,
@@ -40,7 +40,7 @@ function TargetEditor({
   children,
 }: {
   upstream: Upstream;
-  /** What is edited, e.g. "the location". */
+  /** What is edited, as a toast begins with it. */
   subject: string;
   /** The changed values with the ones they replace; null while nothing did. */
   change: { next: Target; previous: Target } | null;
@@ -49,7 +49,7 @@ function TargetEditor({
   children: (saving: boolean) => ReactNode;
 }) {
   const update = useUpdateUpstream({ inlineError: true });
-  const undoRevision = useUndoRevision();
+  const undoUpstream = useUndoUpstream();
   // A newer save by someone else must be refused, not overwritten.
   const [openedRevision] = useState(upstream.spec_revision);
   const guard = useDirtyGuard({
@@ -69,24 +69,27 @@ function TargetEditor({
       });
       undoToast({
         key: `upstream:${upstream.id}:vertex-target`,
-        message: `Changed ${subject} of ${upstream.name}`,
+        message: `${subject} for ${upstream.name} changed`,
         onUndo: () => {
-          update
-            .mutateAsync({
-              id: upstream.id,
-              spec_revision: undoRevision(
-                saved,
-                ({ vertex }) =>
-                  vertex?.project_id === saved.vertex?.project_id &&
-                  vertex?.location === saved.vertex?.location &&
-                  formatLocationList(vertex?.fallback_locations) ===
-                    formatLocationList(saved.vertex?.fallback_locations),
-              ),
-              body: previous,
-            })
-            .catch((error: unknown) =>
-              reportFailure('The change was not undone', error),
-            );
+          undoUpstream(
+            saved,
+            ({ vertex }) =>
+              vertex?.project_id === saved.vertex?.project_id &&
+              vertex?.location === saved.vertex?.location &&
+              formatLocationList(vertex?.fallback_locations) ===
+                formatLocationList(saved.vertex?.fallback_locations),
+            (spec_revision) =>
+              update.mutateAsync({
+                id: upstream.id,
+                spec_revision,
+                body: previous,
+              }),
+          ).catch((error: unknown) =>
+            reportFailure(
+              `${subject} for ${upstream.name} not changed back`,
+              error,
+            ),
+          );
         },
       });
       onClose();
@@ -119,7 +122,7 @@ function TargetEditor({
         <p role="alert" className="text-body-sm text-danger-text">
           {isStaleRevision(update.error)
             ? STALE_EDITOR_MESSAGE
-            : (serverSentence(update.error) ?? `Could not change ${subject}.`)}
+            : (serverSentence(update.error) ?? `${subject} not changed.`)}
         </p>
       ) : null}
       <div className="flex flex-wrap items-center gap-2">
@@ -137,7 +140,7 @@ function TargetEditor({
       </div>
       <DirtyGuardDialog
         guard={guard}
-        subject={`${subject} of ${upstream.name}`}
+        subject={`${subject.toLowerCase()} for ${upstream.name}`}
       />
     </form>
   );
@@ -169,7 +172,7 @@ function LocationEditor({
   return (
     <TargetEditor
       upstream={upstream}
-      subject="project and location"
+      subject="Project and location"
       change={
         projectChanged || locationChanged
           ? { next: pick(next), previous: pick(opened) }
@@ -258,7 +261,7 @@ function FallbackEditor({
   return (
     <TargetEditor
       upstream={upstream}
-      subject="fallback locations"
+      subject="Fallback locations"
       change={
         formatLocationList(next) === opened
           ? null

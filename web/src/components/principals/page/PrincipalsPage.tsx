@@ -1,6 +1,6 @@
 import { getRouteApi } from '@tanstack/react-router';
 import { Plus } from 'lucide-react';
-import { useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { useContext, useEffect, useMemo, useState } from 'react';
 import { isPermissionDenied } from '../../../lib/api';
 import { useOrdinaryPermission } from '../../../lib/authSession';
 import { useShownRange } from '../../../lib/hooks/useShownRange';
@@ -22,6 +22,7 @@ import { SplitFrame, useSplitLayout } from '../../ui/PageFrame';
 import { PermissionState } from '../../ui/PermissionState';
 import { Button, EmptyState, Skeleton } from '../../ui/primitives';
 import { EmptyValue } from '../../ui/Table';
+import { useDetailSwapFocus } from '../../ui/useDetailSwapFocus';
 import { countOpenaiOauthCompatOverrides } from '../openai-oauth-compat/fields';
 import { CreatePrincipalDialog } from './CreatePrincipalDialog';
 import {
@@ -170,21 +171,7 @@ export function PrincipalsPage() {
 
   const selected = all.find((p) => p.id === selectedId) ?? null;
   useShellTitle(null, selected?.name);
-  // Back and Forward swap the detail, and with it whatever held focus.
-  const openId = selected?.id;
-  const lastOpenId = useRef(openId);
-  useEffect(() => {
-    const before = lastOpenId.current;
-    lastOpenId.current = openId;
-    if (
-      before !== undefined &&
-      openId !== undefined &&
-      before !== openId &&
-      (document.activeElement ?? document.body) === document.body
-    ) {
-      focusDetailTitle(openId);
-    }
-  }, [openId]);
+  useDetailSwapFocus(selected?.id);
   // `resetScroll`: scroll restoration would return the list to its top.
   const select = (id: string | undefined) =>
     void navigate({

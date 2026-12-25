@@ -9,8 +9,11 @@ function UndoToast({
   id,
   message,
   onUndo,
+  origin,
 }: {
   id: string | number;
+  /** What had focus when the change was made. */
+  origin: HTMLElement | null;
   message: string;
   onUndo: () => void;
 }) {
@@ -18,7 +21,7 @@ function UndoToast({
   const [focused, setFocused] = useState(false);
   const [hidden, setHidden] = useState(document.hidden);
   const remaining = useRef(UNDO_MS);
-  const returnTo = useRef<HTMLElement | null>(null);
+  const returnTo = useRef<HTMLElement | null>(origin);
   const undoRef = useRef<HTMLButtonElement>(null);
   const paused = hovered || focused || hidden;
 
@@ -132,8 +135,13 @@ export function undoToast({
   serial += 1;
   const id = `undo-${serial}`;
   showing.set(key, id);
+  const active = document.activeElement;
+  const origin =
+    active instanceof HTMLElement && active !== document.body ? active : null;
   return toast.custom(
-    () => <UndoToast id={id} message={message} onUndo={onUndo} />,
+    () => (
+      <UndoToast id={id} message={message} onUndo={onUndo} origin={origin} />
+    ),
     {
       id,
       duration: Number.POSITIVE_INFINITY,

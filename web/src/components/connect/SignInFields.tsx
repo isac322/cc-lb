@@ -52,6 +52,7 @@ function TextField({
   value,
   field,
   error = null,
+  leftOut = false,
   type = 'text',
   placeholder,
   action,
@@ -64,6 +65,8 @@ function TextField({
   /** Names the error. */
   field: ConnectField;
   error?: string | null;
+  /** A copied link will not hold the value. */
+  leftOut?: boolean;
   type?: 'text' | 'url';
   placeholder?: string;
   /** Stands in the row of the field, so that nothing below moves. */
@@ -78,6 +81,7 @@ function TextField({
     if (!typing.current) before.current = value;
   }, [value]);
   const errorId = fieldErrorId(field);
+  const noteId = `connect-${field}-note`;
   const commit = () => {
     // A wrong value was not taken over, so Escape can still undo it.
     if (!error) {
@@ -95,7 +99,7 @@ function TextField({
       autoCapitalize="off"
       autoComplete="off"
       aria-invalid={error ? true : undefined}
-      aria-describedby={error ? errorId : undefined}
+      aria-describedby={error ? errorId : leftOut ? noteId : undefined}
       className={cx(INPUT_CLASS, 'min-w-0 flex-1 font-mono text-[0.78125rem]')}
       onBlur={commit}
       onChange={(event) => {
@@ -117,13 +121,15 @@ function TextField({
     />
   );
   return (
-    // One line of error fits the gap below the field.
-    <div className={cx('min-w-0', error && '-mb-5')}>
+    // One line fits the gap below the field.
+    <div className={cx('min-w-0', (error || leftOut) && '-mb-5')}>
       <Field
         label={label}
         labelHelp={labelHelp}
         error={error ?? undefined}
         errorId={errorId}
+        hint={leftOut ? 'The link leaves this out.' : undefined}
+        hintId={noteId}
       >
         <div className="flex items-center gap-1">
           {input}
@@ -195,6 +201,7 @@ function FederationFields({ setup }: { setup: ConnectSetup }) {
               field="cfAppUrl"
               value={setup.cfAppUrl}
               error={setup.errors.cfAppUrl}
+              leftOut={setup.leftOut.cfAppUrl}
               onChange={setup.setCfAppUrl}
               onCommit={() => setup.commit('access_url')}
             />
@@ -207,6 +214,7 @@ function FederationFields({ setup }: { setup: ConnectSetup }) {
               }
               field="clientId"
               error={setup.errors.clientId}
+              leftOut={setup.leftOut.clientId}
               onChange={setup.setOidcClientId}
               onCommit={() => setup.commit('client_id')}
             />
@@ -216,6 +224,7 @@ function FederationFields({ setup }: { setup: ConnectSetup }) {
               value={setup.assertionFile}
               field="tokenFile"
               error={setup.errors.tokenFile}
+              leftOut={setup.leftOut.tokenFile}
               onChange={setup.setAssertionFile}
               onCommit={() => setup.commit('token_file')}
             />
@@ -225,6 +234,7 @@ function FederationFields({ setup }: { setup: ConnectSetup }) {
             field="profile"
             value={setup.profileName}
             error={setup.errors.profile}
+            leftOut={setup.leftOut.profile}
             onChange={setup.setProfileName}
             onCommit={() => setup.commit('profile')}
           />
@@ -233,6 +243,7 @@ function FederationFields({ setup }: { setup: ConnectSetup }) {
             field="configPath"
             value={setup.configPath}
             error={setup.errors.configPath}
+            leftOut={setup.leftOut.configPath}
             onChange={setup.setConfigPath}
             onCommit={() => setup.commit('config')}
           />
@@ -282,6 +293,7 @@ export function SignInFields({ setup }: { setup: ConnectSetup }) {
             value={setup.origin}
             placeholder={setup.defaultOrigin}
             error={setup.errors.origin}
+            leftOut={setup.leftOut.origin}
             onChange={setup.setOrigin}
             onCommit={() => setup.commit('origin')}
             action={

@@ -857,6 +857,30 @@ html [data-sonner-toaster][data-sonner-theme] {
   font-family: var(--font-sans);
   font-size: 14px;
 }
+/* The action of a plain toast is the ghost button `undoToast` has. */
+html [data-sonner-toaster] [data-sonner-toast][data-styled="true"] [data-button] {
+  height: 2rem;
+  margin: -0.25rem 0;
+  padding: 0 0.75rem;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-accent-text);
+  font-size: 14px;
+  font-weight: 500;
+}
+html [data-sonner-toaster] [data-sonner-toast][data-styled="true"] [data-button]:hover {
+  background: var(--color-overlay-5);
+}
+html [data-sonner-toaster] [data-sonner-toast][data-styled="true"] [data-button]:focus-visible {
+  box-shadow: none;
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+@media (width < 64rem) {
+  html [data-sonner-toaster] [data-sonner-toast][data-styled="true"] [data-button] {
+    height: 2.75rem;
+  }
+}
 /* The close button of a plain toast is the one `undoToast` has: on the right,
    32px, and 44px for touch. */
 html [data-sonner-toaster] [data-sonner-toast][data-styled="true"] [data-close-button] {

@@ -165,7 +165,9 @@ export function DeviceCodePanel({
         <p className="text-body-sm text-warn-text" role="status">
           {deviceEndReason(session.completeError)}
         </p>
-        <Button onClick={() => void session.restart()}>Get a new code</Button>
+        <Button data-step-recover="" onClick={() => void session.restart()}>
+          Get a new code
+        </Button>
       </div>
     );
   }
@@ -328,7 +330,8 @@ export function SessionTimer({
         <SdkButton
           type="button"
           onClick={onRestart}
-          className="inline-flex items-center gap-1 underline underline-offset-2 hover:text-text"
+          data-step-recover=""
+          className="press rounded-xs inline-flex items-center gap-1 underline underline-offset-2 hover:text-text"
         >
           <RotateCw className="w-3 h-3" />
           Get a new link
@@ -363,7 +366,11 @@ export function SessionStartError({
     <Notice
       tone="danger"
       action={
-        <Button size="sm" onClick={() => void session.restart()}>
+        <Button
+          size="sm"
+          data-step-recover=""
+          onClick={() => void session.restart()}
+        >
           Try again
         </Button>
       }
@@ -753,7 +760,7 @@ export function TokenLifetimeNote({ outcome }: { outcome: ConnectOutcome }) {
 
 /** Quiet text action: "Don't have a key?", "Use a custom endpoint". */
 export const QUIET_LINK_CLASS =
-  'min-h-6 w-fit rounded-xs text-left text-body-sm text-text-muted underline underline-offset-2 hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 disabled:control-disabled max-lg:min-h-11';
+  'press min-h-6 w-fit rounded-xs text-left text-body-sm text-text-muted underline underline-offset-2 hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 disabled:control-disabled max-lg:min-h-11';
 /** Inline action inside notice or caption copy (link or button). */
 export const ANCHOR_CLASS =
   'inline-flex min-h-6 w-fit items-center gap-1 text-accent-text underline underline-offset-2 hover:text-text touch-target';
@@ -908,6 +915,9 @@ export function CustomEndpointDisclosure({
         aria-expanded={true}
         aria-controls={fieldId}
         disabled={busy}
+        // Leaving the field would show its error, which moves this button
+        // away from under the press.
+        onMouseDown={(event) => event.preventDefault()}
         onClick={() => {
           focusNext.current = 'trigger';
           onUseDefault();
@@ -1069,7 +1079,7 @@ export function ChoiceRow({
           // The second click of a double click lands on the next step's choice.
           if (event.detail <= 1) onClick();
         }}
-        className="group -mx-3 flex min-h-14 w-[calc(100%+1.5rem)] items-center gap-3 rounded-sm px-3 py-2.5 text-left text-text transition-colors hover:bg-hover-bg focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2"
+        className="press group -mx-3 flex min-h-14 w-[calc(100%+1.5rem)] items-center gap-3 rounded-sm px-3 py-2.5 text-left text-text transition-colors hover:bg-hover-bg focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2"
       >
         <span aria-hidden="true" className={CHOICE_ICON_CLASS}>
           {icon}
@@ -1198,8 +1208,10 @@ const ENTER_FIELDS =
  * The dialog of every connect path: numbered progress on top, a step as tall
  * as its content, an optional status line pinned above the actions. Enter in
  * a field goes on as the primary button does. A step change moves focus to
- * the step's title unless one of its fields took it, a refusal moves it to
- * the refused field, and a focused control that goes away hands it on.
+ * the step's title unless one of its fields took it or a button is marked
+ * `data-step-focus`. A refusal moves it to the refused field. A focused
+ * control that goes away hands it to the one marked `data-step-recover`,
+ * else to the title.
  */
 export function WizardDialog({
   title,
@@ -1254,14 +1266,18 @@ export function WizardDialog({
     const before = shown.current;
     shown.current = { stepKey, attempt, busy };
     const active = document.activeElement;
-    const title = () =>
-      content.querySelector<HTMLElement>('[data-step-title]')?.focus();
+    const dialog = content.closest<HTMLElement>('[role="dialog"]');
+    const find = (selector: string, root: HTMLElement | null = content) =>
+      root?.querySelector<HTMLElement>(selector) ?? null;
+    const title = find('[data-step-title]');
     if (before.stepKey !== stepKey) {
-      if (!content.contains(active)) title();
+      if (!content.contains(active)) {
+        (find('[data-step-focus]', dialog) ?? title)?.focus();
+      }
       return;
     }
     if (busy) return;
-    const invalid = content.querySelector<HTMLElement>('[aria-invalid="true"]');
+    const invalid = find('[aria-invalid="true"]:not(:disabled)');
     if (invalid && (before.busy || before.attempt !== attempt)) {
       invalid.focus();
       return;
@@ -1272,11 +1288,11 @@ export function WizardDialog({
     const lost =
       !active ||
       active === document.body ||
-      active === content.closest('[role="dialog"]');
+      active === dialog ||
+      active.matches(':disabled');
     if (!lost) return;
     if (gone) {
-      if (invalid) invalid.focus();
-      else title();
+      (invalid ?? find('[data-step-recover]') ?? title)?.focus();
     } else if (before.busy) {
       // A field that was turned off while the request ran.
       last?.focus();

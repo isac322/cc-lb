@@ -15,6 +15,11 @@ export interface SettingsDraft {
   /** The server version the edits started from. */
   readonly base: JsonObject;
   readonly value: JsonObject;
+  /**
+   * Another number once the values were replaced as a whole: loaded, saved,
+   * discarded or brought back. What a row kept from before is then out of date.
+   */
+  readonly generation: number;
   /** The config file on disk when the edits started. */
   readonly file: JsonObject;
   readonly revision: number;

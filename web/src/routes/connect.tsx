@@ -3,6 +3,7 @@ import {
   Link,
   stripSearchParams,
   useNavigate,
+  useRouter,
 } from '@tanstack/react-router';
 import { ChevronDown } from 'lucide-react';
 import { useEffect, useId, useRef, useState } from 'react';
@@ -44,15 +45,17 @@ export const Route = createFileRoute('/connect')({
 function ConnectPage() {
   const search = Route.useSearch();
   const navigate = useNavigate({ from: Route.fullPath });
-  const setup = useConnectSetup(
-    search,
-    (change) =>
-      void navigate({
-        search: (prev) => ({ ...prev, ...change }),
-        replace: true,
-        resetScroll: false,
-      }),
-  );
+  const router = useRouter({ warn: false });
+  const setup = useConnectSetup(search, (change) => {
+    // The reader may be on the way to another page already.
+    const { pathname } = router?.latestLocation ?? {};
+    if (pathname && !/^\/connect\/?$/.test(pathname)) return;
+    void navigate({
+      search: (prev) => ({ ...prev, ...change }),
+      replace: true,
+      resetScroll: false,
+    });
+  });
   const optionsId = useId();
   const optionsRef = useRef<HTMLDivElement>(null);
   const textRef = useRef<HTMLDivElement>(null);
@@ -65,6 +68,11 @@ function ConnectPage() {
   }, [invalid]);
   const shown = open || invalid;
 
+  // The button goes away with its notice, so the focus moves on.
+  const leaveNotice = (change: () => void) => {
+    flushSync(change);
+    textRef.current?.querySelector('button')?.focus();
+  };
   const focusOption = (selector: string) =>
     optionsRef.current?.querySelector<HTMLElement>(selector)?.focus();
 
@@ -151,10 +159,8 @@ function ConnectPage() {
               />
               <LinkNotices
                 setup={setup}
-                onDropValues={() => {
-                  flushSync(setup.dropLinkValues);
-                  textRef.current?.querySelector('button')?.focus();
-                }}
+                onDropValues={() => leaveNotice(setup.dropLinkValues)}
+                onDropUnusable={() => leaveNotice(setup.dropUnusable)}
               />
               {setup.input ? (
                 <div ref={textRef}>

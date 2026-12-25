@@ -551,7 +551,10 @@ describe('failed writes', () => {
 
     await waitFor(() =>
       expect(toastError.mock.calls).toEqual([
-        ['Warm-up was not changed', { description: 'The disk is full' }],
+        [
+          'Warm-up for main was not turned on',
+          { description: 'The disk is full' },
+        ],
       ]),
     );
     expect(

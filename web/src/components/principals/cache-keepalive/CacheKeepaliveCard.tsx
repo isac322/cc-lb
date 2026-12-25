@@ -16,7 +16,11 @@ import { DetailSection } from '../../ui/DetailPane';
 import { LoadFailure } from '../../ui/LoadFailure';
 import { PermissionState } from '../../ui/PermissionState';
 import { Button, Skeleton, ToggleSwitch } from '../../ui/primitives';
-import { useRefreshOnConflict, useSingleWrite } from '../page/accessMutations';
+import {
+  useRefreshOnConflict,
+  useSingleWrite,
+  useUndoOnPrincipal,
+} from '../page/accessMutations';
 import { CacheKeepaliveSessionsDrawer } from './CacheKeepaliveSessionsDrawer';
 import { CacheKeepaliveSettingsDrawer } from './CacheKeepaliveSettingsDrawer';
 import { savedDetail, savedHeadline } from './money';
@@ -41,41 +45,47 @@ export function CacheKeepaliveCard({
   const [settingsOpen, setSettingsOpen] = useState(false);
   const config = principal.cache_keepalive ?? DEFAULT_KEEPALIVE_CONFIG;
 
-  const apply = (
-    enabled: boolean,
-    base: Pick<Principal, 'revision' | 'cache_keepalive'>,
-    offerUndo: boolean,
-  ) =>
-    update.mutate(
-      {
-        id: principal.id,
-        expected_revision: base.revision,
-        cache_keepalive: {
-          ...(base.cache_keepalive ?? DEFAULT_KEEPALIVE_CONFIG),
-          enabled,
-        },
+  const undoOnPrincipal = useUndoOnPrincipal();
+  const write = (enabled: boolean, base: Principal) =>
+    update.mutateAsync({
+      id: base.id,
+      expected_revision: base.revision,
+      cache_keepalive: {
+        ...(base.cache_keepalive ?? DEFAULT_KEEPALIVE_CONFIG),
+        enabled,
       },
-      {
-        onSuccess: (updated) => {
-          const message = `Cache keepalive turned ${enabled ? 'on' : 'off'} for ${principal.name}`;
-          if (!offerUndo) {
-            toast.success(message);
-            return;
-          }
-          // Undo writes against the revision this write produced, so it is
-          // refused if someone else wrote since.
-          undoToast({
-            key: `principal:${principal.id}:keepalive`,
-            message,
-            onUndo: () => apply(!enabled, updated, false),
-          });
-        },
-        onError: (error) => {
-          refresh(error);
-          reportFailure('Cache keepalive was not changed', error);
-        },
-      },
+    });
+  const message = (enabled: boolean) =>
+    `Cache keepalive for ${principal.name} is ${enabled ? 'on' : 'off'}`;
+  const notSwitched = (enabled: boolean, error: unknown) => {
+    refresh(error);
+    reportFailure(
+      `Cache keepalive for ${principal.name} was not turned ${enabled ? 'on' : 'off'}`,
+      error,
     );
+  };
+  // Results are taken from the promise: the callbacks of `mutate` do not run
+  // once another tab or page is open.
+  const undo = async (enabled: boolean, saved: Principal) => {
+    try {
+      await undoOnPrincipal(saved, (now) => write(enabled, now));
+      toast.success(message(enabled));
+    } catch (error) {
+      notSwitched(enabled, error);
+    }
+  };
+  const setEnabled = async (enabled: boolean) => {
+    try {
+      const saved = await write(enabled, principal);
+      undoToast({
+        key: `principal:${principal.id}:keepalive`,
+        message: message(enabled),
+        onUndo: () => void undo(!enabled, saved),
+      });
+    } catch (error) {
+      notSwitched(enabled, error);
+    }
+  };
 
   const numbers = useNumbers();
   const [sessionsOpen, setSessionsOpen] = useState(false);
@@ -100,14 +110,12 @@ export function CacheKeepaliveCard({
               variant="compact"
               role="switch"
               aria-label="Cache keepalive"
-              aria-busy={update.isPending || undefined}
               checked={enabled}
               data-testid="cache-keepalive-switch"
-              disabled={!canEdit || locked}
+              disabled={!canEdit}
+              loading={locked}
               onChange={() => {
-                if (canEdit && !locked) {
-                  once(() => apply(!enabled, principal, true));
-                }
+                if (canEdit) once(() => setEnabled(!enabled));
               }}
             />
           </span>

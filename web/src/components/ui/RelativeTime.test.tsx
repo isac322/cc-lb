@@ -1,4 +1,10 @@
-import { act, cleanup, render, screen } from '@testing-library/react';
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+} from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { ago } from '../../lib/numbers';
 import { formatResetParts, RelativeTime, ResetCountdown } from './RelativeTime';
@@ -28,6 +34,21 @@ describe('RelativeTime', () => {
     }
 
     expect(screen.getByText('5s ago')).toBeDefined();
+  });
+
+  test('the hint has the shared clock format and no native title beside it', () => {
+    const { container } = render(
+      <RelativeTime ts={new Date('2026-06-17T21:05:04.000Z')} />,
+    );
+    const text = screen.getByText('2h ago');
+    expect(container.querySelector('[title]:not([title=""])')).toBeNull();
+    fireEvent.pointerEnter(text.parentElement as HTMLElement);
+    act(() => {
+      vi.advanceTimersByTime(300);
+    });
+    expect(screen.getByRole('tooltip').textContent).toMatch(
+      /^(Yesterday|Today|Jun 1[78]), \d\d:05:04$/,
+    );
   });
 
   test('says the same as the static formatter, before and after now', () => {

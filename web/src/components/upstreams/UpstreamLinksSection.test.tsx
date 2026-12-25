@@ -1,6 +1,6 @@
 import { QueryClient } from '@tanstack/react-query';
 import { cleanup, fireEvent, screen, within } from '@testing-library/react';
-import { afterEach, expect, test, vi } from 'vitest';
+import { afterEach, describe, expect, test, vi } from 'vitest';
 import type { Upstream } from '../../lib/api';
 import { renderRouted } from '../../lib/test-utils/routed';
 import { createSdkTestAgent } from '../../lib/test-utils/ui-sdk';
@@ -271,4 +271,67 @@ test('non-subscription upstream hides link section when unlinked and renders Lin
   expect(
     screen.getByTestId('upstream-link-jump-u-sub-oa').getAttribute('href'),
   ).toContain('selectedId=u-sub-oa');
+});
+
+describe('leaving the link picker', () => {
+  const peer = makeUpstream({
+    id: 'u-key-1',
+    name: 'Anthropic API Credits',
+    kind: 'anthropic_api_key',
+    credential_mode: 'stored_secret',
+  });
+  const picker = () => screen.queryByTestId('link-api-credits-panel');
+  const toggle = () =>
+    fireEvent.click(screen.getByTestId('link-api-credits-btn'));
+  const pressEscape = () =>
+    fireEvent.keyDown(screen.getByRole('combobox'), { key: 'Escape' });
+  const choose = () =>
+    createSdkTestAgent().act([
+      { ref: 'Credit upstream to link', action: 'setValue', args: [peer.id] },
+    ]);
+
+  function openPicker() {
+    const sub = makeUpstream();
+    renderRouted(
+      <UpstreamLinksSection
+        upstream={sub}
+        allUpstreams={[sub, peer]}
+        canUpdate
+        canCreate={false}
+        onCreateAndLinkWif={() => {}}
+      />,
+    );
+    toggle();
+  }
+
+  test('Escape closes it while nothing is chosen', () => {
+    openPicker();
+    pressEscape();
+    expect(picker()).toBeNull();
+  });
+
+  test('Escape asks once an upstream is chosen', async () => {
+    openPicker();
+    await choose();
+    pressEscape();
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'Discard changes' }),
+    );
+    await vi.waitFor(() => expect(picker()).toBeNull());
+    await vi.waitFor(() =>
+      expect(document.activeElement).toBe(
+        screen.getByTestId('link-api-credits-btn'),
+      ),
+    );
+  });
+
+  test('Cancel closes without asking and forgets the choice', async () => {
+    openPicker();
+    await choose();
+    toggle();
+    expect(picker()).toBeNull();
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    toggle();
+    expect(screen.getByRole('combobox').textContent).toBe('Choose an upstream');
+  });
 });

@@ -18,6 +18,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import {
@@ -322,6 +323,14 @@ describe('LogsPage', () => {
       'fetch',
       vi.fn(async (input: RequestInfo | URL) => {
         const url = new URL(String(input), 'http://localhost');
+        if (url.pathname === '/admin/v1/events/detail') {
+          return Response.json({
+            ...mockEvents[0],
+            request_id: url.searchParams.get('id'),
+            model: 'gpt-5',
+            status: 500,
+          });
+        }
         if (url.pathname !== '/admin/v1/events/recent') {
           throw new Error(`Unexpected request: ${url.pathname}`);
         }
@@ -652,6 +661,76 @@ describe('LogsPage', () => {
     screen.getByRole('combobox', { name: 'Filter requests' });
   const tableRows = () =>
     rowIds(screen.getByRole('table', { name: 'Requests' }));
+
+  describe('a request outside the loaded rows', () => {
+    beforeEach(() => {
+      vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(
+        new DOMRect(0, 0, 400, 800),
+      );
+    });
+    const closed = () =>
+      waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+    it('closes', async () => {
+      await renderLogs({ request: 'long-ago' });
+      fireEvent.click(await screen.findByRole('button', { name: /^Close/ }));
+      await closed();
+    });
+
+    it('makes way for the list it becomes a filter of', async () => {
+      const { router } = await renderLogs({ request: 'long-ago' });
+      const detail = within(await screen.findByRole('dialog'));
+      fireEvent.click(
+        await detail.findByRole('button', { name: 'Filter by gpt-5' }),
+      );
+      await closed();
+      expect(router.state.location.search).toEqual({ model: 'gpt-5' });
+    });
+
+    it('drops only the filters that hide it when its minutes are shown', async () => {
+      const { router } = await renderLogs({
+        request: 'long-ago',
+        model: 'claude',
+        status: 'errors',
+        session: 'session-a',
+      });
+      const detail = within(await screen.findByRole('dialog'));
+      fireEvent.click(
+        await detail.findByRole('button', { name: /^Show 5 min before/ }),
+      );
+      await closed();
+      const search = router.state.location.search as Record<string, unknown>;
+      expect(search.model).toBeUndefined();
+      expect(search).toMatchObject({ status: 'errors', session: 'session-a' });
+    });
+  });
+
+  it('steps on from a row that new requests push off the page while it is read', async () => {
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(
+      new DOMRect(0, 0, 400, 800),
+    );
+    const { router, publishLiveEvent } = await renderLogs();
+    await waitFor(() => expect(tableRows()).toHaveLength(50));
+    const last = document.querySelector(
+      'tr[data-request-id="req-49"]',
+    ) as HTMLElement;
+    fireEvent.pointerMove(last);
+    fireEvent.click(last);
+    await screen.findByRole('dialog');
+    publishLiveEvent({
+      ...mockEvents[0],
+      request_id: 'newer',
+      ts: 2,
+      ts_ms: 2_000,
+    });
+    expect(last.isConnected).toBe(true);
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Previous request (Up)' }),
+    );
+    await waitFor(() =>
+      expect(router.state.location.search).toEqual({ request: 'req-48' }),
+    );
+  });
 
   it('opens a pasted request ID instead of filtering by it', async () => {
     const events = mockEvents.map((event) => ({

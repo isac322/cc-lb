@@ -156,4 +156,23 @@ describe('queryClient query error handling (D-UX1)', () => {
       }),
     );
   });
+
+  test('waits with the notification while a dialog stands in its place', async () => {
+    const dialog = document.createElement('div');
+    dialog.setAttribute('aria-modal', 'true');
+    dialog.getBoundingClientRect = () =>
+      new DOMRect(0, 0, window.innerWidth, window.innerHeight);
+    document.body.append(dialog);
+    onTestFinished(() => dialog.remove());
+    await expect(
+      queryClient.fetchQuery({
+        queryKey: ['behind-a-dialog'],
+        retry: false,
+        queryFn: () => Promise.reject(new Error('down')),
+      }),
+    ).rejects.toThrow('down');
+    expect(toast.error).not.toHaveBeenCalled();
+    dialog.remove();
+    await vi.waitFor(() => expect(toast.error).toHaveBeenCalledOnce());
+  });
 });

@@ -1,3 +1,4 @@
+import { Plus } from 'lucide-react';
 import { type ReactNode, useEffect, useRef, useState } from 'react';
 import { type FederationIssuer, isPermissionDenied } from '../../../lib/api';
 import { useOrdinaryPermission } from '../../../lib/authSession';
@@ -17,6 +18,7 @@ import { DocumentFrame, SplitFrame, useSplitLayout } from '../../ui/PageFrame';
 import { PermissionState } from '../../ui/PermissionState';
 import { Button } from '../../ui/primitives';
 import { SearchInput } from '../../ui/SearchInput';
+import { useDetailSwapFocus } from '../../ui/useDetailSwapFocus';
 import {
   ADD_PROVIDER_TITLE_ID,
   AddProvider,
@@ -110,15 +112,13 @@ function rowOf(
       const active = keys?.filter(({ status }) => status === 'active').length;
       return {
         name: KEYS_NAME,
-        caption: keysQuery.isError ? (
-          <span className="text-danger-text">Could not load</span>
-        ) : !keys ? (
-          'Loading…'
-        ) : active ? (
-          `${numbers.exact(active)} signing, ${countOf(keys.length, 'key', numbers.context)} in all`
-        ) : (
-          'None yet'
-        ),
+        caption: keysQuery.isError
+          ? 'Could not load'
+          : !keys
+            ? 'Loading…'
+            : active
+              ? `${numbers.exact(active)} signing, ${countOf(keys.length, 'key', numbers.context)} in all`
+              : 'None yet',
       };
     }
     case 'unmatched':
@@ -252,6 +252,8 @@ export function FederationPage({
             : undefined,
   );
 
+  useDetailSwapFocus(adding ? undefined : (selected?.id ?? search.selectedId));
+
   const openEditor = (request: EditorRequest) =>
     setEditor((prev) => ({
       request,
@@ -327,10 +329,19 @@ export function FederationPage({
 
   const addButtons = (
     <div className="flex flex-wrap gap-2">
-      <Button variant="primary" onClick={() => onSearch({ tab: 'setup' })}>
-        Automated setup
+      <Button
+        variant="primary"
+        iconLeft={<Plus aria-hidden="true" strokeWidth={1.75} />}
+        onClick={() => onSearch({ tab: 'setup' })}
+      >
+        Add provider
       </Button>
-      <Button onClick={() => onSearch({ tab: 'manual' })}>Add by hand</Button>
+      <Button
+        iconLeft={<Plus aria-hidden="true" strokeWidth={1.75} />}
+        onClick={() => onSearch({ tab: 'manual' })}
+      >
+        Add by hand
+      </Button>
     </div>
   );
 
@@ -347,6 +358,9 @@ export function FederationPage({
         />
       )
     ) : null;
+
+  const detailOpen =
+    requestedId !== undefined && (!listProblem || requestedId === SIGNING_KEYS);
 
   const detail = (): ReactNode => {
     if (selectedId === SIGNING_KEYS) {
@@ -372,13 +386,8 @@ export function FederationPage({
         />
       );
     }
-    if (listProblem) {
-      return (
-        <DetailPane header={<div className="h-5 shrink-0" />}>
-          {listProblem}
-        </DetailPane>
-      );
-    }
+    // The list says why; without it no provider can be shown.
+    if (listProblem) return null;
     if (!issuers || selectedId === UNMATCHED) {
       return (
         <DetailPane header={<DetailHeaderSkeleton />}>
@@ -445,13 +454,14 @@ export function FederationPage({
     <>
       <SplitFrame
         layout={layout}
-        detailOpen={requestedId !== undefined}
+        detailOpen={detailOpen}
         data-testid="federation-split"
       >
         <EntityList<Entry, 'all', 'all'>
           title="Federation"
           noun="identity providers"
           action={null}
+          toolbarWhileLoading
           loading={loading}
           totalCount={entries.length}
           result={{ visible: entries, narrowed: false, toolbar: true }}
@@ -471,9 +481,8 @@ export function FederationPage({
                 placeholder="Search"
                 onValueChange={setQuery}
               />
-              {/* Stacked panes show no detail, which says it otherwise. */}
-              {layout.sideBySide || requestedId ? null : listProblem}
-              {needle && entries.length === 0 ? (
+              {listProblem}
+              {!listProblem && needle && entries.length === 0 ? (
                 <NoMatches
                   noun="identity providers"
                   query={query}
@@ -498,7 +507,7 @@ export function FederationPage({
           empty={null}
           skeletonTestId="federation-row-skeleton"
         />
-        {layout.sideBySide || requestedId !== undefined ? detail() : null}
+        {layout.sideBySide || detailOpen ? detail() : null}
       </SplitFrame>
       {editor && editing && editor.request.kind === 'issuer' ? (
         <IssuerDrawer
@@ -527,7 +536,9 @@ export function FederationPage({
         open={risk?.open ?? false}
         onClose={() => setRisk((prev) => prev && { ...prev, open: false })}
         onSwitchTo={(action) => setRisk({ action, open: true })}
-        onIssuerDeleted={back}
+        onIssuerDeleted={() =>
+          onSearch({ selectedId: undefined }, { replace: true })
+        }
         data={data}
       />
     </>

@@ -7,6 +7,7 @@ import {
   type DialogFinalFocusOption,
   Notice,
 } from '../ui/primitives';
+import { useOverlayHistory } from './useOverlayHistory';
 
 export interface ImpactDialogProps {
   open: boolean;
@@ -74,7 +75,8 @@ export function ImpactList({
 /**
  * The one dialog for risky actions: what stops, the reversible alternative,
  * and what cannot be restored. Focus starts on Cancel. It stays open while
- * `pending` and shows `error` in place; the caller closes it on success.
+ * `pending` and shows `error` in place; the caller closes it on success. Back
+ * cancels it, like Escape.
  */
 export function ImpactDialog({
   open,
@@ -97,6 +99,9 @@ export function ImpactDialog({
 }: ImpactDialogProps) {
   const [checked, setChecked] = useState(false);
   const checkId = useId();
+  useOverlayHistory(open, () => {
+    if (!pending) onCancel();
+  });
   const reasonId = useId();
   // Every opening asks again.
   if (!open && checked) setChecked(false);

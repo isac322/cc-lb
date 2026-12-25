@@ -249,7 +249,7 @@ export const PrincipalProviderTable = memo(function PrincipalProviderTable({
   const Arrow = descending ? ArrowDown : ArrowUp;
   const sortButton = (
     <SdkButton
-      className="inline-flex min-h-10 max-lg:min-h-11 items-center gap-1 whitespace-nowrap hover:text-text focus-visible:outline-2 focus-visible:outline-accent"
+      className="press inline-flex min-h-10 max-lg:min-h-11 items-center gap-1 whitespace-nowrap hover:text-text focus-visible:outline-2 focus-visible:outline-accent"
       onClick={onSort}
       type="button"
     >

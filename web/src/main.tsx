@@ -10,7 +10,7 @@ import { createRoot } from 'react-dom/client';
 import { Toaster } from 'sonner';
 
 import { useToastClearance } from './components/kit/toastClearance';
-import { skipClosedOverlays } from './components/kit/useOverlayHistory';
+import { manageOverlayEntries } from './components/kit/useOverlayHistory';
 import { PageError } from './components/layout/RouteStates';
 import { NOTIFICATIONS_HOTKEY } from './components/layout/shortcuts';
 import { initLocale, initTimezone } from './lib/locale';
@@ -31,7 +31,7 @@ const router = createRouter({
   defaultErrorComponent: PageError,
 });
 
-skipClosedOverlays(router);
+manageOverlayEntries(router);
 
 declare module '@tanstack/react-router' {
   interface Register {

@@ -701,7 +701,7 @@ describe('access policy', () => {
   });
 
   test('asks before every new person would manage access', async () => {
-    const { user, openPolicy } = await openAccess();
+    const { user, router, openPolicy } = await openAccess();
     const dialog = await openPolicy();
     await user.click(
       within(dialog).getByRole('combobox', { name: 'Role for new people' }),
@@ -718,6 +718,19 @@ describe('access policy', () => {
     await user.click(press(review, 'Back'));
     expect(server.writes).toEqual([]);
     expect(document.activeElement).toBe(press(dialog, 'Review and save'));
+    // Escape and Back also go one step back and lose nothing.
+    for (const leave of [
+      () => user.keyboard('{Escape}'),
+      () => act(async () => router.history.back()),
+    ]) {
+      await user.click(press(dialog, 'Review and save'));
+      await leave();
+      expect(await screen.findByRole('dialog')).toBe(dialog);
+      await waitFor(() =>
+        expect(document.activeElement).toBe(press(dialog, 'Review and save')),
+      );
+      expect(screen.queryByRole('alertdialog')).toBeNull();
+    }
     await user.click(press(dialog, 'Review and save'));
     await user.click(press(review, 'Give new people Admin'));
     await screen.findByText('It lets every new person manage console access.');

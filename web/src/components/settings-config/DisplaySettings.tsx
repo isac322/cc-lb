@@ -1,5 +1,6 @@
 import { memo, useEffect, useMemo, useState } from 'react';
-import { formatAbsolute, useLocale, useTimezone } from '../../lib/locale';
+import { useLocale, useTimezone } from '../../lib/locale';
+import { useNumbers } from '../../lib/numbers';
 import { ValueRow } from '../kit/ValueRow';
 import { PlaceHeading } from './PlaceHeading';
 import { SearchableSelect } from './SearchableSelect';
@@ -195,13 +196,8 @@ const FALLBACK_TIMEZONES = [
 ];
 
 /** Owns the 1 Hz tick so only this line renders each second. */
-const LivePreviewClock = memo(function LivePreviewClock({
-  locale,
-  timezone,
-}: {
-  locale: string;
-  timezone: string;
-}) {
+const LivePreviewClock = memo(function LivePreviewClock() {
+  const { exactMoment } = useNumbers();
   const [now, setNow] = useState(() => new Date());
   useEffect(() => {
     const id = setInterval(() => setNow(new Date()), 1000);
@@ -209,7 +205,8 @@ const LivePreviewClock = memo(function LivePreviewClock({
   }, []);
   return (
     <span className="tabular-nums">
-      {formatAbsolute(now, locale, timezone)}
+      {/* As on any other day: "Today" would hide how a date looks. */}
+      {exactMoment(now.getTime() / 1000, now.getTime() / 1000 + 2 * 86_400)}
     </span>
   );
 });
@@ -279,7 +276,7 @@ export function DisplaySettings() {
         />
         <ValueRow
           label="Example"
-          value={<LivePreviewClock locale={effective} timezone={effectiveTz} />}
+          value={<LivePreviewClock />}
           editLabel="Edit example"
         />
       </div>

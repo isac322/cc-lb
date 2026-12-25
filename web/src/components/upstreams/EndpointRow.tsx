@@ -17,7 +17,7 @@ import { ValueRow } from '../kit/ValueRow';
 import { Button, cx, INPUT_SM_CLASS } from '../ui/primitives';
 import { isAnthropicBaseUrl } from './connect/apiKeyCopy';
 import { STALE_EDITOR_MESSAGE } from './staleRevision';
-import { useUndoRevision } from './undoRevision';
+import { useUndoUpstream } from './undoUpstream';
 
 const DEFAULT_LABELS = {
   anthropic_api_key: 'Anthropic',
@@ -133,7 +133,7 @@ export function EndpointRow({
     searchKeys: ['selectedId', 'view'],
   });
 
-  const undoRevision = useUndoRevision();
+  const undoUpstream = useUndoUpstream();
   const offerUndo = (message: string, previous: string | null) => {
     return (updated: Upstream) => {
       setEditing(false);
@@ -141,21 +141,24 @@ export function EndpointRow({
         key: `upstream:${upstream.id}:endpoint`,
         message,
         onUndo: () => {
-          update
-            .mutateAsync({
-              id: upstream.id,
-              body:
-                previous === null
-                  ? { clear_base_url: true }
-                  : { base_url: previous },
-              spec_revision: undoRevision(
-                updated,
-                (now) => now.base_url === updated.base_url,
-              ),
-            })
-            .catch((e: unknown) => {
-              reportFailure('The endpoint was not changed back', e);
-            });
+          undoUpstream(
+            updated,
+            (now) => now.base_url === updated.base_url,
+            (spec_revision) =>
+              update.mutateAsync({
+                id: upstream.id,
+                body:
+                  previous === null
+                    ? { clear_base_url: true }
+                    : { base_url: previous },
+                spec_revision,
+              }),
+          ).catch((e: unknown) =>
+            reportFailure(
+              `Endpoint for ${upstream.name} was not changed back`,
+              e,
+            ),
+          );
         },
       });
     };
@@ -172,7 +175,10 @@ export function EndpointRow({
       },
       {
         onSuccess: previous
-          ? offerUndo(`${upstream.name} uses the default endpoint`, previous)
+          ? offerUndo(
+              `Endpoint for ${upstream.name} set to the default`,
+              previous,
+            )
           : () => setEditing(false),
       },
     );
@@ -193,7 +199,7 @@ export function EndpointRow({
       },
       {
         onSuccess: offerUndo(
-          `${upstream.name} uses a custom endpoint`,
+          `Endpoint for ${upstream.name} set to ${trimmed}`,
           custom ? (upstream.base_url ?? null) : null,
         ),
       },

@@ -103,34 +103,37 @@ export function couponInventory(
   };
 }
 
-export function couponClaimMessage(
-  response: LimitResetClaimResponse,
-  provider?: LimitResetsResponse['provider'],
-): string {
-  if (
-    provider === 'openai' &&
-    response.result !== 'reset' &&
-    response.result !== 'already_used'
-  ) {
-    // The server only forwards display-safe provider reasons.
-    return (
-      response.reason?.trim() ||
-      (response.result === 'not_limited'
-        ? 'No limit reset was spent.'
-        : 'This limit reset is not available.')
-    );
-  }
-  if (response.result === 'not_limited') {
-    return 'No reset was needed. No limit reset was spent.';
-  }
-  const applied =
-    response.result === 'already_used'
-      ? 'This reset was already applied. No other limit reset was spent.'
-      : 'The limits were reset.';
-  if (response.usage_refresh === 'failed') {
-    return `${applied} The new readings could not be loaded yet.`;
-  }
-  return applied;
+/** A finished reset, told as a toast; `failed` when the readings are old. */
+export function couponClaimToast(
+  { result, usage_refresh }: LimitResetClaimResponse,
+  upstreamName: string,
+): { title: string; description: string | undefined; failed: boolean } {
+  const failed = usage_refresh === 'failed';
+  const already = result === 'already_used';
+  return {
+    title: `Limits for ${upstreamName} ${already ? 'were already reset' : 'reset'}`,
+    description:
+      [
+        already ? 'No other limit reset was spent.' : null,
+        failed ? 'The new readings could not be loaded yet.' : null,
+      ]
+        .filter(Boolean)
+        .join(' ') || undefined,
+    failed,
+  };
+}
+
+/** Why OpenAI reset nothing. It only forwards display-safe reasons. */
+export function couponDeclineMessage({
+  result,
+  reason,
+}: LimitResetClaimResponse): string {
+  return (
+    reason?.trim() ||
+    (result === 'not_limited'
+      ? 'No limit reset was spent.'
+      : 'This limit reset is not available.')
+  );
 }
 
 export function couponScopeLabel(

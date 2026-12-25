@@ -165,6 +165,7 @@ describe('InlineNameEditor commit boundary', () => {
     await user.type(input, 'New name{Enter}');
     await waitFor(() => expect(undoToast).toHaveBeenCalledTimes(1));
     vi.mocked(undoToast).mock.lastCall?.[0].onUndo();
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(2));
     expect(mutateAsync).toHaveBeenLastCalledWith({
       id: upstream.id,
       body: { name: upstream.name },

@@ -1,4 +1,8 @@
-import { createFileRoute, useNavigate } from '@tanstack/react-router';
+import {
+  createFileRoute,
+  type HistoryState,
+  useNavigate,
+} from '@tanstack/react-router';
 import {
   CircleDollarSign,
   Clock,
@@ -48,13 +52,17 @@ import {
   oneLineWidth,
   RequestEventsTable,
 } from '../components/ui/RequestEventsTable';
-import { eventIdentity } from '../components/ui/requestResult';
+import {
+  eventIdentity,
+  providerForEvent,
+} from '../components/ui/requestResult';
 import {
   type StripBucket,
   TimeRangeStrip,
   type TimeSpan,
 } from '../components/ui/TimeRangeStrip';
 import { isRequest, useOpenRequest } from '../components/ui/useOpenRequest';
+import { useReturnPlace } from '../components/ui/useReturnPlace';
 import {
   type EventsHistogramRange,
   isPermissionDenied,
@@ -104,6 +112,13 @@ import {
   type RequestEventsFeedState,
   useRequestEventsFeed,
 } from '../lib/useRequestEventsFeed';
+
+declare module '@tanstack/react-router' {
+  interface HistoryState {
+    /** The page pages on to one request and puts it in the middle itself. */
+    centred?: boolean;
+  }
+}
 
 const unixSecondsSearchParam = z.preprocess((value) => {
   if (value == null || value === '') return undefined;
@@ -422,21 +437,23 @@ function LogsPage() {
   const setRange = (
     next: RangeValue<LogsPreset>,
     view?: ZoomedView,
-    around = false,
+    around?: Partial<typeof filters>,
   ) => {
     setZoomed(view ?? null);
     void navigate({
       ...IN_PLACE,
+      state: around && { centred: true },
       search: (prev) => ({
         ...prev,
         page: undefined,
-        request: around ? undefined : prev.request,
         range: typeof next === 'string' && next !== 'all' ? next : undefined,
         since_unix_secs: typeof next === 'string' ? undefined : next.since,
         until_unix_secs: typeof next === 'string' ? undefined : next.until,
+        ...around,
       }),
     });
   };
+  /** Shows the open request among its neighbours, whatever hid it so far. */
   const showAround = (tsMs: number, radiusSecs: number) => {
     const nowSecs = Math.floor(Date.now() / 1000);
     const center = Math.floor(tsMs / 1000);
@@ -457,7 +474,10 @@ function LogsPage() {
         view: { a: (center - radiusSecs * 3) * 1000, b: viewEnd * 1000 },
         follow: viewEnd === nowSecs,
       },
-      true,
+      {
+        request: undefined,
+        ...(openEvent && filtersHiding(openEvent)),
+      },
     );
   };
 
@@ -485,6 +505,37 @@ function LogsPage() {
     initialHistoryLimit: LOGS_PAGE_SIZE,
     pageSize: LOGS_PAGE_SIZE,
   });
+  /** The filters that leave this request out, each set to let it in. */
+  const filtersHiding = (event: RequestEventWithPhase) => {
+    const hides = (one: Parameters<typeof filterLogRows>[1]) =>
+      filterLogRows([event], one).length === 0;
+    const freed: Partial<typeof filters> = {};
+    if (hides({ principal_id: filters.principal_id })) {
+      freed.principal_id = undefined;
+    }
+    if (hides({ upstream_id: filters.upstream_id })) {
+      freed.upstream_id = undefined;
+    }
+    if (hides({ harness_session_id: filters.session_id })) {
+      freed.session_id = undefined;
+    }
+    if (hides({ session: filters.session })) freed.session = undefined;
+    if (hides({ harness: filters.harness })) freed.harness = undefined;
+    if (hides({ model: filters.model })) freed.model = undefined;
+    if (hides({ status: filters.status })) freed.status = undefined;
+    if (eventKind !== ALL_EVENT_KINDS && hides({ event_kind: eventKind })) {
+      freed.event_kind = ALL_EVENT_KINDS;
+    }
+    if (
+      filters.provider &&
+      filters.provider !== 'all' &&
+      providerForEvent(event, providerByUpstream) !== filters.provider
+    ) {
+      freed.provider = undefined;
+    }
+    return freed;
+  };
+
   // ── Pages ────────────────────────────────────────────────────────────────
   const wantedPage = (filters.page ?? 1) - 1;
   const goToPage = (page: number, options?: { replace: boolean }) => {
@@ -535,9 +586,12 @@ function LogsPage() {
 
   // ── Order ────────────────────────────────────────────────────────────────
   const resumeRef = useRef<(() => void) | null>(null);
-  const [reading, setReading] = useState(false);
+  /** While someone reads, the list holds what it had and not the latest. */
+  const [heldRows, setHeldRows] = useState<
+    readonly RequestEventWithPhase[] | null
+  >(null);
   // Only the first page of the newest rows takes in new ones.
-  const held = reading || feed.page > 0 || order !== 'newest';
+  const held = heldRows !== null || feed.page > 0 || order !== 'newest';
   const setOrder = (next: RowOrder) => {
     void navigate({
       ...IN_PLACE,
@@ -556,7 +610,8 @@ function LogsPage() {
     });
   };
   const ranking = useRanking(feed, order);
-  const listed = order === 'newest' ? feed.pageRows : ranking.rows;
+  const listed =
+    order === 'newest' ? (heldRows ?? feed.pageRows) : ranking.rows;
   const refresh = () => {
     setAnchor({ range: filters.range, secs: Math.floor(Date.now() / 1000) });
     if (order === 'newest' && feed.page > 0) goToPage(0, { replace: true });
@@ -605,6 +660,17 @@ function LogsPage() {
       };
     },
   );
+  useReturnPlace(listRef, {
+    ready:
+      seek === null &&
+      !feed.loading &&
+      (order !== 'newest' || feed.page === wantedPage || feed.error !== null),
+    // A detail and the live state leave the list as it is.
+    listKey: (search) =>
+      JSON.stringify({ ...search, request: undefined, live: undefined }),
+    holds: (state) =>
+      closingRef.current || (state as HistoryState).centred === true,
+  });
   // Closing clears the URL first, so focus needs the last open request.
   const lastRequestRef = useRef(requestId);
   if (requestId) {
@@ -1107,7 +1173,7 @@ function LogsPage() {
           ) : (
             <RequestEventsFeed
               feed={feed}
-              onHeldChange={setReading}
+              onHeldRows={setHeldRows}
               resumeRef={resumeRef}
               fill
               {...tableProps}
@@ -1122,7 +1188,7 @@ function LogsPage() {
 
 /**
  * Its width is kept, so the toolbar holds still between Live and Paused. Rarer
- * states may widen the button.
+ * states may widen the button, on a phone only as far as its row has room.
  */
 const HELD_LABEL = 'Paused';
 
@@ -1155,20 +1221,23 @@ function LiveButton({
           buttonClassName('secondary'),
           NARROW_LAST,
           // Room for "Paused" beside the range.
-          'max-sm:px-2 @max-[20rem]:px-1.5',
+          'max-sm:min-w-0 max-sm:max-w-max max-sm:shrink max-sm:grow max-sm:basis-20 max-sm:px-2 @max-[20rem]:px-1.5',
           blockedReason != null && 'cursor-not-allowed text-text-faint!',
           (tone === 'warn' || tone === 'danger') && 'text-warn-text!',
         )}
       >
         <span aria-hidden="true" className={cx('status-dot', tone)} />
-        <span className="grid text-left">
+        <span className="grid min-w-0 text-left">
           <span
             aria-hidden="true"
             className="invisible col-start-1 row-start-1"
           >
             {HELD_LABEL}
           </span>
-          <span role="status" className="col-start-1 row-start-1">
+          <span
+            role="status"
+            className="col-start-1 row-start-1 max-sm:truncate"
+          >
             {label}
           </span>
         </span>

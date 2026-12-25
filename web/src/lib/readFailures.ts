@@ -205,6 +205,57 @@ function retry() {
   for (const query of queries) void query.fetch().catch(() => undefined);
 }
 
+/** The corner a notification takes: bottom right, all of a phone's width. */
+const TOAST_WIDTH = 380;
+const TOAST_HEIGHT = 140;
+
+/** An open dialog stands where the notification would be. */
+function dialogInTheWay(): boolean {
+  return [...document.querySelectorAll('[aria-modal="true"]')].some(
+    (dialog) => {
+      const { right, bottom } = dialog.getBoundingClientRect();
+      return (
+        right > window.innerWidth - TOAST_WIDTH &&
+        bottom > window.innerHeight - TOAST_HEIGHT
+      );
+    },
+  );
+}
+
+let waiting: MutationObserver | undefined;
+
+/** A notification must not lie over an open dialog and its buttons. */
+function whenClear(show: () => void) {
+  if (waiting) return;
+  if (!dialogInTheWay()) return show();
+  waiting = new MutationObserver(() => {
+    if (dialogInTheWay()) return;
+    stopWaiting();
+    show();
+  });
+  waiting.observe(document.body, { childList: true, subtree: true });
+}
+
+function stopWaiting() {
+  waiting?.disconnect();
+  waiting = undefined;
+}
+
+function announce() {
+  const queries = [...failed.values()].flatMap((set) => [...set]);
+  const old = queries.some(({ state }) => state.data !== undefined);
+  const missing = queries.some(({ state }) => state.data === undefined);
+  toast.error(
+    `Could not ${missing ? 'load' : 'refresh'} ${list([...failed.keys()])}`,
+    {
+      id: TOAST_ID,
+      description: old ? 'What you see may be old or incomplete.' : undefined,
+      duration: 10_000,
+      action: { label: 'Retry', onClick: retry },
+    },
+  );
+}
+
 /**
  * One notification for reads that fail out of sight, naming what is missing
  * or old. Polls repeat every few seconds, so a read that keeps failing is not
@@ -229,23 +280,14 @@ export function reportReadFailure(error: unknown, query: AnyQuery) {
     return;
   }
   failed.set(what, new Set([query]));
-  const queries = [...failed.values()].flatMap((set) => [...set]);
-  const old = queries.some(({ state }) => state.data !== undefined);
-  const missing = queries.some(({ state }) => state.data === undefined);
-  toast.error(
-    `Could not ${missing ? 'load' : 'refresh'} ${list([...failed.keys()])}`,
-    {
-      id: TOAST_ID,
-      description: old ? 'What you see may be old or incomplete.' : undefined,
-      duration: 10_000,
-      action: { label: 'Retry', onClick: retry },
-    },
-  );
+  whenClear(announce);
 }
 
 /** Withdraws the notification once everything it named has loaded. */
 export function reportReadSuccess(query: AnyQuery) {
   if (failed.size === 0) return;
   failed.delete(nameOf(query, readOf(query)));
-  if (failed.size === 0) toast.dismiss(TOAST_ID);
+  if (failed.size > 0) return;
+  stopWaiting();
+  toast.dismiss(TOAST_ID);
 }

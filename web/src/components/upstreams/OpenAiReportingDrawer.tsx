@@ -103,16 +103,16 @@ export function OpenAiReportingDrawer({
           });
           toast.success(
             trimmedKey
-              ? `Saved reporting key and bound ${trimmedOrg} to this upstream`
-              : `Updated reporting scope for ${trimmedOrg}`,
+              ? `Reporting key for ${trimmedOrg} saved`
+              : `Reporting scope for ${trimmedOrg} saved`,
           );
         } else if (trimmedKey) {
           toast.warning(
-            `Saved reporting key for ${trimmedOrg}, but this upstream's reporting scope is not bound yet.`,
+            `Reporting key for ${trimmedOrg} saved, but not used by this upstream yet`,
           );
         }
       } else {
-        toast.success(`Saved reporting key for ${trimmedOrg}`);
+        toast.success(`Reporting key for ${trimmedOrg} saved`);
       }
       setOrgKeyInput('');
       guard.release();

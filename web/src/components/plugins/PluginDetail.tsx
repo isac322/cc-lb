@@ -15,7 +15,6 @@ import { toast } from 'sonner';
 import { isPermissionDenied } from '../../lib/api';
 import { useOrdinaryPermission } from '../../lib/authSession';
 import { auditLink } from '../../lib/links';
-import { formatAbsolute } from '../../lib/locale';
 import { useNumbers } from '../../lib/numbers';
 import {
   capabilitiesOf,
@@ -487,6 +486,8 @@ function LabelRow({ plugin }: { plugin: PluginEntry }) {
               }}
               onKeyDown={(event) => {
                 if (event.key === 'Escape' && !patch.isPending) {
+                  // The question that opens now would take this key press too.
+                  event.preventDefault();
                   guard.guardClose(close);
                 }
               }}
@@ -521,10 +522,9 @@ function LabelRow({ plugin }: { plugin: PluginEntry }) {
 
 function Technical({ plugin }: { plugin: PluginEntry }) {
   const can = useOrdinaryPermission();
-  const { context, bytesHuman, exact } = useNumbers();
+  const { bytesHuman, exact, exactMoment } = useNumbers();
   const hooks = Object.entries(plugin.hook_metadata ?? {});
   const shipped = isShipped(plugin);
-  const added = new Date(plugin.uploaded_at_unix_secs * 1000);
   return (
     <Section title="File and technical details">
       <div className="flex flex-col gap-6">
@@ -538,7 +538,7 @@ function Technical({ plugin }: { plugin: PluginEntry }) {
             {shipped ? null : (
               <>
                 <Row label="Added">
-                  {formatAbsolute(added, context.locale, context.timeZone)}
+                  {exactMoment(plugin.uploaded_at_unix_secs)}
                 </Row>
                 <Row label="Size">{bytesHuman(plugin.size_bytes)}</Row>
               </>
@@ -596,10 +596,10 @@ function Technical({ plugin }: { plugin: PluginEntry }) {
 /** One plugin: what it does, where it is used, use it, then the file. */
 export function PluginDetail({
   plugin,
-  onBack,
+  onDeleted,
 }: {
   plugin: PluginEntry;
-  onBack: () => void;
+  onDeleted: () => void;
 }) {
   const can = useOrdinaryPermission();
   const refs = usePluginReferences(plugin.id);
@@ -688,7 +688,7 @@ export function PluginDetail({
       <PluginDeleteDialog
         plugin={deleting ? plugin : null}
         onClose={() => setDeleting(false)}
-        onDeleted={onBack}
+        onDeleted={onDeleted}
       />
     </>
   );

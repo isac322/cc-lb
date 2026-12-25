@@ -10,6 +10,7 @@ import {
 import { type Numbers, useNumbers } from '../../lib/numbers';
 import { timeTicks } from '../kit/historyGeometry';
 import { useElementWidth } from '../kit/useElementWidth';
+import { LoadFailureLine } from './LoadFailure';
 import { Button, cx, IconButton } from './primitives';
 
 export interface TimeSpan {
@@ -658,15 +659,10 @@ export function TimeRangeStrip({
         {failed ? (
           <div
             data-testid="time-range-strip-error"
-            className="absolute inset-x-0 top-0 flex items-center gap-2 bg-bg text-body-sm text-danger-text"
+            className="absolute inset-x-0 top-0 flex items-center bg-bg"
             style={{ height: PLOT_H }}
           >
-            Could not load the chart.
-            {onRetry ? (
-              <Button size="sm" onClick={onRetry}>
-                Retry
-              </Button>
-            ) : null}
+            <LoadFailureLine what="the request chart" onRetry={onRetry} />
           </div>
         ) : null}
         {loading && !failed ? (

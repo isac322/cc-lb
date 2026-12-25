@@ -17,7 +17,7 @@ import {
 } from '@testing-library/react';
 import { StrictMode, useEffect, useState } from 'react';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { skipClosedOverlays, useOverlayHistory } from '../useOverlayHistory';
+import { manageOverlayEntries, useOverlayHistory } from '../useOverlayHistory';
 
 let refuse = false;
 
@@ -66,7 +66,45 @@ function LinkedPage() {
     setOpen(true);
     void navigate({ to: '.', search: {} as never, replace: true });
   }, [search.action, navigate]);
-  return open ? <div role="dialog" /> : <p>closed</p>;
+  const [menu, setMenu] = useState(false);
+  useOverlayHistory(menu, () => setMenu(false));
+  return (
+    <>
+      <button type="button" onClick={() => setMenu(true)}>
+        Menu
+      </button>
+      {menu ? (
+        <button
+          type="button"
+          onClick={() => {
+            setMenu(false);
+            void navigate({ to: '.', search: { action: 'new' } as never });
+          }}
+        >
+          New
+        </button>
+      ) : null}
+      {open ? <div role="dialog" /> : <p>closed</p>}
+    </>
+  );
+}
+
+/** Two overlays, one at a time. */
+function SwapPage() {
+  const [shown, setShown] = useState<'A' | 'B' | null>(null);
+  useOverlayHistory(shown === 'A', () => setShown(null));
+  useOverlayHistory(shown === 'B', () => setShown(null));
+  return (
+    <>
+      <button type="button" onClick={() => setShown('A')}>
+        Show A
+      </button>
+      <button type="button" onClick={() => setShown('B')}>
+        Show B
+      </button>
+      {shown ? <div role="dialog">{shown}</div> : null}
+    </>
+  );
 }
 
 let stop = () => {};
@@ -90,10 +128,15 @@ async function start() {
         path: '/linked',
         component: LinkedPage,
       }),
+      createRoute({
+        getParentRoute: () => rootRoute,
+        path: '/swap',
+        component: SwapPage,
+      }),
     ]),
     history: createBrowserHistory(),
   });
-  stop = skipClosedOverlays(router);
+  stop = manageOverlayEntries(router);
   render(
     <StrictMode>
       <RouterProvider router={router as never} />
@@ -161,18 +204,71 @@ describe('useOverlayHistory', () => {
     }
   });
 
-  it('Back from a page opened inside the overlay skips its entry', async () => {
+  it.each([
+    ['one overlay', false],
+    ['nested overlays', true],
+  ])(
+    'a link inside %s: Back and Forward as after any link',
+    async (_, nested) => {
+      const { router, base } = await start();
+      fireEvent.click(screen.getByText('Open'));
+      await settle();
+      if (nested) {
+        fireEvent.click(screen.getByText('Open inner'));
+        await settle();
+      }
+      await act(() => router.navigate({ to: '/before' as '/' }));
+      await screen.findByText('before');
+      await settle();
+      for (const _round of [1, 2]) {
+        act(() => window.history.back());
+        await screen.findByText('Open');
+        await settle();
+        expect(router.history.location.state.__TSR_index).toBe(base);
+        expect(screen.queryByRole('dialog')).toBeNull();
+        act(() => window.history.forward());
+        await screen.findByText('before');
+        await settle();
+      }
+    },
+  );
+
+  it('a link to the same page adds an entry instead of replacing the page', async () => {
+    const { router } = await start();
+    fireEvent.click(screen.getByText('Open'));
+    await settle();
+    act(() => {
+      screen.getByText('Close').click();
+      void router.navigate({ to: '.', search: { id: 'b' } as never });
+    });
+    await settle();
+    expect(window.location.search).toBe('?id=b');
+    act(() => window.history.back());
+    await waitFor(() => expect(window.location.search).toBe(''));
+    expect(window.location.pathname).toBe('/page');
+  });
+
+  it('a navigation right after the closing is not undone by it', async () => {
+    const { router } = await start();
+    fireEvent.click(screen.getByText('Open'));
+    await settle();
+    fireEvent.click(screen.getByText('Close'));
+    await act(() => new Promise<void>((resolve) => setTimeout(resolve, 0)));
+    await act(() => router.navigate({ to: '/before' as '/' }));
+    await settle();
+    expect(window.location.pathname).toBe('/before');
+  });
+
+  it('Forward after Back closed the overlay stays on the page', async () => {
     const { router, base } = await start();
     fireEvent.click(screen.getByText('Open'));
     await settle();
-    await act(() => router.navigate({ to: '/before' as '/' }));
-    await screen.findByText('before');
-    await settle();
     act(() => window.history.back());
-    await screen.findByText('Open');
-    await waitFor(() =>
-      expect(router.history.location.state.__TSR_index).toBe(base),
-    );
+    await settle();
+    act(() => window.history.forward());
+    await act(() => new Promise<void>((resolve) => setTimeout(resolve, 250)));
+    expect(router.history.location.state.__TSR_index).toBe(base);
+    expect(screen.queryByRole('dialog')).toBeNull();
   });
 
   it('Back does not reopen what a link opened', async () => {
@@ -239,5 +335,38 @@ describe('useOverlayHistory', () => {
     await act(() => router.navigate({ to: '/before' as '/', replace: true }));
     await settle();
     expect(window.location.pathname).toBe('/before');
+  });
+
+  it('a link to ?action= on the same page opens its dialog', async () => {
+    const { router } = await start();
+    await act(() => router.navigate({ to: '/linked' as '/' }));
+    fireEvent.click(await screen.findByText('Menu'));
+    await settle();
+    act(() => screen.getByText('New').click());
+    await settle();
+    await settle();
+    expect(screen.getByRole('dialog')).toBeDefined();
+    act(() => window.history.back());
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(window.location.pathname + window.location.search).toBe('/linked');
+  });
+
+  it('an overlay that takes the place of another keeps the entry', async () => {
+    const { router, base } = await start();
+    await act(() => router.navigate({ to: '/swap' as '/' }));
+    const at = base + 1;
+    fireEvent.click(await screen.findByText('Show A'));
+    await settle();
+    for (const next of ['B', 'A', 'B']) {
+      fireEvent.click(screen.getByText(`Show ${next}`));
+      await settle();
+      expect(screen.getByRole('dialog').textContent).toBe(next);
+      expect(router.history.location.state.__TSR_index).toBe(at + 1);
+    }
+    act(() => window.history.back());
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    await settle();
+    expect(router.history.location.state.__TSR_index).toBe(at);
+    expect(window.location.pathname).toBe('/swap');
   });
 });

@@ -444,6 +444,14 @@ export type DialogFinalFocusOption =
     ) => boolean | HTMLElement | null | undefined)
   | ((interaction: DialogInteraction) => void);
 
+/** The element to return to; a menu item is gone by then, its button is not. */
+function currentOpener(): Element | null {
+  const active = document.activeElement;
+  const menu = active?.closest('[role="menu"]');
+  if (!menu?.id) return active;
+  return document.querySelector(`[aria-controls="${CSS.escape(menu.id)}"]`);
+}
+
 function useDialogBindings(
   open: boolean,
   target: DialogFinalFocusOption | undefined,
@@ -458,7 +466,7 @@ function useDialogBindings(
   const wasOpen = useRef(false);
   const openerRef = useRef<Element | null>(null);
   if (open && !wasOpen.current && typeof document !== 'undefined') {
-    openerRef.current = document.activeElement;
+    openerRef.current = currentOpener();
   }
   wasOpen.current = open;
   useLayoutEffect(() => {
@@ -1003,7 +1011,10 @@ function ControlHint({
   );
   const mouseOnlyHover = useRef(false);
   const touchPointer = useRef(false);
-  const describesAction = openOnFocus && !openOnActivate;
+  // A toggle's hint goes with its pressed state.
+  const pressed = children.props['aria-pressed'];
+  const toggles = pressed !== undefined;
+  const describesAction = openOnFocus && (toggles || !openOnActivate);
   const enabled = Boolean(label);
 
   const cancelPendingHover = useCallback(() => {
@@ -1091,7 +1102,9 @@ function ControlHint({
                 if (!openOnFocus || openOnActivate) {
                   cancelPendingHover();
                   mouseOnlyHover.current = false;
-                  setOpen((current) => openOnFocus || !current);
+                  setOpen((current) =>
+                    toggles ? !pressed : openOnFocus || !current,
+                  );
                 }
               }
             : undefined
@@ -1366,11 +1379,14 @@ export function ToggleSwitch({
   id,
   checked,
   defaultChecked,
+  loading = false,
   onChange,
   ...rest
 }: Omit<InputHTMLAttributes<HTMLInputElement>, 'type' | 'aria-label' | 'size'> &
   ToggleSwitchName & {
     description?: ReactNode;
+    /** A write runs: it keeps its look and its focus, and ignores presses. */
+    loading?: boolean;
     /** Optional interactive help icon rendered outside the toggle `<label>`. */
     labelHelp?: ReactNode;
     /**
@@ -1398,7 +1414,7 @@ export function ToggleSwitch({
     onCheckedChange: (next, details) => {
       if (details.reason !== 'imperative') return;
       const input = inputRef.current;
-      if (!input || input.matches(':disabled')) {
+      if (!input || loading || input.matches(':disabled')) {
         details.cancel();
       } else if (input.checked !== next) {
         input.click();
@@ -1447,9 +1463,12 @@ export function ToggleSwitch({
           ref={ref}
           data-slot="switch"
           type="checkbox"
+          {...(loading && { 'aria-busy': true, 'aria-disabled': true })}
           className="peer sr-only"
           checked={state.checked}
           onChange={(event) => {
+            // React then puts the box back to `checked`.
+            if (loading) return;
             control.api.setChecked(event.currentTarget.checked, {
               reason: 'press',
               event: event.nativeEvent,
@@ -1484,7 +1503,8 @@ export function ToggleSwitch({
           'group/switch flex min-h-11 min-w-0 cursor-pointer justify-between gap-4 py-2.5',
           description ? 'items-start' : 'items-center',
         ),
-    rest.disabled ? 'cursor-not-allowed' : undefined,
+    rest.disabled && 'cursor-not-allowed',
+    loading && 'cursor-progress',
     className,
   );
   const track = (

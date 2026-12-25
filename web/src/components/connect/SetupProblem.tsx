@@ -11,9 +11,11 @@ const TEXT_LINK_CLASS =
 export function LinkNotices({
   setup,
   onDropValues,
+  onDropUnusable,
 }: {
   setup: ConnectSetup;
   onDropValues: () => void;
+  onDropUnusable: () => void;
 }) {
   const { linkValues, linkOutdated, linkUnusable } = setup;
   return (
@@ -26,7 +28,11 @@ export function LinkNotices({
               ? 'This link does not use this server’s address'
               : 'This link sets values of its own'
           }
-          action={<Button onClick={onDropValues}>Use defaults</Button>}
+          action={
+            setup.canDropLinkValues ? (
+              <Button onClick={onDropValues}>Use defaults</Button>
+            ) : undefined
+          }
         >
           <dl className="grid items-baseline grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1">
             {linkValues.map(({ name, value }) => (
@@ -50,6 +56,7 @@ export function LinkNotices({
         <Notice
           tone="warning"
           title={`Not usable in this link: ${linkUnusable.join(', ')}`}
+          action={<Button onClick={onDropUnusable}>Dismiss</Button>}
         />
       ) : null}
     </>

@@ -10,7 +10,7 @@ import {
   wifRecheckFailureMessage,
 } from '../../lib/api';
 import { useOrdinaryPermission } from '../../lib/authSession';
-import { isStaleRevision } from '../../lib/errors';
+import { failureText, isStaleRevision } from '../../lib/errors';
 import { isMissingCredentialError } from '../../lib/providers';
 import {
   useUpdateUpstream,
@@ -168,15 +168,13 @@ export function WifDetailSection({
         spec_revision: upstream.spec_revision,
         body,
       });
-      toast.success('Reporting scope saved');
+      toast.success(`Reporting scope for ${upstream.name} saved`);
       setScopeEditing(false);
     } catch (err) {
       setScopeError(
         isStaleRevision(err)
           ? STALE_EDITOR_MESSAGE
-          : err instanceof Error
-            ? err.message
-            : 'Could not save the reporting scope.',
+          : failureText('The reporting scope was not saved', err),
       );
     }
   };

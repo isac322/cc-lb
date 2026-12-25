@@ -13,10 +13,10 @@ import { AccessRelease } from '../components/access/AccessRelease';
 import { AccessRoles } from '../components/access/AccessRoles';
 import { count } from '../components/access/permissions';
 import { useOpenDetail } from '../components/kit/useOpenDetail';
-import { LoadFailure } from '../components/ui/LoadFailure';
+import { LoadFailure, LoadFailureLine } from '../components/ui/LoadFailure';
 import { DocumentFrame } from '../components/ui/PageFrame';
 import { PermissionState } from '../components/ui/PermissionState';
-import { Button, EmptyState, Skeleton } from '../components/ui/primitives';
+import { EmptyState, Skeleton } from '../components/ui/primitives';
 import { Tabs, tabPanelProps } from '../components/ui/Tabs';
 import { isPermissionDenied } from '../lib/api';
 import { type AdminSession, useAuthSessionContext } from '../lib/authSession';
@@ -321,16 +321,7 @@ function ReadError({
     );
   }
   if (inline) {
-    return (
-      <span role="alert" className="flex flex-wrap items-center gap-x-2">
-        <span className="text-body text-danger-text">
-          Could not load {what}.
-        </span>
-        <Button variant="ghost" onClick={() => retry()}>
-          Retry
-        </Button>
-      </span>
-    );
+    return <LoadFailureLine what={what} onRetry={retry} />;
   }
   return <LoadFailure what={what} error={error} onRetry={retry} />;
 }

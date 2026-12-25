@@ -14,7 +14,7 @@ import {
   type Upstream,
 } from '../../lib/api';
 import { useOrdinaryPermission } from '../../lib/authSession';
-import { isStaleRevision } from '../../lib/errors';
+import { failureText, isStaleRevision, reportFailure } from '../../lib/errors';
 import { isMissingCredentialError } from '../../lib/providers';
 import {
   useRecheckApiKey,
@@ -25,7 +25,8 @@ import { DirtyGuardDialog, useDirtyGuard } from '../kit/DirtyGuard';
 import { undoToast } from '../kit/undoToast';
 import { ValueRow } from '../kit/ValueRow';
 import { DetailSection } from '../ui/DetailPane';
-import { Button, cx, INPUT_SM_CLASS, Notice } from '../ui/primitives';
+import { LoadFailure } from '../ui/LoadFailure';
+import { Button, cx, INPUT_SM_CLASS } from '../ui/primitives';
 import { RelativeTime } from '../ui/RelativeTime';
 import { Select } from '../ui/Select';
 import { apiKeyNoticeOf, apiKeyUsable } from './ApiKeyNotice';
@@ -43,11 +44,10 @@ import {
   usageFix,
 } from './connect/apiKeyCopy';
 import { ANCHOR_CLASS, ConsoleLink, WorkspaceIdHelp } from './connect/parts';
-import { errorMessage } from './connect/useOAuthConnectSession';
 import { credentialHealth } from './connectionHealth';
 import { SwitchToWif } from './SwitchToWif';
 import { STALE_EDITOR_MESSAGE } from './staleRevision';
-import { useUndoRevision } from './undoRevision';
+import { useUndoUpstream } from './undoUpstream';
 import { FallbackLocationsRow, VertexLocationRow } from './VertexTargetRows';
 
 /** `Service account key`, `All workspaces key`, … or null when unknown. */
@@ -267,7 +267,7 @@ export function ApiKeyAccessSection({
       <ConnectionProblem>{problem}</ConnectionProblem>
       {recheck.error ? (
         <p role="alert" className="max-w-[65ch] text-body text-text">
-          The check did not run: {errorMessage(recheck.error)}
+          {failureText('The check did not run', recheck.error)}
         </p>
       ) : null}
       <div>
@@ -480,7 +480,7 @@ function WorkspaceEditor({
   /** Typing the id instead, after the list failed to load. */
   const [manualEntry, setManualEntry] = useState(false);
   const update = useUpdateUpstream({ inlineError: true });
-  const undoRevision = useUndoRevision();
+  const undoUpstream = useUndoUpstream();
   // Listing runs against the stored key, only while choosing.
   const listQ = useUpstreamWorkspaces(
     access.workspace_list === 'ok' ? upstream.id : null,
@@ -517,7 +517,7 @@ function WorkspaceEditor({
                     ? 'Anthropic rejected the stored key. Replace it, then pick a workspace.'
                     : code === 'probe_unreachable'
                       ? `Couldn't reach ${isAnthropicBaseUrl(upstream.base_url ?? '') ? 'Anthropic' : 'your endpoint'}. Save again to check the workspace.`
-                      : errorMessage(e),
+                      : failureText('The workspace was not changed', e),
           );
         },
       },
@@ -540,30 +540,32 @@ function WorkspaceEditor({
       // `workspace_id: null` would keep the new id, and an org-scoped key
       // cannot be cleared, so undo exists only back to a previous id.
       if (previous === null) {
-        toast.success(`Workspace of ${upstream.name} set to ${label}`);
+        toast.success(`Workspace for ${upstream.name} set to ${label}`);
         return;
       }
       undoToast({
         key: `upstream:${upstream.id}:workspace`,
-        message: `Workspace of ${upstream.name} set to ${label}`,
+        message: `Workspace for ${upstream.name} set to ${label}`,
         // The server re-probes the previous id; this mutation is inline-error
         // (no global toast) and the editor is closed — unmounted, so a
         // per-call `onError` would never fire. The promise outlives it.
-        onUndo: () =>
-          update
-            .mutateAsync({
-              id: upstream.id,
-              body: { workspace_id: previous },
-              spec_revision: undoRevision(
-                updated,
-                (now) => apiKeyAccessOf(now)?.workspace.id === id,
-              ),
-            })
-            .catch((e: unknown) => {
-              toast.error(
-                `Undo failed: ${errorMessage(e)}. Edit the workspace to pick the previous one.`,
-              );
-            }),
+        onUndo: () => {
+          undoUpstream(
+            updated,
+            (now) => apiKeyAccessOf(now)?.workspace.id === id,
+            (spec_revision) =>
+              update.mutateAsync({
+                id: upstream.id,
+                body: { workspace_id: previous },
+                spec_revision,
+              }),
+          ).catch((e: unknown) =>
+            reportFailure(
+              `Workspace for ${upstream.name} was not changed back`,
+              e,
+            ),
+          );
+        },
       });
     });
   };
@@ -626,25 +628,21 @@ function WorkspaceEditor({
           <WorkspaceIdHelp list={listRefused ?? access.workspace_list} />
         </>
       ) : listFailed ? (
-        <Notice
-          tone="warning"
-          role="alert"
-          action={
-            <>
-              <Button
-                loading={listQ.isFetching}
-                onClick={() => void listQ.refetch()}
-              >
-                Retry
-              </Button>
-              <Button variant="ghost" onClick={() => setManualEntry(true)}>
-                Enter ID
-              </Button>
-            </>
-          }
-        >
-          Could not load workspaces: {errorMessage(listQ.error)}
-        </Notice>
+        <>
+          <LoadFailure
+            what="workspaces"
+            error={listQ.error}
+            retrying={listQ.isFetching}
+            onRetry={() => void listQ.refetch()}
+          />
+          <Button
+            variant="ghost"
+            className="-ml-3 self-start"
+            onClick={() => setManualEntry(true)}
+          >
+            Enter ID
+          </Button>
+        </>
       ) : (
         <Select
           aria-label="Workspace"

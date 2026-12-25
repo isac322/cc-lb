@@ -179,7 +179,7 @@ export function RoutingDrawer({
       { id: principal.id, ...editing },
       {
         onSuccess: () => {
-          toast.success(`Routing saved for ${principal.name}`);
+          toast.success(`Routing of ${principal.name} saved`);
           guard.release();
           onOpenChange(false);
         },

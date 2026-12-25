@@ -36,14 +36,28 @@ function isLeft(editor: Editor, current: Place, next: Place): boolean {
 }
 
 const FIELD_SELECTOR =
-  'input:not([type="search"]), textarea, select, [contenteditable="true"], [role="combobox"], [role="radio"], [role="switch"], [role="checkbox"]';
+  ':is(input:not([type="search"], [type="hidden"]), textarea, select, [contenteditable="true"], [role="combobox"], [role="radio"], [role="switch"], [role="checkbox"]):not([aria-hidden="true"])';
 
 /** The field that was changed last; "Keep editing" goes back to it. */
 let editedField: HTMLElement | null = null;
 
+/** The visible field an event belongs to. */
+function fieldOf(target: EventTarget | null): Element | null {
+  if (!(target instanceof Element)) return null;
+  // An option is picked in a popup that is gone afterwards; its field stays.
+  const list = target.closest('[role="listbox"]');
+  return list?.id
+    ? document.querySelector(
+        `[role="combobox"][aria-controls="${CSS.escape(list.id)}"]`,
+      )
+    : target.closest(FIELD_SELECTOR);
+}
+
 function noteEditedField({ target }: Event) {
-  const field =
-    target instanceof Element ? target.closest(FIELD_SELECTOR) : null;
+  // A select picked from by keyboard reports only through its hidden input.
+  const hidden =
+    target instanceof Element && target.matches('[aria-hidden="true"]');
+  const field = fieldOf(hidden ? document.activeElement : target);
   if (field instanceof HTMLElement) editedField = field;
 }
 

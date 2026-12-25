@@ -8,7 +8,7 @@ import type { SetupFormat } from './SetupText';
 
 /**
  * Every choice on Connect, as it stands in the address, so that a copied link
- * opens the same setup. What nobody chose is absent and follows the server.
+ * opens the same setup. What stands at its default is absent.
  */
 export interface ConnectSearch {
   tool?: ConnectClientId;
@@ -79,6 +79,10 @@ const KEYS = Object.keys(ACCEPTS) as ConnectKey[];
 /** Whether a value can stand in a link, and so in the setup. */
 export function isLinkable(key: ConnectKey, value: string): boolean {
   return value.length <= MAX_TEXT && ACCEPTS[key](value);
+}
+
+export function sameChoices(a: ConnectSearch, b: ConnectSearch): boolean {
+  return KEYS.every((key) => a[key] === b[key]);
 }
 
 function rawValue(value: unknown): string | number | undefined {

@@ -5,12 +5,12 @@ import {
   PopoverTrigger,
 } from '@ui-sdk/react/popover';
 import { ArrowUpRight, ChevronRight, HelpCircle } from 'lucide-react';
-import { cx } from '../ui/primitives';
+import { cx, Hint } from '../ui/primitives';
 import { DOCS_LINKS, GLOSSARY } from './glossary';
 import { SHORTCUTS } from './shortcuts';
 
 const ROW =
-  'flex min-h-11 w-full items-center gap-2 rounded-sm px-2.5 text-body text-text transition-colors hover:bg-overlay-5 lg:min-h-8 ' +
+  'press flex min-h-11 w-full items-center gap-2 rounded-sm px-2.5 text-body text-text transition-colors hover:bg-overlay-5 lg:min-h-8 ' +
   'focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2';
 
 function Heading({ children }: { children: string }) {
@@ -103,12 +103,18 @@ export function HelpContent({ shortcuts }: { shortcuts: boolean }) {
 export function HelpMenu() {
   return (
     <Popover>
-      <PopoverTrigger
-        aria-label="Help"
-        className="inline-flex size-8 shrink-0 items-center justify-center rounded-md text-text-muted transition-colors hover:bg-raise hover:text-text data-[open]:bg-raise-2 data-[open]:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
-      >
-        <HelpCircle className="size-4" strokeWidth={1.75} aria-hidden="true" />
-      </PopoverTrigger>
+      <Hint label="Help" side="bottom" showsName>
+        <PopoverTrigger
+          aria-label="Help"
+          className="inline-flex size-8 shrink-0 items-center justify-center rounded-md press text-text-muted transition-colors hover:bg-raise hover:text-text data-[open]:bg-raise-2 data-[open]:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+        >
+          <HelpCircle
+            className="size-4"
+            strokeWidth={1.75}
+            aria-hidden="true"
+          />
+        </PopoverTrigger>
+      </Hint>
       <PopoverContent
         side="bottom"
         align="end"

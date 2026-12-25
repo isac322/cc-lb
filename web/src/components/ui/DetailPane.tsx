@@ -105,6 +105,7 @@ export function DetailHeader({
   enabled,
   onEnabledChange,
   enabledDisabled,
+  enabledLoading,
   switchLabel = 'Enabled',
   pendingLabel,
   actions,
@@ -136,6 +137,8 @@ export function DetailHeader({
   enabled?: boolean;
   onEnabledChange?: (next: boolean) => void;
   enabledDisabled?: boolean;
+  /** The switch's write runs: it keeps focus and ignores presses. */
+  enabledLoading?: boolean;
   /** Accessible name of the switch: what it turns on. */
   switchLabel?: string;
   /** `Enabling...` / `Disabling...` while the toggle is in flight. */
@@ -229,6 +232,7 @@ export function DetailHeader({
               aria-label={switchLabel}
               checked={enabled}
               disabled={enabledDisabled}
+              loading={enabledLoading}
               onChange={(event) => onEnabledChange?.(event.target.checked)}
             />
           ) : null}

@@ -835,6 +835,10 @@ const CONSOLE_SCREENS: readonly [number, number, 'rows' | 'page'][] = [
   [390, 844, 'rows'],
   [390, 664, 'page'],
   [844, 390, 'page'],
+  // Below 500px the bars scroll away with the page, however little it holds.
+  [1920, 490, 'page'],
+  [1440, 480, 'page'],
+  [932, 430, 'page'],
 ];
 
 test('S1: Logs and Audit scroll the rows, or on a low screen the page, never both', async ({
@@ -922,6 +926,14 @@ test('S1: the switch between rows and page happens once and keeps the reading pl
   await page.setViewportSize({ width: 1440, height: 900 });
   await expect.poll(async () => (await consoleScroll(page)).pageRoom).toBe(0);
   expect(Math.abs((await firstShown()) - before)).toBeLessThanOrEqual(1);
+
+  // Another width gives the rows another height, up to cards on a phone.
+  for (const width of [1000, 760, 390, 760, 1440]) {
+    await page.setViewportSize({ width, height: 900 });
+    await expect
+      .poll(async () => Math.abs((await firstShown()) - before), { message: `${width}px` })
+      .toBeLessThanOrEqual(1);
+  }
 });
 
 test('FR3/H1: on a wide window pages share one left edge, with 1440px of content or 860px for a single task', async ({

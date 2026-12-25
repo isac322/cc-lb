@@ -75,7 +75,7 @@ export function AccountMenu({
       <PopoverTrigger
         aria-label={`${shared ? 'Shared token. ' : ''}Signed in as ${identity}`}
         className={cx(
-          'group inline-flex h-[44px] min-w-[44px] shrink-0 items-center justify-center gap-2 rounded-md text-body-sm text-text-muted transition-colors hover:text-text lg:h-8 lg:min-w-8',
+          'group press inline-flex h-[44px] min-w-[44px] shrink-0 items-center justify-center gap-2 rounded-md text-body-sm text-text-muted transition-colors hover:text-text lg:h-8 lg:min-w-8',
           'focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2',
         )}
       >
@@ -126,7 +126,7 @@ export function AccountMenu({
               setLeaving(true);
               setOpen(false);
             }}
-            className="flex min-h-11 items-center gap-2 rounded-sm px-2.5 py-1.5 text-body-sm transition-colors hover:bg-overlay-5 focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2"
+            className="press flex min-h-11 items-center gap-2 rounded-sm px-2.5 py-1.5 text-body-sm transition-colors hover:bg-overlay-5 focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2"
           >
             <span className="shrink-0 text-text-faint">Dates and times</span>
             <span className="wrap-anywhere ml-auto text-right text-text">
@@ -160,7 +160,7 @@ export function AccountMenu({
             <SdkButton
               type="button"
               onClick={signOut}
-              className="flex min-h-11 w-full items-center gap-2 rounded-sm px-2.5 py-1.5 text-left text-body-sm text-text transition-colors hover:bg-overlay-5 focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2 lg:min-h-9"
+              className="press flex min-h-11 w-full items-center gap-2 rounded-sm px-2.5 py-1.5 text-left text-body-sm text-text transition-colors hover:bg-overlay-5 focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2 lg:min-h-9"
             >
               <LogOut
                 className="size-4 shrink-0 text-text-faint"

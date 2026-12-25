@@ -8,6 +8,7 @@ import {
   type UpstreamOAuthStatusResponse,
 } from '../../../lib/api';
 import { useOrdinaryPermission } from '../../../lib/authSession';
+import { reportFailure } from '../../../lib/errors';
 import { type Numbers, useNumbers } from '../../../lib/numbers';
 import type { OAuthReconnectNudge } from '../../../lib/oauthReconnect';
 import { PROVIDER_LABELS, providerOf } from '../../../lib/providers';
@@ -452,7 +453,8 @@ function RefreshAccount({
       loading={refresh.isPending}
       onClick={() =>
         refresh.mutate(upstream.id, {
-          onSuccess: () => toast.success('Account details refreshed'),
+          onSuccess: () =>
+            toast.success(`Account details for ${upstream.name} refreshed`),
           onError: (error) => {
             if (
               error instanceof ApiError &&
@@ -467,7 +469,10 @@ function RefreshAccount({
               );
               return;
             }
-            toast.error(`Could not refresh account details: ${error.message}`);
+            reportFailure(
+              `Account details for ${upstream.name} not refreshed`,
+              error,
+            );
           },
         })
       }

@@ -302,7 +302,7 @@ export function useSettingsSave(
         setLockoutRequired(false);
         onWritten();
         toast.success(
-          `Saved ${count} ${count === 1 ? 'change' : 'changes'}. Restart cc-lb to apply ${count === 1 ? 'it' : 'them'}.`,
+          `${count} ${count === 1 ? 'change' : 'changes'} saved. Restart cc-lb to apply ${count === 1 ? 'it' : 'them'}.`,
         );
       }),
     discard: (count: number, mayStore: boolean) => {

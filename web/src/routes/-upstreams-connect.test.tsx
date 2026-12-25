@@ -231,7 +231,9 @@ describe('signing in again', () => {
     expect(row()).toContain('Claude Pro');
     await within(dialog).findByRole('link', { name: 'Sign in with Claude' });
     await pasteCode(dialog);
-    await within(dialog).findByRole('button', { name: 'Done' });
+    const done = await within(dialog).findByRole('button', { name: 'Done' });
+    // Enter closes it, as it went on in every step before.
+    expect(document.activeElement).toBe(done);
     await waitFor(() => expect(row()).toContain('Claude Max'));
     expect(dialog.textContent).not.toMatch(/different|another account/i);
   });

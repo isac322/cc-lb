@@ -68,7 +68,7 @@ function Tools({
             aria-haspopup="dialog"
             onClick={onCommandPalette}
             className={cx(
-              'shell-search flex h-8 w-80 items-center gap-2 rounded-md bg-raise px-2.5 text-body text-text-faint transition-colors hover:bg-raise-2 hover:text-text-muted',
+              'shell-search press flex h-8 w-80 items-center gap-2 rounded-md bg-raise px-2.5 text-body text-text-faint transition-colors hover:bg-raise-2 hover:text-text-muted',
               FOCUS,
             )}
           >
@@ -85,7 +85,7 @@ function Tools({
           aria-label="Open command palette"
           onClick={onCommandPalette}
           className={cx(
-            'inline-flex size-[44px] items-center justify-center rounded-md text-text-muted transition-colors hover:bg-raise hover:text-text',
+            'press inline-flex size-[44px] items-center justify-center rounded-md text-text-muted transition-colors hover:bg-raise hover:text-text',
             FOCUS,
           )}
         >

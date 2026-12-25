@@ -38,21 +38,12 @@ const off: queries.Principal = {
   cache_keepalive: { ...principal.cache_keepalive!, enabled: false },
 };
 
-type WriteCallbacks = {
-  onSuccess: (updated: queries.Principal) => void;
-  onError: (error: Error) => void;
-};
-
 const mutate = vi.fn();
 const mockSummary = (query: unknown) =>
   vi.mocked(queries.useCacheKeepaliveSummary).mockReturnValue(query as never);
 const toggle = () =>
   screen.getByRole('switch', { name: 'Cache keepalive' }) as HTMLInputElement;
-const lastWrite = () =>
-  mutate.mock.lastCall as [
-    { expected_revision: number; cache_keepalive: { enabled: boolean } },
-    WriteCallbacks,
-  ];
+const lastWrite = () => mutate.mock.lastCall?.[0];
 
 function denyPermissions(...denied: string[]) {
   vi.spyOn(authSession, 'useOrdinaryPermission').mockReturnValue(
@@ -61,9 +52,9 @@ function denyPermissions(...denied: string[]) {
 }
 
 beforeEach(() => {
-  mutate.mockReset();
+  mutate.mockReset().mockResolvedValue({ ...off, revision: 43 });
   vi.spyOn(queries, 'useUpdatePrincipalCacheKeepalive').mockReturnValue({
-    mutate,
+    mutateAsync: mutate,
     isPending: false,
   } as never);
   vi.spyOn(queries, 'usePrincipalWritePending').mockReturnValue(0);
@@ -167,13 +158,14 @@ describe('CacheKeepaliveCard', () => {
   });
 
   it('sends the defaults when turned on for the first time', () => {
+    mutate.mockReturnValue(Promise.withResolvers().promise);
     renderRouted(
       <CacheKeepaliveCard
         principal={{ ...principal, cache_keepalive: null }}
       />,
     );
     fireEvent.click(toggle());
-    expect(lastWrite()[0]).toEqual({
+    expect(lastWrite()).toEqual({
       id: 'p-123',
       expected_revision: 42,
       cache_keepalive: {
@@ -201,14 +193,17 @@ describe('CacheKeepaliveCard', () => {
       </>,
     );
     fireEvent.click(toggle());
-    expect(lastWrite()[0]).toMatchObject({
+    expect(lastWrite()).toMatchObject({
       expected_revision: 42,
       cache_keepalive: { ...principal.cache_keepalive, enabled: false },
     });
-    lastWrite()[1].onSuccess({ ...off, revision: 43 });
-    fireEvent.click(await screen.findByRole('button', { name: /^Undo/ }));
-    expect(mutate).toHaveBeenCalledTimes(2);
-    expect(lastWrite()[0]).toMatchObject({
+    fireEvent.click(
+      await screen.findByRole('button', {
+        name: 'Undo: Cache keepalive for Test Principal is off',
+      }),
+    );
+    await waitFor(() => expect(mutate).toHaveBeenCalledTimes(2));
+    expect(lastWrite()).toMatchObject({
       expected_revision: 43,
       cache_keepalive: principal.cache_keepalive,
     });
@@ -217,7 +212,7 @@ describe('CacheKeepaliveCard', () => {
   it.each([
     [
       new ApiError(409, 'storage_conflict', null, 'revision changed'),
-      /Cache keepalive was not changed/,
+      /Cache keepalive for Test Principal was not turned off/,
     ],
     [new Error('database is busy'), /database is busy/],
   ])('says why the switch did not change (%s)', async (error, message) => {
@@ -227,8 +222,8 @@ describe('CacheKeepaliveCard', () => {
         <Toaster />
       </>,
     );
+    mutate.mockRejectedValue(error);
     fireEvent.click(toggle());
-    lastWrite()[1].onError(error);
     expect(await screen.findByText(message)).toBeDefined();
     expect(toggle().checked).toBe(true);
   });
@@ -238,15 +233,16 @@ describe('CacheKeepaliveCard', () => {
     vi.mocked(queries.usePrincipalWritePending).mockReturnValue(1);
     renderRouted(<CacheKeepaliveCard principal={principal} />);
     expect(queries.usePrincipalWritePending).toHaveBeenCalledWith('p-123');
-    expect(toggle().disabled).toBe(true);
-    expect(toggle().getAttribute('aria-busy')).toBeNull();
+    // Not `disabled`: that would drop the focus of whoever pressed it.
+    expect(toggle().disabled).toBe(false);
+    expect(toggle().getAttribute('aria-disabled')).toBe('true');
     const [locked] = await sdk.query({
       kind: 'switch',
       text: 'Cache keepalive',
     });
     await expect(
       sdk.act([{ ref: locked!.ref, action: 'setChecked', args: [false] }]),
-    ).rejects.toThrow(/disabled|takes no setChecked/i);
+    ).rejects.toThrow();
     expect(mutate).not.toHaveBeenCalled();
   });
 

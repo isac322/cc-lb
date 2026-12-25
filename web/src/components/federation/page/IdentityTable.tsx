@@ -3,7 +3,6 @@ import { Copy, Unlink, User } from 'lucide-react';
 import { useState } from 'react';
 import type { FederationExternalIdentity } from '../../../lib/api';
 import { middleTruncate } from '../../../lib/federationRuleSummary';
-import { formatAbsolute } from '../../../lib/locale';
 import { useNumbers } from '../../../lib/numbers';
 import { useCopyButton } from '../../../lib/useCopyButton';
 import { OverflowMenu } from '../../kit/OverflowMenu';
@@ -50,7 +49,7 @@ export function IdentityTable({
 }) {
   const [all, setAll] = useState(false);
   const { copy } = useCopyButton();
-  const { context, exact } = useNumbers();
+  const { context, exact, exactMoment } = useNumbers();
   const rows = all ? identities : identities.slice(0, FIRST_ROWS);
   // With one more column, email and subject share theirs so neither breaks.
   const anyEmail = identities.some(({ email_snapshot }) => email_snapshot);
@@ -136,13 +135,7 @@ export function IdentityTable({
                   numeric
                   className={`${CELL_CLASS} text-text-muted @max-2xl:col-start-2 @max-2xl:row-start-1 @max-2xl:text-body-sm`}
                 >
-                  <Hint
-                    label={formatAbsolute(
-                      new Date(identity.last_seen_unix_secs * 1000),
-                      context.locale,
-                      context.timeZone,
-                    )}
-                  >
+                  <Hint label={exactMoment(identity.last_seen_unix_secs)}>
                     <span className="cursor-help">
                       {signInAgo(
                         identity.last_seen_unix_secs,

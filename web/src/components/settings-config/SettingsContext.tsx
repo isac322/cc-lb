@@ -11,6 +11,8 @@ export interface SettingsContextValue {
   data: ConfigEditorResponse;
   value: JsonObject;
   replacements: Replacements;
+  /** See `SettingsDraft`: a row keeps nothing across two generations. */
+  generation: number;
   issues: readonly ConfigValidationIssue[];
   canEdit: boolean;
   isOpen: (path: string) => boolean;

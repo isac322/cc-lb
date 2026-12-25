@@ -648,7 +648,7 @@ function ReportingKeys() {
           if (!removing) return;
           remove.mutate(removing, {
             onSuccess: () => {
-              toast.success(`Reporting key of ${removing} removed`);
+              toast.success(`Reporting key for ${removing} removed`);
               setRemoving(null);
             },
           });

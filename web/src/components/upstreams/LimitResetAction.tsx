@@ -22,7 +22,8 @@ import {
   type CouponPresentation,
   chooseCouponGrant,
   chooseCouponGroupGrant,
-  couponClaimMessage,
+  couponClaimToast,
+  couponDeclineMessage,
   couponGroupKey,
   couponInventory,
   couponScopeLabel,
@@ -245,12 +246,17 @@ export function LimitResetAction({
   useEffect(() => {
     dialogOpenRef.current = dialogOpen;
   }, [dialogOpen]);
+  /** A bare code tells a reader nothing, so only sentences are shown. */
+  const notReset = (reason: string | null) =>
+    toast.error(`Limits for ${upstream.name} were not reset`, {
+      description: reason && /\s/.test(reason.trim()) ? reason : undefined,
+    });
   /** The open dialog asks about it itself. */
   const reportUnconfirmed = () => {
     if (dialogOpenRef.current) return;
-    toast.error(
-      'The provider did not confirm the reset. Open it again to check or dismiss it.',
-    );
+    toast.error(`Limit reset for ${upstream.name} not confirmed`, {
+      description: 'Open it again to check or dismiss it.',
+    });
   };
   const [pendingOp, setPendingOp] = useState<PendingLimitResetOp | null>(() =>
     loadPendingLimitResetOp(upstream.id),
@@ -444,9 +450,9 @@ export function LimitResetAction({
     setDialogOpen(false);
     setSurface('history');
   };
-  useOverlayHistory(dialogOpen, () => {
-    if (!claimInFlight) closeDialog();
-  });
+  // The dialogs bring their own history entry; the drawer needs one here.
+  const historyOpen = surface === 'history' && inFlightView == null;
+  useOverlayHistory(dialogOpen && historyOpen, closeDialog);
 
   if (!isOauth) return null;
 
@@ -493,25 +499,29 @@ export function LimitResetAction({
         onSuccess: (res) => {
           switch (res.result) {
             case 'reset':
-            case 'already_used':
+            case 'already_used': {
               clearPendingLimitResetOp(upstream.id);
               setPendingOp(null);
               setDialogOpen(false);
-              if (res.usage_refresh === 'failed')
-                toast.warning(couponClaimMessage(res));
-              else toast.success(couponClaimMessage(res));
+              const done = couponClaimToast(res, upstream.name);
+              toast[done.failed ? 'warning' : 'success'](done.title, {
+                description: done.description,
+              });
               break;
+            }
             case 'not_limited':
               clearPendingLimitResetOp(upstream.id);
               setPendingOp(null);
               if (isOpenAI) {
                 setClaimFeedback({
                   title: 'No reset was needed',
-                  message: couponClaimMessage(res, 'openai'),
+                  message: couponDeclineMessage(res),
                 });
               } else {
                 setDialogOpen(false);
-                toast(couponClaimMessage(res));
+                toast(`Limits for ${upstream.name} needed no reset`, {
+                  description: 'No limit reset was spent.',
+                });
               }
               break;
             case 'unknown':
@@ -523,13 +533,11 @@ export function LimitResetAction({
               if (isOpenAI) {
                 setClaimFeedback({
                   title: 'Reset not applied',
-                  message: couponClaimMessage(res, 'openai'),
+                  message: couponDeclineMessage(res),
                 });
               } else {
                 setDialogOpen(false);
-                toast.error(
-                  `Reset not applied: ${res.reason ?? 'the server declined it'}`,
-                );
+                notReset(res.reason);
               }
           }
         },
@@ -568,17 +576,15 @@ export function LimitResetAction({
           }
           setDialogOpen(false);
           if (error instanceof ApiError && error.status === 409) {
-            toast.error(
-              claimErrorReason(error) === 'stale_identity'
-                ? 'Reset not applied: the account changed. Review the refreshed status.'
-                : `Reset not applied: ${
-                    claimErrorReason(error) ??
-                    'the limit reset changed meanwhile'
-                  }`,
+            const reason = claimErrorReason(error);
+            notReset(
+              reason === 'stale_identity'
+                ? 'The account changed. Review the refreshed status.'
+                : (reason ?? 'The limit reset changed meanwhile.'),
             );
             return;
           }
-          reportFailure('The limit was not reset', error);
+          reportFailure(`Limits for ${upstream.name} were not reset`, error);
         },
         onSettled: () => {
           dispatchLatch.current = false;
@@ -611,7 +617,6 @@ export function LimitResetAction({
     inFlightView?.presentation ?? selectedPresentation;
   const displayEffects = inFlightView?.effects ?? selectedEffects;
   const displayAdvice = inFlightView ? inFlightView.advice : selectedAdvice;
-  const historyOpen = surface === 'history' && inFlightView == null;
   const displayGrants = inFlightView?.grants ?? selectableGrants;
   const displayGroups = groupCouponGrants(displayGrants, provider);
   const displayGroup = displayGrant

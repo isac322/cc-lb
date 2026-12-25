@@ -9,7 +9,7 @@ import {
   ComboboxTrigger,
 } from '@ui-sdk/react/combobox';
 import { Check, ChevronDown } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { cx, INPUT_CLASS } from '../ui/primitives';
 
 export interface SearchableOption {
@@ -32,6 +32,14 @@ export function SearchableSelect({
   const chosen = options.find((option) => option.value === value);
   // The chosen name stands in the field; only typed text narrows the list.
   const [typed, setTyped] = useState<string | null>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+  // Typing replaces the chosen name, also right after a choice.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a choice counts too.
+  useEffect(() => {
+    const input = inputRef.current;
+    if (typed === null && input && document.activeElement === input)
+      input.select();
+  }, [typed, value]);
   const words = (typed ?? '')
     .toLowerCase()
     .split(/[\s/_]+/)
@@ -61,7 +69,21 @@ export function SearchableSelect({
         <ComboboxInput
           aria-label={label}
           className={cx(INPUT_CLASS, 'pr-9')}
+          ref={inputRef}
           onFocus={(event) => event.currentTarget.select()}
+          onClick={({ currentTarget: input }) => {
+            if (typed !== null) return;
+            const name = input.value;
+            // Opening the list puts the caret into the name once more.
+            requestAnimationFrame(() => {
+              // Text typed meanwhile stays; dragging marks a part on purpose.
+              if (
+                input.value === name &&
+                input.selectionStart === input.selectionEnd
+              )
+                input.select();
+            });
+          }}
         />
         <ComboboxTrigger
           aria-label={`Show all, ${label.toLowerCase()}`}
