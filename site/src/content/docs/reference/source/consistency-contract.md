@@ -90,6 +90,7 @@ Rejected authentication is rate-limited by `AuthRejectionGuard` (`crates/cc-lb-a
 Optimistic concurrency: principal, upstream, federation issuer, federation rule, plugin registry, and plugin chain resources return `ETag: W/"<revision>"`. Most of their update and delete routes require `If-Match`, and return `428 if_match_required` when it is missing. A stale revision returns `409 stale_revision` with `current_revision` for principals, upstreams, federation issuers, federation rules, and OAuth completion, and `412 stale_revision` with `current` for plugin registry and chain entries. For principals, a revision mismatch on a live principal returns the same `stale_revision` body with `current_revision` on SQLite and Postgres. Conflicts on a soft-deleted principal still depend on the operation and backend: repeating a soft delete returns `409 storage_conflict` without a revision on both, while enabling or disabling a deleted principal with an older revision returns `storage_conflict` on SQLite and `stale_revision` on Postgres. Some routes take the revision another way:
 
 - `PUT /admin/v1/principals/{id}/allowed_models` reads `expected_revision` from the JSON body, not `If-Match`.
+- `PUT /admin/v1/federation/connect` accepts `If-Match` or `expected_revision` in the JSON body. The setting has its own revision, which `GET` returns in `ETag`; changing it leaves issuer revisions alone.
 - `POST /admin/v1/principals/{principal_id}/plugin-chain/reorder` takes an `expected_revision` for each entry in the body.
 - `POST /admin/v1/plugins/wasm` never reads `If-Match`. An upload that replaces an existing registry entry of the same name with different bytes is handled in one of two ways. An explicitly confirmed replacement sends the multipart part `confirm_replacement=true` and must also send `replace_registry_id` and `expected_revision`. An automatic replacement, allowed without confirmation when the incoming version is a higher semver than the current one, may omit both parts. When `expected_revision` is omitted, the server uses the revision it just read from storage, so no client-supplied revision is checked and a concurrent change between the client's read and the upload is not detected.
 - `POST /admin/v1/upstreams/{id}/oauth/complete` checks the upstream revision captured when the flow was started with `/oauth/start`, stored in the PKCE flow row.
@@ -118,6 +119,7 @@ Optimistic concurrency: principal, upstream, federation issuer, federation rule,
 | `POST /admin/v1/upstreams/{id}/warmup/fire-now` | Provider call done inline (on DB-only split `cc-lb-admin`, enqueued as `AdaptiveJob::ManualWarmup` and awaited from a proxy scheduler worker, returning `503 warmup_unavailable` if enqueue fails, `503 warmup_expired_before_start` if unstarted at expiry, or `504 warmup_outcome_unknown` if a worker may have started); the warmup attempt row is written best-effort; on success for a warmup-enabled upstream, stale unstarted pending warmup jobs for that lane are replaced using the combined response and fresh target-window schedule | After state | Not rebuilt |
 | `POST /admin/v1/upstreams/{id}/limit-resets/claim` | Provider claim done inline; epoch advanced after any outcome; successful `reset` or `already_used` followed by awaited single-upstream usage refresh (bridged via `AdaptiveJob::OAuthUsageRefresh` to a proxy scheduler worker on DB-only split `cc-lb-admin`, reporting `failed` if no worker settles in time) | Success and failure of the claim, after the upstream lookup | Quota cache published before `usage_refresh: "refreshed"`; reset outcome retained if refresh fails |
 | `POST /admin/v1/federation/issuers`; `PATCH`, `DELETE /admin/v1/federation/issuers/{id}`; `POST /admin/v1/federation/rules`; `PATCH`, `DELETE /admin/v1/federation/rules/{id}`; `DELETE /admin/v1/federation/identities/{id}`; `POST /admin/v1/federation/signing-keys/rotate`; `POST /admin/v1/federation/signing-keys/{kid}/retire` | Committed | After state | Rebuilt |
+| `PUT /admin/v1/federation/connect` | Committed | Before and after state | Not rebuilt |
 
 ## Admin RBAC policy
 
@@ -180,7 +182,7 @@ discards entries when the upstream disappears or changes identity.
 Code: `crates/cc-lb-admin/src/settings.rs`, `crates/cc-lb-admin/src/routes.rs`, `crates/cc-lb-server/src/signal.rs`.
 
 - `GET /admin/v1/config/editor` hides invalid drafts more than 24 hours old without changing the draft row or its revision. The editor read is still audited.
-- `GET /admin/v1/config/history` returns only revision numbers and timestamps. The editor and history both require `config:read`; downloading restored TOML requires `config:export`.
+- `GET /admin/v1/config/history` returns revision numbers, timestamps, and whether the contents were stored; `GET /admin/v1/config/history/{revision}` returns the redacted contents. The editor and history both require `config:read`; downloading restored TOML requires `config:export`.
 - `PUT /admin/v1/config/draft` checks `expected_revision`, stores the draft in the database, and returns the new revision. It replaces an expired draft in the same write. A stale revision returns 409. The running configuration does not change.
 - `POST /admin/v1/config/draft/validate` stores the validation report for that revision. An invalid draft still returns 200, with the report marked invalid. Validate and save discard a matching expired draft and return 409 with the new revision.
 - `POST /admin/v1/config/save` requires the revision to be validated and the on-disk fingerprint to match, then rewrites the file with `atomic_replace`. It then clears the draft and appends a history entry. If clearing the draft or writing history fails, it logs the error and still reports success, because the file is the source of truth.
@@ -420,6 +422,10 @@ Gemini usage polls persist period-unknown meters and successful provider respons
 
 `/aggregate`, Anthropic pool snapshots, Anthropic `/pool-history`, and `/api/oauth/usage` compare observation timestamps across the cache, durable `latest`, and raw checkpoints for each `(upstream_id, window)`. They select one newest whole observation (and `/api/oauth/usage` `extra_usage` falls back to committed durable `Overage` `latest` rows whenever the cache has no observed `Overage` entry). An explicitly `Absent` winner tombstones older numeric checkpoints for current reads without deleting historical checkpoint rows. All providers exclude absent windows from eligible and missing-observation counts; `Unobserved` windows remain eligible with a missing observation.
 
+A subscription upstream is a pool member only while the server would route to it: it is turned on, has a stored sign-in, and that sign-in has not failed terminally (`last_apply_error` is not `status_400`, `status_401`, or `refresh_token_expired`). Pool utilization, pace, next reset, and every upstream count leave out the others. Upstreams with stale readings, a full window, or a temporary refresh error remain members. This applies to every provider in `/aggregate`, current and newly recorded `/pool-history` values, and the usage windows in `/api/oauth/usage`. With no member left, utilization, pace, and next reset are `null` and `eligible_upstreams` is `0`.
+
+Recorded pool history keeps the membership of the time it was recorded. When an upstream leaves or rejoins, the series changes from the next one-minute snapshot onward; when the last member leaves, one `null` point ends the step.
+
 `/aggregate`, `/api/oauth/usage`, and Anthropic `/pool-history` omit a window when every member is explicitly absent. This includes Anthropic secondary windows exposed by `/api/oauth/usage` as `seven_day_sonnet`, `seven_day_opus`, and `limits`. Equal-weighted OpenAI and Gemini `/pool-history` retains all-absent windows with `eligible_upstreams = 0`.
 
 Codex credit observations use these same delivery boundaries. Usage polls store
@@ -506,8 +512,9 @@ heartbeat distinguishes steady usage from interrupted collection.
 
 `GET /admin/v1/subscription-quotas/pool-history` keeps the existing quota
 snapshot contract and, for OpenAI, may include a `credits` object. Credit
-history uses persisted balance state for the enabled OpenAI OAuth accounts in
-the same membership set as `pool_quota_upstreams`. Historical points
+history is computed from the persisted balance state of the OpenAI
+subscriptions that are pool members now, so a membership change applies to its
+whole range. Historical points
 step-hold recorded state through the requested range; checkpoint age is not
 historical polling freshness.
 

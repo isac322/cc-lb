@@ -122,6 +122,7 @@ async fn attach_plan_metadata(storage: &SqliteStorage, upstream_id: uuid::Uuid) 
             observed_at_unix_millis: 1_800_000_000_000,
             last_error: None,
             raw_roles: None,
+            account_email: None,
             raw_bootstrap: None,
         },
     )
@@ -660,6 +661,7 @@ async fn xai_team_tracks_metadata_and_account_across_token_rotation() {
             let metadata = UpstreamSubscriptionMetadataRecord {
                 upstream_id: id, organization_uuid: None, organization_role: None, workspace_role: None,
                 observed_at_unix_millis: 1000, last_error: None, raw_roles: None,
+                account_email: None,
                 raw_bootstrap: Some(serde_json::json!({
                     "oauth_account":{"account_id":"a"}, "oauth_account_generation":1, "xai_team_id":team
                 }).to_string()),

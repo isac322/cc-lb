@@ -8,6 +8,7 @@
 // in `replace` mode from an upstream's Access section, where the Kind step and the
 // name are skipped and saving replaces the stored key (and workspace).
 
+import { useQueryClient } from '@tanstack/react-query';
 import { Button as SdkButton } from '@ui-sdk/react/button';
 import { Input } from '@ui-sdk/react/input';
 import { RadioGroup } from '@ui-sdk/react/radio';
@@ -31,6 +32,7 @@ import {
 import {
   defaultEndpointFor,
   isDefaultProviderEndpoint,
+  isMissingCredentialError,
   PROVIDER_LABELS,
   type ProviderFamily,
   providerOf,
@@ -40,17 +42,8 @@ import {
   useInstallUpstreamApiKey,
   usePreflightApiKey,
 } from '../../../lib/queries';
-import { DetailFact, DetailFacts } from '../../ui/DetailPane';
-import {
-  Button,
-  cx,
-  Field,
-  INPUT_CLASS,
-  Notice,
-  StatusBadge,
-} from '../../ui/primitives';
+import { Button, cx, Field, INPUT_CLASS, Notice } from '../../ui/primitives';
 import { Select } from '../../ui/Select';
-import { isStaleRevision, STALE_EDITOR_MESSAGE } from '../staleRevision';
 import {
   CONSOLE_KEYS_URL,
   isAnthropicBaseUrl,
@@ -60,15 +53,29 @@ import {
 } from './apiKeyCopy';
 import { parseApiKeyPaste } from './parseApiKeyPaste';
 import {
+  AddedNote,
   ANCHOR_CLASS,
   ConsoleLink,
   CustomEndpointDisclosure,
+  endpointProblem,
   KindOption,
   QUIET_LINK_CLASS,
+  SavingNote,
+  StepBackButton,
   StepHeading,
   SuccessHeader,
+  UnfinishedNote,
+  WizardFacts,
+  type WizardStep,
   WorkspaceIdHelp,
 } from './parts';
+import {
+  freeName,
+  nameConflict,
+  saveErrorMessage,
+  takenUpstreamNames,
+  useSingleFlight,
+} from './saving';
 import { errorMessage } from './useOAuthConnectSession';
 
 type ApiKeyStep = 'guide' | 'key' | 'workspace' | 'finish';
@@ -96,9 +103,6 @@ const KEY_PROBLEMS: readonly KeyProblem[] = [
   'probe_unreachable',
 ];
 
-const PENDING_INPUT_CLASS =
-  'disabled:cursor-not-allowed disabled:border-subtle disabled:text-text-faint';
-
 /** Rejections whose fix is a new Console key: their notice opens the Guide. */
 const GUIDE_PROBLEMS: readonly KeyProblem[] = [
   'key_admin',
@@ -106,11 +110,11 @@ const GUIDE_PROBLEMS: readonly KeyProblem[] = [
   'key_invalid',
 ];
 
-const STEP_META: Record<ApiKeyStep, { title: string; hint: string }> = {
-  guide: { title: 'Create the key', hint: 'In Anthropic Console' },
-  key: { title: 'Key', hint: 'Paste and check' },
-  workspace: { title: 'Workspace', hint: 'Where requests bill' },
-  finish: { title: 'Name & save', hint: 'Confirm what it can do' },
+// The guide is a detour inside the Key step, not a step of its own.
+const STEP_META: Record<Exclude<ApiKeyStep, 'guide'>, WizardStep> = {
+  key: { title: 'Key' },
+  workspace: { title: 'Workspace' },
+  finish: { title: 'Name' },
 };
 
 function problemOf(res: PreflightResponse): KeyProblem | null {
@@ -142,18 +146,20 @@ function keyInputReason(error: unknown): string | null {
   return field === 'api_key_value' ? error.message : null;
 }
 
-/** A save the server refused for a reason no step owns. */
-function saveErrorMessage(error: unknown): string {
-  if (isStaleRevision(error)) return STALE_EDITOR_MESSAGE;
-  return `Couldn't save: ${errorMessage(error)}`;
-}
-
 export interface ApiKeyConnect {
-  rail: ReadonlyArray<{ title: string; hint: string }>;
+  rail: readonly WizardStep[];
   activeIndex: number;
+  stepKey: string;
   body: ReactNode;
   footer: ReactNode;
   busy: boolean;
+  /** Something was typed that closing would lose. */
+  dirty: boolean;
+  attempt: number;
+  /** The primary button's action, while it can be pressed. */
+  submit: (() => void) | undefined;
+  /** Created here, but still without its key. */
+  unfinished: Upstream | null;
 }
 
 export function useApiKeyConnect({
@@ -175,10 +181,13 @@ export function useApiKeyConnect({
   onSignInInstead?: () => void;
   onDone: (upstream: Upstream) => void;
 }): ApiKeyConnect {
+  const queryClient = useQueryClient();
+  const once = useSingleFlight();
   const preflight = usePreflightApiKey();
   const createUpstream = useCreateUpstream();
   const installKey = useInstallUpstreamApiKey();
-  const createdShell = useRef<Upstream | null>(null);
+  const [unfinished, setUnfinished] = useState<Upstream | null>(null);
+  const [attempt, setAttempt] = useState(0);
   // Replace mode: the upstream as the dialog opened on it. The draft is built
   // from this snapshot and saved against its revision, so a poll that brings
   // in another admin's newer save makes Save a stale_revision refusal
@@ -188,7 +197,6 @@ export function useApiKeyConnect({
   const kind = `${provider}_api_key` as const;
   const previousKind = useRef(kind);
   const [step, setStep] = useState<ApiKeyStep>('key');
-  const [guideVisited, setGuideVisited] = useState(false);
   const [guideTier, setGuideTier] = useState<GuideTier>('full');
   const [keyValue, setKeyValue] = useState('');
   const [baseUrl, setBaseUrl] = useState(
@@ -211,6 +219,7 @@ export function useApiKeyConnect({
   const [final, setFinal] = useState<PreflightResponse | null>(null);
   const [unverified, setUnverified] = useState(false);
   const [name, setName] = useState('');
+  const [nameError, setNameError] = useState<string | null>(null);
   /** Optional provider project provenance; never shared with Anthropic workspace state. */
   const [projectId, setProjectId] = useState(
     () => opened?.api_key_access?.project_id ?? '',
@@ -221,12 +230,12 @@ export function useApiKeyConnect({
       Boolean(replace?.base_url?.trim()) &&
       !isDefaultProviderEndpoint(kind, replace!.base_url!),
   );
+  const [endpointRefused, setEndpointRefused] = useState(false);
   useEffect(() => {
     if (previousKind.current === kind) return;
     previousKind.current = kind;
-    createdShell.current = null;
+    setUnfinished(null);
     setStep('key');
-    setGuideVisited(false);
     setKeyValue('');
     setBaseUrl(defaultEndpointFor(kind));
     setChecked(null);
@@ -239,17 +248,18 @@ export function useApiKeyConnect({
     setFinal(null);
     setUnverified(false);
     setName('');
+    setNameError(null);
     setProjectId('');
     setEndpointOpen(false);
+    setEndpointRefused(false);
   }, [kind]);
 
   const parsed = parseApiKeyPaste(keyValue);
   const defaultEndpoint = defaultEndpointFor(kind);
   const isDefaultEndpoint = isDefaultProviderEndpoint(kind, baseUrl);
-  const endpointError =
-    endpointOpen && baseUrl.trim() === ''
-      ? 'Enter a custom endpoint before checking the key.'
-      : null;
+  // Only a create can edit the endpoint; a stored one is not judged here.
+  const endpointWrong =
+    replace === null && endpointOpen && endpointProblem(baseUrl) !== null;
   const anthropicHost = provider === 'anthropic' && isAnthropicBaseUrl(baseUrl);
   // Client mirror of the server's prefix gate, only for Anthropic.
   const gate = anthropicHost && parsed.kind === 'key' ? parsed.gate : null;
@@ -258,11 +268,13 @@ export function useApiKeyConnect({
   const saving = createUpstream.isPending || installKey.isPending;
   const busy = preflight.isPending || saving;
   const isReplace = replace !== null;
+  const replacesNothing = isMissingCredentialError(
+    replace?.status.last_apply_error,
+  );
   /** The key itself is wrong; a fresh key (the Guide) is the fix. */
   const keyRejected =
     !requestError && problem !== null && GUIDE_PROBLEMS.includes(problem);
   const openGuide = () => {
-    setGuideVisited(true);
     setStep('guide');
   };
   const workspaceList =
@@ -289,8 +301,7 @@ export function useApiKeyConnect({
       ? currentWorkspace
       : '';
 
-  const steps: ApiKeyStep[] = [
-    ...(guideVisited ? (['guide'] as const) : []),
+  const steps: Exclude<ApiKeyStep, 'guide'>[] = [
     'key',
     ...(checked?.verdict === 'needs_workspace' ||
     final?.workspace.mode === 'selected'
@@ -301,7 +312,7 @@ export function useApiKeyConnect({
 
   const keyBody = (literal?: string): PreflightRequest | null => {
     const key = literal ?? (parsed.kind === 'key' ? parsed.key : null);
-    if (!key || endpointError) return null;
+    if (!key) return null;
     return {
       ...(provider !== 'anthropic' ? { kind } : {}),
       api_key_value: key,
@@ -323,6 +334,7 @@ export function useApiKeyConnect({
   const failRequest = (error: unknown) => {
     const reason = keyInputReason(error);
     if (reason !== null) {
+      setRequestError(null);
       setKeyFieldError(reason);
       setStep('key');
     } else {
@@ -336,9 +348,10 @@ export function useApiKeyConnect({
     setSaveError(null);
     if (!isReplace && name.trim() === '') {
       setName(
-        res?.workspace.name
-          ? `${res.workspace.name} API key`
-          : `${PROVIDER_LABELS[provider]} API key`,
+        freeName(
+          `${res?.workspace.name ?? PROVIDER_LABELS[provider]} API key`,
+          takenUpstreamNames(queryClient),
+        ),
       );
     }
     setStep('finish');
@@ -347,10 +360,16 @@ export function useApiKeyConnect({
   const checkKey = async (literal?: string) => {
     const body = keyBody(literal);
     if (!body || preflight.isPending) return;
-    setRequestError(null);
+    if (endpointWrong) {
+      setEndpointRefused(true);
+      setAttempt((count) => count + 1);
+      return;
+    }
     setKeyFieldError(null);
     try {
       const res = await preflight.mutateAsync(body);
+      // Until then the old failure stays, and with it the pressed Try again.
+      setRequestError(null);
       setChecked(res);
       if (res.verdict === 'ok') {
         finishWith(res, false);
@@ -370,9 +389,9 @@ export function useApiKeyConnect({
   const recheckWorkspaces = async () => {
     const body = keyBody();
     if (!body || preflight.isPending) return;
-    setRequestError(null);
     try {
       const res = await preflight.mutateAsync(body);
+      setRequestError(null);
       if (res.verdict === 'needs_workspace') {
         setChecked(res);
         setWorkspaceCheck(null);
@@ -395,13 +414,14 @@ export function useApiKeyConnect({
     const id = workspaceId.trim();
     if (!id.startsWith('wrkspc_')) {
       setWorkspaceFormatError('Workspace IDs start with wrkspc_.');
+      setAttempt((count) => count + 1);
       return;
     }
     const body = keyBody();
     if (!body || preflight.isPending) return;
-    setRequestError(null);
     try {
       const res = await preflight.mutateAsync({ ...body, workspace_id: id });
+      setRequestError(null);
       if (res.remediation.some((r) => r.code === 'workspace_id_malformed')) {
         setWorkspaceFormatError('Workspace IDs start with wrkspc_.');
         setWorkspaceCheck(null);
@@ -438,8 +458,9 @@ export function useApiKeyConnect({
         ? (final.workspace.id ?? null)
         : null;
     setSaveError(null);
+    setNameError(null);
+    let upstream = opened ?? unfinished;
     try {
-      let upstream = opened ?? createdShell.current;
       if (!upstream) {
         upstream = await createUpstream.mutateAsync({
           name: name.trim(),
@@ -449,7 +470,7 @@ export function useApiKeyConnect({
             ? { project_id: projectId.trim() }
             : {}),
         });
-        createdShell.current = upstream;
+        setUnfinished(upstream);
       }
       const updated = await installKey.mutateAsync({
         id: upstream.id,
@@ -468,13 +489,22 @@ export function useApiKeyConnect({
         },
       });
       toast.success(
-        opened ? `Key replaced on ${updated.name}` : `${updated.name} added`,
+        opened
+          ? replacesNothing
+            ? `Key added to ${updated.name}`
+            : `Key replaced on ${updated.name}`
+          : `${updated.name} added`,
       );
       onDone(updated);
     } catch (error) {
       // Both save mutations are `inlineError`: exactly one surface. A §5
       // code from the server's re-probe sends the operator to the step that
       // owns its fix; anything else is one alert on this step.
+      const conflict = upstream ? null : nameConflict(error);
+      if (conflict !== null) {
+        setNameError(conflict);
+        return;
+      }
       const keyReason = keyInputReason(error);
       if (keyReason !== null) {
         setKeyFieldError(keyReason);
@@ -520,8 +550,8 @@ export function useApiKeyConnect({
         final.workspace.id &&
         (code === 'key_forbidden' || code === 'probe_unreachable')
       ) {
-        // The key itself is fine; keep the checked workspace so Save anyway /
-        // Save without checking (finishUnverifiedWithWorkspace) still sends it.
+        // The key itself is fine; keep the checked workspace so Continue
+        // without checking (finishUnverifiedWithWorkspace) still sends it.
         setWorkspaceId(final.workspace.id);
         setWorkspaceFormatError(null);
         setWorkspaceCheck({
@@ -554,22 +584,20 @@ export function useApiKeyConnect({
     </Button>
   );
   const backButton = (onClick: () => void) => (
-    <Button className="mr-auto" disabled={busy} onClick={onClick}>
-      Back
-    </Button>
+    <StepBackButton busy={busy} onClick={onClick} />
   );
-  const backFromKey = onBackToKind ? backButton(onBackToKind) : null;
+  // An upstream that waits for its key keeps its provider and method.
+  const backFromKey =
+    onBackToKind && !unfinished ? backButton(onBackToKind) : null;
 
   // ─── Footer ────────────────────────────────────────────────────────────────
   let footer: ReactNode;
+  let submit: (() => void) | undefined;
   if (step === 'guide') {
     footer = (
       <>
-        {backFromKey}
+        {backButton(() => setStep('key'))}
         {cancelButton}
-        <Button variant="ghost" onClick={() => setStep('key')}>
-          Paste a key instead
-        </Button>
         <Button
           variant="primary"
           onClick={() => {
@@ -581,7 +609,7 @@ export function useApiKeyConnect({
             setStep('key');
           }}
         >
-          I created it — continue
+          I have the key
         </Button>
       </>
     );
@@ -597,6 +625,7 @@ export function useApiKeyConnect({
         </>
       );
     } else if (problem === 'probe_unreachable') {
+      submit = () => void checkKey();
       footer = (
         <>
           {backFromKey}
@@ -606,18 +635,21 @@ export function useApiKeyConnect({
             disabled={busy}
             onClick={() => finishWith(null, true)}
           >
-            Save without checking
+            Continue without checking
           </Button>
           <Button
             variant="primary"
             loading={preflight.isPending}
-            onClick={() => void checkKey()}
+            onClick={submit}
           >
             {preflight.isPending ? 'Checking…' : 'Try again'}
           </Button>
         </>
       );
     } else {
+      if (gate === null && keyBody() !== null && problem !== 'key_oat') {
+        submit = () => void checkKey();
+      }
       footer = (
         <>
           {backFromKey}
@@ -629,18 +661,14 @@ export function useApiKeyConnect({
                 finishWith({ ...checked, inference: 'unverified' }, true)
               }
             >
-              {provider === 'anthropic'
-                ? 'Save anyway'
-                : 'Save without checking'}
+              Continue without checking
             </Button>
           ) : null}
           <Button
             variant="primary"
             loading={preflight.isPending}
-            disabled={
-              gate !== null || keyBody() === null || problem === 'key_oat'
-            }
-            onClick={() => void checkKey()}
+            disabled={!submit}
+            onClick={submit}
           >
             {preflight.isPending ? 'Checking…' : 'Check key'}
           </Button>
@@ -648,12 +676,10 @@ export function useApiKeyConnect({
       );
     }
   } else if (step === 'workspace') {
-    const saveUnverifiedLabel =
-      workspaceProblem === 'key_forbidden'
-        ? 'Save anyway'
-        : workspaceProblem === 'probe_unreachable'
-          ? 'Save without checking'
-          : null;
+    const mayContinueUnchecked =
+      workspaceProblem === 'key_forbidden' ||
+      workspaceProblem === 'probe_unreachable';
+    if (workspaceId.trim() !== '') submit = () => void continueWithWorkspace();
     footer = (
       <>
         {backButton(() => setStep('key'))}
@@ -667,20 +693,20 @@ export function useApiKeyConnect({
             Re-check
           </Button>
         ) : null}
-        {saveUnverifiedLabel && workspaceCheck && workspaceId.trim() !== '' ? (
+        {mayContinueUnchecked && workspaceCheck && workspaceId.trim() !== '' ? (
           <Button
             variant="ghost"
             disabled={busy}
             onClick={() => finishUnverifiedWithWorkspace(workspaceCheck)}
           >
-            {saveUnverifiedLabel}
+            Continue without checking
           </Button>
         ) : null}
         <Button
           variant="primary"
           loading={preflight.isPending}
-          disabled={workspaceId.trim() === ''}
-          onClick={() => void continueWithWorkspace()}
+          disabled={!submit}
+          onClick={submit}
         >
           {preflight.isPending
             ? 'Checking…'
@@ -691,6 +717,7 @@ export function useApiKeyConnect({
       </>
     );
   } else {
+    if (isReplace || name.trim() !== '') submit = () => void once(save);
     footer = (
       <>
         {backButton(() =>
@@ -701,8 +728,8 @@ export function useApiKeyConnect({
           variant="primary"
           data-testid="upstream-connect-submit"
           loading={saving}
-          disabled={!isReplace && name.trim() === ''}
-          onClick={() => void save()}
+          disabled={!submit}
+          onClick={submit}
         >
           {isReplace
             ? saving
@@ -725,17 +752,17 @@ export function useApiKeyConnect({
   } else if (step === 'key') {
     const keyError =
       problem === 'key_admin'
-        ? "This is an Admin key — it manages the org and can't call models."
+        ? "This is an Admin key. It manages the organization and can't call models."
         : problem === 'key_enterprise_scoped'
-          ? "This is an Enterprise management key — it can't call models."
+          ? "This is an Enterprise management key. It can't call models."
           : problem === 'key_invalid'
             ? provider === 'anthropic'
               ? anthropicHost
-                ? "Anthropic rejected this key — check for a typo, or it's expired or deleted."
+                ? 'Anthropic rejected this key. Check for a typo, or whether it expired or was deleted.'
                 : 'Your endpoint rejected this key.'
-              : `${PROVIDER_LABELS[provider]} rejected this key — check the key or endpoint.`
+              : `${PROVIDER_LABELS[provider]} rejected this key. Check the key or the endpoint.`
             : problem === 'key_oat'
-              ? 'That is an OAuth token, not an API key — it expires and cc-lb cannot refresh it.'
+              ? 'That is a sign-in token, not an API key. It expires and cc-lb cannot renew it.'
               : (keyFieldError ??
                 (parsed.kind === 'invalid' ? parsed.reason : undefined));
     const onKeyPaste = (e: ClipboardEvent<HTMLInputElement>) => {
@@ -755,28 +782,13 @@ export function useApiKeyConnect({
         <StepHeading
           title={
             isReplace
-              ? 'Paste the new key'
+              ? replacesNothing
+                ? 'Paste the key'
+                : 'Paste the new key'
               : `Paste your ${PROVIDER_LABELS[provider]} key`
           }
-          subtitle={`cc-lb checks the ${PROVIDER_LABELS[provider]} key before anything is saved.`}
         />
-        <p className="text-body-sm text-text-muted">
-          Requests and checks use{' '}
-          <span className="font-mono text-data">
-            {baseUrl || defaultEndpoint}
-          </span>
-          .
-        </p>
-        <Field
-          label="API key"
-          hint={
-            provider === 'anthropic'
-              ? 'Starts with sk-ant-'
-              : 'Use the key issued by this provider.'
-          }
-          error={keyError}
-          required
-        >
+        <Field label="API key" error={keyError} required>
           {/* Read-only, not disabled, while a check runs: disabling the
               focused field would drop keyboard focus to <body>. */}
           <Input
@@ -786,9 +798,7 @@ export function useApiKeyConnect({
             autoFocus
             autoComplete="off"
             spellCheck={false}
-            placeholder={
-              provider === 'anthropic' ? 'sk-ant-…' : 'Paste the provider key'
-            }
+            placeholder={provider === 'anthropic' ? 'sk-ant-…' : undefined}
             readOnly={busy}
             aria-busy={busy || undefined}
             onPaste={(e) => {
@@ -799,9 +809,6 @@ export function useApiKeyConnect({
               setKeyValue(e.target.value);
               resetCheck();
             }}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && gate === null && !busy) void checkKey();
-            }}
           />
         </Field>
         {/* Key-help slot: one help affordance. A rejection notice carries
@@ -810,18 +817,13 @@ export function useApiKeyConnect({
           (keyRejected ? null : (
             <SdkButton
               type="button"
-              className={cx(QUIET_LINK_CLASS, '-mt-1')}
+              className={QUIET_LINK_CLASS}
               disabled={busy}
               onClick={openGuide}
             >
               Don't have a key?
             </SdkButton>
           ))}
-        {endpointError ? (
-          <Notice tone="warning" role="alert">
-            {endpointError}
-          </Notice>
-        ) : null}
         <KeyProblemNotice
           provider={provider}
           problem={problem}
@@ -837,9 +839,10 @@ export function useApiKeyConnect({
             open={endpointOpen}
             value={baseUrl}
             busy={busy}
-            hint={`Requests and checks go here instead of ${PROVIDER_LABELS[provider]}.`}
+            showProblem={endpointRefused}
             onOpen={() => {
               setBaseUrl('');
+              setEndpointRefused(false);
               resetCheck();
               setEndpointOpen(true);
             }}
@@ -858,7 +861,7 @@ export function useApiKeyConnect({
     );
   } else if (step === 'workspace') {
     const notFound = workspaceNotFound
-      ? `This key can't see workspace ${workspaceId.trim()} — check the id, or the key's account lacks access.`
+      ? `This key can't see workspace ${workspaceId.trim()}. Check the ID, or whether the key's account has access.`
       : undefined;
     body = (
       <div className="flex flex-col gap-3">
@@ -866,8 +869,8 @@ export function useApiKeyConnect({
           title="Pick a workspace"
           subtitle={
             workspaceList
-              ? 'This key can act in several workspaces — choose the one it bills.'
-              : 'This key can act in several workspaces — paste the one it bills.'
+              ? 'Choose the workspace requests are billed to.'
+              : 'Paste the ID of the workspace requests are billed to.'
           }
         />
         {workspaceList ? (
@@ -893,9 +896,6 @@ export function useApiKeyConnect({
                 setWorkspaceCheck(null);
               }}
             />
-            <span className="text-caption text-text-faint">
-              You can change this later in Access.
-            </span>
           </div>
         ) : (
           <>
@@ -905,21 +905,18 @@ export function useApiKeyConnect({
               required
             >
               <Input
-                className={cx(INPUT_CLASS, PENDING_INPUT_CLASS, 'font-mono')}
+                className={cx(INPUT_CLASS, 'font-mono')}
                 value={workspaceId}
                 autoFocus
                 spellCheck={false}
                 placeholder="wrkspc_…"
                 // A 404 is announced once, by the warning below.
                 aria-invalid={workspaceNotFound || undefined}
-                disabled={busy}
+                readOnly={busy}
                 onChange={(e) => {
                   setWorkspaceId(e.target.value);
                   setWorkspaceFormatError(null);
                   setWorkspaceCheck(null);
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') void continueWithWorkspace();
                 }}
               />
             </Field>
@@ -935,9 +932,9 @@ export function useApiKeyConnect({
           // The key itself failed since the Key step: say so, then the fix.
           <Notice tone="danger" role="alert">
             {anthropicHost
-              ? "Anthropic rejected this key — check for a typo, or it's expired or deleted."
+              ? 'Anthropic rejected this key. Check for a typo, or whether it expired or was deleted.'
               : 'Your endpoint rejected this key.'}{' '}
-            Back → paste a fresh key.
+            Go back and paste a new key.
           </Notice>
         ) : null}
         <KeyProblemNotice
@@ -948,6 +945,7 @@ export function useApiKeyConnect({
           checks="workspace"
           requestError={requestError}
           onRetry={() => void continueWithWorkspace()}
+          busy={busy}
         />
       </div>
     );
@@ -955,6 +953,7 @@ export function useApiKeyConnect({
     body = (
       <FinishStep
         provider={provider}
+        customEndpoint={!anthropicHost}
         projectId={projectId}
         onProjectIdChange={setProjectId}
         final={final}
@@ -963,24 +962,38 @@ export function useApiKeyConnect({
           problem === 'key_forbidden' || workspaceProblem === 'key_forbidden'
         }
         name={isReplace ? null : name}
-        onNameChange={setName}
-        disabled={saving || createdShell.current !== null}
+        nameError={nameError}
+        onNameChange={(next) => {
+          setName(next);
+          setNameError(null);
+        }}
+        readOnly={saving || unfinished !== null}
+        deletesOld={isReplace && !replacesNothing}
         saveError={saveError}
-        onSubmit={() => void save()}
       />
     );
   }
 
   return {
     rail: steps.map((s) =>
-      s === 'finish' && isReplace
-        ? { title: 'Save', hint: 'Confirm what it can do' }
-        : STEP_META[s],
+      s === 'finish' && isReplace ? { title: 'Save' } : STEP_META[s],
     ),
-    activeIndex: Math.max(0, steps.indexOf(step)),
-    body,
+    activeIndex: Math.max(0, steps.indexOf(step === 'guide' ? 'key' : step)),
+    stepKey: step,
+    body: (
+      <>
+        {body}
+        {unfinished && !saving ? <UnfinishedNote secret="key" /> : null}
+      </>
+    ),
     footer,
     busy,
+    dirty:
+      keyValue.trim() !== '' ||
+      (!isReplace && endpointOpen && baseUrl.trim() !== ''),
+    attempt,
+    submit,
+    unfinished,
   };
 }
 
@@ -1032,7 +1045,7 @@ function KeyProblemNotice({
         tone="danger"
         role="alert"
         action={
-          <Button size="sm" onClick={onRetry}>
+          <Button size="sm" loading={busy} onClick={onRetry}>
             Try again
           </Button>
         }
@@ -1045,44 +1058,39 @@ function KeyProblemNotice({
     case 'key_admin':
       return (
         <Notice role="alert">
-          Use a standard API key → get inference.
+          Use a standard API key instead.
           {guideAction}
         </Notice>
       );
     case 'key_enterprise_scoped':
       return (
         <Notice role="alert">
-          Use a Console API key → paste it here.
+          Use an API key from Console instead.
           {guideAction}
         </Notice>
       );
     case 'key_invalid':
       return provider === 'anthropic' ? (
         customEndpoint ? (
-          <Notice role="alert">Check the key and Base URL → Check key.</Notice>
+          <Notice role="alert">
+            Check the key and the base URL, then check the key again.
+          </Notice>
         ) : (
           <Notice role="alert">
             Paste it again or create a fresh key.
             {guideAction}
           </Notice>
         )
-      ) : (
-        <Notice role="alert">
-          {PROVIDER_LABELS[provider]} rejected this key. Check the key or
-          endpoint, then try again.
-          {detail ? (
-            <span className="mt-0.5 block text-caption text-text-faint">
-              {detail}
-            </span>
-          ) : null}
-        </Notice>
-      );
+      ) : detail ? (
+        // The field already says the key was rejected; this is the reply.
+        <Notice role="alert">{detail}</Notice>
+      ) : null;
     case 'key_oat':
       return (
         <Notice role="alert">
-          Sign in with Claude → get a managed session.
-          <span className="mt-0.5 block text-caption text-text-faint">
-            Workload identity federation tokens won't work either.
+          Sign in with Claude instead, so cc-lb can renew it.
+          <span className="mt-0.5 block text-body-sm text-text-faint">
+            Workload identity tokens do not work here either.
           </span>
         </Notice>
       );
@@ -1090,10 +1098,10 @@ function KeyProblemNotice({
       return (
         <Notice tone="warning" role="alert">
           {provider === 'anthropic'
-            ? "Valid key, but Anthropic won't let it count tokens. Save anyway → add it unverified."
-            : `Valid ${PROVIDER_LABELS[provider]} key, but the provider denied the check. Save without checking → add it unverified.`}
+            ? `The key is valid, but ${customEndpoint ? 'your endpoint' : 'Anthropic'} does not let it count tokens. Continue without checking to add it unverified.`
+            : `The ${PROVIDER_LABELS[provider]} key is valid, but the provider refused the check. Continue without checking to add it unverified.`}
           {detail ? (
-            <span className="mt-0.5 block text-caption text-text-faint">
+            <span className="mt-0.5 block text-body-sm text-text-faint">
               {detail}
             </span>
           ) : null}
@@ -1105,9 +1113,9 @@ function KeyProblemNotice({
           {customEndpoint
             ? "Couldn't reach your endpoint."
             : `Couldn't reach ${PROVIDER_LABELS[provider]}.`}{' '}
-          Try again → check the {checks}.
+          Try again to check the {checks}.
           {detail ? (
-            <span className="mt-0.5 block text-caption text-text-faint">
+            <span className="mt-0.5 block text-body-sm text-text-faint">
               {detail}
             </span>
           ) : null}
@@ -1127,10 +1135,7 @@ function GuideStep({
 }) {
   return (
     <div className="flex flex-col gap-4">
-      <StepHeading
-        title="Create the key"
-        subtitle="A few picks in Anthropic Console → paste it back here."
-      />
+      <StepHeading title="Create the key" />
       <RadioGroup<GuideTier>
         name="key-coverage"
         value={tier}
@@ -1145,7 +1150,7 @@ function GuideStep({
           icon={<Layers className="w-4 h-4" strokeWidth={1.75} />}
           title="Full access"
           badge="Recommended"
-          description="All workspaces + an admin-linked account → reported usage, workspace switching."
+          description="Reported usage; workspace can be changed"
           onActivate={() => onTierChange('full')}
         />
         <KindOption
@@ -1153,74 +1158,59 @@ function GuideStep({
           selected={tier === 'one'}
           icon={<KeyRound className="w-4 h-4" strokeWidth={1.75} />}
           title="One workspace"
-          description="Bound at creation → inference only, usage stays an estimate."
+          description="Estimated usage only"
           onActivate={() => onTierChange('one')}
         />
       </RadioGroup>
-      <ol className="flex list-decimal flex-col gap-2 pl-5 text-body-sm text-text marker:text-text-faint">
+      <ol className="flex list-decimal flex-col gap-2 pl-5 text-body text-text marker:text-text-faint">
         <li>
           <ConsoleLink href={CONSOLE_KEYS_URL}>
             Open the API keys page
           </ConsoleLink>{' '}
-          → Create key
+          and select Create key
         </li>
         {tier === 'full' ? (
           <>
             <li>
-              Linked account → a service account with the{' '}
-              <span className="font-semibold">Admin</span> role
-              <span className="block text-caption text-text-faint">
-                The safe pick — the minimum role isn't documented.
-              </span>
+              Linked account: a service account with the{' '}
+              <span className="font-medium text-text">Admin</span> role
             </li>
             <li>
-              Workspace → <span className="font-semibold">All workspaces</span>
-              <span className="block text-caption text-text-faint">
-                This unlocks usage reports and workspace switching.
-              </span>
+              Workspace:{' '}
+              <span className="font-medium text-text">All workspaces</span>
             </li>
-            <li>
-              Expiration → your org's policy
-              <span className="block text-caption text-text-faint">
-                Some orgs cap key lifetime.
-              </span>
-            </li>
+            <li>Expiration: as your organization requires</li>
           </>
         ) : (
           <>
-            <li>
-              Workspace → the one requests should bill
-              <span className="block text-caption text-text-faint">
-                Any single workspace; usage stays an estimate for this key.
-              </span>
-            </li>
-            <li>Linked account → you or a service account</li>
+            <li>Workspace: the one requests should be billed to</li>
+            <li>Linked account: you or a service account</li>
           </>
         )}
-        <li>Copy the key → paste it on the next step</li>
+        <li>Copy the key and paste it in the next step</li>
       </ol>
-      <Notice>
-        Org policies can hide options — if a pick is missing, the key still
-        pastes fine; cc-lb tells you what it can do.
-      </Notice>
     </div>
   );
 }
 
 function FinishStep({
   provider,
+  customEndpoint,
   projectId,
   onProjectIdChange,
   final,
   unverified,
   inferenceDenied,
   name,
+  nameError,
   onNameChange,
-  disabled,
+  readOnly,
+  deletesOld,
   saveError,
-  onSubmit,
 }: {
   provider: ProviderFamily;
+  /** The key was checked at a proxy, so nothing was said by Anthropic. */
+  customEndpoint: boolean;
   projectId: string;
   onProjectIdChange: (value: string) => void;
   final: PreflightResponse | null;
@@ -1228,15 +1218,33 @@ function FinishStep({
   inferenceDenied: boolean;
   /** `null` in replace mode: the upstream keeps its name. */
   name: string | null;
+  nameError: string | null;
   onNameChange: (name: string) => void;
-  disabled: boolean;
+  readOnly: boolean;
+  /** Saving replaces a credential that is stored today. */
+  deletesOld: boolean;
   /** The server refused the save for a reason no step owns. */
   saveError: string | null;
-  onSubmit: () => void;
 }) {
   const ws = final?.workspace;
   const usageOk = final?.usage_report === 'ok';
   const replacing = name === null;
+  const nameField = replacing ? null : (
+    <Field label="Upstream name" error={nameError ?? undefined}>
+      <Input
+        className={INPUT_CLASS}
+        value={name}
+        autoFocus
+        readOnly={readOnly}
+        onChange={(e) => onNameChange(e.target.value)}
+      />
+    </Field>
+  );
+  const note = !replacing ? (
+    <AddedNote />
+  ) : deletesOld ? (
+    <SavingNote>Saving deletes the old credential.</SavingNote>
+  ) : null;
   if (provider !== 'anthropic') {
     const label = PROVIDER_LABELS[provider];
     const subscriptionOnly = final?.inference === 'subscription_only';
@@ -1248,17 +1256,10 @@ function FinishStep({
         {showUnverified ? (
           <StepHeading
             title="Key not verified"
-            subtitle="The upstream remains unverified until a provider check passes."
+            subtitle="Unverified until a check passes."
           />
         ) : (
-          <SuccessHeader
-            title={`${label} key verified`}
-            subtitle={
-              replacing
-                ? 'Check the summary, then save the key.'
-                : 'Check the summary, then name the upstream.'
-            }
-          />
+          <SuccessHeader title={`${label} key verified`} />
         )}
         {showUnverified && final?.detail ? (
           <Notice tone="warning" role="alert">
@@ -1271,67 +1272,49 @@ function FinishStep({
             pay-as-you-go Meta Model API key.
           </Notice>
         ) : null}
-        <div className="well @container p-3">
-          <DetailFacts>
-            <DetailFact label="Provider">{label}</DetailFact>
-            <DetailFact label="Inference">
-              {final?.inference === 'ok' ? (
-                <StatusBadge tone="ok" label="Key accepted" />
-              ) : subscriptionOnly && !unverified ? (
-                <StatusBadge tone="warn" label="Muse Code only" />
-              ) : (
-                <StatusBadge tone="warn" label="Key not verified" />
-              )}
-            </DetailFact>
-            <DetailFact label="Endpoint">
-              <span className="break-all font-mono text-data">
-                {final ? 'Provider-native check' : 'Not checked'}
-              </span>
-            </DetailFact>
-            {provider === 'openai' || provider === 'gemini' ? (
-              <DetailFact label="Project">
-                <span className="break-all font-mono text-data">
-                  {projectId || 'Not configured'}
-                </span>
-              </DetailFact>
-            ) : null}
-          </DetailFacts>
-        </div>
-        {name === null ? null : (
-          <Field
-            label="Upstream name"
-            hint="Only used inside cc-lb — pick something recognizable."
-          >
-            <Input
-              className={cx(INPUT_CLASS, PENDING_INPUT_CLASS)}
-              value={name}
-              autoFocus
-              disabled={disabled}
-              onChange={(e) => onNameChange(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && name.trim()) onSubmit();
-              }}
-            />
-          </Field>
-        )}
+        <WizardFacts
+          items={[
+            {
+              label: 'Key',
+              value:
+                final?.inference === 'ok' ? (
+                  `Accepted by ${label}`
+                ) : subscriptionOnly && !unverified ? (
+                  'Muse Code only'
+                ) : (
+                  <span className="text-warn-text">Not verified</span>
+                ),
+              note: final ? undefined : 'not checked',
+            },
+            ...(replacing && (provider === 'openai' || provider === 'gemini')
+              ? [
+                  {
+                    label: 'Project',
+                    value: projectId ? (
+                      <span className="font-mono text-[0.8125rem] font-normal">
+                        {projectId}
+                      </span>
+                    ) : (
+                      'Not set'
+                    ),
+                  },
+                ]
+              : []),
+          ]}
+        />
+        {nameField}
         {replacing ||
         (provider !== 'openai' && provider !== 'gemini') ? null : (
-          <Field
-            label="Project ID"
-            hint="Optional provider project provenance. It never authorizes administrator reporting."
-          >
+          <Field label="Project ID (optional)">
             <Input
-              className={cx(
-                INPUT_CLASS,
-                PENDING_INPUT_CLASS,
-                'font-mono text-data',
-              )}
+              className={cx(INPUT_CLASS, 'font-mono text-data')}
               value={projectId}
-              disabled={disabled}
+              readOnly={readOnly}
               onChange={(e) => onProjectIdChange(e.target.value)}
             />
           </Field>
         )}
+        {note}
         {saveError ? (
           <Notice tone="danger" role="alert">
             {saveError}
@@ -1347,79 +1330,58 @@ function FinishStep({
           title="Key not verified"
           subtitle={
             inferenceDenied
-              ? "Anthropic accepted the key but wouldn't let it count tokens. The upstream shows Key not verified until a re-check passes."
-              : 'The upstream shows Key not verified until a Re-check passes.'
+              ? `${customEndpoint ? 'Your endpoint' : 'Anthropic'} accepted the key but would not count tokens.`
+              : undefined
           }
         />
       ) : (
-        <SuccessHeader
-          title="Key verified"
-          subtitle={
-            replacing
-              ? 'Check what it can do, then save the key.'
-              : 'Check what it can do, then name the upstream.'
-          }
-        />
+        <SuccessHeader title="Key verified" />
       )}
-      <div className="well @container p-3">
-        <DetailFacts>
-          <DetailFact label="Inference">
-            {final?.inference === 'ok' ? (
-              <StatusBadge tone="ok" label="Key accepted" />
-            ) : (
-              <StatusBadge tone="warn" label="Key not verified" />
-            )}
-          </DetailFact>
-          <DetailFact
-            label="Workspace"
-            hint={
-              ws?.mode === 'bound' && ws.id ? (
-                <span className="font-mono text-data">
-                  {shortWorkspaceId(ws.id)}
-                </span>
-              ) : ws?.mode === 'selected' ? (
-                'Change it later in Access'
-              ) : undefined
-            }
-          >
-            {ws?.mode === 'bound' ? (
-              'Fixed by the key'
-            ) : ws?.mode === 'selected' ? (
-              (ws.name ?? (
-                <span className="font-mono text-data" title={ws.id}>
-                  {ws.id ? shortWorkspaceId(ws.id) : null}
-                </span>
-              ))
-            ) : (
-              <span className="text-text-muted">Not checked</span>
-            )}
-          </DetailFact>
-          <DetailFact label="Usage">
-            {final === null || unverified ? (
-              <span className="text-text-muted">Not checked</span>
-            ) : usageOk ? (
-              'Reported by Anthropic'
-            ) : final.usage_report === 'error' ? (
-              'Estimates for now'
-            ) : (
-              'Estimates only'
-            )}
-          </DetailFact>
-          <DetailFact label="Key type">
-            {final?.key_type ? KEY_TYPE_LABEL[final.key_type] : 'API key'}
-          </DetailFact>
-        </DetailFacts>
-      </div>
-      {final &&
-      !unverified &&
-      final.remediation.some((r) => r.code === 'non_anthropic_base_url') ? (
-        <Notice>
-          Org checks (workspaces, usage reporting) need api.anthropic.com —
-          usage stays estimated.
-        </Notice>
+      <WizardFacts
+        items={[
+          {
+            label: 'Key',
+            value:
+              final?.inference === 'ok' ? (
+                `Accepted by ${customEndpoint ? 'your endpoint' : 'Anthropic'}`
+              ) : (
+                <span className="text-warn-text">Not verified</span>
+              ),
+            note: final?.key_type
+              ? `${KEY_TYPE_LABEL[final.key_type]} key`
+              : undefined,
+          },
+          {
+            label: 'Workspace',
+            value:
+              ws?.mode === 'bound'
+                ? 'Fixed by the key'
+                : ws?.mode === 'selected'
+                  ? (ws.name ?? (ws.id ? shortWorkspaceId(ws.id) : 'Not set'))
+                  : 'Not checked',
+            note:
+              ws?.mode === 'bound' && ws.id
+                ? shortWorkspaceId(ws.id)
+                : undefined,
+          },
+          {
+            label: 'Usage figures',
+            value:
+              final === null || unverified
+                ? 'Not checked'
+                : usageOk
+                  ? 'Reported by Anthropic'
+                  : final.usage_report === 'error'
+                    ? 'Estimated for now'
+                    : 'Estimated',
+          },
+        ]}
+      />
+      {final && !unverified && customEndpoint ? (
+        <Notice>Usage stays estimated: reports need api.anthropic.com.</Notice>
       ) : final && !unverified && final.usage_report === 'error' ? (
         <Notice>
-          Anthropic didn't answer the usage check. Re-check in Access → get
+          Anthropic didn't answer the usage check. Re-check it later to get
           reported usage.
         </Notice>
       ) : final &&
@@ -1430,23 +1392,8 @@ function FinishStep({
         // "Estimates only" is already in the facts above; only the fix here.
         <Notice>{usageFixLine(final.key_class)}</Notice>
       ) : null}
-      {name === null ? null : (
-        <Field
-          label="Upstream name"
-          hint="Only used inside cc-lb — pick something recognizable."
-        >
-          <Input
-            className={cx(INPUT_CLASS, PENDING_INPUT_CLASS)}
-            value={name}
-            autoFocus
-            disabled={disabled}
-            onChange={(e) => onNameChange(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && name.trim()) onSubmit();
-            }}
-          />
-        </Field>
-      )}
+      {nameField}
+      {note}
       {saveError ? (
         <Notice tone="danger" role="alert">
           {saveError}

@@ -18,6 +18,31 @@ const SESSION_STATE_DISPLAY: Record<
   not_tracked: { label: 'Not tracked', tone: 'neutral' },
 };
 
+const CANCEL_REASON: Record<
+  NonNullable<CacheKeepaliveRow['cancel_reason']>,
+  string
+> = {
+  new_request: 'new message arrived',
+  user_turn_detected: 'waiting for a person',
+  ambiguous_turn: 'unclear whether it would continue',
+  retention_recorded: 'not needed',
+  renewal_not_beneficial: 'would not pay off',
+  session_identity_changed: 'session changed identity',
+  snapshot_too_large: 'request too large',
+  cached_prefix_too_small: 'too little cached',
+  zero_token_renewal_unsupported: 'model cannot be renewed',
+  completed_not_renewable: 'response cannot be renewed',
+};
+
+/** Why the session is in its state, in words; the server text as a fallback. */
+export function sessionReason(
+  session: Pick<CacheKeepaliveRow, 'cancel_reason' | 'reason'>,
+): string {
+  return session.cancel_reason
+    ? `Renewals stopped: ${CANCEL_REASON[session.cancel_reason]}`
+    : session.reason;
+}
+
 export function sessionStateDisplay(state: SessionState) {
   return SESSION_STATE_DISPLAY[state];
 }

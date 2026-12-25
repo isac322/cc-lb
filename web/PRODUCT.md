@@ -17,17 +17,20 @@ Two audiences share one admin-first console without splitting the product into s
 
 cc-lb is a self-hosted reverse proxy and load balancer for pooling API-key and subscription credentials across Anthropic, OpenAI (including Codex), Gemini (including Vertex), xAI, and Muse (Meta). See `../PRODUCT.md` and `../positioning.yml` for the authoritative provider capability matrix and native protocol boundaries.
 
-The embedded admin web is where operators verify pool health, inspect quota movement and cache efficiency, configure routing/federation/plugins, and onboard clients cleanly. Success means an operator can tell within seconds whether anything is degraded or nearing a limit, who is consuming quota, and whether subscription capacity is being spent efficiently.
+The embedded admin web is where operators verify pool health, inspect quota movement and cache efficiency, configure routing/federation/plugins, and onboard clients cleanly. Success means an operator can tell within seconds whether the pool will keep serving, whether capacity is wasted, and who is using it; and that a person can connect their own tool with one copy.
 
 ## Operating Context
 
-- Primary operator jobs, in priority order:
-  1. Quota and usage monitoring: provider subscription windows (`5h`, `7d`, `7d_fable`, `1mo`), pool quota, credits, and per-upstream / per-principal consumption.
-  2. Configuration management: upstreams, principals and their proxy keys, client onboarding (`/connect`), federation (`/federation`), plugins, admin access, and startup settings.
-  3. Cost optimization: pace-relative subscription urgency, prompt-cache efficiency, and cache keepalive.
-  4. Provider limits: a Muse Code subscription serves Muse Code requests only. Say so where operators connect it, and point other clients to a Muse API key.
-- Incident diagnosis through live request logs and audit trails supports the jobs above. Operators can filter by harness, follow logical sessions by color, and inspect the original thread and client details in the request drawer.
-- Desktop (`1440px`), tablet (`768px`), and mobile (`390px`) are first-class; mobile status checking shows the same truth in a stacked layout (desktop-only setup stays centered in `/connect`, not mobile bottom tabs).
+- Why each page is opened, in the owner's words:
+  1. Pool usage (`/`, `/providers/$provider`): will it run out before the reset, is a subscription underused, buy or drop accounts, shift work to another provider, when and why usage spiked.
+  2. `/upstreams`: add accounts and change settings; on one upstream, first its limits and requests, with what is set up one tab away.
+  3. `/principals`: see cost and keepalive, then set policy (models, upstreams, caps).
+  4. `/logs`: watch what flows, live.
+  5. `/connect`: a person who is not an admin adds cc-lb to their own tool, fast.
+  6. `/federation`: get sign-in working with the least input, by a prompt for their own coding agent.
+  7. Provider limits: a Muse Code subscription serves Muse Code requests only. Say so where operators connect it, and point other clients to a Muse API key.
+- Incident diagnosis through logs and audit supports these jobs. Operators can filter by harness, follow a session with its subagents, and open the thread and client details of one request.
+- Desktop (`1440px`), tablet (`768px`), and mobile (`390px`) are first-class; phones show the same facts in a stacked layout.
 - Routes:
   - `/` (Overview)
   - `/providers/$provider` (Provider overview)
@@ -61,18 +64,17 @@ The embedded admin web is where operators verify pool health, inspect quota move
 
 ## Product Principles
 
-1. **Usage over time first:** how quota moved and whether it will hit a limit before reset matter more than a single snapshot. Quota is always expressed as `N% used`, matching provider screens without conversion.
-2. **Legible to the next operator:** state, ownership, and recent changes remain clear without context from whoever made them.
-3. **Calm under pressure:** dense and scannable; status colors carry meaning, never decoration, and chrome stays proportional to importance — secondary navigation and controls never compete with or displace primary content.
-4. **Safe configuration:** destructive or pool-affecting changes are explicit, reversible where possible (immediate apply + Undo toast), and confirmed (`ConfirmDialog`).
-5. **Same truth on every screen size:** mobile rearranges content structurally (`390px`, `768px`, `1440px`) rather than dropping facts or clipping tables.
-6. **Any fleet size:** short lists stay quiet (toolbars appear only from 8 items); long lists support search, filter, sort, and keyboard navigation without pushing detail off screen.
-7. **Common path first, custom path on demand:** forms lead with the default path and move rare overrides into collapsed disclosures—while detail and settings views still show effective defaults clearly (e.g. provider default with a quiet `Change`).
-8. **One intent, one path:** entry points may appear in multiple places (header, empty state, `⌘K`), but every affordance starting the same job converges on one full flow instead of shallow forks.
-9. **Limited, never silent:** show the current mode and a short next step when access is restricted. Keep navigation available, and distinguish permission denial from empty data or a service error.
-10. **Zero clutter & on-demand disclosure:** never print self-evident subtitles, repeated default states (`Active`, `Any model`, `No limits`, `Inherited from server`), internal `rev N` tokens in table/list rows, or standing explanatory prose. Keep real operational state, nudges, errors, and destructive confirmations visible; move explanations into `<HelpIcon>` or `<Hint>` popovers.
-11. **Subtraction requires recomposition:** removing headings, subtitles, or banners is incomplete if it leaves orphan controls or dead whitespace. Re-anchor remaining controls to the container they scope and re-verify both `1440px` and `390px`.
-12. **Exception-first banners:** never stack multiple banners or render info/success/warning chrome on pristine, healthy views. Reserve top banners for real errors, conflicts, or restart-required drift; place routine metadata in compact inline status strips and operational-risk caveats in `<HelpIcon tone="warn">` until edited.
-13. **Inline edit before modal; mode-aware validation:** edit single-value overrides (`Proxy origin`, `Allowed upstreams`) inline rather than opening a modal or extra section, and validate inputs per active protocol contract (e.g., Static keys allow plain HTTP LAN hosts; `cc-lb-auth` Federation requires HTTPS, loopback HTTP, or HTTP to a Kubernetes Service name).
-14. **No restating visible data:** reject summary or triage cards that merely repeat fields already visible on the same screen or drawer.
-15. **Setup yields to daily operations:** one-time or occasional onboarding and bootstrap workflows stay separate from recurring operational views. An empty surface may lead with setup, but once configured, setup moves to its own route, tab, or on-demand flow so daily operators never scroll past setup scaffolding to inspect or change live state.
+1. **Usage over time first:** how quota moved and whether it will hit a limit before its reset matters more than a snapshot. All windows of a pool stand together in one chart. Quota is always `N% used`, as on the providers' own pages.
+2. **Tokens and cost without a click:** whoever opens a page about use sees tokens, their composition and cost on arrival.
+3. **No needless sentences:** pages speak through labels, values, states and actions. Text stays only where its loss would cause a wrong or irreversible action, lost access or money, or a misread number. Do not move the rest into help icons.
+4. **Told once, calmly:** a fault has one short state where it is listed and one full account where it is fixed. Red is for what does not serve now, amber for what will stop soon.
+5. **Same truth everywhere:** pools count only upstreams that serve, one value has one source, and an unknown value is never shown as zero.
+6. **Same facts on every screen size:** `390px`, `768px` and `1440px` rearrange content; they never drop or clip it.
+7. **Legible to the next operator:** state, ownership and recent changes are clear without asking whoever made them.
+8. **Common path first:** the default way needs the least input; rare choices stay closed but reachable. Nothing that existed becomes unreachable when it moves, and old links keep working.
+9. **Safe changes:** what stops, what cannot be restored and the safer alternative are said before a risky action. Changes that can be put back apply at once with Undo.
+10. **One intent, one path:** the header, an empty state and `⌘K` may all start a job, but it is the same flow.
+11. **Limited, never silent:** a role that cannot see or do something is told so, apart from an empty result or a failure, and the page keeps its place in the menu.
+12. **Any fleet size:** short lists stay quiet, long lists get search, filter, sort and keyboard access without pushing the detail away.
+13. **Setup yields to daily work:** first steps show while nothing is configured and then disappear.
+14. **Removing needs recomposing:** after cutting text or a section, close the gap and check `390px` and `1440px` again.

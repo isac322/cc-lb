@@ -1,4 +1,5 @@
 import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
+import { quietUpstreamState } from './fixtures/upstreamState';
 import { expect, test } from './ui-sdk';
 
 const NEWEST_MS = 1_800_000_000_000;
@@ -91,19 +92,23 @@ for (const width of [390, 1440]) {
             uptime_secs: 1,
           });
         default:
-          return json({});
+          return json(quietUpstreamState(url.pathname) ?? {});
       }
     });
 
     await page.goto('/logs?model=gpt-5.6-luna&since_unix_secs=1&until_unix_secs=1800000000');
     const pagination = page.getByRole('navigation', { name: 'Log pagination' });
     const searchOlder = page.getByRole('button', { name: 'Search older' });
-    await expect(page.getByText(/No matches since Jan 14, 2027/)).toBeVisible();
+    await expect(
+      page.getByText(/^No matches since/).locator('time'),
+    ).toHaveAttribute('datetime', '2027-01-14T08:00:00.000Z');
     await expect(page.getByText('No matching requests')).toHaveCount(0);
     await page.screenshot({ path: testInfo.outputPath('empty.png') });
 
     await searchOlder.click();
-    await expect(page.getByText(/Searched back to Jan 12, 2027/)).toBeVisible();
+    await expect(
+      page.getByText(/^Searched back to/).locator('time'),
+    ).toHaveAttribute('datetime', '2027-01-12T08:00:00.000Z');
     await expect(pagination).toContainText('of 3+');
     const overflow = await page.evaluate(
       () =>

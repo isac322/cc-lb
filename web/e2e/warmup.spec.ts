@@ -3,6 +3,8 @@ import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
 import type { AuthSession, QuotaSnapshot, Upstream } from '../src/lib/api';
 import { COPY } from '../src/lib/copy/warmup';
 
+const RUN_TITLE = 'Run a warm-up on oauth-healthy?';
+
 type WarmupPlugin = Upstream['warmup_dialect_plugin'];
 type WarmupSettingsWrite = {
   warmup_enabled?: boolean;
@@ -356,13 +358,13 @@ async function installAppFixtures(
 }
 
 async function openUpstreams(page: Page, selectedId = 'oauth-healthy') {
-  await page.goto(`/upstreams?selectedId=${selectedId}`);
-  await expect(page.getByTestId('warmup-card').or(page.getByTestId('api-usage-card'))).toBeVisible();
+  await page.goto(`/upstreams?selectedId=${selectedId}&view=setup`);
+  await expect(page.locator('#upstream-connection')).toBeVisible();
 }
 
 async function confirmFireNow(page: Page) {
   await page.getByTestId('warmup-fire-now').click();
-  const dialog = page.getByRole('alertdialog', { name: COPY.confirmFireTitle });
+  const dialog = page.getByRole('alertdialog', { name: RUN_TITLE });
   await expect(dialog).toBeVisible();
   await dialog.getByRole('button', { name: COPY.confirmFireConfirmLabel, exact: true }).click();
 }
@@ -390,16 +392,16 @@ test.describe('WarmupCard', () => {
     await expect(page.getByTestId('warmup-card')).toBeVisible();
     await expect(page.getByTestId('warmup-switch')).toBeChecked();
     await expect
-      .poll(() => uiSdkFor(page).read({ component: 'switch', label: 'Toggle warmup' }))
+      .poll(() => uiSdkFor(page).read({ component: 'switch', label: 'Warm-up' }))
       .toMatchObject([{ checked: true }]);
-    await expect(page.getByTestId('warmup-last')).toContainText('Success');
-    await expect(page.getByTestId('warmup-last')).toContainText(/\d+[mhd] ago/);
+    await expect(page.getByTestId('warmup-last')).toContainText('Worked');
+    await expect(page.getByTestId('warmup-card')).toContainText(/ago/);
     await expect(page.getByTestId('warmup-plugin-select')).toContainText('anthropic-shape-v2');
     await expect(page.getByTestId('warmup-fire-now')).toBeEnabled();
     await page.screenshot({ path: testInfo.outputPath('scenario-1-steady-state.png'), fullPage: true });
   });
 
-  test('Scenario 1a: Weekly-only warmup card, help, and confirmation use neutral quota-window copy', async ({ page }) => {
+  test('Scenario 1a: Weekly-only warmup card, and confirmation name no limit the account lacks', async ({ page }) => {
     const now = Math.floor(Date.now() / 1000);
     const baseSnap = {
       status: null,
@@ -422,26 +424,17 @@ test.describe('WarmupCard', () => {
       ],
     });
     await openUpstreams(page);
-    const quota = page.getByTestId('quota-snapshot-grid');
-    await expect(quota.getByRole('meter', { name: '7d', exact: true })).toBeVisible();
-    await expect(quota.getByRole('meter', { name: '5h', exact: true })).toHaveCount(0);
 
     const fiveHourWording = /\b(?:5[-\s]*(?:h|hours?)|five[- ]hours?)\b/i;
     const card = page.getByTestId('warmup-card');
     await expect(card).not.toContainText(fiveHourWording);
-    await card.getByLabel('Warm-up help', { exact: true }).hover();
-    const help = page.getByRole('tooltip');
-    await expect(help).toBeVisible();
-    await expect(help).toContainText('the next quota window');
-    await expect(help).not.toContainText(fiveHourWording);
 
     await card.getByRole('button', { name: COPY.fireNowButtonLabel, exact: true }).click();
-    const dialog = page.getByRole('alertdialog', { name: COPY.confirmFireTitle });
+    const dialog = page.getByRole('alertdialog', { name: RUN_TITLE });
     await expect(dialog).toBeVisible();
     await expect(dialog).not.toContainText(fiveHourWording);
     await dialog.getByRole('button', { name: COPY.confirmFireConfirmLabel, exact: true }).click();
-    await expect(page.getByText(COPY.fireSuccess, { exact: true })).toBeVisible();
-    expect(COPY.fireSuccess).not.toMatch(fiveHourWording);
+    await expect(page.getByText('Warm-up for oauth-healthy sent', { exact: true })).toBeVisible();
   });
 
   test('Scenario 1b: History data loads only after opening the drawer', async ({
@@ -480,7 +473,7 @@ test.describe('WarmupCard', () => {
 
     await expect(page.getByTestId('warmup-fire-now')).toBeDisabled();
     await page.screenshot({ path: testInfo.outputPath('scenario-2-fire-success.png'), fullPage: true });
-    await expect(page.getByText(COPY.fireSuccess)).toBeVisible();
+    await expect(page.getByText('Warm-up for oauth-healthy sent', { exact: true })).toBeVisible();
     await expect(page.getByTestId('warmup-fire-now')).toBeEnabled({ timeout: 2_000 });
   });
 
@@ -493,9 +486,8 @@ test.describe('WarmupCard', () => {
 
     const panel = page.getByTestId('warmup-lease-panel');
     await expect(panel).toBeVisible();
-    await expect(panel).toHaveAttribute('aria-live', 'polite');
     await expect(panel).toContainText('background-loop');
-    await expect(panel).toContainText('Try again in ~30 seconds');
+    await expect(panel).toContainText('Try again in about 30 seconds');
     await expect(page.locator('[data-sonner-toast][data-type="error"]')).toHaveCount(0);
     await page.screenshot({ path: testInfo.outputPath('scenario-3-lease-held.png'), fullPage: true });
     await expect(panel).toHaveCount(0, { timeout: 12_000 });
@@ -549,17 +541,22 @@ test.describe('WarmupCard', () => {
     });
     await openUpstreams(page);
     await expect(page.getByTestId('warmup-status-value')).toContainText('Healthy');
-    await expect(page.getByText('Plugin config set', { exact: true })).toBeVisible();
+    await expect(page.getByText('with its own settings', { exact: true })).toBeVisible();
     await expect(page.getByRole('button', { name: 'View plugin config' })).toHaveCount(0);
     await page.getByTestId('warmup-plugin-select').click();
     await page.getByRole('option', { name: 'anthropic-shape-v2', exact: true }).click();
+    // The previous plugin has settings, which the change would lose.
+    const dialog = page.getByRole('alertdialog', { name: 'Use anthropic-shape-v2 instead of Unknown plugin previous-shape?' });
+    await expect(dialog).toContainText('The plugin’s saved settings.');
+    expect(patchBody).toBeUndefined();
+    await dialog.getByRole('button', { name: 'Replace plugin', exact: true }).click();
 
     await expect.poll(() => patchBody).toEqual({ warmup_dialect_plugin: { wasm_registry_id: 'anthropic-shape-v2', config: {} } });
     expect(ifMatch).toBe(`W/"${specRevision}"`);
     await testInfo.attach('scenario-6-patch-body.json', { body: JSON.stringify(patchBody, null, 2), contentType: 'application/json' });
     await expect(page.getByTestId('warmup-plugin-select')).toContainText('anthropic-shape-v2');
-    await expect(page.getByText(COPY.dialectPluginSaveSuccess)).toBeVisible();
-    await expect(page.getByText('Plugin config set', { exact: true })).toBeVisible();
+    await expect(page.getByText('Warm-up for oauth-healthy uses anthropic-shape-v2', { exact: true })).toBeVisible();
+    await expect(page.getByText('with its own settings', { exact: true })).toBeVisible();
     await expect(page.getByRole('button', { name: 'View plugin config' })).toHaveCount(0);
     await page.screenshot({ path: testInfo.outputPath('scenario-6-plugin-save.png'), fullPage: true });
   });
@@ -582,14 +579,14 @@ test.describe('WarmupCard', () => {
     await expect(page.getByTestId('warmup-status-value')).toContainText('Healthy');
     await page.getByTestId('warmup-plugin-select').click();
     await page.getByRole('option', { name: COPY.defaultPluginOption, exact: true }).click();
-    const dialog = page.getByRole('alertdialog', { name: COPY.confirmClearPluginTitle });
+    const dialog = page.getByRole('alertdialog', { name: 'Remove anthropic-shape-v2 from warm-up?' });
     await expect(dialog).toBeVisible();
     await dialog.getByRole('button', { name: COPY.confirmClearPluginConfirmLabel, exact: true }).click();
 
     await expect.poll(() => deleteUrl).toBe('/admin/v1/upstreams/oauth-healthy/warmup-dialect-plugin');
     expect(ifMatch).toBe(`W/"${specRevision}"`);
     await expect(page.getByTestId('warmup-plugin-select')).toContainText(COPY.defaultPluginOption);
-    await expect(page.getByText(COPY.dialectPluginClearSuccess)).toBeVisible();
+    await expect(page.getByText('Warm-up for oauth-healthy uses the default request', { exact: true })).toBeVisible();
     await expect(page.getByRole('button', { name: 'View plugin config' })).toHaveCount(0);
     await page.screenshot({ path: testInfo.outputPath('scenario-7-plugin-clear.png'), fullPage: true });
   });
@@ -647,9 +644,10 @@ test.describe('WarmupCard', () => {
     await openUpstreams(page, 'api-key-id');
 
     await expect(page.locator('[data-testid="warmup-card"]')).toHaveCount(0);
+    await page.getByRole('tab', { name: 'Usage' }).click();
     await expect(page.getByTestId('api-usage-card')).toBeVisible();
     await expect
-      .poll(() => uiSdkFor(page).read({ component: 'switch', label: 'Toggle warmup' }))
+      .poll(() => uiSdkFor(page).read({ component: 'switch', label: 'Warm-up' }))
       .toHaveLength(0);
     await page.screenshot({ path: testInfo.outputPath('scenario-10-api-key-hidden.png'), fullPage: true });
   });
@@ -667,14 +665,14 @@ test.describe('WarmupCard', () => {
     await page.screenshot({ path: testInfo.outputPath('scenario-11-unknown-plugin.png'), fullPage: true });
   });
 
-  test('Scenario 12: Zero shape-plugins available', async ({ page }, testInfo) => {
+  test('Scenario 12: no plugin fits, so the row leads to Plugins', async ({ page }) => {
     await installAppFixtures(page, { plugins: [routerPlugin()] });
     await openUpstreams(page);
-
+    await expect(page.getByTestId('warmup-last')).toContainText('Worked');
+    const row = page.getByTestId('warmup-plugin-row');
+    await expect(row).toContainText('None');
+    await expect(row.getByRole('link', { name: 'Plugins' })).toHaveAttribute('href', /\/plugins/);
     await expect(page.getByTestId('warmup-plugin-select')).toHaveCount(0);
-    await expect(page.getByTestId('warmup-plugin-row')).toContainText('None ·');
-    await expect(page.getByTestId('warmup-card').getByRole('link', { name: 'Plugins' })).toHaveAttribute('href', '/plugins');
-    await page.screenshot({ path: testInfo.outputPath('scenario-12-no-shape-plugins.png'), fullPage: true });
   });
 
   test('Scenario 13: A11y keyboard activation + focus return', async ({ page }, testInfo) => {
@@ -696,10 +694,10 @@ test.describe('WarmupCard', () => {
     await expect.poll(pluginSelect).toMatchObject([{ open: false }]);
 
     await page.getByTestId('warmup-fire-now').click();
-    const dialog = page.getByRole('alertdialog', { name: COPY.confirmFireTitle });
+    const dialog = page.getByRole('alertdialog', { name: RUN_TITLE });
     const openConfirmation = () =>
-      sdk.read({ component: 'dialog', label: COPY.confirmFireTitle, state: { open: true } });
-    await expect(dialog.getByRole('button', { name: COPY.confirmFireConfirmLabel, exact: true })).toBeFocused();
+      sdk.read({ component: 'dialog', label: RUN_TITLE, state: { open: true } });
+    await expect(dialog.getByRole('button', { name: 'Cancel', exact: true })).toBeFocused();
     await expect.poll(openConfirmation).toHaveLength(1);
     await page.keyboard.press('Escape');
     await expect(page.getByTestId('warmup-fire-now')).toBeFocused();
@@ -732,17 +730,8 @@ test('Scenario 14: Plugin configuration presence is readable across viewports', 
   ]) {
     await page.setViewportSize(viewport);
     await openUpstreams(page);
-    if (viewport.width < 768) {
-      for (const label of ['Warm-up help', 'Shape plugin help']) {
-        const helpButton = page.getByRole('button', { name: label, exact: true });
-        const target = await helpButton.boundingBox();
-        expect(target?.width).toBeGreaterThanOrEqual(44);
-        expect(target?.height).toBeGreaterThanOrEqual(44);
-      }
-    }
-
     const card = page.getByTestId('warmup-card');
-    const status = card.getByText('Plugin config set', { exact: true });
+    const status = card.getByText('with its own settings', { exact: true });
     await expect(status).toBeVisible();
     await expect(card.getByRole('button', { name: 'View plugin config' })).toHaveCount(0);
     await expect(card.getByTestId('warmup-plugin-select')).toContainText('anthropic-shape-v2');

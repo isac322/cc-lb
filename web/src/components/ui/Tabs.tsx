@@ -6,22 +6,15 @@ import {
 } from '@ui-sdk/core';
 import { Button as SdkButton } from '@ui-sdk/react/button';
 import { createParts } from '@ui-sdk/react/primitive';
-import {
-  type ReactNode,
-  useCallback,
-  useEffect,
-  useRef,
-  useState,
-} from 'react';
+import { type ReactNode, useLayoutEffect, useRef } from 'react';
 import { cx } from './primitives';
 
-/**
- * Canonical styling for a cross-route trailing link in a page-level `Tabs` bar.
- * Matches the tab row height exactly (`h-10 md:h-9`, i.e. 40px / 36px) without
- * colliding with `SECTION_LINK_CLASS`'s `max-md:min-h-11`.
- */
+/** A cross-route trailing link in a page-level `Tabs` bar, as tall as a tab. */
 export const TAB_TRAILING_LINK_CLASS =
-  'inline-flex h-10 md:h-9 items-center gap-1 whitespace-nowrap rounded-sm text-body-sm font-medium text-accent-text hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2';
+  'inline-flex h-11 lg:h-8 items-center gap-1 whitespace-nowrap rounded-sm text-body font-medium text-accent-text hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2';
+/** One tab, or one entry of a section index: a place in a row of places. */
+export const TAB_CLASS =
+  'gate-quiet gate-across group/tab inline-flex min-h-11 max-w-full shrink-0 items-center gap-2 rounded-xs px-3.5 py-1 text-left text-body font-medium text-text-muted transition-colors hover:bg-hover-bg hover:text-text focus-visible:z-10 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 disabled:control-disabled lg:min-h-8';
 
 export interface TabItem<T extends string> {
   value: T;
@@ -147,9 +140,8 @@ const {
 });
 
 /**
- * Underline tabs: 14/500 labels, 36px row (40px on phones, for touch), a
- * square 2px accent rule under the active item, one horizontally scrolling
- * line with an edge fade — never a grid of bordered cells and never wrapping.
+ * Tabs are places: the active one is filled over an accent line. They wrap
+ * onto further lines when space runs out, never fading off the edge.
  *
  * - `mode="tabs"` (default): an ARIA tablist with roving focus (arrows,
  *   Home/End). With `idPrefix`, tab `i` is `${idPrefix}-tab-${value}` and
@@ -166,6 +158,7 @@ export function Tabs<T extends string>({
   activation = 'automatic',
   idPrefix,
   trailing,
+  rule = true,
   className,
   'data-testid': testId,
 }: {
@@ -177,91 +170,43 @@ export function Tabs<T extends string>({
   /** Whether arrow-key focus also selects the tab (tabs mode only). */
   activation?: TabActivation;
   idPrefix?: string;
-  /** Optional bar-level trailing control (kept outside tablist/nav, sharing the bottom rule). */
+  /** Optional bar-level trailing control, kept outside the tablist or nav. */
   trailing?: ReactNode;
+  /** The hairline under the bar. Off for page-level scope tabs. */
+  rule?: boolean;
   className?: string;
   'data-testid'?: string;
 }) {
-  const scrollerRef = useRef<HTMLDivElement | null>(null);
-  const activeRef = useRef<HTMLButtonElement | null>(null);
-  const [fade, setFade] = useState({ start: false, end: false });
-
-  const updateFade = useCallback(() => {
-    const el = scrollerRef.current;
-    if (!el) return;
-    const start = el.scrollLeft > 1;
-    const end = el.scrollLeft + el.clientWidth < el.scrollWidth - 1;
-    setFade((prev) =>
-      prev.start === start && prev.end === end ? prev : { start, end },
-    );
-  }, []);
-
-  // Category items can arrive after the first render; their count is the
-  // content-size trigger that re-measures the edge fade.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: items.length is the intentional async content re-measure trigger.
-  useEffect(() => {
-    const el = scrollerRef.current;
-    if (!el) return;
-    updateFade();
-    if (typeof ResizeObserver === 'undefined') return;
-    const observer = new ResizeObserver(updateFade);
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, [items.length, updateFade]);
-
+  // Back changes the tab from outside. Focus inside the old panel would be lost
+  // with it, so it goes to the tab that is open now.
+  const shown = useRef(value);
+  const inPanel = useRef(false);
+  if (idPrefix && value !== shown.current && typeof document !== 'undefined') {
+    inPanel.current =
+      document
+        .getElementById(`${idPrefix}-panel-${shown.current}`)
+        ?.contains(document.activeElement) ?? false;
+  }
+  useLayoutEffect(() => {
+    if (value === shown.current) return;
+    shown.current = value;
+    const active = document.activeElement;
+    if (inPanel.current && (!active || active === document.body)) {
+      document
+        .getElementById(`${idPrefix}-tab-${value}`)
+        ?.focus({ preventScroll: true });
+    }
+    inPanel.current = false;
+  }, [value, idPrefix]);
   const activeIndex = items.findIndex((item) => item.value === value);
-
-  const reveal = useCallback(
-    (node: HTMLButtonElement) => {
-      const el = scrollerRef.current;
-      if (!el) return;
-      const left = node.offsetLeft;
-      const right = left + node.offsetWidth;
-      if (left < el.scrollLeft) {
-        el.scrollLeft = Math.max(0, left - 24);
-      } else if (right > el.scrollLeft + el.clientWidth) {
-        el.scrollLeft = right - el.clientWidth + 24;
-      }
-      updateFade();
-    },
-    [updateFade],
-  );
-
-  // Deep links and item reordering may move the selection without moving focus.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: value and activeIndex track the selected item's identity and position.
-  useEffect(() => {
-    if (activeRef.current) reveal(activeRef.current);
-  }, [value, activeIndex, reveal]);
-
   const isTabs = mode === 'tabs';
-
-  const mask =
-    fade.start || fade.end
-      ? `linear-gradient(to right, ${fade.start ? 'transparent 0, black 24px' : 'black 0'}, ${fade.end ? 'black calc(100% - 24px), transparent 100%' : 'black 100%'})`
-      : undefined;
-
-  const listProps = {
-    ref: scrollerRef,
-    onScroll: updateFade,
-    className:
-      'relative flex h-10 md:h-9 items-stretch gap-4 overflow-x-auto overflow-y-hidden [scrollbar-width:none] [&::-webkit-scrollbar]:hidden',
-    style: mask ? { maskImage: mask, WebkitMaskImage: mask } : undefined,
-  };
+  const listClassName = 'flex flex-wrap items-center gap-1';
   const buttons = items.map((item, index) => {
     const active = index === activeIndex;
     const buttonProps = {
-      ref: active ? activeRef : undefined,
       disabled: item.disabled,
       'data-value': item.value,
-      className: cx(
-        'group/tab relative inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap text-sm font-medium transition-colors',
-        'focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent',
-        'disabled:control-disabled',
-        "after:absolute after:inset-x-0 after:bottom-0 after:h-0.5 after:content-['']",
-        active
-          ? 'text-text after:bg-accent'
-          : 'text-text-muted hover:text-text after:bg-transparent',
-      ),
+      className: TAB_CLASS,
       children: (
         <>
           <span>{item.label}</span>
@@ -284,11 +229,6 @@ export function Tabs<T extends string>({
         value={item.value}
         id={idPrefix ? `${idPrefix}-tab-${item.value}` : undefined}
         aria-controls={idPrefix ? `${idPrefix}-panel-${item.value}` : undefined}
-        onFocus={
-          activation === 'manual'
-            ? (event) => reveal(event.currentTarget)
-            : undefined
-        }
       />
     ) : (
       <SdkButton
@@ -316,12 +256,12 @@ export function Tabs<T extends string>({
         if (item) onChange(item.value);
       }}
     >
-      <TabList {...listProps} aria-label={ariaLabel}>
+      <TabList className={listClassName} aria-label={ariaLabel}>
         {buttons}
       </TabList>
     </TabRoot>
   ) : (
-    <div {...listProps}>{buttons}</div>
+    <div className={listClassName}>{buttons}</div>
   );
 
   const hasTrailing = trailing != null;
@@ -331,18 +271,19 @@ export function Tabs<T extends string>({
     <Bar
       aria-label={Bar === 'nav' ? ariaLabel : undefined}
       className={cx(
-        hasTrailing && 'flex flex-nowrap items-center justify-between gap-x-4',
-        'border-b border-subtle',
+        hasTrailing &&
+          'flex flex-wrap items-center justify-between gap-x-4 gap-y-3 lg:gap-y-2',
+        rule && 'border-b border-subtle pb-2.5',
         className,
       )}
       data-testid={testId}
     >
       {hasTrailing ? (
         <>
-          <div className="min-w-0 flex-1">
+          <div className="min-w-0">
             {isTabs ? list : <nav aria-label={ariaLabel}>{list}</nav>}
           </div>
-          <div className="shrink-0">{trailing}</div>
+          <div className="max-w-full shrink-0">{trailing}</div>
         </>
       ) : (
         list

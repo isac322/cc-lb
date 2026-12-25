@@ -2163,6 +2163,7 @@ fn provider_metadata_records(
             observed_at_unix_millis: i64::try_from(observed_at_unix_millis).unwrap_or(i64::MAX),
             last_error: None,
             raw_roles: None,
+            account_email: None,
             // Retain only display metadata, never the original ID token or provider response.
             raw_bootstrap: Some(json!({ "oauth_account": account_identity }).to_string()),
         },
@@ -5492,6 +5493,7 @@ mod tests {
                 observed_at_unix_millis: 0,
                 last_error: None,
                 raw_roles: None,
+                account_email: None,
                 raw_bootstrap: None,
             },
             organization_metadata_record: None,

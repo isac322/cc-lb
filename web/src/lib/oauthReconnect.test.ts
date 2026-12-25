@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import type { UpstreamOAuthStatusResponse } from './api';
-import { classifyOAuthReconnect } from './oauthReconnect';
+import {
+  classifyOAuthReconnect,
+  type OAuthReconnectReason,
+} from './oauthReconnect';
 
 // Fixed clock: the classifier takes nowSecs explicitly, so tests never touch
 // Date.now().
@@ -66,7 +69,7 @@ describe('classifyOAuthReconnect — long-lived credentials', () => {
     );
     expect(nudge).toMatchObject({
       tone: 'warn',
-      label: 'Long-lived token expiring soon',
+      reason: 'long_lived_expiring',
       actionLabel: 'Reconnect',
       expiresAt: accessExpiresAt,
     });
@@ -99,13 +102,10 @@ describe('classifyOAuthReconnect — long-lived credentials', () => {
     );
     expect(nudge).toMatchObject({
       tone: 'danger',
-      label: 'Long-lived token expired',
+      reason: 'long_lived_expired',
       actionLabel: 'Reconnect',
       expiresAt: accessExpiresAt,
     });
-    // There is no renewal path for a long-lived grant — the description must
-    // say so rather than hint at automatic recovery.
-    expect(nudge?.description).toContain('cannot be refreshed');
   });
 
   it('invents no countdown when the access-token expiry is unknown', () => {
@@ -125,9 +125,7 @@ describe('classifyOAuthReconnect — long-lived credentials', () => {
     const nudge = classifyOAuthReconnect(status, 'status_401', NOW);
     expect(nudge).toMatchObject({
       tone: 'danger',
-      label: 'Long-lived credential rejected',
-      description:
-        'The long-lived OAuth credential was rejected. Reconnect the account to restore requests.',
+      reason: 'long_lived_rejected',
       actionLabel: 'Reconnect',
       expiresAt: null,
     });
@@ -148,7 +146,7 @@ describe('classifyOAuthReconnect — long-lived credentials', () => {
     );
     expect(nudge).toMatchObject({
       tone: 'danger',
-      label: 'Stored credentials unreadable',
+      reason: 'credentials_unreadable',
       actionLabel: 'Reconnect',
       expiresAt: null,
     });
@@ -165,7 +163,7 @@ describe('classifyOAuthReconnect — refreshing credentials', () => {
     );
     expect(nudge).toMatchObject({
       tone: 'warn',
-      label: 'Refresh token expiring soon',
+      reason: 'refresh_token_expiring',
       actionLabel: 'Reconnect',
       expiresAt: refreshExpiresAt,
     });
@@ -181,7 +179,6 @@ describe('classifyOAuthReconnect — refreshing credentials', () => {
     expect(nudge).toMatchObject({
       reason: 'refresh_token_expired',
       tone: 'danger',
-      label: 'Refresh token expired',
       actionLabel: 'Reconnect',
       expiresAt: refreshExpiresAt,
     });
@@ -196,7 +193,6 @@ describe('classifyOAuthReconnect — refreshing credentials', () => {
     expect(nudge).toMatchObject({
       reason: 'refresh_token_expired',
       tone: 'danger',
-      label: 'Refresh token expired',
       actionLabel: 'Reconnect',
       expiresAt: NOW + 10 * DAY,
     });
@@ -236,7 +232,7 @@ describe('classifyOAuthReconnect — refreshing credentials', () => {
     const nudge = classifyOAuthReconnect(oauthStatus(), 'status_400', NOW);
     expect(nudge).toMatchObject({
       tone: 'danger',
-      label: 'Token renewal failed',
+      reason: 'renewal_rejected',
       actionLabel: 'Reconnect',
       expiresAt: null,
     });
@@ -263,7 +259,7 @@ describe('classifyOAuthReconnect — refreshing credentials', () => {
     );
     expect(danger).toMatchObject({
       tone: 'danger',
-      label: 'Access token expired',
+      reason: 'access_token_expired',
       actionLabel: 'Reconnect',
       expiresAt: expiredAccess,
     });
@@ -280,7 +276,7 @@ describe('classifyOAuthReconnect — refreshing credentials', () => {
     );
     expect(warn).toMatchObject({
       tone: 'warn',
-      label: 'No refresh token',
+      reason: 'refresh_token_missing',
       actionLabel: 'Reconnect',
       expiresAt: validAccess,
     });
@@ -302,7 +298,7 @@ describe('classifyOAuthReconnect — refreshing credentials', () => {
     );
     expect(nudge).toMatchObject({
       tone: 'warn',
-      label: 'OAuth not connected',
+      reason: 'not_connected',
       actionLabel: 'Connect',
       expiresAt: null,
     });
@@ -470,7 +466,6 @@ describe('classifyOAuthReconnect — access-only provider imports', () => {
         ).toMatchObject({
           reason: 'access_token_expired',
           tone: 'danger',
-          label: 'Sign-in expired',
           actionLabel: 'Reconnect',
           expiresAt: null,
         });
@@ -497,7 +492,6 @@ describe('classifyOAuthReconnect — access-only provider imports', () => {
       ).toMatchObject({
         reason: 'renewal_rejected',
         tone: 'danger',
-        label: 'Sign-in rejected',
         actionLabel: 'Reconnect',
       });
     },
@@ -521,7 +515,6 @@ describe('classifyOAuthReconnect — access-only provider imports', () => {
       ).toMatchObject({
         reason: 'refresh_token_missing',
         tone: 'warn',
-        label: 'Sign-in incomplete',
         actionLabel: 'Reconnect',
       });
     },
@@ -530,47 +523,47 @@ describe('classifyOAuthReconnect — access-only provider imports', () => {
 
 describe('concise provider reconnect copy', () => {
   it.each(['openai_oauth', 'gemini_oauth'])(
-    '%s keeps each actionable reason without credential mechanics',
+    '%s keeps each actionable reason with its own action and deadline',
     (kind) => {
       const cases: {
         overrides: Partial<UpstreamOAuthStatusResponse>;
         error: string | null;
-        label: string;
+        reason: OAuthReconnectReason;
         action: 'Connect' | 'Reconnect';
         deadline: number | null;
       }[] = [
         {
           overrides: { status: 'corrupted' },
           error: null,
-          label: 'Sign-in unavailable',
+          reason: 'credentials_unreadable',
           action: 'Reconnect',
           deadline: null,
         },
         {
           overrides: { status: 'missing', has_credentials: false },
           error: null,
-          label: 'Account not connected',
+          reason: 'not_connected',
           action: 'Connect',
           deadline: null,
         },
         {
           overrides: { refresh_token_expires_at_unix_secs: NOW - 1 },
           error: null,
-          label: 'Sign-in expired',
+          reason: 'refresh_token_expired',
           action: 'Reconnect',
           deadline: null,
         },
         {
           overrides: {},
           error: 'status_401',
-          label: 'Sign-in rejected',
+          reason: 'renewal_rejected',
           action: 'Reconnect',
           deadline: null,
         },
         {
           overrides: { refresh_token_expires_at_unix_secs: NOW + DAY },
           error: null,
-          label: 'Sign-in expires soon',
+          reason: 'refresh_token_expiring',
           action: 'Reconnect',
           deadline: NOW + DAY,
         },
@@ -581,7 +574,7 @@ describe('concise provider reconnect copy', () => {
             expires_at_unix_secs: NOW - 1,
           },
           error: null,
-          label: 'Sign-in expired',
+          reason: 'access_token_expired',
           action: 'Reconnect',
           deadline: null,
         },
@@ -592,25 +585,22 @@ describe('concise provider reconnect copy', () => {
             expires_at_unix_secs: null,
           },
           error: null,
-          label: 'Sign-in incomplete',
+          reason: 'refresh_token_missing',
           action: 'Reconnect',
           deadline: null,
         },
       ];
-      for (const { overrides, error, label, action, deadline } of cases) {
+      for (const { overrides, error, reason, action, deadline } of cases) {
         const nudge = classifyOAuthReconnect(
           oauthStatus({ kind, ...overrides }),
           error,
           NOW,
         );
         expect(nudge).toMatchObject({
-          label,
+          reason,
           actionLabel: action,
           expiresAt: deadline,
         });
-        expect(nudge?.description).not.toMatch(
-          /OAuth|refresh token|access token|renew|rotat|long-lived|365-day/i,
-        );
       }
     },
   );

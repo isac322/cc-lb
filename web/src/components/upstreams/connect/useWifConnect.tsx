@@ -11,7 +11,14 @@ import {
   Loader2,
   Pencil,
 } from 'lucide-react';
-import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  type ReactNode,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { toast } from 'sonner';
 import {
   ApiError,
@@ -24,13 +31,14 @@ import {
   type WifPreflightStagesData,
   type WifStage1InspectResponse,
 } from '../../../lib/api';
+import { isStaleRevision } from '../../../lib/errors';
+import { useNumbers } from '../../../lib/numbers';
 import {
   PROVIDER_LABELS,
   type ProviderFamily,
   providerOf,
 } from '../../../lib/providers';
 import {
-  qk,
   useCreateUpstream,
   useInstallUpstreamWifCredential,
   useUpsertUpstreamCreditGrant,
@@ -50,20 +58,24 @@ import {
 } from '../../../lib/wifPrompt';
 import { HelpIcon } from '../../ui/HelpIcon';
 import {
-  Badge,
   Button,
   cx,
   Field,
   INPUT_CLASS,
-  INPUT_SM_CLASS,
   Notice,
   SegmentedControl,
   Skeleton,
   ToggleSwitch,
 } from '../../ui/primitives';
 import { Select } from '../../ui/Select';
+import {
+  type CreditGrantDraft,
+  CreditGrantFields,
+  checkCreditGrant,
+  grantMicros,
+  utcMidnight,
+} from '../creditGrantForm';
 import { FallbackLocationsField } from '../FallbackLocations';
-import { isStaleRevision, STALE_EDITOR_MESSAGE } from '../staleRevision';
 import {
   buildWifConfig,
   compatibleIdentitiesFor,
@@ -75,7 +87,23 @@ import {
   type WifFormDraft,
 } from '../WifConfigForm';
 import { WifPreflightStages, WifSetupGuide } from '../WifSetupGuide';
-import { StepHeading } from './parts';
+import {
+  AddedNote,
+  ANCHOR_CLASS,
+  endpointProblem,
+  SavingNote,
+  StepBackButton,
+  StepHeading,
+  WizardFacts,
+  type WizardStep,
+} from './parts';
+import {
+  freeName,
+  nameConflict,
+  saveErrorMessage,
+  takenUpstreamNames,
+  useSingleFlight,
+} from './saving';
 
 const EMPTY_IDENTITIES: WifDeploymentIdentity[] = [];
 
@@ -87,14 +115,18 @@ const DEFAULT_PROVIDER_AUDIENCE: Partial<Record<WifExchangeKind, string>> = {
 };
 
 export interface WifConnectFlow {
-  rail: ReadonlyArray<{ title: string; hint: string }>;
+  rail: readonly WizardStep[];
   activeIndex: number;
   stepKey: string;
-  hideRail: boolean;
   body: ReactNode;
   statusSlot?: ReactNode;
   footer: ReactNode;
   busy: boolean;
+  /** Something was entered that closing would lose. */
+  dirty: boolean;
+  attempt: number;
+  /** The primary button's action, while it can be pressed. */
+  submit: (() => void) | undefined;
 }
 
 export function wifUpstreamKindForProvider(
@@ -127,16 +159,103 @@ export function targetDisplayLabel(
 
 function defaultWifName(
   provider: ProviderFamily,
-  geminiTargetKind?: 'vertex_credential' | 'gemini_api_key',
-  existingNames?: ReadonlySet<string>,
+  geminiTargetKind: 'vertex_credential' | 'gemini_api_key',
+  existingNames: ReadonlySet<string>,
 ): string {
-  const base = `${targetDisplayLabel(provider, geminiTargetKind)} WIF`;
-  if (!existingNames?.has(base)) return base;
-  let suffix = 2;
-  while (existingNames.has(`${base} ${suffix}`)) {
-    suffix += 1;
-  }
-  return `${base} ${suffix}`;
+  return freeName(
+    `${targetDisplayLabel(provider, geminiTargetKind)} WIF`,
+    existingNames,
+  );
+}
+
+function CodeText({ children }: { children: ReactNode }) {
+  return (
+    <code className="font-mono text-[0.8125rem] text-text">{children}</code>
+  );
+}
+
+/** One of the two things to do, in order; its controls align with its title. */
+function NumberedPart({
+  number,
+  title,
+  aside,
+  actions,
+  children,
+}: {
+  number: number;
+  title: string;
+  aside?: ReactNode;
+  actions?: ReactNode;
+  children?: ReactNode;
+}) {
+  return (
+    <section className="grid grid-cols-[1.5rem_minmax(0,1fr)] gap-x-3 gap-y-2 border-t border-subtle pt-4">
+      <span
+        aria-hidden="true"
+        className="mt-1 inline-flex size-6 items-center justify-center rounded-full border border-subtle-strong text-caption tabular-nums text-text-muted"
+      >
+        {number}
+      </span>
+      <div className="flex min-h-8 min-w-0 flex-wrap items-center justify-between gap-x-4 gap-y-2">
+        <div className="flex min-w-0 flex-wrap items-baseline gap-x-3">
+          <h4 className="text-title-card text-text">{title}</h4>
+          {aside ? (
+            <span className="text-body-sm text-text-faint wrap-anywhere">
+              {aside}
+            </span>
+          ) : null}
+        </div>
+        {actions ? (
+          <div className="flex flex-wrap items-center gap-1.5">{actions}</div>
+        ) : null}
+      </div>
+      {children ? (
+        <div className="col-start-2 flex min-w-0 flex-col gap-3">
+          {children}
+        </div>
+      ) : null}
+    </section>
+  );
+}
+
+/** A disclosure line with a short summary of what it holds. */
+function Disclosure({
+  open,
+  onToggle,
+  label,
+  summary,
+  children,
+}: {
+  open: boolean;
+  onToggle: () => void;
+  label: string;
+  summary?: string;
+  children: ReactNode;
+}) {
+  const Chevron = open ? ChevronDown : ChevronRight;
+  return (
+    <div className="border-y border-subtle">
+      <SdkButton
+        type="button"
+        aria-expanded={open}
+        onClick={onToggle}
+        className="flex min-h-11 w-full items-center gap-2 rounded-xs text-left text-body font-medium text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+      >
+        <Chevron
+          aria-hidden="true"
+          strokeWidth={1.75}
+          className="size-4 shrink-0 text-text-faint"
+        />
+        {label}
+        {summary ? (
+          <span className="min-w-0 font-normal text-text-faint wrap-anywhere">
+            {summary}
+          </span>
+        ) : null}
+      </SdkButton>
+      {open ? <div className="pb-4">{children}</div> : null}
+    </div>
+  );
 }
 
 interface ParsedSummaryToken {
@@ -151,14 +270,14 @@ function parsedSummaryTokens(parsed: ParsedWifHandoff): ParsedSummaryToken[] {
   };
   switch (parsed.exchange_kind) {
     case 'anthropic_rfc7523':
-      push('Rule', parsed.federation_rule_id);
-      push('SA', parsed.service_account_id);
-      push('WS', parsed.workspace_id);
+      push('Federation rule', parsed.federation_rule_id);
+      push('Service account', parsed.service_account_id);
+      push('Workspace', parsed.workspace_id);
       break;
     case 'openai_rfc8693':
-      push('IdP', parsed.identity_provider_id);
-      push('SA', parsed.service_account_id);
-      push('Org', parsed.openai_org_id);
+      push('Identity provider', parsed.identity_provider_id);
+      push('Service account', parsed.service_account_id);
+      push('Organization', parsed.openai_org_id);
       push('Project', parsed.project_id);
       break;
     case 'google_sts': {
@@ -166,13 +285,13 @@ function parsedSummaryTokens(parsed: ParsedWifHandoff): ParsedSummaryToken[] {
         ?.split('/providers/')
         .pop();
       push('Project', parsed.project_id ?? 'Gemini Direct');
-      push('Provider', providerTail);
+      push('Workload identity provider', providerTail);
       break;
     }
     case 'google_direct_metadata':
       push('Project', parsed.project_id ?? 'Gemini Direct');
       push('Location', parsed.location);
-      push('Quota', parsed.quota_project_id);
+      push('Quota project', parsed.quota_project_id);
       break;
   }
   return tokens;
@@ -299,6 +418,24 @@ function applyHandoffToDraft(
   return next;
 }
 
+/** Opened below the fold of the dialog, so bring it into view once. */
+function revealOnMount(element: HTMLElement | null) {
+  element?.scrollIntoView?.({ block: 'start' });
+}
+
+function grantDraftOf(
+  grant: WifCreditGrantInput | null | undefined,
+): CreditGrantDraft | null {
+  if (!grant) return null;
+  return {
+    total: String(grant.total_amount_usd),
+    spent: grant.baseline_spent_usd ? String(grant.baseline_spent_usd) : '',
+    start: grant.tracking_start ?? '',
+    expires: grant.expires_at ?? '',
+    label: grant.label ?? '',
+  };
+}
+
 export function useWifConnect({
   replace,
   provider,
@@ -318,12 +455,11 @@ export function useWifConnect({
 }): WifConnectFlow {
   const queryClient = useQueryClient();
   const catalogQ = useUpstreamCatalog(enabled);
-  const existingNames = useMemo(() => {
-    const cached = queryClient.getQueryData<{
-      upstreams?: readonly Upstream[];
-    }>(qk.upstreams);
-    return new Set((cached?.upstreams ?? []).map((item) => item.name));
-  }, [queryClient]);
+  const { cost } = useNumbers();
+  const existingNames = useMemo(
+    () => takenUpstreamNames(queryClient),
+    [queryClient],
+  );
   const createUpstream = useCreateUpstream();
   const installWif = useInstallUpstreamWifCredential();
   const upsertCreditGrant = useUpsertUpstreamCreditGrant();
@@ -346,7 +482,10 @@ export function useWifConnect({
     useState<ParsedWifHandoff | null>(null);
   const [lastValidHandoffRaw, setLastValidHandoffRaw] = useState('');
   const [creditGrantDraft, setCreditGrantDraft] =
-    useState<WifCreditGrantInput | null>(null);
+    useState<CreditGrantDraft | null>(null);
+  const [grantRefused, setGrantRefused] = useState(false);
+  const grantId = useId();
+  const once = useSingleFlight();
   const [editingPaste, setEditingPaste] = useState(true);
   const [reviewFieldsOpen, setReviewFieldsOpen] = useState(false);
   const [editStage1Open, setEditStage1Open] = useState(false);
@@ -436,23 +575,24 @@ export function useWifConnect({
         base.exchangeKind,
       );
       if (
-        identities.length === 0 ||
-        compatible.some((item) => item.id === initialIdentityId)
+        identities.length > 0 &&
+        !compatible.some((item) => item.id === initialIdentityId)
       ) {
-        const picked = compatible.find((item) => item.id === initialIdentityId);
-        const defaultAud = DEFAULT_PROVIDER_AUDIENCE[base.exchangeKind];
-        const seedAud =
-          !base.audienceOverride &&
-          picked?.fixed_audience &&
-          picked.fixed_audience !== defaultAud
-            ? picked.fixed_audience
-            : base.audienceOverride;
-        return {
-          ...base,
-          identityId: initialIdentityId,
-          audienceOverride: seedAud,
-        };
+        return { ...base, identityId: '' };
       }
+      const picked = compatible.find((item) => item.id === initialIdentityId);
+      const defaultAud = DEFAULT_PROVIDER_AUDIENCE[base.exchangeKind];
+      const seedAud =
+        !base.audienceOverride &&
+        picked?.fixed_audience &&
+        picked.fixed_audience !== defaultAud
+          ? picked.fixed_audience
+          : base.audienceOverride;
+      return {
+        ...base,
+        identityId: initialIdentityId,
+        audienceOverride: seedAud,
+      };
     }
     const defaultAud = DEFAULT_PROVIDER_AUDIENCE[base.exchangeKind];
     const initialPicked = identities.find((i) => i.id === base.identityId);
@@ -467,8 +607,20 @@ export function useWifConnect({
     return base;
   });
 
+  const [touched, setTouched] = useState(false);
+  const editDraft = (next: WifFormDraft) => {
+    setTouched(true);
+    setDraft(next);
+  };
+  const dirty =
+    touched || handoffRaw.trim() !== '' || creditGrantDraft !== null;
   const [error, setError] = useState<string | null>(null);
-  const [nameConflict, setNameConflict] = useState(false);
+  const [fieldErrors, setFieldErrors] = useState<{
+    name?: string;
+    project?: string;
+    location?: string;
+  }>({});
+  const [attempt, setAttempt] = useState(0);
   const [submitStages, setSubmitStages] =
     useState<WifPreflightStagesData | null>(null);
   const [submitVerdict, setSubmitVerdict] = useState<
@@ -478,6 +630,25 @@ export function useWifConnect({
   const [inspectResponse, setInspectResponse] =
     useState<WifStage1InspectResponse | null>(null);
   const nameInputRef = useRef<HTMLInputElement>(null);
+  const pasteRef = useRef<HTMLTextAreaElement>(null);
+  const pasteAgainRef = useRef<HTMLButtonElement>(null);
+  /** The control to go to once it is on screen. */
+  const focusNext = useRef<'name' | 'paste' | 'pasteAgain' | null>(null);
+  useEffect(() => {
+    const field =
+      focusNext.current === 'name'
+        ? nameInputRef.current
+        : focusNext.current === 'paste'
+          ? pasteRef.current
+          : focusNext.current === 'pasteAgain'
+            ? pasteAgainRef.current
+            : null;
+    if (!field) return;
+    focusNext.current = null;
+    field.focus();
+  });
+  /** An answer belongs to the choice it was given for, so it returns with it. */
+  const answers = useRef(new Map<string, string>());
 
   const prevProviderRef = useRef(provider);
   useEffect(() => {
@@ -493,12 +664,13 @@ export function useWifConnect({
       nextKind,
       base.exchangeKind,
     );
-    const matchedInitial =
-      initialIdentityId &&
-      compatible.some((item) => item.id === initialIdentityId)
-        ? initialIdentityId
-        : null;
-    setDraft(matchedInitial ? { ...base, identityId: matchedInitial } : base);
+    const asked = compatible.some((item) => item.id === initialIdentityId);
+    setDraft(
+      initialIdentityId
+        ? { ...base, identityId: asked ? initialIdentityId : '' }
+        : base,
+    );
+    answers.current.clear();
     nameDirtyRef.current = false;
     setName(defaultWifName(provider, geminiTargetKind, existingNames));
     setManualGuideOpen(true);
@@ -512,7 +684,7 @@ export function useWifConnect({
     setReviewFieldsOpen(false);
     setWantOrgAdmin(true);
     setError(null);
-    setNameConflict(false);
+    setFieldErrors({});
     setSubmitStages(null);
     setSubmitVerdict(null);
     setAllowUnverifiedArmed(false);
@@ -560,13 +732,14 @@ export function useWifConnect({
         Boolean(prev.identityId.trim()) &&
         (isReplace ||
           exchangeCompatible.some((item) => item.id === prev.identityId));
-      const matchedInitial =
-        !isReplace && initialIdentityId
-          ? exchangeCompatible.find((item) => item.id === initialIdentityId)?.id
-          : undefined;
+      const asked = !isReplace && initialIdentityId;
       const nextIdentityId = keepExistingId
         ? prev.identityId
-        : (matchedInitial ?? exchangeCompatible[0]?.id ?? base.identityId);
+        : asked
+          ? exchangeCompatible.some((item) => item.id === asked)
+            ? asked
+            : ''
+          : (exchangeCompatible[0]?.id ?? base.identityId);
       const nextPicked = exchangeCompatible.find(
         (item) => item.id === nextIdentityId,
       );
@@ -617,7 +790,7 @@ export function useWifConnect({
     setSubmitStages(null);
     setSubmitVerdict(null);
     setError(null);
-    setNameConflict(false);
+    setFieldErrors({});
   }, [inputFingerprint]);
 
   const compatibleIdentities = useMemo(
@@ -716,7 +889,7 @@ export function useWifConnect({
           setInspectError(
             err instanceof Error
               ? err.message
-              : 'Could not load Stage 1 identity claims.',
+              : 'Could not load the claims of this identity.',
           );
           setInspectLoading(false);
         }
@@ -737,26 +910,68 @@ export function useWifConnect({
     inspectRetryTick,
   ]);
 
-  const handleGeminiTargetKindChange = (
-    nextTarget: 'vertex_credential' | 'gemini_api_key',
-  ) => {
-    setGeminiTargetKind(nextTarget);
-    if (!isReplace && !nameDirtyRef.current) {
-      setName(defaultWifName('gemini', nextTarget, existingNames));
+  /** Changes what the answer is about: the Google API, exchange or identity. */
+  const moveTo = (next: {
+    target?: 'vertex_credential' | 'gemini_api_key';
+    exchangeKind?: WifExchangeKind;
+    identityId?: string;
+  }) => {
+    const target = next.target ?? geminiTargetKind;
+    const exchangeKind = next.exchangeKind ?? draft.exchangeKind;
+    const compatible = compatibleIdentitiesFor(
+      identities,
+      next.target ?? effectiveKind,
+      exchangeKind,
+    );
+    const identityId =
+      next.identityId ??
+      (compatible.some((item) => item.id === draft.identityId)
+        ? draft.identityId
+        : // Still to be chosen: the link asked for one that is not here.
+          initialIdentityId && !draft.identityId
+          ? ''
+          : (compatible[0]?.id ?? draft.identityId));
+    if (handoffRaw.trim()) {
+      answers.current.set(
+        `${geminiTargetKind}|${draft.exchangeKind}|${draft.identityId}`,
+        handoffRaw,
+      );
     }
     clearHandoffState();
-    const nextCompatible = compatibleIdentitiesFor(
-      identities,
-      nextTarget,
-      draft.exchangeKind,
+    if (next.target) {
+      setGeminiTargetKind(target);
+      if (!isReplace && !nameDirtyRef.current) {
+        setName(defaultWifName('gemini', target, existingNames));
+      }
+    }
+    const audience = compatible.find(
+      (item) => item.id === identityId,
+    )?.fixed_audience;
+    setDraft((prev) => ({
+      ...prev,
+      exchangeKind,
+      identityId,
+      ...(next.identityId === undefined
+        ? {}
+        : {
+            audienceOverride:
+              !isReplace &&
+              audience &&
+              audience !== DEFAULT_PROVIDER_AUDIENCE[exchangeKind]
+                ? audience
+                : '',
+          }),
+    }));
+    const answer = answers.current.get(
+      `${target}|${exchangeKind}|${identityId}`,
     );
-    setDraft((prev) => {
-      const keepIdentity = nextCompatible.some(
-        (item) => item.id === prev.identityId,
-      );
-      return keepIdentity
-        ? prev
-        : { ...prev, identityId: nextCompatible[0]?.id ?? prev.identityId };
+    if (answer === undefined) return;
+    setHandoffRaw(answer);
+    applyValidatedHandoff(answer, {
+      collapse: true,
+      overrideTarget: target,
+      overrideExchange: exchangeKind,
+      identityId,
     });
   };
 
@@ -766,6 +981,7 @@ export function useWifConnect({
       collapse?: boolean;
       overrideTarget?: 'vertex_credential' | 'gemini_api_key';
       overrideExchange?: WifExchangeKind;
+      identityId?: string;
     },
   ): boolean => {
     const targetExchange = options?.overrideExchange ?? draft.exchangeKind;
@@ -773,7 +989,7 @@ export function useWifConnect({
     const res = validateWifHandoffPaste(
       raw,
       targetExchange,
-      selectedIdentity?.id ?? '',
+      options?.identityId ?? selectedIdentity?.id ?? '',
       effectiveProvider === 'gemini' ? targetGemini : undefined,
     );
     if (!res.ok) {
@@ -785,9 +1001,11 @@ export function useWifConnect({
     setParsedHandoff(data);
     setLastValidHandoff(data);
     setLastValidHandoffRaw(raw);
-    setCreditGrantDraft(data.credit_grant ?? null);
+    setCreditGrantDraft(grantDraftOf(data.credit_grant));
+    setGrantRefused(false);
     if (options?.collapse) {
       setEditingPaste(false);
+      setPromptOpen(false);
     }
     setDraft((prev) => {
       const next = applyHandoffToDraft(prev, data);
@@ -842,7 +1060,16 @@ export function useWifConnect({
   const handleHandoffPaste = (pasted: string) => {
     setHandoffRaw(pasted);
     if (!pasted.trim()) return;
-    applyValidatedHandoff(pasted, { collapse: true });
+    applyPastedHandoff(pasted);
+  };
+  /** A good answer leads on to the name, which would be below the fold. */
+  const applyPastedHandoff = (
+    raw: string,
+    options?: Parameters<typeof applyValidatedHandoff>[1],
+  ) => {
+    if (applyValidatedHandoff(raw, { ...options, collapse: true })) {
+      focusNext.current = isReplace ? 'pasteAgain' : 'name';
+    }
   };
 
   const busy =
@@ -932,28 +1159,22 @@ export function useWifConnect({
     labelName: string,
   ) => {
     if (!creditGrantDraft) return;
-    const g = creditGrantDraft;
-    const trackingStart = g.tracking_start
-      ? Math.floor(Date.parse(g.tracking_start) / 1000)
-      : undefined;
-    const expiresAt = g.expires_at
-      ? Math.floor(Date.parse(g.expires_at) / 1000)
-      : null;
+    const { total, spent, start, expires, label } = creditGrantDraft;
+    const startSecs = start ? utcMidnight(start) : null;
+    const expiresSecs = expires ? utcMidnight(expires) : null;
     try {
       await upsertCreditGrant.mutateAsync({
         id: upstreamId,
         body: {
-          total_amount_usd_micros: Math.round(g.total_amount_usd * 1_000_000),
-          baseline_spent_usd_micros: Math.round(
-            (g.baseline_spent_usd ?? 0) * 1_000_000,
-          ),
-          ...(trackingStart && Number.isFinite(trackingStart)
-            ? { tracking_start_unix_secs: trackingStart }
+          total_amount_usd_micros: grantMicros(total),
+          baseline_spent_usd_micros: grantMicros(spent || '0'),
+          ...(startSecs !== null
+            ? { tracking_start_unix_secs: startSecs }
             : {}),
-          ...(expiresAt !== null && Number.isFinite(expiresAt)
-            ? { expires_at_unix_secs: expiresAt }
+          ...(expiresSecs !== null
+            ? { expires_at_unix_secs: expiresSecs }
             : {}),
-          ...(g.label ? { label: g.label } : {}),
+          ...(label.trim() ? { label: label.trim() } : {}),
         },
       });
     } catch (err) {
@@ -965,31 +1186,54 @@ export function useWifConnect({
     }
   };
 
-  const submit = async (forceAllowUnverified?: boolean) => {
+  const save = async (forceAllowUnverified?: boolean) => {
     if (busy) return;
+    const refuse = (errors: typeof fieldErrors) => {
+      setFieldErrors(errors);
+      setAttempt((count) => count + 1);
+    };
     setError(null);
-    setNameConflict(false);
+    setFieldErrors({});
     setSubmitStages(null);
     setSubmitVerdict(null);
     const useAllowUnverified = forceAllowUnverified ?? allowUnverifiedArmed;
 
     if (!isReplace && !name.trim()) {
-      setError('Enter an upstream name.');
-      nameInputRef.current?.focus();
+      refuse({ name: 'Enter an upstream name.' });
       return;
     }
     if (
       effectiveKind === 'vertex_credential' &&
       (!isEditWif || projectId.trim() || location.trim())
     ) {
-      if (!projectId.trim()) {
-        setError('Enter a Google Cloud project ID for Vertex WIF.');
+      const project = projectId.trim() ? undefined : 'Enter a project ID.';
+      const place = location.trim() ? undefined : 'Enter a location.';
+      if (project || place) {
+        // The fields are folded away behind a pasted answer.
+        if (needsOnboarding && setupMode === 'ai') setReviewFieldsOpen(true);
+        refuse({ project, location: place });
         return;
       }
-      if (!location.trim()) {
-        setError('Enter a Vertex AI location.');
-        return;
-      }
+    }
+    const endpointError =
+      draft.baseUrlOpen && draft.baseUrl.trim()
+        ? endpointProblem(draft.baseUrl)
+        : null;
+    if (endpointError) {
+      setError(`Base URL: ${endpointError}`);
+      if (needsOnboarding && setupMode === 'ai') setReviewFieldsOpen(true);
+      setAttempt((count) => count + 1);
+      return;
+    }
+
+    if (
+      creditGrantDraft &&
+      Object.keys(checkCreditGrant(creditGrantDraft)).length > 0
+    ) {
+      setGrantRefused(true);
+      if (needsOnboarding && setupMode === 'ai') setReviewFieldsOpen(true);
+      setAttempt((count) => count + 1);
+      return;
     }
 
     const built = buildWifConfig(draft, catalogQ?.data ?? null);
@@ -1054,7 +1298,7 @@ export function useWifConnect({
           },
         });
         await saveCreditGrantIfPresent(updated.id, updated.name);
-        toast.success(`${updated.name} WIF configuration saved`);
+        toast.success(`${updated.name} now signs in with workload identity`);
         onDone(updated);
         return;
       }
@@ -1092,21 +1336,12 @@ export function useWifConnect({
       toast.success(`${created.name} added`);
       onDone(created);
     } catch (err) {
-      if (isStaleRevision(err)) {
-        setError(STALE_EDITOR_MESSAGE);
-        return;
-      }
-      if (err instanceof ApiError) {
+      if (err instanceof ApiError && !isStaleRevision(err)) {
         const detail = apiErrorDetail(err) ?? err.message;
         const stages = apiErrorWifStages(err);
-        if (
-          err.code === 'upstream_name_conflict' ||
-          err.code === 'name_conflict' ||
-          err.status === 409
-        ) {
-          setNameConflict(true);
-          setError(detail);
-          nameInputRef.current?.focus();
+        const conflict = isReplace ? null : nameConflict(err);
+        if (conflict !== null) {
+          setFieldErrors({ name: conflict });
           return;
         }
         if (err.status === 422 && err.code === 'wif_stage3_unverified') {
@@ -1128,13 +1363,12 @@ export function useWifConnect({
         setError(detail);
         return;
       }
-      setError(
-        err instanceof Error
-          ? err.message
-          : 'Could not save WIF configuration.',
-      );
+      setError(saveErrorMessage(err));
     }
   };
+
+  const submit = (forceAllowUnverified?: boolean) =>
+    once(() => save(forceAllowUnverified));
 
   const effectivePreflightActive =
     preflightSupported && !(isEditWif && draft.skipPreflight);
@@ -1150,7 +1384,9 @@ export function useWifConnect({
           className="size-3.5 shrink-0 animate-spin"
           aria-hidden="true"
         />
-        <span>Checking workload token · provider exchange · API probe…</span>
+        <span>
+          Checking the workload token, the provider exchange and a test request…
+        </span>
       </div>
     ) : busy ? (
       <div
@@ -1161,7 +1397,7 @@ export function useWifConnect({
           className="size-3.5 shrink-0 animate-spin"
           aria-hidden="true"
         />
-        <span>Saving WIF configuration…</span>
+        <span>Saving the settings…</span>
       </div>
     ) : submitStages ? (
       <div className="flex flex-col gap-2">
@@ -1187,7 +1423,7 @@ export function useWifConnect({
             }
           >
             {error ||
-              'Workload token and provider exchange passed, but the API probe could not be verified.'}
+              'The workload token and the exchange work, but the test request could not be verified.'}
           </Notice>
         ) : null}
       </div>
@@ -1208,19 +1444,15 @@ export function useWifConnect({
         }
       >
         {error ||
-          'The API probe could not be verified. You can retry or save unverified.'}
+          'The test request could not be verified. Try again, or save it unverified.'}
       </Notice>
-    ) : error && !nameConflict ? (
+    ) : error ? (
       <Notice tone="danger" role="alert">
         {error}
       </Notice>
     ) : splitMode ? (
       <Notice tone="info" role="status">
-        Live 3-stage verification is unavailable in split admin-server mode (
-        <code className="rounded-xs bg-overlay-3 px-1 py-0.5 font-mono text-data">
-          skip_preflight: true
-        </code>
-        ).
+        Saved unverified. Run Re-check afterwards.
       </Notice>
     ) : undefined;
 
@@ -1228,186 +1460,45 @@ export function useWifConnect({
     effectiveKind === 'vertex_credential' ? (
       <div className="flex flex-col gap-3">
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <Field label="Project ID">
+          <Field label="Project ID" error={fieldErrors.project}>
             <Input
               aria-label="Project ID"
               className={INPUT_CLASS}
               value={projectId}
               placeholder="my-gcp-project"
               spellCheck={false}
-              disabled={busy}
-              onChange={(e) => setProjectId(e.target.value)}
+              readOnly={busy}
+              onChange={(e) => {
+                setTouched(true);
+                setProjectId(e.target.value);
+              }}
             />
           </Field>
-          <Field label="Location">
+          <Field label="Location" error={fieldErrors.location}>
             <Input
               aria-label="Location"
               className={INPUT_CLASS}
               value={location}
               placeholder="global"
               spellCheck={false}
-              disabled={busy}
-              onChange={(e) => setLocation(e.target.value)}
+              readOnly={busy}
+              onChange={(e) => {
+                setTouched(true);
+                setLocation(e.target.value);
+              }}
             />
           </Field>
         </div>
         <FallbackLocationsField
           value={fallbacks}
-          onChange={setFallbacks}
+          onChange={(next) => {
+            setTouched(true);
+            setFallbacks(next);
+          }}
           customBaseUrl={draft.baseUrlOpen && draft.baseUrl.trim() !== ''}
           disabled={busy}
         />
       </div>
-    ) : null;
-
-  const googleTargetAndLocationFields = (
-    <>
-      {!isReplace && provider === 'gemini' ? (
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <Field label="Google WIF API target">
-            <Select
-              aria-label="Google WIF API target"
-              value={geminiTargetKind}
-              options={[
-                { value: 'vertex_credential', label: 'Vertex AI (Cloud)' },
-                {
-                  value: 'gemini_api_key',
-                  label: 'Gemini Direct API (experimental)',
-                },
-              ]}
-              disabled={busy}
-              className="w-full"
-              onChange={(next) =>
-                handleGeminiTargetKindChange(
-                  next as 'vertex_credential' | 'gemini_api_key',
-                )
-              }
-            />
-          </Field>
-          <Field label="Google exchange">
-            <Select
-              aria-label="Google exchange"
-              value={draft.exchangeKind}
-              options={[
-                {
-                  value: 'google_sts',
-                  label: 'Google Cloud STS (federated)',
-                },
-                ...(identities.some((i) => i.supports_google_direct)
-                  ? [
-                      {
-                        value: 'google_direct_metadata',
-                        label: 'GCP Metadata direct access token',
-                      },
-                    ]
-                  : []),
-              ]}
-              disabled={busy}
-              className="w-full"
-              onChange={(next) => {
-                const exchangeKind = next as WifExchangeKind;
-                clearHandoffState();
-                const nextCompatible = compatibleIdentitiesFor(
-                  identities,
-                  effectiveKind,
-                  exchangeKind,
-                );
-                setDraft((prev) => ({
-                  ...prev,
-                  exchangeKind,
-                  identityId:
-                    nextCompatible.find((item) => item.id === prev.identityId)
-                      ?.id ??
-                    nextCompatible[0]?.id ??
-                    prev.identityId,
-                }));
-              }}
-            />
-          </Field>
-        </div>
-      ) : null}
-
-      {vertexTargetFields}
-    </>
-  );
-
-  const identityOptions = compatibleIdentities.map((item) => ({
-    value: item.id,
-    label: `${item.id} · ${item.label}`,
-  }));
-
-  const identitySelector =
-    !catalogQ?.data && catalogQ?.isPending ? (
-      <Skeleton className="h-9 w-full" />
-    ) : compatibleIdentities.length > 1 ? (
-      <Field
-        label="Workload identity"
-        hint={
-          selectedIdentity
-            ? `${selectedIdentity.label} · ${selectedIdentity.target_summary}${
-                selectedIdentity.fixed_audience
-                  ? ` · fixed aud ${selectedIdentity.fixed_audience}`
-                  : ''
-              }${
-                selectedIdentity.restriction_reason
-                  ? ` · ${selectedIdentity.restriction_reason}`
-                  : ''
-              }`
-            : undefined
-        }
-      >
-        <Select
-          aria-label="Workload identity"
-          value={selectedIdentity?.id ?? ''}
-          options={identityOptions}
-          disabled={busy}
-          className="w-full"
-          onChange={(next) => {
-            clearHandoffState();
-            const picked = compatibleIdentities.find((i) => i.id === next);
-            const defaultAud = DEFAULT_PROVIDER_AUDIENCE[draft.exchangeKind];
-            setDraft((prev) => ({
-              ...prev,
-              identityId: next,
-              audienceOverride:
-                !isReplace &&
-                picked?.fixed_audience &&
-                picked.fixed_audience !== defaultAud
-                  ? picked.fixed_audience
-                  : '',
-            }));
-          }}
-        />
-      </Field>
-    ) : compatibleIdentities.length === 0 ? (
-      <Notice tone="warning" role="status">
-        {catalogQ?.data?.wif_runtime && !catalogQ.data.wif_runtime.enabled ? (
-          <>
-            Server{' '}
-            <code className="rounded-xs bg-overlay-3 px-1 py-0.5 font-mono text-data">
-              [upstream_wif]
-            </code>{' '}
-            is disabled in deployment config.
-          </>
-        ) : (
-          <>
-            No deployment workload identity supports this provider. Configure{' '}
-            <code className="rounded-xs bg-overlay-3 px-1 py-0.5 font-mono text-data">
-              [[upstream_wif.identities]]
-            </code>{' '}
-            in <span className="font-mono">cc-lb.toml</span> or Helm, then check{' '}
-            <Link
-              to="/settings"
-              search={{ category: undefined, field: undefined, q: undefined }}
-              hash="workload-identities"
-              className="underline underline-offset-2 text-accent-text hover:text-text"
-            >
-              Settings → Workload identities
-            </Link>
-            .
-          </>
-        )}
-      </Notice>
     ) : null;
 
   const googleExchangeField = (
@@ -1431,32 +1522,120 @@ export function useWifConnect({
         ]}
         disabled={busy}
         className="w-full"
-        onChange={(next) => {
-          const exchangeKind = next as WifExchangeKind;
-          clearHandoffState();
-          const nextCompatible = compatibleIdentitiesFor(
-            identities,
-            effectiveKind,
-            exchangeKind,
-          );
-          setDraft((prev) => ({
-            ...prev,
-            exchangeKind,
-            identityId:
-              nextCompatible.find((item) => item.id === prev.identityId)?.id ??
-              nextCompatible[0]?.id ??
-              prev.identityId,
-          }));
-        }}
+        onChange={(next) => moveTo({ exchangeKind: next as WifExchangeKind })}
       />
     </Field>
   );
 
+  const googleTargetAndLocationFields = (
+    <>
+      {!isReplace && provider === 'gemini' ? (
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <Field label="Google API">
+            <Select
+              aria-label="Google API"
+              value={geminiTargetKind}
+              options={[
+                { value: 'vertex_credential', label: 'Vertex AI (Cloud)' },
+                {
+                  value: 'gemini_api_key',
+                  label: 'Gemini Direct API (experimental)',
+                },
+              ]}
+              disabled={busy}
+              className="w-full"
+              onChange={(next) =>
+                moveTo({
+                  target: next as 'vertex_credential' | 'gemini_api_key',
+                })
+              }
+            />
+          </Field>
+          {googleExchangeField}
+        </div>
+      ) : null}
+
+      {vertexTargetFields}
+    </>
+  );
+
+  const identityOptions = compatibleIdentities.map((item) => ({
+    value: item.id,
+    label: `${item.id} · ${item.label}`,
+  }));
+
+  const identityProblem =
+    !isReplace &&
+    initialIdentityId &&
+    identities.length > 0 &&
+    !selectedIdentity
+      ? identities.some((item) => item.id === initialIdentityId)
+        ? `${initialIdentityId} does not fit this provider. Choose another.`
+        : `${initialIdentityId} is not on this server. Choose another.`
+      : undefined;
+  const identitySelector =
+    !catalogQ?.data && catalogQ?.isPending ? (
+      <Skeleton className="h-9 w-full" />
+    ) : compatibleIdentities.length > (identityProblem ? 0 : 1) ? (
+      <Field
+        label="Workload identity"
+        error={identityProblem}
+        hint={
+          selectedIdentity
+            ? `${selectedIdentity.label} · ${selectedIdentity.target_summary}${
+                selectedIdentity.fixed_audience
+                  ? ` · fixed aud ${selectedIdentity.fixed_audience}`
+                  : ''
+              }${
+                selectedIdentity.restriction_reason
+                  ? ` · ${selectedIdentity.restriction_reason}`
+                  : ''
+              }`
+            : undefined
+        }
+      >
+        <Select
+          aria-label="Workload identity"
+          value={selectedIdentity?.id ?? ''}
+          options={identityOptions}
+          disabled={busy}
+          className="w-full"
+          onChange={(next) => moveTo({ identityId: next })}
+        />
+      </Field>
+    ) : compatibleIdentities.length === 0 ? (
+      <Notice
+        tone="warning"
+        role="status"
+        title={
+          catalogQ?.data?.wif_runtime && !catalogQ.data.wif_runtime.enabled
+            ? 'Workload identity is turned off on this server'
+            : 'No identity on this server fits this provider'
+        }
+        action={
+          <Link
+            to="/settings"
+            search={{ category: undefined, field: undefined, q: undefined }}
+            hash="workload-identities"
+            className={ANCHOR_CLASS}
+          >
+            Open workload identities
+          </Link>
+        }
+      >
+        Add one to <CodeText>[[upstream_wif.identities]]</CodeText> in{' '}
+        <CodeText>cc-lb.toml</CodeText> or the Helm values, then restart cc-lb.
+        Settings shows an example to copy.
+      </Notice>
+    ) : null;
+
   const displayTarget = targetDisplayLabel(effectiveProvider, geminiTargetKind);
   const creditGrantEditor = creditGrantDraft ? (
-    <div className="well flex flex-col gap-2.5 p-3">
+    <div className="@container flex flex-col gap-3 border-t border-subtle pt-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="text-label text-text">Credit grant (optional)</span>
+        <span className="text-title-card text-text">
+          Credit grant to track (optional)
+        </span>
         <Button
           size="sm"
           variant="ghost"
@@ -1466,99 +1645,23 @@ export function useWifConnect({
           Remove credit grant
         </Button>
       </div>
-      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-        <Field label="Total USD">
-          <Input
-            aria-label="Credit grant total USD"
-            type="number"
-            step="0.01"
-            min="0"
-            className={INPUT_SM_CLASS}
-            disabled={busy}
-            value={String(creditGrantDraft.total_amount_usd)}
-            onChange={(e) =>
-              setCreditGrantDraft((prev) =>
-                prev
-                  ? {
-                      ...prev,
-                      total_amount_usd: Number(e.target.value) || 0,
-                    }
-                  : prev,
-              )
-            }
-          />
-        </Field>
-        <Field label="Baseline spent USD">
-          <Input
-            aria-label="Credit grant baseline spent USD"
-            type="number"
-            step="0.01"
-            min="0"
-            className={INPUT_SM_CLASS}
-            disabled={busy}
-            value={String(creditGrantDraft.baseline_spent_usd ?? 0)}
-            onChange={(e) =>
-              setCreditGrantDraft((prev) =>
-                prev
-                  ? {
-                      ...prev,
-                      baseline_spent_usd: Number(e.target.value) || 0,
-                    }
-                  : prev,
-              )
-            }
-          />
-        </Field>
-        <Field label="Tracking start">
-          <Input
-            aria-label="Credit grant tracking start"
-            type="date"
-            className={INPUT_SM_CLASS}
-            disabled={busy}
-            value={creditGrantDraft.tracking_start ?? ''}
-            onChange={(e) =>
-              setCreditGrantDraft((prev) =>
-                prev
-                  ? { ...prev, tracking_start: e.target.value || null }
-                  : prev,
-              )
-            }
-          />
-        </Field>
-        <Field label="Expires at">
-          <Input
-            aria-label="Credit grant expires at"
-            type="date"
-            className={INPUT_SM_CLASS}
-            disabled={busy}
-            value={creditGrantDraft.expires_at ?? ''}
-            onChange={(e) =>
-              setCreditGrantDraft((prev) =>
-                prev ? { ...prev, expires_at: e.target.value || null } : prev,
-              )
-            }
-          />
-        </Field>
-      </div>
-      <Field label="Label">
-        <Input
-          aria-label="Credit grant label"
-          className={INPUT_SM_CLASS}
-          disabled={busy}
-          value={creditGrantDraft.label ?? ''}
-          placeholder="e.g. Monthly subscription credit"
-          onChange={(e) =>
-            setCreditGrantDraft((prev) =>
-              prev ? { ...prev, label: e.target.value || null } : prev,
-            )
-          }
-        />
-      </Field>
+      <CreditGrantFields
+        id={grantId}
+        draft={creditGrantDraft}
+        errors={checkCreditGrant(creditGrantDraft)}
+        showErrors={grantRefused}
+        busy={busy}
+        onChange={(change) =>
+          setCreditGrantDraft(
+            (previous) => previous && { ...previous, ...change },
+          )
+        }
+      />
     </div>
   ) : null;
 
   if (isEditWif) {
-    const rail = [{ title: 'Edit WIF', hint: 'Bound identity & exchange' }];
+    const rail: readonly WizardStep[] = [{ title: 'Workload identity' }];
     const noCompatibleIdentity =
       compatibleIdentities.length === 0 && !draft.legacySubjectSource;
     const hideIdentity =
@@ -1571,19 +1674,16 @@ export function useWifConnect({
     const body = (
       <div className="flex flex-col gap-4">
         {hideIdentity && boundSummary ? (
-          <div className="well flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-body-sm">
-            <span className="text-text-faint">Workload identity</span>
-            <span className="break-all font-mono text-data text-text">
-              {boundSummary}
-            </span>
-          </div>
+          <WizardFacts
+            items={[{ label: 'Workload identity', value: boundSummary }]}
+          />
         ) : null}
         {vertexTargetFields}
         {effectiveProvider === 'gemini' ? googleExchangeField : null}
         <WifConfigForm
           kind={effectiveKind}
           draft={draft}
-          onChange={setDraft}
+          onChange={editDraft}
           catalog={catalogQ?.data ?? null}
           busy={busy}
           hideIdentitySelector={hideIdentity}
@@ -1591,38 +1691,21 @@ export function useWifConnect({
           showAnthropicQuickFill={false}
         />
         {selectedIdentity ? (
-          <div className="well">
-            <SdkButton
-              type="button"
-              className="flex w-full max-md:min-h-10 items-center justify-between gap-2 px-3 py-2 text-left text-body-sm font-medium text-text-muted transition-colors hover:text-text focus-visible:outline-2 focus-visible:outline-accent"
-              aria-expanded={editStage1Open}
-              onClick={() => setEditStage1Open((prev) => !prev)}
-            >
-              <span className="inline-flex items-center gap-1.5">
-                {editStage1Open ? (
-                  <ChevronDown className="size-3.5" aria-hidden="true" />
-                ) : (
-                  <ChevronRight className="size-3.5" aria-hidden="true" />
-                )}
-                <span>Workload identity claims &amp; trust setup</span>
-              </span>
-              <span className="font-mono text-caption text-text-faint">
-                {selectedIdentity.id}
-              </span>
-            </SdkButton>
-            {editStage1Open ? (
-              <div className="border-t border-subtle p-3">
-                <WifSetupGuide
-                  identityId={selectedIdentity.id}
-                  provider={effectiveProvider}
-                  targetProvider={targetProvider}
-                  exchangeKind={draft.exchangeKind}
-                  displayLabel={displayTarget}
-                  onInspectChange={setInspectResponse}
-                />
-              </div>
-            ) : null}
-          </div>
+          <Disclosure
+            open={editStage1Open}
+            onToggle={() => setEditStage1Open((prev) => !prev)}
+            label="Provider setup and identity claims"
+            summary={selectedIdentity.id}
+          >
+            <WifSetupGuide
+              identityId={selectedIdentity.id}
+              provider={effectiveProvider}
+              targetProvider={targetProvider}
+              exchangeKind={draft.exchangeKind}
+              displayLabel={displayTarget}
+              onInspectChange={setInspectResponse}
+            />
+          </Disclosure>
         ) : null}
       </div>
     );
@@ -1631,7 +1714,7 @@ export function useWifConnect({
         ? 'Saving…'
         : 'Saving…'
       : submitVerdict === 'unverified'
-        ? 'Re-verify & save'
+        ? 'Verify again and save'
         : draft.skipPreflight && preflightSupported
           ? 'Save unverified'
           : 'Save changes';
@@ -1655,54 +1738,35 @@ export function useWifConnect({
       rail,
       activeIndex: 0,
       stepKey: 'edit',
-      hideRail: true,
       body,
       statusSlot,
       footer,
       busy,
+      dirty,
+      attempt,
+      submit: noCompatibleIdentity ? undefined : () => void submit(false),
     };
   }
 
-  const rail = [
-    {
-      title: isSwitchToWif
-        ? 'Switch to WIF'
-        : setupMode === 'ai'
-          ? 'Connect with AI'
-          : 'Manual setup',
-      hint:
-        setupMode === 'ai'
-          ? 'Copy prompt, paste JSON & save'
-          : 'Register trust & bind IDs',
-    },
+  const rail: readonly WizardStep[] = [
+    { title: isReplace ? 'Workload identity' : 'Set up and save' },
   ];
   const activeIndex = 0;
 
   const nameField = isSwitchToWif ? null : (
-    <Field
-      label="Upstream name"
-      error={nameConflict ? (error ?? 'Name already exists.') : undefined}
-    >
+    <Field label="Upstream name" error={fieldErrors.name}>
       <Input
         ref={nameInputRef}
         aria-label="Upstream name"
-        aria-invalid={nameConflict ? true : undefined}
         data-testid="wif-name-input"
-        className={cx(
-          INPUT_CLASS,
-          nameConflict && 'border-danger focus-visible:outline-danger',
-        )}
+        // Taking focus brings the note under it into view as well.
+        className={cx(INPUT_CLASS, 'scroll-mb-16')}
         value={name}
-        disabled={busy}
+        readOnly={busy}
         onChange={(e) => {
           nameDirtyRef.current = true;
+          setTouched(true);
           setName(e.target.value);
-        }}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter' && !busy && name.trim()) {
-            e.preventDefault();
-            void submit(false);
-          }
         }}
       />
     </Field>
@@ -1715,11 +1779,16 @@ export function useWifConnect({
         : 'Adding…'
       : 'Saving…'
     : submitVerdict === 'unverified'
-      ? 'Re-verify & save'
+      ? 'Verify again and save'
       : isSwitchToWif
-        ? 'Switch to WIF'
-        : 'Add WIF';
+        ? 'Switch to workload identity'
+        : 'Add upstream';
 
+  const nextNote = isSwitchToWif ? (
+    <SavingNote>Switching deletes the stored secret.</SavingNote>
+  ) : (
+    <AddedNote />
+  );
   const showPrePasteAzureAudience =
     selectedIdentity?.kind === 'azure_imds' && !selectedIdentity.fixed_audience;
 
@@ -1750,51 +1819,42 @@ export function useWifConnect({
           <StepHeading
             title={
               isSwitchToWif
-                ? `Switch ${replace?.name} to WIF`
-                : `Connect ${displayTarget} WIF`
+                ? 'Set up workload identity'
+                : `Set up workload identity for ${displayTarget}`
             }
-            subtitle="Configure a deployment workload identity before adding a WIF upstream."
+            subtitle="Set up a server identity first."
           />
           {identitySelector}
         </>
       ) : (
         <>
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <SegmentedControl<SetupMode>
-              ariaLabel="Setup method"
-              size="sm"
-              value={setupMode}
-              onChange={(next) => {
-                if (next === setupMode) return;
-                setSetupMode(next);
-              }}
-              options={[
-                { value: 'ai', label: 'With AI agent' },
-                { value: 'manual', label: 'Manual' },
-              ]}
-            />
-          </div>
+          <StepHeading
+            title={
+              isSwitchToWif
+                ? 'Set up workload identity'
+                : `Set up workload identity for ${displayTarget}`
+            }
+          />
+          <SegmentedControl<SetupMode>
+            ariaLabel="Setup method"
+            value={setupMode}
+            onChange={(next) => {
+              if (next === setupMode) return;
+              setSetupMode(next);
+            }}
+            options={[
+              { value: 'ai', label: 'With AI agent' },
+              { value: 'manual', label: 'By hand' },
+            ]}
+          />
 
           {setupMode === 'ai' ? (
             <>
-              <StepHeading
-                title={
-                  isSwitchToWif
-                    ? `Switch ${replace?.name} to WIF`
-                    : `Connect ${displayTarget} WIF`
-                }
-                subtitle={
-                  isSwitchToWif
-                    ? 'Copy the prompt, then paste the returned JSON below.'
-                    : 'Copy the prompt into your AI agent, then paste the returned JSON below.'
-                }
-              />
-
               {!isReplace && provider === 'gemini' ? (
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <Field label="Google WIF API target">
+                  <Field label="Google API">
                     <Select
-                      aria-label="Google WIF API target"
+                      aria-label="Google API"
                       value={geminiTargetKind}
                       options={[
                         {
@@ -1809,9 +1869,11 @@ export function useWifConnect({
                       disabled={busy}
                       className="w-full"
                       onChange={(next) =>
-                        handleGeminiTargetKindChange(
-                          next as 'vertex_credential' | 'gemini_api_key',
-                        )
+                        moveTo({
+                          target: next as
+                            | 'vertex_credential'
+                            | 'gemini_api_key',
+                        })
                       }
                     />
                   </Field>
@@ -1882,151 +1944,126 @@ export function useWifConnect({
               ) : null}
 
               {selectedIdentity ? (
-                <div className="well">
-                  <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
-                    <div className="flex min-w-0 items-center gap-2">
-                      <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full border border-subtle-strong bg-bg text-caption font-medium tabular-nums text-text">
-                        1
-                      </span>
-                      <span className="text-body-sm font-medium text-text">
-                        Run prompt in your AI agent
-                      </span>
-                      <Badge tone="neutral">{selectedIdentity.id}</Badge>
-                    </div>
-                    <div className="flex shrink-0 items-center gap-1.5">
+                <NumberedPart
+                  number={1}
+                  title="Run the prompt in your AI agent"
+                  aside={`identity ${selectedIdentity.id}`}
+                  actions={
+                    <>
                       <Button
-                        size="sm"
                         variant="ghost"
-                        className="max-md:min-h-10"
                         aria-expanded={promptOpen}
-                        iconLeft={
-                          promptOpen ? (
-                            <ChevronDown className="size-3.5" />
-                          ) : (
-                            <ChevronRight className="size-3.5" />
-                          )
-                        }
                         onClick={() => setPromptOpen((prev) => !prev)}
                       >
-                        Preview prompt
+                        {promptOpen ? 'Hide prompt' : 'Show prompt'}
                       </Button>
                       <Button
-                        size="sm"
                         variant={parsedHandoff ? 'secondary' : 'primary'}
                         data-testid="wif-copy-prompt"
                         disabled={
                           busy || inspectBlockingPrompt || !stage1Compatible
                         }
                         loading={inspectLoading && !splitMode}
-                        iconLeft={
-                          promptCopied ? (
-                            <Check className="text-traffic-success-text" />
-                          ) : (
-                            <Copy />
-                          )
-                        }
+                        iconLeft={promptCopied ? <Check /> : <Copy />}
                         onClick={() => void copyPrompt(promptText)}
                       >
                         {inspectLoading && !splitMode
-                          ? 'Loading claims…'
+                          ? 'Loading details…'
                           : promptCopied
                             ? 'Copied'
                             : 'Copy prompt'}
                       </Button>
-                    </div>
-                  </div>
-
+                    </>
+                  }
+                >
                   {effectiveProvider === 'anthropic' ? (
-                    <div className="flex items-center border-t border-subtle px-3 py-1.5">
-                      <ToggleSwitch
-                        variant="compact"
-                        size="sm"
-                        className="w-full justify-between"
-                        checked={wantOrgAdmin}
-                        disabled={busy}
-                        label="Include org:admin for reported usage"
-                        labelHelp={
-                          <HelpIcon
-                            tone="warn"
-                            label="org:admin scope warning"
-                            text="Anthropic has no read-only usage scope. org:admin grants full organization and key management to the service account. Leave off for serving-only setup."
-                          />
-                        }
-                        onChange={(e) => setWantOrgAdmin(e.target.checked)}
-                      />
-                    </div>
+                    <ToggleSwitch
+                      variant="compact"
+                      className="justify-between"
+                      checked={wantOrgAdmin}
+                      disabled={busy}
+                      label="Ask for Anthropic’s own usage figures (org:admin)"
+                      labelHelp={
+                        <HelpIcon
+                          tone="warn"
+                          label="org:admin scope warning"
+                          text="org:admin lets the service account manage the whole organization and its keys."
+                        />
+                      }
+                      onChange={(e) => setWantOrgAdmin(e.target.checked)}
+                    />
                   ) : null}
-
                   {promptOpen ? (
-                    <pre className="max-h-40 overflow-y-auto whitespace-pre-wrap break-words border-t border-subtle bg-bg p-3 font-mono text-caption text-text">
-                      {promptText}
-                    </pre>
+                    <section
+                      aria-label="Prompt"
+                      tabIndex={0}
+                      className="max-h-56 overflow-y-auto surface-raise rounded-md px-4 py-3 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                    >
+                      <pre className="font-mono text-[0.8125rem] leading-5 whitespace-pre-wrap text-text wrap-anywhere">
+                        {promptText}
+                      </pre>
+                    </section>
                   ) : null}
-                </div>
+                </NumberedPart>
               ) : null}
 
-              <div className="flex flex-col gap-2">
-                <div className="flex items-center gap-2">
-                  <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full border border-subtle-strong bg-bg text-caption font-medium tabular-nums text-text">
-                    2
-                  </span>
-                  <span className="text-label text-text">
-                    Paste handoff JSON
-                  </span>
-                </div>
-                {parsedHandoff && !editingPaste ? (
-                  <div
-                    className="well flex flex-wrap items-center justify-between gap-2 px-3 py-2"
-                    data-testid="wif-parsed-bar"
-                  >
-                    <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-body-sm">
-                      <Check
-                        className="size-3.5 shrink-0 text-traffic-success-text"
-                        aria-hidden="true"
-                      />
-                      {parsedSummaryTokens(parsedHandoff).map((token) => (
-                        <span
-                          key={`${token.label}:${token.value}`}
-                          title={token.value}
-                          className="inline-flex max-w-[14rem] items-center gap-1 rounded-xs bg-bg px-1.5 py-0.5 text-caption"
-                        >
-                          <span className="text-text-faint">{token.label}</span>
-                          <span className="truncate font-mono text-data text-text">
-                            {token.value}
-                          </span>
-                        </span>
-                      ))}
-                      {creditGrantDraft ? (
-                        <span className="shrink-0 rounded-xs bg-bg px-1.5 py-0.5 font-mono text-caption text-text-muted tabular-nums">
-                          ${creditGrantDraft.total_amount_usd.toFixed(0)} credit
-                          grant
-                        </span>
-                      ) : null}
-                    </div>
-                    <div className="flex shrink-0 items-center gap-1.5">
+              <NumberedPart
+                number={2}
+                title="Paste what the agent returned"
+                actions={
+                  parsedHandoff && !editingPaste ? (
+                    <>
                       <Button
-                        size="sm"
                         variant="ghost"
-                        className="max-md:min-h-10"
                         aria-expanded={reviewFieldsOpen}
                         onClick={() => setReviewFieldsOpen((prev) => !prev)}
                       >
                         {reviewFieldsOpen ? 'Hide fields' : 'Edit fields'}
                       </Button>
                       <Button
-                        size="sm"
-                        variant="secondary"
+                        ref={pasteAgainRef}
                         iconLeft={<Pencil />}
                         disabled={busy}
-                        onClick={() => setEditingPaste(true)}
+                        onClick={() => {
+                          focusNext.current = 'paste';
+                          setEditingPaste(true);
+                        }}
                       >
                         Paste again
                       </Button>
-                    </div>
+                    </>
+                  ) : null
+                }
+              >
+                {parsedHandoff && !editingPaste ? (
+                  <div data-testid="wif-parsed-bar">
+                    <WizardFacts
+                      items={[
+                        ...parsedSummaryTokens(parsedHandoff).map((token) => ({
+                          label: token.label,
+                          value: (
+                            <span className="font-mono text-[0.8125rem] font-normal">
+                              {token.value}
+                            </span>
+                          ),
+                        })),
+                        ...(creditGrantDraft
+                          ? [
+                              {
+                                label: 'Credit grant',
+                                value: cost(
+                                  grantMicros(creditGrantDraft.total),
+                                ),
+                              },
+                            ]
+                          : []),
+                      ]}
+                    />
                   </div>
                 ) : (
-                  <div className="flex flex-col gap-1.5">
+                  <div className="flex flex-col gap-2">
                     <Textarea
+                      ref={pasteRef}
                       aria-label="Agent handoff JSON"
                       data-agent-secret
                       data-testid="wif-handoff-input"
@@ -2039,11 +2076,11 @@ export function useWifConnect({
                       )}
                       placeholder='{"schema":"cc-lb.wif.handoff.v1", ...}'
                       spellCheck={false}
-                      disabled={busy}
+                      readOnly={busy}
                       value={handoffRaw}
                       onPaste={(e) => {
                         const text = e.clipboardData.getData('text');
-                        if (!text) return;
+                        if (!text || busy) return;
                         e.preventDefault();
                         handleHandoffPaste(text);
                       }}
@@ -2052,26 +2089,21 @@ export function useWifConnect({
                     {lastValidHandoff && editingPaste ? (
                       <div className="flex justify-end gap-1.5">
                         <Button
-                          size="sm"
                           variant="ghost"
                           disabled={busy}
                           onClick={() => {
                             setHandoffError(null);
                             setHandoffRaw(lastValidHandoffRaw);
+                            focusNext.current = 'pasteAgain';
                             setEditingPaste(false);
                           }}
                         >
-                          Cancel
+                          Keep current
                         </Button>
                         <Button
-                          size="sm"
                           variant="secondary"
                           disabled={busy || !handoffRaw.trim()}
-                          onClick={() => {
-                            applyValidatedHandoff(handoffRaw, {
-                              collapse: true,
-                            });
-                          }}
+                          onClick={() => applyPastedHandoff(handoffRaw)}
                         >
                           Apply JSON
                         </Button>
@@ -2081,19 +2113,16 @@ export function useWifConnect({
                 )}
                 {handoffError ? (
                   <div
-                    className="flex flex-wrap items-center justify-between gap-2 text-caption text-danger-text"
+                    className="flex flex-wrap items-center justify-between gap-2 text-body-sm text-danger-text"
                     role="alert"
                     data-agent-secret
                   >
                     <span>{handoffError}</span>
                     {mismatchSwitch ? (
                       <Button
-                        size="sm"
-                        variant="secondary"
                         disabled={busy}
                         onClick={() => {
-                          applyValidatedHandoff(handoffRaw, {
-                            collapse: true,
+                          applyPastedHandoff(handoffRaw, {
                             overrideTarget: mismatchSwitch.nextGeminiTarget,
                             overrideExchange: mismatchSwitch.nextExchangeKind,
                           });
@@ -2104,15 +2133,18 @@ export function useWifConnect({
                     ) : null}
                   </div>
                 ) : null}
-              </div>
+              </NumberedPart>
 
               {reviewFieldsOpen ? (
-                <div className="well flex flex-col gap-3 p-3">
+                <div
+                  ref={revealOnMount}
+                  className="flex flex-col gap-4 border-t border-subtle pt-4"
+                >
                   {vertexTargetFields}
                   <WifConfigForm
                     kind={effectiveKind}
                     draft={draft}
-                    onChange={setDraft}
+                    onChange={editDraft}
                     catalog={catalogQ?.data ?? null}
                     busy={busy}
                     hideIdentitySelector
@@ -2124,25 +2156,15 @@ export function useWifConnect({
                 </div>
               ) : null}
 
-              {parsedHandoff ? nameField : null}
+              {parsedHandoff ? (
+                <>
+                  {nameField}
+                  {nextNote}
+                </>
+              ) : null}
             </>
           ) : (
             <>
-              <StepHeading
-                title={
-                  isSwitchToWif
-                    ? `Switch ${replace?.name} to WIF`
-                    : `Connect ${displayTarget} WIF`
-                }
-                subtitle={
-                  isSwitchToWif
-                    ? 'Register trust in the provider console, then enter the generated IDs below.'
-                    : preflightSupported
-                      ? 'Register trust in the provider console, enter the IDs below, and verify on save.'
-                      : 'Register trust in the provider console, enter the IDs below, and name this upstream.'
-                }
-              />
-
               {googleTargetAndLocationFields}
 
               {isSwitchToWif && effectiveProvider === 'gemini'
@@ -2152,56 +2174,34 @@ export function useWifConnect({
               {identitySelector}
 
               {selectedIdentity ? (
-                <div className="well">
-                  <button
-                    type="button"
-                    className="flex w-full max-md:min-h-10 items-center justify-between gap-2 px-3 py-2 text-left text-body-sm font-medium text-text-muted transition-colors hover:text-text focus-visible:outline-2 focus-visible:outline-accent"
-                    aria-expanded={manualGuideOpen}
-                    onClick={() => setManualGuideOpen((prev) => !prev)}
-                  >
-                    <span className="inline-flex items-center gap-1.5">
-                      {manualGuideOpen ? (
-                        <ChevronDown className="size-3.5" aria-hidden="true" />
-                      ) : (
-                        <ChevronRight className="size-3.5" aria-hidden="true" />
-                      )}
-                      <span>{displayTarget} console setup guide</span>
-                    </span>
-                    <span className="font-mono text-caption text-text-faint">
-                      {selectedIdentity.id}
-                    </span>
-                  </button>
-                  {manualGuideOpen ? (
-                    <div className="border-t border-subtle p-3">
-                      <WifSetupGuide
-                        identityId={selectedIdentity.id}
-                        provider={effectiveProvider}
-                        targetProvider={targetProvider}
-                        exchangeKind={draft.exchangeKind}
-                        displayLabel={displayTarget}
-                        onInspectChange={setInspectResponse}
-                      />
-                    </div>
-                  ) : null}
-                </div>
+                <Disclosure
+                  open={manualGuideOpen}
+                  onToggle={() => setManualGuideOpen((prev) => !prev)}
+                  label={`Set up in the ${displayTarget} console`}
+                  summary={selectedIdentity.id}
+                >
+                  <WifSetupGuide
+                    identityId={selectedIdentity.id}
+                    provider={effectiveProvider}
+                    targetProvider={targetProvider}
+                    exchangeKind={draft.exchangeKind}
+                    displayLabel={displayTarget}
+                    onInspectChange={setInspectResponse}
+                  />
+                </Disclosure>
               ) : null}
 
               {effectiveProvider === 'anthropic' ? (
-                <Notice tone="warning" role="status">
-                  For reported usage on Anthropic WIF, grant{' '}
-                  <code className="rounded-xs bg-overlay-3 px-1 py-0.5 font-mono text-data">
-                    org:admin
-                  </code>{' '}
-                  in the Claude Console rule and set the service account role to{' '}
-                  <strong>Admin</strong>. Anthropic has no read-only usage
-                  scope.
-                </Notice>
+                <p className="max-w-[65ch] text-body-sm text-text-muted">
+                  For reported usage, also grant <CodeText>org:admin</CodeText>{' '}
+                  and the Admin role.
+                </p>
               ) : null}
 
               <WifConfigForm
                 kind={effectiveKind}
                 draft={draft}
-                onChange={setDraft}
+                onChange={editDraft}
                 catalog={catalogQ?.data ?? null}
                 busy={busy}
                 hideIdentitySelector
@@ -2213,6 +2213,7 @@ export function useWifConnect({
               {creditGrantEditor}
 
               {nameField}
+              {nextNote}
             </>
           )}
         </>
@@ -2220,12 +2221,29 @@ export function useWifConnect({
     </div>
   );
 
+  const submitBlocked =
+    setupMode === 'manual' ? manualSubmitBlocked : aiSubmitBlocked;
+  const blockedReason =
+    !submitBlocked || busy || noIdentitiesConfigured
+      ? null
+      : !stage1Compatible
+        ? 'Choose an identity that fits this provider to continue'
+        : hasPendingHandoffEdit
+          ? 'Apply the JSON to continue'
+          : 'Paste the agent’s answer to continue';
+
   const footer = (
     <>
+      {blockedReason ? (
+        <p
+          id="wif-submit-reason"
+          className="basis-full text-caption text-text-faint sm:text-right"
+        >
+          {blockedReason}
+        </p>
+      ) : null}
       {onBackToKind ? (
-        <Button className="mr-auto" disabled={busy} onClick={onBackToKind}>
-          Back
-        </Button>
+        <StepBackButton busy={busy} onClick={onBackToKind} />
       ) : null}
       <Button disabled={busy} onClick={onCancel}>
         Cancel
@@ -2234,10 +2252,8 @@ export function useWifConnect({
         <Button
           variant="primary"
           loading={busy}
-          disabled={
-            busy ||
-            (setupMode === 'manual' ? manualSubmitBlocked : aiSubmitBlocked)
-          }
+          disabled={busy || submitBlocked}
+          aria-describedby={blockedReason ? 'wif-submit-reason' : undefined}
           data-testid="wif-connect-submit"
           onClick={() => void submit(false)}
         >
@@ -2251,10 +2267,15 @@ export function useWifConnect({
     rail,
     activeIndex,
     stepKey: `${setupMode}:${isSwitchToWif ? 'switch' : 'create'}`,
-    hideRail: isReplace,
     body,
     statusSlot,
     footer,
     busy,
+    dirty,
+    attempt,
+    submit:
+      submitBlocked || noIdentitiesConfigured
+        ? undefined
+        : () => void submit(false),
   };
 }

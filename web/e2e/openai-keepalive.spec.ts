@@ -1,4 +1,5 @@
 import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
+import { quietUpstreamState } from './fixtures/upstreamState';
 import { expect, test, type Page, uiSdkFor } from './ui-sdk';
 
 const PRINCIPAL_ID = 'openai-principal';
@@ -150,7 +151,10 @@ async function installFixtures(page: Page) {
     if (/^\/admin\/v1\/principals\/[^/]+\/cache-keepalive$/.test(pathname)) {
       return json({ summary, groups: null, rows: [], next_cursor: null });
     }
-    return json({});
+    if (pathname === '/admin/v1/events/histogram') {
+      return json({ buckets: [], bucket_ms: 60_000, bucket_count: 0 });
+    }
+    return json(quietUpstreamState(pathname) ?? {});
   });
 }
 
@@ -168,42 +172,8 @@ test('OpenAI keepalive controls remain reachable across responsive principal det
     await page.goto(`/principals?selectedId=${PRINCIPAL_ID}`);
 
     await expect(page.getByTestId('cache-keepalive-card')).toBeVisible();
-    const helpText = page.getByText(
-      'Keeps prompt caches warm during idle gaps. OpenAI Responses keepalive is for GPT-5.6+ models: 30m sessions may renew during idle gaps, while 12h retention is recorded without read re-anchoring.',
-      { exact: true },
-    );
-    await expect(helpText).not.toBeVisible();
-    const help = page.getByRole('button', { name: 'Cache keepalive help' });
-    const readHelp = (open: boolean) => uiSdkFor(page).read({
-      component: 'tooltip',
-      label: 'Cache keepalive help',
-      state: { open },
-    });
-    await page.getByRole('button', { name: 'Sessions', exact: true }).focus();
-    await page.keyboard.press('Shift+Tab');
-    await expect(helpText).toBeVisible();
-    await expect(help).toBeFocused();
-    await expect.poll(() => readHelp(true)).toHaveLength(1);
-    await page.keyboard.press('Escape');
-    await expect(helpText).not.toBeVisible();
-    await expect(help).toBeFocused();
-    await expect.poll(() => readHelp(false)).toHaveLength(1);
-    await help.hover();
-    await expect(helpText).toBeVisible();
-    await page.mouse.move(0, 0);
-    await page.keyboard.press('Escape');
-    await expect(helpText).not.toBeVisible();
-    await help.focus();
-    await page.keyboard.press('Tab');
-    await page.keyboard.press('Shift+Tab');
-    await expect(help).toBeFocused();
-    await expect(helpText).toBeVisible();
-    await page.keyboard.press('Escape');
-    await expect(helpText).not.toBeVisible();
-    await expect(help).toBeFocused();
-
     await expect(page.getByRole('button', { name: 'Settings' })).toBeVisible();
-    await expect(page.getByRole('button', { name: 'Sessions' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'View sessions' })).toBeVisible();
     await expect(page.locator('html')).toHaveJSProperty(
       'scrollWidth',
       viewport.width,
@@ -213,7 +183,7 @@ test('OpenAI keepalive controls remain reachable across responsive principal det
     await expect(
       page.getByRole('dialog', { name: /Cache keepalive settings/i }),
     ).toBeVisible();
-    const target = { component: 'switch', label: 'OpenAI Responses GPT-5.6+ keepalive' };
+    const target = { component: 'switch', label: 'Renew OpenAI Responses caches' };
     const openaiKeepalive = page.getByRole('switch', { name: target.label });
     await expect(openaiKeepalive).toBeVisible();
     const sdk = uiSdkFor(page);
@@ -230,10 +200,12 @@ test('OpenAI keepalive controls remain reachable across responsive principal det
     }
     await page.keyboard.press('Escape');
 
-    await page.getByRole('button', { name: 'Sessions' }).click();
+    await page.getByRole('button', { name: 'View sessions' }).click();
     await expect(page.getByRole('dialog', { name: 'Cache keepalive sessions' })).toBeVisible();
     await expect(page.getByText(/Principal-wide|All providers/)).toHaveCount(0);
     await page.keyboard.press('Escape');
+    // Closing leaves the drawer's history entry, which would abort the next goto.
+    await expect(page.getByRole('dialog')).toHaveCount(0);
   }
 });
 
@@ -261,12 +233,14 @@ for (const key of ['Enter', 'Space', 'hover']) {
         observed: true,
       }),
     }));
+    // Wide enough for the table to include Took.
+    await page.setViewportSize({ width: 1720, height: 900 });
     await page.goto(`/logs?principal_id=${PRINCIPAL_ID}`);
-    const metric = page.getByRole('button', { name: /^Latency .* show breakdown$/ });
+    const metric = page.getByRole('button', { name: /^Took .* show breakdown$/ });
     const breakdown = page.getByText('Latency by responsibility', { exact: true });
     const readBreakdown = (open: boolean) => uiSdkFor(page).read({
       component: 'tooltip',
-      label: 'Latency 100 ms, show breakdown',
+      label: 'Took 100 ms, show breakdown',
       state: { open },
     });
     await expect(metric).toBeVisible();
@@ -380,10 +354,10 @@ for (const width of [390, 1440]) {
     await page.clock.install({ time: new Date('2026-11-11T12:00:00Z') });
     await installCycleFixtures(page);
     await page.goto(`/principals?selectedId=${PRINCIPAL_ID}`);
-    await page.getByRole('button', { name: 'Sessions', exact: true }).click();
+    await page.getByRole('button', { name: 'View sessions', exact: true }).click();
     for (let index = 0; index < sessionStates.length; index += 1) {
       const label = sessionStates[index][1];
-      await expect(page.locator('[data-session-id]').nth(index).getByRole('status', { name: `Session state: ${label}`, exact: true })).toBeVisible();
+      await expect(page.locator('[data-session-id]').nth(index).getByText(label, { exact: true })).toBeVisible();
     }
     await expect(page.locator('[data-session-id]').nth(0)).toContainText('01a1c484…aaaaaa');
     await expect(page.locator('[data-session-id]').nth(1)).toContainText('01a1c484…bbbbbb');
@@ -393,31 +367,28 @@ for (const width of [390, 1440]) {
     }
     await page.screenshot({ path: testInfo.outputPath(`states-${width}.png`), animations: 'disabled' });
     await page.locator('[data-session-id]').first().click();
-    await expect(page.getByRole('region', { name: 'Cycle 1 timeline' })).toBeVisible();
-    await expect(page.getByRole('region', { name: 'Cycle 2 timeline' })).toBeVisible();
-    await expect(page.getByText('11-10 23:58:00', { exact: true })).toBeVisible();
-    await expect(page.getByText('Next message 11-11 00:03:20', { exact: true })).toBeVisible();
+    await expect(page.getByRole('region', { name: 'Pause 1 timeline' })).toBeVisible();
+    await expect(page.getByRole('region', { name: 'Pause 2 timeline' })).toBeVisible();
+    await expect(page.getByText(/^idle from yesterday, 23:58:00/)).toBeVisible();
+    await expect(page.getByText(/^Next message today, 00:03:20/)).toBeVisible();
     const drawer = page.getByRole('dialog', { name: 'Cache keepalive sessions' });
     await expect(drawer.getByRole('table')).toHaveCount(0);
     // Playwright role locators don't filter out trees made inert by the SDK.
-    const proxyKeys = page.getByRole('region', { name: 'Proxy keys', includeHidden: true });
-    const backgroundTable = proxyKeys.getByRole('table', { includeHidden: true });
-    await expect(backgroundTable).toBeAttached();
-    await expect.poll(() => backgroundTable.evaluate((table) =>
-      table.closest<HTMLElement>('[inert]')?.inert,
+    const settings = page.getByTestId('cache-keepalive-card')
+      .getByRole('button', { name: 'Settings', includeHidden: true });
+    await expect.poll(() => settings.evaluate(
+      (button) => button.closest<HTMLElement>('[inert]')?.inert,
     )).toBe(true);
     await page.keyboard.press('Tab');
     await expect(drawer.locator(':focus')).toHaveCount(1);
-    const issueKey = proxyKeys.getByRole('button', { name: 'Issue key', includeHidden: true });
-    await expect(issueKey).toBeEnabled();
-    await issueKey.evaluate((button) => button.focus());
+    await settings.evaluate((button) => button.focus());
     await expect(drawer.locator(':focus')).toHaveCount(1);
-    await expect(page.getByLabel('Follow-up outcomes')).toHaveAttribute('title', '1 observed · 0 not needed · 0 no follow-up · 1 unknown · 0 pending');
-    const firstCycle = page.getByRole('region', { name: 'Cycle 1 timeline' });
-    await firstCycle.getByRole('button', { name: /Renewal #1:/ }).click();
-    await expect(page.getByRole('tooltip')).toContainText('Hit');
-    await expect(page.getByRole('tooltip')).toContainText('11 Nov 2026, 00:02:30');
-    await expect(page.getByRole('tooltip')).toContainText('Observed');
+    await expect(drawer.getByText('Next messages: 1 seen, 1 unknown')).toBeVisible();
+    const firstCycle = page.getByRole('region', { name: 'Pause 1 timeline' });
+    await firstCycle.getByRole('button', { name: /^Renewal #1,/ }).click();
+    await expect(page.getByRole('tooltip')).toContainText('Renewed');
+    await expect(page.getByRole('tooltip')).toContainText('Today, 00:02:30');
+    await expect(page.getByRole('tooltip')).toContainText('Seen');
     await page.keyboard.press('Escape');
     await expect(page.getByRole('dialog', { name: 'Cache keepalive sessions' })).toBeVisible();
     await expect.poll(() => uiSdkFor(page).read({
@@ -425,12 +396,12 @@ for (const width of [390, 1440]) {
       label: 'Cache keepalive sessions',
       state: { open: true },
     })).toHaveLength(1);
-    const secondCycle = page.getByRole('region', { name: 'Cycle 2 timeline' });
-    await secondCycle.getByRole('button', { name: /Renewal #1:/ }).click();
+    const secondCycle = page.getByRole('region', { name: 'Pause 2 timeline' });
+    await secondCycle.getByRole('button', { name: /^Renewal #1,/ }).click();
     await expect(page.getByRole('tooltip')).toContainText('Unknown');
     await expect(page.getByRole('tooltip')).toContainText('Net');
     await page.keyboard.press('Escape');
-    await expect(page.getByRole('region', { name: 'Additional renewal evidence' })).toContainText('Net +$0.03');
+    await expect(page.getByRole('region', { name: 'Additional renewal evidence' })).toContainText('+$0.03');
     await expect(page.locator('html')).toHaveJSProperty('scrollWidth', width);
     await page.screenshot({ path: testInfo.outputPath(`cycles-${width}.png`), animations: 'disabled' });
   });
@@ -443,9 +414,9 @@ for (const width of [390, 1440]) {
     const fixture = await installCycleFixtures(page);
     fixture.rows[0].state = 'scheduled';
     await page.goto(`/principals?selectedId=${PRINCIPAL_ID}`);
-    await page.getByRole('button', { name: 'Sessions', exact: true }).click();
+    await page.getByRole('button', { name: 'View sessions', exact: true }).click();
     await page.locator('[data-session-id]').first().click();
-    await expect(page.getByText(/Next renewal at/)).toBeVisible();
+    await expect(page.getByText(/^Next renewal /)).toBeVisible();
     const resume = Promise.withResolvers<void>();
     await page.route('**/cache-keepalive/detail**', async (route) => {
       await resume.promise;
@@ -457,11 +428,11 @@ for (const width of [390, 1440]) {
     fixture.rows[0].reason = 'A new request arrived';
     await page.clock.fastForward(5_000);
     await expect(page.getByTestId('session-detail-loading')).toBeVisible();
-    await expect(page.getByText(/Next renewal at/)).not.toBeVisible();
+    await expect(page.getByText(/^Next renewal /)).not.toBeVisible();
     await page.screenshot({ path: testInfo.outputPath(`lifecycle-loading-${width}.png`), animations: 'disabled' });
     resume.resolve();
-    await expect(page.getByText('A new request arrived', { exact: true })).toBeVisible();
-    await expect(page.getByText(/Next renewal at/)).not.toBeVisible();
+    await expect(page.getByText('Renewals stopped: new message arrived', { exact: true })).toBeVisible();
+    await expect(page.getByText(/^Next renewal /)).not.toBeVisible();
     await page.screenshot({ path: testInfo.outputPath(`lifecycle-cancelled-${width}.png`), animations: 'disabled' });
   });
 }

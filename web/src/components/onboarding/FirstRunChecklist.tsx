@@ -1,155 +1,261 @@
-import { CheckCircle2, Circle } from 'lucide-react';
-import { type ProviderFamily, providerOf } from '../../lib/providers';
-import { usePrincipals, useUpstreams } from '../../lib/queries';
-import { cx, Section } from '../ui/primitives';
-import { OnboardingLink, type OnboardingTarget } from './OnboardingLink';
+import { useQueries } from '@tanstack/react-query';
+import { Link } from '@tanstack/react-router';
+import { Check } from 'lucide-react';
+import { type ReactNode, useLayoutEffect } from 'react';
+import {
+  getJson,
+  isPermissionDenied,
+  type KeyListResponse,
+} from '../../lib/api';
+import { useOrdinaryPermission } from '../../lib/authSession';
+import { isAwaited } from '../../lib/isAwaited';
+import {
+  type Principal,
+  qk,
+  usePrincipals,
+  useRecentEventsPage,
+  useUpstreams,
+} from '../../lib/queries';
+import { PageSection } from '../kit/PageSection';
+import { LoadFailure } from '../ui/LoadFailure';
+import { buttonClassName, cx } from '../ui/primitives';
+
+/** A new installation has a handful; asking for more would not change it. */
+const KEYS_ASKED = 10;
+const FIRST_SUCCESS = { status_class: '2xx' };
+const ONE_EVENT = { kind: 'initial', limit: 1 } as const;
 
 interface Step {
-  readonly id: string;
-  readonly title: string;
-  readonly detail: string;
-  readonly done: boolean;
-  readonly target: OnboardingTarget;
-  readonly actionLabel: string;
+  id: string;
+  title: string;
+  detail?: string;
+  done: boolean;
+  action: (className: string) => ReactNode;
+}
+
+/** Whether any principal holds a live key. */
+function useLiveKey(principals: readonly Principal[] | undefined) {
+  const allowed = useOrdinaryPermission()('principal_keys:list');
+  return useQueries({
+    queries: (allowed ? (principals ?? []) : [])
+      .slice(0, KEYS_ASKED)
+      .map(({ id }) => ({
+        queryKey: qk.principalKeys(id),
+        queryFn: () =>
+          getJson<KeyListResponse>(`/admin/v1/principals/${id}/keys`),
+      })),
+    combine: (results) => {
+      const found = results.some(({ data }) =>
+        data?.keys.some((key) => key.revoked_at_unix_secs == null),
+      );
+      return {
+        data: found,
+        // One key is enough; only without any does an unread list matter.
+        error: found
+          ? null
+          : (results.find(({ isError, data }) => isError && !data)?.error ??
+            null),
+        isPending: !found && results.some(({ isPending }) => isPending),
+        awaited: !found && results.some(isAwaited),
+        refetch: () => {
+          for (const result of results) if (!result.data) void result.refetch();
+        },
+      };
+    },
+  });
 }
 
 /**
- * Only an empty upstream scope needs the first-run gate. Principal and request
- * setup must not hide a pool that already has credentials.
- */
-export function useFirstRunIncomplete(
-  scopedProvider?: ProviderFamily,
-): boolean | undefined {
-  const upstreams = useUpstreams().data?.upstreams;
-  if (upstreams === undefined) return undefined;
-  return !upstreams.some(
-    (upstream) =>
-      scopedProvider === undefined ||
-      providerOf(upstream.kind) === scopedProvider,
-  );
-}
-
-/**
- * Keep the three setup steps together while the current scope has no upstream.
- * Wait for all step data before rendering to avoid a loading-state flash.
+ * The way from an empty installation to the first answered request. Mount it
+ * while there is no upstream or no success is known; it asks once whether there
+ * ever was one and then renders nothing.
  */
 export function FirstRunChecklist({
-  requestSeen,
-  scopedProvider,
+  onSettled,
 }: {
-  /** `undefined` while request data is still loading. */
-  readonly requestSeen: boolean | undefined;
-  readonly scopedProvider?: ProviderFamily;
+  /** Called once it is known whether there are steps to show. */
+  onSettled?: () => void;
 }) {
-  const upstreams = useUpstreams();
-  const principals = usePrincipals();
-  const upstreamCount = upstreams.data?.upstreams.filter(
-    (upstream) =>
-      scopedProvider === undefined ||
-      providerOf(upstream.kind) === scopedProvider,
-  ).length;
-  const principalCount = principals.data?.principals.length;
-  if (
-    upstreamCount === undefined ||
-    principalCount === undefined ||
-    requestSeen === undefined
-  ) {
+  const upstreamsQuery = useUpstreams();
+  const principalsQuery = usePrincipals();
+  const principals = principalsQuery.data?.principals;
+  const succeeded = useRecentEventsPage(FIRST_SUCCESS, ONE_EVENT);
+  const liveKey = useLiveKey(principals);
+  const can = useOrdinaryPermission();
+  const pending =
+    upstreamsQuery.isPending ||
+    principalsQuery.isPending ||
+    succeeded.isPending ||
+    liveKey.isPending;
+  const awaited =
+    [upstreamsQuery, principalsQuery, succeeded].some(isAwaited) ||
+    liveKey.awaited;
+  useLayoutEffect(() => {
+    if (!awaited) onSettled?.();
+  }, [awaited, onSettled]);
+  if (pending) return null;
+  // The page itself reports an upstream list that it could not read.
+  if (!upstreamsQuery.data && !isPermissionDenied(upstreamsQuery.error))
     return null;
-  }
-  if (upstreamCount > 0) return null;
+  // A read that failed is not a step that is still to do.
+  const reads = [
+    { what: 'principals', query: principalsQuery },
+    { what: 'keys', query: { ...liveKey, data: liveKey.data || undefined } },
+    { what: 'requests', query: succeeded },
+  ];
+  const failed = reads.find(
+    ({ query: { data, error } }) =>
+      data === undefined && error != null && !isPermissionDenied(error),
+  );
+  const answered = (succeeded.data?.events.length ?? 0) > 0;
+  // Without any upstream the next request fails, whatever once succeeded.
+  if (answered && upstreamsQuery.data?.upstreams.length !== 0) return null;
 
+  if (failed)
+    return (
+      <PageSection title="Set up cc-lb">
+        <LoadFailure
+          what={failed.what}
+          error={failed.query.error}
+          onRetry={() => void failed.query.refetch()}
+        />
+      </PageSection>
+    );
+
+  // A list the viewer may not read counts as not done; its step says how.
+  const [firstPrincipal] = principals ?? [];
+  const hasUpstream = (upstreamsQuery.data?.upstreams.length ?? 0) > 0;
   const steps: readonly Step[] = [
     {
       id: 'upstream',
       title: 'Add an upstream',
-      detail: 'A provider credential the pool routes requests through.',
-      done: upstreamCount > 0,
-      target: 'new-upstream',
-      actionLabel: 'New upstream',
+      done: hasUpstream,
+      action: (className) =>
+        can('upstreams:create') ? (
+          <Link
+            to="/upstreams"
+            search={{ action: 'new' }}
+            className={className}
+          >
+            Add upstream
+          </Link>
+        ) : null,
     },
     {
       id: 'principal',
-      title: 'Create a principal',
-      detail:
-        'The client identity that sends requests. Its limits apply to every key it holds.',
-      done: principalCount > 0,
-      target: 'new-principal',
-      actionLabel: 'New principal',
+      title: 'Add a person or service',
+      done: firstPrincipal !== undefined,
+      action: (className) =>
+        can('principals:create') ? (
+          <Link
+            to="/principals"
+            search={{ action: 'new' }}
+            className={className}
+          >
+            Add principal
+          </Link>
+        ) : null,
     },
     {
-      id: 'request',
-      title: 'Issue a proxy key and send a request',
-      detail:
-        "Issue a key from the principal's page and send a request through the proxy with it. It shows up in Logs.",
-      done: requestSeen,
-      target: 'principals',
-      actionLabel: 'Open principals',
+      id: 'key',
+      title: 'Issue a key',
+      detail: 'Not needed for sign-in through Federation.',
+      done: liveKey.data,
+      action: (className) =>
+        firstPrincipal ? (
+          <Link
+            to="/principals"
+            search={
+              {
+                selectedId: firstPrincipal.id,
+                view: 'keys',
+                dialog: 'issue-key',
+              } as never
+            }
+            className={className}
+          >
+            {`Issue key for ${firstPrincipal.name}`}
+          </Link>
+        ) : null,
+    },
+    {
+      id: 'client',
+      title: 'Connect a tool',
+      detail: 'Done with the first successful request.',
+      done: answered,
+      action: (className) => (
+        <Link to="/connect" className={className}>
+          Open Connect
+        </Link>
+      ),
     },
   ];
-  const doneCount = steps.filter((step) => step.done).length;
-  const nextId = steps.find((step) => !step.done)?.id;
+  const current = steps.findIndex((step) => !step.done);
+  const done = steps.filter((step) => step.done).length;
 
   return (
-    <Section
-      title="Set up the pool"
-      subtitle={`${doneCount} of ${steps.length} done. Add an upstream to see pool quota and usage here.`}
+    <PageSection
+      title="Set up cc-lb"
+      subtitle={`${done} of ${steps.length} done`}
     >
-      <ol className="flex max-w-3xl flex-col">
-        {steps.map((step) => {
-          const isNext = step.id === nextId;
+      <ol data-testid="first-run">
+        {steps.map((step, index) => {
+          const active = index === current;
+          const action = step.done
+            ? null
+            : step.action(
+                cx(
+                  buttonClassName(active ? 'primary' : 'ghost'),
+                  'max-sm:self-start',
+                  !active && 'max-sm:-ml-[13px]',
+                ),
+              );
           return (
             <li
               key={step.id}
-              className="flex items-start gap-3 border-t border-row py-4 first:border-t-0 first:pt-0"
-              aria-current={isNext ? 'step' : undefined}
+              aria-current={active ? 'step' : undefined}
+              className="flex gap-4 border-t border-row py-4 first:border-t-0"
             >
-              {step.done ? (
-                <CheckCircle2
-                  className="mt-0.5 w-4 h-4 shrink-0 text-text-muted"
-                  aria-hidden="true"
-                />
-              ) : (
-                <Circle
-                  className={cx(
-                    'mt-0.5 w-4 h-4 shrink-0',
-                    isNext ? 'text-text' : 'text-text-faint',
-                  )}
-                  aria-hidden="true"
-                />
-              )}
-              {/* Phones: the 44px link box already gives the step's action
-                  its air, so no extra gap sits between copy and link. */}
-              <div className="min-w-0 flex-1 flex flex-col sm:flex-row sm:items-start sm:justify-between sm:gap-4">
+              <span
+                aria-hidden="true"
+                className={cx(
+                  'mt-px inline-flex size-6 shrink-0 items-center justify-center rounded-full text-caption font-medium tabular-nums',
+                  step.done
+                    ? 'bg-raise-2 text-text'
+                    : active
+                      ? 'bg-text text-bg'
+                      : 'border border-subtle-strong text-text-faint',
+                )}
+              >
+                {step.done ? (
+                  <Check className="size-3.5" strokeWidth={2} />
+                ) : (
+                  index + 1
+                )}
+              </span>
+              <div className="flex min-w-0 flex-1 flex-col gap-x-6 gap-y-3 sm:flex-row sm:items-center sm:justify-between">
                 <div className="min-w-0">
                   <p
                     className={cx(
-                      'text-body',
-                      step.done ? 'text-text-muted' : 'text-text font-medium',
+                      'text-body leading-6',
+                      step.done ? 'text-text-muted' : 'font-medium text-text',
                     )}
                   >
                     {step.title}
-                    <span className="sr-only">
-                      {step.done ? ' (done)' : ' (to do)'}
-                    </span>
+                    {step.done ? <span className="sr-only">, done</span> : null}
                   </p>
-                  {step.done ? null : (
-                    <p className="mt-0.5 max-w-prose text-body text-text-muted">
+                  {step.done || !step.detail ? null : (
+                    <p className="max-w-[65ch] text-body text-text-muted">
                       {step.detail}
                     </p>
                   )}
                 </div>
-                {step.done ? null : (
-                  <div className="shrink-0 sm:pt-0.5">
-                    <OnboardingLink target={step.target}>
-                      {step.actionLabel}
-                    </OnboardingLink>
-                  </div>
-                )}
+                {action}
               </div>
             </li>
           );
         })}
       </ol>
-    </Section>
+    </PageSection>
   );
 }

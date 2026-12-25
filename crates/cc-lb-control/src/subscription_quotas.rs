@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+use cc_lb_aead::AeadService;
 use cc_lb_clock::Clock;
 use cc_lb_domain::{SubscriptionQuotaCandidateSnapshot, SubscriptionQuotaDataState};
 use cc_lb_quota::plan_capacity::{PRO_CAPACITY_RATIO, plan_capacity_ratio};
@@ -180,11 +181,13 @@ pub const POOLED_HISTORY_WINDOWS: &[SubscriptionQuotaWindow] = &[
 pub async fn build_cc_lb_oauth_usage_response(
     storage: &dyn Storage,
     dynamic_view: &DynamicViewHolder,
+    aead: &AeadService,
     clock: &dyn Clock,
 ) -> Result<CcLbOAuthUsageResponse, StorageError> {
     let aggregate = build_cc_lb_aggregate_response(
         storage,
         dynamic_view,
+        aead,
         None,
         vec![
             SubscriptionQuotaWindow::FiveHour,
@@ -213,9 +216,11 @@ pub async fn build_cc_lb_oauth_usage_response(
     Ok(response)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn build_cc_lb_aggregate_response(
     storage: &dyn Storage,
     dynamic_view: &DynamicViewHolder,
+    aead: &AeadService,
     upstream_ids: Option<Vec<Uuid>>,
     windows: Vec<SubscriptionQuotaWindow>,
     source: SubscriptionQuotaSourceMerge,
@@ -225,6 +230,7 @@ pub async fn build_cc_lb_aggregate_response(
     build_cc_lb_aggregate_response_for_provider(
         storage,
         dynamic_view,
+        aead,
         AggregateBuildParams {
             upstream_ids,
             windows,
@@ -240,6 +246,7 @@ pub async fn build_cc_lb_aggregate_response(
 pub async fn build_cc_lb_aggregate_response_for_provider(
     storage: &dyn Storage,
     dynamic_view: &DynamicViewHolder,
+    aead: &AeadService,
     params: AggregateBuildParams,
     clock: &dyn Clock,
 ) -> Result<AggregateResponse, StorageError> {
@@ -264,6 +271,7 @@ pub async fn build_cc_lb_aggregate_response_for_provider(
         list_all_upstreams_storage(storage).await?,
         requested.as_ref(),
         provider_kind,
+        aead,
     );
     upstreams.sort_by_key(|upstream| upstream.id);
 
@@ -415,12 +423,13 @@ pub async fn build_cc_lb_aggregate_response_for_provider(
     let observed_timings = (weighting == "equal").then(|| {
         windows
             .iter()
-            .filter_map(|window| Some((*window, window_secs(*window)?)))
-            .map(|(window, secs)| {
+            .copied()
+            .filter(|window| has_quota_period(*window))
+            .map(|window| {
                 let mut timing = ObservedPoolTiming::default();
                 for upstream in &upstreams {
                     timing.insert(
-                        secs,
+                        window_secs(window),
                         current_observations.get(&(upstream.id, window)).copied(),
                         now_unix_millis,
                         max_staleness_secs,
@@ -903,6 +912,7 @@ pub struct ProviderPoolSnapshot {
 pub async fn build_provider_pool_quota_snapshots(
     storage: &dyn Storage,
     dynamic_view: &DynamicViewHolder,
+    aead: &AeadService,
     provider: PoolQuotaProvider,
     windows: &[SubscriptionQuotaWindow],
     clock: &dyn Clock,
@@ -911,6 +921,7 @@ pub async fn build_provider_pool_quota_snapshots(
         list_all_upstreams_storage(storage).await?,
         None,
         pool_provider_kind(provider),
+        aead,
     );
     build_provider_pool_quota_snapshots_for_upstreams(
         storage,
@@ -1101,9 +1112,9 @@ async fn collect_live_pool_quota_snapshots(
                     .oldest_observed_at_unix_millis
                     .map_or(observed, |oldest| oldest.min(observed)),
             );
-            if let Some(secs) = window_secs(record.window) {
+            if has_quota_period(record.window) {
                 timing.insert(
-                    secs,
+                    window_secs(record.window),
                     Some(observation),
                     now,
                     max_staleness_secs,
@@ -1174,18 +1185,18 @@ async fn collect_live_pool_quota_snapshots(
 pub async fn record_provider_pool_quota_snapshots_now(
     storage: &dyn Storage,
     dynamic_view: &DynamicViewHolder,
+    aead: &AeadService,
     provider: PoolQuotaProvider,
     clock: &dyn Clock,
 ) -> Result<(), StorageError> {
     let provider_kind = pool_provider_kind(provider);
+    // An empty pool still ticks: it ends a recorded series with a gap.
     let upstreams = pool_quota_upstreams(
         list_all_upstreams_storage(storage).await?,
         None,
         provider_kind,
+        aead,
     );
-    if upstreams.is_empty() {
-        return Ok(());
-    }
     let windows = provider_quota_windows(provider_kind)
         .iter()
         .copied()
@@ -1242,9 +1253,9 @@ async fn record_pool_quota_snapshot_records(
         let latest = latest
             .iter()
             .find(|summary| summary.window == record.window);
-        if provider == PoolQuotaProvider::Anthropic && record.eligible_upstreams == 0 {
-            // Record a gap when a window disappears, but never start or heartbeat
-            // a series for a window all members explicitly lack.
+        if record.eligible_upstreams == 0 {
+            // Record a gap when the last member leaves or loses the window, but
+            // never start or heartbeat a series nobody contributes to.
             return latest.is_some_and(|previous| previous.eligible_upstreams > 0);
         }
         should_record_pool_quota_snapshot(record, latest)
@@ -1295,9 +1306,10 @@ impl ObservedPoolTiming {
     /// Adds one account's selected observation. Present accounts with a
     /// provider-reported reset inside an open window set the next reset,
     /// stale ones included. Anthropic includes stale observations in plan-weighted pace.
+    /// A window without a fixed length has a reset but no pace.
     fn insert(
         &mut self,
-        window_secs: u64,
+        window_secs: Option<u64>,
         observation: Option<ProviderPoolObservation>,
         now_unix_millis: u64,
         max_staleness_secs: u64,
@@ -1313,14 +1325,17 @@ impl ObservedPoolTiming {
             return;
         };
         let now_unix_secs = now_unix_millis / 1_000;
-        let start = reset.saturating_sub(window_secs);
-        if window_secs == 0 || now_unix_secs < start || now_unix_secs >= reset {
+        let start = window_secs.map(|secs| reset.saturating_sub(secs));
+        if now_unix_secs >= reset || start.is_some_and(|start| now_unix_secs < start) {
             return;
         }
         self.next_reset_unix_secs = Some(
             self.next_reset_unix_secs
                 .map_or(reset, |next| next.min(reset)),
         );
+        let (Some(window_secs), Some(start)) = (window_secs, start) else {
+            return;
+        };
         if plan_weight.is_some() || observation.is_fresh(now_unix_millis, max_staleness_secs) {
             let weight = plan_weight.unwrap_or(1.0);
             let duration = if plan_weight.is_some() {
@@ -1769,6 +1784,12 @@ fn cc_window_bounds(now_unix_secs: u64, window_secs: u64) -> (u64, u64) {
     (start, start.saturating_add(window_secs))
 }
 
+/// Whether the window is a recurring quota period, so its reset is a pool reset.
+/// A monthly period recurs without a fixed length.
+fn has_quota_period(window: SubscriptionQuotaWindow) -> bool {
+    window == SubscriptionQuotaWindow::XaiMonthly || window_secs(window).is_some()
+}
+
 fn window_secs(window: SubscriptionQuotaWindow) -> Option<u64> {
     match window {
         SubscriptionQuotaWindow::FiveHour => Some(5 * 3_600),
@@ -1879,20 +1900,33 @@ pub fn provider_supports_window(kind: UpstreamKind, window: &str) -> bool {
         .is_some_and(|window| provider_quota_windows(kind).contains(&window))
 }
 
+/// Whether the server would route requests to this subscription upstream, so
+/// its quota is part of the pool. Mirrors the router's credential exclusions;
+/// a stale reading, a full window, or a temporary refresh error keeps it in.
+pub fn is_pool_quota_member(upstream: &UpstreamRecord, aead: &AeadService) -> bool {
+    upstream.enabled
+        && upstream.deleted_at_unix_secs.is_none()
+        && !cc_lb_storage_api::credential_failure_is_terminal_for_mode(
+            upstream.kind,
+            upstream.credential_mode,
+            upstream.last_apply_error.as_deref(),
+        )
+        && crate::has_decryptable_oauth_credential(upstream, aead)
+}
+
+/// The serving subscription upstreams of one provider.
 pub fn pool_quota_upstreams(
     upstreams: Vec<UpstreamRecord>,
     requested: Option<&HashSet<Uuid>>,
     provider_kind: UpstreamKind,
+    aead: &AeadService,
 ) -> Vec<UpstreamRecord> {
     upstreams
         .into_iter()
-        .filter(|upstream| upstream.deleted_at_unix_secs.is_none())
-        .filter(|upstream| upstream.kind == provider_kind)
-        .filter(|upstream| provider_kind == UpstreamKind::AnthropicOauth || upstream.enabled)
         .filter(|upstream| {
-            requested
-                .map(|ids| ids.contains(&upstream.id))
-                .unwrap_or(true)
+            upstream.kind == provider_kind
+                && requested.is_none_or(|ids| ids.contains(&upstream.id))
+                && is_pool_quota_member(upstream, aead)
         })
         .collect()
 }
@@ -2220,26 +2254,68 @@ mod tests {
     }
 
     #[test]
-    fn pool_quota_upstreams_includes_disabled_oauth_upstreams() {
-        let enabled_oauth_id = Uuid::new_v4();
-        let disabled_oauth_id = Uuid::new_v4();
-        let non_oauth_id = Uuid::new_v4();
-        let mut disabled_oauth = upstream_record(disabled_oauth_id);
-        disabled_oauth.enabled = false;
-        let mut non_oauth = upstream_record(non_oauth_id);
-        non_oauth.kind = UpstreamKind::AnthropicApiKey;
-
-        let upstreams = pool_quota_upstreams(
-            vec![upstream_record(enabled_oauth_id), disabled_oauth, non_oauth],
-            None,
+    fn pool_quota_upstreams_counts_only_serving_subscriptions() {
+        for kind in [
             UpstreamKind::AnthropicOauth,
-        );
-
-        let ids: HashSet<Uuid> = upstreams.iter().map(|upstream| upstream.id).collect();
-        assert_eq!(upstreams.len(), 2);
-        assert!(ids.contains(&enabled_oauth_id));
-        assert!(ids.contains(&disabled_oauth_id));
-        assert!(!ids.contains(&non_oauth_id));
+            UpstreamKind::OpenaiOauth,
+            UpstreamKind::GeminiOauth,
+            UpstreamKind::XaiOauth,
+            UpstreamKind::MuseOauth,
+        ] {
+            let record = |name: &str, change: fn(&mut UpstreamRecord)| {
+                let mut record = upstream_record(Uuid::new_v4());
+                record.kind = kind;
+                record.name = name.to_owned();
+                change(&mut record);
+                record
+            };
+            let upstreams = vec![
+                record("healthy", |_| {}),
+                record("refresh network error", |record| {
+                    record.last_apply_error = Some("network".to_owned());
+                }),
+                record("refresh server error", |record| {
+                    record.last_apply_error = Some("status_503".to_owned());
+                }),
+                record("turned off", |record| record.enabled = false),
+                record("deleted", |record| record.deleted_at_unix_secs = Some(1)),
+                record("refresh rejected", |record| {
+                    record.last_apply_error = Some("status_400".to_owned());
+                }),
+                record("sign-in rejected", |record| {
+                    record.last_apply_error = Some("status_401".to_owned());
+                }),
+                record("refresh token expired", |record| {
+                    record.last_apply_error = Some("refresh_token_expired".to_owned());
+                }),
+                record("never connected", |record| record.oauth_credentials = None),
+                record("corrupt sign-in", |record| {
+                    record.oauth_credentials =
+                        Some(cc_lb_aead::EncryptedOAuthTokens::from_ciphertext(vec![
+                            0;
+                            28
+                        ]));
+                }),
+                record("sealed with another key", |record| {
+                    record.oauth_credentials = Some(
+                        stored_oauth_tokens(&AeadService::from_master_key([8; 32]), record.id)
+                            .tokens,
+                    );
+                }),
+                record("API key", |record| {
+                    record.kind = UpstreamKind::AnthropicApiKey;
+                }),
+            ];
+            let names = pool_quota_upstreams(upstreams, None, kind, &test_aead())
+                .into_iter()
+                .map(|upstream| upstream.name)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                names,
+                ["healthy", "refresh network error", "refresh server error"],
+                "{kind:?}"
+            );
+        }
     }
 
     #[test]
@@ -2412,7 +2488,7 @@ mod tests {
         let mut timing = ObservedPoolTiming::default();
         for upstream_id in [two_source, now_absent, stale] {
             timing.insert(
-                FIVE_HOURS,
+                Some(FIVE_HOURS),
                 provider_pool_observation(
                     durable
                         .iter()
@@ -2683,12 +2759,37 @@ mod tests {
         }
     }
 
+    fn test_aead() -> AeadService {
+        AeadService::from_master_key([7; 32])
+    }
+
+    fn stored_oauth_tokens(aead: &AeadService, id: Uuid) -> cc_lb_storage_api::OAuthTokensCreate {
+        let bundle = cc_lb_aead::OAuthTokenBundle {
+            access_token: "access".to_owned(),
+            refresh_token: "refresh".to_owned(),
+            expires_at_unix_secs: 4_000_000_000,
+            refresh_token_expires_at_unix_secs: None,
+            account_id: None,
+            project_id: None,
+            oauth_profile: Default::default(),
+            scopes: Vec::new(),
+            never_refresh: false,
+            muse: None,
+        };
+        cc_lb_storage_api::OAuthTokensCreate {
+            tokens: cc_lb_aead::EncryptedOAuthTokens::encrypt(aead, &bundle, id.as_bytes())
+                .expect("seal test sign-in"),
+            never_refresh: false,
+        }
+    }
+
     fn upstream_record(id: Uuid) -> UpstreamRecord {
         UpstreamRecord {
             id,
             name: "oauth-upstream".to_owned(),
             kind: UpstreamKind::AnthropicOauth,
             enabled: true,
+            oauth_credentials: Some(stored_oauth_tokens(&test_aead(), id).tokens),
             revision: 1,
             oauth_token_generation: 0,
             created_at_unix_secs: 0,
@@ -2895,7 +2996,7 @@ mod tests {
                     kind: UpstreamKind::AnthropicOauth,
                     base_url: None,
                     api_key_ciphertext: None,
-                    oauth_tokens: None,
+                    oauth_tokens: Some(stored_oauth_tokens(&test_aead(), id)),
                     warmup_enabled: false,
                     warmup_dialect_plugin: None,
                     workspace_id: None,
@@ -2933,6 +3034,7 @@ mod tests {
         let aggregate = build_cc_lb_aggregate_response_for_provider(
             &storage,
             &holder,
+            &test_aead(),
             AggregateBuildParams {
                 upstream_ids: None,
                 windows: vec![SubscriptionQuotaWindow::FiveHour],
@@ -3202,7 +3304,7 @@ mod tests {
                 kind: UpstreamKind::AnthropicOauth,
                 base_url: None,
                 api_key_ciphertext: None,
-                oauth_tokens: None,
+                oauth_tokens: Some(stored_oauth_tokens(&test_aead(), upstream_id)),
                 warmup_enabled: false,
                 warmup_dialect_plugin: None,
                 workspace_id: None,
@@ -3236,9 +3338,10 @@ mod tests {
         // 1. Empty slice (NoopSubscriptionQuotaCache).
         let noop_holder =
             dynamic_view_holder_with_quota_cache(Arc::new(crate::NoopSubscriptionQuotaCache));
-        let noop_resp = build_cc_lb_oauth_usage_response(&storage, &noop_holder, clock.as_ref())
-            .await
-            .expect("oauth usage with noop cache");
+        let noop_resp =
+            build_cc_lb_oauth_usage_response(&storage, &noop_holder, &test_aead(), clock.as_ref())
+                .await
+                .expect("oauth usage with noop cache");
         let extra = noop_resp.extra_usage.expect("extra_usage from durable row");
         assert_eq!(extra.enabled, Some(true));
         assert_eq!(extra.monthly_limit, Some(500.0));
@@ -3253,9 +3356,10 @@ mod tests {
         let cold_holder = dynamic_view_holder_with_quota_cache(Arc::new(FixedQuotaCache(
             cold_unobserved.clone(),
         )));
-        let cold_resp = build_cc_lb_oauth_usage_response(&storage, &cold_holder, clock.as_ref())
-            .await
-            .expect("oauth usage with cold unobserved cache");
+        let cold_resp =
+            build_cc_lb_oauth_usage_response(&storage, &cold_holder, &test_aead(), clock.as_ref())
+                .await
+                .expect("oauth usage with cold unobserved cache");
         let extra = cold_resp
             .extra_usage
             .expect("extra_usage when cache only has Unobserved candidates");
@@ -3275,10 +3379,14 @@ mod tests {
         }
         let partial_holder =
             dynamic_view_holder_with_quota_cache(Arc::new(FixedQuotaCache(partial.clone())));
-        let partial_resp =
-            build_cc_lb_oauth_usage_response(&storage, &partial_holder, clock.as_ref())
-                .await
-                .expect("oauth usage with partial cache");
+        let partial_resp = build_cc_lb_oauth_usage_response(
+            &storage,
+            &partial_holder,
+            &test_aead(),
+            clock.as_ref(),
+        )
+        .await
+        .expect("oauth usage with partial cache");
         let extra = partial_resp
             .extra_usage
             .expect("extra_usage when Overage is Unobserved in cache");
@@ -3299,9 +3407,10 @@ mod tests {
             }
         }
         let warm_holder = dynamic_view_holder_with_quota_cache(Arc::new(FixedQuotaCache(warm)));
-        let warm_resp = build_cc_lb_oauth_usage_response(&storage, &warm_holder, clock.as_ref())
-            .await
-            .expect("oauth usage with warm overage cache");
+        let warm_resp =
+            build_cc_lb_oauth_usage_response(&storage, &warm_holder, &test_aead(), clock.as_ref())
+                .await
+                .expect("oauth usage with warm overage cache");
         let extra = warm_resp.extra_usage.expect("extra_usage from warm cache");
         assert_eq!(extra.enabled, Some(true));
         assert_eq!(extra.monthly_limit, Some(900.0));
@@ -3323,7 +3432,7 @@ mod tests {
                 kind: UpstreamKind::OpenaiOauth,
                 base_url: None,
                 api_key_ciphertext: None,
-                oauth_tokens: None,
+                oauth_tokens: Some(stored_oauth_tokens(&test_aead(), upstream_id)),
                 warmup_enabled: false,
                 warmup_dialect_plugin: None,
                 workspace_id: None,
@@ -3363,6 +3472,7 @@ mod tests {
             let aggregate = build_cc_lb_aggregate_response_for_provider(
                 &storage,
                 &holder,
+                &test_aead(),
                 AggregateBuildParams {
                     upstream_ids: None,
                     windows: vec![SubscriptionQuotaWindow::FiveHour],
@@ -3384,6 +3494,7 @@ mod tests {
         let header_only = build_cc_lb_aggregate_response_for_provider(
             &storage,
             &holder,
+            &test_aead(),
             AggregateBuildParams {
                 upstream_ids: None,
                 windows: vec![SubscriptionQuotaWindow::FiveHour],

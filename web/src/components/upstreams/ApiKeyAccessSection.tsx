@@ -5,7 +5,7 @@
 import { Button as SdkButton } from '@ui-sdk/react/button';
 import { Input } from '@ui-sdk/react/input';
 import { KeyRound } from 'lucide-react';
-import { type ReactNode, useState } from 'react';
+import { type ReactNode, useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import {
   ApiError,
@@ -14,42 +14,41 @@ import {
   type Upstream,
 } from '../../lib/api';
 import { useOrdinaryPermission } from '../../lib/authSession';
+import { failureText, isStaleRevision, reportFailure } from '../../lib/errors';
+import { isMissingCredentialError } from '../../lib/providers';
 import {
   useRecheckApiKey,
   useUpdateUpstream,
   useUpstreamWorkspaces,
 } from '../../lib/queries';
-import { undoToast } from '../../lib/undoToast';
-import { formatLocationList } from '../../lib/vertexLocations';
-import { DetailRow, DetailRows, DetailSection } from '../ui/DetailPane';
-import { HelpIcon } from '../ui/HelpIcon';
-import {
-  Button,
-  cx,
-  Hint,
-  INPUT_SM_CLASS,
-  Notice,
-  StatusBadge,
-} from '../ui/primitives';
+import { DirtyGuardDialog, useDirtyGuard } from '../kit/DirtyGuard';
+import { undoToast } from '../kit/undoToast';
+import { ValueRow } from '../kit/ValueRow';
+import { DetailSection } from '../ui/DetailPane';
+import { LoadFailure } from '../ui/LoadFailure';
+import { Button, cx, INPUT_SM_CLASS } from '../ui/primitives';
 import { RelativeTime } from '../ui/RelativeTime';
 import { Select } from '../ui/Select';
 import { apiKeyNoticeOf, apiKeyUsable } from './ApiKeyNotice';
 import {
+  CONNECTION_ANCHOR,
+  ConnectionBadge,
+  ConnectionProblem,
+  useConnectionFault,
+} from './ConnectionFault';
+import {
+  apiKeyRemediationMessage,
   isAnthropicBaseUrl,
   KEY_TYPE_LABEL,
   shortWorkspaceId,
   usageFix,
 } from './connect/apiKeyCopy';
-import {
-  ANCHOR_CLASS,
-  ConsoleLink,
-  QUIET_LINK_CLASS,
-  WorkspaceIdHelp,
-} from './connect/parts';
-import { errorMessage } from './connect/useOAuthConnectSession';
-import { EndpointRow } from './EndpointRow';
-import { FallbackLocationsHelp } from './FallbackLocations';
-import { isStaleRevision, STALE_EDITOR_MESSAGE } from './staleRevision';
+import { ANCHOR_CLASS, ConsoleLink, WorkspaceIdHelp } from './connect/parts';
+import { credentialHealth } from './connectionHealth';
+import { SwitchToWif } from './SwitchToWif';
+import { STALE_EDITOR_MESSAGE } from './staleRevision';
+import { useUndoUpstream } from './undoUpstream';
+import { FallbackLocationsRow, VertexLocationRow } from './VertexTargetRows';
 
 /** `Service account key`, `All workspaces key`, … or null when unknown. */
 function keyKindLabel(access: ApiKeyAccess): string | null {
@@ -59,62 +58,35 @@ function keyKindLabel(access: ApiKeyAccess): string | null {
   return null;
 }
 
-/** Credential summary: `Service account key · checked 3 hours ago`. */
-function accessSummary(
-  access: ApiKeyAccess,
-  providerLabel?: string,
-): ReactNode {
-  const kind = providerLabel
-    ? `${providerLabel} serving key`
-    : keyKindLabel(access);
-  const at = access.checked_at_unix_secs;
-  const verb = access.verified ? 'checked' : 'last attempt';
-  const check =
-    at === null ? null : (
-      <>
-        {kind ? verb : verb.charAt(0).toUpperCase() + verb.slice(1)}{' '}
-        <RelativeTime ts={at * 1000} />
-      </>
-    );
-  if (check === null) return kind ? `${kind} · never checked` : 'Never checked';
-  return kind ? (
-    <>
-      {kind} · {check}
-    </>
-  ) : (
-    check
-  );
-}
-
 export function ApiKeyAccessSection({
   upstream,
   workspaceEditing,
   onWorkspaceEditingChange,
-  endpointEditing,
-  onEndpointEditingChange,
+  endpoint,
+  onEditEndpoint,
+  details,
   onReplace,
   onSwitchToWif,
-  wifSwitchDisabledHint,
+  wifBlocked,
   onOpenOpenaiReporting,
   usageReportsStopped = false,
   usageAttribution = 'api_key',
 }: {
   upstream: Upstream;
-  /**
-   * Controlled Workspace and Endpoint editors, so the pane's parent can keep
-   * one inline editor (and one primary Save) open at a time. Uncontrolled if
-   * omitted.
-   */
+  /** Controlled Workspace editor; uncontrolled if omitted. */
   workspaceEditing?: boolean;
   onWorkspaceEditingChange?: (editing: boolean) => void;
-  endpointEditing?: boolean;
-  onEndpointEditingChange?: (editing: boolean) => void;
+  /** The endpoint row; the page holds its editing state. */
+  endpoint: ReactNode;
+  /** Opens the editor of the endpoint row. */
+  onEditEndpoint: () => void;
+  details?: ReactNode;
   /** Opens the pane's Replace key dialog (one dialog for the whole pane). */
   onReplace: () => void;
   /** Switches a stored-secret upstream to two-stage WIF in place. */
   onSwitchToWif?: () => void;
-  /** When set, `Switch to WIF` renders disabled with this prerequisite hint. */
-  wifSwitchDisabledHint?: string;
+  /** Why the server cannot take that switch now. */
+  wifBlocked?: string;
   /** Opens the unified OpenAI reporting drawer from Access rows (RPT-3 A). */
   onOpenOpenaiReporting?: () => void;
   /** Anthropic usage reports worked before and now fail. */
@@ -132,16 +104,6 @@ export function ApiKeyAccessSection({
   const vertex = upstream.kind === 'vertex_api_key';
   const canEditVertexTarget =
     vertex && upstream.vertex?.express === false && canEdit;
-  const providerLabel =
-    upstream.kind === 'openai_api_key'
-      ? 'OpenAI'
-      : vertex
-        ? 'Gemini on Vertex AI'
-        : upstream.kind === 'xai_api_key'
-          ? 'xAI (Grok)'
-          : upstream.kind === 'muse_api_key'
-            ? 'Muse (Meta)'
-            : 'Gemini';
   const recheck = useRecheckApiKey();
   const [ownEditing, setOwnEditing] = useState(false);
   const editing = canChangeWorkspace && (workspaceEditing ?? ownEditing);
@@ -149,12 +111,7 @@ export function ApiKeyAccessSection({
     setOwnEditing(next);
     onWorkspaceEditingChange?.(next);
   };
-  const [ownEndpointEditing, setOwnEndpointEditing] = useState(false);
-  const editingEndpoint = endpointEditing ?? ownEndpointEditing;
-  const setEndpointEditing = (next: boolean) => {
-    setOwnEndpointEditing(next);
-    onEndpointEditingChange?.(next);
-  };
+  const fault = useConnectionFault(upstream);
   if (access === null) return null;
   const ws = access.workspace;
   const orgScoped = access.key_class === 'org_scoped';
@@ -163,388 +120,340 @@ export function ApiKeyAccessSection({
   const keyUsable = apiKeyUsable(access);
   // The pane key notice owns the action that fixes its state.
   const notice = apiKeyNoticeOf(access);
-  const noticeOwnsRecheck =
-    anthropic && (notice === 'never_checked' || notice === 'check_failed');
+  const checkDue = notice === 'never_checked' || notice === 'check_failed';
   const recheckNow = () => recheck.mutate(upstream.id);
 
-  const status =
-    access.inference === 'denied' ? (
-      <StatusBadge tone="danger" label="Key rejected" />
-    ) : access.inference === 'subscription_only' ? (
-      <StatusBadge tone="warn" label="Muse Code only" />
-    ) : access.verified && access.inference === 'ok' ? (
-      <StatusBadge tone="ok" label="Key accepted" />
-    ) : (
-      <StatusBadge tone="warn" label="Key not verified" />
-    );
-  const headerActions = (
-    <div className="flex flex-wrap items-center gap-2">
-      {noticeOwnsRecheck || !canRecheck ? null : (
-        <Button
-          size="sm"
-          variant="ghost"
-          loading={recheck.isPending}
-          onClick={recheckNow}
-        >
-          {recheck.isPending ? 'Checking…' : 'Re-check'}
-        </Button>
-      )}
-      {(!canReplace && !canEditVertexTarget) ||
-      (anthropic && notice === 'rejected') ? null : (
-        <Button
-          size="sm"
-          iconLeft={canReplace ? <KeyRound /> : undefined}
-          onClick={onReplace}
-        >
-          {canReplace ? 'Replace key' : 'Edit target'}
-        </Button>
-      )}
-      {onSwitchToWif && canReplace ? (
-        wifSwitchDisabledHint ? (
-          <Hint label={wifSwitchDisabledHint}>
-            <span>
-              <Button size="sm" variant="ghost" disabled>
-                Switch to WIF
-              </Button>
-            </span>
-          </Hint>
-        ) : (
-          <Button size="sm" variant="ghost" onClick={onSwitchToWif}>
-            Switch to WIF
-          </Button>
-        )
-      ) : null}
-    </div>
-  );
+  // No key is saved at all: there is nothing to replace or check.
+  const missing = isMissingCredentialError(upstream.status.last_apply_error);
+  const applyError = upstream.status.last_apply_error;
+  const remediation = apiKeyRemediationMessage(access.last_error);
+  const askTo = (task: string) =>
+    `Ask someone who can edit upstreams to ${task}.`;
+  const problem = missing
+    ? canReplace
+      ? null
+      : askTo('add a key')
+    : notice === 'rejected'
+      ? canReplace
+        ? remediation
+        : askTo('replace it')
+      : notice === 'never_checked'
+        ? canRecheck
+          ? null
+          : askTo('check it')
+        : notice === 'check_failed' || access.last_error
+          ? (remediation ?? (canRecheck ? null : askTo('check it again')))
+          : applyError
+            ? 'cc-lb could not load this upstream with its current settings.'
+            : access.inference === 'subscription_only'
+              ? 'Meta rejects this subscription key from other clients.'
+              : null;
+  const checkedAt = access.checked_at_unix_secs;
+  const kindLabel = anthropic ? keyKindLabel(access) : null;
 
-  const shortId = ws.id ? (
-    <span className="font-mono text-data text-text-muted" title={ws.id}>
-      {shortWorkspaceId(ws.id)}
-    </span>
-  ) : null;
-  const workspaceValue =
-    ws.mode === 'required' ? (
-      <StatusBadge tone="warn" label="Not chosen" />
-    ) : ws.mode === 'bound' ? (
-      <>
-        {shortId}
-        <span className="mt-0.5 block text-caption text-text-faint">
-          Set by the key
-        </span>
-      </>
-    ) : ws.name ? (
-      <span className="flex flex-wrap items-baseline gap-x-2">
-        <span>{ws.name}</span>
-        {shortId}
-      </span>
-    ) : (
-      shortId
-    );
-  const changeWorkspace =
-    orgScoped && canChangeWorkspace ? (
-      <SdkButton
-        type="button"
-        className={QUIET_LINK_CLASS}
-        aria-label="Change workspace"
-        onClick={() => setEditing(true)}
-      >
-        Change
-      </SdkButton>
-    ) : undefined;
-
-  const inlineLink = (label: string, onClick: () => void) => (
-    <SdkButton type="button" className={ANCHOR_CLASS} onClick={onClick}>
+  const textAction = (label: string, onClick: () => void) => (
+    <SdkButton
+      type="button"
+      className={cx(ANCHOR_CLASS, 'rounded-xs')}
+      onClick={onClick}
+    >
       {label}
     </SdkButton>
   );
   const fix = usageFix(access.key_class);
-  const [usageBadge, usageLine]: [ReactNode, ReactNode] = usageReportsStopped
-    ? [
-        <StatusBadge key="b" tone="warn" label="Stopped" />,
-        <span key="l" className="text-text-faint">
-          Showing the last report.
-        </span>,
-      ]
-    : access.usage_report === 'ok'
+  // The usage figures say themselves that they are reported, or stopped.
+  const [usageValue, usageNote]: [ReactNode, ReactNode] =
+    usageReportsStopped || access.usage_report === 'ok'
       ? [
-          <span key="b" className="inline-flex items-center gap-1.5">
-            <StatusBadge tone="ok" label="Reported" />
-            <HelpIcon
-              label="Anthropic reported usage details"
-              text={
-                usageAttribution === 'workspace'
-                  ? 'Full access · whole-workspace figures from Anthropic.'
-                  : "Full access · Anthropic's own figures, updated every 5 min."
-              }
-            />
-          </span>,
+          usageAttribution === 'workspace' ? 'For the whole workspace' : null,
           null,
         ]
       : [
-          <StatusBadge key="b" tone="neutral" label="Estimated" />,
-          <span key="l" className="text-text-muted">
-            {foreignBase ? (
-              canReplace ? (
-                <>
-                  {inlineLink("Use Anthropic's endpoint", () =>
-                    setEndpointEditing(true),
-                  )}{' '}
-                  → get reported usage.
-                </>
-              ) : (
-                'Reported usage requires the Anthropic endpoint.'
-              )
-            ) : access.usage_report === 'error' ? (
-              <>
-                Anthropic didn't answer
-                {recheck.isPending ? null : (
-                  <>
-                    {' · '}
-                    {inlineLink('Re-check', recheckNow)} → get reported usage.
-                  </>
-                )}
-              </>
-            ) : fix.inApp ? (
-              <>
-                {inlineLink(fix.action, onReplace)} → {fix.result}
-              </>
-            ) : fix.href ? (
-              <span className="inline-flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
-                <ConsoleLink href={fix.href}>{fix.action}</ConsoleLink>
-                <span>→ {fix.result}</span>
-                {canRecheck && !recheck.isPending ? (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    {inlineLink('Re-check', recheckNow)}
-                  </>
-                ) : null}
+          'Estimated',
+          foreignBase ? (
+            canReplace ? (
+              <span
+                key="n"
+                className="inline-flex flex-wrap items-baseline gap-x-1"
+              >
+                {textAction("Use Anthropic's endpoint", onEditEndpoint)} to get
+                reported usage.
               </span>
             ) : (
-              `${fix.action} → ${fix.result}`
-            )}
-          </span>,
+              'Reported usage needs the Anthropic endpoint.'
+            )
+          ) : access.usage_report === 'error' ? (
+            <span
+              key="n"
+              className="inline-flex flex-wrap items-baseline gap-x-1"
+            >
+              Anthropic didn't answer.
+              {recheck.isPending || !canRecheck
+                ? null
+                : textAction('Re-check', recheckNow)}
+            </span>
+          ) : (
+            <span
+              key="n"
+              className="inline-flex flex-wrap items-baseline gap-x-1"
+            >
+              {fix.inApp && canReplace ? (
+                textAction(fix.action, onReplace)
+              ) : fix.href ? (
+                <ConsoleLink href={fix.href}>{fix.action}</ConsoleLink>
+              ) : (
+                fix.action
+              )}{' '}
+              to {fix.result}
+              {!fix.inApp && canRecheck && !recheck.isPending
+                ? textAction('Re-check', recheckNow)
+                : null}
+            </span>
+          ),
         ];
 
-  const workspaceNotice =
-    anthropic && keyUsable && orgScoped && ws.mode === 'required' && !editing;
+  const showRecheck = !missing && canRecheck;
 
   return (
     <DetailSection
-      span="full"
-      title="Access"
-      titleAddon={<span role="status">{status}</span>}
-      description={accessSummary(access, anthropic ? undefined : providerLabel)}
+      title="Connection"
+      titleAddon={
+        <ConnectionBadge
+          upstream={upstream}
+          fault={fault}
+          healthy={credentialHealth(upstream)}
+        />
+      }
+      description={
+        missing ? undefined : checkedAt === null ? (
+          'never checked'
+        ) : (
+          <>
+            {access.verified ? 'checked ' : 'last tried '}
+            <RelativeTime ts={checkedAt * 1000} />
+          </>
+        )
+      }
       data-testid="api-key-access"
-      action={headerActions}
-    >
-      <div className="flex flex-col gap-3">
-        {recheck.error ? (
-          <p role="alert" className="text-caption text-danger-text">
-            Re-check failed: {errorMessage(recheck.error)}
-          </p>
-        ) : null}
-        {workspaceNotice ? (
-          <Notice
-            tone="warning"
-            title="No workspace chosen"
-            action={
-              canChangeWorkspace ? (
-                <Button size="sm" onClick={() => setEditing(true)}>
-                  Choose workspace
-                </Button>
-              ) : undefined
-            }
-          >
-            Choose one → finish setting up this key.
-          </Notice>
-        ) : null}
-        <DetailRows>
-          <EndpointRow
-            upstream={upstream}
-            kind="api_key"
-            editing={editingEndpoint}
-            onEditingChange={setEndpointEditing}
-          />
-          {access.inference === 'subscription_only' ? (
-            <DetailRow label="Accepted clients">
-              Muse Code only. Meta rejects this subscription key from other
-              clients.
-            </DetailRow>
+      {...CONNECTION_ANCHOR}
+      action={
+        <>
+          {onSwitchToWif && canReplace ? (
+            <SwitchToWif onSwitch={onSwitchToWif} blocked={wifBlocked} />
           ) : null}
-          {upstream.kind === 'xai_api_key' ||
-          upstream.kind === 'muse_api_key' ? null : !anthropic ? (
-            <ProviderAccessRows
-              access={access}
-              provider={
-                upstream.kind === 'openai_api_key'
-                  ? 'openai'
-                  : vertex
-                    ? 'vertex'
-                    : 'gemini'
+          {showRecheck ? (
+            <Button
+              variant={checkDue ? 'primary' : 'secondary'}
+              loading={recheck.isPending}
+              onClick={recheckNow}
+            >
+              {recheck.isPending ? 'Checking…' : 'Re-check'}
+            </Button>
+          ) : null}
+          {canReplace ? (
+            <Button
+              variant={
+                missing || notice === 'rejected' ? 'primary' : 'secondary'
               }
-              vertex={vertex ? upstream.vertex : null}
-              onOpenOpenaiReporting={onOpenOpenaiReporting}
-            />
-          ) : keyUsable ? (
-            <>
-              {editing && orgScoped ? (
-                <WorkspaceEditor
-                  upstream={upstream}
-                  access={access}
-                  onClose={() => setEditing(false)}
-                />
-              ) : (
-                <DetailRow label="Workspace" action={changeWorkspace}>
-                  {workspaceValue}
-                </DetailRow>
-              )}
-              <DetailRow
-                label="Usage data"
-                data-testid="api-key-usage-mode"
-                tabIndex={-1}
-                className="rounded-xs focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
-              >
-                <div className="flex flex-col items-start gap-1">
-                  {usageBadge}
-                  {usageLine ? (
-                    <span className="text-caption">{usageLine}</span>
-                  ) : null}
-                </div>
-              </DetailRow>
-            </>
+              iconLeft={<KeyRound />}
+              onClick={onReplace}
+            >
+              {missing ? 'Add key' : 'Replace key'}
+            </Button>
           ) : null}
-        </DetailRows>
+        </>
+      }
+    >
+      <ConnectionProblem>{problem}</ConnectionProblem>
+      {recheck.error ? (
+        <p role="alert" className="max-w-[65ch] text-body text-text">
+          {failureText('The check did not run', recheck.error)}
+        </p>
+      ) : null}
+      <div>
+        {endpoint}
+        {/* Without a key only a Vertex target has anything to say. */}
+        {upstream.kind === 'xai_api_key' ||
+        upstream.kind === 'muse_api_key' ||
+        (missing && !vertex) ? null : !anthropic ? (
+          <ProviderAccessRows
+            access={access}
+            provider={
+              upstream.kind === 'openai_api_key'
+                ? 'openai'
+                : vertex
+                  ? 'vertex'
+                  : 'gemini'
+            }
+            upstream={upstream}
+            canEditTarget={canEditVertexTarget}
+            onOpenOpenaiReporting={onOpenOpenaiReporting}
+          />
+        ) : keyUsable ? (
+          <>
+            {kindLabel ? <ValueRow label="Key type" value={kindLabel} /> : null}
+            <ValueRow
+              label="Workspace"
+              editLabel="Edit workspace"
+              onEdit={
+                orgScoped && canChangeWorkspace
+                  ? () => setEditing(true)
+                  : undefined
+              }
+              value={
+                ws.mode === 'required'
+                  ? 'Not chosen'
+                  : // Details holds the ID of a workspace that has a name.
+                    (ws.name ??
+                    (ws.id ? (
+                      <span className="font-mono text-data font-normal break-all">
+                        {ws.id}
+                      </span>
+                    ) : (
+                      'Unknown'
+                    )))
+              }
+              note={
+                editing
+                  ? undefined
+                  : ws.mode === 'required'
+                    ? 'choose the workspace requests are billed to'
+                    : ws.mode === 'bound'
+                      ? 'fixed by the key'
+                      : undefined
+              }
+              editor={
+                editing && orgScoped ? (
+                  <WorkspaceEditor
+                    upstream={upstream}
+                    access={access}
+                    onClose={() => setEditing(false)}
+                  />
+                ) : undefined
+              }
+            />
+            {usageValue ? (
+              <UsageRow>
+                <ValueRow
+                  label="Usage figures"
+                  value={usageValue}
+                  note={usageNote}
+                />
+              </UsageRow>
+            ) : null}
+          </>
+        ) : null}
+        {details}
       </div>
     </DetailSection>
+  );
+}
+
+/** Why the usage figures are an estimate, and what would change that. */
+function UsageRow({ children }: { children: ReactNode }) {
+  return (
+    <div
+      data-testid="api-key-usage-mode"
+      tabIndex={-1}
+      className="rounded-xs focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+    >
+      {children}
+    </div>
   );
 }
 
 function ProviderAccessRows({
   access,
   provider,
-  vertex,
+  upstream,
+  canEditTarget,
   onOpenOpenaiReporting,
 }: {
   access: ApiKeyAccess;
   provider: 'openai' | 'gemini' | 'vertex';
-  vertex: Upstream['vertex'];
+  upstream: Upstream;
+  /** Whether a Vertex key's project and locations may change. */
+  canEditTarget: boolean;
   onOpenOpenaiReporting?: () => void;
 }) {
+  const vertex = provider === 'vertex' ? upstream.vertex : null;
   const state = access.provider_report_state;
-  const projectSource =
+  const projectNote =
     access.project_source === 'configured'
-      ? 'Configured project ID · not verified by the serving-key check'
+      ? 'not checked'
       : access.project_source === 'admin_resolved'
-        ? 'Resolved by the administrator API'
+        ? 'confirmed by OpenAI'
         : access.project_source === 'unverified'
-          ? 'Project provenance unverified'
-          : 'Project provenance unknown';
-  const reportHint =
+          ? 'not checked'
+          : undefined;
+  const canReport = provider === 'openai';
+  // The usage figures say themselves that they are reported.
+  const reported = canReport && (state === 'reported' || state === 'stale');
+  const value = canReport && state == null ? 'Unknown' : 'Estimated';
+  const note =
     provider === 'vertex'
-      ? 'Provider reporting is not applicable to Vertex AI keys. Proxy estimates cover cc-lb traffic only.'
+      ? 'Vertex AI keys have no usage reports.'
       : provider === 'gemini'
-        ? 'Provider reporting is not applicable to this Gemini API-key integration. Proxy estimates cover cc-lb traffic only, not organization totals.'
-        : state === 'reported'
-          ? 'Text-generation usage and costs from the organization administrator API, scoped to this project.'
-          : state === 'not_configured'
-            ? 'Configure the deployment’s OpenAI organization-admin credential → get reported text-generation usage and costs. The serving key alone cannot authorize reports.'
-            : state === 'denied'
-              ? 'Authorize the deployment’s OpenAI organization-admin credential for usage and costs → get reported figures.'
-              : state === 'stale'
-                ? 'The last administrator report is retained; the latest refresh did not succeed.'
-                : state === 'not_applicable'
-                  ? 'Administrator reporting does not apply to this upstream. Proxy estimates cover cc-lb traffic only.'
-                  : state == null
-                    ? 'Reporting status is unknown. The serving-key check does not verify administrator reporting access.'
-                    : 'Administrator reports are not available. Showing proxy estimates from cc-lb traffic.';
-  const vertexCapabilities =
-    provider === 'vertex'
-      ? 'Generate, stream, and count content. Cached content, model catalog, and Live require a Vertex credential.'
-      : null;
-  const usageModeLabel =
-    state === 'reported'
-      ? 'Reported'
-      : state === 'stale'
-        ? 'Last report'
-        : state == null && provider !== 'gemini' && provider !== 'vertex'
-          ? 'Unknown'
-          : 'Estimated';
-  const showActionableReportNudge =
-    provider === 'openai' && (state === 'not_configured' || state === 'denied');
+        ? 'Google AI Studio keys have no usage reports.'
+        : state === 'denied'
+          ? 'The OpenAI reporting key may not read usage and costs.'
+          : state === 'not_applicable' || state == null
+            ? undefined
+            : state === 'not_configured'
+              ? 'OpenAI only reports usage to an organization admin key.'
+              : 'Reports are not available right now.';
+  const actionable =
+    canReport && (state === 'not_configured' || state === 'denied');
   return (
     <>
-      <DetailRow label="Project">
-        <div className="flex min-w-0 flex-col gap-1">
-          <div className="flex flex-wrap items-center gap-1.5">
-            {!vertex?.express && (vertex?.project_id ?? access.project_id) ? (
-              <span className="break-all font-mono text-data">
-                {vertex?.project_id ?? access.project_id}
+      {vertex && !vertex.express ? (
+        <VertexLocationRow
+          upstream={upstream}
+          // The header names the project.
+          note={
+            (vertex.project_id ?? access.project_id)
+              ? projectNote && `project ${projectNote}`
+              : 'project unknown'
+          }
+          canEdit={canEditTarget}
+        />
+      ) : (
+        <ValueRow
+          label="Project"
+          value={vertex ? 'None' : (access.project_id ?? 'Unknown')}
+          note={vertex ? undefined : projectNote}
+        />
+      )}
+      <FallbackLocationsRow upstream={upstream} canEdit={canEditTarget} />
+      {provider === 'vertex' ? (
+        <ValueRow
+          label="What this key can do"
+          value="Generate, stream and count tokens"
+          note="Caching, model list and Live need a Google credential."
+        />
+      ) : null}
+      {reported ? null : (
+        <UsageRow>
+          <ValueRow
+            label="Usage figures"
+            value={value}
+            note={
+              <span className="inline-flex flex-wrap items-baseline gap-x-2">
+                {note}
+                {actionable && onOpenOpenaiReporting ? (
+                  <SdkButton
+                    type="button"
+                    className={cx(ANCHOR_CLASS, 'rounded-xs')}
+                    onClick={onOpenOpenaiReporting}
+                  >
+                    Get reported usage
+                  </SdkButton>
+                ) : null}
               </span>
-            ) : (
-              <span className="text-body text-text-muted">
-                {vertex?.express ? 'Express (no project)' : 'Unknown'}
-              </span>
-            )}
-            {vertexCapabilities ? (
-              <HelpIcon
-                label="Vertex Express capabilities"
-                text={vertexCapabilities}
-              />
-            ) : null}
-          </div>
-          {vertex?.location ? (
-            <span className="text-caption text-text-muted">
-              Location: {vertex.location}
-            </span>
-          ) : null}
-          {vertex?.fallback_locations?.length ? (
-            <span className="inline-flex items-center gap-1.5 text-caption text-text-muted">
-              Fallback locations:{' '}
-              {formatLocationList(vertex.fallback_locations)}
-              <FallbackLocationsHelp />
-            </span>
-          ) : null}
-          {!vertex?.express && projectSource ? (
-            <span className="text-caption text-text-muted">
-              {projectSource}
-            </span>
-          ) : null}
-        </div>
-      </DetailRow>
-      <DetailRow
-        label="Usage data"
-        data-testid="api-key-usage-mode"
-        tabIndex={-1}
-        className="rounded-xs focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
-        action={
-          showActionableReportNudge && onOpenOpenaiReporting ? (
-            <Button size="sm" variant="ghost" onClick={onOpenOpenaiReporting}>
-              Get reported usage
-            </Button>
-          ) : undefined
-        }
-      >
-        <div className="flex flex-col items-start gap-1">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <StatusBadge
-              tone={
-                state === 'reported'
-                  ? 'ok'
-                  : state === 'denied' || state === 'failed'
-                    ? 'warn'
-                    : 'neutral'
-              }
-              label={usageModeLabel}
-            />
-            {!showActionableReportNudge ? (
-              <HelpIcon label="Usage data provenance" text={reportHint} />
-            ) : null}
-          </div>
-          {showActionableReportNudge ? (
-            <span className="text-caption text-text-muted">{reportHint}</span>
-          ) : null}
-        </div>
-      </DetailRow>
+            }
+          />
+        </UsageRow>
+      )}
     </>
   );
 }
@@ -571,6 +480,7 @@ function WorkspaceEditor({
   /** Typing the id instead, after the list failed to load. */
   const [manualEntry, setManualEntry] = useState(false);
   const update = useUpdateUpstream({ inlineError: true });
+  const undoUpstream = useUndoUpstream();
   // Listing runs against the stored key, only while choosing.
   const listQ = useUpstreamWorkspaces(
     access.workspace_list === 'ok' ? upstream.id : null,
@@ -602,12 +512,12 @@ function WorkspaceEditor({
               : code === 'workspace_id_malformed'
                 ? 'Workspace IDs start with wrkspc_.'
                 : code === 'workspace_not_found'
-                  ? `This key can't see workspace ${id} — check the id, or the key's account lacks access.`
+                  ? `This key can't see workspace ${id}. Check the ID, or whether the key's account has access.`
                   : code === 'key_invalid'
-                    ? 'Anthropic rejected the stored key. Replace it → pick a workspace.'
+                    ? 'Anthropic rejected the stored key. Replace it, then pick a workspace.'
                     : code === 'probe_unreachable'
-                      ? `Couldn't reach ${isAnthropicBaseUrl(upstream.base_url ?? '') ? 'Anthropic' : 'your endpoint'}. Save again → check the workspace.`
-                      : errorMessage(e),
+                      ? `Couldn't reach ${isAnthropicBaseUrl(upstream.base_url ?? '') ? 'Anthropic' : 'your endpoint'}. Save again to check the workspace.`
+                      : failureText('The workspace was not changed', e),
           );
         },
       },
@@ -630,131 +540,153 @@ function WorkspaceEditor({
       // `workspace_id: null` would keep the new id, and an org-scoped key
       // cannot be cleared, so undo exists only back to a previous id.
       if (previous === null) {
-        toast.success(`Workspace set to ${label}`);
+        toast.success(`Workspace for ${upstream.name} set to ${label}`);
         return;
       }
       undoToast({
-        message: `Workspace set to ${label}`,
+        key: `upstream:${upstream.id}:workspace`,
+        message: `Workspace for ${upstream.name} set to ${label}`,
         // The server re-probes the previous id; this mutation is inline-error
         // (no global toast) and the editor is closed — unmounted, so a
         // per-call `onError` would never fire. The promise outlives it.
-        onUndo: () =>
-          update
-            .mutateAsync({
-              id: upstream.id,
-              body: { workspace_id: previous },
-              spec_revision: updated.spec_revision,
-            })
-            .catch((e: unknown) => {
-              toast.error(
-                `Undo failed: ${errorMessage(e)}. Change → pick the previous workspace.`,
-              );
-            }),
+        onUndo: () => {
+          undoUpstream(
+            updated,
+            (now) => apiKeyAccessOf(now)?.workspace.id === id,
+            (spec_revision) =>
+              update.mutateAsync({
+                id: upstream.id,
+                body: { workspace_id: previous },
+                spec_revision,
+              }),
+          ).catch((e: unknown) =>
+            reportFailure(
+              `Workspace for ${upstream.name} was not changed back`,
+              e,
+            ),
+          );
+        },
       });
     });
   };
+  const saved = ws.mode === 'selected' ? (ws.id ?? '') : '';
+  const guard = useDirtyGuard({
+    dirty: draft.trim() !== saved,
+    onDiscard: onClose,
+    searchKeys: ['selectedId', 'view'],
+  });
+  // The list a reader waited at gives way to Retry when it cannot load.
+  const editorRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (listFailed && document.activeElement === document.body) {
+      editorRef.current?.querySelector('button')?.focus();
+    }
+  }, [listFailed]);
+
   return (
-    <DetailRow
-      label="Workspace"
-      action={
-        <>
-          <Button size="sm" disabled={update.isPending} onClick={onClose}>
-            Cancel
-          </Button>
-          <Button
-            size="sm"
-            variant="primary"
-            loading={update.isPending}
-            disabled={draft.trim() === ''}
-            onClick={save}
-          >
-            {update.isPending ? 'Checking…' : 'Save'}
-          </Button>
-        </>
-      }
+    <div
+      ref={editorRef}
+      className="flex max-w-form flex-col gap-2"
+      onKeyDown={(event) => {
+        const { currentTarget, target } = event;
+        if (event.key !== 'Escape' || !(target instanceof Element)) return;
+        // The question and an open list close themselves; keys pass here too.
+        if (
+          !currentTarget.contains(target) ||
+          target.getAttribute('aria-expanded') === 'true'
+        ) {
+          return;
+        }
+        event.stopPropagation();
+        if (!update.isPending) guard.guardClose(onClose);
+      }}
     >
-      <div className="flex max-w-md flex-col gap-1.5">
-        {manual ? (
-          <>
-            <Input
-              aria-label="Workspace ID"
-              aria-invalid={error ? true : undefined}
-              className={cx(
-                INPUT_SM_CLASS,
-                'font-mono aria-busy:cursor-progress',
-              )}
-              value={draft}
-              autoFocus
-              spellCheck={false}
-              placeholder="wrkspc_…"
-              // Read-only, not disabled, while the save runs: focus stays put.
-              readOnly={update.isPending}
-              aria-busy={update.isPending || undefined}
-              onChange={(e) => {
-                setDraft(e.target.value);
-                setError(null);
-              }}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') save();
-              }}
-            />
-            <WorkspaceIdHelp list={listRefused ?? access.workspace_list} />
-          </>
-        ) : listFailed ? (
-          <Notice
-            tone="warning"
-            role="alert"
-            action={
-              <>
-                <Button
-                  size="sm"
-                  loading={listQ.isFetching}
-                  onClick={() => void listQ.refetch()}
-                >
-                  Retry
-                </Button>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  onClick={() => setManualEntry(true)}
-                >
-                  Enter ID
-                </Button>
-              </>
-            }
-          >
-            Couldn't load workspaces: {errorMessage(listQ.error)}
-          </Notice>
-        ) : (
-          <Select
-            aria-label="Workspace"
-            size="sm"
-            className="w-full"
-            value={draft}
-            placeholder={listQ.isPending ? 'Loading workspaces…' : 'Select…'}
-            disabled={listQ.isPending}
+      {manual ? (
+        <>
+          <Input
+            aria-label="Workspace ID"
             aria-invalid={error ? true : undefined}
-            options={(listed ?? []).map((w) => ({
-              value: w.id,
-              label: w.name,
-              hint: (
-                <span className="font-mono text-data">
-                  {shortWorkspaceId(w.id)}
-                </span>
-              ),
-            }))}
-            onChange={(value) => {
-              setDraft(value);
+            className={cx(
+              INPUT_SM_CLASS,
+              'font-mono aria-busy:cursor-progress',
+            )}
+            value={draft}
+            autoFocus
+            spellCheck={false}
+            placeholder="wrkspc_…"
+            // Read-only, not disabled, while the save runs: focus stays put.
+            readOnly={update.isPending}
+            aria-busy={update.isPending || undefined}
+            onChange={(e) => {
+              setDraft(e.target.value);
               setError(null);
             }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') save();
+            }}
           />
-        )}
-        {error ? (
-          <span role="alert" className="text-caption text-danger-text">
-            {error}
-          </span>
-        ) : null}
+          <WorkspaceIdHelp list={listRefused ?? access.workspace_list} />
+        </>
+      ) : listFailed ? (
+        <>
+          <LoadFailure
+            what="workspaces"
+            error={listQ.error}
+            retrying={listQ.isFetching}
+            onRetry={() => void listQ.refetch()}
+          />
+          <Button
+            variant="ghost"
+            className="-ml-3 self-start"
+            onClick={() => setManualEntry(true)}
+          >
+            Enter ID
+          </Button>
+        </>
+      ) : (
+        <Select
+          aria-label="Workspace"
+          className="w-full"
+          value={draft}
+          placeholder={listQ.isPending ? 'Loading workspaces…' : 'Select…'}
+          aria-invalid={error ? true : undefined}
+          options={(listed ?? []).map((w) => ({
+            value: w.id,
+            label: w.name,
+            hint: (
+              <span className="font-mono text-caption">
+                {shortWorkspaceId(w.id)}
+              </span>
+            ),
+          }))}
+          onChange={(value) => {
+            setDraft(value);
+            setError(null);
+          }}
+        />
+      )}
+      {error ? (
+        <p role="alert" className="text-body-sm text-danger-text">
+          {error}
+        </p>
+      ) : null}
+      <div className="flex flex-wrap items-center gap-2">
+        <Button
+          variant="primary"
+          loading={update.isPending}
+          disabled={draft.trim() === '' || draft.trim() === saved}
+          onClick={save}
+        >
+          {update.isPending ? 'Checking…' : 'Save workspace'}
+        </Button>
+        <Button disabled={update.isPending} onClick={onClose}>
+          Cancel
+        </Button>
       </div>
-    </DetailRow>
+      <DirtyGuardDialog
+        guard={guard}
+        subject={`the workspace of ${upstream.name}`}
+      />
+    </div>
   );
 }

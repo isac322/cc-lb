@@ -22,8 +22,6 @@ export type OAuthReconnectReason =
 export interface OAuthReconnectNudge {
   reason: OAuthReconnectReason;
   tone: 'warn' | 'danger';
-  label: string;
-  description: string;
   actionLabel: 'Connect' | 'Reconnect';
   /** Relevant deadline (unix secs) when one is known; null when unknown. */
   expiresAt: number | null;
@@ -87,10 +85,6 @@ function classifyReconnect(
     return {
       reason: 'credentials_unreadable',
       tone: 'danger',
-      label: concise ? 'Sign-in unavailable' : 'Stored credentials unreadable',
-      description: concise
-        ? 'The saved sign-in could not be read. Reconnect the account.'
-        : 'The stored OAuth credentials could not be decrypted. Reconnect the account to restore requests.',
       actionLabel: 'Reconnect',
       expiresAt: null,
     };
@@ -100,10 +94,6 @@ function classifyReconnect(
     return {
       reason: 'not_connected',
       tone: 'warn',
-      label: concise ? 'Account not connected' : 'OAuth not connected',
-      description: concise
-        ? 'Connect an account to enable requests.'
-        : 'No OAuth credentials are stored for this upstream. Connect an account to enable requests.',
       actionLabel: 'Connect',
       expiresAt: null,
     };
@@ -118,9 +108,6 @@ function classifyReconnect(
       return {
         reason: 'long_lived_rejected',
         tone: 'danger',
-        label: 'Long-lived credential rejected',
-        description:
-          'The long-lived OAuth credential was rejected. Reconnect the account to restore requests.',
         actionLabel: 'Reconnect',
         expiresAt: null,
       };
@@ -135,9 +122,6 @@ function classifyReconnect(
       return {
         reason: 'long_lived_expired',
         tone: 'danger',
-        label: 'Long-lived token expired',
-        description:
-          'The 365-day OAuth access token has expired. It cannot be refreshed, so reconnect the account to restore requests.',
         actionLabel: 'Reconnect',
         expiresAt: accessExpiresAt,
       };
@@ -148,9 +132,6 @@ function classifyReconnect(
       return {
         reason: 'long_lived_expiring',
         tone: 'warn',
-        label: 'Long-lived token expiring soon',
-        description:
-          'The 365-day OAuth access token expires within 2 weeks and cannot be refreshed. Reconnect before the deadline to avoid interruption.',
         actionLabel: 'Reconnect',
         expiresAt: accessExpiresAt,
       };
@@ -167,10 +148,6 @@ function classifyReconnect(
     return {
       reason: 'refresh_token_expired',
       tone: 'danger',
-      label: concise ? 'Sign-in expired' : 'Refresh token expired',
-      description: concise
-        ? 'The account sign-in has expired. Reconnect to restore requests.'
-        : 'The OAuth refresh token has expired, so the connection can no longer renew itself. Reconnect the account to restore renewal.',
       actionLabel: 'Reconnect',
       expiresAt: concise ? null : refreshExpiresAt,
     };
@@ -182,10 +159,6 @@ function classifyReconnect(
     return {
       reason: 'renewal_rejected',
       tone: 'danger',
-      label: concise ? 'Sign-in rejected' : 'Token renewal failed',
-      description: concise
-        ? 'The provider rejected this account sign-in. Reconnect to restore requests.'
-        : 'The latest token renewal attempt failed. Reconnect the account to restore automatic renewal.',
       actionLabel: 'Reconnect',
       expiresAt: null,
     };
@@ -198,10 +171,6 @@ function classifyReconnect(
     return {
       reason: 'refresh_token_expiring',
       tone: 'warn',
-      label: concise ? 'Sign-in expires soon' : 'Refresh token expiring soon',
-      description: concise
-        ? 'Reconnect before the deadline to keep requests working.'
-        : 'The OAuth refresh token expires within 3 days. Reconnect before the deadline to avoid interruption.',
       actionLabel: 'Reconnect',
       expiresAt: refreshExpiresAt,
     };
@@ -219,10 +188,6 @@ function classifyReconnect(
       return {
         reason: 'access_token_expired',
         tone: 'danger',
-        label: concise ? 'Sign-in expired' : 'Access token expired',
-        description: concise
-          ? 'The account sign-in has expired. Reconnect to restore requests.'
-          : 'The OAuth access token has expired and no refresh token is stored to renew it. Reconnect the account to restore requests.',
         actionLabel: 'Reconnect',
         expiresAt: concise ? null : accessExpiresAt,
       };
@@ -232,10 +197,6 @@ function classifyReconnect(
     return {
       reason: 'refresh_token_missing',
       tone: 'warn',
-      label: concise ? 'Sign-in incomplete' : 'No refresh token',
-      description: concise
-        ? 'This sign-in cannot stay connected. Reconnect to keep requests working.'
-        : 'The stored OAuth credentials have no refresh token, so the connection cannot renew itself. Reconnect the account before the access token expires.',
       actionLabel: 'Reconnect',
       expiresAt: accessExpiresAt,
     };

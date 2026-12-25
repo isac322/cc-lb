@@ -35,10 +35,12 @@ You can configure issuers and mapping rules through the Admin Web `/federation` 
 
 ### Option A: Admin Web (`/federation`)
 
-1. Open **Federation** (`/federation`) in the Admin Web UI. The page separates daily operations (`Configuration` tab) from one-time setup (`Automated setup` tab, `?tab=setup`).
-   - To bootstrap via an AI agent or `curl` snippets, open the **Automated setup** tab (or click **Set up with AI agent** in the empty state), select your IdP preset and mapping mode, and copy the generated prompt or commands.
-   - To configure manually or inspect live state, stay on **Configuration** (`OIDC Issuers`, `Mapping Rules`, `External Identities`, `Signing Keys`), enter the IdP `name`, `issuer_url`, `audiences` (and `jwks_uri` for Cloudflare Access, or optional `fallback_subject_claim` under **Advanced** for service tokens with empty `sub`), then create a mapping rule choosing `jit_human` (auto-provisions human principals on first exchange and records `(authority, subject)` bindings under `External Identities` and the principal's **Federation** section) or `explicit_principal` (binds to an existing principal via `target_principal_id`, shown under `Mapping Rules` on `/federation` and the target principal's **Federation** section on `/principals`), claim filters, and `token_ttl_secs` (1–3600, default `900`).
-2. Follow **User onboarding in Connect** (`/connect`) from the Federation tab bar (or sidebar `Use → Connect`), select **Federation**, and copy an agent prompt or manual shell snippets pre-populated from your selected issuer and rule.
+1. Open **Federation** (`/federation`) in the Admin Web UI. The page lists your identity providers. Add one in either of two ways:
+   - **Add provider** (`?tab=setup`): choose the identity provider, fill in what only you know, and use **Copy setup prompt**. Your own coding agent then sets up the provider and creates the issuer and the first rule in `cc-lb`. It needs `CC_LB_ADMIN_TOKEN`, and a browser tool for providers that are set up in a web console. For `curl` instead, open **Commands instead of an agent**; the commands cover `cc-lb` only.
+   - **Add by hand** (`?tab=manual`): choose the provider, then enter **Name**, **Issuer URL** (`issuer_url`) and **Accepted audiences** (`audiences`). **Technical details** holds the **Key address (JWKS URI)** (`jwks_uri`, needed for Cloudflare Access), **Proxy header** (`proxy_header`) and **Fallback subject claim** (`fallback_subject_claim`, for service tokens with an empty `sub`). The first rule sets the claim filters, the token lifetime (`token_ttl_secs`, 1–3600, default `900`), and whom a caller becomes: **Their own principal** (`jit_human`) creates a human principal at the first exchange, and **One shared principal** (`explicit_principal`) uses the existing principal in `target_principal_id`.
+2. Select an identity provider to see its **Rules** and the **People and workloads that signed in** (`(authority, subject)` bindings), and to edit it. **Signing keys** is at the end of the same list. A principal shows its own bindings and the rules that lead to it on `/principals`, under **Keys and sign-in** → **Federated sign-in**.
+   - **In Connect** decides what the Connect page does with a provider: **Default** (Connect starts with it; one provider at most, so choosing a new default turns the old one into an offered one), **Offered** (listed; the initial value) or **Hidden** (not listed). In the API it is one setting: `GET` and `PUT /admin/v1/federation/connect` with `default_issuer_id` (or `null`) and `hidden_issuer_ids`; a `PUT` replaces both and needs the current revision, in `If-Match` or as `expected_revision` in the body. Connect skips a default that is off or has no enabled rule and starts with the first usable provider instead. The choice is stored in the database, not in `cc-lb.toml`, and never affects who can sign in.
+3. Open **Connect** (`/connect`) and choose the coding tool. The line under the tools says how it signs in. Under **Options** you choose **Federation**, the issuer and the auth mode. Then use **Copy prompt** for a coding agent, or follow the **Manual snippets**.
 
 ### Option B: Admin REST API (`curl`)
 
@@ -378,7 +380,7 @@ sub_exact = "system:serviceaccount:workloads:agent"
 audiences_any = ["cc-lb-review"]
 ```
 
-Set each container's `assertion_file` to its mounted `token` file. No `federation_rule_id` is needed: each projected token has one audience. Audience filters distinguish issued tokens; they do not isolate workloads that can obtain each other's tokens or mint both audiences for this ServiceAccount. Use separate ServiceAccounts if you need that isolation. Both `build` and `review` list their targeting `explicit_principal` rule in their `/principals` **Federation** section (while `External Identities` tracks `jit_human` bindings).
+Set each container's `assertion_file` to its mounted `token` file. No `federation_rule_id` is needed: each projected token has one audience. Audience filters distinguish issued tokens; they do not isolate workloads that can obtain each other's tokens or mint both audiences for this ServiceAccount. Use separate ServiceAccounts if you need that isolation. Both `build` and `review` list their targeting `explicit_principal` rule on `/principals` under **Keys and sign-in** → **Federated sign-in**.
 
 ### Write config safely (preserving existing profiles)
 
@@ -601,7 +603,7 @@ Then add a global plugin at `~/.config/opencode/plugins/cc-lb-auth/index.ts` who
 
 ### SDKs
 
-None of the official SDKs runs a shell command by itself, but each takes a callback that runs before every request. Wire `cc-lb-auth token` into it instead of reading a token once at startup: `api_key=<callable>` (OpenAI Python) or `apiKey: async () => ...` (OpenAI and Anthropic TypeScript), `credentials=` returning `AccessToken(token=..., expires_at=0)` (Anthropic Python), and a request hook that sets `x-goog-api-key` (Google Gen AI: `httpx_client` event hook in Python, `httpOptions.fetch` in TypeScript, with API version `v1beta`). Admin Web `/connect` → **SDK** generates both languages.
+None of the official SDKs runs a shell command by itself, but each takes a callback that runs before every request. Wire `cc-lb-auth token` into it instead of reading a token once at startup: `api_key=<callable>` (OpenAI Python) or `apiKey: async () => ...` (OpenAI and Anthropic TypeScript), `credentials=` returning `AccessToken(token=..., expires_at=0)` (Anthropic Python), and a request hook that sets `x-goog-api-key` (Google Gen AI: `httpx_client` event hook in Python, `httpOptions.fetch` in TypeScript, with API version `v1beta`). Admin Web `/connect` → **SDK or curl** generates both languages.
 
 ### Muse Code (`settings.json`)
 
@@ -641,7 +643,7 @@ tok="$(cc-lb-auth token --config "$HOME/.config/cc-lb-auth/config.toml" --profil
 
 ## 6. Agent copy-paste prompts
 
-You can generate context-aware prompts directly from Admin Web (`/connect` → **Federation**), or copy these templates into a coding agent.
+You can generate context-aware prompts directly from Admin Web (`/connect` with **Federated sign-in**), or copy these templates into a coding agent.
 
 ### User onboarding prompt
 

@@ -176,15 +176,3 @@ export function useTimezone() {
     setTimezone,
   };
 }
-
-export function formatAbsolute(
-  date: Date,
-  locale: string,
-  timezone?: string,
-): string {
-  return date.toLocaleString(locale, {
-    dateStyle: 'medium',
-    timeStyle: 'medium',
-    timeZone: timezone,
-  });
-}

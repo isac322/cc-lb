@@ -133,6 +133,7 @@ impl ConformanceBackend for PostgresFederationBackend {
                 "TRUNCATE TABLE principal_external_identities_v1, federation_rules_v1, \
                  federation_issuers_v1, federation_signing_keys_v1, principals_v1, plugin_chains_v2 \
                  RESTART IDENTITY CASCADE; \
+                 INSERT INTO federation_connect_v1 (id) VALUES (1); \
                  DELETE FROM default_principal_plugin_chains_v1 \
                  WHERE id != '00000000-0000-0000-0000-000000000102'::uuid; \
                  DELETE FROM wasm_registry_v2 \

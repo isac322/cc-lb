@@ -598,4 +598,103 @@ describe('federation setupGenerators', () => {
     );
     expect(snippets[1]?.code).toContain('allow_fallback_subject = true');
   });
+
+  describe('what the prompt adds before its steps', () => {
+    const base = {
+      adminUrl: 'https://admin.example.com',
+      proxyUrl: 'https://proxy.example.com',
+      mappingMode: 'jit_human',
+    } as const;
+    const presets = [
+      'google_workspace',
+      'okta',
+      'entra_id',
+      'cloudflare_access',
+      'github_actions',
+      'custom_oidc',
+    ] as const;
+
+    test.each(presets)(
+      '%s: guards secrets, sign-in and changes',
+      (idpPreset) => {
+        const [before = ''] = buildAdminSetupPrompt({
+          ...base,
+          idpPreset,
+        }).split('\nSteps:\n');
+        expect(before).toMatch(/Never ask me for a password, token or client/);
+        expect(before).toMatch(/second factor.*leave the browser to me/);
+        expect(before).toMatch(
+          /Before each change at the identity provider.*wait for my yes/,
+        );
+        expect(before).not.toContain('undefined');
+      },
+    );
+
+    test('asks for each open value once, except those its steps find', () => {
+      const asked = (input: Parameters<typeof buildAdminSetupPrompt>[0]) =>
+        [...buildAdminSetupPrompt(input).matchAll(/^- (.*): ask me for/gm)].map(
+          ([, name]) => name,
+        );
+      expect(
+        asked({
+          ...base,
+          adminUrl: '',
+          idpPreset: 'github_actions',
+          mappingMode: 'explicit_principal',
+          unusable: ['Proxy header'],
+        }),
+      ).toEqual([
+        '`https://<your-cc-lb-admin>`',
+        '`<owner>/<repo>`',
+        '`<existing-principal-uuid>`',
+        'Proxy header',
+      ]);
+      expect(
+        asked({
+          ...base,
+          idpPreset: 'entra_id',
+          matchHint: '{"exact_claims":{"tid":"<tenant-id>"}}',
+        }),
+      ).toEqual([]);
+    });
+
+    test('a provider that starts off, or without a rule, stays that way', () => {
+      const off = buildAdminSetupPrompt({
+        ...base,
+        idpPreset: 'okta',
+        issuerEnabled: false,
+      });
+      expect(off).toContain('"enabled": false');
+      expect(off).toContain('the rule would take effect immediately');
+      expect(off).not.toContain('show `enabled: true`');
+
+      const later = buildAdminSetupPrompt({
+        ...base,
+        idpPreset: 'okta',
+        rule: null,
+      });
+      expect(later).toContain('Do not create a mapping rule');
+      expect(later).not.toContain('"match_claims"');
+    });
+  });
+
+  test('commands leave the rule out, or a live provider alone, when asked', () => {
+    const input = {
+      adminUrl: 'https://admin.example.com',
+      proxyUrl: 'https://proxy.example.com',
+      idpPreset: 'okta',
+      mappingMode: 'jit_human',
+    } as const;
+    const code = (id: string, snippets: { id: string; code: string }[]) =>
+      snippets.find((snippet) => snippet.id === id)?.code;
+
+    const later = buildAdminManualSnippets({ ...input, rule: null });
+    expect(code('admin-api', later)).not.toContain('/federation/rules');
+    expect(code('toml-seed', later)).not.toContain('[[federation.rules]]');
+
+    // The address may already belong to a provider that is on.
+    const off = buildAdminManualSnippets({ ...input, issuerEnabled: false });
+    expect(code('admin-api', off)).toContain('ALLOW_LIVE_RULE');
+    expect(code('toml-seed', off)).toContain('enabled = false');
+  });
 });

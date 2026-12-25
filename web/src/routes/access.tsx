@@ -1,60 +1,64 @@
+import { useQueries, useQuery } from '@tanstack/react-query';
+import { createFileRoute, useNavigate } from '@tanstack/react-router';
+import { type ReactNode, useMemo } from 'react';
 import {
-  useMutation,
-  useQueries,
-  useQuery,
-  useQueryClient,
-} from '@tanstack/react-query';
-import { createFileRoute } from '@tanstack/react-router';
-import { useMemo, useState } from 'react';
-import { AccessMode } from '../components/access/AccessMode';
-import {
-  AccessDefaultRole,
-  AccessPeopleTable,
+  AccessPeople,
+  type PeopleView,
 } from '../components/access/AccessPeople';
+import {
+  AccessPolicy,
+  NewPeopleLoading,
+} from '../components/access/AccessPolicy';
 import { AccessRelease } from '../components/access/AccessRelease';
-import { AccessRolesList } from '../components/access/AccessRoles';
-import { HelpIcon } from '../components/ui/HelpIcon';
+import { AccessRoles } from '../components/access/AccessRoles';
+import { count } from '../components/access/permissions';
+import { useOpenDetail } from '../components/kit/useOpenDetail';
+import { LoadFailure, LoadFailureLine } from '../components/ui/LoadFailure';
 import { DocumentFrame } from '../components/ui/PageFrame';
 import { PermissionState } from '../components/ui/PermissionState';
-import {
-  Button,
-  EmptyState,
-  Notice,
-  Section,
-  Skeleton,
-} from '../components/ui/primitives';
+import { EmptyState, Skeleton } from '../components/ui/primitives';
 import { Tabs, tabPanelProps } from '../components/ui/Tabs';
-import { ApiError, isPermissionDenied } from '../lib/api';
+import { isPermissionDenied } from '../lib/api';
 import { type AdminSession, useAuthSessionContext } from '../lib/authSession';
-import {
-  ADMIN,
-  policyErrorMessage,
-  RBAC,
-  RBAC_QUERY_KEY,
-  type RbacUpdate,
-  rbacQueries,
-  updateRbac,
-  VIEWER,
-} from '../lib/rbac';
+import { ADMIN, RBAC, rbacQueries, VIEWER } from '../lib/rbac';
 
-export const Route = createFileRoute('/access')({ component: AccessPage });
+type AccessSearch = PeopleView & { tab?: 'roles' | undefined };
+
+const TAB_PREFIX = 'access-sections';
+const optionalText = (value: unknown) =>
+  typeof value === 'string' && value !== '' ? value : undefined;
+
+export const Route = createFileRoute('/access')({
+  validateSearch: (search: Record<string, unknown>): AccessSearch => ({
+    tab: search.tab === 'roles' ? 'roles' : undefined,
+    person: optionalText(search.person),
+    role: optionalText(search.role),
+    q: optionalText(search.q),
+  }),
+  component: AccessPage,
+});
 
 function AccessPage() {
   const session = useAuthSessionContext();
   return (
-    <DocumentFrame title="Access">
-      {session ? <AccessPolicy session={session} /> : null}
+    <DocumentFrame title="Console access">
+      {session ? <ConsoleAccess session={session} /> : null}
     </DocumentFrame>
   );
 }
 
-function AccessPolicy({ session }: { session: AdminSession }) {
-  const { can, refreshSession } = session;
-  const qc = useQueryClient();
+function ConsoleAccess({ session }: { session: AdminSession }) {
+  const { can } = session;
+  const search = Route.useSearch();
+  const navigate = useNavigate({ from: '/access' });
+  const openPerson = useOpenDetail(search.person ?? null, (id, options) => {
+    void navigate({
+      search: (before) => ({ ...before, person: id ?? undefined }),
+      ...options,
+    });
+  });
   const readBindings = can(RBAC.bindingsRead);
   const readRoles = can(RBAC.rolesRead);
-  const editable = can(RBAC.bindingsWrite);
-  const [selectedTab, setSelectedTab] = useState<'people' | 'roles'>('people');
 
   const actorQuery = useQuery({
     ...rbacQueries.actors(),
@@ -65,8 +69,17 @@ function AccessPolicy({ session }: { session: AdminSession }) {
     ...rbacQueries.settings(),
     enabled: readBindings,
   });
-  const roleData =
-    readRoles && !rolesQuery.isError ? rolesQuery.data : undefined;
+  const actors = readBindings ? actorQuery.data?.actors : undefined;
+  const roleData = readRoles ? rolesQuery.data : undefined;
+  const roles = roleData?.roles ?? [];
+  const settings =
+    readBindings &&
+    settingsQuery.data &&
+    settingsQuery.data.etag >= session.settings_etag
+      ? settingsQuery.data
+      : undefined;
+  // Role names are part of the people list and the policy sentence.
+  const rolesPending = readRoles && rolesQuery.isPending;
   const starred = useMemo(
     () =>
       new Set(
@@ -76,7 +89,6 @@ function AccessPolicy({ session }: { session: AdminSession }) {
       ),
     [roleData],
   );
-  const roles = roleData?.roles ?? [];
   const pendingRoles = roles.filter(
     ({ id, proposal_pending }) =>
       proposal_pending && (id === ADMIN || id === VIEWER),
@@ -84,244 +96,254 @@ function AccessPolicy({ session }: { session: AdminSession }) {
   const proposals = useQueries({
     queries: pendingRoles.map(rbacQueries.proposal),
   });
-  const showProposals = proposals.some(
-    (query) => query.isPending || query.isError || query.data?.proposal,
-  );
+  const updates = proposals.filter(
+    ({ data, isError }) => isError || data?.proposal,
+  ).length;
 
-  const refresh = async () => {
-    await Promise.all([
-      qc.invalidateQueries({ queryKey: RBAC_QUERY_KEY }),
-      refreshSession(),
-    ]);
-  };
-  const update = useMutation({
-    mutationFn: updateRbac,
-    meta: { inlineError: true },
-    onSuccess: refresh,
-    onError: async (error) => {
-      if (
-        isPermissionDenied(error) ||
-        (error instanceof ApiError &&
-          (error.status === 409 || error.status === 428))
-      ) {
-        await refresh();
-      }
-    },
-  });
-  const submit = (change: RbacUpdate) => update.mutate(change);
-  const settings =
-    readBindings &&
-    !settingsQuery.isError &&
-    settingsQuery.data &&
-    settingsQuery.data.etag >= session.settings_etag
-      ? settingsQuery.data
-      : undefined;
-  const bindingEditor = {
-    editable,
-    pending: update.isPending,
-    can,
-    onChange: submit,
-  };
+  if (!readBindings && !readRoles) return <PermissionState />;
 
-  const activeTab: 'people' | 'roles' =
-    readBindings && readRoles ? selectedTab : readBindings ? 'people' : 'roles';
-  const peopleCount = actorQuery.data?.actors.length;
-  const rolesCount = roleData?.roles.length;
+  const bothTabs = readBindings && readRoles;
+  const tab =
+    !readBindings || (readRoles && search.tab === 'roles') ? 'roles' : 'people';
+  const setTab = (next: 'people' | 'roles') =>
+    navigate({
+      search: (before) => ({
+        ...before,
+        tab: next === 'roles' ? 'roles' : undefined,
+        person: undefined,
+      }),
+    });
+  const showPeople = async (roleId: string) => {
+    await navigate({ search: { role: roleId } });
+    document
+      .getElementById(tabPanelProps(TAB_PREFIX, 'people').id)
+      ?.focus({ preventScroll: true });
+  };
 
   return (
-    <div className="space-y-6">
-      <AccessMode
-        mode={settings?.mode ?? session.mode}
-        etag={settings?.etag ?? session.settings_etag}
-        sessionKind={session.kind}
-        isViewingAs={session.view_as != null}
-        can={can}
-        pending={update.isPending}
-        onChange={submit}
-      >
-        {readBindings ? (
-          settingsQuery.isError ? (
-            <PolicyReadError
+    <div className="flex flex-col gap-6">
+      <AccessPolicy
+        session={session}
+        settings={rolesPending ? undefined : settings}
+        settingsState={
+          !readBindings ? null : settingsQuery.isError ? (
+            <ReadError
+              inline
+              what="the role for new people"
               error={settingsQuery.error}
               retry={settingsQuery.refetch}
             />
-          ) : settings ? (
-            <AccessDefaultRole
-              {...bindingEditor}
-              settings={settings}
-              roles={roles}
-              starred={starred}
-            />
           ) : (
-            <PolicyLoading label="Loading default role" />
+            <NewPeopleLoading />
           )
-        ) : null}
-      </AccessMode>
-
-      {update.error ? (
-        <Notice tone="warning" role="status" title="Change not applied">
-          {policyErrorMessage(update.error)}
-        </Notice>
-      ) : null}
-
-      {!readBindings && !readRoles ? <PermissionState /> : null}
-
-      {readRoles &&
-      (showProposals || rolesQuery.isError || rolesQuery.isPending) ? (
-        <Section
-          title="Pending role updates"
-          titleAddon={
-            <HelpIcon
-              label="About risk markers"
-              text="A star marks a higher-risk permission, such as admitting credentials or changing who can administer the service."
-            />
-          }
-        >
-          {rolesQuery.isError ? (
-            <PolicyReadError
-              error={rolesQuery.error}
-              retry={rolesQuery.refetch}
-            />
-          ) : rolesQuery.isPending ? (
-            <PolicyLoading label="Loading role updates" />
-          ) : (
-            proposals.map((query, index) => {
-              const role = pendingRoles[index];
-              return query.isError ? (
-                <PolicyReadError
-                  key={role.id}
-                  error={query.error}
-                  retry={query.refetch}
-                />
-              ) : query.data ? (
-                <AccessRelease
-                  key={role.id}
-                  role={role}
-                  review={query.data}
-                  starred={starred}
-                  can={can}
-                  pending={update.isPending}
-                  onApply={submit}
-                />
-              ) : (
-                <PolicyLoading key={role.id} label="Loading role update" />
-              );
-            })
-          )}
-        </Section>
-      ) : null}
-
-      {readBindings && readRoles ? (
+        }
+        roles={roles}
+        actors={actors}
+        starred={starred}
+      />
+      {bothTabs ? (
         <Tabs
-          ariaLabel="Access sections"
-          idPrefix="access-sections"
-          value={activeTab}
-          onChange={setSelectedTab}
+          ariaLabel="Console access"
+          idPrefix={TAB_PREFIX}
+          value={tab}
+          onChange={setTab}
+          rule={false}
           items={[
-            {
-              value: 'people',
-              label:
-                peopleCount !== undefined
-                  ? `People (${peopleCount})`
-                  : 'People',
-            },
+            { value: 'people', label: 'People', trailing: actors?.length },
             {
               value: 'roles',
-              label:
-                rolesCount !== undefined ? `Roles (${rolesCount})` : 'Roles',
+              label: 'Roles',
+              trailing: roleData ? (
+                <>
+                  {roleData.roles.length}
+                  {updates > 0 && tab !== 'roles' ? (
+                    <span className="ml-1 text-warn-text">
+                      {count(updates, 'update')}
+                    </span>
+                  ) : null}
+                </>
+              ) : undefined,
             },
           ]}
         />
       ) : null}
-
-      {readBindings && activeTab === 'people' ? (
-        <div
-          {...(readBindings && readRoles
-            ? tabPanelProps('access-sections', 'people')
-            : {})}
-        >
-          {actorQuery.isError ? (
-            <PolicyReadError
-              error={actorQuery.error}
-              retry={actorQuery.refetch}
-            />
-          ) : actorQuery.data ? (
-            actorQuery.data.actors.length ? (
-              <AccessPeopleTable
-                {...bindingEditor}
-                actors={actorQuery.data.actors}
+      <div
+        {...(bothTabs ? tabPanelProps(TAB_PREFIX, tab) : {})}
+        className="min-w-0 rounded-xs"
+      >
+        {tab === 'people' ? (
+          <QueryView
+            what="people"
+            query={actorQuery}
+            loading={<RowsLoading label="Loading people" />}
+          >
+            {rolesQuery.isError && !roleData && readRoles ? (
+              <ReadError
+                what="roles"
+                error={rolesQuery.error}
+                retry={rolesQuery.refetch}
+              />
+            ) : null}
+            {rolesPending ? (
+              <RowsLoading label="Loading people" />
+            ) : actors && actors.length > 0 ? (
+              <AccessPeople
+                actors={actors}
                 roles={roles}
                 starred={starred}
+                session={session}
+                editable={can(RBAC.bindingsWrite)}
+                view={search}
+                onView={(change) => {
+                  if ('person' in change) {
+                    openPerson(change.person ?? null);
+                    return;
+                  }
+                  void navigate({
+                    search: (before) => ({ ...before, ...change }),
+                    replace: true,
+                    resetScroll: false,
+                  });
+                }}
               />
             ) : (
               <EmptyState
-                title="No enrolled identities"
-                description="Human and service identities appear here after their first verified sign-in."
+                title="Nobody has signed in yet"
+                description="People appear after their first sign-in."
               />
-            )
-          ) : (
-            <PolicyLoading label="Loading enrolled identities" />
-          )}
-        </div>
-      ) : null}
-
-      {readRoles && activeTab === 'roles' ? (
-        <div
-          {...(readBindings && readRoles
-            ? tabPanelProps('access-sections', 'roles')
-            : {})}
-        >
-          {rolesQuery.isError ? (
-            <PolicyReadError
-              error={rolesQuery.error}
-              retry={rolesQuery.refetch}
-            />
-          ) : rolesQuery.isPending ? (
-            <PolicyLoading label="Loading roles" />
-          ) : (
-            <AccessRolesList
+            )}
+          </QueryView>
+        ) : (
+          <QueryView
+            what="roles"
+            query={rolesQuery}
+            loading={<RowsLoading label="Loading roles" />}
+          >
+            <AccessRoles
               roles={roles}
-              actors={
-                readBindings && !actorQuery.isError
-                  ? actorQuery.data?.actors
-                  : undefined
-              }
+              catalogSize={roleData?.catalog.length ?? 0}
+              actors={actors}
               defaultRoleId={settings?.default_role_id}
               starred={starred}
-              activeViewAsRoleId={session.view_as?.role_id ?? null}
-              onViewAs={(roleId) => void session.setViewAsRole(roleId)}
+              viewAsRoleId={session.view_as?.role_id ?? null}
+              onViewAs={session.setViewAsRole}
+              onShowHolders={(roleId) => void showPeople(roleId)}
+              updateFor={(role) => {
+                const query = proposals[pendingRoles.indexOf(role)];
+                if (!query) return null;
+                return query.isError ? (
+                  <ReadError
+                    what={`the waiting ${role.name} update`}
+                    error={query.error}
+                    retry={query.refetch}
+                  />
+                ) : query.data ? (
+                  <AccessRelease
+                    role={role}
+                    review={query.data}
+                    actors={actors}
+                    starred={starred}
+                    session={session}
+                  />
+                ) : (
+                  <div
+                    role="status"
+                    aria-label={`Loading the ${role.name} update`}
+                  >
+                    <Skeleton className="h-16" />
+                  </div>
+                );
+              }}
             />
-          )}
-        </div>
-      ) : null}
+          </QueryView>
+        )}
+      </div>
     </div>
   );
 }
 
-function PolicyLoading({ label }: { label: string }) {
+/** Loading, first-load failure, or the data with a note when it is stale. */
+function QueryView({
+  what,
+  query,
+  loading,
+  children,
+}: {
+  what: string;
+  query: {
+    data: unknown;
+    isError: boolean;
+    error: unknown;
+    isFetching: boolean;
+    refetch: () => unknown;
+  };
+  loading: ReactNode;
+  children: ReactNode;
+}) {
+  if (query.isError && (!query.data || isPermissionDenied(query.error))) {
+    return <ReadError what={what} error={query.error} retry={query.refetch} />;
+  }
+  if (!query.data) return loading;
   return (
-    <div role="status" aria-label={label} className="space-y-2 py-2">
-      <Skeleton className="h-5 w-48" />
+    <div className="flex flex-col gap-4">
+      {query.isError ? (
+        <LoadFailure
+          stale
+          what={what}
+          error={query.error}
+          onRetry={query.refetch}
+          retrying={query.isFetching}
+        />
+      ) : null}
+      {children}
     </div>
   );
 }
 
-function PolicyReadError({
+function ReadError({
+  what,
   error,
   retry,
+  inline = false,
 }: {
+  what: string;
   error: unknown;
-  retry: () => void;
+  retry: () => unknown;
+  inline?: boolean;
 }) {
   if (isPermissionDenied(error)) {
-    return <PermissionState headingLevel={3} />;
+    return inline ? (
+      <span className="text-body text-text-faint">
+        You need permission to see {what}.
+      </span>
+    ) : (
+      <PermissionState headingLevel={3} />
+    );
   }
+  if (inline) {
+    return <LoadFailureLine what={what} onRetry={retry} />;
+  }
+  return <LoadFailure what={what} error={error} onRetry={retry} />;
+}
+
+const LOADING_ROWS = [0, 1, 2, 3, 4, 5];
+
+function RowsLoading({ label }: { label: string }) {
   return (
-    <div className="flex flex-wrap items-center justify-between gap-3 py-2 text-body-sm text-text-muted">
-      <span>Could not load access data.</span>
-      <Button size="sm" variant="secondary" onClick={retry}>
-        Retry
-      </Button>
+    <div role="status" aria-label={label} aria-busy="true">
+      <Skeleton className="h-8 w-80 max-w-full" />
+      <div className="mt-6">
+        {LOADING_ROWS.map((row) => (
+          <div
+            key={row}
+            className="flex h-14 items-center gap-6 border-b border-border-row"
+          >
+            <Skeleton className="h-4 w-2/5" />
+            <Skeleton className="h-4 w-1/4" />
+            <Skeleton className="ml-auto h-5 w-16" />
+          </div>
+        ))}
+      </div>
     </div>
   );
 }

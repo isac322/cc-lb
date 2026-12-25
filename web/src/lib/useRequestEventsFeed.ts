@@ -62,6 +62,11 @@ export interface UseRequestEventsFeedOptions {
   readonly live?: boolean;
   readonly mode?: RequestEventsFeedMode;
   /**
+   * `paged` only: the last row the first page shows while it is held still.
+   * The next page follows it, not the rows that new requests pushed on.
+   */
+  readonly firstPageEnd?: RequestEventWithPhase | undefined;
+  /**
    * Number of historical rows requested first. Defaults to 500. In
    * `infinite` mode it never exceeds `maxRetained`.
    */
@@ -100,6 +105,8 @@ export interface RequestEventsFeedState {
   readonly totalRows: number;
   /** More rows are reachable via `nextPage` (paged) or `loadMore` (infinite). */
   readonly hasMore: boolean;
+  /** `infinite` only: older rows exist past `maxRetained`. */
+  readonly capped: boolean;
   /** A next page or older history request is in flight. */
   readonly loadingNext: boolean;
   /**
@@ -119,6 +126,11 @@ export interface RequestEventsFeedState {
    */
   readonly loadMore: () => Promise<void>;
   readonly refresh: () => void;
+  /**
+   * Repeats the read behind `error`: a failed continuation resumes where the
+   * feed stopped, anything else reads the newest rows again.
+   */
+  readonly retry: () => void;
   readonly live: LiveEventStreamState;
   readonly liveEnabled: boolean;
   readonly tailStatus: ConnectionStatus | 'failed';
@@ -328,8 +340,8 @@ function statusFor(
       stale: 'Stale',
       reconnecting: 'Reconnecting…',
       hidden: 'Paused',
-      error: 'Offline',
-      failed: 'Failed',
+      error: 'Disconnected',
+      failed: 'Disconnected',
     }[tailStatus],
     statusColor: (
       {
@@ -603,8 +615,15 @@ export function useRequestEventsFeed(
     renderLimit < maxRetained &&
     (retainedBeyondWindow || canFetchOlder);
 
+  // The rows end at the retention bound while the server may hold older ones.
+  const infiniteCapped =
+    infinite &&
+    !infiniteHasMore &&
+    (filteredRows.length > renderLimit ||
+      (activeHistoryEnd !== 'exhausted' && historyTailCursor !== undefined));
   const loadOlder = useCallback(async () => {
     if (!infinite || loadInFlightRef.current) return;
+    setNextError(null);
     if (canRevealNextWindow) {
       setVisibleCount(nextRenderLimit);
       return;
@@ -624,7 +643,6 @@ export function useRequestEventsFeed(
     requestGenerationRef.current = requestGeneration;
     loadInFlightRef.current = true;
     setLoadingNext(true);
-    setNextError(null);
     try {
       const older = await fetchHistoryPage({
         kind: 'cursor',
@@ -694,12 +712,13 @@ export function useRequestEventsFeed(
     rowFilters,
     rows,
   ]);
+  const pageEnd =
+    (clampedPage === 0 ? options.firstPageEnd : undefined) ??
+    pageRows[pageRows.length - 1];
   const currentCursor = useMemo(
     () =>
-      mode === 'paged' && pageRows.length
-        ? getRecentEventsCursor(pageRows[pageRows.length - 1])
-        : undefined,
-    [mode, pageRows],
+      mode === 'paged' && pageEnd ? getRecentEventsCursor(pageEnd) : undefined,
+    [mode, pageEnd],
   );
   const currentCursorTs = currentCursor?.ts_ms;
   const currentCursorEventId = currentCursor?.event_id;
@@ -759,6 +778,7 @@ export function useRequestEventsFeed(
     // Leaving this page abandons its search, wherever the next rows come from.
     abandonHistoryRequest();
     setSearchingOlder(false);
+    setNextError(null);
     const nextPageIndex = clampedPage + 1;
     const cached = activeSnapshots[clampedPage];
     if (
@@ -786,7 +806,6 @@ export function useRequestEventsFeed(
     if (exhaustedCursorKeys.has(currentCursorKey)) return;
     const requestGeneration = requestGenerationRef.current;
     setLoadingNext(true);
-    setNextError(null);
     try {
       const next = await fetchHistoryPage({
         kind: 'cursor',
@@ -939,6 +958,13 @@ export function useRequestEventsFeed(
       setVisibleCount(pageSize);
     });
   }, [pageSize, recent.refetch, abandonHistoryRequest]);
+
+  const retry = useCallback(() => {
+    if (nextError !== null && searchedToMs !== null) void searchOlder();
+    else if (nextError !== null && hasMore) void loadMore();
+    else refresh();
+  }, [hasMore, loadMore, nextError, refresh, searchOlder, searchedToMs]);
+
   const flashStateRef = useRef<{
     filterKey: string | null;
     known: Set<string>;
@@ -987,7 +1013,9 @@ export function useRequestEventsFeed(
     loading:
       historyFilters.providers !== '' &&
       (recent.isPending ||
-        (recent.isFetching && activeHistoryEvents.length === 0)) &&
+        // A page that just arrived is merged by an effect, one render later.
+        (activeHistoryEvents.length === 0 &&
+          (recent.isFetching || !!historyPage?.events.length))) &&
       filteredRows.length === 0,
     isFetching: recent.isFetching || loadingNext,
     error: nextError ?? recent.error ?? null,
@@ -997,6 +1025,7 @@ export function useRequestEventsFeed(
     visibleCount: infinite ? renderLimit : pageRows.length,
     maxRetained,
     totalRows,
+    capped: infiniteCapped && searchedToMs === null,
     hasMore,
     loadingNext,
     searchedToMs,
@@ -1006,6 +1035,7 @@ export function useRequestEventsFeed(
     nextPage,
     loadMore,
     refresh,
+    retry,
     live,
     liveEnabled,
     ...status,

@@ -18,8 +18,9 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from '@testing-library/react';
-import { checkPattern } from '@ui-sdk/core/testing';
+import userEvent from '@testing-library/user-event';
 import {
   type ComponentProps,
   type ComponentType,
@@ -33,7 +34,6 @@ import type { RecentEventsPayload, RequestEvent } from '../lib/api';
 import { filterLogRows } from '../lib/logRows';
 import type * as queries from '../lib/queries';
 import type { RequestEventWithPhase } from '../lib/RequestEventTypes';
-import { createSdkTestAgent } from '../lib/test-utils/ui-sdk';
 import type { LiveEventMap } from '../lib/upsertReducer';
 import { Route } from '../routes/logs';
 import type * as RequestEventsTableModule from './ui/RequestEventsTable';
@@ -176,6 +176,13 @@ vi.mock('../lib/queries', async () => {
   };
 });
 
+vi.mock('../lib/hooks/useUpstreamStates', async () => {
+  const { upstreamStatesOf } = await import(
+    '../lib/test-utils/upstream-states'
+  );
+  return { useUpstreamStates: () => upstreamStatesOf() };
+});
+
 vi.mock('../lib/useLiveEventStream', () => ({
   useLiveEventStream: () => {
     const store = useContext(LiveStoreContext);
@@ -215,7 +222,7 @@ vi.mock('./ui/RequestEventsTable', async (importOriginal) => {
             {props.events.map((event) => {
               const eventKey = event.event_id ?? event.request_id;
               return (
-                <tr aria-label={`View request ${eventKey}`} key={eventKey}>
+                <tr data-request-id={eventKey} key={eventKey}>
                   <td>{eventKey}</td>
                 </tr>
               );
@@ -291,22 +298,23 @@ async function renderLogs(
     </LiveStoreContext.Provider>,
     { wrapper: options.wrapper },
   );
-  await screen.findByRole('heading', { name: 'Logs', level: 1 });
+  await screen.findByRole('combobox', { name: 'Filter requests' });
   return { ...view, router, publishLiveEvent: createLivePublisher(liveStore) };
 }
 
 function rowIds(table: HTMLElement) {
   return Array.from(
-    table.querySelectorAll<HTMLTableRowElement>(
-      'tbody tr[aria-label^="View request "]',
-    ),
-    (row) => row.getAttribute('aria-label'),
+    table.querySelectorAll<HTMLTableRowElement>('tbody tr[data-request-id]'),
+    (row) => row.dataset.requestId,
   );
 }
 
 function expectedRows(events: readonly RequestEvent[]) {
-  return events.map((event) => `View request ${event.request_id}`);
+  return events.map((event) => event.request_id);
 }
+
+// jsdom has no scrolling.
+Element.prototype.scrollIntoView ??= () => {};
 
 describe('LogsPage', () => {
   beforeEach(() => {
@@ -315,13 +323,21 @@ describe('LogsPage', () => {
       'fetch',
       vi.fn(async (input: RequestInfo | URL) => {
         const url = new URL(String(input), 'http://localhost');
+        if (url.pathname === '/admin/v1/events/detail') {
+          return Response.json({
+            ...mockEvents[0],
+            request_id: url.searchParams.get('id'),
+            model: 'gpt-5',
+            status: 500,
+          });
+        }
         if (url.pathname !== '/admin/v1/events/recent') {
           throw new Error(`Unexpected request: ${url.pathname}`);
         }
         const { limit, until_ts_ms, until_event_id, ...filters } =
           Object.fromEntries(url.searchParams);
         const pageParam: queries.RecentEventsPageParam =
-          until_ts_ms === undefined || until_event_id === undefined
+          until_ts_ms === undefined
             ? { kind: 'initial', limit: Number(limit) }
             : {
                 kind: 'cursor',
@@ -474,9 +490,7 @@ describe('LogsPage', () => {
     const { publishLiveEvent } = await renderLogs({ model: 'sonnet' });
 
     const table = screen.getByRole('table');
-    await waitFor(() =>
-      expect(rowIds(table)).toEqual(['View request historical-sonnet']),
-    );
+    await waitFor(() => expect(rowIds(table)).toEqual(['historical-sonnet']));
 
     publishLiveEvent({
       ...mockEvents[0],
@@ -494,11 +508,408 @@ describe('LogsPage', () => {
     });
 
     await waitFor(() =>
-      expect(rowIds(table)).toEqual([
-        'View request live-sonnet',
-        'View request historical-sonnet',
-      ]),
+      expect(rowIds(table)).toEqual(['live-sonnet', 'historical-sonnet']),
     );
+  });
+
+  it('searches older requests when the search ran out of time, also slowest first', async () => {
+    const until: unknown[] = [];
+    queryMocks.fetchRecentEventsPage.mockImplementation(
+      (_filters, pageParam) => {
+        const cursor = pageParam.kind === 'cursor' ? pageParam.ts_ms : null;
+        until.push(cursor);
+        const events =
+          cursor === 9_000
+            ? [{ ...mockEvents[0], request_id: 'older', ts_ms: 8_500 }]
+            : [];
+        return {
+          events,
+          observed: true,
+          count: events.length,
+          limit: pageParam.limit,
+          searched_to_ts_ms:
+            cursor === null ? 9_000 : cursor === 9_000 ? 8_000 : null,
+        };
+      },
+    );
+    await renderLogs({ event_kind: 'all' });
+    const user = userEvent.setup();
+    await screen.findByText(/^No matches since/);
+    expect(until).toEqual([null]);
+    await user.click(screen.getByRole('button', { name: 'Search older' }));
+    await screen.findByText(/^Searched back to/);
+    expect(rowIds(screen.getByRole('table'))).toEqual(['older']);
+    expect(
+      screen.getByRole('navigation', { name: 'Log pagination' }).textContent,
+    ).toContain('of 1+');
+
+    await user.click(
+      screen.getByRole('button', { name: 'More actions for logs' }),
+    );
+    await user.click(
+      await screen.findByRole('menuitem', { name: /Slowest first/ }),
+    );
+    expect(screen.queryByText('All loaded')).toBeNull();
+    await user.click(screen.getByRole('button', { name: 'Search older' }));
+    await screen.findByText('All loaded');
+    expect(until).toEqual([null, 9_000, 8_000]);
+    expect(screen.queryByRole('button', { name: 'Search older' })).toBeNull();
+  });
+
+  it('ranks loaded rows by cost, with unknown costs last', async () => {
+    const costs: Record<string, number | null> = {
+      free: 0,
+      unknown: null,
+      dear: 90_000,
+      cheap: 10_000,
+    };
+    const events = Object.entries(costs).map(([request_id, cost], i) => ({
+      ...mockEvents[i],
+      request_id,
+      cost_usd_micros: cost,
+    })) as RequestEvent[];
+    queryMocks.fetchRecentEventsPage.mockImplementation((filters, pageParam) =>
+      makeRecentPage(filters, pageParam, events),
+    );
+    await renderLogs();
+    const user = userEvent.setup();
+    await waitFor(() =>
+      expect(rowIds(screen.getByRole('table'))).toEqual(Object.keys(costs)),
+    );
+    await user.click(
+      screen.getByRole('button', { name: 'More actions for logs' }),
+    );
+    await user.click(
+      await screen.findByRole('menuitem', { name: /Costliest first/ }),
+    );
+    expect(screen.getByText('Costliest of 4 loaded requests')).toBeDefined();
+    expect(rowIds(screen.getByRole('table'))).toEqual([
+      'dear',
+      'cheap',
+      'free',
+      'unknown',
+    ]);
+  });
+
+  describe('Back', () => {
+    beforeEach(() => {
+      // Wide enough to be laid out, too narrow to dock beside the list.
+      vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(
+        new DOMRect(0, 0, 400, 800),
+      );
+      vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
+    });
+    const openRow = (id: string) =>
+      fireEvent.click(
+        document.querySelector(`tr[data-request-id="${id}"]`) as HTMLElement,
+      );
+    const next = () =>
+      fireEvent.click(
+        screen.getByRole('button', { name: 'Next request (Down)' }),
+      );
+    const closed = () =>
+      waitFor(() =>
+        expect(
+          screen.queryByRole('button', { name: 'Next request (Down)' }),
+        ).toBeNull(),
+      );
+    /** Logs reached from another place, which Back should lead to in the end. */
+    async function visitLogs() {
+      const view = await renderLogs({ harness: 'codex' });
+      await act(() =>
+        view.router.navigate({ to: '/logs', search: {} as never }),
+      );
+      await waitFor(() =>
+        expect(rowIds(screen.getByRole('table'))).toContain('req-1'),
+      );
+      const search = () => view.router.state.location.search;
+      return { ...view, search };
+    }
+
+    it('closes the open request, whatever was stepped through', async () => {
+      const { router, search } = await visitLogs();
+      openRow('req-1');
+      await waitFor(() => expect(search()).toEqual({ request: 'req-1' }));
+      next();
+      await waitFor(() => expect(search()).toEqual({ request: 'req-2' }));
+      act(() => router.history.back());
+      await closed();
+      expect(search()).toEqual({});
+    });
+
+    it('leaves the list at once after the request was closed', async () => {
+      const { router, search } = await visitLogs();
+      openRow('req-1');
+      await waitFor(() => expect(search()).toEqual({ request: 'req-1' }));
+      fireEvent.click(screen.getByRole('button', { name: /^Close/ }));
+      await closed();
+      expect(search()).toEqual({});
+      act(() => router.history.back());
+      await waitFor(() => expect(search()).toEqual({ harness: 'codex' }));
+    });
+
+    it('stays in Logs when a linked request is closed', async () => {
+      const { router } = await renderLogs({ request: 'req-1' });
+      fireEvent.click(await screen.findByRole('button', { name: /^Close/ }));
+      await closed();
+      expect(router.state.location.search).toEqual({});
+      expect(router.history.canGoBack()).toBe(false);
+    });
+  });
+
+  const filterInput = () =>
+    screen.getByRole('combobox', { name: 'Filter requests' });
+  const tableRows = () =>
+    rowIds(screen.getByRole('table', { name: 'Requests' }));
+
+  describe('a request outside the loaded rows', () => {
+    beforeEach(() => {
+      vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(
+        new DOMRect(0, 0, 400, 800),
+      );
+    });
+    const closed = () =>
+      waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+    it('closes', async () => {
+      await renderLogs({ request: 'long-ago' });
+      fireEvent.click(await screen.findByRole('button', { name: /^Close/ }));
+      await closed();
+    });
+
+    it('makes way for the list it becomes a filter of', async () => {
+      const { router } = await renderLogs({ request: 'long-ago' });
+      const detail = within(await screen.findByRole('dialog'));
+      fireEvent.click(
+        await detail.findByRole('button', { name: 'Filter by gpt-5' }),
+      );
+      await closed();
+      expect(router.state.location.search).toEqual({ model: 'gpt-5' });
+    });
+
+    it('drops only the filters that hide it when its minutes are shown', async () => {
+      const { router } = await renderLogs({
+        request: 'long-ago',
+        model: 'claude',
+        status: 'errors',
+        session: 'session-a',
+      });
+      const detail = within(await screen.findByRole('dialog'));
+      fireEvent.click(
+        await detail.findByRole('button', { name: /^Show 5 min before/ }),
+      );
+      await closed();
+      const search = router.state.location.search as Record<string, unknown>;
+      expect(search.model).toBeUndefined();
+      expect(search).toMatchObject({ status: 'errors', session: 'session-a' });
+    });
+  });
+
+  it('steps on from a row that new requests push off the page while it is read', async () => {
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(
+      new DOMRect(0, 0, 400, 800),
+    );
+    const { router, publishLiveEvent } = await renderLogs();
+    await waitFor(() => expect(tableRows()).toHaveLength(50));
+    const last = document.querySelector(
+      'tr[data-request-id="req-49"]',
+    ) as HTMLElement;
+    fireEvent.pointerMove(last);
+    fireEvent.click(last);
+    await screen.findByRole('dialog');
+    publishLiveEvent({
+      ...mockEvents[0],
+      request_id: 'newer',
+      ts: 2,
+      ts_ms: 2_000,
+    });
+    expect(last.isConnected).toBe(true);
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Previous request (Up)' }),
+    );
+    await waitFor(() =>
+      expect(router.state.location.search).toEqual({ request: 'req-48' }),
+    );
+  });
+
+  describe('while new requests arrive', () => {
+    /** Reads the last row of the first page while three requests arrive. */
+    const readTheEnd = async () => {
+      vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(
+        new DOMRect(0, 0, 400, 800),
+      );
+      const page = await renderLogs();
+      await waitFor(() => expect(tableRows()).toHaveLength(50));
+      const last = document.querySelector(
+        'tr[data-request-id="req-49"]',
+      ) as HTMLElement;
+      fireEvent.pointerMove(last);
+      const arrive = (from: number) => {
+        for (let index = from; index < from + 3; index += 1) {
+          page.publishLiveEvent({
+            ...mockEvents[0],
+            request_id: `newer-${index}`,
+            ts: 2 + index,
+            ts_ms: 2_000 + index * 1000,
+          });
+        }
+      };
+      arrive(0);
+      return { ...page, last, arrive };
+    };
+
+    it('goes on to the next page without repeating a row', async () => {
+      await readTheEnd();
+      fireEvent.click(screen.getByRole('button', { name: 'Next page' }));
+      await waitFor(() =>
+        expect(tableRows()).toEqual(expectedRows(mockEvents.slice(50, 100))),
+      );
+    });
+
+    it('steps from the last row to the next older request, and back', async () => {
+      const { router, last, arrive } = await readTheEnd();
+      fireEvent.click(last);
+      await screen.findByRole('dialog');
+      const step = async (name: RegExp, request: string, page?: number) => {
+        fireEvent.click(screen.getByRole('button', { name }));
+        await waitFor(() =>
+          expect(router.state.location.search).toEqual({
+            request,
+            ...(page && { page }),
+          }),
+        );
+      };
+      await step(/^Next request/, 'req-50', 2);
+      arrive(3);
+      await step(/^Previous request/, 'req-49');
+      await step(/^Previous request/, 'req-48');
+      await step(/^Next request/, 'req-49');
+      await step(/^Next request/, 'req-50', 2);
+      await step(/^Next request/, 'req-51', 2);
+    });
+  });
+
+  it('opens a pasted request ID instead of filtering by it', async () => {
+    const events = mockEvents.map((event) => ({
+      ...event,
+      request_id: `request-id-${event.request_id}`,
+    }));
+    queryMocks.fetchRecentEventsPage.mockImplementation((filters, pageParam) =>
+      makeRecentPage(filters, pageParam, events),
+    );
+    const { router } = await renderLogs();
+    await waitFor(() => expect(tableRows()).toHaveLength(50));
+    fireEvent.change(filterInput(), {
+      target: { value: 'request-id-req-7' },
+    });
+    fireEvent.keyDown(filterInput(), { key: 'Enter' });
+    await waitFor(() =>
+      expect(router.state.location.search).toEqual({
+        request: 'request-id-req-7',
+      }),
+    );
+  });
+
+  it('reads a status code as its class', async () => {
+    const { router } = await renderLogs();
+    fireEvent.change(filterInput(), { target: { value: '429' } });
+    fireEvent.keyDown(filterInput(), { key: 'Enter' });
+    await waitFor(() =>
+      expect(router.state.location.search).toEqual({ status: '4xx' }),
+    );
+  });
+
+  it('closes the open request when it becomes a filter', async () => {
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(
+      new DOMRect(0, 0, 400, 800),
+    );
+    const { router } = await renderLogs({ request: 'req-1' });
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'Filter by claude-3' }),
+    );
+    await waitFor(() =>
+      expect(router.state.location.search).toEqual({ model: 'claude-3' }),
+    );
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  });
+
+  it('opens at the page of the link, and steps on past its end', async () => {
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(
+      new DOMRect(0, 0, 400, 800),
+    );
+    const { router } = await renderLogs({ page: '2', request: 'req-99' });
+    await waitFor(() =>
+      expect(tableRows()).toEqual(expectedRows(mockEvents.slice(50, 100))),
+    );
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'Next request (Down)' }),
+    );
+    await waitFor(() =>
+      expect(router.state.location.search).toEqual({
+        page: 3,
+        request: 'req-100',
+      }),
+    );
+  });
+
+  it('keeps the ranked order still while requests come in', async () => {
+    const { publishLiveEvent } = await renderLogs({ order: 'slowest' });
+    await waitFor(() => expect(tableRows()).toHaveLength(50));
+    const before = tableRows();
+    publishLiveEvent({
+      ...mockEvents[0],
+      request_id: 'slowest-of-all',
+      ts: 2,
+      ts_ms: 2_000,
+      duration_ms: 99_999,
+    });
+    expect(tableRows()).toEqual(before);
+  });
+
+  it('says when a read fails while slowest first, and retries that read', async () => {
+    const until: unknown[] = [];
+    let failing = true;
+    queryMocks.fetchRecentEventsPage.mockImplementation(
+      (_filters, pageParam) => {
+        const cursor = pageParam.kind === 'cursor' ? pageParam.ts_ms : null;
+        until.push(cursor);
+        if (failing) throw new Error('Server is away');
+        return {
+          events: [],
+          observed: true,
+          count: 0,
+          limit: pageParam.limit,
+          searched_to_ts_ms: cursor === null ? 9_000 : null,
+        };
+      },
+    );
+    await renderLogs({ event_kind: 'all' });
+    const user = userEvent.setup();
+    await screen.findByRole('button', { name: 'Retry' });
+    await user.click(
+      screen.getByRole('button', { name: 'More actions for logs' }),
+    );
+    await user.click(
+      await screen.findByRole('menuitem', { name: /Slowest first/ }),
+    );
+    expect(screen.getByText(/Server is away/)).toBeDefined();
+    expect(screen.queryByRole('table')).toBeNull();
+    expect(screen.queryByText('All loaded')).toBeNull();
+
+    failing = false;
+    await user.click(screen.getByRole('button', { name: 'Retry' }));
+    await screen.findByText(/^No matches since/);
+    expect(screen.queryByText(/Server is away/)).toBeNull();
+
+    failing = true;
+    await user.click(screen.getByRole('button', { name: 'Search older' }));
+    await screen.findByText(/Server is away/);
+    expect(screen.getByText(/^No matches since/)).toBeDefined();
+
+    failing = false;
+    await user.click(screen.getByRole('button', { name: 'Retry' }));
+    await screen.findByText('All loaded');
+    expect(until).toEqual([null, null, 9_000, 9_000]);
   });
 
   it('uses the visible Session and Harness filters for live and historical requests opened from older links', async () => {
@@ -558,10 +969,10 @@ describe('LogsPage', () => {
 
     await waitFor(() =>
       expect(rowIds(screen.getByRole('table')).sort()).toEqual([
-        'View request different-logical-id',
-        'View request history',
-        'View request live',
-        'View request policy-only-kind',
+        'different-logical-id',
+        'history',
+        'live',
+        'policy-only-kind',
       ]),
     );
     const filters = queryMocks.fetchRecentEventsPage.mock.calls.at(-1)?.[0];
@@ -573,7 +984,7 @@ describe('LogsPage', () => {
     expect(filters).not.toHaveProperty('harness_session_id');
     expect(filters).not.toHaveProperty('request_kind');
     fireEvent.click(
-      screen.getByRole('button', { name: 'Remove session filter' }),
+      screen.getByRole('button', { name: /^Remove filter Thread/ }),
     );
     await waitFor(() =>
       expect(router.state.location.search.session).toBeUndefined(),
@@ -620,29 +1031,25 @@ describe('LogsPage', () => {
     expect(filterLogRows(rows, { request_kind: 'main' })).toEqual([ambiguous]);
   });
 
-  it('shows applied filters as removable chips behind a collapsed panel', async () => {
+  it('removes one applied filter and keeps the others', async () => {
     const { router } = await renderLogs({ session: '123', status: '4xx' });
-    const filtersButton = screen.getByRole('button', { name: /^Filters/ });
-    expect(filtersButton.getAttribute('aria-expanded')).toBe('false');
-    expect(filtersButton.textContent).toContain('2');
 
     fireEvent.click(
-      screen.getByRole('button', { name: 'Remove session filter' }),
+      screen.getByRole('button', { name: 'Remove filter Thread: 123' }),
     );
     await waitFor(() => {
       expect(router.state.location.search.session).toBeUndefined();
       expect(
-        screen.queryByRole('button', { name: 'Remove session filter' }),
+        screen.queryByRole('button', { name: /^Remove filter Thread/ }),
       ).toBeNull();
     });
     expect(router.state.location.search.status).toBe('4xx');
-    fireEvent.click(filtersButton);
-    expect(filtersButton.getAttribute('aria-expanded')).toBe('true');
+    expect(
+      screen.getByRole('button', { name: 'Remove filter Status: 4xx' }),
+    ).toBeDefined();
   });
 
-  it('changes the status filter through the SDK and requests matching rows', async () => {
-    vi.useRealTimers();
-    const sdk = createSdkTestAgent();
+  it('changes the status filter and requests matching rows', async () => {
     const events = [
       { ...mockEvents[0], request_id: 'success' },
       { ...mockEvents[1], request_id: 'rejected', status: 404 },
@@ -650,64 +1057,49 @@ describe('LogsPage', () => {
     queryMocks.fetchRecentEventsPage.mockImplementation((filters, pageParam) =>
       makeRecentPage(filters, pageParam, events),
     );
-
     const { router } = await renderLogs({ status: '4xx' });
     const table = screen.getByRole('table');
-    await waitFor(() =>
-      expect(rowIds(table)).toEqual(['View request rejected']),
-    );
-    const filtersButton = screen.getByRole('button', { name: /^Filters/ });
-    await checkPattern(filtersButton, 'disclosure');
-    fireEvent.click(filtersButton);
+    await waitFor(() => expect(rowIds(table)).toEqual(['rejected']));
 
-    const [status] = await sdk.query({ kind: 'select', text: 'Status' });
-    expect(status).toMatchObject({ label: 'Status', value: '4xx' });
-    await sdk.act([{ ref: status!.ref, action: 'setValue', args: ['2xx'] }]);
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Change filter Status: 4xx' }),
+    );
+    fireEvent.click(await screen.findByRole('option', { name: /^2xx/ }));
 
     await waitFor(() => {
       expect(router.state.location.search.status).toBe('2xx');
       expect(
         queryMocks.fetchRecentEventsPage.mock.calls.at(-1)?.[0],
       ).toMatchObject({ status_class: '2xx' });
-      expect(rowIds(table)).toEqual(['View request success']);
+      expect(rowIds(table)).toEqual(['success']);
     });
-    expect(await sdk.query({ kind: 'select', text: 'Status' })).toContainEqual(
-      expect.objectContaining({ ref: status!.ref, value: '2xx' }),
-    );
   });
 
-  it('commits the model filter once typing settles', async () => {
+  it('requests a typed model only once it is applied', async () => {
     const { router } = await renderLogs({ status: '4xx' });
-    const table = screen.getByRole('table');
-    await waitFor(() => expect(table.querySelector('tbody h2')).not.toBeNull());
-    vi.useFakeTimers();
-    fireEvent.click(screen.getByRole('button', { name: /^Filters/ }));
-    const modelInput = screen.getByRole('textbox', { name: 'Model' });
-    for (const value of ['c', 'cl', 'claude ']) {
-      fireEvent.change(modelInput, { target: { value } });
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(200);
-      });
+    const input = screen.getByRole('combobox', { name: 'Filter requests' });
+    fireEvent.click(input);
+    fireEvent.click(await screen.findByRole('option', { name: /^Model/ }));
+
+    for (const value of ['c', 'cl', 'claude']) {
+      fireEvent.change(input, { target: { value } });
     }
     expect(router.state.location.search.model).toBeUndefined();
-    expect(
-      queryMocks.fetchRecentEventsPage.mock.calls.filter(
-        ([filters]) => filters.model !== undefined,
-      ),
-    ).toEqual([]);
 
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(300);
-    });
-    expect(router.state.location.search).toMatchObject({
-      status: '4xx',
-      model: 'claude',
-    });
-    expect(
-      queryMocks.fetchRecentEventsPage.mock.calls
-        .map(([filters]) => filters.model)
-        .filter((model) => model !== undefined),
-    ).toEqual(['claude']);
+    fireEvent.keyDown(input, { key: 'Enter' });
+    await waitFor(() =>
+      expect(router.state.location.search).toMatchObject({
+        status: '4xx',
+        model: 'claude',
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        queryMocks.fetchRecentEventsPage.mock.calls
+          .map(([filters]) => filters.model)
+          .filter((model) => model !== undefined),
+      ).toEqual(['claude']),
+    );
   });
 
   it('paginates row identities and resets the page on a filter change', async () => {
@@ -722,34 +1114,31 @@ describe('LogsPage', () => {
     const nextBtn = screen.getByRole('button', {
       name: 'Next page',
     }) as HTMLButtonElement;
-    expect(prevBtn.disabled).toBe(true);
-    const scroller = table.closest<HTMLDivElement>(
-      'div.flex-1.overflow-auto.min-h-0',
-    );
-    if (scroller === null) throw new Error('Expected log table scroller');
-    scroller.scrollTop = 100;
+    expect(prevBtn.getAttribute('aria-disabled')).toBe('true');
+    // Focus stays on the button, and the page is in the address.
+    nextBtn.focus();
     fireEvent.click(nextBtn);
     await waitFor(() =>
       expect(rowIds(table)).toEqual(expectedRows(mockEvents.slice(50, 100))),
     );
-    expect(scroller.scrollTop).toBe(0);
+    expect(document.activeElement).toBe(nextBtn);
+    expect(router.state.location.search).toEqual({ page: 2 });
 
     fireEvent.click(nextBtn);
     await waitFor(() =>
       expect(rowIds(table)).toEqual(expectedRows(mockEvents.slice(100))),
     );
-    expect(nextBtn.disabled).toBe(true);
-    scroller.scrollTop = 100;
+    expect(nextBtn.getAttribute('aria-disabled')).toBe('true');
     fireEvent.click(prevBtn);
-    expect(rowIds(table)).toEqual(expectedRows(mockEvents.slice(50, 100)));
-    expect(nextBtn.disabled).toBe(false);
-    expect(scroller.scrollTop).toBe(0);
+    await waitFor(() =>
+      expect(rowIds(table)).toEqual(expectedRows(mockEvents.slice(50, 100))),
+    );
+    expect(nextBtn.getAttribute('aria-disabled')).toBeNull();
 
-    scroller.scrollTop = 100;
     fireEvent.click(nextBtn);
-    expect(rowIds(table)).toEqual(expectedRows(mockEvents.slice(100)));
-    expect(scroller.scrollTop).toBe(0);
-    scroller.scrollTop = 100;
+    await waitFor(() =>
+      expect(rowIds(table)).toEqual(expectedRows(mockEvents.slice(100))),
+    );
     await act(async () => {
       await router.navigate({
         to: '/logs',
@@ -763,17 +1152,18 @@ describe('LogsPage', () => {
     await waitFor(() =>
       expect(rowIds(table)).toEqual(expectedRows(sessionRows.slice(0, 50))),
     );
-    expect(prevBtn.disabled).toBe(true);
-    expect(nextBtn.disabled).toBe(false);
-    expect(scroller.scrollTop).toBe(100);
+    expect(prevBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(nextBtn.getAttribute('aria-disabled')).toBeNull();
 
     fireEvent.click(nextBtn);
     await waitFor(() =>
       expect(rowIds(table)).toEqual(expectedRows(sessionRows.slice(50))),
     );
-    expect(nextBtn.disabled).toBe(true);
+    expect(nextBtn.getAttribute('aria-disabled')).toBe('true');
     fireEvent.click(prevBtn);
-    expect(rowIds(table)).toEqual(expectedRows(sessionRows.slice(0, 50)));
+    await waitFor(() =>
+      expect(rowIds(table)).toEqual(expectedRows(sessionRows.slice(0, 50))),
+    );
   }, 30_000);
 
   it('keeps historical pages stable while live rows continue arriving', async () => {
@@ -814,7 +1204,7 @@ describe('LogsPage', () => {
       ts_ms: 2_000,
     });
     expect(rowIds(table)).toEqual([
-      'View request live-new',
+      'live-new',
       ...expectedRows(mockEvents.slice(0, 49)),
     ]);
     fireEvent.click(screen.getByRole('button', { name: 'Next page' }));
@@ -857,7 +1247,12 @@ describe('LogsPage', () => {
       return 'blob:test';
     });
     vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
-    fireEvent.click(screen.getByRole('button', { name: /Export/i }));
+    fireEvent.click(
+      screen.getByRole('button', { name: 'More actions for logs' }),
+    );
+    fireEvent.click(
+      await screen.findByRole('menuitem', { name: /^Export 120 loaded rows/ }),
+    );
     if (capturedBlob === undefined) throw new Error('Expected exported Blob');
     const exportedRows: RequestEvent[] = JSON.parse(await capturedBlob.text());
     expect(exportedRows.map((row) => row.request_id)).toEqual(

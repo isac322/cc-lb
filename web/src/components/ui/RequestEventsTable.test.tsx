@@ -1,8 +1,6 @@
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import {
   cleanup,
-  type RenderOptions,
-  render as rtlRender,
+  fireEvent,
   screen,
   waitFor,
   within,
@@ -11,36 +9,29 @@ import userEvent from '@testing-library/user-event';
 import type { ReactElement } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { type RequestEventKind, RequestEventKindSchema } from '../../lib/api';
-import type * as FormatModule from '../../lib/format';
 import type { RequestEventWithPhase } from '../../lib/RequestEventTypes';
+import { renderRouted } from '../../lib/test-utils/routed';
+import { upstreamStatesOf } from '../../lib/test-utils/upstream-states';
 import { providerForEvent, RequestEventsTable } from './RequestEventsTable';
+import type * as RequestResultModule from './requestResult';
 
-type GetRequestOutcome = typeof FormatModule.getRequestOutcome;
-
-const { requestOutcomeWork } = vi.hoisted(() => ({
-  requestOutcomeWork: vi.fn(),
-}));
-
-vi.mock('../../lib/format', async (importOriginal) => {
-  const actual = await importOriginal<typeof FormatModule>();
+const rowWork = vi.hoisted(() => vi.fn());
+vi.mock('./requestResult', async (importOriginal) => {
+  const actual = await importOriginal<typeof RequestResultModule>();
   return {
     ...actual,
-    getRequestOutcome: (...args: Parameters<GetRequestOutcome>) => {
-      requestOutcomeWork();
-      return actual.getRequestOutcome(...args);
+    requestResult: (...args: Parameters<typeof actual.requestResult>) => {
+      rowWork();
+      return actual.requestResult(...args);
     },
   };
 });
 
-function render(ui: ReactElement, options?: RenderOptions) {
-  const queryClient = new QueryClient();
-  return rtlRender(ui, {
-    wrapper: ({ children }) => (
-      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
-    ),
-    ...options,
-  });
-}
+vi.mock('../../lib/hooks/useUpstreamStates', () => ({
+  useUpstreamStates: () => upstreamStatesOf(),
+}));
+
+const render = (ui: ReactElement) => renderRouted(ui);
 
 describe('RequestEventsTable', () => {
   it('infers every request kind through the shared provider taxonomy', () => {
@@ -195,82 +186,75 @@ describe('RequestEventsTable', () => {
       'fetch',
       vi.fn(() => Promise.reject(new Error('network disabled in test'))),
     );
-    requestOutcomeWork.mockClear();
+    rowWork.mockClear();
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     cleanup();
     vi.unstubAllGlobals();
   });
 
   const principalNameMap = new Map<string, string>();
 
-  it('skips unchanged row work across identical and single-event updates', () => {
-    // Row skipping is a per-row property: one changed row between two
-    // unchanged neighbours proves it. Mounting a large table only adds
-    // jsdom render time that runner CPU throttling can push past the timeout.
-    const events: RequestEventWithPhase[] = Array.from(
-      { length: 3 },
-      (_, index) => ({
-        event_id: `evt_${index}`,
-        request_id: `req_${index}`,
-        ts: 1718553120 + index,
-        ts_ms: 1718553120000 + index * 1000,
-        status: 200,
-        duration_ms: 100 + index,
-        _phase: 'final' as const,
-      }),
+  const base = {
+    ts: 1718553120,
+    ts_ms: 1718553120000,
+    status: 200,
+    duration_ms: 100,
+    _phase: 'final',
+  } as const;
+  const event = (
+    id: string,
+    overrides: Partial<RequestEventWithPhase> = {},
+  ): RequestEventWithPhase =>
+    ({
+      ...base,
+      event_id: id,
+      request_id: `req-${id}`,
+      ...overrides,
+    }) as RequestEventWithPhase;
+  const rowOf = (id: string) => {
+    const row = document.querySelector<HTMLElement>(
+      `[data-request-id="${id}"]`,
     );
-    const { container, rerender } = render(
+    if (!row) throw new Error(`No row for ${id}`);
+    return row;
+  };
+  const headers = () =>
+    screen.getAllByRole('columnheader').map((cell) => cell.textContent);
+  const cellOf = (id: string, column: string) =>
+    within(rowOf(id)).getAllByRole('cell')[headers().indexOf(column)]!;
+
+  it('renders again only the row whose request changed', () => {
+    const events = ['a', 'b', 'c'].map((id) => event(id));
+    const { rerender } = render(
       <RequestEventsTable
         events={events}
         principalNameMap={principalNameMap}
       />,
     );
-
-    expect(requestOutcomeWork).toHaveBeenCalledTimes(3);
-    const rowFor = (eventId: string) =>
-      container.querySelector<HTMLTableRowElement>(
-        `tr[aria-label="View request ${eventId}"]`,
-      );
-    const unchangedBefore = rowFor('evt_0');
-    const changedRow = rowFor('evt_1');
-    const unchangedAfter = rowFor('evt_2');
-    if (!unchangedBefore || !changedRow || !unchangedAfter) {
-      throw new Error('Expected request rows');
-    }
-
-    requestOutcomeWork.mockClear();
+    expect(rowWork).toHaveBeenCalledTimes(3);
+    rowWork.mockClear();
     rerender(
       <RequestEventsTable
         events={events}
         principalNameMap={principalNameMap}
       />,
     );
-    expect(requestOutcomeWork).not.toHaveBeenCalled();
-
-    const changedEvents = [...events];
-    const changedEvent = changedEvents[1];
-    if (!changedEvent) throw new Error('Expected changed event');
-    changedEvents[1] = { ...changedEvent, status: 500 };
-
-    requestOutcomeWork.mockClear();
+    expect(rowWork).not.toHaveBeenCalled();
     rerender(
       <RequestEventsTable
-        events={changedEvents}
+        events={[events[0]!, event('b', { status: 500 }), events[2]!]}
         principalNameMap={principalNameMap}
       />,
     );
-
-    expect(requestOutcomeWork).toHaveBeenCalledTimes(1);
-    expect(rowFor('evt_0')).toBe(unchangedBefore);
-    expect(rowFor('evt_1')).toBe(changedRow);
-    expect(rowFor('evt_2')).toBe(unchangedAfter);
-    expect(changedRow.textContent).toContain('500');
+    expect(rowWork).toHaveBeenCalledTimes(1);
+    expect(rowOf('b').textContent).toContain('500');
   });
 
-  it('matches visible columns in reserved loading rows', () => {
-    const { container } = render(
+  it('reserves a full row per request while loading, then says it is empty', () => {
+    const { container, rerender } = render(
       <RequestEventsTable
         events={[]}
         principalNameMap={principalNameMap}
@@ -279,87 +263,301 @@ describe('RequestEventsTable', () => {
         columns={{ principal: false }}
       />,
     );
-
-    const headerCells = container.querySelectorAll('thead th');
-    const body = container.querySelector('tbody');
-    const rows = container.querySelectorAll('tbody > tr');
-
-    // Principal is off; session and kind stay even with no rows yet.
-    expect(headerCells).toHaveLength(9);
+    const rows = container.querySelectorAll('tbody tr');
     expect(rows).toHaveLength(3);
-    expect(body?.style.height).toBe('7.5rem');
+    expect(headers()).not.toContain('Principal');
     for (const row of rows) {
-      expect(row.querySelectorAll('td')).toHaveLength(headerCells.length);
+      expect(row.querySelectorAll('td')).toHaveLength(headers().length);
     }
-  });
-
-  it('reserves the same space for loading and empty bodies, and none once loaded', () => {
-    const event = {
-      event_id: 'evt_row_height',
-      request_id: 'req_row_height',
-      ts: 1718553120,
-      ts_ms: 1718553120000,
-      status: 200,
-      duration_ms: 100,
-      _phase: 'final',
-    } satisfies RequestEventWithPhase;
-    const { container, rerender } = render(
-      <RequestEventsTable
-        events={[]}
-        principalNameMap={principalNameMap}
-        loading
-        reservedRowCount={2}
-      />,
-    );
-    expect(container.querySelector('tbody')?.style.height).toBe('5rem');
-
     rerender(
-      <RequestEventsTable
-        events={[]}
-        principalNameMap={principalNameMap}
-        reservedRowCount={2}
-      />,
+      <RequestEventsTable events={[]} principalNameMap={principalNameMap} />,
     );
-    expect(container.querySelector('tbody')?.style.height).toBe('5rem');
-
-    rerender(
-      <RequestEventsTable
-        events={[event]}
-        principalNameMap={principalNameMap}
-        reservedRowCount={2}
-      />,
-    );
-    expect(screen.getByLabelText('View request evt_row_height')).toBeDefined();
-    expect(container.querySelector('tbody')?.style.height).toBe('');
-  });
-
-  it('keeps the empty state at the reserved loading body height', () => {
-    const { container, rerender } = render(
-      <RequestEventsTable
-        events={[]}
-        principalNameMap={principalNameMap}
-        loading
-        reservedRowCount={4}
-      />,
-    );
-
-    const loadingHeight = container.querySelector('tbody')?.style.height;
-    expect(loadingHeight).toBe('10rem');
-
-    rerender(
-      <RequestEventsTable
-        events={[]}
-        principalNameMap={principalNameMap}
-        reservedRowCount={4}
-      />,
-    );
-
-    const emptyBody = container.querySelector('tbody');
-    const emptyRow = emptyBody?.querySelector('tr');
-    expect(emptyBody?.style.height).toBe(loadingHeight);
-    // Every column, session and kind included, is present with no rows.
-    expect(emptyRow?.querySelector('td')?.getAttribute('colspan')).toBe('10');
     expect(screen.getByText('No requests')).toBeDefined();
+  });
+
+  it('gives up Took first and Session next as the room shrinks', () => {
+    const width = vi.spyOn(Element.prototype, 'getBoundingClientRect');
+    const columnsAt = (px: number) => {
+      width.mockReturnValue(new DOMRect(0, 0, px, 0));
+      const view = render(
+        <RequestEventsTable
+          events={[event('a')]}
+          principalNameMap={principalNameMap}
+        />,
+      );
+      const found = view.container.querySelector('thead') ? headers() : [];
+      view.unmount();
+      return found;
+    };
+    const all = columnsAt(1200);
+    expect(all).toContain('Took');
+    expect(all).not.toContain('Kind');
+    expect(columnsAt(980)).toEqual(all.filter((name) => name !== 'Took'));
+    expect(columnsAt(900)).toEqual(
+      all.filter((name) => name !== 'Took' && name !== 'Session'),
+    );
+    // Two values share a cell, then cards without a header.
+    expect(columnsAt(720)).toContain('Principal, upstream');
+    expect(columnsAt(350)).toEqual([]);
+    width.mockRestore();
+  });
+
+  it('docks the detail only where rows keep one line beside it', async () => {
+    const width = vi.spyOn(Element.prototype, 'getBoundingClientRect');
+    const detailAt = async (px: number) => {
+      width.mockReturnValue(new DOMRect(0, 0, px, 0));
+      const view = render(
+        <RequestEventsTable
+          events={[event('a')]}
+          principalNameMap={principalNameMap}
+        />,
+      );
+      fireEvent.click(
+        view.container.querySelector('tr[data-request-id]') as HTMLElement,
+      );
+      await screen.findByRole('button', { name: /^Close/ });
+      const docked = screen.queryByRole('complementary') !== null;
+      view.unmount();
+      return docked;
+    };
+    expect(await detailAt(1152)).toBe(false);
+    expect(await detailAt(1312)).toBe(true);
+    width.mockRestore();
+  });
+
+  it('is one Tab stop on its first row, beside the legend', async () => {
+    const user = userEvent.setup();
+    const { rerender } = render(
+      <RequestEventsTable
+        events={[]}
+        loading
+        principalNameMap={principalNameMap}
+      />,
+    );
+    // Loading leaves the header alone; its controls must not keep the stop.
+    rerender(
+      <RequestEventsTable
+        events={[event('a'), event('b'), event('c')]}
+        principalNameMap={principalNameMap}
+      />,
+    );
+    const legend = screen.getByRole('button', { name: 'Bar colours' });
+    await user.tab();
+    expect(document.activeElement).toBe(legend);
+    await waitFor(() => expect(rowOf('a').tabIndex).toBe(0));
+    await user.tab();
+    expect(document.activeElement).toBe(rowOf('a'));
+    await user.keyboard('{ArrowDown}');
+    expect(document.activeElement).toBe(rowOf('b'));
+    await user.keyboard('{End}');
+    expect(document.activeElement).toBe(rowOf('c'));
+    await user.keyboard('{Home}');
+    expect(document.activeElement).toBe(rowOf('a'));
+    await user.tab();
+    expect(rowOf('a').closest('table')?.contains(document.activeElement)).toBe(
+      false,
+    );
+  });
+
+  it('opens the right one of two attempts of a request, and hands focus back', async () => {
+    // Room for the details beside the table; jsdom measures nothing.
+    vi.spyOn(Element.prototype, 'getBoundingClientRect').mockReturnValue(
+      new DOMRect(0, 0, 1300, 0),
+    );
+    const user = userEvent.setup();
+    render(
+      <RequestEventsTable
+        events={[
+          event('first', { request_id: 'same' }),
+          event('second', { request_id: 'same', status: 500 }),
+        ]}
+        principalNameMap={principalNameMap}
+      />,
+    );
+    rowOf('second').focus();
+    await user.keyboard('{Enter}');
+    expect(rowOf('second').getAttribute('aria-current')).toBe('true');
+    expect(rowOf('first').getAttribute('aria-current')).toBeNull();
+    await user.keyboard('{Escape}');
+    await waitFor(() => {
+      expect(rowOf('second').getAttribute('aria-current')).toBeNull();
+      expect(document.activeElement).toBe(rowOf('second'));
+    });
+  });
+
+  it('opens a request by a click on a figure and leaves Enter to its breakdown', async () => {
+    const user = userEvent.setup();
+    render(
+      <RequestEventsTable
+        events={[event('a', { input_tokens: 900, output_tokens: 10 })]}
+        principalNameMap={principalNameMap}
+      />,
+    );
+    const tokens = screen.getByRole('button', { name: /^Tokens 900 in/ });
+    tokens.focus();
+    await user.keyboard('{Enter}');
+    expect(rowOf('a').getAttribute('aria-current')).toBeNull();
+    await user.click(tokens);
+    expect(rowOf('a').getAttribute('aria-current')).toBe('true');
+  });
+
+  it('opens a request in place by a click on its time, where ages tick', async () => {
+    const user = userEvent.setup();
+    render(
+      <RequestEventsTable
+        compact
+        events={[event('a')]}
+        principalNameMap={principalNameMap}
+      />,
+    );
+    let leaves = false;
+    const onClick = (click: MouseEvent) => {
+      leaves = !click.defaultPrevented;
+      click.preventDefault();
+    };
+    window.addEventListener('click', onClick);
+    const time = rowOf('a').querySelector('a [title]') as HTMLElement;
+    await user.click(time);
+    window.removeEventListener('click', onClick);
+    expect(leaves).toBe(false);
+    expect(rowOf('a').getAttribute('aria-current')).toBe('true');
+  });
+
+  it('names missing values, and never a cache hit without a prompt', () => {
+    render(
+      <RequestEventsTable
+        events={[
+          event('none'),
+          event('some', { input_tokens: 10, cache_read_input_tokens: 30 }),
+          event('zero', { input_tokens: 20 }),
+          event('almost', { input_tokens: 1, cache_read_input_tokens: 999 }),
+        ]}
+        principalNameMap={principalNameMap}
+      />,
+    );
+    expect(headers()).not.toContain('Cache hit');
+    expect(cellOf('none', 'Tokens').textContent).toBe('—No tokens');
+    expect(cellOf('none', 'Cost').textContent).toBe('—No cost recorded');
+    expect(cellOf('none', 'Session').textContent).toBe('—No session');
+    expect(cellOf('some', 'Tokens').textContent).toMatch(/ 75% hit$/);
+    expect(cellOf('zero', 'Tokens').textContent).toMatch(/ 0% hit$/);
+    // A partial hit never reads as a full one.
+    expect(cellOf('almost', 'Tokens').textContent).toMatch(/ 99% hit$/);
+  });
+
+  it('marks requests of one session alike and others differently', () => {
+    render(
+      <RequestEventsTable
+        events={[
+          event('a1', { thread_id: 'sess-a-1' }),
+          event('b1', { thread_id: 'sess-b-2' }),
+          event('a2', { thread_id: 'sess-a-1' }),
+        ]}
+        principalNameMap={principalNameMap}
+      />,
+    );
+    const dot = (id: string) =>
+      cellOf(id, 'Session').querySelector<HTMLElement>('[style]')?.style
+        .backgroundColor;
+    expect(dot('a1')).toBeTruthy();
+    expect(dot('a2')).toBe(dot('a1'));
+    expect(dot('b1')).not.toBe(dot('a1'));
+  });
+
+  it('shortens Claude model names only, and keeps the full name to read', () => {
+    render(
+      <RequestEventsTable
+        events={[
+          event('a', { model: 'claude-sonnet-4-6' }),
+          event('b', { model: 'my-claude-proxy' }),
+        ]}
+        principalNameMap={principalNameMap}
+      />,
+    );
+    expect(cellOf('a', 'Model').textContent).toBe('sonnet-4-6');
+    expect(
+      within(cellOf('a', 'Model')).getByTitle('claude-sonnet-4-6'),
+    ).toBeDefined();
+    expect(cellOf('b', 'Model').textContent).toBe('my-claude-proxy');
+  });
+
+  it.each([
+    ['OK 200', 'OK 200', {}],
+    [
+      'Cancelled 499',
+      'Cancelled 499',
+      { status: 499, error_code: 'client_closed_request' },
+    ],
+    [
+      'No result',
+      'No result recorded',
+      { status: 0, error_code: 'terminal_dropped' },
+    ],
+    [
+      'cc-lb timeout 504',
+      'Timed out in cc-lb 504',
+      { status: 504, error_code: 'tower_timeout' },
+    ],
+    [
+      'Rate limited 429',
+      'Rate limited by Anthropic 429',
+      {
+        status: 429,
+        event_kind: 'messages',
+        error_code: 'upstream_4xx',
+        upstream_error_type: 'rate_limit_error',
+      },
+    ],
+    [
+      'cc-lb cap 429',
+      'Cap set in cc-lb 429',
+      { status: 429, error_code: 'limit_rejected' },
+    ],
+    [
+      'Overloaded 200',
+      'Overloaded 200',
+      {
+        error_code: 'upstream_stream_error',
+        upstream_error_type: 'overloaded_error',
+      },
+    ],
+  ] as [string, string, Partial<RequestEventWithPhase>][])(
+    'says who refused or ended a request: %s for %s',
+    (short, full, overrides) => {
+      render(
+        <RequestEventsTable
+          events={[event('a', overrides)]}
+          principalNameMap={principalNameMap}
+        />,
+      );
+      const cell = cellOf('a', 'Status');
+      const shown = cell.querySelector('[aria-hidden="true"]') ?? cell;
+      expect(shown.textContent).toBe(short);
+      expect(within(cell).getByTitle(full)).toBeDefined();
+      const heard = cell.querySelector('.sr-only') ?? cell;
+      expect(heard.textContent).toBe(full);
+    },
+  );
+
+  it('filters by the value of a cell without opening the request', async () => {
+    const user = userEvent.setup();
+    const onFilter = vi.fn();
+    const onSelect = vi.fn();
+    render(
+      <RequestEventsTable
+        events={[event('a', { principal_id: 'p1', model: 'gpt-6' })]}
+        principalNameMap={new Map([['p1', 'Ada']])}
+        onFilter={onFilter}
+        onSelect={onSelect}
+      />,
+    );
+    await user.click(screen.getByRole('button', { name: 'Filter by Ada' }));
+    expect(onFilter).toHaveBeenCalledExactlyOnceWith(
+      'principal_id',
+      'p1',
+      'Ada',
+    );
+    expect(onSelect).not.toHaveBeenCalled();
   });
 
   it('renders two events with the same request_id but distinct event_id as separate rows', () => {
@@ -401,215 +599,6 @@ describe('RequestEventsTable', () => {
     expect(screen.getByText('500')).toBeDefined();
   });
 
-  it('renders explicit request-kind badges in a dedicated column including review labels', () => {
-    const events: RequestEventWithPhase[] = [
-      {
-        event_id: 'evt_advisor',
-        request_id: 'req_advisor',
-        ts: 1718553120,
-        status: 200,
-        duration_ms: 100,
-        model: 'claude-sonnet',
-        request_kind: 'advisor',
-        thread_id: 'session-advisor',
-        _phase: 'final',
-      },
-      {
-        event_id: 'evt_unclassified',
-        request_id: 'req_unclassified',
-        ts: 1718553121,
-        status: 200,
-        duration_ms: 100,
-        model: 'claude-sonnet',
-        _phase: 'final',
-      },
-      {
-        event_id: 'evt_review',
-        request_id: 'req_review',
-        ts: 1718553122,
-        status: 200,
-        duration_ms: 100,
-        model: 'gpt-6.2-sol',
-        request_kind: 'review',
-        service_tier: 'priority',
-        _phase: 'final',
-      },
-    ];
-
-    const { container } = render(
-      <RequestEventsTable
-        events={events}
-        principalNameMap={principalNameMap}
-      />,
-    );
-
-    const sessionChip = screen.getByTitle('session-advisor');
-    const requestKindBadge = screen.getByText('adv');
-    expect(sessionChip.closest('td')).not.toBe(requestKindBadge.closest('td'));
-    expect(screen.getByRole('columnheader', { name: 'Kind' })).toBeDefined();
-    expect(screen.queryByText('advisor')).toBeNull();
-    expect(screen.queryByText('main')).toBeNull();
-    expect(screen.getByText('review')).toBeDefined();
-
-    const kindColumnIndex = [
-      ...container.querySelectorAll('thead th'),
-    ].findIndex((th) => th.textContent === 'Kind');
-    const kindCol = container.querySelectorAll('colgroup col')[kindColumnIndex];
-    const kindWidth = kindCol?.getAttribute('style') ?? '';
-    expect(kindWidth).toContain('3.5rem');
-    const shareMatch = /\* (0\.\d+)/.exec(kindWidth);
-    const tableStyle =
-      container.querySelector('table')?.getAttribute('style') ?? '';
-    expect(tableStyle).toContain('--events-min-w: 43.25rem');
-    expect(tableStyle).toContain('--events-desktop-w: 64.25rem');
-    const tabletSpanMatch = /--events-tablet-span:\s*([\d.]+)rem/.exec(
-      tableStyle,
-    );
-    expect(
-      3.5 + Number(tabletSpanMatch?.[1]) * Number(shareMatch?.[1]),
-    ).toBeCloseTo(4.75, 5);
-    const unclassifiedRow = container.querySelectorAll('tbody > tr')[1];
-    expect(
-      unclassifiedRow.querySelectorAll('td')[kindColumnIndex].textContent,
-    ).toBe('—');
-  });
-
-  it('supports keyboard navigation and correctly identifies events with colliding request_id', async () => {
-    const user = userEvent.setup();
-    const events: RequestEventWithPhase[] = [
-      {
-        event_id: 'evt_1',
-        request_id: 'req_same',
-        ts: 1718553120,
-        ts_ms: 1718553120000,
-        status: 200,
-        duration_ms: 100,
-        _phase: 'final',
-      } satisfies RequestEventWithPhase,
-      {
-        event_id: 'evt_2',
-        request_id: 'req_same',
-        ts: 1718553121,
-        ts_ms: 1718553121000,
-        status: 500,
-        duration_ms: 150,
-        _phase: 'final',
-      } satisfies RequestEventWithPhase,
-    ];
-
-    render(
-      <RequestEventsTable
-        events={events}
-        principalNameMap={principalNameMap}
-      />,
-    );
-
-    const rows = screen.getAllByRole('row');
-    // rows[0] is header, rows[1] is evt_1, rows[2] is evt_2
-    const row1 = rows[1];
-    const row2 = rows[2];
-
-    expect(row1.getAttribute('tabIndex')).toBe('0');
-    expect(row2.getAttribute('tabIndex')).toBe('0');
-
-    // Initially neither is selected
-    expect(row1.getAttribute('aria-selected')).toBe('false');
-    expect(row2.getAttribute('aria-selected')).toBe('false');
-
-    row1.focus();
-    await user.keyboard('{Enter}');
-
-    expect(row1.getAttribute('aria-selected')).toBe('true');
-    expect(row2.getAttribute('aria-selected')).toBe('false');
-
-    const dialog1 = screen.getByRole('dialog');
-    expect(dialog1).toBeDefined();
-    expect(dialog1.textContent).toContain('200');
-
-    await user.keyboard('{Escape}');
-    expect(screen.queryByRole('dialog')).toBeNull();
-
-    row2.focus();
-    await user.keyboard(' ');
-
-    expect(row1.getAttribute('aria-selected')).toBe('false');
-    expect(row2.getAttribute('aria-selected')).toBe('true');
-
-    const dialog2 = screen.getByRole('dialog');
-    expect(dialog2).toBeDefined();
-    expect(dialog2.textContent).toContain('500');
-
-    await user.keyboard('{Escape}');
-    expect(screen.queryByRole('dialog')).toBeNull();
-  });
-
-  it('leaves Enter on a control inside the row to that control', async () => {
-    const user = userEvent.setup();
-    render(
-      <RequestEventsTable
-        events={[
-          {
-            event_id: 'evt_nested',
-            request_id: 'req_nested',
-            ts: 1718553120,
-            ts_ms: 1718553120000,
-            status: 200,
-            duration_ms: 100,
-            _phase: 'final',
-          } satisfies RequestEventWithPhase,
-        ]}
-        principalNameMap={principalNameMap}
-      />,
-    );
-
-    screen.getByRole('button', { name: /^Latency .* show breakdown$/ }).focus();
-    await user.keyboard('{Enter}');
-
-    expect(screen.queryByRole('dialog', { name: 'Request detail' })).toBeNull();
-    expect(screen.getByText('Latency by responsibility')).toBeDefined();
-  });
-
-  it.each(['click', 'Enter', 'Space'] as const)(
-    'anchors the range on %s without opening the request drawer',
-    async (gesture) => {
-      const user = userEvent.setup();
-      const onAnchorRange = vi.fn();
-      const timestamp = 1718553120000;
-      render(
-        <RequestEventsTable
-          events={[
-            {
-              event_id: 'evt_anchor',
-              request_id: 'req_anchor',
-              ts: timestamp / 1000,
-              ts_ms: timestamp,
-              status: 200,
-              duration_ms: 100,
-              _phase: 'final',
-            },
-          ]}
-          principalNameMap={principalNameMap}
-          onAnchorRange={onAnchorRange}
-        />,
-      );
-
-      const anchor = screen.getByRole('button', {
-        name: 'Show ±5m around this request',
-      });
-      if (gesture === 'click') {
-        await user.click(anchor);
-      } else {
-        anchor.focus();
-        await user.keyboard(gesture === 'Enter' ? '{Enter}' : ' ');
-      }
-
-      expect(onAnchorRange).toHaveBeenCalledExactlyOnceWith(timestamp, 300);
-      expect(
-        screen.queryByRole('dialog', { name: 'Request detail' }),
-      ).toBeNull();
-    },
-  );
-
   it('handles JS int overflow gracefully', () => {
     const events: RequestEventWithPhase[] = [
       {
@@ -642,149 +631,6 @@ describe('RequestEventsTable', () => {
     // Should contain em-dash for overflowed values
     const dashes = screen.getAllByText('—');
     expect(dashes.length).toBeGreaterThan(0);
-  });
-
-  it('keeps the session and kind columns when every row is null', () => {
-    const base = {
-      ts: 1718553120,
-      status: 200,
-      duration_ms: 100,
-      _phase: 'final',
-    } as const;
-    const { container } = render(
-      <RequestEventsTable
-        events={[
-          { ...base, event_id: 'evt_a', request_id: 'req_a', input_tokens: 10 },
-          { ...base, event_id: 'evt_b', request_id: 'req_b', input_tokens: 20 },
-        ]}
-        principalNameMap={principalNameMap}
-      />,
-    );
-    const headers = Array.from(
-      container.querySelectorAll('thead th'),
-      (th) => th.textContent,
-    );
-
-    expect(headers).toEqual(expect.arrayContaining(['Session', 'Kind']));
-    for (const column of ['Session', 'Kind']) {
-      const index = headers.indexOf(column);
-      for (const row of container.querySelectorAll('tbody > tr')) {
-        expect(row.querySelectorAll('td')[index].textContent).toBe('—');
-      }
-    }
-  });
-
-  it('shows the cache hit for every row with prompt tokens, including 0%', () => {
-    const base = {
-      ts: 1718553120,
-      status: 200,
-      duration_ms: 100,
-      _phase: 'final',
-    } as const;
-    render(
-      <RequestEventsTable
-        events={[
-          {
-            ...base,
-            event_id: 'evt_a',
-            request_id: 'req_a',
-            input_tokens: 10,
-            cache_read_input_tokens: 30,
-          },
-          { ...base, event_id: 'evt_b', request_id: 'req_b', input_tokens: 20 },
-          {
-            ...base,
-            event_id: 'evt_c',
-            request_id: 'req_c',
-            input_tokens: 1,
-            cache_read_input_tokens: 999,
-          },
-          { ...base, event_id: 'evt_d', request_id: 'req_d' },
-        ]}
-        principalNameMap={principalNameMap}
-      />,
-    );
-
-    const tokens = (name: string) => screen.getByRole('button', { name });
-    expect(
-      tokens('Tokens 40 in, 0 out, cache hit 75%, show breakdown').textContent,
-    ).toContain('75%');
-    expect(
-      tokens('Tokens 20 in, 0 out, cache hit 0%, show breakdown').textContent,
-    ).toContain('0%');
-    // A partial hit never rounds up to a full one.
-    expect(
-      tokens('Tokens 1.0k in, 0 out, cache hit 99%, show breakdown')
-        .textContent,
-    ).toContain('99%');
-    // No prompt tokens: nothing to hit, so no percentage.
-    expect(
-      tokens('Tokens 0 in, 0 out, show breakdown').textContent,
-    ).not.toContain('%');
-  });
-
-  it('gives rows of one session the same chip color and other sessions another', () => {
-    const base = {
-      ts: 1718553120,
-      status: 200,
-      duration_ms: 100,
-      _phase: 'final',
-    } as const;
-    render(
-      <RequestEventsTable
-        events={[
-          { ...base, event_id: 'a1', request_id: 'a1', thread_id: 'sess-a-1' },
-          { ...base, event_id: 'b1', request_id: 'b1', thread_id: 'sess-b-2' },
-          { ...base, event_id: 'a2', request_id: 'a2', thread_id: 'sess-a-1' },
-        ]}
-        principalNameMap={principalNameMap}
-      />,
-    );
-
-    const [a1, a2] = screen.getAllByTitle('sess-a-1');
-    const [b1] = screen.getAllByTitle('sess-b-2');
-    expect(a1.getAttribute('style')).toBe(a2.getAttribute('style'));
-    expect(a1.getAttribute('style')).not.toBe(b1.getAttribute('style'));
-  });
-
-  it('drops a leading claude- from model ids, keeping the full id', () => {
-    const events = [
-      {
-        event_id: 'evt_m',
-        request_id: 'req_m',
-        ts: 1718553120,
-        status: 200,
-        duration_ms: 100,
-        model: 'claude-sonnet-4-6',
-        _phase: 'final',
-      } satisfies RequestEventWithPhase,
-      {
-        event_id: 'evt_other',
-        request_id: 'req_other',
-        ts: 1718553121,
-        status: 200,
-        duration_ms: 100,
-        model: 'my-claude-proxy',
-        _phase: 'final',
-      } satisfies RequestEventWithPhase,
-    ];
-
-    const { container } = render(
-      <RequestEventsTable
-        events={events}
-        principalNameMap={principalNameMap}
-      />,
-    );
-    const model = container.querySelector(
-      'tbody span[title="claude-sonnet-4-6"]',
-    );
-    expect(model?.textContent).toBe('sonnet-4-6');
-    expect(model?.getAttribute('aria-label')).toBe('claude-sonnet-4-6');
-    // Only a leading prefix goes.
-    expect(
-      container.querySelector('tbody span[title="my-claude-proxy"]')
-        ?.textContent,
-    ).toBe('my-claude-proxy');
   });
 
   describe('Column widths', () => {
@@ -882,193 +728,36 @@ describe('RequestEventsTable', () => {
     });
   });
 
-  describe('Status cell', () => {
-    const statusCell = (container: HTMLElement, eventId: string) => {
-      const headers = Array.from(
-        container.querySelectorAll('thead th'),
-        (th) => th.textContent,
-      );
-      const row = screen.getByLabelText(`View request ${eventId}`);
-      return row.querySelectorAll('td')[headers.indexOf('Status')];
-    };
-    const visibleText = (cell: Element) => {
-      const clone = cell.cloneNode(true) as Element;
-      for (const hidden of clone.querySelectorAll('.sr-only')) hidden.remove();
-      return clone.textContent?.trim() ?? '';
-    };
-
-    it('never prints words, only an HTTP number or nothing', () => {
-      const base = {
-        ts: 1718553120,
-        ts_ms: 1718553120000,
-        duration_ms: 100,
-      } as const;
-      const events: RequestEventWithPhase[] = [
-        ...[200, 404, 503].map((status) => ({
-          ...base,
-          event_id: `s${status}`,
-          request_id: `s${status}`,
-          status,
-          _phase: 'final' as const,
-        })),
-        {
-          ...base,
-          event_id: 's0',
-          request_id: 's0',
-          status: 0,
-          error_code: 'terminal_dropped',
-          _phase: 'final',
-        },
-        {
-          ...base,
-          event_id: 's504',
-          request_id: 's504',
-          status: 504,
-          error_code: 'tower_timeout',
-          _phase: 'final',
-        },
-        {
-          ...base,
-          event_id: 's499',
-          request_id: 's499',
-          status: 499,
-          error_code: 'other_error',
-          _phase: 'final',
-        },
-        {
-          ...base,
-          event_id: 'sdisc',
-          request_id: 'sdisc',
-          status: 499,
-          error_code: 'client_closed_request',
-          _phase: 'final',
-        },
-        {
-          ...base,
-          event_id: 'ssem',
-          request_id: 'ssem',
-          status: 200,
-          error_code: 'upstream_stream_error',
-          upstream_error_type: 'overloaded_error',
-          _phase: 'final',
-        },
-        {
-          ...base,
-          event_id: 'spart',
-          request_id: 'spart',
-          status: 0,
-          duration_ms: 0,
-          _phase: 'partial',
-        },
-      ];
-      const { container } = render(
+  it('fills the table exactly and gives spare room to names before figures', () => {
+    const rect = vi.spyOn(Element.prototype, 'getBoundingClientRect');
+    const widthsAt = (px: number) => {
+      rect.mockReturnValue(new DOMRect(0, 0, px, 0));
+      const view = render(
         <RequestEventsTable
-          events={events}
+          events={[event('a')]}
           principalNameMap={principalNameMap}
         />,
       );
-
-      // Every fixture's event_id equals its request_id, the row's label key.
-      for (const event of events) {
-        expect(visibleText(statusCell(container, event.request_id))).toMatch(
-          /^(\d{1,3})?$/,
-        );
-      }
-    });
-
-    it('keeps the status icon a control that does not select the row', async () => {
-      const user = userEvent.setup();
-      const base = {
-        ts: 1718553120,
-        duration_ms: 100,
-        _phase: 'final',
-      } as const;
-      render(
-        <RequestEventsTable
-          events={[
-            {
-              ...base,
-              event_id: 'evt_disc',
-              request_id: 'req_disc',
-              status: 499,
-              error_code: 'client_closed_request',
-            },
-            {
-              ...base,
-              event_id: 'evt_sem',
-              request_id: 'req_sem',
-              status: 200,
-              error_code: 'upstream_stream_error',
-              upstream_error_type: 'overloaded_error',
-            },
-          ]}
-          principalNameMap={principalNameMap}
-        />,
+      const labels = headers();
+      const widths = Array.from(
+        view.container.querySelectorAll<HTMLElement>('colgroup > col'),
+        (col) => Number.parseFloat(col.style.width) * 16,
       );
-
-      await user.click(
-        screen.getByRole('button', { name: 'Client disconnected (HTTP 499)' }),
-      );
-      expect(
-        screen
-          .getByLabelText('View request evt_disc')
-          .getAttribute('aria-selected'),
-      ).toBe('false');
-      expect(
-        screen.queryByRole('dialog', { name: 'Request detail' }),
-      ).toBeNull();
-      expect(
-        await screen.findByText('HTTP 499 · client_closed_request'),
-      ).toBeDefined();
-      await user.keyboard('{Escape}');
-      await waitFor(() => {
-        expect(
-          screen.queryByText('HTTP 499 · client_closed_request'),
-        ).toBeNull();
-      });
-
-      screen
-        .getByRole('button', { name: 'overloaded_error (HTTP 200)' })
-        .focus();
-      await user.keyboard('{Enter}');
-
-      expect(
-        await screen.findByText(
-          'HTTP 200 · upstream_stream_error',
-          {},
-          { timeout: 1000 },
-        ),
-      ).toBeDefined();
-      expect(
-        screen
-          .getByLabelText('View request evt_sem')
-          .getAttribute('aria-selected'),
-      ).toBe('false');
-      expect(
-        screen.queryByRole('dialog', { name: 'Request detail' }),
-      ).toBeNull();
-    });
-  });
-
-  it('titles a long custom request kind with the raw kind', () => {
-    render(
-      <RequestEventsTable
-        events={[
-          {
-            event_id: 'evt_kind',
-            request_id: 'req_kind',
-            ts: 1718553120,
-            status: 200,
-            duration_ms: 100,
-            request_kind: 'custom-kind-abcdefgh',
-            _phase: 'final',
-          },
-        ]}
-        principalNameMap={principalNameMap}
-      />,
-    );
-
-    expect(screen.getByTitle('custom-kind-abcdefgh')).toBeDefined();
+      view.unmount();
+      return new Map(labels.map((name, index) => [name, widths[index] ?? 0]));
+    };
+    const total = (widths: Map<string, number>) =>
+      [...widths.values()].reduce((sum, value) => sum + value, 0);
+    const laptop = widthsAt(1152);
+    const full = widthsAt(1440);
+    rect.mockRestore();
+    expect(total(laptop)).toBeCloseTo(1152, 1);
+    expect(total(full)).toBeCloseTo(1440, 1);
+    const gain = (name: string) =>
+      (full.get(name) ?? 0) - (laptop.get(name) ?? 0);
+    for (const name of ['Principal', 'Upstream', 'Model'])
+      for (const figure of ['Tokens', 'Cost', 'Took'])
+        expect(gain(name)).toBeGreaterThan(gain(figure));
   });
 
   it('names empty principal, upstream and model cells for screen readers', () => {
@@ -1091,39 +780,6 @@ describe('RequestEventsTable', () => {
     expect(screen.getByText('No principal')).toBeDefined();
     expect(screen.getByText('No upstream')).toBeDefined();
     expect(screen.getByText('No model')).toBeDefined();
-  });
-
-  it('keeps the provider logo inside the bounded model column', () => {
-    const model = 'gemini-3.1-pro-preview-long-model-identifier';
-    const { container } = render(
-      <RequestEventsTable
-        events={[
-          {
-            event_id: 'bounded-model',
-            request_id: 'bounded-model-request',
-            status: 200,
-            duration_ms: 100,
-            ts: 1718553120,
-            event_kind: 'gemini_generate_content',
-            model,
-            _phase: 'final',
-          },
-        ]}
-        principalNameMap={principalNameMap}
-      />,
-    );
-    const table = container.querySelector('table');
-    expect(table?.className).toContain('table-fixed');
-    const modelText = container.querySelector(`span[title="${model}"]`);
-    expect(modelText?.className).toContain('min-w-0');
-    expect(modelText?.className).toContain('truncate');
-    const modelCell = modelText?.closest('td');
-    expect(modelCell?.className).toContain('overflow-hidden');
-    expect(modelCell?.className).not.toContain('@min-[60rem]/events:max-w-28!');
-    const logo = modelCell?.querySelector('[role="img"]');
-    expect(logo).not.toBeNull();
-    expect(logo?.getAttribute('class')).toContain('shrink-0');
-    expect(logo?.querySelector('svg')).not.toBeNull();
   });
 
   describe('Cost Tooltip', () => {
@@ -1163,7 +819,7 @@ describe('RequestEventsTable', () => {
 
       // Wait for the popover to appear (Hint has a 200ms delay)
       const inputLabel = await screen.findAllByText(
-        'Input',
+        'Uncached input',
         {},
         { timeout: 1000 },
       );
@@ -1174,8 +830,8 @@ describe('RequestEventsTable', () => {
       expect(tooltips.length).toBeGreaterThan(0);
 
       // Zero-cost and absent categories stay out of the popover.
-      expect(screen.queryByText('Cache create 5m')).toBeNull();
-      expect(screen.queryByText('Cache create 1h')).toBeNull();
+      expect(screen.queryByText('Cache write 5m')).toBeNull();
+      expect(screen.queryByText('Cache write 1h')).toBeNull();
       expect(screen.queryByText('Cache write 30m')).toBeNull();
       expect(screen.queryByText('Cache write 12h')).toBeNull();
 
@@ -1281,10 +937,10 @@ describe('RequestEventsTable', () => {
       // presenting muted rows, showing the note and em-dash Total.
       expect(screen.getByText('No billable cost')).toBeDefined();
       for (const label of [
-        'Input',
+        'Uncached input',
         'Output',
-        'Cache create 5m',
-        'Cache create 1h',
+        'Cache write 5m',
+        'Cache write 1h',
         'Cache read',
       ]) {
         expect(screen.queryByText(label)).toBeNull();
@@ -1295,49 +951,6 @@ describe('RequestEventsTable', () => {
   });
 
   describe('Badges', () => {
-    it('shows only the service tier badge in the table and keeps Gemini reasoning in the drawer', async () => {
-      const user = userEvent.setup();
-      const event = {
-        event_id: 'evt_gemini_metadata',
-        request_id: 'req_gemini_metadata',
-        ts: 1718553120,
-        ts_ms: 1718553120000,
-        status: 200,
-        duration_ms: 100,
-        model: 'gemini-2.5-pro',
-        thinking_level: 'HIGH',
-        thinking_budget_tokens: 1024,
-        thinking_tokens: 8200,
-        service_tier: 'PRIORITY',
-        _phase: 'final',
-      } satisfies RequestEventWithPhase;
-
-      render(
-        <RequestEventsTable
-          events={[event]}
-          principalNameMap={principalNameMap}
-        />,
-      );
-
-      const row = screen.getByRole('row', {
-        name: 'View request evt_gemini_metadata',
-      });
-      expect(within(row).getByText('priority')).toBeDefined();
-      expect(within(row).queryByText('high')).toBeNull();
-      expect(within(row).queryByText('high · 8.2k')).toBeNull();
-      expect(within(row).queryByText('low · 8.2k')).toBeNull();
-
-      await user.click(row);
-
-      expect(screen.queryByText('Thinking level')).toBeNull();
-      expect(
-        screen.getByText('Reasoning').parentElement?.textContent,
-      ).toContain('high · 8.2k');
-      expect(
-        screen.getByText('Service tier').parentElement?.textContent,
-      ).toContain('priority');
-    });
-
     it.each([
       ['claude-sonnet-4-5', undefined],
       ['gpt-5', undefined],
@@ -1642,69 +1255,6 @@ describe('RequestEventsTable', () => {
       expect(screen.queryByText('priority')).toBeNull();
       expect(screen.queryByText('standard')).toBeNull();
       expect(screen.queryByText('batch')).toBeNull();
-    });
-  });
-
-  describe('Responsive table floor and Cost cell edge padding', () => {
-    it('keeps min-w at the 43.25rem card threshold for 9-col and 10-col layouts without *:pr-0! on Cost and adapts SessionChip compactly', () => {
-      const event: RequestEventWithPhase = {
-        event_id: 'evt_floor',
-        request_id: 'req_floor',
-        ts: 1718553120,
-        ts_ms: 1718553120000,
-        status: 200,
-        duration_ms: 100,
-        thread_id: 'sess-abcdef123456',
-        cost_usd_micros: 4_000,
-        _phase: 'final',
-      };
-
-      const { container, rerender } = render(
-        <RequestEventsTable
-          events={[event]}
-          principalNameMap={principalNameMap}
-        />,
-      );
-
-      const tenColStyle =
-        container.querySelector('table')?.getAttribute('style') ?? '';
-      expect(tenColStyle).toContain('--events-min-w: 43.25rem');
-      expect(tenColStyle).toContain('--events-desktop-w: 64.25rem');
-      const tenColCostTd = container.querySelector('tbody tr td:last-child');
-      expect(tenColCostTd?.className.split(/\s+/)).not.toContain('*:pr-0!');
-      expect(tenColCostTd?.className.split(/\s+/)).toContain(
-        '@min-[43.25rem]/events:p-0!',
-      );
-      const tenColSessionChip = container.querySelector(
-        'tbody span[title="sess-abcdef123456"]',
-      );
-      expect(tenColSessionChip?.className.split(/\s+/)).toContain(
-        '@min-[43.25rem]/events:@max-[64.25rem]/events:px-1',
-      );
-
-      rerender(
-        <RequestEventsTable
-          events={[event]}
-          principalNameMap={principalNameMap}
-          columns={{ principal: false }}
-        />,
-      );
-
-      const nineColStyle =
-        container.querySelector('table')?.getAttribute('style') ?? '';
-      expect(nineColStyle).toContain('--events-min-w: 43.25rem');
-      expect(nineColStyle).toContain('--events-desktop-w: 57.5rem');
-      const nineColCostTd = container.querySelector('tbody tr td:last-child');
-      expect(nineColCostTd?.className.split(/\s+/)).not.toContain('*:pr-0!');
-      expect(nineColCostTd?.className.split(/\s+/)).toContain(
-        '@min-[57.5rem]/events:last:*:pr-4',
-      );
-      const nineColSessionChip = container.querySelector(
-        'tbody span[title="sess-abcdef123456"]',
-      );
-      expect(nineColSessionChip?.className.split(/\s+/)).toContain(
-        '@min-[43.25rem]/events:@max-[57.5rem]/events:px-1',
-      );
     });
   });
 });

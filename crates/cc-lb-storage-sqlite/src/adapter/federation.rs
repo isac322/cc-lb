@@ -1,5 +1,6 @@
 use async_trait::async_trait;
 use cc_lb_storage_api::{
+    FederationConnectChange, FederationConnectChoice, FederationConnectRecord,
     FederationIssuerCreate, FederationIssuerRecord, FederationIssuerUpdate, FederationMappingMode,
     FederationMatchClaims, FederationRuleCreate, FederationRuleRecord, FederationRuleUpdate,
     FederationSigningKeyCreate, FederationSigningKeyRecord, FederationStore, JitIdentityOutcome,
@@ -233,6 +234,15 @@ impl FederationStore for SqliteStorage {
             return Err(revision_conflict("federation issuer", current_rev));
         }
 
+        // The foreign keys drop the issuer from the choice; count that change.
+        sqlx::query(
+            "UPDATE federation_connect_v1 SET revision = revision + 1 WHERE default_issuer_id = ?1 OR EXISTS (SELECT 1 FROM federation_connect_hidden_v1 WHERE issuer_id = ?1)",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?;
+
         let result = sqlx::query("DELETE FROM federation_issuers_v1 WHERE id = ? AND revision = ?")
             .bind(id)
             .bind(u64_to_i64(expected_revision, "federation_issuer.revision")?)
@@ -246,6 +256,60 @@ impl FederationStore for SqliteStorage {
         }
         tx.commit().await.map_err(map_sqlx_error)?;
         Ok(true)
+    }
+
+    async fn get_federation_connect(&self) -> StorageResult<FederationConnectRecord> {
+        let mut conn = self.pool().acquire().await.map_err(map_sqlx_error)?;
+        read_connect(&mut conn).await
+    }
+
+    async fn update_federation_connect(
+        &self,
+        expected_revision: u64,
+        choice: FederationConnectChoice,
+    ) -> StorageResult<FederationConnectChange> {
+        choice.validate()?;
+        let mut tx = self.begin_immediate().await?;
+        let current = read_connect(&mut tx).await?;
+        if current.revision != expected_revision {
+            return Err(revision_conflict("federation connect", current.revision));
+        }
+        let unknown: Option<String> = sqlx::query_scalar(
+            "SELECT value FROM json_each(?) WHERE value NOT IN (SELECT id FROM federation_issuers_v1) LIMIT 1",
+        )
+        .bind(serde_json::to_string(&choice.issuer_ids())?)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?;
+        if let Some(id) = unknown {
+            return Err(choice.unknown_issuer(&id));
+        }
+        sqlx::query(
+            "UPDATE federation_connect_v1 SET default_issuer_id = ?, revision = revision + 1 WHERE id = 1",
+        )
+        .bind(&choice.default_issuer_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?;
+        sqlx::query("DELETE FROM federation_connect_hidden_v1")
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_error)?;
+        sqlx::query(
+            "INSERT INTO federation_connect_hidden_v1 (issuer_id) SELECT value FROM json_each(?)",
+        )
+        .bind(serde_json::to_string(&choice.hidden_issuer_ids)?)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?;
+        tx.commit().await.map_err(map_sqlx_error)?;
+        Ok(FederationConnectChange {
+            before: current.choice,
+            after: FederationConnectRecord {
+                choice,
+                revision: expected_revision + 1,
+            },
+        })
     }
 
     // Audience integrity is checked in the same write transaction as each rule.
@@ -984,6 +1048,22 @@ fn validate_signing_key_create(input: &FederationSigningKeyCreate) -> StorageRes
         &input.private_key_ciphertext,
     )?;
     Ok(())
+}
+
+async fn read_connect(conn: &mut sqlx::SqliteConnection) -> StorageResult<FederationConnectRecord> {
+    let (default_issuer_id, hidden, revision): (Option<String>, String, i64) = sqlx::query_as(
+        "SELECT default_issuer_id, (SELECT json_group_array(issuer_id) FROM federation_connect_hidden_v1), revision FROM federation_connect_v1 WHERE id = 1",
+    )
+    .fetch_one(conn)
+    .await
+    .map_err(map_sqlx_error)?;
+    Ok(FederationConnectRecord {
+        choice: FederationConnectChoice {
+            default_issuer_id,
+            hidden_issuer_ids: serde_json::from_str(&hidden)?,
+        },
+        revision: i64_to_u64(revision, "federation_connect.revision")?,
+    })
 }
 
 fn issuer_from_row(row: SqliteRow) -> StorageResult<FederationIssuerRecord> {

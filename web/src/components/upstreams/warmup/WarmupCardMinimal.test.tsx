@@ -1,7 +1,11 @@
-import { act, cleanup, render, screen, within } from '@testing-library/react';
+import { act, cleanup, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import type { ComponentProps } from 'react';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { AuthSessionProvider } from '../../../lib/authSession';
 import * as queries from '../../../lib/queries';
+import { renderRouted } from '../../../lib/test-utils/routed';
+import { upstreamStatesOf } from '../../../lib/test-utils/upstream-states';
 import {
   makeFireNowLeaseHeld,
   makeFireNowSuccess,
@@ -11,7 +15,14 @@ import {
   makeWarmupLane,
   makeWarmupSummary,
 } from '../../../lib/test-utils/warmup-fixtures';
+import { undoToast } from '../../kit/undoToast';
 import { WarmupCardMinimal } from './WarmupCardMinimal';
+
+vi.mock('../../kit/undoToast', () => ({ undoToast: vi.fn() }));
+
+vi.mock('../../../lib/hooks/useUpstreamStates', () => ({
+  useUpstreamStates: () => upstreamStatesOf(),
+}));
 
 vi.mock('../../../lib/queries', async () => {
   const actual = await vi.importActual<Record<string, unknown>>(
@@ -30,6 +41,23 @@ vi.mock('../../../lib/queries', async () => {
 vi.mock('./WarmupHistoryDrawer', () => ({
   WarmupHistoryDrawer: () => null,
 }));
+
+const VIEWER: ComponentProps<typeof AuthSessionProvider>['session'] = {
+  authority: 'issuer',
+  subject: 'viewer',
+  kind: 'human',
+  provider_id: 'access',
+  auth_mode: 'external',
+  mode: 'enforce',
+  permissions: ['upstreams:read'],
+  email: null,
+  display_name: null,
+  expires_at_unix_secs: null,
+  catalog_epoch: 1,
+  actor_id: 'viewer-id',
+  actor_etag: 2,
+  settings_etag: 3,
+};
 
 const upstream = makeOauthUpstream();
 
@@ -76,6 +104,7 @@ beforeEach(() => {
   vi.mocked(queries.useUpdateUpstreamWarmupSettings).mockReturnValue({
     isPending: false,
     mutate: vi.fn(),
+    mutateAsync: vi.fn(async () => upstream),
   } as never);
   vi.mocked(queries.useClearUpstreamWarmupDialectPlugin).mockReturnValue({
     isPending: false,
@@ -95,21 +124,27 @@ describe('WarmupCardMinimal provider availability', () => {
   test.each(['anthropic_oauth', 'openai_oauth', 'gemini_oauth'] as const)(
     '%s shows an enabled warmup control, status and history',
     (kind) => {
-      render(<WarmupCardMinimal upstream={makeOauthUpstream({ kind })} />);
+      renderRouted(
+        <WarmupCardMinimal upstream={makeOauthUpstream({ kind })} />,
+      );
 
-      const toggle = screen.getByRole('switch', { name: 'Toggle warmup' });
-      expect((toggle as HTMLInputElement).checked).toBe(true);
+      const toggle = screen.getByRole('switch', { name: 'Warm-up' });
+      expect(
+        toggle.getAttribute('aria-checked') ??
+          String((toggle as HTMLInputElement).checked),
+      ).toBe('true');
       expect((toggle as HTMLInputElement).disabled).toBe(false);
       expect(screen.getByTestId('warmup-status-value').textContent).toBe(
         'Healthy',
       );
       expect(screen.getByRole('button', { name: 'History' })).toBeTruthy();
       expect(
-        (screen.getByRole('button', { name: 'Fire now' }) as HTMLButtonElement)
-          .disabled,
+        (
+          screen.getByRole('button', {
+            name: /^Run (now|warm-up)$/,
+          }) as HTMLButtonElement
+        ).disabled,
       ).toBe(false);
-      expect(screen.getByTestId('warmup-plugin-row')).toBeTruthy();
-      expect(screen.getByRole('button', { name: 'Warm-up help' })).toBeTruthy();
     },
   );
 
@@ -121,7 +156,7 @@ describe('WarmupCardMinimal provider availability', () => {
         config_set: true,
       };
       setSummaryQuery(makeSummary(makeAttempt(), plugin), false);
-      render(
+      renderRouted(
         <WarmupCardMinimal
           upstream={makeOauthUpstream({ kind, warmup_dialect_plugin: plugin })}
         />,
@@ -149,27 +184,37 @@ describe('WarmupCardMinimal current plugin config', () => {
         pending ? undefined : makeSummary(makeAttempt(), configuredPlugin),
         pending,
       );
-      render(
+      renderRouted(
         <WarmupCardMinimal
           upstream={makeOauthUpstream({
             warmup_dialect_plugin: configuredPlugin,
           })}
         />,
       );
-      expect(screen.getByText('Plugin config set')).toBeDefined();
+      expect(screen.getByText('with its own settings')).toBeDefined();
       expect(
         screen.queryByRole('button', { name: 'View plugin config' }),
       ).toBeNull();
     },
   );
 
+  test('without a plugin that fits, the row says None and leads to Plugins', () => {
+    renderRouted(<WarmupCardMinimal upstream={upstream} />);
+
+    const row = within(screen.getByTestId('warmup-plugin-row'));
+    expect(row.getByText('None')).toBeDefined();
+    expect(
+      row.getByRole('link', { name: 'Plugins' }).getAttribute('href'),
+    ).toMatch(/^\/plugins/);
+  });
+
   test('toggling warm-up omits the configured plugin', async () => {
-    const mutate = vi.fn();
+    const mutateAsync = vi.fn(async () => upstream);
     vi.mocked(queries.useUpdateUpstreamWarmupSettings).mockReturnValue({
       isPending: false,
-      mutate,
+      mutateAsync,
     } as never);
-    render(
+    renderRouted(
       <WarmupCardMinimal
         upstream={makeOauthUpstream({
           warmup_dialect_plugin: configuredPlugin,
@@ -178,13 +223,9 @@ describe('WarmupCardMinimal current plugin config', () => {
     );
     await userEvent
       .setup()
-      .click(screen.getByRole('switch', { name: 'Toggle warmup' }));
-    expect(mutate).toHaveBeenCalledWith(
+      .click(screen.getByRole('switch', { name: 'Warm-up' }));
+    expect(mutateAsync).toHaveBeenCalledWith(
       expect.objectContaining({ body: { warmup_enabled: false } }),
-      expect.any(Object),
-    );
-    expect(mutate.mock.calls[0]?.[0].body).not.toHaveProperty(
-      'warmup_dialect_plugin',
     );
   });
 });
@@ -229,7 +270,7 @@ test.each(['anthropic_oauth', 'openai_oauth', 'gemini_oauth'] as const)(
       data: { entries },
       isPending: false,
     } as never);
-    render(<WarmupCardMinimal upstream={makeOauthUpstream({ kind })} />);
+    renderRouted(<WarmupCardMinimal upstream={makeOauthUpstream({ kind })} />);
     const user = userEvent.setup();
     await user.click(screen.getByTestId('warmup-plugin-select'));
     expect(await screen.findByRole('option', { name: provider })).toBeTruthy();
@@ -241,7 +282,7 @@ test.each(['anthropic_oauth', 'openai_oauth', 'gemini_oauth'] as const)(
     await user.click(screen.getByRole('option', { name: provider }));
     expect(
       vi.mocked(queries.useUpdateUpstreamWarmupSettings).mock.results.at(-1)
-        ?.value.mutate,
+        ?.value.mutateAsync,
     ).toHaveBeenCalledWith(
       expect.objectContaining({
         body: {
@@ -251,134 +292,161 @@ test.each(['anthropic_oauth', 'openai_oauth', 'gemini_oauth'] as const)(
           },
         },
       }),
-      expect.any(Object),
     );
   },
 );
 
-/**
- * The badge inside the Last run field: the StatusBadge wrapper that carries the
- * text color class, plus its `.status-dot` span.
- */
-function lastRunBadge(label: string) {
-  const lastRun = screen.getByTestId('warmup-last');
-  const labelEl = within(lastRun).getByText(label);
-  const badge = labelEl.parentElement;
-  const dot = badge?.querySelector('.status-dot');
-  return { badge, dot };
-}
-describe('WarmupCardMinimal last-run status colors', () => {
-  test('success renders the green outcome', () => {
-    setSummaryQuery(makeSummary(makeAttempt({ status: 'success' })), false);
-    render(<WarmupCardMinimal upstream={upstream} />);
-
-    const { badge, dot } = lastRunBadge('Success');
-    expect(dot?.classList.contains('ok')).toBe(true);
-    expect(badge?.classList.contains('text-traffic-success-text')).toBe(true);
-  });
-
-  test('transient failure renders warn amber', () => {
-    setSummaryQuery(
-      makeSummary(
-        makeAttempt({
-          status: 'transient_failure',
-          reason: 'upstream_5xx',
-          http_status: 503,
-        }),
-      ),
-      false,
-    );
-    render(<WarmupCardMinimal upstream={upstream} />);
-
-    const { badge, dot } = lastRunBadge('Retrying');
-    expect(dot?.classList.contains('warn')).toBe(true);
-    expect(badge?.classList.contains('text-warn-text')).toBe(true);
-  });
-
-  test('permanent failure renders danger', () => {
-    setSummaryQuery(
-      makeSummary(
-        makeAttempt({
-          status: 'permanent_failure',
-          reason: 'auth_failed',
-          http_status: 401,
-        }),
-      ),
-      false,
-    );
-    render(<WarmupCardMinimal upstream={upstream} />);
-
-    const { badge, dot } = lastRunBadge('Failed');
-    expect(dot?.classList.contains('danger')).toBe(true);
-    expect(badge?.classList.contains('text-danger-text')).toBe(true);
-  });
-
-  test('skipped renders neutral, not a green success', () => {
-    setSummaryQuery(
-      makeSummary(
-        makeAttempt({ status: 'skipped', reason: 'upstream_disabled' }),
-      ),
-      false,
-    );
-    render(<WarmupCardMinimal upstream={upstream} />);
-
-    const { badge, dot } = lastRunBadge('Skipped');
-    expect(dot?.classList.contains('neutral')).toBe(true);
-    expect(dot?.classList.contains('ok')).toBe(false);
-    expect(badge?.classList.contains('text-traffic-success-text')).toBe(false);
-    expect(badge?.classList.contains('text-text-muted')).toBe(true);
-  });
-
-  test('last-run timestamp stays neutral metadata, not status-colored', () => {
-    render(<WarmupCardMinimal upstream={upstream} />);
-
-    const lastRun = screen.getByTestId('warmup-last');
-    const trigger = within(lastRun).getByRole('button', {
-      name: 'Open last warm-up attempt detail',
+describe('changing the request plugin', () => {
+  const entry = {
+    id: 'shape-a',
+    name: 'Shape A',
+    supported_slots: ['shape'],
+    hook_metadata: { shape_anthropic: {} },
+  };
+  const using = (config_set: boolean) =>
+    makeOauthUpstream({
+      warmup_dialect_plugin: { wasm_registry_id: 'shape-a', config_set },
     });
-    // The badge carries the state color; the timestamp next to it does not.
-    const stamps = trigger.querySelectorAll('span.cursor-help');
-    expect(stamps.length).toBeGreaterThan(0);
-    for (const el of stamps) {
-      for (const cls of [
-        'text-warn-text',
-        'text-danger-text',
-        'text-traffic-success-text',
-      ]) {
-        expect(el.classList.contains(cls)).toBe(false);
-      }
-    }
+  let put: ReturnType<typeof vi.fn>;
+  let clear: ReturnType<typeof vi.fn>;
+  const choose = async (name: string) => {
+    const user = userEvent.setup();
+    await user.click(screen.getByTestId('warmup-plugin-select'));
+    await user.click(await screen.findByRole('option', { name }));
+  };
+
+  beforeEach(() => {
+    put = vi.fn(async () => ({ ...upstream, spec_revision: 9 }));
+    clear = vi.fn(async () => ({ ...upstream, spec_revision: 9 }));
+    vi.mocked(queries.usePluginRegistry).mockReturnValue({
+      data: { entries: [entry] },
+      isPending: false,
+    } as never);
+    vi.mocked(queries.useUpdateUpstreamWarmupSettings).mockReturnValue({
+      isPending: false,
+      mutateAsync: put,
+    } as never);
+    vi.mocked(queries.useClearUpstreamWarmupDialectPlugin).mockReturnValue({
+      isPending: false,
+      mutateAsync: clear,
+    } as never);
   });
 
-  test('an enabled warm-up with no attempts stays neutral — Never, no dot', () => {
+  test('adding applies at once, keeps focus and can be undone', async () => {
+    const { rerender } = renderRouted(
+      <WarmupCardMinimal upstream={makeOauthUpstream()} />,
+    );
+    await choose('Shape A');
+    await vi.waitFor(() => expect(undoToast).toHaveBeenCalledTimes(1));
+    rerender(<WarmupCardMinimal upstream={using(false)} />);
+    expect(document.activeElement).toBe(
+      screen.getByRole('combobox', { name: 'Request plugin' }),
+    );
+    vi.mocked(undoToast).mock.lastCall?.[0].onUndo();
+    await vi.waitFor(() => expect(clear).toHaveBeenCalled());
+    expect(clear).toHaveBeenCalledWith({ id: upstream.id, spec_revision: 9 });
+  });
+
+  test('removing applies at once and can be undone', async () => {
+    renderRouted(<WarmupCardMinimal upstream={using(false)} />);
+    await choose('None, default request');
+    await vi.waitFor(() => expect(undoToast).toHaveBeenCalledTimes(1));
+    expect(clear).toHaveBeenCalledTimes(1);
+    vi.mocked(undoToast).mock.lastCall?.[0].onUndo();
+    await vi.waitFor(() => expect(put).toHaveBeenCalled());
+    expect(put).toHaveBeenCalledWith(
+      expect.objectContaining({
+        body: {
+          warmup_dialect_plugin: { wasm_registry_id: 'shape-a', config: {} },
+        },
+      }),
+    );
+  });
+
+  test('asks first when saved plugin settings would be lost', async () => {
+    renderRouted(<WarmupCardMinimal upstream={using(true)} />);
+    await choose('None, default request');
+    const dialog = await screen.findByRole('alertdialog');
+    expect(clear).not.toHaveBeenCalled();
+    await userEvent
+      .setup()
+      .click(within(dialog).getByRole('button', { name: 'Remove plugin' }));
+    await vi.waitFor(() => expect(clear).toHaveBeenCalledTimes(1));
+    expect(undoToast).not.toHaveBeenCalled();
+  });
+});
+
+describe('WarmupCardMinimal last run', () => {
+  test.each([
+    [makeAttempt(), 'Worked', null],
+    [
+      makeAttempt({
+        status: 'transient_failure',
+        reason: 'upstream_5xx',
+        http_status: 503,
+      }),
+      'Failed, will retry',
+      'provider server error (5xx)',
+    ],
+    [
+      makeAttempt({
+        status: 'permanent_failure',
+        reason: 'auth_failed',
+        http_status: 401,
+      }),
+      'Failed',
+      'sign-in rejected (401)',
+    ],
+    [
+      makeAttempt({ status: 'skipped', reason: 'upstream_disabled' }),
+      'Skipped',
+      'upstream turned off',
+    ],
+  ])('says how the last run ended and why', (attempt, outcome, reason) => {
+    setSummaryQuery(makeSummary(attempt), false);
+    renderRouted(<WarmupCardMinimal upstream={upstream} />);
+    const lastRun = within(
+      screen.getByTestId('warmup-last').parentElement as HTMLElement,
+    );
+    expect(lastRun.getByText(outcome)).toBeDefined();
+    if (reason)
+      expect(
+        lastRun.getByText(new RegExp(reason.replace(/[()]/g, '\\$&'))),
+      ).toBeDefined();
+  });
+
+  test('without a run it says Never', () => {
     setSummaryQuery(
       makeWarmupSummary([makeWarmupLane()], { upstreamId: upstream.id }),
       false,
     );
-    render(
+    renderRouted(
       <WarmupCardMinimal
         upstream={makeOauthUpstream({ last_warmup_at_unix_secs: null })}
       />,
     );
-
-    const lastRun = screen.getByTestId('warmup-last');
-    const never = lastRun.querySelector('.text-text-muted');
-    expect(never?.textContent).toBe('Never');
-    expect(lastRun.querySelector('.status-dot')).toBeNull();
+    expect(
+      within(screen.getByTestId('warmup-last')).getByText('Never'),
+    ).toBeDefined();
   });
 
-  test('an enabled warm-up awaiting its first attempt shows live Pending', () => {
-    setSummaryQuery(
-      makeWarmupSummary([makeWarmupLane()], { upstreamId: upstream.id }),
-      false,
+  test('a role that may not change upstreams can neither run nor switch it', () => {
+    renderRouted(
+      <AuthSessionProvider session={VIEWER} refreshSession={async () => {}}>
+        <WarmupCardMinimal upstream={upstream} />
+      </AuthSessionProvider>,
     );
-    render(<WarmupCardMinimal upstream={upstream} />);
-
-    const statusValue = screen.getByTestId('warmup-status-value');
-    expect(statusValue.textContent).toBe('Pending');
-    const dot = statusValue.querySelector('.status-dot');
-    expect(dot?.classList.contains('live')).toBe(true);
-    expect(dot?.classList.contains('neutral')).toBe(false);
+    // Reachable, so that the reason can be read by keyboard.
+    expect(
+      screen
+        .getByRole('button', { name: 'Run now' })
+        .getAttribute('aria-disabled'),
+    ).toBe('true');
+    expect(screen.getByText('Your role cannot run a warm-up.')).toBeDefined();
+    expect(
+      screen.getByRole<HTMLButtonElement>('switch', { name: 'Warm-up' })
+        .disabled,
+    ).toBe(true);
   });
 });
 
@@ -402,12 +470,22 @@ function success(lane: queries.WarmupLane): queries.WarmupAttempt {
 }
 
 describe('WarmupCardMinimal lanes', () => {
+  test.each([
+    ['warm-up', { warmup_enabled: false }],
+    ['the upstream', { enabled: false }],
+  ])('promises no next run while %s is off', (_, off) => {
+    renderRouted(<WarmupCardMinimal upstream={makeOauthUpstream(off)} />);
+
+    expect(screen.getByTestId('warmup-last').textContent).toContain('Worked');
+    expect(screen.queryByText('Next run')).toBeNull();
+  });
+
   test('a single-lane upstream keeps the plain Next run / Last run grid', () => {
-    render(<WarmupCardMinimal upstream={upstream} />);
+    renderRouted(<WarmupCardMinimal upstream={upstream} />);
 
     expect(screen.queryByTestId('warmup-lanes')).toBeNull();
     expect(screen.getByTestId('warmup-next-value')).toBeTruthy();
-    expect(screen.getByTestId('warmup-last').textContent).toContain('Success');
+    expect(screen.getByTestId('warmup-last').textContent).toContain('Worked');
     expect(screen.queryByText('Gemini models')).toBeNull();
     expect(screen.queryByText('Claude and GPT-OSS models')).toBeNull();
   });
@@ -423,7 +501,7 @@ describe('WarmupCardMinimal lanes', () => {
       }),
       false,
     );
-    render(<WarmupCardMinimal upstream={gemini} />);
+    renderRouted(<WarmupCardMinimal upstream={gemini} />);
 
     const primaryRow = screen.getByTestId('warmup-lane-primary');
     const thirdRow = screen.getByTestId('warmup-lane-third_party');
@@ -431,16 +509,15 @@ describe('WarmupCardMinimal lanes', () => {
     expect(
       within(thirdRow).getByText('Claude and GPT-OSS models'),
     ).toBeTruthy();
-    expect(within(primaryRow).getByText('Gemini 5h')).toBeTruthy();
-    expect(within(primaryRow).getByText('Gemini 7d')).toBeTruthy();
-    expect(within(primaryRow).queryByText('Claude·OSS 5h')).toBeNull();
-    expect(within(thirdRow).getByText('Claude·OSS 5h')).toBeTruthy();
-    expect(within(thirdRow).getByText('Claude·OSS 7d')).toBeTruthy();
+    expect(within(primaryRow).getByText('5-hour limit')).toBeTruthy();
+    expect(within(primaryRow).getByText('Weekly limit')).toBeTruthy();
+    expect(within(thirdRow).getByText('5-hour limit')).toBeTruthy();
+    expect(within(thirdRow).getByText('Weekly limit')).toBeTruthy();
     expect(screen.getByTestId('warmup-last-primary').textContent).toContain(
-      'Success',
+      'Worked',
     );
     expect(screen.getByTestId('warmup-last-third_party').textContent).toContain(
-      'Retrying',
+      'Failed, will retry',
     );
     expect(screen.getByTestId('warmup-next-value-primary')).toBeTruthy();
     expect(screen.getByTestId('warmup-next-value-third_party')).toBeTruthy();
@@ -456,17 +533,14 @@ describe('WarmupCardMinimal lanes', () => {
       }),
       false,
     );
-    render(<WarmupCardMinimal upstream={gemini} />);
+    renderRouted(<WarmupCardMinimal upstream={gemini} />);
 
     const primaryRow = screen.getByTestId('warmup-lane-primary');
-    expect(within(primaryRow).getByText('Gemini 7d')).toBeTruthy();
-    expect(within(primaryRow).queryByText('Gemini 5h')).toBeNull();
-    expect(
-      primaryRow.querySelectorAll('[data-slot="window-swatch"]'),
-    ).toHaveLength(1);
+    expect(within(primaryRow).getByText('Weekly limit')).toBeTruthy();
+    expect(within(primaryRow).queryByText('5-hour limit')).toBeNull();
   });
 
-  test('an ineligible lane reads "Not reported by this account" and leaves the badge alone', () => {
+  test('an ineligible lane says so and leaves the badge alone', () => {
     setSummaryQuery(
       makeGeminiWarmupSummary({
         upstreamId: gemini.id,
@@ -481,70 +555,66 @@ describe('WarmupCardMinimal lanes', () => {
       }),
       false,
     );
-    render(<WarmupCardMinimal upstream={gemini} />);
+    renderRouted(<WarmupCardMinimal upstream={gemini} />);
 
     const thirdRow = screen.getByTestId('warmup-lane-third_party');
-    expect(thirdRow.textContent).toContain('Not reported by this account');
-    expect(thirdRow.querySelector('[data-slot="window-swatch"]')).toBeNull();
+    expect(thirdRow.textContent).toContain('not reported by this account');
     expect(within(thirdRow).queryByText('Next run')).toBeNull();
     expect(screen.getByTestId('warmup-status-value').textContent).toBe(
       'Healthy',
     );
-    expect(screen.queryByTestId('warmup-failure-panel')).toBeNull();
   });
 
   test.each([
-    [['Healthy', 'Degraded'], 'Degraded'],
-    [['Down', 'Degraded'], 'Down'],
-    [['Pending', 'Healthy'], 'Pending'],
-    [['Healthy', 'Idle'], 'Idle'],
+    [['Healthy', 'Degraded'], 'Retrying'],
+    [['Down', 'Degraded'], 'Failing'],
+    [['Pending', 'Healthy'], 'Healthy'],
+    [['Pending', 'Pending'], 'Not run yet'],
+    [['Idle', 'Pending'], 'Idle'],
     [['Healthy', 'Healthy'], 'Healthy'],
-  ] as const)(
-    'lanes %j show the worst lane %s in the header badge',
-    (states, expected) => {
-      const attemptsFor = (
-        lane: queries.WarmupLane,
-        state: (typeof states)[number],
-      ): queries.WarmupAttempt[] => {
-        switch (state) {
-          case 'Healthy':
-            return [success(lane)];
-          case 'Degraded':
-            return [failure(lane, 'transient_failure')];
-          case 'Down':
-            return [failure(lane, 'permanent_failure')];
-          case 'Idle':
-            return [
-              makeAttempt({
-                id: `${lane}-skip`,
-                lane,
-                status: 'skipped',
-                reason: 'quota_group_unavailable',
-              }),
-            ];
-          case 'Pending':
-            return [];
-        }
-      };
-      setSummaryQuery(
-        makeGeminiWarmupSummary({
-          upstreamId: gemini.id,
-          primary: { recent_attempts: attemptsFor('primary', states[0]) },
-          thirdParty: {
-            recent_attempts: attemptsFor('third_party', states[1]),
-          },
-        }),
-        false,
-      );
-      render(<WarmupCardMinimal upstream={gemini} />);
+  ] as const)('lanes %j read %s beside the title', (states, expected) => {
+    const attemptsFor = (
+      lane: queries.WarmupLane,
+      state: (typeof states)[number],
+    ): queries.WarmupAttempt[] => {
+      switch (state) {
+        case 'Healthy':
+          return [success(lane)];
+        case 'Degraded':
+          return [failure(lane, 'transient_failure')];
+        case 'Down':
+          return [failure(lane, 'permanent_failure')];
+        case 'Idle':
+          return [
+            makeAttempt({
+              id: `${lane}-skip`,
+              lane,
+              status: 'skipped',
+              reason: 'quota_group_unavailable',
+            }),
+          ];
+        case 'Pending':
+          return [];
+      }
+    };
+    setSummaryQuery(
+      makeGeminiWarmupSummary({
+        upstreamId: gemini.id,
+        primary: { recent_attempts: attemptsFor('primary', states[0]) },
+        thirdParty: {
+          recent_attempts: attemptsFor('third_party', states[1]),
+        },
+      }),
+      false,
+    );
+    renderRouted(<WarmupCardMinimal upstream={gemini} />);
 
-      expect(screen.getByTestId('warmup-status-value').textContent).toBe(
-        expected,
-      );
-    },
-  );
+    expect(screen.getByTestId('warmup-status-value').textContent).toBe(
+      expected,
+    );
+  });
 
-  test('each failing lane gets its own named failure panel', () => {
+  test('each failing model group says why', () => {
     setSummaryQuery(
       makeGeminiWarmupSummary({
         upstreamId: gemini.id,
@@ -555,51 +625,30 @@ describe('WarmupCardMinimal lanes', () => {
       }),
       false,
     );
-    render(<WarmupCardMinimal upstream={gemini} />);
-
-    const panels = screen.getAllByTestId('warmup-failure-panel');
-    expect(panels.map((p) => p.dataset.lane)).toEqual([
-      'primary',
-      'third_party',
-    ]);
-    expect(panels[0]?.textContent).toContain(
-      'Gemini models: Last warm-up failure: Auth rejected (401).',
-    );
-    expect(panels[1]?.textContent).toContain(
-      'Claude and GPT-OSS models: Last warm-up retry error: Upstream 5xx.',
-    );
+    renderRouted(<WarmupCardMinimal upstream={gemini} />);
+    expect(
+      screen.getByTestId('warmup-last-primary').parentElement?.textContent,
+    ).toContain('sign-in rejected (401)');
+    expect(
+      screen.getByTestId('warmup-last-third_party').parentElement?.textContent,
+    ).toContain('provider server error (5xx)');
   });
 
   test('an empty lanes array renders the plain grid without crashing', () => {
     setSummaryQuery(makeWarmupSummary([], { upstreamId: upstream.id }), false);
-    render(
+    renderRouted(
       <WarmupCardMinimal
         upstream={makeOauthUpstream({ last_warmup_at_unix_secs: null })}
       />,
     );
 
-    expect(screen.getByTestId('warmup-next-value').textContent).toBe(
+    expect(screen.getByTestId('warmup-next-value').textContent).toContain(
       'Not scheduled',
     );
-    expect(screen.getByTestId('warmup-last').textContent).toBe('Never');
+    expect(screen.getByTestId('warmup-last').textContent).toContain('Never');
     expect(screen.getByTestId('warmup-status-value').textContent).toBe(
-      'Pending',
+      'Not run yet',
     );
-    expect(screen.queryByTestId('warmup-failure-slot')).toBeNull();
-  });
-
-  test('a single-lane failure panel carries no lane name', () => {
-    setSummaryQuery(
-      makeSummary(failure('primary', 'permanent_failure')),
-      false,
-    );
-    render(<WarmupCardMinimal upstream={upstream} />);
-
-    const panel = screen.getByTestId('warmup-failure-panel');
-    expect(panel.textContent).toContain(
-      'Last warm-up failure: Auth rejected (401).',
-    );
-    expect(panel.textContent).not.toContain('Gemini');
   });
 });
 
@@ -611,14 +660,18 @@ describe('WarmupCardMinimal fire now lanes', () => {
 
   test('a single-lane upstream fires once without a lane and shows no model group control', async () => {
     const user = userEvent.setup();
-    render(<WarmupCardMinimal upstream={upstream} />);
+    renderRouted(<WarmupCardMinimal upstream={upstream} />);
 
-    await user.click(screen.getByRole('button', { name: 'Fire now' }));
+    await user.click(
+      screen.getByRole('button', { name: /^Run (now|warm-up)$/ }),
+    );
     const dialog = await screen.findByRole('alertdialog');
     expect(
       within(dialog).queryByRole('radiogroup', { name: 'Model group' }),
     ).toBeNull();
-    await user.click(within(dialog).getByRole('button', { name: 'Fire now' }));
+    await user.click(
+      within(dialog).getByRole('button', { name: /^Run (now|warm-up)$/ }),
+    );
 
     expect(fireMock().mock.calls).toEqual([
       [{ id: upstream.id, lane: undefined }],
@@ -628,9 +681,11 @@ describe('WarmupCardMinimal fire now lanes', () => {
   test('Gemini defaults to Both and fires one request per eligible lane', async () => {
     setSummaryQuery(makeGeminiWarmupSummary({ upstreamId: gemini.id }), false);
     const user = userEvent.setup();
-    render(<WarmupCardMinimal upstream={gemini} />);
+    renderRouted(<WarmupCardMinimal upstream={gemini} />);
 
-    await user.click(screen.getByRole('button', { name: 'Fire now' }));
+    await user.click(
+      screen.getByRole('button', { name: /^Run (now|warm-up)$/ }),
+    );
     const dialog = await screen.findByRole('alertdialog');
     const group = within(dialog).getByRole('radiogroup', {
       name: 'Model group',
@@ -642,9 +697,11 @@ describe('WarmupCardMinimal fire now lanes', () => {
     ).toBe('true');
     expect(within(group).getByRole('radio', { name: 'Gemini' })).toBeTruthy();
     expect(
-      within(group).getByRole('radio', { name: 'Claude·OSS' }),
+      within(group).getByRole('radio', { name: 'Claude and GPT-OSS' }),
     ).toBeTruthy();
-    await user.click(within(dialog).getByRole('button', { name: 'Fire now' }));
+    await user.click(
+      within(dialog).getByRole('button', { name: /^Run (now|warm-up)$/ }),
+    );
 
     expect(fireMock().mock.calls).toEqual([
       [{ id: gemini.id, lane: 'primary' }],
@@ -675,26 +732,26 @@ describe('WarmupCardMinimal fire now lanes', () => {
         mutateAsync,
       } as never);
       const user = userEvent.setup();
-      render(<WarmupCardMinimal upstream={gemini} />);
+      renderRouted(<WarmupCardMinimal upstream={gemini} />);
 
       const headerButton = screen.getByTestId('warmup-fire-now');
       await user.click(headerButton);
       const dialog = await screen.findByRole('alertdialog');
       const confirmButton = within(dialog).getByRole('button', {
-        name: 'Fire now',
+        name: /^Run (now|warm-up)$/,
       });
       await user.click(confirmButton);
 
       expect(mutateAsync).toHaveBeenCalledTimes(2);
       expect(headerButton.hasAttribute('disabled')).toBe(true);
-      expect(confirmButton.hasAttribute('disabled')).toBe(true);
+      expect(confirmButton.getAttribute('aria-disabled')).toBe('true');
 
       await act(async () => {
         resolveThirdParty(makeFireNowLeaseHeld('third-party-replica'));
         await thirdParty;
       });
       expect(headerButton.hasAttribute('disabled')).toBe(true);
-      expect(confirmButton.hasAttribute('disabled')).toBe(true);
+      expect(confirmButton.getAttribute('aria-disabled')).toBe('true');
       await user.click(confirmButton);
       expect(mutateAsync).toHaveBeenCalledTimes(2);
 
@@ -715,11 +772,15 @@ describe('WarmupCardMinimal fire now lanes', () => {
   test('an explicit lane becoming ineligible blocks confirmation without substituting another lane', async () => {
     setSummaryQuery(makeGeminiWarmupSummary({ upstreamId: gemini.id }), false);
     const user = userEvent.setup();
-    const { rerender } = render(<WarmupCardMinimal upstream={gemini} />);
+    const { rerender } = renderRouted(<WarmupCardMinimal upstream={gemini} />);
 
-    await user.click(screen.getByRole('button', { name: 'Fire now' }));
+    await user.click(
+      screen.getByRole('button', { name: /^Run (now|warm-up)$/ }),
+    );
     const dialog = await screen.findByRole('alertdialog');
-    await user.click(within(dialog).getByRole('radio', { name: 'Claude·OSS' }));
+    await user.click(
+      within(dialog).getByRole('radio', { name: 'Claude and GPT-OSS' }),
+    );
 
     setSummaryQuery(
       makeGeminiWarmupSummary({
@@ -734,10 +795,10 @@ describe('WarmupCardMinimal fire now lanes', () => {
     rerender(<WarmupCardMinimal upstream={gemini} />);
 
     const confirmButton = within(dialog).getByRole('button', {
-      name: 'Fire now',
+      name: /^Run (now|warm-up)$/,
     });
     expect(confirmButton.hasAttribute('disabled')).toBe(true);
-    expect(within(dialog).getByRole('status').textContent).toContain(
+    expect(dialog.textContent).toContain(
       'Claude and GPT-OSS models are no longer available for this account.',
     );
     await user.click(confirmButton);
@@ -746,9 +807,13 @@ describe('WarmupCardMinimal fire now lanes', () => {
     await user.click(within(dialog).getByRole('button', { name: 'Cancel' }));
     await user.click(screen.getByTestId('warmup-fire-now'));
     const reopenedDialog = await screen.findByRole('alertdialog');
-    expect(within(reopenedDialog).queryByRole('status')).toBeNull();
+    expect(
+      within(reopenedDialog).queryByText(/no longer available/),
+    ).toBeNull();
     await user.click(
-      within(reopenedDialog).getByRole('button', { name: 'Fire now' }),
+      within(reopenedDialog).getByRole('button', {
+        name: /^Run (now|warm-up)$/,
+      }),
     );
     expect(fireMock().mock.calls).toEqual([
       [{ id: gemini.id, lane: 'primary' }],
@@ -758,9 +823,11 @@ describe('WarmupCardMinimal fire now lanes', () => {
   test('Both follows eligible lanes when a summary update hides the selector', async () => {
     setSummaryQuery(makeGeminiWarmupSummary({ upstreamId: gemini.id }), false);
     const user = userEvent.setup();
-    const { rerender } = render(<WarmupCardMinimal upstream={gemini} />);
+    const { rerender } = renderRouted(<WarmupCardMinimal upstream={gemini} />);
 
-    await user.click(screen.getByRole('button', { name: 'Fire now' }));
+    await user.click(
+      screen.getByRole('button', { name: /^Run (now|warm-up)$/ }),
+    );
     const dialog = await screen.findByRole('alertdialog');
     setSummaryQuery(
       makeGeminiWarmupSummary({
@@ -778,7 +845,7 @@ describe('WarmupCardMinimal fire now lanes', () => {
       within(dialog).queryByRole('radiogroup', { name: 'Model group' }),
     ).toBeNull();
     const confirmButton = within(dialog).getByRole('button', {
-      name: 'Fire now',
+      name: /^Run (now|warm-up)$/,
     });
     expect(confirmButton.hasAttribute('disabled')).toBe(false);
     await user.click(confirmButton);
@@ -790,12 +857,18 @@ describe('WarmupCardMinimal fire now lanes', () => {
   test('choosing one model group fires only that lane', async () => {
     setSummaryQuery(makeGeminiWarmupSummary({ upstreamId: gemini.id }), false);
     const user = userEvent.setup();
-    render(<WarmupCardMinimal upstream={gemini} />);
+    renderRouted(<WarmupCardMinimal upstream={gemini} />);
 
-    await user.click(screen.getByRole('button', { name: 'Fire now' }));
+    await user.click(
+      screen.getByRole('button', { name: /^Run (now|warm-up)$/ }),
+    );
     const dialog = await screen.findByRole('alertdialog');
-    await user.click(within(dialog).getByRole('radio', { name: 'Claude·OSS' }));
-    await user.click(within(dialog).getByRole('button', { name: 'Fire now' }));
+    await user.click(
+      within(dialog).getByRole('radio', { name: 'Claude and GPT-OSS' }),
+    );
+    await user.click(
+      within(dialog).getByRole('button', { name: /^Run (now|warm-up)$/ }),
+    );
 
     expect(fireMock().mock.calls).toEqual([
       [{ id: gemini.id, lane: 'third_party' }],
@@ -814,14 +887,18 @@ describe('WarmupCardMinimal fire now lanes', () => {
       false,
     );
     const user = userEvent.setup();
-    render(<WarmupCardMinimal upstream={gemini} />);
+    renderRouted(<WarmupCardMinimal upstream={gemini} />);
 
-    await user.click(screen.getByRole('button', { name: 'Fire now' }));
+    await user.click(
+      screen.getByRole('button', { name: /^Run (now|warm-up)$/ }),
+    );
     const dialog = await screen.findByRole('alertdialog');
     expect(
       within(dialog).queryByRole('radiogroup', { name: 'Model group' }),
     ).toBeNull();
-    await user.click(within(dialog).getByRole('button', { name: 'Fire now' }));
+    await user.click(
+      within(dialog).getByRole('button', { name: /^Run (now|warm-up)$/ }),
+    );
 
     expect(fireMock().mock.calls).toEqual([
       [{ id: gemini.id, lane: 'primary' }],
@@ -839,23 +916,25 @@ describe('WarmupCardMinimal fire now lanes', () => {
       ),
     } as never);
     const user = userEvent.setup();
-    render(<WarmupCardMinimal upstream={gemini} />);
+    renderRouted(<WarmupCardMinimal upstream={gemini} />);
 
-    await user.click(screen.getByRole('button', { name: 'Fire now' }));
+    await user.click(
+      screen.getByRole('button', { name: /^Run (now|warm-up)$/ }),
+    );
     const dialog = await screen.findByRole('alertdialog');
-    await user.click(within(dialog).getByRole('button', { name: 'Fire now' }));
+    await user.click(
+      within(dialog).getByRole('button', { name: /^Run (now|warm-up)$/ }),
+    );
 
     const lease = await screen.findByTestId('warmup-lease-panel');
     expect(lease.dataset.lane).toBe('primary');
     expect(lease.textContent).toContain(
-      'Gemini models: Another replica (replica-9)',
+      'Gemini models: Another cc-lb server (replica-9)',
     );
     const error = screen.getByTestId('warmup-error-panel');
     expect(error.dataset.lane).toBe('third_party');
     expect(error.dataset.reason).toBe('quota_group_unavailable');
-    expect(error.textContent).toContain(
-      'Claude and GPT-OSS models: Warmup skipped',
-    );
+    expect(error.textContent).toContain('Claude and GPT-OSS models: Skipped');
   });
 
   test('unmounting after firing clears pending timers before teardown', async () => {
@@ -863,13 +942,17 @@ describe('WarmupCardMinimal fire now lanes', () => {
     const clearTimeoutSpy = vi.spyOn(globalThis, 'clearTimeout');
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
     try {
-      const { unmount } = render(<WarmupCardMinimal upstream={upstream} />);
+      const { unmount } = renderRouted(
+        <WarmupCardMinimal upstream={upstream} />,
+      );
       await act(async () => {
-        screen.getByRole('button', { name: 'Fire now' }).click();
+        screen.getByRole('button', { name: /^Run (now|warm-up)$/ }).click();
       });
       const dialog = screen.getByRole('alertdialog');
       await act(async () => {
-        within(dialog).getByRole('button', { name: 'Fire now' }).click();
+        within(dialog)
+          .getByRole('button', { name: /^Run (now|warm-up)$/ })
+          .click();
       });
 
       const clearsBeforeUnmount = clearTimeoutSpy.mock.calls.length;
@@ -889,7 +972,7 @@ describe('WarmupCardMinimal fire now lanes', () => {
     }
   });
 
-  test('preserves toast feedback identifying upstream if card remounts while firing', async () => {
+  test('preserves toast feedback identifying upstream if another upstream opens while firing', async () => {
     const { toast } = await import('sonner');
     const toastSuccessSpy = vi.spyOn(toast, 'success');
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
@@ -908,24 +991,23 @@ describe('WarmupCardMinimal fire now lanes', () => {
         },
       });
       const updatedUpstream = makeOauthUpstream({
-        name: 'Primary Claude Account',
-        warmup_dialect_plugin: {
-          wasm_registry_id: 'shape-b',
-          config_set: false,
-        },
+        id: 'another-upstream',
+        name: 'Another account',
       });
       const user = userEvent.setup();
-      const { rerender } = render(
+      const { rerender } = renderRouted(
         <WarmupCardMinimal upstream={initialUpstream} />,
       );
 
-      await user.click(screen.getByRole('button', { name: 'Fire now' }));
+      await user.click(
+        screen.getByRole('button', { name: /^Run (now|warm-up)$/ }),
+      );
       const dialog = await screen.findByRole('alertdialog');
       await user.click(
-        within(dialog).getByRole('button', { name: 'Fire now' }),
+        within(dialog).getByRole('button', { name: /^Run (now|warm-up)$/ }),
       );
 
-      // Simulate poll delivering a plugin update that remounts via stateKey.
+      // Another upstream opens and takes this card away.
       rerender(<WarmupCardMinimal upstream={updatedUpstream} />);
 
       await act(async () => {

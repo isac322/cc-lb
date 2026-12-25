@@ -16,7 +16,7 @@ For the full CLI flags, Windows PowerShell setup, TOML bootstrap schema, and cop
 
 ## Server setup
 
-1. Open `/federation` in the Admin Web UI — use the **Configuration** tab for manual management (`OIDC Issuers`, `Mapping Rules`, `External Identities`, `Signing Keys`) or switch to the **Automated setup** tab (`?tab=setup`) for generated AI-agent prompts and `curl` snippets (you can also call `/admin/v1/federation/*` directly or seed `[federation]` in `cc-lb.toml`).
+1. Open `/federation` in the Admin Web UI and choose **Add provider** (`?tab=setup`) for a prompt that your coding agent runs, or for `curl` commands, or **Add by hand** (`?tab=manual`) for a form. The same page lists each identity provider with its rules, sign-ins and signing keys (you can also call `/admin/v1/federation/*` directly or seed `[federation]` in `cc-lb.toml`).
 2. Register your OIDC **issuer** (`issuer_url`, `audiences`, explicit `jwks_uri` such as `/cdn-cgi/access/certs` for Cloudflare Access or `https://www.gstatic.com/iap/verify/public_key-jwk` for Google IAP, optional `proxy_header` when authenticating directly from an edge-injected IAP JWT header, and optional `fallback_subject_claim` such as `"common_name"` for machine service tokens that leave `sub` empty).
    - Tokens resolved via `fallback_subject_claim` match only `explicit_principal` rules with both `sub_exact` and `allow_fallback_subject: true` (never existing `sub_exact` rules, `jit_human`, or catch-all rules); upgrade every proxy and admin replica before configuring `fallback_subject_claim`.
    - Ensure the reverse proxy strips/overwrites any client-supplied `proxy_header` at the ingress edge so untrusted callers cannot spoof it.
@@ -26,7 +26,8 @@ For the full CLI flags, Windows PowerShell setup, TOML bootstrap schema, and cop
    - `audiences_any` requires at least one listed value in the verified token's `aud`, whether it is a string or an array. Every entry must be listed on the issuer. An empty list adds no restriction.
    - During rolling upgrades, upgrade all proxy and admin replicas before creating or editing rules with `audiences_any`. Older replicas match without the audience restriction, and older admin replicas can drop it on `PATCH`. Before downgrading, disable affected rules or replace their audience filters with restrictions the older version supports.
 4. On a fresh deployment, the first active Ed25519 signing key is minted on demand during the first exchange or proactively via `POST /admin/v1/federation/signing-keys/rotate`.
-5. Follow **User onboarding in Connect** (`/connect`) and select **Federation** to copy a pre-populated agent onboarding prompt or manual shell commands (`Proxy header (Zero-CLI)` when the issuer configures `proxy_header`, or `cc-lb-auth` otherwise).
+5. Optional: under **In Connect** on the provider (`/admin/v1/federation/connect` in the API), choose **Default**, **Offered** or **Hidden** to set which sign-in Connect starts with and lists. It does not affect who can sign in.
+6. Open **Connect** (`/connect`), choose the coding tool, and use **Copy prompt** for a coding agent. **Options** selects **Federation**, the issuer and the auth mode, and switches to **Manual snippets** (no client helper when the issuer configures `proxy_header`, or `cc-lb-auth` otherwise).
 
 ### Rule selection
 

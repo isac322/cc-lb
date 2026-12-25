@@ -421,11 +421,11 @@ describe('computeLatencyAttribution', () => {
         result.responsibilities.map((group) => [group.label, group.valueMs]),
       ),
     ).toEqual({
-      Downstream: 40,
+      Client: 40,
       'cc-lb': 335,
-      'Upstream net': 50,
-      'Upstream wait': 340,
-      Unattributed: 235,
+      Connecting: 50,
+      'Waiting for provider': 340,
+      'Not attributed': 235,
     });
     expect(
       result.responsibilities.reduce(

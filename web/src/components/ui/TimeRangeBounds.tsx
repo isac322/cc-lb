@@ -3,7 +3,7 @@ import { mergeDateIntoField } from '../../lib/calendarDate';
 import { useTimezone } from '../../lib/locale';
 import { formatInTimezone } from '../../lib/timezone';
 import { DateTimeField, parseBound } from './DateTimeField';
-import { Button } from './primitives';
+import { Button, cx, Hint } from './primitives';
 
 export interface TimeRangeBoundsProps {
   readonly since?: number;
@@ -40,18 +40,24 @@ export function TimeRangeBounds({
     setUntilError(undefined);
   }, [until, tz]);
 
-  const commit = (nextSince: string, nextUntil: string) => {
+  const empty = sinceStr.trim() === '' && untilStr.trim() === '';
+  const commit = () => {
+    if (empty) return;
     const parsedSince =
-      nextSince === ''
+      sinceStr === ''
         ? { ts: undefined, err: undefined }
-        : parseBound(nextSince, nextUntil, tz, 'since');
+        : parseBound(sinceStr, untilStr, tz, 'since');
     const parsedUntil =
-      nextUntil === ''
+      untilStr === ''
         ? { ts: undefined, err: undefined }
-        : parseBound(nextUntil, nextSince, tz, 'until');
-    setSinceError(parsedSince.err);
+        : parseBound(untilStr, sinceStr, tz, 'until');
+    const isFuture =
+      parsedSince.ts != null && parsedSince.ts > Date.now() / 1000;
+    setSinceError(
+      parsedSince.err ?? (isFuture ? 'Must be in the past' : undefined),
+    );
     setUntilError(parsedUntil.err);
-    if (parsedSince.err != null || parsedUntil.err != null) return;
+    if (parsedSince.err != null || parsedUntil.err != null || isFuture) return;
     if (
       parsedSince.ts != null &&
       parsedUntil.ts != null &&
@@ -64,18 +70,25 @@ export function TimeRangeBounds({
   };
 
   return (
-    <>
+    // The errors stand below the fields, so the fields and the button line up
+    // at their top.
+    <form
+      noValidate
+      className="flex flex-col gap-4 sm:flex-row sm:flex-wrap sm:items-start sm:gap-3"
+      onSubmit={(event) => {
+        event.preventDefault();
+        commit();
+      }}
+    >
       <DateTimeField
         label="From"
         aria-label="Range start"
         error={sinceError}
         value={sinceStr}
         onChange={setSinceStr}
-        onPickDate={(isoDate) => {
-          const next = mergeDateIntoField(sinceStr, isoDate, 'since');
-          setSinceStr(next);
-          commit(next, untilStr);
-        }}
+        onPickDate={(isoDate) =>
+          setSinceStr(mergeDateIntoField(sinceStr, isoDate, 'since'))
+        }
       />
       <DateTimeField
         label="To"
@@ -84,13 +97,19 @@ export function TimeRangeBounds({
         error={untilError}
         value={untilStr}
         onChange={setUntilStr}
-        onPickDate={(isoDate) => {
-          const next = mergeDateIntoField(untilStr, isoDate, 'until');
-          setUntilStr(next);
-          commit(sinceStr, next);
-        }}
+        onPickDate={(isoDate) =>
+          setUntilStr(mergeDateIntoField(untilStr, isoDate, 'until'))
+        }
       />
-      <Button onClick={() => commit(sinceStr, untilStr)}>Apply</Button>
-    </>
+      <Hint label={empty ? 'Enter a start or an end' : null}>
+        <Button
+          type="submit"
+          aria-disabled={empty || undefined}
+          className={cx('sm:mt-6', empty && 'control-disabled')}
+        >
+          Apply
+        </Button>
+      </Hint>
+    </form>
   );
 }

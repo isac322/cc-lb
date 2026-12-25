@@ -123,8 +123,8 @@ describe('deriveCouponNudge', () => {
       NOW,
     );
     expect(nudge.kind).toBe('expiry');
-    expect(nudge.label).toBe('Expires before reset');
-    expect(nudge.detail).toContain('before natural reset');
+    expect(nudge.label).toBe('Expires before the limits reset');
+    expect(nudge.detail).toContain('before the limits reset by themselves');
     expect(nudge.expiresSoonAt).toBe(Date.parse(beforeResetIso));
 
     // Stale reset observations must not trigger a before-reset nudge.
@@ -144,7 +144,7 @@ describe('deriveCouponNudge', () => {
       NOW,
     );
     expect(weeklyFallback.kind).toBe('expiry');
-    expect(weeklyFallback.label).toBe('Expires before reset');
+    expect(weeklyFallback.label).toBe('Expires before the limits reset');
 
     const absentWeekly = deriveCouponNudge(
       ember([grant({ clears: ['7d'], ends_at: beforeResetIso })], {
@@ -191,7 +191,7 @@ describe('deriveCouponNudge', () => {
     ];
     const nudge = deriveCouponNudge(ember([fableGrant]), weeklyWindows, NOW);
     expect(nudge.kind).toBe('expiry');
-    expect(nudge.label).toBe('Expires before reset');
+    expect(nudge.label).toBe('Expires before the limits reset');
 
     const comfortableFable = grant({
       ...fableGrant,
@@ -302,10 +302,10 @@ describe('deriveCouponNudge', () => {
       NOW,
     );
     expect(beforeReset.kind).toBe('expiry');
-    expect(beforeReset.label).toBe('Expires before reset');
+    expect(beforeReset.label).toBe('Expires before the limits reset');
     expect(beforeReset.usableCount).toBe(2);
     expect(beforeReset.expiresSoonAt).toBe(Date.parse(beforeResetIso));
-    expect(beforeReset.detail).toContain('Earliest at-risk coupon');
+    expect(beforeReset.detail).toContain('earliest limit reset');
 
     // Fresh /latest reset time takes precedence over manual_redemption snapshots.
     const freshOverride = deriveCouponNudge(
@@ -363,7 +363,7 @@ describe('deriveCouponNudge', () => {
     );
     expect(monthlyBeforeReset.kind).toBe('expiry');
 
-    // Expiry inside 24h surfaces as 'expiry' with 'Reset expiring soon'.
+    // Expiry inside 24h surfaces as 'expiry' with 'Limit reset expires soon'.
     const soonIso = new Date(NOW + 6 * HOUR).toISOString();
     const expiry24h = deriveCouponNudge(
       makeOpenAI({
@@ -381,7 +381,7 @@ describe('deriveCouponNudge', () => {
       NOW,
     );
     expect(expiry24h.kind).toBe('expiry');
-    expect(expiry24h.label).toBe('Reset expiring soon');
+    expect(expiry24h.label).toBe('Limit reset expires soon');
     expect(expiry24h.expiresSoonAt).toBe(Date.parse(soonIso));
 
     for (const usage of [10, 20, null]) {

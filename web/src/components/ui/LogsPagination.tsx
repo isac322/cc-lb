@@ -1,4 +1,5 @@
 import { ChevronLeft, ChevronRight } from 'lucide-react';
+import { useNumbers } from '../../lib/numbers';
 import { Button, Skeleton, Spinner } from './primitives';
 
 export interface LogsPaginationProps {
@@ -27,63 +28,61 @@ export function LogsPagination({
   onNext,
   loading = false,
 }: LogsPaginationProps) {
-  const startRow = totalRows === 0 ? 0 : page * pageSize + 1;
-  const endRow = Math.min((page + 1) * pageSize, totalRows);
-  const totalLabel =
-    hasMore || (partial && totalRows > 0) ? `${totalRows}+` : String(totalRows);
-  const showNextPending = !loading && loadingNext;
+  const { exact } = useNumbers();
+  if (totalRows === 0 && !loading && !loadingNext) return null;
+
+  const from = exact(page * pageSize + 1);
+  const to = exact(Math.min((page + 1) * pageSize, totalRows));
+  const more = hasMore || (partial && totalRows > 0);
+  const pending = !loading && loadingNext;
+  // A button at its end stays focusable, or focus would drop off the page.
+  const end = (atEnd: boolean) =>
+    atEnd
+      ? { 'aria-disabled': true, className: 'control-disabled' }
+      : undefined;
+  const atStart = loading || page <= 0;
+  const atEnd = loading || (page >= pageCount - 1 && !hasMore);
+
   return (
     <nav
       aria-label="Log pagination"
-      aria-busy={loading || showNextPending}
-      // Phones get 40px buttons (Button's touch height), so the bar grows too.
-      className="h-12 max-md:h-14 shrink-0 flex items-center justify-between gap-4 px-4 border-t border-row"
+      aria-busy={loading || pending}
+      data-toast-clear=""
+      className="flex min-h-12 shrink-0 items-center justify-between gap-x-4 py-2"
     >
       <div
         aria-live="polite"
-        className="text-body-sm text-text-muted tabular-nums flex items-center gap-4"
+        className="min-w-0 text-body-sm text-text-muted tabular-nums"
       >
         {loading ? (
-          <div className="w-28 sm:w-36">
-            <Skeleton className="h-3" />
-          </div>
+          <Skeleton className="h-3 w-28 sm:w-36" />
         ) : (
           <span>
-            Showing {startRow}–{endRow} of {totalLabel}
+            <span className="max-sm:sr-only">Showing </span>
+            {`${from} to ${to} of ${exact(totalRows)}${more ? '+' : ''}`}
           </span>
         )}
       </div>
-      <div className="flex items-center gap-2">
+      <div className="flex shrink-0 items-center gap-2">
         <Button
-          variant="secondary"
-          size="sm"
-          onClick={onPrev}
-          disabled={loading || page <= 0}
+          onClick={atStart ? undefined : onPrev}
+          {...end(atStart)}
           aria-label="Previous page"
           iconLeft={<ChevronLeft />}
         >
-          Prev
+          <span className="max-sm:sr-only">Previous</span>
         </Button>
         <Button
-          variant="secondary"
-          size="sm"
-          onClick={onNext}
-          disabled={
-            loading || showNextPending || (page >= pageCount - 1 && !hasMore)
-          }
-          aria-label={showNextPending ? 'Loading next page' : 'Next page'}
-          aria-busy={showNextPending}
+          onClick={atEnd || pending ? undefined : onNext}
+          {...(pending ? { 'aria-disabled': true } : end(atEnd))}
+          aria-busy={pending}
+          aria-label={pending ? 'Loading next page' : 'Next page'}
+          // In the arrow's place, so that no button moves.
           iconRight={
-            showNextPending ? (
-              <span aria-hidden="true" className="inline-flex h-4 w-4">
-                <Spinner className="size-3.5 text-text-muted" />
-              </span>
-            ) : (
-              <ChevronRight />
-            )
+            pending ? <Spinner className="size-4" /> : <ChevronRight />
           }
         >
-          Next
+          <span className="max-sm:sr-only">Next</span>
         </Button>
       </div>
     </nav>

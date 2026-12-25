@@ -1,16 +1,17 @@
 import { describe, expect, it } from 'vitest';
+import { poolGroupPlaceholders } from '../components/upstreams/quotaWindowVisibility';
 import type { PoolHistoryCurrent, PoolHistoryWindowResponse } from '../lib/api';
 import {
   buildPoolQuotaChartData,
-  formatResetIn,
   missingCapacityUpstreams,
   POOL_QUOTA_HEARTBEAT_CARRY_SECS,
-  poolQuotaPointAt,
-  poolQuotaResponseLatest,
-  poolWindowPace,
-  poolWindowResets,
-  poolWindowStaleNotes,
+  type PoolQuotaChartRow,
+  poolQuotaWindowsPresent,
 } from './-overviewPoolQuota';
+
+/** The step value in force at `unix`; undefined before the first reading. */
+const poolQuotaPointAt = (rows: readonly PoolQuotaChartRow[], unix: number) =>
+  rows.filter((row) => row.unix <= unix).at(-1);
 
 const START = 1_800_000_000;
 function historyWindow(
@@ -82,7 +83,7 @@ describe('Overview pooled quota history', () => {
     expect(rows.length).toBeLessThan(10);
   });
 
-  it('clamps only the plot to 100% and keeps live usage independent of the plot', () => {
+  it('clamps the plot to 100%', () => {
     const entry = historyWindow('7d_fable', [[120, 130]], {
       utilization_percent: 110,
     });
@@ -97,15 +98,6 @@ describe('Overview pooled quota history', () => {
       unix: START + 120,
       '7d_fable': 100,
     });
-    expect(poolQuotaResponseLatest([entry])).toEqual({ '7d_fable': 110 });
-    expect(poolQuotaResponseLatest([{ ...entry, series: [] }])).toEqual({
-      '7d_fable': 110,
-    });
-    expect(
-      poolQuotaResponseLatest([
-        { ...entry, latest: entry.current ?? null, current: null },
-      ]),
-    ).toEqual({ '7d_fable': null });
   });
 
   it.each([
@@ -241,11 +233,11 @@ describe('Overview pooled quota history', () => {
     { offset: 300, age: 0, maxAge: 0, live: 40, stale: 0, tail: 40 },
     { offset: 300, age: 30, maxAge: 300, live: 40, stale: 1, tail: null },
     { offset: 300, age: 30, maxAge: 300, live: 40.08, stale: 0, tail: 40 },
-    { offset: 300, age: 30, maxAge: 300, live: 40.11, stale: 0, tail: null },
+    { offset: 300, age: 30, maxAge: 300, live: 77, stale: 0, tail: 40 },
     { offset: 300, age: 30, maxAge: 300, live: null, stale: 0, tail: null },
     { offset: 0, age: 30, maxAge: 300, live: 40, stale: 0, tail: null },
   ])(
-    'bounds a recorded tail by snapshot age, reading age, and match: $offset / $age / $live / $stale',
+    'bounds a recorded tail by snapshot age, and reading age: $offset / $age / $live / $stale',
     ({ offset, age, maxAge, live, stale, tail }) => {
       const end = START + POOL_QUOTA_HEARTBEAT_CARRY_SECS + 1;
       const entry = historyWindow('5h', [[offset, 40]], {
@@ -284,7 +276,6 @@ describe('Overview pooled quota history', () => {
     ['missing utilization', { utilization_percent: null }],
     ['NaN utilization', { utilization_percent: Number.NaN }],
     ['infinite utilization', { utilization_percent: Infinity }],
-    ['strict 0.001 utilization deadband edge', { utilization_percent: 0.1 }],
   ];
   it.each(invalidTailEvidence)(
     'does not carry without valid live evidence: %s',
@@ -386,80 +377,84 @@ describe('Overview pooled quota history', () => {
   });
 });
 
-it('keeps pace, reset, sizing and stale information scoped to the live window', () => {
-  const entries = [
-    historyWindow('5h', [], {
-      pool_pace_fraction: 0.538,
-      next_reset_unix_secs: 5000,
-      stale_upstreams: 1,
-      missing_metadata_upstreams: 1,
-    }),
-    historyWindow('7d', [], {
-      pool_pace_fraction: 0,
-      stale_upstreams: 2,
-      missing_metadata_upstreams: 2,
-    }),
-    historyWindow('7d_fable', [], { pool_pace_fraction: Number.NaN }),
-    historyWindow('gemini_5h', [], {
-      pool_pace_fraction: Infinity,
-      next_reset_unix_secs: 7000,
-    }),
-    historyWindow('xai_monthly', []),
-  ];
-  entries.push(
-    historyWindow('third_party_5h', [], {
-      pool_pace_fraction: -Infinity,
-      next_reset_unix_secs: Infinity,
-    }),
-  );
-  entries.push({ ...historyWindow('third_party_7d', []), current: null });
-  const paces = poolWindowPace(entries);
-  expect(paces['5h']).toBeCloseTo(53.8);
-  expect(paces['7d']).toBe(0);
-  expect(paces['7d_fable']).toBeNull();
-  expect(paces.gemini_5h).toBeNull();
-  expect(paces.xai_monthly).toBeNull();
-  expect(paces.third_party_5h).toBeNull();
-  expect(paces.third_party_7d).toBeNull();
-  expect(poolWindowPace(undefined)).toEqual({});
-  expect(poolWindowResets(undefined)).toEqual({});
-  expect(poolWindowStaleNotes(undefined)).toEqual({});
+it('counts the upstreams of unknown plan once across windows', () => {
   expect(missingCapacityUpstreams(undefined)).toBe(0);
-  expect(poolWindowResets(entries)).toEqual({
-    '5h': 5000,
-    '7d': null,
-    '7d_fable': null,
-    gemini_5h: 7000,
-    xai_monthly: null,
-    third_party_5h: null,
-    third_party_7d: null,
-  });
-  expect(poolWindowStaleNotes(entries)).toEqual({
-    '5h': "1 account's reading is stale",
-    '7d': "2 accounts' readings are stale",
-  });
-  expect(missingCapacityUpstreams(entries)).toBe(2);
+  expect(
+    missingCapacityUpstreams([
+      historyWindow('5h', [], { missing_metadata_upstreams: 1 }),
+      historyWindow('7d', [], { missing_metadata_upstreams: 2 }),
+    ]),
+  ).toBe(2);
 });
 
-describe('formatResetIn', () => {
-  it('rounds down to the two largest units and reports past resets', () => {
-    expect(formatResetIn(null, 0)).toBeNull();
-    expect(formatResetIn(100, 100)).toBe('reset time passed');
-    expect(formatResetIn(30, 0)).toBe('resets in 1m');
-    expect(formatResetIn(3 * 3600 + 12 * 60 + 59, 0)).toBe('resets in 3h 12m');
-    expect(formatResetIn(2 * 3600, 0)).toBe('resets in 2h');
-    expect(formatResetIn(2 * 86400 + 4 * 3600 + 59 * 60, 0)).toBe(
-      'resets in 2d 4h',
-    );
+describe('pool windows shown', () => {
+  const GEMINI = ['gemini_5h', 'gemini_7d', 'third_party_5h', 'third_party_7d'];
+  const live = (window: string, eligible: number, used: number | null) =>
+    historyWindow(window, [], {
+      eligible_upstreams: eligible,
+      stale_upstreams: used === null ? eligible : 0,
+      utilization_percent: used,
+      next_reset_unix_secs: used === null ? null : START + 7200,
+    });
+
+  it('leaves out a window nobody has, unless the range recorded one', () => {
+    const absent = live('5h', 0, null);
+    const weekly = live('7d', 1, 40);
+    const shown = (first: PoolHistoryWindowResponse) =>
+      poolQuotaWindowsPresent([first, weekly], ['5h', '7d', '7d_fable'], false);
+    expect(shown(absent)).toEqual(['7d']);
+    expect(
+      shown({
+        ...absent,
+        series: [
+          { snapshot_at_unix_secs: START - 60, utilization_percent: 40 },
+        ],
+      }),
+    ).toEqual(['5h', '7d']);
   });
 
-  it('omits the repeated sentence prefix in an aligned countdown column', () => {
-    const compact = { compact: true };
-    expect(formatResetIn(null, 0, compact)).toBeNull();
-    expect(formatResetIn(100, 100, compact)).toBe('Passed');
-    expect(formatResetIn(99, 100, compact)).toBe('Passed');
-    expect(formatResetIn(30, 0, compact)).toBe('1m');
-    expect(formatResetIn(4 * 3600 + 17 * 60, 0, compact)).toBe('4h 17m');
-    expect(formatResetIn(2 * 3600, 0, compact)).toBe('2h');
+  it('shows a first live reading and an all-stale window before history', () => {
+    expect(
+      poolQuotaWindowsPresent(
+        [live('gemini_5h', 1, 40), live('third_party_7d', 1, null)],
+        GEMINI,
+        false,
+      ),
+    ).toEqual(['gemini_5h', 'third_party_7d']);
+  });
+
+  it('shows only the xAI windows that were ever reported', () => {
+    expect(
+      poolQuotaWindowsPresent(
+        [live('xai_weekly', 1, 73), live('xai_monthly', 1, null)],
+        ['xai_weekly', 'xai_monthly'],
+        false,
+      ),
+    ).toEqual(['xai_weekly']);
+  });
+
+  it('names the missing half of a Gemini group instead of guessing a figure', () => {
+    const windows = [live('gemini_5h', 0, null), live('gemini_7d', 1, 100)];
+    expect(
+      poolGroupPlaceholders(GEMINI, ['gemini_7d'], windows, false),
+    ).toEqual({ gemini_5h: 'not-reported' });
+    expect(
+      poolGroupPlaceholders(
+        GEMINI,
+        ['third_party_5h'],
+        [live('third_party_5h', 1, 30)],
+        false,
+      ),
+    ).toEqual({ third_party_7d: 'no-reading' });
+    // Nothing to name: both halves shown, still loading, or no such group.
+    expect(
+      poolGroupPlaceholders(GEMINI, ['gemini_5h', 'gemini_7d'], windows, false),
+    ).toEqual({});
+    expect(
+      poolGroupPlaceholders(GEMINI, ['gemini_7d'], undefined, true),
+    ).toEqual({});
+    expect(
+      poolGroupPlaceholders(['5h', '7d'], ['7d'], undefined, false),
+    ).toEqual({});
   });
 });

@@ -1,3 +1,8 @@
+import {
+  addBucketCostMicros,
+  type CostComponentMicros,
+  emptyCostComponents,
+} from '../components/ui/usage/costCategories';
 import type { DashboardUsageResponse } from '../lib/api';
 import { cacheHitRatio, sumTokens } from '../lib/format';
 import {
@@ -14,6 +19,8 @@ export interface PrincipalProviderMetric extends PricingCounts {
   readonly requests: number;
   readonly tokens: number;
   readonly promptTokens: number;
+  /** Cost by token category; null when no bucket recorded a split. */
+  readonly costComponents: CostComponentMicros | null;
 }
 
 export interface MergedPrincipalUsage extends PricingCounts {
@@ -42,7 +49,10 @@ function metricsForSeries(
   let costMicros = 0;
   let requests = 0;
   const tokens = { ...EMPTY_TOKENS };
+  const components = emptyCostComponents();
+  let split = false;
   for (const bucket of series.buckets) {
+    if (addBucketCostMicros(bucket, components)) split = true;
     costMicros += bucket.virtual_cost_micros ?? 0;
     requests += bucket.request_count ?? 0;
     tokens.input_tokens += bucket.input_tokens ?? 0;
@@ -63,6 +73,7 @@ function metricsForSeries(
     requests,
     tokens: sumTokens(tokens),
     promptTokens,
+    costComponents: split ? components : null,
   };
 }
 

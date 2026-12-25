@@ -82,6 +82,8 @@ mod static_assets_cache;
 #[cfg(feature = "embed-spa")]
 #[path = "static_assets_served.rs"]
 mod static_assets_served;
+#[path = "subscription_quota_pool_serving.rs"]
+mod subscription_quota_pool_serving;
 #[path = "subscription_quota_slim_parity.rs"]
 mod subscription_quota_slim_parity;
 #[path = "subscription_quotas.rs"]

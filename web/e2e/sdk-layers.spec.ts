@@ -1,18 +1,6 @@
 import { installFixtures, principal, PRINCIPAL_ID, upstream } from './issue1282Fixture';
 import { expect, type Page, test, uiSdkFor } from './ui-sdk';
 
-const DRAWER_TITLE = 'Public OpenAI API compatibility';
-const CONFIRM_TITLE = 'Reset OpenAI compatibility settings?';
-
-async function openCompatibilityDrawer(page: Page) {
-  await page.goto(`/principals?selectedId=${PRINCIPAL_ID}`);
-  const opener = page.getByRole('button', { name: 'Edit overrides', exact: true });
-  await opener.press('Enter');
-  const drawer = page.getByRole('dialog', { name: DRAWER_TITLE, exact: true });
-  await expect(drawer).toBeVisible();
-  return { drawer, opener };
-}
-
 async function expectOpenLayers(page: Page, component: 'dialog' | 'select', count: number) {
   await expect.poll(async () => (
     await uiSdkFor(page).read({ component, state: { open: true } })
@@ -33,122 +21,199 @@ test.beforeEach(async ({ page }) => {
   }));
 });
 
-test('a Select stays usable above its drawer on a short phone viewport', async ({ page }) => {
+test('a Select stays usable above its dialog on a short phone viewport', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 480 });
-  const { drawer, opener } = await openCompatibilityDrawer(page);
-  const select = drawer.getByRole('combobox', { name: 'Sampling controls', exact: true });
+  await page.goto('/upstreams');
+  const opener = page.getByRole('button', { name: 'Add upstream', exact: true }).first();
+  await opener.press('Enter');
+  const dialog = page.getByRole('dialog', { name: 'Add upstream', exact: true });
+  await dialog.getByRole('button', { name: 'Gemini' }).click();
+  await dialog.getByRole('button', { name: /^Workload identity/ }).click();
+  const select = dialog.getByRole('combobox', { name: 'Google API', exact: true });
   const listbox = page.getByRole('listbox');
-  const ignore = listbox.getByRole('option', { name: 'Ignore the unsupported option', exact: true });
-  const save = drawer.getByRole('button', { name: 'Save changes', exact: true });
-  await expect(select).toBeEnabled();
-  await expect(save).toBeInViewport({ ratio: 1 });
+  const direct = listbox.getByRole('option', { name: /^Gemini Direct API/ });
+  await expect(select).toHaveText('Vertex AI (Cloud)');
 
   await select.press('Enter');
   await expectOpenLayers(page, 'select', 1);
   await expect(listbox).toBeInViewport({ ratio: 1 });
-  await expect(ignore).toBeVisible();
+  await expect(direct).toBeVisible();
 
   await page.keyboard.press('Escape');
   await expect(listbox).toBeHidden();
   await expectOpenLayers(page, 'select', 0);
-  await expect(drawer).toBeVisible();
+  await expect(dialog).toBeVisible();
   await expect(select).toBeFocused();
 
   await select.click();
   await expect(listbox).toBeVisible();
-  // Press the drawer's top-left edge, outside the anchored listbox.
+  // Press the window's top-left edge, outside the anchored listbox.
   await page.mouse.click(8, 8);
   await expect(listbox).toBeHidden();
-  await expect(drawer).toBeVisible();
-  await expect(select).toHaveText('Reject the request');
+  await expect(dialog).toBeVisible();
+  await expect(select).toHaveText('Vertex AI (Cloud)');
 
   const sdk = uiSdkFor(page);
-  const target = { component: 'select', label: 'Sampling controls' };
+  const target = { component: 'select', label: 'Google API' };
   const [control] = await sdk.read(target);
   expect(await sdk.act({ target, action: 'setOpen', args: [true] })).toEqual({ ok: true });
   await expect(listbox).toBeVisible();
   await page.keyboard.press('Escape');
   await expect(listbox).toBeHidden();
-  await expect(drawer).toBeVisible();
+  await expect(dialog).toBeVisible();
   const changes = (await sdk.changes()).filter(change =>
     change.ref === control.ref && change.key === 'open',
   );
   expect(changes.slice(-2).map(change => change.source)).toEqual(['agent', 'keyboard']);
 
   await select.click();
-  await ignore.click();
+  await direct.click();
   await expect(listbox).toBeHidden();
-  await expect(select).toHaveText('Ignore the unsupported option');
-  await expect(save).toBeEnabled();
+  await expect(select).toHaveText(/^Gemini Direct API/);
 
-  await page.keyboard.press('Escape');
-  await expect(drawer).toBeHidden();
+  await dialog.getByRole('button', { name: 'Close dialog', exact: true }).click();
+  await expect(dialog).toBeHidden();
   await expectOpenLayers(page, 'dialog', 0);
   await expect(opener).toBeFocused();
 });
 
-test('the pending reset traps dismissal while its failure toast remains above both dialogs', async ({ page }) => {
+test('a confirmation above a drawer traps focus and closes alone', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto(`/principals?selectedId=${PRINCIPAL_ID}`);
+  await page.getByRole('tab', { name: 'Routing', exact: true }).click();
+  const opener = page.getByRole('button', { name: 'Open OpenAI compatibility', exact: true });
+  await opener.press('Enter');
+  const drawer = page.getByRole('dialog', { name: 'OpenAI compatibility', exact: true });
+  await drawer.getByRole('button', { name: /^Chat, compact and audio/ }).click();
+  await drawer.getByRole('button', { name: /^Edit .*transcription/i }).click();
+  const enable = drawer.getByTestId('openai-oauth-compat-select-transcription')
+    .getByRole('radio').last();
+  await enable.click();
+
+  const confirm = page.getByRole('alertdialog', { name: `Turn on audio transcription for ${principal.name}?` });
+  await expect(confirm).toBeVisible();
+  await expectOpenLayers(page, 'dialog', 2);
+  await page.keyboard.press('Tab');
+  await page.keyboard.press('Tab');
+  await page.keyboard.press('Tab');
+  await expect(confirm.locator(':focus')).toHaveCount(1);
+
+  await page.keyboard.press('Escape');
+  await expect(confirm).toBeHidden();
+  await expectOpenLayers(page, 'dialog', 1);
+  await expect(drawer).toBeVisible();
+  await expect(enable).not.toBeChecked();
+  await expect(drawer.locator(':focus')).toHaveCount(1);
+
+  // Nothing was changed, so the drawer closes without asking.
+  await drawer.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await expect(drawer).toBeHidden();
+  await expect(opener).toBeFocused();
+});
+
+test('a pending confirmation traps dismissal and its failure stays reachable', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   const response = Promise.withResolvers<void>();
-  const errorMessage = 'Compatibility reset could not be completed';
-  const resetSubmissions: unknown[] = [];
-  await page.route(`**/admin/v1/principals/${PRINCIPAL_ID}`, async (route) => {
+  const errorMessage = 'The model list could not be written';
+  const submissions: string[] = [];
+  await page.route(`**/admin/v1/principals/${PRINCIPAL_ID}**`, async (route) => {
     const request = route.request();
-    if (request.method() !== 'PATCH') return route.fallback();
-    resetSubmissions.push(request.postDataJSON());
+    if (request.method() === 'GET') return route.fallback();
+    submissions.push(request.method());
     await response.promise;
     await route.fulfill({ status: 500, json: { message: errorMessage } });
   });
 
-  const { drawer, opener } = await openCompatibilityDrawer(page);
-  const reset = drawer.getByRole('button', { name: 'Reset to defaults', exact: true });
-  const confirm = page.getByRole('alertdialog', { name: CONFIRM_TITLE, exact: true });
-  const cancel = confirm.getByRole('button', { name: 'Cancel', exact: true });
-  const resetAll = confirm.getByRole('button', { name: 'Reset all', exact: true });
+  await page.goto(`/principals?selectedId=${PRINCIPAL_ID}`);
+  await page.getByRole('tab', { name: 'Policy', exact: true }).click();
+  await page.getByRole('button', { name: 'Edit the models it can use', exact: true }).click();
+  await page.getByRole('radio', { name: /^Any model/ }).click();
+  const save = page.getByRole('button', { name: /^Save/ });
+  await save.press('Enter');
 
-  await expect(reset).toBeEnabled();
-  await reset.press('Enter');
-  await expect(confirm).toBeVisible();
-  await expectOpenLayers(page, 'dialog', 2);
+  const confirm = page.getByRole('alertdialog', { name: `Let ${principal.name} use any model?` });
+  const cancel = confirm.getByRole('button', { name: 'Cancel', exact: true });
+  const allow = confirm.getByRole('button', { name: 'Allow any model', exact: true });
   await expect(cancel).toBeFocused();
   await page.keyboard.press('Shift+Tab');
-  await expect(resetAll).toBeFocused();
+  await expect(allow).toBeFocused();
   await page.keyboard.press('Tab');
   await expect(cancel).toBeFocused();
 
   try {
-    await resetAll.click();
-    await expect(resetAll).toHaveAttribute('aria-busy', 'true');
+    await allow.click();
+    await expect(allow).toHaveAttribute('aria-busy', 'true');
     await expect(cancel).toBeDisabled();
     await page.keyboard.press('Escape');
     await page.mouse.click(8, 8);
     await expect(confirm).toBeVisible();
-    await expectOpenLayers(page, 'dialog', 2);
+    await expectOpenLayers(page, 'dialog', 1);
   } finally {
     response.resolve();
   }
 
-  // The mutation cache and reset callback can both report the same failed PATCH.
-  const frontToast = page
-    .locator('[data-sonner-toast][data-front="true"][data-visible="true"][data-removed="false"]')
-    .filter({ hasText: errorMessage });
-  await expect(frontToast).toBeInViewport();
-  // Keep this toast's identity when the next notification moves to the front.
-  const displayedToast = await frontToast.elementHandle();
-  // A normal pointer click proves the toast isn't just rendered behind a modal.
-  await frontToast.getByRole('button', { name: 'Close toast', exact: true }).click();
-  await displayedToast.waitForElementState('hidden');
-  await expect(confirm).toBeVisible();
-
-  await cancel.press('Escape');
+  await expect(confirm.getByText(errorMessage)).toBeInViewport();
+  await cancel.click();
   await expect(confirm).toBeHidden();
-  await expectOpenLayers(page, 'dialog', 1);
-  await expect(drawer).toBeVisible();
-  await expect(reset).toBeFocused();
-  await expect(drawer.getByRole('combobox', { name: 'Sampling controls', exact: true })).toHaveText('Reject the request');
+  await expect(save).toBeFocused();
+  await expect(page.getByRole('radio', { name: /^Any model/ })).toBeChecked();
+  expect(submissions, 'one confirmation sends one write').toHaveLength(1);
+});
+
+test('a failure toast beside an open dialog is usable', async ({ page }) => {
+  await page.setViewportSize({ width: 1600, height: 900 });
+  const dialogOpen = Promise.withResolvers<void>();
+  let failing = true;
+  await page.route('**/admin/v1/upstreams', async (route) => {
+    await dialogOpen.promise;
+    if (!failing) return route.fallback();
+    await route.fulfill({ status: 500, json: { message: 'storage is down' } });
+  });
+
+  await page.goto('/plugins');
+  await page.getByRole('button', { name: 'Upload plugin', exact: true }).first().click();
+  const dialog = page.getByRole('dialog', { name: 'Upload plugin', exact: true });
+  await expect(dialog).toBeVisible();
+
+  // Upstreams are read behind the page, so only a toast tells about them.
+  dialogOpen.resolve();
+  const toast = page.locator('[data-sonner-toast]').filter({ hasText: 'Could not load upstreams' });
+  await expect(toast).toBeInViewport({ ratio: 1 });
+
+  // An ordinary pointer click: it fails if the backdrop covers the toast.
+  failing = false;
+  const reread = page.waitForResponse((response) =>
+    new URL(response.url()).pathname === '/admin/v1/upstreams' && response.ok(),
+  );
+  await toast.getByRole('button', { name: 'Retry', exact: true }).click();
+  await reread;
+  await expect(toast).toBeHidden();
+  await expect(dialog).toBeVisible();
+});
+
+test('a failure toast waits for the dialog it would cover', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const dialogOpen = Promise.withResolvers<void>();
+  const failed = page.waitForResponse((response) =>
+    new URL(response.url()).pathname === '/admin/v1/upstreams' && response.status() === 500,
+  );
+  await page.route('**/admin/v1/upstreams', async (route) => {
+    await dialogOpen.promise;
+    await route.fulfill({ status: 500, json: { message: 'storage is down' } });
+  });
+
+  await page.goto('/plugins');
+  await page.getByRole('button', { name: 'Upload plugin', exact: true }).first().click();
+  const dialog = page.getByRole('dialog', { name: 'Upload plugin', exact: true });
+  await expect(dialog).toBeVisible();
+  dialogOpen.resolve();
+  await failed;
+  // One retry follows the first failure before the read counts as failed.
+  await page.waitForTimeout(2_500);
+  const toast = page.locator('[data-sonner-toast]').filter({ hasText: 'Could not load upstreams' });
+  await expect(toast).toHaveCount(0);
 
   await page.keyboard.press('Escape');
-  await expect(drawer).toBeHidden();
-  await expect(opener).toBeFocused();
-  expect(resetSubmissions, 'Reset must send exactly one PATCH').toEqual([{ openai_oauth_compat: null }]);
+  await expect(dialog).toBeHidden();
+  await expect(toast).toBeInViewport({ ratio: 1 });
 });

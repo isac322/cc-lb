@@ -1,178 +1,62 @@
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { QueryClientProvider } from '@tanstack/react-query';
 import {
-  cleanup,
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  Outlet,
+  RouterProvider,
+} from '@tanstack/react-router';
+import {
+  act,
   fireEvent,
   render,
-  type Screen,
   screen,
   waitFor,
   within,
 } from '@testing-library/react';
-import type React from 'react';
-import { toast } from 'sonner';
-import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { Toaster } from 'sonner';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { OpenSearchContext } from '../components/layout/RouteStates';
+import type { AuthSession, UsageBucket } from '../lib/api';
 import { AuthSessionProvider } from '../lib/authSession';
-import * as previewControls from '../lib/previewControls';
-import type { ProviderFamily } from '../lib/providers';
-import * as queries from '../lib/queries';
-import { queryClient as appQueryClient } from '../lib/queryClient';
-import {
-  idleMutation,
-  mutationContext,
-  pendingQuery,
-  successQuery,
-} from '../lib/test-utils/hook-results';
-import {
-  createSdkTestAgent,
-  createSdkUser,
-  focusSdk,
-} from '../lib/test-utils/ui-sdk';
-import * as requestEventsFeed from '../lib/useRequestEventsFeed';
-import { ApiKeysCard, Route, RouterSlotEditor } from './principals';
+import { UpstreamStatesProvider } from '../lib/hooks/useUpstreamStates';
+import { PreviewProvider } from '../lib/previewControls';
+import type * as queries from '../lib/queries';
+import { queryClient } from '../lib/queryClient';
+import { createSdkUser } from '../lib/test-utils/ui-sdk';
+import { Route as PrincipalsRoute } from './principals';
 
-const navigateMock = vi.fn();
-vi.mock('../lib/previewControls', async () => {
-  const actual = await vi.importActual<typeof previewControls>(
-    '../lib/previewControls',
-  );
-  return { ...actual, useProviderScope: vi.fn() };
-});
+// The page runs whole: real router, queries and mutations against this small
+// server, so every write is checked as it goes over the wire.
 
-vi.mock('@tanstack/react-router', async () => {
-  const actual = await vi.importActual('@tanstack/react-router');
-  return {
-    ...actual,
-    Link: ({
-      children,
-      to,
-      search,
-      ...rest
-    }: {
-      children: React.ReactNode;
-      to?: string;
-      search?: Record<string, string>;
-      [key: string]: unknown;
-    }) => {
-      const base = typeof to === 'string' ? to : '#';
-      const href = search
-        ? `${base}?${new URLSearchParams(search).toString()}`
-        : base;
-      return (
-        <a href={href} {...rest}>
-          {children}
-        </a>
-      );
-    },
-    useLocation: (opts?: { select?: (loc: { hash: string }) => unknown }) => {
-      const loc = {
-        hash: typeof window !== 'undefined' ? window.location.hash : '',
-      };
-      return opts?.select ? opts.select(loc) : loc;
-    },
-    useNavigate: () => navigateMock,
-  };
-});
-vi.mock('../lib/useRequestEventsFeed', () => ({
-  useRequestEventsFeed: vi.fn(),
-}));
-
-vi.mock('../lib/queries', async () => {
-  const actual = await vi.importActual<typeof queries>('../lib/queries');
-  return {
-    ...actual,
-    usePluginChain: vi.fn(),
-    usePluginRegistry: vi.fn(),
-    useReorderChain: vi.fn(),
-    useInsertChainEntry: vi.fn(),
-    useDeleteChainEntry: vi.fn(),
-    useRouterTerminalStrategy: vi.fn(),
-    useUpdateRouterTerminalStrategy: vi.fn(),
-    usePrincipals: vi.fn(),
-    usePrincipalWritePending: vi.fn(),
-    useCreatePrincipal: vi.fn(),
-    useDeletePrincipal: vi.fn(),
-    useTogglePrincipal: vi.fn(),
-    useSetAllowedModels: vi.fn(),
-    useStatus: vi.fn(),
-    useUpdatePrincipalDefaultLimits: vi.fn(),
-    useUpdatePrincipalCacheKeepalive: vi.fn(),
-    useCacheKeepaliveSummary: vi.fn(),
-    usePrincipalNameMap: vi.fn(),
-    usePrincipalKeys: vi.fn(),
-    useIssueKey: vi.fn(),
-    useRevokeKey: vi.fn(),
-    useUsage: vi.fn(),
-    useUpstreams: vi.fn(),
-    useFederationIssuers: vi.fn(),
-    useFederationRules: vi.fn(),
-    useFederationIdentities: vi.fn(),
-    useUnlinkFederationIdentity: vi.fn(),
-  };
-});
-
-const queryClient = new QueryClient({
-  defaultOptions: { queries: { retry: false } },
-});
-
-const Component = Route.options.component as React.ComponentType;
-
-const principal: queries.Principal = {
-  id: 'p-1',
-  name: 'Ada',
-  kind: 'human',
-  enabled: true,
-  revision: 1,
-  allowed_models: [],
-  allowed_upstreams: [],
-  default_limits: [],
-  cache_keepalive: null,
-};
-
-const keepaliveUpstream: queries.Upstream = {
-  id: 'upstream-anthropic',
-  name: 'Anthropic',
-  kind: 'anthropic_oauth',
-  enabled: true,
-  base_url: null,
-  spec_revision: 1,
-  warmup_enabled: false,
-  warmup_dialect_plugin: null,
-  status: {
-    last_apply_error: null,
-    last_apply_at_unix_secs: null,
-    last_warmup_at_unix_secs: null,
-  },
-};
-
-function withProviders(ui: React.ReactElement) {
-  return <QueryClientProvider client={queryClient}>{ui}</QueryClientProvider>;
+interface Call {
+  method: string;
+  path: string;
+  body: unknown;
+  /** The revision in `If-Match`, or null without one. */
+  ifMatch: number | null;
 }
+type Reply = Response | Promise<Response>;
 
-function renderWithProviders(ui: React.ReactElement) {
-  return render(withProviders(ui));
-}
+const json = (body: unknown, status = 200) =>
+  new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+const failure = (status: number, code: string, message = code) =>
+  json({ error: { code, message } }, status);
 
-function expectDisabledRadioButtons(
-  scope: Pick<Screen, 'getAllByRole'>,
-  count: number,
-) {
-  // SDK radios also render a hidden native input for form participation.
-  const radios = scope
-    .getAllByRole('radio', { hidden: true })
-    .filter((radio) => radio instanceof HTMLButtonElement);
-  expect(radios).toHaveLength(count);
-  for (const radio of radios) {
-    expect(radio.disabled).toBe(true);
-  }
-}
+const DAY = 86_400;
+const now = () => Math.floor(Date.now() / 1000);
 
-function principalFixture(
+function principalOf(
   overrides: Partial<queries.Principal> = {},
 ): queries.Principal {
   return {
-    id: 'p-1',
-    name: 'p-1',
-    kind: 'machine',
+    id: 'p-ada',
+    name: 'ada',
+    kind: 'human',
     enabled: true,
     revision: 7,
     allowed_models: [],
@@ -182,2867 +66,2192 @@ function principalFixture(
     ...overrides,
   };
 }
-function feedState(overrides: Record<string, unknown> = {}) {
+
+function upstreamOf(
+  overrides: Partial<queries.Upstream> = {},
+): queries.Upstream {
   return {
-    rows: [],
-    filteredRows: [],
-    pageRows: [],
-    firstPageEvents: [],
-    historyFilters: {},
-    loading: false,
-    isFetching: false,
-    error: null,
-    page: 0,
-    pageCount: 1,
-    pageSize: 50,
-    totalRows: 0,
-    hasMore: false,
-    loadingNext: false,
-    previousPage: vi.fn(),
-    nextPage: vi.fn().mockResolvedValue(undefined),
-    refresh: vi.fn(),
-    live: {},
-    liveEnabled: true,
-    tailStatus: 'live',
-    statusLabel: 'Live',
-    statusColor: 'ok',
-    liveFlashIds: new Set<string>(),
-    ...overrides,
-  } as never;
-}
-
-function renderPrincipalDetail(
-  selectedPrincipal: queries.Principal = principalFixture(),
-) {
-  Object.assign(Route, {
-    useSearch: () => ({ selectedId: selectedPrincipal.id }),
-  });
-  vi.mocked(queries.usePrincipals).mockReturnValue({
-    data: { principals: [selectedPrincipal] },
-    isLoading: false,
-    isPending: false,
-  } as never);
-  return renderWithProviders(<Component />);
-}
-
-// Access rows are headed regions inside one card; every other heading names a
-// card. Either way this scopes queries to the controls that heading owns.
-// Match heading text, not `getByRole('heading', { name })`: that recomputes
-// every heading's accessible name through jsdom's style cascade after each
-// DOM mutation (50–250ms per call here), and this helper only scopes queries.
-// Full text content, since some titles wrap their text in a span.
-function cardNamed(title: string) {
-  const card = screen
-    .getByText(
-      (_, heading) =>
-        heading?.textContent?.replace(/\s+/g, ' ').trim() === title,
-      { selector: 'h1, h2, h3, h4, h5, h6' },
-    )
-    .closest('section[aria-labelledby], .glass');
-  if (!card) throw new Error(`Card not found: ${title}`);
-  return within(card as HTMLElement);
-}
-
-beforeEach(() => {
-  vi.clearAllMocks();
-  vi.mocked(previewControls.useProviderScope).mockReturnValue({
-    providers: undefined,
-  } as never);
-  // The list's request counts follow the shared persisted range; reset it.
-  window.localStorage.clear();
-  navigateMock.mockReset();
-  queryClient.clear();
-  vi.mocked(queries.useUpstreams).mockReturnValue({
-    data: { upstreams: [keepaliveUpstream] },
-    isLoading: false,
-    isPending: false,
-  } as never);
-  vi.mocked(queries.useStatus).mockReturnValue({
-    data: {
-      version: '0.11.0',
-      git_sha: 'test',
-      uptime_secs: 120,
-      build: { rust_version: '1.99.1', profile: 'debug', target: 'test' },
-      generation: 1,
-      proxy_keys_disabled: false,
-      upstreams: [],
-    },
-    isLoading: false,
-    isPending: false,
-  } as never);
-  Object.assign(Route, { useSearch: () => ({}) });
-  vi.mocked(queries.usePrincipals).mockReturnValue({
-    data: { principals: [] },
-    isLoading: false,
-    isPending: false,
-  } as never);
-  vi.mocked(queries.usePrincipalWritePending).mockReturnValue(0);
-  vi.mocked(queries.usePluginChain).mockReturnValue({
-    data: { entries: [] },
-    isLoading: false,
-    isPending: false,
-  } as never);
-  vi.mocked(queries.usePluginRegistry).mockReturnValue({
-    data: { entries: [] },
-    isLoading: false,
-    isPending: false,
-  } as never);
-  vi.mocked(queries.useRouterTerminalStrategy).mockReturnValue({
-    data: { strategy: 'first-pick', revision: 1 },
-    isLoading: false,
-    isPending: false,
-  } as never);
-  vi.mocked(requestEventsFeed.useRequestEventsFeed).mockReturnValue(
-    feedState({ loading: true }),
-  );
-  vi.mocked(queries.usePrincipalNameMap).mockReturnValue(new Map());
-  vi.mocked(queries.usePrincipalKeys).mockReturnValue({
-    data: { keys: [] },
-    isLoading: false,
-    isPending: false,
-  } as never);
-  vi.mocked(queries.useCacheKeepaliveSummary).mockReturnValue({
-    data: undefined,
-    isLoading: false,
-    isPending: false,
-  } as never);
-  vi.mocked(queries.useUsage).mockReturnValue({
-    data: { series: [] },
-    isLoading: false,
-    isPending: false,
-  } as never);
-
-  vi.mocked(queries.useCreatePrincipal).mockReturnValue({
-    mutate: vi.fn(),
-    isPending: false,
-  } as never);
-  vi.mocked(queries.useDeletePrincipal).mockReturnValue({
-    mutate: vi.fn(),
-    isPending: false,
-  } as never);
-  vi.mocked(queries.useTogglePrincipal).mockReturnValue({
-    mutate: vi.fn(),
-    isPending: false,
-  } as never);
-  vi.mocked(queries.useSetAllowedModels).mockReturnValue({
-    mutate: vi.fn(),
-    isPending: false,
-  } as never);
-  vi.mocked(queries.useUpdatePrincipalDefaultLimits).mockReturnValue({
-    mutate: vi.fn(),
-    isPending: false,
-  } as never);
-  vi.mocked(queries.useUpdatePrincipalCacheKeepalive).mockReturnValue({
-    mutate: vi.fn(),
-    isPending: false,
-  } as never);
-  vi.mocked(queries.useReorderChain).mockReturnValue({
-    mutate: vi.fn(),
-    isPending: false,
-  } as never);
-  vi.mocked(queries.useInsertChainEntry).mockReturnValue({
-    mutate: vi.fn(),
-    isPending: false,
-  } as never);
-  vi.mocked(queries.useDeleteChainEntry).mockReturnValue({
-    mutate: vi.fn(),
-    isPending: false,
-  } as never);
-  vi.mocked(queries.useUpdateRouterTerminalStrategy).mockReturnValue({
-    mutate: vi.fn(),
-    isPending: false,
-  } as never);
-  vi.mocked(queries.useIssueKey).mockReturnValue({
-    mutate: vi.fn(),
-    isPending: false,
-  } as never);
-  vi.mocked(queries.useRevokeKey).mockReturnValue({
-    mutate: vi.fn(),
-    isPending: false,
-  } as never);
-  vi.mocked(queries.useFederationIssuers).mockReturnValue({
-    data: { issuers: [] },
-    isLoading: false,
-    isPending: false,
-    isError: false,
-    refetch: vi.fn(),
-  } as never);
-  vi.mocked(queries.useFederationRules).mockReturnValue({
-    data: { rules: [] },
-    isLoading: false,
-    isPending: false,
-    isError: false,
-    refetch: vi.fn(),
-  } as never);
-  vi.mocked(queries.useFederationIdentities).mockReturnValue({
-    data: { identities: [] },
-    isLoading: false,
-    isPending: false,
-    isError: false,
-    refetch: vi.fn(),
-  } as never);
-  vi.mocked(queries.useUnlinkFederationIdentity).mockReturnValue({
-    mutate: vi.fn(),
-    isPending: false,
-  } as never);
-
-  Object.defineProperty(window, 'matchMedia', {
-    writable: true,
-    value: vi.fn().mockReturnValue({
-      matches: false,
-      media: '',
-      onchange: null,
-      addListener: vi.fn(),
-      removeListener: vi.fn(),
-      addEventListener: vi.fn(),
-      removeEventListener: vi.fn(),
-      dispatchEvent: vi.fn(),
-    }),
-  });
-});
-
-afterEach(() => {
-  cleanup();
-});
-
-test('pending principals keep the mobile list, desktop detail shell, and shared row geometry', () => {
-  vi.mocked(queries.usePrincipals).mockReturnValue({
-    data: undefined,
-    isLoading: true,
-  } as never);
-
-  const loadingView = renderWithProviders(<Component />);
-
-  expect(screen.queryByText('0 principals')).toBeNull();
-  expect(screen.queryByText('Select a principal')).toBeNull();
-  expect(screen.getByTestId('principal-count-skeleton')).toBeDefined();
-
-  const rowGeometryClasses = [
-    'w-full',
-    'min-h-[52px]',
-    'text-left',
-    'px-3',
-    'rounded-sm',
-  ];
-  const loadingCards = screen.getAllByTestId('principal-list-skeleton');
-  expect(loadingCards).toHaveLength(4);
-  for (const card of loadingCards) {
-    for (const className of rowGeometryClasses) {
-      expect(card.className).toContain(className);
-    }
-    expect(card.querySelectorAll('.skeleton')).toHaveLength(4);
-  }
-
-  const listPane = screen.getByText('Principals').closest('aside');
-  expect(listPane?.className).toContain('flex');
-  expect(listPane?.className).not.toContain('hidden');
-
-  const detailShell = screen.getByRole('status', {
-    name: 'Loading principal details',
-  });
-  const detailPane = screen.getByTestId('principal-detail-pane');
-  expect(detailPane.contains(detailShell)).toBe(true);
-  expect(detailPane?.className).toContain('hidden');
-  expect(detailPane?.className).toContain('md:flex');
-  expect(detailShell.querySelectorAll('[data-detail-section]')).toHaveLength(4);
-  expect(detailShell.querySelectorAll('.skeleton').length).toBeGreaterThan(15);
-
-  loadingView.unmount();
-  vi.mocked(queries.usePrincipals).mockReturnValue({
-    data: { principals: [principal] },
-    isLoading: false,
-  } as never);
-
-  renderWithProviders(<Component />);
-
-  expect(screen.getByText('1 principal')).toBeDefined();
-  const loadedRow = screen.getByRole('button', { name: /Ada/ });
-  for (const className of rowGeometryClasses) {
-    expect(loadedRow.className).toContain(className);
-  }
-});
-
-test('principal detail follows thin identity record reading order and opens Policy drawer on demand', () => {
-  renderPrincipalDetail();
-
-  const pane = screen
-    .getByRole('heading', { level: 2, name: 'p-1' })
-    .closest('[data-detail-pane]') as HTMLElement;
-  const sectionTitles = Array.from(
-    pane.querySelectorAll('[data-detail-section]'),
-  ).map((section) =>
-    document
-      .getElementById(section.getAttribute('aria-labelledby') ?? '')
-      ?.textContent?.trim(),
-  );
-  expect(sectionTitles).toEqual([
-    'Usage',
-    'Proxy keys',
-    'Access',
-    'Policy & overrides',
-    'Cache keepaliveOff',
-    'Federation',
-  ]);
-  // 500-row Recent requests feed is gone; Open in Logs sits in Usage.
-  expect(
-    screen.queryByRole('heading', { name: /^Recent requests/ }),
-  ).toBeNull();
-  expect(screen.getByRole('link', { name: /Open in Logs/ })).toBeDefined();
-  // Policy drawer mounts Router & Shape on demand.
-  fireEvent.click(screen.getByTestId('open-policy-drawer'));
-  expect(cardNamed('Shape').getByText('None')).toBeDefined();
-});
-
-test('changing principal usage range through the SDK keeps the query scoped to that principal', async () => {
-  const sdk = createSdkTestAgent();
-  vi.mocked(previewControls.useProviderScope).mockReturnValue({
-    previewProviders: undefined,
-    scope: 'all',
-    providers: undefined,
-  });
-  window.localStorage.setItem('cclb.timeRange', '7d');
-  renderPrincipalDetail();
-
-  const [range] = await sdk.query({ kind: 'radio', text: 'Usage time range' });
-  expect(range).toMatchObject({
-    value: '7d',
-    actions: expect.arrayContaining(['setValue']),
-  });
-  expect(queries.useUsage).toHaveBeenCalledWith(
-    '7d',
-    'hour',
-    'provider',
-    undefined,
-    'totals',
-    { providers: undefined, principalId: 'p-1' },
-  );
-
-  await sdk.act([{ ref: range!.ref, action: 'setValue', args: ['1h'] }]);
-
-  const group = screen.getByRole('radiogroup', { name: 'Usage time range' });
-  expect(
-    within(group)
-      .getByRole('radio', { name: '1h' })
-      .getAttribute('aria-checked'),
-  ).toBe('true');
-  expect(window.localStorage.getItem('cclb.timeRange')).toBe('1h');
-  expect(queries.useUsage).toHaveBeenCalledWith(
-    '1h',
-    'minute',
-    'provider',
-    undefined,
-    'totals',
-    { providers: undefined, principalId: 'p-1' },
-  );
-});
-
-const subscriptionPlugin = {
-  id: 'subscription-preference-id',
-  name: 'subscription-preference',
-  original_filename: 'builtin://subscription-preference',
-  description: 'Prefer subscription upstreams',
-  usage: 'Router filter',
-  hook_metadata: {},
-  label: null,
-  size_bytes: 0,
-  refcount: 0,
-  revision: 1,
-  uploaded_at_unix_secs: 0,
-  metadata: null,
-  sha256_hex: '',
-  supported_slots: ['router'],
-} satisfies queries.PluginEntry;
-const subscriptionEntry = {
-  id: 'entry-subscription-preference',
-  principal_id: 'p-1',
-  slot: 'router',
-  wasm_registry_id: subscriptionPlugin.id,
-  order: 0,
-  revision: 2,
-  config: { urgency: 'saved' },
-} satisfies queries.PluginChainEntry;
-
-function subscriptionChain(saved = false) {
-  vi.mocked(queries.usePluginRegistry).mockReturnValue(
-    successQuery({ entries: [subscriptionPlugin] }),
-  );
-  vi.mocked(queries.usePluginChain).mockImplementation((_pid, slot) =>
-    successQuery({
-      entries: saved && slot === 'router' ? [subscriptionEntry] : [],
-    }),
-  );
-}
-
-function mockProviderScope(providers: readonly ProviderFamily[] | undefined) {
-  vi.mocked(previewControls.useProviderScope).mockReturnValue({
-    previewProviders: undefined,
-    scope: providers?.[0] ?? 'all',
-    providers,
-  });
-}
-
-for (const provider of [
-  'anthropic',
-  'openai',
-  'gemini',
-  'xai',
-  'muse',
-] as const) {
-  test.each([{ providers: undefined }, { providers: [provider] }])(
-    `${provider} OAuth exposes subscription preference in scope %j`,
-    ({ providers }) => {
-      subscriptionChain(true);
-      mockProviderScope(providers);
-      vi.mocked(queries.useUpstreams).mockReturnValue(
-        successQuery({
-          upstreams: [
-            {
-              ...keepaliveUpstream,
-              kind: `${provider}_oauth`,
-            } satisfies queries.Upstream,
-          ],
-        }),
-      );
-      renderPrincipalDetail();
-      fireEvent.click(screen.getByTestId('open-policy-drawer'));
-      const toggle = cardNamed('Router').getByRole('switch', {
-        name: 'Prefer subscription upstreams',
-      }) as HTMLInputElement;
-      expect(toggle.checked).toBe(true);
-    },
-  );
-}
-
-test.each(['gemini_api_key', 'vertex_api_key', 'vertex_credential'] as const)(
-  '%s alone exposes Basic subscription preference',
-  (kind) => {
-    subscriptionChain(true);
-    mockProviderScope(['gemini']);
-    vi.mocked(queries.useUpstreams).mockReturnValue(
-      successQuery({ upstreams: [{ ...keepaliveUpstream, kind }] }),
-    );
-    renderPrincipalDetail(
-      principalFixture({ allowed_upstreams: [keepaliveUpstream.id] }),
-    );
-    fireEvent.click(screen.getByTestId('open-policy-drawer'));
-    const toggle = cardNamed('Router').getByRole('switch', {
-      name: 'Prefer Gemini cache reuse',
-    }) as HTMLInputElement;
-    expect(toggle.checked).toBe(true);
-  },
-);
-
-for (const provider of ['anthropic', 'openai', 'xai'] as const) {
-  test.each([{ providers: undefined }, { providers: [provider] }])(
-    `${provider} API key hides subscription preference in scope %j`,
-    ({ providers }) => {
-      subscriptionChain(true);
-      mockProviderScope(providers);
-      vi.mocked(queries.useUpstreams).mockReturnValue(
-        successQuery({
-          upstreams: [
-            {
-              ...keepaliveUpstream,
-              kind: `${provider}_api_key`,
-            } satisfies queries.Upstream,
-          ],
-        }),
-      );
-      renderPrincipalDetail();
-      fireEvent.click(screen.getByTestId('open-policy-drawer'));
-      expect(cardNamed('Router').queryByRole('switch')).toBeNull();
-    },
-  );
-}
-
-test('xAI OAuth exposes the Router subscription preference even with other providers', () => {
-  subscriptionChain(true);
-  mockProviderScope(['xai']);
-  vi.mocked(queries.useUpstreams).mockReturnValue(
-    successQuery({
-      upstreams: [
-        { ...keepaliveUpstream, kind: 'xai_oauth' },
-        { ...keepaliveUpstream, id: 'other-provider', kind: 'openai_oauth' },
-      ],
-    }),
-  );
-  renderPrincipalDetail();
-  fireEvent.click(screen.getByTestId('open-policy-drawer'));
-  const toggle = cardNamed('Router').getByRole('switch', {
-    name: 'Prefer subscription upstreams',
-  }) as HTMLInputElement;
-  expect(toggle.checked).toBe(true);
-});
-
-test.each<{
-  scope: readonly ProviderFamily[] | undefined;
-  allowed: string[];
-  label: string | null;
-}>([
-  { scope: undefined, allowed: [], label: 'Prefer subscription upstreams' },
-  {
-    scope: ['openai'],
-    allowed: ['openai-oauth'],
-    label: 'Prefer subscription upstreams',
-  },
-  { scope: ['gemini'], allowed: [], label: 'Prefer subscription upstreams' },
-  {
-    scope: ['gemini'],
-    allowed: ['gemini-key'],
-    label: 'Prefer Gemini cache reuse',
-  },
-  { scope: ['gemini'], allowed: ['anthropic-oauth'], label: null },
-  { scope: ['openai'], allowed: ['anthropic-oauth'], label: null },
-  { scope: ['openai'], allowed: ['gemini-key'], label: null },
-  {
-    scope: undefined,
-    allowed: ['gemini-key'],
-    label: 'Prefer Gemini cache reuse',
-  },
-])(
-  'router preference reflects provider scope and allowlist: %j',
-  ({ scope, allowed, label }) => {
-    subscriptionChain();
-    mockProviderScope(scope);
-    vi.mocked(queries.useUpstreams).mockReturnValue(
-      successQuery({
-        upstreams: [
-          { ...keepaliveUpstream, id: 'gemini-key', kind: 'gemini_api_key' },
-          { ...keepaliveUpstream, id: 'anthropic-oauth' },
-          { ...keepaliveUpstream, id: 'openai-oauth', kind: 'openai_oauth' },
-        ] satisfies queries.Upstream[],
-      }),
-    );
-    renderPrincipalDetail(principalFixture({ allowed_upstreams: allowed }));
-    fireEvent.click(screen.getByTestId('open-policy-drawer'));
-    expect(
-      cardNamed('Router').queryByRole('switch')?.getAttribute('aria-label') ??
-        null,
-    ).toBe(label);
-  },
-);
-
-test.each<{ kinds: queries.Upstream['kind'][] | undefined }>([
-  { kinds: undefined },
-  { kinds: [] },
-  { kinds: ['anthropic_api_key', 'openai_api_key', 'xai_api_key'] },
-])(
-  'subscription preference stays hidden without quota or Gemini upstreams: %j',
-  ({ kinds }) => {
-    subscriptionChain();
-    vi.mocked(queries.useUpstreams).mockReturnValue(
-      kinds
-        ? successQuery({
-            upstreams: kinds.map((kind) => ({ ...keepaliveUpstream, kind })),
-          })
-        : pendingQuery(),
-    );
-    renderPrincipalDetail();
-    fireEvent.click(screen.getByTestId('open-policy-drawer'));
-    expect(cardNamed('Router').queryByRole('switch')).toBeNull();
-  },
-);
-
-test('scope changes preserve the principal-wide saved chain in Advanced', () => {
-  subscriptionChain(true);
-  const insert = vi.fn();
-  const del = vi.fn();
-  vi.mocked(queries.useInsertChainEntry).mockReturnValue(
-    idleMutation({ mutate: insert }),
-  );
-  vi.mocked(queries.useDeleteChainEntry).mockReturnValue(
-    idleMutation({ mutate: del }),
-  );
-  const view = renderPrincipalDetail();
-  fireEvent.click(screen.getByTestId('open-policy-drawer'));
-  expect(
-    (cardNamed('Router').getByRole('switch') as HTMLInputElement).checked,
-  ).toBe(true);
-  mockProviderScope(['openai']);
-  view.rerender(withProviders(<Component />));
-  expect(cardNamed('Router').queryByRole('switch')).toBeNull();
-  fireEvent.click(cardNamed('Router').getByRole('tab', { name: 'Advanced' }));
-  expect(
-    cardNamed('Router').getByRole('button', {
-      name: /subscription-preference/,
-    }),
-  ).toBeDefined();
-  expect(
-    cardNamed('Router')
-      .getByRole('button', { name: 'Remove filter' })
-      .hasAttribute('disabled'),
-  ).toBe(false);
-  expect(insert).not.toHaveBeenCalled();
-  expect(del).not.toHaveBeenCalled();
-});
-
-test.each(['openai_api_key', 'openai_oauth'] as const)(
-  'principal detail exposes keepalive for a %s installation',
-  (kind) => {
-    vi.mocked(queries.useUpstreams).mockReturnValue({
-      data: { upstreams: [{ ...keepaliveUpstream, kind }] },
-      isLoading: false,
-      isPending: false,
-    } as never);
-    renderPrincipalDetail();
-    expect(
-      screen.getByRole('heading', { name: /^Cache keepalive/ }),
-    ).toBeDefined();
-    expect(screen.getByRole('button', { name: 'Sessions' })).toBeDefined();
-    expect(screen.getByRole('button', { name: 'Settings' })).toBeDefined();
-  },
-);
-
-test('principal detail follows the effective provider scope for keepalive', () => {
-  vi.mocked(queries.useUpstreams).mockReturnValue({
-    data: {
-      upstreams: [
-        { ...keepaliveUpstream, id: 'anthropic-1', kind: 'anthropic_oauth' },
-        { ...keepaliveUpstream, id: 'openai-1', kind: 'openai_api_key' },
-      ],
-    },
-    isLoading: false,
-    isPending: false,
-  } as never);
-  vi.mocked(previewControls.useProviderScope).mockReturnValue({
-    providers: ['openai'],
-  } as never);
-  renderPrincipalDetail();
-  expect(
-    screen.getByRole('heading', { name: /^Cache keepalive/ }),
-  ).toBeDefined();
-});
-test('principal detail hides keepalive when the active scope excludes capable upstreams', () => {
-  vi.mocked(queries.useUpstreams).mockReturnValue({
-    data: {
-      upstreams: [
-        { ...keepaliveUpstream, id: 'anthropic-1', kind: 'anthropic_oauth' },
-      ],
-    },
-    isLoading: false,
-    isPending: false,
-  } as never);
-  vi.mocked(previewControls.useProviderScope).mockReturnValue({
-    providers: ['openai'],
-  } as never);
-  renderPrincipalDetail();
-  expect(
-    screen.queryByRole('heading', { name: /^Cache keepalive/ }),
-  ).toBeNull();
-});
-
-test.each(['gemini_api_key', 'gemini_oauth'] as const)(
-  'principal detail hides keepalive for a %s installation',
-  (kind) => {
-    vi.mocked(queries.useUpstreams).mockReturnValue({
-      data: { upstreams: [{ ...keepaliveUpstream, kind }] },
-      isLoading: false,
-      isPending: false,
-    } as never);
-    renderPrincipalDetail();
-    expect(
-      screen.queryByRole('heading', { name: /^Cache keepalive/ }),
-    ).toBeNull();
-    expect(
-      screen.getByRole('heading', { name: /^Policy & overrides/ }),
-    ).toBeDefined();
-  },
-);
-
-test('principal detail hides keepalive when no allowed upstream can provide it', () => {
-  const selected = principalFixture({
-    allowed_upstreams: ['gemini-1'],
-  });
-  vi.mocked(queries.useUpstreams).mockReturnValue({
-    data: {
-      upstreams: [
-        { ...keepaliveUpstream, id: 'openai-1', kind: 'openai_api_key' },
-        { ...keepaliveUpstream, id: 'gemini-1', kind: 'gemini_api_key' },
-      ],
-    },
-    isLoading: false,
-    isPending: false,
-  } as never);
-  renderPrincipalDetail(selected);
-  expect(
-    screen.queryByRole('heading', { name: /^Cache keepalive/ }),
-  ).toBeNull();
-});
-
-test('API key loading keeps the table header and per-column skeleton rows', () => {
-  vi.mocked(queries.usePrincipalKeys).mockReturnValue({
-    data: undefined,
-    isLoading: true,
-  } as never);
-  vi.mocked(queries.useIssueKey).mockReturnValue({
-    mutate: vi.fn(),
-    isPending: false,
-  } as never);
-  vi.mocked(queries.useRevokeKey).mockReturnValue({
-    mutate: vi.fn(),
-    isPending: false,
-  } as never);
-  vi.mocked(queries.useFederationIssuers).mockReturnValue({
-    data: { issuers: [] },
-    isLoading: false,
-    isPending: false,
-    isError: false,
-    refetch: vi.fn(),
-  } as never);
-  vi.mocked(queries.useFederationRules).mockReturnValue({
-    data: { rules: [] },
-    isLoading: false,
-    isPending: false,
-    isError: false,
-    refetch: vi.fn(),
-  } as never);
-  vi.mocked(queries.useFederationIdentities).mockReturnValue({
-    data: { identities: [] },
-    isLoading: false,
-    isPending: false,
-    isError: false,
-    refetch: vi.fn(),
-  } as never);
-  vi.mocked(queries.useUnlinkFederationIdentity).mockReturnValue({
-    mutate: vi.fn(),
-    isPending: false,
-  } as never);
-
-  const { container } = renderWithProviders(
-    <ApiKeysCard principal={principal} />,
-  );
-
-  expect(screen.queryByText('No proxy keys issued.')).toBeNull();
-  const slot = screen.getByTestId('api-keys-table-slot');
-  expect(slot.className).toContain('min-h-32');
-  expect(slot.querySelectorAll('thead th')).toHaveLength(7);
-  const rows = slot.querySelectorAll('tbody tr');
-  expect(rows).toHaveLength(3);
-  for (const row of rows) {
-    expect(row.getAttribute('aria-hidden')).toBe('true');
-    expect(row.className).toContain('border-row');
-    expect(row.querySelectorAll('td')).toHaveLength(7);
-    expect(row.querySelectorAll('.skeleton')).toHaveLength(7);
-  }
-  expect(container.textContent).not.toContain('—');
-});
-
-test('renders ordered list with locked terminal row', () => {
-  vi.mocked(queries.usePluginChain).mockReturnValue({
-    data: {
-      entries: [
-        {
-          id: 'entry-1',
-          order: 100,
-          wasm_registry_id: 'plugin-1',
-          revision: 1,
-        },
-      ],
-    },
-  } as unknown as ReturnType<typeof queries.usePluginChain>);
-  vi.mocked(queries.usePluginRegistry).mockReturnValue({
-    data: {
-      entries: [
-        {
-          id: 'plugin-1',
-          name: 'My Plugin',
-          metadata: {
-            purpose: 'Purpose',
-            keeps: 'Keeps',
-            drops: 'Drops',
-            empty_behavior: 'Empty behavior',
-            examples: [],
-          },
-          sha256_hex: '',
-        },
-        {
-          id: 'subscription-preference-id',
-          name: 'subscription-preference',
-          metadata: null,
-          sha256_hex: '',
-        },
-      ],
-    },
-  } as unknown as ReturnType<typeof queries.usePluginRegistry>);
-  vi.mocked(queries.useRouterTerminalStrategy).mockReturnValue({
-    data: { strategy: 'first-pick', revision: 1 },
-    isLoading: false,
-  } as unknown as ReturnType<typeof queries.useRouterTerminalStrategy>);
-  vi.mocked(queries.useUpdateRouterTerminalStrategy).mockReturnValue({
-    mutate: vi.fn(),
-    isPending: false,
-  } as unknown as ReturnType<typeof queries.useUpdateRouterTerminalStrategy>);
-  vi.mocked(queries.useReorderChain).mockReturnValue({
-    mutate: vi.fn(),
-    isPending: false,
-  } as unknown as ReturnType<typeof queries.useReorderChain>);
-  vi.mocked(queries.useInsertChainEntry).mockReturnValue({
-    mutate: vi.fn(),
-    isPending: false,
-  } as unknown as ReturnType<typeof queries.useInsertChainEntry>);
-  vi.mocked(queries.useDeleteChainEntry).mockReturnValue({
-    mutate: vi.fn(),
-    isPending: false,
-  } as unknown as ReturnType<typeof queries.useDeleteChainEntry>);
-
-  renderWithProviders(<RouterSlotEditor principal={principalFixture()} />);
-
-  expect(screen.getByText('My Plugin')).toBeDefined();
-  expect(screen.getByText('Terminal step')).toBeDefined();
-});
-
-test('loading router metadata keeps Basic selected and disables mutations', () => {
-  vi.mocked(queries.usePluginChain).mockReturnValue({
-    data: undefined,
-    isLoading: true,
-  } as never);
-  vi.mocked(queries.usePluginRegistry).mockReturnValue({
-    data: undefined,
-    isLoading: true,
-  } as never);
-  vi.mocked(queries.useRouterTerminalStrategy).mockReturnValue({
-    data: undefined,
-    isLoading: true,
-  } as never);
-  vi.mocked(queries.useUpdateRouterTerminalStrategy).mockReturnValue({
-    mutate: vi.fn(),
-    isPending: false,
-  } as never);
-  vi.mocked(queries.useReorderChain).mockReturnValue({
-    mutate: vi.fn(),
-    isPending: false,
-  } as never);
-  vi.mocked(queries.useInsertChainEntry).mockReturnValue({
-    mutate: vi.fn(),
-    isPending: false,
-  } as never);
-  vi.mocked(queries.useDeleteChainEntry).mockReturnValue({
-    mutate: vi.fn(),
-    isPending: false,
-  } as never);
-
-  renderWithProviders(<RouterSlotEditor principal={principalFixture()} />);
-
-  const basicTab = screen.getByRole('tab', { name: 'Basic' });
-  expect(basicTab.getAttribute('aria-disabled')).toBe('false');
-  expect(basicTab.getAttribute('aria-selected')).toBe('true');
-  expect(screen.getByRole('switch').hasAttribute('disabled')).toBe(true);
-});
-
-test('empty router chain keeps Basic available and enables subscription-preference', () => {
-  subscriptionChain();
-  const insertMock = vi.fn();
-  const deleteMock = vi.fn();
-  vi.mocked(queries.useInsertChainEntry).mockReturnValue(
-    idleMutation({ mutate: insertMock }),
-  );
-  vi.mocked(queries.useDeleteChainEntry).mockReturnValue(
-    idleMutation({ mutate: deleteMock }),
-  );
-  const successToast = vi.spyOn(toast, 'success');
-  renderWithProviders(<RouterSlotEditor principal={principalFixture()} />);
-
-  expect(
-    screen.getByRole('tab', { name: 'Basic' }).getAttribute('aria-disabled'),
-  ).toBe('false');
-  const toggle = screen.getByRole('switch') as HTMLInputElement;
-  expect(toggle.checked).toBe(false);
-  fireEvent.click(toggle);
-  expect(insertMock).toHaveBeenCalledWith(
-    {
-      pid: 'p-1',
-      body: {
-        slot: 'router',
-        wasm_registry_id: 'subscription-preference-id',
-        order: 0,
-      },
-    },
-    expect.anything(),
-  );
-  insertMock.mock.calls[0]![1].onSuccess(
-    {
-      ...subscriptionEntry,
-      id: 'new-entry',
-      revision: 9,
-    } satisfies queries.PluginChainEntry,
-    insertMock.mock.calls[0]![0],
-    undefined,
-    mutationContext,
-  );
-  const action = successToast.mock.calls[0]![1]?.action;
-  if (!action || typeof action !== 'object' || !('onClick' in action)) {
-    throw new Error('Expected a toast Undo action');
-  }
-  renderWithProviders(
-    <button type="button" onClick={action.onClick}>
-      Undo
-    </button>,
-  );
-  fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
-  expect(deleteMock).toHaveBeenCalledWith(
-    { id: 'new-entry', revision: 9 },
-    expect.anything(),
-  );
-  successToast.mockRestore();
-});
-
-test('toggles terminal strategy', async () => {
-  const user = createSdkUser();
-  const { sdk } = user;
-  vi.mocked(queries.usePluginChain).mockReturnValue({
-    data: {
-      entries: [
-        {
-          id: 'entry-subscription-preference',
-          order: 0,
-          wasm_registry_id: 'subscription-preference-id',
-          revision: 1,
-        },
-      ],
-    },
-  } as unknown as ReturnType<typeof queries.usePluginChain>);
-  vi.mocked(queries.usePluginRegistry).mockReturnValue({
-    data: {
-      entries: [
-        {
-          id: 'subscription-preference-id',
-          name: 'subscription-preference',
-          metadata: null,
-          sha256_hex: '',
-        },
-      ],
-    },
-  } as unknown as ReturnType<typeof queries.usePluginRegistry>);
-  const mutateMock = vi.fn();
-  vi.mocked(queries.useRouterTerminalStrategy).mockReturnValue({
-    data: { strategy: 'first-pick', revision: 1 },
-    isLoading: false,
-  } as unknown as ReturnType<typeof queries.useRouterTerminalStrategy>);
-  vi.mocked(queries.useUpdateRouterTerminalStrategy).mockReturnValue({
-    mutate: mutateMock,
-    isPending: false,
-  } as unknown as ReturnType<typeof queries.useUpdateRouterTerminalStrategy>);
-  vi.mocked(queries.useReorderChain).mockReturnValue({
-    mutate: vi.fn(),
-    isPending: false,
-  } as unknown as ReturnType<typeof queries.useReorderChain>);
-  vi.mocked(queries.useInsertChainEntry).mockReturnValue({
-    mutate: vi.fn(),
-    isPending: false,
-  } as unknown as ReturnType<typeof queries.useInsertChainEntry>);
-  vi.mocked(queries.useDeleteChainEntry).mockReturnValue({
-    mutate: vi.fn(),
-    isPending: false,
-  } as unknown as ReturnType<typeof queries.useDeleteChainEntry>);
-
-  renderWithProviders(<RouterSlotEditor principal={principalFixture()} />);
-  const [tabs] = await sdk.query({ kind: 'tabs' });
-  expect(tabs?.actions).toContain('setValue');
-  await sdk.act([{ ref: tabs!.ref, action: 'setValue', args: ['advanced'] }]);
-  expect(screen.getByText('Add filter')).toBeDefined();
-  await sdk.act([{ ref: tabs!.ref, action: 'setValue', args: ['basic'] }]);
-  expect(screen.queryByText('Add filter')).toBeNull();
-
-  await user.click(screen.getByRole('radio', { name: /Random/ }));
-
-  await waitFor(() => {
-    expect(mutateMock).toHaveBeenCalledWith(
-      { id: 'p-1', strategy: 'random', revision: 1 },
-      expect.anything(),
-    );
-  });
-
-  // Undo re-applies the previous strategy against the revision the forward
-  // write returned.
-  const successToast = vi.spyOn(toast, 'success');
-  mutateMock.mock.calls[0][1].onSuccess({ strategy: 'random', revision: 2 });
-  const action = successToast.mock.calls[0][1]?.action as unknown as {
-    onClick: () => void;
-  };
-  action.onClick();
-  expect(mutateMock).toHaveBeenLastCalledWith(
-    { id: 'p-1', strategy: 'first-pick', revision: 2 },
-    expect.anything(),
-  );
-  successToast.mockRestore();
-});
-
-test('complex chain forces Advanced and disables Basic with tooltip', () => {
-  vi.mocked(queries.usePluginChain).mockReturnValue({
-    data: {
-      entries: [
-        {
-          id: 'entry-1',
-          order: 100,
-          wasm_registry_id: 'plugin-1',
-          revision: 1,
-        },
-      ],
-    },
-  } as unknown as ReturnType<typeof queries.usePluginChain>);
-  vi.mocked(queries.usePluginRegistry).mockReturnValue({
-    data: {
-      entries: [
-        {
-          id: 'plugin-1',
-          name: 'My Plugin',
-          metadata: null,
-          sha256_hex: '',
-        },
-        {
-          id: 'subscription-preference-id',
-          name: 'subscription-preference',
-          metadata: null,
-          sha256_hex: '',
-        },
-      ],
-    },
-  } as unknown as ReturnType<typeof queries.usePluginRegistry>);
-  vi.mocked(queries.useRouterTerminalStrategy).mockReturnValue({
-    data: { strategy: 'first-pick', revision: 1 },
-    isLoading: false,
-  } as unknown as ReturnType<typeof queries.useRouterTerminalStrategy>);
-  vi.mocked(queries.useUpdateRouterTerminalStrategy).mockReturnValue({
-    mutate: vi.fn(),
-    isPending: false,
-  } as unknown as ReturnType<typeof queries.useUpdateRouterTerminalStrategy>);
-  vi.mocked(queries.useReorderChain).mockReturnValue({
-    mutate: vi.fn(),
-    isPending: false,
-  } as unknown as ReturnType<typeof queries.useReorderChain>);
-  vi.mocked(queries.useInsertChainEntry).mockReturnValue({
-    mutate: vi.fn(),
-    isPending: false,
-  } as unknown as ReturnType<typeof queries.useInsertChainEntry>);
-  vi.mocked(queries.useDeleteChainEntry).mockReturnValue({
-    mutate: vi.fn(),
-    isPending: false,
-  } as unknown as ReturnType<typeof queries.useDeleteChainEntry>);
-
-  const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
-  const clearTimeoutSpy = vi.spyOn(globalThis, 'clearTimeout');
-  vi.useFakeTimers();
-  try {
-    const view = renderWithProviders(
-      <RouterSlotEditor principal={principalFixture()} />,
-    );
-    const basicTab = screen.getByRole('tab', { name: 'Basic' });
-    expect(basicTab.getAttribute('aria-disabled')).toBe('true');
-
-    fireEvent.click(basicTab);
-    expect(screen.getByRole('button', { name: 'Dismiss' })).toBeDefined();
-    expect(
-      screen
-        .getByRole('tab', { name: 'Advanced' })
-        .getAttribute('aria-selected'),
-    ).toBe('true');
-
-    view.unmount();
-    expect(clearTimeoutSpy).toHaveBeenCalled();
-    vi.advanceTimersByTime(4500);
-    expect(consoleError).not.toHaveBeenCalled();
-  } finally {
-    vi.useRealTimers();
-    clearTimeoutSpy.mockRestore();
-    consoleError.mockRestore();
-  }
-});
-
-test('Subscription preference toggle removes the built-in chain entry', async () => {
-  subscriptionChain(true);
-  const deleteMock = vi.fn();
-  const insertMock = vi.fn();
-  vi.mocked(queries.useDeleteChainEntry).mockReturnValue(
-    idleMutation({ mutate: deleteMock }),
-  );
-  vi.mocked(queries.useInsertChainEntry).mockReturnValue(
-    idleMutation({ mutate: insertMock }),
-  );
-  const successToast = vi.spyOn(toast, 'success');
-  renderWithProviders(<RouterSlotEditor principal={principalFixture()} />);
-
-  const toggle = screen.getByRole('switch') as HTMLInputElement;
-  expect(toggle.checked).toBe(true);
-  fireEvent.click(toggle);
-  expect(deleteMock).toHaveBeenCalledWith(
-    { id: 'entry-subscription-preference', revision: 2 },
-    expect.anything(),
-  );
-  deleteMock.mock.calls[0]![1].onSuccess(
-    undefined,
-    deleteMock.mock.calls[0]![0],
-    undefined,
-    mutationContext,
-  );
-  const action = successToast.mock.calls[0]![1]?.action;
-  if (!action || typeof action !== 'object' || !('onClick' in action)) {
-    throw new Error('Expected a toast Undo action');
-  }
-  renderWithProviders(
-    <button type="button" onClick={action.onClick}>
-      Undo
-    </button>,
-  );
-  fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
-  expect(insertMock).toHaveBeenCalledWith(
-    {
-      pid: 'p-1',
-      body: {
-        slot: 'router',
-        wasm_registry_id: 'subscription-preference-id',
-        order: 0,
-        config: { urgency: 'saved' },
-      },
-    },
-    expect.anything(),
-  );
-  successToast.mockRestore();
-});
-
-test('picker disables already-in-chain entries', () => {
-  vi.mocked(queries.usePluginChain).mockReturnValue({
-    data: {
-      entries: [
-        {
-          id: 'entry-cache',
-          order: 0,
-          wasm_registry_id: 'subscription-preference-id',
-          revision: 1,
-        },
-      ],
-    },
-  } as unknown as ReturnType<typeof queries.usePluginChain>);
-  vi.mocked(queries.usePluginRegistry).mockReturnValue({
-    data: {
-      entries: [
-        {
-          id: 'subscription-preference-id',
-          name: 'subscription-preference',
-          metadata: null,
-          sha256_hex: '',
-          supported_slots: ['router'],
-        },
-        {
-          id: 'other-id',
-          name: 'other-plugin',
-          metadata: null,
-          sha256_hex: '',
-          supported_slots: ['router'],
-        },
-      ],
-    },
-  } as unknown as ReturnType<typeof queries.usePluginRegistry>);
-  vi.mocked(queries.useRouterTerminalStrategy).mockReturnValue({
-    data: { strategy: 'first-pick', revision: 1 },
-    isLoading: false,
-  } as unknown as ReturnType<typeof queries.useRouterTerminalStrategy>);
-  vi.mocked(queries.useUpdateRouterTerminalStrategy).mockReturnValue({
-    mutate: vi.fn(),
-    isPending: false,
-  } as unknown as ReturnType<typeof queries.useUpdateRouterTerminalStrategy>);
-  vi.mocked(queries.useReorderChain).mockReturnValue({
-    mutate: vi.fn(),
-    isPending: false,
-  } as unknown as ReturnType<typeof queries.useReorderChain>);
-  vi.mocked(queries.useInsertChainEntry).mockReturnValue({
-    mutate: vi.fn(),
-    isPending: false,
-  } as unknown as ReturnType<typeof queries.useInsertChainEntry>);
-  vi.mocked(queries.useDeleteChainEntry).mockReturnValue({
-    mutate: vi.fn(),
-    isPending: false,
-  } as unknown as ReturnType<typeof queries.useDeleteChainEntry>);
-
-  renderWithProviders(<RouterSlotEditor principal={principalFixture()} />);
-
-  // Switch to Advanced tab
-  fireEvent.click(screen.getByRole('tab', { name: 'Advanced' }));
-
-  // Open picker
-  fireEvent.click(screen.getByText('Add filter'));
-
-  const preferenceBtn = screen.getAllByRole('button', {
-    name: /subscription-preference/,
-  })[1];
-  expect(preferenceBtn.hasAttribute('disabled')).toBe(true);
-  expect(screen.getByText('Already in chain')).toBeDefined();
-
-  const otherBtn = screen.getByRole('button', { name: /other-plugin/ });
-  expect(otherBtn.hasAttribute('disabled')).toBe(false);
-});
-
-test('addFilter no-ops when entry is disabled', () => {
-  const insertMock = vi.fn();
-  vi.mocked(queries.usePluginChain).mockReturnValue({
-    data: {
-      entries: [
-        {
-          id: 'entry-cache',
-          order: 0,
-          wasm_registry_id: 'subscription-preference-id',
-          revision: 1,
-        },
-      ],
-    },
-  } as unknown as ReturnType<typeof queries.usePluginChain>);
-  vi.mocked(queries.usePluginRegistry).mockReturnValue({
-    data: {
-      entries: [
-        {
-          id: 'subscription-preference-id',
-          name: 'subscription-preference',
-          metadata: null,
-          sha256_hex: '',
-          supported_slots: ['router'],
-        },
-      ],
-    },
-  } as unknown as ReturnType<typeof queries.usePluginRegistry>);
-  vi.mocked(queries.useRouterTerminalStrategy).mockReturnValue({
-    data: { strategy: 'first-pick', revision: 1 },
-    isLoading: false,
-  } as unknown as ReturnType<typeof queries.useRouterTerminalStrategy>);
-  vi.mocked(queries.useUpdateRouterTerminalStrategy).mockReturnValue({
-    mutate: vi.fn(),
-    isPending: false,
-  } as unknown as ReturnType<typeof queries.useUpdateRouterTerminalStrategy>);
-  vi.mocked(queries.useReorderChain).mockReturnValue({
-    mutate: vi.fn(),
-    isPending: false,
-  } as unknown as ReturnType<typeof queries.useReorderChain>);
-  vi.mocked(queries.useInsertChainEntry).mockReturnValue({
-    mutate: insertMock,
-    isPending: false,
-  } as unknown as ReturnType<typeof queries.useInsertChainEntry>);
-  vi.mocked(queries.useDeleteChainEntry).mockReturnValue({
-    mutate: vi.fn(),
-    isPending: false,
-  } as unknown as ReturnType<typeof queries.useDeleteChainEntry>);
-
-  renderWithProviders(<RouterSlotEditor principal={principalFixture()} />);
-
-  // Switch to Advanced tab
-  fireEvent.click(screen.getByRole('tab', { name: 'Advanced' }));
-
-  // Open picker
-  fireEvent.click(screen.getByText('Add filter'));
-
-  const preferenceBtn = screen.getAllByRole('button', {
-    name: /subscription-preference/,
-  })[1];
-  fireEvent.click(preferenceBtn);
-
-  expect(insertMock).not.toHaveBeenCalled();
-});
-
-test('opens the new-principal modal from URL intent and consumes only the action', async () => {
-  const search = { selectedId: principal.id, action: 'new' as const };
-  Object.assign(Route, { useSearch: () => search });
-  vi.mocked(queries.usePrincipals).mockReturnValue({
-    data: undefined,
-    isLoading: true,
-    isPending: true,
-  } as never);
-
-  renderWithProviders(<Component />);
-
-  expect(
-    await screen.findByRole('dialog', { name: 'New principal' }),
-  ).toBeDefined();
-  await waitFor(() => expect(navigateMock).toHaveBeenCalledTimes(1));
-
-  const navigation = navigateMock.mock.calls[0]?.[0] as {
-    replace: boolean;
-    search: (previous: typeof search) => {
-      selectedId?: string;
-      action?: 'new';
-    };
-  };
-  expect(navigation.replace).toBe(true);
-  expect(navigation.search(search)).toEqual({
-    selectedId: principal.id,
-    action: undefined,
-  });
-});
-
-test('isolates allowed-model and default-limit drafts when principal identity changes', () => {
-  const setAllowed = vi.fn();
-  const updateLimits = vi.fn();
-  const principalA = principalFixture({
-    id: 'principal-a',
-    name: 'Ada',
-    revision: 3,
-    allowed_models: ['a-server'],
-    default_limits: [],
-  });
-  const principalB = principalFixture({
-    id: 'principal-b',
-    name: 'Grace',
-    revision: 8,
-    allowed_models: ['b-server'],
-    default_limits: [{ kind: 'requests', window_secs: 60, cap_micros: 250 }],
-  });
-  let selectedId = principalA.id;
-  Object.assign(Route, { useSearch: () => ({ selectedId }) });
-  vi.mocked(queries.usePrincipals).mockImplementation(
-    () =>
-      ({
-        data: { principals: [principalA, principalB] },
-        isLoading: false,
-        isPending: false,
-      }) as never,
-  );
-  vi.mocked(queries.useSetAllowedModels).mockReturnValue({
-    mutate: setAllowed,
-    isPending: false,
-  } as never);
-  vi.mocked(queries.useUpdatePrincipalDefaultLimits).mockReturnValue({
-    mutate: updateLimits,
-    isPending: false,
-  } as never);
-  const view = renderWithProviders(<Component />);
-
-  fireEvent.click(
-    cardNamed('Allowed models').getByRole('button', { name: 'Edit' }),
-  );
-  fireEvent.change(cardNamed('Allowed models').getByRole('textbox'), {
-    target: { value: 'a-draft' },
-  });
-  const expandLimitsBtn = screen.queryByRole('button', {
-    name: '+ Default limits',
-  });
-  if (expandLimitsBtn) fireEvent.click(expandLimitsBtn);
-  fireEvent.click(
-    cardNamed('Default limits').getByRole('button', { name: 'Edit' }),
-  );
-  fireEvent.click(
-    cardNamed('Default limits').getByRole('button', { name: 'Add limit' }),
-  );
-
-  selectedId = principalB.id;
-  view.rerender(withProviders(<Component />));
-
-  expect(screen.getByRole('heading', { name: principalB.name })).toBeDefined();
-  const allowedModels = cardNamed('Allowed models');
-  expect(allowedModels.queryByRole('textbox')).toBeNull();
-  fireEvent.click(allowedModels.getByRole('button', { name: 'Edit' }));
-  expect(
-    (allowedModels.getByRole('textbox') as HTMLTextAreaElement).value,
-  ).toBe('b-server');
-  fireEvent.click(allowedModels.getByRole('button', { name: 'Save' }));
-
-  const defaultLimits = cardNamed('Default limits');
-  fireEvent.click(defaultLimits.getByRole('button', { name: 'Edit' }));
-  expect(defaultLimits.getAllByRole('button', { name: 'Remove' })).toHaveLength(
-    1,
-  );
-  fireEvent.click(defaultLimits.getByRole('button', { name: 'Save' }));
-
-  expect(setAllowed).toHaveBeenCalledWith(
-    {
-      id: principalB.id,
-      models: ['b-server'],
-      expected_revision: principalB.revision,
-    },
-    expect.anything(),
-  );
-  expect(updateLimits).toHaveBeenCalledWith(
-    {
-      id: principalB.id,
-      default_limits: principalB.default_limits,
-      expected_revision: principalB.revision,
-    },
-    expect.anything(),
-  );
-});
-
-test('keeps dirty drafts and their starting revision until cancel, then re-enters from latest server state', () => {
-  const setAllowed = vi.fn();
-  const updateLimits = vi.fn();
-  let current = principalFixture({
-    id: 'principal-a',
-    name: 'Ada',
-    revision: 7,
-    allowed_models: ['server-old'],
-    default_limits: [{ kind: 'requests', window_secs: 60, cap_micros: 100 }],
-  });
-  Object.assign(Route, { useSearch: () => ({ selectedId: current.id }) });
-  vi.mocked(queries.usePrincipals).mockImplementation(
-    () =>
-      ({
-        data: { principals: [current] },
-        isLoading: false,
-        isPending: false,
-      }) as never,
-  );
-  vi.mocked(queries.useSetAllowedModels).mockReturnValue({
-    mutate: setAllowed,
-    isPending: false,
-  } as never);
-  vi.mocked(queries.useUpdatePrincipalDefaultLimits).mockReturnValue({
-    mutate: updateLimits,
-    isPending: false,
-  } as never);
-  const view = renderWithProviders(<Component />);
-
-  fireEvent.click(
-    cardNamed('Allowed models').getByRole('button', { name: 'Edit' }),
-  );
-  fireEvent.change(cardNamed('Allowed models').getByRole('textbox'), {
-    target: { value: 'operator-draft' },
-  });
-  fireEvent.click(
-    cardNamed('Default limits').getByRole('button', { name: 'Edit' }),
-  );
-  fireEvent.click(
-    cardNamed('Default limits').getByRole('button', { name: 'Add limit' }),
-  );
-
-  current = {
-    ...current,
-    revision: 8,
-    allowed_models: ['server-new'],
-    default_limits: [{ kind: 'requests', window_secs: 60, cap_micros: 900 }],
-  };
-  view.rerender(withProviders(<Component />));
-
-  const allowedModels = cardNamed('Allowed models');
-  expect(
-    (allowedModels.getByRole('textbox') as HTMLTextAreaElement).value,
-  ).toBe('operator-draft');
-  const defaultLimits = cardNamed('Default limits');
-  expect(defaultLimits.getAllByRole('button', { name: 'Remove' })).toHaveLength(
-    2,
-  );
-
-  fireEvent.click(allowedModels.getByRole('button', { name: 'Save' }));
-  fireEvent.click(defaultLimits.getByRole('button', { name: 'Save' }));
-  expect(setAllowed).toHaveBeenLastCalledWith(
-    {
-      id: current.id,
-      models: ['operator-draft'],
-      expected_revision: 7,
-    },
-    expect.anything(),
-  );
-  expect(updateLimits).toHaveBeenLastCalledWith(
-    {
-      id: current.id,
-      default_limits: [
-        { kind: 'requests', window_secs: 60, cap_micros: 100 },
-        { kind: 'requests', window_secs: 60, cap_micros: 0 },
-      ],
-      expected_revision: 7,
-    },
-    expect.anything(),
-  );
-
-  fireEvent.click(allowedModels.getByRole('button', { name: 'Cancel' }));
-  fireEvent.click(defaultLimits.getByRole('button', { name: 'Cancel' }));
-  fireEvent.click(
-    cardNamed('Allowed models').getByRole('button', { name: 'Edit' }),
-  );
-  fireEvent.click(
-    cardNamed('Default limits').getByRole('button', { name: 'Edit' }),
-  );
-
-  expect(
-    (cardNamed('Allowed models').getByRole('textbox') as HTMLTextAreaElement)
-      .value,
-  ).toBe('server-new');
-  expect(
-    cardNamed('Default limits').getAllByRole('button', { name: 'Remove' }),
-  ).toHaveLength(1);
-
-  setAllowed.mockClear();
-  updateLimits.mockClear();
-  fireEvent.click(
-    cardNamed('Allowed models').getByRole('button', { name: 'Save' }),
-  );
-  fireEvent.click(
-    cardNamed('Default limits').getByRole('button', { name: 'Save' }),
-  );
-  expect(setAllowed).toHaveBeenCalledWith(
-    {
-      id: current.id,
-      models: ['server-new'],
-      expected_revision: 8,
-    },
-    expect.anything(),
-  );
-  expect(updateLimits).toHaveBeenCalledWith(
-    {
-      id: current.id,
-      default_limits: current.default_limits,
-      expected_revision: 8,
-    },
-    expect.anything(),
-  );
-});
-
-test('create pending locks the modal draft and dismissal controls', async () => {
-  const user = createSdkUser();
-  const mutate = vi.fn();
-  vi.mocked(queries.useCreatePrincipal).mockReturnValue({
-    mutate,
-    isPending: false,
-  } as never);
-
-  const view = renderWithProviders(<Component />);
-  fireEvent.click(screen.getByRole('button', { name: 'New' }));
-
-  let dialog = screen.getByRole('dialog', { name: 'New principal' });
-  fireEvent.change(within(dialog).getByPlaceholderText('engineering-shared'), {
-    target: { value: 'engineering' },
-  });
-  fireEvent.click(
-    within(dialog).getByRole('button', { name: /Default limits/ }),
-  );
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Add limit' }));
-  const createButton = within(dialog).getByRole('button', { name: 'Create' });
-  fireEvent.click(createButton);
-  fireEvent.click(createButton);
-  expect(mutate).toHaveBeenCalledTimes(1);
-
-  vi.mocked(queries.useCreatePrincipal).mockReturnValue({
-    mutate,
-    isPending: true,
-  } as never);
-  view.rerender(withProviders(<Component />));
-
-  dialog = screen.getByRole('dialog', { name: 'New principal' });
-  const creating = within(dialog).getByRole('button', { name: 'Creating...' });
-  expect(creating.hasAttribute('disabled')).toBe(true);
-  expect(creating.getAttribute('aria-busy')).toBe('true');
-  expect(creating.querySelector('svg.animate-spin')).not.toBeNull();
-  expect(
-    within(dialog)
-      .getByRole('button', { name: 'Cancel' })
-      .hasAttribute('disabled'),
-  ).toBe(true);
-  expect(
-    within(dialog)
-      .getByRole('button', { name: 'Close dialog' })
-      .hasAttribute('disabled'),
-  ).toBe(true);
-  for (const control of [
-    ...within(dialog).getAllByRole('textbox'),
-    ...within(dialog).getAllByRole('combobox'),
-    within(dialog).getByRole('button', { name: 'Remove' }),
-    within(dialog).getByRole('button', { name: 'Add limit' }),
-  ]) {
-    expect(control.hasAttribute('disabled')).toBe(true);
-  }
-
-  await user.click(within(dialog).getByRole('button', { name: 'Cancel' }));
-  focusSdk(dialog);
-  await user.keyboard('{Escape}');
-  expect(screen.getByRole('dialog', { name: 'New principal' })).toBeDefined();
-});
-
-test('toggle pending locks both principal header mutations', () => {
-  vi.mocked(queries.useTogglePrincipal).mockReturnValue({
-    mutate: vi.fn(),
-    isPending: true,
-  } as never);
-
-  renderPrincipalDetail();
-
-  const toggle = screen.getByRole('switch', { name: 'Enabled' });
-  expect(toggle.hasAttribute('disabled')).toBe(true);
-  const heading = screen.getByText('p-1', { selector: 'h2' });
-  const detailHeader = heading.closest('header');
-  if (!(detailHeader instanceof HTMLElement)) {
-    throw new Error('Principal detail header not found');
-  }
-  const header = within(detailHeader);
-  expect(header.getByRole('status').textContent).toContain('Disabling...');
-  expect(
-    header.getByRole('button', { name: 'Delete' }).hasAttribute('disabled'),
-  ).toBe(true);
-});
-
-test('principal disable waits for confirmation before mutating', async () => {
-  const user = createSdkUser();
-  const { sdk } = user;
-  const mutate = vi.fn();
-  vi.mocked(queries.useTogglePrincipal).mockReturnValue({
-    mutate,
-    isPending: false,
-  } as never);
-  renderPrincipalDetail(principalFixture({ name: 'example-principal' }));
-
-  const toggle = screen.getByRole('switch', { name: 'Enabled' });
-  focusSdk(toggle);
-  await user.keyboard(' ');
-  expect(mutate).not.toHaveBeenCalled();
-  let dialog = screen.getByRole('alertdialog', { name: 'Disable principal?' });
-  expect(dialog.textContent).toContain('example-principal');
-
-  const [confirmation] = await sdk.query({
-    kind: 'dialog',
-    text: 'Disable principal?',
-  });
-  expect(confirmation?.actions).toContain('press');
-  await sdk.act([
-    { ref: confirmation!.ref, action: 'press', args: ['Cancel'] },
-  ]);
-  expect(
-    screen.queryByRole('alertdialog', { name: 'Disable principal?' }),
-  ).toBeNull();
-  expect(mutate).not.toHaveBeenCalled();
-
-  await user.click(toggle);
-  dialog = screen.getByRole('alertdialog', { name: 'Disable principal?' });
-  await user.click(within(dialog).getByRole('button', { name: 'Disable' }));
-  expect(mutate).toHaveBeenCalledWith(
-    { id: 'p-1', enabled: false, revision: 7 },
-    expect.anything(),
-  );
-});
-
-test('delete pending keeps principal confirmation context and locks actions', async () => {
-  const user = createSdkUser();
-  const mutate = vi.fn();
-  vi.mocked(queries.useDeletePrincipal).mockReturnValue({
-    mutate,
-    isPending: false,
-  } as never);
-  const view = renderPrincipalDetail();
-  const principalToggle = screen.getByRole('switch', { name: 'Enabled' });
-  const principalDelete = screen.getByRole('button', { name: 'Delete' });
-
-  fireEvent.click(principalDelete);
-  let dialog = screen.getByRole('alertdialog', { name: 'Delete principal?' });
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }));
-  expect(mutate).toHaveBeenCalledTimes(1);
-
-  vi.mocked(queries.useDeletePrincipal).mockReturnValue({
-    mutate,
-    isPending: true,
-  } as never);
-  view.rerender(withProviders(<Component />));
-
-  dialog = screen.getByRole('alertdialog', { name: 'Delete principal?' });
-  expect(
-    within(dialog)
-      .getByRole('button', { name: 'Cancel' })
-      .hasAttribute('disabled'),
-  ).toBe(true);
-  const confirmation = within(dialog).getByRole('button', { name: 'Delete' });
-  expect(confirmation.hasAttribute('disabled')).toBe(true);
-  expect(confirmation.getAttribute('aria-busy')).toBe('true');
-  expect(principalToggle.hasAttribute('disabled')).toBe(true);
-  expect(principalDelete.hasAttribute('disabled')).toBe(true);
-
-  focusSdk(dialog);
-  await user.keyboard('{Escape}');
-  expect(
-    screen.getByRole('alertdialog', { name: 'Delete principal?' }),
-  ).toBeDefined();
-});
-
-test('allowed-model pending locks its draft and shows saving progress', () => {
-  const mutate = vi.fn();
-  vi.mocked(queries.useSetAllowedModels).mockReturnValue({
-    mutate,
-    isPending: false,
-  } as never);
-  const selectedPrincipal = principalFixture({
-    allowed_models: ['gpt-5'],
-  });
-  const view = renderPrincipalDetail(selectedPrincipal);
-
-  fireEvent.click(
-    cardNamed('Allowed models').getByRole('button', { name: 'Edit' }),
-  );
-  vi.mocked(queries.useSetAllowedModels).mockReturnValue({
-    mutate,
-    isPending: true,
-  } as never);
-  view.rerender(withProviders(<Component />));
-
-  const card = cardNamed('Allowed models');
-  expect(card.getByRole('textbox').hasAttribute('disabled')).toBe(true);
-  expect(
-    card.getByRole('button', { name: 'Cancel' }).hasAttribute('disabled'),
-  ).toBe(true);
-  const saving = card.getByRole('button', { name: 'Saving...' });
-  expect(saving.hasAttribute('disabled')).toBe(true);
-  expect(saving.getAttribute('aria-busy')).toBe('true');
-  expect(saving.querySelector('svg.animate-spin')).not.toBeNull();
-
-  fireEvent.click(card.getByRole('button', { name: 'Cancel' }));
-  expect(
-    cardNamed('Allowed models').getByRole('button', { name: 'Saving...' }),
-  ).toBeDefined();
-});
-
-test('default-limit pending locks every draft control and shows saving progress', () => {
-  const mutate = vi.fn();
-  vi.mocked(queries.useUpdatePrincipalDefaultLimits).mockReturnValue({
-    mutate,
-    isPending: false,
-  } as never);
-  const selectedPrincipal = principalFixture({
-    default_limits: [{ kind: 'requests', window_secs: 60, cap_micros: 100 }],
-  });
-  const view = renderPrincipalDetail(selectedPrincipal);
-
-  fireEvent.click(
-    cardNamed('Default limits').getByRole('button', { name: 'Edit' }),
-  );
-  vi.mocked(queries.useUpdatePrincipalDefaultLimits).mockReturnValue({
-    mutate,
-    isPending: true,
-  } as never);
-  view.rerender(withProviders(<Component />));
-
-  const card = cardNamed('Default limits');
-  for (const control of [
-    card.getByRole('combobox'),
-    ...card.getAllByRole('textbox'),
-    card.getByRole('button', { name: 'Remove' }),
-    card.getByRole('button', { name: 'Add limit' }),
-    card.getByRole('button', { name: 'Cancel' }),
-  ]) {
-    expect(control.hasAttribute('disabled')).toBe(true);
-  }
-  const saving = card.getByRole('button', { name: 'Saving...' });
-  expect(saving.hasAttribute('disabled')).toBe(true);
-  expect(saving.getAttribute('aria-busy')).toBe('true');
-  expect(saving.querySelector('svg.animate-spin')).not.toBeNull();
-});
-
-test('principal-wide pending writes lock every principal record control without borrowing progress labels', () => {
-  const allowedMutate = vi.fn();
-  const selectedPrincipal = principalFixture({
-    allowed_models: ['gpt-5'],
-    default_limits: [{ kind: 'requests', window_secs: 60, cap_micros: 100 }],
-  });
-  vi.mocked(queries.usePrincipalWritePending).mockReturnValue(1);
-  vi.mocked(queries.useSetAllowedModels).mockReturnValue({
-    mutate: allowedMutate,
-    isPending: false,
-  } as never);
-  const view = renderPrincipalDetail(selectedPrincipal);
-
-  const principalToggle = screen.getByRole('switch', { name: 'Enabled' });
-  expect(principalToggle.hasAttribute('disabled')).toBe(true);
-  expect(screen.queryByText(/Enabling\.\.\.|Disabling\.\.\./)).toBeNull();
-  expect(
-    screen.getByRole('button', { name: 'Delete' }).hasAttribute('disabled'),
-  ).toBe(true);
-  const unrestrictedSummary = screen.queryByTestId(
-    'access-unrestricted-summary',
-  );
-  if (unrestrictedSummary) {
-    fireEvent.click(screen.getByRole('button', { name: 'Models' }));
-    fireEvent.click(screen.getByRole('button', { name: '+ Default limits' }));
-  }
-  expect(
-    cardNamed('Allowed models')
-      .getByRole('button', { name: 'Edit' })
-      .hasAttribute('disabled'),
-  ).toBe(true);
-  expect(
-    cardNamed('Default limits')
-      .getByRole('button', { name: 'Edit' })
-      .hasAttribute('disabled'),
-  ).toBe(true);
-  fireEvent.click(screen.getByTestId('open-policy-drawer'));
-  expectDisabledRadioButtons(cardNamed('Router'), 2);
-  const addFilter = cardNamed('Router')
-    .getByText('Add filter')
-    .closest('[role="button"]');
-  expect(addFilter?.getAttribute('aria-disabled')).toBe('true');
-  expectDisabledRadioButtons(cardNamed('Shape'), 1);
-  expect(screen.queryByText('Updating strategy...')).toBeNull();
-  fireEvent.click(screen.getByRole('button', { name: 'Close' }));
-
-  vi.mocked(queries.usePrincipalWritePending).mockReturnValue(0);
-  view.rerender(withProviders(<Component />));
-  fireEvent.click(
-    cardNamed('Allowed models').getByRole('button', { name: 'Edit' }),
-  );
-  fireEvent.click(
-    cardNamed('Default limits').getByRole('button', { name: 'Edit' }),
-  );
-
-  vi.mocked(queries.usePrincipalWritePending).mockReturnValue(1);
-  vi.mocked(queries.useSetAllowedModels).mockReturnValue({
-    mutate: allowedMutate,
-    isPending: true,
-  } as never);
-  view.rerender(withProviders(<Component />));
-
-  const allowedModels = cardNamed('Allowed models');
-  expect(allowedModels.getByRole('textbox').hasAttribute('disabled')).toBe(
-    true,
-  );
-  expect(
-    allowedModels
-      .getByRole('button', { name: 'Cancel' })
-      .hasAttribute('disabled'),
-  ).toBe(true);
-  const allowedSaving = allowedModels.getByRole('button', {
-    name: 'Saving...',
-  });
-  expect(allowedSaving.hasAttribute('disabled')).toBe(true);
-  expect(allowedSaving.getAttribute('aria-busy')).toBe('true');
-
-  const defaultLimits = cardNamed('Default limits');
-  for (const control of [
-    defaultLimits.getByRole('combobox'),
-    ...defaultLimits.getAllByRole('textbox'),
-    defaultLimits.getByRole('button', { name: 'Remove' }),
-    defaultLimits.getByRole('button', { name: 'Add limit' }),
-    defaultLimits.getByRole('button', { name: 'Cancel' }),
-    defaultLimits.getByRole('button', { name: 'Save' }),
-  ]) {
-    expect(control.hasAttribute('disabled')).toBe(true);
-  }
-  expect(defaultLimits.queryByRole('button', { name: 'Saving...' })).toBeNull();
-  expect(screen.queryByText('Updating strategy...')).toBeNull();
-});
-
-test('router pending locks terminal, reorder, insert, and delete controls', () => {
-  const entries = [
-    {
-      id: 'router-entry-1',
-      order: 100,
-      wasm_registry_id: 'router-plugin-1',
-      revision: 1,
-    },
-    {
-      id: 'router-entry-2',
-      order: 200,
-      wasm_registry_id: 'router-plugin-2',
-      revision: 2,
-    },
-  ];
-  vi.mocked(queries.usePluginChain).mockReturnValue({
-    data: { entries },
-    isLoading: false,
-  } as never);
-  vi.mocked(queries.usePluginRegistry).mockReturnValue({
-    data: {
-      entries: [
-        {
-          id: 'router-plugin-1',
-          name: 'Router One',
-          metadata: null,
-          sha256_hex: '',
-          supported_slots: ['router'],
-        },
-        {
-          id: 'router-plugin-2',
-          name: 'Router Two',
-          metadata: null,
-          sha256_hex: '',
-          supported_slots: ['router'],
-        },
-      ],
-    },
-    isLoading: false,
-  } as never);
-  const view = renderWithProviders(
-    <RouterSlotEditor principal={principalFixture()} />,
-  );
-  fireEvent.click(screen.getByRole('tab', { name: 'Advanced' }));
-
-  vi.mocked(queries.useUpdateRouterTerminalStrategy).mockReturnValue({
-    mutate: vi.fn(),
-    isPending: true,
-  } as never);
-  vi.mocked(queries.useReorderChain).mockReturnValue({
-    mutate: vi.fn(),
-    isPending: true,
-  } as never);
-  vi.mocked(queries.useInsertChainEntry).mockReturnValue({
-    mutate: vi.fn(),
-    isPending: true,
-  } as never);
-  vi.mocked(queries.useDeleteChainEntry).mockReturnValue({
-    mutate: vi.fn(),
-    isPending: true,
-  } as never);
-  view.rerender(
-    withProviders(<RouterSlotEditor principal={principalFixture()} />),
-  );
-
-  const terminalGroup = screen.getByRole('radiogroup');
-  expect(terminalGroup.getAttribute('aria-busy')).toBe('true');
-  expect(screen.getByText('Updating strategy...')).toBeDefined();
-  expect(screen.getByText('Adding filter...')).toBeDefined();
-  expectDisabledRadioButtons(within(terminalGroup), 2);
-  for (const label of ['Move filter up', 'Move filter down', 'Remove filter']) {
-    for (const button of screen.getAllByRole('button', { name: label })) {
-      expect(button.hasAttribute('disabled')).toBe(true);
-    }
-  }
-  const addFilter = screen.getByText('Adding...').closest('[role="button"]');
-  expect(addFilter?.getAttribute('aria-disabled')).toBe('true');
-});
-
-test('router reorder locks subscription preference while its own write shows progress', () => {
-  const insert = vi.fn();
-  vi.mocked(queries.usePluginChain).mockReturnValue({
-    data: { entries: [] },
-    isLoading: false,
-  } as never);
-  vi.mocked(queries.usePluginRegistry).mockReturnValue({
-    data: {
-      entries: [
-        {
-          id: 'subscription-preference-id',
-          name: 'subscription-preference',
-          metadata: null,
-          sha256_hex: '',
-          supported_slots: ['router'],
-        },
-      ],
-    },
-    isLoading: false,
-  } as never);
-  vi.mocked(queries.useReorderChain).mockReturnValue({
-    mutate: vi.fn(),
-    isPending: true,
-  } as never);
-  vi.mocked(queries.useInsertChainEntry).mockReturnValue({
-    mutate: insert,
-    isPending: false,
-  } as never);
-
-  const view = renderWithProviders(
-    <RouterSlotEditor principal={principalFixture()} />,
-  );
-
-  let subscriptionPreference = screen.getByRole('switch');
-  expect(subscriptionPreference.hasAttribute('disabled')).toBe(true);
-  expect(subscriptionPreference.getAttribute('aria-busy')).toBeNull();
-  expect(screen.queryByText('Turning on...')).toBeNull();
-  fireEvent.click(subscriptionPreference);
-  expect(insert).not.toHaveBeenCalled();
-
-  vi.mocked(queries.useReorderChain).mockReturnValue({
-    mutate: vi.fn(),
-    isPending: false,
-  } as never);
-  vi.mocked(queries.useInsertChainEntry).mockReturnValue({
-    mutate: insert,
-    isPending: true,
-    variables: {
-      pid: 'p-1',
-      body: {
-        slot: 'router',
-        wasm_registry_id: 'subscription-preference-id',
-        order: 0,
-      },
-    },
-  } as never);
-  view.rerender(
-    withProviders(<RouterSlotEditor principal={principalFixture()} />),
-  );
-
-  subscriptionPreference = screen.getByRole('switch');
-  expect(subscriptionPreference.hasAttribute('disabled')).toBe(true);
-  expect(subscriptionPreference.getAttribute('aria-busy')).toBe('true');
-  const progress = screen.getByRole('status');
-  expect(progress.textContent).toContain('Turning on...');
-  expect(progress.querySelector('svg.animate-spin')).not.toBeNull();
-});
-
-test('API-key issue pending locks actions, ignores dismissal, and submits once', () => {
-  const mutate = vi.fn();
-  vi.mocked(queries.useIssueKey).mockReturnValue({
-    mutate,
-    isPending: false,
-  } as never);
-  const view = renderPrincipalDetail(principal);
-
-  fireEvent.click(
-    cardNamed('Proxy keys').getByRole('button', { name: 'Issue key' }),
-  );
-  let dialog = screen.getByRole('dialog', { name: 'Issue proxy key' });
-  fireEvent.change(within(dialog).getByRole('textbox'), {
-    target: { value: 'ci' },
-  });
-  const issueButton = within(dialog).getByRole('button', { name: 'Issue' });
-  fireEvent.click(issueButton);
-  fireEvent.click(issueButton);
-  expect(mutate).toHaveBeenCalledTimes(1);
-
-  vi.mocked(queries.useIssueKey).mockReturnValue({
-    mutate,
-    isPending: true,
-  } as never);
-  view.rerender(withProviders(<Component />));
-
-  dialog = screen.getByRole('dialog', { name: 'Issue proxy key' });
-  const issuing = within(dialog).getByRole('button', { name: 'Issuing...' });
-  expect(issuing.hasAttribute('disabled')).toBe(true);
-  expect(issuing.getAttribute('aria-busy')).toBe('true');
-  expect(issuing.querySelector('svg.animate-spin')).not.toBeNull();
-  expect(
-    within(dialog)
-      .getByRole('button', { name: 'Cancel' })
-      .hasAttribute('disabled'),
-  ).toBe(true);
-  expect(
-    within(dialog)
-      .getByRole('button', { name: 'Close dialog' })
-      .hasAttribute('disabled'),
-  ).toBe(true);
-  expect(within(dialog).getByRole('textbox').hasAttribute('disabled')).toBe(
-    true,
-  );
-
-  fireEvent.click(issuing);
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Close dialog' }));
-  fireEvent.keyDown(dialog, { key: 'Escape', code: 'Escape' });
-
-  expect(mutate).toHaveBeenCalledTimes(1);
-  expect(screen.getByRole('dialog', { name: 'Issue proxy key' })).toBeDefined();
-});
-
-test('issued API-key plaintext cannot be dismissed until Done', () => {
-  const mutate = vi.fn(
-    (
-      _variables: unknown,
-      options?: {
-        onSuccess?: (result: { plaintext_key: string; key_id: string }) => void;
-      },
-    ) => {
-      options?.onSuccess?.({
-        plaintext_key: 'cc-secret-once',
-        key_id: 'key-new',
-      });
-    },
-  );
-  vi.mocked(queries.useIssueKey).mockReturnValue({
-    mutate,
-    isPending: false,
-  } as never);
-  renderPrincipalDetail(principal);
-
-  fireEvent.click(
-    cardNamed('Proxy keys').getByRole('button', { name: 'Issue key' }),
-  );
-  const issueDialog = screen.getByRole('dialog', { name: 'Issue proxy key' });
-  fireEvent.click(within(issueDialog).getByRole('button', { name: 'Issue' }));
-
-  const dialog = screen.getByRole('dialog', { name: 'Proxy key issued' });
-  expect(within(dialog).getByText('cc-secret-once')).toBeDefined();
-  const close = within(dialog).getByRole('button', { name: 'Close dialog' });
-  expect(close.hasAttribute('disabled')).toBe(true);
-  expect(close.getAttribute('aria-disabled')).toBe('true');
-
-  fireEvent.click(close);
-  expect(
-    screen.getByRole('dialog', { name: 'Proxy key issued' }),
-  ).toBeDefined();
-  fireEvent.keyDown(dialog, { key: 'Escape', code: 'Escape' });
-  expect(
-    screen.getByRole('dialog', { name: 'Proxy key issued' }),
-  ).toBeDefined();
-  const backdrop = document.querySelector('.bg-modal-backdrop');
-  expect(backdrop).toBeInstanceOf(HTMLElement);
-  fireEvent.click(backdrop as HTMLElement);
-  expect(
-    screen.getByRole('dialog', { name: 'Proxy key issued' }),
-  ).toBeDefined();
-  expect(screen.getByText('cc-secret-once')).toBeDefined();
-
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Done' }));
-  expect(screen.queryByRole('dialog', { name: 'Proxy key issued' })).toBeNull();
-  expect(screen.queryByText('cc-secret-once')).toBeNull();
-});
-
-test('API-key revoke pending preserves confirmation and locks row action', () => {
-  const mutate = vi.fn();
-  vi.mocked(queries.usePrincipalKeys).mockReturnValue({
-    data: {
-      keys: [
-        {
-          key_id: 'key-1',
-          label: 'CI',
-          last_4: '1234',
-          issued_at_unix_secs: 1,
-          last_used_at_unix_secs: null,
-          revoked_at_unix_secs: null,
-        },
-      ],
-    },
-    isLoading: false,
-  } as never);
-  vi.mocked(queries.useRevokeKey).mockReturnValue({
-    mutate,
-    isPending: false,
-  } as never);
-  const view = renderPrincipalDetail(principal);
-  const apiKeysCard = cardNamed('Proxy keys');
-  const revokeButton = apiKeysCard.getByRole('button', {
-    name: 'Revoke key CI (key-1)',
-  });
-
-  fireEvent.click(revokeButton);
-  let dialog = screen.getByRole('alertdialog', { name: 'Revoke proxy key?' });
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Revoke' }));
-  expect(mutate).toHaveBeenCalledTimes(1);
-
-  vi.mocked(queries.useRevokeKey).mockReturnValue({
-    mutate,
-    isPending: true,
-  } as never);
-  view.rerender(withProviders(<Component />));
-
-  expect(revokeButton.hasAttribute('disabled')).toBe(true);
-  dialog = screen.getByRole('alertdialog', { name: 'Revoke proxy key?' });
-  expect(
-    within(dialog)
-      .getByRole('button', { name: 'Cancel' })
-      .hasAttribute('disabled'),
-  ).toBe(true);
-  const confirmation = within(dialog).getByRole('button', { name: 'Revoke' });
-  expect(confirmation.hasAttribute('disabled')).toBe(true);
-  expect(confirmation.getAttribute('aria-busy')).toBe('true');
-
-  fireEvent.keyDown(dialog, { key: 'Escape', code: 'Escape' });
-  expect(
-    screen.getByRole('alertdialog', { name: 'Revoke proxy key?' }),
-  ).toBeDefined();
-});
-
-const BULK_KEYS = [
-  {
-    key_id: 'key-1',
-    label: 'CI',
-    last_4: '1a2b',
-    issued_at_unix_secs: 1,
-    last_used_at_unix_secs: null,
-    revoked_at_unix_secs: null,
-  },
-  {
-    key_id: 'key-2',
-    label: 'Laptop',
-    last_4: '9f00',
-    issued_at_unix_secs: 1,
-    last_used_at_unix_secs: null,
-    revoked_at_unix_secs: null,
-  },
-  {
-    key_id: 'key-3',
-    label: 'Old',
-    last_4: 'c3d4',
-    issued_at_unix_secs: 1,
-    last_used_at_unix_secs: null,
-    revoked_at_unix_secs: 5,
-  },
-];
-
-function renderBulkRevoke(
-  mutateAsync: (vars: { id: string; key_id: string }) => Promise<unknown>,
-) {
-  vi.mocked(queries.usePrincipalKeys).mockReturnValue({
-    data: { keys: BULK_KEYS },
-    isLoading: false,
-  } as never);
-  vi.mocked(queries.useIssueKey).mockReturnValue({
-    mutate: vi.fn(),
-    isPending: false,
-  } as never);
-  vi.mocked(queries.useRevokeKey).mockReturnValue({
-    mutate: vi.fn(),
-    mutateAsync,
-    isPending: false,
-  } as never);
-  renderWithProviders(<ApiKeysCard principal={principal} />);
-}
-
-test('bulk revoke confirms the selected keys, then revokes each one', async () => {
-  const mutateAsync = vi.fn().mockResolvedValue({});
-  const success = vi.spyOn(toast, 'success');
-  renderBulkRevoke(mutateAsync);
-
-  // Revoked keys cannot be selected.
-  expect(
-    screen.queryByRole('checkbox', { name: 'Select key Old (key-3)' }),
-  ).toBe(null);
-  expect(screen.queryByRole('button', { name: /Revoke selected/ })).toBeNull();
-
-  fireEvent.click(
-    screen.getByRole('checkbox', { name: 'Select key CI (key-1)' }),
-  );
-  fireEvent.click(
-    screen.getByRole('checkbox', { name: 'Select key Laptop (key-2)' }),
-  );
-  fireEvent.click(screen.getByRole('button', { name: 'Revoke selected (2)' }));
-
-  const dialog = screen.getByRole('alertdialog', { name: 'Revoke 2 keys?' });
-  expect(dialog.textContent).toContain(
-    'Clients using ···1a2b, ···9f00 will get 401 immediately.',
-  );
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Revoke' }));
-
-  await waitFor(() => expect(success).toHaveBeenCalledWith('2 keys revoked'));
-  expect(mutateAsync).toHaveBeenCalledTimes(2);
-  expect(mutateAsync).toHaveBeenCalledWith({ id: 'p-1', key_id: 'key-1' });
-  expect(mutateAsync).toHaveBeenCalledWith({ id: 'p-1', key_id: 'key-2' });
-  await waitFor(() =>
-    expect(
-      screen.queryByRole('button', { name: /Revoke selected/ }),
-    ).toBeNull(),
-  );
-});
-
-test('bulk revoke cancel revokes nothing', () => {
-  const mutateAsync = vi.fn().mockResolvedValue({});
-  renderBulkRevoke(mutateAsync);
-
-  fireEvent.click(
-    screen.getByRole('checkbox', { name: 'Select all active keys' }),
-  );
-  fireEvent.click(screen.getByRole('button', { name: 'Revoke selected (2)' }));
-  const dialog = screen.getByRole('alertdialog', { name: 'Revoke 2 keys?' });
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
-
-  expect(mutateAsync).not.toHaveBeenCalled();
-  expect(
-    screen.getByRole('button', { name: 'Revoke selected (2)' }),
-  ).toBeDefined();
-});
-
-test('bulk revoke reports partial failures in exactly one toast', async () => {
-  // Real revoke hook on the app client, so the global MutationCache error
-  // toast is live: a per-key failure toast would show up as a second call.
-  const actual = await vi.importActual<typeof queries>('../lib/queries');
-  vi.mocked(queries.useRevokeKey).mockImplementation(actual.useRevokeKey);
-  vi.mocked(queries.usePrincipalKeys).mockReturnValue({
-    data: { keys: BULK_KEYS },
-    isLoading: false,
-  } as never);
-  vi.mocked(queries.useIssueKey).mockReturnValue({
-    mutate: vi.fn(),
-    isPending: false,
-  } as never);
-  const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
-    const url = input instanceof Request ? input.url : String(input);
-    return url.endsWith('/keys/key-2/revoke')
-      ? new Response(JSON.stringify({ message: 'boom' }), { status: 500 })
-      : new Response('{}', { status: 200 });
-  });
-  vi.stubGlobal('fetch', fetchMock);
-  const error = vi.spyOn(toast, 'error');
-
-  let view: ReturnType<typeof render> | undefined;
-  try {
-    view = render(
-      <QueryClientProvider client={appQueryClient}>
-        <ApiKeysCard principal={principal} />
-      </QueryClientProvider>,
-    );
-
-    fireEvent.click(
-      screen.getByRole('checkbox', { name: 'Select all active keys' }),
-    );
-    fireEvent.click(
-      screen.getByRole('button', { name: 'Revoke selected (2)' }),
-    );
-    const dialog = screen.getByRole('alertdialog', { name: 'Revoke 2 keys?' });
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Revoke' }));
-
-    await waitFor(() =>
-      expect(error).toHaveBeenCalledWith(
-        'Revoked 1 of 2 keys. Failed: ···9f00',
-      ),
-    );
-    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(error).toHaveBeenCalledTimes(1);
-  } finally {
-    view?.unmount();
-    vi.unstubAllGlobals();
-    appQueryClient.clear();
-  }
-});
-
-test('LimitsEditor displays 7-day hint and clamps window_secs above 604,800', () => {
-  const updateLimits = vi.fn();
-  vi.mocked(queries.useUpdatePrincipalDefaultLimits).mockReturnValue({
-    mutate: updateLimits,
-    isPending: false,
-  } as never);
-  const selected = principalFixture({
-    id: 'principal-window-clamp',
-    revision: 4,
-    default_limits: [{ kind: 'requests', window_secs: 60, cap_micros: 100 }],
-  });
-
-  renderPrincipalDetail(selected);
-  const defaultLimits = cardNamed('Default limits');
-  fireEvent.click(defaultLimits.getByRole('button', { name: 'Edit' }));
-
-  expect(
-    defaultLimits.getByRole('button', { name: 'Window (sec) info' }),
-  ).toBeDefined();
-  const [windowInput] = defaultLimits.getAllByRole(
-    'textbox',
-  ) as HTMLInputElement[];
-  fireEvent.change(windowInput, { target: { value: '999999' } });
-  fireEvent.blur(windowInput);
-  fireEvent.click(defaultLimits.getByRole('button', { name: 'Save' }));
-
-  expect(updateLimits).toHaveBeenCalledWith(
-    {
-      id: selected.id,
-      default_limits: [
-        { kind: 'requests', window_secs: 604_800, cap_micros: 100 },
-      ],
-      expected_revision: 4,
-    },
-    expect.anything(),
-  );
-});
-
-const federationIssuersFixture: queries.FederationIssuer[] = [
-  {
-    id: 'iss-active',
-    name: 'gke-demo',
-    issuer_url: 'https://issuer.example.test/cluster',
-    audiences: [
-      'https://proxy.example.test/app',
-      'https://proxy.example.test/measure',
-    ],
+    id: 'up-claude',
+    name: 'claude-max',
+    kind: 'anthropic_oauth',
     enabled: true,
-    seeded_by_config: false,
-    revision: 1,
-    created_at_unix_secs: 1_700_000_000,
-    updated_at_unix_secs: 1_700_000_000,
-  },
-  {
-    id: 'iss-disabled',
-    name: 'gke-legacy',
-    issuer_url: 'https://legacy.example.test/cluster',
-    audiences: ['https://proxy.example.test'],
-    enabled: false,
-    seeded_by_config: false,
-    revision: 1,
-    created_at_unix_secs: 1_700_000_000,
-    updated_at_unix_secs: 1_700_000_000,
-  },
-];
+    base_url: null,
+    spec_revision: 1,
+    warmup_enabled: false,
+    warmup_dialect_plugin: null,
+    status: {
+      last_apply_error: null,
+      last_apply_at_unix_secs: null,
+      last_warmup_at_unix_secs: null,
+    },
+    ...overrides,
+  };
+}
 
-function ruleFixture(
-  overrides: Partial<queries.FederationRule>,
+function bucketOf(overrides: Partial<UsageBucket> = {}): UsageBucket {
+  return {
+    bucket_start_unix_secs: 0,
+    request_count: 1,
+    input_tokens: 0,
+    output_tokens: 0,
+    cache_creation_input_tokens: 0,
+    cache_read_input_tokens: 0,
+    error_count: 0,
+    virtual_cost_micros: 0,
+    latency_ms_sum: 0,
+    latency_count: 0,
+    ...overrides,
+  };
+}
+
+const keyOf = (id: string, label: string, last_4: string, extra = {}) => ({
+  key_id: id,
+  label,
+  last_4,
+  issued_at_unix_secs: now() - 30 * DAY,
+  last_used_at_unix_secs: null as number | null,
+  revoked_at_unix_secs: null as number | null,
+  ...extra,
+});
+
+function ruleOf(
+  overrides: Partial<queries.FederationRule> = {},
 ): queries.FederationRule {
   return {
-    id: 'rule-default',
-    issuer_id: 'iss-active',
-    name: 'default-rule',
-    match_claims: {},
+    id: 'rule-1',
+    issuer_id: 'iss-1',
+    name: 'release workflow',
+    match_claims: { sub_exact: 'repo:example/app' },
     mapping_mode: 'explicit_principal',
-    target_principal_id: 'p-1',
+    target_principal_id: 'p-ada',
     jit_template: null,
-    token_ttl_secs: 900,
+    token_ttl_secs: 3600,
     enabled: true,
     seeded_by_config: false,
     revision: 0,
-    created_at_unix_secs: 1_700_000_000,
-    updated_at_unix_secs: 1_700_000_000,
+    created_at_unix_secs: 1,
+    updated_at_unix_secs: 1,
     ...overrides,
   };
 }
 
-test('Federation section displays explicit_principal rules targeting this principal and omits unrelated rules', () => {
-  vi.mocked(queries.useFederationIssuers).mockReturnValue({
-    data: { issuers: federationIssuersFixture },
-    isLoading: false,
-    isPending: false,
-    isError: false,
-    refetch: vi.fn(),
-  } as never);
-  vi.mocked(queries.useFederationRules).mockReturnValue({
-    data: {
-      rules: [
-        ruleFixture({
-          id: 'rule-app',
-          name: 'app-worker-rule',
-          issuer_id: 'iss-active',
-          target_principal_id: 'p-1',
-          match_claims: {
-            sub_exact: 'system:serviceaccount:workloads:runner',
-            audiences_any: ['https://proxy.example.test/app'],
-          },
-          token_ttl_secs: 600,
-        }),
-        ruleFixture({
-          id: 'rule-measure',
-          name: 'measure-worker-rule',
-          issuer_id: 'iss-active',
-          target_principal_id: 'p-2',
-          match_claims: {
-            sub_exact: 'system:serviceaccount:workloads:runner',
-            audiences_any: ['https://proxy.example.test/measure'],
-          },
-        }),
-        ruleFixture({
-          id: 'rule-jit',
-          name: 'human-jit-rule',
-          issuer_id: 'iss-active',
-          mapping_mode: 'jit_human',
-          target_principal_id: null,
-          match_claims: { email_domain: 'example.test' },
-        }),
-      ],
-    },
-    isLoading: false,
-    isPending: false,
-    isError: false,
-    refetch: vi.fn(),
-  } as never);
+type Group = 'none' | 'provider' | 'model' | 'principal';
 
-  renderPrincipalDetail(principalFixture({ id: 'p-1', name: 'app-worker' }));
-  const card = cardNamed('Federation');
+function createServer() {
+  const calls: Call[] = [];
+  const overrides = new Map<string, (call: Call, url: URL) => Reply>();
+  const state = {
+    principals: [principalOf()],
+    upstreams: [upstreamOf()],
+    keys: [] as ReturnType<typeof keyOf>[],
+    identities: [] as queries.FederationExternalIdentity[],
+    rules: [] as queries.FederationRule[],
+    issuers: [
+      {
+        id: 'iss-1',
+        name: 'GitHub',
+        issuer_url: 'https://token.example.com',
+        audiences: ['cc-lb'],
+        enabled: true,
+      },
+    ],
+    proxyKeysDisabled: false,
+    usage: {} as Partial<Record<Group, Record<string, UsageBucket[]>>>,
+  };
 
-  expect(card.getByText('Targeting rules (1)')).toBeDefined();
-  expect(card.getByText('app-worker-rule')).toBeDefined();
-  expect(card.getByText('rule-app')).toBeDefined();
-  expect(card.getByText('gke-demo')).toBeDefined();
-  expect(card.getByText('https://issuer.example.test/cluster')).toBeDefined();
-  expect(
-    card.getByText(
-      'sub=system:serviceaccount:workloads:runner · aud:[https://proxy.example.test/app]',
-    ),
-  ).toBeDefined();
-  expect(card.getByText('600s')).toBeDefined();
-
-  // Exception-first: active rule/issuer do not repeat Enabled badges.
-  expect(card.queryByText('Enabled')).toBeNull();
-  expect(card.queryByText('Disabled')).toBeNull();
-  expect(card.queryByText('Issuer disabled')).toBeNull();
-
-  // Unrelated principal rule, JIT rule, empty state, and Unlink are absent.
-  expect(card.queryByText('measure-worker-rule')).toBeNull();
-  expect(card.queryByText('human-jit-rule')).toBeNull();
-  expect(
-    card.queryByText('No federation rules or linked external identities.'),
-  ).toBeNull();
-  expect(card.queryByRole('button', { name: 'Unlink' })).toBeNull();
-
-  const manageLink = card.getByRole('link', { name: /Manage in Federation/ });
-  expect(manageLink.getAttribute('href')).toBe('/federation');
-});
-
-test('Federation section flags disabled rules and disabled issuers without showing Enabled', () => {
-  vi.mocked(queries.useFederationIssuers).mockReturnValue({
-    data: { issuers: federationIssuersFixture },
-    isLoading: false,
-    isPending: false,
-    isError: false,
-    refetch: vi.fn(),
-  } as never);
-  vi.mocked(queries.useFederationRules).mockReturnValue({
-    data: {
-      rules: [
-        ruleFixture({
-          id: 'rule-disabled',
-          name: 'paused-rule',
-          issuer_id: 'iss-active',
-          target_principal_id: 'p-1',
-          enabled: false,
-        }),
-        ruleFixture({
-          id: 'rule-iss-disabled',
-          name: 'legacy-issuer-rule',
-          issuer_id: 'iss-disabled',
-          target_principal_id: 'p-1',
-          enabled: true,
-        }),
-      ],
-    },
-    isLoading: false,
-    isPending: false,
-    isError: false,
-    refetch: vi.fn(),
-  } as never);
-
-  renderPrincipalDetail(principalFixture({ id: 'p-1', name: 'app-worker' }));
-  const card = cardNamed('Federation');
-
-  expect(card.getByText('Disabled')).toBeDefined();
-  expect(card.getByText('Issuer disabled')).toBeDefined();
-  expect(card.queryByText('Enabled')).toBeNull();
-});
-
-test('Federation section renders both mapping rules and linked external identities when both exist', () => {
-  vi.mocked(queries.useFederationIssuers).mockReturnValue({
-    data: { issuers: federationIssuersFixture },
-    isLoading: false,
-    isPending: false,
-    isError: false,
-    refetch: vi.fn(),
-  } as never);
-  vi.mocked(queries.useFederationRules).mockReturnValue({
-    data: {
-      rules: [
-        ruleFixture({
-          id: 'rule-hybrid',
-          name: 'hybrid-explicit-rule',
-          issuer_id: 'iss-active',
-          target_principal_id: 'p-1',
-          match_claims: { sub_exact: 'user-1' },
-        }),
-      ],
-    },
-    isLoading: false,
-    isPending: false,
-    isError: false,
-    refetch: vi.fn(),
-  } as never);
-  vi.mocked(queries.useFederationIdentities).mockReturnValue({
-    data: {
-      identities: [
-        {
-          id: 'ext-1',
-          authority: 'https://idp.example.test',
-          subject: 'user-1',
-          principal_id: 'p-1',
-          issuer_id: 'iss-active',
-          rule_id: 'rule-jit',
-          email_snapshot: 'user-1@example.test',
-          created_at_unix_secs: 1_700_000_000,
-          last_seen_unix_secs: 1_700_000_100,
-        },
-      ],
-    },
-    isLoading: false,
-    isPending: false,
-    isError: false,
-    refetch: vi.fn(),
-  } as never);
-
-  renderPrincipalDetail(
-    principalFixture({ id: 'p-1', name: 'hybrid-user', kind: 'human' }),
-  );
-  const card = cardNamed('Federation');
-
-  expect(card.getByText('Targeting rules (1)')).toBeDefined();
-  expect(card.getByText('Linked external identities')).toBeDefined();
-  expect(card.getByText('hybrid-explicit-rule')).toBeDefined();
-  expect(card.getByText('user-1@example.test')).toBeDefined();
-  expect(card.getAllByRole('button', { name: 'Unlink' })).toHaveLength(1);
-});
-
-test('Federation section renders compact zero-count badge when neither rules nor linked identities exist', () => {
-  renderPrincipalDetail(
-    principalFixture({ id: 'p-1', name: 'plain-principal' }),
-  );
-  const card = cardNamed('Federation');
-
-  expect(card.getByText('0 rules · 0 identities')).toBeDefined();
-  expect(
-    card.queryByText('No federation rules or linked external identities.'),
-  ).toBeNull();
-});
-
-test('Federation section surfaces query errors with retry instead of showing an empty state', () => {
-  const refetchRules = vi.fn().mockResolvedValue({});
-  const refetchIdentities = vi.fn().mockResolvedValue({});
-  const refetchIssuers = vi.fn().mockResolvedValue({});
-  vi.mocked(queries.useFederationRules).mockReturnValue({
-    data: undefined,
-    isLoading: false,
-    isPending: false,
-    isError: true,
-    error: new Error('rules failed'),
-    refetch: refetchRules,
-  } as never);
-  vi.mocked(queries.useFederationIdentities).mockReturnValue({
-    data: { identities: [] },
-    isLoading: false,
-    isPending: false,
-    isError: false,
-    refetch: refetchIdentities,
-  } as never);
-  vi.mocked(queries.useFederationIssuers).mockReturnValue({
-    data: { issuers: [] },
-    isLoading: false,
-    isPending: false,
-    isError: false,
-    refetch: refetchIssuers,
-  } as never);
-
-  renderPrincipalDetail(principalFixture({ id: 'p-1', name: 'app-worker' }));
-  const card = cardNamed('Federation');
-
-  expect(card.getByText('Failed to load federation state')).toBeDefined();
-  expect(
-    card.queryByText('No federation rules or linked external identities.'),
-  ).toBeNull();
-  fireEvent.click(card.getByRole('button', { name: 'Retry' }));
-  expect(refetchRules).toHaveBeenCalledTimes(1);
-  expect(refetchIdentities).toHaveBeenCalledTimes(1);
-  expect(refetchIssuers).toHaveBeenCalledTimes(1);
-});
-
-test('Delete principal confirmation warns when explicit_principal federation rules target it', () => {
-  vi.mocked(queries.useFederationRules).mockReturnValue({
-    data: {
-      rules: [
-        ruleFixture({
-          id: 'rule-1',
-          name: 'r1',
-          target_principal_id: 'p-1',
-        }),
-        ruleFixture({
-          id: 'rule-2',
-          name: 'r2',
-          target_principal_id: 'p-1',
-        }),
-      ],
-    },
-    isLoading: false,
-    isPending: false,
-    isError: false,
-    refetch: vi.fn(),
-  } as never);
-
-  renderPrincipalDetail(principalFixture({ id: 'p-1', name: 'app-worker' }));
-  fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
-
-  const dialog = screen.getByRole('alertdialog', { name: 'Delete principal?' });
-  expect(
-    within(dialog).getByText(
-      '2 explicit federation rules targeting this principal will stop issuing tokens.',
-    ),
-  ).toBeDefined();
-});
-
-test('Delete principal confirmation shows loading skeleton and error warning when federation rules are unavailable', () => {
-  vi.mocked(queries.useFederationRules).mockReturnValue({
-    data: undefined,
-    isLoading: true,
-    isPending: true,
-    isError: false,
-    refetch: vi.fn(),
-  } as never);
-
-  const loadingView = renderPrincipalDetail(
-    principalFixture({ id: 'p-1', name: 'app-worker' }),
-  );
-  fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
-  let dialog = screen.getByRole('alertdialog', { name: 'Delete principal?' });
-  expect(
-    within(dialog).getByTestId('federation-rule-count-skeleton'),
-  ).toBeDefined();
-  loadingView.unmount();
-
-  vi.mocked(queries.useFederationRules).mockReturnValue({
-    data: undefined,
-    isLoading: false,
-    isPending: false,
-    isError: true,
-    error: new Error('rules unavailable'),
-    refetch: vi.fn(),
-  } as never);
-
-  renderPrincipalDetail(principalFixture({ id: 'p-1', name: 'app-worker' }));
-  fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
-  dialog = screen.getByRole('alertdialog', { name: 'Delete principal?' });
-  expect(
-    within(dialog).getByText(
-      'Could not verify whether explicit federation rules target this principal.',
-    ),
-  ).toBeDefined();
-});
-
-test('a reader without principals:update gets no add-restriction affordance', () => {
-  const selectedPrincipal = principalFixture({ allowed_models: ['*'] });
-  Object.assign(Route, {
-    useSearch: () => ({ selectedId: selectedPrincipal.id }),
-  });
-  vi.mocked(queries.usePrincipals).mockReturnValue({
-    data: { principals: [selectedPrincipal] },
-    isLoading: false,
-    isPending: false,
-  } as never);
-  render(
-    withProviders(
-      <AuthSessionProvider
-        session={{
-          authority: 'issuer',
-          subject: 'viewer',
-          kind: 'human',
-          provider_id: 'access',
-          auth_mode: 'external',
-          mode: 'enforce',
-          permissions: ['principals:read'],
-          email: null,
-          display_name: null,
-          expires_at_unix_secs: null,
-          catalog_epoch: 1,
-          actor_id: 'viewer-id',
-          actor_etag: 1,
-          settings_etag: 1,
-        }}
-        refreshSession={async () => {}}
-      >
-        <Component />
-      </AuthSessionProvider>,
-    ),
-  );
-  expect(cardNamed('Allowed models')).toBeDefined();
-  for (const name of ['+ Allowed upstreams', '+ Default limits']) {
-    expect(screen.queryByRole('button', { name })).toBeNull();
+  function answer(call: Call, url: URL): Reply {
+    const { method, path, body } = call;
+    const at = (name: string) => path === `/admin/v1/${name}`;
+    if (method === 'GET') {
+      if (at('principals')) return json({ principals: state.principals });
+      if (at('upstreams')) return json({ upstreams: state.upstreams });
+      if (at('subscription-quotas/latest')) {
+        return json({ now_unix_secs: now(), upstreams: [] });
+      }
+      if (at('federation/rules')) return json({ rules: state.rules });
+      if (at('federation/issuers')) return json({ issuers: state.issuers });
+      if (at('federation/identities')) {
+        return json({ identities: state.identities });
+      }
+      if (at('status')) {
+        return json({
+          version: '1.0.0',
+          upstreams: [],
+          proxy_keys_disabled: state.proxyKeysDisabled,
+        });
+      }
+      if (at('dashboard/usage')) {
+        const group = url.searchParams.get('group_by') as Group;
+        return json({
+          range: url.searchParams.get('range'),
+          step: url.searchParams.get('step'),
+          group_by: group,
+          window_start_unix_secs: now() - DAY,
+          window_end_unix_secs: now(),
+          observed: true,
+          series: Object.entries(state.usage[group] ?? {}).map(
+            ([key, buckets]) => ({ key, buckets }),
+          ),
+        });
+      }
+      if (path.endsWith('/keys')) return json({ keys: state.keys });
+      if (path.endsWith('/router-terminal')) {
+        return json({ strategy: 'first-pick', revision: 1 });
+      }
+      if (path.endsWith('/cache-keepalive')) {
+        return json({
+          summary: null,
+          groups: null,
+          rows: [],
+          next_cursor: null,
+        });
+      }
+      return json({ entries: [] });
+    }
+    const id = path.split('/')[4];
+    const stored = state.principals.find((item) => item.id === id);
+    const action = path.split('/')[5];
+    if (at('principals')) {
+      const created = principalOf({
+        ...(body as Partial<queries.Principal>),
+        id: 'p-new',
+        revision: 0,
+      });
+      state.principals = [...state.principals, created];
+      return json(created, 201);
+    }
+    if (!stored) return failure(404, 'not_found');
+    if (call.ifMatch !== null && call.ifMatch !== stored.revision) {
+      return failure(409, 'storage_conflict', 'revision changed');
+    }
+    if (action === 'keys') {
+      return path.endsWith('/revoke')
+        ? json({})
+        : json({ key_id: 'key-new', plaintext_key: 'sk-cclb-shown-once' });
+    }
+    if (method === 'DELETE') {
+      state.principals = state.principals.filter((item) => item.id !== id);
+      return json({});
+    }
+    const change: Partial<queries.Principal> =
+      action === 'enable' || action === 'disable'
+        ? { enabled: action === 'enable' }
+        : action === 'allowed_models'
+          ? { allowed_models: (body as { models: string[] }).models }
+          : (body as Partial<queries.Principal>);
+    const saved = { ...stored, ...change, revision: stored.revision + 1 };
+    state.principals = state.principals.map((item) =>
+      item.id === id ? saved : item,
+    );
+    return json(saved);
   }
-});
 
-test('ApiKeysCard shows disabled mode, blocks Issue key, styles keys as Blocked with hover state, and preserves revoke when proxy_keys_disabled is true', async () => {
-  vi.mocked(queries.useStatus).mockReturnValue({
-    data: {
-      version: '0.11.0',
-      git_sha: 'test',
-      uptime_secs: 120,
-      build: { rust_version: '1.99.1', profile: 'debug', target: 'test' },
-      generation: 1,
-      proxy_keys_disabled: true,
-      upstreams: [],
+  return {
+    state,
+    /** Every request that changes something, in order. */
+    writes: () => calls.filter(({ method }) => method !== 'GET'),
+    reads: (path: string) =>
+      calls.filter((call) => call.method === 'GET' && call.path === path),
+    /** Answers `METHOD /path` in place of the default. */
+    on(route: string, reply: (call: Call, url: URL) => Reply) {
+      overrides.set(route, reply);
     },
-    isLoading: false,
-    isPending: false,
-  } as never);
-  vi.mocked(queries.usePrincipalKeys).mockReturnValue({
-    data: {
-      keys: [
-        {
-          key_id: 'key-active',
-          label: 'dev-laptop',
-          last_4: '1a2b',
-          issued_at_unix_secs: 1_700_000_000,
-          revoked_at_unix_secs: null,
-          last_used_at_unix_secs: 1_700_000_500,
-        },
-        {
-          key_id: 'key-revoked',
-          label: 'old-ci',
-          last_4: '9f00',
-          issued_at_unix_secs: 1_699_000_000,
-          revoked_at_unix_secs: 1_699_500_000,
-          last_used_at_unix_secs: null,
-        },
-      ],
+    off: (route: string) => overrides.delete(route),
+    fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(
+        input instanceof Request ? input.url : String(input),
+        'http://localhost',
+      );
+      const revision = new Headers(init?.headers)
+        .get('If-Match')
+        ?.match(/^W\/"(\d+)"$/)?.[1];
+      const call: Call = {
+        method: init?.method ?? 'GET',
+        path: url.pathname,
+        body: init?.body ? JSON.parse(String(init.body)) : undefined,
+        ifMatch: revision === undefined ? null : Number(revision),
+      };
+      calls.push(call);
+      const override = overrides.get(`${call.method} ${call.path}`);
+      return override ? override(call, url) : answer(call, url);
     },
-    isLoading: false,
-    isPending: false,
-  } as never);
-  const issueMutate = vi.fn();
-  const revokeMutate = vi.fn();
-  vi.mocked(queries.useIssueKey).mockReturnValue({
-    mutate: issueMutate,
-    isPending: false,
-  } as never);
-  vi.mocked(queries.useRevokeKey).mockReturnValue({
-    mutate: revokeMutate,
-    isPending: false,
-  } as never);
+  };
+}
 
-  renderWithProviders(<ApiKeysCard principal={principal} />);
-
-  // Header shows Disabled by config badge and Issue key button is disabled.
-  expect(screen.getByText('Disabled by config')).toBeDefined();
-  expect(screen.getByText('Proxy keys are disabled')).toBeDefined();
-  const issueButton = screen.getByRole('button', {
-    name: 'Issue key',
-  }) as HTMLButtonElement;
-  expect(issueButton.disabled).toBe(true);
-  fireEvent.click(issueButton);
-  expect(screen.queryByRole('dialog', { name: 'Issue proxy key' })).toBeNull();
-  expect(issueMutate).not.toHaveBeenCalled();
-
-  // Active key displays Blocked status (distinguished from Revoked) and shows status popover on row hover.
-  const activeRow = screen.getByText('dev-laptop').closest('tr');
-  expect(activeRow).not.toBeNull();
-  expect(within(activeRow as HTMLElement).getByText('Blocked')).toBeDefined();
-
-  const revokedRow = screen.getByText('old-ci').closest('tr');
-  expect(revokedRow).not.toBeNull();
-  expect(within(revokedRow as HTMLElement).getByText('Revoked')).toBeDefined();
-
-  fireEvent.mouseEnter(activeRow as HTMLElement);
-  await waitFor(() =>
-    expect(
-      screen.getByText(/Authentication with this key is blocked/),
-    ).toBeDefined(),
-  );
-
-  // Manual revoke remains functional even while proxy keys are disabled.
-  fireEvent.click(
-    screen.getByRole('button', { name: 'Revoke key dev-laptop (key-active)' }),
-  );
-  const confirm = screen.getByRole('alertdialog', {
-    name: 'Revoke proxy key?',
+/** A reply that waits for the test. */
+function held() {
+  let release: (response: Response) => void = () => {};
+  const reply = new Promise<Response>((resolve) => {
+    release = resolve;
   });
-  fireEvent.click(within(confirm).getByRole('button', { name: 'Revoke' }));
-  expect(revokeMutate).toHaveBeenCalledWith(
-    { id: 'p-1', key_id: 'key-active' },
-    expect.any(Object),
-  );
+  return { reply, release: (response: Response) => release(response) };
+}
+
+let server: ReturnType<typeof createServer>;
+
+beforeEach(() => {
+  server = createServer();
+  vi.stubGlobal('fetch', vi.fn(server.fetch));
+  vi.stubGlobal('matchMedia', (query: string) => ({
+    matches: query.includes('min-width'),
+    media: query,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  }));
+  window.localStorage.clear();
 });
 
-test('PrincipalFederationCard keeps Targeting rules collapsed by default when enabled, and expands by default when proxy_keys_disabled is true', () => {
-  vi.mocked(queries.useFederationIssuers).mockReturnValue({
-    data: { issuers: federationIssuersFixture },
-    isLoading: false,
-    isPending: false,
-    isError: false,
-    refetch: vi.fn(),
+afterEach(() => {
+  queryClient.clear();
+  vi.unstubAllGlobals();
+  openSearch.mockReset();
+});
+
+function sessionWith(permissions: string[]): AuthSession {
+  return {
+    authority: 'issuer',
+    subject: 'viewer',
+    kind: 'human',
+    provider_id: 'access',
+    auth_mode: 'external',
+    mode: 'enforce',
+    permissions,
+    email: null,
+    display_name: null,
+    expires_at_unix_secs: null,
+    catalog_epoch: 1,
+    actor_id: 'viewer',
+    actor_etag: 1,
+    settings_etag: 1,
+  };
+}
+
+const openSearch = vi.fn<(query?: string) => void>();
+
+async function openPage(
+  path = '/principals?selectedId=p-ada',
+  { permissions }: { permissions?: string[] } = {},
+) {
+  const root = createRootRoute({
+    validateSearch: (search: Record<string, unknown>) => search,
+    component: () => (
+      <PreviewProvider>
+        <UpstreamStatesProvider>
+          <OpenSearchContext value={openSearch}>
+            <Outlet />
+          </OpenSearchContext>
+        </UpstreamStatesProvider>
+      </PreviewProvider>
+    ),
+  });
+  const page = PrincipalsRoute.update({
+    id: '/principals',
+    path: '/principals',
+    getParentRoute: () => root,
   } as never);
-  vi.mocked(queries.useFederationRules).mockReturnValue({
-    data: {
-      rules: [
-        ruleFixture({
-          id: 'rule-app',
-          name: 'app-worker-rule',
-          issuer_id: 'iss-active',
-          target_principal_id: 'p-1',
-          enabled: true,
+  const elsewhere = createRoute({
+    getParentRoute: () => root,
+    path: '$',
+    component: () => null,
+  });
+  const router = createRouter({
+    routeTree: root.addChildren([page as never, elsewhere]),
+    history: createMemoryHistory({ initialEntries: [path] }),
+  });
+  const app = <RouterProvider router={router as never} />;
+  render(
+    <QueryClientProvider client={queryClient}>
+      {permissions ? (
+        <AuthSessionProvider
+          session={sessionWith(permissions)}
+          refreshSession={async () => {}}
+        >
+          {app}
+        </AuthSessionProvider>
+      ) : (
+        app
+      )}
+      <Toaster />
+    </QueryClientProvider>,
+  );
+  await screen.findByRole('complementary', { name: 'Principals list' });
+  return {
+    user: createSdkUser(),
+    search: () => router.state.location.search as Record<string, unknown>,
+    path: () => router.state.location.pathname,
+    back: () => act(() => router.history.back()),
+    position: () => router.history.location.state.__TSR_index,
+  };
+}
+
+const detail = () => screen.getByTestId('principal-detail-pane');
+const shown = (name: string) =>
+  within(detail()).findByRole('heading', { level: 2, name });
+const tab = () => screen.getByRole('tab', { selected: true }).textContent;
+const row = (name: string) =>
+  within(
+    screen.getByRole('complementary', { name: 'Principals list' }),
+  ).getByRole('link', { name: new RegExp(`^${name}`) });
+const rowNames = () =>
+  [...document.querySelectorAll('[data-entity-id]')].map((item) =>
+    item.getAttribute('data-entity-id'),
+  );
+
+describe('list and address', () => {
+  const three = () => [
+    principalOf({ id: 'p-ada', name: 'ada' }),
+    principalOf({ id: 'p-ben', name: 'ben', kind: 'machine', enabled: false }),
+    principalOf({ id: 'p-cy', name: 'cy', allowed_models: ['gpt-6'] }),
+  ];
+
+  test('a wide window opens the first principal; a deleted one opens nothing', async () => {
+    server.state.principals = three();
+    const page = await openPage('/principals');
+    await shown('ada');
+    expect(page.search().selectedId).toBe('p-ada');
+  });
+
+  test('a link to a deleted principal says so and leaves the others alone', async () => {
+    server.state.principals = three();
+    const { user, search } = await openPage('/principals?selectedId=p-gone');
+    expect(
+      await within(detail()).findByText('This principal no longer exists'),
+    ).toBeDefined();
+    expect(search().selectedId).toBe('p-gone');
+
+    await user.click(
+      screen.getByRole('button', { name: 'Open the first principal' }),
+    );
+    await shown('ada');
+  });
+
+  test('sorts by cost and by requests, and filters by name, state and policy', async () => {
+    server.state.principals = three();
+    server.state.usage.principal = {
+      'p-ada': [bucketOf({ request_count: 90, virtual_cost_micros: 1e6 })],
+      'p-ben': [bucketOf({ request_count: 10, virtual_cost_micros: 9e6 })],
+      'p-cy': [bucketOf({ request_count: 50, virtual_cost_micros: 5e6 })],
+    };
+    await openPage('/principals?sort=cost');
+    await waitFor(() => expect(rowNames()).toEqual(['p-ben', 'p-cy', 'p-ada']));
+    expect(row('ben').textContent).toContain('$9.00');
+    expect(row('ben').textContent).toContain('10 requests');
+  });
+
+  test.each([
+    ['sort=active', ['p-ada', 'p-cy', 'p-ben']],
+    ['q=be', ['p-ben']],
+    ['status=disabled', ['p-ben']],
+    ['kind=human', ['p-ada', 'p-cy']],
+    ['policy=restricted', ['p-cy']],
+    // Old links carried the state in `filter`.
+    ['filter=disabled', ['p-ben']],
+  ])('honours ?%s', async (query, expected) => {
+    server.state.principals = three();
+    server.state.usage.principal = {
+      'p-ada': [bucketOf({ request_count: 90 })],
+      'p-cy': [bucketOf({ request_count: 50 })],
+    };
+    await openPage(`/principals?${query}`);
+    await waitFor(() => expect(rowNames()).toEqual(expected));
+  });
+
+  test('choosing another principal keeps the open tab', async () => {
+    server.state.principals = three();
+    const { user, search } = await openPage(
+      '/principals?selectedId=p-ada&view=policy',
+    );
+    await shown('ada');
+    await user.click(row('cy'));
+    await shown('cy');
+    expect(tab()).toBe('Policy');
+    expect(search()).toMatchObject({ selectedId: 'p-cy', view: 'policy' });
+  });
+
+  test('Back returns to the tab before', async () => {
+    server.state.principals = three();
+    const { user, back } = await openPage('/principals?selectedId=p-ada');
+    await shown('ada');
+    await user.click(screen.getByRole('tab', { name: /^Policy/ }));
+    await waitFor(() => expect(tab()).toBe('Policy'));
+    back();
+    await waitFor(() => expect(tab()).toBe('Cost and keepalive'));
+  });
+
+  test('Back closes an open drawer and stays with the principal', async () => {
+    server.state.principals = three();
+    const { user, back, search, position } = await openPage(
+      '/principals?selectedId=p-ben&view=routing',
+    );
+    await user.click(
+      await screen.findByRole('button', {
+        name: 'Open how it picks an upstream',
+      }),
+    );
+    await screen.findByRole('dialog', { name: 'Routing' });
+    await waitFor(() => expect(position()).toBe(1));
+    back();
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: 'Routing' })).toBeNull(),
+    );
+    expect(search()).toMatchObject({ selectedId: 'p-ben', view: 'routing' });
+  });
+
+  test('Back answers the transcription question with no and keeps the drawer', async () => {
+    server.state.upstreams = [upstreamOf({ kind: 'openai_oauth' })];
+    server.on('GET /admin/v1/config/editor', () =>
+      json({ effective_config: { openai_oauth_compat: {} } }),
+    );
+    const { user, back, position } = await openPage(
+      '/principals?selectedId=p-ada&view=routing',
+    );
+    await user.click(
+      await screen.findByRole('button', { name: 'Open OpenAI compatibility' }),
+    );
+    await user.click(
+      await screen.findByRole('button', { name: /^Chat, compact and audio/ }),
+    );
+    await user.click(
+      screen.getByRole('button', { name: 'Edit Audio transcription' }),
+    );
+    await user.click(screen.getByRole('radio', { name: 'On' }));
+    await screen.findByRole('alertdialog', {
+      name: 'Turn on audio transcription for ada?',
+    });
+    await waitFor(() => expect(position()).toBe(2));
+    back();
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
+    expect(
+      screen.getByRole('dialog', { name: 'OpenAI compatibility' }),
+    ).toBeDefined();
+    expect(
+      screen.getByRole('radio', { name: 'On' }).getAttribute('aria-checked'),
+    ).toBe('false');
+  });
+
+  test('a failed read offers a retry that brings the list back', async () => {
+    server.on('GET /admin/v1/principals', () => failure(500, 'storage_error'));
+    const { user } = await openPage('/principals');
+    const retry = await screen.findByRole(
+      'button',
+      { name: 'Retry' },
+      { timeout: 4000 },
+    );
+    expect(screen.getByRole('button', { name: 'Add principal' })).toBeDefined();
+    server.off('GET /admin/v1/principals');
+    await user.click(retry);
+    await shown('ada');
+  });
+
+  test('without read access nothing can be added or opened', async () => {
+    await openPage('/principals', { permissions: [] });
+    expect(await screen.findByText('Permission required')).toBeDefined();
+    expect(screen.queryByRole('button', { name: 'Add principal' })).toBeNull();
+    expect(server.reads('/admin/v1/principals')).toHaveLength(0);
+  });
+
+  test.each([
+    ['', 'Cost and keepalive'],
+    ['&view=usage', 'Cost and keepalive'],
+    ['&view=policy', 'Policy'],
+    ['&view=routing', 'Routing'],
+    ['&view=keys', 'Keys and sign-in'],
+  ])('?selectedId=p-ada%s opens %s', async (query, label) => {
+    await openPage(`/principals?selectedId=p-ada${query}`);
+    await shown('ada');
+    // A blank stands for a count of keys that is not there.
+    expect(tab()?.trim()).toBe(label);
+  });
+
+  test('the link from a capped request opens the caps editor, every time', async () => {
+    const { user, search } = await openPage(
+      '/principals?selectedId=p-ada#principal-default-limits',
+    );
+    expect(
+      await screen.findByRole('button', { name: 'Add cap' }),
+    ).toBeDefined();
+    expect(tab()).toBe('Policy');
+    expect(search().view).toBe('policy');
+
+    await user.click(screen.getByRole('tab', { name: 'Cost and keepalive' }));
+    await user.click(await screen.findByRole('button', { name: 'Add a cap' }));
+    expect(
+      await screen.findByRole('button', { name: 'Add cap' }),
+    ).toBeDefined();
+  });
+
+  test('Add a cap opens one empty cap with focus in its amount', async () => {
+    const { user } = await openPage();
+    await user.click(await screen.findByRole('button', { name: 'Add a cap' }));
+    const amount = await screen.findByLabelText<HTMLInputElement>('At most');
+    expect(amount.value).toBe('');
+    await waitFor(() => expect(document.activeElement).toBe(amount));
+    expect(screen.getAllByRole('group', { name: /^Cap \d/ })).toHaveLength(1);
+
+    // Nothing was typed, so leaving asks nothing.
+    await user.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(screen.queryByLabelText('At most')).toBeNull();
+  });
+
+  test('the Issue key link leaves the choice of principal to search, once', async () => {
+    server.state.principals = [
+      principalOf(),
+      principalOf({ id: 'p-ben', name: 'ben' }),
+    ];
+    const { search } = await openPage('/principals?action=issue-key');
+    await waitFor(() =>
+      expect(openSearch.mock.calls).toEqual([['Issue key for ']]),
+    );
+    await waitFor(() => expect(search().action).toBeUndefined());
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(openSearch).toHaveBeenCalledTimes(1);
+  });
+
+  test('the link from a routing failure opens the routing drawer', async () => {
+    await openPage('/principals?selectedId=p-ada#principal-router');
+    expect(
+      await screen.findByRole('dialog', { name: 'Routing' }),
+    ).toBeDefined();
+  });
+});
+
+describe('cost', () => {
+  const total = () => screen.findByTestId('principal-usage-total-cost');
+  const everything = (...buckets: UsageBucket[]) => {
+    server.state.usage.none = { all: buckets };
+    server.state.usage.provider = { anthropic: buckets };
+    server.state.usage.model = { 'claude-sonnet-5': buckets };
+  };
+
+  test.each([
+    ['nothing classified', [{}], '-', 'Price unknown'],
+    [
+      'only unpriced requests',
+      [{ unpriced_request_count: 1 }],
+      '-',
+      'List price unavailable',
+    ],
+    [
+      'an unclassified request beside an unpriced one',
+      [{ request_count: 2, unpriced_request_count: 1 }],
+      '-',
+      'Price unknown',
+    ],
+    [
+      'an unclassified request beside an unmetered one',
+      [{ request_count: 2, unmetered_request_count: 1 }],
+      '-',
+      'Price unknown',
+    ],
+    [
+      'an unclassified request beside a free one',
+      [{ request_count: 2, priced_request_count: 1 }],
+      '$0.00',
+      'Partly priced',
+    ],
+    [
+      'a cost recorded before classification',
+      [{ virtual_cost_micros: 2_500_000 }],
+      '$2.50',
+      'Partly priced',
+    ],
+    [
+      'priced and unpriced requests',
+      [
+        { priced_request_count: 1, virtual_cost_micros: 2_500_000 },
+        { unpriced_request_count: 1 },
+      ],
+      '$2.50',
+      '1 unpriced',
+    ],
+  ])('qualifies %s', async (_name, buckets, figure, qualifier) => {
+    everything(...buckets.map((bucket) => bucketOf(bucket)));
+    await openPage();
+    expect((await total()).textContent).toBe(figure);
+    expect(screen.getAllByText(qualifier).length).toBeGreaterThan(0);
+  });
+
+  test('a known zero stays $0 without a qualifier', async () => {
+    everything(bucketOf({ priced_request_count: 1 }));
+    await openPage();
+    expect((await total()).textContent).toBe('$0.00');
+    expect(screen.queryByText(/unknown|unavailable|unpriced/)).toBeNull();
+  });
+
+  test('shows tokens, requests, errors and share per provider and model', async () => {
+    const claude = bucketOf({
+      request_count: 80,
+      error_count: 8,
+      priced_request_count: 80,
+      input_tokens: 1_000,
+      cache_creation_input_tokens: 2_000,
+      cache_read_input_tokens: 7_000,
+      output_tokens: 500,
+      virtual_cost_micros: 7_500_000,
+    });
+    const codex = bucketOf({
+      request_count: 15,
+      priced_request_count: 15,
+      input_tokens: 3_000,
+      output_tokens: 40,
+      virtual_cost_micros: 2_500_000,
+    });
+    const refused = bucketOf({
+      request_count: 5,
+      error_count: 5,
+      unmetered_request_count: 5,
+    });
+    server.state.usage.none = { all: [claude, codex, refused] };
+    server.state.usage.provider = { openai: [codex], anthropic: [claude] };
+    server.state.usage.model = {
+      'gpt-6': [codex],
+      'claude-sonnet-5': [claude],
+    };
+    await openPage();
+    expect((await total()).textContent).toBe('$10.00');
+
+    const cells = (item: HTMLElement) =>
+      within(item)
+        .getAllByRole('cell')
+        .map((cell) => cell.textContent);
+    const rows = screen.getAllByTestId('cost-share-row');
+    // Cached tokens are tokens in; the cache hit is their share.
+    expect(cells(rows[0] as HTMLElement)).toEqual([
+      'Anthropic',
+      '75%',
+      '$7.50',
+      '10,000 in',
+      '500 out',
+      '70% cache hit',
+      '80 requests',
+      '8(10%) errors',
+    ]);
+    expect(rows.map((item) => cells(item)[0])).toEqual([
+      'Anthropic',
+      'OpenAI',
+      'claude-sonnet-5',
+      'gpt-6',
+    ]);
+    // Refused before an upstream was chosen: in the total, in no provider.
+    expect(
+      screen.getByRole('row', { name: /Not sent to an upstream/ }).textContent,
+    ).toContain('5 requests');
+    expect(
+      within(rows[0] as HTMLElement)
+        .getByRole('link', { name: /errors/ })
+        .getAttribute('href'),
+    ).toBe(
+      '/logs?principal_id=p-ada&provider=anthropic&status=errors&range=7d',
+    );
+  });
+
+  test('folds a long tail of models with its count and cost', async () => {
+    server.state.usage.none = {
+      all: [bucketOf({ priced_request_count: 1, virtual_cost_micros: 10e6 })],
+    };
+    server.state.usage.model = Object.fromEntries(
+      [4e6, 2e6, 1e6, 1e6, 1e6, 5e5, 3e5, 2e5].map((cost, index) => [
+        `model-${index}`,
+        [bucketOf({ priced_request_count: 1, virtual_cost_micros: cost })],
+      ]),
+    );
+    const { user } = await openPage();
+    const more = await screen.findByRole('button', {
+      name: '3 more models, $1.00, 10%',
+    });
+    expect(screen.queryByText('model-7')).toBeNull();
+    await user.click(more);
+    expect(screen.getByText('model-7')).toBeDefined();
+  });
+
+  test('the range applies to every figure and stays with this principal', async () => {
+    everything(bucketOf({ priced_request_count: 1 }));
+    const asked: string[] = [];
+    server.on('GET /admin/v1/dashboard/usage', (_call, url) => {
+      if (url.searchParams.has('principal_id')) {
+        asked.push(
+          [
+            url.searchParams.get('group_by'),
+            url.searchParams.get('range'),
+            url.searchParams.get('principal_id'),
+          ].join(' '),
+        );
+      }
+      return json({
+        range: '7d',
+        step: 'hour',
+        group_by: 'none',
+        window_start_unix_secs: 0,
+        window_end_unix_secs: DAY,
+        observed: true,
+        series: [{ key: 'all', buckets: [bucketOf()] }],
+      });
+    });
+    const { user, search } = await openPage();
+    await total();
+    asked.length = 0;
+    await user.click(screen.getByRole('radio', { name: '1h' }));
+    await waitFor(() =>
+      expect(new Set(asked)).toEqual(
+        new Set(['none 1h p-ada', 'provider 1h p-ada', 'model 1h p-ada']),
+      ),
+    );
+    expect(search().range).toBe('1h');
+  });
+
+  test('old figures keep their range while a new one loads', async () => {
+    server.state.usage.principal = {
+      'p-ada': [bucketOf({ priced_request_count: 1 })],
+    };
+    everything(bucketOf({ priced_request_count: 1, virtual_cost_micros: 5e6 }));
+    const { user } = await openPage('/principals?selectedId=p-ada&range=7d');
+    expect((await total()).textContent).toBe('$5.00');
+    expect(
+      await screen.findByText('Cost and requests, last 7 days'),
+    ).toBeDefined();
+
+    const answer = held();
+    server.on('GET /admin/v1/dashboard/usage', () => answer.reply);
+    await user.click(screen.getByRole('radio', { name: '1h' }));
+    expect(await screen.findByText('Loading the new range')).toBeDefined();
+    expect(screen.getByText('Cost and requests, last 7 days')).toBeDefined();
+    expect(
+      within(screen.getByTestId('principal-cost'))
+        .getByRole('link', { name: 'Open in Logs' })
+        .getAttribute('href'),
+    ).toContain('range=7d');
+  });
+
+  test('says when the role may not read usage', async () => {
+    server.on('GET /admin/v1/dashboard/usage', () => failure(403, 'forbidden'));
+    await openPage();
+    expect(await screen.findByText('Permission required')).toBeDefined();
+    expect(screen.queryByText('Could not load cost')).toBeNull();
+  });
+
+  test('a failed read can be retried', async () => {
+    everything(bucketOf({ priced_request_count: 1, virtual_cost_micros: 1e6 }));
+    server.on('GET /admin/v1/dashboard/usage', () => failure(500, 'broken'));
+    const { user } = await openPage();
+    await screen.findByText('Could not load cost', {}, { timeout: 4000 });
+    server.off('GET /admin/v1/dashboard/usage');
+    await user.click(
+      within(screen.getByTestId('principal-cost')).getByRole('button', {
+        name: 'Retry',
+      }),
+    );
+    expect((await total()).textContent).toBe('$1.00');
+  });
+
+  describe('use against caps', () => {
+    const caps: queries.PrincipalDefaultLimit[] = [
+      { kind: 'cost_usd', window_secs: DAY, cap_micros: 10e6 },
+      { kind: 'concurrent', window_secs: 60, cap_micros: 16 },
+    ];
+    const region = () =>
+      screen.findByRole('region', { name: 'Use against caps' });
+
+    test('shows what the cap period used, and says what is not recorded', async () => {
+      server.state.principals = [principalOf({ default_limits: caps })];
+      server.state.usage.none = {
+        all: [bucketOf({ priced_request_count: 1, virtual_cost_micros: 4e6 })],
+      };
+      await openPage();
+      const use = await region();
+      expect(await within(use).findByText('$4.00')).toBeDefined();
+      expect(use.textContent).toContain('$10.00 per day');
+      expect(use.textContent).toContain('(40%) in the last day');
+      expect(use.textContent).toContain('16 requests at once');
+      expect(use.textContent).toContain('How many run at once is not recorded');
+    });
+
+    test.each([
+      ['one key', 1, 0, null],
+      ['two keys', 2, 0, 'all keys together'],
+      ['one key and a sign-in', 1, 1, 'all keys and sign-ins together'],
+    ])('with %s says whose use it is', async (_name, keys, signIns, note) => {
+      server.state.principals = [principalOf({ default_limits: caps })];
+      server.state.keys = Array.from({ length: keys }, (_, index) =>
+        keyOf(`key-${index}`, `key ${index}`, '1234'),
+      );
+      server.state.identities = Array.from({ length: signIns }, () =>
+        identityOf(),
+      );
+      await openPage();
+      const use = await region();
+      await screen.findByRole('tab', {
+        name: new RegExp(`^Keys and sign-in ?${keys}$`),
+      });
+      if (note) expect(await within(use).findByText(note)).toBeDefined();
+      else await waitFor(() => expect(use.textContent).not.toMatch(/together/));
+    });
+  });
+});
+
+function identityOf(): queries.FederationExternalIdentity {
+  return {
+    id: 'ext-1',
+    authority: 'https://sso.example.com',
+    subject: 'user-1',
+    principal_id: 'p-ada',
+    issuer_id: 'iss-1',
+    rule_id: null,
+    email_snapshot: 'ada@example.com',
+    created_at_unix_secs: 1,
+    last_seen_unix_secs: now() - 60,
+  };
+}
+
+describe('keepalive', () => {
+  const block = () => screen.queryByTestId('cache-keepalive-card');
+
+  test.each(['anthropic_oauth', 'openai_oauth', 'openai_api_key'] as const)(
+    'is offered for %s',
+    async (kind) => {
+      server.state.upstreams = [upstreamOf({ kind })];
+      await openPage();
+      expect(await screen.findByTestId('cache-keepalive-card')).toBeDefined();
+    },
+  );
+
+  test.each(['gemini_oauth', 'gemini_api_key'] as const)(
+    'says why it is not there for %s',
+    async (kind) => {
+      server.state.upstreams = [upstreamOf({ kind })];
+      await openPage();
+      expect((await screen.findByTestId('keepalive-none')).textContent).toBe(
+        'Cache keepalive does not apply: no upstream this principal may use supports it.',
+      );
+      expect(block()).toBeNull();
+    },
+  );
+
+  test('follows the upstreams this principal may use, not all of them', async () => {
+    server.state.upstreams = [
+      upstreamOf(),
+      upstreamOf({ id: 'up-gemini', kind: 'gemini_api_key' }),
+    ];
+    server.state.principals = [
+      principalOf({ allowed_upstreams: ['up-gemini'] }),
+    ];
+    await openPage();
+    expect(await screen.findByTestId('keepalive-none')).toBeDefined();
+    expect(block()).toBeNull();
+  });
+
+  test('follows the chosen provider', async () => {
+    server.state.upstreams = [
+      upstreamOf(),
+      upstreamOf({ id: 'up-gemini', kind: 'gemini_api_key' }),
+    ];
+    await openPage('/principals?selectedId=p-ada&provider=gemini');
+    expect(await screen.findByTestId('keepalive-none')).toBeDefined();
+    expect(block()).toBeNull();
+  });
+});
+
+describe('router preference', () => {
+  const SUBSCRIPTIONS = 'Use subscriptions first';
+  const GEMINI_CACHE = 'Reuse Gemini cache first';
+
+  /** The one preference the routing drawer offers, or null. */
+  async function offered(query = '') {
+    server.on('GET /admin/v1/plugins/registry', () =>
+      json({
+        entries: [
+          {
+            id: 'builtin-preference',
+            name: 'subscription-preference',
+            is_builtin: true,
+            metadata: null,
+            supported_slots: ['router'],
+          },
+        ],
+      }),
+    );
+    await openPage(`/principals?selectedId=p-ada${query}#principal-router`);
+    const drawer = within(
+      await screen.findByRole('dialog', { name: 'Routing' }),
+    );
+    await drawer.findByRole(
+      'button',
+      { name: 'Add a filter' },
+      { timeout: 4000 },
+    );
+    await waitFor(() => expect(queryClient.isFetching()).toBe(0));
+    const names = drawer
+      .queryAllByRole('button', { name: / first$/ })
+      .map((button) => button.textContent);
+    expect(names.length).toBeLessThan(2);
+    return names[0] ?? null;
+  }
+
+  for (const provider of [
+    'anthropic',
+    'openai',
+    'gemini',
+    'xai',
+    'muse',
+  ] as const) {
+    test.each(['', `&provider=${provider}`])(
+      `${provider} OAuth offers subscriptions first with "%s"`,
+      async (query) => {
+        server.state.upstreams = [upstreamOf({ kind: `${provider}_oauth` })];
+        expect(await offered(query)).toBe(SUBSCRIPTIONS);
+      },
+    );
+  }
+
+  test.each(['gemini_api_key', 'vertex_api_key', 'vertex_credential'] as const)(
+    '%s alone offers Gemini cache reuse',
+    async (kind) => {
+      server.state.upstreams = [upstreamOf({ kind })];
+      expect(await offered('&provider=gemini')).toBe(GEMINI_CACHE);
+    },
+  );
+
+  for (const provider of ['anthropic', 'openai', 'xai', 'muse'] as const) {
+    test.each(['', `&provider=${provider}`])(
+      `${provider} API key offers nothing with "%s"`,
+      async (query) => {
+        server.state.upstreams = [upstreamOf({ kind: `${provider}_api_key` })];
+        expect(await offered(query)).toBeNull();
+      },
+    );
+  }
+
+  test.each<{ scope?: string; allowed: string[]; label: string | null }>([
+    { allowed: [], label: SUBSCRIPTIONS },
+    { scope: 'openai', allowed: ['openai-oauth'], label: SUBSCRIPTIONS },
+    // The chain is shared, so subscriptions elsewhere still name it.
+    { scope: 'gemini', allowed: [], label: SUBSCRIPTIONS },
+    { scope: 'gemini', allowed: ['gemini-key'], label: GEMINI_CACHE },
+    { scope: 'gemini', allowed: ['anthropic-oauth'], label: null },
+    { scope: 'openai', allowed: ['anthropic-oauth'], label: null },
+    { scope: 'openai', allowed: ['gemini-key'], label: null },
+    { allowed: ['gemini-key'], label: GEMINI_CACHE },
+  ])(
+    'follows the chosen provider and the allowed upstreams: %j',
+    async ({ scope, allowed, label }) => {
+      server.state.upstreams = [
+        upstreamOf({ id: 'gemini-key', kind: 'gemini_api_key' }),
+        upstreamOf({ id: 'anthropic-oauth' }),
+        upstreamOf({ id: 'openai-oauth', kind: 'openai_oauth' }),
+      ];
+      server.state.principals = [principalOf({ allowed_upstreams: allowed })];
+      expect(await offered(scope ? `&provider=${scope}` : '')).toBe(label);
+    },
+  );
+
+  test('offers nothing without upstreams', async () => {
+    server.state.upstreams = [];
+    expect(await offered()).toBeNull();
+  });
+});
+
+describe('policy', () => {
+  const open = (overrides: Partial<queries.Principal> = {}, extra = '') => {
+    server.state.principals = [
+      principalOf(overrides),
+      principalOf({ id: 'p-ben', name: 'ben' }),
+    ];
+    return openPage(`/principals?selectedId=p-ada&view=policy${extra}`);
+  };
+  const edit = (name: string) => screen.findByRole('button', { name });
+  const MODELS = 'Edit the models it can use';
+  const UPSTREAMS = 'Edit the upstreams it runs on';
+  const save = () => screen.getByRole('button', { name: 'Save' });
+
+  test('adds a typed model and saves it against the revision shown', async () => {
+    const { user } = await open();
+    await user.click(await edit(MODELS));
+    await user.click(screen.getByRole('radio', { name: /^Only selected/ }));
+    await user.type(
+      screen.getByRole('textbox', { name: 'Search or add a model' }),
+      'claude-*{Enter}',
+    );
+    await user.click(save());
+    expect(await screen.findByText('claude-*')).toBeDefined();
+    expect(server.writes()).toMatchObject([
+      {
+        method: 'PUT',
+        path: '/admin/v1/principals/p-ada/allowed_models',
+        body: { models: ['claude-*'], expected_revision: 7 },
+      },
+    ]);
+  });
+
+  test.each([
+    [
+      MODELS,
+      { allowed_models: ['gpt-6'] },
+      /gpt-6/,
+      'Select at least one model, or choose Any model.',
+    ],
+    [
+      UPSTREAMS,
+      { allowed_upstreams: ['up-claude'] },
+      /claude-max/,
+      'Select at least one upstream, or choose All upstreams.',
+    ],
+  ])(
+    'an emptied list never becomes "any": %s',
+    async (name, restriction, item, problem) => {
+      const { user } = await open(restriction);
+      await user.click(await edit(name));
+      await user.click(await screen.findByRole('checkbox', { name: item }));
+      await user.click(save());
+      expect(await screen.findByText(problem)).toBeDefined();
+      expect(server.writes()).toEqual([]);
+    },
+  );
+
+  test.each([
+    [
+      MODELS,
+      { allowed_models: ['gpt-6'] },
+      'Any model',
+      'Let ada use any model?',
+      'Allow any model',
+    ],
+    [
+      UPSTREAMS,
+      { allowed_upstreams: ['up-claude'] },
+      'All upstreams',
+      'Let ada run on all upstreams?',
+      'Allow all upstreams',
+    ],
+  ])(
+    'widening access asks first: %s',
+    async (name, restriction, choice, title, confirm) => {
+      const { user } = await open(restriction);
+      await user.click(await edit(name));
+      await user.click(
+        screen.getByRole('radio', { name: new RegExp(`^${choice}`) }),
+      );
+      await user.click(save());
+      const dialog = await screen.findByRole('alertdialog', { name: title });
+      await user.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+      expect(server.writes()).toEqual([]);
+
+      await user.click(save());
+      await user.click(await screen.findByRole('button', { name: confirm }));
+      await waitFor(() => expect(server.writes()).toHaveLength(1));
+      const body = JSON.stringify(server.writes()[0]?.body);
+      expect(body).toMatch(/"(models|allowed_upstreams)":\[\]/);
+    },
+  );
+
+  test('removing the last cap asks first', async () => {
+    const { user } = await open({
+      default_limits: [{ kind: 'requests', window_secs: 60, cap_micros: 120 }],
+    });
+    await user.click(await edit('Edit caps'));
+    await user.click(
+      screen.getByRole('button', { name: 'Remove the requests cap' }),
+    );
+    await user.click(save());
+    const dialog = await screen.findByRole('alertdialog', {
+      name: 'Remove all caps from ada?',
+    });
+    expect(dialog.textContent).toContain('120 requests per minute');
+    expect(server.writes()).toEqual([]);
+    await user.click(
+      within(dialog).getByRole('button', { name: 'Remove all caps' }),
+    );
+    await waitFor(() =>
+      expect(server.writes()).toMatchObject([
+        { method: 'PATCH', body: { default_limits: [] }, ifMatch: 7 },
+      ]),
+    );
+  });
+
+  test('a cap needs an amount, and 0 is asked about', async () => {
+    const { user } = await open();
+    await user.click(await edit('Edit caps'));
+    const amount = screen.getByLabelText<HTMLInputElement>('At most');
+    expect(document.activeElement).toBe(amount);
+    expect((save() as HTMLButtonElement).disabled).toBe(true);
+    const period = screen.getByRole('spinbutton', { name: /^Every/ });
+    await user.type(period, '0');
+    await user.click(save());
+    expect(await screen.findByText('Enter a number')).toBeDefined();
+    await waitFor(() => expect(document.activeElement).toBe(amount));
+    expect(server.writes()).toEqual([]);
+    await user.type(period, '{Backspace}');
+
+    await user.type(amount, '0');
+    await user.click(save());
+    const question = await screen.findByRole('alertdialog', {
+      name: 'Refuse every request from ada?',
+    });
+    expect(question.textContent).toContain('0 requests per minute');
+    expect(server.writes()).toEqual([]);
+    await user.click(within(question).getByRole('button', { name: 'Cancel' }));
+    expect(server.writes()).toEqual([]);
+
+    await user.click(save());
+    await user.click(
+      await screen.findByRole('button', { name: 'Save with a cap of 0' }),
+    );
+    await waitFor(() =>
+      expect(server.writes()).toMatchObject([
+        {
+          body: {
+            default_limits: [
+              { kind: 'requests', window_secs: 60, cap_micros: 0 },
+            ],
+          },
+        },
+      ]),
+    );
+  });
+
+  test('a cap without its period is not saved', async () => {
+    const { user } = await open({
+      default_limits: [
+        { kind: 'cost_usd', window_secs: DAY, cap_micros: 100e6 },
+      ],
+    });
+    await user.click(await edit('Edit caps'));
+    const period = screen.getByRole('spinbutton', { name: /^Every/ });
+    await user.clear(period);
+    await user.keyboard('{Enter}');
+    expect(await screen.findAllByText('Enter a number')).not.toEqual([]);
+    await waitFor(() => expect(document.activeElement).toBe(period));
+    expect(server.writes()).toEqual([]);
+  });
+
+  test('two caps of one kind and period are refused', async () => {
+    const { user } = await open({
+      default_limits: [{ kind: 'requests', window_secs: 60, cap_micros: 10 }],
+    });
+    await user.click(await edit('Edit caps'));
+    await user.click(screen.getByRole('button', { name: 'Add cap' }));
+    await user.keyboard('20');
+    expect(await screen.findByText('Same as cap 1')).toBeDefined();
+    await user.click(save());
+    expect(server.writes()).toEqual([]);
+    const [remove] = screen.getAllByRole('button', {
+      name: 'Remove the requests cap',
+    });
+    await user.click(remove as HTMLElement);
+    expect(document.activeElement).toBe(screen.getByLabelText('At most'));
+    await user.click(save());
+    await waitFor(() =>
+      expect(server.writes()).toMatchObject([
+        { body: { default_limits: [{ cap_micros: 20 }] } },
+      ]),
+    );
+  });
+
+  describe('model list', () => {
+    const openModels = async () => {
+      server.state.usage.model = {
+        'claude-opus-5': [bucketOf({ request_count: 30 })],
+        'claude-haiku-5': [bucketOf({ request_count: 20 })],
+        'gpt-6': [bucketOf({ request_count: 10 })],
+      };
+      const { user } = await open();
+      await user.click(await edit(MODELS));
+      await user.click(screen.getByRole('radio', { name: /^Only selected/ }));
+      await screen.findByRole('checkbox', { name: /^gpt-6/ });
+      return user;
+    };
+    const boxes = () =>
+      screen
+        .getAllByRole<HTMLInputElement>('checkbox')
+        .map((box) => box.closest('label')?.textContent?.split(/\d+ req/)[0]);
+    const ticked = () =>
+      screen
+        .getAllByRole<HTMLInputElement>('checkbox')
+        .filter((box) => box.checked).length;
+
+    test('ticking a model moves no row', async () => {
+      const user = await openModels();
+      const before = boxes();
+      await user.click(screen.getByRole('checkbox', { name: /^gpt-6/ }));
+      expect(boxes()).toEqual(before);
+    });
+
+    test('Enter ticks the one match and never adds a search word', async () => {
+      const user = await openModels();
+      const input = screen.getByRole<HTMLInputElement>('textbox', {
+        name: 'Search or add a model',
+      });
+      await user.type(input, 'claude{Enter}');
+      expect(ticked()).toBe(0);
+      expect(input.value).toBe('claude');
+      await user.clear(input);
+      await user.type(input, 'opus{Enter}');
+      expect(
+        screen.getByRole('checkbox', { name: /^claude-opus-5/, checked: true }),
+      ).toBeDefined();
+      expect(boxes()).toHaveLength(3);
+    });
+  });
+
+  test('Cancel drops the edits without asking', async () => {
+    const { user } = await open();
+    await user.click(await edit('Edit caps'));
+    await user.type(screen.getByLabelText('At most'), '5');
+    await user.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(screen.queryByLabelText('At most')).toBeNull();
+  });
+
+  test('a long list of upstreams can be searched', async () => {
+    server.state.upstreams = Array.from({ length: 8 }, (_, index) =>
+      upstreamOf({ id: `up-${index}`, name: `pool-${index}` }),
+    );
+    const { user } = await open();
+    await user.click(await edit(UPSTREAMS));
+    await user.click(screen.getByRole('radio', { name: /^Only selected/ }));
+    await user.type(
+      await screen.findByRole('searchbox', { name: 'Search upstreams' }),
+      'pool-7',
+    );
+    expect(screen.getAllByRole('checkbox')).toHaveLength(1);
+  });
+
+  test('a cap being edited shows what is already used, and when it is used up', async () => {
+    server.state.usage.none = {
+      all: [
+        bucketOf({
+          request_count: 500,
+          priced_request_count: 500,
+          virtual_cost_micros: 25e6,
         }),
       ],
-    },
-    isLoading: false,
-    isPending: false,
-    isError: false,
-    refetch: vi.fn(),
-  } as never);
+    };
+    const { user } = await open({
+      default_limits: [
+        { kind: 'cost_usd', window_secs: DAY, cap_micros: 100e6 },
+        { kind: 'concurrent', window_secs: 60, cap_micros: 16 },
+      ],
+    });
+    await user.click(await edit('Edit caps'));
+    const first = within(screen.getByRole('group', { name: 'Cap 1' }));
+    expect(
+      await first.findByText(/^\$25\.00 used in the last day/),
+    ).toBeDefined();
+    expect(first.queryByRole('img', { name: 'Already used up' })).toBeNull();
 
-  const defaultView = renderPrincipalDetail(
-    principalFixture({ id: 'p-1', name: 'app-worker' }),
-  );
-  const collapsedDetails = screen.getByTestId(
-    'principal-federation-rules',
-  ) as HTMLDetailsElement;
-  expect(collapsedDetails.open).toBe(false);
-  defaultView.unmount();
+    const amount = first.getByLabelText('At most (USD)');
+    await user.clear(amount);
+    await user.type(amount, '25');
+    expect(first.getByRole('img', { name: 'Already used up' })).toBeDefined();
+    expect(
+      screen.getByRole('group', { name: 'Cap 2' }).textContent,
+    ).not.toContain('used');
+  });
 
-  vi.mocked(queries.useStatus).mockReturnValue({
-    data: {
-      version: '0.11.0',
-      git_sha: 'test',
-      uptime_secs: 120,
-      build: { rust_version: '1.99.1', profile: 'debug', target: 'test' },
-      generation: 1,
-      proxy_keys_disabled: true,
-      upstreams: [],
-    },
-    isLoading: false,
-    isPending: false,
-  } as never);
+  test('Escape closes an editor, but asks when something was changed', async () => {
+    const { user } = await open({
+      default_limits: [{ kind: 'requests', window_secs: 60, cap_micros: 120 }],
+    });
+    await user.click(await edit('Edit caps'));
+    await user.keyboard('{Escape}');
+    expect(screen.queryByLabelText('At most')).toBeNull();
+    expect(document.activeElement).toBe(await edit('Edit caps'));
 
-  renderPrincipalDetail(principalFixture({ id: 'p-1', name: 'app-worker' }));
-  const expandedDetails = screen.getByTestId(
-    'principal-federation-rules',
-  ) as HTMLDetailsElement;
-  expect(expandedDetails.open).toBe(true);
+    await user.click(await edit('Edit caps'));
+    await user.type(screen.getByLabelText('At most'), '5');
+    await user.keyboard('{Escape}');
+    const question = await screen.findByRole('alertdialog', {
+      name: 'Discard changes to ada?',
+    });
+    await user.click(
+      within(question).getByRole('button', { name: 'Keep editing' }),
+    );
+    expect(screen.getByLabelText<HTMLInputElement>('At most').value).toContain(
+      '205',
+    );
+  });
+
+  test('removing every cap after a failed save does not show the old error', async () => {
+    const { user } = await open({
+      default_limits: [{ kind: 'requests', window_secs: 60, cap_micros: 120 }],
+    });
+    server.on('PATCH /admin/v1/principals/p-ada', () =>
+      failure(500, 'storage_error', 'The disk is full'),
+    );
+    await user.click(await edit('Edit caps'));
+    await user.type(screen.getByLabelText('At most'), '5');
+    await user.click(save());
+    expect(await screen.findByText('The disk is full')).toBeDefined();
+    await user.click(
+      screen.getByRole('button', { name: 'Remove the requests cap' }),
+    );
+    await user.click(save());
+    const question = await screen.findByRole('alertdialog');
+    expect(question.textContent).not.toContain('The disk is full');
+  });
+
+  test('leaving only upstreams that cannot serve asks first', async () => {
+    server.state.upstreams = [
+      upstreamOf(),
+      upstreamOf({ id: 'up-off', name: 'spare', enabled: false }),
+    ];
+    const { user } = await open({ allowed_upstreams: ['up-claude', 'up-off'] });
+    await user.click(await edit(UPSTREAMS));
+    await user.click(
+      await screen.findByRole('checkbox', { name: /claude-max/ }),
+    );
+    expect(screen.getByText('None of these can serve now')).toBeDefined();
+    await user.click(save());
+    expect(
+      await screen.findByRole('alertdialog', {
+        name: 'Leave ada without a serving upstream?',
+      }),
+    ).toBeDefined();
+    expect(server.writes()).toEqual([]);
+  });
+
+  test('warns when models in use would be refused', async () => {
+    server.state.usage.model = {
+      'claude-sonnet-5': [bucketOf({ request_count: 12 })],
+    };
+    const { user } = await open();
+    await user.click(await edit(MODELS));
+    await user.click(screen.getByRole('radio', { name: /^Only selected/ }));
+    await user.type(
+      screen.getByRole('textbox', { name: 'Search or add a model' }),
+      'gpt-6{Enter}',
+    );
+    const notice = await screen.findByText('Models in use would be refused');
+    expect(notice.parentElement?.textContent).toContain(
+      'claude-sonnet-5 (12 requests)',
+    );
+  });
+
+  test('a change of the same setting elsewhere is never overwritten silently', async () => {
+    const { user } = await open({ allowed_models: ['old'] });
+    await user.click(await edit(MODELS));
+    await user.type(
+      screen.getByRole('textbox', { name: 'Search or add a model' }),
+      'mine{Enter}',
+    );
+    server.state.principals = [
+      principalOf({ allowed_models: ['theirs'], revision: 8 }),
+    ];
+    await queryClient.invalidateQueries();
+
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain(
+      'The model list was changed somewhere else',
+    );
+    expect(screen.getByText(/It is now: theirs/)).toBeDefined();
+    expect((save() as HTMLButtonElement).disabled).toBe(true);
+
+    await user.click(
+      screen.getByRole('button', { name: 'Load latest and keep my changes' }),
+    );
+    await user.click(save());
+    await waitFor(() =>
+      expect(server.writes()).toMatchObject([
+        { body: { models: ['old', 'mine'], expected_revision: 8 } },
+      ]),
+    );
+  });
+
+  test('a rejected revision keeps the draft and loads the latest record', async () => {
+    const { user } = await open({ allowed_models: ['old'] });
+    await user.click(await edit(MODELS));
+    await user.type(
+      screen.getByRole('textbox', { name: 'Search or add a model' }),
+      'mine{Enter}',
+    );
+    server.on('PUT /admin/v1/principals/p-ada/allowed_models', () => {
+      // Something else of this principal changed meanwhile.
+      server.state.principals = [
+        principalOf({ allowed_models: ['old'], enabled: false, revision: 9 }),
+      ];
+      return failure(409, 'stale_revision');
+    });
+    await user.click(save());
+    expect(
+      await screen.findByText(/changed while you were editing/),
+    ).toBeDefined();
+    await waitFor(() =>
+      expect(server.reads('/admin/v1/principals').length).toBeGreaterThan(1),
+    );
+
+    server.off('PUT /admin/v1/principals/p-ada/allowed_models');
+    await user.click(save());
+    await waitFor(() =>
+      expect(server.writes().at(-1)?.body).toEqual({
+        models: ['old', 'mine'],
+        expected_revision: 9,
+      }),
+    );
+  });
+
+  test('a save in flight locks its form and every other write to the principal', async () => {
+    const answer = held();
+    server.on(
+      'PUT /admin/v1/principals/p-ada/allowed_models',
+      () => answer.reply,
+    );
+    const { user } = await open({ allowed_models: ['old'] });
+    await user.click(await edit(MODELS));
+    const input = screen.getByRole('textbox', {
+      name: 'Search or add a model',
+    }) as HTMLInputElement;
+    await user.type(input, 'mine{Enter}');
+    await user.click(save());
+
+    const saving = (await screen.findByRole('button', {
+      name: 'Saving...',
+    })) as HTMLButtonElement;
+    expect(saving.getAttribute('aria-busy')).toBe('true');
+    expect(input.disabled).toBe(true);
+    const cancel = screen.getByRole('button', { name: 'Cancel' });
+    expect((cancel as HTMLButtonElement).disabled).toBe(true);
+    const power = screen.getByRole('switch', { name: 'Requests from ada' });
+    expect(power.getAttribute('aria-disabled')).toBe('true');
+    await user.click(saving);
+
+    answer.release(json(principalOf({ allowed_models: ['old', 'mine'] })));
+    await waitFor(() => expect(screen.queryByText('Saving...')).toBeNull());
+    expect(server.writes()).toHaveLength(1);
+  });
+
+  test('an unsaved draft is not lost by choosing another principal', async () => {
+    const { user, search } = await open({ allowed_models: ['old'] });
+    await user.click(await edit(MODELS));
+    await user.type(
+      screen.getByRole('textbox', { name: 'Search or add a model' }),
+      'mine{Enter}',
+    );
+    await user.click(row('ben'));
+    const question = await screen.findByRole('alertdialog', {
+      name: 'Discard changes to ada?',
+    });
+    await user.click(
+      within(question).getByRole('button', { name: 'Keep editing' }),
+    );
+    expect(search().selectedId).toBe('p-ada');
+    expect(screen.getByRole('checkbox', { name: /^mine/ })).toBeDefined();
+
+    await user.click(row('ben'));
+    await user.click(
+      await screen.findByRole('button', { name: 'Discard changes' }),
+    );
+    await shown('ben');
+    // The draft of one principal never reaches the next one.
+    expect(screen.queryByRole('checkbox', { name: /^mine/ })).toBeNull();
+    expect(server.writes()).toEqual([]);
+  });
+
+  test('a reader sees the policy and can change nothing', async () => {
+    server.state.principals = [principalOf({ allowed_models: ['gpt-6'] })];
+    await openPage('/principals?selectedId=p-ada&view=policy', {
+      permissions: ['principals:read', 'upstreams:read'],
+    });
+    expect(await screen.findByText('gpt-6')).toBeDefined();
+    for (const name of [MODELS, UPSTREAMS, 'Edit caps']) {
+      const button = screen.queryByRole('button', { name });
+      expect(button === null || button.hasAttribute('disabled')).toBe(true);
+    }
+    const power = screen.getByRole('switch', { name: 'Requests from ada' });
+    expect((power as HTMLInputElement).disabled).toBe(true);
+    expect(screen.queryByRole('button', { name: 'Add principal' })).toBeNull();
+  });
+});
+
+describe('turn off and delete', () => {
+  const power = () => screen.getByRole('switch', { name: 'Requests from ada' });
+  const choose = async (
+    user: ReturnType<typeof createSdkUser>,
+    item: string,
+  ) => {
+    await user.click(
+      screen.getByRole('button', { name: 'More actions for ada' }),
+    );
+    await user.click(await screen.findByRole('menuitem', { name: item }));
+  };
+
+  test('turning off asks first, then can be undone', async () => {
+    server.state.keys = [
+      keyOf('key-1', 'laptop', '1a2b', { last_used_at_unix_secs: now() - 60 }),
+    ];
+    const { user } = await openPage();
+    await shown('ada');
+    await user.click(power());
+    let dialog = await screen.findByRole('alertdialog', {
+      name: 'Turn off ada?',
+    });
+    expect(
+      await within(dialog).findByText(/^1 proxy key stops working, last used/),
+    ).toBeDefined();
+    await user.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+    expect(server.writes()).toEqual([]);
+
+    await user.click(power());
+    dialog = await screen.findByRole('alertdialog', { name: 'Turn off ada?' });
+    await user.click(
+      within(dialog).getByRole('button', { name: 'Turn off ada' }),
+    );
+    await user.click(
+      await screen.findByRole('button', { name: 'Undo: ada is off' }),
+    );
+    await waitFor(() =>
+      expect(
+        server.writes().map(({ path, ifMatch }) => [path, ifMatch]),
+      ).toEqual([
+        ['/admin/v1/principals/p-ada/disable', 7],
+        // Undo writes on top of its own change, not on what the page had.
+        ['/admin/v1/principals/p-ada/enable', 8],
+      ]),
+    );
+  });
+
+  test('turning on needs no question', async () => {
+    server.state.principals = [principalOf({ enabled: false })];
+    const { user } = await openPage();
+    await shown('ada');
+    await user.click(power());
+    await waitFor(() =>
+      expect(server.writes()).toMatchObject([
+        { path: '/admin/v1/principals/p-ada/enable', ifMatch: 7 },
+      ]),
+    );
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+  });
+
+  test('a principal that only signs in still shows that it is at work', async () => {
+    server.state.usage.principal = {
+      'p-ada': [bucketOf({ request_count: 42 })],
+    };
+    server.state.identities = [identityOf()];
+    const { user } = await openPage();
+    await shown('ada');
+    await user.click(power());
+    const dialog = await screen.findByRole('alertdialog', {
+      name: 'Turn off ada?',
+    });
+    expect(
+      await within(dialog).findByText(
+        'It sent 42 requests in the last 7 days.',
+      ),
+    ).toBeDefined();
+    expect(
+      within(dialog).getByText('1 linked identity can no longer use it.'),
+    ).toBeDefined();
+  });
+
+  test('delete names what stops, keeps its dialog while running and closes the detail', async () => {
+    server.state.principals = [
+      principalOf(),
+      principalOf({ id: 'p-ben', name: 'ben' }),
+    ];
+    server.state.rules = [
+      ruleOf(),
+      ruleOf({ id: 'rule-2', name: 'other', target_principal_id: 'p-ben' }),
+      ruleOf({
+        id: 'rule-3',
+        name: 'people',
+        mapping_mode: 'jit_human',
+        target_principal_id: null,
+      }),
+    ];
+    const answer = held();
+    server.on('DELETE /admin/v1/principals/p-ada', () => answer.reply);
+    const { user } = await openPage();
+    await shown('ada');
+    await choose(user, 'Delete');
+    const dialog = await screen.findByRole('alertdialog', {
+      name: 'Delete ada?',
+    });
+    expect(
+      await within(dialog).findByText(
+        '1 federation rule (release workflow) stops issuing tokens for it.',
+      ),
+    ).toBeDefined();
+    expect(server.writes()).toEqual([]);
+
+    const confirm = within(dialog).getByRole('button', { name: 'Delete ada' });
+    // Two clicks before React has shown the first one.
+    fireEvent.click(confirm);
+    fireEvent.click(confirm);
+    await waitFor(() =>
+      expect(confirm.getAttribute('aria-disabled')).toBe('true'),
+    );
+    await user.click(confirm);
+    await user.keyboard('{Escape}');
+    expect(screen.getByRole('alertdialog', { name: 'Delete ada?' })).toBe(
+      dialog,
+    );
+
+    server.state.principals = server.state.principals.slice(1);
+    answer.release(json({}));
+    const next = await shown('ben');
+    expect(server.writes()).toMatchObject([
+      { method: 'DELETE', path: '/admin/v1/principals/p-ada', ifMatch: 7 },
+    ]);
+    await waitFor(() => expect(document.activeElement).toBe(next));
+  });
+
+  describe('Undo later', () => {
+    const elsewhere = (change: Partial<queries.Principal>) => {
+      server.state.principals = server.state.principals.map((item) =>
+        item.id === 'p-ada'
+          ? { ...item, ...change, revision: item.revision + 1 }
+          : item,
+      );
+    };
+    const turnOff = async (user: ReturnType<typeof createSdkUser>) => {
+      await user.click(power());
+      await user.click(
+        await screen.findByRole('button', { name: 'Turn off ada' }),
+      );
+      return screen.findByRole('button', { name: 'Undo: ada is off' });
+    };
+
+    test('works after someone else edited it and another one is open', async () => {
+      server.state.principals = [
+        principalOf(),
+        principalOf({ id: 'p-ben', name: 'ben' }),
+      ];
+      const { user } = await openPage();
+      await shown('ada');
+      const undo = await turnOff(user);
+      await user.click(row('ben'));
+      await shown('ben');
+      elsewhere({ allowed_models: ['claude-opus-4-5'] });
+      await user.click(undo);
+      expect((await screen.findAllByText('ada is on')).length).toBeGreaterThan(
+        0,
+      );
+      expect(server.state.principals[0]).toMatchObject({
+        enabled: true,
+        allowed_models: ['claude-opus-4-5'],
+      });
+    });
+
+    test('says so when it fails after another one was opened', async () => {
+      server.state.principals = [
+        principalOf(),
+        principalOf({ id: 'p-ben', name: 'ben' }),
+      ];
+      const { user } = await openPage();
+      await shown('ada');
+      const undo = await turnOff(user);
+      await user.click(row('ben'));
+      await shown('ben');
+      server.on('POST /admin/v1/principals/p-ada/enable', () =>
+        failure(500, 'storage_error', 'Undo was refused'),
+      );
+      await user.click(undo);
+      expect(
+        (await screen.findAllByText(/ada was not turned on/)).length,
+      ).toBeGreaterThan(0);
+    });
+
+    test('of keepalive keeps settings saved since, from another tab', async () => {
+      const { user } = await openPage();
+      await user.click(
+        await screen.findByRole('switch', { name: 'Cache keepalive' }),
+      );
+      const undo = await screen.findByRole('button', {
+        name: 'Undo: Cache keepalive for ada is on',
+      });
+      await user.click(screen.getByRole('tab', { name: 'Policy' }));
+      const config = server.state.principals[0]!.cache_keepalive!;
+      elsewhere({
+        cache_keepalive: { ...config, max_refreshes_per_session: 9 },
+      });
+      await user.click(undo);
+      expect(
+        (await screen.findAllByText('Cache keepalive for ada is off')).length,
+      ).toBeGreaterThan(0);
+      expect(server.state.principals[0]!.cache_keepalive).toEqual({
+        ...config,
+        enabled: false,
+        max_refreshes_per_session: 9,
+      });
+    });
+  });
+
+  test('the switch keeps focus while it is saved and ignores presses', async () => {
+    server.state.principals = [principalOf({ enabled: false })];
+    const answer = held();
+    server.on('POST /admin/v1/principals/p-ada/enable', () => answer.reply);
+    const { user } = await openPage();
+    await shown('ada');
+    act(() => power().focus());
+    await user.keyboard(' ');
+    await waitFor(() =>
+      expect(power().getAttribute('aria-disabled')).toBe('true'),
+    );
+    await user.keyboard(' ');
+    expect(document.activeElement).toBe(power());
+    expect(server.writes()).toHaveLength(1);
+    server.state.principals = [principalOf({ revision: 8 })];
+    answer.release(json(principalOf({ revision: 8 })));
+    await screen.findByRole('button', { name: 'Undo: ada is on' });
+    expect(document.activeElement).toBe(power());
+  });
+
+  test('the opposite change replaces the older Undo', async () => {
+    const { user } = await openPage();
+    await shown('ada');
+    await user.click(power());
+    await user.click(
+      await screen.findByRole('button', { name: 'Turn off ada' }),
+    );
+    await screen.findByRole('button', { name: 'Undo: ada is off' });
+    await waitFor(() =>
+      expect(power().getAttribute('aria-disabled')).not.toBe('true'),
+    );
+    await user.click(power());
+    await screen.findByRole('button', { name: 'Undo: ada is on' });
+    await waitFor(() =>
+      expect(
+        screen.queryByRole('button', { name: 'Undo: ada is off' }),
+      ).toBeNull(),
+    );
+  });
+
+  test('delete says when the federation rules could not be checked', async () => {
+    server.on('GET /admin/v1/federation/rules', () => failure(500, 'broken'));
+    const { user } = await openPage();
+    await shown('ada');
+    await choose(user, 'Delete');
+    expect(
+      await screen.findByText(
+        'Could not check whether federation rules issue tokens for it.',
+        {},
+        { timeout: 4000 },
+      ),
+    ).toBeDefined();
+  });
+
+  test('a failed delete stays in the dialog with its reason', async () => {
+    server.on('DELETE /admin/v1/principals/p-ada', () =>
+      failure(500, 'storage_error', 'Storage is not available'),
+    );
+    const { user } = await openPage();
+    await shown('ada');
+    await choose(user, 'Delete');
+    const dialog = await screen.findByRole('alertdialog', {
+      name: 'Delete ada?',
+    });
+    await user.click(
+      within(dialog).getByRole('button', { name: 'Delete ada' }),
+    );
+    expect(
+      await within(dialog).findByText('Not deleted. Storage is not available'),
+    ).toBeDefined();
+    // Said once, where it happened.
+    expect(screen.getAllByText(/Storage is not available/)).toHaveLength(1);
+  });
+});
+
+describe('proxy keys', () => {
+  const KEYS = '/principals?selectedId=p-ada&view=keys';
+  const issue = async (
+    user: ReturnType<typeof createSdkUser>,
+    label = 'ci',
+  ) => {
+    await user.click(await screen.findByRole('button', { name: 'Issue key' }));
+    const dialog = await screen.findByRole('dialog', {
+      name: 'Issue a key for ada',
+    });
+    await user.type(within(dialog).getByRole('textbox'), label);
+    return dialog;
+  };
+
+  test('a link can open the issue dialog; it does so once', async () => {
+    const { search } = await openPage(
+      '/principals?selectedId=p-ada&dialog=issue-key',
+    );
+    expect(
+      await screen.findByRole('dialog', { name: 'Issue a key for ada' }),
+    ).toBeDefined();
+    await waitFor(() => expect(search()).not.toHaveProperty('dialog'));
+    expect(search().view).toBe('keys');
+  });
+
+  test('issues one key however often it is clicked, and cannot be left meanwhile', async () => {
+    const answer = held();
+    server.on('POST /admin/v1/principals/p-ada/keys', () => answer.reply);
+    const { user } = await openPage(KEYS);
+    const dialog = await issue(user);
+    const submit = within(dialog).getByRole('button', { name: 'Issue key' });
+    // Two clicks before React has shown the first one.
+    fireEvent.click(submit);
+    fireEvent.click(submit);
+    expect(await within(dialog).findByText('Issuing...')).toBeDefined();
+    await user.keyboard('{Escape}');
+    expect(screen.getByRole('dialog', { name: 'Issue a key for ada' })).toBe(
+      dialog,
+    );
+    expect(server.writes()).toMatchObject([
+      { path: '/admin/v1/principals/p-ada/keys', body: { label: 'ci' } },
+    ]);
+    answer.release(json({ key_id: 'key-new', plaintext_key: 'sk-once' }));
+    await screen.findByRole('dialog', { name: 'New key for ada' });
+  });
+
+  test('a new key stays on screen until Done, and leaving asks', async () => {
+    server.state.principals = [
+      principalOf(),
+      principalOf({ id: 'p-ben', name: 'ben' }),
+    ];
+    const { user } = await openPage(KEYS);
+    const form = await issue(user);
+    await user.click(within(form).getByRole('button', { name: 'Issue key' }));
+    const dialog = await screen.findByRole('dialog', {
+      name: 'New key for ada',
+    });
+    expect(within(dialog).getByText('sk-cclb-shown-once')).toBeDefined();
+    await user.keyboard('{Escape}');
+    const question = await screen.findByRole('alertdialog', {
+      name: 'Leave without the key?',
+    });
+    await user.click(within(question).getByRole('button', { name: 'Stay' }));
+    expect(screen.getByText('sk-cclb-shown-once')).toBeDefined();
+
+    // The text for someone else never carries the key.
+    await user.click(within(dialog).getByRole('radio', { name: 'Hand over' }));
+    expect(within(dialog).getAllByText(/sk-cclb-shown-once/)).toHaveLength(1);
+
+    await user.click(within(dialog).getByRole('button', { name: 'Done' }));
+    await waitFor(() =>
+      expect(screen.queryByText('sk-cclb-shown-once')).toBeNull(),
+    );
+  });
+
+  test('a key that was not issued says why', async () => {
+    server.on('POST /admin/v1/principals/p-ada/keys', () =>
+      failure(500, 'storage_error', 'Storage is not available'),
+    );
+    const { user } = await openPage(KEYS);
+    const dialog = await issue(user);
+    await user.click(within(dialog).getByRole('button', { name: 'Issue key' }));
+    expect(
+      await within(dialog).findByText('Storage is not available'),
+    ).toBeDefined();
+  });
+
+  const KEY_ROWS = () => [
+    keyOf('key-1', 'CI', '1a2b'),
+    keyOf('key-2', 'Laptop', '9f00'),
+    keyOf('key-3', 'Old', 'c3d4', { revoked_at_unix_secs: now() - DAY }),
+  ];
+
+  test('revokes one key after asking', async () => {
+    server.state.keys = KEY_ROWS();
+    const { user } = await openPage(KEYS);
+    await user.click(
+      await screen.findByRole('button', {
+        name: 'More actions for CI (ends 1a2b)',
+      }),
+    );
+    await user.click(await screen.findByRole('menuitem', { name: 'Revoke' }));
+    const dialog = await screen.findByRole('alertdialog', {
+      name: 'Revoke CI (ends 1a2b)?',
+    });
+    expect(server.writes()).toEqual([]);
+    await user.click(
+      within(dialog).getByRole('button', { name: 'Revoke key' }),
+    );
+    expect(await screen.findByText('1 key revoked')).toBeDefined();
+    expect(server.writes().map(({ path }) => path)).toEqual([
+      '/admin/v1/principals/p-ada/keys/key-1/revoke',
+    ]);
+  });
+
+  const reviewSelected = async (user: ReturnType<typeof createSdkUser>) => {
+    await user.click(await screen.findByRole('button', { name: 'Select' }));
+    // A revoked key cannot be selected.
+    expect(screen.queryByRole('checkbox', { name: /Old/ })).toBeNull();
+    await user.click(
+      screen.getByRole('checkbox', { name: 'Select all active keys' }),
+    );
+    await user.click(screen.getByRole('button', { name: 'Revoke 2 keys' }));
+    return screen.findByRole('alertdialog', { name: 'Revoke 2 keys?' });
+  };
+
+  test('revokes the selected keys, and none on Cancel', async () => {
+    server.state.keys = KEY_ROWS();
+    const { user } = await openPage(KEYS);
+    const dialog = await reviewSelected(user);
+    await user.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+    expect(server.writes()).toEqual([]);
+
+    await user.click(screen.getByRole('button', { name: 'Revoke 2 keys' }));
+    const again = await screen.findByRole('alertdialog', {
+      name: 'Revoke 2 keys?',
+    });
+    await user.click(
+      within(again).getByRole('button', { name: 'Revoke 2 keys' }),
+    );
+    expect(await screen.findByText('2 keys revoked')).toBeDefined();
+    expect(server.writes().map(({ path }) => path)).toEqual([
+      '/admin/v1/principals/p-ada/keys/key-1/revoke',
+      '/admin/v1/principals/p-ada/keys/key-2/revoke',
+    ]);
+  });
+
+  test('while selecting, a row ticks and Escape leaves', async () => {
+    server.state.keys = KEY_ROWS();
+    const { user } = await openPage(KEYS);
+    await user.click(await screen.findByRole('button', { name: 'Select' }));
+    expect(document.activeElement).toBe(
+      screen.getByRole('checkbox', { name: 'Select all active keys' }),
+    );
+    const box = screen.getByRole<HTMLInputElement>('checkbox', {
+      name: /^Select CI/,
+    });
+    await user.click(screen.getByText('CI'));
+    expect(box.checked).toBe(true);
+    await user.click(box);
+    expect(box.checked).toBe(false);
+    // Right after a click on the row, not only from a focused box.
+    await user.click(screen.getByText('CI'));
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('checkbox')).toBeNull();
+    expect(document.activeElement).toBe(
+      screen.getByRole('button', { name: 'Select' }),
+    );
+  });
+
+  test('a typed label is not lost by Escape', async () => {
+    const { user } = await openPage(KEYS);
+    await issue(user);
+    await user.keyboard('{Escape}');
+    const question = await screen.findByRole('alertdialog', {
+      name: 'Discard unsaved changes?',
+    });
+    await user.click(
+      within(question).getByRole('button', { name: 'Keep editing' }),
+    );
+    expect(screen.getByDisplayValue('ci')).toBeDefined();
+  });
+
+  test('keeps the keys that could not be revoked, for another try', async () => {
+    server.state.keys = KEY_ROWS();
+    const failing = 'POST /admin/v1/principals/p-ada/keys/key-2/revoke';
+    server.on(failing, () => failure(500, 'broken'));
+    const { user } = await openPage(KEYS);
+    const dialog = await reviewSelected(user);
+    await user.click(
+      within(dialog).getByRole('button', { name: 'Revoke 2 keys' }),
+    );
+    const left = await screen.findByRole('alertdialog', {
+      name: 'Revoke Laptop (ends 9f00)?',
+    });
+    expect(left.textContent).toContain('This key was not revoked');
+
+    server.off(failing);
+    await user.click(within(left).getByRole('button', { name: 'Revoke key' }));
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
+    // The key that was revoked is not sent again.
+    expect(server.writes().map(({ path }) => path.split('/')[6])).toEqual([
+      'key-1',
+      'key-2',
+      'key-2',
+    ]);
+  });
+
+  test('with proxy keys turned off none can be issued, but any can be revoked', async () => {
+    server.state.proxyKeysDisabled = true;
+    server.state.keys = KEY_ROWS();
+    const { user } = await openPage(`${KEYS}&dialog=issue-key`);
+    expect(
+      await screen.findByText('Proxy keys are turned off on this server'),
+    ).toBeDefined();
+    expect(screen.queryByRole('button', { name: 'Issue key' })).toBeNull();
+    expect(screen.queryByRole('dialog')).toBeNull();
+    const table = screen.getByRole('table', { name: 'Proxy keys of ada' });
+    expect(within(table).getAllByText('Blocked by a setting')).toHaveLength(2);
+    expect(within(table).getByText('Revoked')).toBeDefined();
+    await user.click(
+      screen.getByRole('button', { name: 'More actions for CI (ends 1a2b)' }),
+    );
+    await user.click(await screen.findByRole('menuitem', { name: 'Revoke' }));
+    expect(
+      await screen.findByRole('alertdialog', {
+        name: 'Revoke CI (ends 1a2b)?',
+      }),
+    ).toBeDefined();
+  });
+});
+
+describe('federated sign-in', () => {
+  const open = () => openPage('/principals?selectedId=p-ada&view=keys');
+  const region = () =>
+    screen.findByRole('region', { name: 'Federated sign-in' });
+
+  test('lists the rules that lead here, with what is turned off, and no others', async () => {
+    server.state.issuers = [
+      ...server.state.issuers,
+      {
+        ...server.state.issuers[0]!,
+        id: 'iss-2',
+        name: 'Old CI',
+        enabled: false,
+      },
+    ];
+    server.state.rules = [
+      ruleOf(),
+      ruleOf({ id: 'rule-2', name: 'paused', enabled: false }),
+      ruleOf({ id: 'rule-3', name: 'legacy', issuer_id: 'iss-2' }),
+      ruleOf({ id: 'rule-4', name: 'foreign', target_principal_id: 'p-ben' }),
+    ];
+    await open();
+    const rules = await screen.findByTestId('principal-federation-rules');
+    const items = within(rules)
+      .getAllByRole('listitem')
+      .map((item) => item.textContent ?? '');
+    expect(items).toHaveLength(3);
+    expect(items[0]).toContain('Subject repo:example/app');
+    expect(items[0]).toContain('GitHub');
+    expect(items[0]).not.toMatch(/off/i);
+    expect(items[1]).toMatch(/pausedOff/);
+    expect(items[2]).toContain('Old CI is off');
+  });
+
+  test('unlinks an identity after asking', async () => {
+    server.state.identities = [identityOf()];
+    server.on('DELETE /admin/v1/federation/identities/ext-1', () => {
+      server.state.identities = [];
+      return json({});
+    });
+    const { user } = await open();
+    await user.click(
+      await screen.findByRole('button', { name: 'Unlink ada@example.com' }),
+    );
+    const dialog = await screen.findByRole('alertdialog', {
+      name: 'Unlink ada@example.com?',
+    });
+    expect(server.writes()).toEqual([]);
+    await user.click(
+      within(dialog).getByRole('button', { name: 'Unlink identity' }),
+    );
+    expect(await within(await region()).findByText('None')).toBeDefined();
+    expect(server.writes()).toHaveLength(1);
+  });
+
+  test('a failed read is not shown as "None" and can be retried', async () => {
+    server.on('GET /admin/v1/federation/rules', () => failure(500, 'broken'));
+    const { user } = await open();
+    const section = within(await region());
+    await section.findByText(
+      'Could not load sign-in details',
+      {},
+      { timeout: 4000 },
+    );
+    expect(section.queryByText('None')).toBeNull();
+    server.off('GET /admin/v1/federation/rules');
+    server.state.rules = [ruleOf()];
+    await user.click(section.getByRole('button', { name: 'Retry' }));
+    expect(await section.findByText('release workflow')).toBeDefined();
+  });
+});
+
+describe('add principal', () => {
+  test('opens from a link without losing the selection, and only once', async () => {
+    const { search } = await openPage(
+      '/principals?selectedId=p-ada&action=new',
+    );
+    expect(
+      await screen.findByRole('dialog', { name: 'Add principal' }),
+    ).toBeDefined();
+    await waitFor(() => expect(search()).not.toHaveProperty('action'));
+    expect(search().selectedId).toBe('p-ada');
+  });
+
+  test('needs a name, is sent once and leads to the first key', async () => {
+    const answer = held();
+    const { user, search } = await openPage('/principals?action=new');
+    const dialog = await screen.findByRole('dialog', { name: 'Add principal' });
+    const submit = within(dialog).getByRole('button', {
+      name: 'Add principal',
+    });
+    await user.click(submit);
+    expect(await within(dialog).findByText('Enter a name.')).toBeDefined();
+    expect(server.writes()).toEqual([]);
+
+    const name = within(dialog).getByRole('textbox', {
+      name: /^Name/,
+    }) as HTMLInputElement;
+    await user.type(name, '  bot ');
+    await user.click(within(dialog).getByRole('radio', { name: 'Service' }));
+    server.on('POST /admin/v1/principals', () => answer.reply);
+    // Two clicks before React has shown the first one.
+    fireEvent.click(submit);
+    fireEvent.click(submit);
+    expect(await within(dialog).findByText('Adding...')).toBeDefined();
+    expect(name.disabled).toBe(true);
+    await user.keyboard('{Escape}');
+    expect(screen.getByRole('dialog', { name: 'Add principal' })).toBe(dialog);
+    expect(server.writes()).toMatchObject([
+      { body: { name: 'bot', kind: 'machine', default_limits: [] } },
+    ]);
+
+    const created = principalOf({ id: 'p-bot', name: 'bot', kind: 'machine' });
+    server.state.principals = [...server.state.principals, created];
+    answer.release(json(created, 201));
+    await shown('bot');
+    expect(search()).toMatchObject({ selectedId: 'p-bot', view: 'keys' });
+  });
+
+  test('a refused name keeps the form', async () => {
+    server.on('POST /admin/v1/principals', () =>
+      failure(409, 'name_taken', 'This name is taken'),
+    );
+    const { user } = await openPage('/principals?action=new');
+    const dialog = await screen.findByRole('dialog', { name: 'Add principal' });
+    const name = within(dialog).getByRole('textbox', { name: /^Name/ });
+    await user.type(name, 'ada');
+    await user.click(
+      within(dialog).getByRole('button', { name: 'Add principal' }),
+    );
+    expect(await within(dialog).findByText('This name is taken')).toBeDefined();
+    expect((name as HTMLInputElement).value).toBe('ada');
+    expect(name.getAttribute('aria-invalid')).toBe('true');
+    await waitFor(() => expect(document.activeElement).toBe(name));
+    await user.type(name, '2');
+    expect(within(dialog).queryByText('This name is taken')).toBeNull();
+  });
+
+  test('a new principal is listed even when a filter would hide it', async () => {
+    const { user, search } = await openPage(
+      '/principals?kind=human&action=new',
+    );
+    const dialog = await screen.findByRole('dialog', { name: 'Add principal' });
+    await user.type(
+      within(dialog).getByRole('textbox', { name: /^Name/ }),
+      'bot',
+    );
+    await user.click(within(dialog).getByRole('radio', { name: 'Service' }));
+    await user.click(
+      within(dialog).getByRole('button', { name: 'Add principal' }),
+    );
+    await shown('bot');
+    expect(search().kind ?? 'all').toBe('all');
+    expect(row('bot').getAttribute('aria-current')).toBe('true');
+  });
+
+  test('typed values are not thrown away by Escape', async () => {
+    const { user } = await openPage('/principals?action=new');
+    const dialog = await screen.findByRole('dialog', { name: 'Add principal' });
+    await user.type(
+      within(dialog).getByRole('textbox', { name: /^Name/ }),
+      'bot',
+    );
+    await user.keyboard('{Escape}');
+    const question = await screen.findByRole('alertdialog', {
+      name: 'Discard unsaved changes?',
+    });
+    await user.click(
+      within(question).getByRole('button', { name: 'Keep editing' }),
+    );
+    expect(screen.getByDisplayValue('bot')).toBeDefined();
+  });
 });

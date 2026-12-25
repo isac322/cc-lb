@@ -129,7 +129,20 @@ async function installPrincipalsFixtures(page: Page, theme: 'dark' | 'light' = '
             allowed_models: ['claude-sonnet-4-6'],
             allowed_upstreams: [],
             default_limits: [{ kind: 'requests', window_secs: 60, cap_micros: 120 }],
-            cache_keepalive: { enabled: true },
+            cache_keepalive: {
+              enabled: true,
+              refresh_lead_time_5m_secs: 30,
+              refresh_lead_time_1h_secs: 300,
+              max_refreshes_per_session: 6,
+              max_total_duration_secs: 14400,
+              snapshot_max_bytes: 8388608,
+              min_cache_tokens: 10000,
+              classifier: {
+                openai_responses_enabled: false,
+                extra_wait_for_user_tools: [],
+                treat_end_turn_as_ambiguous: false,
+              },
+            },
             openai_oauth_compat: { sampling: 'reject', service_tier: 'reject' },
           },
           {
@@ -189,14 +202,28 @@ async function installPrincipalsFixtures(page: Page, theme: 'dark' | 'light' = '
   await page.route('**/admin/v1/principals/*/router-terminal', (route) =>
     route.fulfill(json({ strategy: 'first-pick', revision: 1 })),
   );
-  await page.route('**/admin/v1/principals/*/cache-keepalive/summary', (route) =>
+  await page.route('**/admin/v1/principals/*/cache-keepalive**', (route) =>
     route.fulfill(
       json({
-        renewing_now: 4,
-        sessions_last_5m: 19,
-        retained_successful_hits: 312,
-        net_saved_usd_micros: 18400000,
-        evidence_status: 'observed',
+        summary: {
+          renewing_now: 4,
+          sessions_last_5m: 19,
+          retained_successful_hits: 312,
+          cost_saved: 18.4,
+          total_spent: 1.6,
+          total_avoided: 20,
+          unlisted_sessions: 0,
+          unlisted_renewals: 0,
+          unlisted_spent: 0,
+          unlisted_net: 0,
+          evidence_status: 'observed',
+          unknown_cycles: 0,
+          not_needed_cycles: 0,
+          retained_from_ms: 0,
+        },
+        groups: null,
+        rows: [],
+        next_cursor: null,
       }),
     ),
   );
@@ -214,24 +241,18 @@ async function installPrincipalsFixtures(page: Page, theme: 'dark' | 'light' = '
   );
 }
 
-test.describe('Principals S1 sidebar + U1 usage + Thin Identity Record', () => {
-  test('S1 sidebar search, faceted filter popover, explicit sort menu, U1 usage order, and drawers work at 1440px and 390px', async ({
+test.describe('Principals', () => {
+  test('filters, tabs, drawers and links work, and nothing scrolls sideways', async ({
     page,
   }) => {
     const errors: string[] = [];
     page.on('pageerror', (err) => errors.push(err.message));
-
     await installPrincipalsFixtures(page, 'dark');
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto(`/principals?selectedId=${PRINCIPAL_PROD}`);
 
-    // 1. S1 Sidebar always-on search + Filter popover + explicit Sort popover
-    await expect(page.getByTestId('entity-list-search')).toBeVisible();
-    await expect(page.getByTestId('principal-filter-trigger')).toBeVisible();
-    await expect(page.getByTestId('principal-sort-trigger')).toContainText('Sort: Name');
-
+    // Filter: the choice shows as a pill and can be cleared.
     await page.getByTestId('principal-filter-trigger').click();
-    await expect(page.getByTestId('principal-filter-popover')).toBeVisible();
     await expect
       .poll(() =>
         uiSdkFor(page).read({
@@ -241,101 +262,87 @@ test.describe('Principals S1 sidebar + U1 usage + Thin Identity Record', () => {
         }),
       )
       .toHaveLength(1);
-    await page.getByRole('button', { name: /Disabled only/ }).click();
-    await expect(page.getByTestId('principal-active-filter-pill')).toContainText('Disabled');
-    await expect(page.locator('aside button', { hasText: 'ci-eval-runner' })).toBeVisible();
-    await page.getByRole('button', { name: 'Clear active filters' }).click();
-    await expect(page.getByTestId('principal-active-filter-pill')).toHaveCount(0);
+    const filter = page.getByTestId('principal-filter-popover');
+    await filter.getByRole('radio', { name: /^Off/ }).click();
+    await page.keyboard.press('Escape');
+    const list = page.getByRole('complementary', { name: 'Principals list' });
+    await expect(list.locator('[data-entity-id]')).toHaveCount(1);
+    await expect(page.getByTestId('principal-active-filter-pill')).toContainText(
+      'Off',
+    );
+    await page.getByRole('button', { name: 'Clear filter: Off' }).click();
+    await expect(list.locator('[data-entity-id]')).toHaveCount(3);
 
-    // 2. U1 Usage: 4-column non-table breakdown + Open in Logs to the LEFT of rightmost time range
-    const usageCols = page.getByTestId('principal-usage-columns');
-    await expect(usageCols).toBeVisible();
-    await expect(usageCols.locator('table')).toHaveCount(0);
-    const logsBox = await page.getByRole('link', { name: /Open in Logs/ }).boundingBox();
-    const rangeBox = await page.getByLabel('Usage time range').boundingBox();
-    expect(logsBox).not.toBeNull();
-    expect(rangeBox).not.toBeNull();
-    expect((logsBox?.x ?? 0) + (logsBox?.width ?? 0)).toBeLessThanOrEqual((rangeBox?.x ?? 0) + 1);
+    // Cost, tokens and keepalive are there on arrival.
+    await expect(page.getByTestId('principal-usage-total-cost')).toBeVisible();
+    await expect(page.getByTestId('cost-share-row').first()).toContainText(
+      '34,200,000',
+    );
+    await expect(
+      page.getByTestId('cache-keepalive-metric-value'),
+    ).toContainText('Saved $18.40');
 
-    // 2b. Whole-dollar cost display (no decimals), fixed '/' I/O alignment, right-aligned sides, and 4-col baseline parity
-    await expect(page.getByTestId('principal-usage-total-cost')).toHaveText('$143');
-    const alignment = await page.evaluate(() => {
-      const seps = Array.from(document.querySelectorAll('[data-testid="usage-io-sep"]')).map(
-        (el) => el.getBoundingClientRect().left,
-      );
-      const ins = Array.from(document.querySelectorAll('[data-testid="usage-io-in"]')).map(
-        (el) => getComputedStyle(el).textAlign,
-      );
-      const outs = Array.from(document.querySelectorAll('[data-testid="usage-io-out"]')).map(
-        (el) => getComputedStyle(el).textAlign,
-      );
-      const firstRowTops = [
-        'usage-row-req',
-        'usage-row-io',
-        'usage-row-err',
-        'usage-row-cost',
-      ].map((id) => document.querySelector(`[data-testid="${id}"]`)?.getBoundingClientRect().top ?? -1);
-      return { seps, ins, outs, firstRowTops };
-    });
-    expect(alignment.seps.length).toBe(2);
-    expect(Math.abs(alignment.seps[0] - alignment.seps[1])).toBeLessThanOrEqual(0.5);
-    expect(alignment.ins.every((t) => t === 'right')).toBe(true);
-    expect(alignment.outs.every((t) => t === 'right')).toBe(true);
-    const minTop = Math.min(...alignment.firstRowTops);
-    const maxTop = Math.max(...alignment.firstRowTops);
-    expect(maxTop - minTop).toBeLessThanOrEqual(1);
+    // The caps shortcut lands in the open caps editor.
+    await page.getByRole('button', { name: 'Edit caps' }).click();
+    await expect(page.getByRole('button', { name: 'Add cap' })).toBeVisible();
+    await expect(page).toHaveURL(/view=policy/);
+    await page.getByRole('button', { name: 'Cancel' }).click();
 
-    // 3. No 500-row Recent requests section
-    await expect(page.getByRole('heading', { name: /^Recent requests/ })).toHaveCount(0);
-
-    // 4. Policy drawer & 19-field OpenAI OAuth compat drawer
-    await page.getByTestId('open-policy-drawer').click();
+    // Drawers of the routing tab.
+    await page.getByRole('tab', { name: 'Routing' }).click();
+    await page
+      .getByRole('button', { name: 'Open how it picks an upstream' })
+      .click();
     await expect(page.getByTestId('principal-policy-drawer')).toBeVisible();
-    await page.getByRole('dialog', { name: 'Routing & shaping policy' }).getByRole('button', { name: 'Close' }).click();
+    await page.keyboard.press('Escape');
+    await expect(page.getByTestId('principal-policy-drawer')).toBeHidden();
+    await page.getByRole('button', { name: 'Open OpenAI compatibility' }).click();
+    const compat = page.getByTestId('openai-oauth-compat-drawer');
+    await expect(compat).toBeVisible();
+    await expect(compat.getByRole('button', { name: /Save/ })).toHaveCount(0);
+    await page.keyboard.press('Escape');
+    await expect(compat).toBeHidden();
 
-    await page.getByTestId('open-openai-compat-drawer').click();
-    await expect(page.getByTestId('openai-oauth-compat-drawer')).toBeVisible();
-    await expect(page.getByTestId('openai-oauth-compat-overrides-toggle')).toContainText('Overrides only (2)');
-    const readCompatDrawer = () =>
-      uiSdkFor(page).read({
-        component: 'dialog',
-        label: 'Public OpenAI API compatibility',
-        state: { open: true },
-      });
-    await expect.poll(readCompatDrawer).toHaveLength(1);
+    // Back and forth in history follows the selected principal.
+    await list.locator(`[data-entity-id="${PRINCIPAL_HUMAN}"]`).click();
+    await expect(
+      page.getByRole('heading', { level: 2, name: 'isac-macbook' }),
+    ).toBeVisible();
+    await page.goBack();
+    await expect(
+      page.getByRole('heading', { level: 2, name: 'claude-team-prod' }),
+    ).toBeVisible();
 
-    const drawer = page.getByRole('dialog', { name: 'Public OpenAI API compatibility' });
-    const overrides = drawer.getByRole('button', { name: 'Overrides only (2)', exact: true });
-    const sampling = drawer.getByRole('combobox', { name: 'Sampling controls', exact: true });
-    const sdk = uiSdkFor(page);
-    const overrideToggle = { component: 'button', label: 'Overrides only (2)' };
-    await expect(overrides).toHaveAttribute('aria-pressed', 'true');
-    await expect(drawer.getByRole('combobox')).toHaveCount(2);
-    expect(await sdk.act({ target: overrideToggle, action: 'press' })).toEqual({ ok: true });
-    await expect(overrides).toHaveAttribute('aria-pressed', 'false');
-    await expect(drawer.getByRole('combobox')).toHaveCount(16);
-    await expect(sampling).toHaveText('Reject the request');
-    await expect(drawer.getByRole('button', { name: 'Save changes' })).toBeDisabled();
-    await drawer.getByRole('button', { name: 'Close' }).click();
-    await expect.poll(readCompatDrawer).toHaveLength(0);
-
-    // 5. Exception-first Access on unrestricted principal
-    await page.locator('aside button', { hasText: 'isac-macbook' }).click();
-    await expect(page.getByTestId('access-unrestricted-summary')).toBeVisible();
-
-    // 6. Zero horizontal overflow at 1440px, 768px, and 390px
-    for (const width of [1440, 768, 390]) {
+    for (const width of [1440, 768, 390, 320]) {
       await page.setViewportSize({ width, height: 844 });
-      const overflow = await page.evaluate(
-        () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
-      );
-      expect(overflow, `overflow at ${width}px`).toBeLessThanOrEqual(1);
+      for (const tab of ['Cost and keepalive', 'Policy', 'Keys and sign-in', 'Routing']) {
+        await page.getByRole('tab', { name: tab }).click();
+        const overflow = await page.evaluate(
+          () =>
+            document.documentElement.scrollWidth -
+            document.documentElement.clientWidth,
+        );
+        expect(overflow, `${tab} at ${width}px`).toBeLessThanOrEqual(1);
+      }
     }
-
     expect(errors).toEqual([]);
   });
 
-  test('Upstreams S1 sidebar matches Principals: always-on search, orthogonal Filter popover, explicit Sort popover', async ({
+  test('on a phone the list and one principal take turns', async ({ page }) => {
+    await installPrincipalsFixtures(page, 'light');
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto('/principals');
+    const list = page.getByRole('complementary', { name: 'Principals list' });
+    await expect(list).toBeVisible();
+    await expect(page.getByTestId('principal-detail-pane')).toBeHidden();
+    await list.locator(`[data-entity-id="${PRINCIPAL_PROD}"]`).click();
+    await expect(page.getByTestId('principal-usage-total-cost')).toBeVisible();
+    await expect(list).toBeHidden();
+    await page.getByRole('button', { name: 'All principals' }).click();
+    await expect(list).toBeVisible();
+  });
+
+  test('the Upstreams list has the same search, filter and sort', async ({
     page,
   }) => {
     const errors: string[] = [];
@@ -351,16 +358,18 @@ test.describe('Principals S1 sidebar + U1 usage + Thin Identity Record', () => {
     await expect(page.getByTestId('upstream-sidebar-toolbar')).toBeVisible();
     await expect(page.getByTestId('entity-list-search')).toBeVisible();
     await expect(page.getByTestId('upstream-filter-trigger')).toBeVisible();
-    await expect(page.getByTestId('upstream-sort-trigger')).toContainText('Sort: Attention');
+    await expect(page.getByTestId('upstream-sort-trigger')).toContainText('Sort: Problems first');
 
     await page.getByTestId('upstream-filter-trigger').click();
     await expect(page.getByTestId('upstream-filter-popover')).toBeVisible();
     await page
       .getByTestId('upstream-filter-popover')
-      .getByRole('button', { name: 'Subscription' })
+      .getByRole('radio', { name: 'Subscription' })
       .click();
     await expect(page.getByTestId('upstream-active-filter-pill')).toContainText('Subscription');
-    await page.getByRole('button', { name: 'Clear active filters' }).click();
+    // The open filter lies over its own chip.
+    await page.keyboard.press('Escape');
+    await page.getByRole('button', { name: 'Clear filter: Subscription' }).click();
     await expect(page.getByTestId('upstream-active-filter-pill')).toHaveCount(0);
 
     await page.getByTestId('upstream-sort-trigger').click();
@@ -368,7 +377,7 @@ test.describe('Principals S1 sidebar + U1 usage + Thin Identity Record', () => {
     const readOpenSort = () =>
       uiSdkFor(page).read({ component: 'popover', state: { open: true } });
     await expect.poll(readOpenSort).toHaveLength(1);
-    await page.getByRole('button', { name: 'Name (A–Z)' }).click();
+    await page.getByRole('radio', { name: 'Name', exact: true }).click();
     await expect(page.getByTestId('upstream-sort-trigger')).toContainText('Sort: Name');
     await expect.poll(readOpenSort).toHaveLength(0);
 
@@ -378,7 +387,9 @@ test.describe('Principals S1 sidebar + U1 usage + Thin Identity Record', () => {
     })).toEqual({ ok: true });
     await expect(page.getByTestId('upstream-filter-popover')).toBeVisible();
     expect(await sdk.act({
-      target: { component: 'button', label: 'Subscription' }, action: 'press',
+      target: { component: 'radio', label: 'Signs in with' },
+      action: 'setValue',
+      args: ['oauth'],
     })).toEqual({ ok: true });
     await expect(page.getByTestId('upstream-active-filter-pill')).toContainText('Subscription');
     await expect(page.getByTestId('upstream-filter-popover')).toBeVisible();

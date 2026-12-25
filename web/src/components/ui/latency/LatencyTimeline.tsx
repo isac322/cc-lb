@@ -13,15 +13,16 @@ import {
   useState,
 } from 'react';
 import { createPortal } from 'react-dom';
-import type { ApiKeyProvider } from '../../../lib/api';
 import {
-  fmtBytes,
-  fmtMs,
-  fmtN,
-  fmtSetupMs,
   type RequestProtocol,
   resolveRequestProtocol,
 } from '../../../lib/format';
+import {
+  bytesHuman as bytes,
+  type Numbers,
+  share,
+  useNumbers,
+} from '../../../lib/numbers';
 import type { RequestEventWithPhase } from '../../../lib/RequestEventTypes';
 import { cx, Skeleton } from '../primitives';
 import {
@@ -35,8 +36,6 @@ import {
   latencyResponsibilityDescription,
   responseBodyDuration,
 } from './computeStageGroups';
-
-type LatencyProvider = ApiKeyProvider;
 
 // -----------------------------------------------------------------------------
 // Group / stage taxonomy
@@ -56,11 +55,11 @@ const GROUP_META: Record<
   // the accent, warn and danger tokens so brand and severity keep their
   // meaning inside the timeline.
   renewal: { label: 'Renewal', hue: 259, chroma: 0.1 },
-  internal_pre: { label: 'Internal pre', hue: 259, chroma: 0.1 },
-  wait: { label: 'Wait', hue: 128, chroma: 0.1 },
-  upstream: { label: 'Upstream', hue: 193, chroma: 0.08 },
-  body: { label: 'Body', hue: 335, chroma: 0.11 },
-  internal_post: { label: 'Finalize', hue: 260, chroma: 0.012 },
+  internal_pre: { label: 'Before sending', hue: 259, chroma: 0.1 },
+  wait: { label: 'Retries, queue and DNS', hue: 128, chroma: 0.1 },
+  upstream: { label: 'Provider', hue: 193, chroma: 0.08 },
+  body: { label: 'Response body', hue: 335, chroma: 0.11 },
+  internal_post: { label: 'Finishing', hue: 260, chroma: 0.012 },
 };
 
 const PROXY_GROUP_ORDER: StageGroup[] = [
@@ -75,150 +74,16 @@ const RENEWAL_GROUP_ORDER: StageGroup[] = ['renewal'];
 const UNACCOUNTED_BG =
   'bg-overlay-6 bg-[repeating-linear-gradient(45deg,_transparent_0_4px,_var(--color-border-strong)_4px_8px)]';
 
+/** Only where the stage name alone would be misread. */
 const STAGE_DESCRIPTIONS: Record<string, string> = {
-  request_body_read:
-    'Time for the server to receive the complete client request body. JSON parsing starts afterward and is excluded.',
-  auth: 'Bearer-token validation, principal lookup, and request-context assembly before routing.',
-  route:
-    'Match the request path against configured upstream routes and pick a candidate list.',
-  limit_reserve:
-    'Reserve tokens / requests against the principal budget before dispatching upstream.',
-  setup_overhead:
-    'Legacy fallback: proxy_setup_ms minus route + limit reserve.',
-  json_parse_ms: 'Parse the request body with sonic_rs::from_slice.',
-  cache_tokenizer_queue_ms:
-    'Wait for a prompt-cache analysis executor semaphore permit.',
-  cache_structure_ms:
-    'Flatten blocks, resolve breakpoints, and compute structural prefix hashes.',
-  cache_serialize_ms:
-    'Materialize exact serialized prefix bytes used for token counting.',
-  cache_token_key_ms:
-    'Hash the credential-scoped exact token-prefix cache key with BLAKE3.',
-  cache_count_lookup_ms:
-    'Distributed cache intervals: claim, hit/miss bookkeeping, leader completion, count retrieval, and coalesced follower wait. Tokenization is excluded.',
-  cache_tokenize_ms:
-    'Run exact BPE only when serialized prefix bytes fall between the hybrid threshold fast paths. Byte fast paths and worker fallbacks record zero.',
-  prepare_signer_ms:
-    'Build upstream credentials, including lookup, decrypt, and lazy OAuth refresh.',
-  other_setup:
-    'Remaining proxy setup time after route, limit reserve, and measured setup stages. For a WebSocket turn, it includes waiting for its turn or connection and the checks before sending.',
-  retry_overhead:
-    'Earlier attempts, from the first dispatch until the reported attempt started. Its cc-lb, network, and upstream portions cannot be separated.',
-  shape:
-    'Run the shape plugin: adapt the request dialect and shape the outbound body for the selected upstream.',
-  sign: 'Sign the outbound request (OAuth refresh if the credential needs one).',
-  bulkhead_wait:
-    'Time spent queued in the bulkhead waiting for an upstream concurrency slot.',
-  dns: 'DNS resolution for the upstream host (skipped when the connection is reused).',
-  connect:
-    'TCP connect + TLS handshake. Skipped entirely when the warm pool returns a live connection.',
-  upstream_wait:
-    'upstream_ttfb − (bulkhead_wait + dns + connect). Approximates provider-side processing + network RTT.',
-  stream_relay:
-    'Complete streamed response body relay from response headers through the last downstream chunk.',
-  partial_stream:
-    'Partial streamed response body relay from response headers until client cancellation was observed.',
-  body_collect:
-    'Non-stream response body download from response headers until the complete body was collected.',
-  finalize:
-    'Mandatory accounting and finalization after the response body completed or cancellation was observed, ending immediately before the terminal event is published.',
-  renewal_cycle:
-    'The complete cache-keepalive renewal cycle performed by the scheduler. This is not a proxy request breakdown.',
+  other_setup: 'On a WebSocket, also waiting for a turn or a connection',
+  retry_overhead: 'All earlier attempts together',
+  bulkhead_wait: 'Waiting for a free upstream slot',
+  connect: 'None when the connection is reused',
+  upstream_wait: 'Provider and network together',
 };
 
-const MARKER_DESCRIPTIONS: Record<string, string> = {
-  message_start:
-    'First stream event — the provider has begun the response (usage/model metadata may be available).',
-  content_block_start:
-    'First content-block event — a text or tool-use content block just started.',
-  first_delta:
-    'Time-to-first-token (TTFT). First streamed content delta — the first actual token/character delivered.',
-  last_delta: 'Last streamed content delta — the final token or character.',
-  message_stop:
-    'Stream completion event — the provider has finalized the assistant turn. Final usage and stop reason may be available.',
-  last_chunk:
-    'Last byte received from the provider on this stream. End of upstream response.',
-};
-
-function stageDescription(
-  key: string,
-  provider?: LatencyProvider | null,
-  protocol?: RequestProtocol | null,
-): string | undefined {
-  if (key === 'shape') {
-    if (provider === 'anthropic') {
-      return 'Run the shape plugin: dialect adaptation + Anthropic-format shaping of the outbound body.';
-    }
-    if (provider === 'openai') {
-      return 'Run the shape plugin: adapt the request dialect and shape the outbound body for OpenAI.';
-    }
-    if (provider === 'gemini') {
-      return 'Run the shape plugin: adapt the request dialect and shape the outbound body for Gemini.';
-    }
-    if (provider === 'xai') {
-      return 'Run the shape plugin: adapt the request dialect and shape the outbound body for xAI.';
-    }
-    if (provider === 'muse') {
-      return 'Run the shape plugin: adapt the request dialect and shape the outbound body for Muse.';
-    }
-  }
-  if (protocol === 'websocket') {
-    if (key === 'upstream_wait') {
-      return 'Provider generation and upstream transit wait until the first WebSocket response frame arrives.';
-    }
-    if (key === 'stream_relay') {
-      return 'Complete WebSocket response frame relay from the first provider frame to completion.';
-    }
-  }
-  if (key === 'stream_relay' && provider === 'anthropic') {
-    return 'Complete SSE response body relay from response headers through the last downstream chunk.';
-  }
-  return STAGE_DESCRIPTIONS[key];
-}
-
-const ANTHROPIC_MARKER_DESCRIPTIONS: Record<string, string> = {
-  message_start:
-    'First `event: message_start` frame — Anthropic has begun the assistant turn (usage/model metadata available).',
-  content_block_start:
-    'First `event: content_block_start` frame — a text or tool_use content block just started.',
-  first_delta:
-    'Time-to-first-token (TTFT). First `event: content_block_delta` — the first actual token/character delivered.',
-  last_delta: 'Last `event: content_block_delta` — the final streamed token.',
-  message_stop:
-    '`event: message_stop` — the assistant turn is finalized. Final usage + stop reason are available.',
-  last_chunk:
-    'Last byte received from Anthropic on this stream. End of upstream response.',
-};
-
-const WEBSOCKET_MARKER_DESCRIPTIONS: Record<string, string> = {
-  message_start:
-    'First WebSocket response lifecycle frame (`response.created` / `response.in_progress`) — the provider began the turn.',
-  content_block_start:
-    'First output item or content part frame (`response.output_item.added` / `content_part.added`).',
-  first_delta:
-    'Time-to-first-token (TTFT). First streamed WebSocket content or reasoning delta frame delivered.',
-  first_output:
-    'Legacy first non-empty WebSocket output frame observed before semantic lifecycle markers were separated.',
-  last_delta:
-    'Last streamed WebSocket content or reasoning delta frame delivered before turn completion.',
-  message_stop:
-    'Terminal WebSocket response frame (`response.completed` / `incomplete` / `failed`).',
-  last_chunk:
-    'Last WebSocket response frame received from upstream for this turn.',
-};
-
-function markerDescription(
-  key: string,
-  provider?: LatencyProvider | null,
-  protocol?: RequestProtocol | null,
-): string | undefined {
-  if (protocol === 'websocket') {
-    return WEBSOCKET_MARKER_DESCRIPTIONS[key] ?? MARKER_DESCRIPTIONS[key];
-  }
-  return provider === 'anthropic'
-    ? ANTHROPIC_MARKER_DESCRIPTIONS[key]
-    : MARKER_DESCRIPTIONS[key];
-}
+const UNACCOUNTED_DESCRIPTION = 'Time no stage accounts for';
 
 // -----------------------------------------------------------------------------
 // Data model
@@ -277,11 +142,14 @@ function stageShade(group: StageGroup, index: number): string {
   return `light-dark(oklch(${day} ${chroma} ${h}), oklch(${night} ${chroma} ${h}))`;
 }
 
-function formatStageMs(stage: Stage): string {
-  return stage.setupTiming ? fmtSetupMs(stage.ms) : fmtMs(stage.ms);
+function formatStageMs(stage: Stage, numbers: Numbers): string {
+  return numbers.millis(stage.ms, { fine: stage.setupTiming === true });
 }
 
-export function buildStageDetails(e: RequestEventWithPhase): StageDetail[] {
+export function buildStageDetails(
+  e: RequestEventWithPhase,
+  bytesHuman: Numbers['bytesHuman'] = bytes,
+): StageDetail[] {
   const raw: Stage[] = [];
   const push = (
     key: string,
@@ -317,7 +185,7 @@ export function buildStageDetails(e: RequestEventWithPhase): StageDetail[] {
     push('auth', 'Auth', 'internal_pre', e.auth_ms);
     const requestBodyDetail =
       e.request_body_bytes != null
-        ? `Ingress body: ${fmtBytes(e.request_body_bytes)}`
+        ? `Ingress body: ${bytesHuman(e.request_body_bytes)}`
         : undefined;
     pushRecorded(
       'request_body_read',
@@ -770,6 +638,7 @@ function ResponsibilityOverview({
   attribution: LatencyAttribution;
   event: RequestEventWithPhase;
 }) {
+  const numbers = useNumbers();
   const groups = attribution.isFinalRenewal
     ? attribution.responsibilities
     : attribution.responsibilities.filter(
@@ -790,7 +659,9 @@ function ResponsibilityOverview({
       className="@container space-y-1.5"
     >
       <div className="flex items-center justify-between">
-        <span className="text-label text-text-muted">Responsibility</span>
+        <span className="text-body-sm font-medium text-text">
+          Where the time went
+        </span>
         <span className="text-caption text-text-faint">Share of total</span>
       </div>
       <div
@@ -812,67 +683,80 @@ function ResponsibilityOverview({
         ))}
       </div>
       <div className="grid grid-cols-1 gap-1 @lg:grid-cols-2">
-        {visibleGroups.map((group) => (
-          <InfoPopover
-            content={
-              <div className="flex min-w-[220px] flex-col gap-1">
-                <div className="text-text font-medium">{group.label}</div>
-                <div className="text-text-muted tabular-nums">
-                  {group.observed ? fmtMs(group.valueMs) : 'Not recorded'}
-                  {group.observed
-                    ? ` · ${pct(group.valueMs, attribution.totalMs)}%`
-                    : ''}
-                </div>
-                <div className="text-text-faint leading-snug">
-                  {latencyResponsibilityDescription(group.key, attribution)}
-                </div>
-              </div>
-            }
-            key={group.key}
-          >
-            <button
-              aria-label={`${group.label}${
-                group.key === 'upstream-net' && event.connection_reused === true
-                  ? resolveRequestProtocol(event) === 'websocket'
-                    ? ', reused socket'
-                    : ', warm pool'
-                  : ''
-              }, ${group.observed ? fmtMs(group.valueMs) : 'not recorded'}, ${
-                group.observed
-                  ? `${pct(group.valueMs, attribution.totalMs)}% of total`
-                  : 'no timing recorded'
-              }`}
-              className="flex min-w-0 items-center gap-2 rounded-sm px-1.5 py-1 max-md:min-h-10 text-left text-caption transition-colors hover:bg-overlay-2 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent"
-              data-ms={group.observed ? group.valueMs : undefined}
-              data-responsibility={group.key}
-              type="button"
-            >
-              <span
-                aria-hidden
-                className={cx('h-2 w-2 shrink-0 rounded-xs', group.color)}
-              />
-              <span className="min-w-0 flex-1 truncate border-b border-dashed border-text-faint/50 text-text">
-                {group.label}
-                {group.key === 'upstream-net' &&
-                event.connection_reused === true ? (
-                  <span className="ml-1 rounded-sm bg-ok/12 px-1 py-0.5 text-caption leading-none text-success-text">
-                    {resolveRequestProtocol(event) === 'websocket'
-                      ? 'Reused socket'
-                      : 'Warm pool'}
+        {visibleGroups.map((group) => {
+          const note = latencyResponsibilityDescription(group.key, attribution);
+          const reused =
+            group.key === 'upstream-net' && event.connection_reused === true
+              ? resolveRequestProtocol(event) === 'websocket'
+                ? 'Reused socket'
+                : 'Warm pool'
+              : null;
+          const row = {
+            'aria-label': `${group.label}${
+              reused ? `, ${reused.toLowerCase()}` : ''
+            }, ${
+              group.observed
+                ? `${numbers.millis(group.valueMs)}, ${pct(group.valueMs, attribution.totalMs)} of total`
+                : 'not recorded, no timing recorded'
+            }`,
+            'data-ms': group.observed ? group.valueMs : undefined,
+            'data-responsibility': group.key,
+            children: (
+              <>
+                <span
+                  aria-hidden
+                  className={cx('h-2 w-2 shrink-0 rounded-xs', group.color)}
+                />
+                <span className="min-w-0 flex-1 truncate pb-px text-text">
+                  <span
+                    className={cx(
+                      note && 'border-b border-dashed border-text-faint/60',
+                    )}
+                  >
+                    {group.label}
                   </span>
-                ) : null}
-              </span>
-              <span className="shrink-0 tabular-nums text-text-muted">
-                {group.observed ? fmtMs(group.valueMs) : '—'}
-              </span>
-              <span className="w-8 shrink-0 text-right tabular-nums text-text-faint">
-                {group.observed
-                  ? `${pct(group.valueMs, attribution.totalMs)}%`
-                  : '—'}
-              </span>
-            </button>
-          </InfoPopover>
-        ))}
+                  {reused ? (
+                    <span className="ml-1 rounded-sm bg-ok/12 px-1 py-0.5 text-caption leading-none text-success-text">
+                      {reused}
+                    </span>
+                  ) : null}
+                </span>
+                <span className="shrink-0 tabular-nums text-text-muted">
+                  {group.observed ? numbers.millis(group.valueMs) : '—'}
+                </span>
+                <span className="w-8 shrink-0 text-right tabular-nums text-text-faint">
+                  {group.observed
+                    ? pct(group.valueMs, attribution.totalMs)
+                    : '—'}
+                </span>
+              </>
+            ),
+          };
+          const rowClass =
+            'flex min-w-0 items-center gap-2 rounded-sm px-1.5 py-1 max-lg:min-h-11 text-left text-caption';
+          if (!note) {
+            return (
+              <div key={group.key} role="group" {...row} className={rowClass} />
+            );
+          }
+          return (
+            <InfoPopover
+              key={group.key}
+              content={
+                <div className="leading-snug text-text-muted">{note}</div>
+              }
+            >
+              <button
+                {...row}
+                type="button"
+                className={cx(
+                  rowClass,
+                  'transition-colors hover:bg-overlay-2 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent',
+                )}
+              />
+            </InfoPopover>
+          );
+        })}
       </div>
     </section>
   );
@@ -887,18 +771,15 @@ function StageInfo({
   overview,
   total,
   groupLabel,
-  provider,
-  protocol,
 }: {
   stage: StageDetail;
   overview: StageDetail[];
   total: number;
   groupLabel: string;
-  provider?: LatencyProvider | null;
-  protocol?: RequestProtocol | null;
 }) {
+  const numbers = useNumbers();
   const overviewTotal = overview.reduce((a, s) => a + s.ms, 0);
-  const description = stageDescription(stage.key, provider, protocol);
+  const description = STAGE_DESCRIPTIONS[stage.key];
   const multi = overview.length > 1 && overviewTotal > 0;
 
   return (
@@ -926,7 +807,7 @@ function StageInfo({
                     backgroundColor: s.fill,
                     minWidth: '3px',
                   }}
-                  title={`${s.label} · ${formatStageMs(s)}`}
+                  title={`${s.label} · ${formatStageMs(s, numbers)}`}
                 />
               );
             })}
@@ -951,7 +832,7 @@ function StageInfo({
                   />
                   <span className="flex-1 truncate">{s.label}</span>
                   <span className="tabular-nums shrink-0 w-12 text-right">
-                    {formatStageMs(s)}
+                    {formatStageMs(s, numbers)}
                   </span>
                   <span
                     className={cx(
@@ -959,7 +840,7 @@ function StageInfo({
                       isActive ? 'text-text-muted' : 'text-text-faint',
                     )}
                   >
-                    {pct(s.ms, total)}%
+                    {pct(s.ms, total)}
                   </span>
                 </div>
               );
@@ -977,9 +858,9 @@ function StageInfo({
             <span className="text-text font-medium">{stage.label}</span>
           </div>
           <div className="flex items-center gap-2 tabular-nums text-text-muted">
-            <span>{formatStageMs(stage)}</span>
+            <span>{formatStageMs(stage, numbers)}</span>
             <span className="text-text-faint">·</span>
-            <span>{pct(stage.ms, total)}% of timeline</span>
+            <span>{pct(stage.ms, total)} of timeline</span>
           </div>
         </div>
       )}
@@ -996,6 +877,7 @@ function StageInfo({
 }
 
 function UnaccountedInfo({ ms, total }: { ms: number; total: number }) {
+  const numbers = useNumbers();
   return (
     <div className="flex flex-col gap-0.5 min-w-[220px]">
       <div className="flex items-center gap-1.5">
@@ -1006,14 +888,11 @@ function UnaccountedInfo({ ms, total }: { ms: number; total: number }) {
         <span className="text-text">Unaccounted</span>
       </div>
       <div className="flex items-center gap-2 tabular-nums text-text-muted">
-        <span>{fmtMs(ms)}</span>
+        <span>{numbers.millis(ms)}</span>
         <span className="text-text-faint">·</span>
-        <span>{pct(ms, total)}% of request</span>
+        <span>{pct(ms, total)} of request</span>
       </div>
-      <div className="text-text-faint">
-        Residual = duration_ms − Σ(known stages). Elevated values point at
-        un-instrumented gaps in the proxy pipeline.
-      </div>
+      <div className="text-text-faint">{UNACCOUNTED_DESCRIPTION}</div>
     </div>
   );
 }
@@ -1028,14 +907,12 @@ function MarkerIcon({ starred }: { starred?: boolean }) {
 
 function MarkerInfo({
   marker,
-  provider,
   protocol,
 }: {
   marker: SseMarker;
-  provider?: LatencyProvider | null;
   protocol?: RequestProtocol | null;
 }) {
-  const description = markerDescription(marker.key, provider, protocol);
+  const numbers = useNumbers();
   return (
     <div className="flex flex-col gap-1 min-w-[220px]">
       <div className="flex items-center gap-1.5">
@@ -1050,20 +927,15 @@ function MarkerInfo({
         <span className="text-text font-medium">{marker.label}</span>
       </div>
       <div className="flex items-center gap-2 tabular-nums text-text-muted">
-        <span>{fmtMs(marker.absMs)}</span>
+        <span>{numbers.millis(marker.absMs)}</span>
         <span className="text-text-faint">from request start</span>
       </div>
       <div className="flex items-center gap-2 tabular-nums text-text-faint">
-        <span>+{fmtMs(marker.relayMs)}</span>
+        <span>+{numbers.millis(marker.relayMs)}</span>
         <span>
           {protocol === 'websocket' ? 'from first frame' : 'from relay start'}
         </span>
       </div>
-      {description ? (
-        <div className="text-text-faint leading-snug border-t border-subtle/40 pt-1.5">
-          {description}
-        </div>
-      ) : null}
     </div>
   );
 }
@@ -1079,8 +951,6 @@ function SegmentButton({
   active,
   overview,
   groupLabel,
-  provider,
-  protocol,
 }: {
   stage: StageDetail;
   startMs: number;
@@ -1088,9 +958,8 @@ function SegmentButton({
   active: ActiveKeyApi;
   overview: StageDetail[];
   groupLabel: string;
-  provider?: LatencyProvider | null;
-  protocol?: RequestProtocol | null;
 }) {
+  const numbers = useNumbers();
   const isActive = active.isActive(stage.key);
   const isSticky = active.isSticky(stage.key);
 
@@ -1109,18 +978,18 @@ function SegmentButton({
           overview={overview}
           total={total}
           groupLabel={groupLabel}
-          provider={provider}
-          protocol={protocol}
         />
       }
     >
       <button
         type="button"
+        // The list below holds the same facts at a reachable size.
+        tabIndex={-1}
         {...active.bind(stage.key)}
         data-testid={`latency-segment-${stage.key}`}
-        aria-label={`${stage.label} ${formatStageMs(stage)}${stage.detail ? `, ${stage.detail}` : ''}`}
+        aria-label={`${stage.label} ${formatStageMs(stage, numbers)}${stage.detail ? `, ${stage.detail}` : ''}`}
         className={cx(
-          'absolute top-0 h-full rounded-sm transition-colors cursor-pointer -outline-offset-2 focus-visible:outline-2 focus-visible:outline-accent',
+          'absolute top-0 h-full cursor-pointer -outline-offset-2 focus-visible:outline-2 focus-visible:outline-accent',
           isSticky
             ? 'z-10 outline-2 outline-text'
             : isActive
@@ -1144,6 +1013,7 @@ function UnaccountedRow({
   total: number;
   active: ActiveKeyApi;
 }) {
+  const numbers = useNumbers();
   const isActive = active.isActive('unaccounted');
   return (
     <div>
@@ -1154,17 +1024,18 @@ function UnaccountedRow({
           Unaccounted
         </span>
         <span className="text-text-muted tabular-nums">
-          {fmtMs(ms)} · {pct(ms, total)}%
+          {numbers.millis(ms)} · {pct(ms, total)}
         </span>
       </div>
       <div className="relative h-3 w-full overflow-hidden rounded-xs bg-progress-track">
         <InfoPopover content={<UnaccountedInfo ms={ms} total={total} />}>
           <button
             type="button"
+            tabIndex={-1}
             {...active.bind('unaccounted')}
             className={cx(
               UNACCOUNTED_BG,
-              'absolute top-0 h-full rounded-sm transition-colors cursor-pointer -outline-offset-2 focus-visible:outline-2 focus-visible:outline-accent',
+              'absolute top-0 h-full cursor-pointer -outline-offset-2 focus-visible:outline-2 focus-visible:outline-accent',
               isActive
                 ? 'z-10 outline-2 outline-text/70'
                 : 'hover:outline-2 hover:outline-text/40',
@@ -1173,7 +1044,7 @@ function UnaccountedRow({
               left: `${(startMs / total) * 100}%`,
               width: `${(ms / total) * 100}%`,
             }}
-            aria-label={`Unaccounted ${fmtMs(ms)}`}
+            aria-label={`Unaccounted ${numbers.millis(ms)}`}
           />
         </InfoPopover>
       </div>
@@ -1187,7 +1058,6 @@ function MarkerDot({
   active,
   axisTop,
   dotTop,
-  provider,
   protocol,
 }: {
   marker: StaggeredMarker;
@@ -1195,9 +1065,9 @@ function MarkerDot({
   active: ActiveKeyApi;
   axisTop: number;
   dotTop: number;
-  provider?: LatencyProvider | null;
   protocol?: RequestProtocol | null;
 }) {
+  const numbers = useNumbers();
   const leftPct = clampPct((marker.absMs / total) * 100);
   const isActive = active.isActive(marker.key);
   const isSticky = active.isSticky(marker.key);
@@ -1215,15 +1085,13 @@ function MarkerDot({
           }}
         />
       )}
-      <InfoPopover
-        content={
-          <MarkerInfo marker={marker} provider={provider} protocol={protocol} />
-        }
-      >
+      <InfoPopover content={<MarkerInfo marker={marker} protocol={protocol} />}>
         <button
           type="button"
+          // The list below holds the same facts at a reachable size.
+          tabIndex={-1}
           {...active.bind(marker.key)}
-          aria-label={`${marker.label} ${fmtMs(marker.absMs)}`}
+          aria-label={`${marker.label} ${numbers.millis(marker.absMs)}`}
           className={cx(
             'absolute -translate-x-1/2 -translate-y-1/2 h-5 w-5 flex items-center justify-center outline-none cursor-pointer transition-transform',
             isActive ? 'scale-[1.4] z-10' : 'hover:scale-125',
@@ -1346,13 +1214,11 @@ function SseLane({
   total,
   active,
   event,
-  provider,
 }: {
   markers: SseMarker[];
   total: number;
   active: ActiveKeyApi;
   event: RequestEventWithPhase;
-  provider?: LatencyProvider | null;
 }) {
   const staggered = useMemo(
     () => computeMarkerTracks(markers, total, 6),
@@ -1388,25 +1254,18 @@ function SseLane({
             active={active}
             axisTop={axisTop}
             dotTop={dotY(m.track)}
-            provider={provider}
             protocol={protocol}
           />
         ))}
       </div>
       <TimeAxisTicks totalMs={total} tsMs={event.ts_ms} />
-      <StreamCounters event={event} provider={provider} />
+      <StreamCounters event={event} />
     </div>
   );
 }
 
-function StreamCounters({
-  event,
-  provider,
-}: {
-  event: RequestEventWithPhase;
-  provider?: LatencyProvider | null;
-}) {
-  const isAnthropic = provider === 'anthropic';
+function StreamCounters({ event }: { event: RequestEventWithPhase }) {
+  const numbers = useNumbers();
   const protocol = resolveRequestProtocol(event);
   const isWebsocket = protocol === 'websocket';
   return (
@@ -1415,55 +1274,26 @@ function StreamCounters({
         <CounterPill
           label="SSE"
           value={event._phase === 'final' ? event.sse_event_count : undefined}
-          description={
-            isAnthropic
-              ? 'Total parsed SSE frames — every `event:` line the proxy relayed (message_start, content_block_start, content_block_delta, ping, message_stop, etc. combined).'
-              : 'Total parsed SSE frames recorded while relaying the upstream response.'
-          }
         />
       )}
       <CounterPill
         label="deltas"
         value={event._phase === 'final' ? event.content_delta_count : undefined}
-        description={
-          isWebsocket
-            ? 'Number of streamed WebSocket content or reasoning delta frames — approximates the token chunk count.'
-            : isAnthropic
-              ? 'Number of `event: content_block_delta` frames — approximates the streamed token chunk count.'
-              : 'Number of streamed content deltas recorded by the proxy — approximates the token chunk count.'
-        }
       />
       <CounterPill
         label="pings"
         value={event._phase === 'final' ? event.ping_count : undefined}
-        description={
-          isWebsocket
-            ? 'Number of WebSocket Ping/Pong control frames observed while relaying this turn.'
-            : isAnthropic
-              ? 'Number of `event: ping` keepalive frames Anthropic sent to keep the SSE connection alive during long turns.'
-              : 'Number of stream keepalive events recorded by the proxy.'
-        }
       />
       <CounterPill
         label={isWebsocket ? 'frames' : 'chunks'}
         value={event._phase === 'final' ? event.body_chunk_count : undefined}
-        description={
-          isWebsocket
-            ? 'Total WebSocket provider frames received while relaying this turn.'
-            : 'Count of raw HTTP body chunks relayed downstream. Non-stream: response body chunk count. Stream: low-level stream frame count from upstream.'
-        }
       />
       <CounterPill
         label="avg gap"
         value={
           event._phase === 'final' && event.inter_token_avg_ms != null
-            ? fmtMs(event.inter_token_avg_ms)
+            ? numbers.millis(event.inter_token_avg_ms)
             : undefined
-        }
-        description={
-          isAnthropic
-            ? 'Average time between consecutive content_block_delta events: (last_content_delta − first_content_delta) / (delta_count − 1). Approximates per-token pacing.'
-            : 'Average time between consecutive streamed content deltas: (last_content_delta − first_content_delta) / (delta_count − 1). Approximates per-token pacing.'
         }
       />
     </div>
@@ -1473,31 +1303,19 @@ function StreamCounters({
 function CounterPill({
   label,
   value,
-  description,
 }: {
   label: string;
   value: number | string | null | undefined;
-  description: string;
 }) {
+  const numbers = useNumbers();
   if (value == null || value === '') return null;
-  const rendered = typeof value === 'number' ? fmtN(value) : value;
   return (
-    <InfoPopover
-      content={
-        <div className="flex flex-col gap-1">
-          <div className="text-text font-medium">{label}</div>
-          <div className="text-text-muted leading-snug">{description}</div>
-        </div>
-      }
-    >
-      <button
-        type="button"
-        className="cursor-help rounded-xs border-b border-dashed border-text-faint/60 bg-transparent p-0 text-inherit focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
-      >
-        <span className="text-text-faint">{label}: </span>
-        <span className="text-text tabular-nums">{rendered}</span>
-      </button>
-    </InfoPopover>
+    <span>
+      <span className="text-text-faint">{label}: </span>
+      <span className="text-text tabular-nums">
+        {typeof value === 'number' ? numbers.exact(value) : value}
+      </span>
+    </span>
   );
 }
 
@@ -1511,8 +1329,8 @@ function CollapsibleSummary({
   return (
     <summary
       className={cx(
-        'text-label cursor-pointer select-none flex items-center gap-2 px-1.5 py-1 max-md:min-h-10 rounded-sm transition [&::-webkit-details-marker]:hidden list-none',
-        suggested ? 'bg-warn/8 text-warn-text' : 'text-text-muted',
+        'text-label cursor-pointer select-none flex items-center gap-2 px-1.5 py-1 max-lg:min-h-11 rounded-sm transition [&::-webkit-details-marker]:hidden list-none',
+        suggested ? 'bg-overlay-5 text-text' : 'text-text-muted',
       )}
     >
       <ChevronRight
@@ -1520,11 +1338,6 @@ function CollapsibleSummary({
         className="h-3 w-3 shrink-0 transition-transform group-open/details:rotate-90"
       />
       {children}
-      {suggested ? (
-        <span className="ml-auto text-caption text-warn-text">
-          Click to expand
-        </span>
-      ) : null}
     </summary>
   );
 }
@@ -1534,15 +1347,11 @@ function StageDetailsList({
   total,
   unaccounted,
   active,
-  provider,
-  protocol,
 }: {
   stages: StageDetail[];
   total: number;
   unaccounted: number;
   active: ActiveKeyApi;
-  provider?: LatencyProvider | null;
-  protocol?: RequestProtocol | null;
 }) {
   const [open, setOpen] = useState(false);
   const count = stages.length + (unaccounted > 0 ? 1 : 0);
@@ -1582,7 +1391,7 @@ function StageDetailsList({
             setupTiming={s.setupTiming}
             total={total}
             hint={GROUP_META[s.group].label}
-            description={stageDescription(s.key, provider, protocol)}
+            description={STAGE_DESCRIPTIONS[s.key]}
             detail={s.detail}
           />
         ))}
@@ -1602,7 +1411,7 @@ function StageDetailsList({
             label="Unaccounted"
             ms={unaccounted}
             total={total}
-            description="Residual of duration_ms after subtracting every instrumented stage. Elevated values point at un-instrumented gaps in the proxy pipeline."
+            description={UNACCOUNTED_DESCRIPTION}
           />
         )}
       </div>
@@ -1613,14 +1422,13 @@ function StageDetailsList({
 function SseDetailsList({
   markers,
   active,
-  provider,
   protocol,
 }: {
   markers: SseMarker[];
   active: ActiveKeyApi;
-  provider?: LatencyProvider | null;
   protocol?: RequestProtocol | null;
 }) {
+  const numbers = useNumbers();
   const [open, setOpen] = useState(false);
   const activeKey = active.activeKey;
   const isMarkerActive =
@@ -1643,14 +1451,12 @@ function SseDetailsList({
         {markers.map((m) => {
           const isActive = active.isActive(m.key);
           const isSticky = active.isSticky(m.key);
-          const description = markerDescription(m.key, provider, protocol);
-          const Trigger = description ? 'button' : SdkButton;
           const button = (
-            <Trigger
+            <button
               type="button"
               {...active.bind(m.key)}
               className={cx(
-                'flex items-center gap-2 text-caption w-full px-1.5 py-1 max-md:min-h-10 rounded-sm transition-colors text-left cursor-pointer focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent',
+                'flex items-center gap-2 text-caption w-full px-1.5 py-1 max-lg:min-h-11 rounded-sm transition-colors text-left cursor-pointer focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent',
                 isSticky
                   ? 'bg-selected text-text'
                   : isActive
@@ -1668,25 +1474,18 @@ function SseDetailsList({
               </span>
               <span className="flex-1 truncate">{m.label}</span>
               <span className="tabular-nums shrink-0 w-16 text-right">
-                {fmtMs(m.absMs)}
+                {numbers.millis(m.absMs)}
               </span>
               <span className="tabular-nums shrink-0 w-20 text-right text-text-faint">
-                +{fmtMs(m.relayMs)}
+                +{numbers.millis(m.relayMs)}
               </span>
-            </Trigger>
+            </button>
           );
-          if (!description) return <div key={m.key}>{button}</div>;
           return (
             <InfoPopover
               key={m.key}
               side="left"
-              content={
-                <MarkerInfo
-                  marker={m}
-                  provider={provider}
-                  protocol={protocol}
-                />
-              }
+              content={<MarkerInfo marker={m} protocol={protocol} />}
             >
               {button}
             </InfoPopover>
@@ -1720,6 +1519,7 @@ function DetailRow({
   description?: string;
   setupTiming?: boolean;
 }) {
+  const numbers = useNumbers();
   const isActive = active.isActive(stateKey);
   const isSticky = active.isSticky(stateKey);
   const Trigger = description ? 'button' : SdkButton;
@@ -1728,7 +1528,7 @@ function DetailRow({
       type="button"
       {...active.bind(stateKey)}
       className={cx(
-        'flex items-center gap-2 text-caption w-full px-1.5 py-1 max-md:min-h-10 rounded-sm transition-colors text-left cursor-pointer focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent',
+        'flex items-center gap-2 text-caption w-full px-1.5 py-1 max-lg:min-h-11 rounded-sm transition-colors text-left cursor-pointer focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent',
         isSticky
           ? 'bg-selected text-text'
           : isActive
@@ -1743,10 +1543,10 @@ function DetailRow({
         <span className="text-text-faint shrink-0">· {detail}</span>
       ) : null}
       <span className="tabular-nums shrink-0 w-16 text-right">
-        {setupTiming ? fmtSetupMs(ms) : fmtMs(ms)}
+        {numbers.millis(ms, { fine: setupTiming === true })}
       </span>
       <span className="tabular-nums shrink-0 w-8 text-right text-text-faint">
-        {pct(ms, total)}%
+        {pct(ms, total)}
       </span>
     </Trigger>
   );
@@ -1763,9 +1563,9 @@ function DetailRow({
             ) : null}
           </div>
           <div className="flex items-center gap-2 tabular-nums text-text-muted">
-            <span>{setupTiming ? fmtSetupMs(ms) : fmtMs(ms)}</span>
+            <span>{numbers.millis(ms, { fine: setupTiming === true })}</span>
             <span className="text-text-faint">·</span>
-            <span>{pct(ms, total)}% of timeline</span>
+            <span>{pct(ms, total)} of timeline</span>
           </div>
           {detail ? (
             <div className="text-text-muted leading-snug">{detail}</div>
@@ -1783,9 +1583,9 @@ function DetailRow({
 // Utils
 // -----------------------------------------------------------------------------
 
-function pct(v: number, total: number): number {
-  if (total <= 0) return 0;
-  return Math.round((v / total) * 100);
+/** Whole percent of the total; a positive part never reads as 0%. */
+function pct(v: number, total: number): string {
+  return share(total > 0 ? Math.max(0, v) / total : 0);
 }
 
 function clampPct(v: number): number {
@@ -1797,7 +1597,7 @@ function clampPct(v: number): number {
 // Entry component
 // -----------------------------------------------------------------------------
 
-const LATENCY_LAYOUT_CLASS = 'space-y-3 min-h-80';
+const LATENCY_LAYOUT_CLASS = 'space-y-4';
 
 /** Below this total the responsibility and timeline bars are not drawn. */
 export const MIN_CHARTABLE_LATENCY_MS = 5;
@@ -1806,16 +1606,18 @@ export function LatencyTimeline({
   event,
   isPartial,
   isLoading = false,
-  provider,
 }: {
   event: RequestEventWithPhase;
   isPartial?: boolean;
   isLoading?: boolean;
-  provider?: LatencyProvider | null;
 }) {
+  const numbers = useNumbers();
   const attribution = useMemo(() => computeLatencyAttribution(event), [event]);
   const total = attribution.totalMs;
-  const stages = useMemo(() => buildStageDetails(event), [event]);
+  const stages = useMemo(
+    () => buildStageDetails(event, numbers.bytesHuman),
+    [event, numbers],
+  );
   const groups = computeStageGroups(event);
   const markers = useMemo(() => buildSseMarkers(event), [event]);
   const isFinalRenewal =
@@ -1910,8 +1712,7 @@ export function LatencyTimeline({
     >
       {tooFastToChart ? (
         <p className="text-text-faint" data-testid="latency-too-fast">
-          Finished in under {MIN_CHARTABLE_LATENCY_MS} ms — too fast for a
-          meaningful breakdown.
+          Under {MIN_CHARTABLE_LATENCY_MS} ms, too fast to break down
         </p>
       ) : (
         <>
@@ -1921,11 +1722,8 @@ export function LatencyTimeline({
             className="space-y-2"
           >
             <div className="flex items-center justify-between">
-              <span className="text-label text-text-muted">
+              <span className="text-body-sm font-medium text-text">
                 Request timeline
-              </span>
-              <span className="text-caption text-text-faint">
-                Chronological stages
               </span>
             </div>
             <div className="space-y-2" data-testid="latency-stage-groups">
@@ -1966,7 +1764,7 @@ export function LatencyTimeline({
                         {groupLabel}
                       </span>
                       <span className="text-text-muted tabular-nums">
-                        {fmtMs(groupTotal)} · {pct(groupTotal, total)}%
+                        {numbers.millis(groupTotal)} · {pct(groupTotal, total)}
                       </span>
                     </div>
                     <div className="relative h-3 w-full overflow-hidden rounded-xs bg-progress-track">
@@ -1979,8 +1777,6 @@ export function LatencyTimeline({
                           active={active}
                           overview={groupItems}
                           groupLabel={groupLabel}
-                          provider={provider}
-                          protocol={protocol}
                         />
                       ))}
                     </div>
@@ -2004,7 +1800,6 @@ export function LatencyTimeline({
               total={total}
               active={active}
               event={event}
-              provider={provider}
             />
           )}
         </>
@@ -2015,16 +1810,9 @@ export function LatencyTimeline({
         total={total}
         unaccounted={unaccounted}
         active={active}
-        provider={provider}
-        protocol={protocol}
       />
       {showStreamLane && (
-        <SseDetailsList
-          markers={markers}
-          active={active}
-          provider={provider}
-          protocol={protocol}
-        />
+        <SseDetailsList markers={markers} active={active} protocol={protocol} />
       )}
     </div>
   );

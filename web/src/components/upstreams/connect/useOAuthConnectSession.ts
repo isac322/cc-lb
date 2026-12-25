@@ -19,6 +19,7 @@ import {
   type SubscriptionMetadataResponse,
   triggerSubscriptionMetadataRefresh,
 } from '../../../lib/api';
+import { withFieldNames } from '../../../lib/errors';
 import {
   qk,
   useCompleteOauthDraft,
@@ -59,6 +60,8 @@ export interface ConnectOutcome {
   fallbackReason: OAuthFallbackReason | null;
   grantedExpiresInSecs: number | null;
   account: AccountIdentity | null;
+  /** Reconnect only: why the account could not be read after the sign-in. */
+  accountError: unknown;
   /** Create only: the draft to finalize with `createFromDraft`. */
   draft: DraftCompleteResponse | null;
   verdict: IdentityVerdict;
@@ -151,7 +154,7 @@ export function compareIdentity(
 
 export function errorMessage(error: unknown): string {
   if (error instanceof ApiError) {
-    return error.message || `Request failed (${error.status})`;
+    return withFieldNames(error.message) || `Request failed (${error.status})`;
   }
   return error instanceof Error ? error.message : String(error);
 }
@@ -243,6 +246,8 @@ export interface OAuthConnectSession {
   completeError: { message: string; metadataRequiresReconnect?: true } | null;
   clearCompleteError: () => void;
   outcome: ConnectOutcome | null;
+  /** Reads the account of a finished reconnect again. */
+  retryAccount: () => Promise<void>;
 }
 
 function isPending(
@@ -283,6 +288,8 @@ export function useOAuthConnectSession(
   const [outcome, setOutcome] = useState<ConnectOutcome | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const generation = useRef(0);
+  /** The way the running sign-in was asked for; a new link keeps it. */
+  const lastFlow = useRef<OAuthStartFlow | undefined>(undefined);
   const pollIntervalMsRef = useRef(0);
   const completeRef = useRef<OAuthConnectSession['complete'] | null>(null);
   const phaseRef = useRef<SessionPhase>(phase);
@@ -298,6 +305,7 @@ export function useOAuthConnectSession(
       notice: string | null = null,
     ): Promise<void> => {
       const mine = ++generation.current;
+      lastFlow.current = requestedFlow;
       setPhase('starting');
       setStartError(null);
       setStartNotice(notice);
@@ -335,9 +343,11 @@ export function useOAuthConnectSession(
           ) {
             throw error;
           }
+          if (mine !== generation.current) return;
           setStartNotice(
             'Device sign-in is turned off by this workspace, so browser sign-in is ready instead.',
           );
+          lastFlow.current = 'browser';
           res = await requestStart('browser');
         }
         if (mine !== generation.current) return;
@@ -346,6 +356,7 @@ export function useOAuthConnectSession(
           : Date.now() + OAUTH_SESSION_TTL_MS;
         const pollIntervalMs = Math.max(1, res.poll_interval_secs ?? 5) * 1000;
         pollIntervalMsRef.current = pollIntervalMs;
+        setNowMs(Date.now());
         setSession({
           authorizeUrl: res.authorize_url,
           verificationUrl: res.verification_url ?? null,
@@ -369,9 +380,10 @@ export function useOAuthConnectSession(
   );
 
   useEffect(() => {
-    if (!enabled) return;
+    // Also when it is given up: its code must not be asked about any more.
     setOutcome(null);
     setSession(null);
+    if (!enabled) return;
     void start();
     return () => {
       generation.current++;
@@ -389,6 +401,20 @@ export function useOAuthConnectSession(
       setPhase('expired');
     }
   }, [phase, session, nowMs]);
+
+  const readAccount = useCallback(
+    async (id: string) => {
+      const meta =
+        provider === 'anthropic'
+          ? await triggerSubscriptionMetadataRefresh(id)
+          : await getJson<SubscriptionMetadataResponse>(
+              `/admin/v1/upstreams/${id}/subscription-metadata`,
+            );
+      qc.setQueryData(qk.upstreamSubscriptionMetadata(id), meta);
+      return identityOfResult(meta);
+    },
+    [provider, qc],
+  );
 
   const complete = useCallback(
     async (code?: string): Promise<ConnectOutcome | null> => {
@@ -429,16 +455,10 @@ export function useOAuthConnectSession(
         }
         const result = response as DraftCompleteResponse;
         let account = upstreamId === null ? identityOfResult(result) : null;
+        let accountError: unknown = null;
         if (upstreamId !== null) {
           try {
-            const meta =
-              provider === 'anthropic'
-                ? await triggerSubscriptionMetadataRefresh(upstreamId)
-                : await getJson<SubscriptionMetadataResponse>(
-                    `/admin/v1/upstreams/${upstreamId}/subscription-metadata`,
-                  );
-            qc.setQueryData(qk.upstreamSubscriptionMetadata(upstreamId), meta);
-            account = identityOfResult(meta);
+            account = await readAccount(upstreamId);
           } catch (error) {
             if (
               error instanceof ApiError &&
@@ -454,7 +474,7 @@ export function useOAuthConnectSession(
               setPhase('expired');
               return null;
             }
-            account = null;
+            accountError = error;
           }
         }
         const next: ConnectOutcome = {
@@ -464,6 +484,7 @@ export function useOAuthConnectSession(
           fallbackReason: result.fallback_reason,
           grantedExpiresInSecs: result.granted_expires_in_secs,
           account,
+          accountError,
           draft: upstreamId === null ? result : null,
           verdict:
             upstreamId === null
@@ -514,9 +535,32 @@ export function useOAuthConnectSession(
       qc,
       previousAccount,
       provider,
+      readAccount,
       refreshAfterExchange,
     ],
   );
+
+  const retryAccount = async () => {
+    if (upstreamId === null) return;
+    const mine = generation.current;
+    let account: AccountIdentity | null = null;
+    let accountError: unknown = null;
+    try {
+      account = await readAccount(upstreamId);
+    } catch (error) {
+      accountError = error;
+    }
+    if (mine !== generation.current) return;
+    setOutcome(
+      (current) =>
+        current && {
+          ...current,
+          account,
+          accountError,
+          verdict: compareIdentity(current.previousAccount, account),
+        },
+    );
+  };
 
   completeRef.current = complete;
   phaseRef.current = phase;
@@ -561,7 +605,7 @@ export function useOAuthConnectSession(
     remainingMs,
     startError,
     startNotice,
-    restart: () => start(),
+    restart: () => start(lastFlow.current),
     startBrowser: () => start('browser'),
     complete,
     completing,
@@ -569,6 +613,7 @@ export function useOAuthConnectSession(
     completeError,
     clearCompleteError: () => setCompleteError(null),
     outcome,
+    retryAccount,
   };
 }
 

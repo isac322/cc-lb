@@ -204,6 +204,28 @@ const ANTHROPIC_FLEET: MockUpstream[] = [
   },
 ];
 
+/** Resets that would expire unused; the button marks them and says when. */
+const EXPIRES_UNUSED: Record<string, 'within a day' | 'before the reset'> = {
+  'openai-isac': 'before the reset',
+  'openai-bh': 'before the reset',
+  'openai-urgent': 'within a day',
+  'claude-before-reset': 'before the reset',
+  'claude-expiry': 'within a day',
+};
+
+function resetButton(page: Page, { id, name, coupon }: MockUpstream) {
+  const expires = EXPIRES_UNUSED[id];
+  const warning = expires
+    ? `\\. One expires unused \\w{3} \\d{2}:\\d{2}${expires === 'before the reset' ? ', before the limits reset by themselves' : ''}`
+    : '';
+  const count = `${coupon.count} limit ${coupon.count === 1 ? 'reset' : 'resets'} left`;
+  return page
+    .getByRole('button', {
+      name: new RegExp(`^${count} for ${name}, use one${warning}$`),
+    })
+    .filter({ visible: true });
+}
+
 async function installProviderFixture(
   page: Page,
   fleet: readonly MockUpstream[],
@@ -531,111 +553,88 @@ async function installProviderFixture(
 
 for (const theme of ['dark', 'light'] as const) {
   for (const width of [390, 1440] as const) {
-    test(`OpenAI Upstreams table hides sparkline and highlights urgent coupons (${width}px, ${theme})`, async ({
+    test(`every upstream offers its own saved limit resets (${width}px, ${theme})`, async ({
       page,
     }, testInfo) => {
       await page.setViewportSize({ width, height: 900 });
       await installProviderFixture(page, OPENAI_FLEET, theme);
       await page.goto('/providers/openai');
-      const rows = page.getByTestId('upstream-usage-row');
-      await expect(rows).toHaveCount(OPENAI_FLEET.length);
 
-      const mini = page.getByTestId('codex-credit-mini');
-      await expect(mini).toHaveCount(1);
-      await expect(mini).toHaveText('4,502');
-      await expect(mini.locator('svg')).toHaveCount(0);
-
-      const baleTrigger = page.getByRole('button', {
-        name: /^Coupons for ChatGPT Pro 200 · bale:/,
-      });
-      await expect(baleTrigger).toHaveAttribute('data-nudge', 'quiet');
-      await expect(baleTrigger).not.toHaveAttribute('data-expires-soon');
-
-      const isacTrigger = page.getByRole('button', {
-        name: /^Coupons for isac:/,
-      });
-      await expect(isacTrigger).toHaveAttribute('data-nudge', 'expiry');
-      await expect(isacTrigger).toHaveAttribute('data-expires-soon', 'true');
-
-      const bhTrigger = page.getByRole('button', {
-        name: 'Coupons for bh322yoo: 1, Expires before reset',
-      });
-      // A coupon that expires exactly at the covered reset is at risk even at 20% usage.
-      await expect(bhTrigger).toHaveAttribute('data-expires-soon', 'true');
-
-      const urgentTrigger = page.getByRole('button', {
-        name: 'Coupons for urgent-soon: 1, Reset expiring soon',
-      });
-      // The 24-hour warning still applies when the natural reset comes first.
-      await expect(urgentTrigger).toHaveAttribute('data-expires-soon', 'true');
-
-      const shuwnTrigger = page.getByRole('button', {
-        name: /^Coupons for ChatGPT Pro 200 · shuwn:/,
-      });
-      await expect(shuwnTrigger).toHaveAttribute('data-nudge', 'quiet');
-
+      for (const upstream of OPENAI_FLEET) {
+        const button = resetButton(page, upstream);
+        await expect(button).toHaveCount(1);
+        await expect(button.locator('[data-slot="expires-soon"]')).toHaveCount(
+          EXPIRES_UNUSED[upstream.id] ? 1 : 0,
+        );
+      }
       expect(
         await page.evaluate(
           () => document.documentElement.scrollWidth <= window.innerWidth,
         ),
       ).toBe(true);
-
-      const table = page
-        .getByRole('list', { name: 'Upstream usage per window' })
-        .locator('..');
-      await table.screenshot({
-        path: testInfo.outputPath(`openai-table-${width}-${theme}.png`),
+      await page.screenshot({
+        path: testInfo.outputPath(`openai-resets-${width}-${theme}.png`),
+        fullPage: true,
       });
     });
   }
 }
 
-test('Anthropic Upstreams table highlights before-reset and 24h expiry coupons', async ({
-  page,
-}, testInfo) => {
+test('a saved reset opens the review for its own upstream', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await installProviderFixture(page, ANTHROPIC_FLEET, 'dark');
   await page.goto('/providers/anthropic');
-  await expect(page.getByTestId('upstream-usage-row')).toHaveCount(
-    ANTHROPIC_FLEET.length,
+  for (const upstream of ANTHROPIC_FLEET) {
+    await expect(resetButton(page, upstream)).toHaveCount(1);
+  }
+  const upstream = ANTHROPIC_FLEET.find(
+    ({ id }) => id === 'claude-before-reset',
   );
-  await expect(
-    page.getByRole('button', { name: /^Coupons for Claude Max · full:/ }),
-  ).toHaveAttribute('data-nudge', 'quiet');
-  const beforeReset = page.getByRole('button', {
-    name: /^Coupons for Claude Max · before reset:/,
-  });
-  await expect(beforeReset).toHaveAttribute('data-expires-soon', 'true');
-  await expect(
-    page.getByRole('button', { name: /^Coupons for Claude Max · 4h expiry:/ }),
-  ).toHaveAttribute('data-expires-soon', 'true');
-  await expect(
-    page.getByRole('button', { name: /^Coupons for Claude Max · quiet:/ }),
-  ).toHaveAttribute('data-nudge', 'quiet');
+  if (!upstream) throw new Error('claude-before-reset is not in the fleet');
+  await resetButton(page, upstream).click();
 
-  const table = page
-    .getByRole('list', { name: 'Upstream usage per window' })
-    .locator('..');
-  await table.screenshot({
-    path: testInfo.outputPath('anthropic-table-1440-dark.png'),
-  });
-
-  // The highlighted entry opens the coupon review for its own upstream.
-  await beforeReset.click();
-  const couponDialog = page.getByRole('dialog', { name: 'Use a reset coupon?' });
-  await expect(
-    couponDialog.getByText('Claude Max · before reset', { exact: true }),
-  ).toBeVisible();
-  await expect(
-    couponDialog.getByText('Expires', { exact: true }),
-  ).toBeVisible();
+  const title = 'Use a limit reset on Claude Max · before reset?';
+  const dialog = page.getByRole('alertdialog', { name: title });
+  await expect(dialog).toBeVisible();
+  await expect(dialog).toContainText('it expires');
   const sdk = uiSdkFor(page);
-  const openCouponDialog = {
+  const openDialog = {
     component: 'dialog',
-    label: 'Use a reset coupon?',
+    label: title,
     state: { open: true },
   };
-  await expect.poll(() => sdk.read(openCouponDialog)).toHaveLength(1);
-  await couponDialog.getByRole('button', { name: 'Cancel', exact: true }).click();
-  await expect.poll(() => sdk.read(openCouponDialog)).toHaveLength(0);
+  await expect.poll(() => sdk.read(openDialog)).toHaveLength(1);
+  await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await expect.poll(() => sdk.read(openDialog)).toHaveLength(0);
+});
+
+test('an upstream warns about a reset only when it would expire unused', async ({
+  page,
+}) => {
+  await installProviderFixture(
+    page,
+    [...OPENAI_FLEET, ...ANTHROPIC_FLEET],
+    'dark',
+  );
+  for (const [id, warning] of [
+    // Expires before, or exactly when, its limit resets by itself.
+    ['openai-isac', /expires in ~2d/],
+    ['openai-bh', /expires in ~3d|expires in ~2d/],
+    ['claude-before-reset', /expires in ~2d/],
+    // Under a day left, although the limit resets sooner.
+    ['openai-urgent', /expires in ~5h/],
+    ['claude-expiry', /expires in ~4h/],
+    ['openai-bale', null],
+    ['openai-shuwn', null],
+    ['claude-full-quiet', null],
+    ['claude-quiet', null],
+  ] as const) {
+    await page.goto(`/upstreams?selectedId=${id}`);
+    await expect(
+      page.getByRole('button', { name: /^Use a limit reset/ }),
+    ).toBeVisible();
+    const expiry = page.getByText(/(?:^|one )expires in ~/);
+    if (warning) await expect(expiry).toHaveText(warning);
+    else await expect(expiry).toHaveCount(0);
+  }
 });

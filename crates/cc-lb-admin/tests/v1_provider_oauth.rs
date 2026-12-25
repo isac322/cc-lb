@@ -187,18 +187,38 @@ impl Fixture {
     }
 
     async fn inventory_plan(&self, id: Uuid) -> Result<Value, Box<dyn std::error::Error>> {
+        Ok(self
+            .inventory_row(id)
+            .await?
+            .get("subscription_plan")
+            .ok_or("missing subscription plan projection")?
+            .clone())
+    }
+
+    /// The list omits an unknown email, where the account detail says null.
+    async fn assert_inventory_email(
+        &self,
+        id: Uuid,
+        detail: &Value,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let row = self.inventory_row(id).await?;
+        assert_eq!(
+            row.get("account_email"),
+            Some(&detail["account_email"]).filter(|email| !email.is_null()),
+        );
+        Ok(())
+    }
+
+    async fn inventory_row(&self, id: Uuid) -> Result<Value, Box<dyn std::error::Error>> {
         let (status, inventory) = self.get("/admin/v1/upstreams").await?;
         assert_eq!(status, StatusCode::OK, "{inventory}");
         let id = id.to_string();
-        let row = inventory["upstreams"]
+        Ok(inventory["upstreams"]
             .as_array()
             .ok_or("missing upstream inventory")?
             .iter()
             .find(|row| row["id"] == id)
-            .ok_or("upstream not in inventory")?;
-        Ok(row
-            .get("subscription_plan")
-            .ok_or("missing subscription plan projection")?
+            .ok_or("upstream not in inventory")?
             .clone())
     }
 
@@ -2327,6 +2347,7 @@ async fn background_identity_reads_remain_bound_to_current_credentials()
                         observed_at_unix_millis: i64::try_from(NOW * 1_000)?,
                         last_error: None,
                         raw_roles: None,
+                        account_email: None,
                         raw_bootstrap: Some(json!({"oauth_account": identity}).to_string()),
                     },
                 )
@@ -2346,6 +2367,7 @@ async fn background_identity_reads_remain_bound_to_current_credentials()
                     .get(&format!("/admin/v1/upstreams/{}/{surface}", upstream.id))
                     .await?;
                 assert_eq!(status, StatusCode::OK);
+                fixture.assert_inventory_email(upstream.id, &body).await?;
                 if stale {
                     assert_eq!(body["account_name"], Value::Null);
                     assert_eq!(body["plan"], Value::Null);
@@ -2360,6 +2382,176 @@ async fn background_identity_reads_remain_bound_to_current_credentials()
             }
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn members_of_one_claude_organization_keep_their_own_account()
+-> Result<(), Box<dyn std::error::Error>> {
+    use cc_lb_storage_api::{
+        OrganizationMetadataRecord, OrganizationMetadataStore, UpstreamSubscriptionMetadataRecord,
+    };
+
+    let mock = MockServer::start().await;
+    let fixture = Fixture::new(&mock).await;
+    let mut seeded = Vec::new();
+    // The third row dates from before the email was stored per upstream. The
+    // organization row ends up naming the last account.
+    for (email, stored) in [
+        ("ada@example.test", true),
+        ("grace@example.test", true),
+        ("joan@example.test", false),
+        ("last@example.test", true),
+    ] {
+        let id = fixture
+            .existing(UpstreamKind::AnthropicOauth, email)
+            .await
+            .id;
+        fixture
+            .storage
+            .put_upstream_subscription_metadata(&UpstreamSubscriptionMetadataRecord {
+                upstream_id: id,
+                organization_uuid: Some("shared-org".to_owned()),
+                organization_role: None,
+                workspace_role: None,
+                observed_at_unix_millis: 1,
+                last_error: None,
+                raw_roles: None,
+                account_email: stored.then(|| email.to_owned()),
+                raw_bootstrap: None,
+            })
+            .await?;
+        fixture
+            .storage
+            .put_organization_metadata(&OrganizationMetadataRecord {
+                organization_uuid: "shared-org".to_owned(),
+                organization_name: Some("Shared".to_owned()),
+                organization_type: Some("claude_team".to_owned()),
+                rate_limit_tier: None,
+                seat_tier: None,
+                has_extra_usage_enabled: None,
+                billing_type: None,
+                subscription_created_at_unix_secs: None,
+                account_email: Some(email.to_owned()),
+                account_display_name: Some(format!("Name of {email}")),
+                account_uuid: Some(format!("uuid of {email}")),
+                overage_credit_amount_minor_units: None,
+                overage_credit_currency: None,
+                overage_credit_granted: None,
+                overage_credit_eligible: None,
+                observed_at_unix_millis: 1,
+                last_error: None,
+                raw_profile: Some(format!("profile of {email}")),
+                raw_overage_grant: None,
+            })
+            .await?;
+        seeded.push((id, stored.then_some(email)));
+    }
+
+    for (id, email) in seeded {
+        let (status, detail) = fixture
+            .get(&format!("/admin/v1/upstreams/{id}/subscription-metadata"))
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        let organization = &detail["organization_metadata"];
+        assert_eq!(organization["organization_name"], "Shared");
+        assert_eq!(organization["account_email"], json!(email));
+        fixture.assert_inventory_email(id, organization).await?;
+        let last = "last@example.test";
+        assert_eq!(
+            detail.to_string().contains(last),
+            email == Some(last),
+            "{detail}"
+        );
+        assert_eq!(
+            organization["account_display_name"].is_null(),
+            email != Some(last)
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_sole_claude_upstream_shows_its_organizations_account_until_a_new_sign_in()
+-> Result<(), Box<dyn std::error::Error>> {
+    use cc_lb_storage_api::{
+        OrganizationMetadataRecord, OrganizationMetadataStore, UpstreamSubscriptionMetadataRecord,
+    };
+
+    let mock = MockServer::start().await;
+    let fixture = Fixture::new(&mock).await;
+    let upstream = fixture
+        .existing(UpstreamKind::AnthropicOauth, "unused")
+        .await;
+    fixture
+        .storage
+        .put_upstream_subscription_metadata(&UpstreamSubscriptionMetadataRecord {
+            upstream_id: upstream.id,
+            organization_uuid: Some("own-org".to_owned()),
+            organization_role: None,
+            workspace_role: None,
+            observed_at_unix_millis: 1,
+            last_error: None,
+            raw_roles: None,
+            account_email: None,
+            raw_bootstrap: None,
+        })
+        .await?;
+    fixture
+        .storage
+        .put_organization_metadata(&OrganizationMetadataRecord {
+            organization_uuid: "own-org".to_owned(),
+            organization_name: Some("Own".to_owned()),
+            organization_type: Some("claude_max".to_owned()),
+            rate_limit_tier: None,
+            seat_tier: None,
+            has_extra_usage_enabled: None,
+            billing_type: None,
+            subscription_created_at_unix_secs: None,
+            account_email: Some("ada@example.test".to_owned()),
+            account_display_name: Some("Ada".to_owned()),
+            account_uuid: None,
+            overage_credit_amount_minor_units: None,
+            overage_credit_currency: None,
+            overage_credit_granted: None,
+            overage_credit_eligible: None,
+            observed_at_unix_millis: 1,
+            last_error: None,
+            raw_profile: None,
+            raw_overage_grant: None,
+        })
+        .await?;
+    let path = format!("/admin/v1/upstreams/{}/subscription-metadata", upstream.id);
+    let (_, detail) = fixture.get(&path).await?;
+    let organization = &detail["organization_metadata"];
+    assert_eq!(organization["account_email"], "ada@example.test");
+    assert_eq!(organization["account_display_name"], "Ada");
+    fixture
+        .assert_inventory_email(upstream.id, organization)
+        .await?;
+
+    let tokens = AeadEncryptedField::encrypt(
+        &fixture.aead,
+        &fixture.bundle(&upstream),
+        upstream.id.as_bytes(),
+    )?;
+    fixture
+        .storage
+        .store_oauth_tokens(upstream.id, upstream.revision, tokens, false)
+        .await?;
+    let (_, detail) = fixture.get(&path).await?;
+    let organization = &detail["organization_metadata"];
+    assert_eq!(organization["organization_name"], "Own");
+    assert_eq!(organization["account_email"], Value::Null);
+    assert_eq!(organization["account_display_name"], Value::Null);
+    assert!(
+        detail["subscription_metadata"]
+            .get("account_email")
+            .is_none()
+    );
+    fixture
+        .assert_inventory_email(upstream.id, organization)
+        .await?;
     Ok(())
 }
 
@@ -2460,6 +2652,7 @@ async fn project_only_gemini_credential_reads_generation_bound_metadata()
             upstream_id: id, organization_uuid: None, organization_role: None, workspace_role: None,
             observed_at_unix_millis: i64::try_from(NOW * 1_000)?,
             last_error: None, raw_roles: None,
+            account_email: None,
             raw_bootstrap: Some(json!({
                 "oauth_account_generation": upstream.oauth_token_generation,
                 "oauth_account": {
@@ -2493,6 +2686,7 @@ async fn project_only_gemini_credential_reads_generation_bound_metadata()
                 .get(&format!("/admin/v1/upstreams/{id}/{surface}"))
                 .await?;
             assert_eq!(status, StatusCode::OK);
+            fixture.assert_inventory_email(id, &body).await?;
             if replacement.is_some() {
                 assert_eq!(body["account_name"], Value::Null);
                 assert_eq!(body["account_email"], Value::Null);

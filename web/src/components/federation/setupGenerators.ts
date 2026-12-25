@@ -1,8 +1,10 @@
 import type {
-  FederationIssuer,
+  ConnectIssuer,
+  ConnectRule,
+  FederationJitTemplate,
   FederationMappingMode,
-  FederationRule,
 } from '../../lib/api';
+import { accountHost, consoleSteps } from './consoleSteps';
 
 export type SetupAudience = 'user' | 'admin';
 export type UserAuthMode =
@@ -20,8 +22,8 @@ export interface UserOnboardingInput {
   authMode: UserAuthMode;
   profileName?: string;
   configPath?: string;
-  issuer?: FederationIssuer | null;
-  rule?: FederationRule | null;
+  issuer?: ConnectIssuer | null;
+  rule?: ConnectRule | null;
   cfAppUrl?: string;
   oidcClientId?: string;
   assertionFilePath?: string;
@@ -38,6 +40,28 @@ export interface AdminSetupInput {
   fallbackSubjectClaim?: string;
   matchHint?: string;
   allowUnrestricted?: boolean;
+  /** Which account at the provider: Okta address, or Entra domain or tenant ID. */
+  account?: string;
+  /** Blank: `<preset>-default`. */
+  issuerName?: string;
+  /** Overrides the key address derived from the preset. */
+  jwksUri?: string;
+  inlineJwks?: string;
+  /** Whether the new provider starts switched on. Default true. */
+  issuerEnabled?: boolean;
+  /**
+   * What the operator set on the rule; anything left out gets the default.
+   * Null leaves the rule for later.
+   */
+  rule?: {
+    name?: string;
+    tokenTtlSecs?: number;
+    targetPrincipalId?: string;
+    jitTemplate?: FederationJitTemplate;
+    enabled: boolean;
+  } | null;
+  /** Names of settings whose typed value is unusable and was left out. */
+  unusable?: readonly string[];
 }
 
 export interface ManualSnippet {
@@ -498,7 +522,7 @@ function shellConfigPathExpr(configPath: string): string {
 }
 
 export function inferAuthModeForIssuer(
-  issuer?: FederationIssuer | null,
+  issuer?: ConnectIssuer | null,
 ): UserAuthMode {
   if (!issuer) return 'cloudflare_access';
   if (issuer.proxy_header?.trim()) return 'proxy_header';
@@ -543,6 +567,10 @@ export function parseAndValidateMatchClaims(
         claims: { exact_claims: { repository: '<owner>/<repo>' } },
         error: null,
       };
+    }
+    if (idpPreset === 'entra_id') {
+      // Entra ID does not say whether an email was verified.
+      return { claims: { exact_claims: { tid: '<tenant-id>' } }, error: null };
     }
     if (idpPreset === 'cloudflare_access') {
       return {
@@ -928,19 +956,18 @@ export function buildUserOnboardingPrompt(input: UserOnboardingInput): string {
   ].join('\n');
 }
 
-export function buildAdminSetupPrompt(input: AdminSetupInput): string {
-  const adminUrl = normalizeBaseUrl(
-    input.adminUrl,
-    'https://<your-cc-lb-admin>',
-  );
-  const proxyUrl = normalizeBaseUrl(
-    input.proxyUrl || input.adminUrl,
-    'https://<your-cc-lb-host>',
-  );
+/** The records both setup outputs describe, with placeholders for blanks. */
+function resolveAdminSetup(
+  input: AdminSetupInput,
+  issuerIdPlaceholder: string,
+) {
   const preset = IDP_PRESETS[input.idpPreset];
   const issuerUrl =
     input.customIssuerUrl?.trim() || preset.issuerUrlPlaceholder;
-  const effectiveJwksUri = resolveEffectiveJwksUri(preset, issuerUrl);
+  const inlineJwks = input.inlineJwks?.trim();
+  const jwksUri =
+    input.jwksUri?.trim() ||
+    (inlineJwks ? null : resolveEffectiveJwksUri(preset, issuerUrl));
   const parsedAudiences = (input.customAudiences ?? '')
     .split(/[\n,]/)
     .map((s) => s.trim())
@@ -951,17 +978,17 @@ export function buildAdminSetupPrompt(input: AdminSetupInput): string {
   const fallbackSubjectClaim = normalizeAndValidateFallbackSubjectClaim(
     input.fallbackSubjectClaim,
   ).value;
-
   const issuerPayload = {
-    name: `${preset.id}-default`,
+    name: input.issuerName?.trim() || `${preset.id}-default`,
     issuer_url: issuerUrl,
-    ...(effectiveJwksUri ? { jwks_uri: effectiveJwksUri } : {}),
+    ...(jwksUri ? { jwks_uri: jwksUri } : {}),
+    ...(inlineJwks ? { inline_jwks: inlineJwks } : {}),
     ...(proxyHeader ? { proxy_header: proxyHeader } : {}),
     ...(fallbackSubjectClaim
       ? { fallback_subject_claim: fallbackSubjectClaim }
       : {}),
     audiences,
-    enabled: true,
+    enabled: input.issuerEnabled ?? true,
   };
 
   const { claims: parsedMatchClaims } = parseAndValidateMatchClaims(
@@ -969,34 +996,119 @@ export function buildAdminSetupPrompt(input: AdminSetupInput): string {
     input.idpPreset,
     input.allowUnrestricted,
   );
+  const { rule } = input;
   const matchClaims =
-    fallbackSubjectClaim && input.mappingMode === 'explicit_principal'
+    !rule && fallbackSubjectClaim && input.mappingMode === 'explicit_principal'
       ? { ...parsedMatchClaims, allow_fallback_subject: true }
       : parsedMatchClaims;
-  const mappingPayload =
-    input.mappingMode === 'jit_human'
-      ? {
-          issuer_id: '<issuer-id-from-step-2>',
-          name: 'default-human-jit',
-          match_claims: matchClaims,
-          mapping_mode: 'jit_human',
-          jit_template: {
-            allowed_models: [],
-            allowed_upstreams: [],
-            default_limits: [],
-          },
-          token_ttl_secs: 900,
-          enabled: true,
-        }
+  const template = rule?.jitTemplate;
+  const jitTemplate = {
+    ...(template?.name_prefix ? { name_prefix: template.name_prefix } : {}),
+    // The server names principals by email unless told otherwise.
+    ...(template?.name_source && template.name_source !== 'email'
+      ? { name_source: template.name_source }
+      : {}),
+    allowed_models: template?.allowed_models ?? [],
+    allowed_upstreams: template?.allowed_upstreams ?? [],
+    default_limits: template?.default_limits ?? [],
+  };
+  const jit = input.mappingMode === 'jit_human';
+  const rulePayload = {
+    issuer_id: issuerIdPlaceholder,
+    name:
+      rule?.name?.trim() || (jit ? 'default-human-jit' : 'default-explicit'),
+    match_claims: matchClaims,
+    mapping_mode: input.mappingMode,
+    ...(jit
+      ? { jit_template: jitTemplate }
       : {
-          issuer_id: '<issuer-id-from-step-2>',
-          name: 'default-explicit',
-          match_claims: matchClaims,
-          mapping_mode: 'explicit_principal',
-          target_principal_id: '<existing-principal-uuid>',
-          token_ttl_secs: 900,
-          enabled: true,
-        };
+          target_principal_id:
+            rule?.targetPrincipalId || '<existing-principal-uuid>',
+        }),
+    token_ttl_secs: rule?.tokenTtlSecs ?? 900,
+    enabled: rule?.enabled ?? true,
+  };
+  return {
+    preset,
+    issuerPayload,
+    rulePayload,
+    jitTemplate,
+    proxyHeader,
+    fallbackSubjectClaim,
+  };
+}
+
+/** Every `<placeholder>` in a value, with the scheme and the parts it joins. */
+function placeholdersIn(value: unknown): string[] {
+  return (
+    JSON.stringify(value).match(
+      /(?:https:\/\/)?<[^<>"\\]+>(?:\/<[^<>"\\]+>)*/g,
+    ) ?? []
+  );
+}
+
+const ADMIN_URL_PLACEHOLDER = 'https://<your-cc-lb-admin>';
+
+/** One line for each value that only the reader of the prompt can give. */
+function askForLines(
+  { idpPreset, rule, unusable = [] }: AdminSetupInput,
+  adminUrl: string,
+  proxyUrl: string,
+  issuerUrl: string,
+  { match_claims, target_principal_id }: Record<string, unknown>,
+): string[] {
+  const { issuerUrlPlaceholder } = IDP_PRESETS[idpPreset];
+  // These are found, or asked for, in the provider's own steps.
+  const found = placeholdersIn(issuerUrlPlaceholder);
+  const open = placeholdersIn([
+    adminUrl,
+    proxyUrl,
+    issuerUrl,
+    ...(rule === null ? [] : [match_claims, target_principal_id ?? '']),
+  ]).filter((placeholder) => !found.includes(placeholder));
+  // The one example address that does not look like a placeholder.
+  if (idpPreset === 'custom_oidc' && issuerUrl === issuerUrlPlaceholder) {
+    open.push(issuerUrl);
+  }
+  return [
+    ...[...new Set(open)].map((placeholder) =>
+      placeholder === ADMIN_URL_PLACEHOLDER
+        ? `- \`${placeholder}\`: ask me for this value. Accept only https://, or http:// on a loopback host, because the admin token is sent there.`
+        : `- \`${placeholder}\`: ask me for this value.`,
+    ),
+    ...unusable.map((name) => `- ${name}: ask me for this value.`),
+  ];
+}
+
+export function buildAdminSetupPrompt(input: AdminSetupInput): string {
+  const adminUrl = normalizeBaseUrl(input.adminUrl, ADMIN_URL_PLACEHOLDER);
+  const proxyUrl = normalizeBaseUrl(
+    input.proxyUrl || input.adminUrl,
+    'https://<your-cc-lb-host>',
+  );
+  const {
+    preset,
+    issuerPayload,
+    rulePayload,
+    proxyHeader,
+    fallbackSubjectClaim,
+  } = resolveAdminSetup(input, '<issuer-id-from-step-2>');
+  const withRule = input.rule !== null;
+  const claims = rulePayload.match_claims;
+  const { steps, docs, browser } = consoleSteps({
+    preset: preset.id,
+    proxyUrl,
+    account: accountHost(input.account),
+    issuerUrl: issuerPayload.issuer_url,
+    issuerKnown: issuerPayload.issuer_url !== preset.issuerUrlPlaceholder,
+    hasAudience: Boolean(input.customAudiences?.trim()),
+    proxyHeader,
+    claims,
+    workload:
+      input.mappingMode === 'explicit_principal' &&
+      !claims.email &&
+      !claims.email_domain,
+  });
 
   return [
     'Configure proxy federation on cc-lb via the Admin REST API, then verify and prepare client onboarding.',
@@ -1006,6 +1118,22 @@ export function buildAdminSetupPrompt(input: AdminSetupInput): string {
     `- Proxy base URL (for exchange verification and client handoff): \`${proxyUrl}\``,
     '- Admin authentication: use `$CC_LB_ADMIN_TOKEN` (never echo secrets to stdout)',
     `- IdP preset: ${preset.label} — ${preset.notes}`,
+    ...askForLines(
+      input,
+      adminUrl,
+      proxyUrl,
+      issuerPayload.issuer_url,
+      rulePayload,
+    ),
+    '',
+    `Before the steps, prepare ${preset.label}${browser ? ' in its own console, using your browser tool' : ''}:`,
+    '- Never ask me for a password, token or client secret in this chat, and never print, copy or save one.',
+    '- When a page asks for a sign-in, a second factor, a CAPTCHA or a consent, stop and leave the browser to me. Continue when I say so.',
+    '- Before each change at the identity provider, tell me exactly what you will create or change, and wait for my yes.',
+    ...steps.map((step) => `- ${step}`),
+    ...(docs.length > 0
+      ? [`- Official documentation: ${docs.join(' , ')}`]
+      : []),
     '',
     'Steps:',
     `1. Inspect current state with \`GET ${adminUrl}/admin/v1/federation/issuers\`, \`/rules\`, and \`/signing-keys\` (on a fresh deployment, the first active Ed25519 key is minted on demand during the first token exchange or via explicit \`POST /admin/v1/federation/signing-keys/rotate\`).`,
@@ -1016,11 +1144,20 @@ export function buildAdminSetupPrompt(input: AdminSetupInput): string {
     '```json',
     JSON.stringify(issuerPayload, null, 2),
     '```',
-    `3. Verify step 2 produced a non-empty \`issuer_id\`, then create the mapping rule via \`POST ${adminUrl}/admin/v1/federation/rules\` (or update an existing rule on that exact issuer with \`PATCH ${adminUrl}/admin/v1/federation/rules/{id}\` and revision${fallbackSubjectClaim ? '; fallback-subject tokens require `mapping_mode: "explicit_principal"` with `match_claims.sub_exact` and `match_claims.allow_fallback_subject: true`' : ''}):`,
-    '```json',
-    JSON.stringify(mappingPayload, null, 2),
-    '```',
-    `4. Confirm \`GET ${adminUrl}/admin/v1/federation/issuers\` and \`/rules\` show \`enabled: true\`, verify signing keys via \`GET ${adminUrl}/admin/v1/federation/signing-keys\` (first key mints on first \`POST ${proxyUrl}/v1/oauth/token\` exchange unless explicitly rotated with \`POST /admin/v1/federation/signing-keys/rotate\`), and hand off the \`User onboarding\` configuration without printing raw tokens.`,
+    ...(withRule
+      ? [
+          `3. Verify step 2 produced a non-empty \`issuer_id\`, then create the mapping rule via \`POST ${adminUrl}/admin/v1/federation/rules\` (or update an existing rule on that exact issuer with \`PATCH ${adminUrl}/admin/v1/federation/rules/{id}\` and revision${fallbackSubjectClaim ? '; fallback-subject tokens require `mapping_mode: "explicit_principal"` with `match_claims.sub_exact` and `match_claims.allow_fallback_subject: true`' : ''}):`,
+          '```json',
+          JSON.stringify(rulePayload, null, 2),
+          '```',
+          ...(!issuerPayload.enabled && rulePayload.enabled
+            ? [
+                '   - If the issuer already existed and is enabled, STOP and ask me first: the rule would take effect immediately.',
+              ]
+            : []),
+        ]
+      : ['3. Do not create a mapping rule. I add it later.']),
+    `4. Confirm \`GET ${adminUrl}/admin/v1/federation/issuers\` and \`/rules\` show ${issuerPayload.enabled && (!withRule || rulePayload.enabled) ? '`enabled: true`' : 'the `enabled` values above'}, verify signing keys via \`GET ${adminUrl}/admin/v1/federation/signing-keys\` (first key mints on first \`POST ${proxyUrl}/v1/oauth/token\` exchange unless explicitly rotated with \`POST /admin/v1/federation/signing-keys/rotate\`), and hand off the \`User onboarding\` configuration without printing raw tokens.`,
   ].join('\n');
 }
 
@@ -1401,78 +1538,54 @@ export function buildUserManualSnippets(
   ];
 }
 
+function buildTomlRuleTarget(
+  { mappingMode, rule }: AdminSetupInput,
+  template: FederationJitTemplate,
+): string[] {
+  if (mappingMode === 'explicit_principal') {
+    return [
+      rule?.targetPrincipalId
+        ? `target_principal_id = ${tomlQuote(rule.targetPrincipalId)}`
+        : 'target_principal_name = "<existing-principal-name>"',
+    ];
+  }
+  const list = (values: readonly string[]) =>
+    `[${values.map((value) => tomlQuote(value)).join(', ')}]`;
+  const limits = template.default_limits.map(
+    (limit) =>
+      `{ kind = ${tomlQuote(limit.kind)}, window_secs = ${limit.window_secs}, cap_micros = ${limit.cap_micros} }`,
+  );
+  return [
+    '[federation.rules.jit_template]',
+    ...(template.name_prefix
+      ? [`name_prefix = ${tomlQuote(template.name_prefix)}`]
+      : []),
+    ...(template.name_source
+      ? [`name_source = ${tomlQuote(template.name_source)}`]
+      : []),
+    `allowed_models = ${list(template.allowed_models)}`,
+    `allowed_upstreams = ${list(template.allowed_upstreams)}`,
+    ...(limits.length > 0 ? [`default_limits = [${limits.join(', ')}]`] : []),
+  ];
+}
+
 export function buildAdminManualSnippets(
   input: AdminSetupInput,
 ): ManualSnippet[] {
-  const adminUrl = normalizeBaseUrl(
-    input.adminUrl,
-    'https://<your-cc-lb-admin>',
-  );
+  const adminUrl = normalizeBaseUrl(input.adminUrl, ADMIN_URL_PLACEHOLDER);
   const proxyUrl = normalizeBaseUrl(
     input.proxyUrl || input.adminUrl,
     'https://<your-cc-lb-host>',
   );
-  const preset = IDP_PRESETS[input.idpPreset];
-  const issuerUrl =
-    input.customIssuerUrl?.trim() || preset.issuerUrlPlaceholder;
-  const effectiveJwksUri = resolveEffectiveJwksUri(preset, issuerUrl);
-  const parsedAudiences = (input.customAudiences ?? '')
-    .split(/[\n,]/)
-    .map((s) => s.trim())
-    .filter(Boolean);
-  const audiences =
-    parsedAudiences.length > 0 ? parsedAudiences : [preset.audienceExample];
-  const { claims: parsedMatchClaims } = parseAndValidateMatchClaims(
-    input.matchHint,
-    input.idpPreset,
-    input.allowUnrestricted,
-  );
-
-  const issuerName = `${preset.id}-default`;
-  const proxyHeader = normalizeAndValidateProxyHeader(input.proxyHeader).value;
-  const fallbackSubjectClaim = normalizeAndValidateFallbackSubjectClaim(
-    input.fallbackSubjectClaim,
-  ).value;
-  const matchClaims =
-    fallbackSubjectClaim && input.mappingMode === 'explicit_principal'
-      ? { ...parsedMatchClaims, allow_fallback_subject: true }
-      : parsedMatchClaims;
-  const issuerPayload = {
-    name: issuerName,
-    issuer_url: issuerUrl,
-    ...(effectiveJwksUri ? { jwks_uri: effectiveJwksUri } : {}),
-    ...(proxyHeader ? { proxy_header: proxyHeader } : {}),
-    ...(fallbackSubjectClaim
-      ? { fallback_subject_claim: fallbackSubjectClaim }
-      : {}),
-    audiences,
-    enabled: true,
-  };
-
-  const rulePayloadForShell =
-    input.mappingMode === 'jit_human'
-      ? {
-          issuer_id: '$ISSUER_ID',
-          name: 'default-human-jit',
-          match_claims: matchClaims,
-          mapping_mode: 'jit_human',
-          jit_template: {
-            allowed_models: [],
-            allowed_upstreams: [],
-            default_limits: [],
-          },
-          token_ttl_secs: 900,
-          enabled: true,
-        }
-      : {
-          issuer_id: '$ISSUER_ID',
-          name: 'default-explicit',
-          match_claims: matchClaims,
-          mapping_mode: 'explicit_principal',
-          target_principal_id: '<existing-principal-uuid>',
-          token_ttl_secs: 900,
-          enabled: true,
-        };
+  const {
+    preset,
+    issuerPayload,
+    rulePayload: rulePayloadForShell,
+    jitTemplate,
+    proxyHeader,
+    fallbackSubjectClaim,
+  } = resolveAdminSetup(input, '$ISSUER_ID');
+  const withRule = input.rule !== null;
 
   const issuerEndpoint = `${adminUrl}/admin/v1/federation/issuers`;
   const rulesEndpoint = `${adminUrl}/admin/v1/federation/rules`;
@@ -1480,8 +1593,8 @@ export function buildAdminManualSnippets(
   const issuerCurl = [
     'set -euo pipefail',
     `ISSUERS_URL=${shellSingleQuote(issuerEndpoint)}`,
-    `TARGET_URL=${shellSingleQuote(issuerUrl)}`,
-    `TARGET_NAME=${shellSingleQuote(issuerName)}`,
+    `TARGET_URL=${shellSingleQuote(issuerPayload.issuer_url)}`,
+    `TARGET_NAME=${shellSingleQuote(issuerPayload.name)}`,
     'existing_json="$(curl -fsS --globoff -H "Authorization: Bearer $CC_LB_ADMIN_TOKEN" "$ISSUERS_URL")"',
     'ISSUER_ID="$(printf \'%s\\n\' "$existing_json" | jq -r --arg url "$TARGET_URL" \'.issuers[]? | select(.issuer_url == $url) | .id\' | head -n 1)"',
     'if [ -z "$ISSUER_ID" ]; then',
@@ -1538,52 +1651,66 @@ export function buildAdminManualSnippets(
       : []),
     'fi',
     'if [ -z "$ISSUER_ID" ]; then',
-    '  echo "Failed to resolve ISSUER_ID; aborting before creating mapping rule." >&2',
+    `  echo "Failed to resolve ISSUER_ID${withRule ? '; aborting before creating mapping rule' : ''}." >&2`,
     '  exit 1',
     'fi',
-    '',
-    '# Create the mapping rule bound to verified $ISSUER_ID:',
-    `rule_body="$(jq -nc --arg issuer_id "$ISSUER_ID" --argjson tpl ${shellSingleQuote(JSON.stringify(rulePayloadForShell))} '$tpl + {issuer_id: $issuer_id}')"`,
-    `curl -fsS --globoff -X POST ${shellSingleQuote(rulesEndpoint)} \\`,
-    '  -H "Authorization: Bearer $CC_LB_ADMIN_TOKEN" \\',
-    '  -H "content-type: application/json" \\',
-    '  -d "$rule_body"',
+    // Asked for a provider that is off, but this address may be live already.
+    ...(withRule && !issuerPayload.enabled
+      ? [
+          'if printf \'%s\\n\' "$existing_json" | jq -e --arg id "$ISSUER_ID" \'any(.issuers[]?; .id == $id and .enabled)\' >/dev/null && [ "${ALLOW_LIVE_RULE:-0}" != "1" ]; then',
+          '  echo "Issuer $ISSUER_ID already exists and is on, so a rule would take effect now; set ALLOW_LIVE_RULE=1 to continue." >&2',
+          '  exit 1',
+          'fi',
+        ]
+      : []),
+    ...(withRule
+      ? [
+          '',
+          '# Create the mapping rule bound to verified $ISSUER_ID:',
+          `rule_body="$(jq -nc --arg issuer_id "$ISSUER_ID" --argjson tpl ${shellSingleQuote(JSON.stringify(rulePayloadForShell))} '$tpl + {issuer_id: $issuer_id}')"`,
+          `curl -fsS --globoff -X POST ${shellSingleQuote(rulesEndpoint)} \\`,
+          '  -H "Authorization: Bearer $CC_LB_ADMIN_TOKEN" \\',
+          '  -H "content-type: application/json" \\',
+          '  -d "$rule_body"',
+        ]
+      : []),
   ].join('\n');
 
-  const tomlRuleSpecific =
-    input.mappingMode === 'jit_human'
-      ? [
-          '[federation.rules.jit_template]',
-          'allowed_models = []',
-          'allowed_upstreams = []',
-        ]
-      : ['target_principal_name = "<existing-principal-name>"'];
+  const tomlRuleTarget = buildTomlRuleTarget(input, jitTemplate);
+  const tomlRule = [
+    '',
+    '[[federation.rules]]',
+    `issuer_id = ${tomlQuote(issuerPayload.name)}`,
+    `name = ${tomlQuote(rulePayloadForShell.name)}`,
+    `mapping_mode = ${tomlQuote(input.mappingMode)}`,
+    `token_ttl_secs = ${rulePayloadForShell.token_ttl_secs}`,
+    `enabled = ${rulePayloadForShell.enabled}`,
+    ...(input.mappingMode === 'explicit_principal' ? tomlRuleTarget : []),
+    '',
+    ...buildTomlMatchClaimsLines(rulePayloadForShell.match_claims),
+    ...(input.mappingMode === 'jit_human' ? ['', ...tomlRuleTarget] : []),
+  ];
 
   const tomlSeed = [
     '[federation]',
     'enabled = true',
     '',
     '[[federation.issuers]]',
-    `name = ${tomlQuote(issuerName)}`,
-    `issuer_url = ${tomlQuote(issuerUrl)}`,
-    ...(effectiveJwksUri ? [`jwks_uri = ${tomlQuote(effectiveJwksUri)}`] : []),
+    `name = ${tomlQuote(issuerPayload.name)}`,
+    `issuer_url = ${tomlQuote(issuerPayload.issuer_url)}`,
+    ...(issuerPayload.jwks_uri
+      ? [`jwks_uri = ${tomlQuote(issuerPayload.jwks_uri)}`]
+      : []),
+    ...(issuerPayload.inline_jwks
+      ? [`inline_jwks = ${tomlQuote(issuerPayload.inline_jwks)}`]
+      : []),
     ...(proxyHeader ? [`proxy_header = ${tomlQuote(proxyHeader)}`] : []),
     ...(fallbackSubjectClaim
       ? [`fallback_subject_claim = ${tomlQuote(fallbackSubjectClaim)}`]
       : []),
-    `audiences = [${audiences.map((a) => tomlQuote(a)).join(', ')}]`,
-    'enabled = true',
-    '',
-    '[[federation.rules]]',
-    `issuer_id = ${tomlQuote(issuerName)}`,
-    `name = ${tomlQuote(input.mappingMode === 'jit_human' ? 'default-human-jit' : 'default-explicit')}`,
-    `mapping_mode = ${tomlQuote(input.mappingMode)}`,
-    'token_ttl_secs = 900',
-    'enabled = true',
-    ...(input.mappingMode === 'explicit_principal' ? tomlRuleSpecific : []),
-    '',
-    ...buildTomlMatchClaimsLines(matchClaims),
-    ...(input.mappingMode === 'jit_human' ? ['', ...tomlRuleSpecific] : []),
+    `audiences = [${issuerPayload.audiences.map((a) => tomlQuote(a)).join(', ')}]`,
+    `enabled = ${issuerPayload.enabled}`,
+    ...(withRule ? tomlRule : []),
   ].join('\n');
 
   const rotateEndpoint = `${adminUrl}/admin/v1/federation/signing-keys/rotate`;

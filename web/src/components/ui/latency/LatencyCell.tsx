@@ -1,11 +1,6 @@
 import { type ReactNode, useId } from 'react';
-import {
-  fmtBytes,
-  fmtMs,
-  fmtMsCompact,
-  fmtSetupMs,
-  resolveRequestProtocol,
-} from '../../../lib/format';
+import { resolveRequestProtocol } from '../../../lib/format';
+import { share, useNumbers } from '../../../lib/numbers';
 import type { RequestEventWithPhase } from '../../../lib/RequestEventTypes';
 import { MetricCell } from '../MetricCell';
 import { cx } from '../primitives';
@@ -20,9 +15,9 @@ import {
   latencyResponsibilityDescription,
 } from './computeStageGroups';
 
-function pctOf(value: number | null | undefined, denom: number): number {
-  if (denom <= 0 || value == null || value <= 0) return 0;
-  return Math.round((value / denom) * 100);
+/** Whole percent of the duration; a positive part never reads as 0%. */
+function pctOf(value: number | null | undefined, denom: number): string {
+  return share(denom > 0 && value != null ? Math.max(0, value) / denom : 0);
 }
 
 interface SectionItem {
@@ -53,6 +48,7 @@ function Section({
   description?: string;
 }) {
   const descriptionId = useId();
+  const numbers = useNumbers();
   const visibleItems = items.filter(
     (item) => item.value != null && (item.value > 0 || item.showZero === true),
   );
@@ -86,10 +82,10 @@ function Section({
           {pill}
         </span>
         <span className="tabular-nums text-text w-16 text-right">
-          {fmtMs(total)}
+          {numbers.millis(total)}
         </span>
         <span className="tabular-nums text-text-faint w-9 text-right">
-          {pctOf(total, duration)}%
+          {pctOf(total, duration)}
         </span>
       </div>
       {visibleItems.length > 0 && (
@@ -111,10 +107,12 @@ function Section({
                 {item.label}
               </span>
               <span className="tabular-nums text-text-muted w-16 text-right">
-                {item.setupTiming ? fmtSetupMs(item.value) : fmtMs(item.value)}
+                {numbers.millis(item.value, {
+                  fine: item.setupTiming === true,
+                })}
               </span>
               <span className="tabular-nums text-text-faint w-9 text-right">
-                {pctOf(item.value, duration)}%
+                {pctOf(item.value, duration)}
               </span>
             </div>
           ))}
@@ -150,7 +148,8 @@ export function LatencyCell({
     hasRequestBodyBreakdown,
     hasResponseBodyBreakdown,
   } = attribution;
-  const { value, unit } = fmtMsCompact(e._phase === 'final' ? duration : 0);
+  const numbers = useNumbers();
+  const took = numbers.latency(e._phase === 'final' ? duration : null);
   const setup_overhead_ms = deriveSetupOverhead(e);
   const hasSetupBreakdown = hasSetupTimingBreakdown(e);
   const internalPreItems: SectionItem[] = hasSetupBreakdown
@@ -211,15 +210,15 @@ export function LatencyCell({
   );
   const responsibilityStages = attribution.responsibilities
     .filter((group) => group.observed && group.valueMs > 0)
-    .map((group) => `${group.label} ${fmtMs(group.valueMs)}`);
+    .map((group) => `${group.label} ${numbers.millis(group.valueMs)}`);
   const sparklineLabel = `Latency by responsibility: ${responsibilityStages.join(', ')}`;
   const triggerStages = [
     ...responsibilityStages,
     ...(e.request_body_bytes != null && !isRenewal
-      ? [`Ingress body ${fmtBytes(e.request_body_bytes)}`]
+      ? [`Ingress body ${numbers.bytesHuman(e.request_body_bytes)}`]
       : []),
   ];
-  const triggerLabel = `Latency ${value} ${unit}, show breakdown`;
+  const triggerLabel = `Took ${took}, show breakdown`;
 
   const proxySections = (
     <div className="flex flex-col">
@@ -235,16 +234,12 @@ export function LatencyCell({
             value: e.request_body_wait_ms,
             showZero: e.request_body_wait_ms != null,
             setupTiming: true,
-            description:
-              'Client pacing, downstream transit, and runtime scheduling while receiving the request body.',
           },
           {
             label: 'Response poll gap',
             value: e.response_body_downstream_poll_gap_ms,
             showZero: e.response_body_downstream_poll_gap_ms != null,
             setupTiming: true,
-            description:
-              'Downstream consumer, backpressure, and scheduler gap between response polls.',
           },
         ]}
         pill={null}
@@ -336,17 +331,12 @@ export function LatencyCell({
             label: isWebsocket ? 'First frame wait' : 'Header wait',
             value: e.upstream_ttfb_ms != null ? upstream_wait_ms : undefined,
             showZero: e.upstream_ttfb_ms != null,
-            description: isWebsocket
-              ? 'Provider generation and transit wait until the first WebSocket response frame arrives.'
-              : 'Combined provider generation, upstream transit, and runtime scheduling until response headers arrive.',
           },
           {
             label: 'Response body wait',
             value: e.response_body_wait_ms,
             showZero: e.response_body_wait_ms != null,
             setupTiming: true,
-            description:
-              'Combined provider generation, upstream transit, and runtime scheduling between response-body frames.',
           },
         ]}
         showZero={e.upstream_ttfb_ms != null || e.response_body_wait_ms != null}
@@ -363,7 +353,11 @@ export function LatencyCell({
         />
       ) : null}
       <Section
-        title={LATENCY_RESPONSIBILITY_META.unattributed.label}
+        title={
+          attribution.responsibilities.find(
+            (group) => group.key === 'unattributed',
+          )?.label ?? LATENCY_RESPONSIBILITY_META.unattributed.label
+        }
         color={LATENCY_RESPONSIBILITY_META.unattributed.color}
         description={unattributedDescription}
         duration={duration}
@@ -373,8 +367,7 @@ export function LatencyCell({
             label: 'Retry overhead',
             value: e.retry_overhead_ms,
             setupTiming: true,
-            description:
-              'One aggregate across prior attempts; its cc-lb, network, and upstream portions cannot be separated.',
+            description: 'All earlier attempts together.',
           },
           {
             label: hasRequestBodyBreakdown
@@ -395,8 +388,6 @@ export function LatencyCell({
           {
             label: 'Other lifecycle time',
             value: topLevelResidual,
-            description:
-              'Residual time with no finer timing witness available for responsibility attribution.',
           },
         ]}
       />
@@ -425,7 +416,7 @@ export function LatencyCell({
       />
       {e.request_body_bytes != null && !isRenewal ? (
         <div className="text-caption text-text-faint mb-2">
-          Ingress body: {fmtBytes(e.request_body_bytes)}
+          Ingress body: {numbers.bytesHuman(e.request_body_bytes)}
         </div>
       ) : null}
 
@@ -447,7 +438,7 @@ export function LatencyCell({
         <span className="h-2 w-2 shrink-0" />
         <span className="text-text-muted flex-1">Total</span>
         <span className="tabular-nums text-text w-16 text-right">
-          {fmtMs(duration)}
+          {numbers.millis(duration)}
         </span>
         <span className="tabular-nums text-text-faint w-9 text-right">
           {duration > 0 ? '100%' : '—'}
@@ -470,15 +461,7 @@ export function LatencyCell({
           {triggerStages.join(', ')}
         </span>
       ) : null}
-      {/* One right-aligned figure in tables; the card layout's `text-left`
-          on the cell pulls it (and the bar) to the row's left column. The
-          unit must not sit in a fixed-width left-aligned slot: a short unit
-          ('s') then leaves a visible gap between the figure and the bar's
-          right edge. */}
-      <span className="text-text">
-        {value}
-        <span className="text-text-muted">{unit ? ` ${unit}` : ''}</span>
-      </span>
+      {took}
     </MetricCell>
   );
 }

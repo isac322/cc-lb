@@ -1,10 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import {
-  overviewEventFilters,
-  overviewEventKinds,
-} from '../designs/default/OverviewPage';
 import type { DashboardUsageResponse } from '../lib/api';
 import { qk } from '../lib/queries';
+import { overviewEventKinds } from './LatestRequests';
 import { mergePrincipalProviderUsage } from './principalMerge';
 
 function usage(
@@ -67,12 +64,6 @@ describe('multi-provider overview principal merge', () => {
 });
 describe('overview request feeds', () => {
   it('uses provider-scoped endpoint taxonomy instead of one provider kind', () => {
-    expect(overviewEventFilters('gemini')).toEqual({
-      event_kind_set: expect.arrayContaining([
-        'gemini_generate_content',
-        'gemini_predict',
-      ]),
-    });
     expect(overviewEventKinds('gemini')).toEqual(
       expect.arrayContaining(['gemini_generate_content', 'gemini_predict']),
     );

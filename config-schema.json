@@ -1338,7 +1338,7 @@
           "type": "integer",
           "format": "uint64",
           "default": 5,
-          "minimum": 0
+          "minimum": 1
         },
         "idle_timeout_secs": {
           "type": "integer",
@@ -1357,7 +1357,7 @@
           "type": "integer",
           "format": "uint32",
           "default": 10,
-          "minimum": 0
+          "minimum": 1
         },
         "max_lifetime_secs": {
           "type": "integer",
@@ -1395,6 +1395,7 @@
           "type": "integer",
           "format": "uint64",
           "default": 30,
+          "maximum": 2147483,
           "minimum": 0
         },
         "test_before_acquire": {
@@ -1621,7 +1622,7 @@
           "type": "integer",
           "format": "uint64",
           "default": 5,
-          "minimum": 0
+          "minimum": 1
         },
         "idle_timeout_secs": {
           "type": "integer",

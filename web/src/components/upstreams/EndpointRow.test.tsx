@@ -1,12 +1,14 @@
 import type { UseMutationResult } from '@tanstack/react-query';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import {
   cleanup,
   fireEvent,
-  render,
+  render as renderBare,
   screen,
   waitFor,
 } from '@testing-library/react';
-import { toast } from 'sonner';
+import type { ReactElement } from 'react';
+import { Toaster, toast } from 'sonner';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { ApiError, type UpstreamDestinationRequest } from '../../lib/api';
 import { AuthSessionProvider } from '../../lib/authSession';
@@ -15,11 +17,21 @@ import * as queries from '../../lib/queries';
 import {
   failedMutation,
   idleMutation,
-  mutationContext,
   pendingMutation,
 } from '../../lib/test-utils/hook-results';
 import { createSdkTestAgent } from '../../lib/test-utils/ui-sdk';
 import { EndpointRow } from './EndpointRow';
+
+const render = (ui: ReactElement) =>
+  renderBare(ui, {
+    wrapper: ({ children }) => (
+      <QueryClientProvider client={new QueryClient()}>
+        {children}
+      </QueryClientProvider>
+    ),
+  });
+
+vi.mock('@tanstack/react-router', () => import('../../lib/test-utils/router'));
 
 vi.mock('../../lib/queries', async () => {
   const actual = (await vi.importActual('../../lib/queries')) as typeof queries;
@@ -58,21 +70,19 @@ const mutateAsync = vi.fn<UpdateMutation['mutateAsync']>();
 const fns = { mutate, mutateAsync };
 let updateMutation: UpdateMutation = idleMutation(fns);
 
-/** A `mutate` that settles with `updated` as the server's answer. */
-const succeedWith =
-  (updated: Upstream): UpdateMutation['mutate'] =>
-  (vars, options) =>
-    options?.onSuccess?.(updated, vars, undefined, mutationContext);
-
 beforeEach(() => {
   vi.clearAllMocks();
   updateMutation = idleMutation(fns);
+  mutateAsync.mockReturnValue(new Promise(() => {}));
   vi.mocked(queries.useUpdateUpstreamDestination).mockImplementation(
     () => updateMutation,
   );
 });
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  toast.dismiss();
+});
 
 const input = () =>
   screen.getByPlaceholderText('https://proxy.example.com') as HTMLInputElement;
@@ -92,12 +102,11 @@ describe('EndpointRow default', () => {
               kind: kind === 'oauth' ? 'anthropic_oauth' : 'anthropic_api_key',
               base_url: base,
             }}
-            kind={kind}
           />,
         );
         const row = screen.getByTestId('upstream-endpoint-row');
         expect(row.textContent).toContain('Endpoint');
-        expect(row.textContent).toContain('Anthropic (default)');
+        expect(row.textContent).toContain('Anthropicdefault');
         expect(
           screen.getByRole('button', { name: 'Change endpoint' }),
         ).toBeDefined();
@@ -109,36 +118,24 @@ describe('EndpointRow default', () => {
     },
   );
   test.each([
-    ['openai_api_key', 'https://api.openai.com/', 'OpenAI', 'api_key'],
-    [
-      'openai_oauth',
-      'https://chatgpt.com/backend-api/codex',
-      'OpenAI',
-      'oauth',
-    ],
-    [
-      'gemini_api_key',
-      'https://generativelanguage.googleapis.com/',
-      'Gemini',
-      'api_key',
-    ],
+    ['openai_api_key', 'https://api.openai.com/', 'OpenAI'],
+    ['openai_oauth', 'https://chatgpt.com/backend-api/codex', 'OpenAI'],
+    ['gemini_api_key', 'https://generativelanguage.googleapis.com/', 'Gemini'],
     [
       'gemini_oauth',
       'https://cloudcode-pa.googleapis.com/v1internal',
       'Gemini',
-      'oauth',
     ],
   ] as const)(
     'recognizes the runtime default for %s',
-    (upstreamKind, baseUrl, label, kind) => {
+    (upstreamKind, baseUrl, label) => {
       render(
         <EndpointRow
           upstream={{ ...upstream, kind: upstreamKind, base_url: baseUrl }}
-          kind={kind}
         />,
       );
       const row = screen.getByTestId('upstream-endpoint-row');
-      expect(row.textContent).toContain(`${label} (default)`);
+      expect(row.textContent).toContain(`${label}default`);
       expect(row.textContent).not.toContain(baseUrl);
     },
   );
@@ -156,15 +153,12 @@ describe('EndpointRow default', () => {
       render(
         <EndpointRow
           upstream={{ ...upstream, kind: upstreamKind, base_url: baseUrl }}
-          kind={upstreamKind.endsWith('_oauth') ? 'oauth' : 'api_key'}
         />,
       );
       const row = screen.getByTestId('upstream-endpoint-row');
       expect(row.textContent).toContain(baseUrl);
       expect(row.textContent).not.toContain(
-        upstreamKind.startsWith('openai')
-          ? 'OpenAI (default)'
-          : 'Gemini (default)',
+        upstreamKind.startsWith('openai') ? 'OpenAIdefault' : 'Geminidefault',
       );
     },
   );
@@ -175,18 +169,15 @@ describe('EndpointRow default', () => {
   ] as const)(
     'saving the runtime default clears %s instead of storing it',
     (upstreamKind, baseUrl) => {
-      render(
-        <EndpointRow
-          upstream={{ ...upstream, kind: upstreamKind }}
-          kind="oauth"
-        />,
-      );
+      render(<EndpointRow upstream={{ ...upstream, kind: upstreamKind }} />);
       fireEvent.click(screen.getByRole('button', { name: 'Change endpoint' }));
       fireEvent.change(input(), { target: { value: baseUrl } });
-      fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Save endpoint' }));
 
-      expect(mutate).toHaveBeenCalledTimes(1);
-      expect(mutate.mock.calls[0][0].body).toEqual({ clear_base_url: true });
+      expect(mutateAsync).toHaveBeenCalledTimes(1);
+      expect(mutateAsync.mock.calls[0][0].body).toEqual({
+        clear_base_url: true,
+      });
     },
   );
 
@@ -202,49 +193,43 @@ describe('EndpointRow default', () => {
   ] as const)(
     'shows the native default endpoint for %s',
     (kind, provider, _endpoint) => {
-      render(
-        <EndpointRow
-          upstream={{ ...upstream, kind, base_url: null }}
-          kind={kind.endsWith('_oauth') ? 'oauth' : 'api_key'}
-        />,
-      );
+      render(<EndpointRow upstream={{ ...upstream, kind, base_url: null }} />);
       const row = screen.getByTestId('upstream-endpoint-row');
-      expect(row.textContent).toContain(`${provider} (default)`);
+      expect(row.textContent).toContain(`${provider}default`);
       expect(row.textContent).not.toContain('Anthropic');
     },
   );
 
   test('Change opens an empty, focused editor; Cancel refocuses Change', async () => {
     const agent = createSdkTestAgent();
-    render(
-      <EndpointRow upstream={{ ...upstream, base_url: null }} kind="oauth" />,
-    );
+    render(<EndpointRow upstream={{ ...upstream, base_url: null }} />);
 
     fireEvent.click(screen.getByRole('button', { name: 'Change endpoint' }));
     expect(input().value).toBe('');
     expect(document.activeElement).toBe(input());
-    expect(
-      screen.getByText('Requests go here instead of Anthropic.'),
-    ).toBeDefined();
     expect(screen.queryByRole('button', { name: 'Use default' })).toBeNull();
     expect(
-      screen.getByRole('button', { name: 'Save' }).hasAttribute('disabled'),
+      screen
+        .getByRole('button', { name: 'Save endpoint' })
+        .hasAttribute('disabled'),
     ).toBe(true);
 
     fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
     expect(document.activeElement).toBe(
       screen.getByRole('button', { name: 'Change endpoint' }),
     );
-    expect(mutate).not.toHaveBeenCalled();
+    expect(mutateAsync).not.toHaveBeenCalled();
 
     fireEvent.click(screen.getByRole('button', { name: 'Change endpoint' }));
     fireEvent.change(input(), {
       target: { value: 'https://other.example.com' },
     });
-    expect(await agent.query({ kind: 'button', text: 'Save' })).toEqual(
+    expect(
+      await agent.query({ kind: 'button', text: 'Save endpoint' }),
+    ).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
-          label: 'Save',
+          label: 'Save endpoint',
           actions: expect.arrayContaining(['press']),
         }),
       ]),
@@ -254,7 +239,7 @@ describe('EndpointRow default', () => {
     expect(document.activeElement).toBe(
       screen.getByRole('button', { name: 'Change endpoint' }),
     );
-    expect(mutate).not.toHaveBeenCalled();
+    expect(mutateAsync).not.toHaveBeenCalled();
   });
 });
 
@@ -285,7 +270,7 @@ describe('EndpointRow custom', () => {
           }}
           refreshSession={async () => {}}
         >
-          <EndpointRow upstream={upstream} kind="api_key" />
+          <EndpointRow upstream={upstream} />
         </AuthSessionProvider>,
       );
       expect(screen.getByText(upstream.base_url!)).toBeDefined();
@@ -295,111 +280,102 @@ describe('EndpointRow custom', () => {
     },
   );
 
-  test('shows the URL in mono with the kind hint', () => {
-    render(<EndpointRow upstream={upstream} kind="api_key" />);
-    expect(screen.getByText('https://proxy.example.com').className).toContain(
-      'font-mono',
-    );
-    fireEvent.click(screen.getByRole('button', { name: 'Change endpoint' }));
-    expect(
-      screen.getByText('Requests and key checks go here instead of Anthropic.'),
-    ).toBeDefined();
-  });
-
   test.each([
     'https://api.anthropic.com/v1/',
     'https://api.anthropic.com/?x=1',
     'https://api.anthropic.com:8443',
   ])('a stored Anthropic near-miss %s stays custom', (base) => {
-    render(
-      <EndpointRow upstream={{ ...upstream, base_url: base }} kind="api_key" />,
-    );
+    render(<EndpointRow upstream={{ ...upstream, base_url: base }} />);
     const row = screen.getByTestId('upstream-endpoint-row');
     expect(row.textContent).toContain(base);
-    expect(row.textContent).not.toContain('Anthropic (default)');
+    expect(row.textContent).not.toContain('Anthropicdefault');
   });
 
   test('saving an Anthropic near-miss stores it instead of clearing', () => {
-    render(<EndpointRow upstream={upstream} kind="api_key" />);
+    render(<EndpointRow upstream={upstream} />);
     fireEvent.click(screen.getByRole('button', { name: 'Change endpoint' }));
     fireEvent.change(input(), {
       target: { value: 'https://api.anthropic.com/v1/' },
     });
     fireEvent.keyDown(input(), { key: 'Enter' });
-    expect(mutate).toHaveBeenCalledTimes(1);
-    expect(mutate.mock.calls[0][0].body).toEqual({
+    expect(mutateAsync).toHaveBeenCalledTimes(1);
+    expect(mutateAsync.mock.calls[0][0].body).toEqual({
       base_url: 'https://api.anthropic.com/v1/',
     });
   });
 
   test('locks actions, shows saving progress, and submits only once', () => {
-    const view = render(<EndpointRow upstream={upstream} kind="api_key" />);
+    const view = render(<EndpointRow upstream={upstream} />);
 
     fireEvent.click(screen.getByRole('button', { name: 'Change endpoint' }));
-    expect(
-      screen.getByTestId('upstream-endpoint-row').getAttribute('aria-busy'),
-    ).toBe('false');
     fireEvent.change(input(), {
       target: { value: ' https://other.example.com ' },
     });
     fireEvent.keyDown(input(), { key: 'Enter' });
 
-    expect(mutate).toHaveBeenCalledTimes(1);
-    expect(mutate).toHaveBeenCalledWith(
-      {
-        id: upstream.id,
-        body: { base_url: 'https://other.example.com' },
-        spec_revision: upstream.spec_revision,
-      },
-      expect.anything(),
-    );
+    expect(mutateAsync).toHaveBeenCalledTimes(1);
+    expect(mutateAsync).toHaveBeenCalledWith({
+      id: upstream.id,
+      body: { base_url: 'https://other.example.com' },
+      spec_revision: upstream.spec_revision,
+    });
 
-    updateMutation = pendingMutation(mutate.mock.calls[0][0], fns);
-    view.rerender(<EndpointRow upstream={upstream} kind="api_key" />);
+    updateMutation = pendingMutation(mutateAsync.mock.calls[0][0], fns);
+    view.rerender(<EndpointRow upstream={upstream} />);
 
-    expect(
-      screen.getByTestId('upstream-endpoint-row').getAttribute('aria-busy'),
-    ).toBe('true');
-    const saving = screen.getByRole('button', { name: 'Saving…' });
-    expect(saving.hasAttribute('disabled')).toBe(true);
+    const saving = screen.getByRole('button', { name: 'Save endpoint' });
+    expect(saving.getAttribute('aria-disabled')).toBe('true');
     expect(
       screen.getByRole('button', { name: 'Cancel' }).hasAttribute('disabled'),
     ).toBe(true);
 
     fireEvent.click(saving);
-    expect(mutate).toHaveBeenCalledTimes(1);
+    expect(mutateAsync).toHaveBeenCalledTimes(1);
+  });
+
+  test('two submits at once save once', () => {
+    render(<EndpointRow upstream={upstream} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Change endpoint' }));
+    fireEvent.change(input(), { target: { value: 'https://other.example' } });
+    fireEvent.keyDown(input(), { key: 'Enter' });
+    fireEvent.keyDown(input(), { key: 'Enter' });
+    expect(mutateAsync).toHaveBeenCalledTimes(1);
   });
 
   test('Save stays disabled while the value is unchanged or empty', () => {
-    render(<EndpointRow upstream={upstream} kind="api_key" />);
+    render(<EndpointRow upstream={upstream} />);
 
     fireEvent.click(screen.getByRole('button', { name: 'Change endpoint' }));
     expect(input().value).toBe('https://proxy.example.com');
     expect(
-      screen.getByRole('button', { name: 'Save' }).hasAttribute('disabled'),
+      screen
+        .getByRole('button', { name: 'Save endpoint' })
+        .hasAttribute('disabled'),
     ).toBe(true);
     fireEvent.change(input(), { target: { value: '  ' } });
     expect(
-      screen.getByRole('button', { name: 'Save' }).hasAttribute('disabled'),
+      screen
+        .getByRole('button', { name: 'Save endpoint' })
+        .hasAttribute('disabled'),
     ).toBe(true);
-    expect(mutate).not.toHaveBeenCalled();
+    expect(mutateAsync).not.toHaveBeenCalled();
   });
 
   test('saving the Anthropic URL clears instead of storing it as custom', () => {
-    render(<EndpointRow upstream={upstream} kind="api_key" />);
+    render(<EndpointRow upstream={upstream} />);
 
     fireEvent.click(screen.getByRole('button', { name: 'Change endpoint' }));
     fireEvent.change(input(), {
       target: { value: 'https://api.anthropic.com' },
     });
-    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save endpoint' }));
 
-    expect(mutate).toHaveBeenCalledTimes(1);
-    expect(mutate.mock.calls[0][0].body).toEqual({ clear_base_url: true });
+    expect(mutateAsync).toHaveBeenCalledTimes(1);
+    expect(mutateAsync.mock.calls[0][0].body).toEqual({ clear_base_url: true });
   });
 
   test('does not change the URL when props refetch under an untouched edit', () => {
-    const view = render(<EndpointRow upstream={upstream} kind="api_key" />);
+    const view = render(<EndpointRow upstream={upstream} />);
 
     fireEvent.click(screen.getByRole('button', { name: 'Change endpoint' }));
     view.rerender(
@@ -409,20 +385,21 @@ describe('EndpointRow custom', () => {
           base_url: 'https://refetched.example.com',
           spec_revision: 8,
         }}
-        kind="api_key"
       />,
     );
 
     expect(
-      screen.getByRole('button', { name: 'Save' }).hasAttribute('disabled'),
+      screen
+        .getByRole('button', { name: 'Save endpoint' })
+        .hasAttribute('disabled'),
     ).toBe(true);
-    expect(mutate).not.toHaveBeenCalled();
+    expect(mutateAsync).not.toHaveBeenCalled();
   });
 
   test('a refresh under an open editor keeps the opening revision: no silent overwrite', () => {
     const toastError = vi.spyOn(toast, 'error');
     const a = { ...upstream, spec_revision: 1 };
-    const view = render(<EndpointRow upstream={a} kind="api_key" />);
+    const view = render(<EndpointRow upstream={a} />);
     fireEvent.click(screen.getByRole('button', { name: 'Change endpoint' }));
     // Another admin saved B; the upstream poll refreshes the row's props.
     const b = {
@@ -430,19 +407,19 @@ describe('EndpointRow custom', () => {
       base_url: 'https://b.example.com',
       spec_revision: 2,
     };
-    view.rerender(<EndpointRow upstream={b} kind="api_key" />);
+    view.rerender(<EndpointRow upstream={b} />);
     fireEvent.change(input(), {
       target: { value: 'https://mine.example.com' },
     });
-    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save endpoint' }));
 
     const sent = {
       id: upstream.id,
       body: { base_url: 'https://mine.example.com' },
       spec_revision: 1,
     };
-    expect(mutate).toHaveBeenCalledTimes(1);
-    expect(mutate).toHaveBeenCalledWith(sent, expect.anything());
+    expect(mutateAsync).toHaveBeenCalledTimes(1);
+    expect(mutateAsync).toHaveBeenCalledWith(sent);
 
     // The server refuses the older revision; the draft stays with the reason.
     updateMutation = failedMutation(
@@ -450,7 +427,7 @@ describe('EndpointRow custom', () => {
       sent,
       fns,
     );
-    view.rerender(<EndpointRow upstream={b} kind="api_key" />);
+    view.rerender(<EndpointRow upstream={b} />);
     expect(screen.getByRole('alert').textContent).toBe(
       'This upstream changed since you opened the editor. Cancel → open it again.',
     );
@@ -464,102 +441,92 @@ describe('EndpointRow custom', () => {
       { id: upstream.id, body: { base_url: 'x' }, spec_revision: 7 },
       fns,
     );
-    render(<EndpointRow upstream={upstream} kind="api_key" editing />);
+    render(<EndpointRow upstream={upstream} editing />);
     expect(screen.getByRole('alert').textContent).toBe('Request failed (409)');
   });
 
   test('"Use default" clears and offers Undo; a failed Undo reports', async () => {
-    const success = vi.spyOn(toast, 'success');
     const error = vi.spyOn(toast, 'error');
-    mutate.mockImplementationOnce(
-      succeedWith({ ...upstream, base_url: null, spec_revision: 8 }),
-    );
+    mutateAsync.mockResolvedValueOnce({
+      ...upstream,
+      base_url: null,
+      spec_revision: 8,
+    });
     mutateAsync.mockRejectedValueOnce(new Error('conflict'));
-    render(<EndpointRow upstream={upstream} kind="api_key" />);
+    render(
+      <>
+        <EndpointRow upstream={upstream} />
+        <Toaster />
+      </>,
+    );
 
     fireEvent.click(screen.getByRole('button', { name: 'Change endpoint' }));
     fireEvent.click(screen.getByRole('button', { name: 'Use default' }));
 
-    expect(mutate).toHaveBeenCalledTimes(1);
-    expect(mutate.mock.calls[0][0].body).toEqual({ clear_base_url: true });
-    expect(success).toHaveBeenCalledWith(
-      'Using the default endpoint',
-      expect.objectContaining({
-        action: expect.objectContaining({ label: 'Undo' }),
+    expect(mutateAsync).toHaveBeenCalledTimes(1);
+    expect(mutateAsync.mock.calls[0][0].body).toEqual({ clear_base_url: true });
+    fireEvent.click(
+      await screen.findByRole('button', {
+        name: 'Undo: Endpoint for API Key Primary set to the default',
       }),
     );
-
-    const action = success.mock.calls[0]?.[1]?.action;
-    if (!(typeof action === 'object' && action && 'onClick' in action)) {
-      throw new Error('undo toast has no action button');
-    }
-    action.onClick({} as Parameters<typeof action.onClick>[0]);
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalled());
     expect(mutateAsync).toHaveBeenCalledWith({
       id: upstream.id,
       body: { base_url: 'https://proxy.example.com' },
       spec_revision: 8,
     });
     await waitFor(() =>
-      expect(error).toHaveBeenCalledWith('Undo failed: conflict'),
-    );
-  });
-
-  test('offers no inline key fields: the key is replaced from Access', () => {
-    render(<EndpointRow upstream={upstream} kind="api_key" />);
-
-    fireEvent.click(screen.getByRole('button', { name: 'Change endpoint' }));
-    expect(
-      screen.queryByPlaceholderText(
-        'Enter new API key to replace stored value',
+      expect(error).toHaveBeenCalledWith(
+        'Endpoint for API Key Primary was not changed back',
+        {
+          description: undefined,
+        },
       ),
-    ).toBeNull();
-    expect(screen.queryByText('Literal value')).toBeNull();
+    );
   });
 });
 
 describe('UI-AC-02 / UI-O-02 endpoint edit to custom', () => {
-  test.each(['api_key', 'oauth'] as const)(
-    '%s: Save PUTs with the revision, toasts, and returns focus to Change',
-    (kind) => {
-      const success = vi.spyOn(toast, 'success');
-      mutate.mockImplementationOnce(
-        succeedWith({ ...upstream, base_url: 'http://127.0.0.1:9080' }),
-      );
-      render(
-        <EndpointRow upstream={{ ...upstream, base_url: null }} kind={kind} />,
-      );
+  test('Save PUTs with the revision, returns focus to Change, and offers Undo', async () => {
+    mutateAsync.mockResolvedValueOnce({
+      ...upstream,
+      base_url: 'http://127.0.0.1:9080',
+    });
+    mutateAsync.mockResolvedValueOnce(upstream);
+    render(
+      <>
+        <EndpointRow upstream={{ ...upstream, base_url: null }} />
+        <Toaster />
+      </>,
+    );
 
-      fireEvent.click(screen.getByRole('button', { name: 'Change endpoint' }));
-      const field = screen.getByLabelText('Base URL') as HTMLInputElement;
-      expect(field.value).toBe('');
-      expect(field.getAttribute('placeholder')).toBe(
-        'https://proxy.example.com',
-      );
-      expect(document.activeElement).toBe(field);
-      fireEvent.change(field, { target: { value: 'http://127.0.0.1:9080' } });
-      fireEvent.keyDown(field, { key: 'Enter' });
+    fireEvent.click(screen.getByRole('button', { name: 'Change endpoint' }));
+    const field = screen.getByLabelText('Base URL') as HTMLInputElement;
+    expect(field.value).toBe('');
+    expect(field.getAttribute('placeholder')).toBe('https://proxy.example.com');
+    expect(document.activeElement).toBe(field);
+    fireEvent.change(field, { target: { value: 'http://127.0.0.1:9080' } });
+    fireEvent.keyDown(field, { key: 'Enter' });
 
-      expect(mutate).toHaveBeenCalledWith(
-        {
-          id: upstream.id,
-          body: { base_url: 'http://127.0.0.1:9080' },
-          spec_revision: upstream.spec_revision,
-        },
-        expect.anything(),
-      );
-      expect(success).toHaveBeenCalledWith('Custom endpoint saved');
+    expect(mutateAsync).toHaveBeenCalledWith({
+      id: upstream.id,
+      body: { base_url: 'http://127.0.0.1:9080' },
+      spec_revision: upstream.spec_revision,
+    });
+    await waitFor(() =>
       expect(document.activeElement).toBe(
         screen.getByRole('button', { name: 'Change endpoint' }),
-      );
-    },
-  );
-
-  test('OAuth custom URL reads with the OAuth hint and offers Use default', () => {
-    render(<EndpointRow upstream={upstream} kind="oauth" />);
-    fireEvent.click(screen.getByRole('button', { name: 'Change endpoint' }));
-    expect(
-      screen.getByText('Requests go here instead of Anthropic.'),
-    ).toBeDefined();
-    expect(screen.getByRole('button', { name: 'Use default' })).toBeDefined();
+      ),
+    );
+    fireEvent.click(
+      await screen.findByRole('button', {
+        name: 'Undo: Endpoint for API Key Primary set to http://127.0.0.1:9080',
+      }),
+    );
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalled());
+    expect(mutateAsync).toHaveBeenCalledWith(
+      expect.objectContaining({ body: { clear_base_url: true } }),
+    );
   });
 });

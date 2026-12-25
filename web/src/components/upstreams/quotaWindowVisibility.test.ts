@@ -1,25 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import type {
-  PeriodUnknownQuotaMeter,
-  QuotaSnapshot,
-  SeriesResponseItem,
-} from '../../lib/api';
-import { buildQuotaChartData } from './buildQuotaChartData';
+import type { PeriodUnknownQuotaMeter, QuotaSnapshot } from '../../lib/api';
 import {
-  GEMINI_GROUP_PLACEHOLDER_TEXT,
   geminiGroupPlaceholderState,
   geminiGroupSibling,
   geminiRetainedReading,
-  hasQuotaCardPace,
-  isObservedAtOrAfter,
-  type PoolRetentionRow,
-  type PoolRetentionSource,
-  poolRetainedAccounts,
-  quotaCardPacePct,
   selectQuotaCardSnapshots,
   selectQuotaDetailState,
-  selectVisibleGraphWindows,
-  seriesHasInRangeData,
 } from './quotaWindowVisibility';
 
 function snap(overrides: Partial<QuotaSnapshot>): QuotaSnapshot {
@@ -41,273 +27,6 @@ function snap(overrides: Partial<QuotaSnapshot>): QuotaSnapshot {
     ...overrides,
   };
 }
-
-function series(
-  window: string,
-  bucketStarts: readonly number[],
-): SeriesResponseItem {
-  return {
-    upstream_id: '1',
-    upstream_name: 'test',
-    window,
-    buckets: bucketStarts.map((bucket_start_unix_secs) => ({
-      bucket_start_unix_secs,
-      utilization_last: 0.5,
-    })),
-    markers: [],
-  };
-}
-
-describe('isObservedAtOrAfter', () => {
-  it('is true when observed exactly at the threshold (secs -> millis)', () => {
-    expect(isObservedAtOrAfter(1_000_000, 1000)).toBe(true);
-  });
-
-  it('is false one millisecond before the threshold', () => {
-    expect(isObservedAtOrAfter(999_999, 1000)).toBe(false);
-  });
-
-  it('is false when observed is null or undefined', () => {
-    expect(isObservedAtOrAfter(null, 1000)).toBe(false);
-    expect(isObservedAtOrAfter(undefined, 1000)).toBe(false);
-  });
-});
-
-describe('seriesHasInRangeData', () => {
-  it('is true when at least one bucket starts at or after since', () => {
-    expect(seriesHasInRangeData([series('5h', [1000, 2000])], '5h', 1000)).toBe(
-      true,
-    );
-  });
-
-  it('is false when only a left-anchor bucket before since exists', () => {
-    expect(seriesHasInRangeData([series('5h', [500])], '5h', 1000)).toBe(false);
-  });
-
-  it('is false when the window is absent from the series', () => {
-    expect(seriesHasInRangeData([series('7d', [2000])], '5h', 1000)).toBe(
-      false,
-    );
-  });
-
-  it('is false when the series list is undefined', () => {
-    expect(seriesHasInRangeData(undefined, '5h', 1000)).toBe(false);
-  });
-});
-
-describe('selectVisibleGraphWindows', () => {
-  const sinceUnixSecs = 1000;
-
-  it('shows a window observed in range with in-range series data', () => {
-    const result = selectVisibleGraphWindows({
-      latestWindows: [
-        snap({ window: '5h', observed_at_unix_millis: 1_500_000 }),
-      ],
-      series: [series('5h', [1200])],
-      sinceUnixSecs,
-    });
-    expect(result).toEqual(['5h']);
-  });
-
-  it('shows only xAI windows with readings in quota rows and history', () => {
-    const weekly = snap({
-      window: 'xai_weekly',
-      utilization: 0,
-      observed_at_unix_millis: 1_500_000,
-    });
-    const monthWithoutReading = snap({
-      window: 'xai_monthly',
-      utilization: null,
-      observed_at_unix_millis: 1_500_000,
-    });
-    const latestWindows = [weekly, monthWithoutReading];
-    expect(
-      selectQuotaCardSnapshots({ latestWindows, provider: 'xai' }),
-    ).toEqual([weekly]);
-    const weeklySeries = series(weekly.window, [1200]);
-    expect(
-      selectVisibleGraphWindows({
-        latestWindows,
-        series: [weeklySeries, series(monthWithoutReading.window, [1200])],
-        sinceUnixSecs,
-      }),
-    ).toEqual([weekly.window]);
-    expect(
-      selectVisibleGraphWindows({
-        latestWindows,
-        series: [
-          {
-            ...weeklySeries,
-            buckets: [{ bucket_start_unix_secs: 1200, utilization_last: null }],
-          },
-        ],
-        sinceUnixSecs,
-      }),
-    ).toEqual([]);
-  });
-
-  it('hides a window whose latest observation predates since', () => {
-    const result = selectVisibleGraphWindows({
-      latestWindows: [snap({ window: '5h', observed_at_unix_millis: 900_000 })],
-      series: [series('5h', [1200])],
-      sinceUnixSecs,
-    });
-    expect(result).toEqual([]);
-  });
-
-  it('hides a recently-observed window that only has a left-anchor bucket', () => {
-    const result = selectVisibleGraphWindows({
-      latestWindows: [
-        snap({ window: '5h', observed_at_unix_millis: 1_500_000 }),
-      ],
-      series: [series('5h', [500])],
-      sinceUnixSecs,
-    });
-    expect(result).toEqual([]);
-  });
-
-  it('hides an unobserved window', () => {
-    const result = selectVisibleGraphWindows({
-      latestWindows: [
-        snap({
-          window: '5h',
-          state: 'unobserved',
-          observed_at_unix_millis: null,
-        }),
-      ],
-      series: [series('5h', [1200])],
-      sinceUnixSecs,
-    });
-    expect(result).toEqual([]);
-  });
-
-  it('hides a proven-absent window even when older series data is in range', () => {
-    const result = selectVisibleGraphWindows({
-      latestWindows: [
-        snap({
-          window: '7d',
-          state: 'absent',
-          observed_at_unix_millis: 1_500_000,
-          utilization: null,
-        }),
-      ],
-      series: [series('7d', [1200])],
-      sinceUnixSecs,
-    });
-    expect(result).toEqual([]);
-  });
-  it('hides an absent Anthropic 5h chart window even when older series data is in range', () => {
-    const result = selectVisibleGraphWindows({
-      latestWindows: [
-        snap({
-          window: '5h',
-          state: 'absent',
-          observed_at_unix_millis: 1_500_000,
-          utilization: null,
-        }),
-      ],
-      series: [series('5h', [1200])],
-      sinceUnixSecs,
-    });
-    expect(result).toEqual([]);
-  });
-
-  it('applies the same gate to the default 5h and 7d windows', () => {
-    const result = selectVisibleGraphWindows({
-      latestWindows: [
-        snap({ window: '5h', observed_at_unix_millis: 1_500_000 }),
-        snap({ window: '7d', observed_at_unix_millis: 900_000 }),
-      ],
-      series: [series('5h', [1200]), series('7d', [1200])],
-      sinceUnixSecs,
-    });
-    expect(result).toEqual(['5h']);
-  });
-
-  it('shows overage only when enabled, fresh, and in-range', () => {
-    const result = selectVisibleGraphWindows({
-      latestWindows: [
-        snap({
-          window: 'overage',
-          observed_at_unix_millis: 1_500_000,
-          extra_usage_enabled: true,
-          extra_usage_monthly_limit: 5000,
-        }),
-      ],
-      series: [series('overage', [1200])],
-      sinceUnixSecs,
-    });
-    expect(result).toEqual(['overage']);
-  });
-
-  it('hides enabled overage that has no in-range series data', () => {
-    const result = selectVisibleGraphWindows({
-      latestWindows: [
-        snap({
-          window: 'overage',
-          observed_at_unix_millis: 1_500_000,
-          extra_usage_enabled: true,
-          extra_usage_monthly_limit: 5000,
-        }),
-      ],
-      series: [series('overage', [500])],
-      sinceUnixSecs,
-    });
-    expect(result).toEqual([]);
-  });
-
-  it('hides disabled overage even when fresh and in-range', () => {
-    const result = selectVisibleGraphWindows({
-      latestWindows: [
-        snap({
-          window: 'overage',
-          observed_at_unix_millis: 1_500_000,
-          extra_usage_enabled: false,
-          extra_usage_monthly_limit: 5000,
-        }),
-      ],
-      series: [series('overage', [1200])],
-      sinceUnixSecs,
-    });
-    expect(result).toEqual([]);
-  });
-
-  it('keeps a unified restriction without credits out of rows and series', () => {
-    // Unified is requested for account restrictions. Only Codex credit facts
-    // are listed; the transport envelope never becomes a chart series.
-    const unified = snap({
-      window: 'unified',
-      observed_at_unix_millis: 1_500_000,
-      status: 'allowed',
-      representative_claim: '5h',
-    } as unknown as Partial<QuotaSnapshot>);
-    expect(
-      selectVisibleGraphWindows({
-        latestWindows: [unified],
-        series: [series('unified', [1200])],
-        sinceUnixSecs,
-      }),
-    ).toEqual([]);
-    expect(selectQuotaCardSnapshots({ latestWindows: [unified] })).toEqual([]);
-  });
-
-  it('returns visible windows ordered by QUOTA_WINDOW_ORDER', () => {
-    const result = selectVisibleGraphWindows({
-      latestWindows: [
-        snap({ window: '7d_fable', observed_at_unix_millis: 1_500_000 }),
-        snap({ window: '5h', observed_at_unix_millis: 1_500_000 }),
-        snap({ window: '7d', observed_at_unix_millis: 1_500_000 }),
-      ],
-      series: [
-        series('7d_fable', [1200]),
-        series('5h', [1200]),
-        series('7d', [1200]),
-      ],
-      sinceUnixSecs,
-    });
-    expect(result).toEqual(['5h', '7d', '7d_fable']);
-  });
-});
 
 describe('selectQuotaCardSnapshots', () => {
   const windowsOf = (latestWindows: QuotaSnapshot[]) =>
@@ -493,24 +212,6 @@ describe('Gemini group placeholder (rule A)', () => {
     expect(geminiGroupSibling('third_party_7d')).toBe('third_party_5h');
     expect(geminiGroupSibling('5h')).toBeNull();
     expect(geminiGroupSibling('7d_fable')).toBeNull();
-  });
-
-  it('QA-1: weekly 100% with an absent (missing or disabled) 5h is not reported', () => {
-    const windows = [absent('gemini_5h'), weeklyExhausted];
-    expect(geminiGroupPlaceholderState(windows, 'gemini_5h')).toBe(
-      'not-reported',
-    );
-    expect(geminiGroupPlaceholderState(windows, 'gemini_7d')).toBeNull();
-    expect(GEMINI_GROUP_PLACEHOLDER_TEXT['not-reported']).toBe('Not reported');
-    const cards = selectQuotaCardSnapshots({
-      latestWindows: windows,
-      provider: 'gemini',
-    });
-    expect(cards.map((card) => [card.window, card.utilization])).toEqual([
-      ['gemini_5h', null],
-      ['gemini_7d', 1],
-    ]);
-    expect(quotaCardPacePct(cards[0], 1_000_000_000)).toBeNull();
   });
 
   it('QA-2: both windows with readings render normally', () => {
@@ -728,71 +429,6 @@ describe('Gemini retained reading', () => {
       ),
     ).toBe(false);
   });
-
-  describe('pool retained accounts (poolRetainedAccounts)', () => {
-    const row = (
-      id: string,
-      [fiveHour, weekly]: readonly [number, number],
-      {
-        meters = [],
-        enabled,
-      }: { meters?: PeriodUnknownQuotaMeter[]; enabled?: boolean } = {},
-    ): PoolRetentionRow => ({
-      upstream: { id, enabled },
-      windows: [
-        snap({ window: 'gemini_5h', observed_at_unix_millis: fiveHour }),
-        snap({ window: 'gemini_7d', observed_at_unix_millis: weekly }),
-      ],
-      periodUnknownMeters: meters,
-    });
-    const source = (rows: PoolRetentionRow[]): PoolRetentionSource => ({
-      rows,
-      pending: false,
-      error: false,
-    });
-
-    it('counts accounts whose /latest reading is retained, per window', () => {
-      expect([
-        ...poolRetainedAccounts(
-          source([row('a', [T1, T2]), row('b', [T1, T2]), row('c', [T2, T2])]),
-        ),
-      ]).toEqual([['gemini_5h', 2]]);
-    });
-
-    it('counts both windows when the later poll returned only raw meters', () => {
-      expect([
-        ...poolRetainedAccounts(
-          source([row('a', [T1, T1], { meters: [meter('gemini', T2)] })]),
-        ),
-      ]).toEqual([
-        ['gemini_5h', 1],
-        ['gemini_7d', 1],
-      ]);
-    });
-
-    it('skips disabled accounts and counts nothing for a healthy pool', () => {
-      expect(
-        poolRetainedAccounts(source([row('a', [T1, T2], { enabled: false })]))
-          .size,
-      ).toBe(0);
-      expect(
-        poolRetainedAccounts(
-          source([row('a', [T2, T2], { meters: [meter('gemini', T2)] })]),
-        ).size,
-      ).toBe(0);
-    });
-
-    it('counts nothing while /latest is pending or failed', () => {
-      const rows = [row('a', [T1, T2])];
-      expect(
-        poolRetainedAccounts({ rows, pending: true, error: false }).size,
-      ).toBe(0);
-      expect(
-        poolRetainedAccounts({ rows, pending: false, error: true }).size,
-      ).toBe(0);
-      expect(poolRetainedAccounts(undefined).size).toBe(0);
-    });
-  });
 });
 
 describe('Extra usage budget visibility', () => {
@@ -807,7 +443,7 @@ describe('Extra usage budget visibility', () => {
     { enabled: true, budget: 1, visible: true },
     { enabled: true, budget: 5000, visible: true },
   ])(
-    'uses the same budget gate in quota rows and history for $enabled / $budget',
+    'shows extra usage only with a positive budget: $enabled / $budget',
     ({ enabled, budget, visible }) => {
       const latestWindows = [
         snap({
@@ -821,60 +457,8 @@ describe('Extra usage budget visibility', () => {
       expect(
         selectQuotaCardSnapshots({ latestWindows }).map((s) => s.window),
       ).toEqual(expected);
-      expect(
-        selectVisibleGraphWindows({
-          latestWindows,
-          series: [series('overage', [1200])],
-          sinceUnixSecs: 1000,
-        }),
-      ).toEqual(expected);
     },
   );
-});
-
-describe('range transitions', () => {
-  it('reveals a window as the selected range widens past its observation', () => {
-    // Observed 3h ago relative to now = 1_000_000s.
-    const nowUnixSecs = 1_000_000;
-    const observedAtUnixMillis = (nowUnixSecs - 3 * 3600) * 1000;
-    const latestWindows = [
-      snap({ window: '5h', observed_at_unix_millis: observedAtUnixMillis }),
-    ];
-    const seriesData = [series('5h', [nowUnixSecs - 3 * 3600])];
-
-    const at = (sinceUnixSecs: number) =>
-      selectVisibleGraphWindows({
-        latestWindows,
-        series: seriesData,
-        sinceUnixSecs,
-      });
-
-    expect(at(nowUnixSecs - 3600)).toEqual([]); // 1h: observed before since
-    expect(at(nowUnixSecs - 21600)).toEqual(['5h']); // 6h
-    expect(at(nowUnixSecs - 86400)).toEqual(['5h']); // 24h
-    expect(at(nowUnixSecs - 604800)).toEqual(['5h']); // 7d
-  });
-});
-describe('quota chart markers', () => {
-  it('does not add a start marker for absent or unobserved snapshots', () => {
-    const result = buildQuotaChartData(
-      [series('5h', [1200])],
-      [
-        {
-          window: '5h',
-          state: 'absent',
-          resets_at_unix_secs: 18_000,
-        },
-        {
-          window: '7d',
-          state: 'unobserved',
-          resets_at_unix_secs: 604_800,
-        },
-      ],
-      '1h',
-    );
-    expect(result.markers).toEqual([]);
-  });
 });
 
 describe('QA-15: settled quota detail state', () => {
@@ -962,48 +546,4 @@ describe('QA-15: settled quota detail state', () => {
       ).toBe(provider === 'anthropic' ? 'rows' : 'no-reading');
     }
   });
-});
-
-describe('QA-16: shared quota card pace eligibility', () => {
-  const now = 1_000_000;
-  it.each([
-    { state: 'unobserved' },
-    { state: 'absent' },
-    { window: 'overage' },
-    { utilization: null },
-    { resets_at_unix_secs: null },
-    { resets_at_unix_secs: now },
-    { resets_at_unix_secs: now - 1 },
-    { resets_at_unix_secs: now + 5 * 3600 },
-    { resets_at_unix_secs: now + 6 * 3600 },
-    { resets_at_unix_secs: Infinity },
-    { resets_at_unix_secs: NaN },
-    { window: 'unified' },
-    {
-      credits: {
-        has_credits: true,
-        unlimited: null,
-        limit_reached: null,
-        balance: '1',
-        approx_local_messages: null,
-        approx_cloud_messages: null,
-      },
-    },
-  ] satisfies Partial<QuotaSnapshot>[])(
-    'rejects ineligible pace: %j',
-    (overrides) => {
-      const reading = snap({ resets_at_unix_secs: now + 3600, ...overrides });
-      expect(quotaCardPacePct(reading, now)).toBeNull();
-      expect(hasQuotaCardPace(reading, now)).toBe(false);
-    },
-  );
-
-  it.each(['fresh', 'stale'] as const)(
-    'keeps %s running timed windows paced',
-    (state) => {
-      const reading = snap({ state, resets_at_unix_secs: now + 3600 });
-      expect(quotaCardPacePct(reading, now)).toBe(80);
-      expect(hasQuotaCardPace(reading, now)).toBe(true);
-    },
-  );
 });

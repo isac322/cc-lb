@@ -1,5 +1,5 @@
-import { formatCostMicros } from '../../lib/format';
 import { hasMediaUnits } from '../../lib/mediaUsage';
+import { useNumbers } from '../../lib/numbers';
 import type { RequestEventWithPhase } from '../../lib/RequestEventTypes';
 import { BreakdownPopover } from './BreakdownPopover';
 import { CostFigure } from './CostFigure';
@@ -38,20 +38,20 @@ function costBreakdown(e: RequestEventWithPhase): CostBreakdownT {
 }
 
 /**
- * Request cost over a bar of what it paid for, in the token bar's categories
- * and order (`USAGE_CATEGORIES`). Cost no category accounts for is left as
- * bare track. The figure is right-aligned on the column's edge, so every
- * row's cost ends where the header does.
+ * What is known of a request's cost. Without a recorded total, positive
+ * components are only a lower bound and zero ones prove nothing; neither may
+ * read as the whole cost.
  */
-export function CostCell({
-  event,
-  isPartial,
-  className,
-}: {
-  event: RequestEventWithPhase;
-  isPartial?: boolean;
-  className?: string;
-}) {
+export function knownCost(
+  event: RequestEventWithPhase,
+): { micros: number; partial: boolean } | null {
+  const { total } = costBreakdown(event);
+  const partial = event.cost_usd_micros == null;
+  return partial && total === 0 ? null : { micros: total, partial };
+}
+
+/** The recorded cost by category, in the token bar's order. */
+export function costSegments(event: RequestEventWithPhase) {
   const c = costBreakdown(event);
   const segments = costCategorySegments(c.components)
     .filter((segment) => segment.key !== 'unattributed' && segment.value > 0)
@@ -75,15 +75,33 @@ export function CostCell({
       segments.push(writeSegment);
     }
   }
+  return segments;
+}
 
-  // Without a recorded total, positive components are only a lower bound and
-  // zero ones prove nothing. Neither may read as the whole cost.
+/**
+ * Request cost over a bar of what it paid for, in the token bar's categories
+ * and order (`USAGE_CATEGORIES`). Cost no category accounts for is left as
+ * bare track. The figure is right-aligned on the column's edge, so every
+ * row's cost ends where the header does.
+ */
+export function CostCell({
+  event,
+  isPartial,
+  className,
+}: {
+  event: RequestEventWithPhase;
+  isPartial?: boolean;
+  className?: string;
+}) {
+  const { requestCost } = useNumbers();
+  const c = costBreakdown(event);
+  const segments = costSegments(event);
   const totalKnown = event.cost_usd_micros != null;
-  if (!isPartial && !totalKnown && c.total === 0) {
-    return <EmptyMetricCell className={className} />;
+  if (!isPartial && knownCost(event) === null) {
+    return <EmptyMetricCell label="No cost recorded" className={className} />;
   }
   const formatTotal = (micros: number) =>
-    `${totalKnown ? '' : '+'}${formatCostMicros(micros)}`;
+    `${totalKnown ? '' : '+'}${requestCost(micros)}`;
 
   const popover = (
     <BreakdownPopover
@@ -93,7 +111,7 @@ export function CostCell({
         label: segment.label,
         value: segment.value,
         color: segment.color,
-        fmt: formatCostMicros,
+        fmt: requestCost,
       }))}
       note={
         segments.length === 0
@@ -115,19 +133,18 @@ export function CostCell({
       }}
     />
   );
-  const text = isPartial
-    ? `Est. ${c.total > 0 ? formatTotal(c.total) : '—'}`
-    : formatTotal(c.total);
+  // The row says "In progress"; its cell has no room to repeat "Est.".
+  const amount = isPartial && c.total <= 0 ? '—' : formatTotal(c.total);
 
   return (
     <MetricCell
       className={className}
-      label={`Cost ${text}, show breakdown`}
+      label={`Cost ${isPartial ? 'Est. ' : ''}${amount}, show breakdown`}
       popover={popover}
       segments={segments}
       total={c.total}
     >
-      <CostFigure text={text} />
+      <CostFigure text={amount} />
     </MetricCell>
   );
 }

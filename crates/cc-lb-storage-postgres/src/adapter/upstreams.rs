@@ -1234,6 +1234,16 @@ async fn upsert_split_oauth_token_in_tx(
     .execute(&mut **tx)
     .await
     .map_err(map_sqlx_error)?;
+    // This may be another account; empty until a refresh reads it.
+    sqlx::query(
+        "UPDATE upstream_subscription_metadata_v1 SET account_email = ''
+         WHERE upstream_id = $1
+           AND EXISTS (SELECT 1 FROM upstream_spec_v1 WHERE id = $1 AND kind = 'anthropic_oauth')",
+    )
+    .bind(id)
+    .execute(&mut **tx)
+    .await
+    .map_err(map_sqlx_error)?;
     clear_split_apply_error_in_tx(tx, id).await
 }
 

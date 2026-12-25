@@ -1,12 +1,7 @@
 import { Input } from '@ui-sdk/react/input';
 import type { Upstream } from '../../lib/api';
 import { formatLocationList } from '../../lib/vertexLocations';
-import { DetailFact } from '../ui/DetailPane';
-import { HelpIcon } from '../ui/HelpIcon';
 import { Field, INPUT_CLASS } from '../ui/primitives';
-
-const PROCESSING_NOTICE =
-  'cc-lb may process requests in these locations when the primary location does not serve the model.';
 
 export function FallbackLocationsField({
   value,
@@ -28,7 +23,7 @@ export function FallbackLocationsField({
       hint={
         customBaseUrl
           ? 'Not available with a custom base URL.'
-          : `Optional. Separate with commas, most preferred first. ${PROCESSING_NOTICE} If empty, global also uses us and eu; any other location is the only one used.`
+          : 'cc-lb may process requests in these locations. Separate with commas, most preferred first. If empty, global also uses us and eu.'
       }
     >
       <Input
@@ -44,25 +39,22 @@ export function FallbackLocationsField({
   );
 }
 
-export function FallbackLocationsHelp() {
-  return <HelpIcon label="Fallback locations" text={PROCESSING_NOTICE} />;
-}
-
-/** Shown only when the operator allowed locations beyond the primary. */
-export function FallbackLocationsFact({
+/**
+ * Where a Vertex upstream may run a model its location does not serve, or null
+ * when it has no such places. `global` uses `us` and `eu` unless told otherwise.
+ */
+export function fallbackLocationsWords({
   vertex,
-}: {
-  vertex: Upstream['vertex'];
-}) {
-  if (!vertex?.fallback_locations?.length) return null;
-  return (
-    <DetailFact label="Fallback locations">
-      <span className="inline-flex items-center gap-1.5">
-        <span className="wrap-anywhere font-mono text-data">
-          {formatLocationList(vertex.fallback_locations)}
-        </span>
-        <FallbackLocationsHelp />
-      </span>
-    </DetailFact>
-  );
+  base_url,
+}: Pick<Upstream, 'vertex' | 'base_url'>): {
+  value: string;
+  note?: string;
+} | null {
+  if (!vertex || vertex.express) return null;
+  const chosen = formatLocationList(vertex.fallback_locations);
+  if (chosen) return { value: chosen };
+  if (base_url) return null;
+  return (vertex.location ?? 'global') === 'global'
+    ? { value: 'us, eu', note: 'automatic' }
+    : { value: 'None' };
 }

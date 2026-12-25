@@ -4,10 +4,15 @@ import {
   Outlet,
   retainSearchParams,
 } from '@tanstack/react-router';
-import { useState } from 'react';
+import { useCallback, useState } from 'react';
 import { AuthRequiredGate } from '../components/AuthRequiredGate';
 import { CommandPalette } from '../components/CommandPalette';
 import { AppShell } from '../components/layout/AppShell';
+import {
+  OpenSearchContext,
+  PageNotFound,
+} from '../components/layout/RouteStates';
+import { UpstreamStatesProvider } from '../lib/hooks/useUpstreamStates';
 import {
   PreviewControls,
   PreviewProvider,
@@ -29,18 +34,31 @@ export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()(
       ],
     },
     component: RootLayout,
+    notFoundComponent: PageNotFound,
   },
 );
 
 function RootLayout() {
-  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [palette, setPalette] = useState({ open: false, query: '' });
+  const openPalette = useCallback(
+    (query = '') => setPalette({ open: true, query }),
+    [],
+  );
   return (
     <AuthRequiredGate>
       <PreviewProvider>
-        <AppShell onCommandPalette={() => setPaletteOpen(true)}>
-          <Outlet />
-        </AppShell>
-        <CommandPalette open={paletteOpen} onOpenChange={setPaletteOpen} />
+        <UpstreamStatesProvider>
+          <AppShell onCommandPalette={() => openPalette()}>
+            <OpenSearchContext value={openPalette}>
+              <Outlet />
+            </OpenSearchContext>
+          </AppShell>
+          <CommandPalette
+            open={palette.open}
+            initialQuery={palette.query}
+            onOpenChange={(open) => setPalette({ open, query: '' })}
+          />
+        </UpstreamStatesProvider>
         <PreviewControls />
       </PreviewProvider>
     </AuthRequiredGate>

@@ -2,6 +2,7 @@
 // and API key), so the paths differ in choreography, not in how a single
 // concept is rendered.
 
+import { Link } from '@tanstack/react-router';
 import { Button as SdkButton } from '@ui-sdk/react/button';
 import { Input } from '@ui-sdk/react/input';
 import { Radio, RadioIndicator } from '@ui-sdk/react/radio';
@@ -20,6 +21,7 @@ import {
   type ClipboardEvent,
   type KeyboardEvent,
   type ReactNode,
+  useCallback,
   useEffect,
   useId,
   useRef,
@@ -31,8 +33,13 @@ import type {
   DraftCompleteResponse,
   OAuthProvider,
 } from '../../../lib/api';
+import { copyText } from '../../../lib/copyText';
 import { providerPlanLabel } from '../../../lib/providerPlan';
 import { PROVIDER_LABELS } from '../../../lib/providers';
+import { StepList, type StepListItem } from '../../kit/StepList';
+import { useOverlayHistory } from '../../kit/useOverlayHistory';
+import { CopyLabel } from '../../ui/CopyLabel';
+import { LoadFailure } from '../../ui/LoadFailure';
 import {
   Badge,
   Button,
@@ -41,6 +48,7 @@ import {
   Field,
   INPUT_CLASS,
   INPUT_SM_CLASS,
+  Modal,
   Notice,
 } from '../../ui/primitives';
 import { CONSOLE_WORKSPACES_URL } from './apiKeyCopy';
@@ -109,53 +117,105 @@ export function SignInLink({
   );
 }
 
+/**
+ * "Copied" for two seconds, and only for the value that was copied: a new
+ * code or link never inherits it.
+ */
+function useCopied(value: string | null) {
+  const [copiedValue, setCopiedValue] = useState<string | null>(null);
+  useEffect(() => {
+    if (copiedValue === null) return;
+    const id = window.setTimeout(() => setCopiedValue(null), 2000);
+    return () => window.clearTimeout(id);
+  }, [copiedValue]);
+  const copy = (failure: string) => {
+    if (value === null) return;
+    void copyText(value).then((ok) => {
+      if (ok) setCopiedValue(value);
+      else toast.error(failure);
+    });
+  };
+  return { copied: value !== null && copiedValue === value, copy };
+}
+
+/** Why a device sign-in ended, in one line. */
+function deviceEndReason(error: OAuthConnectSession['completeError']): string {
+  if (!error) return 'This code expired.';
+  if (error.metadataRequiresReconnect) return error.message;
+  if (/denied/i.test(error.message)) return 'The sign-in was refused.';
+  if (/expired/i.test(error.message)) return 'This code expired.';
+  return error.message;
+}
+
 export function DeviceCodePanel({
   session,
   label = 'Sign in with ChatGPT',
+  hint = 'Open the page and enter this code.',
+  onOpened,
 }: {
   session: OAuthConnectSession;
   label?: string;
+  hint?: ReactNode;
+  onOpened?: () => void;
 }) {
-  const [copied, setCopied] = useState(false);
-  if (!session.userCode) return null;
-  return (
-    <div className="flex flex-col gap-3">
+  const { copied, copy } = useCopied(session.userCode);
+  if (session.phase === 'expired') {
+    return (
+      <div className="flex flex-col items-start gap-3">
+        <p className="text-body-sm text-warn-text" role="status">
+          {deviceEndReason(session.completeError)}
+        </p>
+        <Button data-step-recover="" onClick={() => void session.restart()}>
+          Get a new code
+        </Button>
+      </div>
+    );
+  }
+  if (session.phase === 'start_failed') return null;
+  if (session.phase === 'starting' || !session.userCode) {
+    return (
       <SignInLink
-        session={{ ...session, authorizeUrl: session.verificationUrl }}
+        session={session}
         label={label}
-        size="lg"
         className="w-full sm:w-auto"
       />
-      <div className="flex flex-col gap-1.5">
+    );
+  }
+  return (
+    <div className="flex flex-col items-start gap-4">
+      <p className="max-w-[65ch] text-body text-text-muted">{hint}</p>
+      <div className="flex w-full max-w-sm flex-col gap-1.5">
         <span className="text-label text-text-muted">Your one-time code</span>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1 surface-raise rounded-md py-1 pr-1 pl-4">
           <code
             data-agent-secret
-            className="min-w-0 flex-1 rounded-sm border border-subtle bg-bg px-3 py-2 text-center font-mono text-lg tracking-[0.12em] text-text"
+            className="min-w-0 flex-1 py-1 font-mono text-lg tracking-[0.12em] text-text"
           >
             {session.userCode}
           </code>
           <Button
             type="button"
-            onClick={() => {
-              void copyText(session.userCode ?? '').then((ok) => {
-                if (ok) setCopied(true);
-                else toast.error('Could not copy the sign-in code.');
-              });
-            }}
+            variant="ghost"
+            onClick={() => copy('Could not copy the sign-in code.')}
           >
             {copied ? (
               <Check className="w-3.5 h-3.5" />
             ) : (
               <Copy className="w-3.5 h-3.5" />
             )}
-            {copied ? 'Copied' : 'Copy'}
+            <CopyLabel copied={copied} />
           </Button>
         </div>
       </div>
+      <SignInLink
+        session={{ ...session, authorizeUrl: session.verificationUrl }}
+        label={label}
+        className="w-full sm:w-auto"
+        onOpened={onOpened}
+      />
       <p
         className={cx(
-          'text-body-sm',
+          'text-body-sm empty:sr-only',
           session.completeError ? 'text-danger-text' : 'text-text-muted',
         )}
         role="status"
@@ -165,13 +225,13 @@ export function DeviceCodePanel({
           ? completeErrorLabel(session.completeError)
           : session.polling
             ? 'Waiting for sign-in…'
-            : 'Open the link and enter the code to continue.'}
+            : null}
       </p>
       {session.provider === 'openai' ? (
         <SdkButton
           type="button"
           onClick={() => void session.startBrowser()}
-          className="w-fit text-caption text-text-faint underline underline-offset-2 hover:text-text max-md:min-h-10"
+          className={QUIET_LINK_CLASS}
         >
           Device sign-in turned off by your workspace? Use browser sign-in
         </SdkButton>
@@ -183,12 +243,14 @@ export function DeviceCodePanel({
 export function BrowserSignInPanel({
   session,
   onOpened,
+  onHaveAddress,
 }: {
   session: OAuthConnectSession;
-  onOpened?: () => void;
+  onOpened: () => void;
+  onHaveAddress: () => void;
 }) {
   return (
-    <div className="flex flex-col gap-3">
+    <div className="flex flex-col items-start gap-3">
       <SignInLink
         session={session}
         label={
@@ -196,52 +258,28 @@ export function BrowserSignInPanel({
             ? 'Sign in with Google'
             : 'Sign in with ChatGPT'
         }
-        size="lg"
         className="w-full sm:w-auto"
         onOpened={onOpened}
       />
       <p className="text-body-sm text-text-muted">
-        After you approve, the tab lands on a page that won&apos;t load (
-        {session.provider === 'gemini' ? 'localhost:51121' : 'localhost:1455'}).
-        Copy the full address from that tab&apos;s address bar and paste it
-        here.
+        The tab ends on a page that won&apos;t load. Paste its full address in
+        the next step.
       </p>
+      {session.phase === 'ready' ? (
+        <SdkButton
+          type="button"
+          onClick={onHaveAddress}
+          className={QUIET_LINK_CLASS}
+        >
+          I already have the address
+        </SdkButton>
+      ) : null}
     </div>
   );
 }
 
 // ─── Copy link ───────────────────────────────────────────────────────────────
-// For operators signed into Claude in another browser profile. The admin web
-// is often served over plain http, where navigator.clipboard is undefined, so
-// fall back to the legacy selection-based copy.
-export function copyText(text: string): Promise<boolean> {
-  if (navigator.clipboard?.writeText) {
-    return navigator.clipboard.writeText(text).then(
-      () => true,
-      () => copyViaSelection(text),
-    );
-  }
-  return Promise.resolve(copyViaSelection(text));
-}
-
-function copyViaSelection(text: string): boolean {
-  const area = document.createElement('textarea');
-  area.value = text;
-  area.setAttribute('readonly', '');
-  area.style.position = 'fixed';
-  area.style.opacity = '0';
-  document.body.appendChild(area);
-  area.select();
-  let ok = false;
-  try {
-    ok = document.execCommand('copy');
-  } catch {
-    ok = false;
-  }
-  area.remove();
-  return ok;
-}
-
+// For operators signed into Claude in another browser profile.
 export function CopyLinkButton({
   authorizeUrl,
   label = 'Copy link',
@@ -249,30 +287,21 @@ export function CopyLinkButton({
   authorizeUrl: string | null;
   label?: string;
 }) {
-  const [copied, setCopied] = useState(false);
-  useEffect(() => {
-    if (!copied) return;
-    const id = window.setTimeout(() => setCopied(false), 2000);
-    return () => window.clearTimeout(id);
-  }, [copied]);
+  const { copied, copy } = useCopied(authorizeUrl);
   if (!authorizeUrl) return null;
   return (
     <SdkButton
       type="button"
-      title="Open it in the browser profile where the right Claude account is signed in"
-      className="inline-flex items-center gap-1 text-caption text-text-faint underline underline-offset-2 hover:text-text max-md:min-h-10"
-      onClick={() => {
-        void copyText(authorizeUrl).then((ok) => {
-          if (ok) setCopied(true);
-          else
-            toast.error(
-              'Could not copy — right-click “Sign in with Claude” and copy the link.',
-            );
-        });
-      }}
+      title="Use the browser profile of the right Claude account."
+      className={cx(QUIET_LINK_CLASS, 'inline-flex items-center gap-1')}
+      onClick={() =>
+        copy(
+          'Could not copy. Right-click “Sign in with Claude” and copy the link.',
+        )
+      }
     >
       {copied ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
-      {copied ? 'Link copied' : label}
+      <CopyLabel copied={copied} label={label} done="Link copied" />
     </SdkButton>
   );
 }
@@ -280,9 +309,12 @@ export function CopyLinkButton({
 // ─── Session timer ───────────────────────────────────────────────────────────
 export function SessionTimer({
   session,
+  onRestart,
   className,
 }: {
   session: OAuthConnectSession;
+  /** Starts over; the paste step also returns to the sign-in page. */
+  onRestart: () => void;
   className?: string;
 }) {
   if (session.phase === 'expired') {
@@ -297,8 +329,9 @@ export function SessionTimer({
         Sign-in link expired
         <SdkButton
           type="button"
-          onClick={() => void session.restart()}
-          className="inline-flex items-center gap-1 underline underline-offset-2 hover:text-text"
+          onClick={onRestart}
+          data-step-recover=""
+          className="press rounded-xs inline-flex items-center gap-1 underline underline-offset-2 hover:text-text"
         >
           <RotateCw className="w-3 h-3" />
           Get a new link
@@ -310,7 +343,6 @@ export function SessionTimer({
   const low = session.remainingMs < 120_000;
   return (
     <span
-      title="The sign-in link is valid for 15 minutes."
       className={cx(
         'inline-flex items-center gap-1.5 text-caption tabular-nums',
         low ? 'text-warn-text' : 'text-text-faint',
@@ -334,7 +366,11 @@ export function SessionStartError({
     <Notice
       tone="danger"
       action={
-        <Button size="sm" onClick={() => void session.restart()}>
+        <Button
+          size="sm"
+          data-step-recover=""
+          onClick={() => void session.restart()}
+        >
           Try again
         </Button>
       }
@@ -349,23 +385,27 @@ export function SessionStartError({
 // cleanly submits immediately; typing requires Enter/Connect.
 export function CodePasteField({
   session,
+  value,
+  onChange: setValue,
   onSubmit,
   autoFocus = true,
   compact = false,
   placeholder = 'Paste the code from the Claude page',
 }: {
   session: OAuthConnectSession;
+  /** Kept by the dialog, so that a step back does not lose it. */
+  value: string;
+  onChange: (value: string) => void;
   onSubmit: (code: string) => void;
   autoFocus?: boolean;
   compact?: boolean;
   placeholder?: string;
 }) {
-  const [value, setValue] = useState('');
   const inputRef = useRef<HTMLInputElement>(null);
   const feedbackId = useId();
   const parsed: ParsedOAuthPaste = parseOAuthPaste(value);
   const match = matchPasteToSession(parsed, session.oauthState);
-  const disabled = session.phase !== 'ready' || session.completing;
+  const disabled = session.phase !== 'ready';
   const invalid =
     session.completeError !== null ||
     parsed.kind === 'invalid' ||
@@ -376,6 +416,7 @@ export function CodePasteField({
   }, [autoFocus, session.phase]);
 
   const trySubmit = (raw: string) => {
+    if (session.completing) return;
     const p = parseOAuthPaste(raw);
     if (p.kind !== 'code') return;
     if (matchPasteToSession(p, session.oauthState) === 'other_session') return;
@@ -386,6 +427,7 @@ export function CodePasteField({
     const text = e.clipboardData.getData('text');
     if (!text) return;
     e.preventDefault();
+    if (session.completing) return;
     setValue(text.trim());
     session.clearCompleteError();
     trySubmit(text);
@@ -411,7 +453,7 @@ export function CodePasteField({
       <span className="text-warn-text">
         {session.provider === 'gemini'
           ? 'This code is from a different or older sign-in. Open the sign-in page again and copy the new address.'
-          : 'This code is from a different or older sign-in. Use the link above again and copy the new code.'}
+          : 'This code is from a different or older sign-in. Open the sign-in page again and copy the new code.'}
       </span>
     );
   } else if (parsed.kind === 'code') {
@@ -437,6 +479,7 @@ export function CodePasteField({
           className={cx(compact ? INPUT_SM_CLASS : INPUT_CLASS, 'font-mono')}
           value={value}
           disabled={disabled}
+          readOnly={session.completing}
           spellCheck={false}
           autoComplete="off"
           placeholder={placeholder}
@@ -449,7 +492,6 @@ export function CodePasteField({
         />
         <Button
           variant="primary"
-          size={compact ? 'md' : 'lg'}
           loading={session.completing}
           disabled={
             disabled || parsed.kind !== 'code' || match === 'other_session'
@@ -567,15 +609,10 @@ export function AccountCard({
               .toUpperCase()}
           </div>
           <div className="min-w-0">
-            <div className="text-body-sm text-text truncate">
+            <div className="text-body font-medium text-text wrap-anywhere">
               {accountPrimary}
             </div>
-            <div
-              className={cx(
-                'text-caption text-text-faint',
-                account.plan || account.projectId ? 'break-all' : 'truncate',
-              )}
-            >
+            <div className="text-body-sm text-text-faint wrap-anywhere">
               {accountSubtitle || accountFallback}
             </div>
           </div>
@@ -621,8 +658,11 @@ export function oauthNameSuggestion(
 // ─── Identity verdict ────────────────────────────────────────────────────────
 export function IdentityVerdictNotice({
   outcome,
+  onRetry,
 }: {
   outcome: ConnectOutcome;
+  /** Reads the connected account again. */
+  onRetry: () => void;
 }) {
   const providerName =
     outcome.provider === 'openai'
@@ -638,9 +678,7 @@ export function IdentityVerdictNotice({
     return (
       <div className="flex items-center gap-2 text-body-sm text-traffic-success-text">
         <ShieldCheck className="size-4" strokeWidth={1.75} />
-        {outcome.provider === 'anthropic'
-          ? 'Same account as before — nothing else changed.'
-          : `Same ${providerName} account as before — nothing else changed.`}
+        Same account as before.
       </div>
     );
   }
@@ -665,18 +703,19 @@ export function IdentityVerdictNotice({
         </div>
         <p className="mt-2">
           {outcome.provider === 'anthropic'
-            ? 'Traffic for this upstream now bills the new account. If this was a mistake, sign out of Claude, sign in as the original account, and reconnect again.'
+            ? 'Traffic now bills the new account. To undo, reconnect with the original one.'
             : `Reconnect with the same ${providerName} account as the saved upstream.`}
         </p>
       </Notice>
     );
   }
-  if (outcome.verdict === 'unknown') {
+  if (outcome.verdict === 'unknown' || outcome.accountError !== null) {
     return (
-      <div className="text-body-sm text-text-muted">
-        Connected. Account details are still loading — check the Subscription
-        card to confirm which account this is.
-      </div>
+      <LoadFailure
+        what="the account"
+        error={outcome.accountError}
+        onRetry={onRetry}
+      />
     );
   }
   return null;
@@ -694,47 +733,33 @@ export function TokenLifetimeNote({ outcome }: { outcome: ConnectOutcome }) {
         data-testid="oauth-long-lived-fallback-notice"
         data-reason={outcome.fallbackReason ?? 'unknown'}
       >
-        <Notice tone="warning" title="Connected — renews automatically">
-          {outcome.fallbackReason === 'scope_rejected'
-            ? 'Claude will not grant a year-long connection for the scopes configured in oauth.anthropic.scopes, '
-            : 'Claude did not grant a year-long connection for this account, '}
-          so cc-lb keeps it alive by renewing it in the background. You may be
-          asked to sign in again in about 30 days. When Claude reports when
-          renewal ends, cc-lb reminds you beforehand; otherwise a reconnect
-          notice appears if renewal stops working.
+        <Notice tone="warning" title="Connected, but not for a full year">
+          Sign in again in about 30 days.
         </Notice>
       </div>
     );
   }
-  if (outcome.mode === 'refreshing') {
-    return (
-      <div className="text-caption text-text-faint flex items-center gap-1.5">
-        <CheckCircle2 className="size-3.5 text-ok" strokeWidth={1.75} />
-        Refreshing connection — renews automatically.
-      </div>
-    );
-  }
-  if (outcome.provider === 'xai') return null;
-  const days =
+  if (
+    outcome.mode === 'refreshing' ||
+    outcome.provider === 'xai' ||
     outcome.grantedExpiresInSecs === null
-      ? null
-      : Math.round(outcome.grantedExpiresInSecs / 86_400);
+  ) {
+    return null;
+  }
+  const days = Math.round(outcome.grantedExpiresInSecs / 86_400);
   return (
-    <div className="text-caption text-text-faint flex items-center gap-1.5">
-      <CheckCircle2 className="size-3.5 text-ok" strokeWidth={1.75} />
-      {days === null
-        ? 'Long-lived connection — it needs no renewal until it expires.'
-        : `Long-lived connection — no sign-in needed for about ${days} days.`}
-    </div>
+    <p className="text-body-sm text-text-muted">
+      Sign in again in about {days} days.
+    </p>
   );
 }
 
 /** Quiet text action: "Don't have a key?", "Use a custom endpoint". */
 export const QUIET_LINK_CLASS =
-  'w-fit text-caption text-text-faint underline underline-offset-2 hover:text-text disabled:control-disabled max-md:min-h-10';
+  'press min-h-6 w-fit rounded-xs text-left text-body-sm text-text-muted underline underline-offset-2 hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 disabled:control-disabled max-lg:min-h-11';
 /** Inline action inside notice or caption copy (link or button). */
 export const ANCHOR_CLASS =
-  'inline-flex w-fit items-center gap-1 text-accent-text underline underline-offset-2 hover:text-text';
+  'inline-flex min-h-6 w-fit items-center gap-1 text-accent-text underline underline-offset-2 hover:text-text touch-target';
 
 /** A provider console page (Anthropic Console, Google Cloud), opened beside cc-lb. */
 export function ConsoleLink({
@@ -759,8 +784,9 @@ export function ConsoleLink({
 
 const WORKSPACE_LIST_WHY: Partial<Record<ApiKeyOrgCapability, string>> = {
   denied: "This key's account lacks the role to list workspaces.",
-  error: "Anthropic didn't return the list — Re-check, or paste the ID.",
-  not_applicable: 'Workspace lists need api.anthropic.com — paste the ID.',
+  error: "Anthropic didn't return the list. Re-check, or paste the ID.",
+  not_applicable:
+    'Workspace lists need api.anthropic.com. Paste the ID instead.',
 };
 
 /**
@@ -777,11 +803,20 @@ export function WorkspaceIdHelp({ list }: { list: ApiKeyOrgCapability }) {
         <ConsoleLink href={CONSOLE_WORKSPACES_URL}>
           Open Workspaces in Console
         </ConsoleLink>{' '}
-        → copy the <span className="font-mono text-data">wrkspc_…</span> in the
+        and copy the <span className="font-mono">wrkspc_…</span> part of the
         URL.
       </span>
     </div>
   );
+}
+
+/** What is wrong with a custom endpoint, or null when it can be used. */
+export function endpointProblem(value: string): string | null {
+  const text = value.trim();
+  if (text === '') return 'Enter an endpoint.';
+  return /^https?:\/\//i.test(text) && URL.canParse(text)
+    ? null
+    : 'Start with http:// or https://.';
 }
 
 /**
@@ -794,7 +829,8 @@ export function CustomEndpointDisclosure({
   open,
   value,
   busy,
-  hint = 'Requests and key checks go here instead of Anthropic.',
+  hint,
+  showProblem = false,
   onOpen,
   onChange,
   onUseDefault,
@@ -803,6 +839,8 @@ export function CustomEndpointDisclosure({
   value: string;
   busy: boolean;
   hint?: string;
+  /** Someone tried to go on; until then a problem shows on leaving the field. */
+  showProblem?: boolean;
   /** Opening starts from an empty value. */
   onOpen: () => void;
   onChange: (value: string) => void;
@@ -812,6 +850,7 @@ export function CustomEndpointDisclosure({
   const fieldId = useId();
   /** Where focus goes after the toggle; consumed on mount. */
   const focusNext = useRef<'field' | 'trigger' | null>(null);
+  const [left, setLeft] = useState(false);
 
   if (!open) {
     return (
@@ -829,6 +868,7 @@ export function CustomEndpointDisclosure({
         disabled={busy}
         onClick={() => {
           focusNext.current = 'field';
+          setLeft(false);
           onOpen();
         }}
       >
@@ -838,7 +878,15 @@ export function CustomEndpointDisclosure({
   }
   return (
     <div className="mt-1 flex flex-col gap-1.5">
-      <Field label="Base URL" hint={hint}>
+      <Field
+        label="Base URL"
+        hint={hint}
+        error={
+          left || showProblem
+            ? (endpointProblem(value) ?? undefined)
+            : undefined
+        }
+      >
         <Input
           id={fieldId}
           ref={(el) => {
@@ -847,15 +895,13 @@ export function CustomEndpointDisclosure({
               el.focus();
             }
           }}
-          className={cx(
-            INPUT_CLASS,
-            'disabled:cursor-not-allowed disabled:border-subtle disabled:text-text-faint',
-          )}
+          className={INPUT_CLASS}
           value={value}
           placeholder="https://proxy.example.com"
           spellCheck={false}
-          disabled={busy}
+          readOnly={busy}
           onChange={(e) => onChange(e.target.value)}
+          onBlur={() => setLeft(true)}
         />
       </Field>
       <SdkButton
@@ -865,6 +911,9 @@ export function CustomEndpointDisclosure({
         aria-expanded={true}
         aria-controls={fieldId}
         disabled={busy}
+        // Leaving the field would show its error, which moves this button
+        // away from under the press.
+        onMouseDown={(event) => event.preventDefault()}
         onClick={() => {
           focusNext.current = 'trigger';
           onUseDefault();
@@ -877,21 +926,34 @@ export function CustomEndpointDisclosure({
 }
 
 // ─── Step chrome ─────────────────────────────────────────────────────────────
-// Radio cards, step headings and the success header every connect path uses.
+// Choices, step headings, the closing summary and the dialog every connect
+// path uses.
 export function SuccessHeader({
   title,
   subtitle,
 }: {
   title: string;
-  subtitle: string;
+  subtitle?: string;
 }) {
   return (
-    <div className="flex items-center gap-2.5">
-      <CheckCircle2 className="w-5 h-5 shrink-0 text-ok" strokeWidth={1.75} />
-      <div>
-        <h3 className="text-title-card text-text">{title}</h3>
-        <p className="text-body-sm text-text-muted">{subtitle}</p>
-      </div>
+    <div>
+      <h3
+        data-step-title=""
+        tabIndex={-1}
+        className="flex items-center gap-2 rounded-xs text-title-section text-text outline-none focus-visible:outline-2"
+      >
+        <CheckCircle2
+          aria-hidden="true"
+          className="size-4 shrink-0 text-traffic-success-text"
+          strokeWidth={1.75}
+        />
+        {title}
+      </h3>
+      {subtitle ? (
+        <p className="mt-1 max-w-[65ch] text-body text-text-muted">
+          {subtitle}
+        </p>
+      ) : null}
     </div>
   );
 }
@@ -918,20 +980,11 @@ export function KindOption({
     <label
       onDoubleClick={onActivate}
       className={cx(
-        'flex items-start gap-3 p-3 rounded-sm border cursor-pointer transition-colors',
-        selected
-          ? 'border-accent bg-overlay-2'
-          : 'border-subtle hover:bg-overlay-2',
+        '-mx-3 flex min-h-13 cursor-pointer items-start gap-3 rounded-sm px-3 py-2.5 transition-colors',
+        selected ? 'bg-raise' : 'hover:bg-hover-bg',
       )}
     >
-      <span
-        className={cx(
-          'flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition-colors',
-          selected
-            ? 'bg-accent-dim text-accent-text'
-            : 'bg-overlay-3 text-text-muted',
-        )}
-      >
+      <span className="mt-0.5 flex size-5 shrink-0 items-center justify-center text-text-muted">
         {icon}
       </span>
       <span className="min-w-0 flex-1">
@@ -957,61 +1010,111 @@ export function KindOption({
   );
 }
 
-/** Single-click navigation card for immediate selection without a Continue button. */
-export function ChoiceCard({
-  selected = false,
+/** One choice per line; choosing it moves on, so there is no Continue. */
+export function ChoiceList({
+  legend,
+  children,
+}: {
+  legend: string;
+  children: ReactNode;
+}) {
+  return (
+    <fieldset className="min-w-0 divide-y divide-border-row border-y border-border-row">
+      <legend className="sr-only">{legend}</legend>
+      {children}
+    </fieldset>
+  );
+}
+
+function ChoiceText({
+  title,
+  badge,
+  description,
+}: {
+  title: string;
+  badge?: string;
+  description?: ReactNode;
+}) {
+  return (
+    <span className="min-w-0 flex-1">
+      <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
+        <span className="text-body font-medium">{title}</span>
+        {badge ? <Badge>{badge}</Badge> : null}
+      </span>
+      {description ? (
+        <span className="mt-0.5 block text-body-sm text-text-muted">
+          {description}
+        </span>
+      ) : null}
+    </span>
+  );
+}
+
+const CHOICE_ICON_CLASS =
+  'flex size-5 shrink-0 items-center justify-center text-text-muted';
+
+export function ChoiceRow({
   icon,
   title,
   badge,
-  badgeTone = 'accent',
   description,
   onClick,
 }: {
-  selected?: boolean;
   icon: ReactNode;
   title: string;
   badge?: string;
-  badgeTone?: 'accent' | 'neutral' | 'warn';
   description?: string;
   onClick: () => void;
 }) {
   return (
-    <SdkButton
-      type="button"
-      onClick={onClick}
-      className={cx(
-        'flex min-h-10 w-full items-center gap-3 rounded-sm border px-3 py-2.5 text-left transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent',
-        selected
-          ? 'border-accent bg-overlay-2 text-text'
-          : 'border-subtle text-text hover:bg-overlay-2',
-      )}
-    >
-      <span
-        className={cx(
-          'flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition-colors',
-          selected
-            ? 'bg-accent-dim text-accent-text'
-            : 'bg-overlay-3 text-text-muted',
-        )}
+    // The line belongs to the wrapper, so the hover fill can reach past it.
+    <div>
+      <SdkButton
+        type="button"
+        onClick={(event) => {
+          // The second click of a double click lands on the next step's choice.
+          if (event.detail <= 1) onClick();
+        }}
+        className="press group -mx-3 flex min-h-14 w-[calc(100%+1.5rem)] items-center gap-3 rounded-sm px-3 py-2.5 text-left text-text transition-colors hover:bg-hover-bg focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2"
       >
+        <span aria-hidden="true" className={CHOICE_ICON_CLASS}>
+          {icon}
+        </span>
+        <ChoiceText title={title} badge={badge} description={description} />
+        <ChevronRight
+          className="size-4 shrink-0 text-text-faint transition-colors group-hover:text-text"
+          strokeWidth={1.75}
+          aria-hidden="true"
+        />
+      </SdkButton>
+    </div>
+  );
+}
+
+/** Workload identity needs identities from the server's own configuration. */
+export function UnavailableWifChoice({ icon }: { icon: ReactNode }) {
+  return (
+    <div className="flex min-h-14 flex-wrap items-center gap-x-3 gap-y-1 py-2.5 text-text-muted">
+      <span aria-hidden="true" className={CHOICE_ICON_CLASS}>
         {icon}
       </span>
-      <span className="min-w-0 flex-1">
-        <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
-          <span className="text-body font-medium text-text">{title}</span>
-          {badge ? <Badge tone={badgeTone}>{badge}</Badge> : null}
-        </span>
-        {description ? (
-          <span className="mt-0.5 block text-body-sm text-text-muted">
-            {description}
-          </span>
-        ) : null}
-      </span>
-      <ChevronRight
-        className="size-4 shrink-0 text-text-faint"
-        aria-hidden="true"
+      <ChoiceText
+        title="Workload identity"
+        badge="Not configured"
+        description="Add an identity to the server settings first."
       />
-    </SdkButton>
+      <Link
+        to="/settings"
+        search={{ category: undefined, field: undefined, q: undefined }}
+        hash="workload-identities"
+        className={cx(
+          ANCHOR_CLASS,
+          'text-body-sm max-sm:basis-full max-sm:pl-8',
+        )}
+      >
+        Open workload identities
+      </Link>
+    </div>
   );
 }
 
@@ -1020,184 +1123,263 @@ export function StepHeading({
   subtitle,
 }: {
   title: string;
-  subtitle?: string;
+  subtitle?: ReactNode;
 }) {
   return (
     <div>
-      <h3 className="text-title-card text-text">{title}</h3>
+      <h3
+        data-step-title=""
+        tabIndex={-1}
+        className="rounded-xs text-title-section text-text outline-none focus-visible:outline-2"
+      >
+        {title}
+      </h3>
       {subtitle ? (
-        <p className="mt-1 text-body-sm text-text-muted">{subtitle}</p>
+        <p className="mt-1 max-w-[65ch] text-body text-text-muted">
+          {subtitle}
+        </p>
       ) : null}
     </div>
   );
 }
 
-export function StepRail({
-  steps,
-  activeIndex,
+/** What was checked or will be saved, as label and value lines. */
+export function WizardFacts({
+  items,
 }: {
-  steps: ReadonlyArray<{ title: string; hint: string }>;
-  activeIndex: number;
+  items: readonly { label: string; value: ReactNode; note?: ReactNode }[];
 }) {
   return (
-    <ol aria-label="Steps" className="flex flex-col">
-      {steps.map((s, index) => {
-        const done = index < activeIndex;
-        const active = index === activeIndex;
-        return (
-          <li
-            key={s.title}
-            className="relative mt-4 first:mt-0"
-            aria-current={active ? 'step' : undefined}
-          >
-            {index < steps.length - 1 ? (
-              <span
-                aria-hidden="true"
-                className={cx(
-                  'absolute left-[9px] top-5 -bottom-4 w-px',
-                  done ? 'bg-ok/50' : 'bg-overlay-4',
-                )}
-              />
+    <dl className="divide-y divide-border-row border-y border-border-row">
+      {items.map((item) => (
+        <div
+          key={item.label}
+          className="grid gap-x-6 gap-y-0.5 py-2.5 sm:grid-cols-[10rem_minmax(0,1fr)]"
+        >
+          <dt className="text-body text-text-muted">{item.label}</dt>
+          <dd className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-0.5 text-body font-medium text-text wrap-anywhere">
+            {item.value}
+            {item.note ? (
+              <span className="text-body-sm text-text-faint">{item.note}</span>
             ) : null}
-            {/* Current place, like nav's aria-current fill: no hover response. */}
-            <div
-              className={cx(
-                'relative flex items-start gap-3 -ml-1.5 rounded-sm px-1.5 py-1.5 transition-colors duration-150',
-                active && 'bg-selected',
-              )}
-            >
-              {active ? (
-                <span
-                  aria-hidden="true"
-                  className="flash-in pointer-events-none absolute inset-0 rounded-sm"
-                />
-              ) : null}
-              <span
-                className={cx(
-                  'relative flex h-5 w-5 shrink-0 items-center justify-center rounded-full border bg-bg text-caption font-medium tabular-nums',
-                  done
-                    ? 'border-ok/50 bg-ok/15 text-traffic-success-text'
-                    : active
-                      ? 'border-text bg-text text-bg'
-                      : 'border-subtle-strong text-text-faint',
-                )}
-              >
-                {done ? (
-                  <Check className="w-3 h-3" strokeWidth={1.75} />
-                ) : (
-                  index + 1
-                )}
-              </span>
-              <span className="relative min-w-0">
-                <span
-                  className={cx(
-                    'block text-label leading-5',
-                    active
-                      ? 'text-text'
-                      : done
-                        ? 'text-text-muted'
-                        : 'text-text-faint',
-                  )}
-                >
-                  {s.title}
-                  <span className="sr-only">
-                    {done ? ' (done)' : active ? ' (current)' : ' (upcoming)'}
-                  </span>
-                </span>
-                <span className="block text-caption text-text-faint">
-                  {s.hint}
-                </span>
-              </span>
-            </div>
-          </li>
-        );
-      })}
-    </ol>
+          </dd>
+        </div>
+      ))}
+    </dl>
   );
 }
 
-/** Narrow screens hide the rail: name the step, announced on change. */
-export function MobileStepLine({
-  steps,
-  activeIndex,
+/** What saving does, said on the last step before the button is pressed. */
+export function SavingNote({ children }: { children: ReactNode }) {
+  return (
+    <p className="max-w-[65ch] text-body-sm text-text-muted">{children}</p>
+  );
+}
+
+export function AddedNote() {
+  return (
+    <SavingNote>
+      Principals limited to chosen upstreams need it added to their policy.
+    </SavingNote>
+  );
+}
+
+/** The upstream exists, but its key or credential was not stored. */
+export function UnfinishedNote({ secret }: { secret: string }) {
+  return (
+    <p className="mt-4 text-body-sm text-text-muted">
+      Upstream created. Retry installing its {secret} here or from the upstream
+      page.
+    </p>
+  );
+}
+
+export type WizardStep = { title: string };
+
+/** Fields where Enter means "go on". */
+const ENTER_FIELDS =
+  'input:not([type="file"], [type="checkbox"], [type="radio"])';
+
+/** To the previous step; the browser's Back presses it too. */
+export function StepBackButton({
+  busy,
+  onClick,
 }: {
-  steps: ReadonlyArray<{ title: string; hint: string }>;
-  activeIndex: number;
+  busy: boolean;
+  onClick: () => void;
 }) {
   return (
-    <div className="text-caption" aria-live="polite" aria-atomic="true">
-      <span className="text-text-muted">
-        Step {activeIndex + 1} of {steps.length}
-      </span>{' '}
-      ·{' '}
-      <span
-        key={steps[activeIndex]?.title ?? activeIndex}
-        className="flash-text-active text-text"
-      >
-        {steps[activeIndex]?.title}
-      </span>
-    </div>
+    <Button
+      className="mr-auto"
+      data-step-back=""
+      disabled={busy}
+      onClick={onClick}
+    >
+      Back
+    </Button>
   );
 }
 
-/** Fixed-chrome split layout for multi-step wizard dialogs (`Modal layout="wizard"`). */
-export function WizardBody({
+/**
+ * The dialog of every connect path: numbered progress on top, a step as tall
+ * as its content, an optional status line pinned above the actions. Enter in
+ * a field goes on as the primary button does. A step change moves focus to
+ * the step's title unless one of its fields took it or a button is marked
+ * `data-step-focus`. A refusal moves it to the refused field. A focused
+ * control that goes away hands it to the one marked `data-step-recover`,
+ * else to the title.
+ */
+export function WizardDialog({
+  title,
+  description,
   steps,
   activeIndex,
   stepKey,
-  statusSlot,
-  hideRail = false,
+  status,
+  footer,
+  busy,
+  attempt,
+  onSubmit,
+  onClose,
   children,
 }: {
-  steps: ReadonlyArray<{ title: string; hint: string }>;
+  title: string;
+  description?: ReactNode;
+  steps: readonly WizardStep[];
   activeIndex: number;
   stepKey: string | number;
-  /** Optional status strip pinned above the desktop footer (0px when omitted). */
-  statusSlot?: ReactNode;
-  /** Hide the left step rail for single-step views so the body uses full width. */
-  hideRail?: boolean;
+  status?: ReactNode;
+  footer: ReactNode;
+  busy: boolean;
+  /** Grows each time a step is refused without asking the server. */
+  attempt?: number;
+  /** What the primary button does, while it can be pressed. */
+  onSubmit?: () => void;
+  onClose: () => void;
   children: ReactNode;
 }) {
-  const paneRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
+  // Back goes one step back, and closes from the first one.
+  useOverlayHistory(true, () => {
+    if (busy) return;
+    const back = contentRef.current
+      ?.closest('[role="dialog"]')
+      ?.querySelector<HTMLElement>('[data-step-back]');
+    if (back) back.click();
+    else onClose();
+  });
+  const focused = useRef<HTMLElement | null>(null);
+  const followFocus = useCallback((content: HTMLDivElement | null) => {
+    contentRef.current = content;
+    const dialog = content?.closest<HTMLElement>('[role="dialog"]');
+    if (!dialog) return;
+    const onFocusIn = ({ target }: FocusEvent) => {
+      // When its focused control goes away, the dialog itself takes focus.
+      if (target !== dialog && target instanceof HTMLElement) {
+        focused.current = target;
+      }
+    };
+    dialog.addEventListener('focusin', onFocusIn);
+    return () => dialog.removeEventListener('focusin', onFocusIn);
+  }, []);
+  const shown = useRef({ stepKey, attempt, busy });
+  // Runs after every render: a control can go away in any of them.
   useEffect(() => {
-    void stepKey;
-    if (paneRef.current) paneRef.current.scrollTop = 0;
-  }, [stepKey]);
-
+    const content = contentRef.current;
+    if (!content) return;
+    const before = shown.current;
+    shown.current = { stepKey, attempt, busy };
+    const active = document.activeElement;
+    const dialog = content.closest<HTMLElement>('[role="dialog"]');
+    const find = (selector: string, root: HTMLElement | null = content) =>
+      root?.querySelector<HTMLElement>(selector) ?? null;
+    const title = find('[data-step-title]');
+    if (before.stepKey !== stepKey) {
+      if (!content.contains(active)) {
+        (find('[data-step-focus]', dialog) ?? title)?.focus();
+      }
+      return;
+    }
+    if (busy) return;
+    const invalid = find('[aria-invalid="true"]:not(:disabled)');
+    if (invalid && (before.busy || before.attempt !== attempt)) {
+      invalid.focus();
+      return;
+    }
+    const last = focused.current;
+    const gone =
+      last !== null && (!last.isConnected || last.matches(':disabled'));
+    const lost =
+      !active ||
+      active === document.body ||
+      active === dialog ||
+      active.matches(':disabled');
+    if (!lost) return;
+    if (gone) {
+      (invalid ?? find('[data-step-recover]') ?? title)?.focus();
+    } else if (before.busy) {
+      // A field that was turned off while the request ran.
+      last?.focus();
+    }
+  });
+  const items: StepListItem[] = steps.map((step) => ({
+    id: step.title,
+    label: step.title,
+  }));
   return (
-    <>
-      {hideRail ? null : (
-        <div
-          data-slot="wizard-rail"
-          className="hidden md:flex md:flex-col w-44 shrink-0 border-r border-subtle p-4 overflow-y-auto"
-        >
-          <StepRail steps={steps} activeIndex={activeIndex} />
+    <Modal
+      open
+      onOpenChange={(next) => {
+        if (!next && !busy) onClose();
+      }}
+      title={title}
+      description={description}
+      size="lg"
+      scrollResetKey={stepKey}
+      preventDismiss={busy}
+      footer={
+        <div className="flex w-full min-w-0 flex-col gap-3">
+          {status ? (
+            <div
+              data-slot="wizard-status-slot"
+              className="max-h-[30dvh] overflow-y-auto"
+            >
+              {status}
+            </div>
+          ) : null}
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            {footer}
+          </div>
         </div>
-      )}
-      <div className="min-w-0 min-h-0 flex-1 flex flex-col">
-        {hideRail ? null : (
-          <div className="md:hidden shrink-0 border-b border-subtle px-4 py-2.5">
-            <MobileStepLine steps={steps} activeIndex={activeIndex} />
-          </div>
-        )}
-        <div
-          ref={paneRef}
-          data-slot="wizard-step-body"
-          className="min-w-0 flex-1 overflow-y-auto p-4"
-        >
-          <div key={stepKey} className="flash-text-active min-w-0">
-            {children}
-          </div>
-        </div>
-        {statusSlot ? (
-          <div
-            data-slot="wizard-status-slot"
-            className="shrink-0 max-h-36 md:max-h-64 overflow-y-auto border-t border-subtle bg-bg-sub px-4 py-2.5"
-          >
-            {statusSlot}
-          </div>
-        ) : null}
+      }
+    >
+      {items.length > 1 ? (
+        <StepList
+          steps={items}
+          current={items[activeIndex]?.id ?? ''}
+          className="mb-5 border-b border-subtle pb-3"
+        />
+      ) : null}
+      <div
+        ref={followFocus}
+        data-slot="wizard-step-body"
+        className="min-w-0 md:min-h-60"
+        onKeyDown={(event) => {
+          if (
+            event.key !== 'Enter' ||
+            event.defaultPrevented ||
+            event.nativeEvent.isComposing ||
+            !(event.target instanceof HTMLElement) ||
+            !event.target.matches(ENTER_FIELDS)
+          ) {
+            return;
+          }
+          event.preventDefault();
+          if (!busy) onSubmit?.();
+        }}
+      >
+        {children}
       </div>
-    </>
+    </Modal>
   );
 }

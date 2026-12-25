@@ -1,7 +1,7 @@
 use axum::{
     Json, Router,
     body::Body,
-    extract::{Extension, MatchedPath, Query, State},
+    extract::{Extension, MatchedPath, Path, Query, State},
     handler::Handler as _,
     http::{HeaderValue, Request, Response, StatusCode, header},
     middleware::{self, Next},
@@ -50,6 +50,10 @@ pub(crate) fn protected_routes() -> ProtectedRouter {
         )
         .route("/admin/v1/config/history", get(get_config_history))
         .route(
+            "/admin/v1/config/history/{revision}",
+            get(get_config_version),
+        )
+        .route(
             "/admin/v1/dashboard/summary",
             get(crate::dashboard_routes::handle_dashboard_summary),
         )
@@ -78,6 +82,7 @@ pub(crate) fn protected_routes() -> ProtectedRouter {
         .merge(crate::v1::plugins::router())
         .merge(crate::v1::plugins_wasm::router())
         .merge(crate::v1::oauth::router())
+        .merge(crate::v1::connect::router())
         .merge(crate::v1::federation::router())
         .merge(crate::v1::principals::router())
         .merge(crate::v1::keys::router())
@@ -680,6 +685,42 @@ async fn get_config_history(
     }
 }
 
+async fn get_config_version(
+    State(state): State<AdminState>,
+    Extension(identity): Extension<AdminIdentity>,
+    Path(revision): Path<u64>,
+) -> axum::response::Response {
+    let storage = match config_storage(&state) {
+        Ok(storage) => storage,
+        Err(error) => return settings_error_response(error, false),
+    };
+    match crate::settings::config_version(storage, revision).await {
+        Ok(response) => {
+            let action = "config_history_read";
+            if let Err(error) = record_admin_audit(
+                &state,
+                AdminAuditEvent {
+                    identity: Some(&identity),
+                    system_component: None,
+                    action,
+                    route: "/admin/v1/config/history/{revision}",
+                    target_principal_id: None,
+                    target_upstream: None,
+                    api_key_id: None,
+                    status: StatusCode::OK.as_u16(),
+                    payload: Some(json!({ "revision": revision })),
+                },
+            )
+            .await
+            {
+                return audit_write_failed_response(action, &error);
+            }
+            ([(header::CACHE_CONTROL, "no-store")], Json(response)).into_response()
+        }
+        Err(error) => settings_error_response(error, false),
+    }
+}
+
 fn config_storage(state: &AdminState) -> Result<&dyn Storage, crate::settings::SettingsError> {
     state
         .storage
@@ -731,6 +772,12 @@ fn settings_error_response(
         crate::settings::SettingsError::ConfigPathMissing => {
             dashboard_error(StatusCode::CONFLICT, "config_path_missing")
         }
+        crate::settings::SettingsError::VersionNotFound => {
+            dashboard_error(StatusCode::NOT_FOUND, "config_version_not_found")
+        }
+        crate::settings::SettingsError::VersionWithoutConfig => {
+            dashboard_error(StatusCode::CONFLICT, "config_version_not_stored")
+        }
         crate::settings::SettingsError::DeploymentOwned(field) => (
             StatusCode::CONFLICT,
             Json(json!({ "error": "deployment_owned_config", "field": field })),
@@ -767,7 +814,9 @@ fn settings_error_status(error: &crate::settings::SettingsError) -> StatusCode {
         | crate::settings::SettingsError::FileChanged { .. }
         | crate::settings::SettingsError::FileNotWritable(_)
         | crate::settings::SettingsError::ConfigPathMissing
+        | crate::settings::SettingsError::VersionWithoutConfig
         | crate::settings::SettingsError::DeploymentOwned(_) => StatusCode::CONFLICT,
+        crate::settings::SettingsError::VersionNotFound => StatusCode::NOT_FOUND,
         crate::settings::SettingsError::Validation(_)
         | crate::settings::SettingsError::Config(_) => StatusCode::BAD_REQUEST,
     }
@@ -782,6 +831,8 @@ fn settings_error_code(error: &crate::settings::SettingsError) -> &'static str {
         crate::settings::SettingsError::FileChanged { .. } => "file_changed",
         crate::settings::SettingsError::FileNotWritable(_) => "file_not_writable",
         crate::settings::SettingsError::ConfigPathMissing => "config_path_missing",
+        crate::settings::SettingsError::VersionNotFound => "config_version_not_found",
+        crate::settings::SettingsError::VersionWithoutConfig => "config_version_not_stored",
         crate::settings::SettingsError::DeploymentOwned(_) => "deployment_owned_config",
         crate::settings::SettingsError::Validation(_) => "validation_failed",
         crate::settings::SettingsError::Io(_) => "config_io_error",
@@ -1010,6 +1061,7 @@ pub(crate) mod tests {
         for path in [
             "/admin/v1/status",
             "/admin/v1/upstreams",
+            "/admin/v1/connect",
             "/admin/v1/federation/issuers",
             "/admin/v1/principals",
             "/admin/v1/principals/test/keys",

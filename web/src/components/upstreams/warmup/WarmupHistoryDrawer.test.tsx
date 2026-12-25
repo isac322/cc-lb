@@ -77,12 +77,6 @@ function renderDrawer() {
   );
 }
 
-/** The filter chip for an outcome plus its `.status-dot` span. */
-function filterChip(name: string) {
-  const chip = screen.getByRole('button', { name });
-  return { chip, dot: chip.querySelector('.status-dot') };
-}
-
 beforeEach(() => {
   vi.clearAllMocks();
   setAttemptsQuery([makeAttempt()]);
@@ -95,113 +89,34 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe('WarmupHistoryDrawer outcome colors', () => {
+describe('WarmupHistoryDrawer runs', () => {
   test.each([
-    {
-      status: 'success' as const,
-      reason: 'cycle_advanced' as const,
-      label: 'Success',
-      textClass: 'text-traffic-success-text',
-    },
-    {
-      status: 'transient_failure' as const,
-      reason: 'upstream_5xx' as const,
-      label: 'Retrying',
-      textClass: 'text-warn-text',
-    },
-    {
-      status: 'permanent_failure' as const,
-      reason: 'auth_failed' as const,
-      label: 'Failed',
-      textClass: 'text-danger-text',
-    },
-    {
-      status: 'skipped' as const,
-      reason: 'upstream_disabled' as const,
-      label: 'Skipped',
-      textClass: 'text-text-muted',
-    },
-  ])(
-    '$status rows use the matching semantic tokens',
-    ({ status, reason, label, textClass }) => {
+    ['success', 'cycle_advanced', 'Worked', 'a new limit window opened'],
+    [
+      'transient_failure',
+      'upstream_5xx',
+      'Failed, will retry',
+      'provider server error (5xx)',
+    ],
+    ['permanent_failure', 'auth_failed', 'Failed', 'sign-in rejected (401)'],
+    ['skipped', 'upstream_disabled', 'Skipped', 'upstream turned off'],
+  ] as const)(
+    'a %s run says what happened and why',
+    (status, reason, outcome, words) => {
       setAttemptsQuery([makeAttempt({ status, reason })]);
       renderDrawer();
-
-      const list = screen.getByRole('list');
-      const labelEl = within(list).getByText(label);
-      expect(labelEl.classList.contains(textClass)).toBe(true);
+      const row = within(screen.getByRole('list')).getByRole('button');
+      expect(row.textContent).toContain(outcome);
+      expect(row.textContent).toContain(words);
     },
   );
 
-  test('row timestamps and metadata stay neutral, not status-colored', () => {
-    setAttemptsQuery([
-      makeAttempt({ status: 'transient_failure', reason: 'upstream_5xx' }),
-    ]);
-    renderDrawer();
-
-    const list = screen.getByRole('list');
-    const labelEl = within(list).getByText('Retrying');
-    const row = labelEl.closest('button');
-    for (const meta of row?.querySelectorAll('.text-caption') ?? []) {
-      for (const cls of ['text-warn-text', 'text-danger-text', 'traffic']) {
-        expect(meta.className).not.toContain(cls);
-      }
-    }
-  });
-
-  test.each([
-    {
-      status: 'success' as const,
-      reason: 'cycle_advanced' as const,
-      httpStatus: 200,
-      textClass: 'text-traffic-success-text',
-    },
-    {
-      status: 'transient_failure' as const,
-      reason: 'rate_limited_cycle_key_missing' as const,
-      httpStatus: 429,
-      textClass: 'text-warn-text',
-    },
-    {
-      status: 'transient_failure' as const,
-      reason: 'upstream_5xx' as const,
-      httpStatus: 503,
-      textClass: 'text-danger-text',
-    },
-  ])(
-    'HTTP $httpStatus carries its semantic color in list and detail',
-    ({ status, reason, httpStatus, textClass }) => {
-      setAttemptsQuery([
-        makeAttempt({ status, reason, http_status: httpStatus }),
-      ]);
-      renderDrawer();
-
-      const list = screen.getByRole('list');
-      const rowFigure = within(list).getByText(String(httpStatus));
-      expect(rowFigure.classList.contains(textClass)).toBe(true);
-      const row = rowFigure.closest('button');
-      if (!row) throw new Error('expected the attempt row button');
-
-      fireEvent.click(row);
-      const term = screen.getByText('HTTP', { selector: 'dt' });
-      const detailFigure = term.nextElementSibling;
-      expect(detailFigure?.textContent).toBe(String(httpStatus));
-      expect(detailFigure?.classList.contains(textClass)).toBe(true);
-    },
-  );
-
-  test('the All filter chip stays plain — it is not an outcome', () => {
-    renderDrawer();
-
-    const { dot } = filterChip('All');
-    expect(dot).toBeNull();
-  });
-
-  test('shows a failed attempt and plugin identity without provider payloads', () => {
+  test('a run opens with its HTTP status and request plugin, never provider payloads', () => {
     const attempt = {
       ...makeAttempt({
         status: 'permanent_failure',
         reason: 'auth_failed',
+        http_status: 401,
         dialect_plugin: {
           wasm_registry_id: 'attempt-shape',
           wire_version: 2,
@@ -213,123 +128,46 @@ describe('WarmupHistoryDrawer outcome colors', () => {
     };
     setAttemptsQuery([attempt]);
     renderDrawer();
-
-    const list = screen.getByRole('list');
-    const row = within(list).getByText('Failed').closest('button');
-    if (!row) throw new Error('expected the attempt row button');
-    fireEvent.click(row);
-
-    const narrative = screen.getByText(/Auth rejected \(401\)\./);
-    expect(narrative.classList.contains('text-danger-text')).toBe(true);
-    expect(screen.getByText('attempt-shape')).toBeDefined();
-    expect(screen.getByText(/wire v2 · Config set/)).toBeDefined();
+    fireEvent.click(within(screen.getByRole('list')).getByRole('button'));
+    expect(
+      screen.getByRole('heading', { name: 'Failed: sign-in rejected (401)' }),
+    ).toBeDefined();
+    expect(
+      screen.getByText('HTTP status', { selector: 'dt' }).nextElementSibling
+        ?.textContent,
+    ).toBe('401');
+    expect(
+      screen.getByText('attempt-shape, wire v2, own settings'),
+    ).toBeDefined();
     expect(
       screen.queryByText(/provider-private-detail|legacy-config-value/),
     ).toBeNull();
-    expect(
-      screen.queryByRole('button', { name: 'Raw attempt record' }),
-    ).toBeNull();
   });
 
-  test('overview counts carry the severity colors', () => {
+  test('counts each kind of result as its filter does', () => {
     setAttemptsQuery([
       makeAttempt({ id: 'ok-1' }),
       makeAttempt({ id: 'ok-2' }),
       makeAttempt({
-        id: 'perm-1',
+        id: 'perm',
         status: 'permanent_failure',
         reason: 'auth_failed',
       }),
       makeAttempt({
-        id: 'skip-1',
+        id: 'trans',
+        status: 'transient_failure',
+        reason: 'network_error',
+      }),
+      makeAttempt({
+        id: 'skip',
         status: 'skipped',
         reason: 'upstream_disabled',
       }),
     ]);
     renderDrawer();
-
-    const countsLine = screen.getByText(/success/);
-    const [successCount, failedCount, skippedCount] =
-      countsLine.querySelectorAll(':scope > span');
-    expect(successCount?.textContent).toBe('2');
-    expect(successCount?.classList.contains('text-traffic-success-text')).toBe(
-      true,
+    expect(screen.getByText('5 runs').parentElement?.textContent).toBe(
+      '5 runs in the last 24 hours: 2 worked, 1 will retry, 1 failed, 1 skipped.',
     );
-    expect(failedCount?.textContent).toBe('1');
-    expect(failedCount?.classList.contains('text-danger-text')).toBe(true);
-    expect(skippedCount?.textContent).toBe('1');
-    expect(skippedCount?.classList.contains('text-text-muted')).toBe(true);
-  });
-
-  test('transient-only failures color the merged failed count warn, not danger', () => {
-    setAttemptsQuery([
-      makeAttempt({ id: 'ok-1' }),
-      makeAttempt({
-        id: 'trans-1',
-        status: 'transient_failure',
-        reason: 'upstream_5xx',
-      }),
-      makeAttempt({
-        id: 'trans-2',
-        status: 'transient_failure',
-        reason: 'network_error',
-      }),
-    ]);
-    renderDrawer();
-
-    const countsLine = screen.getByText(/success/);
-    const [successCount, failedCount] =
-      countsLine.querySelectorAll(':scope > span');
-    expect(successCount?.classList.contains('text-traffic-success-text')).toBe(
-      true,
-    );
-    expect(failedCount?.textContent).toBe('2');
-    expect(failedCount?.classList.contains('text-warn-text')).toBe(true);
-    expect(failedCount?.classList.contains('text-danger-text')).toBe(false);
-  });
-
-  test('zero counts stay faint so empty buckets do not alarm', () => {
-    setAttemptsQuery([makeAttempt()]);
-    renderDrawer();
-
-    const countsLine = screen.getByText(/success/);
-    const [successCount, failedCount, skippedCount] =
-      countsLine.querySelectorAll(':scope > span');
-    expect(successCount?.textContent).toBe('1');
-    expect(failedCount?.textContent).toBe('0');
-    expect(failedCount?.className).toBe('');
-    expect(skippedCount?.textContent).toBe('0');
-    expect(skippedCount?.classList.contains('text-text-muted')).toBe(true);
-  });
-
-  test('the dominant failure line shares the failure severity', () => {
-    setAttemptsQuery([
-      makeAttempt({
-        id: 'perm-1',
-        status: 'permanent_failure',
-        reason: 'auth_failed',
-      }),
-    ]);
-    renderDrawer();
-
-    const slot = screen.getByTestId('warmup-history-dominant-failure-slot');
-    const reason = within(slot).getByText('Auth rejected (401) (1×)');
-    expect(reason.classList.contains('text-danger-text')).toBe(true);
-  });
-
-  test('a transient-only dominant failure stays warn', () => {
-    setAttemptsQuery([
-      makeAttempt({
-        id: 'trans-1',
-        status: 'transient_failure',
-        reason: 'upstream_5xx',
-      }),
-    ]);
-    renderDrawer();
-
-    const slot = screen.getByTestId('warmup-history-dominant-failure-slot');
-    const reason = within(slot).getByText('Upstream 5xx (1×)');
-    expect(reason.classList.contains('text-warn-text')).toBe(true);
   });
 });
 
@@ -381,7 +219,7 @@ describe('WarmupHistoryDrawer lanes', () => {
     expect(lastAttemptsFilters()?.lane ?? null).toBeNull();
     expect(
       screen.getAllByTestId('warmup-attempt-lane').map((el) => el.textContent),
-    ).toEqual(['· Gemini', '· Claude·OSS']);
+    ).toEqual([', Gemini', ', Claude and GPT-OSS']);
   });
 
   test('a selected lane is sent as the lane filter and drops the row caption', () => {
@@ -397,7 +235,7 @@ describe('WarmupHistoryDrawer lanes', () => {
   test('choosing a model group reports the new lane filter', () => {
     const onChange = renderLaneDrawer('all');
 
-    fireEvent.click(screen.getByRole('radio', { name: 'Claude·OSS' }));
+    fireEvent.click(screen.getByRole('radio', { name: 'Claude and GPT-OSS' }));
 
     expect(onChange).toHaveBeenCalledWith('third_party');
   });
@@ -413,7 +251,7 @@ describe('WarmupHistoryDrawer lanes', () => {
     );
   });
 
-  test('a quota group skip reads as Model group not available', () => {
+  test('a skip names the missing model group', () => {
     setAttemptsQuery([
       makeAttempt({
         id: 's',
@@ -425,7 +263,7 @@ describe('WarmupHistoryDrawer lanes', () => {
     renderLaneDrawer('third_party');
 
     expect(
-      within(screen.getByRole('list')).getByText('Model group not available'),
+      within(screen.getByRole('list')).getByText('model group not available'),
     ).toBeTruthy();
   });
 });
@@ -495,8 +333,6 @@ describe('WarmupHistoryDrawer ranges', () => {
 
     await waitFor(() => expect(rows().getAllByRole('button')).toHaveLength(1));
     expect(requestedSince()).toBe(String(now - 86400));
-    expect(rows().queryByText('201')).toBeNull();
-    expect(rows().queryByText('202')).toBeNull();
 
     // Unrelated rerenders must not create a fresh query every second.
     clock.mockReturnValue((now + 120) * 1000);
@@ -510,23 +346,18 @@ describe('WarmupHistoryDrawer ranges', () => {
     fireEvent.click(within(range).getByRole('radio', { name: '7d' }));
     await waitFor(() => expect(rows().getAllByRole('button')).toHaveLength(2));
     expect(requestedSince()).toBe(String(now + 120 - 604800));
-    expect(rows().getByText('201')).toBeTruthy();
-    expect(rows().queryByText('202')).toBeNull();
-    expect(screen.getByText('2 attempts')).toBeTruthy();
+    expect(screen.getByText('2 runs')).toBeTruthy();
 
     fireEvent.click(within(range).getByRole('radio', { name: 'All' }));
     await waitFor(() => expect(rows().getAllByRole('button')).toHaveLength(3));
     expect(requestedSince()).toBeNull();
-    expect(rows().getByText('202')).toBeTruthy();
 
     fireEvent.click(rows().getAllByRole('button')[2]);
     fireEvent.click(within(range).getByRole('radio', { name: '24h' }));
     await waitFor(() => expect(rows().getAllByRole('button')).toHaveLength(1));
     expect(requestedSince()).toBe(String(now + 120 - 86400));
-    expect(rows().queryByText('201')).toBeNull();
-    expect(rows().queryByText('202')).toBeNull();
     expect(
-      screen.queryByRole('button', { name: 'Close attempt detail' }),
+      screen.queryByRole('button', { name: 'Close run details' }),
     ).toBeNull();
 
     rerender(drawer(false));
@@ -537,14 +368,22 @@ describe('WarmupHistoryDrawer ranges', () => {
     );
   });
 
+  test('a result filter names what it counts', () => {
+    setAttemptsQuery([]);
+    renderDrawer();
+    fireEvent.click(screen.getByRole('radio', { name: 'Failed' }));
+    expect(screen.getByText('No failed runs').parentElement?.textContent).toBe(
+      'No failed runs in the last 24 hours.',
+    );
+  });
+
   test('keeps the existing empty state for a range with no attempts', () => {
     setAttemptsQuery([]);
     renderDrawer();
 
     fireEvent.click(screen.getByRole('radio', { name: '7d' }));
 
-    expect(screen.getByText('No matching attempts')).toBeTruthy();
-    expect(screen.getByText('Try a different filter.')).toBeTruthy();
-    expect(screen.getByText('0 attempts')).toBeTruthy();
+    expect(screen.getByText('No warm-up ran in this range')).toBeTruthy();
+    expect(screen.getByText('No runs')).toBeTruthy();
   });
 });

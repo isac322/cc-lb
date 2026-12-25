@@ -1,59 +1,131 @@
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import {
-  cleanup,
-  fireEvent,
-  render,
-  screen,
-  within,
-} from '@testing-library/react';
+import { cleanup, fireEvent, screen, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '../../../../lib/api';
 import {
   type CacheKeepaliveDetail,
   CacheKeepaliveDetailSchema,
+  type CacheKeepaliveGap,
+  type CacheKeepaliveTurn,
 } from '../../../../lib/cacheKeepaliveApi';
 import * as locale from '../../../../lib/locale';
 import * as queries from '../../../../lib/queries';
 import { cacheKeepaliveRenewedDetailFixture } from '../../../../lib/test-utils/cacheKeepalive-fixtures';
-import { successQuery } from '../../../../lib/test-utils/hook-results';
-import type { PolledDataResult } from '../../../../lib/usePolledData';
 import {
-  fmtUsdPlain,
-  fmtUsdSigned,
-  SessionDetailPane,
-} from '../SessionDetailPane';
+  failedQuery,
+  pendingQuery,
+  successQuery,
+} from '../../../../lib/test-utils/hook-results';
+import { renderRouted } from '../../../../lib/test-utils/routed';
+import { SessionDetailPane } from '../SessionDetailPane';
 
-function renderWithProviders(ui: React.ReactElement) {
-  const queryClient = new QueryClient({
-    defaultOptions: { queries: { retry: false } },
-  });
-  return render(
-    <QueryClientProvider client={queryClient}>{ui}</QueryClientProvider>,
+type DetailQuery = ReturnType<typeof queries.useCacheKeepaliveSessionDetail>;
+
+const BASE = 1_700_000_000_000;
+const NO_OUTCOMES = {
+  not_needed: 0,
+  observed: 0,
+  pending: 0,
+  no_follow_up: 0,
+  unknown: 0,
+};
+
+const turnOf = (
+  overrides: Partial<CacheKeepaliveTurn> = {},
+): CacheKeepaliveTurn => ({
+  ...cacheKeepaliveRenewedDetailFixture.turns[0],
+  ...overrides,
+});
+
+const pulseOf = (
+  overrides: Partial<CacheKeepaliveGap['pulses'][number]> = {},
+): CacheKeepaliveGap['pulses'][number] => ({
+  pulse_number: 1,
+  time_ms: BASE + 270_000,
+  offset_sec: 270,
+  since_prev_renewal_sec: null,
+  spent_usd: 0.006,
+  hit: true,
+  ...overrides,
+});
+
+const gapOf = (
+  overrides: Partial<CacheKeepaliveGap> = {},
+): CacheKeepaliveGap => ({
+  cycle_id: 'cycle-1',
+  pause_at_ms: BASE,
+  cached_tokens: 20_000,
+  pulses: [],
+  ending_kind: 'followup_hit',
+  ending_at_ms: BASE + 300_000,
+  natural_expiry_ms: null,
+  total_duration_sec: 300,
+  since_last_renewal_sec: null,
+  spent_usd: 0,
+  avoided_usd: 0.12,
+  net_pnl_usd: 0.12,
+  ...overrides,
+});
+
+const detailOf = (
+  overrides: Partial<CacheKeepaliveDetail> = {},
+): CacheKeepaliveDetail => ({
+  ...cacheKeepaliveRenewedDetailFixture,
+  ...overrides,
+});
+
+function mockQuery(result: unknown) {
+  return vi
+    .spyOn(queries, 'useCacheKeepaliveSessionDetail')
+    .mockReturnValue(result as DetailQuery);
+}
+
+function renderPane({ sessionId = 'session', onClose = () => {} } = {}) {
+  return renderRouted(
+    <SessionDetailPane
+      principalId="p-123"
+      sessionId={sessionId}
+      onClose={onClose}
+    />,
   );
 }
 
-describe('SessionDetailPane (D3 Time-Rail)', () => {
-  afterEach(() => {
-    cleanup();
-    document.body.innerHTML = '';
-    vi.restoreAllMocks();
+function showSession(overrides: Partial<CacheKeepaliveDetail> = {}) {
+  mockQuery(successQuery(detailOf(overrides)));
+  return renderPane();
+}
+
+function useZone(timeZone: string) {
+  vi.spyOn(locale, 'useTimezone').mockReturnValue({
+    timezone: timeZone,
+    effective: timeZone,
+    setTimezone: vi.fn(),
   });
+}
 
-  it('renders loading skeleton while detail query is pending', () => {
-    vi.spyOn(queries, 'useCacheKeepaliveSessionDetail').mockReturnValue({
-      data: undefined,
-      isLoading: true,
-      isError: false,
-    } as unknown as PolledDataResult<CacheKeepaliveDetail, Error>);
+const timeline = () => screen.getByTestId('session-detail-time-rail');
+const point = (id: string, scope: ParentNode = document) => {
+  const element = scope.querySelector<HTMLElement>(`[data-rail-point="${id}"]`);
+  if (!element) throw new Error(`No timeline point ${id}`);
+  return element;
+};
+const openPoint = (id: string, scope?: ParentNode) => {
+  fireEvent.click(point(id, scope));
+  return within(screen.getByRole('tooltip'));
+};
+/** The value beside a label in the details of a timeline point. */
+const fact = (tip: ReturnType<typeof within>, label: string) =>
+  tip.getByText(label).nextElementSibling?.textContent;
+const closePoint = () => fireEvent.keyDown(document, { key: 'Escape' });
 
-    renderWithProviders(
-      <SessionDetailPane
-        principalId="p-123"
-        sessionId="a1f39c2b7e04"
-        onClose={() => {}}
-      />,
-    );
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
 
+describe('SessionDetailPane', () => {
+  it('announces that the detail is loading', () => {
+    mockQuery(pendingQuery());
+    renderPane();
     const pane = screen.getByTestId('session-detail-loading');
     expect(pane.getAttribute('aria-busy')).toBe('true');
     expect(screen.getByRole('status').textContent).toBe(
@@ -61,362 +133,163 @@ describe('SessionDetailPane (D3 Time-Rail)', () => {
     );
   });
 
-  it('renders error recovery state and invokes onClose when Back is clicked', () => {
+  it('says a removed session is gone and leads back to the list', () => {
     const onClose = vi.fn();
-    vi.spyOn(queries, 'useCacheKeepaliveSessionDetail').mockReturnValue({
-      data: undefined,
-      isLoading: false,
-      isError: true,
-      error: new ApiError(404, 'not_found', null, 'Not found'),
-      refetch: vi.fn(),
-    } as unknown as PolledDataResult<CacheKeepaliveDetail, Error>);
-
-    renderWithProviders(
-      <SessionDetailPane
-        principalId="p-123"
-        sessionId="missing"
-        onClose={onClose}
-      />,
-    );
-
-    expect(screen.getByTestId('session-detail-error')).toBeDefined();
+    // A cached copy must not outlive its record.
+    mockQuery({
+      ...failedQuery(new ApiError(404, 'not_found', null, 'Not found')),
+      data: detailOf(),
+    });
+    renderPane({ onClose });
     expect(screen.getByRole('alert').textContent).toContain(
-      'This session is no longer available.',
+      'This session is no longer available',
     );
+    expect(screen.queryByTestId('session-detail-content')).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Back to sessions' }));
     expect(onClose).toHaveBeenCalledOnce();
   });
 
-  it('renders D3 time-rail with blue bg-accent pulse ticks and English hover tooltips', () => {
-    vi.spyOn(queries, 'useCacheKeepaliveSessionDetail').mockReturnValue({
-      data: {
-        follow_up_outcomes: {
-          not_needed: 0,
-          observed: 1,
-          pending: 0,
-          no_follow_up: 0,
-          unknown: 0,
-        },
-        id: 'p-123/thread:3c5cd0f1-4d8e-4be7-b0ec-7fd81793fede',
-        last_message_at_ms: 1_700_000_323_000,
-        state: 'renewed',
-        is_active: false,
-        ttl: '5m',
-        attempts: 1,
-        retained_renewals: 3,
-        max_attempts: 12,
-        reason: 'agent-in-turn (tool_use: `Bash`)',
-        generation: 1,
-        upstream: 'bale-max2',
-        error: null,
-        net_pnl: 9.4802,
-        session_key_hash: '3c5cd0f1',
-        renewal_tokens: 604_506,
-        total_avoided: 9.8753,
-        total_spent: 0.3951,
-        total_renewals_current_cycle: 1,
-        is_last_pending: false,
-        evidence_status: 'observed',
-        turns: [],
-        gaps: [
-          {
-            cycle_id: 'cycle-1',
-            pause_at_ms: 1_700_000_000_000,
-            cached_tokens: 604_506,
-            pulses: [
-              {
-                pulse_number: 1,
-                time_ms: 1_700_000_270_000,
-                offset_sec: 270,
-                since_prev_renewal_sec: null,
-                spent_usd: 0.1209,
-                hit: true,
-              },
-            ],
-            ending_kind: 'followup_hit',
-            ending_at_ms: 1_700_000_323_000,
-            natural_expiry_ms: 1_700_000_300_000,
-            total_duration_sec: 323,
-            since_last_renewal_sec: 53,
-            spent_usd: 0.1209,
-            avoided_usd: 3.0225,
-            net_pnl_usd: 2.9016,
-          },
-        ],
-        config_snapshot: null,
-        raw_record: {
-          session_key_hash: '3c5cd0f1',
-          principal_id: 'p-123',
-          upstream_id: 'bale-max2',
-          generation: 1,
-          renewal_count: 1,
-          ttl: '5m',
-          status: 'renewed',
-          enqueue_state: 'pending',
-        },
-      },
-      isLoading: false,
-      isError: false,
-    } as unknown as PolledDataResult<CacheKeepaliveDetail, Error>);
+  it('shows the server message and retries when the detail cannot be read', () => {
+    const refetch = vi.fn();
+    mockQuery(failedQuery(new Error('database is busy'), { refetch }));
+    renderPane();
+    expect(screen.getByRole('alert').textContent).toContain('database is busy');
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(refetch).toHaveBeenCalledOnce();
+  });
 
-    renderWithProviders(
-      <SessionDetailPane
-        principalId="p-123"
-        sessionId="p-123/thread:3c5cd0f1-4d8e-4be7-b0ec-7fd81793fede"
-        onClose={() => {}}
-      />,
+  it('keeps the last detail on screen when a refresh fails', () => {
+    const refetch = vi.fn();
+    mockQuery({
+      ...successQuery(detailOf({ net_pnl: 2.5 }), { refetch }),
+      isError: true,
+      error: new Error('offline'),
+    });
+    renderPane();
+    expect(screen.getByText('Saved $2.5000')).toBeDefined();
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(refetch).toHaveBeenCalledOnce();
+  });
+
+  it('names the error of a failed renewal and what the session cost', () => {
+    showSession({
+      state: 'failed',
+      is_active: false,
+      error: 'renewal dispatch unavailable',
+      net_pnl: -4.04,
+      total_spent: 4.04,
+      total_avoided: 0,
+    });
+    expect(screen.getByText('Failed')).toBeDefined();
+    expect(screen.getByText('renewal dispatch unavailable')).toBeDefined();
+    expect(screen.getByText('Cost $4.0400 more than it saved')).toBeDefined();
+  });
+
+  it('gives every timeline point its time and distances', () => {
+    showSession({ turns: [], gaps: [gapOf({ pulses: [pulseOf()] })] });
+    for (const id of ['start', 'pulse-1', 'end']) {
+      fireEvent.focus(point(id));
+      const tip = within(screen.getByRole('tooltip'));
+      expect(fact(tip, 'Time')).toBeTruthy();
+      expect(fact(tip, 'Since the last message')).toBeTruthy();
+      expect(fact(tip, 'Since the last renewal')).toBeTruthy();
+      fireEvent.blur(point(id));
+    }
+    expect(screen.queryByRole('tooltip')).toBeNull();
+  });
+
+  it('walks one timeline with the arrow, Home and End keys', () => {
+    showSession({ turns: [], gaps: [gapOf({ pulses: [pulseOf()] })] });
+    const stops = Array.from(
+      timeline().querySelectorAll<HTMLElement>('[data-rail-point]'),
     );
-
-    const rail = screen.getByTestId('session-detail-time-rail');
-    const pulseBtn = rail.querySelector('[data-rail-point="pulse-1"]')!;
-    const pulseTick = pulseBtn.querySelector('span')!;
-    expect(pulseTick.className).toContain('bg-accent');
-    expect(pulseTick.className).not.toContain('bg-bg');
-
-    for (const pointId of ['start', 'pulse-1', 'end']) {
-      const btn = rail.querySelector(`[data-rail-point="${pointId}"]`)!;
-      fireEvent.focus(btn);
-      const tip = screen.getByRole('tooltip');
-      expect(tip.textContent).toContain('Timestamp');
-      expect(tip.textContent).toContain('Since last request');
-      expect(tip.textContent).toContain('Since last renewal');
-      fireEvent.blur(btn);
+    expect(stops.filter((stop) => stop.tabIndex === 0)).toHaveLength(1);
+    stops[0].focus();
+    for (const [key, id] of [
+      ['ArrowRight', 'pulse-1'],
+      ['End', 'end'],
+      ['ArrowLeft', 'pulse-1'],
+      ['Home', 'start'],
+    ]) {
+      fireEvent.keyDown(document.activeElement!, { key });
+      expect(document.activeElement).toBe(point(id));
+      expect(point(id).tabIndex).toBe(0);
     }
   });
-  it('maps capped 12-renewal pulses linearly across the interior rail', () => {
-    const pulses = Array.from({ length: 12 }, (_, index) => ({
-      pulse_number: index + 1,
-      time_ms: 1_700_000_000_000 + (index + 1) * 270_000,
-      offset_sec: index === 10 ? 2980 : index === 11 ? 3250 : (index + 1) * 270,
-      since_prev_renewal_sec: null,
-      spent_usd: 0.1,
-      hit: false,
-    }));
 
-    vi.spyOn(queries, 'useCacheKeepaliveSessionDetail').mockReturnValue({
-      data: {
-        follow_up_outcomes: {
-          not_needed: 0,
-          observed: 0,
-          pending: 0,
-          no_follow_up: 1,
-          unknown: 0,
-        },
-        id: 'p-123/thread:capped',
-        last_message_at_ms: 1_700_003_250_000,
-        state: 'capped',
-        is_active: false,
-        ttl: '5m',
-        attempts: 12,
-        retained_renewals: 12,
-        max_attempts: 12,
-        reason: 'agent-in-turn',
-        generation: 1,
-        upstream: 'anthropic',
-        error: null,
-        net_pnl: -1.2,
-        session_key_hash: 'capped',
-        renewal_tokens: 604_506,
-        total_avoided: 0,
-        total_spent: 1.2,
-        total_renewals_current_cycle: 12,
-        is_last_pending: false,
-        evidence_status: 'observed',
-        turns: [],
-        gaps: [
-          {
-            cycle_id: 'capped-cycle',
-            pause_at_ms: 1_700_000_000_000,
-            cached_tokens: 604_506,
-            pulses,
-            ending_kind: 'capped_no_followup',
-            ending_at_ms: 1_700_003_250_000,
-            natural_expiry_ms: null,
-            total_duration_sec: 3250,
-            since_last_renewal_sec: 0,
-            spent_usd: 1.2,
-            avoided_usd: 0,
-            net_pnl_usd: -1.2,
-          },
-        ],
-        config_snapshot: null,
-        raw_record: {
-          session_key_hash: 'capped',
-          principal_id: 'p-123',
-          upstream_id: 'anthropic',
-          generation: 1,
-          renewal_count: 12,
-          ttl: '5m',
-          status: 'capped',
-          enqueue_state: 'pending',
-        },
-      },
-      isLoading: false,
-      isError: false,
-    } as unknown as PolledDataResult<CacheKeepaliveDetail, Error>);
-
-    renderWithProviders(
-      <SessionDetailPane
-        principalId="p-123"
-        sessionId="p-123/thread:capped"
-        onClose={() => {}}
-      />,
+  it('places renewals in proportion to when they happened', () => {
+    const pulses = Array.from({ length: 12 }, (_, index) =>
+      pulseOf({
+        pulse_number: index + 1,
+        time_ms: BASE + (index + 1) * 270_000,
+        offset_sec:
+          index === 10 ? 2980 : index === 11 ? 3250 : (index + 1) * 270,
+        hit: false,
+      }),
     );
-
-    const rail = screen.getByTestId('session-detail-time-rail');
-    const pulse11 = rail.querySelector('[data-rail-point="pulse-11"]')!;
-    const pulse12 = rail.querySelector('[data-rail-point="pulse-12"]')!;
-    const pulse11Pct = Number.parseFloat(
-      (pulse11 as HTMLElement).style.left.replace('%', ''),
-    );
-    const pulse12Pct = Number.parseFloat(
-      (pulse12 as HTMLElement).style.left.replace('%', ''),
-    );
-
-    expect(pulse11Pct).toBeCloseTo(85.855, 2);
-    expect(pulse12Pct).toBe(93);
-    expect(pulse11Pct).not.toBeCloseTo(91.7, 1);
-    expect(pulse11Pct).not.toBe(pulse12Pct);
-  });
-  it('uses the 30m renewal window for OpenAI Responses sessions', () => {
-    vi.spyOn(queries, 'useCacheKeepaliveSessionDetail').mockReturnValue({
-      data: {
-        follow_up_outcomes: {
-          not_needed: 0,
-          observed: 0,
-          pending: 1,
-          no_follow_up: 0,
-          unknown: 0,
-        },
-        id: 'openai-30m',
-        last_message_at_ms: 1_700_000_323_000,
-        state: 'scheduled',
-        is_active: true,
-        ttl: '30m',
-        attempts: 0,
-        retained_renewals: 0,
-        max_attempts: 12,
-        reason: 'waiting for follow-up',
-        generation: 1,
-        upstream: 'openai',
-        error: null,
-        net_pnl: null,
-        session_key_hash: 'openai-30m',
-        renewal_tokens: 604_506,
-        total_avoided: null,
-        total_spent: 0,
-        total_renewals_current_cycle: 0,
-        is_last_pending: true,
-        evidence_status: 'none',
-        turns: [],
-        gaps: [],
-        config_snapshot: {
-          lead_5m: 30,
-          lead_1h: 300,
-          max_renewals: 12,
-          max_duration: 14_400,
-          snapshot_bytes: 8_388_608,
-        },
-        raw_record: {
-          session_key_hash: 'openai-30m',
-          principal_id: 'p-123',
-          upstream_id: 'openai',
-          generation: 1,
-          renewal_count: 0,
-          ttl: '30m',
-          status: 'scheduled',
-          enqueue_state: 'pending',
-        },
-      },
-      isLoading: false,
-      isError: false,
-    } as unknown as PolledDataResult<CacheKeepaliveDetail, Error>);
-
-    renderWithProviders(
-      <SessionDetailPane
-        principalId="p-123"
-        sessionId="openai-30m"
-        onClose={() => {}}
-      />,
-    );
-
-    expect(screen.getByTestId('session-detail-time-rail')).toBeDefined();
-    expect(screen.getByText('Next renewal at +29m 30s')).toBeDefined();
-  });
-
-  it('labels 12h retention without rendering a periodic renewal rail', () => {
-    vi.spyOn(queries, 'useCacheKeepaliveSessionDetail').mockReturnValue({
-      data: {
-        follow_up_outcomes: {
-          not_needed: 0,
-          observed: 0,
-          pending: 0,
-          no_follow_up: 0,
-          unknown: 0,
-        },
-        id: 'openai-12h',
-        last_message_at_ms: 1_700_000_323_000,
-        state: 'not_tracked',
-        is_active: false,
-        ttl: '12h',
-        attempts: 0,
-        retained_renewals: 0,
-        max_attempts: 12,
-        reason: 'openai 12h retention is recorded without read re-anchoring',
-        generation: 1,
-        upstream: 'openai',
-        error: null,
-        net_pnl: null,
-        session_key_hash: 'openai-12h',
-        renewal_tokens: 604_506,
-        total_avoided: null,
-        total_spent: 0,
-        total_renewals_current_cycle: 0,
-        is_last_pending: false,
-        evidence_status: 'none',
-        turns: [],
-        gaps: [],
-        config_snapshot: {
-          lead_5m: 30,
-          lead_1h: 300,
-          max_renewals: 12,
-          max_duration: 14_400,
-          snapshot_bytes: 8_388_608,
-        },
-        raw_record: {
-          session_key_hash: 'openai-12h',
-          principal_id: 'p-123',
-          upstream_id: 'openai',
-          generation: 1,
-          renewal_count: 0,
-          ttl: '12h',
-          status: 'not_tracked',
-          enqueue_state: null,
-        },
-      },
-      isLoading: false,
-      isError: false,
-    } as unknown as PolledDataResult<CacheKeepaliveDetail, Error>);
-
-    renderWithProviders(
-      <SessionDetailPane
-        principalId="p-123"
-        sessionId="openai-12h"
-        onClose={() => {}}
-      />,
-    );
-
+    showSession({
+      state: 'capped',
+      is_active: false,
+      max_attempts: 12,
+      turns: [],
+      gaps: [
+        gapOf({
+          pulses,
+          ending_kind: 'capped_no_followup',
+          ending_at_ms: BASE + 3_250_000,
+          total_duration_sec: 3250,
+        }),
+      ],
+    });
+    const left = (id: string) => Number.parseFloat(point(id).style.left);
+    expect(left('pulse-11')).toBeCloseTo(85.855, 2);
+    expect(left('pulse-12')).toBe(93);
     expect(
-      screen
-        .getByTestId('cache-keepalive-12h-retention')
-        .textContent?.includes(
-          '12h retention is recorded without read re-anchoring',
-        ),
-    ).toBe(true);
+      screen.getByRole('button', {
+        name: /^No next message after 12 of 12 renewals/,
+      }),
+    ).toBeDefined();
+  });
+
+  it('derives the first renewal of a 30-minute cache from its settings', () => {
+    showSession({
+      state: 'scheduled',
+      is_active: true,
+      ttl: '30m',
+      turns: [],
+      gaps: [],
+      config_snapshot: {
+        lead_5m: 30,
+        lead_1h: 300,
+        max_renewals: 12,
+        max_duration: 14_400,
+        snapshot_bytes: 8_388_608,
+      },
+    });
+    expect(
+      screen.getByText('Next renewal 29m 30s after the last message'),
+    ).toBeDefined();
+    expect(screen.queryByRole('table')).toBeNull();
+  });
+
+  it('promises no renewal for 12-hour retention', () => {
+    showSession({
+      state: 'not_tracked',
+      is_active: false,
+      ttl: '12h',
+      net_pnl: null,
+      total_avoided: null,
+      total_spent: 0,
+      turns: [],
+      gaps: [],
+    });
+    expect(
+      screen.getByTestId('cache-keepalive-12h-retention').textContent,
+    ).toContain('never renewed');
     expect(screen.queryByTestId('session-detail-time-rail')).toBeNull();
     expect(screen.queryByText(/Next renewal/)).toBeNull();
-    expect(screen.getByText('Net —')).toBeDefined();
-    expect(screen.getByText('Saved — · Spent $0')).toBeDefined();
+    expect(screen.getByText('Savings unknown')).toBeDefined();
+    expect(screen.getByText(/avoided cost unknown/)).toBeDefined();
     expect(screen.queryByRole('table')).toBeNull();
   });
 
@@ -434,104 +307,36 @@ describe('SessionDetailPane (D3 Time-Rail)', () => {
     ['capped', false, 'scheduled_waiting', false],
     ['not_tracked', false, 'scheduled_waiting', false],
   ] as const)(
-    'only advertises a next renewal for an active waiting rail (%s, active=%s, ending=%s)',
-    (state, isActive, endingKind, expectsNextRenewal) => {
-      vi.spyOn(queries, 'useCacheKeepaliveSessionDetail').mockReturnValue(
-        successQuery<CacheKeepaliveDetail>({
-          ...cacheKeepaliveRenewedDetailFixture,
-          state,
-          is_active: isActive,
-          net_pnl: 0.12,
-          total_spent: 0.03,
-          total_avoided: 0.15,
-          turns: [],
-          gaps: [
-            {
-              cycle_id: 'retained-cycle',
-              pause_at_ms: 1_700_000_000_000,
-              cached_tokens: 20_000,
-              pulses: [],
-              ending_kind: endingKind,
-              ending_at_ms: 1_700_000_300_000,
-              natural_expiry_ms: null,
-              total_duration_sec: 300,
-              since_last_renewal_sec: null,
-              spent_usd: 0,
-              avoided_usd: 0.12,
-              net_pnl_usd: 0.12,
-            },
-          ],
-        }),
-      );
-
-      renderWithProviders(
-        <SessionDetailPane
-          principalId="p-123"
-          sessionId="zero-renewal-history"
-          onClose={() => {}}
-        />,
-      );
-
-      expect(screen.getByTestId('session-detail-time-rail')).toBeDefined();
-      expect(screen.queryByText(/Next renewal/) !== null).toBe(
-        expectsNextRenewal,
-      );
-      if (!expectsNextRenewal) {
-        expect(screen.getByText('No renewals · 5m')).toBeDefined();
-      }
-      expect(screen.getByText('Net +$0.12')).toBeDefined();
+    'only promises a next renewal while one is due (%s, active=%s, ending=%s)',
+    (state, isActive, endingKind, promised) => {
+      showSession({
+        state,
+        is_active: isActive,
+        turns: [],
+        gaps: [gapOf({ ending_kind: endingKind })],
+      });
+      const rail = within(timeline());
+      expect(rail.queryByText(/Next renewal/) !== null).toBe(promised);
+      expect(rail.queryByText('No renewals') !== null).toBe(!promised);
+      expect(rail.getByText('+$0.1200')).toBeDefined();
     },
   );
 
   it.each([false, true])(
-    'explains an in-request session without claiming cancellation (retained history: %s)',
+    'explains a running request without claiming it ended (history: %s)',
     (withHistory) => {
-      vi.spyOn(queries, 'useCacheKeepaliveSessionDetail').mockReturnValue(
-        successQuery<CacheKeepaliveDetail>({
-          ...cacheKeepaliveRenewedDetailFixture,
-          state: 'in_request',
-          is_active: false,
-          cancel_reason: null,
-          reason: 'A real request is in progress',
-          turns: [],
-          gaps: withHistory
-            ? [
-                {
-                  cycle_id: 'retained-cycle',
-                  pause_at_ms: 1_700_000_000_000,
-                  cached_tokens: 20_000,
-                  pulses: [],
-                  ending_kind: 'followup_hit',
-                  ending_at_ms: 1_700_000_300_000,
-                  natural_expiry_ms: null,
-                  total_duration_sec: 300,
-                  since_last_renewal_sec: null,
-                  spent_usd: 0,
-                  avoided_usd: 0.12,
-                  net_pnl_usd: 0.12,
-                },
-              ]
-            : [],
-        }),
-      );
-
-      renderWithProviders(
-        <SessionDetailPane
-          principalId="p-123"
-          sessionId="request-session"
-          onClose={() => {}}
-        />,
-      );
-
-      const badge = screen.getByText('In use');
-      expect(badge.className).toContain('text-text-muted');
+      showSession({
+        state: 'in_request',
+        is_active: false,
+        cancel_reason: null,
+        reason: 'A real request is in progress',
+        turns: [],
+        gaps: withHistory ? [gapOf()] : [],
+      });
+      expect(screen.getByText('In use')).toBeDefined();
+      expect(screen.getByText('Waits for the running request.')).toBeDefined();
       expect(
-        screen.getByText(
-          'A real request is in progress. Keepalive renewals are paused until it completes.',
-        ),
-      ).toBeDefined();
-      expect(
-        screen.queryByText(/Cancelled|Failed|Next renewal|first renewal in/),
+        screen.queryByText(/Returned|Failed|Next renewal|Renewals stopped/),
       ).toBeNull();
       expect(screen.queryByTestId('session-detail-time-rail') !== null).toBe(
         withHistory,
@@ -540,166 +345,78 @@ describe('SessionDetailPane (D3 Time-Rail)', () => {
   );
 
   it.each(['in_request', 'expired'] as const)(
-    'keeps %s follow-up evidence pending without a terminal rail segment',
+    'keeps the outcome open while the next message of an %s session is unconfirmed',
     (state) => {
-      const detail = CacheKeepaliveDetailSchema.parse({
-        ...cacheKeepaliveRenewedDetailFixture,
-        state,
-        is_active: false,
-        is_last_pending: true,
-        evidence_status: 'pending',
-        follow_up_outcomes: {
-          not_needed: 0,
-          observed: 0,
-          pending: 1,
-          no_follow_up: 0,
-          unknown: 0,
-        },
-        gaps: [
-          {
-            cycle_id: 'paused-cycle',
-            pause_at_ms: 1_700_000_000_000,
-            cached_tokens: 20_000,
-            pulses: [
-              {
-                pulse_number: 1,
-                time_ms: 1_700_000_270_000,
-                offset_sec: 270,
-                since_prev_renewal_sec: null,
-                spent_usd: 0.006,
-                hit: true,
-              },
-            ],
-            ending_kind: 'followup_pending',
-            ending_at_ms: 1_700_000_370_000,
-            natural_expiry_ms: null,
-            total_duration_sec: 370,
-            since_last_renewal_sec: 100,
-            spent_usd: 0.006,
-            avoided_usd: 0,
-            net_pnl_usd: -0.006,
-          },
-        ],
-        turns: [],
-      });
-      vi.spyOn(queries, 'useCacheKeepaliveSessionDetail').mockReturnValue(
-        successQuery(detail),
+      const detail = CacheKeepaliveDetailSchema.parse(
+        detailOf({
+          state,
+          is_active: false,
+          is_last_pending: true,
+          evidence_status: 'pending',
+          follow_up_outcomes: { ...NO_OUTCOMES, pending: 1 },
+          turns: [],
+          gaps: [
+            gapOf({
+              pulses: [pulseOf()],
+              ending_kind: 'followup_pending',
+              ending_at_ms: BASE + 370_000,
+              total_duration_sec: 370,
+            }),
+          ],
+        }),
       );
-      renderWithProviders(
-        <SessionDetailPane
-          principalId="p-123"
-          sessionId="paused-cycle"
-          onClose={() => {}}
-        />,
-      );
-      const rail = screen.getByTestId('session-detail-time-rail');
-      expect(within(rail).getByText(/Follow-up pending/)).toBeDefined();
-      expect(within(rail).queryByText(/No follow-up/)).toBeNull();
-      expect(screen.queryByText(/Next renewal/)).toBeNull();
-      const endpoint = within(rail).getByRole('button', {
-        name: /Waiting for follow-up evidence/,
-      });
-      fireEvent.focus(endpoint);
-      expect(screen.getByRole('tooltip').textContent).toContain(
-        'Waiting for follow-up evidence',
-      );
-      expect(screen.getByRole('tooltip').textContent).not.toContain(
-        'No follow-up',
+      mockQuery(successQuery(detail));
+      renderPane();
+      expect(
+        within(timeline()).getByText(/^Waiting to confirm the next message/),
+      ).toBeDefined();
+      expect(screen.queryByText(/No next message|Next renewal/)).toBeNull();
+      expect(point('end').getAttribute('aria-label')).toMatch(
+        /^Waiting to confirm/,
       );
     },
   );
 
-  it('shows an expired paid evidence window even while renewal scheduling remains active', () => {
-    vi.spyOn(queries, 'useCacheKeepaliveSessionDetail').mockReturnValue(
-      successQuery(
-        CacheKeepaliveDetailSchema.parse({
-          ...cacheKeepaliveRenewedDetailFixture,
-          state: 'renewed',
-          is_active: true,
-          is_last_pending: false,
-          evidence_status: 'observed',
-          follow_up_outcomes: {
-            not_needed: 0,
-            observed: 0,
-            pending: 0,
-            no_follow_up: 1,
-            unknown: 0,
-          },
-          gaps: [
-            {
-              cycle_id: 'overdue-active',
-              pause_at_ms: 1_700_000_000_000,
-              cached_tokens: 20_000,
-              pulses: [
-                {
-                  pulse_number: 1,
-                  time_ms: 1_700_000_270_000,
-                  offset_sec: 270,
-                  since_prev_renewal_sec: null,
-                  spent_usd: 0.006,
-                  hit: true,
-                },
-              ],
-              ending_kind: 'ttl_expired_no_followup',
-              ending_at_ms: 1_700_000_570_000,
-              natural_expiry_ms: null,
-              total_duration_sec: 570,
-              since_last_renewal_sec: 300,
-              spent_usd: 0.006,
-              avoided_usd: 0,
-              net_pnl_usd: -0.006,
-            },
-          ],
-          turns: [],
+  it('closes an unanswered pause even while the session keeps renewing', () => {
+    showSession({
+      state: 'renewed',
+      is_active: true,
+      turns: [],
+      gaps: [
+        gapOf({
+          pulses: [pulseOf()],
+          ending_kind: 'ttl_expired_no_followup',
+          ending_at_ms: BASE + 570_000,
+          total_duration_sec: 570,
+          net_pnl_usd: -0.006,
         }),
-      ),
+      ],
+    });
+    expect(within(timeline()).getByText(/^No next message by/)).toBeDefined();
+    expect(within(timeline()).queryByText(/Waiting/)).toBeNull();
+    expect(point('end').getAttribute('aria-label')).toMatch(
+      /^No next message, cache expired/,
     );
-    renderWithProviders(
-      <SessionDetailPane
-        principalId="p-123"
-        sessionId="overdue-active"
-        onClose={() => {}}
-      />,
-    );
-    const rail = screen.getByTestId('session-detail-time-rail');
-    expect(within(rail).getByText(/No follow-up/)).toBeDefined();
-    expect(within(rail).queryByText(/Follow-up pending|Waiting/)).toBeNull();
-    expect(
-      within(rail).getByRole('button', { name: /No follow-up.*TTL expired/ }),
-    ).toBeDefined();
   });
 
   it.each([false, true])(
-    'shows the expired request deadline neutrally (retained history: %s)',
+    'gives the reason a session expired (history: %s)',
     (withHistory) => {
-      vi.spyOn(queries, 'useCacheKeepaliveSessionDetail').mockReturnValue(
-        successQuery<CacheKeepaliveDetail>({
-          ...cacheKeepaliveRenewedDetailFixture,
-          state: 'expired',
-          is_active: false,
-          cancel_reason: null,
-          reason: 'Request did not complete before its deadline',
-          error: null,
-          turns: withHistory ? cacheKeepaliveRenewedDetailFixture.turns : [],
-          gaps: [],
-        }),
-      );
-
-      renderWithProviders(
-        <SessionDetailPane
-          principalId="p-123"
-          sessionId="expired-request"
-          onClose={() => {}}
-        />,
-      );
-
-      const reason = screen.getByText(
-        'Request did not complete before its deadline',
-      );
-      expect(reason.className).toContain('text-text-muted');
-      expect(screen.queryByText('In use')).toBeNull();
+      showSession({
+        state: 'expired',
+        is_active: false,
+        cancel_reason: null,
+        reason: 'Request did not complete before its deadline',
+        error: null,
+        turns: withHistory ? [turnOf()] : [],
+        gaps: [],
+      });
+      expect(screen.getByText('Expired')).toBeDefined();
       expect(
-        screen.queryByText(/Cancelled|Failed|aborted|Next renewal/),
+        screen.getByText('Request did not complete before its deadline'),
+      ).toBeDefined();
+      expect(
+        screen.queryByText(/In use|Returned|Failed|Next renewal/),
       ).toBeNull();
       expect(screen.queryByTestId('session-detail-time-rail') !== null).toBe(
         withHistory,
@@ -708,482 +425,233 @@ describe('SessionDetailPane (D3 Time-Rail)', () => {
   );
 
   it.each([
-    ['new_request', 'A new request arrived'],
-    ['user_turn_detected', 'The agent is waiting for the user'],
-    ['ambiguous_turn', 'The agent turn could not be determined'],
-    ['retention_recorded', 'Retention recorded without renewal'],
-    [
-      'renewal_not_beneficial',
-      'Refresh expected value is unknown or non-positive',
-    ],
-    ['snapshot_too_large', 'The request snapshot is too large'],
-    ['cached_prefix_too_small', 'The cached prefix is too small'],
-    ['zero_token_renewal_unsupported', 'Zero-token renewals are unsupported'],
-    ['completed_not_renewable', 'Request completed, renewal not possible'],
-    [null, 'Returned'],
-    [undefined, 'Returned'],
+    ['new_request', 'new message arrived'],
+    ['user_turn_detected', 'waiting for a person'],
+    ['ambiguous_turn', 'unclear whether it would continue'],
+    ['retention_recorded', 'not needed'],
+    ['renewal_not_beneficial', 'would not pay off'],
+    ['session_identity_changed', 'session changed identity'],
+    ['snapshot_too_large', 'request too large'],
+    ['cached_prefix_too_small', 'too little cached'],
+    ['zero_token_renewal_unsupported', 'model cannot be renewed'],
+    ['completed_not_renewable', 'response cannot be renewed'],
   ] as const)(
-    'shows cancellation cause %s instead of a stale scheduling reason',
+    'explains why renewals stopped (%s), with or without a timeline',
     (cancelReason, expected) => {
-      vi.spyOn(queries, 'useCacheKeepaliveSessionDetail').mockReturnValue(
-        successQuery<CacheKeepaliveDetail>(
-          CacheKeepaliveDetailSchema.parse({
-            ...cacheKeepaliveRenewedDetailFixture,
-            state: 'cancelled',
-            is_active: false,
-            cancel_reason: cancelReason,
-            reason: cancelReason
-              ? expected
-              : 'agent-in-turn — first renewal in 4m 30s',
-            gaps: [],
-          }),
-        ),
-      );
-
-      renderWithProviders(
-        <SessionDetailPane
-          principalId="p-123"
-          sessionId="cancelled-session"
-          onClose={() => {}}
-        />,
-      );
-
-      expect(screen.getByText(expected)).toBeDefined();
-      expect(screen.queryByText(/first renewal in/)).toBeNull();
-      expect(screen.queryByText('Cancelled', { exact: true })).toBeNull();
-      expect(screen.getByText(expected).className).toContain('text-text-muted');
-      expect(screen.queryByText('In use')).toBeNull();
-      expect(screen.queryByText('Failed')).toBeNull();
-    },
-  );
-
-  it.each([
-    ['new_request', 'A new request arrived'],
-    ['completed_not_renewable', 'Request completed, renewal not possible'],
-  ] as const)(
-    'keeps %s visible alongside retained renewal history',
-    (cancelReason, expected) => {
-      vi.spyOn(queries, 'useCacheKeepaliveSessionDetail').mockReturnValue(
-        successQuery<CacheKeepaliveDetail>({
-          ...cacheKeepaliveRenewedDetailFixture,
+      for (const gaps of [[], [gapOf()]]) {
+        showSession({
           state: 'cancelled',
           is_active: false,
           cancel_reason: cancelReason,
-          reason: expected,
-          gaps: [
-            {
-              cycle_id: 'retained-cycle',
-              pause_at_ms: 1_700_000_000_000,
-              cached_tokens: 20_000,
-              pulses: [],
-              ending_kind: 'ttl_expired_no_followup',
-              ending_at_ms: 1_700_000_300_000,
-              natural_expiry_ms: null,
-              total_duration_sec: 300,
-              since_last_renewal_sec: null,
-              spent_usd: 0,
-              avoided_usd: null,
-              net_pnl_usd: null,
-            },
-          ],
-        }),
-      );
+          reason: 'agent-in-turn - first renewal in 4m 30s',
+          turns: [],
+          gaps,
+        });
+        expect(screen.getByText(`Renewals stopped: ${expected}`)).toBeDefined();
+        expect(screen.queryByText(/first renewal in/)).toBeNull();
+        expect(screen.queryByText(/In use|Failed/)).toBeNull();
+        cleanup();
+      }
+    },
+  );
 
-      renderWithProviders(
-        <SessionDetailPane
-          principalId="p-123"
-          sessionId="cancelled-session"
-          onClose={() => {}}
-        />,
-      );
-
-      expect(screen.getByText(expected)).toBeDefined();
-      expect(screen.getByText(expected).className).toContain('text-text-muted');
-      expect(screen.queryByText('In use')).toBeNull();
-      expect(screen.queryByText('Failed')).toBeNull();
-      expect(screen.getByTestId('session-detail-time-rail')).toBeDefined();
+  it.each([null, undefined])(
+    'drops the outdated schedule of a returned session without a cause (%s)',
+    (cancelReason) => {
+      showSession({
+        state: 'cancelled',
+        is_active: false,
+        cancel_reason: cancelReason,
+        reason: 'agent-in-turn - first renewal in 4m 30s',
+        turns: [],
+        gaps: [],
+      });
+      expect(screen.getByText('Returned')).toBeDefined();
       expect(screen.queryByText(/first renewal in/)).toBeNull();
     },
   );
 
-  it('keeps matched renewal facts on cycle rails and unmatched evidence visible', () => {
-    const base = 1_700_000_000_000;
+  it('puts renewals on their own pause and lists the ones that fit none', () => {
     const turn = (
-      cycleId: string | null,
-      timeMs: number,
+      cycle_id: string | null,
+      time_ms: number,
       hit: boolean,
       pnl: number | null,
-    ) => ({
-      cycle_id: cycleId,
-      turn_number: 1,
-      time_ms: timeMs,
-      renewals: hit ? 1 : 0,
-      followed_up: hit ? true : null,
-      label: 'agent-in-turn',
-      pnl,
-      pending: false,
-      evidence_status: hit ? ('observed' as const) : ('unknown' as const),
-    });
-    const gap = (cycleId: string, pauseMs: number) => ({
-      cycle_id: cycleId,
-      pause_at_ms: pauseMs,
-      cached_tokens: 20_000,
-      pulses: [
-        {
-          pulse_number: 1,
-          time_ms: pauseMs + 270_000,
-          offset_sec: 270,
-          since_prev_renewal_sec: null,
-          spent_usd: 0.02,
-          hit: true,
-        },
-      ],
-      ending_kind: 'followup_hit' as const,
-      ending_at_ms: pauseMs + 290_000,
-      natural_expiry_ms: null,
-      total_duration_sec: 290,
-      since_last_renewal_sec: 20,
-      spent_usd: 0.02,
-      avoided_usd: 0.12,
-      net_pnl_usd: 0.1,
-    });
-    vi.spyOn(queries, 'useCacheKeepaliveSessionDetail').mockReturnValue(
-      successQuery<CacheKeepaliveDetail>({
-        ...cacheKeepaliveRenewedDetailFixture,
-        total_renewals_current_cycle: 1,
-        turns: [
-          turn('current-cycle', base + 870_000, false, null),
-          turn(null, base + 570_000, true, 0.03),
-          turn('previous-cycle', base + 270_000, true, 0.1),
-        ],
-        gaps: [
-          gap('previous-cycle', base),
-          gap('current-cycle', base + 600_000),
-        ],
-      }),
-    );
-
-    renderWithProviders(
-      <SessionDetailPane
-        principalId="p-123"
-        sessionId="multi-cycle"
-        onClose={() => {}}
-      />,
-    );
-
-    expect(
-      screen.getByRole('region', { name: 'Cycle 1 timeline' }),
-    ).toBeDefined();
-    expect(
-      screen.getByRole('region', { name: 'Cycle 2 timeline' }),
-    ).toBeDefined();
-    expect(screen.queryByRole('table')).toBeNull();
-    expect(screen.queryByRole('heading', { name: 'Renewals' })).toBeNull();
-    for (const [cycle, net, followUp] of [
-      ['Cycle 1', '+$0.10', 'Observed'],
-      ['Cycle 2', '—', 'Unknown'],
-    ]) {
-      const timeline = screen.getByRole('region', {
-        name: `${cycle} timeline`,
+    ) =>
+      turnOf({
+        cycle_id,
+        turn_number: 1,
+        time_ms,
+        renewals: hit ? 1 : 0,
+        followed_up: hit ? true : null,
+        pnl,
+        pending: false,
       });
-      fireEvent.click(
-        within(timeline).getByRole('button', { name: /Renewal #1:/ }),
-      );
-      const tip = screen.getByRole('tooltip');
-      expect(within(tip).getByText(net)).toBeDefined();
-      expect(within(tip).getByText(followUp)).toBeDefined();
-      fireEvent.keyDown(document, { key: 'Escape' });
-    }
-    const additional = screen.getByRole('region', {
-      name: 'Additional renewal evidence',
+    const gap = (cycle_id: string, pause: number) =>
+      gapOf({
+        cycle_id,
+        pause_at_ms: pause,
+        pulses: [pulseOf({ time_ms: pause + 270_000 })],
+        ending_at_ms: pause + 290_000,
+        total_duration_sec: 290,
+      });
+    showSession({
+      turns: [
+        turn('current-cycle', BASE + 870_000, false, null),
+        turn(null, BASE + 570_000, true, 0.03),
+        turn('previous-cycle', BASE + 270_000, true, 0.1),
+      ],
+      gaps: [gap('previous-cycle', BASE), gap('current-cycle', BASE + 600_000)],
     });
-    expect(within(additional).getByText('Hit')).toBeDefined();
-    expect(within(additional).getByText('Net +$0.03')).toBeDefined();
+    expect(screen.queryByRole('table')).toBeNull();
+    for (const [name, net, next] of [
+      ['Pause 1', '+$0.1000', 'Seen'],
+      ['Pause 2', '—', 'Unknown'],
+    ]) {
+      const tip = openPoint(
+        'pulse-1',
+        screen.getByRole('region', { name: `${name} timeline` }),
+      );
+      expect(fact(tip, 'Net')).toBe(net);
+      expect(fact(tip, 'Next message')).toBe(next);
+      closePoint();
+    }
+    const other = within(
+      screen.getByRole('region', { name: 'Additional renewal evidence' }),
+    );
+    expect(other.getAllByRole('listitem')).toHaveLength(1);
+    expect(other.getByText('renewed')).toBeDefined();
+    expect(other.getByText('+$0.0300')).toBeDefined();
   });
 
-  it('does not invent renewal table rows from a zero-turn scheduled timeline', () => {
-    vi.spyOn(queries, 'useCacheKeepaliveSessionDetail').mockReturnValue(
-      successQuery<CacheKeepaliveDetail>({
-        ...cacheKeepaliveRenewedDetailFixture,
-        state: 'scheduled',
-        turns: [],
-        gaps: [],
-      }),
-    );
-    renderWithProviders(
-      <SessionDetailPane
-        principalId="p-123"
-        sessionId="scheduled-only"
-        onClose={() => {}}
-      />,
-    );
-    expect(screen.queryByRole('table')).toBeNull();
-    expect(screen.getByTestId('session-detail-time-rail')).toBeDefined();
-  });
   it.each([
     ['UTC', '2026-11-10T23:58:00Z', '2026-11-11T00:02:00Z'],
     ['Asia/Seoul', '2026-11-10T14:58:00Z', '2026-11-10T15:02:00Z'],
-  ])(
-    'includes local calendar dates across midnight in %s',
-    (timeZone, pause, end) => {
-      vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-11-11T12:00:00Z'));
-      vi.spyOn(locale, 'useTimezone').mockReturnValue({
-        timezone: timeZone,
-        effective: timeZone,
-        setTimezone: vi.fn(),
-      });
-      vi.spyOn(queries, 'useCacheKeepaliveSessionDetail').mockReturnValue(
-        successQuery<CacheKeepaliveDetail>({
-          ...cacheKeepaliveRenewedDetailFixture,
-          turns: [
-            {
-              ...cacheKeepaliveRenewedDetailFixture.turns[0],
-              cycle_id: 'midnight',
-              turn_number: 1,
-              time_ms: Date.parse(pause) + 30_000,
-            },
-            {
-              ...cacheKeepaliveRenewedDetailFixture.turns[0],
-              cycle_id: 'midnight',
-              turn_number: 2,
-              time_ms: Date.parse(end) - 30_000,
-            },
-          ],
-          gaps: [
-            {
-              cycle_id: 'midnight',
-              pause_at_ms: Date.parse(pause),
-              cached_tokens: 20_000,
-              pulses: [],
-              ending_kind: 'followup_hit',
-              ending_at_ms: Date.parse(end),
-              natural_expiry_ms: null,
-              total_duration_sec: 240,
-              since_last_renewal_sec: null,
-              spent_usd: 0,
-              avoided_usd: 0,
-              net_pnl_usd: 0,
-            },
-          ],
-        }),
-      );
-      renderWithProviders(
-        <SessionDetailPane
-          principalId="p-123"
-          sessionId="midnight"
-          onClose={() => {}}
-        />,
-      );
-      expect(screen.getByText('11-10 23:58:00')).toBeDefined();
-      expect(screen.getByText('Next message 11-11 00:02:00')).toBeDefined();
-      const additional = screen.getByRole('region', {
-        name: 'Additional renewal evidence',
-      });
-      const times = Array.from(additional.querySelectorAll('time'));
-      expect(times.map((time) => time.dateTime)).toEqual([
-        new Date(Date.parse(pause) + 30_000).toISOString(),
-        new Date(Date.parse(end) - 30_000).toISOString(),
-      ]);
-      expect(times[0].textContent).toContain('10 Nov 2026');
-      expect(times[1].textContent).toContain('11 Nov 2026');
-    },
-  );
-
-  it('keeps same-day local timestamps compact', () => {
+  ])('dates the times of a pause across midnight in %s', (zone, from, to) => {
     vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-11-11T12:00:00Z'));
-    vi.spyOn(locale, 'useTimezone').mockReturnValue({
-      timezone: 'UTC',
-      effective: 'UTC',
-      setTimezone: vi.fn(),
+    useZone(zone);
+    showSession({
+      turns: [
+        turnOf({
+          cycle_id: 'midnight',
+          turn_number: 1,
+          time_ms: Date.parse(from) + 30_000,
+        }),
+        turnOf({
+          cycle_id: 'midnight',
+          turn_number: 2,
+          time_ms: Date.parse(to) - 30_000,
+        }),
+      ],
+      gaps: [
+        gapOf({
+          cycle_id: 'midnight',
+          pause_at_ms: Date.parse(from),
+          ending_at_ms: Date.parse(to),
+          total_duration_sec: 240,
+        }),
+      ],
     });
-    vi.spyOn(queries, 'useCacheKeepaliveSessionDetail').mockReturnValue(
-      successQuery<CacheKeepaliveDetail>({
-        ...cacheKeepaliveRenewedDetailFixture,
-        turns: [
-          {
-            ...cacheKeepaliveRenewedDetailFixture.turns[0],
-            cycle_id: 'today',
-            time_ms: Date.parse('2026-11-11T09:02:00Z'),
-          },
-        ],
-        gaps: [
-          {
-            cycle_id: 'today',
-            pause_at_ms: Date.parse('2026-11-11T09:00:00Z'),
-            cached_tokens: 20_000,
-            pulses: [],
-            ending_kind: 'followup_hit',
-            ending_at_ms: Date.parse('2026-11-11T09:04:00Z'),
-            natural_expiry_ms: null,
-            total_duration_sec: 240,
-            since_last_renewal_sec: null,
-            spent_usd: 0,
-            avoided_usd: 0,
-            net_pnl_usd: 0,
-          },
-        ],
-      }),
+    expect(screen.getByText(/^idle from yesterday, 23:58:00/)).toBeDefined();
+    expect(screen.getByText(/^Next message today, 00:02:00/)).toBeDefined();
+    const times = Array.from(
+      screen
+        .getByRole('region', { name: 'Additional renewal evidence' })
+        .querySelectorAll('time'),
     );
-    renderWithProviders(
-      <SessionDetailPane
-        principalId="p-123"
-        sessionId="today"
-        onClose={() => {}}
-      />,
-    );
-    expect(screen.getByText('09:00:00')).toBeDefined();
-    expect(screen.getByText('Next message 09:04:00')).toBeDefined();
-    const additional = screen.getByRole('region', {
-      name: 'Additional renewal evidence',
-    });
-    const evidenceTime = additional.querySelector('time')?.textContent;
-    expect(evidenceTime).toContain('11 Nov 2026');
-    expect(evidenceTime).toContain('09:02:00');
-    expect(screen.queryByText(/11-11 /)).toBeNull();
+    expect(times.map((time) => time.dateTime)).toEqual([
+      new Date(Date.parse(from) + 30_000).toISOString(),
+      new Date(Date.parse(to) - 30_000).toISOString(),
+    ]);
+    expect(times[0].textContent).toContain('Yesterday, ');
+    expect(times[1].textContent).toContain('Today, ');
   });
 
-  it('shows server outcome counts instead of flattening mixed cycles to unknown', () => {
-    vi.spyOn(queries, 'useCacheKeepaliveSessionDetail').mockReturnValue(
-      successQuery<CacheKeepaliveDetail>({
-        ...cacheKeepaliveRenewedDetailFixture,
-        evidence_status: 'unknown',
-        follow_up_outcomes: {
-          not_needed: 3,
-          observed: 0,
-          no_follow_up: 10,
-          unknown: 1,
-          pending: 2,
-        },
-      }),
+  it('leaves the date out of times from today', () => {
+    vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-11-11T12:00:00Z'));
+    useZone('UTC');
+    showSession({
+      turns: [],
+      gaps: [
+        gapOf({
+          pause_at_ms: Date.parse('2026-11-11T09:00:00Z'),
+          ending_at_ms: Date.parse('2026-11-11T09:04:00Z'),
+          total_duration_sec: 240,
+        }),
+      ],
+    });
+    expect(screen.getByText(/^idle from 09:00:00/)).toBeDefined();
+    expect(screen.getByText(/^Next message 09:04:00/)).toBeDefined();
+    expect(screen.queryByText(/Today/)).toBeNull();
+  });
+
+  it('counts what followed the pauses, leaving out the zeros', () => {
+    showSession({
+      evidence_status: 'unknown',
+      follow_up_outcomes: {
+        observed: 0,
+        not_needed: 3,
+        no_follow_up: 10,
+        unknown: 1,
+        pending: 2,
+      },
+    });
+    expect(screen.getByText(/^Next messages:/).textContent).toBe(
+      'Next messages: 3 before a renewal was needed, 10 never came, 1 unknown, 2 still awaited',
     );
-    renderWithProviders(
-      <SessionDetailPane
-        principalId="p-123"
-        sessionId="mixed-outcomes"
-        onClose={() => {}}
-      />,
-    );
-    const outcomes = screen.getByLabelText('Follow-up outcomes');
-    expect(outcomes.getAttribute('title')).toBe(
-      '0 observed · 3 not needed · 10 no follow-up · 1 unknown · 2 pending',
-    );
-    expect(
-      within(outcomes).getByText(
-        'Follow-up: 3 not needed · 10 no follow-up · 1 unknown · 2 pending',
-      ),
-    ).toBeDefined();
-    expect(outcomes.querySelector('.sr-only')?.textContent).toBe(
-      '0 observed · 3 not needed · 10 no follow-up · 1 unknown · 2 pending',
-    );
-    expect(screen.queryByText('Follow-up unknown ·')).toBeNull();
   });
 
   it.each([
-    [271, 1_700_000_300_000],
-    [300, 1_700_000_300_000],
+    [271, BASE + 300_000],
+    [300, BASE + 300_000],
     [271, null],
-  ] as const)(
-    'shows not-needed renewals as a loss (follow-up at %ss, expiry %s)',
-    (followupSec, naturalExpiry) => {
-      vi.spyOn(locale, 'useTimezone').mockReturnValue({
-        timezone: 'UTC',
-        effective: 'UTC',
-        setTimezone: vi.fn(),
-      });
-      const anchor = 1_700_000_000_000;
-      const detail: CacheKeepaliveDetail = {
-        ...cacheKeepaliveRenewedDetailFixture,
-        total_spent: 0.006,
-        total_avoided: 0,
-        net_pnl: -0.006,
-        follow_up_outcomes: {
-          observed: 0,
-          not_needed: 1,
-          no_follow_up: 0,
-          pending: 0,
-          unknown: 0,
-        },
+  ])(
+    'shows renewals nobody needed as a loss (next message at %ss, expiry %s)',
+    (nextSec, naturalExpiry) => {
+      useZone('UTC');
+      showSession({
         turns: [
-          {
-            ...cacheKeepaliveRenewedDetailFixture.turns[0],
+          turnOf({
             cycle_id: 'redundant',
             turn_number: 1,
-            time_ms: anchor + 270_000,
+            time_ms: BASE + 270_000,
             followed_up: false,
             pending: false,
             pnl: -0.006,
-          },
+          }),
         ],
         gaps: [
-          {
+          gapOf({
             cycle_id: 'redundant',
-            pause_at_ms: anchor,
-            cached_tokens: 20_000,
-            pulses: [
-              {
-                pulse_number: 1,
-                time_ms: anchor + 270_000,
-                offset_sec: 270,
-                since_prev_renewal_sec: null,
-                spent_usd: 0.006,
-                hit: true,
-              },
-            ],
+            pulses: [pulseOf()],
             ending_kind: 'followup_before_expiry',
-            ending_at_ms: anchor + followupSec * 1000,
+            ending_at_ms: BASE + nextSec * 1000,
             natural_expiry_ms: naturalExpiry,
-            total_duration_sec: followupSec,
-            since_last_renewal_sec: followupSec - 270,
+            total_duration_sec: nextSec,
+            since_last_renewal_sec: nextSec - 270,
             spent_usd: 0.006,
             avoided_usd: 0,
             net_pnl_usd: -0.006,
-          },
+          }),
         ],
-      };
-      vi.spyOn(queries, 'useCacheKeepaliveSessionDetail').mockReturnValue(
-        successQuery(detail),
+      });
+      const label = point('end').getAttribute('aria-label');
+      expect(label).toContain('renewals not needed, -$0.0060');
+      expect(label).not.toContain('saved');
+      const warm = screen.getByText(/^The original cache was still warm/);
+      expect(warm.querySelector('time')?.dateTime).toBe(
+        naturalExpiry === null
+          ? undefined
+          : new Date(naturalExpiry).toISOString(),
       );
-      renderWithProviders(
-        <SessionDetailPane
-          principalId="p-123"
-          sessionId="redundant"
-          onClose={() => {}}
-        />,
+
+      const ending = openPoint('end');
+      expect(ending.queryByText('Original cache expiry') !== null).toBe(
+        naturalExpiry !== null,
       );
-      const outcomes = screen.getByLabelText('Follow-up outcomes');
-      expect(
-        within(outcomes).getByText('Follow-up: 1 not needed'),
-      ).toBeDefined();
-      const ending = screen.getByRole('button', { name: /^Not needed:/ });
-      expect(ending.getAttribute('aria-label')).toContain('−$0.006');
-      expect(ending.querySelector('span')?.className).toContain('bg-warn');
-      expect(screen.queryByRole('button', { name: /saved/ })).toBeNull();
-      expect(screen.getByText(/renewals were redundant reads/)).toBeDefined();
-      if (naturalExpiry === null) {
-        expect(
-          screen.queryByText(/Original cache would have expired/),
-        ).toBeNull();
-      } else {
-        const expiryTime = screen
-          .getByText(/Original cache would have expired/)
-          .querySelector('time');
-        expect(expiryTime?.getAttribute('datetime')).toBe(
-          new Date(naturalExpiry).toISOString(),
-        );
-      }
-      fireEvent.click(ending);
-      const endingTip = screen.getByRole('tooltip');
-      expect(within(endingTip).getByText('Not needed')).toBeDefined();
-      expect(
-        within(endingTip).queryByText('Original cache expiry') !== null,
-      ).toBe(naturalExpiry !== null);
-      fireEvent.click(screen.getByRole('button', { name: /Renewal #1:/ }));
-      const pulseTip = screen.getByRole('tooltip');
-      expect(within(pulseTip).getByText('Not needed')).toBeDefined();
-      expect(within(pulseTip).getByText('−$0.006')).toBeDefined();
-      expect(
-        within(pulseTip).getByText(/renewals were redundant reads/),
-      ).toBeDefined();
+      const renewal = openPoint('pulse-1');
+      expect(fact(renewal, 'Next message')).toBe('Not needed');
+      expect(fact(renewal, 'Net')).toBe('-$0.0060');
     },
   );
 
@@ -1192,150 +660,68 @@ describe('SessionDetailPane (D3 Time-Rail)', () => {
     [0, false],
     [-0.006, false],
     [null, false],
-  ] as const)(
-    'only badges positive saved-cycle net as saved (%s)',
-    (net, saved) => {
-      vi.spyOn(queries, 'useCacheKeepaliveSessionDetail').mockReturnValue(
-        successQuery<CacheKeepaliveDetail>({
-          ...cacheKeepaliveRenewedDetailFixture,
-          turns: [],
-          gaps: [
-            {
-              cycle_id: 'saved',
-              pause_at_ms: 1_700_000_000_000,
-              cached_tokens: 20_000,
-              pulses: [],
-              ending_kind: 'followup_hit',
-              ending_at_ms: 1_700_000_320_000,
-              natural_expiry_ms: 1_700_000_300_000,
-              total_duration_sec: 320,
-              since_last_renewal_sec: null,
-              spent_usd: 0.006,
-              avoided_usd: net === null ? null : net + 0.006,
-              net_pnl_usd: net,
-            },
-          ],
+  ])('calls only a positive amount saved (%s)', (net, saved) => {
+    showSession({
+      turns: [],
+      gaps: [
+        gapOf({
+          avoided_usd: net === null ? null : net + 0.006,
+          net_pnl_usd: net,
         }),
-      );
-      renderWithProviders(
-        <SessionDetailPane
-          principalId="p-123"
-          sessionId="saved"
-          onClose={() => {}}
-        />,
-      );
-      expect(screen.queryByRole('button', { name: /saved/ }) !== null).toBe(
-        saved,
-      );
-    },
-  );
-
-  it.each([
-    [84.9, '+$84.90', '$84.90'],
-    [0.09996, '+$0.10', '$0.10'],
-    [0.0326, '+$0.0326', '$0.0326'],
-    [-84.9, '−$84.90', '$84.90'],
-    [0, '$0', '$0'],
-    [null, '—', '—'],
-  ] as const)(
-    'formats money with rounding-aware cents (%s)',
-    (amount, signed, plain) => {
-      expect(fmtUsdSigned(amount)).toBe(signed);
-      expect(fmtUsdPlain(amount)).toBe(plain);
-    },
-  );
+      ],
+    });
+    expect(point('end').getAttribute('aria-label')?.includes('saved')).toBe(
+      saved,
+    );
+  });
 
   it.each([true, false])(
-    'moves renewal facts into a pinnable pulse popover (hit=%s)',
+    'pins the facts of a renewal until dismissed (hit: %s)',
     (hit) => {
-      vi.spyOn(locale, 'useTimezone').mockReturnValue({
-        timezone: 'UTC',
-        effective: 'UTC',
-        setTimezone: vi.fn(),
-      });
-      const pulseMs = 1794373221291;
-      const detail: CacheKeepaliveDetail = {
-        ...cacheKeepaliveRenewedDetailFixture,
+      useZone('UTC');
+      const pulseMs = Date.parse('2026-11-11T09:00:21.291Z');
+      showSession({
         turns: [
-          {
-            ...cacheKeepaliveRenewedDetailFixture.turns[0],
+          turnOf({
             cycle_id: 'real-cycle',
             turn_number: 1,
-            time_ms: 1794373222000,
+            time_ms: pulseMs + 709,
             renewals: hit ? 1 : 0,
             pnl: hit ? 0.0326 : -0.0123,
             followed_up: hit,
             pending: false,
-          },
+          }),
         ],
         gaps: [
-          {
+          gapOf({
             cycle_id: 'real-cycle',
             pause_at_ms: pulseMs - 270_000,
-            cached_tokens: 20_000,
-            pulses: [
-              {
-                pulse_number: 1,
-                time_ms: pulseMs,
-                offset_sec: 270,
-                since_prev_renewal_sec: null,
-                spent_usd: 0.0123,
-                hit,
-              },
-            ],
-            ending_kind: 'followup_hit',
+            pulses: [pulseOf({ time_ms: pulseMs, spent_usd: 0.0123, hit })],
             ending_at_ms: pulseMs + 30_000,
-            natural_expiry_ms: null,
-            total_duration_sec: 300,
-            since_last_renewal_sec: 30,
-            spent_usd: 0.0123,
-            avoided_usd: 0.0449,
             net_pnl_usd: 0.0326,
-          },
+          }),
         ],
-      };
-      vi.spyOn(queries, 'useCacheKeepaliveSessionDetail').mockReturnValue(
-        successQuery(detail),
-      );
-      renderWithProviders(
-        <SessionDetailPane
-          principalId="p-123"
-          sessionId="real-shape"
-          onClose={() => {}}
-        />,
-      );
-      expect(screen.queryByRole('table')).toBeNull();
-      expect(screen.queryByRole('heading', { name: 'Renewals' })).toBeNull();
+      });
       expect(
         screen.queryByRole('region', { name: 'Additional renewal evidence' }),
       ).toBeNull();
-      const pulse = screen.getByRole('button', { name: /Renewal #1:/ });
-      expect(pulse.querySelector('span')?.className).toContain(
-        hit ? 'bg-accent' : 'bg-warn',
-      );
-      fireEvent.click(pulse);
+      const pulse = point('pulse-1');
+      const tip = openPoint('pulse-1');
       expect(pulse.getAttribute('aria-pressed')).toBe('true');
       fireEvent.blur(pulse);
-      const tip = screen.getByRole('tooltip');
-      expect(pulse.getAttribute('aria-describedby')).toBe(tip.id);
-      expect(within(tip).getByText(hit ? 'Hit' : 'Miss')).toBeDefined();
-      expect(within(tip).getByText('Spent')).toBeDefined();
-      expect(within(tip).getByText('$0.0123')).toBeDefined();
-      expect(within(tip).getByText('Net')).toBeDefined();
-      expect(
-        within(tip).getByText(hit ? '+$0.0326' : '−$0.0123'),
-      ).toBeDefined();
-      expect(within(tip).getByText('Follow-up')).toBeDefined();
-      expect(within(tip).getByText(hit ? 'Observed' : 'None')).toBeDefined();
-      expect(tip.querySelector('time')?.dateTime).toBe(
-        new Date(pulseMs).toISOString(),
-      );
-      expect(tip.querySelector('time')?.textContent).toContain('11 Nov 2026');
-      expect(within(tip).getByText('+4m 30s')).toBeDefined();
-      expect(within(tip).getByText('— (first renewal)')).toBeDefined();
-      fireEvent.pointerDown(tip);
-      expect(screen.getByRole('tooltip')).toBeDefined();
-      fireEvent.keyDown(document, { key: 'Escape' });
+      const details = screen.getByRole('tooltip');
+      expect(pulse.getAttribute('aria-describedby')).toBe(details.id);
+      expect(tip.getByText(hit ? 'Renewed' : 'Missed')).toBeDefined();
+      expect(fact(tip, 'Time')).toBe('Nov 11, 09:00:21');
+      expect(fact(tip, 'Since the last message')).toBe('+4m 30s');
+      expect(fact(tip, 'Since the last renewal')).toBe('First renewal');
+      expect(fact(tip, 'Spent')).toBe('$0.0123');
+      expect(fact(tip, 'Net')).toBe(hit ? '+$0.0326' : '-$0.0123');
+      expect(fact(tip, 'Next message')).toBe(hit ? 'Seen' : 'None');
+
+      fireEvent.pointerDown(details);
+      expect(screen.queryByRole('tooltip')).not.toBeNull();
+      closePoint();
       expect(screen.queryByRole('tooltip')).toBeNull();
       fireEvent.click(pulse);
       fireEvent.click(pulse);
@@ -1346,221 +732,130 @@ describe('SessionDetailPane (D3 Time-Rail)', () => {
     },
   );
 
-  it('matches cycle ordinals before nearby timestamps and only uses unmatched turns within three seconds', () => {
-    const base = 1794373221291;
+  it('matches renewals by number first and by time only within three seconds', () => {
     const turn = (
       cycle_id: string,
       turn_number: number,
       time_ms: number,
       pnl: number,
-    ) => ({
-      ...cacheKeepaliveRenewedDetailFixture.turns[0],
-      cycle_id,
-      turn_number,
-      time_ms,
-      pnl,
-      followed_up: true,
-      pending: false,
+    ) =>
+      turnOf({
+        cycle_id,
+        turn_number,
+        time_ms,
+        pnl,
+        followed_up: true,
+        pending: false,
+      });
+    showSession({
+      turns: [
+        turn('other-cycle', 1, BASE, 9),
+        turn('matching-cycle', 2, BASE + 2000, 0.12),
+        turn('matching-cycle', 9, BASE - 2500, 0.0326),
+        turn('matching-cycle', 10, BASE + 24_000, 7),
+      ],
+      gaps: [
+        gapOf({
+          cycle_id: 'matching-cycle',
+          pause_at_ms: BASE - 270_000,
+          pulses: [
+            pulseOf({ pulse_number: 99, time_ms: BASE }),
+            pulseOf({
+              pulse_number: 2,
+              time_ms: BASE + 10_000,
+              offset_sec: 280,
+            }),
+            pulseOf({
+              pulse_number: 3,
+              time_ms: BASE + 20_000,
+              offset_sec: 290,
+            }),
+          ],
+          total_duration_sec: 320,
+        }),
+      ],
     });
-    vi.spyOn(queries, 'useCacheKeepaliveSessionDetail').mockReturnValue(
-      successQuery<CacheKeepaliveDetail>({
-        ...cacheKeepaliveRenewedDetailFixture,
-        turns: [
-          turn('other-cycle', 1, base, 9),
-          turn('matching-cycle', 2, base + 2000, 0.12),
-          turn('matching-cycle', 9, base - 2500, 0.0326),
-          turn('matching-cycle', 10, base + 24_000, 7),
-        ],
-        gaps: [
-          {
-            cycle_id: 'matching-cycle',
-            pause_at_ms: base - 270_000,
-            cached_tokens: 20_000,
-            pulses: [
-              {
-                pulse_number: 99,
-                time_ms: base,
-                offset_sec: 270,
-                since_prev_renewal_sec: null,
-                spent_usd: 0.01,
-                hit: true,
-              },
-              {
-                pulse_number: 2,
-                time_ms: base + 10_000,
-                offset_sec: 280,
-                since_prev_renewal_sec: 10,
-                spent_usd: 0.02,
-                hit: true,
-              },
-              {
-                pulse_number: 3,
-                time_ms: base + 20_000,
-                offset_sec: 290,
-                since_prev_renewal_sec: 10,
-                spent_usd: 0.03,
-                hit: true,
-              },
-            ],
-            ending_kind: 'followup_hit',
-            ending_at_ms: base + 50_000,
-            natural_expiry_ms: null,
-            total_duration_sec: 320,
-            since_last_renewal_sec: 30,
-            spent_usd: 0.06,
-            avoided_usd: 0.2,
-            net_pnl_usd: 0.14,
-          },
-        ],
-      }),
-    );
-    renderWithProviders(
-      <SessionDetailPane
-        principalId="p-123"
-        sessionId="matching"
-        onClose={() => {}}
-      />,
-    );
-    const pulses = screen
-      .getByTestId('session-detail-time-rail')
-      .querySelectorAll('[data-rail-point^="pulse-"]');
-    for (const [index, expected] of ['+$0.0326', '+$0.12', '—'].entries()) {
-      fireEvent.click(pulses[index]);
-      const tip = screen.getByRole('tooltip');
-      expect(within(tip).getByText(expected)).toBeDefined();
-      fireEvent.keyDown(document, { key: 'Escape' });
+    for (const [id, net] of [
+      ['pulse-99', '+$0.0326'],
+      ['pulse-2', '+$0.1200'],
+      ['pulse-3', '—'],
+    ]) {
+      expect(fact(openPoint(id), 'Net')).toBe(net);
+      closePoint();
     }
-    const additional = screen.getByRole('region', {
-      name: 'Additional renewal evidence',
+    const other = within(
+      screen.getByRole('region', { name: 'Additional renewal evidence' }),
+    );
+    expect(other.getByText('+$9.0000')).toBeDefined();
+    expect(other.getByText('+$7.0000')).toBeDefined();
+  });
+
+  it('marks spending divided over old renewals as an estimate', () => {
+    showSession({
+      total_spent: 0.0326,
+      turns: [turnOf({ cycle_id: null, turn_number: 4, pending: true })],
+      gaps: [],
     });
-    expect(within(additional).getByText('Net +$9.00')).toBeDefined();
-    expect(within(additional).getByText('Net +$7.00')).toBeDefined();
+    const tip = openPoint('pulse-1');
+    expect(tip.getByText('Renewal #4')).toBeDefined();
+    expect(fact(tip, 'Spent (estimate)')).toBe('$0.0326');
+    expect(fact(tip, 'Next message')).toBe('Waiting');
   });
 
-  it('marks legacy synthesized per-renewal spending as estimated', () => {
-    const first = cacheKeepaliveRenewedDetailFixture.turns[0];
-    vi.spyOn(queries, 'useCacheKeepaliveSessionDetail').mockReturnValue(
-      successQuery<CacheKeepaliveDetail>({
-        ...cacheKeepaliveRenewedDetailFixture,
-        total_spent: 0.0326,
-        turns: [{ ...first, cycle_id: null, turn_number: 4, pending: true }],
-        gaps: [],
-      }),
-    );
-    renderWithProviders(
-      <SessionDetailPane
-        principalId="p-123"
-        sessionId="legacy"
-        onClose={() => {}}
-      />,
-    );
-    fireEvent.click(screen.getByRole('button', { name: /Renewal #4:/ }));
-    const tip = screen.getByRole('tooltip');
-    expect(within(tip).getByText('≈ $0.0326')).toBeDefined();
-    expect(within(tip).getByTitle('Estimated per-renewal spend')).toBeDefined();
-    expect(within(tip).getByText('Pending')).toBeDefined();
-    expect(screen.queryByRole('table')).toBeNull();
-  });
-
-  it('retains a renewal evidence table when the session has no periodic rail', () => {
-    vi.spyOn(queries, 'useCacheKeepaliveSessionDetail').mockReturnValue(
-      successQuery<CacheKeepaliveDetail>({
-        ...cacheKeepaliveRenewedDetailFixture,
-        ttl: '12h',
-        gaps: [],
-        turns: [
-          {
-            ...cacheKeepaliveRenewedDetailFixture.turns[0],
-            cycle_id: 'historical',
-            pending: false,
-            followed_up: null,
-            pnl: null,
-          },
-        ],
-      }),
-    );
-    renderWithProviders(
-      <SessionDetailPane
-        principalId="p-123"
-        sessionId="12h-history"
-        onClose={() => {}}
-      />,
-    );
+  it('lists recorded renewals in a table when the session has no timeline', () => {
+    showSession({
+      ttl: '12h',
+      gaps: [],
+      turns: [
+        turnOf({
+          cycle_id: 'historical',
+          pending: false,
+          followed_up: null,
+          pnl: null,
+        }),
+      ],
+    });
     expect(screen.queryByTestId('session-detail-time-rail')).toBeNull();
-    expect(
-      screen.getByRole('table', { name: 'Cycle 1 renewals' }),
-    ).toBeDefined();
-    expect(screen.getByText('Unknown', { exact: true })).toBeDefined();
-    expect(
-      within(screen.getByRole('table', { name: 'Cycle 1 renewals' })).getByText(
-        '—',
-      ),
-    ).toBeDefined();
+    const table = within(
+      screen.getByRole('table', { name: 'Pause 1 renewals' }),
+    );
+    expect(table.getByText('Unknown')).toBeDefined();
+    expect(table.getByText('—')).toBeDefined();
   });
 
   it.each([0, 2000])(
-    'matches distinct null-cycle gaps to their own renewal evidence (turn delay %sms)',
+    'tells pauses without an ID apart by time (record %sms later)',
     (delay) => {
-      const pulseTimes = [1794373221291, 1794373821291];
-      vi.spyOn(queries, 'useCacheKeepaliveSessionDetail').mockReturnValue(
-        successQuery<CacheKeepaliveDetail>({
-          ...cacheKeepaliveRenewedDetailFixture,
-          turns: pulseTimes.map((time, index) => ({
-            ...cacheKeepaliveRenewedDetailFixture.turns[0],
+      const pulseTimes = [BASE, BASE + 600_000];
+      showSession({
+        turns: pulseTimes.map((time, index) =>
+          turnOf({
             cycle_id: null,
             turn_number: index + 1,
             time_ms: time + delay,
             pnl: index === 0 ? 0.0326 : -0.0123,
             followed_up: index === 0,
             pending: false,
-          })),
-          gaps: pulseTimes.map((time) => ({
+          }),
+        ),
+        gaps: pulseTimes.map((time) =>
+          gapOf({
             cycle_id: null,
             pause_at_ms: time - 270_000,
-            cached_tokens: 20_000,
-            pulses: [
-              {
-                pulse_number: 1,
-                time_ms: time,
-                offset_sec: 270,
-                since_prev_renewal_sec: null,
-                spent_usd: 0.0123,
-                hit: true,
-              },
-            ],
+            pulses: [pulseOf({ time_ms: time })],
             ending_kind: 'ttl_expired_no_followup',
             ending_at_ms: time + 300_000,
-            natural_expiry_ms: null,
             total_duration_sec: 570,
-            since_last_renewal_sec: 300,
-            spent_usd: 0.0123,
-            avoided_usd: 0,
-            net_pnl_usd: -0.0123,
-          })),
-        }),
-      );
-      renderWithProviders(
-        <SessionDetailPane
-          principalId="p-123"
-          sessionId="null-cycles"
-          onClose={() => {}}
-        />,
-      );
-      const timelines = screen.getAllByRole('region', {
-        name: 'Unknown cycle timeline',
+          }),
+        ),
       });
-      for (const [index, timeline] of timelines.entries()) {
-        fireEvent.click(
-          within(timeline).getByRole('button', { name: /Renewal #/ }),
-        );
-        const tip = screen.getByRole('tooltip');
-        expect(
-          within(tip).getByText(index === 0 ? '+$0.0326' : '−$0.0123'),
-        ).toBeDefined();
-        expect(
-          within(tip).getByText(index === 0 ? 'Observed' : 'None'),
-        ).toBeDefined();
-        fireEvent.keyDown(document, { key: 'Escape' });
+      const rails = screen.getAllByRole('region', { name: 'Pause timeline' });
+      expect(rails).toHaveLength(2);
+      for (const [index, rail] of rails.entries()) {
+        const tip = openPoint('pulse-1', rail);
+        expect(fact(tip, 'Net')).toBe(index === 0 ? '+$0.0326' : '-$0.0123');
+        expect(fact(tip, 'Next message')).toBe(index === 0 ? 'Seen' : 'None');
+        closePoint();
       }
       expect(
         screen.queryByRole('region', { name: 'Additional renewal evidence' }),
@@ -1569,82 +864,42 @@ describe('SessionDetailPane (D3 Time-Rail)', () => {
   );
 
   it.each(['cycle-b', null])(
-    'keeps interleaved renewal ordinals isolated from cycle %s',
+    'keeps equal renewal numbers of interleaved pauses apart (%s)',
     (secondCycle) => {
-      const base = 1794373221291;
-      const identities = [
-        {
-          cycle: 'cycle-a',
-          time: base + 10_000,
-          net: 0.0326,
-          followedUp: true,
-        },
-        {
-          cycle: secondCycle,
-          time: base + 2000,
-          net: -0.0123,
-          followedUp: false,
-        },
+      const pauses = [
+        { cycle: 'cycle-a', time: BASE + 10_000, net: 0.0326, next: true },
+        { cycle: secondCycle, time: BASE + 2000, net: -0.0123, next: false },
       ];
-      vi.spyOn(queries, 'useCacheKeepaliveSessionDetail').mockReturnValue(
-        successQuery<CacheKeepaliveDetail>({
-          ...cacheKeepaliveRenewedDetailFixture,
-          turns: identities.map(({ cycle, time, net, followedUp }) => ({
-            ...cacheKeepaliveRenewedDetailFixture.turns[0],
+      showSession({
+        turns: pauses.map(({ cycle, time, net, next }) =>
+          turnOf({
             cycle_id: cycle,
             turn_number: 2,
             time_ms: time,
             pnl: net,
-            followed_up: followedUp,
+            followed_up: next,
             pending: false,
-          })),
-          gaps: identities.map(({ cycle, time, net }) => ({
+          }),
+        ),
+        gaps: pauses.map(({ cycle, time, net }) =>
+          gapOf({
             cycle_id: cycle,
             pause_at_ms: time - 270_000,
-            cached_tokens: 20_000,
-            pulses: [
-              {
-                pulse_number: 2,
-                time_ms: time,
-                offset_sec: 270,
-                since_prev_renewal_sec: null,
-                spent_usd: 0.0123,
-                hit: true,
-              },
-            ],
+            pulses: [pulseOf({ pulse_number: 2, time_ms: time })],
             ending_kind: 'ttl_expired_no_followup',
             ending_at_ms: time + 300_000,
-            natural_expiry_ms: null,
             total_duration_sec: 570,
-            since_last_renewal_sec: 300,
-            spent_usd: 0.0123,
-            avoided_usd: 0,
             net_pnl_usd: net,
-          })),
-        }),
-      );
-      renderWithProviders(
-        <SessionDetailPane
-          principalId="p-123"
-          sessionId="interleaved-cycles"
-          onClose={() => {}}
-        />,
-      );
-      const timelines = within(
-        screen.getByTestId('session-detail-time-rail'),
-      ).getAllByRole('region');
-      for (const [index, timeline] of timelines.entries()) {
-        fireEvent.click(
-          within(timeline).getByRole('button', { name: /Renewal #2:/ }),
-        );
-        const tip = screen.getByRole('tooltip');
-        expect(
-          within(tip).getByText(index === 0 ? '+$0.0326' : '−$0.0123'),
-        ).toBeDefined();
-        expect(
-          within(tip).getByText(index === 0 ? 'Observed' : 'None'),
-        ).toBeDefined();
-        fireEvent.keyDown(document, { key: 'Escape' });
+          }),
+        ),
+      });
+      const rails = within(timeline()).getAllByRole('region');
+      expect(rails).toHaveLength(2);
+      for (const [index, rail] of rails.entries()) {
+        const tip = openPoint('pulse-2', rail);
+        expect(fact(tip, 'Net')).toBe(index === 0 ? '+$0.0326' : '-$0.0123');
+        expect(fact(tip, 'Next message')).toBe(index === 0 ? 'Seen' : 'None');
+        closePoint();
       }
       expect(
         screen.queryByRole('region', { name: 'Additional renewal evidence' }),
@@ -1652,65 +907,29 @@ describe('SessionDetailPane (D3 Time-Rail)', () => {
     },
   );
 
-  it('clears pinned renewal details when the session changes despite identical gap identities', () => {
-    const pulseMs = 1794373221291;
-    const detail: CacheKeepaliveDetail = {
-      ...cacheKeepaliveRenewedDetailFixture,
+  it('closes pinned facts when another session with the same pauses opens', () => {
+    const detail = detailOf({
       id: 'session-a',
-      gaps: [
-        {
-          cycle_id: null,
-          pause_at_ms: pulseMs - 270_000,
-          cached_tokens: 20_000,
-          pulses: [
-            {
-              pulse_number: 1,
-              time_ms: pulseMs,
-              offset_sec: 270,
-              since_prev_renewal_sec: null,
-              spent_usd: 0.0123,
-              hit: true,
-            },
-          ],
-          ending_kind: 'ttl_expired_no_followup',
-          ending_at_ms: pulseMs + 300_000,
-          natural_expiry_ms: null,
-          total_duration_sec: 570,
-          since_last_renewal_sec: 300,
-          spent_usd: 0.0123,
-          avoided_usd: 0,
-          net_pnl_usd: -0.0123,
-        },
-      ],
       turns: [],
-    };
-    const query = vi
-      .spyOn(queries, 'useCacheKeepaliveSessionDetail')
-      .mockReturnValue(successQuery(detail));
-    const client = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
+      gaps: [gapOf({ cycle_id: null, pulses: [pulseOf()] })],
     });
+    const query = mockQuery(successQuery(detail));
     const view = (sessionId: string) => (
-      <QueryClientProvider client={client}>
-        <SessionDetailPane
-          principalId="p-123"
-          sessionId={sessionId}
-          onClose={() => {}}
-        />
-      </QueryClientProvider>
+      <SessionDetailPane
+        principalId="p-123"
+        sessionId={sessionId}
+        onClose={() => {}}
+      />
     );
-    const { rerender } = render(view('session-a'));
-    fireEvent.click(screen.getByRole('button', { name: /Renewal #1:/ }));
-    expect(screen.getByRole('tooltip')).toBeDefined();
+    const { rerender } = renderRouted(view('session-a'));
+    openPoint('pulse-1');
     rerender(view('session-a'));
     expect(screen.getByRole('tooltip')).toBeDefined();
-    query.mockReturnValue(successQuery({ ...detail, id: 'session-b' }));
+    query.mockReturnValue(
+      successQuery({ ...detail, id: 'session-b' }) as DetailQuery,
+    );
     rerender(view('session-b'));
     expect(screen.queryByRole('tooltip')).toBeNull();
-    expect(
-      screen
-        .getByRole('button', { name: /Renewal #1:/ })
-        .getAttribute('aria-pressed'),
-    ).toBe('false');
+    expect(point('pulse-1').getAttribute('aria-pressed')).toBe('false');
   });
 });

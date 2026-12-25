@@ -1,5 +1,5 @@
 import type { MediaUsage } from './api';
-import { fmtN } from './format';
+import type { Numbers } from './numbers';
 
 type MediaUnitKey = Exclude<keyof MediaUsage, 'delegated'>;
 
@@ -27,6 +27,7 @@ export interface MediaUnitRow {
 /** Non-token units a request used, in display order. Zero units are omitted. */
 export function mediaUnitRows(
   usage: MediaUsage | null | undefined,
+  numbers: Pick<Numbers, 'decimal' | 'exact'>,
 ): MediaUnitRow[] {
   if (!usage) return [];
   const rows: MediaUnitRow[] = [];
@@ -38,13 +39,13 @@ export function mediaUnitRows(
       label,
       formatted:
         unit === 'seconds'
-          ? `${value.toLocaleString('en-US', { maximumFractionDigits: 2 })} s`
-          : fmtN(value),
+          ? `${numbers.decimal(value, 2)} s`
+          : numbers.exact(value),
     });
   }
   return rows;
 }
 
 export function hasMediaUnits(usage: MediaUsage | null | undefined): boolean {
-  return mediaUnitRows(usage).length > 0;
+  return usage != null && MEDIA_UNITS.some(({ key }) => (usage[key] ?? 0) > 0);
 }

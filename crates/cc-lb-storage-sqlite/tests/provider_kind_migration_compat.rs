@@ -528,10 +528,12 @@ async fn dump_table(storage: &SqliteStorage, table: &str) -> TestResult<Vec<Stri
     .await?)
 }
 
+/// Leaves out the one index that a later migration adds to an older table.
 async fn indexes_and_triggers(storage: &SqliteStorage) -> TestResult<Vec<(String, String)>> {
     Ok(sqlx::query_as(
         "SELECT name, sql FROM sqlite_master
-         WHERE type IN ('index', 'trigger') AND sql IS NOT NULL ORDER BY name",
+         WHERE type IN ('index', 'trigger') AND sql IS NOT NULL
+           AND name <> 'upstream_subscription_metadata_v1_organization_idx' ORDER BY name",
     )
     .fetch_all(storage.pool())
     .await?)

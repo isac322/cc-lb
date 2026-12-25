@@ -1,5 +1,7 @@
 use async_trait::async_trait;
-use cc_lb_storage_api::{ConfigDraftState, ConfigStore, HistoryEntry, StorageError, StorageResult};
+use cc_lb_storage_api::{
+    ConfigDraftState, ConfigStore, ConfigVersion, HistoryEntry, StorageError, StorageResult,
+};
 use sqlx::Row;
 
 use crate::{SqliteStorage, map_sqlx_error};
@@ -91,12 +93,14 @@ impl ConfigStore for SqliteStorage {
         &self,
         revision: u64,
         applied_at_unix_secs: u64,
+        redacted_config: &serde_json::Value,
     ) -> StorageResult<()> {
-        let entry = HistoryEntry {
-            revision,
-            applied_at_unix_secs,
-        };
-        let payload = serde_json::to_string(&entry)?;
+        // An older binary reads the first two fields and ignores the third.
+        let payload = serde_json::to_string(&serde_json::json!({
+            "revision": revision,
+            "applied_at_unix_secs": applied_at_unix_secs,
+            "config": redacted_config,
+        }))?;
         let mut tx = self.begin_immediate().await?;
 
         sqlx::query(
@@ -125,7 +129,7 @@ impl ConfigStore for SqliteStorage {
         }
 
         let rows = sqlx::query(
-            "SELECT payload FROM config_history_v1 ORDER BY CAST(id AS INTEGER) DESC LIMIT ?",
+            "SELECT json_remove(payload, '$.config') AS payload, json_type(payload, '$.config') IS NOT NULL AS has_config FROM config_history_v1 ORDER BY CAST(id AS INTEGER) DESC LIMIT ?",
         )
         .bind(u64_to_i64(limit as u64, "config history limit")?)
         .fetch_all(self.pool())
@@ -137,9 +141,26 @@ impl ConfigStore for SqliteStorage {
                 let payload = row
                     .try_get::<String, _>("payload")
                     .map_err(map_sqlx_error)?;
-                serde_json::from_str(&payload).map_err(Into::into)
+                Ok(HistoryEntry {
+                    has_config: row.try_get("has_config").map_err(map_sqlx_error)?,
+                    ..serde_json::from_str(&payload)?
+                })
             })
             .collect()
+    }
+
+    async fn get_config_version(&self, revision: u64) -> StorageResult<Option<ConfigVersion>> {
+        let payload: Option<String> =
+            sqlx::query_scalar("SELECT payload FROM config_history_v1 WHERE id = ?")
+                .bind(revision.to_string())
+                .fetch_optional(self.pool())
+                .await
+                .map_err(map_sqlx_error)?;
+
+        payload
+            .map(|payload| serde_json::from_str(&payload))
+            .transpose()
+            .map_err(Into::into)
     }
 }
 

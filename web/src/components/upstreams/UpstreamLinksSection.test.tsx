@@ -1,13 +1,8 @@
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import {
-  cleanup,
-  fireEvent,
-  render,
-  screen,
-  within,
-} from '@testing-library/react';
-import { afterEach, expect, test, vi } from 'vitest';
+import { QueryClient } from '@tanstack/react-query';
+import { cleanup, fireEvent, screen, within } from '@testing-library/react';
+import { afterEach, describe, expect, test, vi } from 'vitest';
 import type { Upstream } from '../../lib/api';
+import { renderRouted } from '../../lib/test-utils/routed';
 import { createSdkTestAgent } from '../../lib/test-utils/ui-sdk';
 import { UpstreamLinksSection } from './UpstreamLinksSection';
 
@@ -89,7 +84,6 @@ test('subscription upstream links existing API credit upstream inline, jumps, un
     kind: 'anthropic_api_key',
     credential_mode: 'stored_secret',
   });
-  const onSelectUpstream = vi.fn();
   const onCreateAndLinkWif = vi.fn();
   const onCreateAndLinkApiKey = vi.fn();
   const qc = new QueryClient({
@@ -97,47 +91,48 @@ test('subscription upstream links existing API credit upstream inline, jumps, un
   });
 
   // Unlinked editable subscription renders a quiet 1-line section (CRD-1 A).
-  const { rerender } = render(
-    <QueryClientProvider client={qc}>
-      <UpstreamLinksSection
-        upstream={sub}
-        allUpstreams={[sub, wifPeer]}
-        canUpdate
-        canCreate
-        wifRuntimeEnabled
-        hasCompatibleWifIdentity
-        onSelectUpstream={onSelectUpstream}
-        onCreateAndLinkWif={onCreateAndLinkWif}
-        onCreateAndLinkApiKey={onCreateAndLinkApiKey}
-      />
-    </QueryClientProvider>,
+  const { rerender } = renderRouted(
+    <UpstreamLinksSection
+      upstream={sub}
+      allUpstreams={[sub, wifPeer]}
+      canUpdate
+      canCreate
+      wifRuntimeEnabled
+      hasCompatibleWifIdentity
+      onCreateAndLinkWif={onCreateAndLinkWif}
+      onCreateAndLinkApiKey={onCreateAndLinkApiKey}
+    />,
+    qc,
   );
-  expect(screen.getByText('No API credit upstreams linked yet.')).toBeTruthy();
+  expect(screen.getByText('None')).toBeTruthy();
 
   // Opening the picker exposes link + create actions and hides empty well.
   rerender(
-    <QueryClientProvider client={qc}>
-      <UpstreamLinksSection
-        upstream={sub}
-        allUpstreams={[sub, apiKeyPeer, wifPeer]}
-        canUpdate
-        canCreate
-        wifRuntimeEnabled
-        hasCompatibleWifIdentity
-        pickerOpenControlled
-        onSelectUpstream={onSelectUpstream}
-        onCreateAndLinkWif={onCreateAndLinkWif}
-        onCreateAndLinkApiKey={onCreateAndLinkApiKey}
-      />
-    </QueryClientProvider>,
+    <UpstreamLinksSection
+      upstream={sub}
+      allUpstreams={[sub, apiKeyPeer, wifPeer]}
+      canUpdate
+      canCreate
+      wifRuntimeEnabled
+      hasCompatibleWifIdentity
+      pickerOpenControlled
+      onCreateAndLinkWif={onCreateAndLinkWif}
+      onCreateAndLinkApiKey={onCreateAndLinkApiKey}
+    />,
   );
-  expect(screen.queryByText('No API credit upstreams linked yet.')).toBeNull();
+  expect(screen.queryByText('None')).toBeNull();
 
-  expect(screen.getByText('Linked API credits')).toBeTruthy();
+  expect(screen.getByText('Linked upstreams')).toBeTruthy();
   const panel = await screen.findByTestId('link-api-credits-panel');
+  // Nothing is chosen for the reader, and the choice has focus.
+  expect(document.activeElement).toBe(within(panel).getByRole('combobox'));
+  expect(
+    (screen.getByTestId('confirm-link-upstream-btn') as HTMLButtonElement)
+      .disabled,
+  ).toBe(true);
   const picker = 'Credit upstream to link';
   expect(await agent.query({ kind: 'select', text: picker })).toEqual([
-    expect.objectContaining({ value: apiKeyPeer.id }),
+    expect.objectContaining({ value: '' }),
   ]);
   await agent.act([{ ref: picker, action: 'setValue', args: [wifPeer.id] }]);
   expect(within(panel).getByRole('combobox').textContent).toContain(
@@ -167,20 +162,17 @@ test('subscription upstream links existing API credit upstream inline, jumps, un
 
   // When WIF runtime/identity is unavailable, WIF CTA stays hidden while API key fallback remains.
   rerender(
-    <QueryClientProvider client={qc}>
-      <UpstreamLinksSection
-        upstream={sub}
-        allUpstreams={[sub, wifPeer]}
-        canUpdate
-        canCreate
-        wifRuntimeEnabled={false}
-        hasCompatibleWifIdentity={false}
-        pickerOpenControlled
-        onSelectUpstream={onSelectUpstream}
-        onCreateAndLinkWif={onCreateAndLinkWif}
-        onCreateAndLinkApiKey={onCreateAndLinkApiKey}
-      />
-    </QueryClientProvider>,
+    <UpstreamLinksSection
+      upstream={sub}
+      allUpstreams={[sub, wifPeer]}
+      canUpdate
+      canCreate
+      wifRuntimeEnabled={false}
+      hasCompatibleWifIdentity={false}
+      pickerOpenControlled
+      onCreateAndLinkWif={onCreateAndLinkWif}
+      onCreateAndLinkApiKey={onCreateAndLinkApiKey}
+    />,
   );
   expect(screen.queryByTestId('create-and-link-wif-btn')).toBeNull();
   expect(screen.getByTestId('create-and-link-apikey-btn')).toBeTruthy();
@@ -201,20 +193,19 @@ test('subscription upstream links existing API credit upstream inline, jumps, un
     ],
   });
   rerender(
-    <QueryClientProvider client={qc}>
-      <UpstreamLinksSection
-        upstream={linkedSub}
-        allUpstreams={[linkedSub, wifPeer]}
-        canUpdate
-        canCreate
-        onSelectUpstream={onSelectUpstream}
-        onCreateAndLinkWif={onCreateAndLinkWif}
-      />
-    </QueryClientProvider>,
+    <UpstreamLinksSection
+      upstream={linkedSub}
+      allUpstreams={[linkedSub, wifPeer]}
+      canUpdate
+      canCreate
+      onCreateAndLinkWif={onCreateAndLinkWif}
+    />,
   );
 
-  fireEvent.click(screen.getByTestId('upstream-link-jump-u-wif-1'));
-  expect(onSelectUpstream).toHaveBeenCalledWith('u-wif-1');
+  // A real link, so it also opens in a new tab.
+  expect(
+    screen.getByTestId('upstream-link-jump-u-wif-1').getAttribute('href'),
+  ).toContain('selectedId=u-wif-1');
 
   fireEvent.click(screen.getByTestId('upstream-unlink-u-wif-1'));
   await vi.waitFor(() => {
@@ -237,21 +228,18 @@ test('non-subscription upstream hides link section when unlinked and renders Lin
     credential_mode: 'wif',
     links: [],
   });
-  const { container, rerender } = render(
-    <QueryClientProvider client={qc}>
-      <UpstreamLinksSection
-        upstream={api}
-        allUpstreams={[api]}
-        canUpdate
-        canCreate
-        onSelectUpstream={() => {}}
-        onCreateAndLinkWif={() => {}}
-      />
-    </QueryClientProvider>,
+  const { container, rerender } = renderRouted(
+    <UpstreamLinksSection
+      upstream={api}
+      allUpstreams={[api]}
+      canUpdate
+      canCreate
+      onCreateAndLinkWif={() => {}}
+    />,
+    qc,
   );
   expect(container.textContent).toBe('');
 
-  const onSelectUpstream = vi.fn();
   const linkedApi = makeUpstream({
     id: 'u-api-1',
     name: 'OpenAI Credits',
@@ -271,18 +259,79 @@ test('non-subscription upstream hides link section when unlinked and renders Lin
     ],
   });
   rerender(
-    <QueryClientProvider client={qc}>
-      <UpstreamLinksSection
-        upstream={linkedApi}
-        allUpstreams={[linkedApi]}
-        canUpdate
-        canCreate
-        onSelectUpstream={onSelectUpstream}
-        onCreateAndLinkWif={() => {}}
-      />
-    </QueryClientProvider>,
+    <UpstreamLinksSection
+      upstream={linkedApi}
+      allUpstreams={[linkedApi]}
+      canUpdate
+      canCreate
+      onCreateAndLinkWif={() => {}}
+    />,
   );
-  expect(screen.getByText('Linked subscription')).toBeTruthy();
-  fireEvent.click(screen.getByTestId('upstream-link-jump-u-sub-oa'));
-  expect(onSelectUpstream).toHaveBeenCalledWith('u-sub-oa');
+  expect(screen.getByText('Linked upstreams')).toBeTruthy();
+  expect(
+    screen.getByTestId('upstream-link-jump-u-sub-oa').getAttribute('href'),
+  ).toContain('selectedId=u-sub-oa');
+});
+
+describe('leaving the link picker', () => {
+  const peer = makeUpstream({
+    id: 'u-key-1',
+    name: 'Anthropic API Credits',
+    kind: 'anthropic_api_key',
+    credential_mode: 'stored_secret',
+  });
+  const picker = () => screen.queryByTestId('link-api-credits-panel');
+  const toggle = () =>
+    fireEvent.click(screen.getByTestId('link-api-credits-btn'));
+  const pressEscape = () =>
+    fireEvent.keyDown(screen.getByRole('combobox'), { key: 'Escape' });
+  const choose = () =>
+    createSdkTestAgent().act([
+      { ref: 'Credit upstream to link', action: 'setValue', args: [peer.id] },
+    ]);
+
+  function openPicker() {
+    const sub = makeUpstream();
+    renderRouted(
+      <UpstreamLinksSection
+        upstream={sub}
+        allUpstreams={[sub, peer]}
+        canUpdate
+        canCreate={false}
+        onCreateAndLinkWif={() => {}}
+      />,
+    );
+    toggle();
+  }
+
+  test('Escape closes it while nothing is chosen', () => {
+    openPicker();
+    pressEscape();
+    expect(picker()).toBeNull();
+  });
+
+  test('Escape asks once an upstream is chosen', async () => {
+    openPicker();
+    await choose();
+    pressEscape();
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'Discard changes' }),
+    );
+    await vi.waitFor(() => expect(picker()).toBeNull());
+    await vi.waitFor(() =>
+      expect(document.activeElement).toBe(
+        screen.getByTestId('link-api-credits-btn'),
+      ),
+    );
+  });
+
+  test('Cancel closes without asking and forgets the choice', async () => {
+    openPicker();
+    await choose();
+    toggle();
+    expect(picker()).toBeNull();
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    toggle();
+    expect(screen.getByRole('combobox').textContent).toBe('Choose an upstream');
+  });
 });

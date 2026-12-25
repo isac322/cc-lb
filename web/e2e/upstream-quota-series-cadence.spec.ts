@@ -276,7 +276,7 @@ async function installAppFixtures(
 }
 
 function quotaHistorySection(page: Page) {
-  return page.getByRole('region', { name: 'Quota history', exact: true });
+  return page.getByRole('region', { name: 'Limits', exact: true });
 }
 
 function quotaHistoryRange(page: Page, label: string) {
@@ -291,7 +291,7 @@ async function expectSelectedQuotaHistoryRange(page: Page, label: string) {
     .poll(() =>
       sdk.read({
         component: 'radio',
-        label: 'Quota history range',
+        label: 'Chart range',
         selectedLabel: label,
       }),
     )
@@ -320,7 +320,7 @@ test.describe('Upstream quota history series browser behavior (mock API)', () =>
 
       const quotaSection = quotaHistorySection(page);
       const rangeControl = page.getByTestId('quota-history-range-control');
-      const chart = quotaSection.locator('.recharts-responsive-container');
+      const chart = quotaSection.locator('figure path[data-window]').first();
       await expect(rangeControl).toBeVisible();
 
       let seriesRequestsBefore: RequestBounds[] = [];
@@ -341,7 +341,7 @@ test.describe('Upstream quota history series browser behavior (mock API)', () =>
         .toBeDefined();
       await expect(chart).toBeVisible();
       await expectSelectedQuotaHistoryRange(page, label);
-      await expect(quotaSection.getByText('No data in range')).toHaveCount(0);
+      await expect(quotaSection.getByText('No readings in this time range.')).toHaveCount(0);
       expect(pageErrors).toEqual([]);
     });
   }
@@ -357,16 +357,14 @@ test.describe('Upstream quota history series browser behavior (mock API)', () =>
 
     const quotaSection = quotaHistorySection(page);
     const rangeControl = page.getByTestId('quota-history-range-control');
-    const chart = quotaSection.locator('.recharts-responsive-container');
+    const chart = quotaSection.locator('figure path[data-window]').first();
     await expect.poll(() => fixtures.seriesRequests.length).toBeGreaterThan(0);
     await expect(rangeControl).toBeVisible();
     await expect(
-      page
-        .getByRole('region', { name: 'Quota', exact: true })
-        .getByTestId('quota-snapshot-grid'),
+      quotaSection.getByTestId('quota-snapshot-grid'),
     ).toBeVisible();
     await expect(chart).toHaveCount(0);
-    await expect(quotaSection.getByText('No data in range')).toHaveCount(0);
+    await expect(quotaSection.getByText('No readings in this time range.')).toHaveCount(0);
     await expect(quotaSection.getByText(/error/i)).toHaveCount(0);
 
     fixtures.releaseSeriesResponses();
@@ -391,9 +389,9 @@ test.describe('Upstream quota history series browser behavior (mock API)', () =>
       )
       .toBeDefined();
     await expect(chart).toBeVisible();
-    await expect(quotaSection.getByText('No data in range')).toHaveCount(0);
+    await expect(quotaSection.getByText('No readings in this time range.')).toHaveCount(0);
     fixtures.releaseSeriesResponses();
-    await expect(quotaSection.getByText('No data in range')).toBeVisible();
+    await expect(quotaSection.getByText('No readings in this time range.')).toBeVisible();
     await expect(chart).toHaveCount(0);
     await expectSelectedQuotaHistoryRange(page, '7d');
 
@@ -406,11 +404,11 @@ test.describe('Upstream quota history series browser behavior (mock API)', () =>
     )).toBeDefined();
     await expect(chart).toBeVisible();
     await expectSelectedQuotaHistoryRange(page, '24h');
-    await expect(quotaSection.getByText('No data in range')).toHaveCount(0);
+    await expect(quotaSection.getByText('No readings in this time range.')).toHaveCount(0);
 
     const beforeAgent = fixtures.seriesRequests.length;
     const sdk = uiSdkFor(page);
-    const range = { component: 'radio', label: 'Quota history range' };
+    const range = { component: 'radio', label: 'Chart range' };
     const controls = await sdk.read(range);
     expect(controls).toMatchObject([{ actions: expect.arrayContaining(['setValue']) }]);
     const ref = controls[0]!.ref;
@@ -428,7 +426,7 @@ test.describe('Upstream quota history series browser behavior (mock API)', () =>
     }));
     await expect(chart).toBeVisible();
     await expectSelectedQuotaHistoryRange(page, '6h');
-    await expect(quotaSection.getByText('No data in range')).toHaveCount(0);
+    await expect(quotaSection.getByText('No readings in this time range.')).toHaveCount(0);
     expect(pageErrors).toEqual([]);
   });
 
@@ -446,8 +444,8 @@ test.describe('Upstream quota history series browser behavior (mock API)', () =>
     const quotaSection = quotaHistorySection(page);
     await expect(quotaSection.locator('.animate-pulse')).toHaveCount(0);
     await expect(quotaSection.getByText(/error/i)).toHaveCount(0);
-    await expect(quotaSection.locator('.recharts-responsive-container')).toBeVisible();
-    await expect(quotaSection.getByText('No data in range')).toHaveCount(0);
+    await expect(quotaSection.locator('figure path[data-window]').first()).toBeVisible();
+    await expect(quotaSection.getByText('No readings in this time range.')).toHaveCount(0);
 
     const initialBounds = fixtures.seriesRequests[0];
     if (!initialBounds) {
@@ -461,7 +459,7 @@ test.describe('Upstream quota history series browser behavior (mock API)', () =>
     // interval. An in-flight query deduplicates the second poll.
     fixtures.showEmptySeries();
     await page.clock.runFor(30_000);
-    await expect(quotaSection.getByText('No data in range')).toBeVisible();
+    await expect(quotaSection.getByText('No readings in this time range.')).toBeVisible();
     fixtures.showSeriesData();
     await page.clock.runFor(30_000);
 
@@ -474,8 +472,8 @@ test.describe('Upstream quota history series browser behavior (mock API)', () =>
         ),
       )
       .toBe(true);
-    await expect(quotaSection.locator('.recharts-responsive-container')).toBeVisible();
-    await expect(quotaSection.getByText('No data in range')).toHaveCount(0);
+    await expect(quotaSection.locator('figure path[data-window]').first()).toBeVisible();
+    await expect(quotaSection.getByText('No readings in this time range.')).toHaveCount(0);
     expect(pageErrors).toEqual([]);
   });
 });

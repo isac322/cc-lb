@@ -80,8 +80,8 @@ export function deriveCouponAdvice({
         kind: 'expiry',
         message:
           risk === '24h'
-            ? 'This coupon expires within 24 hours.'
-            : 'This coupon expires by the next natural reset of a covered allowance.',
+            ? 'This limit reset expires within 24 hours.'
+            : 'This limit reset expires before the limits it covers reset by themselves.',
       };
     }
   }
@@ -112,14 +112,14 @@ export function deriveCouponAdvice({
   if (unaddressed.length > 0) {
     return {
       kind: 'scope',
-      message: `${unaddressed.map((row) => row.label).join(' and ')} is full and will not be restored by this coupon. Other limits may still prevent use.`,
+      message: `${unaddressed.map((row) => row.label).join(' and ')} is full, and this reset does not empty it. Requests may still be refused.`,
     };
   }
   if (fableZeroOnFullWeekly) {
     return {
       kind: 'scope',
       message:
-        'Weekly is full, and Weekly (Fable) is at 0% used so this coupon has no Fable usage to restore.',
+        'The weekly limit is full, but none of it is Fable use, so this reset gives nothing back.',
     };
   }
 
@@ -131,7 +131,7 @@ export function deriveCouponAdvice({
   ) {
     return {
       kind: 'nothing_to_restore',
-      message: 'There is no usage to restore right now.',
+      message: 'Nothing is used right now.',
     };
   }
 
@@ -182,7 +182,7 @@ export function deriveCouponAdvice({
     );
     return {
       kind: 'wait',
-      message: `If you can wait, keep this coupon: the affected usage resets naturally ${formatWait((waitUntil - nowSeconds) * 1000)}.`,
+      message: `These limits reset by themselves ${formatWait((waitUntil - nowSeconds) * 1000)}. If you can wait, keep this one.`,
     };
   }
 
@@ -203,8 +203,7 @@ export function deriveCouponAdvice({
   ) {
     return {
       kind: 'save',
-      message:
-        'Usage is at least 10 percentage points below an even pace, and this coupon remains valid after the natural resets.',
+      message: 'This reset stays valid after the limits reset by themselves.',
     };
   }
 
@@ -220,7 +219,7 @@ export function deriveCouponAdvice({
     return {
       kind: 'expiry',
       message:
-        'This coupon expires by the next natural reset of an affected limit. Review whether you will need it before it expires.',
+        'This limit reset expires before one of its limits resets by itself. Use it before then, or it is lost.',
     };
   }
 
@@ -238,10 +237,10 @@ export function deriveCouponAdvice({
     return {
       kind: 'unknown',
       message: stale
-        ? 'Usage is stale. Refresh usage before deciding whether to keep this coupon.'
+        ? 'The last reading is old.'
         : !expiryKnown
-          ? 'The coupon expiry is not reported, so there is not enough information to recommend when to use it.'
-          : 'There is not enough current usage or reset information to recommend when to use this coupon.',
+          ? 'Expiry not reported.'
+          : 'Use or reset times are missing.',
     };
   }
   return null;

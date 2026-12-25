@@ -1,5 +1,6 @@
 import {
   defaultScheduler,
+  keepPreviousData,
   notifyManager,
   QueryClient,
   QueryClientProvider,
@@ -21,13 +22,17 @@ import {
   useDeletePlugin,
   usePluginChain,
   usePluginReferences,
+  usePrincipalKeys,
   usePrincipals,
   usePrincipalWritePending,
+  useRequestEventDetail,
   useRouterTerminalStrategy,
   useSetAllowedModels,
   useUpdatePrincipalCacheKeepalive,
   useUpdateRouterTerminalStrategy,
   useUpstreams,
+  useUpstreamWorkspaces,
+  useWarmupSummary,
 } from '../../queries';
 import { usePolledData } from '../../usePolledData';
 
@@ -460,4 +465,48 @@ describe('query observer boundaries', () => {
       expect(result.current.terminalStrategy).toBe('random');
     });
   });
+});
+
+describe('data of one object', () => {
+  // The app keeps the last data on screen for a new range or filter.
+  const wrapper = ({ children }: { children: ReactNode }) =>
+    createElement(
+      QueryClientProvider,
+      {
+        client: new QueryClient({
+          defaultOptions: {
+            queries: { retry: false, placeholderData: keepPreviousData },
+          },
+        }),
+      },
+      children,
+    );
+
+  it.each([
+    ['a request', useRequestEventDetail],
+    ['proxy keys', usePrincipalKeys],
+    ['the routing policy', useRouterTerminalStrategy],
+    ['the plugin steps', (id: string | null) => usePluginChain(id, 'router')],
+    ['the uses of a plugin', usePluginReferences],
+    ['workspaces', useUpstreamWorkspaces],
+    ['the warm-up state', (id: string | null) => useWarmupSummary(id ?? '')],
+  ] as const)(
+    'never stands in for another object or for none: %s',
+    async (_name, useObject) => {
+      const answers = [Response.json({ workspaces: [] })];
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(() => answers.pop() ?? new Promise<Response>(() => {})),
+      );
+      const { result, rerender } = renderHook(
+        ({ id }: { id: string | null }) => useObject(id).data,
+        { wrapper, initialProps: { id: 'a' } as { id: string | null } },
+      );
+      await waitFor(() => expect(result.current).toBeDefined());
+      rerender({ id: 'b' });
+      expect(result.current).toBeUndefined();
+      rerender({ id: null });
+      expect(result.current).toBeUndefined();
+    },
+  );
 });

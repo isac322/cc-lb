@@ -35,6 +35,11 @@ import {
   oauthCompleteErrorMessage,
 } from './useOAuthConnectSession';
 
+vi.mock(
+  '@tanstack/react-router',
+  () => import('../../../lib/test-utils/router'),
+);
+
 let route: (path: string, body: unknown) => { status: number; body: unknown };
 const calls: { path: string; body: unknown }[] = [];
 
@@ -163,6 +168,7 @@ function reconnectOutcome(
     fallbackReason: null,
     grantedExpiresInSecs: null,
     account: accountIdentity(),
+    accountError: null,
     draft: null,
     verdict: 'same',
     previousAccount: accountIdentity(),
@@ -231,6 +237,7 @@ describe('provider subscription OAuth flows', () => {
       completeError: null,
       clearCompleteError: vi.fn(),
       outcome: null,
+      retryAccount: vi.fn(async () => {}),
     };
     render(<DeviceCodePanel session={session} />);
     expect(
@@ -275,9 +282,6 @@ describe('provider subscription OAuth flows', () => {
       };
       const rendered = renderDialog({ mode: 'create' });
       await chooseSubscription(rendered.dialog(), 'Gemini');
-      expect(
-        within(rendered.dialog()).getByText('Approve access in a Google tab'),
-      ).toBeDefined();
       const signIn = within(rendered.dialog()).getByRole('link', {
         name: 'Sign in with Google',
       });
@@ -285,9 +289,6 @@ describe('provider subscription OAuth flows', () => {
         startResponse('gemini').authorize_url,
       );
       expect(signIn.getAttribute('target')).toBe('_blank');
-      expect(
-        within(rendered.dialog()).getByText(/page that won't load/).textContent,
-      ).toContain('localhost:51121');
       expect(
         within(rendered.dialog()).queryByText(/codeassist\.google\.com/),
       ).toBeNull();
@@ -380,9 +381,6 @@ describe('provider subscription OAuth flows', () => {
           provider: 'xai',
           flow: 'device_code',
         });
-        expect(
-          within(rendered.dialog()).getByText('Approve access in a Grok tab'),
-        ).toBeDefined();
         expect(within(rendered.dialog()).getByText('ABCD-EFGH')).toBeDefined();
         expect(
           within(rendered.dialog())
@@ -454,10 +452,14 @@ describe('provider subscription OAuth flows', () => {
     expect(
       calls.find((call) => call.path === '/admin/v1/oauth/draft/start')?.body,
     ).toEqual({ provider: 'muse', flow: 'device_code' });
-    expect(dialog().getByText('Approve access in a Meta tab')).toBeDefined();
+    expect(
+      dialog().getByText(/Open the page and enter this code/),
+    ).toBeDefined();
     expect(dialog().getByText('ABCD-EFGH')).toBeDefined();
     expect(
-      dialog().getByText(/Meta limits it to requests from Muse Code/),
+      dialog().getByText(
+        /Meta limits this subscription to requests from Muse Code/,
+      ),
     ).toBeDefined();
     expect(
       dialog()
@@ -505,7 +507,7 @@ describe('provider subscription OAuth flows', () => {
     const dialog = within(rendered.dialog());
     expect(dialog.getByText((text) => text.includes(detail))).toBeDefined();
     expect(
-      dialog.getByRole('button', { name: 'Get a new link' }),
+      dialog.getByRole('button', { name: 'Get a new code' }),
     ).toBeDefined();
   });
 
@@ -582,7 +584,7 @@ describe('provider subscription OAuth flows', () => {
     if (!back) throw new Error('Expected the SDK Back button');
     await agent.act([{ ref: back.ref, action: 'press' }]);
 
-    expect(within(dialog()).getByText('Choose provider')).toBeDefined();
+    expect(within(dialog()).getByText('Choose a provider')).toBeDefined();
     expect(
       within(dialog()).queryByRole('button', { name: /Subscription/ }),
     ).toBeNull();
@@ -668,7 +670,7 @@ describe('provider subscription OAuth flows', () => {
     });
     expect(
       within(dialog).getByText(
-        'This code is from a different or older sign-in. Use the link above again and copy the new code.',
+        'This code is from a different or older sign-in. Open the sign-in page again and copy the new code.',
       ),
     ).toBeDefined();
     expect(completeCalls).toBe(0);
@@ -726,7 +728,7 @@ describe('provider subscription OAuth flows', () => {
       expect(polls).toBe(2);
       expect(dialog.getByText((text) => text.includes(detail))).toBeDefined();
       await act(async () => {
-        fireEvent.click(dialog.getByRole('button', { name: 'Get a new link' }));
+        fireEvent.click(dialog.getByRole('button', { name: 'Get a new code' }));
       });
       expect(starts).toBe(2);
       expect(polls).toBe(3);
@@ -762,11 +764,14 @@ describe('provider subscription OAuth flows', () => {
       await Promise.resolve();
       await Promise.resolve();
     });
-    expect(
-      within(rendered.dialog()).getByText('Sign-in link expired'),
-    ).toBeDefined();
+    // One end state: no dead code, and nothing still waiting.
+    const ended = within(rendered.dialog());
+    expect(ended.getByText('This code expired.')).toBeDefined();
+    expect(ended.queryByText('ABCD-EFGH')).toBeNull();
+    expect(ended.queryByText('Waiting for sign-in…')).toBeNull();
+    expect(ended.queryByText('Sign-in link expired')).toBeNull();
     fireEvent.click(
-      within(rendered.dialog()).getByRole('button', { name: 'Get a new link' }),
+      within(rendered.dialog()).getByRole('button', { name: 'Get a new code' }),
     );
     await act(async () => {
       await Promise.resolve();
@@ -808,11 +813,6 @@ describe('provider subscription OAuth flows', () => {
     expect(
       await within(dialog).findByText('Sign in with ChatGPT'),
     ).toBeDefined();
-    expect(
-      within(dialog).getByText(
-        'The current connection keeps working until you finish signing in.',
-      ),
-    ).toBeDefined();
     fireEvent.click(
       within(dialog).getByRole('button', {
         name: 'Device sign-in turned off by your workspace? Use browser sign-in',
@@ -822,11 +822,6 @@ describe('provider subscription OAuth flows', () => {
       await within(dialog).findByRole('link', {
         name: 'Sign in with ChatGPT',
       }),
-    ).toBeDefined();
-    expect(
-      within(dialog).getByText(
-        'The current connection keeps working until you paste the new code.',
-      ),
     ).toBeDefined();
     const callbackUrl =
       'http://localhost:1455/auth/callback?code=ac_reconnect_123&state=openai-state';
@@ -890,9 +885,6 @@ describe('provider subscription OAuth flows', () => {
         fireEvent.click(
           within(dialog).getByRole('link', { name: 'Sign in with Google' }),
         );
-        expect(
-          within(dialog).getByText(/page that won't load/).textContent,
-        ).toContain('localhost:51121');
         fireEvent.change(within(dialog).getByLabelText('Authorization code'), {
           target: {
             value:
@@ -1002,7 +994,7 @@ test('Anthropic metadata refresh conflict offers another sign-in', async () => {
     await within(dialog).findByText('Reconnect to refresh account metadata.'),
   ).toBeDefined();
   expect(
-    within(dialog).getByRole('button', { name: 'Sign in again' }),
+    within(dialog).getByRole('button', { name: 'Get a new link' }),
   ).toBeDefined();
   expect(within(dialog).queryByRole('button', { name: 'Done' })).toBeNull();
 });
@@ -1274,37 +1266,37 @@ describe('provider-aware reconnect result copy', () => {
     expect(screen.queryByText(/Claude (Max|Pro|Team|Enterprise)/)).toBeNull();
   });
 
-  test.each([
-    ['anthropic', 'Same account as before — nothing else changed.'],
-    ['openai', 'Same ChatGPT account as before — nothing else changed.'],
-    ['gemini', 'Same Google account as before — nothing else changed.'],
-  ] as const)('identifies the same %s account', (provider, copy) => {
-    render(
-      <IdentityVerdictNotice
-        outcome={reconnectOutcome(provider, { verdict: 'same' })}
-      />,
-    );
+  test.each(['anthropic', 'openai', 'gemini'] as const)(
+    'identifies the same %s account',
+    (provider) => {
+      render(
+        <IdentityVerdictNotice
+          outcome={reconnectOutcome(provider, { verdict: 'same' })}
+          onRetry={() => {}}
+        />,
+      );
 
-    expect(screen.getByText(copy)).toBeDefined();
-  });
+      expect(screen.getByText('Same account as before.')).toBeDefined();
+    },
+  );
 
   test.each(['anthropic', 'openai', 'gemini'] as const)(
-    'keeps %s unknown when identity data is missing',
+    'says that the %s account could not be read, and reads it again',
     (provider) => {
+      const onRetry = vi.fn();
       render(
         <IdentityVerdictNotice
           outcome={reconnectOutcome(provider, {
             account: null,
             verdict: 'unknown',
           })}
+          onRetry={onRetry}
         />,
       );
 
-      expect(
-        screen.getByText(
-          'Connected. Account details are still loading — check the Subscription card to confirm which account this is.',
-        ),
-      ).toBeDefined();
+      expect(screen.getByText('Could not load the account')).toBeDefined();
+      fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+      expect(onRetry).toHaveBeenCalledTimes(1);
       expect(
         screen.queryByText(/Claude account|ChatGPT account|Google account/),
       ).toBeNull();
@@ -1337,41 +1329,23 @@ describe('provider-aware reconnect result copy', () => {
     expect(screen.queryByText(/Project:/)).toBeNull();
   });
 
-  test.each(['anthropic', 'openai', 'gemini'] as const)(
-    'describes %s refreshing credentials as automatically renewed',
-    (provider) => {
-      render(<TokenLifetimeNote outcome={reconnectOutcome(provider)} />);
+  test('says when a long-lived sign-in must be repeated, and only then', () => {
+    const { container, rerender } = render(
+      <TokenLifetimeNote outcome={reconnectOutcome('anthropic')} />,
+    );
+    // cc-lb renews this one itself: nothing to do, nothing said.
+    expect(container.textContent).toBe('');
 
-      expect(
-        screen.getByText('Refreshing connection — renews automatically.'),
-      ).toBeDefined();
-      expect(
-        screen.queryByText(
-          /Long-lived connection|no renewal|no sign-in needed/,
-        ),
-      ).toBeNull();
-    },
-  );
-
-  test.each(['anthropic', 'openai', 'gemini'] as const)(
-    'preserves long-lived copy for %s',
-    (provider) => {
-      render(
-        <TokenLifetimeNote
-          outcome={reconnectOutcome(provider, {
-            mode: 'long_lived_365d',
-            grantedExpiresInSecs: null,
-          })}
-        />,
-      );
-
-      expect(
-        screen.getByText(
-          'Long-lived connection — it needs no renewal until it expires.',
-        ),
-      ).toBeDefined();
-    },
-  );
+    rerender(
+      <TokenLifetimeNote
+        outcome={reconnectOutcome('anthropic', {
+          mode: 'long_lived_365d',
+          grantedExpiresInSecs: 365 * 86_400,
+        })}
+      />,
+    );
+    expect(container.textContent).toBe('Sign in again in about 365 days.');
+  });
 
   test('preserves Anthropic fallback guidance', () => {
     render(
@@ -1388,7 +1362,7 @@ describe('provider-aware reconnect result copy', () => {
         .getByTestId('oauth-long-lived-fallback-notice')
         .getAttribute('data-reason'),
     ).toBe('scope_rejected');
-    expect(screen.getByText(/oauth\.anthropic\.scopes/)).toBeDefined();
+    expect(screen.getByText('Sign in again in about 30 days.')).toBeDefined();
   });
 
   test('keeps UUID-first and email-fallback identity comparison', () => {

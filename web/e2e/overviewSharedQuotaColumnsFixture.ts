@@ -11,6 +11,7 @@ type Kind =
   | 'openai_oauth'
   | 'gemini_oauth'
   | 'xai_oauth'
+  | 'muse_oauth'
   | 'anthropic_api_key';
 
 function upstream(id: string, name: string, kind: Kind) {
@@ -63,6 +64,14 @@ export const FLEET = [
       snapshot('third_party_5h', null, 'unobserved'), snapshot('third_party_7d', 0.4),
     ],
   },
+  {
+    upstream: upstream('grok', 'Grok', 'xai_oauth'),
+    windows: [snapshot('xai_weekly', 0.3)],
+  },
+  {
+    upstream: upstream('muse-code', 'Muse Code', 'muse_oauth'),
+    windows: [snapshot('muse_5h', 0.15), snapshot('muse_7d', 0.97)],
+  },
   { upstream: upstream('claude-key', 'Claude API key', 'anthropic_api_key'), windows: [] },
 ];
 
@@ -110,13 +119,32 @@ export const RETAINED_FLEET: FleetEntry[] = [
   FLEET[0]!,
 ];
 
+/** A `/dashboard/usage` answer with one bucket per series. */
+export function usage(
+  query: URLSearchParams,
+  series: { key: string; buckets: object[] }[],
+) {
+  return {
+    range: query.get('range') ?? '24h', step: query.get('step') ?? 'hour',
+    group_by: query.get('group_by') ?? 'principal', window_start_unix_secs: NOW - 86400,
+    window_end_unix_secs: NOW, observed: true, series,
+  };
+}
+
 export async function installFixtures(
   page: Page,
   {
     theme,
     fleet = FLEET,
     holdLatest = false,
-  }: { theme: 'dark' | 'light'; fleet?: readonly FleetEntry[]; holdLatest?: boolean },
+    replies = {},
+  }: {
+    theme: 'dark' | 'light';
+    fleet?: readonly FleetEntry[];
+    holdLatest?: boolean;
+    /** Answers by path under /admin/v1, before the defaults. */
+    replies?: Record<string, (query: URLSearchParams) => object>;
+  },
 ) {
   await page.clock.install({ time: new Date(NOW * 1000) });
   await page.addInitScript((selectedTheme) => {
@@ -131,6 +159,8 @@ export async function installFixtures(
     const json = (body: unknown) => route.fulfill({
       status: 200, contentType: 'application/json', body: JSON.stringify(body),
     });
+    const reply = replies[path.replace('/admin/v1/', '')];
+    if (reply) return json(reply(url.searchParams));
     if (path === '/admin/v1/auth/session') return json({
       authority: 'e2e', subject: 'operator', kind: 'human', provider_id: 'static',
       email: null, display_name: 'Synthetic QA', expires_at_unix_secs: null, auth_mode: 'static_token',
@@ -160,11 +190,16 @@ export async function installFixtures(
     });
     if (path === '/admin/v1/dashboard/summary') return json({
       range: '24h', step: 'hour', window_start_unix_secs: NOW - 86400, window_end_unix_secs: NOW,
-      // A populated pool is required: the real Overview intentionally replaces
-      // quota sections with onboarding until a principal and request exist.
       totals: { request_count: 1, input_tokens: 100, output_tokens: 20, cache_creation_input_tokens: 0,
         cache_read_input_tokens: 0, error_count: 0, error_rate: 0, virtual_cost_micros: 0, avg_latency_ms: 10 },
       sparkline: { buckets: [] }, observed: true,
+    });
+    if (url.searchParams.get('by_provider') === 'true') return json({
+      providers: Object.fromEntries(
+        (url.searchParams.get('providers') ?? '').split(',').map((provider) => [
+          provider, { data: usage(url.searchParams, []) },
+        ]),
+      ),
     });
     if (path === '/admin/v1/dashboard/usage') return json({
       range: url.searchParams.get('range') ?? '24h', step: url.searchParams.get('step') ?? 'hour',
@@ -203,3 +238,7 @@ export async function installFixtures(
     return route.fulfill({ status: 404, contentType: 'application/json', body: JSON.stringify({ error: `Unmapped fixture: ${path}` }) });
   });
 }
+
+/** Nothing on the page is wider than the window. */
+export const pageFits = (page: Page) =>
+  page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth);

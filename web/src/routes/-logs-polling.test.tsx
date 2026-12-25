@@ -28,6 +28,7 @@ interface HistogramResult {
   isError: boolean;
   isFetching: boolean;
   isPending: boolean;
+  isPlaceholderData?: boolean;
 }
 
 interface RecentResult {
@@ -98,10 +99,15 @@ vi.mock('../lib/queries', async () => {
         queryFn: async () => routeState.nextPage,
       }),
     ),
-    useEventsHistogram: vi.fn((filters: Record<string, string | undefined>) => {
-      routeState.histogramCalls.push(filters);
-      return routeState.histogram;
-    }),
+    useEventsHistogram: vi.fn(
+      (filters: Record<string, string | undefined>, _range, options) => {
+        // The probe for the oldest request is not scoped to the filters.
+        if (options?.poll !== false || Object.keys(filters).length > 0) {
+          routeState.histogramCalls.push(filters);
+        }
+        return routeState.histogram;
+      },
+    ),
     usePrincipalNameMap: () => new Map(),
     useRecentEventsPage: (
       filters: Record<string, string | undefined>,
@@ -241,6 +247,18 @@ function renderLogs(
   };
 }
 
+// jsdom has no scrolling.
+Element.prototype.scrollIntoView ??= () => {};
+
+/** The router is mocked: applies the search of the last navigation. */
+function followNavigation(view: { rerenderLogs: () => void }) {
+  const [{ search }] = routeState.navigate.mock.lastCall as [
+    { search: (previous: object) => typeof routeState.search },
+  ];
+  routeState.search = search(routeState.search);
+  view.rerenderLogs();
+}
+
 describe('logs polling surfaces', () => {
   beforeEach(() => {
     vi.useFakeTimers({
@@ -296,6 +314,19 @@ describe('logs polling surfaces', () => {
     vi.unstubAllGlobals();
   });
 
+  /** The strip counts its bars from zero. */
+  const barsShown = () =>
+    String(
+      Number(
+        screen
+          .getByRole('slider', { name: /^Requests over time/ })
+          .getAttribute('aria-valuemax'),
+      ) + 1,
+    );
+  const requestRow = (id: string) =>
+    document.querySelector(`[data-request-id="${id}"]`);
+  const requestRows = () => [...document.querySelectorAll('[data-request-id]')];
+
   test('blocks only the first histogram load and keeps refresh states undimmed', () => {
     const view = renderLogs();
 
@@ -333,7 +364,7 @@ describe('logs polling surfaces', () => {
     view.rerenderLogs();
 
     expect(screen.queryByTestId('time-range-strip-loading')).toBeNull();
-    expect(screen.getByRole('img', { name: /Request density/ })).toBeDefined();
+    expect(barsShown()).toBe('1');
 
     routeState.histogram = {
       data: successfulData,
@@ -343,11 +374,11 @@ describe('logs polling surfaces', () => {
     };
     view.rerenderLogs();
 
-    const refreshError = screen.getByTestId('time-range-strip-error');
-    expect(refreshError.className).toContain('right-2');
-    expect(refreshError.className).not.toContain('inset-0');
+    // The old bars stay, marked as old.
+    expect(screen.getByText('Could not be refreshed')).toBeDefined();
+    expect(screen.queryByTestId('time-range-strip-error')).toBeNull();
     expect(screen.queryByTestId('time-range-strip-loading')).toBeNull();
-    expect(screen.getByRole('img', { name: /Request density/ })).toBeDefined();
+    expect(barsShown()).toBe('1');
 
     routeState.histogram = {
       data: undefined,
@@ -357,8 +388,38 @@ describe('logs polling surfaces', () => {
     };
     view.rerenderLogs();
 
-    expect(screen.getByText('Failed to load request density')).toBeDefined();
+    expect(screen.getByText('Could not load the request chart.')).toBeDefined();
+    expect(screen.queryByText('Could not be refreshed')).toBeNull();
     expect(screen.queryByTestId('time-range-strip-loading')).toBeNull();
+  });
+
+  test('never draws the bars of another range on the new axis', () => {
+    const nowSecs = Math.floor(Date.now() / 1000);
+    // Six-hour bars of a long range, while a day needs narrower ones.
+    const start = Math.floor(nowSecs / 21_600) * 21_600;
+    routeState.search = { range: '24h' };
+    routeState.histogram = {
+      data: {
+        buckets: Array.from({ length: 40 }, (_, index) => ({
+          bucket_start_unix_secs: start - (39 - index) * 21_600,
+          total_count: 534,
+          error_count: 0,
+        })),
+        bucket_count: 40,
+        bucket_ms: 21_600_000,
+      },
+      isError: false,
+      isFetching: true,
+      isPending: false,
+      isPlaceholderData: true,
+    };
+    renderLogs();
+    expect(screen.getByTestId('time-range-strip-loading')).toBeDefined();
+    expect(
+      screen
+        .getByRole('slider', { name: /^Requests over time/ })
+        .getAttribute('aria-valuetext'),
+    ).not.toContain('534');
   });
 
   test.each(['principal_id', 'upstream_id'] as const)(
@@ -389,10 +450,10 @@ describe('logs polling surfaces', () => {
         vi.fn(
           (input: RequestInfo | URL) =>
             new Promise<Response>((resolve) => {
-              requests.push({
-                url: new URL(String(input), 'http://localhost'),
-                resolve,
-              });
+              const url = new URL(String(input), 'http://localhost');
+              if (url.pathname === '/admin/v1/events/recent') {
+                requests.push({ url, resolve });
+              }
             }),
         ),
       );
@@ -435,9 +496,7 @@ describe('logs polling surfaces', () => {
       expect(emptyHeading()).toBeNull();
       await resolvePage(requests[0], [firstEvent]);
       await waitFor(() =>
-        expect(
-          screen.getByLabelText(`View request ${firstEvent.request_id}`),
-        ).toBeDefined(),
+        expect(requestRow(`${firstEvent.request_id}`)).not.toBeNull(),
       );
 
       // The stream may still expose its old map until its scope-reset effect runs.
@@ -451,38 +510,34 @@ describe('logs polling surfaces', () => {
 
       await waitFor(() => expect(requests).toHaveLength(2));
       expect(requests[1].url.searchParams.get(filterKey)).toBe(`${scope}-b`);
-      expect(screen.queryAllByLabelText(/^View request /)).toEqual([]);
+      expect(requestRows()).toEqual([]);
       expect(pagination().getAttribute('aria-busy')).toBe('true');
       expect(emptyHeading()).toBeNull();
 
       await resolvePage(requests[1], [secondEvent]);
       await waitFor(() =>
-        expect(
-          screen.getByLabelText(`View request ${secondEvent.request_id}`),
-        ).toBeDefined(),
+        expect(requestRow(`${secondEvent.request_id}`)).not.toBeNull(),
       );
-      expect(
-        screen.queryByLabelText(`View request ${firstEvent.request_id}`),
-      ).toBeNull();
+      expect(requestRow(`${firstEvent.request_id}`)).toBeNull();
       expect(pagination().getAttribute('aria-busy')).toBe('false');
 
       routeState.search = { [filterKey]: `${scope}-empty` };
       view.rerenderLogs();
       await waitFor(() => expect(requests).toHaveLength(3));
-      expect(screen.queryAllByLabelText(/^View request /)).toEqual([]);
+      expect(requestRows()).toEqual([]);
       expect(pagination().getAttribute('aria-busy')).toBe('true');
       expect(emptyHeading()).toBeNull();
 
       await resolvePage(requests[2], []);
       await waitFor(() => expect(emptyHeading()).not.toBeNull());
-      expect(screen.queryAllByLabelText(/^View request /)).toEqual([]);
-      expect(pagination().getAttribute('aria-busy')).toBe('false');
+      expect(requestRows()).toEqual([]);
+      expect(screen.queryByRole('navigation')).toBeNull();
       view.unmount();
       queryClient.clear();
     },
   );
 
-  test('uses the initial cursor and keeps scroll for a changed filter identity', async () => {
+  test('uses the initial cursor and starts at the top for a changed filter identity', async () => {
     const firstPage = fullPage('principal-a-request');
     const secondPage = page('principal-a-next');
     routeState.recent = {
@@ -507,6 +562,7 @@ describe('logs polling surfaces', () => {
     const view = renderLogs();
 
     fireEvent.click(screen.getByRole('button', { name: 'Next page' }));
+    followNavigation(view);
     await waitFor(() =>
       expect(screen.getByText('principal-a-next')).toBeDefined(),
     );
@@ -533,8 +589,8 @@ describe('logs polling surfaces', () => {
     await waitFor(() =>
       expect(screen.getByText('principal-b-request')).toBeDefined(),
     );
-    // A filter change re-scopes the rows in place; the scroller stays.
-    expect(scrollContainer.scrollTop).toBe(120);
+    // Other rows are read from their beginning.
+    expect(scrollContainer.scrollTop).toBe(0);
     const changedFilterCalls = routeState.recentCalls.filter(
       ({ filters }) => filters.principal_id === 'principal-b',
     );
@@ -571,11 +627,13 @@ describe('logs polling surfaces', () => {
     const view = renderLogs();
 
     fireEvent.click(screen.getByRole('button', { name: 'Next page' }));
+    followNavigation(view);
     await waitFor(() =>
       expect(screen.getByText('principal-a-next-1')).toBeDefined(),
     );
     routeState.nextPage = new Promise<RecentEventsPayload>(() => {});
     fireEvent.click(screen.getByRole('button', { name: 'Next page' }));
+    followNavigation(view);
     expect(
       screen.getByRole('button', { name: 'Loading next page' }),
     ).toBeDefined();
@@ -625,7 +683,7 @@ describe('logs polling surfaces', () => {
     ).toBeNull();
   });
 
-  test('keeps visible page, count, and export in the same merged order', () => {
+  test('keeps visible page, count, and export in the same merged order', async () => {
     // Kind-less fixtures: lift the default messages filter.
     routeState.search = { event_kind: 'all' };
     routeState.recent = {
@@ -728,14 +786,18 @@ describe('logs polling surfaces', () => {
       expect(
         screen.getAllByTestId('logs-row').map((row) => row.textContent),
       ).toEqual(['live-new', 'historical-new', 'duplicate', 'historical-old']);
-      expect(screen.getByText('4 loaded')).toBeDefined();
       expect(
         screen
-          .getByRole('button', { name: 'Live tail logs' })
+          .getByRole('button', { name: 'Live updates' })
           .getAttribute('aria-pressed'),
       ).toBe('true');
 
-      fireEvent.click(screen.getByRole('button', { name: 'Export' }));
+      fireEvent.click(
+        screen.getByRole('button', { name: 'More actions for logs' }),
+      );
+      fireEvent.click(
+        await screen.findByRole('menuitem', { name: /^Export 4 loaded rows/ }),
+      );
       expect(anchorClick).toHaveBeenCalledOnce();
       const exported = JSON.parse(exportedJson) as Array<{
         request_id: string;
@@ -774,7 +836,6 @@ describe('logs polling surfaces', () => {
 
   test('sends event_kind to recent, histogram, and live queries and partitions rows', async () => {
     const user = createSdkUser();
-    const { sdk } = user;
     routeState.search = { event_kind: 'renewal' };
     const historyEvents: RecentEventsPayload['events'] = [
       {
@@ -825,11 +886,12 @@ describe('logs polling surfaces', () => {
     }
     expect(routeState.liveCalls.length).toBeGreaterThan(0);
 
-    await user.click(screen.getByRole('button', { name: /^Filters\s*1$/ }));
-    const [kind] = await sdk.query({ kind: 'select', text: 'Kind' });
-    expect(kind?.actions).toContain('setValue');
-    const applyFilter = ({ search }: { search: typeof routeState.search }) => {
-      routeState.search = search;
+    const applyFilter = ({
+      search,
+    }: {
+      search: (previous: typeof routeState.search) => typeof routeState.search;
+    }) => {
+      routeState.search = search(routeState.search);
       // Each query key gets a fresh response; keep both kinds to test row filtering.
       routeState.recent = {
         ...routeState.recent,
@@ -841,13 +903,14 @@ describe('logs polling surfaces', () => {
       .mockImplementationOnce(applyFilter)
       .mockImplementationOnce(applyFilter)
       .mockImplementationOnce(applyFilter);
-    await sdk.act([{ ref: kind!.ref, action: 'setValue', args: ['messages'] }]);
+    await user.click(
+      screen.getByRole('button', { name: /^Change filter Kind/ }),
+    );
+    await user.click(await screen.findByRole('option', { name: /^Messages/ }));
 
+    expect(routeState.search.event_kind).toBe('messages');
     expect(routeState.navigate).toHaveBeenCalledWith(
-      expect.objectContaining({
-        search: expect.objectContaining({ event_kind: 'messages' }),
-        resetScroll: false,
-      }),
+      expect.objectContaining({ resetScroll: false }),
     );
     expect(await screen.findByText('messages-request')).toBeDefined();
     expect(screen.queryByText('renewal-request')).toBeNull();
@@ -855,12 +918,9 @@ describe('logs polling surfaces', () => {
     expect(routeState.histogramCalls.at(-1)?.event_kind).toBe('messages');
     expect(routeState.liveCalls.at(-1)?.event_kind).toBe('messages');
 
-    const [errors] = await sdk.query({ kind: 'toggle', text: 'Errors only' });
-    expect(errors).toMatchObject({
-      pressed: false,
-      actions: expect.arrayContaining(['setPressed']),
-    });
-    await sdk.act([{ ref: errors!.ref, action: 'setPressed', args: [true] }]);
+    const errors = screen.getByRole('button', { name: 'Errors only' });
+    expect(errors.getAttribute('aria-pressed')).toBe('false');
+    await user.click(errors);
     expect(
       screen
         .getByRole('button', { name: 'Errors only' })
@@ -877,7 +937,7 @@ describe('logs polling surfaces', () => {
     });
     expect(routeState.liveCalls.at(-1)).not.toHaveProperty('status_class');
 
-    await sdk.act([{ ref: errors!.ref, action: 'setPressed', args: [false] }]);
+    await user.click(errors);
     expect(await screen.findByText('messages-request')).toBeDefined();
     expect(routeState.recentCalls.at(-1)?.filters.status_class).toBeUndefined();
   });
@@ -914,12 +974,8 @@ describe('logs polling surfaces', () => {
       isPending: false,
     };
     const view = renderLogs();
-    await waitFor(() =>
-      expect(
-        screen.getByLabelText('View request history-renewal'),
-      ).toBeDefined(),
-    );
-    expect(screen.getByLabelText('View request history-message')).toBeDefined();
+    await waitFor(() => expect(requestRow('history-renewal')).not.toBeNull());
+    expect(requestRow('history-message')).not.toBeNull();
 
     routeState.live = {
       ...routeState.live,
@@ -941,9 +997,7 @@ describe('logs polling surfaces', () => {
       version: 1,
     };
     view.rerenderLogs();
-    await waitFor(() =>
-      expect(screen.getByLabelText('View request live-renewal')).toBeDefined(),
-    );
+    await waitFor(() => expect(requestRow('live-renewal')).not.toBeNull());
 
     for (const calls of [
       routeState.recentCalls.map(({ filters }) => filters),
@@ -980,10 +1034,10 @@ describe('logs polling surfaces', () => {
     });
     expect(
       screen
-        .getByRole('button', { name: 'Live tail logs' })
+        .getByRole('button', { name: 'Live updates' })
         .getAttribute('aria-pressed'),
     ).toBe('false');
-    expect(screen.getByLabelText('View request history-renewal')).toBeDefined();
+    expect(requestRow('history-renewal')).not.toBeNull();
 
     routeState.search = { event_kind: 'messages', status: 'errors' };
     routeState.recent = {
@@ -991,13 +1045,9 @@ describe('logs polling surfaces', () => {
       data: pageFromEvents([...historyEvents]),
     };
     view.rerenderLogs();
-    await waitFor(() =>
-      expect(
-        screen.queryByLabelText('View request history-renewal'),
-      ).toBeNull(),
-    );
-    expect(screen.queryByLabelText('View request live-renewal')).toBeNull();
-    expect(screen.getByLabelText('View request history-message')).toBeDefined();
+    await waitFor(() => expect(requestRow('history-renewal')).toBeNull());
+    expect(requestRow('live-renewal')).toBeNull();
+    expect(requestRow('history-message')).not.toBeNull();
     expect(routeState.recentCalls.at(-1)?.filters).toEqual({
       event_kind: 'messages',
       status_class: 'errors',
@@ -1005,7 +1055,7 @@ describe('logs polling surfaces', () => {
     expect(routeState.liveCalls.at(-1)).toEqual({ event_kind: 'messages' });
     expect(
       screen
-        .getByRole('button', { name: 'Live tail logs' })
+        .getByRole('button', { name: 'Live updates' })
         .getAttribute('aria-pressed'),
     ).toBe('true');
   });
@@ -1122,19 +1172,17 @@ describe('logs polling surfaces', () => {
     }
   });
 
-  test('opens on All time even when a shared range preference is stored', () => {
+  test('opens on All even when a shared range preference is stored', () => {
     localStorage.setItem('cclb.timeRange', '24h');
     try {
       routeState.search = {};
       renderLogs();
 
       const range = within(
-        screen.getByRole('radiogroup', { name: 'Time range preset' }),
+        screen.getByRole('radiogroup', { name: 'Time range' }),
       );
       expect(
-        range
-          .getByRole('radio', { name: 'All time' })
-          .getAttribute('aria-checked'),
+        range.getByRole('radio', { name: 'All' }).getAttribute('aria-checked'),
       ).toBe('true');
       for (const filters of [
         ...routeState.recentCalls.map((call) => call.filters),
@@ -1197,53 +1245,74 @@ describe('logs polling surfaces', () => {
       isPending: false,
       refetch: vi.fn(),
     };
-    const histogramUrls: string[] = [];
+    const histogramUrls: URL[] = [];
+    let answers = true;
     vi.stubGlobal(
       'fetch',
       vi.fn((input: RequestInfo | URL) => {
-        const url = String(input);
-        if (!url.includes('/admin/v1/events/histogram')) {
+        const url = new URL(String(input), 'http://localhost');
+        if (url.pathname !== '/admin/v1/events/histogram') {
           return new Promise<Response>(() => {});
         }
         histogramUrls.push(url);
-        // Only the first load answers; any later request stays in flight, as
-        // a refetch does while the user looks at the strip.
-        if (histogramUrls.length > 1) return new Promise<Response>(() => {});
+        // Later requests stay in flight, as a refetch does while the user
+        // looks at the strip.
+        if (!answers) return new Promise<Response>(() => {});
+        const since = Number(url.searchParams.get('since_unix_secs'));
+        const bucketMs = Number(url.searchParams.get('bucket_ms'));
+        const count = Math.ceil(
+          ((Number(url.searchParams.get('until_unix_secs')) - since) * 1000) /
+            bucketMs,
+        );
         return Promise.resolve(
-          new Response(
-            JSON.stringify({
-              buckets: [
-                {
-                  bucket_start_unix_secs: nowSecs - 1_800,
-                  total_count: 4,
-                  error_count: 1,
-                },
-              ],
-              bucket_count: 1,
-              bucket_ms: 60_000,
-            }),
-            { headers: { 'Content-Type': 'application/json' } },
-          ),
+          Response.json({
+            buckets: Array.from({ length: count }, (_, index) => ({
+              bucket_start_unix_secs: since + (index * bucketMs) / 1000,
+              total_count: index < count - 3 ? 0 : 4,
+              error_count: 0,
+            })),
+            bucket_count: count,
+            bucket_ms: bucketMs,
+          }),
         );
       }),
     );
-
     const view = renderLogs();
-    await waitFor(() => expect(histogramUrls).toHaveLength(1));
+    // One daily request finds the first day, then the strip loads its bars.
     await waitFor(() =>
       expect(screen.queryByTestId('time-range-strip-loading')).toBeNull(),
     );
+    const [probe, bars] = histogramUrls;
+    expect(probe.searchParams.get('bucket_ms')).toBe('86400000');
+    expect(Number(bars.searchParams.get('since_unix_secs'))).toBe(
+      Date.UTC(2026, 8, 5) / 1000,
+    );
 
-    // What a drag release commits: the URL gains the selection's bounds.
-    routeState.search = {
-      since_unix_secs: nowSecs - 2_400,
-      until_unix_secs: nowSecs - 1_200,
-    };
-    view.rerenderLogs();
+    answers = false;
+    const loaded = histogramUrls.length;
+    const shown = barsShown();
+    routeState.navigate.mockImplementation(
+      ({
+        search,
+      }: {
+        search: (
+          previous: typeof routeState.search,
+        ) => typeof routeState.search;
+      }) => {
+        routeState.search = search(routeState.search);
+        view.rerenderLogs();
+      },
+    );
+    const strip = screen.getByRole('slider', { name: /^Requests over time/ });
+    fireEvent.keyDown(strip, { key: 'ArrowLeft', shiftKey: true });
+    fireEvent.keyDown(strip, { key: 'Enter' });
+    expect(routeState.search.since_unix_secs).toBeGreaterThan(0);
+    expect(screen.getByRole('button', { name: 'Clear range' })).toBeDefined();
 
     // The strip still covers the same view, so the bars it already has stay
     // on screen instead of blanking behind the new selection.
     expect(screen.queryByTestId('time-range-strip-loading')).toBeNull();
-    expect(histogramUrls).toHaveLength(1);
+    expect(barsShown()).toBe(shown);
+    expect(histogramUrls).toHaveLength(loaded);
   });
 });

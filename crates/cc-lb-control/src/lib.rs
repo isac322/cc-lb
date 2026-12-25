@@ -79,7 +79,7 @@ pub use traits::{
     NoopPromptCacheObservationSink, NoopSubscriptionQuotaCache, PromptCacheObservationEnqueueError,
     PromptCacheObservationSinkLike, SubscriptionQuotaCacheLike,
 };
-pub use upstream_validation::validate_upstream;
+pub use upstream_validation::{has_decryptable_oauth_credential, validate_upstream};
 pub use warmup_ports::{
     LimitResetUsageRefresh, LimitResetUsageRefreshPort, WarmupWindowCheck, WarmupWindowVerifier,
 };

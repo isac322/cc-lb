@@ -12,7 +12,8 @@ export function CostFigure({
   text: string;
   className?: string;
 }) {
-  const decimalIndex = text.lastIndexOf('.');
+  // `$0.0143` or `$0,0143`; three digits after a mark are a group.
+  const decimalIndex = text.search(/[.,](?!\d{3}(?!\d))\d+$/);
   if (decimalIndex < 0) {
     return (
       <span data-slot="cost" className={cx('text-text', className)}>
@@ -31,7 +32,7 @@ export function CostFigure({
   return (
     <span data-slot="cost" className={cx('text-text', className)}>
       <span>{integer}</span>
-      <span>.</span>
+      <span>{text[decimalIndex]}</span>
       {significantEnd > 0 ? (
         <span>{fraction.slice(0, significantEnd)}</span>
       ) : null}

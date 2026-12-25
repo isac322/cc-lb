@@ -1,4 +1,5 @@
-import { Field as SdkField } from '@ui-sdk/react/field';
+import { useQueryClient } from '@tanstack/react-query';
+import { FieldError, Field as SdkField } from '@ui-sdk/react/field';
 import { Input } from '@ui-sdk/react/input';
 import { Textarea } from '@ui-sdk/react/textarea';
 import { KeyRound, UserRound } from 'lucide-react';
@@ -10,6 +11,7 @@ import {
   VertexCredentialTypeSchema,
 } from '../../../lib/api';
 import { useOrdinaryPermission } from '../../../lib/authSession';
+import { isMissingCredentialError } from '../../../lib/providers';
 import {
   useCreateUpstream,
   useInstallUpstreamApiKey,
@@ -22,10 +24,26 @@ import {
   parseLocationList,
 } from '../../../lib/vertexLocations';
 import { FileInput } from '../../ui/NativeControls';
-import { Button, cx, Field, INPUT_CLASS } from '../../ui/primitives';
+import { Button, cx, Field, INPUT_CLASS, Notice } from '../../ui/primitives';
 import { FallbackLocationsField } from '../FallbackLocations';
-import { isStaleRevision, STALE_EDITOR_MESSAGE } from '../staleRevision';
-import { ChoiceCard, StepHeading } from './parts';
+import {
+  AddedNote,
+  ChoiceList,
+  ChoiceRow,
+  SavingNote,
+  StepBackButton,
+  StepHeading,
+  UnfinishedNote,
+  WizardFacts,
+  type WizardStep,
+} from './parts';
+import {
+  freeName,
+  nameConflict,
+  saveErrorMessage,
+  takenUpstreamNames,
+  useSingleFlight,
+} from './saving';
 
 type VertexConnectMode = 'express' | 'cloud_api_key' | 'credential';
 type VertexStep = 'mode' | 'input' | 'finish';
@@ -36,12 +54,52 @@ const CREDENTIAL_LABEL: Record<VertexCredentialType, string> = {
   impersonated_service_account: 'Impersonated service account',
 };
 
+/** Looks like a filled button, not like the browser's bare picker. */
+const FILE_INPUT_CLASS =
+  'w-full text-body-sm text-text-muted file:mr-3 file:min-h-8 file:cursor-pointer file:rounded-sm file:border file:border-subtle-strong file:bg-raise file:px-3 file:text-body-sm file:font-medium file:text-text hover:file:bg-hover-bg max-lg:file:min-h-11 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2';
+
+interface Credential {
+  raw: string;
+  type: VertexCredentialType;
+  projectId: string | null;
+}
+
+/** The credential in a pasted or chosen JSON text, or what is wrong with it. */
+function readCredential(raw: string): Credential | string {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return 'Choose or paste a valid Google credential JSON file.';
+  }
+  if (!parsed || typeof parsed !== 'object' || !('type' in parsed)) {
+    return 'The Google credential JSON must include a credential type.';
+  }
+  const type = VertexCredentialTypeSchema.safeParse(parsed.type);
+  if (!type.success) return 'Choose a supported Google credential type.';
+  return {
+    raw,
+    type: type.data,
+    projectId:
+      'project_id' in parsed && typeof parsed.project_id === 'string'
+        ? parsed.project_id.trim()
+        : null,
+  };
+}
+
 export interface VertexConnect {
-  rail: ReadonlyArray<{ title: string; hint: string }>;
+  rail: readonly WizardStep[];
   activeIndex: number;
   body: ReactNode;
   footer: ReactNode;
   busy: boolean;
+  /** Something was entered that closing would lose. */
+  dirty: boolean;
+  attempt: number;
+  /** The primary button's action, while it can be pressed. */
+  submit: (() => void) | undefined;
+  /** Created here, but still without its key or credential. */
+  unfinished: Upstream | null;
 }
 
 export function useVertexConnect({
@@ -56,6 +114,7 @@ export function useVertexConnect({
   onDone: (upstream: Upstream) => void;
 }): VertexConnect {
   const can = useOrdinaryPermission();
+  const queryClient = useQueryClient();
   const preflight = usePreflightApiKey();
   const create = useCreateUpstream();
   const updateSpec = useUpdateUpstream({ inlineError: true });
@@ -63,7 +122,7 @@ export function useVertexConnect({
   const installCredential = useInstallUpstreamGoogleCredential();
   const credentialRead = useRef(0);
   const [pickerRevision, setPickerRevision] = useState(0);
-  const saveInFlight = useRef(false);
+  const once = useSingleFlight();
   const [opened] = useState(replace);
   const [savedUpstream, setSavedUpstream] = useState(replace);
   const [saving, setSaving] = useState(false);
@@ -77,10 +136,9 @@ export function useVertexConnect({
   );
   const [step, setStep] = useState<VertexStep>(opened ? 'input' : 'mode');
   const [key, setKey] = useState('');
-  const [credential, setCredential] = useState<{
-    raw: string;
-    type: VertexCredentialType;
-  } | null>(null);
+  const [credential, setCredential] = useState<Credential | null>(null);
+  /** What was typed, until it reads as a credential. */
+  const [credentialText, setCredentialText] = useState('');
   const [project, setProject] = useState(opened?.vertex?.project_id ?? '');
   const [location, setLocation] = useState(
     opened?.vertex?.location ?? 'global',
@@ -89,6 +147,10 @@ export function useVertexConnect({
     formatLocationList(opened?.vertex?.fallback_locations),
   );
   const [name, setName] = useState('');
+  const nameTyped = useRef(false);
+  const [nameError, setNameError] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  const [projectError, setProjectError] = useState<string | null>(null);
   const [fieldError, setFieldError] = useState<string | null>(null);
   const [requestError, setRequestError] = useState<string | null>(null);
 
@@ -135,60 +197,69 @@ export function useVertexConnect({
       : isCredential
         ? 'Save credential'
         : 'Save key';
-  const rail = revertingFromWif
-    ? [{ title: 'Google credential', hint: 'Upload JSON & switch' }]
-    : [
-        { title: 'Google Cloud', hint: 'Choose a connection' },
-        opened && canEditTarget
-          ? { title: 'Connection', hint: 'Project and location' }
-          : isCredential
-            ? { title: 'Credential', hint: 'Add access' }
-            : { title: 'API key', hint: 'Add access' },
-        {
-          title: opened ? saveLabel : 'Name & save',
-          hint: 'Confirm the upstream',
-        },
-      ];
+  const secret = isCredential ? 'credential' : 'key';
+  const secretStep = { title: isCredential ? 'Credential' : 'Key' };
+  const rail: readonly WizardStep[] = revertingFromWif
+    ? [{ title: 'Google credential' }]
+    : opened
+      ? [canInstall ? secretStep : { title: 'Location' }, { title: 'Save' }]
+      : [{ title: 'Type' }, secretStep, { title: 'Name' }];
   const target = isExpress
     ? { express: true }
     : { project_id: projectId, location: region };
 
+  const refuse = () => setAttempt((count) => count + 1);
+  const acceptCredential = (next: Credential) => {
+    if (!lockedSpec && !project.trim() && next.projectId) {
+      setProject(next.projectId);
+      setProjectError(null);
+    }
+    setCredentialText('');
+    setCredential(next);
+  };
   const loadCredential = (raw: string) => {
     setReading(false);
     setCredential(null);
     setFieldError(null);
     setRequestError(null);
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
-      setFieldError('Choose or paste a valid Google credential JSON file.');
-      return;
-    }
-    if (!parsed || typeof parsed !== 'object' || !('type' in parsed)) {
-      setFieldError(
-        'The Google credential JSON must include a credential type.',
+    const read = readCredential(raw);
+    if (typeof read === 'string') setFieldError(read);
+    else acceptCredential(read);
+  };
+  // Half a JSON is no mistake yet, so typing only ever clears an error.
+  const typeCredential = (text: string) => {
+    credentialRead.current += 1;
+    setCredential(null);
+    setFieldError(null);
+    setRequestError(null);
+    const read = readCredential(text);
+    if (typeof read === 'string') setCredentialText(text);
+    else acceptCredential(read);
+  };
+  const finish = () => {
+    if (!opened && !lockedSpec && !nameTyped.current) {
+      setName(
+        freeName(
+          isCredential ? 'Vertex credential' : 'Vertex API key',
+          takenUpstreamNames(queryClient),
+        ),
       );
-      return;
     }
-    const type = VertexCredentialTypeSchema.safeParse(parsed.type);
-    if (!type.success) {
-      setFieldError('Choose a supported Google credential type.');
-      return;
-    }
-    if (
-      !lockedSpec &&
-      !project.trim() &&
-      'project_id' in parsed &&
-      typeof parsed.project_id === 'string'
-    ) {
-      setProject(parsed.project_id.trim());
-    }
-    setCredential({ raw, type: type.data });
+    setStep('finish');
   };
 
   const check = async () => {
-    if (busy || (canInstall && isCredential && fieldError)) return;
+    if (busy) return;
+    if (canInstall && isCredential && !credential) {
+      const problem =
+        fieldError ??
+        (credentialText.trim() ? readCredential(credentialText) : null);
+      if (typeof problem === 'string') {
+        setFieldError(problem);
+        refuse();
+        return;
+      }
+    }
     setRequestError(null);
     setFieldError(null);
     if (
@@ -197,32 +268,16 @@ export function useVertexConnect({
       (parsedKey.startsWith('{') || parsedKey.startsWith('['))
     ) {
       setFieldError('Use a Vertex API key, not credential JSON.');
-      return;
-    }
-    if (!hasSecret && !targetChanged) {
-      if (revertingFromWif) {
-        setFieldError(
-          'Choose or paste the Google credential JSON to switch away from WIF.',
-        );
-      } else if (opened && canEditTarget) {
-        setRequestError(
-          'Change the project or locations to save settings without a replacement.',
-        );
-      } else {
-        setFieldError(
-          isCredential
-            ? 'Choose or paste the Google credential JSON.'
-            : 'Enter an API key.',
-        );
-      }
+      refuse();
       return;
     }
     if (!isExpress && !projectId) {
-      setRequestError('Enter a project ID.');
+      setProjectError('Enter a project ID.');
+      refuse();
       return;
     }
     if (isCredential || !hasSecret) {
-      setStep('finish');
+      finish();
       return;
     }
     try {
@@ -233,9 +288,15 @@ export function useVertexConnect({
         base_url: opened?.base_url ?? undefined,
         api_version: opened?.vertex?.api_version,
       });
-      if (result.verdict === 'ok') setStep('finish');
-      else {
-        const code = result.remediation[0]?.code;
+      const code = result.remediation[0]?.code;
+      if (result.verdict === 'ok') finish();
+      else if (
+        isExpress &&
+        code !== 'key_forbidden' &&
+        code !== 'probe_unreachable'
+      ) {
+        setFieldError('Vertex rejected this key.');
+      } else {
         setRequestError(
           code === 'key_forbidden'
             ? 'Vertex denied this key. Check roles/aiplatform.user and quota-project permissions, then try again.'
@@ -254,17 +315,15 @@ export function useVertexConnect({
   };
 
   const save = async () => {
-    if (busy || saveInFlight.current || (!targetChanged && !hasSecret)) return;
-    saveInFlight.current = true;
+    if (busy || (!targetChanged && !hasSecret)) return;
     setSaving(true);
     setRequestError(null);
+    setNameError(null);
+    let upstream = savedUpstream;
     try {
-      let upstream = savedUpstream;
       if (!upstream) {
         upstream = await create.mutateAsync({
-          name:
-            name.trim() ||
-            (isCredential ? 'Vertex credential' : 'Vertex API key'),
+          name: name.trim(),
           kind: isCredential ? 'vertex_credential' : 'vertex_api_key',
           ...target,
           ...(!isExpress && fallbackLocations.length > 0
@@ -312,69 +371,57 @@ export function useVertexConnect({
       toast.success(`${result.name} ${opened ? 'updated' : 'added'}`);
       onDone(result);
     } catch (error) {
-      setRequestError(
-        isStaleRevision(error)
-          ? STALE_EDITOR_MESSAGE
-          : error instanceof Error
-            ? error.message
-            : 'The upstream could not be saved.',
-      );
+      const conflict = upstream ? null : nameConflict(error);
+      if (conflict !== null) setNameError(conflict);
+      else setRequestError(saveErrorMessage(error));
     } finally {
-      saveInFlight.current = false;
       setSaving(false);
     }
   };
 
   const requestNotice = requestError ? (
-    <p role="alert" className="text-caption text-danger-text">
+    <Notice tone="danger" role="alert">
       {requestError}
-    </p>
+    </Notice>
   ) : null;
 
   let body: ReactNode;
   if (step === 'mode') {
     body = (
       <div className="flex flex-col gap-4">
-        <StepHeading
-          title="Connect Google Cloud"
-          subtitle="Use Vertex AI through the Gemini-compatible API."
-        />
-        <fieldset className="flex flex-col gap-2">
-          <legend className="sr-only">Google Cloud connection</legend>
-          <ChoiceCard
-            selected={mode === 'express'}
-            icon={<KeyRound className="w-4 h-4" />}
+        <StepHeading title="Sign in to Vertex AI" />
+        <ChoiceList legend="Google Cloud connection">
+          <ChoiceRow
+            icon={<KeyRound className="size-4" strokeWidth={1.75} />}
             title="Express key"
-            description="Generate and count content only."
+            description="Generates and counts tokens only"
             onClick={() => {
               setMode('express');
               setFieldError(null);
               setStep('input');
             }}
           />
-          <ChoiceCard
-            selected={mode === 'cloud_api_key'}
-            icon={<KeyRound className="w-4 h-4" />}
+          <ChoiceRow
+            icon={<KeyRound className="size-4" strokeWidth={1.75} />}
             title="Cloud API key"
-            description="A project-bound key for generation, streaming, and token counting."
+            description="Generates, streams and counts tokens"
             onClick={() => {
               setMode('cloud_api_key');
               setFieldError(null);
               setStep('input');
             }}
           />
-          <ChoiceCard
-            selected={isCredential}
-            icon={<UserRound className="w-4 h-4" />}
+          <ChoiceRow
+            icon={<UserRound className="size-4" strokeWidth={1.75} />}
             title="Credential file"
-            description="A Google credential for Vertex generation, caching, model discovery, and Live."
+            description="Adds caching, the model list and Live"
             onClick={() => {
               setMode('credential');
               setFieldError(null);
               setStep('input');
             }}
           />
-        </fieldset>
+        </ChoiceList>
       </div>
     );
   } else if (step === 'finish') {
@@ -386,52 +433,67 @@ export function useVertexConnect({
               ? 'Review changes'
               : opened
                 ? saveLabel
-                : 'Name & save'
+                : 'Name the upstream'
           }
           subtitle={
-            targetChanged
-              ? hasSecret
-                ? 'cc-lb saves the target before installing the replacement.'
-                : undefined
-              : isCredential
-                ? 'cc-lb checks the credential before installing it.'
-                : 'Vertex preflight passed.'
+            targetChanged || isCredential
+              ? undefined
+              : 'Vertex AI accepted the key.'
           }
         />
         {targetChanged ? (
-          <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 text-body-sm">
-            <dt className="text-text-muted">Project ID</dt>
-            <dd className="wrap-anywhere font-mono text-data">{projectId}</dd>
-            <dt className="text-text-muted">Location</dt>
-            <dd className="wrap-anywhere font-mono text-data">{region}</dd>
-            {fallbacksChanged || fallbackText ? (
-              <>
-                <dt className="text-text-muted">Fallback locations</dt>
-                <dd className="wrap-anywhere font-mono text-data">
-                  {fallbackText || 'None'}
-                </dd>
-              </>
-            ) : null}
-          </dl>
+          <WizardFacts
+            items={[
+              {
+                label: 'Project ID',
+                value: projectId,
+                note: projectChanged ? 'changed' : undefined,
+              },
+              {
+                label: 'Location',
+                value: region,
+                note: locationChanged ? 'changed' : undefined,
+              },
+              ...(fallbacksChanged || fallbackText
+                ? [
+                    {
+                      label: 'Fallback locations',
+                      value: fallbackText || 'None',
+                      note: fallbacksChanged ? 'changed' : undefined,
+                    },
+                  ]
+                : []),
+            ]}
+          />
         ) : null}
         {!opened ? (
-          <Field label="Upstream name">
+          <Field label="Upstream name" error={nameError ?? undefined}>
             <Input
               className={INPUT_CLASS}
               value={name}
               readOnly={lockedSpec || busy}
               autoFocus
-              onChange={(event) => setName(event.target.value)}
+              onChange={(event) => {
+                nameTyped.current = true;
+                setName(event.target.value);
+                setNameError(null);
+              }}
             />
           </Field>
         ) : null}
-        {savedUpstream && savedUpstream !== opened && requestError ? (
+        {opened && savedUpstream !== opened && requestError ? (
           <p className="text-body-sm text-text-muted">
-            {opened
-              ? `Settings saved. The ${isCredential ? 'credential' : 'key'} replacement could not be confirmed.`
-              : `Upstream created. Retry installing its ${isCredential ? 'credential' : 'key'} here or from the upstream page.`}
+            Settings saved. The {secret} replacement could not be confirmed.
           </p>
         ) : null}
+        {opened ? (
+          hasSecret &&
+          !isMissingCredentialError(opened.status.last_apply_error) ? (
+            <SavingNote>Saving deletes the old {secret}.</SavingNote>
+          ) : null
+        ) : (
+          <AddedNote />
+        )}
         {requestNotice}
       </div>
     );
@@ -443,7 +505,7 @@ export function useVertexConnect({
             !canInstall
               ? 'Project and location'
               : opened && canEditTarget
-                ? 'Edit connection'
+                ? `${secretStep.title}, project and location`
                 : isCredential
                   ? 'Add a Google credential'
                   : isExpress
@@ -456,13 +518,16 @@ export function useVertexConnect({
             label="Credential JSON"
             hint={
               opened && canEditTarget
-                ? 'Leave blank to keep the current credential. Credentials are stored encrypted.'
-                : 'Stored encrypted. cc-lb never shows its contents.'
+                ? 'Leave blank to keep the current credential.'
+                : undefined
             }
-            error={fieldError ?? undefined}
+            // An error about typed text stands at the text box below.
+            error={(credentialText ? null : fieldError) ?? undefined}
+            required={!(opened && canEditTarget)}
           >
             <FileInput
               accept=".json,application/json"
+              className={FILE_INPUT_CLASS}
               aria-label="Credential JSON file"
               data-agent-secret
               key={pickerRevision}
@@ -470,6 +535,7 @@ export function useVertexConnect({
               name="vertex-credential"
               onFile={(file) => {
                 setCredential(null);
+                setCredentialText('');
                 setFieldError(null);
                 setReading(true);
                 const version = ++credentialRead.current;
@@ -488,28 +554,50 @@ export function useVertexConnect({
               }}
             />
             {/* Keep the outer label bound to the file picker. */}
-            <SdkField className="contents">
+            <SdkField
+              className="contents"
+              invalid={fieldError !== null && credentialText !== ''}
+            >
               <Textarea
                 className={cx(INPUT_CLASS, 'mt-2 min-h-24 font-mono text-data')}
                 aria-label="Paste credential JSON"
                 data-agent-secret
-                placeholder="Paste the JSON; its contents stay hidden"
-                readOnly
-                value=""
+                placeholder={
+                  credential ? 'Paste another to replace it' : 'Paste the JSON'
+                }
+                spellCheck={false}
+                autoComplete="off"
+                readOnly={busy}
+                value={credentialText}
+                onChange={(event) => typeCredential(event.target.value)}
                 onPaste={(event) => {
+                  // A whole credential pasted at once is judged at once.
+                  if (busy || credentialText !== '') return;
                   event.preventDefault();
-                  if (busy) return;
+                  const text = event.clipboardData.getData('text');
                   credentialRead.current += 1;
-                  loadCredential(event.clipboardData.getData('text'));
+                  setCredentialText(text);
+                  loadCredential(text);
                 }}
               />
+              {fieldError && credentialText ? (
+                <FieldError
+                  match
+                  render={<span />}
+                  className="text-caption text-danger-text"
+                >
+                  {fieldError}
+                </FieldError>
+              ) : null}
             </SdkField>
             {credential ? (
-              <p className="mt-1 text-caption text-text-muted">
+              <p className="mt-1 text-body-sm text-text">
                 Credential loaded: {CREDENTIAL_LABEL[credential.type]}
               </p>
             ) : null}
-            {opened && canEditTarget && (credential || fieldError) ? (
+            {opened &&
+            canEditTarget &&
+            (credential || credentialText || fieldError) ? (
               <Button
                 size="sm"
                 variant="ghost"
@@ -518,6 +606,7 @@ export function useVertexConnect({
                   // Reset the SDK selection and the native FileList together.
                   setPickerRevision((previous) => previous + 1);
                   setCredential(null);
+                  setCredentialText('');
                   setFieldError(null);
                 }}
               >
@@ -534,6 +623,7 @@ export function useVertexConnect({
                 : undefined
             }
             error={fieldError ?? undefined}
+            required={!(opened && canEditTarget)}
           >
             <Input
               className={INPUT_CLASS}
@@ -549,45 +639,44 @@ export function useVertexConnect({
           </Field>
         )}
         {revertingFromWif ? (
-          <div className="well p-3">
-            <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 text-body-sm">
-              {opened?.wif_config?.identity_id ? (
-                <>
-                  <dt className="text-text-muted">Current WIF</dt>
-                  <dd className="break-all font-mono text-data text-text">
-                    {opened.wif_config.identity_id}
-                  </dd>
-                </>
-              ) : null}
-              <dt className="text-text-muted">Project ID</dt>
-              <dd className="break-all font-mono text-data text-text">
-                {projectId || '—'}
-              </dd>
-              <dt className="text-text-muted">Location</dt>
-              <dd className="break-all font-mono text-data text-text">
-                {region}
-              </dd>
-              {fallbackText ? (
-                <>
-                  <dt className="text-text-muted">Fallback locations</dt>
-                  <dd className="break-all font-mono text-data text-text">
-                    {fallbackText}
-                  </dd>
-                </>
-              ) : null}
-            </dl>
-          </div>
+          <WizardFacts
+            items={[
+              ...(opened?.wif_config?.identity_id
+                ? [
+                    {
+                      label: 'Current identity',
+                      value: opened.wif_config.identity_id,
+                    },
+                  ]
+                : []),
+              { label: 'Project ID', value: projectId || 'Not set' },
+              { label: 'Location', value: region },
+              ...(fallbackText
+                ? [{ label: 'Fallback locations', value: fallbackText }]
+                : []),
+            ]}
+          />
         ) : !isExpress ? (
           <>
-            <Field label="Project ID">
+            <Field
+              label="Project ID"
+              error={projectError ?? undefined}
+              required={canEditTarget}
+            >
               <Input
                 className={INPUT_CLASS}
                 value={canEditTarget ? project : projectId}
                 readOnly={!canEditTarget || busy}
-                onChange={(event) => setProject(event.target.value)}
+                onChange={(event) => {
+                  setProject(event.target.value);
+                  setProjectError(null);
+                }}
               />
             </Field>
-            <Field label="Location" hint="Defaults to global.">
+            <Field
+              label="Location"
+              hint="Leave as global unless your project needs a region."
+            >
               <Input
                 className={INPUT_CLASS}
                 value={canEditTarget ? location : region}
@@ -610,44 +699,49 @@ export function useVertexConnect({
     );
   }
 
+  const unfinished = opened ? null : savedUpstream;
+  let submit: (() => void) | undefined;
+  if (revertingFromWif) {
+    if (credential) submit = () => void once(save);
+  } else if (step === 'input') {
+    if (hasSecret || credentialText.trim() || targetChanged) {
+      submit = () => void check();
+    }
+  } else if (step === 'finish' && (opened || name.trim())) {
+    submit = () => void once(save);
+  }
+
   return {
     rail,
     activeIndex: revertingFromWif
       ? 0
-      : step === 'mode'
-        ? 0
-        : step === 'input'
-          ? 1
-          : 2,
-    body,
+      : ['mode', 'input', 'finish'].indexOf(step) - (opened ? 1 : 0),
+    body: (
+      <>
+        {body}
+        {unfinished && !saving ? <UnfinishedNote secret={secret} /> : null}
+      </>
+    ),
     footer: (
       <>
         {!revertingFromWif && step === 'finish' ? (
-          <Button
-            className="mr-auto"
-            disabled={busy}
+          <StepBackButton
+            busy={busy}
             onClick={() => {
               setRequestError(null);
               setStep('input');
             }}
-          >
-            Back
-          </Button>
+          />
         ) : !revertingFromWif && step === 'input' && !lockedSpec ? (
-          <Button
-            className="mr-auto"
-            disabled={busy}
+          <StepBackButton
+            busy={busy}
             onClick={() => {
               setRequestError(null);
               setStep('mode');
             }}
-          >
-            Back
-          </Button>
+          />
         ) : !revertingFromWif && step === 'mode' && !opened && onBackToKind ? (
-          <Button className="mr-auto" disabled={busy} onClick={onBackToKind}>
-            Back
-          </Button>
+          <StepBackButton busy={busy} onClick={onBackToKind} />
         ) : null}
         <Button disabled={busy} onClick={onCancel}>
           Cancel
@@ -656,12 +750,8 @@ export function useVertexConnect({
           <Button
             variant="primary"
             loading={busy}
-            disabled={revertingFromWif && !credential}
-            onClick={() => {
-              if (revertingFromWif) void save();
-              else if (step === 'input') void check();
-              else void save();
-            }}
+            disabled={!submit}
+            onClick={submit}
           >
             {revertingFromWif
               ? saveLabel
@@ -675,5 +765,18 @@ export function useVertexConnect({
       </>
     ),
     busy,
+    dirty:
+      parsedKey !== '' ||
+      credential !== null ||
+      credentialText.trim() !== '' ||
+      (opened
+        ? targetChanged
+        : project.trim() !== '' ||
+          region !== 'global' ||
+          fallbackText !== '' ||
+          name.trim() !== ''),
+    attempt,
+    submit,
+    unfinished,
   };
 }

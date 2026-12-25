@@ -144,7 +144,7 @@ describe('TokenBreakdown audio subsets', () => {
       .getAllByRole('row')
       .map((row) => [...row.querySelectorAll('td')].map((c) => c.textContent));
     expect(rows).toEqual([
-      ['Input', '110', '74%'],
+      ['Uncached input', '110', '74%'],
       ['of which audio', '107', ''],
       ['Output', '39', '26%'],
       ['of which audio', '0', ''],

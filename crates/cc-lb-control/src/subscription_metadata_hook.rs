@@ -1,7 +1,10 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use cc_lb_storage_api::{OrganizationMetadataRecord, Storage, UpstreamSubscriptionMetadataRecord};
+use cc_lb_storage_api::{
+    OrganizationMetadataRecord, OrganizationMetadataStore, Storage, StorageError, UpstreamRecord,
+    UpstreamSubscriptionMetadataRecord, UpstreamSubscriptionMetadataStore,
+};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -73,38 +76,79 @@ pub struct MetadataRefreshRecords {
 pub async fn run_metadata_refresh(
     storage: Arc<dyn Storage>,
     client: &MetadataHttpClient,
-    upstream_id: Uuid,
+    upstream: &UpstreamRecord,
     access_token: &str,
     user_agent: &str,
     cancel: &CancellationToken,
     clock: &dyn Clock,
 ) -> Result<(), MetadataRefreshError> {
     let records =
-        fetch_metadata_only(client, upstream_id, access_token, user_agent, cancel, clock).await;
-    store_subscription_metadata(storage.as_ref(), &records).await?;
-    store_organization_metadata(storage.as_ref(), &records).await
+        fetch_metadata_only(client, upstream.id, access_token, user_agent, cancel, clock).await;
+    if store_subscription_metadata(storage.as_ref(), upstream.oauth_token_generation, &records)
+        .await?
+    {
+        store_organization_metadata(storage.as_ref(), &records).await?;
+    }
+    Ok(())
 }
 
 /// First write of a metadata refresh: the upstream's subscription record.
-pub async fn store_subscription_metadata(
-    storage: &dyn Storage,
+/// A read that did not return the account keeps the stored one. `false` means
+/// that a newer read is stored, or that the credential or the record changed
+/// meanwhile: nothing was written, and the rest must not be written either.
+pub async fn store_subscription_metadata<S>(
+    storage: &S,
+    oauth_token_generation: u64,
     records: &MetadataRefreshRecords,
-) -> Result<(), MetadataRefreshError> {
-    storage
-        .put_upstream_subscription_metadata(&records.subscription_metadata_record)
+) -> Result<bool, MetadataRefreshError>
+where
+    S: UpstreamSubscriptionMetadataStore + ?Sized,
+{
+    let storage_error = |error: StorageError| MetadataRefreshError::Storage(error.to_string());
+    let mut record = records.subscription_metadata_record.clone();
+    let stored = storage
+        .get_upstream_subscription_metadata(record.upstream_id)
         .await
-        .map_err(|error| MetadataRefreshError::Storage(error.to_string()))
+        .map_err(storage_error)?;
+    if stored
+        .as_ref()
+        .is_some_and(|stored| stored.observed_at_unix_millis > record.observed_at_unix_millis)
+    {
+        return Ok(false);
+    }
+    if record.account_email.is_none()
+        && let Some(stored) = stored.as_ref()
+    {
+        record.account_email.clone_from(&stored.account_email);
+        // After a new sign-in the stored organization may be another account's.
+        if record.organization_uuid.is_none() && stored.account_email.as_deref() != Some("") {
+            record
+                .organization_uuid
+                .clone_from(&stored.organization_uuid);
+        }
+    }
+    storage
+        .compare_and_put_upstream_subscription_metadata(
+            &record,
+            oauth_token_generation,
+            stored.as_ref(),
+        )
+        .await
+        .map_err(storage_error)
 }
 
 /// Second write of a metadata refresh: the organization record, when the
-/// fetch produced one. Runs only after [`store_subscription_metadata`].
-pub async fn store_organization_metadata(
-    storage: &dyn Storage,
+/// fetch produced one. Runs only after [`store_subscription_metadata`] wrote.
+pub async fn store_organization_metadata<S>(
+    storage: &S,
     records: &MetadataRefreshRecords,
-) -> Result<(), MetadataRefreshError> {
-    if let Some(org_record) = records.organization_metadata_record.as_ref() {
+) -> Result<(), MetadataRefreshError>
+where
+    S: OrganizationMetadataStore + ?Sized,
+{
+    if let Some(record) = records.organization_metadata_record.as_ref() {
         storage
-            .put_organization_metadata(org_record)
+            .put_organization_metadata(record)
             .await
             .map_err(|error| MetadataRefreshError::Storage(error.to_string()))?;
     }
@@ -163,6 +207,7 @@ pub async fn fetch_metadata_only(
     let subscription_record = subscription_record(
         upstream_id,
         org_uuid.clone(),
+        profile.as_ref(),
         roles.as_ref(),
         observed_at_unix_millis,
         last_error.clone(),
@@ -186,6 +231,7 @@ pub async fn fetch_metadata_only(
 fn subscription_record(
     upstream_id: Uuid,
     org_uuid: Option<String>,
+    profile: Option<&ProfileResponse>,
     roles: Option<&RolesResponse>,
     observed_at_unix_millis: i64,
     last_error: Option<String>,
@@ -198,6 +244,9 @@ fn subscription_record(
         observed_at_unix_millis,
         last_error,
         raw_roles: roles.map(|roles| String::from_utf8_lossy(&roles.raw_body).into_owned()),
+        account_email: profile
+            .and_then(|profile| profile.account.as_ref())
+            .and_then(|account| account.email.clone()),
         raw_bootstrap: roles.and_then(raw_bootstrap_json),
     }
 }
@@ -304,7 +353,23 @@ fn now_unix_millis(clock: &dyn Clock) -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_unix_secs_from_iso;
+    use super::{parse_unix_secs_from_iso, subscription_record};
+
+    #[test]
+    fn subscription_record_keeps_the_email_of_its_own_account() {
+        let profile = serde_json::from_str(
+            r#"{"account":{"email":"member@example.test"},"organization":{"uuid":"org-a"}}"#,
+        )
+        .unwrap();
+        let email = |profile| {
+            subscription_record(uuid::Uuid::nil(), None, profile, None, 1, None).account_email
+        };
+        assert_eq!(
+            email(Some(&profile)).as_deref(),
+            Some("member@example.test")
+        );
+        assert_eq!(email(None), None);
+    }
 
     #[test]
     fn parses_numeric_subscription_created_at() {

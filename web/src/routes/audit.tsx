@@ -1,38 +1,51 @@
+import { useQuery } from '@tanstack/react-query';
+import { createFileRoute, useNavigate } from '@tanstack/react-router';
+import { RefreshCw } from 'lucide-react';
 import {
-  createFileRoute,
-  Link,
-  useNavigate,
-  useRouter,
-} from '@tanstack/react-router';
-import { Button as SdkButton } from '@ui-sdk/react/button';
-import { RefreshCw, SlidersHorizontal, X } from 'lucide-react';
-import {
-  type MouseEvent,
   type ReactNode,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from 'react';
 import * as z from 'zod';
-import { AuditEntryDrawer } from '../components/audit/AuditEntryDrawer';
 import {
-  AUDIT_CATEGORY_LABEL,
+  AuditInspectorContent,
+  type AuditRow,
+  entrySearch,
+  rowSeconds,
+} from '../components/audit/AuditInspector';
+import { AuditSentence } from '../components/audit/AuditSentence';
+import {
+  AUDIT_TARGET_NOUN,
   AUDIT_TYPE_FILTERS,
-  AUDIT_TYPE_NOUN,
+  AUDIT_TYPE_LABEL,
   type AuditTarget,
   type AuditTypeFilter,
   auditActorLabel,
-  auditDetailParts,
-  auditTarget,
-  humanizeAuditAction,
+  auditTargets,
   type NameMaps,
-  type ParsedAction,
   parseAuditAction,
-  readableRoute,
 } from '../components/audit/auditEntry';
-import { ConsoleFrame } from '../components/ui/PageFrame';
+import {
+  auditOutcome,
+  auditSentence,
+  sentenceText,
+} from '../components/audit/auditSentence';
+import {
+  FilterBar,
+  type FilterField,
+  type FilterOption,
+  type FilterValue,
+} from '../components/kit/FilterBar';
+import { Inspector, InspectorLookup } from '../components/kit/Inspector';
+import { RangeControl, type RangeValue } from '../components/kit/RangeControl';
+import { useOpenDetail } from '../components/kit/useOpenDetail';
+import { useShellTitle } from '../components/layout/shellTitle';
+import { LoadFailure } from '../components/ui/LoadFailure';
+import { ConsoleFrame, ConsolePane } from '../components/ui/PageFrame';
 import { PermissionState } from '../components/ui/PermissionState';
 import {
   Button,
@@ -40,29 +53,28 @@ import {
   EmptyState,
   IconButton,
   SegmentedControl,
-  SkeletonRow,
-  Spinner,
+  Skeleton,
 } from '../components/ui/primitives';
-import { RelativeTime } from '../components/ui/RelativeTime';
-import { Select } from '../components/ui/Select';
 import {
-  EmptyValue,
   Table,
   TableCell,
-  TableHead,
-  TableHeadCell,
   TableRow,
+  TableRowLink,
 } from '../components/ui/Table';
-import { TimeRangeBounds } from '../components/ui/TimeRangeBounds';
-import { type AuditEntry, eventTime, isPermissionDenied } from '../lib/api';
-import { httpStatusTextClass } from '../lib/format';
-import { useLocale, useTimezone } from '../lib/locale';
+import { scrollToFirstRow } from '../components/ui/useConsolePane';
+import { type AuditEntry, isPermissionDenied } from '../lib/api';
+import { useOrdinaryPermission } from '../lib/authSession';
+import { useEntryState } from '../lib/hooks/useEntryState';
+import { useNumbers } from '../lib/numbers';
 import {
   useAudit,
+  useAuditAt,
+  useFederationIssuers,
+  usePluginRegistry,
   usePrincipalNameMap,
-  usePrincipals,
   useUpstreamNameMap,
 } from '../lib/queries';
+import { RBAC, rbacQueries } from '../lib/rbac';
 import {
   TIME_PRESET_OPTIONS_WITH_ALL,
   TIME_PRESET_SECONDS,
@@ -70,8 +82,6 @@ import {
   type TimePreset,
 } from '../lib/timePresets';
 import { MAX_FORMATTABLE_UNIX_SECONDS } from '../lib/timezone';
-
-type RangePreset = TimePreset;
 
 const unixSecondsSearchParam = z.preprocess((value) => {
   if (value == null || value === '') return undefined;
@@ -83,14 +93,25 @@ const unixSecondsSearchParam = z.preprocess((value) => {
     : undefined;
 }, z.number().optional());
 
+const optionalText = z.coerce.string().optional().catch(undefined);
+
 const auditSearchSchema = z
   .object({
-    principal_id: z.string().optional(),
+    /** The affected principal; the server filters by it. */
+    principal_id: optionalText,
+    /** Any other affected object, matched against the loaded entries. */
+    target_kind: optionalText,
+    target_id: optionalText,
+    /** Who made the change. The server needs both parts. */
+    actor_authority: optionalText,
+    actor_subject: optionalText,
     since: unixSecondsSearchParam,
     until: unixSecondsSearchParam,
-    // Omit the default Writes view from the URL.
+    /** The open entry, whatever the filters show. */
+    entry: optionalText,
+    // Omit the default Changes view from the URL.
     type: z.enum(AUDIT_TYPE_FILTERS).optional().catch(undefined),
-    // Marks which preset produced `since`; only used to highlight it.
+    // A preset, counted back from now. Explicit bounds stand in its place.
     range: z.enum(TIME_PRESETS).optional().catch(undefined),
   })
   .transform((filters) => {
@@ -106,10 +127,9 @@ const auditSearchSchema = z
         range: undefined,
       };
     }
-    if (filters.since == null || filters.until != null) {
-      return { ...filters, range: undefined };
-    }
-    return filters;
+    if (filters.until != null) return { ...filters, range: undefined };
+    // A preset counts back from now; older links also carry its old start.
+    return filters.range ? { ...filters, since: undefined } : filters;
   });
 
 export const Route = createFileRoute('/audit')({
@@ -117,274 +137,491 @@ export const Route = createFileRoute('/audit')({
   component: AuditPage,
 });
 
-const TYPE_OPTIONS: ReadonlyArray<{ value: AuditTypeFilter; label: string }> = [
-  { value: 'write', label: 'Writes' },
-  { value: 'read', label: 'Reads' },
-  { value: 'auth', label: 'Auth' },
-  { value: 'all', label: 'All' },
-];
+const TYPE_OPTIONS = AUDIT_TYPE_FILTERS.map((value) => ({
+  value,
+  label: AUDIT_TYPE_LABEL[value],
+}));
 
-const RANGE_OPTIONS = TIME_PRESET_OPTIONS_WITH_ALL;
+const NOUN: Record<AuditTypeFilter, [string, string]> = {
+  write: ['change', 'changes'],
+  read: ['read', 'reads'],
+  auth: ['sign-in event', 'sign-in events'],
+  all: ['entry', 'entries'],
+};
 
-// Columns size to the table's own width (container query, so a collapsed
-// sidebar counts), not the viewport; the page is capped at PageContainer's
-// 90rem, so the table tops out near 85rem. Below 56rem (1024px screens) Action
-// is the one flexible column and the change summary rides under it; Target
-// still fits a typical `upstream <name>`. From 56rem (1280–1440px screens)
-// Action and Target are fixed and a line-clamped Details column appears;
-// Details and Request (status + route) are the two flexible columns and split
-// the rest evenly, so Details never takes more than half of the leftover and
-// its full text stays in the cell title and the entry drawer. From 80rem
-// (1920px screens, or 1440px with the rail collapsed) the fixed columns widen
-// a step and the actor kind shows. Order: Time, Action, Target, Details,
-// Actor, Request.
-const AUDIT_COLUMN_CLASS_NAMES = [
-  'w-[6rem]',
-  '@4xl:w-[12.5rem] @7xl:w-[14rem]',
-  'w-[11.5rem] @4xl:w-[12rem] @7xl:w-[15rem]',
-  'hidden @4xl:table-cell',
-  'w-[8.5rem] @4xl:w-[9.5rem] @7xl:w-[11rem]',
-  'w-[4rem] @4xl:w-auto',
-] as const;
+type Preset = TimePreset | 'all';
 
-const AUDIT_SKELETON_CELL_CLASS_NAMES = [
-  undefined,
-  undefined,
-  undefined,
-  'hidden @4xl:table-cell',
-] as const;
+const NO_ROWS: readonly AuditRow[] = [];
 
-const AUDIT_SKELETON_CLASS_NAMES = [
-  'w-14',
-  'w-40',
-  'w-28',
-  'w-48',
-  'w-28',
-  'w-8 ml-auto @4xl:ml-0 @4xl:w-40',
-] as const;
+const targetKey = (kind: string, id: string) => `${kind}:${id}`;
 
-const ENTITY_LINK_CLASS =
-  'rounded-sm text-text underline decoration-border-strong underline-offset-2 hover:decoration-accent focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2';
+const actorKey = (authority: string, subject: string) =>
+  JSON.stringify([authority, subject]);
 
-/**
- * The target's name, linked to its page while the entity still exists. Falls
- * back to a plain anchor outside a router (component tests mount bare).
- */
-function TargetName({ target, maps }: { target: AuditTarget; maps: NameMaps }) {
-  const router = useRouter({ warn: false });
-  const list = target.kind === 'upstream' ? maps.upstreams : maps.principals;
-  if (!target.resolved || target.id == null || !list.has(target.id)) {
-    return (
-      <span
-        className={
-          target.resolved ? 'text-text' : 'font-mono text-data text-text-muted'
-        }
-      >
-        {target.name}
-      </span>
-    );
-  }
-  const to = target.kind === 'upstream' ? '/upstreams' : '/principals';
-  // The row opens the entry drawer; following the link must not.
-  const stop = (event: MouseEvent) => event.stopPropagation();
-  return router ? (
-    <Link
-      to={to}
-      search={{ selectedId: target.id }}
-      className={ENTITY_LINK_CLASS}
-      onClick={stop}
-    >
-      {target.name}
-    </Link>
-  ) : (
-    <a
-      href={`${to}?selectedId=${encodeURIComponent(target.id)}`}
-      className={ENTITY_LINK_CLASS}
-      onClick={stop}
-    >
-      {target.name}
-    </a>
+/** Everything in an entry's key is recorded, so a link finds it again. */
+function auditRows(entries: readonly AuditEntry[], maps: NameMaps): AuditRow[] {
+  const seen = new Map<string, number>();
+  return entries.map((entry) => {
+    const parsed = parseAuditAction(entry);
+    const row = {
+      key: '',
+      entry,
+      parsed,
+      targets: auditTargets(entry, parsed, maps),
+    };
+    const seconds = rowSeconds(row);
+    const id =
+      seconds === null
+        ? entry.request_id
+        : `${entry.request_id}~${Math.floor(seconds)}`;
+    // Entries can share a request ID.
+    const count = (seen.get(id) ?? 0) + 1;
+    seen.set(id, count);
+    return { ...row, key: count === 1 ? id : `${id}~${count}` };
+  });
+}
+
+/** When the entry with this key was recorded, or null when it does not say. */
+function keySeconds(key: string): number | null {
+  const seconds = Number(/~(\d+)(?:~\d+)?$/.exec(key)?.[1] ?? Number.NaN);
+  return seconds <= MAX_FORMATTABLE_UNIX_SECONDS ? seconds : null;
+}
+
+/** Names of everything an entry can point at, as far as this session may see. */
+function useNameMaps(): NameMaps {
+  const can = useOrdinaryPermission();
+  const principals = usePrincipalNameMap();
+  const upstreams = useUpstreamNameMap();
+  const plugins = usePluginRegistry().data?.entries;
+  const issuers = useFederationIssuers().data?.issuers;
+  const actors = useQuery({
+    ...rbacQueries.actors(),
+    enabled: can(RBAC.bindingsRead),
+  }).data?.actors;
+  const roles = useQuery({
+    ...rbacQueries.roles(),
+    enabled: can(RBAC.rolesRead),
+  }).data?.roles;
+  return useMemo(
+    () => ({
+      principals,
+      upstreams,
+      plugins: new Map(plugins?.map((plugin) => [plugin.id, plugin.name])),
+      pluginIdsBySha256: new Map(
+        plugins?.map((plugin) => [plugin.sha256_hex, plugin.id]),
+      ),
+      issuers: new Map(issuers?.map((issuer) => [issuer.id, issuer.name])),
+      actors: new Map(
+        actors?.map(({ actor }) => [
+          actor.id,
+          actor.email ?? actor.display_name ?? actor.subject,
+        ]),
+      ),
+      roles: new Map(roles?.map((role) => [role.id, role.name])),
+    }),
+    [principals, upstreams, plugins, issuers, actors, roles],
   );
 }
 
-/** Below `md` a segmented control spans the width with equal segments. */
-const PHONE_FULL_SEGMENTS =
-  'max-md:flex max-md:w-full max-md:[&>button]:flex-1';
+/** "Changed by" choices: the console's people, then authors in the entries. */
+function useActorOptions(rows: readonly AuditRow[]): FilterOption[] {
+  const can = useOrdinaryPermission();
+  const people = useQuery({
+    ...rbacQueries.actors(),
+    enabled: can(RBAC.bindingsRead),
+  }).data?.actors;
+  return useMemo(() => {
+    const options = new Map<string, FilterOption>();
+    for (const { actor } of people ?? []) {
+      const value = actorKey(actor.authority, actor.subject);
+      options.set(value, {
+        value,
+        label: actor.email ?? actor.display_name ?? actor.subject,
+        hint: actor.kind === 'service' ? 'Service' : undefined,
+      });
+    }
+    for (const { entry } of rows) {
+      if (!entry.actor_authority || !entry.actor_subject) continue;
+      const value = actorKey(entry.actor_authority, entry.actor_subject);
+      if (options.has(value)) continue;
+      options.set(value, { value, label: auditActorLabel(entry) });
+    }
+    return [...options.values()].sort((a, b) => a.label.localeCompare(b.label));
+  }, [people, rows]);
+}
 
-function changedFieldsSummary(parsed: ParsedAction): string | null {
-  const changed = parsed.params.find(
-    ([key]) => key === 'fields' || key === 'slots',
+/** "Affects" choices: known objects, then deleted ones the entries name. */
+function useTargetOptions(
+  rows: readonly AuditRow[],
+  maps: NameMaps,
+): FilterOption[] {
+  return useMemo(() => {
+    const options = new Map<string, FilterOption>();
+    const add = (kind: AuditTarget['kind'], id: string, label: string) => {
+      const value = targetKey(kind, id);
+      if (options.has(value)) return;
+      const noun = AUDIT_TARGET_NOUN[kind];
+      options.set(value, {
+        value,
+        label: kind === 'settings' ? 'Settings' : label,
+        hint:
+          kind === 'settings'
+            ? undefined
+            : noun.charAt(0).toUpperCase() + noun.slice(1),
+      });
+    };
+    const named = [
+      ['upstream', maps.upstreams],
+      ['principal', maps.principals],
+      ['plugin', maps.plugins],
+      ['issuer', maps.issuers],
+      ['role', maps.roles],
+      ['actor', maps.actors],
+    ] as const;
+    add('settings', 'config', 'Settings');
+    for (const [kind, names] of named) {
+      for (const [id, name] of names ?? []) {
+        // The upstream map also holds `name -> name`.
+        if (id !== name) add(kind, id, name);
+      }
+    }
+    for (const row of rows) {
+      for (const target of row.targets) {
+        if (target.id) add(target.kind, target.id, target.name);
+      }
+    }
+    return [...options.values()];
+  }, [rows, maps]);
+}
+
+function ListSkeleton() {
+  return (
+    <div role="status" aria-busy="true" aria-label="Loading audit entries">
+      <Skeleton className="my-3 h-4 w-20" />
+      {['w-3/5', 'w-2/5', 'w-1/2', 'w-3/5', 'w-1/3', 'w-1/2', 'w-2/5'].map(
+        (width, index) => (
+          <div
+            key={index}
+            className="flex h-12 items-center gap-6 border-t border-row"
+          >
+            <Skeleton className="h-4 w-10 shrink-0" />
+            <Skeleton className={cx('h-4', width)} />
+          </div>
+        ),
+      )}
+    </div>
   );
-  return changed ? `${changed[0]}: ${changed[1].split(',').join(', ')}` : null;
 }
 
 function AuditPage() {
-  const filters = Route.useSearch();
+  const search = Route.useSearch();
   const navigate = useNavigate({ from: Route.fullPath });
-  const principals = usePrincipals();
-  const typeFilter: AuditTypeFilter = filters.type ?? 'write';
-  const audit = useAudit({
-    category: typeFilter === 'all' ? undefined : typeFilter,
-    principal_id: filters.principal_id,
-    since: filters.since?.toString(),
-    until: filters.until?.toString(),
-  });
-  const principalNameMap = usePrincipalNameMap();
-  const upstreamNameMap = useUpstreamNameMap();
-  const maps: NameMaps = useMemo(
-    () => ({ principals: principalNameMap, upstreams: upstreamNameMap }),
-    [principalNameMap, upstreamNameMap],
+  const { clockTime, dayLabel, momentLabel, exact } = useNumbers();
+  const maps = useNameMaps();
+  const selectedKey = search.entry ?? null;
+  // Closing clears the URL first, so focus needs the last open entry.
+  const lastKeyRef = useRef(selectedKey);
+  if (selectedKey) lastKeyRef.current = selectedKey;
+  const listRef = useRef<HTMLDivElement>(null);
+  const toolbarRef = useRef<HTMLDivElement>(null);
+  // The open row and where it stood before the inspector docked or undocked.
+  const anchor = useRef<{ key: string; top: number } | null>(null);
+  const rowElement = (key: string) =>
+    listRef.current?.querySelector<HTMLElement>(
+      `[data-entry="${CSS.escape(key)}"]`,
+    );
+  // The list scrolls in its own pane, in a low window with the page.
+  const moveBack = ({ key, top }: { key: string; top: number }) => {
+    const row = rowElement(key);
+    if (!row || !listRef.current) return;
+    listRef.current.scrollTop += row.getBoundingClientRect().top - top;
+    const rest = row.getBoundingClientRect().top - top;
+    if (Math.abs(rest) >= 1)
+      window.scrollBy({ top: rest, behavior: 'instant' });
+  };
+  const openEntry = useOpenDetail(
+    selectedKey,
+    (id, options) => {
+      void navigate({
+        ...options,
+        search: (previous) => ({ ...previous, entry: id ?? undefined }),
+      });
+    },
+    () => {
+      const row = selectedKey ? rowElement(selectedKey) : null;
+      if (!selectedKey || !row) return () => {};
+      const place = { key: selectedKey, top: row.getBoundingClientRect().top };
+      return () => moveBack(place);
+    },
   );
-  const { effective: locale } = useLocale();
-  const { effective: timezone } = useTimezone();
-  const timeFormat = useMemo(
-    () =>
-      new Intl.DateTimeFormat(locale, {
-        month: 'short',
-        day: 'numeric',
-        hour: '2-digit',
-        minute: '2-digit',
-        second: '2-digit',
-        timeZone: timezone,
-      }),
-    [locale, timezone],
-  );
-  // Phone rows lead with the time on the action's line, so it drops seconds;
-  // the drawer keeps the full timestamp.
-  const shortTimeFormat = useMemo(
-    () =>
-      new Intl.DateTimeFormat(locale, {
-        month: 'short',
-        day: 'numeric',
-        hour: '2-digit',
-        minute: '2-digit',
-        timeZone: timezone,
-      }),
-    [locale, timezone],
-  );
-  const [selected, setSelected] = useState<AuditEntry | null>(null);
-  const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
+  // Docking narrows the list, so sentences above the row wrap differently.
+  // Keep the row under the pointer.
+  const select = (key: string | null) => {
+    const kept = key ?? selectedKey;
+    const element = kept ? rowElement(kept) : null;
+    anchor.current =
+      kept && element && (key === null || selectedKey === null)
+        ? { key: kept, top: element.getBoundingClientRect().top }
+        : null;
+    openEntry(key);
+  };
+  // biome-ignore lint/correctness/useExhaustiveDependencies: runs once the new layout is in place.
+  useLayoutEffect(() => {
+    const kept = anchor.current;
+    anchor.current = null;
+    if (kept) moveBack(kept);
+  }, [selectedKey]);
   const sentinelRef = useRef<HTMLDivElement>(null);
 
-  const rangeValue =
-    filters.range ??
-    (filters.since == null && filters.until == null ? 'all' : 'custom');
-  const [customRangeOpen, setCustomRangeOpen] = useState(
-    rangeValue === 'custom',
+  const type = search.type ?? 'write';
+  // A preset counts back from the moment it was chosen or refreshed: a moving
+  // bound would make every render a new query. Back finds that moment again.
+  const [openedAt, setOpenedAt] = useEntryState('audit-opened', () =>
+    Math.floor(Date.now() / 1000),
   );
-  const showDesktopCustomRange = customRangeOpen || rangeValue === 'custom';
+  const since = search.range
+    ? openedAt - TIME_PRESET_SECONDS[search.range]
+    : search.since;
 
-  const pages = audit.data?.pages;
-  const rows = useMemo(
-    () =>
-      pages?.flatMap((page, pageIndex) =>
-        page.entries.map((entry, rowIndex) => ({
-          entry,
-          // Request IDs can repeat. Appends do not change an existing position.
-          key: `${pageIndex}:${rowIndex}:${entry.request_id}`,
-          parsed: parseAuditAction(entry),
-        })),
-      ) ?? [],
-    [pages],
-  );
+  const hasActor =
+    search.actor_authority != null && search.actor_subject != null;
+  const target =
+    search.target_kind && search.target_id
+      ? { kind: search.target_kind, id: search.target_id }
+      : search.principal_id
+        ? { kind: 'principal', id: search.principal_id }
+        : null;
+  // The server takes one of the two: the author, or the affected principal.
+  // Every other target is matched here, against the entries loaded so far.
+  const serverPrincipal =
+    !hasActor && target?.kind === 'principal' ? target.id : undefined;
+  const localTarget = serverPrincipal === undefined ? target : null;
+
+  const auditFilters = {
+    category: type === 'all' ? undefined : type,
+    principal_id: serverPrincipal,
+    actor_authority: hasActor ? search.actor_authority : undefined,
+    actor_subject: hasActor ? search.actor_subject : undefined,
+    since: since?.toString(),
+    until: search.until?.toString(),
+  };
+  const audit = useAudit(auditFilters);
   const {
     fetchNextPage,
     hasNextPage,
     isFetching,
     isFetchingNextPage,
     isFetchNextPageError,
-    isPending,
-    isRefreshing: refreshing,
-    restart: refreshAudit,
+    isRecovering,
+    isRefreshing,
+    restart,
   } = audit;
+  const isPending = audit.isPending && !isRecovering;
+  const pages = audit.data?.pages;
+
+  const loaded = useMemo<AuditRow[]>(
+    () => auditRows(pages?.flatMap((page) => page.entries) ?? [], maps),
+    [pages, maps],
+  );
+  const localKind = localTarget?.kind;
+  const localId = localTarget?.id;
+  const rows = useMemo(
+    () =>
+      localKind === undefined
+        ? loaded
+        : loaded.filter((row) =>
+            row.targets.some(
+              (item) => item.kind === localKind && item.id === localId,
+            ),
+          ),
+    [loaded, localKind, localId],
+  );
 
   const loadOlder = useCallback(() => {
-    if (hasNextPage && !isFetching) {
+    if (hasNextPage && !isFetching)
       void fetchNextPage({ cancelRefetch: false });
-    }
   }, [fetchNextPage, hasNextPage, isFetching]);
 
-  const nextCursor = pages?.at(-1)?.next_cursor;
+  // Scrolling loads older entries. With a target matched here the next page
+  // may hold no match, so that search only goes on when asked.
+  const autoLoad = localTarget === null && hasNextPage && !isFetchNextPageError;
   useEffect(() => {
     const sentinel = sentinelRef.current;
     if (
       !sentinel ||
-      !nextCursor ||
+      !autoLoad ||
       isFetching ||
-      isFetchNextPageError ||
       typeof IntersectionObserver === 'undefined'
     ) {
       return;
     }
-    // The viewport clips against the desktop scroll pane and the phone page
-    // uses document scroll. Re-observe after appending to fill short viewports.
-    let active = true;
     const observer = new IntersectionObserver((entries) => {
-      if (active && entries.some((entry) => entry.isIntersecting)) loadOlder();
+      if (entries.some((entry) => entry.isIntersecting)) loadOlder();
     });
     observer.observe(sentinel);
-    return () => {
-      active = false;
-      observer.disconnect();
-    };
-  }, [nextCursor, isFetching, isFetchNextPageError, loadOlder]);
+    return () => observer.disconnect();
+  }, [autoLoad, isFetching, loadOlder]);
 
-  const serverFilterCount =
-    Number(Boolean(filters.principal_id)) +
-    Number(filters.since != null || filters.until != null);
-  const hasNonDefaultFilters = serverFilterCount > 0 || typeFilter !== 'write';
-
-  const setType = (value: AuditTypeFilter) => {
-    navigate({
-      search: (prev) => ({
-        ...prev,
-        type: value === 'write' ? undefined : value,
-      }),
+  const actorOptions = useActorOptions(loaded);
+  const targetOptions = useTargetOptions(loaded, maps);
+  const fields = useMemo<FilterField[]>(
+    () => [
+      {
+        id: 'actor',
+        label: 'Changed by',
+        options: actorOptions,
+      },
+      {
+        id: 'target',
+        label: 'Affects',
+        description: 'An upstream, principal, plugin, role or settings',
+        options: targetOptions,
+      },
+    ],
+    [actorOptions, targetOptions],
+  );
+  const filters: FilterValue[] = [];
+  if (hasActor) {
+    const value = actorKey(
+      search.actor_authority ?? '',
+      search.actor_subject ?? '',
+    );
+    filters.push({
+      field: 'actor',
+      value,
+      label:
+        actorOptions.find((option) => option.value === value)?.label ??
+        search.actor_subject ??
+        '',
     });
-  };
+  }
+  if (target) {
+    const value = targetKey(target.kind, target.id);
+    filters.push({
+      field: 'target',
+      value,
+      label:
+        targetOptions.find((option) => option.value === value)?.label ??
+        `${AUDIT_TARGET_NOUN[target.kind as AuditTarget['kind']] ?? target.kind} ${target.id.slice(0, 8)}`,
+    });
+  }
 
-  // `resetScroll: false` on range changes: the router's scroll restoration
-  // would otherwise snap the page to the top; a range re-scopes the trail in
-  // place.
-  const setRange = (value: RangePreset | 'all') => {
-    navigate({
-      search: (prev) =>
-        value === 'all'
-          ? { ...prev, since: undefined, until: undefined, range: undefined }
-          : {
-              ...prev,
-              since: Math.floor(Date.now() / 1000) - TIME_PRESET_SECONDS[value],
-              until: undefined,
-              range: value,
-            },
+  const setTarget = (kind: string | undefined, id: string | undefined) => ({
+    principal_id: kind === 'principal' ? id : undefined,
+    target_kind: kind === 'principal' ? undefined : kind,
+    target_id: kind === 'principal' ? undefined : id,
+  });
+  /** Filters replace the entry; the detail makes way for the new list. */
+  const filterBy = (change: Partial<typeof search>) => {
+    void navigate({
+      replace: true,
       resetScroll: false,
+      search: (previous) => ({ ...previous, entry: undefined, ...change }),
     });
   };
-
-  const [singular, plural] = AUDIT_TYPE_NOUN[typeFilter];
-  const count = rows.length;
-  const summary = audit.data ? (
-    <>
-      <span className="font-medium text-text">{count}</span>{' '}
-      {count === 1 ? singular : plural} loaded
-    </>
-  ) : null;
-
-  const formatTime = (entry: AuditEntry) => {
-    const date = eventTime(entry);
-    return date ? timeFormat.format(date) : '—';
+  const applyFilters = (next: FilterValue[]) => {
+    const actor = next.find((item) => item.field === 'actor')?.value;
+    const affected = next.find((item) => item.field === 'target')?.value;
+    const [authority, subject]: [string?, string?] = actor
+      ? JSON.parse(actor)
+      : [];
+    const split = affected?.indexOf(':') ?? -1;
+    filterBy({
+      actor_authority: authority,
+      actor_subject: subject,
+      ...setTarget(affected?.slice(0, split), affected?.slice(split + 1)),
+    });
   };
+  const setType = (value: AuditTypeFilter) =>
+    filterBy({ type: value === 'write' ? undefined : value });
+  const setRange = (value: RangeValue<Preset>) => {
+    if (typeof value !== 'string') {
+      filterBy({ since: value.since, until: value.until, range: undefined });
+      return;
+    }
+    setOpenedAt(Math.floor(Date.now() / 1000));
+    filterBy({
+      since: undefined,
+      until: undefined,
+      range: value === 'all' ? undefined : value,
+    });
+  };
+  const range: RangeValue<Preset> =
+    search.range ??
+    (search.since == null && search.until == null
+      ? 'all'
+      : { since: search.since, until: search.until });
 
-  const clearButton = hasNonDefaultFilters ? (
-    <Button
-      size="sm"
-      variant="ghost"
-      iconLeft={<X className="w-3 h-3" aria-hidden="true" />}
-      onClick={() => navigate({ search: {} })}
-    >
-      Reset filters
-    </Button>
-  ) : null;
+  const days = useMemo(() => {
+    const groups: { label: string; rows: AuditRow[] }[] = [];
+    for (const row of rows) {
+      const seconds = rowSeconds(row);
+      const label = seconds === null ? 'Time not recorded' : dayLabel(seconds);
+      const last = groups.at(-1);
+      if (last?.label === label) last.rows.push(row);
+      else groups.push({ label, rows: [row] });
+    }
+    return groups;
+  }, [rows, dayLabel]);
+
+  // An entry opened by a link may be older than the loaded ones.
+  const loadedRow = loaded.find((row) => row.key === selectedKey);
+  const lookup = useAuditAt(
+    auditFilters,
+    selectedKey === null || loadedRow || isPending
+      ? null
+      : keySeconds(selectedKey),
+  );
+  // Refresh reads the list anew; the open entry stays meanwhile.
+  const lastSelected = useRef<AuditRow | null>(null);
+  const selected =
+    loadedRow ??
+    auditRows(lookup.data?.entries ?? [], maps).find(
+      (row) => row.key === selectedKey,
+    ) ??
+    (lastSelected.current?.key === selectedKey ? lastSelected.current : null);
+  lastSelected.current = selected;
+  const lookupKey = selected ? null : selectedKey;
+
+  useShellTitle(
+    null,
+    selected
+      ? sentenceText(auditSentence(selected.entry, selected.parsed, maps))
+      : undefined,
+  );
+
+  // The failure stays on screen while the page keeps trying by itself.
+  const lastFailure = useRef<Error | null>(null);
+  if (audit.error) lastFailure.current = audit.error;
+
+  // Other filters start at their first entry.
+  const filterKey = JSON.stringify(search, [
+    'type',
+    'range',
+    'since',
+    'until',
+    'principal_id',
+    'target_kind',
+    'target_id',
+    'actor_authority',
+    'actor_subject',
+  ]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: runs for each new set of filters.
+  useLayoutEffect(() => {
+    if (listRef.current) scrollToFirstRow(listRef.current);
+  }, [filterKey]);
+
+  // Past the last loaded entry the steps go on with an older one.
+  const at = rows.findIndex((row) => row.key === selectedKey);
+  const canLoadOn = localTarget === null && hasNextPage;
+  const [stepAfter, setStepAfter] = useState<string | null>(null);
+  const afterLoad =
+    stepAfter !== null && stepAfter === selectedKey ? rows[at + 1] : undefined;
+  useEffect(() => {
+    if (!afterLoad) return;
+    setStepAfter(null);
+    openEntry(afterLoad.key);
+  }, [afterLoad, openEntry]);
 
   if (isPermissionDenied(audit.error)) {
     return (
@@ -394,522 +631,359 @@ function AuditPage() {
     );
   }
 
-  let emptyState: ReactNode = null;
-  if (audit.isError && !audit.data) {
-    emptyState = (
-      <EmptyState
-        title="Couldn't load the audit trail"
-        description={
-          audit.error instanceof Error ? audit.error.message : undefined
-        }
-        action={
-          <Button size="sm" onClick={refreshAudit}>
-            Retry
-          </Button>
-        }
-      />
-    );
-  } else if (!isPending && count === 0 && !hasNextPage) {
-    emptyState = (
-      <EmptyState
-        title={typeFilter === 'all' ? 'No audit entries' : `No ${plural}`}
-        description="Nothing matches the current filters."
-        action={
-          typeFilter !== 'all' ? (
-            <Button size="sm" onClick={() => setType('all')}>
-              Show all entries
-            </Button>
-          ) : null
-        }
-      />
+  const lookupState = !lookupKey
+    ? null
+    : isPermissionDenied(lookup.error)
+      ? 'denied'
+      : lookup.isError
+        ? 'failed'
+        : isPending || lookup.isLoading
+          ? 'loading'
+          : 'missing';
+  const canStep = {
+    previous: at > 0,
+    next: at >= 0 && (at < rows.length - 1 || canLoadOn),
+  };
+  const step = (direction: 1 | -1) => {
+    if (!(direction === 1 ? canStep.next : canStep.previous)) return;
+    const next = rows[at + direction];
+    if (next) openEntry(next.key);
+    else {
+      setStepAfter(selectedKey);
+      loadOlder();
+    }
+  };
+
+  const [singular, plural] = NOUN[type];
+  const noun = (count: number) => (count === 1 ? singular : plural);
+  // The last column exists only while some entry has something to say there.
+  const hasNotes =
+    type === 'all' || rows.some((row) => auditOutcome(row.entry) !== null);
+  const oldest = loaded.at(-1);
+  const oldestSeconds = oldest ? rowSeconds(oldest) : null;
+  const targetLabel = filters.find((item) => item.field === 'target')?.label;
+  const isDefault = filters.length === 0 && range === 'all' && type === 'write';
+  const searched = hasNextPage
+    ? `Searched ${exact(loaded.length)} ${noun(loaded.length)}${oldestSeconds === null ? '' : ` back to ${momentLabel(oldestSeconds)}`}.`
+    : `Searched all ${exact(loaded.length)} ${noun(loaded.length)}${range === 'all' ? '' : ' in this range'}.`;
+
+  const clearAll = () => {
+    // The root keeps `range` across pages unless it is named here.
+    void navigate({
+      replace: true,
+      resetScroll: false,
+      search: { range: undefined },
+    });
+    // The pressed button goes away with the filters, as do the chips.
+    const toolbar = toolbarRef.current;
+    const field =
+      toolbar?.querySelector<HTMLElement>('input[role="combobox"]') ??
+      toolbar?.querySelector<HTMLElement>('button');
+    field?.focus();
+  };
+  const exhausted = audit.data && rows.length === 0 && !hasNextPage;
+
+  // An empty result has the button beside its text instead.
+  const offersClear = !isDefault && !exhausted;
+
+  const count = `${exact(rows.length)} ${noun(rows.length)}`;
+  // A complete list speaks for itself; only a partial count can mislead.
+  let summary: ReactNode = null;
+  if (audit.data && rows.length > 0) {
+    summary = !hasNextPage ? (
+      <span className="sr-only">{count}</span>
+    ) : localTarget ? (
+      `${exact(rows.length)} found. ${searched}`
+    ) : (
+      `${count} loaded`
     );
   }
 
-  const principalOptions = (principals.data?.principals ?? []).map((p) => ({
-    value: p.id,
-    label: p.name,
-  }));
+  let body: ReactNode;
+  if (!audit.data && (audit.isError || isRecovering)) {
+    body = (
+      <LoadFailure
+        what="the audit entries"
+        error={lastFailure.current}
+        onRetry={restart}
+      />
+    );
+  } else if (isPending) {
+    body = <ListSkeleton />;
+  } else if (rows.length === 0) {
+    body = hasNextPage ? (
+      <EmptyState
+        headingLevel={2}
+        title={`Nothing about ${targetLabel} so far`}
+        description={`${searched} Older entries may still match.`}
+        action={
+          <Button loading={isFetchingNextPage} onClick={loadOlder}>
+            Search older
+          </Button>
+        }
+      />
+    ) : (
+      <EmptyState
+        headingLevel={2}
+        title={
+          isDefault ? 'No changes yet' : `No ${plural} match these filters`
+        }
+        description={localTarget ? searched : undefined}
+        action={
+          isDefault ? undefined : (
+            <div className="flex flex-wrap gap-2">
+              {type !== 'all' ? (
+                <Button onClick={() => setType('all')}>Show all types</Button>
+              ) : null}
+              <Button
+                variant={type !== 'all' ? 'ghost' : 'secondary'}
+                onClick={clearAll}
+              >
+                Clear all filters
+              </Button>
+            </div>
+          )
+        }
+      />
+    );
+  } else {
+    body = (
+      <>
+        <Table aria-label="Audit entries" className="table-fixed">
+          <colgroup>
+            <col className="w-[3.75rem] sm:w-[4.75rem]" />
+            <col />
+            {hasNotes ? <col className="w-20 max-sm:w-0" /> : null}
+          </colgroup>
+          <thead className="sr-only">
+            <tr>
+              <th scope="col">Time</th>
+              <th scope="col">What happened</th>
+              {hasNotes ? <th scope="col">Result or type</th> : null}
+            </tr>
+          </thead>
+          {days.map((day) => (
+            <tbody key={`${day.label}:${day.rows[0]?.key}`}>
+              <tr>
+                <th
+                  scope="rowgroup"
+                  colSpan={hasNotes ? 3 : 2}
+                  className="sticky top-(--shell-top) z-10 bg-bg pt-4 pb-2 text-left text-body font-semibold text-text shadow-[inset_0_-1px_0_var(--color-border-row)]"
+                >
+                  {day.label}
+                </th>
+              </tr>
+              {day.rows.map((row) => {
+                const { entry, parsed } = row;
+                const outcome = auditOutcome(entry);
+                const note =
+                  outcome?.text ??
+                  (type === 'all' && entry.category !== 'write'
+                    ? entry.category === 'read'
+                      ? 'Read'
+                      : 'Sign-in'
+                    : null);
+                return (
+                  <TableRow
+                    key={row.key}
+                    data-entry={row.key}
+                    // Clear of the sticky day while stepping through rows.
+                    className="scroll-mt-[calc(var(--shell-top)+3rem)]! scroll-mb-[calc(var(--shell-bottom)+0.5rem)]!"
+                    link={{ to: '/audit', search: entrySearch(row) }}
+                    selected={row.key === selectedKey}
+                    onOpen={() => select(row.key)}
+                  >
+                    <TableCell className="py-3 align-top tabular-nums text-text-muted">
+                      <TableRowLink>{clockTime(rowSeconds(row))}</TableRowLink>
+                    </TableCell>
+                    <TableCell className="py-3 align-top text-text-muted wrap-anywhere">
+                      <AuditSentence
+                        parts={auditSentence(entry, parsed, maps)}
+                      />
+                      {note ? (
+                        <span
+                          className={cx(
+                            'block text-body-sm sm:hidden',
+                            outcome?.tone === 'bad'
+                              ? 'text-danger-text'
+                              : 'text-text-faint',
+                          )}
+                        >
+                          {note}
+                        </span>
+                      ) : null}
+                    </TableCell>
+                    {hasNotes ? (
+                      <TableCell
+                        className={cx(
+                          'py-3 text-right align-top text-body-sm leading-5 whitespace-nowrap max-sm:hidden',
+                          outcome?.tone === 'bad'
+                            ? 'text-danger-text'
+                            : 'text-text-faint',
+                        )}
+                      >
+                        {note}
+                      </TableCell>
+                    ) : null}
+                  </TableRow>
+                );
+              })}
+            </tbody>
+          ))}
+        </Table>
+        <div
+          ref={sentinelRef}
+          className="flex min-h-14 flex-wrap items-center gap-x-4 gap-y-2 py-3 text-body text-text-muted"
+        >
+          {isFetchNextPageError ? (
+            <LoadFailure
+              what="older entries"
+              error={audit.error}
+              onRetry={loadOlder}
+              retrying={isFetching}
+            />
+          ) : hasNextPage ? (
+            <Button loading={isFetchingNextPage} onClick={loadOlder}>
+              {localTarget ? 'Search older' : 'Load older entries'}
+            </Button>
+          ) : null}
+        </div>
+      </>
+    );
+  }
 
   return (
     <ConsoleFrame title="Audit">
-      {/* Filters sit on the ground; only the entries keep a flat surface.
-          Phones lead with the action type across the full width, then one
-          toolbar row (Filters disclosure, Refresh); the time range joins the
-          principal and custom bounds inside the disclosure. From `md` the
-          disclosure is `display: contents`, so every group sits in one row. */}
-      <div className="flex shrink-0 flex-col gap-3">
-        <div className="flex flex-wrap items-center gap-2 md:flex-nowrap md:gap-2">
-          <div className="w-full md:w-auto">
-            <SegmentedControl
-              ariaLabel="Action type"
-              value={typeFilter}
-              onChange={setType}
-              options={TYPE_OPTIONS}
-              className={PHONE_FULL_SEGMENTS}
-            />
-          </div>
-          <div className="flex w-full items-center justify-between gap-2 md:hidden">
-            <Button
-              aria-expanded={mobileFiltersOpen}
-              aria-controls="audit-more-filters"
-              iconLeft={<SlidersHorizontal aria-hidden="true" />}
-              onClick={() => setMobileFiltersOpen((open) => !open)}
-            >
-              {serverFilterCount ? `Filters (${serverFilterCount})` : 'Filters'}
-            </Button>
-            <IconButton
-              label={
-                refreshing ? 'Refreshing audit trail' : 'Refresh audit trail'
-              }
-              disabled={refreshing}
-              aria-busy={refreshing || undefined}
-              onClick={refreshAudit}
-            >
-              <RefreshCw
-                aria-hidden="true"
-                className={refreshing ? 'animate-spin' : undefined}
+      <div ref={toolbarRef} className="flex shrink-0 flex-col gap-3">
+        <FilterBar
+          fields={fields}
+          value={filters}
+          onChange={applyFilters}
+          placeholder="Filter by who changed it or what it affects"
+          ariaLabel="Filter audit entries"
+          trailing={
+            <div className="flex items-center gap-1">
+              <RangeControl<Preset>
+                value={range}
+                presets={TIME_PRESET_OPTIONS_WITH_ALL}
+                bounds={since == null ? undefined : { since }}
+                onChange={setRange}
+                allowCustom
               />
-            </IconButton>
-          </div>
-          <div
-            id="audit-more-filters"
-            className={cx(
-              'w-full flex-col gap-4 md:contents',
-              mobileFiltersOpen ? 'flex' : 'hidden',
-            )}
-          >
-            <SegmentedControl
-              ariaLabel="Time range"
-              value={rangeValue}
-              onChange={(value) => {
-                if (value !== 'custom') setRange(value);
-              }}
-              options={RANGE_OPTIONS}
-              className={PHONE_FULL_SEGMENTS}
-            />
-            <div className="w-full min-w-0 md:w-44">
-              <Select
-                aria-label="Principal"
-                size="sm"
-                value={filters.principal_id ?? ''}
-                options={principalOptions}
-                onChange={(value) =>
-                  navigate({
-                    search: (prev) => ({
-                      ...prev,
-                      principal_id: value || undefined,
-                    }),
-                  })
-                }
-                allLabel="All principals"
-                className="w-full"
-              />
-            </div>
-            <Button
-              size="md"
-              className={cx(
-                'max-md:hidden shrink-0',
-                showDesktopCustomRange && 'bg-overlay-4',
-              )}
-              aria-expanded={showDesktopCustomRange}
-              onClick={() => setCustomRangeOpen((v) => !v)}
-            >
-              Custom range
-            </Button>
-            <div className="flex flex-col gap-3 md:hidden">
-              <TimeRangeBounds
-                since={filters.since}
-                until={filters.until}
-                onCommit={({ since, until }) => {
-                  navigate({
-                    search: (prev) => ({
-                      ...prev,
-                      since,
-                      until,
-                      range: undefined,
-                    }),
-                    resetScroll: false,
-                  });
+              <IconButton
+                label={isRefreshing ? 'Refreshing audit' : 'Refresh audit'}
+                data-testid="audit-refresh"
+                loading={isRefreshing}
+                onClick={() => {
+                  setOpenedAt(Math.floor(Date.now() / 1000));
+                  restart();
                 }}
-              />
-            </div>
-          </div>
-          <Button
-            data-testid="audit-refresh"
-            className="ml-auto shrink-0 max-md:hidden"
-            iconLeft={<RefreshCw aria-hidden="true" />}
-            loading={refreshing}
-            onClick={refreshAudit}
-          >
-            {refreshing ? 'Refreshing...' : 'Refresh'}
-          </Button>
-        </div>
-        {showDesktopCustomRange ? (
-          <div className="hidden md:flex flex-wrap items-end gap-3">
-            <TimeRangeBounds
-              since={filters.since}
-              until={filters.until}
-              onCommit={({ since, until }) => {
-                navigate({
-                  search: (prev) => ({
-                    ...prev,
-                    since,
-                    until,
-                    range: undefined,
-                  }),
-                  resetScroll: false,
-                });
-              }}
-            />
-          </div>
-        ) : null}
-        <div className="flex min-h-7 flex-wrap items-center justify-between gap-2">
-          <p
-            className="text-caption tabular-nums text-text-muted"
-            aria-live="polite"
-            data-testid="audit-summary"
-          >
-            {isPending ? (
-              <>
-                <span className="sr-only">
-                  {refreshing
-                    ? 'Refreshing audit trail'
-                    : 'Loading audit trail'}
-                </span>
-                <span
-                  aria-hidden="true"
-                  className="skeleton inline-block h-3 w-48 align-middle"
-                />
-              </>
-            ) : (
-              summary
-            )}
-          </p>
-          {clearButton}
-        </div>
-      </div>
-
-      {/* The card is as tall as its rows; past the viewport the list scrolls.
-          Phones drop the frame: the rows run edge to edge between two rules. */}
-      <section
-        aria-label="Audit entries"
-        className="@container min-h-0 max-md:-mx-4 max-md:border-y max-md:border-row md:glass md:overflow-auto md:rounded-md"
-      >
-        {/* Desktop table */}
-        <div className="hidden md:block">
-          <Table className="table-fixed min-w-[45rem]">
-            <TableHead>
-              <tr>
-                <TableHeadCell className={AUDIT_COLUMN_CLASS_NAMES[0]}>
-                  Time
-                </TableHeadCell>
-                <TableHeadCell className={AUDIT_COLUMN_CLASS_NAMES[1]}>
-                  Action
-                </TableHeadCell>
-                <TableHeadCell className={AUDIT_COLUMN_CLASS_NAMES[2]}>
-                  Target
-                </TableHeadCell>
-                <TableHeadCell className={AUDIT_COLUMN_CLASS_NAMES[3]}>
-                  Details
-                </TableHeadCell>
-                <TableHeadCell className={AUDIT_COLUMN_CLASS_NAMES[4]}>
-                  Actor
-                </TableHeadCell>
-                <TableHeadCell
-                  className={cx(
-                    AUDIT_COLUMN_CLASS_NAMES[5],
-                    'text-right @4xl:text-left',
-                  )}
-                >
-                  <span className="@4xl:hidden">Status</span>
-                  <span className="hidden @4xl:inline">Request</span>
-                </TableHeadCell>
-              </tr>
-            </TableHead>
-            <tbody>
-              {isPending ? (
-                Array.from({ length: 5 }).map((_, i) => (
-                  <SkeletonRow
-                    key={i}
-                    className="h-10"
-                    cols={AUDIT_COLUMN_CLASS_NAMES.length}
-                    cellClassNames={AUDIT_SKELETON_CELL_CLASS_NAMES}
-                    skeletonClassNames={AUDIT_SKELETON_CLASS_NAMES}
-                  />
-                ))
-              ) : emptyState ? (
-                <tr>
-                  <td colSpan={AUDIT_COLUMN_CLASS_NAMES.length}>
-                    {emptyState}
-                  </td>
-                </tr>
-              ) : (
-                rows.map(({ entry, key, parsed }) => {
-                  const target = auditTarget(entry, parsed, maps);
-                  const changed = changedFieldsSummary(parsed);
-                  const details = auditDetailParts(entry, parsed, maps, target);
-                  const { category } = entry;
-                  const actor = auditActorLabel(entry);
-                  const actorKind = entry.actor_kind?.replaceAll('_', ' ');
-                  const action = humanizeAuditAction(parsed.name);
-                  return (
-                    <TableRow
-                      key={key}
-                      interactive
-                      tabIndex={0}
-                      className="has-[:focus-visible]:bg-overlay-3 focus-visible:bg-overlay-3 focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2"
-                      onClick={() => setSelected(entry)}
-                      onKeyDown={(event) => {
-                        if (event.target !== event.currentTarget) return;
-                        if (event.key === 'Enter' || event.key === ' ') {
-                          event.preventDefault();
-                          setSelected(entry);
-                        }
-                      }}
-                    >
-                      <TableCell className="whitespace-nowrap pr-4 text-text-muted tabular-nums">
-                        <RelativeTime compact ts={eventTime(entry)} />
-                      </TableCell>
-                      <TableCell>
-                        <div className="flex min-w-0 items-baseline gap-2">
-                          <span className="truncate text-text">{action}</span>
-                          {typeFilter === 'all' && category !== 'write' ? (
-                            <span className="shrink-0 text-caption text-text-faint">
-                              {AUDIT_CATEGORY_LABEL[category]}
-                            </span>
-                          ) : null}
-                        </div>
-                        <div className="flex min-w-0 items-baseline gap-1.5 text-caption text-text-faint">
-                          <span
-                            className="min-w-0 shrink-0 truncate font-mono text-data @4xl:shrink"
-                            title={entry.admin_action ?? undefined}
-                          >
-                            {parsed.name}
-                          </span>
-                          {/* From 56rem the Details column carries this. */}
-                          {changed ? (
-                            <span
-                              className="min-w-0 line-clamp-2 break-words @4xl:hidden"
-                              title={changed}
-                            >
-                              · {changed}
-                            </span>
-                          ) : null}
-                        </div>
-                      </TableCell>
-                      <TableCell>
-                        {target ? (
-                          <div
-                            className="truncate"
-                            title={target.id ?? target.name}
-                          >
-                            <span className="text-text-faint">
-                              {target.kind}{' '}
-                            </span>
-                            <TargetName target={target} maps={maps} />
-                          </div>
-                        ) : (
-                          <EmptyValue label="No target" />
-                        )}
-                      </TableCell>
-                      <TableCell className={AUDIT_COLUMN_CLASS_NAMES[3]}>
-                        {details.length > 0 ? (
-                          <p
-                            className="line-clamp-2 break-words text-caption text-text-muted"
-                            title={details
-                              .map(({ label, value }) => `${label}: ${value}`)
-                              .join(' · ')}
-                          >
-                            {details.map(({ label, value }, index) => (
-                              <span key={`${label}:${value}`}>
-                                {index > 0 ? (
-                                  <span className="text-text-faint"> · </span>
-                                ) : null}
-                                <span className="text-text-faint">
-                                  {label}:
-                                </span>{' '}
-                                {value}
-                              </span>
-                            ))}
-                          </p>
-                        ) : (
-                          <EmptyValue label="No recorded details" />
-                        )}
-                      </TableCell>
-                      <TableCell>
-                        <div
-                          className="truncate text-text-muted"
-                          title={actorKind ? `${actor} (${actorKind})` : actor}
-                        >
-                          {actor}
-                        </div>
-                        {actorKind ? (
-                          <div className="hidden truncate text-caption text-text-faint @7xl:block">
-                            {actorKind}
-                          </div>
-                        ) : null}
-                      </TableCell>
-                      <TableCell>
-                        <div className="flex min-w-0 items-baseline justify-end gap-2 @4xl:justify-start">
-                          {/* A shadow row is recorded at the policy decision,
-                          before the handler; it has no response status. */}
-                          {entry.admin_action === 'shadow_would_deny' ? null : (
-                            <span
-                              className={cx(
-                                'shrink-0 tabular-nums',
-                                httpStatusTextClass(entry.status),
-                              )}
-                            >
-                              {entry.status}
-                            </span>
-                          )}
-                          {/* Every admin route shares `/admin/v1`; the title
-                          keeps the full path. */}
-                          {entry.route ? (
-                            <span
-                              className="hidden min-w-0 truncate font-mono text-data text-text-muted @4xl:inline"
-                              title={entry.route}
-                            >
-                              {readableRoute(entry.route, maps).replace(
-                                /^\/admin\/v1(?=\/)/,
-                                '',
-                              )}
-                            </span>
-                          ) : null}
-                        </div>
-                      </TableCell>
-                    </TableRow>
-                  );
-                })
-              )}
-            </tbody>
-          </Table>
-        </div>
-
-        {/* Mobile cards */}
-        <div className="md:hidden">
-          {isPending ? (
-            <div className="flex flex-col gap-2 p-4" aria-hidden="true">
-              {Array.from({ length: 4 }).map((_, i) => (
-                <div key={i} className="skeleton h-16 rounded-xs" />
-              ))}
-            </div>
-          ) : emptyState ? (
-            emptyState
-          ) : (
-            <ul className="divide-y divide-row">
-              {rows.map(({ entry, key, parsed }) => {
-                const target = auditTarget(entry, parsed, maps);
-                const changed = changedFieldsSummary(parsed);
-                const { category } = entry;
-                const date = eventTime(entry);
-                return (
-                  <li key={key}>
-                    {/* Phone row: what happened and when, then what it hit,
-                        then who and how it ended. The machine action name and
-                        full timestamp live in the drawer. */}
-                    <SdkButton
-                      type="button"
-                      className="flex w-full flex-col gap-1 px-4 py-3 text-left hover:bg-overlay-2 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent"
-                      onClick={() => setSelected(entry)}
-                    >
-                      <span className="flex w-full items-baseline justify-between gap-3">
-                        <span className="min-w-0 truncate text-body font-medium text-text">
-                          {humanizeAuditAction(parsed.name)}
-                          {typeFilter === 'all' && category !== 'write' ? (
-                            <span className="ml-2 text-caption font-normal text-text-faint">
-                              {AUDIT_CATEGORY_LABEL[category]}
-                            </span>
-                          ) : null}
-                        </span>
-                        <span
-                          className="shrink-0 text-caption text-text-faint tabular-nums"
-                          title={formatTime(entry)}
-                        >
-                          {date ? shortTimeFormat.format(date) : '—'}
-                        </span>
-                      </span>
-                      {target ? (
-                        <span className="truncate text-body-sm text-text-muted">
-                          <span className="text-text-faint">
-                            {target.kind}{' '}
-                          </span>
-                          {target.name}
-                        </span>
-                      ) : null}
-                      {changed ? (
-                        <span className="line-clamp-2 break-words text-caption text-text-faint">
-                          {changed}
-                        </span>
-                      ) : null}
-                      <span className="flex min-w-0 items-baseline gap-1.5 text-caption text-text-faint">
-                        <span className="min-w-0 truncate">
-                          {auditActorLabel(entry)}
-                        </span>
-                        {entry.admin_action === 'shadow_would_deny' ? null : (
-                          <>
-                            <span aria-hidden="true">·</span>
-                            <span
-                              className={cx(
-                                'shrink-0 tabular-nums',
-                                httpStatusTextClass(entry.status),
-                              )}
-                            >
-                              {entry.status}
-                            </span>
-                          </>
-                        )}
-                      </span>
-                    </SdkButton>
-                  </li>
-                );
-              })}
-            </ul>
-          )}
-        </div>
-        {audit.data && (hasNextPage || count > 0) ? (
-          <div
-            ref={sentinelRef}
-            className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1 border-t border-row px-4 py-2"
-          >
-            <div
-              role="status"
-              className="flex items-center gap-2 text-caption text-text-muted empty:absolute"
-            >
-              {isFetchNextPageError ? (
-                <span className="text-danger-text">
-                  Couldn't load older entries.
-                </span>
-              ) : hasNextPage ? null : (
-                'No more entries'
-              )}
-            </div>
-            {hasNextPage ? (
-              <Button
-                size="sm"
-                className="max-md:min-h-11 aria-disabled:control-disabled"
-                onClick={loadOlder}
-                aria-disabled={isFetching || undefined}
-                aria-busy={isFetchingNextPage || undefined}
-                aria-live="polite"
-                iconLeft={isFetchingNextPage ? <Spinner /> : undefined}
               >
-                {isFetchingNextPage
-                  ? 'Loading older entries…'
-                  : isFetchNextPageError
-                    ? 'Retry loading older entries'
-                    : 'Load older entries'}
+                <RefreshCw aria-hidden="true" strokeWidth={1.75} />
+              </IconButton>
+            </div>
+          }
+        />
+        <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-1">
+          <SegmentedControl
+            ariaLabel="Type"
+            value={type}
+            onChange={setType}
+            options={TYPE_OPTIONS}
+          />
+          <div className="flex min-w-0 flex-wrap items-center">
+            <p
+              role="status"
+              className={cx(
+                'text-body text-text-faint',
+                hasNextPage && offersClear && 'mr-4',
+              )}
+            >
+              {isPending ? (
+                <span className="sr-only">Loading audit entries</span>
+              ) : (
+                summary
+              )}
+            </p>
+            {offersClear ? (
+              <Button
+                variant="ghost"
+                className="-mr-3 max-sm:-ml-3"
+                onClick={clearAll}
+              >
+                Clear all filters
               </Button>
             ) : null}
           </div>
-        ) : null}
-      </section>
-
-      <AuditEntryDrawer
-        entry={selected}
-        maps={maps}
-        onClose={() => setSelected(null)}
-      />
+        </div>
+      </div>
+      <Inspector
+        fill
+        open={selectedKey !== null}
+        itemId={selectedKey}
+        onClose={() => select(null)}
+        onStep={step}
+        ariaLabel="Audit entry"
+        title={
+          selected ? (
+            <span className="font-medium text-text-muted">
+              <AuditSentence
+                links={maps}
+                parts={auditSentence(selected.entry, selected.parsed, maps)}
+              />
+            </span>
+          ) : (
+            'Audit entry'
+          )
+        }
+        returnFocus={() =>
+          lastKeyRef.current ? rowElement(lastKeyRef.current) : null
+        }
+        content={
+          selected ? (
+            <AuditInspectorContent
+              row={selected}
+              // Beside the loaded entries an older one has no place yet.
+              rows={loadedRow ? loaded : NO_ROWS}
+              maps={maps}
+              onSelect={openEntry}
+              onStep={step}
+              canStep={canStep}
+              onFilterTarget={
+                target
+                  ? undefined
+                  : (item) =>
+                      filterBy(setTarget(item.kind, item.id ?? undefined))
+              }
+              onFilterActor={
+                !hasActor &&
+                selected.entry.actor_authority &&
+                selected.entry.actor_subject
+                  ? () =>
+                      filterBy({
+                        actor_authority:
+                          selected.entry.actor_authority ?? undefined,
+                        actor_subject:
+                          selected.entry.actor_subject ?? undefined,
+                      })
+                  : undefined
+              }
+            />
+          ) : lookupKey && lookupState ? (
+            <InspectorLookup
+              noun="entry"
+              id={lookupKey.replace(/~\d+(?:~\d+)?$/, '')}
+              state={lookupState}
+              error={lookup.error}
+              onRetry={() => void lookup.refetch()}
+            />
+          ) : null
+        }
+      >
+        <ConsolePane ref={listRef} label="Audit entries">
+          {body}
+        </ConsolePane>
+      </Inspector>
     </ConsoleFrame>
   );
 }

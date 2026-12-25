@@ -1,114 +1,58 @@
 import { useRouterState } from '@tanstack/react-router';
-import { CircleDot, Plug } from 'lucide-react';
-import { NAV_GROUPS } from '../components/layout/navItems';
+import { NAV_GROUPS, NAV_ITEMS } from '../components/layout/navItems';
+import { useOrdinaryPermission } from '../lib/authSession';
 import { usePreviewInstallation } from '../lib/previewControls';
-import {
-  type Installation,
-  PROVIDER_LABELS,
-  type ProviderFamily,
-} from '../lib/providers';
+import { PROVIDER_FAMILIES, type ProviderFamily } from '../lib/providers';
 import defaultDesign from './default';
-import type { Design, NavGroup, NavItem } from './types';
+import type { NavItem } from './types';
 
 export { defaultDesign };
 
-/** Shared administration pages always use the incumbent design. */
-export function useDesign(): Design {
-  return defaultDesign;
-}
+const PROVIDER_PREFIX = '/providers/';
 
-function providerItems(providers: readonly ProviderFamily[]): NavItem[] {
-  return providers.map((provider) => ({
-    id: `provider:${provider}`,
-    path: '/providers/$provider',
-    params: { provider },
-    provider,
-    label: PROVIDER_LABELS[provider],
-    Icon: CircleDot,
-  }));
-}
+const NO_PROVIDERS: readonly ProviderFamily[] = [];
 
-function providerNavigation(installation: Installation): readonly NavGroup[] {
-  const base = NAV_GROUPS.map((group) => ({
-    ...group,
-    items: group.items.map((item) => ({
-      ...item,
-      mobile: ['/', '/upstreams', '/principals', '/logs'].includes(item.path),
-      mobileOrder: ['/', '/upstreams', '/principals', '/logs'].indexOf(
-        item.path,
-      ),
-    })),
-  }));
-  const monitor = base[0];
-  const overview = monitor?.items.find((item) => item.path === '/');
-  if (!monitor || !overview) return base;
-  const providers = providerItems(installation.providers);
-
-  // Provider destinations live under Overview on both desktop and mobile.
-  return base.map((group) =>
-    group === monitor
-      ? {
-          ...group,
-          items: group.items.map((item) =>
-            item === overview ? { ...overview, children: providers } : item,
-          ),
-        }
-      : group,
+export function providerPage(pathname: string): ProviderFamily | undefined {
+  return PROVIDER_FAMILIES.find(
+    (provider) => pathname === `${PROVIDER_PREFIX}${provider}`,
   );
 }
 
-type NavigationSurface = 'desktop' | 'mobile';
-
-function matchesItem(item: NavItem, pathname: string, search: object): boolean {
-  const target =
-    item.path === '/providers/$provider'
-      ? `/providers/${item.params?.provider ?? ''}`
-      : item.path;
-  const pathMatches =
-    target === '/'
-      ? pathname === '/'
-      : pathname === target || pathname.startsWith(`${target}/`);
-  if (!pathMatches) return false;
-  return Object.entries(item.search ?? {}).every(
-    ([key, value]) => (search as Record<string, unknown>)[key] === value,
-  );
+/** The top-level page an address belongs to; provider pages are Overview's. */
+export function navItemFor(pathname: string): NavItem | undefined {
+  const page = pathname.startsWith(PROVIDER_PREFIX)
+    ? '/'
+    : pathname.replace(/(?<=.)\/$/, '');
+  return NAV_ITEMS.find(({ path }) => path === page);
 }
 
-/** One navigation model drives desktop, phone tabs, page labels and titles. */
-export function useDesignNavigation(surface: NavigationSurface = 'desktop') {
+export type PageAccess = 'open' | 'limited' | 'locked';
+
+/** What the signed-in or previewed role gets to see of a page. */
+export function usePageAccess(): (item: NavItem) => PageAccess {
+  const can = useOrdinaryPermission();
+  return ({ permissions, partlyOpen }) =>
+    permissions.length === 0 || permissions.some(can)
+      ? 'open'
+      : partlyOpen
+        ? 'limited'
+        : 'locked';
+}
+
+/** One navigation model drives the rail, the phone bar and titles. */
+export function useDesignNavigation() {
   const installation = usePreviewInstallation();
-  const location = useRouterState({ select: (state) => state.location });
-  const baseGroups =
-    installation.mode === 'multi'
-      ? providerNavigation(installation)
-      : defaultDesign.navItems(installation);
-  const groups: readonly NavGroup[] = [
-    {
-      label: 'Use',
-      items: [
-        {
-          path: '/connect',
-          label: 'Connect',
-          Icon: Plug,
-        },
-      ],
-    },
-    ...baseGroups,
-  ];
-  const items = groups.flatMap((group) => [
-    ...group.items,
-    ...group.items.flatMap((item) => item.children ?? []),
-  ]);
-  const matched = items.find((item) =>
-    matchesItem(item, location.pathname, location.search),
-  );
-  const overview = items.find((item) => item.path === '/');
-  const current =
-    surface === 'mobile' &&
-    installation.mode === 'multi' &&
-    location.pathname.startsWith('/providers/') &&
-    overview !== undefined
-      ? overview
-      : matched;
-  return { groups, items, current };
+  const pathname = useRouterState({
+    select: (state) => state.location.pathname,
+  });
+  return {
+    groups: NAV_GROUPS,
+    items: NAV_ITEMS,
+    current: navItemFor(pathname),
+    /** Provider pages, nested under Overview; one provider has Overview only. */
+    providers:
+      installation.mode === 'multi' ? installation.providers : NO_PROVIDERS,
+    /** The provider page that is open. */
+    provider: providerPage(pathname),
+  };
 }

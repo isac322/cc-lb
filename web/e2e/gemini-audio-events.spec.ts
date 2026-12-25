@@ -1,5 +1,6 @@
 import type { RequestEvent } from '../src/lib/api';
 import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
+import { quietUpstreamState } from './fixtures/upstreamState';
 import { expect, test } from './ui-sdk';
 
 for (const width of [1440, 390]) {
@@ -108,8 +109,9 @@ for (const width of [1440, 390]) {
           });
         }
         return json(
-          events.find((event) => url.pathname.endsWith(`/${event.event_id}`)) ??
-            {},
+          events.find(
+            (event) => event.event_id === url.searchParams.get('id'),
+          ) ?? {},
         );
       }
       if (url.pathname === '/admin/v1/upstreams') return json({ upstreams: [] });
@@ -124,14 +126,16 @@ for (const width of [1440, 390]) {
           uptime_secs: 1,
         });
       }
-      return json({});
+      return json(quietUpstreamState(url.pathname) ?? {});
     });
 
     await page.goto('/logs?event_kind=audio');
-    await expect(page.getByLabel('View request gemini-live')).toBeVisible();
-    await expect(
-      page.getByLabel('View request gemini-understanding'),
-    ).toBeVisible();
+    const requestRow = (id: string) =>
+      page.locator(`tr[data-request-id="${id}"]`);
+    // The time cell: other cells offer a filter button under the pointer.
+    const openRow = (id: string) => requestRow(id).locator('td').first().click();
+    await expect(requestRow('gemini-live')).toBeVisible();
+    await expect(requestRow('gemini-understanding')).toBeVisible();
     for (const endpoint of ['recent', 'histogram', 'stream']) {
       await expect
         .poll(() =>
@@ -144,23 +148,35 @@ for (const width of [1440, 390]) {
         .toBe(true);
     }
 
-    await page.getByLabel('View request gemini-understanding').click();
-    const drawer = page.getByRole('dialog');
+    await openRow('gemini-understanding');
+    const drawer = page
+      .getByRole('complementary', { name: 'Request details' })
+      .or(page.getByRole('dialog'));
+    const openGroup = (name: RegExp) =>
+      drawer.getByRole('button', { name }).first().click();
+    await openGroup(/^Client/);
     await expect(drawer.getByText('Audio understanding')).toBeVisible();
     await expect(
       drawer.getByRole('row', { name: 'of which audio 107' }),
     ).toBeVisible();
     await expect(
-      drawer.getByRole('row', { name: 'Input 110 74%' }),
+      drawer.getByRole('row', { name: 'Uncached input 110 74%' }),
     ).toBeVisible();
     await page.keyboard.press('Escape');
-    await expect(drawer).toBeHidden();
+    await expect(drawer).toHaveCount(0);
 
-    await page.getByLabel('View request gemini-live').click();
+    await openRow('gemini-live');
+    await openGroup(/^Client/);
     await expect(drawer.getByText('Live conversation')).toBeVisible();
     await expect(drawer.getByText('List price unavailable')).toBeVisible();
     await expect(drawer.getByText('No cost', { exact: true })).toHaveCount(0);
     await expect(drawer.getByText('First response')).toBeVisible();
+    // A turning chevron is wider than its box: measure the settled drawer.
+    await drawer.evaluate((root) =>
+      Promise.all(
+        root.getAnimations({ subtree: true }).map(({ finished }) => finished),
+      ),
+    );
     const overflow = await drawer.evaluate((root) =>
       [root, ...root.querySelectorAll('table, section')].some(
         (element) => element.scrollWidth > element.clientWidth + 1,

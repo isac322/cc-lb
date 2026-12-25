@@ -2,7 +2,6 @@ import type {
   PeriodUnknownQuotaMeter,
   PoolHistoryWindowResponse,
   QuotaSnapshot,
-  SeriesResponseItem,
 } from '../../lib/api';
 import {
   isXaiQuotaWindow,
@@ -10,7 +9,6 @@ import {
   XAI_QUOTA_WINDOWS,
 } from '../../lib/api';
 import type { ProviderFamily } from '../../lib/providers';
-import { quotaPacePct } from '../../lib/quotaSeverity';
 import { selectCodexCredits } from './codexCredits';
 
 /**
@@ -49,12 +47,6 @@ function orderedWindows(latestWindows: readonly QuotaSnapshot[]): string[] {
   ];
 }
 
-export interface VisibleGraphWindowsInput {
-  latestWindows: readonly QuotaSnapshot[] | undefined;
-  series: readonly SeriesResponseItem[] | undefined;
-  sinceUnixSecs: number;
-}
-
 export interface QuotaCardSnapshotsInput {
   latestWindows: readonly QuotaSnapshot[] | undefined;
   provider?: ProviderFamily;
@@ -64,20 +56,6 @@ export interface QuotaCardSnapshotsInput {
   creditNowUnixMillis?: number;
 }
 
-/**
- * Freshness gate. `observed_at_unix_millis` is in MILLISECONDS; every range
- * threshold in this module is in SECONDS, so the threshold is scaled here.
- */
-export function isObservedAtOrAfter(
-  observedAtUnixMillis: number | null | undefined,
-  thresholdUnixSecs: number,
-): boolean {
-  return (
-    observedAtUnixMillis != null &&
-    observedAtUnixMillis >= thresholdUnixSecs * 1000
-  );
-}
-
 export function hasReportedXaiQuota(snap: QuotaSnapshot | undefined): boolean {
   return (
     snap != null &&
@@ -85,40 +63,6 @@ export function hasReportedXaiQuota(snap: QuotaSnapshot | undefined): boolean {
     (snap.state === 'fresh' || snap.state === 'stale') &&
     snap.utilization != null &&
     Number.isFinite(snap.utilization)
-  );
-}
-
-/**
- * True when the series carries at least one bucket that actually starts inside
- * the selected range. A left-anchor bucket (before `sinceUnixSecs`) does not
- * count: it only exists to seed step interpolation and has no in-range change.
- */
-export function seriesHasInRangeData(
-  series: readonly SeriesResponseItem[] | undefined,
-  window: string,
-  sinceUnixSecs: number,
-  requireUtilization = false,
-): boolean {
-  if (!series) return false;
-  return series.some(
-    (item) =>
-      item.window === window &&
-      (item.buckets.some(
-        (bucket) =>
-          bucket.bucket_start_unix_secs >= sinceUnixSecs &&
-          (!requireUtilization ||
-            (bucket.utilization_last != null &&
-              Number.isFinite(bucket.utilization_last))),
-      ) ||
-        (requireUtilization &&
-          item.markers.some(
-            (marker) =>
-              marker.kind === 'account_gap' &&
-              marker.to_unix_secs != null &&
-              marker.to_unix_secs >= sinceUnixSecs &&
-              marker.resume_utilization != null &&
-              Number.isFinite(marker.resume_utilization),
-          ))),
   );
 }
 
@@ -133,44 +77,12 @@ export function isOverageActive(snap: QuotaSnapshot): boolean {
 }
 
 /**
- * Windows the detail chart should draw for the selected range: a window is
- * visible only when its latest observation lands inside the range AND the
- * series has in-range data. Overage additionally requires an active budget.
- */
-export function selectVisibleGraphWindows({
-  latestWindows,
-  series,
-  sinceUnixSecs,
-}: VisibleGraphWindowsInput): string[] {
-  if (!latestWindows) return [];
-  const byWindow = new Map<string, QuotaSnapshot>(
-    latestWindows.map((snap) => [snap.window, snap]),
-  );
-  return orderedWindows(latestWindows).filter((window) => {
-    const snap = byWindow.get(window);
-    if (!snap) return false;
-    if (window === 'unified') return false;
-    if (snap.credits != null) return false;
-    if (snap.state === 'absent' || snap.state === 'unobserved') return false;
-    const xai = isXaiQuotaWindow(window);
-    if (xai && !hasReportedXaiQuota(snap)) return false;
-    if (!isObservedAtOrAfter(snap.observed_at_unix_millis, sinceUnixSecs)) {
-      return false;
-    }
-    if (!seriesHasInRangeData(series, window, sinceUnixSecs, xai)) return false;
-    if (window === 'overage') return isOverageActive(snap);
-    return true;
-  });
-}
-
-/**
  * Neutral status of a Gemini model-family window kept beside its group's
  * reported sibling: `not-reported` when the latest enumeration returned it
  * `absent`, `no-reading` when it is `unobserved` or missing.
  */
 export type GeminiGroupPlaceholderState = 'not-reported' | 'no-reading';
 
-/** Visible status copy for each placeholder state, shared by every surface. */
 export const GEMINI_GROUP_PLACEHOLDER_TEXT: Readonly<
   Record<GeminiGroupPlaceholderState, string>
 > = {
@@ -254,79 +166,6 @@ export function geminiRetainedReading(
   return own.observed_at_unix_millis < newest;
 }
 
-/** One upstream's `/latest` reading, as the pool's retained-reading count needs it. */
-export interface PoolRetentionRow {
-  upstream: { id: string; enabled?: boolean };
-  windows: readonly QuotaSnapshot[];
-  periodUnknownMeters: readonly PeriodUnknownQuotaMeter[];
-}
-
-/** Per-upstream `/latest` rows behind a pool card, with that query's state. */
-export interface PoolRetentionSource {
-  rows: readonly PoolRetentionRow[];
-  pending: boolean;
-  error: boolean;
-}
-
-/** Pool caption when `/latest` failed, so retained readings went unchecked. */
-export const POOL_RETENTION_UNAVAILABLE_TEXT =
-  "Couldn't check for retained readings";
-
-/**
- * How many enabled accounts' `/latest` readings are retained from an earlier
- * poll (`geminiRetainedReading`), per Gemini group window. It reads `/latest`
- * alone: a fact about the accounts, not about the separately polled pool
- * figure. Empty while `/latest` is pending or failed.
- */
-export function poolRetainedAccounts(
-  source: PoolRetentionSource | undefined,
-): ReadonlyMap<string, number> {
-  const counts = new Map<string, number>();
-  if (!source || source.pending || source.error) return counts;
-  for (const row of source.rows) {
-    if (row.upstream.enabled === false) continue;
-    for (const snap of row.windows) {
-      if (
-        geminiRetainedReading(row.windows, row.periodUnknownMeters, snap.window)
-      ) {
-        counts.set(snap.window, (counts.get(snap.window) ?? 0) + 1);
-      }
-    }
-  }
-  return counts;
-}
-
-/**
- * Pool counterpart of `geminiGroupPlaceholderState`: Gemini group windows
- * left out of the pool while their same-group sibling is shown. The legend
- * keeps them as a neutral status, never a chart series or a value inferred
- * from the sibling. `not-reported` when the live pool readout confirms no
- * eligible account; otherwise `no-reading`. Empty while loading.
- */
-export function poolGroupPlaceholders(
-  defaults: readonly string[],
-  visibleWindows: readonly string[],
-  history: readonly PoolHistoryWindowResponse[] | undefined,
-  loading: boolean,
-): Partial<Record<string, GeminiGroupPlaceholderState>> {
-  const placeholders: Partial<Record<string, GeminiGroupPlaceholderState>> = {};
-  if (loading) return placeholders;
-  for (const window of defaults) {
-    const sibling = geminiGroupSibling(window);
-    if (
-      sibling == null ||
-      visibleWindows.includes(window) ||
-      !visibleWindows.includes(sibling)
-    ) {
-      continue;
-    }
-    const live = history?.find((entry) => entry.window === window)?.current;
-    placeholders[window] =
-      live?.eligible_upstreams === 0 ? 'not-reported' : 'no-reading';
-  }
-  return placeholders;
-}
-
 /** Meta reports that the Muse Code account has no active plan. */
 export function isSubscriptionInactive(
   windows: readonly QuotaSnapshot[] | undefined,
@@ -355,6 +194,7 @@ const MISSING_WINDOW_SNAPSHOT: Omit<QuotaSnapshot, 'window'> = {
 };
 
 /**
+ * The windows to show, in reading order, from what the
  * API reports for the upstream. Proven-absent windows are hidden, except a
  * Gemini group window kept as a placeholder beside its reported sibling
  * (`geminiGroupPlaceholderState`; a missing one is synthesized as
@@ -423,32 +263,6 @@ export function selectQuotaCardSnapshots({
   return result;
 }
 
-/** Keep the legend and the actual row's pace tick on the same eligibility rule. */
-export function quotaCardPacePct(
-  snap: QuotaSnapshot,
-  nowUnixSecs: number,
-): number | null {
-  if (
-    snap.window === 'overage' ||
-    snap.credits != null ||
-    snap.state === 'unobserved' ||
-    snap.state === 'absent' ||
-    snap.utilization == null ||
-    snap.resets_at_unix_secs == null ||
-    snap.resets_at_unix_secs <= nowUnixSecs
-  ) {
-    return null;
-  }
-  return quotaPacePct(snap.window, snap.resets_at_unix_secs, nowUnixSecs);
-}
-
-export function hasQuotaCardPace(
-  snap: QuotaSnapshot,
-  nowUnixSecs: number,
-): boolean {
-  return quotaCardPacePct(snap, nowUnixSecs) != null;
-}
-
 const CANONICAL_WINDOWS: Record<ProviderFamily, readonly string[]> = {
   anthropic: ['5h', '7d'],
   openai: ['5h', '7d'],
@@ -481,4 +295,35 @@ export function selectQuotaDetailState({
     return 'not-offered';
   }
   return 'no-reading';
+}
+
+/**
+ * Pool counterpart of `geminiGroupPlaceholderState`: Gemini group windows
+ * left out of the pool while their same-group sibling is shown. The legend
+ * keeps them as a neutral status, never a chart series or a value inferred
+ * from the sibling. `not-reported` when the live pool readout confirms no
+ * eligible account; otherwise `no-reading`. Empty while loading.
+ */
+export function poolGroupPlaceholders(
+  defaults: readonly string[],
+  visibleWindows: readonly string[],
+  history: readonly PoolHistoryWindowResponse[] | undefined,
+  loading: boolean,
+): Partial<Record<string, GeminiGroupPlaceholderState>> {
+  const placeholders: Partial<Record<string, GeminiGroupPlaceholderState>> = {};
+  if (loading) return placeholders;
+  for (const window of defaults) {
+    const sibling = geminiGroupSibling(window);
+    if (
+      sibling == null ||
+      visibleWindows.includes(window) ||
+      !visibleWindows.includes(sibling)
+    ) {
+      continue;
+    }
+    const live = history?.find((entry) => entry.window === window)?.current;
+    placeholders[window] =
+      live?.eligible_upstreams === 0 ? 'not-reported' : 'no-reading';
+  }
+  return placeholders;
 }

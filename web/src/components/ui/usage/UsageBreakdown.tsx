@@ -1,6 +1,6 @@
 import { Fragment } from 'react';
-import { fmtN, formatCostMicros } from '../../../lib/format';
 import { hasMediaUnits } from '../../../lib/mediaUsage';
+import { share, useNumbers } from '../../../lib/numbers';
 import type { RequestEventWithPhase } from '../../../lib/RequestEventTypes';
 import { StackedBar } from '../StackedBar';
 import { USAGE_CATEGORIES, type UsageCategoryKey } from './sliceColors';
@@ -33,6 +33,7 @@ function UsageBreakdown({
   ariaLabel: string;
   emptyMessage: string;
 }) {
+  const { exact } = useNumbers();
   const sum = rows.reduce((acc, row) => acc + row.value, 0);
   if (rows.length === 0 || sum <= 0) {
     return <p className="text-body-sm text-text-muted">{emptyMessage}</p>;
@@ -64,7 +65,7 @@ function UsageBreakdown({
                   {row.formatted}
                 </td>
                 <td className="w-10 py-0.5 text-right text-text-faint">
-                  {Math.round((row.value / sum) * 100)}%
+                  {share(row.value / sum)}
                 </td>
               </tr>
               {row.audio != null ? (
@@ -73,7 +74,7 @@ function UsageBreakdown({
                     of which audio
                   </td>
                   <td className="py-0.5 text-right text-text-muted whitespace-nowrap">
-                    {fmtN(row.audio)}
+                    {exact(row.audio)}
                   </td>
                   <td className="w-10" />
                 </tr>
@@ -94,6 +95,7 @@ function UsageBreakdown({
 }
 
 export function TokenBreakdown({ event }: { event: RequestEventWithPhase }) {
+  const { exact } = useNumbers();
   const tokens: Record<UsageCategoryKey, number> = {
     cache_read: event.cache_read_input_tokens ?? 0,
     cache_create_5m: event.cache_creation_input_tokens_5m ?? 0,
@@ -122,7 +124,7 @@ export function TokenBreakdown({ event }: { event: RequestEventWithPhase }) {
     audio: audio[category.key],
   }))
     .filter((row) => row.value > 0)
-    .map((row) => ({ ...row, formatted: fmtN(row.value) }));
+    .map((row) => ({ ...row, formatted: exact(row.value) }));
   if (residualCacheWrite > 0) {
     const inputIdx = rows.findIndex((row) => row.key === 'input');
     const writeRow = {
@@ -130,7 +132,7 @@ export function TokenBreakdown({ event }: { event: RequestEventWithPhase }) {
       label: 'Cache write',
       value: residualCacheWrite,
       color: 'var(--color-series-cache-create-5m)',
-      formatted: fmtN(residualCacheWrite),
+      formatted: exact(residualCacheWrite),
     };
     if (inputIdx >= 0) rows.splice(inputIdx, 0, writeRow);
     else rows.push(writeRow);
@@ -143,7 +145,7 @@ export function TokenBreakdown({ event }: { event: RequestEventWithPhase }) {
       label: 'Tool-use prompt',
       color: 'var(--color-series-input)',
       value: toolPrompt,
-      formatted: fmtN(toolPrompt),
+      formatted: exact(toolPrompt),
       audio: event.tool_use_prompt_audio_tokens,
     });
   }
@@ -152,7 +154,7 @@ export function TokenBreakdown({ event }: { event: RequestEventWithPhase }) {
   return (
     <UsageBreakdown
       rows={rows}
-      total={fmtN(totalTokens)}
+      total={exact(totalTokens)}
       ariaLabel="Token usage"
       emptyMessage="No token usage"
     />
@@ -160,6 +162,7 @@ export function TokenBreakdown({ event }: { event: RequestEventWithPhase }) {
 }
 
 export function CostBreakdown({ event }: { event: RequestEventWithPhase }) {
+  const { requestCost } = useNumbers();
   const micros: Record<UsageCategoryKey, number> = {
     cache_read: event.cost_cache_read_micros ?? 0,
     cache_create_5m: event.cost_cache_creation_5m_micros ?? 0,
@@ -182,7 +185,7 @@ export function CostBreakdown({ event }: { event: RequestEventWithPhase }) {
     color: category.color as string,
   }))
     .filter((row) => row.value > 0)
-    .map((row) => ({ ...row, formatted: formatCostMicros(row.value) }));
+    .map((row) => ({ ...row, formatted: requestCost(row.value) }));
   if (residualCacheWrite > 0) {
     const inputIdx = rows.findIndex((row) => row.key === 'input');
     const writeRow = {
@@ -190,7 +193,7 @@ export function CostBreakdown({ event }: { event: RequestEventWithPhase }) {
       label: 'Cache write',
       value: residualCacheWrite,
       color: 'var(--color-series-cache-create-5m)',
-      formatted: formatCostMicros(residualCacheWrite),
+      formatted: requestCost(residualCacheWrite),
     };
     if (inputIdx >= 0) rows.splice(inputIdx, 0, writeRow);
     else rows.push(writeRow);
@@ -208,7 +211,7 @@ export function CostBreakdown({ event }: { event: RequestEventWithPhase }) {
         label: 'Media and tools',
         value: unitMicros,
         color: 'var(--color-neutral)',
-        formatted: formatCostMicros(unitMicros),
+        formatted: requestCost(unitMicros),
       });
     }
   }
@@ -230,7 +233,7 @@ export function CostBreakdown({ event }: { event: RequestEventWithPhase }) {
         <dl className="flex flex-wrap justify-between gap-2 text-body-sm tabular-nums">
           <dt className="text-text-muted">Total</dt>
           <dd className="font-medium text-text">
-            {formatCostMicros(event.cost_usd_micros)}
+            {requestCost(event.cost_usd_micros)}
           </dd>
         </dl>
         <p className="text-body-sm text-text-muted">
@@ -247,7 +250,7 @@ export function CostBreakdown({ event }: { event: RequestEventWithPhase }) {
   return (
     <UsageBreakdown
       rows={rows}
-      total={`${event.cost_usd_micros == null ? '+' : ''}${formatCostMicros(totalMicros)}`}
+      total={`${event.cost_usd_micros == null ? '+' : ''}${requestCost(totalMicros)}`}
       totalLabel={event.cost_usd_micros == null ? 'Partly priced' : 'Total'}
       ariaLabel="Cost breakdown"
       emptyMessage="No cost"

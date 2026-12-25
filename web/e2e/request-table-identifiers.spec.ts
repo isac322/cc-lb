@@ -1,5 +1,6 @@
 import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
-import { expect, test, uiSdkFor, type Page } from './ui-sdk';
+import { quietUpstreamState } from './fixtures/upstreamState';
+import { expect, type Page, test } from './ui-sdk';
 
 // Sanitized admin event shapes captured during dashboard QA (2026-11-15).
 // Provider/model/status values are independent of the table's layout helpers.
@@ -56,161 +57,134 @@ for (const theme of ['light', 'dark']) {
         if (path === '/admin/v1/upstreams') return json({ upstreams: rows.map((row, index) => ({ id: row.upstream_id, name: row.upstream_name, kind: ['openai_oauth', 'gemini_oauth', 'anthropic_oauth'][index], enabled: true, spec_revision: 1, base_url: null, warmup_enabled: false, warmup_dialect_plugin: null, status: { last_apply_error: null, last_apply_at_unix_secs: null, last_warmup_at_unix_secs: null } })) });
         if (path === '/admin/health') return json({ status: 'ok', version: 'fixture', git_sha: 'fixture', uptime_secs: 1 });
         if (path === '/admin/v1/upstreams/oauth/status') return json({ upstreams: [] });
-        return json({});
+        return json(quietUpstreamState(path) ?? {});
       });
+      const requestRow = (id: string) =>
+        page.locator(`tr[data-request-id="${id}"]`);
+      // The time cell: other cells offer a filter button under the pointer.
+      const openRow = (id: string) =>
+        requestRow(id).locator('td').first().click();
+      const phone = width < 640;
+
       await page.goto(`/logs?${logsFilters}`);
-      await expect(page.getByRole('row', { name: 'View request captured-gemini', exact: true })).toBeVisible();
+      await expect(requestRow('captured-gemini')).toBeVisible();
       await page.evaluate(() => document.fonts.ready);
-      expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
-      const codexRow = page.getByRole('row', { name: 'View request captured-openai', exact: true });
-      await expect(codexRow.getByText(/^(Codex|2\.1\.3|sub|child)$/)).toHaveCount(0);
-      await expect(codexRow.getByText('main', { exact: true })).toBeVisible();
-      await expect(codexRow.locator('[title="shared-id"]')).toBeVisible();
-      await expect(codexRow.locator('[title="raw-openai"]')).toHaveCount(0);
-      const geminiRow = page.getByRole('row', { name: 'View request captured-gemini', exact: true });
-      await expect(geminiRow.getByText('Ambiguous', { exact: true })).toHaveCount(0);
-      await expect(geminiRow.locator('[title="only-api-id"]')).toBeVisible();
-      const legacyRow = page.getByRole('row', { name: 'View request anthropic-control', exact: true });
-      await expect(legacyRow.getByText('review', { exact: true })).toBeVisible();
-      await expect(legacyRow.locator('[title="shared-id"]')).toBeVisible();
-      await expect(page.getByRole('columnheader', { name: 'Harness' })).toHaveCount(0);
+      expect(
+        await page.evaluate(
+          () => document.documentElement.scrollWidth <= window.innerWidth,
+        ),
+      ).toBe(true);
+
+      // DOM text alone does not prove that the operator can read it: measure
+      // the distinguishing provider and version against every clipping box.
       for (const row of rows) {
-        const rendered = page.getByRole('row', { name: `View request ${row.event_id}`, exact: true });
-        if (width === 390) {
-          // Phones retain their existing card arrangement and full facts in
-          // the drawer; the readable-column regression targets tablet tables.
-          await expect(rendered.locator(`[title="${row.model}"]`)).toBeVisible();
-          await rendered.click();
-          const drawer = page.getByRole('dialog', { name: 'Request detail' });
-          await expect(drawer).toBeVisible();
-          await expect(drawer.getByText(row.model, { exact: true })).toBeVisible();
-          await expect(drawer.getByText(row.upstream_name, { exact: true }).first()).toBeVisible();
-          await page.keyboard.press('Escape');
-          await expect(drawer).toHaveCount(0);
-          if (!hasLogsFilters(page, logsFilters)) {
-            throw new Error('Closing Request detail changed Logs filters');
-          }
-          continue;
-        }
-        // DOM text and title alone do not prove that the operator can read it.
-        // Measure the text range through the distinguishing provider/version.
-        for (const [title, prefix] of [
-          [row.upstream_name, row.upstream_name.startsWith('dashboard-') ? row.upstream_name.slice(0, 11) : 'anthropic'],
-          [row.model, row.model.replace(/^claude-/, '').slice(0, 11)],
-        ]) {
-          const cells = rendered.locator(`[title="${title}"]`);
-          for (const cell of await cells.all()) {
-            const visible = await cell.evaluate((element, prefix) => {
-              const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
-              let node = walker.nextNode();
-              while (node && !node.textContent?.includes(prefix)) node = walker.nextNode();
-              if (!node) return false;
-              const range = document.createRange();
-              const start = node.textContent!.indexOf(prefix);
-              range.setStart(node, start);
-              range.setEnd(node, start + prefix.length);
-              const text = range.getBoundingClientRect();
-              for (let ancestor: Element | null = element; ancestor && ancestor.tagName !== 'TR'; ancestor = ancestor.parentElement) {
-                const style = getComputedStyle(ancestor);
-                if (style.overflowX === 'hidden' || style.overflowX === 'clip') {
-                  const bounds = ancestor.getBoundingClientRect();
-                  const right = bounds.right - parseFloat(style.paddingRight);
-                  if (text.right > right + 1) return false;
-                }
-              }
-              return true;
-            }, prefix);
-            expect(visible, `${width}px ${row.event_id}: ${prefix} must be painted`).toBe(true);
-          }
-          expect(await cells.count()).toBeGreaterThan(0);
+        const model = row.model.replace(/^claude-/, '');
+        for (const text of [row.upstream_name, model]) {
+          const cell = requestRow(row.event_id)
+            .getByText(text, { exact: true })
+            .first();
+          const prefix = text.startsWith('dashboard-') ? text.slice(0, 11) : text;
+          const visible = await cell.evaluate((element, prefix) => {
+            const node = document
+              .createTreeWalker(element, NodeFilter.SHOW_TEXT)
+              .nextNode();
+            if (!node) return false;
+            const range = document.createRange();
+            range.setStart(node, 0);
+            range.setEnd(node, prefix.length);
+            const painted = range.getBoundingClientRect();
+            for (
+              let ancestor: Element | null = element;
+              ancestor && ancestor.tagName !== 'TR';
+              ancestor = ancestor.parentElement
+            ) {
+              const style = getComputedStyle(ancestor);
+              if (style.overflowX !== 'hidden' && style.overflowX !== 'clip')
+                continue;
+              const right =
+                ancestor.getBoundingClientRect().right -
+                Number.parseFloat(style.paddingRight);
+              if (painted.right > right + 1) return false;
+            }
+            return true;
+          }, prefix);
+          expect(visible, `${row.event_id}: ${prefix} must be painted`).toBe(
+            true,
+          );
         }
       }
-      if (width >= 768) {
-        const header = page.locator('thead');
-        const before = await header.boundingBox();
-        expect(before).not.toBeNull();
-        await page.locator('table').evaluate((table) => {
-          let viewport = table.parentElement;
-          while (viewport && !(viewport.scrollHeight > viewport.clientHeight &&
-            ['auto', 'scroll'].includes(getComputedStyle(viewport).overflowY))) {
-            viewport = viewport.parentElement;
-          }
-          if (!viewport) throw new Error('Expected a vertically scrollable request viewport');
-          viewport.scrollTop = 120;
-        });
-        await expect.poll(async () => (await header.boundingBox())?.y).toBe(before!.y);
-      }
-      await page.screenshot({ path: testInfo.outputPath(`identifiers-${width}-${theme}.png`), fullPage: true });
-      await page.getByRole('button', { name: /^Filters/ }).click();
-      await expect(page.getByRole('combobox', { name: /Logical session|Raw thread|Request kind|Missing identity|Endpoint kind/ })).toHaveCount(0);
-      await page.getByRole('combobox', { name: 'Harness', exact: true }).click();
-      const names = ['Claude Code', 'Codex', 'OMP', 'OpenCode', 'Hermes', 'Aside', 'Senpi', 'Muse Code'];
-      for (const name of names) {
-        const option = page.getByRole('option', { name, exact: true });
-        const mark = option.locator('img');
-        await expect(mark).toBeVisible();
-        await expect.poll(() => mark.evaluate((img: HTMLImageElement) => img.naturalWidth)).toBeGreaterThan(0);
-      }
-      const sdk = uiSdkFor(page);
-      await expect.poll(() => sdk.read({
-        component: 'select',
-        label: 'Harness',
-        state: { open: true },
-      })).toHaveLength(1);
-      const codex = page.getByRole('option', { name: 'Codex', exact: true });
-      const src = await codex.locator('img').getAttribute('src');
-      await Promise.all([
-        ...['recent', 'histogram'].map((endpoint) => page.waitForRequest((request) => {
-          const url = new URL(request.url());
-          return url.pathname.endsWith(`/events/${endpoint}`) && url.searchParams.get('harness') === 'codex';
-        })),
-        codex.click(),
-      ]);
-      await expect(legacyRow).toHaveCount(0);
-      await expect.poll(() => sdk.read({
-        component: 'select',
-        label: 'Harness',
-        state: { open: false, value: 'codex' },
-      })).toHaveLength(1);
-      await codexRow.click();
-      const detail = page.getByRole('dialog', { name: 'Request detail' });
-      await expect(detail.getByText('Codex', { exact: true })).toBeVisible();
-      await expect(detail.locator(`img[src="${src}"]`)).toBeVisible();
-      await expect(detail.getByText('2.1.3', { exact: true })).toBeVisible();
-      const openDetail = () => sdk.read({
-        component: 'dialog',
-        label: 'Request detail',
-        state: { open: true },
+      await page.screenshot({
+        path: testInfo.outputPath(`identifiers-${width}-${theme}.png`),
+        fullPage: true,
       });
-      await expect.poll(openDetail).toHaveLength(1);
+
+      // The open request shows its identity in full; closing it leaves the
+      // filters as they were.
+      await openRow('captured-openai');
+      const detail = page
+        .getByRole('complementary', { name: 'Request details' })
+        .or(page.getByRole('dialog'));
+      await detail.getByRole('button', { name: /^Client/ }).first().click();
+      await expect(detail.getByText('Codex 2.1.3')).toBeVisible();
+      await expect(
+        detail.getByRole('button', { name: 'Filter by this thread' }),
+      ).toBeVisible();
       await page.keyboard.press('Escape');
-      await expect.poll(openDetail).toHaveLength(0);
-      if (!hasLogsFilters(page, `${logsFilters}&harness=codex`)) {
-        throw new Error('Closing Request detail changed Logs filters with Harness selected');
-      }
-      await page.getByRole('button', { name: 'Remove harness filter' }).click();
-      await expect(legacyRow).toBeVisible();
-      if (width === 1440 && theme === 'dark') {
-        const harness = { component: 'select', label: 'Harness' };
-        expect(await sdk.act({ target: harness, action: 'setValue', args: ['codex'] })).toEqual({ ok: true });
-        await expect(legacyRow).toHaveCount(0);
-        await expect(codexRow).toBeVisible();
-        await expect.poll(() => hasLogsFilters(page, `${logsFilters}&harness=codex`)).toBe(true);
-        await page.getByRole('button', { name: 'Remove harness filter' }).click();
-        await expect(legacyRow).toBeVisible();
-        await page.getByRole('combobox', { name: 'Session', exact: true }).click();
-        await Promise.all([
+      await expect(detail).toHaveCount(0);
+      expect(hasLogsFilters(page, logsFilters)).toBe(true);
+
+      // Filter by a harness, then by the session both clients report.
+      const requested = (param: string, value: string) =>
+        ['recent', 'histogram'].map((endpoint) =>
           page.waitForRequest((request) => {
             const url = new URL(request.url());
-            return url.pathname.endsWith('/events/recent') &&
-              url.searchParams.get('thread_id') === 'shared-id' &&
-              !url.searchParams.has('harness_session_id');
+            return (
+              url.pathname.endsWith(`/events/${endpoint}`) &&
+              url.searchParams.get(param) === value
+            );
           }),
-          page.getByRole('option').filter({ has: page.locator('[title="shared-id"]') }).click(),
-        ]);
-        await expect(legacyRow).toBeVisible();
-        await expect(codexRow).toHaveCount(0);
+        );
+      if (phone) {
+        await page.getByRole('button', { name: /^Filter/ }).click();
+        await page.getByRole('button', { name: /^Harness/ }).click();
+      } else {
+        await page.getByRole('combobox', { name: 'Filter requests' }).click();
+        await page.getByRole('option', { name: /^Harness/ }).click();
+        await expect(
+          page.getByRole('option', { name: /^Muse Code/ }).locator('img'),
+        ).toBeVisible();
+        const marks = page.getByRole('option').locator('img');
+        for (const mark of await marks.all()) {
+          await expect
+            .poll(() =>
+              mark.evaluate((img: HTMLImageElement) => img.naturalWidth),
+            )
+            .toBeGreaterThan(0);
+        }
       }
+      const byHarness = requested('harness', 'codex');
+      const codex = page
+        .getByRole('option', { name: /^Codex/ })
+        .or(page.getByRole('button', { name: /^Codex/ }));
+      await codex.first().click();
+      await Promise.all(byHarness);
+      if (phone) {
+        await page.getByRole('button', { name: /^Show results/ }).click();
+      }
+      await expect(requestRow('anthropic-control')).toHaveCount(0);
+      await expect
+        .poll(() => hasLogsFilters(page, `${logsFilters}&harness=codex`))
+        .toBe(true);
+
+      const bySession = requested('harness_session_id', 'shared-id');
+      await openRow('captured-openai');
+      await detail
+        .getByRole('button', { name: 'Filter by this session' })
+        .click();
+      await Promise.all(bySession);
+      expect(new URL(page.url()).searchParams.get('session_id')).toBe(
+        'shared-id',
+      );
     });
   }
 }

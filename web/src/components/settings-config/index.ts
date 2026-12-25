@@ -1,1 +1,1 @@
-export { ConfigEditorSection } from './ConfigEditor';
+export { SettingsPage, type SettingsSearchParams } from './SettingsPage';

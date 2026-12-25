@@ -12,6 +12,7 @@ where
 {
     put_then_get(Arc::clone(&backend)).await?;
     update_overwrites(Arc::clone(&backend)).await?;
+    interleaved_refreshes_keep_the_newer_read(Arc::clone(&backend)).await?;
     list_returns_all_sorted(Arc::clone(&backend)).await?;
     missing_returns_none(backend).await
 }
@@ -48,6 +49,81 @@ scenario!(update_overwrites, |storage| async move {
     ensure!(loaded == Some(record), "new observation overwrites row");
     Ok(())
 });
+
+scenario!(
+    interleaved_refreshes_keep_the_newer_read,
+    |storage| async move {
+        let complete = |observed_at_unix_millis, name: &str| OrganizationMetadataRecord {
+            observed_at_unix_millis,
+            organization_name: Some(name.to_owned()),
+            ..record("org-a")
+        };
+        // The profile read failed; `Some(false)` and the cleared values are read.
+        let partial = |observed_at_unix_millis| OrganizationMetadataRecord {
+            organization_name: None,
+            organization_type: None,
+            rate_limit_tier: None,
+            seat_tier: None,
+            has_extra_usage_enabled: None,
+            billing_type: None,
+            subscription_created_at_unix_secs: None,
+            account_email: None,
+            account_display_name: None,
+            account_uuid: None,
+            raw_profile: None,
+            overage_credit_amount_minor_units: None,
+            overage_credit_granted: Some(false),
+            last_error: Some("profile: failed".to_owned()),
+            ..complete(observed_at_unix_millis, "")
+        };
+        // Refreshes that started at 100, 200 and 300, finishing in this order.
+        let newest = complete(300, "newest");
+        for (writes, expected) in [
+            (
+                vec![complete(100, "first"), newest.clone(), partial(200)],
+                newest.clone(),
+            ),
+            (
+                vec![complete(100, "first"), partial(200), newest.clone()],
+                newest.clone(),
+            ),
+            (vec![newest.clone(), complete(200, "late")], newest.clone()),
+            (
+                vec![complete(100, "first"), partial(300), complete(200, "late")],
+                OrganizationMetadataRecord {
+                    overage_credit_amount_minor_units: None,
+                    overage_credit_granted: Some(false),
+                    last_error: Some("profile: failed".to_owned()),
+                    ..complete(300, "first")
+                },
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(case, (writes, expected))| {
+            let own_row = |mut record: OrganizationMetadataRecord| {
+                record.organization_uuid = format!("org-{case}");
+                record
+            };
+            (
+                writes.into_iter().map(own_row).collect::<Vec<_>>(),
+                own_row(expected),
+            )
+        }) {
+            for write in &writes {
+                storage.put_organization_metadata(write).await?;
+            }
+            let stored = storage
+                .get_organization_metadata(&expected.organization_uuid)
+                .await?;
+            ensure!(
+                stored.as_ref() == Some(&expected),
+                "expected {expected:?}, got {stored:?}"
+            );
+        }
+        Ok(())
+    }
+);
 
 scenario!(list_returns_all_sorted, |storage| async move {
     let first = record("org-a");

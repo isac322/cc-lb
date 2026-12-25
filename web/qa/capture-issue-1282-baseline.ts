@@ -12,6 +12,8 @@ import type {
 import { type FixtureState, installFixtures, PRINCIPAL_ID } from '../e2e/issue1282Fixture';
 import { UI_SDK_QA_OUT_DIR, uiSdkFor } from './ui-sdk-browser';
 
+// Pairs of names give the layout before the 2026-12 redesign first, then the new
+// one: a base branch may still serve either.
 const args = process.argv.slice(2);
 const legacyBaseline = args.includes('--legacy-baseline');
 const [appRoot, outputRoot, sourceSha, portArg = '5175'] = args.filter((arg) => arg !== '--legacy-baseline');
@@ -85,8 +87,8 @@ try {
         await page.getByTestId('cache-keepalive-card').getByRole('button', { name: 'Settings', exact: true }).click();
         const drawer = page.getByRole('dialog', { name: /Cache keepalive settings/i });
         await expect(drawer).toBeVisible();
-        const shortLabel = drawer.getByText(/5m \/ 30m|5m TTL/).first();
-        const longLabel = drawer.getByText(/1h \/ 12h|1h TTL/).first();
+        const shortLabel = drawer.getByText(/5m \/ 30m|5m TTL|5- and 30-minute caches/).first();
+        const longLabel = drawer.getByText(/1h \/ 12h|1h TTL|1-hour caches/).first();
         await expect(shortLabel).toBeVisible();
         await expect(longLabel).toBeVisible();
         await expect
@@ -100,7 +102,7 @@ try {
           await expect.poll(() => sdk.read({ component: 'dialog', label: 'Cache keepalive settings', state: { open: true } }), {
             message: 'The SDK should report the keepalive settings drawer as open',
           }).toHaveLength(1);
-          await expect.poll(() => sdk.read({ component: 'switch', label: 'Cache keepalive enabled', state: { checked: true } }), {
+          await expect.poll(() => sdk.read({ component: 'switch', label: 'Keep idle caches alive', state: { checked: true } }), {
             message: 'The SDK should report keepalive as enabled for this principal',
           }).toHaveLength(1);
         }
@@ -115,13 +117,18 @@ try {
         state.referencesFail = true;
         await page.goto(`${origin}/plugins`);
         const count = page.getByTestId('plugin-count-slot');
-        await expect(count).toHaveText(/^(Unavailable|0 available · 0 not used anywhere)$/);
         await expect(
           page
             .getByRole('alert')
             .or(page.getByText('No plugins uploaded.', { exact: true }))
             .first(),
         ).toBeVisible();
+        // The new layout has no count line, so a failed read cannot show one.
+        let countText: string | null = null;
+        if (await count.count() > 0) {
+          await expect(count).toHaveText(/^(Unavailable|0 available · 0 not used anywhere)$/);
+          countText = await count.innerText();
+        }
         if (sdk) {
           await expect.poll(async () => {
             const buttons = await sdk.read({ component: 'button', label: 'Retry' });
@@ -132,16 +139,17 @@ try {
         await page.screenshot({ path: resolve(outputRoot, catalogFile) });
         localCaptures.push({
           state: 'plugin-catalog-initial-error', width, height, theme, file: catalogFile,
-          countText: await count.innerText(), alertCount: await page.getByRole('alert').count(),
+          countText, alertCount: await page.getByRole('alert').count(),
         });
 
         state.registry = 'populated';
         await page.goto(`${origin}/plugins?plugin=plugin-1`);
-        await expect(page.getByRole('heading', { name: 'Used by', exact: true })).toBeVisible();
+        await expect(page.getByRole('heading', { name: /^(Used by|Where it is used)$/ })).toBeVisible();
         await expect(
           page
             .getByTestId('plugin-used-by-slot')
             .getByRole('alert')
+            .or(page.getByRole('alert').filter({ hasText: 'Could not load where it is used' }))
             .or(page.getByText('This plugin is uploaded but not used anywhere yet.', { exact: true }))
             .first(),
         ).toBeVisible();

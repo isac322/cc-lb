@@ -10,6 +10,8 @@ export type ConfigSchema = Record<string, unknown>;
 
 export const OPAQUE_STORAGE_URL_SENTINEL =
   '__CC_LB_STORAGE_URL_UNCHANGED__' as const;
+/** Stands in a saved version for a URL that may carry a credential. */
+export const HIDDEN_URL_MARKER = '__CC_LB_HIDDEN_URL__' as const;
 export const ANTIGRAVITY_CLIENT_SECRET_PATH = 'oauth.antigravity.client_secret';
 
 export type ConfigEditorLeafKind =
@@ -53,6 +55,8 @@ export const CONFIG_EDITOR_CATEGORIES = [
       'bulkhead',
       'prompt_cache_shadow',
       'limit_reservation_ttl',
+      'openai_oauth_compat',
+      'subscription_quota',
     ],
   },
   {
@@ -60,20 +64,13 @@ export const CONFIG_EDITOR_CATEGORIES = [
     label: 'Identity & access',
     description:
       'Admin authentication, proxy keys, inbound federation (OIDC), upstream workload identity (WIF), and OAuth.',
-    roots: [
-      'admin',
-      'proxy_keys',
-      'federation',
-      'upstream_wif',
-      'oauth',
-      'openai_oauth_compat',
-    ],
+    roots: ['admin', 'proxy_keys', 'federation', 'upstream_wif', 'oauth'],
   },
   {
     id: 'quota',
-    label: 'Pricing & quotas',
-    description: 'Price catalog and subscription quota collection.',
-    roots: ['price_catalog', 'subscription_quota'],
+    label: 'Pricing',
+    description: 'Price catalog.',
+    roots: ['price_catalog'],
   },
   {
     id: 'runtime',
@@ -92,6 +89,8 @@ export type ConfigPathMatcher = string;
 export interface ConfigEditorDanger {
   path: ConfigPathMatcher;
   impact: string;
+  /** The value that has none of this impact. */
+  safe?: boolean;
 }
 
 export interface ConfigEditorSectionMetadata {
@@ -118,13 +117,11 @@ export const CONFIG_EDITOR_SECTIONS = [
     danger: [
       {
         path: 'listener.admin_addr',
-        impact:
-          'Changing the admin bind address can cut off access to this console.',
+        impact: 'A wrong address cuts off this console.',
       },
       {
         path: 'listener.proxy_addr',
-        impact:
-          'Changing the proxy bind address moves every client-facing endpoint.',
+        impact: 'Every client has to use the new address.',
       },
     ],
   },
@@ -138,8 +135,7 @@ export const CONFIG_EDITOR_SECTIONS = [
     danger: [
       {
         path: 'listener.tls.*_path',
-        impact:
-          'A wrong certificate or key path prevents the proxy listener from starting.',
+        impact: 'A wrong path stops the proxy from starting.',
       },
     ],
   },
@@ -171,18 +167,15 @@ export const CONFIG_EDITOR_SECTIONS = [
     danger: [
       {
         path: 'storage.kind',
-        impact:
-          'Switching the storage backend does not migrate data; existing state stays in the old backend.',
+        impact: 'Data is not moved to the new database.',
       },
       {
         path: 'storage.url',
-        impact:
-          'A wrong storage URL prevents the proxy from reaching its state store.',
+        impact: 'A wrong URL stops cc-lb from starting.',
       },
       {
         path: 'storage.path',
-        impact:
-          'A wrong database path prevents the proxy from finding its state store.',
+        impact: 'A wrong path starts an empty database.',
       },
     ],
   },
@@ -196,8 +189,7 @@ export const CONFIG_EDITOR_SECTIONS = [
     danger: [
       {
         path: 'storage.pool.listener_url',
-        impact:
-          'A wrong listener URL breaks LISTEN/NOTIFY sync or prevents migrations and startup validation.',
+        impact: 'A wrong URL stops startup and updates between instances.',
       },
     ],
   },
@@ -211,8 +203,7 @@ export const CONFIG_EDITOR_SECTIONS = [
     danger: [
       {
         path: 'aead.key_env',
-        impact:
-          'A wrong key variable makes previously stored secrets undecryptable.',
+        impact: 'A wrong key makes stored secrets unreadable.',
       },
     ],
   },
@@ -376,7 +367,7 @@ export const CONFIG_EDITOR_SECTIONS = [
   },
   {
     id: 'subscription-quota-freshness',
-    categoryId: 'quota',
+    categoryId: 'routing',
     label: 'Subscription quota freshness',
     description: 'How fresh subscription quota data must be for routing.',
     paths: ['subscription_quota.routing_max_staleness_secs'],
@@ -385,7 +376,7 @@ export const CONFIG_EDITOR_SECTIONS = [
   },
   {
     id: 'writer-pipeline',
-    categoryId: 'quota',
+    categoryId: 'routing',
     label: 'Writer pipeline',
     description: 'Batching for the subscription quota writer.',
     paths: ['subscription_quota.writer_*'],
@@ -402,13 +393,13 @@ export const CONFIG_EDITOR_SECTIONS = [
     danger: [
       {
         path: 'observability.log_redaction',
-        impact:
-          'Disabling log redaction can write credentials and tokens to logs.',
+        impact: 'Secrets can end up in the logs.',
+        safe: true,
       },
       {
         path: 'observability.user_prompt_redaction',
-        impact:
-          'Disabling prompt redaction stores user prompt text in plain form.',
+        impact: 'Prompts end up in the logs.',
+        safe: true,
       },
     ],
   },
@@ -466,7 +457,7 @@ export const CONFIG_EDITOR_SECTIONS = [
   },
   {
     id: 'openai-oauth-compat',
-    categoryId: 'identity',
+    categoryId: 'routing',
     label: 'OpenAI API compatibility',
     description:
       'How public OpenAI API options are handled on ChatGPT subscription upstreams.',
@@ -485,8 +476,8 @@ export const CONFIG_EDITOR_SECTIONS = [
     danger: [
       {
         path: 'federation.allow_loopback_jwks_http',
-        impact:
-          'Allowing loopback HTTP OIDC/JWKS URLs is intended for local testing only.',
+        impact: 'For local testing only.',
+        safe: false,
       },
     ],
   },
@@ -501,13 +492,11 @@ export const CONFIG_EDITOR_SECTIONS = [
     danger: [
       {
         path: 'upstream_wif.allow_cloud_metadata',
-        impact:
-          'Allows reading cloud instance metadata endpoints for workload tokens.',
+        impact: 'Workload tokens can then read cloud instance metadata.',
       },
       {
         path: 'upstream_wif.allowed_upstream_hosts',
-        impact:
-          'Permits overriding default upstream provider HTTPS token/API hosts.',
+        impact: "Tokens can then go to hosts other than the provider's.",
       },
     ],
   },
@@ -523,7 +512,7 @@ export const CONFIG_EDITOR_SECTIONS = [
       {
         path: 'proxy_keys.disabled',
         impact:
-          'Enabling this blocks all static proxy key authentication and prevents issuing new proxy keys until disabled again. Existing keys are preserved and not revoked.',
+          'Turning this off stops every client that signs in with a proxy key.',
       },
     ],
   },
@@ -589,6 +578,8 @@ export interface ConfigLeafClassification {
   advanced: boolean;
   dangerous: boolean;
   dangerImpact: string | null;
+  /** The value without the danger, when there is one. */
+  safeValue?: boolean;
   presentation: ConfigLeafPresentation;
   unit: ConfigLeafUnit | null;
 }
@@ -686,11 +677,25 @@ const KIND_PRESENTATION: Record<ConfigEditorLeafKind, ConfigLeafPresentation> =
     unknown: 'unknown',
   };
 
+const classificationCache = new Map<string, ConfigLeafClassification>();
+
+/** Every edit asks this of every setting, so each answer is worked out once. */
 export function classifyConfigLeaf(
   path: string | ConfigPath,
   kind?: ConfigEditorLeafKind,
 ): ConfigLeafClassification {
-  const segments = parseConfigPath(path);
+  const key = `${kind ?? ''}:${typeof path === 'string' ? path : configPathToString(path)}`;
+  const cached = classificationCache.get(key);
+  if (cached) return cached;
+  const classification = matchClassification(parseConfigPath(path), kind);
+  classificationCache.set(key, classification);
+  return classification;
+}
+
+function matchClassification(
+  segments: readonly ConfigPathSegment[],
+  kind: ConfigEditorLeafKind | undefined,
+): ConfigLeafClassification {
   let sectionId: string | null = null;
   let advanced = false;
   for (const section of CONFIG_EDITOR_SECTION_LIST) {
@@ -726,10 +731,12 @@ export function classifyConfigLeaf(
         'runtime')
       : (CONFIG_EDITOR_CATEGORIES.at(-1)?.id ?? 'runtime'));
   let dangerImpact: string | null = null;
+  let safeValue: boolean | undefined;
   for (const entry of CONFIG_EDITOR_SECTION_LIST) {
     for (const danger of entry.danger) {
       if (matchPathSegments(danger.path.split('.'), segments)) {
         dangerImpact = danger.impact;
+        safeValue = danger.safe;
         break;
       }
     }
@@ -754,6 +761,7 @@ export function classifyConfigLeaf(
     advanced,
     dangerous: dangerImpact !== null,
     dangerImpact,
+    ...(safeValue === undefined ? {} : { safeValue }),
     presentation,
     unit,
   };
@@ -769,8 +777,6 @@ export type ConfigScalarCheck =
     }
   | { kind: 'string'; required: boolean };
 
-const HOSTNAME_LABEL = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/;
-
 function isValidIpv6(host: string): boolean {
   if (!/^[0-9A-Fa-f:.]+$/.test(host) || !host.includes(':')) return false;
   try {
@@ -781,26 +787,23 @@ function isValidIpv6(host: string): boolean {
   }
 }
 
-function isValidHost(host: string): boolean {
-  if (/^[\d.]+$/.test(host)) {
-    const octets = host.split('.');
-    return (
-      octets.length === 4 &&
-      octets.every((octet) => /^\d{1,3}$/.test(octet) && Number(octet) <= 255)
-    );
-  }
+function isValidIpv4(host: string): boolean {
+  const octets = host.split('.');
   return (
-    host.length <= 253 &&
-    host.split('.').every((label) => HOSTNAME_LABEL.test(label))
+    octets.length === 4 &&
+    octets.every(
+      (octet) => /^(?:0|[1-9]\d{0,2})$/.test(octet) && Number(octet) <= 255,
+    )
   );
 }
 
 const ADDRESS_FORMAT_MESSAGE =
-  'Enter host:port, e.g. 127.0.0.1:8080, [::1]:8080, or localhost:8080.';
+  'Enter an IP address and port, e.g. 127.0.0.1:8080 or [::1]:8080.';
 
 /**
- * Local check for a `host:port` socket address: IPv4, bracketed IPv6, or a
- * hostname, with a port in 1–65535. Returns an error message, or null.
+ * Local check for a socket address: IPv4 or bracketed IPv6 with a port, where
+ * 0 lets the system choose one. The server resolves no host names here.
+ * Returns an error message, or null.
  */
 function checkSocketAddress(input: string): string | null {
   let host: string;
@@ -816,14 +819,10 @@ function checkSocketAddress(input: string): string | null {
     if (separator <= 0) return ADDRESS_FORMAT_MESSAGE;
     host = input.slice(0, separator);
     port = input.slice(separator + 1);
-    if (!isValidHost(host)) return ADDRESS_FORMAT_MESSAGE;
+    if (!isValidIpv4(host)) return ADDRESS_FORMAT_MESSAGE;
   }
   if (!/^\d{1,5}$/.test(port)) return ADDRESS_FORMAT_MESSAGE;
-  const portNumber = Number(port);
-  if (portNumber < 1 || portNumber > 65535) {
-    return 'Port must be between 1 and 65535.';
-  }
-  return null;
+  return Number(port) > 65535 ? 'Port must be between 0 and 65535.' : null;
 }
 
 /**
@@ -865,1537 +864,6 @@ export function checkConfigScalar(
       }
       return null;
     }
-  }
-}
-
-export type ConfigImpactDimension =
-  | 'availability'
-  | 'cost'
-  | 'cpu'
-  | 'durability'
-  | 'latency'
-  | 'memory'
-  | 'network'
-  | 'observability'
-  | 'security'
-  | 'storage'
-  | 'throughput';
-
-/**
- * Operational guidance for one config field or recurring job: a short purpose
- * sentence plus the trade-off of moving the value in either direction (or
- * toggling it). Produced by {@link resolveConfigFieldGuidance}.
- */
-export interface ConfigFieldGuidance {
-  /** What the field controls, in one sentence. */
-  description: string;
-  /** Effect of setting a numeric/duration/bytes value lower. */
-  lower?: string;
-  /** Effect of setting a numeric/duration/bytes value higher. */
-  higher?: string;
-  /** Effect of enabling a boolean field. */
-  enabled?: string;
-  /** Effect of disabling a boolean field. */
-  disabled?: string;
-  /** Operational recommendation or enum-choice guidance. */
-  recommendation?: string;
-  /** Operational dimensions the field affects. */
-  impactDimensions?: readonly ConfigImpactDimension[];
-}
-
-/** Table entries may omit any field; the resolver backfills from fallbacks. */
-type ConfigFieldGuidanceOverride = Partial<ConfigFieldGuidance>;
-
-type ConfigFieldGuidanceFactory = (
-  segments: readonly ConfigPathSegment[],
-) => ConfigFieldGuidanceOverride;
-
-export interface ConfigRecurringJobMetadata {
-  key: string;
-  label: string;
-  purpose: string;
-}
-
-/**
- * Built-in recurring jobs registered by the scheduler
- * (`default_scheduler_recurring_jobs` in cc-lb-config). Unknown job keys in
- * the config file fail validation but are still rendered so they can be
- * removed.
- */
-export const CONFIG_RECURRING_JOBS = [
-  {
-    key: 'anthropic_compat_refresh',
-    label: 'Anthropic compat refresh',
-    purpose:
-      'Refreshes Anthropic compatibility metadata such as supported client versions.',
-  },
-  {
-    key: 'apalis_housekeeping',
-    label: 'Apalis housekeeping',
-    purpose:
-      'Reclaims finished and stale job-queue rows so the scheduler queue stays small.',
-  },
-  {
-    key: 'oauth_refresh_watchdog',
-    label: 'OAuth refresh watchdog',
-    purpose:
-      'Detects OAuth tokens nearing expiry and enqueues refresh jobs for them.',
-  },
-  {
-    key: 'oauth_usage_poll',
-    label: 'OAuth usage poll',
-    purpose:
-      'Polls upstream OAuth usage endpoints to keep per-upstream quota state current.',
-  },
-  {
-    key: 'pool_quota_snapshot',
-    label: 'Pool quota snapshot',
-    purpose:
-      'Snapshots per-pool quota state so routing decisions use fresh limits.',
-  },
-  {
-    key: 'price_catalog_refresh',
-    label: 'Price catalog refresh',
-    purpose:
-      'Fetches the latest model price catalog and stores a new version when it changes.',
-  },
-  {
-    key: 'prompt_cache_purge',
-    label: 'Prompt cache purge',
-    purpose:
-      'Removes expired prompt-cache observations so shadow-cache state stays bounded.',
-  },
-  {
-    key: 'upstream_affinity_purge',
-    label: 'Upstream affinity purge',
-    purpose: 'Deletes upstream-affinity records that are past their TTL.',
-  },
-  {
-    key: 'usage_prune',
-    label: 'Usage prune',
-    purpose:
-      'Deletes request events, rollups, and audit records older than their retention windows.',
-  },
-  {
-    key: 'usage_rollup',
-    label: 'Usage rollup',
-    purpose:
-      'Aggregates raw request events into usage buckets for metering and quota accounting.',
-  },
-  {
-    key: 'warmup_watchdog',
-    label: 'Warmup watchdog',
-    purpose:
-      'Checks that upstream warmup cycles are being enqueued and re-enqueues missing ones.',
-  },
-] as const satisfies readonly ConfigRecurringJobMetadata[];
-
-export function recurringJobMetadata(
-  key: string,
-): ConfigRecurringJobMetadata | null {
-  return CONFIG_RECURRING_JOBS.find((job) => job.key === key) ?? null;
-}
-
-function recurringJobFieldGuidance(
-  field: 'enabled' | 'interval_secs' | 'jitter_secs',
-): ConfigFieldGuidanceFactory {
-  return (segments) => {
-    const job = recurringJobMetadata(String(segments[2] ?? ''));
-    const label = job?.label ?? 'this recurring job';
-    switch (field) {
-      case 'enabled':
-        return {
-          description: `Whether ${label} runs on its schedule.`,
-          impactDimensions: ['availability'],
-        };
-      case 'interval_secs':
-        return {
-          description: `How often ${label} runs.`,
-          lower:
-            'Runs more often — fresher results but more database and upstream load.',
-          higher: 'Runs less often — lighter load but staler results.',
-          impactDimensions: ['throughput', 'latency'],
-        };
-      case 'jitter_secs':
-        return {
-          description: `Random extra delay added to each ${label} run.`,
-          lower:
-            'Runs closer to the exact interval; jobs may fire in synchronized bursts.',
-          higher:
-            'Spreads runs over a wider window, smoothing load but delaying each run.',
-          impactDimensions: ['throughput'],
-        };
-    }
-  };
-}
-
-const CONFIG_FIELD_GUIDANCE: readonly {
-  pattern: ConfigPathMatcher;
-  guidance: ConfigFieldGuidanceOverride | ConfigFieldGuidanceFactory;
-}[] = [
-  {
-    pattern: 'admin.auth.providers.*.audiences',
-    guidance: {
-      description:
-        'Audience tags this provider accepts when validating admin requests.',
-      recommendation:
-        'Cloudflare Access providers need the application audience tag; static token providers ignore this.',
-      impactDimensions: ['security'],
-    },
-  },
-  {
-    pattern: 'admin.auth.providers.*.header',
-    guidance: {
-      description:
-        'HTTP header that carries the Cloudflare Access JWT assertion.',
-      recommendation:
-        'Must match the header Cloudflare sends; the default works for standard Access deployments.',
-      impactDimensions: ['security', 'availability'],
-    },
-  },
-  {
-    pattern: 'admin.auth.providers.*.id',
-    guidance: {
-      description:
-        'Unique identifier for this provider, used in logs and session records.',
-      impactDimensions: ['observability'],
-    },
-  },
-  {
-    pattern: 'admin.auth.providers.*.kind',
-    guidance: {
-      description: 'Authentication mechanism for this provider.',
-      recommendation:
-        "'static_token' checks a shared bearer token; 'cloudflare' validates Cloudflare Access JWTs against the team domain.",
-      impactDimensions: ['security'],
-    },
-  },
-  {
-    pattern: 'admin.auth.providers.*.team_domain',
-    guidance: {
-      description:
-        'Cloudflare Access team domain, used as the JWT issuer and JWKS base URL.',
-      recommendation:
-        'Format is `<team>.cloudflareaccess.com`; a wrong domain makes every admin login fail.',
-      impactDimensions: ['security', 'availability'],
-    },
-  },
-  {
-    pattern: 'admin.auth.providers.*.token_env',
-    guidance: {
-      description:
-        'Environment variable holding the static admin bearer token.',
-      recommendation:
-        'The variable must be set before startup; a missing value locks out static-token admin access.',
-      impactDimensions: ['security', 'availability'],
-    },
-  },
-  {
-    pattern: 'aead.key_env',
-    guidance: {
-      description:
-        'Environment variable holding the master key that encrypts stored secrets.',
-      recommendation:
-        'Losing or rotating this key without re-encrypting makes stored credentials unreadable.',
-      impactDimensions: ['security', 'durability'],
-    },
-  },
-  {
-    pattern: 'body.files_cap_bytes',
-    guidance: {
-      description:
-        'Maximum total size of file attachments accepted in one request body.',
-      lower: 'Rejects large file uploads sooner and bounds memory per request.',
-      higher:
-        'Accepts bigger uploads but raises peak memory and parsing cost per request.',
-      impactDimensions: ['memory', 'availability'],
-    },
-  },
-  {
-    pattern: 'body.messages_cap_bytes',
-    guidance: {
-      description:
-        'Maximum size of the messages payload accepted in one request body.',
-      lower: 'Rejects oversized prompts sooner and bounds per-request memory.',
-      higher:
-        'Accepts larger prompts at the cost of higher peak memory per request.',
-      impactDimensions: ['memory', 'availability'],
-    },
-  },
-  {
-    pattern: 'bulkhead.max_conns_per_upstream',
-    guidance: {
-      description:
-        'Maximum idle connections retained per upstream host in the shared HTTP client pool.',
-      lower:
-        'Reduces idle sockets held open per upstream host at the cost of more TCP/TLS handshakes.',
-      higher:
-        'Keeps more warm HTTP sockets pooled per host to avoid handshake latency under bursts.',
-      impactDimensions: ['throughput', 'availability'],
-    },
-  },
-  {
-    pattern: 'bulkhead.semaphore_per_upstream',
-    guidance: {
-      description:
-        'Maximum concurrent in-flight HTTP requests and active WebSocket connections permitted per upstream UUID (enforced in separate HTTP and WebSocket registries).',
-      lower:
-        'Sheds load earlier, protecting each upstream from concurrency spikes at the cost of more rejected requests.',
-      higher:
-        'Admits more concurrent HTTP requests and WebSocket connections per upstream UUID.',
-      impactDimensions: ['throughput', 'availability'],
-    },
-  },
-  {
-    pattern: 'circuit_breaker.failures_to_open',
-    guidance: {
-      description:
-        'Sequential CUSUM sensitivity threshold (equivalent consecutive failures; default 3) before isolating an overloaded or unreachable upstream.',
-      lower:
-        'Trips sooner, failing fast on overloaded upstreams but risking false positives.',
-      higher:
-        'Tolerates more overload responses before tripping, keeping traffic flowing to a degraded upstream longer.',
-      impactDimensions: ['availability', 'latency'],
-    },
-  },
-  {
-    pattern: 'circuit_breaker.half_open_after_secs',
-    guidance: {
-      description:
-        'Base cooldown duration (T0) before a single Half-Open probe request is permitted; repeated probe failures back off exponentially up to 16× T0.',
-      lower:
-        'Retries recovery sooner but may probe a still-overloaded upstream more often.',
-      higher:
-        'Gives overloaded upstreams longer to recover at the cost of extended isolation periods.',
-      impactDimensions: ['availability', 'latency'],
-    },
-  },
-  {
-    pattern: 'circuit_breaker.window_secs',
-    guidance: {
-      description:
-        'Deprecated legacy rolling window setting (ignored by sequential Bernoulli CUSUM overload detection; kept for TOML backwards compatibility).',
-      lower: 'No runtime effect.',
-      higher: 'No runtime effect.',
-      impactDimensions: ['availability'],
-    },
-  },
-  {
-    pattern: 'event_bus.broadcast_capacity',
-    guidance: {
-      description:
-        'Event slots buffered per broadcast subscriber before events are dropped.',
-      lower: 'Slow consumers drop events sooner, keeping memory bounded.',
-      higher:
-        'Tolerates slower consumers at the cost of more buffered events in memory.',
-      impactDimensions: ['memory', 'availability'],
-    },
-  },
-  {
-    pattern: 'event_bus.pg_notify_channel',
-    guidance: {
-      description:
-        'Postgres NOTIFY channel used to fan out partial events between instances.',
-      recommendation:
-        'Must be identical on every instance sharing the database; a typo silently splits the event bus.',
-      impactDimensions: ['availability', 'network'],
-    },
-  },
-  {
-    pattern: 'event_bus.storage_tail_poll_interval_ms',
-    guidance: {
-      description:
-        'How often the event bus polls storage for events it may have missed.',
-      lower: 'Catches missed events faster but queries storage more often.',
-      higher: 'Reduces polling load but delays recovery of missed events.',
-      impactDimensions: ['latency', 'storage'],
-    },
-  },
-  {
-    pattern: 'limit_reservation_ttl.tick_secs',
-    guidance: {
-      description: 'How often the sweeper releases expired limit reservations.',
-      lower: 'Frees stale reservations sooner but runs the sweep more often.',
-      higher: 'Sweeps less often, leaving stale reservations held longer.',
-      impactDimensions: ['availability', 'storage'],
-    },
-  },
-  {
-    pattern: 'limit_reservation_ttl.ttl_secs',
-    guidance: {
-      description:
-        'How long a quota reservation is held while waiting for confirmation.',
-      lower:
-        'Releases quota faster after abandoned requests but may expire slow confirmations.',
-      higher:
-        'Gives slow requests more time but ties up quota longer when requests die.',
-      impactDimensions: ['availability', 'throughput'],
-    },
-  },
-  {
-    pattern: 'listener.admin_addr',
-    guidance: {
-      description: 'Bind address for the admin API and dashboard.',
-      recommendation:
-        'Keep it on loopback or a private interface; binding publicly exposes the admin surface.',
-      impactDimensions: ['security', 'availability'],
-    },
-  },
-  {
-    pattern: 'listener.metrics_addr',
-    guidance: {
-      description: 'Bind address for the Prometheus metrics endpoint.',
-      recommendation:
-        'Expose only where the scraper can reach it; metrics can reveal internal topology.',
-      impactDimensions: ['security', 'observability'],
-    },
-  },
-  {
-    pattern: 'listener.proxy_addr',
-    guidance: {
-      description: 'Bind address for the public proxy listener.',
-      recommendation:
-        'Use a wildcard address to serve external traffic; loopback restricts the proxy to local clients.',
-      impactDimensions: ['availability', 'network'],
-    },
-  },
-  {
-    pattern: 'listener.public_proxy_url',
-    guidance: {
-      description:
-        'Optional public base URL for the proxy listener (for example https://proxy.example.com) used as the default Proxy origin in Connect and Federation.',
-      recommendation:
-        'Set via CC_LB_LISTENER__PUBLIC_PROXY_URL when Admin and Proxy are exposed on separate hostnames so every team member gets the proxy URL by default.',
-      impactDimensions: ['network', 'availability'],
-    },
-  },
-  {
-    pattern: 'listener.tls.cert_path',
-    guidance: {
-      description:
-        'Filesystem path to the PEM certificate chain served to TLS clients.',
-      recommendation:
-        'Must be readable by the process; a wrong path disables TLS or fails startup.',
-      impactDimensions: ['security', 'availability'],
-    },
-  },
-  {
-    pattern: 'listener.tls.key_path',
-    guidance: {
-      description:
-        'Filesystem path to the PEM private key for the TLS certificate.',
-      recommendation:
-        'Must match the certificate and be readable only by the service account.',
-      impactDimensions: ['security', 'availability'],
-    },
-  },
-  {
-    pattern: 'listener.tls.reload_on_sighup',
-    guidance: {
-      description:
-        'Reload the TLS certificate and key when the process receives SIGHUP.',
-      enabled: 'Certificate rotation applies on SIGHUP without a restart.',
-      disabled: 'Certificate changes require a full process restart.',
-      impactDimensions: ['availability', 'security'],
-    },
-  },
-  {
-    pattern: 'oauth.anthropic.auth_url',
-    guidance: {
-      description:
-        'Anthropic OAuth authorization endpoint users are redirected to.',
-      recommendation:
-        'Only change for a compatible OAuth deployment; a wrong URL breaks sign-in.',
-      impactDimensions: ['availability', 'security'],
-    },
-  },
-  {
-    pattern: 'oauth.anthropic.client_id',
-    guidance: {
-      description:
-        'OAuth client ID registered with Anthropic for this deployment.',
-      recommendation:
-        'Must match the registered application; a wrong ID fails authorization.',
-      impactDimensions: ['security', 'availability'],
-    },
-  },
-  {
-    pattern: 'oauth.anthropic.redirect_uri',
-    guidance: {
-      description: 'Redirect URI Anthropic returns authorization codes to.',
-      recommendation:
-        'Must exactly match the URI registered with Anthropic or authorization is rejected.',
-      impactDimensions: ['security', 'availability'],
-    },
-  },
-  {
-    pattern: 'oauth.anthropic.scopes',
-    guidance: {
-      description: 'OAuth scopes requested on every Anthropic authorization.',
-      recommendation:
-        'The default inference-only set (user:profile, user:inference) is what lets Anthropic grant a year-long token; adding API-key, Remote Control, or connector scopes shortens the granted lifetime and forces the refreshing fallback.',
-      impactDimensions: ['security', 'availability'],
-    },
-  },
-  {
-    pattern: 'oauth.anthropic.token_url',
-    guidance: {
-      description:
-        'Anthropic OAuth endpoint used to exchange codes and refresh tokens.',
-      recommendation:
-        'Only change for a compatible OAuth deployment; a wrong URL breaks token refresh.',
-      impactDimensions: ['availability', 'security'],
-    },
-  },
-  {
-    pattern: 'observability.log_redaction',
-    guidance: {
-      description: 'Redact secrets and credential-like values from log output.',
-      enabled:
-        'Logs mask sensitive values, reducing leak risk at slight context cost.',
-      disabled:
-        'Logs include raw values — useful for debugging but may expose secrets.',
-      impactDimensions: ['security', 'observability'],
-    },
-  },
-  {
-    pattern: 'observability.otlp_endpoint',
-    guidance: {
-      description:
-        'OTLP collector endpoint that receives exported traces and metrics.',
-      recommendation:
-        'Leave unset to disable export; a wrong endpoint drops telemetry silently.',
-      impactDimensions: ['observability', 'network'],
-    },
-  },
-  {
-    pattern: 'observability.request_diagnostics_log',
-    guidance: {
-      description:
-        'Write one cc_lb.request_diagnostics.v1 JSON line per persisted request event to stdout, carrying cache breakpoints, routing trace, iterations, and internal errors. Renewal rows whose lifecycle events were dropped or that were finalized after the assembler stopped get no line; their diagnostic fields are empty.',
-      enabled:
-        'Diagnostics reach your log pipeline for analysis; stdout volume grows by roughly 2–25 KiB per request.',
-      disabled:
-        'No diagnostics lines are written. Log-only diagnostics are discarded; request outcomes and timings remain in the database.',
-      impactDimensions: ['observability', 'cost'],
-    },
-  },
-  {
-    pattern: 'observability.tracing_level',
-    guidance: {
-      description:
-        'Minimum severity for emitted traces and logs (error, warn, info, debug, trace).',
-      recommendation:
-        "'debug' and 'trace' increase volume sharply; keep 'info' in production.",
-      impactDimensions: ['observability', 'cost'],
-    },
-  },
-  {
-    pattern: 'observability.user_prompt_redaction',
-    guidance: {
-      description: 'Redact user prompt content from logs and traces.',
-      enabled:
-        'Prompt text is masked, protecting user data but limiting prompt debugging.',
-      disabled:
-        'Prompt text appears in telemetry — helpful for debugging, risky for privacy.',
-      impactDimensions: ['security', 'observability'],
-    },
-  },
-  {
-    pattern: 'price_catalog.cache_path',
-    guidance: {
-      description:
-        'Local file where the downloaded price catalog is cached between refreshes.',
-      recommendation:
-        'Must be writable; a bad path forces every read to fall back to the last fetch.',
-      impactDimensions: ['cost', 'durability'],
-    },
-  },
-  {
-    pattern: 'price_catalog.url',
-    guidance: {
-      description:
-        'URL of the LiteLLM-compatible price catalog fetched by the refresh job.',
-      recommendation:
-        'Point at a trusted mirror to control update cadence; a wrong URL stops price updates.',
-      impactDimensions: ['cost', 'availability'],
-    },
-  },
-  {
-    pattern: 'prompt_cache_shadow.grace_margin_secs',
-    guidance: {
-      description:
-        'Optional shortening of the provider TTL anchored at request dispatch; the default 0 preserves the full dispatch-anchored TTL.',
-      lower:
-        'Keep 0 to preserve the full dispatch-anchored TTL; values below 0 are not available.',
-      higher:
-        'Expires entries earlier than the dispatch-anchored TTL, resulting in fewer warm hits.',
-      impactDimensions: ['latency'],
-    },
-  },
-  {
-    pattern: 'proxy_keys.disabled',
-    guidance: {
-      description:
-        'Blocks all static proxy-key authentication on the proxy path and prevents issuing new proxy keys in the admin console without revoking existing keys.',
-      recommendation:
-        'Leave false to allow static proxy keys. Set to true when enforcing Federation-only authentication; re-enabling later restores existing unrevoked keys immediately.',
-      impactDimensions: ['security', 'availability'],
-    },
-  },
-  {
-    pattern: 'request_event_retention_days',
-    guidance: {
-      description:
-        'How long request event records are kept before the prune job deletes them.',
-      lower:
-        'Deletes history sooner, saving storage but shortening the audit window.',
-      higher: 'Keeps a longer audit trail at steadily growing storage cost.',
-      impactDimensions: ['storage', 'durability'],
-    },
-  },
-  {
-    pattern: 'runtime.data_dir',
-    guidance: {
-      description:
-        'Directory for runtime state, caches, and plugin working data.',
-      recommendation:
-        'Must be writable and persistent; an ephemeral or read-only path loses state on restart.',
-      impactDimensions: ['durability', 'availability'],
-    },
-  },
-  {
-    pattern: 'runtime.wasmtime.allocation_strategy',
-    guidance: {
-      description: 'How Wasm instances and memories are allocated for plugins.',
-      recommendation:
-        "'ondemand' creates instances per request with lower idle memory; 'pooling' pre-allocates warm instances for lower latency at higher baseline memory.",
-      impactDimensions: ['memory', 'latency'],
-    },
-  },
-  {
-    pattern: 'runtime.wasmtime.cookie_redaction',
-    guidance: {
-      description:
-        'Strip cookie headers from request data visible to Wasm plugins.',
-      enabled:
-        'Plugins never see cookies, reducing the credential-leak surface.',
-      disabled:
-        'Plugins receive cookies — needed only by plugins that inspect them.',
-      impactDimensions: ['security'],
-    },
-  },
-  {
-    pattern: 'runtime.wasmtime.execution_timeout_ms',
-    guidance: {
-      description:
-        'Per-call Wasmtime epoch preemption timeout in milliseconds (default 1000ms, valid range 10..=30000; 10ms ticker rounds up to ceil(timeout/10)+1 ticks for 10ms phase rounding and partial initial tick, plus OS scheduling delay).',
-      lower:
-        'Aborts runaway plugins sooner but may interrupt complex legitimate hooks.',
-      higher:
-        'Allows slower plugin hooks to finish at the cost of holding worker capacity longer.',
-      impactDimensions: ['latency', 'availability'],
-    },
-  },
-  {
-    pattern: 'runtime.wasmtime.memory_guard_bytes',
-    guidance: {
-      description: 'Guard region reserved around each Wasm linear memory.',
-      lower: 'Saves address space but narrows the out-of-bounds safety margin.',
-      higher:
-        'Widens the safety margin at the cost of more reserved address space.',
-      impactDimensions: ['memory', 'security'],
-    },
-  },
-  {
-    pattern: 'runtime.wasmtime.memory_max_pages',
-    guidance: {
-      description:
-        'Maximum Wasm memory pages a single plugin may allocate (64 KiB each).',
-      lower: 'Caps plugin memory tightly but can fail memory-hungry plugins.',
-      higher:
-        'Allows larger plugin memories at a higher per-plugin memory ceiling.',
-      impactDimensions: ['memory', 'availability'],
-    },
-  },
-  {
-    pattern: 'runtime.wasmtime.memory_reservation_bytes',
-    guidance: {
-      description:
-        'Virtual address space reserved for each Wasm linear memory.',
-      lower:
-        'Reserves less address space but limits how far a memory can grow.',
-      higher: 'Allows more in-place growth at the cost of larger reservations.',
-      impactDimensions: ['memory'],
-    },
-  },
-  {
-    pattern: 'runtime.wasmtime.pool_total_core_instances',
-    guidance: {
-      description: 'Core instances kept warm in the pooling allocator.',
-      lower:
-        'Lower warm-pool memory but slower cold-start allocation under burst.',
-      higher: 'More instances ready instantly at higher idle memory.',
-      impactDimensions: ['memory', 'latency'],
-    },
-  },
-  {
-    pattern: 'runtime.wasmtime.pool_total_memories',
-    guidance: {
-      description: 'Memories kept warm in the pooling allocator.',
-      lower: 'Lower warm-pool footprint but more allocation on demand.',
-      higher: 'More pre-allocated memories at higher baseline memory use.',
-      impactDimensions: ['memory', 'latency'],
-    },
-  },
-  {
-    pattern: 'runtime.wasmtime.shape_origin_policy',
-    guidance: {
-      recommendation:
-        "'unrestricted' preserves historical behavior; 'selected_upstream_origin' rejects plugin URLs whose origin differs from the chosen upstream.",
-      impactDimensions: ['security'],
-    },
-  },
-  {
-    pattern: 'runtime.wasmtime.wire_bounds.max_header_value_bytes',
-    guidance: {
-      description:
-        'Maximum size of a single header value crossing the plugin boundary.',
-      lower:
-        'Rejects oversized headers sooner but may break plugins needing large values.',
-      higher: 'Allows larger header values at higher per-message memory.',
-      impactDimensions: ['memory', 'availability'],
-    },
-  },
-  {
-    pattern: 'runtime.wasmtime.wire_bounds.max_headers',
-    guidance: {
-      description:
-        'Maximum number of headers allowed on a plugin wire message.',
-      lower: 'Bounds parsing work but may truncate header-heavy messages.',
-      higher: 'Accepts header-heavy messages at slightly higher parsing cost.',
-      impactDimensions: ['memory', 'availability'],
-    },
-  },
-  {
-    pattern: 'runtime.wasmtime.wire_bounds.output_body_bytes',
-    guidance: {
-      description: 'Maximum body size a plugin may return on the wire.',
-      lower: 'Bounds response memory but rejects large plugin outputs.',
-      higher: 'Allows larger plugin outputs at higher memory per response.',
-      impactDimensions: ['memory', 'availability'],
-    },
-  },
-  {
-    pattern: 'runtime.wasmtime.wire_bounds.reason_bytes',
-    guidance: {
-      description:
-        'Maximum size of a reason or diagnostic string on the plugin wire.',
-      lower: 'Bounds message size but truncates long diagnostic strings.',
-      higher: 'Preserves longer diagnostics at marginally higher memory.',
-      impactDimensions: ['memory', 'observability'],
-    },
-  },
-  {
-    pattern: 'scheduler.dlq_retention_days',
-    guidance: {
-      description: 'How long dead-lettered jobs are kept before deletion.',
-      lower:
-        'Dead letters disappear sooner, saving storage but shortening the debugging window.',
-      higher: 'Keeps failed jobs longer for inspection at higher storage cost.',
-      impactDimensions: ['storage', 'observability'],
-    },
-  },
-  {
-    pattern: 'scheduler.entity_concurrency',
-    guidance: {
-      description:
-        'Worker slots for per-entity jobs such as per-upstream refreshes.',
-      lower:
-        'Runs fewer entity jobs in parallel, smoothing load but slowing completion.',
-      higher:
-        'Processes more entities at once at higher CPU and database load.',
-      impactDimensions: ['throughput', 'cpu'],
-    },
-  },
-  {
-    pattern: 'scheduler.keepalive_concurrency',
-    guidance: {
-      description:
-        'Worker slots for keepalive jobs that hold pooled resources warm.',
-      lower:
-        'Fewer parallel keepalives, reducing load but risking stale pools.',
-      higher: 'More parallel keepalives at higher background load.',
-      impactDimensions: ['throughput', 'cpu'],
-    },
-  },
-  {
-    pattern: 'scheduler.keepalive_dispatch_timeout_secs',
-    guidance: {
-      description:
-        'How long one prompt-cache keepalive renewal waits for the provider before it counts as timed out. Must stay below the 60-second scheduler job timeout.',
-      lower:
-        'Gives up sooner on slow upstreams, so more renewals time out and the cached prefix can expire.',
-      higher:
-        'Tolerates slow upstreams, but a stuck renewal holds a keepalive worker slot longer.',
-      impactDimensions: ['availability', 'cost', 'latency'],
-    },
-  },
-  {
-    pattern: 'scheduler.keepalive_snapshot_hold_secs',
-    guidance: {
-      description:
-        'How long a replica keeps a keepalive snapshot in memory before storing it. Capped at half the time left until the renewal. 0 stores it immediately.',
-      lower:
-        'Loses fewer renewals if a replica crashes, but writes more to the database.',
-      higher:
-        'Skips more unneeded database writes, but a crash loses more pending renewals.',
-      impactDimensions: ['cost', 'availability'],
-    },
-  },
-  {
-    pattern: 'scheduler.recurring_jobs',
-    guidance: {
-      description:
-        'Per-job enablement and cadence for the built-in maintenance jobs.',
-    },
-  },
-  {
-    pattern: 'scheduler.recurring_jobs.*',
-    guidance: (segments) => {
-      const job = recurringJobMetadata(String(segments[2] ?? ''));
-      if (job) {
-        return {
-          description: job.purpose,
-          impactDimensions: ['availability'],
-        };
-      }
-      return {
-        description:
-          'Recurring job declared in the config file. This key is not a built-in job and fails validation.',
-        recommendation: 'Remove the entry or rename it to a built-in job key.',
-        impactDimensions: ['availability'],
-      };
-    },
-  },
-  {
-    pattern: 'scheduler.recurring_jobs.*.enabled',
-    guidance: recurringJobFieldGuidance('enabled'),
-  },
-  {
-    pattern: 'scheduler.recurring_jobs.*.interval_secs',
-    guidance: recurringJobFieldGuidance('interval_secs'),
-  },
-  {
-    pattern: 'scheduler.recurring_jobs.*.jitter_secs',
-    guidance: recurringJobFieldGuidance('jitter_secs'),
-  },
-  {
-    pattern: 'scheduler.separate_pool.acquire_timeout_secs',
-    guidance: {
-      description:
-        'How long the scheduler waits for a pool connection before failing.',
-      lower:
-        'Fails faster under pool exhaustion but may abort under brief contention.',
-      higher:
-        'Waits longer for a free connection, masking exhaustion as latency.',
-      impactDimensions: ['availability', 'latency'],
-    },
-  },
-  {
-    pattern: 'scheduler.separate_pool.idle_timeout_secs',
-    guidance: {
-      description:
-        'How long an idle scheduler connection is kept before being closed.',
-      lower: 'Releases idle connections sooner, freeing database slots.',
-      higher:
-        'Keeps connections warm longer, avoiding reconnect cost but holding slots.',
-      impactDimensions: ['availability'],
-    },
-  },
-  {
-    pattern: 'scheduler.separate_pool.max_connections',
-    guidance: {
-      description:
-        'Maximum connections the scheduler pool may open to the database.',
-      lower:
-        'Bounds database load but can starve scheduler work under concurrency.',
-      higher:
-        'Allows more parallel scheduler work at higher database connection usage.',
-      impactDimensions: ['throughput', 'availability'],
-    },
-  },
-  {
-    pattern: 'scheduler.separate_pool.min_connections',
-    guidance: {
-      description: 'Connections the scheduler pool keeps open even when idle.',
-      lower: 'Frees database slots when idle but pays reconnect cost on wake.',
-      higher:
-        'Keeps connections warm for instant scheduling at constant slot usage.',
-      impactDimensions: ['latency', 'availability'],
-    },
-  },
-  {
-    pattern: 'scheduler.separate_pool.sslmode',
-    guidance: {
-      description:
-        'TLS mode for scheduler database connections (disable, allow, prefer, require, verify-ca, verify-full).',
-      recommendation:
-        "'require' or stronger protects credentials in transit; use 'disable' only on trusted networks.",
-      impactDimensions: ['security', 'network'],
-    },
-  },
-  {
-    pattern: 'scheduler.separate_pool.statement_timeout_secs',
-    guidance: {
-      description:
-        'Maximum runtime of a single scheduler query before it is cancelled.',
-      lower:
-        'Cancels runaway queries sooner but may abort legitimate long work.',
-      higher:
-        'Allows longer queries at the risk of holding connections on slow statements.',
-      impactDimensions: ['availability', 'latency'],
-    },
-  },
-  {
-    pattern: 'scheduler.singleton_concurrency',
-    guidance: {
-      description:
-        'Worker slots for singleton jobs that run once cluster-wide.',
-      lower:
-        'Runs fewer singleton jobs in parallel, serializing maintenance work.',
-      higher: 'Overlaps more singleton jobs at higher database and CPU load.',
-      impactDimensions: ['throughput', 'cpu'],
-    },
-  },
-  {
-    pattern: 'storage.kind',
-    guidance: {
-      description: 'Storage backend for primary data.',
-      recommendation:
-        "'sqlite' runs embedded against a local file; 'postgres' uses an external database and unlocks pooling and multi-instance deployments.",
-      impactDimensions: ['durability', 'availability'],
-    },
-  },
-  {
-    pattern: 'storage.path',
-    guidance: {
-      description: 'Filesystem path of the SQLite database file.',
-      recommendation:
-        'Must be writable and persistent; a wrong path creates an empty database elsewhere.',
-      impactDimensions: ['durability', 'availability'],
-    },
-  },
-  {
-    pattern: 'storage.pool.acquire_timeout_secs',
-    guidance: {
-      description:
-        'How long a request waits for a pooled connection before failing.',
-      lower:
-        'Fails faster under exhaustion but may abort during brief contention.',
-      higher:
-        'Waits longer for a connection, surfacing exhaustion as latency instead of errors.',
-      impactDimensions: ['availability', 'latency'],
-    },
-  },
-  {
-    pattern: 'storage.pool.idle_timeout_secs',
-    guidance: {
-      description:
-        'How long an idle pooled connection is kept before being closed.',
-      lower: 'Releases idle connections sooner, freeing database slots.',
-      higher:
-        'Keeps connections warm longer at the cost of held database slots.',
-      impactDimensions: ['availability'],
-    },
-  },
-  {
-    pattern: 'storage.pool.listener_url',
-    guidance: {
-      description:
-        'Direct PostgreSQL connection URL bypassing PgBouncer for LISTEN/NOTIFY, migrations, and advisory locks.',
-      recommendation:
-        'Contains credentials — treat it as a secret; required when PgBouncer transaction pooling is enabled.',
-      impactDimensions: ['durability', 'security', 'availability'],
-    },
-  },
-  {
-    pattern: 'storage.pool.max_connections',
-    guidance: {
-      description: 'Maximum connections the pool may open to the database.',
-      lower: 'Bounds database load but queues requests when traffic spikes.',
-      higher:
-        'Serves more parallel queries at higher database connection usage.',
-      impactDimensions: ['throughput', 'availability'],
-    },
-  },
-  {
-    pattern: 'storage.pool.max_lifetime_secs',
-    guidance: {
-      description: 'Maximum age of a pooled connection before it is recycled.',
-      lower:
-        'Recycles connections more often, picking up server-side changes sooner.',
-      higher:
-        'Reuses connections longer, saving reconnect cost but holding stale sessions.',
-      impactDimensions: ['availability'],
-    },
-  },
-  {
-    pattern: 'storage.pool.min_connections',
-    guidance: {
-      description: 'Connections kept open even when the pool is idle.',
-      lower:
-        'Frees database slots when idle but pays reconnect cost on the next request.',
-      higher:
-        'Keeps connections warm for instant queries at constant slot usage.',
-      impactDimensions: ['latency', 'availability'],
-    },
-  },
-  {
-    pattern: 'storage.pool.pgbouncer_transaction_pooling',
-    guidance: {
-      description:
-        'Enable when storage.url connects through PgBouncer in transaction pooling mode.',
-      enabled:
-        'Skips session-level SET in after_connect and requires listener_url for LISTEN/NOTIFY and migrations.',
-      disabled:
-        'Uses direct session configuration (statement_timeout and idle_in_transaction_session_timeout).',
-      impactDimensions: ['availability', 'latency'],
-    },
-  },
-  {
-    pattern: 'storage.pool.sslmode',
-    guidance: {
-      description:
-        'TLS mode for database connections (disable, allow, prefer, require, verify-ca, verify-full).',
-      recommendation:
-        "'require' or stronger protects credentials in transit; use 'disable' only on trusted networks.",
-      impactDimensions: ['security', 'network'],
-    },
-  },
-  {
-    pattern: 'storage.pool.statement_cache_capacity',
-    guidance: {
-      description:
-        'SQLx prepared-statement cache capacity per PostgreSQL connection.',
-      lower:
-        'Zero disables caching (rejected under PgBouncer transaction pooling); smaller limits bound PostgreSQL memory.',
-      higher:
-        'Caches more statements per connection (defaults to 100 under PgBouncer transaction pooling).',
-      impactDimensions: ['latency', 'availability'],
-    },
-  },
-  {
-    pattern: 'storage.pool.statement_timeout_secs',
-    guidance: {
-      description:
-        'Maximum runtime of a single query before the database cancels it.',
-      lower:
-        'Cancels runaway queries sooner but may abort legitimate slow reads.',
-      higher:
-        'Allows longer queries at the risk of holding connections on slow statements.',
-      impactDimensions: ['availability', 'latency'],
-    },
-  },
-  {
-    pattern: 'storage.pool.test_before_acquire',
-    guidance: {
-      description: 'Health-check each pooled connection before handing it out.',
-      enabled:
-        'Stale connections are detected before use, adding a small checkout latency.',
-      disabled:
-        'Checkout is faster but a dead connection can surface as a request error.',
-      impactDimensions: ['availability', 'latency'],
-    },
-  },
-  {
-    pattern: 'storage.url',
-    guidance: {
-      description: 'Postgres connection URL for primary storage.',
-      recommendation:
-        'Contains credentials — treat it as a secret; a wrong URL prevents startup or silently targets another database.',
-      impactDimensions: ['durability', 'security', 'availability'],
-    },
-  },
-  {
-    pattern: 'subscription_quota.routing_max_staleness_secs',
-    guidance: {
-      description:
-        'How old cached subscription-quota state may be before routing treats it as stale.',
-      lower: 'Routing uses fresher quota data but re-fetches more often.',
-      higher:
-        'Tolerates staler quota data, reducing reads but risking outdated limit decisions.',
-      impactDimensions: ['availability', 'cost'],
-    },
-  },
-  {
-    pattern: 'subscription_quota.writer_batch_max_records',
-    guidance: {
-      description: 'Maximum quota records flushed per writer batch.',
-      lower:
-        'Smaller batches flush sooner with less memory but more write round-trips.',
-      higher:
-        'Bigger batches amortize writes at higher memory and longer flush latency.',
-      impactDimensions: ['throughput', 'storage'],
-    },
-  },
-  {
-    pattern: 'subscription_quota.writer_channel_capacity',
-    guidance: {
-      description:
-        'Buffered quota records the writer channel holds before producers block or drop.',
-      lower: 'Bounds memory but back-pressures or drops records under burst.',
-      higher: 'Absorbs bigger bursts at higher memory cost.',
-      impactDimensions: ['memory', 'throughput'],
-    },
-  },
-  {
-    pattern: 'subscription_quota.writer_flush_ms',
-    guidance: {
-      description:
-        'Maximum time quota records wait in the buffer before a flush.',
-      lower:
-        'Flushes sooner, keeping quota state fresh at higher write frequency.',
-      higher: 'Batches longer, reducing writes but delaying quota visibility.',
-      impactDimensions: ['latency', 'storage'],
-    },
-  },
-  {
-    pattern: 'timeouts.drain_secs',
-    guidance: {
-      description:
-        'Grace period for in-flight requests to finish during shutdown.',
-      lower: 'Shuts down faster but cuts off requests still in flight.',
-      higher:
-        'Gives requests more time to complete at the cost of slower restarts.',
-      impactDimensions: ['availability', 'latency'],
-    },
-  },
-  {
-    pattern: 'timeouts.upstream_total_secs',
-    guidance: {
-      description:
-        'Total deadline for a single upstream request, including retries.',
-      lower:
-        'Fails slow upstreams sooner, freeing capacity but aborting long requests.',
-      higher:
-        'Allows slower upstream responses at the cost of longer-held connections.',
-      impactDimensions: ['latency', 'availability'],
-    },
-  },
-  {
-    pattern: 'openai_oauth_compat.store_true',
-    guidance: {
-      description: 'Handling for requests that set store to true.',
-      recommendation:
-        'Coercion serves the request with storage disabled; rejection preserves strict client feedback.',
-      impactDimensions: ['availability'],
-    },
-  },
-  {
-    pattern: 'openai_oauth_compat.sampling',
-    guidance: {
-      description: 'Handling for temperature and top-p sampling controls.',
-      recommendation:
-        'Dropping unsupported controls keeps requests flowing with upstream defaults.',
-      impactDimensions: ['availability'],
-    },
-  },
-  {
-    pattern: 'openai_oauth_compat.logprobs',
-    guidance: {
-      description: 'Handling for log-probability request and include fields.',
-      recommendation:
-        'Dropping these fields serves ordinary responses; rejection makes unsupported output explicit.',
-      impactDimensions: ['availability'],
-    },
-  },
-  {
-    pattern: 'openai_oauth_compat.truncation_auto',
-    guidance: {
-      description: 'Handling for automatic context truncation.',
-      recommendation:
-        'Emulation trims the oldest items and retries; dropping skips the feature without rejecting.',
-      impactDimensions: ['availability', 'latency'],
-    },
-  },
-  {
-    pattern: 'openai_oauth_compat.prompt_cache_in_memory',
-    guidance: {
-      description: 'Handling for in-memory prompt-cache retention requests.',
-      recommendation:
-        'Dropping the unsupported retention request preserves normal inference.',
-      impactDimensions: ['availability'],
-    },
-  },
-  {
-    pattern: 'openai_oauth_compat.prompt_cache_breakpoint',
-    guidance: {
-      description:
-        'Handling for plain prompt-cache breakpoint markers on default prompt-cache requests.',
-      recommendation:
-        'Dropping removes markers the subscription upstream rejects and keeps automatic caching; passthrough forwards them unchanged. Requests with explicit, TTL, or unknown cache options always keep their markers.',
-      impactDimensions: ['availability', 'cost'],
-    },
-  },
-  {
-    pattern: 'openai_oauth_compat.prompt_cache_options',
-    guidance: {
-      description:
-        'Handling for prompt-cache options that are empty or only set the implicit mode.',
-      recommendation:
-        'Dropping keeps automatic caching without sending options the subscription upstream rejects; passthrough forwards them unchanged. Explicit, TTL, or unknown options are always kept.',
-      impactDimensions: ['availability', 'cost'],
-    },
-  },
-  {
-    pattern: 'openai_oauth_compat.system_message_type',
-    guidance: {
-      description:
-        'Handling for the optional message type on system-role input items.',
-      recommendation:
-        'Dropping removes only the type field and keeps role, content, and order; passthrough forwards it unchanged.',
-      impactDimensions: ['availability'],
-    },
-  },
-  {
-    pattern: 'openai_oauth_compat.service_tier',
-    guidance: {
-      description: 'Handling for auto and flex service-tier requests.',
-      recommendation:
-        'Coercion maps them to the supported default tier; rejection preserves strict feedback.',
-      impactDimensions: ['availability'],
-    },
-  },
-  {
-    pattern: 'openai_oauth_compat.web_search_preview',
-    guidance: {
-      description: 'Handling for the preview web-search tool.',
-      recommendation:
-        'Coercion maps it to the supported web-search tool; rejection fails unsupported requests.',
-      impactDimensions: ['availability'],
-    },
-  },
-  {
-    pattern: 'openai_oauth_compat.metadata',
-    guidance: {
-      description: 'Handling for metadata, user, and safety identifier fields.',
-      recommendation:
-        'Drop-and-echo preserves client metadata in the response while omitting it upstream.',
-      impactDimensions: ['availability'],
-    },
-  },
-  {
-    pattern: 'openai_oauth_compat.max_tool_calls',
-    guidance: {
-      description: 'Handling for the maximum tool calls limit.',
-      recommendation:
-        'Dropping the unsupported limit keeps tool requests flowing.',
-      impactDimensions: ['availability'],
-    },
-  },
-  {
-    pattern: 'openai_oauth_compat.background',
-    guidance: {
-      description:
-        'Handling for background responses without an API-key upstream.',
-      recommendation:
-        'Dropping the background flag serves a foreground response instead.',
-      impactDimensions: ['availability'],
-    },
-  },
-  {
-    pattern: 'openai_oauth_compat.hosted_tools',
-    guidance: {
-      description: 'Handling for file search and code interpreter tools.',
-      recommendation:
-        'Dropping the hosted tool keeps the rest of the request usable; rejection is stricter.',
-      impactDimensions: ['availability'],
-    },
-  },
-  {
-    pattern: 'openai_oauth_compat.compact',
-    guidance: {
-      description: 'Handling for the responses compact endpoint.',
-      recommendation:
-        'Emulation serves compact requests where possible; rejection makes the unsupported endpoint explicit.',
-      impactDimensions: ['availability'],
-    },
-  },
-  {
-    pattern: 'openai_oauth_compat.chat_n',
-    guidance: {
-      description:
-        'Handling for Chat Completions requests with multiple choices.',
-      recommendation:
-        'Emulation fans out requests to preserve n; rejection avoids extra upstream work.',
-      impactDimensions: ['availability', 'throughput'],
-    },
-  },
-  {
-    pattern: 'openai_oauth_compat.chat_stop',
-    guidance: {
-      description: 'Handling for stop sequences in Chat Completions.',
-      recommendation:
-        'Emulation preserves stop behavior; dropping serves with upstream defaults.',
-      impactDimensions: ['availability'],
-    },
-  },
-  {
-    pattern: 'openai_oauth_compat.chat_seed_penalties',
-    guidance: {
-      description:
-        'Handling for chat seed and frequency or presence penalties.',
-      recommendation:
-        'Dropping unsupported controls keeps Chat Completions requests flowing.',
-      impactDimensions: ['availability'],
-    },
-  },
-  {
-    pattern: 'openai_oauth_compat.transcription',
-    guidance: {
-      description:
-        'Whether audio transcription is served through the subscription dictation endpoint.',
-      recommendation:
-        'The upstream keeps submitted audio for 30 days; enable only when that retention is acceptable.',
-      impactDimensions: ['availability', 'storage'],
-    },
-  },
-  {
-    pattern: 'openai_public_api.realtime_origin',
-    guidance: {
-      description:
-        'Origin used for realtime hangup, sideband, and WebSocket operations with ChatGPT-subscription upstreams.',
-      recommendation:
-        'Use the public OpenAI origin unless a controlled gateway or test endpoint is required. Changes take effect after restart.',
-      impactDimensions: ['network', 'availability'],
-    },
-  },
-  {
-    pattern: 'upstream_affinity.ttl_days',
-    guidance: {
-      description:
-        'How long an upstream affinity record is kept before the purge job removes it.',
-      lower:
-        'Affinity expires sooner, rebalancing traffic but losing stickiness.',
-      higher:
-        'Keeps clients pinned to upstreams longer at higher storage and imbalance risk.',
-      impactDimensions: ['storage', 'latency'],
-    },
-  },
-  {
-    pattern: 'upstream_affinity.unknown_openai_reasoning',
-    guidance: {
-      description:
-        'How OpenAI Responses requests handle unestablished encrypted reasoning items when no affinity owner is known.',
-      recommendation:
-        'Use hybrid (default) for multi-provider thread portability without cross-upstream failover; use fail_closed only when strict 409 rejection on foreign reasoning items is required.',
-      impactDimensions: ['availability', 'latency'],
-    },
-  },
-  {
-    pattern: 'upstream_affinity.unavailable_openai_reasoning_owner',
-    guidance: {
-      description:
-        'How OpenAI Responses requests handle encrypted reasoning items when their recorded owner upstream is disabled or ineligible (without previous_response_id, conversation, or compaction items).',
-      recommendation:
-        'Use strip_and_failover (default) to drop foreign-account encrypted reasoning items and reroute to another eligible OpenAI upstream; use fail_closed to reject with 409 instead.',
-      impactDimensions: ['availability', 'latency'],
-    },
-  },
-  {
-    pattern: 'warmup.openai_model',
-    guidance: {
-      description: 'Model used for OpenAI OAuth warm-up requests.',
-      recommendation:
-        'Choose a model available to the connected OpenAI accounts.',
-      impactDimensions: ['availability'],
-    },
-  },
-  {
-    pattern: 'warmup.gemini_model',
-    guidance: {
-      description:
-        'Gemini CLI model used for the primary lane of Gemini OAuth warm-up requests.',
-      recommendation:
-        'Choose a bare Gemini model available to the connected Gemini CLI accounts and their Gemini models quota group.',
-      impactDimensions: ['availability'],
-    },
-  },
-  {
-    pattern: 'warmup.gemini_antigravity_model',
-    guidance: {
-      description:
-        'Antigravity model used for the primary lane of Gemini OAuth warm-up requests.',
-      recommendation:
-        'Choose a Gemini model available to the connected Antigravity accounts and their Gemini models quota group. A retired model ID fails every warm-up with 404 not_found.',
-      impactDimensions: ['availability'],
-    },
-  },
-  {
-    pattern: 'warmup.gemini_third_party_model',
-    guidance: {
-      description:
-        'Model used for the Claude and GPT warm-up on Antigravity Gemini upstreams. It must belong to that quota group (currently Claude Opus 5.5 and Claude Sonnet 5.5) and start with claude- or gpt-oss-; the default is claude-sonnet-5-5-low.',
-      recommendation:
-        'Keep the cheapest model in the Claude and GPT quota group. An older model such as claude-sonnet-4-6 returns 200 without starting the window.',
-      impactDimensions: ['availability'],
-    },
-  },
-];
-
-const GENERIC_LEAF_GUIDANCE: Record<
-  ConfigLeafPresentation,
-  ConfigFieldGuidanceOverride & { description: string }
-> = {
-  boolean: {
-    description: 'Boolean flag.',
-  },
-  enum: {
-    description: 'Selects one of the supported modes.',
-  },
-  duration: {
-    description: 'Duration that controls how quickly the system reacts.',
-    lower: 'Shorter values react faster but add scheduling and I/O overhead.',
-    higher: 'Longer values reduce overhead but react more slowly to change.',
-  },
-  bytes: {
-    description: 'Size limit in bytes.',
-    lower:
-      'Smaller values bound memory and disk use but reject larger payloads.',
-    higher:
-      'Larger values accept bigger payloads at higher memory and disk cost.',
-  },
-  count: {
-    description: 'Numeric tuning value.',
-    lower: 'Lower values conserve resources but limit throughput.',
-    higher: 'Higher values raise throughput at greater resource cost.',
-  },
-  address: {
-    description:
-      'Network address in host:port form; a wrong value can make the service unreachable or expose it broadly.',
-  },
-  url: {
-    description:
-      'URL of an external endpoint; a wrong value breaks the integration that depends on it.',
-  },
-  path: {
-    description:
-      'Filesystem path; a wrong value causes file-access failures at runtime.',
-  },
-  env: {
-    description:
-      'Name of an environment variable read at startup; a missing or wrong variable keeps the service from loading the value.',
-  },
-  string: {
-    description: 'Free-form text value.',
-  },
-  array: {
-    description: 'List of values.',
-  },
-  unknown: {
-    description: 'Setting preserved from the config file.',
-  },
-};
-
-/**
- * Resolve operational guidance for a config path. Explicit per-path metadata
- * wins first; the schema description is used when the table entry omits one;
- * presentation-based generic text backfills anything still missing, so every
- * leaf — including schema fields added later — resolves to a non-empty
- * description, and numeric leaves always carry trade-off text. Boolean
- * leaves carry enabled/disabled effects only when the table spells out
- * asymmetric operational consequences.
- *
- * Recurring job paths (`scheduler.recurring_jobs.<name>` and its fields) are
- * synthesized from {@link CONFIG_RECURRING_JOBS} plus wildcard field guidance.
- */
-export function resolveConfigFieldGuidance(
-  path: string | ConfigPath,
-  schemaDescription?: string,
-  kind?: ConfigEditorLeafKind,
-): ConfigFieldGuidance {
-  const segments = parseConfigPath(path);
-  const generic =
-    GENERIC_LEAF_GUIDANCE[classifyConfigLeaf(segments, kind).presentation];
-  const schemaText =
-    typeof schemaDescription === 'string' && schemaDescription.trim()
-      ? schemaDescription.trim()
-      : null;
-  let override: ConfigFieldGuidanceOverride | null = null;
-  for (const entry of CONFIG_FIELD_GUIDANCE) {
-    if (!matchPathSegments(entry.pattern.split('.'), segments)) continue;
-    override =
-      typeof entry.guidance === 'function'
-        ? entry.guidance(segments)
-        : entry.guidance;
-    break;
-  }
-  return {
-    description: override?.description ?? schemaText ?? generic.description,
-    lower: override?.lower ?? generic.lower,
-    higher: override?.higher ?? generic.higher,
-    enabled: override?.enabled ?? generic.enabled,
-    disabled: override?.disabled ?? generic.disabled,
-    recommendation: override?.recommendation,
-    impactDimensions: override?.impactDimensions,
-  };
-}
-
-const DURATION_UNITS: readonly { label: string; ms: number }[] = [
-  { label: 'day', ms: 86_400_000 },
-  { label: 'hour', ms: 3_600_000 },
-  { label: 'minute', ms: 60_000 },
-  { label: 'second', ms: 1_000 },
-];
-
-const BYTE_UNITS = ['B', 'KiB', 'MiB', 'GiB', 'TiB'] as const;
-
-function humanizeDuration(totalMs: number): string | null {
-  if (!Number.isFinite(totalMs) || totalMs < 0) return null;
-  if (totalMs < 1_000) return `${Math.round(totalMs)} ms`;
-  const parts: string[] = [];
-  let remaining = Math.round(totalMs);
-  for (const { label, ms } of DURATION_UNITS) {
-    if (parts.length === 2) break;
-    const amount = Math.floor(remaining / ms);
-    if (amount === 0) continue;
-    remaining -= amount * ms;
-    parts.push(`${amount} ${label}${amount === 1 ? '' : 's'}`);
-  }
-  if (parts.length === 0) return `${Math.round(totalMs)} ms`;
-  return parts.join(' ');
-}
-
-function humanizeBytes(bytes: number): string | null {
-  if (!Number.isFinite(bytes) || bytes < 0) return null;
-  let value = bytes;
-  let unitIndex = 0;
-  while (value >= 1024 && unitIndex < BYTE_UNITS.length - 1) {
-    value /= 1024;
-    unitIndex += 1;
-  }
-  const rounded =
-    unitIndex === 0 ? Math.round(value) : Math.round(value * 10) / 10;
-  return `${rounded} ${BYTE_UNITS[unitIndex]}`;
-}
-
-export function humanizeConfigValue(
-  value: unknown,
-  unit: ConfigLeafUnit | null,
-): string | null {
-  if (typeof value !== 'number' || !Number.isFinite(value) || unit === null) {
-    return null;
-  }
-  switch (unit) {
-    case 'bytes':
-      return humanizeBytes(value);
-    case 'ms':
-      return humanizeDuration(value);
-    case 'secs':
-      return humanizeDuration(value * 1_000);
-    case 'days':
-      return humanizeDuration(value * 86_400_000);
   }
 }
 
@@ -2490,74 +958,6 @@ export function configKeyLabel(key: string): string {
   return /^[a-z]/.test(text)
     ? text.charAt(0).toUpperCase() + text.slice(1)
     : text;
-}
-
-function configLeafLabel(
-  leaf: Pick<ConfigSchemaLeaf, 'path' | 'schema'>,
-): string {
-  const title = leaf.schema.title;
-  if (typeof title === 'string' && title) return title;
-  return configKeyLabel(String(leaf.path.at(-1) ?? 'value'));
-}
-
-export interface ConfigSearchResult {
-  leaf: ConfigEditorLeaf;
-  path: string;
-  label: string;
-  categoryId: string;
-  sectionId: string | null;
-  breadcrumb: string;
-  matched: 'label' | 'path' | 'section' | 'description';
-}
-
-export function searchConfigLeaves(
-  model: ConfigEditorModel,
-  query: string,
-): ConfigSearchResult[] {
-  const needle = query.trim().toLowerCase();
-  if (!needle) return [];
-  const results: { result: ConfigSearchResult; rank: number }[] = [];
-  for (const leaf of model.leaves) {
-    if (!leaf.active) continue;
-    const label = configLeafLabel(leaf);
-    const section = leaf.sectionId
-      ? CONFIG_EDITOR_SECTION_LIST.find((entry) => entry.id === leaf.sectionId)
-      : undefined;
-    const category = CONFIG_EDITOR_CATEGORIES.find(
-      (entry) => entry.id === leaf.categoryId,
-    );
-    const description =
-      typeof leaf.schema.description === 'string'
-        ? leaf.schema.description
-        : '';
-    const breadcrumb = section
-      ? `${category?.label ?? leaf.categoryId} › ${section.label}`
-      : `${category?.label ?? leaf.categoryId} › ${CONFIG_EDITOR_UNASSIGNED_LABEL}`;
-    const base = {
-      leaf,
-      path: leaf.pathString,
-      label,
-      categoryId: leaf.categoryId,
-      sectionId: leaf.sectionId,
-      breadcrumb,
-    };
-    if (label.toLowerCase().includes(needle)) {
-      results.push({ result: { ...base, matched: 'label' }, rank: 0 });
-    } else if (leaf.pathString.toLowerCase().includes(needle)) {
-      results.push({ result: { ...base, matched: 'path' }, rank: 1 });
-    } else if (section?.label.toLowerCase().includes(needle)) {
-      results.push({ result: { ...base, matched: 'section' }, rank: 2 });
-    } else if (description.toLowerCase().includes(needle)) {
-      results.push({ result: { ...base, matched: 'description' }, rank: 3 });
-    }
-  }
-  return results
-    .sort(
-      (left, right) =>
-        left.rank - right.rank ||
-        left.result.path.localeCompare(right.result.path),
-    )
-    .map((entry) => entry.result);
 }
 
 export interface ConfigSchemaVariant {
@@ -3476,4 +1876,709 @@ export function buildConfigEditorModel(
       ...validationCounts,
     },
   };
+}
+
+// ─── Settings page wording ──────────────────────────────────────────────────
+
+export interface ConfigSettingText {
+  /** What the setting does, in plain words. The config key stays in details. */
+  name: string;
+  /** Only what the name does not say: a condition, a format, a consequence. */
+  help?: string;
+  /** The key says "disabled": the switch shows and stores the opposite. */
+  inverted?: true;
+  /** Zero means something else than a very small value. */
+  zero?: { label?: string; risk?: string };
+  /** Words for enum values. A free text with options takes nothing else. */
+  options?: Readonly<Record<string, string>>;
+  /** The usual values of a free text, offered as a list before typing one. */
+  choices?: {
+    options: Readonly<Record<string, string>>;
+    /** Name of the choice that opens the text field. */
+    other: string;
+    placeholder: string;
+    /** What a wrong text does. */
+    risk: string;
+  };
+}
+
+/** PostgreSQL's own words; cc-lb does not start with any other. */
+const TLS_MODE_OPTIONS = {
+  disable: 'disable',
+  allow: 'allow',
+  prefer: 'prefer',
+  require: 'require',
+  'verify-ca': 'verify-ca',
+  'verify-full': 'verify-full',
+} as const;
+
+const COMPAT_OPTIONS = {
+  coerce: 'Change to a supported value',
+  reject: 'Reject the request',
+  drop: 'Ignore the option',
+  emulate: 'Emulate it',
+  drop_echo: 'Remove, repeat in the response',
+  drop_tool: 'Remove the tool',
+  passthrough: 'Forward unchanged',
+  disabled: 'Off',
+  enabled: 'On',
+} as const;
+
+const compat = (name: string, help?: string): ConfigSettingText => ({
+  name,
+  help,
+  options: COMPAT_OPTIONS,
+});
+
+/** First match wins; the order of the table is the order of the rows. */
+const CONFIG_SETTING_TEXT: readonly (readonly [
+  ConfigPathMatcher,
+  ConfigSettingText,
+])[] = [
+  ['listener.public_proxy_url', { name: 'Public proxy URL' }],
+  [
+    'listener.proxy_addr',
+    {
+      name: 'Proxy listens on',
+      help: 'Loopback restricts the proxy to local clients.',
+    },
+  ],
+  [
+    'listener.admin_addr',
+    { name: 'Admin listens on', help: 'Keep it on a private address.' },
+  ],
+  [
+    'listener.metrics_addr',
+    {
+      name: 'Metrics listens on',
+      help: 'Keep it private; metrics show your internal setup.',
+    },
+  ],
+  [
+    'listener.tls',
+    {
+      name: 'Serve over TLS',
+      help: 'Leave it off behind a load balancer that handles HTTPS.',
+    },
+  ],
+  ['listener.tls.cert_path', { name: 'Certificate file' }],
+  ['listener.tls.key_path', { name: 'Private key file' }],
+  ['listener.tls.handshake_timeout_secs', { name: 'TLS handshake timeout' }],
+  ['listener.tls.reload_on_sighup', { name: 'Reload certificate on SIGHUP' }],
+  ['openai_public_api.realtime_origin', { name: 'OpenAI Realtime address' }],
+  [
+    'body.messages_cap_bytes',
+    {
+      name: 'Largest message request',
+      zero: { risk: '0 refuses every request that has a body.' },
+    },
+  ],
+  [
+    'body.files_cap_bytes',
+    {
+      name: 'Largest file upload',
+      zero: { risk: '0 refuses every file upload.' },
+    },
+  ],
+  ['body.max_buffered_response_bytes', { name: 'Largest buffered response' }],
+  ['timeouts.upstream_connect_secs', { name: 'Upstream connect timeout' }],
+  [
+    'timeouts.upstream_total_secs',
+    {
+      name: 'Upstream total timeout',
+      help: 'Includes retries.',
+      zero: { risk: '0 counts as 1 second and cuts off most requests.' },
+    },
+  ],
+  ['timeouts.drain_secs', { name: 'Wait for requests at shutdown' }],
+  [
+    'storage.kind',
+    {
+      name: 'Database',
+      help: 'More than one instance needs PostgreSQL.',
+      options: { sqlite: 'SQLite', postgres: 'PostgreSQL' },
+    },
+  ],
+  ['storage.path', { name: 'Database file' }],
+  ['storage.url', { name: 'Database URL' }],
+  ['storage.pool.max_connections', { name: 'Most open connections' }],
+  ['storage.pool.min_connections', { name: 'Connections kept open' }],
+  ['storage.pool.acquire_timeout_secs', { name: 'Wait for a connection' }],
+  ['storage.pool.idle_timeout_secs', { name: 'Close idle connections after' }],
+  ['storage.pool.max_lifetime_secs', { name: 'Replace connections after' }],
+  ['storage.pool.statement_timeout_secs', { name: 'Query timeout' }],
+  [
+    'storage.pool.sslmode',
+    { name: 'Database TLS mode', options: TLS_MODE_OPTIONS },
+  ],
+  [
+    'storage.pool.pgbouncer_transaction_pooling',
+    { name: 'Connects through PgBouncer' },
+  ],
+  [
+    'storage.pool.listener_url',
+    {
+      name: 'Direct database URL',
+      help: 'Needed with PgBouncer transaction pooling.',
+    },
+  ],
+  [
+    'storage.pool.statement_cache_capacity',
+    {
+      name: 'Prepared statements per connection',
+      help: '0 turns it off, which PgBouncer transaction pooling refuses.',
+    },
+  ],
+  [
+    'storage.pool.test_before_acquire',
+    { name: 'Check connections before use' },
+  ],
+  ['aead.key_env', { name: 'Encryption key variable' }],
+  [
+    'request_event_retention_days',
+    {
+      name: 'Keep request history for',
+      help: 'Older requests and audit records are deleted. 0 keeps them forever.',
+      zero: { label: 'Forever' },
+    },
+  ],
+  [
+    'event_bus.storage_tail_poll_interval_ms',
+    { name: 'Check for missed events every' },
+  ],
+  ['event_bus.broadcast_capacity', { name: 'Events buffered per listener' }],
+  [
+    'event_bus.pg_notify_channel',
+    {
+      name: 'PostgreSQL channel for events',
+      help: 'Must be the same on every instance.',
+    },
+  ],
+  [
+    'scheduler.recurring_jobs.oauth_usage_poll',
+    { name: 'Read subscription limits' },
+  ],
+  [
+    'scheduler.recurring_jobs.api_key_usage_poll',
+    { name: 'Read API key usage' },
+  ],
+  [
+    'scheduler.recurring_jobs.oauth_refresh_watchdog',
+    { name: 'Refresh expiring sign-ins' },
+  ],
+  ['scheduler.recurring_jobs.warmup_watchdog', { name: 'Check warm-ups' }],
+  [
+    'scheduler.recurring_jobs.pool_quota_snapshot',
+    { name: 'Record pool history' },
+  ],
+  ['scheduler.recurring_jobs.usage_rollup', { name: 'Summarize usage' }],
+  [
+    'scheduler.recurring_jobs.price_catalog_refresh',
+    { name: 'Update model prices' },
+  ],
+  [
+    'scheduler.recurring_jobs.anthropic_compat_refresh',
+    { name: 'Update Claude client versions' },
+  ],
+  [
+    'scheduler.recurring_jobs.usage_prune',
+    {
+      name: 'Delete old request history',
+      help: 'Also deletes old audit records.',
+    },
+  ],
+  [
+    'scheduler.recurring_jobs.prompt_cache_purge',
+    { name: 'Delete expired cache records' },
+  ],
+  [
+    'scheduler.recurring_jobs.upstream_affinity_purge',
+    { name: 'Forget expired upstream choices' },
+  ],
+  [
+    'scheduler.recurring_jobs.apalis_housekeeping',
+    { name: 'Clean up finished jobs' },
+  ],
+  ['warmup.openai_model', { name: 'OpenAI warm-up model' }],
+  ['warmup.gemini_model', { name: 'Gemini CLI warm-up model' }],
+  [
+    'warmup.gemini_antigravity_model',
+    {
+      name: 'Antigravity warm-up model, Gemini',
+      help: 'A retired model fails every warm-up.',
+    },
+  ],
+  [
+    'warmup.gemini_third_party_model',
+    {
+      name: 'Antigravity warm-up model, Claude and GPT',
+      help: 'Must start with claude- or gpt-oss-. An older model may answer without starting the window.',
+    },
+  ],
+  [
+    'scheduler.entity_concurrency',
+    {
+      name: 'Upstream jobs at the same time',
+      zero: { risk: '0 stops them, token refresh included.' },
+    },
+  ],
+  [
+    'scheduler.singleton_concurrency',
+    {
+      name: 'Maintenance jobs at the same time',
+      zero: { risk: '0 stops them, cleanup included.' },
+    },
+  ],
+  [
+    'scheduler.keepalive_concurrency',
+    {
+      name: 'Keepalives at the same time',
+      zero: { risk: '0 stops all keepalives.' },
+    },
+  ],
+  [
+    'scheduler.keepalive_dispatch_timeout_secs',
+    { name: 'Keepalive timeout', help: 'Must stay below 60 seconds.' },
+  ],
+  [
+    'scheduler.keepalive_snapshot_hold_secs',
+    {
+      name: 'Hold keepalives in memory for',
+      help: 'At most half the time left until the renewal. A crash loses renewals still held; a shorter time writes more to the database.',
+      zero: { label: 'Store at once' },
+    },
+  ],
+  ['scheduler.dlq_retention_days', { name: 'Keep failed jobs for' }],
+  [
+    'scheduler.separate_pool.max_connections',
+    { name: 'Most open connections' },
+  ],
+  [
+    'scheduler.separate_pool.min_connections',
+    { name: 'Connections kept open' },
+  ],
+  [
+    'scheduler.separate_pool.acquire_timeout_secs',
+    { name: 'Wait for a connection' },
+  ],
+  [
+    'scheduler.separate_pool.idle_timeout_secs',
+    { name: 'Close idle connections after' },
+  ],
+  ['scheduler.separate_pool.statement_timeout_secs', { name: 'Query timeout' }],
+  [
+    'scheduler.separate_pool.sslmode',
+    { name: 'Database TLS mode', options: TLS_MODE_OPTIONS },
+  ],
+  ['upstream_affinity.ttl_days', { name: 'Remember the upstream for' }],
+  [
+    'upstream_affinity.unavailable_openai_reasoning_owner',
+    {
+      name: "When a conversation's OpenAI upstream is off",
+      help: "Only that upstream can open the conversation's encrypted reasoning.",
+      options: {
+        fail_closed: 'Refuse the request',
+        strip_and_failover: 'Drop the reasoning and use another upstream',
+      },
+    },
+  ],
+  [
+    'upstream_affinity.unknown_openai_reasoning',
+    {
+      name: "When a conversation's OpenAI upstream is unknown",
+      help: 'For encrypted reasoning of unknown origin.',
+      options: { fail_closed: 'Refuse the request', hybrid: 'Try to continue' },
+    },
+  ],
+  [
+    'prompt_cache_shadow.grace_margin_secs',
+    {
+      name: 'Treat prompt cache as expired early by',
+      help: "0 uses the provider's full time.",
+    },
+  ],
+  [
+    'circuit_breaker.failures_to_open',
+    { name: 'Failures before pausing an upstream' },
+  ],
+  [
+    'circuit_breaker.half_open_after_secs',
+    {
+      name: 'Try a paused upstream after',
+      help: 'Each failed test doubles the pause, up to 16 times.',
+    },
+  ],
+  ['circuit_breaker.window_secs', { name: 'Failure window (no longer used)' }],
+  [
+    'bulkhead.semaphore_per_upstream',
+    {
+      name: 'Requests per upstream at the same time',
+      help: 'WebSocket connections are counted separately.',
+      zero: { risk: '0 lets no request through to any upstream.' },
+    },
+  ],
+  [
+    'bulkhead.max_conns_per_upstream',
+    { name: 'Idle connections kept per upstream' },
+  ],
+  [
+    'limit_reservation_ttl.ttl_secs',
+    {
+      name: 'Hold a cap reservation for',
+      help: 'Given back if a request never reports its use.',
+    },
+  ],
+  [
+    'limit_reservation_ttl.tick_secs',
+    { name: 'Release expired reservations every' },
+  ],
+  ['admin.auth.providers', { name: 'Admin sign-in providers' }],
+  [
+    'admin.auth.providers.*.kind',
+    {
+      name: 'Type',
+      options: {
+        static_token: 'Shared token',
+        cloudflare_access: 'Cloudflare Access',
+      },
+    },
+  ],
+  ['admin.auth.providers.*.id', { name: 'Name' }],
+  [
+    'admin.auth.providers.*.token_env',
+    {
+      name: 'Token variable',
+      help: 'Set the variable before the restart, or token sign-in fails.',
+    },
+  ],
+  [
+    'admin.auth.providers.*.team_domain',
+    { name: 'Team domain', help: 'https://<team>.cloudflareaccess.com' },
+  ],
+  ['admin.auth.providers.*.audiences', { name: 'Audience tags' }],
+  ['admin.auth.providers.*.header', { name: 'Token header' }],
+  [
+    'proxy_keys.disabled',
+    {
+      name: 'Accept proxy keys',
+      help: 'Existing keys are kept and work again when this is back on.',
+      inverted: true,
+    },
+  ],
+  ['federation.enabled', { name: 'Federation' }],
+  ['federation.token_issuer', { name: 'Issuer name in cc-lb tokens' }],
+  [
+    'federation.allow_loopback_jwks_http',
+    { name: 'Allow plain HTTP keys from this host' },
+  ],
+  ['federation.issuers', { name: 'Identity providers in the file' }],
+  ['federation.rules', { name: 'Federation rules in the file' }],
+  ['federation.issuers.**', { name: 'Identity providers in the file' }],
+  ['federation.rules.**', { name: 'Federation rules in the file' }],
+  [
+    'oauth.anthropic',
+    { name: 'Own Anthropic sign-in client', help: 'Off: built-in client.' },
+  ],
+  ['oauth.anthropic.client_id', { name: 'Anthropic client ID' }],
+  ['oauth.anthropic.auth_url', { name: 'Anthropic sign-in URL' }],
+  ['oauth.anthropic.token_url', { name: 'Anthropic token URL' }],
+  [
+    'oauth.anthropic.redirect_uri',
+    {
+      name: 'Anthropic redirect URL',
+      help: 'Must match the address registered with Anthropic.',
+    },
+  ],
+  [
+    'oauth.anthropic.scopes',
+    {
+      name: 'Anthropic scopes',
+      help: 'Extra scopes shorten how long the sign-in lasts.',
+    },
+  ],
+  [
+    'oauth.openai',
+    { name: 'Own OpenAI sign-in client', help: 'Off: built-in client.' },
+  ],
+  ['oauth.openai.client_id', { name: 'OpenAI client ID' }],
+  ['oauth.openai.authorize_url', { name: 'OpenAI sign-in URL' }],
+  ['oauth.openai.token_url', { name: 'OpenAI token URL' }],
+  [
+    'oauth.openai.browser_redirect_uri',
+    { name: 'OpenAI browser redirect URL' },
+  ],
+  ['oauth.openai.device_usercode_url', { name: 'OpenAI device code URL' }],
+  [
+    'oauth.openai.device_verification_url',
+    { name: 'OpenAI device sign-in page' },
+  ],
+  ['oauth.openai.device_token_url', { name: 'OpenAI device token URL' }],
+  ['oauth.openai.device_redirect_uri', { name: 'OpenAI device redirect URL' }],
+  [
+    'oauth.gemini',
+    { name: 'Own Gemini CLI addresses', help: 'Off: built-in addresses.' },
+  ],
+  ['oauth.gemini.code_assist_url', { name: 'Gemini Code Assist URL' }],
+  ['oauth.gemini.userinfo_url', { name: 'Gemini account info URL' }],
+  [
+    'oauth.antigravity',
+    { name: 'Own Antigravity sign-in client', help: 'Off: built-in client.' },
+  ],
+  ['oauth.antigravity.client_id', { name: 'Antigravity client ID' }],
+  ['oauth.antigravity.client_secret', { name: 'Antigravity client secret' }],
+  ['oauth.antigravity.authorize_url', { name: 'Antigravity sign-in URL' }],
+  ['oauth.antigravity.token_url', { name: 'Antigravity token URL' }],
+  ['oauth.antigravity.redirect_uri', { name: 'Antigravity redirect URL' }],
+  ['oauth.antigravity.scopes', { name: 'Antigravity scopes' }],
+  [
+    'oauth.antigravity.code_assist_url',
+    { name: 'Antigravity Code Assist URL' },
+  ],
+  ['oauth.antigravity.userinfo_url', { name: 'Antigravity account info URL' }],
+  ['oauth.antigravity.user_agent', { name: 'Antigravity user agent' }],
+  ['openai_oauth_compat.store_true', compat('Requests to store responses')],
+  [
+    'openai_oauth_compat.sampling',
+    compat('Sampling controls', 'Temperature and top-p.'),
+  ],
+  ['openai_oauth_compat.logprobs', compat('Log probabilities')],
+  ['openai_oauth_compat.truncation_auto', compat('Automatic truncation')],
+  [
+    'openai_oauth_compat.prompt_cache_in_memory',
+    compat('In-memory prompt cache retention'),
+  ],
+  [
+    'openai_oauth_compat.prompt_cache_breakpoint',
+    compat(
+      'Prompt cache breakpoints',
+      'Explicit, TTL or unknown markers are always kept.',
+    ),
+  ],
+  [
+    'openai_oauth_compat.prompt_cache_options',
+    compat(
+      'Implicit prompt cache options',
+      'Explicit, TTL or unknown options are always kept.',
+    ),
+  ],
+  [
+    'openai_oauth_compat.system_message_type',
+    compat('System message type', 'Role, content and order are always kept.'),
+  ],
+  [
+    'openai_oauth_compat.service_tier',
+    compat('Service tier', 'auto and flex.'),
+  ],
+  ['openai_oauth_compat.web_search_preview', compat('Web search preview tool')],
+  [
+    'openai_oauth_compat.metadata',
+    compat('Request metadata', 'Metadata, user and safety identifier fields.'),
+  ],
+  ['openai_oauth_compat.max_tool_calls', compat('Maximum tool calls')],
+  [
+    'openai_oauth_compat.background',
+    compat('Background responses', 'When no API key upstream can take them.'),
+  ],
+  [
+    'openai_oauth_compat.hosted_tools',
+    compat('Hosted tools', 'File search and code interpreter tools.'),
+  ],
+  ['openai_oauth_compat.compact', compat('Compact responses')],
+  ['openai_oauth_compat.chat_n', compat('Multiple chat choices')],
+  ['openai_oauth_compat.chat_stop', compat('Chat stop sequences')],
+  [
+    'openai_oauth_compat.chat_seed_penalties',
+    compat('Chat seed and penalties'),
+  ],
+  [
+    'openai_oauth_compat.transcription',
+    compat(
+      'Audio transcription',
+      'The provider keeps submitted audio for 30 days.',
+    ),
+  ],
+  ['upstream_wif.**', { name: 'Workload identity' }],
+  ['price_catalog.url', { name: 'Price list URL' }],
+  ['price_catalog.cache_path', { name: 'Price list file' }],
+  [
+    'subscription_quota.routing_max_staleness_secs',
+    {
+      name: 'Trust a limit reading for',
+      help: 'Older readings no longer affect routing.',
+    },
+  ],
+  [
+    'subscription_quota.writer_flush_ms',
+    { name: 'Write readings at least every' },
+  ],
+  [
+    'subscription_quota.writer_batch_max_records',
+    { name: 'Readings per write' },
+  ],
+  [
+    'subscription_quota.writer_channel_capacity',
+    { name: 'Readings waiting to be written' },
+  ],
+  [
+    'observability.tracing_level',
+    {
+      name: 'Log level',
+      choices: {
+        options: {
+          error: 'Error',
+          warn: 'Warning',
+          info: 'Info',
+          debug: 'Debug',
+          trace: 'Trace',
+          off: 'Off',
+        },
+        other: 'Filter by module',
+        placeholder: 'info,cc_lb_engine=debug',
+        risk: 'A wrong filter can hide all logs or stop cc-lb from starting.',
+      },
+    },
+  ],
+  ['observability.log_redaction', { name: 'Hide secrets in logs' }],
+  ['observability.user_prompt_redaction', { name: 'Hide prompts in logs' }],
+  [
+    'observability.request_diagnostics_log',
+    { name: 'Log request diagnostics' },
+  ],
+  [
+    'observability.otlp_endpoint',
+    { name: 'OpenTelemetry address', help: 'Empty: nothing is exported.' },
+  ],
+  [
+    'runtime.data_dir',
+    { name: 'Data directory', help: 'Must survive a restart.' },
+  ],
+  [
+    'runtime.wasmtime.execution_timeout_ms',
+    { name: 'Plugin timeout', help: '1 second when not set.' },
+  ],
+  [
+    'runtime.wasmtime.shape_origin_policy',
+    {
+      name: 'Where plugins may send requests',
+      options: {
+        selected_upstream_origin: 'Only the chosen upstream',
+        unrestricted: 'Any address',
+      },
+    },
+  ],
+  ['runtime.wasmtime.cookie_redaction', { name: 'Hide cookies from plugins' }],
+  [
+    'runtime.wasmtime.allocation_strategy',
+    {
+      name: 'Plugin memory',
+      options: {
+        ondemand: 'Reserve when needed',
+        pooling: 'Reserve at startup',
+      },
+    },
+  ],
+  [
+    'runtime.wasmtime.memory_max_pages',
+    { name: 'Memory pages per plugin', help: '64 KiB each.' },
+  ],
+  [
+    'runtime.wasmtime.memory_reservation_bytes',
+    { name: 'Address space per plugin memory' },
+  ],
+  [
+    'runtime.wasmtime.memory_guard_bytes',
+    { name: 'Guard space per plugin memory' },
+  ],
+  [
+    'runtime.wasmtime.pool_total_core_instances',
+    { name: 'Plugin instances kept ready' },
+  ],
+  [
+    'runtime.wasmtime.pool_total_memories',
+    { name: 'Plugin memories kept ready' },
+  ],
+  [
+    'runtime.wasmtime.wire_bounds.output_body_bytes',
+    { name: 'Largest body from a plugin' },
+  ],
+  [
+    'runtime.wasmtime.wire_bounds.max_headers',
+    { name: 'Headers per plugin message' },
+  ],
+  [
+    'runtime.wasmtime.wire_bounds.max_header_value_bytes',
+    { name: 'Largest header value' },
+  ],
+  [
+    'runtime.wasmtime.wire_bounds.reason_bytes',
+    { name: 'Longest plugin error message' },
+  ],
+];
+
+/**
+ * A minimum the server enforces but the schema cannot name: there every job
+ * has the same shape.
+ */
+export function configMinimum(path: string): number | undefined {
+  return path === 'scheduler.recurring_jobs.api_key_usage_poll.interval_secs'
+    ? 60
+    : undefined;
+}
+
+const CONFIG_JOB_FIELD_NAMES: Readonly<Record<string, string>> = {
+  enabled: 'on or off',
+  interval_secs: 'how often',
+  jitter_secs: 'random delay',
+};
+
+const settingTextCache = new Map<
+  string,
+  { order: number; text: ConfigSettingText | null }
+>();
+
+/** The wording of a config path and its place in the page's row order. */
+export function configSettingText(path: string): {
+  order: number;
+  text: ConfigSettingText | null;
+} {
+  const cached = settingTextCache.get(path);
+  if (cached) return cached;
+  const segments = parseConfigPath(path);
+  const order = CONFIG_SETTING_TEXT.findIndex(([pattern]) =>
+    matchPathSegments(pattern.split('.'), segments),
+  );
+  const entry = CONFIG_SETTING_TEXT[order];
+  const result = entry
+    ? { order, text: entry[1] }
+    : { order: CONFIG_SETTING_TEXT.length, text: null };
+  settingTextCache.set(path, result);
+  return result;
+}
+
+/** Kept so that older files load; changing it does nothing. */
+export function isRetiredSetting(
+  leaf: Pick<ConfigEditorLeaf, 'pathString' | 'fileValue' | 'defaultValue'>,
+): boolean {
+  return (
+    leaf.pathString === 'circuit_breaker.window_secs' &&
+    (leaf.fileValue === undefined || leaf.fileValue === leaf.defaultValue)
+  );
+}
+
+/** Plain name of a setting, unique enough to stand alone in search results. */
+export function configSettingName(path: string): string {
+  const [, jobPath, jobField] =
+    /^(scheduler\.recurring_jobs\.[^.]+)(?:\.(\w+))?$/.exec(path) ?? [];
+  if (jobPath) {
+    const name =
+      configSettingText(jobPath).text?.name ??
+      configKeyLabel(jobPath.split('.').at(-1) ?? jobPath);
+    return jobField
+      ? `${name}, ${CONFIG_JOB_FIELD_NAMES[jobField] ?? configKeyLabel(jobField).toLowerCase()}`
+      : name;
+  }
+  return (
+    configSettingText(path).text?.name ??
+    configKeyLabel(path.split('.').at(-1) ?? path)
+  );
 }

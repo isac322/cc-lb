@@ -39,6 +39,7 @@ fn metadata(id: Uuid, identity: &OAuthAccountIdentity) -> UpstreamSubscriptionMe
         observed_at_unix_millis: 1,
         last_error: None,
         raw_roles: None,
+        account_email: None,
         raw_bootstrap: Some(json!({"oauth_account": identity}).to_string()),
     }
 }

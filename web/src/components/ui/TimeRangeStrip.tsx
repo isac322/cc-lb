@@ -1,618 +1,678 @@
-import { useCallback, useEffect, useLayoutEffect, useRef } from 'react';
-import type { HistogramBucket } from '../../lib/api';
-import { useTimezone } from '../../lib/locale';
-import { formatInTimezone } from '../../lib/timezone';
+import { ChevronLeft, ChevronRight, Minus, Plus } from 'lucide-react';
+import {
+  type KeyboardEvent,
+  memo,
+  type PointerEvent,
+  useEffect,
+  useRef,
+  useState,
+} from 'react';
+import { type Numbers, useNumbers } from '../../lib/numbers';
+import { timeTicks } from '../kit/historyGeometry';
+import { useElementWidth } from '../kit/useElementWidth';
+import { LoadFailureLine } from './LoadFailure';
+import { Button, cx, IconButton } from './primitives';
+
+export interface TimeSpan {
+  /** Epoch milliseconds. */
+  a: number;
+  b: number;
+}
+
+/** One bar. The three failure counts exclude each other and are part of `total`. */
+export interface StripBucket {
+  startMs: number;
+  total: number;
+  /** 4xx responses. */
+  client: number;
+  /** 5xx responses. */
+  server: number;
+  /** Failed after a 2xx response had started. */
+  stream: number;
+}
 
 export interface TimeRangeStripProps {
-  readonly buckets: HistogramBucket[];
+  readonly buckets: readonly StripBucket[];
   readonly bucketMs: number;
-  /** Rendered domain in epoch milliseconds. */
-  readonly view: { a: number; b: number };
-  /** Committed absolute selection in epoch milliseconds. */
-  readonly selection: { a: number; b: number } | null;
+  /** Rendered domain. */
+  readonly view: TimeSpan;
+  /** Name the drawn time span above the bars. */
+  readonly nameSpan?: boolean;
+  /** Committed custom range; null while a preset is chosen. */
+  readonly selection: TimeSpan | null;
   readonly loading: boolean;
   readonly failed: boolean;
-  readonly onViewChange: (view: { a: number; b: number }) => void;
-  readonly onSelectionCommit: (sel: { a: number; b: number } | null) => void;
+  /** Says what the failure counts leave out, when they leave something out. */
+  readonly coverageNote?: string | null;
+  readonly onViewChange: (view: TimeSpan) => void;
+  readonly onSelectionCommit: (selection: TimeSpan | null) => void;
+  /** The widest view the counts can be asked for. */
+  readonly maxSpanMs?: number;
+  /** Frames the chosen range again; absent while it is framed. */
+  readonly onFit?: () => void;
+  readonly onRetry?: () => void;
 }
 
-/** Bars grow up from this line; below it is the time axis (the pan handle). */
-const BASELINE_Y = 64;
-const AXIS_TEXT_Y = 80;
-const STRIP_H = 88;
-/** A bucket with any error keeps at least this much red so one failure shows. */
-const MIN_ERROR_PX = 2;
-const EDGE_PX = 6;
-/** Below this width a drag is treated as a click that clears the selection. */
-const MIN_DRAG_MS = 2000;
+const PLOT_H = 48;
+/** Grows with the text size, or large tick labels would be cut off. */
+const AXIS_H = '1.25rem';
+const EDGE_PX = 8;
+/** A drag shorter than this is a click, which clears the selection. */
+const MIN_DRAG_PX = 4;
 const MIN_VIEW_MS = 60_000;
+/** Room for one tick label, and for one of its characters, at normal size. */
+const TICK_ROOM_PX = 88;
+const CHAR_PX = 7;
+/** From this step on ticks name days. */
+const DAY_TICK_SECS = 12 * 3600;
+const DAY_MS = 86_400_000;
+/** One failure still shows beside a tall peak. */
+const MIN_BAR_PX = 2;
 
-const TICK_LADDER_MS = [
-  60_000,
-  2 * 60_000,
-  5 * 60_000,
-  10 * 60_000,
-  15 * 60_000,
-  30 * 60_000,
-  3_600_000,
-  2 * 3_600_000,
-  3 * 3_600_000,
-  6 * 3_600_000,
-  12 * 3_600_000,
-  24 * 3_600_000,
-];
+const ARROW_STEP: Partial<Record<string, number>> = {
+  ArrowLeft: -1,
+  ArrowRight: 1,
+};
+
+const SERIES = [
+  {
+    key: 'server',
+    legend: '5xx responses',
+    noun: 'with 5xx',
+    fill: 'var(--color-danger)',
+  },
+  {
+    key: 'client',
+    legend: '4xx responses',
+    noun: 'with 4xx',
+    fill: 'var(--color-warn)',
+  },
+  {
+    key: 'stream',
+    legend: 'Failed mid-response',
+    noun: 'failed mid-response',
+    fill: 'color-mix(in oklab, var(--color-danger) 55%, var(--color-bg))',
+  },
+] as const;
 
 type DragKind = 'new' | 'edge-a' | 'edge-b' | 'move' | 'pan';
-
-interface DragState {
+interface Drag {
   kind: DragKind;
-  origin: number;
-  selA: number;
-  selB: number;
-  viewA: number;
-  viewB: number;
+  startX: number;
+  originMs: number;
+  selection: TimeSpan;
+  view: TimeSpan;
 }
 
-interface Palette {
-  grid: string;
-  total: string;
-  totalMuted: string;
-  danger: string;
-  accent: string;
-  accentWash: string;
-  text: string;
-  /** Canvas text cannot inherit the CSS font stack. */
-  font: string;
+function bucketName(ms: number): string {
+  const minutes = ms / 60_000;
+  if (minutes < 60) return `${minutes}-minute bars`;
+  const hours = minutes / 60;
+  if (hours < 24) return `${hours}-hour bars`;
+  return `${hours / 24}-day bars`;
 }
+
+function counts(bucket: StripBucket, n: Numbers): string {
+  const parts = [
+    `${n.exact(bucket.total)} ${bucket.total === 1 ? 'request' : 'requests'}`,
+  ];
+  for (const { key, noun } of SERIES) {
+    if (bucket[key] > 0) parts.push(`${n.exact(bucket[key])} ${noun}`);
+  }
+  return parts.join(', ');
+}
+
+function sumBuckets(
+  buckets: readonly StripBucket[],
+  bucketMs: number,
+  { a, b }: TimeSpan,
+): StripBucket {
+  const sum = { startMs: a, total: 0, client: 0, server: 0, stream: 0 };
+  for (const bucket of buckets) {
+    const middle = bucket.startMs + bucketMs / 2;
+    if (middle < a || middle >= b) continue;
+    sum.total += bucket.total;
+    sum.client += bucket.client;
+    sum.server += bucket.server;
+    sum.stream += bucket.stream;
+  }
+  return sum;
+}
+
+const Bars = memo(function Bars({
+  buckets,
+  bucketMs,
+  view,
+  width,
+  max,
+  active,
+}: {
+  buckets: readonly StripBucket[];
+  bucketMs: number;
+  view: TimeSpan;
+  width: number;
+  max: number;
+  active: TimeSpan | null;
+}) {
+  const scale = width / (view.b - view.a);
+  const slot = bucketMs * scale;
+  const barWidth = Math.max(1, slot - (slot > 6 ? 2 : slot > 3 ? 1 : 0));
+  return buckets.map((bucket) => {
+    if (bucket.total === 0) return null;
+    const x = (bucket.startMs - view.a) * scale;
+    const middle = bucket.startMs + bucketMs / 2;
+    const outside = active != null && (middle < active.a || middle >= active.b);
+    const height = Math.max(MIN_BAR_PX, (bucket.total / max) * PLOT_H);
+    let top = PLOT_H;
+    return (
+      <g key={bucket.startMs} opacity={outside ? 0.4 : 1}>
+        <rect
+          x={x}
+          y={PLOT_H - height}
+          width={barWidth}
+          height={height}
+          fill="color-mix(in oklab, var(--color-text-faint) 55%, var(--color-bg))"
+        />
+        {SERIES.map(({ key, fill }) => {
+          if (bucket[key] === 0) return null;
+          const part = Math.max(MIN_BAR_PX, (bucket[key] / max) * PLOT_H);
+          top -= part;
+          return (
+            <rect
+              key={key}
+              x={x}
+              y={top}
+              width={barWidth}
+              height={part}
+              fill={fill}
+            />
+          );
+        })}
+      </g>
+    );
+  });
+});
 
 /**
- * Canvas cannot resolve CSS custom properties, so the palette is sampled from
- * the document element and re-sampled whenever the theme attribute flips.
- * index.css defines every token in both themes.
+ * Requests over time on a linear scale, with failures by status class. Drag to
+ * choose a range, drag the time axis to move, pinch or Ctrl-scroll to zoom;
+ * the buttons and arrow keys do the same.
  */
-function readPalette(): Palette {
-  const styles = getComputedStyle(document.documentElement);
-  const token = (name: string) => styles.getPropertyValue(name).trim();
-  return {
-    grid: token('--color-border-row'),
-    total: token('--color-text-faint'),
-    totalMuted: token('--color-border-strong'),
-    danger: token('--color-danger'),
-    accent: token('--color-accent'),
-    accentWash: token('--color-accent-dim'),
-    text: token('--color-text-faint'),
-    font: getComputedStyle(document.body).fontFamily || 'sans-serif',
-  };
-}
-
-function formatDuration(ms: number): string {
-  const mins = Math.round(ms / 60_000);
-  if (mins < 60) return `${Math.max(1, mins)}m`;
-  const hours = ms / 3_600_000;
-  if (hours < 48) return `${hours.toFixed(hours < 10 ? 1 : 0)}h`;
-  return `${(ms / 86_400_000).toFixed(1)}d`;
-}
-
-function timeToX(t: number, w: number, domain: { a: number; b: number }) {
-  return ((t - domain.a) / Math.max(1, domain.b - domain.a)) * w;
-}
-
-interface DrawInput {
-  width: number;
-  dpr: number;
-  palette: Palette;
-  buckets: HistogramBucket[];
-  bucketMs: number;
-  view: { a: number; b: number };
-  active: { a: number; b: number } | null;
-  tz: string;
-}
-
-/** Clears and repaints the whole strip, so every frame is complete. */
-function drawStrip(
-  ctx: CanvasRenderingContext2D,
-  { width, dpr, palette, buckets, bucketMs, view, active, tz }: DrawInput,
-) {
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.clearRect(0, 0, width, STRIP_H);
-
-  const span = Math.max(1, view.b - view.a);
-  const t2x = (t: number) => timeToX(t, width, view);
-
-  ctx.strokeStyle = palette.grid;
-  ctx.lineWidth = 1;
-  ctx.beginPath();
-  ctx.moveTo(0, BASELINE_Y + 0.5);
-  ctx.lineTo(width, BASELINE_Y + 0.5);
-  ctx.stroke();
-
-  // Ticks: widest ladder step that keeps labels at least 96px apart. Only
-  // the labels are drawn; the chart keeps horizontal rules only.
-  const tickMs =
-    TICK_LADDER_MS.find((ms) => (ms / span) * width >= 96) ??
-    TICK_LADDER_MS[TICK_LADDER_MS.length - 1];
-  const showDateOnly = tickMs >= 6 * 3_600_000;
-  ctx.font = `12px ${palette.font}`;
-  ctx.fillStyle = palette.text;
-  for (let t = Math.ceil(view.a / tickMs) * tickMs; t < view.b; t += tickMs) {
-    const x = Math.round(t2x(t));
-    const label = formatInTimezone(t, tz);
-    const text = showDateOnly ? label.slice(5, 10) : label.slice(11);
-    // A label that would run past the right edge is dropped, not clipped.
-    if (x + 2 + ctx.measureText(text).width > width) continue;
-    ctx.fillText(text, x + 2, AXIS_TEXT_Y);
-  }
-
-  if (buckets.length > 0) {
-    let maxTotal = 1;
-    for (const bucket of buckets) {
-      if (bucket.total_count > maxTotal) maxTotal = bucket.total_count;
-    }
-    const slot = width / buckets.length;
-    const barW = Math.max(2, slot - 0.6);
-    const inSelection = (startMs: number) =>
-      active == null ||
-      (startMs + bucketMs / 2 >= active.a && startMs + bucketMs / 2 < active.b);
-
-    // Neutral bars on a sqrt scale so short spikes survive next to a peak;
-    // the bucket's errors are stacked at the bottom of its bar in danger.
-    for (let i = 0; i < buckets.length; i++) {
-      const bucket = buckets[i];
-      if (bucket.total_count === 0) continue;
-      const startMs = bucket.bucket_start_unix_secs * 1000;
-      const selected = inSelection(startMs);
-      const x = t2x(startMs);
-      const h = Math.max(
-        MIN_ERROR_PX,
-        Math.sqrt(bucket.total_count / maxTotal) * (BASELINE_Y - 4),
-      );
-      ctx.fillStyle = selected ? palette.total : palette.totalMuted;
-      ctx.globalAlpha = selected ? 0.6 : 1;
-      ctx.fillRect(x, BASELINE_Y - h, barW, h);
-      if (bucket.error_count > 0) {
-        const errorH = Math.min(
-          h,
-          Math.max(MIN_ERROR_PX, (bucket.error_count / bucket.total_count) * h),
-        );
-        ctx.fillStyle = palette.danger;
-        ctx.globalAlpha = selected ? 0.9 : 0.4;
-        ctx.fillRect(x, BASELINE_Y - errorH, barW, errorH);
-      }
-    }
-    ctx.globalAlpha = 1;
-  }
-
-  if (active != null) {
-    const xa = t2x(active.a);
-    const xb = t2x(active.b);
-    ctx.fillStyle = palette.accentWash;
-    ctx.fillRect(xa, 0, xb - xa, BASELINE_Y);
-    for (const x of [xa, xb]) {
-      const px = Math.round(x) + 0.5;
-      ctx.strokeStyle = palette.accent;
-      ctx.beginPath();
-      ctx.moveTo(px, 0);
-      ctx.lineTo(px, BASELINE_Y);
-      ctx.stroke();
-      ctx.fillStyle = palette.accent;
-      ctx.fillRect(Math.round(x) - 2, BASELINE_Y / 2 - 10, 4, 20);
-    }
-  }
-}
-
 export function TimeRangeStrip({
   buckets,
   bucketMs,
   view,
+  nameSpan = false,
   selection,
   loading,
   failed,
+  coverageNote,
   onViewChange,
   onSelectionCommit,
+  maxSpanMs = Number.POSITIVE_INFINITY,
+  onFit,
+  onRetry,
 }: TimeRangeStripProps) {
-  const { effective: tz } = useTimezone();
-  const shellRef = useRef<HTMLDivElement | null>(null);
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const hintRef = useRef<HTMLDivElement | null>(null);
-  const dragRef = useRef<DragState | null>(null);
-  const widthRef = useRef(0);
-  const dprRef = useRef(0);
-  const paletteRef = useRef<Palette | null>(null);
-  const lastPointerXRef = useRef(0);
-  const bucketsRef = useRef(buckets);
-  const bucketMsRef = useRef(bucketMs);
-  const viewRef = useRef(view);
-  const selectionRef = useRef(selection);
-  const tzRef = useRef(tz);
-  /**
-   * Non-null only while dragging; the committed selection stays authoritative.
-   * A ref, not state: the drag repaints the canvas and the hint directly, once
-   * per animation frame, instead of re-rendering the component per mousemove.
-   */
-  const draftRef = useRef<{ a: number; b: number } | null>(null);
-  const onViewChangeRef = useRef(onViewChange);
-  const onSelectionCommitRef = useRef(onSelectionCommit);
+  const n = useNumbers();
+  const [frameRef, width, scale] = useElementWidth<HTMLDivElement>();
+  const plotRef = useRef<HTMLDivElement>(null);
+  const dragRef = useRef<Drag | null>(null);
+  const [draft, setDraft] = useState<TimeSpan | null>(null);
+  const [cursorMs, setCursorMs] = useState<number | null>(null);
+  /** Where a Shift+arrow selection started. */
+  const anchorRef = useRef<number | null>(null);
 
-  // Latest values for the painter and for listeners that are attached once.
-  bucketsRef.current = buckets;
-  bucketMsRef.current = bucketMs;
-  viewRef.current = view;
-  selectionRef.current = selection;
-  tzRef.current = tz;
-  onViewChangeRef.current = onViewChange;
-  onSelectionCommitRef.current = onSelectionCommit;
+  const span = Math.max(1, view.b - view.a);
+  const active = draft ?? selection;
+  const toX = (ms: number) => ((ms - view.a) / span) * width;
+  const toMs = (x: number) => view.a + (x / Math.max(1, width)) * span;
+  const nowSecs = Date.now() / 1000;
+  // The bars up to now are the last there are.
+  const endsNow = view.b >= nowSecs * 1000 - bucketMs / 2;
+  const moment = (ms: number) => n.momentLabel(ms / 1000, nowSecs);
 
-  const paint = useCallback(() => {
-    const canvas = canvasRef.current;
-    const palette = paletteRef.current;
-    const width = widthRef.current;
-    if (canvas == null || palette == null || width <= 0) return;
-    const ctx = canvas.getContext('2d');
-    if (ctx == null) return;
-    drawStrip(ctx, {
-      width,
-      dpr: dprRef.current,
-      palette,
-      buckets: bucketsRef.current,
-      bucketMs: bucketMsRef.current,
-      view: viewRef.current,
-      active: draftRef.current ?? selectionRef.current,
-      tz: tzRef.current,
-    });
+  const zoom = (factor: number, aroundMs = (view.a + view.b) / 2) => {
+    const next = Math.max(MIN_VIEW_MS, span * factor);
+    const a = aroundMs - ((aroundMs - view.a) / span) * next;
+    onViewChange({ a: Math.max(0, a), b: a + next });
+  };
+  const pan = (share: number) =>
+    onViewChange({ a: view.a + span * share, b: view.b + span * share });
+
+  // React attaches wheel listeners as passive, so zooming needs its own.
+  const onWheelRef = useRef<(event: WheelEvent) => void>(() => {});
+  onWheelRef.current = (event) => {
+    const sideways = Math.abs(event.deltaX) > Math.abs(event.deltaY);
+    if (event.ctrlKey || event.metaKey) {
+      event.preventDefault();
+      const left = plotRef.current?.getBoundingClientRect().left ?? 0;
+      zoom(event.deltaY < 0 ? 1 / 1.25 : 1.25, toMs(event.clientX - left));
+    } else if (sideways) {
+      event.preventDefault();
+      pan(event.deltaX / Math.max(1, width));
+    }
+    // A plain vertical scroll belongs to the page.
+  };
+  useEffect(() => {
+    const plot = plotRef.current;
+    if (!plot) return;
+    const onWheel = (event: WheelEvent) => onWheelRef.current(event);
+    plot.addEventListener('wheel', onWheel, { passive: false });
+    return () => plot.removeEventListener('wheel', onWheel);
   }, []);
 
-  // Size and palette are read before the first paint. Assigning a canvas
-  // dimension clears its bitmap, so the backing store is only touched when the
-  // CSS width or the device pixel ratio actually changes, and a real change is
-  // repainted in the same task.
-  useLayoutEffect(() => {
-    const shell = shellRef.current;
-    const canvas = canvasRef.current;
-    if (shell == null || canvas == null) return;
-    paletteRef.current = readPalette();
-    const applySize = () => {
-      const nextWidth = shell.clientWidth;
-      const nextDpr = window.devicePixelRatio || 1;
-      if (nextWidth === widthRef.current && nextDpr === dprRef.current) {
-        return false;
-      }
-      widthRef.current = nextWidth;
-      dprRef.current = nextDpr;
-      if (nextWidth <= 0) return false;
-      const pixelWidth = Math.floor(nextWidth * nextDpr);
-      const pixelHeight = Math.floor(STRIP_H * nextDpr);
-      if (canvas.width !== pixelWidth) canvas.width = pixelWidth;
-      if (canvas.height !== pixelHeight) canvas.height = pixelHeight;
-      return true;
-    };
-    applySize();
-    const onResize = () => {
-      if (applySize()) paint();
-    };
-    const resizeObserver = new ResizeObserver(onResize);
-    resizeObserver.observe(shell);
-    window.addEventListener('resize', onResize);
-    const themeObserver = new MutationObserver(() => {
-      paletteRef.current = readPalette();
-      paint();
-    });
-    themeObserver.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ['data-theme'],
-    });
-    return () => {
-      resizeObserver.disconnect();
-      window.removeEventListener('resize', onResize);
-      themeObserver.disconnect();
-    };
-  }, [paint]);
-
-  // Prop changes repaint inside the commit, before the browser paints, so the
-  // canvas never trails the DOM it sits beside.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: the painter reads these through refs; they are listed so a change repaints.
-  useLayoutEffect(() => {
-    paint();
-  }, [paint, buckets, bucketMs, view, selection, tz]);
-
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (canvas == null) return;
-    const canvasElement = canvas;
-    let frame: number | null = null;
-
-    // Coalesces drag updates: however many mousemoves arrive, the canvas is
-    // repainted once, in the animation frame that also shows the moved hint.
-    const schedulePaint = () => {
-      if (frame != null) return;
-      frame = requestAnimationFrame(() => {
-        frame = null;
-        paint();
-      });
-    };
-
-    const showHint = (x: number, text: string) => {
-      const hint = hintRef.current;
-      if (hint == null) return;
-      hint.textContent = text;
-      hint.style.left = `${x}px`;
-      hint.hidden = false;
-    };
-
-    const hideHint = () => {
-      const hint = hintRef.current;
-      if (hint != null) hint.hidden = true;
-    };
-
-    const xToTime = (x: number) => {
-      const domain = viewRef.current;
-      return (
-        domain.a + (x / Math.max(1, widthRef.current)) * (domain.b - domain.a)
-      );
-    };
-
-    const hitKind = (x: number, y: number): DragKind => {
-      if (y > BASELINE_Y) return 'pan';
-      const sel = draftRef.current ?? selectionRef.current;
-      if (sel != null) {
-        const w = widthRef.current;
-        const xa = timeToX(sel.a, w, viewRef.current);
-        const xb = timeToX(sel.b, w, viewRef.current);
-        if (Math.abs(x - xa) <= EDGE_PX) return 'edge-a';
-        if (Math.abs(x - xb) <= EDGE_PX) return 'edge-b';
-        if (x > xa && x < xb) return 'move';
-      }
-      return 'new';
-    };
-
-    /**
-     * Approximate count for the in-flight drag. Whole buckets only, so it is
-     * labelled with a tilde: the committed range is what the table counts.
-     */
-    const approximateCount = (a: number, b: number) => {
-      let total = 0;
-      let errors = 0;
-      const currentBucketMs = bucketMsRef.current;
-      for (const bucket of bucketsRef.current) {
-        const mid = bucket.bucket_start_unix_secs * 1000 + currentBucketMs / 2;
-        if (mid >= a && mid < b) {
-          total += bucket.total_count;
-          errors += bucket.error_count;
-        }
-      }
-      return { total, errors };
-    };
-
-    const onMouseDown = (event: MouseEvent) => {
-      const rect = canvas.getBoundingClientRect();
-      const x = event.clientX - rect.left;
-      const y = event.clientY - rect.top;
-      const kind = hitKind(x, y);
-      const t = xToTime(x);
-      const sel = draftRef.current ?? selectionRef.current;
-      dragRef.current = {
-        kind,
-        origin: t,
-        selA: sel?.a ?? t,
-        selB: sel?.b ?? t,
-        viewA: viewRef.current.a,
-        viewB: viewRef.current.b,
-      };
-      lastPointerXRef.current = x;
-      attachDragListeners();
-      if (kind === 'new') {
-        draftRef.current = { a: t, b: t };
-        schedulePaint();
-      }
-      canvas.style.cursor = kind === 'new' ? 'crosshair' : 'grabbing';
-      event.preventDefault();
-    };
-
-    const onDragMouseMove = (event: MouseEvent) => {
-      const drag = dragRef.current;
-      if (drag == null) return;
-      const rect = canvas.getBoundingClientRect();
-      const x = event.clientX - rect.left;
-      const t = xToTime(x);
-      if (drag.kind === 'pan') {
-        const delta = drag.origin - t;
-        const nextA = drag.viewA + delta;
-        const nextB = drag.viewB + delta;
-        if (nextA >= 0) onViewChangeRef.current({ a: nextA, b: nextB });
-        return;
-      }
-      let next: { a: number; b: number };
-      if (drag.kind === 'new') {
-        next = { a: Math.min(drag.origin, t), b: Math.max(drag.origin, t) };
-      } else if (drag.kind === 'edge-a') {
-        next = { a: Math.min(t, drag.selB - 1000), b: drag.selB };
-      } else if (drag.kind === 'edge-b') {
-        next = { a: drag.selA, b: Math.max(t, drag.selA + 1000) };
-      } else {
-        const delta = t - drag.origin;
-        next = { a: drag.selA + delta, b: drag.selB + delta };
-      }
-      lastPointerXRef.current = x;
-      draftRef.current = next;
-      schedulePaint();
-      const stats = approximateCount(next.a, next.b);
-      showHint(
-        Math.max(52, Math.min(Math.max(52, widthRef.current - 52), x)),
-        `${formatDuration(next.b - next.a)} · ~${stats.total} requests${
-          stats.errors > 0 ? ` · ~${stats.errors} errors` : ''
-        }`,
-      );
-    };
-
-    const onCanvasMouseMove = (event: MouseEvent) => {
-      if (dragRef.current != null) return;
-      const rect = canvas.getBoundingClientRect();
-      const x = event.clientX - rect.left;
-      const y = event.clientY - rect.top;
-      if (x >= 0 && x <= widthRef.current && y >= 0 && y <= STRIP_H) {
-        const kind = hitKind(x, y);
-        canvas.style.cursor =
-          kind === 'edge-a' || kind === 'edge-b'
-            ? 'ew-resize'
-            : kind === 'move' || kind === 'pan'
-              ? 'grab'
-              : 'crosshair';
-      }
-    };
-
-    let dragListenersAttached = false;
-    const detachDragListeners = () => {
-      if (!dragListenersAttached) return;
-      window.removeEventListener('mousemove', onDragMouseMove);
-      window.removeEventListener('mouseup', onMouseUp);
-      dragListenersAttached = false;
-    };
-
-    const attachDragListeners = () => {
-      if (dragListenersAttached) return;
-      window.addEventListener('mousemove', onDragMouseMove);
-      window.addEventListener('mouseup', onMouseUp);
-      dragListenersAttached = true;
-    };
-
-    function onMouseUp() {
-      detachDragListeners();
-      const drag = dragRef.current;
-      if (drag == null) return;
-      dragRef.current = null;
-      canvasElement.style.cursor = 'crosshair';
-      hideHint();
-      if (drag.kind === 'pan') return;
-      const next = draftRef.current;
-      draftRef.current = null;
-      schedulePaint();
-      if (next == null) return;
-      if (drag.kind === 'new' && next.b - next.a < MIN_DRAG_MS) {
-        onSelectionCommitRef.current(null);
-        return;
-      }
-      // Releasing against the right edge of the strip means "up to the end of
-      // what I can see". Snapping to the domain end lets the page recognise a
-      // right edge that is still pinned to now, which a pixel short of the
-      // edge would not express at coarse bucket widths.
-      const releasedAtRightEdge =
-        lastPointerXRef.current >= widthRef.current - EDGE_PX;
-      const end = releasedAtRightEdge ? viewRef.current.b : next.b;
-      onSelectionCommitRef.current({
-        a: Math.round(next.a),
-        b: Math.round(end),
-      });
+  const hit = (x: number, y: number): DragKind => {
+    if (y > PLOT_H) return 'pan';
+    if (selection) {
+      const xa = toX(selection.a);
+      const xb = toX(selection.b);
+      if (Math.abs(x - xa) <= EDGE_PX) return 'edge-a';
+      if (Math.abs(x - xb) <= EDGE_PX) return 'edge-b';
+      if (x > xa && x < xb) return 'move';
     }
+    return 'new';
+  };
+  const pointAt = (event: PointerEvent<HTMLElement>) => {
+    const rect = event.currentTarget.getBoundingClientRect();
+    return { x: event.clientX - rect.left, y: event.clientY - rect.top };
+  };
 
-    const onWheel = (event: WheelEvent) => {
-      event.preventDefault();
-      const rect = canvas.getBoundingClientRect();
-      const t = xToTime(event.clientX - rect.left);
-      const factor = event.deltaY < 0 ? 1 / 1.25 : 1.25;
-      const domain = viewRef.current;
-      let a = t - (t - domain.a) * factor;
-      let b = t + (domain.b - t) * factor;
-      if (b - a < MIN_VIEW_MS) {
-        const center = (a + b) / 2;
-        a = center - MIN_VIEW_MS / 2;
-        b = center + MIN_VIEW_MS / 2;
-      }
-      onViewChangeRef.current({ a: Math.max(0, a), b });
+  const onPointerDown = (event: PointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0) return;
+    const { x, y } = pointAt(event);
+    event.currentTarget.setPointerCapture(event.pointerId);
+    const at = toMs(x);
+    dragRef.current = {
+      kind: hit(x, y),
+      startX: x,
+      originMs: at,
+      selection: selection ?? { a: at, b: at },
+      view,
     };
+  };
+  const onPointerMove = (event: PointerEvent<HTMLDivElement>) => {
+    const { x, y } = pointAt(event);
+    const drag = dragRef.current;
+    if (!drag) {
+      setCursorMs(y <= PLOT_H ? toMs(x) : null);
+      event.currentTarget.style.cursor = {
+        'edge-a': 'ew-resize',
+        'edge-b': 'ew-resize',
+        move: 'grab',
+        pan: 'grab',
+        new: 'crosshair',
+      }[hit(x, y)];
+      return;
+    }
+    if (drag.kind === 'pan') {
+      const shift = ((drag.startX - x) / Math.max(1, width)) * span;
+      if (drag.view.a + shift >= 0) {
+        onViewChange({ a: drag.view.a + shift, b: drag.view.b + shift });
+      }
+      return;
+    }
+    if (Math.abs(x - drag.startX) < MIN_DRAG_PX && !draft) return;
+    const at = toMs(Math.min(width, Math.max(0, x)));
+    const { selection: from, originMs } = drag;
+    if (drag.kind === 'new') {
+      setDraft({ a: Math.min(originMs, at), b: Math.max(originMs, at) });
+    } else if (drag.kind === 'edge-a') {
+      setDraft({ a: Math.min(at, from.b - 1000), b: from.b });
+    } else if (drag.kind === 'edge-b') {
+      setDraft({ a: from.a, b: Math.max(at, from.a + 1000) });
+    } else {
+      const shift = at - originMs;
+      setDraft({ a: from.a + shift, b: from.b + shift });
+    }
+  };
+  const endDrag = (event: PointerEvent<HTMLDivElement>, commit: boolean) => {
+    const drag = dragRef.current;
+    dragRef.current = null;
+    setDraft(null);
+    if (!drag || !commit || drag.kind === 'pan') return;
+    // A tap reads its bar, as pointing at it does; the reading stays.
+    if (event.pointerType !== 'mouse') {
+      const { x, y } = pointAt(event);
+      setCursorMs(!draft && y <= PLOT_H ? toMs(x) : null);
+    }
+    if (!draft) {
+      // A click outside the selection clears it; inside it does nothing.
+      if (drag.kind === 'new' && selection) onSelectionCommit(null);
+      return;
+    }
+    // Letting go at the right edge means "up to the end of what I can see".
+    const { x } = pointAt(event);
+    onSelectionCommit({
+      a: Math.round(draft.a),
+      b: Math.round(
+        x >= width - EDGE_PX && drag.kind !== 'edge-a' ? view.b : draft.b,
+      ),
+    });
+  };
 
-    const onDoubleClick = (event: MouseEvent) => {
-      const rect = canvas.getBoundingClientRect();
-      const x = event.clientX - rect.left;
-      const y = event.clientY - rect.top;
-      const sel = selectionRef.current;
-      if (
-        sel != null &&
-        y <= BASELINE_Y &&
-        x > timeToX(sel.a, widthRef.current, viewRef.current) &&
-        x < timeToX(sel.b, widthRef.current, viewRef.current)
-      ) {
-        const pad = (sel.b - sel.a) * 0.3;
-        onViewChangeRef.current({
-          a: Math.max(0, sel.a - pad),
-          b: sel.b + pad,
+  const cursorIndex =
+    cursorMs == null
+      ? -1
+      : buckets.findIndex(
+          (bucket) =>
+            cursorMs >= bucket.startMs && cursorMs < bucket.startMs + bucketMs,
+        );
+  const cursorBucket = buckets[cursorIndex];
+
+  const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (event.target !== event.currentTarget) return;
+    const last = buckets.length - 1;
+    const from = cursorIndex < 0 ? last : cursorIndex;
+    const step = ARROW_STEP[event.key];
+    if (event.key === 'Escape') {
+      if (!draft && !selection) return;
+      if (draft) setDraft(null);
+      else onSelectionCommit(null);
+      anchorRef.current = null;
+    } else if (event.key === 'Enter' && draft) {
+      onSelectionCommit(draft);
+      setDraft(null);
+      anchorRef.current = null;
+    } else if (event.key === '+' || event.key === '=') zoom(0.5);
+    else if (event.key === '-') zoom(2);
+    else if (event.key === 'PageUp') pan(-0.5);
+    else if (event.key === 'PageDown') pan(0.5);
+    else if (step || event.key === 'Home' || event.key === 'End') {
+      const index = step
+        ? Math.min(last, Math.max(0, from + step))
+        : event.key === 'Home'
+          ? 0
+          : last;
+      const next = buckets[index];
+      if (!next) return;
+      setCursorMs(next.startMs + bucketMs / 2);
+      if (event.shiftKey) {
+        anchorRef.current ??= buckets[from]?.startMs ?? next.startMs;
+        setDraft({
+          a: Math.min(anchorRef.current, next.startMs),
+          b: Math.max(anchorRef.current, next.startMs) + bucketMs,
         });
       }
-    };
+    } else return;
+    event.preventDefault();
+    event.stopPropagation();
+  };
 
-    const onMouseLeave = () => {
-      if (dragRef.current == null) hideHint();
-    };
+  const max = buckets.reduce((top, bucket) => Math.max(top, bucket.total), 0);
+  // The figures belong to the chosen span, like the list below.
+  const totals = sumBuckets(
+    buckets,
+    bucketMs,
+    active ?? { a: Number.NEGATIVE_INFINITY, b: Number.POSITIVE_INFINITY },
+  );
+  // Names both days unless they are the same, and "now" for a long view that
+  // runs up to it.
+  const spanLabel = ({ a, b }: TimeSpan): string => {
+    const [from, to] = [a, b].map((ms) => ({
+      day: n.dayLabel(ms / 1000, nowSecs),
+      clock: n.clockTime(ms / 1000),
+    }));
+    if (from.day === to.day) {
+      return from.day === 'Today'
+        ? `${from.clock} to ${to.clock}`
+        : `${from.day}, ${from.clock} to ${to.clock}`;
+    }
+    return `${from.day}, ${from.clock} to ${
+      b >= nowSecs * 1000 - bucketMs ? 'now' : `${to.day}, ${to.clock}`
+    }`;
+  };
+  // Over days up to now the hour of the first day says nothing.
+  const viewLabel =
+    span >= 2 * 86_400_000 && view.b >= nowSecs * 1000 - bucketMs
+      ? `${n.dayLabel(view.a / 1000, nowSecs)} to now`
+      : spanLabel(view);
+  const caption = draft
+    ? `${spanLabel(draft)}, about ${counts(sumBuckets(buckets, bucketMs, draft), n)}`
+    : cursorBucket
+      ? `${moment(cursorBucket.startMs)}, ${counts(cursorBucket, n)}`
+      : `${nameSpan ? `${viewLabel}, ` : ''}${bucketName(bucketMs)}${max > 0 ? `, highest ${n.exact(max)}` : ''}`;
 
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (
-        event.key === 'Escape' &&
-        !event.defaultPrevented &&
-        selectionRef.current != null
-      ) {
-        draftRef.current = null;
-        schedulePaint();
-        onSelectionCommitRef.current(null);
-      }
-    };
+  // The first tick of a day names it, the others their time.
+  const room = Math.max(1, Math.floor(width / (TICK_ROOM_PX * scale)));
+  const { ticks, step } = timeTicks(
+    view.a / 1000,
+    view.b / 1000,
+    // Over days, labels are days: never hours between them.
+    span > 2 * DAY_MS ? Math.min(room, Math.ceil(span / DAY_MS)) : room,
+    n.context.timeZone,
+  );
+  // Months of weekly ticks still need thinning.
+  const every = Math.ceil(ticks.length / (room + 1));
+  const labels =
+    width === 0
+      ? []
+      : ticks.flatMap((tick, index) => {
+          if (index % every !== 0) return [];
+          const day = n.dayLabel(tick, nowSecs);
+          const text =
+            step >= DAY_TICK_SECS && day !== n.dayLabel(tick - step, nowSecs)
+              ? day
+              : n.clockTime(tick);
+          const x = toX(tick * 1000);
+          const labelWidth = text.length * CHAR_PX * scale;
+          if (x + labelWidth <= width) return [{ tick, text, x }];
+          // A label that would run past the right edge is dropped, not cut. An
+          // only one stands before its tick instead.
+          return ticks.length === 1 && x >= labelWidth
+            ? [{ tick, text, x: x - labelWidth }]
+            : [];
+        });
 
-    canvas.addEventListener('mousedown', onMouseDown);
-    canvas.addEventListener('mousemove', onCanvasMouseMove);
-    canvas.addEventListener('wheel', onWheel, { passive: false });
-    canvas.addEventListener('dblclick', onDoubleClick);
-    canvas.addEventListener('mouseleave', onMouseLeave);
-    window.addEventListener('keydown', onKeyDown);
-    return () => {
-      dragRef.current = null;
-      if (frame != null) cancelAnimationFrame(frame);
-      detachDragListeners();
-      canvas.removeEventListener('mousedown', onMouseDown);
-      canvas.removeEventListener('mousemove', onCanvasMouseMove);
-      canvas.removeEventListener('wheel', onWheel);
-      canvas.removeEventListener('dblclick', onDoubleClick);
-      canvas.removeEventListener('mouseleave', onMouseLeave);
-      window.removeEventListener('keydown', onKeyDown);
+  const edgeKeys =
+    (edge: 'a' | 'b') => (event: KeyboardEvent<HTMLButtonElement>) => {
+      const step = ARROW_STEP[event.key];
+      if (!step || !selection) return;
+      event.preventDefault();
+      const moved =
+        selection[edge] + step * bucketMs * (event.shiftKey ? 5 : 1);
+      onSelectionCommit(
+        edge === 'a'
+          ? { a: Math.min(moved, selection.b - bucketMs), b: selection.b }
+          : { a: selection.a, b: Math.max(moved, selection.a + bucketMs) },
+      );
     };
-  }, [paint]);
-
-  const ariaLabel =
-    selection != null
-      ? `Request density from ${formatInTimezone(view.a, tz)} to ${formatInTimezone(view.b, tz)}, selection ${formatInTimezone(selection.a, tz)} to ${formatInTimezone(selection.b, tz)}`
-      : `Request density from ${formatInTimezone(view.a, tz)} to ${formatInTimezone(view.b, tz)}, no selection`;
 
   return (
-    <div
-      ref={shellRef}
-      className="relative select-none"
-      style={{ height: STRIP_H }}
-    >
-      <canvas
-        ref={canvasRef}
-        role="img"
-        aria-label={ariaLabel}
-        className="block w-full cursor-crosshair"
-        style={{ height: STRIP_H }}
-      />
-      {/* Written directly by the drag handler, in step with the canvas. */}
-      <div
-        ref={hintRef}
-        hidden
-        className="pointer-events-none absolute top-2 -translate-x-1/2 whitespace-nowrap rounded-sm border border-subtle-strong bg-bg-sub px-1.5 py-0.5 text-caption tabular-nums text-text-muted shadow-overlay"
-      />
-      {failed ? (
-        <div
-          className="pointer-events-none absolute right-2 top-2 z-10"
-          data-testid="time-range-strip-error"
-        >
-          <span className="rounded-sm bg-danger/8 px-2 py-1 text-caption text-danger-text">
-            Failed to load request density
+    <section aria-label="Requests over time" className="select-none">
+      <div className="flex min-h-8 flex-wrap items-center justify-between gap-x-6 gap-y-1 text-caption tabular-nums text-text-faint">
+        <span className="min-w-0 first-letter:uppercase inline-block">
+          {caption}
+        </span>
+        <span className="flex flex-wrap items-center gap-x-4 gap-y-1 max-sm:w-full">
+          {SERIES.map(({ key, legend, fill }) =>
+            totals[key] > 0 ? (
+              <span key={key} className="inline-flex items-center gap-1.5">
+                <span
+                  aria-hidden="true"
+                  className="size-2 forced-color-adjust-none"
+                  style={{ backgroundColor: fill }}
+                />
+                {legend} {n.exact(totals[key])}
+              </span>
+            ) : null,
+          )}
+          {coverageNote ? <span>{coverageNote}</span> : null}
+          {onFit ? (
+            <Button
+              variant="ghost"
+              size="sm"
+              className="px-2! text-caption!"
+              onClick={onFit}
+            >
+              Reset view
+            </Button>
+          ) : null}
+          {selection ? (
+            <Button
+              variant="ghost"
+              size="sm"
+              className="px-2! text-caption!"
+              onClick={() => onSelectionCommit(null)}
+            >
+              Clear range
+            </Button>
+          ) : null}
+          <span className="-mr-2 flex max-sm:-mr-3 max-sm:ml-auto">
+            {(
+              [
+                ['Earlier', ChevronLeft, view.a > 0, () => pan(-0.5)],
+                ['Later', ChevronRight, !endsNow, () => pan(0.5)],
+                ['Zoom out', Minus, span < maxSpanMs, () => zoom(2)],
+                ['Zoom in', Plus, span > MIN_VIEW_MS, () => zoom(0.5)],
+              ] as const
+            ).map(([label, Icon, possible, onClick]) => (
+              <IconButton
+                key={label}
+                label={label}
+                aria-disabled={!possible || undefined}
+                // Phones pan by dragging the time axis.
+                className={cx(
+                  'lg:size-7!',
+                  !label.startsWith('Zoom') && 'max-sm:hidden',
+                  !possible && 'control-disabled',
+                )}
+                onClick={possible ? onClick : undefined}
+              >
+                <Icon aria-hidden="true" strokeWidth={1.75} />
+              </IconButton>
+            ))}
           </span>
-        </div>
-      ) : null}
-      {loading && !failed ? (
+        </span>
+      </div>
+      <div ref={frameRef} className="relative">
         <div
-          className="pointer-events-none absolute inset-0 bg-[color:var(--color-overlay-1)]"
-          data-testid="time-range-strip-loading"
-        />
-      ) : null}
-    </div>
+          ref={plotRef}
+          role="slider"
+          tabIndex={0}
+          aria-label="Requests over time. Arrow keys read the bars, Shift and arrow keys choose a range, Enter applies it, plus and minus zoom."
+          aria-valuemin={0}
+          aria-valuemax={Math.max(0, buckets.length - 1)}
+          aria-valuenow={cursorIndex < 0 ? buckets.length - 1 : cursorIndex}
+          aria-valuetext={caption}
+          onPointerDown={onPointerDown}
+          onPointerMove={onPointerMove}
+          onPointerUp={(event) => endDrag(event, true)}
+          onPointerCancel={(event) => endDrag(event, false)}
+          onPointerLeave={(event) => {
+            if (!dragRef.current && event.pointerType === 'mouse') {
+              setCursorMs(null);
+            }
+          }}
+          onDoubleClick={() => {
+            if (!selection) return;
+            const pad = (selection.b - selection.a) * 0.3;
+            onViewChange({
+              a: Math.max(0, selection.a - pad),
+              b: selection.b + pad,
+            });
+          }}
+          onKeyDown={onKeyDown}
+          onBlur={() => {
+            setCursorMs(null);
+            setDraft(null);
+            anchorRef.current = null;
+          }}
+          className="relative touch-pan-y overflow-hidden rounded-xs focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+          style={{ height: `calc(${PLOT_H}px + ${AXIS_H})` }}
+        >
+          <svg
+            aria-hidden="true"
+            width={width}
+            height={PLOT_H + 1}
+            className="absolute inset-x-0 top-0 block forced-color-adjust-none"
+          >
+            {width > 0 && max > 0 ? (
+              <Bars
+                buckets={buckets}
+                bucketMs={bucketMs}
+                view={view}
+                width={width}
+                max={max}
+                active={active}
+              />
+            ) : null}
+            {cursorBucket && !draft ? (
+              <rect
+                x={toX(cursorBucket.startMs)}
+                y={0}
+                width={Math.max(1, (bucketMs / span) * width)}
+                height={PLOT_H}
+                fill="var(--color-overlay-5)"
+              />
+            ) : null}
+            <line
+              x1={0}
+              x2={width}
+              y1={PLOT_H + 0.5}
+              y2={PLOT_H + 0.5}
+              stroke="var(--color-border)"
+            />
+          </svg>
+          {labels.map(({ tick, text, x }) => (
+            <span
+              key={tick}
+              aria-hidden="true"
+              className="absolute text-caption whitespace-nowrap tabular-nums text-text-faint"
+              style={{ left: x, top: PLOT_H + 4 }}
+            >
+              {text}
+            </span>
+          ))}
+          {active ? (
+            <span
+              aria-hidden="true"
+              className="absolute top-0 border-x-[1.5px] border-text bg-accent/8"
+              style={{
+                left: toX(active.a),
+                width: Math.max(2, toX(active.b) - toX(active.a)),
+                height: PLOT_H,
+              }}
+            />
+          ) : null}
+        </div>
+        {selection && !draft
+          ? (['a', 'b'] as const).map((edge) => {
+              const x = toX(selection[edge]);
+              if (x < -1 || x > width + 1) return null;
+              return (
+                <button
+                  key={edge}
+                  type="button"
+                  role="slider"
+                  aria-label={edge === 'a' ? 'Range start' : 'Range end'}
+                  aria-valuemin={Math.round(view.a / 1000)}
+                  aria-valuemax={Math.round(view.b / 1000)}
+                  aria-valuenow={Math.round(selection[edge] / 1000)}
+                  aria-valuetext={moment(selection[edge])}
+                  onKeyDown={edgeKeys(edge)}
+                  className="pointer-events-none absolute w-1.5 -translate-x-1/2 rounded-xs bg-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                  style={{ left: x, top: PLOT_H / 2 - 8, height: 16 }}
+                />
+              );
+            })
+          : null}
+        {failed ? (
+          <div
+            data-testid="time-range-strip-error"
+            className="absolute inset-x-0 top-0 flex items-center bg-bg"
+            style={{ height: PLOT_H }}
+          >
+            <LoadFailureLine what="the request chart" onRetry={onRetry} />
+          </div>
+        ) : null}
+        {loading && !failed ? (
+          <div
+            data-testid="time-range-strip-loading"
+            aria-hidden="true"
+            className="skeleton absolute inset-x-0 top-0 h-12 w-full"
+          />
+        ) : null}
+      </div>
+    </section>
   );
 }

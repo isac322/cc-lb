@@ -1,5 +1,6 @@
+import { REQUEST_ERROR_CODES } from '../src/lib/requestErrorCodes';
 import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
-import { expect, type Page, test, uiSdkFor } from './ui-sdk';
+import { expect, type Page, test } from './ui-sdk';
 import { catalogWithoutWif } from './upstreamCatalog';
 
 const NOW_SEC = 1_794_683_225;
@@ -26,6 +27,45 @@ const PARTIAL_EVENT = {
   source_kind: 'proxy',
   request_kind: 'unknown',
 };
+
+/** Every way a request can fail, one row each, as the longest status. */
+const FAILURES = [
+  ...REQUEST_ERROR_CODES.map((error_code) => ({ status: 503, error_code })),
+  ...[401, 403, 429].map((status) => ({ status, error_code: 'limit_rejected' })),
+  ...[400, 401, 403, 404, 429, 500, 529].map((status) => ({
+    status,
+    error_code: status < 500 ? 'upstream_4xx' : 'upstream_5xx',
+  })),
+  {
+    status: 101,
+    error_code: 'upstream_stream_error',
+    upstream_error_type: 'authentication_error',
+  },
+  {
+    status: 200,
+    error_code: 'upstream_stream_error',
+    upstream_error_type: 'invalid_request_error',
+  },
+  { status: 200, error_code: 'upstream_stream_error' },
+].map((failure, index) => ({
+  ...failure,
+  event_id: `evt-fail-${index}`,
+  request_id: `evt-fail-${index}`,
+  principal_id: 'p-1',
+  upstream_id: 'u-1',
+  upstream_name: 'runbear0001-max',
+  event_kind: 'messages',
+  model: 'claude-sonnet-5-5',
+  duration_ms: 300,
+  input_tokens: 1000,
+  output_tokens: 5,
+  cost_usd_micros: 1000,
+  cost_input_micros: 1000,
+  ts: NOW_SEC - 10 - index,
+  ts_ms: (NOW_SEC - 10 - index) * 1000,
+  source_kind: 'proxy',
+  request_kind: 'main',
+}));
 
 const FINAL_EVENTS = [
   {
@@ -98,6 +138,7 @@ const FINAL_EVENTS = [
     source_kind: 'proxy',
     request_kind: 'main',
   },
+  ...FAILURES,
   ...Array.from({ length: 30 }, (_, index) => ({
     event_id: `evt-fill-${index}`,
     request_id: `evt-fill-${index}`,
@@ -409,385 +450,143 @@ async function installMockAdmin(page: Page, theme: 'dark' | 'light') {
 }
 
 const ROUTES = [
-  { name: 'overview', url: '/' },
   { name: 'provider', url: '/providers/anthropic' },
-  { name: 'upstreams', url: '/upstreams', selectFirstOnMobile: 'runbear0001-max' },
+  { name: 'upstream', url: '/upstreams?selectedId=u-1' },
   { name: 'logs', url: '/logs?event_kind=all' },
 ] as const;
 
-const WIDTHS = [390, 768, 1024, 1280, 1440, 1512, 1680, 1920] as const;
+const WIDTHS = [390, 768, 1024, 1280, 1366, 1440, 1920] as const;
+
+/** What a reader would see cut, stacked or pushed out of the table. */
+function clipped(table: Element): string[] {
+  const failures: string[] = [];
+  const say = (what: string, element: Element) =>
+    failures.push(`${what}: ${element.textContent?.trim().slice(0, 40)}`);
+  if (document.documentElement.scrollWidth > window.innerWidth) {
+    failures.push('the page scrolls sideways');
+  }
+  const frame = table.getBoundingClientRect();
+  /** Where the visible text of a cell starts and ends. */
+  const ink = (cell: Element) => {
+    let left = Number.POSITIVE_INFINITY;
+    let right = Number.NEGATIVE_INFINITY;
+    const texts = document.createTreeWalker(cell, NodeFilter.SHOW_TEXT);
+    for (let node = texts.nextNode(); node; node = texts.nextNode()) {
+      const parent = node.parentElement!;
+      if (parent.closest('.sr-only')) continue;
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      const box = range.getBoundingClientRect();
+      // A collapsed space has no place.
+      if (box.width === 0) continue;
+      const cut = parent.closest('.truncate')?.getBoundingClientRect().right;
+      left = Math.min(left, box.left);
+      right = Math.max(right, Math.min(box.right, cut ?? box.right));
+    }
+    return { left, right };
+  };
+  const rows = [...table.querySelectorAll('tr[data-request-id]')];
+  for (const cell of table.querySelectorAll('th, tr[data-request-id] td')) {
+    const box = cell.getBoundingClientRect();
+    if (box.left < frame.left - 0.5 || box.right > frame.right + 0.5) {
+      say('outside the table', cell);
+    }
+    if (cell.scrollWidth > cell.clientWidth + 1) say('wider than its cell', cell);
+  }
+  for (const row of rows) {
+    const cells = [...row.querySelectorAll('td')];
+    for (const [index, cell] of cells.entries()) {
+      const next = cells[index + 1];
+      if (!next) continue;
+      if (ink(cell).right > ink(next).left + 1) {
+        say('runs into the next cell', cell);
+      }
+    }
+  }
+  const heights = new Set(
+    rows.map((row) => Math.round(row.getBoundingClientRect().height)),
+  );
+  if (table.querySelector('thead') && heights.size > 1) {
+    failures.push(`rows of ${[...heights].join(' and ')}px`);
+  }
+  const ok = table.querySelector('tr[data-request-id="evt-review"]');
+  const okHeight = ok?.getBoundingClientRect().height ?? 0;
+  for (const row of rows) {
+    if (row.getBoundingClientRect().height > okHeight + 0.5)
+      say('taller than a request that went well', row);
+  }
+  return failures;
+}
 
 for (const theme of ['dark', 'light'] as const) {
   for (const route of ROUTES) {
-    test(`request table has zero clipping across widths on ${route.name} (${theme})`, async ({
-      page,
-    }) => {
+    test(`request rows are never cut on ${route.name} (${theme})`, async ({ page }) => {
       test.setTimeout(60_000);
       await installMockAdmin(page, theme);
-
       for (const width of WIDTHS) {
         await page.setViewportSize({ width, height: 900 });
         await page.goto(route.url);
-        if (width < 768 && 'selectFirstOnMobile' in route) {
-          const item = page
-            .getByRole('button', { name: new RegExp(route.selectFirstOnMobile) })
-            .first();
-          await expect(item).toBeVisible({ timeout: 10_000 });
-          await item.click();
-        }
-        const rows = page.locator('tbody tr[aria-label^="View request"]');
-        await expect(rows.first()).toBeVisible({ timeout: 10_000 });
-        // Ensure partial SSE row arrived and fonts finished loading.
-        await expect(
-          page.getByRole('row', { name: 'View request evt-partial', exact: true }),
-        ).toBeVisible();
+        const table = page.getByRole('table', { name: 'Requests' });
+        // The request in flight arrives over the live stream.
+        await expect(table.locator('[data-request-id="evt-partial"]')).toBeVisible();
+        await expect(table.locator('[data-request-id="evt-review"]')).toBeVisible();
         await page.evaluate(() => document.fonts.ready);
-
-        const report = await page.evaluate(() => {
-          const requestRows = [
-            ...document.querySelectorAll('tbody tr[aria-label^="View request"]'),
-          ];
-          const table = requestRows[0]?.closest('table');
-          if (!table) return { error: 'Missing request events table' };
-          const container = table.closest('.\\@container\\/events');
-          const scroller = container?.parentElement;
-          if (!container || !scroller) {
-            return { error: 'Missing container or scroller' };
-          }
-
-          const containerWidth = container.getBoundingClientRect().width;
-          const scrollerRect = scroller.getBoundingClientRect();
-          const thead = table.querySelector('thead');
-          const isTableMode =
-            thead != null && getComputedStyle(thead).display !== 'none';
-
-          const failures: string[] = [];
-          if (document.documentElement.scrollWidth > window.innerWidth) {
-            failures.push(
-              `document overflow: ${document.documentElement.scrollWidth} > ${window.innerWidth}`,
-            );
-          }
-          if (scroller.scrollWidth > scroller.clientWidth + 1) {
-            failures.push(
-              `scroller overflow: ${scroller.scrollWidth} > ${scroller.clientWidth}`,
-            );
-          }
-
-          if (isTableMode) {
-            const ths = [...table.querySelectorAll('thead th')].filter(
-              (cell) => getComputedStyle(cell).display !== 'none',
-            );
-            const thRects = ths.map((th) => {
-              const r = th.getBoundingClientRect();
-              const range = document.createRange();
-              if (th.firstChild) range.selectNodeContents(th);
-              const tr = th.firstChild ? range.getBoundingClientRect() : r;
-              return {
-                text: th.textContent?.trim() ?? '',
-                left: r.left,
-                right: r.right,
-                textLeft: tr.left,
-                textRight: tr.right,
-              };
-            });
-
-            // 1. Every header fits inside the scroller.
-            for (const th of thRects) {
-              if (
-                th.left < scrollerRect.left - 0.5 ||
-                th.right > scrollerRect.right + 0.5
-              ) {
-                failures.push(
-                  `th "${th.text}" out of bounds [${th.left.toFixed(1)}, ${th.right.toFixed(1)}] vs scroller [${scrollerRect.left.toFixed(1)}, ${scrollerRect.right.toFixed(1)}]`,
-                );
-              }
-            }
-
-            // 2. Timestamp header text has at least 4px gap before the next header.
-            if (thRects.length >= 2) {
-              const gap = thRects[1].textLeft - thRects[0].textRight;
-              if (gap < 4) {
-                failures.push(
-                  `Timestamp header gap too small: ${gap.toFixed(1)}px`,
-                );
-              }
-            }
-
-            // 3. Check rows (partial + completed) for cell bounds, Cost alignment,
-            // spinner clearance, Token overlaps, and Model badge half-slices.
-            const showsBothEntities = thRects.some((th) => th.text === 'Principal') &&
-              thRects.some((th) => th.text === 'Upstream');
-            const minCostEdgeInset = showsBothEntities
-              ? containerWidth < 52 * 16
-                ? 6
-                : containerWidth < 64.25 * 16
-                  ? 8
-                  : 14
-              : containerWidth < 57.5 * 16
-                ? 8
-                : 14;
-            const costHeaderRight = thRects[thRects.length - 1].textRight;
-
-            for (const row of requestRows.slice(0, 6)) {
-              const cells = [...row.querySelectorAll('td')].filter(
-                (cell) => getComputedStyle(cell).display !== 'none',
-              );
-              for (const cell of cells) {
-                const cr = cell.getBoundingClientRect();
-                if (
-                  cr.left < scrollerRect.left - 0.5 ||
-                  cr.right > scrollerRect.right + 0.5
-                ) {
-                  failures.push(
-                    `cell out of scroller bounds [${cr.left.toFixed(1)}, ${cr.right.toFixed(1)}]`,
-                  );
-                }
-              }
-
-              // Spinner clearance on partial row
-              const spinner = cells[0]?.querySelector('[role="status"]');
-              const relTime = cells[0]?.querySelector('time, span[title]');
-              if (spinner && relTime) {
-                const tdRect = cells[0].getBoundingClientRect();
-                const spRect = spinner.getBoundingClientRect();
-                const tmRect = relTime.getBoundingClientRect();
-                if (spRect.left < tdRect.left + 0.5) {
-                  failures.push(
-                    `spinner touches left border: ${spRect.left.toFixed(1)} vs ${tdRect.left.toFixed(1)}`,
-                  );
-                }
-                if (spRect.right > tmRect.left + 1) {
-                  failures.push(
-                    `spinner overlaps time: ${spRect.right.toFixed(1)} vs ${tmRect.left.toFixed(1)}`,
-                  );
-                }
-              }
-
-              // Cost cell alignment & unclipped text
-              const costTd = cells[cells.length - 1];
-              const costBtn = costTd?.querySelector('button');
-              const costFigure = costTd?.querySelector('[data-slot="cost"]');
-              if (costTd && costBtn && costFigure) {
-                const tdRect = costTd.getBoundingClientRect();
-                const figRect = costFigure.getBoundingClientRect();
-                if (costBtn.scrollWidth > costBtn.clientWidth + 1) {
-                  failures.push(
-                    `Cost button clipped: ${costBtn.scrollWidth} > ${costBtn.clientWidth}`,
-                  );
-                }
-                if (Math.abs(figRect.right - costHeaderRight) > 2.5) {
-                  failures.push(
-                    `Cost figure right (${figRect.right.toFixed(1)}) misaligned with header (${costHeaderRight.toFixed(1)})`,
-                  );
-                }
-                const inset = tdRect.right - figRect.right;
-                if (inset < minCostEdgeInset) {
-                  failures.push(
-                    `Cost right inset too small: ${inset.toFixed(1)}px < ${minCostEdgeInset}px`,
-                  );
-                }
-              }
-
-              // Token internal slots do not overlap
-              const tokenTd = cells[cells.length - 2];
-              const inSlot = tokenTd?.querySelector('[data-slot="in"]');
-              const outSlot = tokenTd?.querySelector('[data-slot="out"]');
-              const hitSlot = tokenTd?.querySelector('[data-slot="hit"]');
-              if (inSlot && outSlot && hitSlot) {
-                const inR = inSlot.getBoundingClientRect();
-                const outR = outSlot.getBoundingClientRect();
-                const hitR = hitSlot.getBoundingClientRect();
-                if (inR.right > outR.left + 1) {
-                  failures.push(
-                    `Tokens in/out overlap: ${inR.right.toFixed(1)} > ${outR.left.toFixed(1)}`,
-                  );
-                }
-                if (outR.right > hitR.left + 1) {
-                  failures.push(
-                    `Tokens out/hit overlap: ${outR.right.toFixed(1)} > ${hitR.left.toFixed(1)}`,
-                  );
-                }
-              }
-
-              // Kind review badge is never truncated with ellipsis
-              const kindIndex = thRects.findIndex((t) => t.text === 'Kind');
-              const kindText = cells[kindIndex]?.querySelector(
-                '[data-request-kind] > span',
-              );
-              if (
-                kindText &&
-                kindText.textContent === 'review' &&
-                kindText.scrollWidth > kindText.clientWidth + 1
-              ) {
-                failures.push(
-                  `Kind "review" clipped: ${kindText.scrollWidth} > ${kindText.clientWidth}`,
-                );
-              }
-
-              // Session chip and suffix never clip against the cell boundary
-              const sessionIndex = thRects.findIndex(
-                (t) => t.text === 'Session',
-              );
-              const sessionTd = cells[sessionIndex];
-              const sessionChip = sessionTd?.querySelector('span[title]');
-              const sessionTail = sessionChip?.querySelector(
-                '[data-slot="session-tail"]',
-              );
-              if (sessionTd && sessionChip && sessionTail) {
-                const tdRect = sessionTd.getBoundingClientRect();
-                const tdStyle = getComputedStyle(sessionTd);
-                const innerRight =
-                  tdRect.right - parseFloat(tdStyle.paddingRight);
-                const chipRect = sessionChip.getBoundingClientRect();
-                const tailRect = sessionTail.getBoundingClientRect();
-                if (sessionChip.scrollWidth > sessionChip.clientWidth + 1) {
-                  failures.push(
-                    `Session chip clipped: ${sessionChip.scrollWidth} > ${sessionChip.clientWidth}`,
-                  );
-                }
-                if (tailRect.right > innerRight + 0.5) {
-                  failures.push(
-                    `Session tail clipped: ${tailRect.right.toFixed(1)} > ${innerRight.toFixed(1)}`,
-                  );
-                }
-                if (chipRect.right > innerRight + 0.5) {
-                  failures.push(
-                    `Session chip overflows cell: ${chipRect.right.toFixed(1)} > ${innerRight.toFixed(1)}`,
-                  );
-                }
-              }
-
-              // Model badges never half-sliced
-              const modelIndex = thRects.findIndex((t) => t.text === 'Model');
-              const modelTd = cells[modelIndex];
-              const badgeBox = modelTd?.querySelector('span.flex-wrap');
-              if (badgeBox) {
-                const boxR = badgeBox.getBoundingClientRect();
-                for (const badge of badgeBox.querySelectorAll('span')) {
-                  if (badge.getAttribute('aria-hidden') === 'true') continue;
-                  const bR = badge.getBoundingClientRect();
-                  const visible =
-                    bR.top < boxR.bottom - 1 && bR.bottom > boxR.top + 1;
-                  if (visible && bR.bottom > boxR.bottom + 1) {
-                    failures.push(
-                      `Model badge "${badge.textContent}" half-sliced vertically`,
-                    );
-                  }
-                  if (visible && bR.right > boxR.right + 1) {
-                    failures.push(
-                      `Model badge "${badge.textContent}" clipped horizontally`,
-                    );
-                  }
-                }
-              }
-            }
-          }
-
-          return {
-            isTableMode,
-            containerWidth: Math.round(containerWidth),
-            failures,
-          };
-        });
-
-        expect(report.error).toBeUndefined();
-        expect(
-          report.failures,
-          `${route.name} @ ${width}px (${theme})`,
-        ).toEqual([]);
-
-        // Verify sticky header when vertical scroll exists in table mode
-        if (report.isTableMode) {
-          const eventsTable = page.locator('.\\@container\\/events table');
-          const canScrollY = await eventsTable.evaluate((table) => {
-            const scroller = table.closest('.\\@container\\/events')?.parentElement;
-            return (
-              scroller != null && scroller.scrollHeight > scroller.clientHeight + 10
-            );
-          });
-          if (canScrollY) {
-            const thead = eventsTable.locator('thead');
-            const before = await thead.boundingBox();
-            await eventsTable.evaluate((table) => {
-              const scroller =
-                table.closest('.\\@container\\/events')?.parentElement;
-              if (scroller) scroller.scrollTop = 120;
-            });
-            await expect
-              .poll(async () => (await thead.boundingBox())?.y)
-              .toBeCloseTo(before!.y, 0);
-          }
-        }
+        expect(await table.evaluate(clipped), `${route.name} at ${width}px`).toEqual([]);
       }
     });
   }
 }
 
-for (const route of [
-  { name: 'logs-10col', url: '/logs?event_kind=all' },
-  { name: 'provider-9col', url: '/providers/anthropic' },
-] as const) {
-  test(`session chip tail stays unclipped right at the 43.25rem breakpoint on ${route.name}`, async ({
+for (const { name, url } of ROUTES.filter(({ name }) => name !== 'logs')) {
+  test(`the list on ${name} scrolls in its own box and loads more`, async ({
     page,
   }) => {
-    await page.setViewportSize({ width: 1024, height: 900 });
+    await page.setViewportSize({ width: 1440, height: 900 });
     await installMockAdmin(page, 'dark');
-    await page.goto(route.url);
-    const chip = page
-      .locator('.\\@container\\/events tbody span[title="sess-abcdef123456"]')
-      .first();
-    await expect(chip).toBeVisible({ timeout: 10_000 });
-    await page.evaluate(() => document.fonts.ready);
-
-    const container = page.locator('.\\@container\\/events').first();
-    await container.evaluate((el) => {
-      el.style.width = '692px';
-    });
-
-    const result = await container.evaluate((el) => {
-      const thead = el.querySelector('thead');
-      const isTableMode =
-        thead != null && getComputedStyle(thead).display !== 'none';
-      const scroller = el.parentElement;
-      const chipEl = el.querySelector('span[title="sess-abcdef123456"]');
-      const tailEl = chipEl?.querySelector('[data-slot="session-tail"]');
-      const td = chipEl?.closest('td');
-      if (!chipEl || !tailEl || !td || !scroller) {
-        return { error: 'Missing session chip elements' };
-      }
-      const tdRect = td.getBoundingClientRect();
-      const tdCs = getComputedStyle(td);
-      const innerRight = tdRect.right - parseFloat(tdCs.paddingRight);
-      return {
-        isTableMode,
-        scrollerOverflow: scroller.scrollWidth > scroller.clientWidth + 1,
-        chipScrollWidth: chipEl.scrollWidth,
-        chipClientWidth: chipEl.clientWidth,
-        tailRight: tailEl.getBoundingClientRect().right,
-        innerRight,
-      };
-    });
-
-    expect(result.error).toBeUndefined();
-    expect(result.isTableMode).toBe(true);
-    expect(result.scrollerOverflow).toBe(false);
-    expect(result.chipScrollWidth).toBeLessThanOrEqual(
-      result.chipClientWidth! + 1,
-    );
-    expect(result.tailRight).toBeLessThanOrEqual(result.innerRight! + 0.5);
-
-    await page
-      .getByRole('row', { name: 'View request evt-review', exact: true })
-      .press('Enter');
-    const detail = page.getByRole('dialog', { name: 'Request detail' });
-    await expect(detail).toBeVisible();
-    const sdk = uiSdkFor(page);
-    const dialog = { component: 'dialog', label: 'Request detail', state: { open: true } };
-    await expect.poll(() => sdk.read(dialog)).toHaveLength(1);
-    const url = page.url();
-    expect(await sdk.act({ target: dialog, action: 'setOpen', args: [false] })).toEqual({ ok: true });
-    await expect(detail).toBeHidden();
-    await expect.poll(() => sdk.read(dialog)).toHaveLength(0);
-    await expect(page).toHaveURL(url);
+    await page.goto(url);
+    const table = page.getByRole('table', { name: 'Requests' });
+    const row = table.locator('[data-request-id="evt-review"]');
+    await expect(row).toBeVisible();
+    const count = await table.locator('[data-request-id]').count();
+    // Until the whole box is on screen the wheel moves the page.
+    const box = page.locator('section').filter({ has: table }).last();
+    await box.evaluate((element) => element.scrollIntoView({ block: 'end' }));
+    await expect(box).toHaveCSS('overflow-y', 'auto');
+    // `hover` may scroll the page on a second try, and the box off the screen.
+    const { x, y, width, height } = (await row.boundingBox())!;
+    await page.mouse.move(x + width / 2, y + height / 2);
+    const head = table.locator('thead');
+    const before = (await head.boundingBox())!.y;
+    await page.mouse.wheel(0, 200);
+    await expect(row).not.toBeInViewport();
+    expect(Math.abs((await head.boundingBox())!.y - before)).toBeLessThan(2);
+    await page.mouse.wheel(0, 5000);
+    await expect
+      .poll(() => table.locator('[data-request-id]').count())
+      .toBeGreaterThan(count);
   });
 }
+
+test('an open request keeps the rows and the filter where they were', async ({
+  page,
+}) => {
+  await installMockAdmin(page, 'dark');
+  for (const width of [1280, 1440, 1600, 1920]) {
+    await page.setViewportSize({ width, height: 900 });
+    await page.goto(ROUTES.find(({ name }) => name === 'logs')!.url);
+    const row = page.locator('tr[data-request-id="evt-review"]');
+    await expect(row).toBeVisible();
+    const filter = page.getByLabel('Filter requests').first();
+    const filterBefore = await filter.boundingBox();
+    const heightBefore = (await row.boundingBox())!.height;
+    await row.locator('td').first().click();
+    const detail = page
+      .getByRole('complementary', { name: 'Request details' })
+      .or(page.getByRole('dialog'));
+    await expect(detail).toBeVisible();
+    expect(await filter.boundingBox(), `${width}px`).toEqual(filterBefore);
+    // Collapsed borders round to half a pixel.
+    const grown = (await row.boundingBox())!.height - heightBefore;
+    expect(Math.abs(grown), `${width}px`).toBeLessThan(1);
+  }
+});

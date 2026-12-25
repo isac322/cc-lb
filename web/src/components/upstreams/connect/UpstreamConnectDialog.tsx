@@ -5,7 +5,6 @@ import { Button as SdkButton } from '@ui-sdk/react/button';
 import { Input } from '@ui-sdk/react/input';
 import {
   Cloud,
-  CornerUpLeft,
   ExternalLink,
   Fingerprint,
   KeyRound,
@@ -22,6 +21,7 @@ import type {
 import { useOrdinaryPermission } from '../../../lib/authSession';
 import {
   isDefaultProviderEndpoint,
+  isMissingCredentialError,
   PROVIDER_FAMILIES,
   PROVIDER_LABELS,
   type ProviderFamily,
@@ -35,35 +35,43 @@ import {
   useUpstreamOAuthStatus,
   useUpstreamSubscriptionMetadata,
 } from '../../../lib/queries';
+import { DirtyGuardDialog, useDirtyGuard } from '../../kit/DirtyGuard';
 import { ProviderLogo } from '../../ui/ProviderLogo';
 import {
   Button,
-  ConfirmDialog,
   cx,
   Field,
   INPUT_CLASS,
-  Modal,
   Notice,
+  Skeleton,
 } from '../../ui/primitives';
-import { apiKeyUsable } from '../ApiKeyNotice';
 import {
   AccountCard,
+  AddedNote,
   BrowserSignInPanel,
-  ChoiceCard,
+  ChoiceList,
+  ChoiceRow,
   CodePasteField,
   CopyLinkButton,
   CustomEndpointDisclosure,
   DeviceCodePanel,
+  endpointProblem,
   IdentityVerdictNotice,
   oauthNameSuggestion,
+  QUIET_LINK_CLASS,
+  SavingNote,
   SessionStartError,
   SessionTimer,
   SignInLink,
+  StepBackButton,
   StepHeading,
   SuccessHeader,
   TokenLifetimeNote,
-  WizardBody,
+  UnavailableWifChoice,
+  WizardDialog,
+  type WizardStep,
 } from './parts';
+import { nameConflict, saveErrorMessage, useSingleFlight } from './saving';
 import { useApiKeyConnect } from './useApiKeyConnect';
 import {
   formatRemaining,
@@ -84,9 +92,6 @@ type StepId =
   | 'vertex'
   | 'wif';
 
-const PENDING_INPUT_CLASS =
-  'disabled:cursor-not-allowed disabled:border-subtle disabled:text-text-faint';
-
 /** What the dialog is opened for; `null` keeps it closed. */
 export type UpstreamConnectTarget =
   | {
@@ -106,7 +111,8 @@ export function UpstreamConnectDialog({
   onCreated,
 }: {
   target: UpstreamConnectTarget | null;
-  onClose: () => void;
+  /** `unfinished`: an upstream this dialog created whose key was not stored. */
+  onClose: (unfinished?: Upstream) => void;
   /** Called with the new upstream so the caller can select it (and finish linking). */
   onCreated: (upstream: Upstream) => void | Promise<void>;
 }) {
@@ -118,7 +124,7 @@ export function UpstreamConnectDialog({
       <ReplaceKeyDialogBody
         key={target.upstream.id}
         upstream={target.upstream}
-        onClose={onClose}
+        onClose={() => onClose()}
       />
     );
   }
@@ -127,7 +133,7 @@ export function UpstreamConnectDialog({
       <WifReplaceDialogBody
         key={target.upstream.id}
         upstream={target.upstream}
-        onClose={onClose}
+        onClose={() => onClose()}
       />
     );
   }
@@ -170,57 +176,39 @@ function WifReplaceDialogBody({
   onClose: () => void;
 }) {
   const isEditWif = upstream.credential_mode === 'wif';
+  const requestClose = () => guard.guardClose(onClose);
   const wif = useWifConnect({
     replace: upstream,
     provider: providerOf(upstream.kind),
     onCancel: onClose,
     onDone: onClose,
   });
+  const guard = useDirtyGuard({ dirty: wif.dirty });
   return (
-    <Modal
-      open
-      onOpenChange={(next) => {
-        if (!next && !wif.busy) onClose();
-      }}
-      title={
-        isEditWif
-          ? `Edit WIF for ${upstream.name}`
-          : `Switch ${upstream.name} to WIF`
-      }
-      description={
-        isEditWif
-          ? 'The current WIF configuration stays active until you save.'
-          : 'Saving deletes the stored secret once verified.'
-      }
-      size="lg"
-      layout={isEditWif ? 'auto' : 'wizard'}
-      preventDismiss={wif.busy}
-      footer={wif.footer}
-    >
-      {isEditWif ? (
-        <div className="flex flex-col gap-3">
-          {wif.body}
-          {wif.statusSlot ? (
-            <div
-              data-slot="wizard-status-slot"
-              className="max-h-36 md:max-h-64 overflow-y-auto pt-2 border-t border-subtle"
-            >
-              {wif.statusSlot}
-            </div>
-          ) : null}
-        </div>
-      ) : (
-        <WizardBody
-          steps={wif.rail}
-          activeIndex={wif.activeIndex}
-          stepKey={wif.stepKey}
-          statusSlot={wif.statusSlot}
-          hideRail={wif.hideRail}
-        >
-          {wif.body}
-        </WizardBody>
-      )}
-    </Modal>
+    <>
+      <WizardDialog
+        title={
+          isEditWif
+            ? `Edit workload identity for ${upstream.name}`
+            : `Switch ${upstream.name} to workload identity`
+        }
+        description={
+          isEditWif ? undefined : 'Saving deletes the current key from cc-lb.'
+        }
+        steps={wif.rail}
+        activeIndex={wif.activeIndex}
+        stepKey={wif.stepKey}
+        status={wif.statusSlot}
+        footer={wif.footer}
+        busy={wif.busy}
+        attempt={wif.attempt}
+        onSubmit={wif.submit}
+        onClose={requestClose}
+      >
+        {wif.body}
+      </WizardDialog>
+      <DirtyGuardDialog guard={guard} subject={upstream.name} />
+    </>
   );
 }
 
@@ -232,42 +220,40 @@ function LegacyReplaceKeyDialogBody({
   onClose: () => void;
 }) {
   const fromWif = upstream.credential_mode === 'wif';
+  const requestClose = () => guard.guardClose(onClose);
   const apiKey = useApiKeyConnect({
     replace: upstream,
     onCancel: onClose,
     onDone: onClose,
   });
+  const guard = useDirtyGuard({ dirty: apiKey.dirty });
+  const missing = isMissingCredentialError(upstream.status.last_apply_error);
   return (
-    <Modal
-      open
-      onOpenChange={(next) => {
-        if (!next && !apiKey.busy) onClose();
-      }}
-      title={
-        fromWif
-          ? `Switch ${upstream.name} to API key`
-          : `Replace key for ${upstream.name}`
-      }
-      description={
-        fromWif
-          ? 'Saving removes the WIF configuration and stores the API key.'
-          : apiKeyUsable(upstream.api_key_access ?? null)
-            ? 'The current key keeps working until you save.'
-            : 'Requests use the new key once you save.'
-      }
-      size="lg"
-      layout="wizard"
-      preventDismiss={apiKey.busy}
-      footer={apiKey.footer}
-    >
-      <WizardBody
+    <>
+      <WizardDialog
+        title={
+          fromWif
+            ? `Switch ${upstream.name} to an API key`
+            : missing
+              ? `Add key for ${upstream.name}`
+              : `Replace key for ${upstream.name}`
+        }
+        description={
+          fromWif ? 'Saving removes the workload identity settings.' : undefined
+        }
         steps={apiKey.rail}
         activeIndex={apiKey.activeIndex}
-        stepKey={apiKey.rail[apiKey.activeIndex]?.title ?? apiKey.activeIndex}
+        stepKey={apiKey.stepKey}
+        footer={apiKey.footer}
+        busy={apiKey.busy}
+        attempt={apiKey.attempt}
+        onSubmit={apiKey.submit}
+        onClose={requestClose}
       >
         {apiKey.body}
-      </WizardBody>
-    </Modal>
+      </WizardDialog>
+      <DirtyGuardDialog guard={guard} subject={upstream.name} />
+    </>
   );
 }
 
@@ -280,51 +266,42 @@ function VertexReplaceDialogBody({
 }) {
   const can = useOrdinaryPermission();
   const fromWif = upstream.credential_mode === 'wif';
-  const canEditTarget =
-    !fromWif && upstream.vertex?.express === false && can('upstreams:update');
+  const requestClose = () => guard.guardClose(onClose);
   const vertex = useVertexConnect({
     replace: upstream,
     onCancel: onClose,
     onDone: onClose,
   });
+  const guard = useDirtyGuard({ dirty: vertex.dirty });
+  const missing = isMissingCredentialError(upstream.status.last_apply_error);
   return (
-    <Modal
-      open
-      onOpenChange={(next) => {
-        if (!next && !vertex.busy) onClose();
-      }}
-      title={
-        fromWif
-          ? `Switch ${upstream.name} to Google credential`
-          : canEditTarget
-            ? `Edit connection for ${upstream.name}`
-            : upstream.kind === 'vertex_credential'
-              ? `${upstream.api_key_access ? 'Replace' : 'Install'} credential for ${upstream.name}`
-              : `Replace key for ${upstream.name}`
-      }
-      description={
-        fromWif
-          ? 'Saving removes the WIF configuration and stores the Google credential.'
-          : canEditTarget
-            ? undefined
-            : upstream.kind === 'vertex_credential' && !upstream.api_key_access
-              ? 'Requests use this credential once it is installed.'
-              : 'The current connection keeps working until you save.'
-      }
-      size="lg"
-      layout="wizard"
-      preventDismiss={vertex.busy}
-      footer={vertex.footer}
-    >
-      <WizardBody
+    <>
+      <WizardDialog
+        title={
+          fromWif
+            ? `Switch ${upstream.name} to a Google credential`
+            : !can('upstream_credentials:update')
+              ? `Edit connection for ${upstream.name}`
+              : upstream.kind === 'vertex_credential'
+                ? `${upstream.api_key_access && !missing ? 'Replace' : 'Add'} credential for ${upstream.name}`
+                : `${missing ? 'Add' : 'Replace'} key for ${upstream.name}`
+        }
+        description={
+          fromWif ? 'Saving removes the workload identity settings.' : undefined
+        }
         steps={vertex.rail}
         activeIndex={vertex.activeIndex}
         stepKey={vertex.activeIndex}
-        hideRail={fromWif}
+        footer={vertex.footer}
+        busy={vertex.busy}
+        attempt={vertex.attempt}
+        onSubmit={vertex.submit}
+        onClose={requestClose}
       >
         {vertex.body}
-      </WizardBody>
-    </Modal>
+      </WizardDialog>
+      <DirtyGuardDialog guard={guard} subject={upstream.name} />
+    </>
   );
 }
 
@@ -337,7 +314,7 @@ function ConnectDialogBody({
     UpstreamConnectTarget,
     { mode: 'replace' } | { mode: 'wif-replace' }
   >;
-  onClose: () => void;
+  onClose: (unfinished?: Upstream) => void;
   onCreated: (upstream: Upstream) => void | Promise<void>;
 }) {
   const upstream = target.mode === 'reconnect' ? target.upstream : null;
@@ -371,7 +348,7 @@ function ConnectDialogBody({
             : 'signin',
   );
   const catalogQ = useUpstreamCatalog(
-    isCreate && Boolean(initialWifIdentityId),
+    isCreate && (Boolean(initialWifIdentityId) || step === 'kind'),
   );
   const cachedCatalog =
     catalogQ?.data ??
@@ -425,17 +402,34 @@ function ConnectDialogBody({
     { previousAccount, enabled: sessionWanted },
   );
   const createFromDraft = useCreateFromOauthDraft();
+  const once = useSingleFlight();
+  // Which sign-in page was opened, and whether a code waits in the field:
+  // from then on closing loses something.
+  const sessionId = `${session.authorizeUrl ?? session.verificationUrl}|${session.userCode}`;
+  const [openedSession, setOpenedSession] = useState<string | null>(null);
+  const [code, setCode] = useState('');
+  const signInOpened = () => setOpenedSession(sessionId);
 
   const [oauthName, setOauthName] = useState('');
+  const [oauthNameError, setOauthNameError] = useState<string | null>(null);
+  const [oauthSaveError, setOauthSaveError] = useState<string | null>(null);
+  const [oauthEndpointRefused, setOauthEndpointRefused] = useState(false);
+  const [attempt, setAttempt] = useState(0);
   // Base URL is a rare need: hidden behind "Use a custom endpoint", as in the
   // API-key flow. Anthropic itself (or an empty field) is the default.
   const [oauthEndpointOpen, setOauthEndpointOpen] = useState(false);
   const [oauthBaseUrl, setOauthBaseUrl] = useState('');
-  const [confirmDiscard, setConfirmDiscard] = useState(false);
+  const finishCreate = async (created: Upstream) => {
+    guard.release();
+    await onCreated(created);
+    onClose();
+  };
+  const closeNow = () =>
+    onClose(apiKey.unfinished ?? vertex.unfinished ?? undefined);
   const apiKey = useApiKeyConnect({
     replace: null,
     provider,
-    onCancel: () => requestClose(),
+    onCancel: closeNow,
     onBackToKind: directApiKeyStart ? undefined : () => setStep('kind'),
     onSignInInstead: lockKindForLink
       ? undefined
@@ -445,33 +439,24 @@ function ConnectDialogBody({
           setSessionWanted(true);
           setStep('signin');
         },
-    onDone: async (created) => {
-      await onCreated(created);
-      onClose();
-    },
+    onDone: finishCreate,
   });
   const vertex = useVertexConnect({
     replace: null,
-    onCancel: () => requestClose(),
+    onCancel: closeNow,
     onBackToKind: lockKindForLink ? undefined : () => setStep('kind'),
-    onDone: async (created) => {
-      await onCreated(created);
-      onClose();
-    },
+    onDone: finishCreate,
   });
   const wif = useWifConnect({
     replace: null,
     provider,
     initialIdentityId: initialWifIdentityId,
     enabled: step === 'wif',
-    onCancel: () => requestClose(),
+    onCancel: closeNow,
     onBackToKind: directWifStart
       ? undefined
       : () => setStep(initialWifIdentityId ? 'provider' : 'kind'),
-    onDone: async (created) => {
-      await onCreated(created);
-      onClose();
-    },
+    onDone: finishCreate,
   });
   const inWifFlow = isCreate && credentialMode === 'wif';
   const inApiKeyFlow =
@@ -493,12 +478,21 @@ function ConnectDialogBody({
     if (step === 'signin') setStep('finish');
   }, [isCreate, outcome, provider, step]);
   const saving = createFromDraft.isPending;
+  // A device sign-in asks again every few seconds; that holds nothing up.
   const busy =
-    session.completing || saving || apiKey.busy || vertex.busy || wif.busy;
+    (session.completing && session.flow !== 'device_code') ||
+    saving ||
+    apiKey.busy ||
+    vertex.busy ||
+    wif.busy;
   const draftExpired =
     isCreate && step === 'finish' && session.phase === 'expired';
-  const needsDiscardConfirm =
-    isCreate && step === 'finish' && outcome !== null && !draftExpired;
+  const signingIn =
+    (step === 'signin' || step === 'paste') && session.phase === 'ready';
+  const losesSignIn =
+    // Whatever step is open: a device sign-in finishes on its own.
+    (isCreate && outcome !== null && session.phase !== 'expired') ||
+    (signingIn && (openedSession === sessionId || code !== ''));
 
   const usesPaste =
     provider !== 'xai' &&
@@ -513,30 +507,24 @@ function ConnectDialogBody({
   const neutralCreateRail =
     isCreate && (step === 'provider' || step === 'kind');
   const rail = neutralCreateRail
-    ? [stepMeta('provider', true, provider), stepMeta('kind', true, provider)]
+    ? [
+        stepMeta('provider', true),
+        stepMeta('kind', true),
+        // Every path ends this way; the exact steps follow from the choice.
+        { title: 'Credential' },
+        stepMeta('finish', true),
+      ]
     : inWifFlow
       ? directWifStart
         ? [...wif.rail]
         : initialWifIdentityId
-          ? [stepMeta('provider', true, provider), ...wif.rail]
-          : [
-              stepMeta('provider', true, provider),
-              stepMeta('kind', true, provider),
-              ...wif.rail,
-            ]
+          ? [stepMeta('provider', true), ...wif.rail]
+          : [stepMeta('provider', true), stepMeta('kind', true), ...wif.rail]
       : inVertexFlow
-        ? [
-            stepMeta('provider', true, provider),
-            stepMeta('kind', true, provider),
-            ...vertex.rail,
-          ]
+        ? [stepMeta('provider', true), stepMeta('kind', true), ...vertex.rail]
         : inApiKeyFlow
-          ? [
-              stepMeta('provider', true, provider),
-              stepMeta('kind', true, provider),
-              ...apiKey.rail,
-            ]
-          : steps.map((id) => stepMeta(id, isCreate, provider));
+          ? [stepMeta('provider', true), stepMeta('kind', true), ...apiKey.rail]
+          : steps.map((id) => stepMeta(id, isCreate));
   const stepIndex = neutralCreateRail
     ? step === 'provider'
       ? 0
@@ -569,13 +557,14 @@ function ConnectDialogBody({
             ? 0
             : Math.max(0, steps.indexOf(step as (typeof steps)[number]));
 
+  const guard = useDirtyGuard({
+    dirty: losesSignIn || apiKey.dirty || vertex.dirty || wif.dirty,
+    // The dialog edits no listed upstream: the page may open the one it just
+    // created while its key is still being saved.
+    searchKeys: [],
+  });
   const requestClose = () => {
-    if (busy) return;
-    if (needsDiscardConfirm) {
-      setConfirmDiscard(true);
-    } else {
-      onClose();
-    }
+    if (!busy) guard.guardClose(closeNow);
   };
 
   const selectProviderAndContinue = (next: ProviderFamily) => {
@@ -590,6 +579,11 @@ function ConnectDialogBody({
     }
     setKind(`${next}_oauth` as UpstreamKind);
     setCredentialMode('oauth');
+    if (next !== provider) {
+      setCode('');
+      // A sign-in starts once its method is chosen again.
+      setSessionWanted(false);
+    }
     setStep('kind');
   };
 
@@ -627,7 +621,14 @@ function ConnectDialogBody({
   };
   const saveOauth = async () => {
     const draft = outcome?.draft;
-    if (!draft) return;
+    if (!draft || saving) return;
+    if (oauthEndpointOpen && endpointProblem(oauthBaseUrl) !== null) {
+      setOauthEndpointRefused(true);
+      setAttempt((count) => count + 1);
+      return;
+    }
+    setOauthNameError(null);
+    setOauthSaveError(null);
     try {
       const customBase =
         oauthEndpointOpen && !isDefaultProviderEndpoint(kind, oauthBaseUrl)
@@ -635,45 +636,50 @@ function ConnectDialogBody({
           : null;
       const created = await createFromDraft.mutateAsync({
         state_token: draft.state_token,
-        name: oauthName.trim() || draft.suggested_name,
+        name: oauthName.trim(),
         // Anthropic itself is the default, never stored as a custom value.
         ...(customBase ? { base_url: customBase } : {}),
       });
       toast.success(`${created.name} added`);
-      await onCreated(created);
-      onClose();
-    } catch {
-      // The shared MutationCache owns the error toast; stay on the step.
+      await finishCreate(created);
+    } catch (error) {
+      const conflict = nameConflict(error);
+      if (conflict !== null) setOauthNameError(conflict);
+      else setOauthSaveError(saveErrorMessage(error));
     }
   };
 
   const title = isCreate
     ? initialWifIdentityId || initialCredentialMode === 'wif'
-      ? 'New WIF upstream'
-      : 'New upstream'
+      ? 'Add upstream with workload identity'
+      : 'Add upstream'
     : `${firstConnect ? 'Connect' : 'Reconnect'} ${upstream.name}`;
-  const description = isCreate
-    ? undefined
-    : step === 'finish'
-      ? 'Nothing is saved until you confirm the account.'
-      : firstConnect
-        ? `Sign in with the ${PROVIDER_LABELS[provider]} account this upstream should use.`
-        : !usesPaste
-          ? 'The current connection keeps working until you finish signing in.'
-          : 'The current connection keeps working until you paste the new code.';
   const wizardStepKey =
     step === 'wif'
       ? `${step}:${wif.stepKey}`
-      : `${step}:${stepIndex}:${rail[stepIndex]?.title ?? ''}`;
+      : step === 'apikey'
+        ? `${step}:${apiKey.stepKey}`
+        : `${step}:${stepIndex}:${rail[stepIndex]?.title ?? ''}`;
+  // The steps of a flow with fields of its own; the choices have none.
+  const flow =
+    step === 'apikey'
+      ? apiKey
+      : step === 'vertex'
+        ? vertex
+        : step === 'wif'
+          ? wif
+          : null;
+  const submitOauth =
+    isCreate && step === 'finish' && !draftExpired && oauthName.trim()
+      ? () => void once(saveOauth)
+      : undefined;
 
   // Back and Cancel are sibling actions: same variant and size.
   const backButton = (to: StepId) => (
-    <Button className="mr-auto" disabled={busy} onClick={() => setStep(to)}>
-      Back
-    </Button>
+    <StepBackButton busy={busy} onClick={() => setStep(to)} />
   );
   const cancelButton = (
-    <Button disabled={busy} onClick={requestClose}>
+    <Button disabled={busy} onClick={closeNow}>
       Cancel
     </Button>
   );
@@ -715,6 +721,7 @@ function ConnectDialogBody({
         <Button
           variant="primary"
           onClick={() => {
+            setCode('');
             void session.restart();
             setStep('signin');
           }}
@@ -729,8 +736,8 @@ function ConnectDialogBody({
           variant="primary"
           data-testid="upstream-connect-submit"
           loading={createFromDraft.isPending}
-          disabled={!oauthName.trim()}
-          onClick={() => void saveOauth()}
+          disabled={!submitOauth}
+          onClick={submitOauth}
         >
           {createFromDraft.isPending ? 'Adding…' : 'Add upstream'}
         </Button>
@@ -738,7 +745,7 @@ function ConnectDialogBody({
     );
   } else {
     footer = (
-      <Button variant="primary" autoFocus onClick={onClose}>
+      <Button variant="primary" data-step-focus="" onClick={() => onClose()}>
         Done
       </Button>
     );
@@ -746,337 +753,344 @@ function ConnectDialogBody({
 
   return (
     <>
-      <Modal
-        open
-        onOpenChange={(next) => {
-          if (!next) requestClose();
-        }}
+      <WizardDialog
         title={title}
-        description={description}
-        size="lg"
-        layout="wizard"
-        preventDismiss={busy}
+        steps={rail}
+        activeIndex={stepIndex}
+        stepKey={wizardStepKey}
+        status={step === 'wif' ? wif.statusSlot : undefined}
         footer={footer}
+        busy={busy}
+        attempt={flow ? flow.attempt : attempt}
+        onSubmit={flow ? flow.submit : submitOauth}
+        onClose={requestClose}
       >
-        <WizardBody
-          steps={rail}
-          activeIndex={stepIndex}
-          stepKey={wizardStepKey}
-          statusSlot={step === 'wif' ? wif.statusSlot : undefined}
-          hideRail={step === 'wif' && (wif.hideRail || rail.length <= 1)}
-        >
-          {linkFromUpstream ? (
-            <Notice tone="info" className="mb-4" role="status">
-              Will link to{' '}
-              <span className="font-medium text-text">
-                {linkFromUpstream.name}
-              </span>{' '}
-              once created.
-            </Notice>
-          ) : null}
-          {step === 'provider' ? (
-            <ProviderStep
-              provider={provider}
-              wifIdentityId={initialWifIdentityId}
-              loading={
-                Boolean(initialWifIdentityId) && Boolean(catalogQ?.isLoading)
+        {linkFromUpstream ? (
+          <Notice tone="info" className="mb-4" role="status">
+            Once added, it is linked to{' '}
+            <span className="font-medium text-text">
+              {linkFromUpstream.name}
+            </span>
+            .
+          </Notice>
+        ) : null}
+        {step === 'provider' ? (
+          <ProviderStep
+            wifIdentityId={
+              catalogQ.data &&
+              !catalogQ.data.wif_runtime?.identities.some(
+                (item) => item.id === initialWifIdentityId,
+              )
+                ? undefined
+                : initialWifIdentityId
+            }
+            loading={
+              Boolean(initialWifIdentityId) && Boolean(catalogQ?.isLoading)
+            }
+            allowedProviders={(() => {
+              if (!initialWifIdentityId) return undefined;
+              const entry = catalogQ?.data?.wif_runtime?.identities.find(
+                (item) => item.id === initialWifIdentityId,
+              );
+              const raw = entry?.compatible_providers ?? [];
+              if (raw.length === 0) {
+                return ['anthropic', 'openai', 'gemini'] as ProviderFamily[];
               }
-              allowedProviders={(() => {
-                if (!initialWifIdentityId) return undefined;
-                const entry = catalogQ?.data?.wif_runtime?.identities.find(
-                  (item) => item.id === initialWifIdentityId,
-                );
-                const raw = entry?.compatible_providers ?? [];
-                if (raw.length === 0) {
-                  return ['anthropic', 'openai', 'gemini'] as ProviderFamily[];
-                }
-                return Array.from(
-                  new Set(raw.map((p) => (p === 'vertex' ? 'gemini' : p))),
-                ) as ProviderFamily[];
-              })()}
-              onSelectProvider={selectProviderAndContinue}
-            />
-          ) : null}
+              return Array.from(
+                new Set(raw.map((p) => (p === 'vertex' ? 'gemini' : p))),
+              ) as ProviderFamily[];
+            })()}
+            onSelectProvider={selectProviderAndContinue}
+          />
+        ) : null}
 
-          {step === 'kind' ? (
-            <KindStep
-              provider={provider}
-              kind={kind}
-              credentialMode={credentialMode}
-              hideSubscription={lockKindForLink}
-              wifConfigured={
-                cachedCatalog?.wif_runtime
-                  ? cachedCatalog.wif_runtime.identities.length > 0
-                  : undefined
+        {step === 'kind' ? (
+          <KindStep
+            provider={provider}
+            hideSubscription={lockKindForLink}
+            wifConfigured={
+              cachedCatalog?.wif_runtime
+                ? cachedCatalog.wif_runtime.identities.length > 0
+                : undefined
+            }
+            onSelectAndContinue={continueWithKind}
+          />
+        ) : null}
+
+        {step === 'apikey' ? apiKey.body : null}
+
+        {step === 'vertex' ? vertex.body : null}
+
+        {step === 'wif' ? wif.body : null}
+
+        {step === 'signin' ? (
+          <div className="flex flex-col gap-4">
+            <StepHeading
+              title={
+                provider === 'openai'
+                  ? 'Sign in with ChatGPT'
+                  : provider === 'gemini'
+                    ? 'Sign in with Google'
+                    : provider === 'xai'
+                      ? 'Sign in with Grok'
+                      : provider === 'muse'
+                        ? 'Sign in with Meta'
+                        : 'Sign in with Claude'
               }
-              onSelectAndContinue={continueWithKind}
             />
-          ) : null}
-
-          {step === 'apikey' ? apiKey.body : null}
-
-          {step === 'vertex' ? vertex.body : null}
-
-          {step === 'wif' ? wif.body : null}
-
-          {step === 'signin' ? (
-            <div className="flex flex-col gap-4">
-              <StepHeading
-                title={
-                  provider === 'openai'
-                    ? 'Sign in with ChatGPT'
-                    : provider === 'gemini'
-                      ? 'Sign in with Google'
-                      : provider === 'xai'
-                        ? 'Sign in with Grok'
-                        : provider === 'muse'
-                          ? 'Sign in with Meta'
-                          : 'Sign in with Claude'
-                }
-              />
-              {upstream && !firstConnect && previousAccount ? (
-                <div className="flex flex-col gap-1.5">
-                  <AccountCard
-                    account={previousAccount}
-                    provider={provider}
-                    label="Sign in as"
-                  />
-                  <p className="text-body-sm text-text-muted">
-                    Check that the browser account matches this upstream.
-                  </p>
-                </div>
-              ) : null}
-              {provider === 'openai' ? (
-                session.flow === 'paste_code' ? (
-                  <>
-                    <p className="text-body-sm text-text-muted">
-                      Sign in with a ChatGPT Plus, Pro, or Team account.
-                    </p>
-                    <BrowserSignInPanel
-                      session={session}
-                      onOpened={() => setStep('paste')}
-                    />
-                  </>
-                ) : (
-                  <>
-                    <p className="text-body-sm text-text-muted">
-                      Sign in with a ChatGPT Plus, Pro, or Team account. Open
-                      the verification page and enter the one-time code below.
-                    </p>
-                    <DeviceCodePanel session={session} />
-                  </>
-                )
-              ) : provider === 'xai' ? (
+            {upstream && !firstConnect && previousAccount ? (
+              <div className="flex max-w-lg flex-col gap-1.5">
+                <AccountCard
+                  account={previousAccount}
+                  provider={provider}
+                  label="Sign in as this account"
+                />
+                <p className="text-body-sm text-text-muted">
+                  Signing in as someone else moves this upstream to that
+                  account.
+                </p>
+              </div>
+            ) : null}
+            {provider === 'openai' ? (
+              session.flow === 'paste_code' ? (
                 <>
-                  <p className="text-body-sm text-text-muted">
-                    Open the verification page and enter the one-time code below
-                    to connect your Grok subscription.
-                  </p>
-                  <DeviceCodePanel
-                    session={session}
-                    label="Sign in with Grok"
-                  />
-                </>
-              ) : provider === 'muse' ? (
-                <>
-                  <p className="text-body-sm text-text-muted">
-                    Open the verification page and enter the one-time code below
-                    to connect your Muse Code subscription. Meta limits it to
-                    requests from Muse Code; other clients need an API key.
-                  </p>
-                  <DeviceCodePanel
-                    session={session}
-                    label="Sign in with Meta"
-                  />
-                </>
-              ) : provider === 'gemini' ? (
-                <>
-                  <p className="text-body-sm text-text-muted">
-                    Sign in with your Google account to connect Antigravity.
+                  <p className="max-w-[65ch] text-body text-text-muted">
+                    ChatGPT Plus, Pro or Team.
                   </p>
                   <BrowserSignInPanel
                     session={session}
-                    onOpened={() => setStep('paste')}
+                    onOpened={() => {
+                      signInOpened();
+                      setStep('paste');
+                    }}
+                    onHaveAddress={() => setStep('paste')}
                   />
                 </>
               ) : (
-                <>
-                  <p className="text-body-sm text-text-muted">
-                    A new Claude tab opens and asks you to approve access. When
-                    it finishes it shows a code — that code is how cc-lb proves
-                    the sign-in.
-                  </p>
-                  <div className="flex flex-col items-start gap-2.5">
-                    <SignInLink
-                      session={session}
-                      size="lg"
-                      className="w-full sm:w-auto"
-                      onOpened={() => setStep('paste')}
-                    />
+                <DeviceCodePanel session={session} onOpened={signInOpened} />
+              )
+            ) : provider === 'xai' ? (
+              <DeviceCodePanel
+                session={session}
+                label="Sign in with Grok"
+                onOpened={signInOpened}
+              />
+            ) : provider === 'muse' ? (
+              <DeviceCodePanel
+                session={session}
+                label="Sign in with Meta"
+                hint="Open the page and enter this code. Meta limits this subscription to requests from Muse Code; other clients need an API key."
+                onOpened={signInOpened}
+              />
+            ) : provider === 'gemini' ? (
+              <>
+                <p className="max-w-[65ch] text-body text-text-muted">
+                  Use the Google account with the AI plan and approve
+                  Antigravity.
+                </p>
+                <BrowserSignInPanel
+                  session={session}
+                  onOpened={() => {
+                    signInOpened();
+                    setStep('paste');
+                  }}
+                  onHaveAddress={() => setStep('paste')}
+                />
+              </>
+            ) : (
+              <>
+                <p className="max-w-[65ch] text-body text-text-muted">
+                  Approve in the Claude tab, then copy the code back here.
+                </p>
+                <div className="flex flex-col items-start gap-2.5">
+                  <SignInLink
+                    session={session}
+                    className="w-full sm:w-auto"
+                    onOpened={() => {
+                      signInOpened();
+                      setStep('paste');
+                    }}
+                  />
+                  {session.phase === 'ready' ? (
                     <SdkButton
                       type="button"
                       onClick={() => setStep('paste')}
-                      className="text-caption text-text-faint underline underline-offset-2 hover:text-text max-md:min-h-10"
+                      className={QUIET_LINK_CLASS}
                     >
                       I already have a code
                     </SdkButton>
-                  </div>
-                  <WhatYouWillSee />
-                </>
+                  ) : null}
+                </div>
+              </>
+            )}
+          </div>
+        ) : null}
+
+        {step === 'paste' ? (
+          <div className="flex flex-col gap-4">
+            <StepHeading
+              title="Paste the code"
+              subtitle={
+                provider === 'openai' && session.flow === 'paste_code'
+                  ? "The tab ends on a page that won't load. Paste its full address here."
+                  : provider === 'gemini'
+                    ? "The tab ends on a page that won't load. Paste its full address, or the code."
+                    : 'Paste the code or the whole page address.'
+              }
+            />
+            <CodePasteField
+              session={session}
+              autoFocus
+              placeholder={
+                provider === 'openai' && session.flow === 'paste_code'
+                  ? 'Paste the localhost:1455 address'
+                  : provider === 'gemini'
+                    ? 'Paste the localhost:51121 address or code'
+                    : undefined
+              }
+              onSubmit={(code) => void submitCode(code)}
+              value={code}
+              onChange={setCode}
+            />
+            {session.phase === 'ready' && session.authorizeUrl ? (
+              <a
+                href={session.authorizeUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={signInOpened}
+                className={cx(
+                  QUIET_LINK_CLASS,
+                  'inline-flex items-center gap-1',
+                )}
+              >
+                <ExternalLink className="w-3 h-3" strokeWidth={1.75} />
+                Open the sign-in page again
+              </a>
+            ) : null}
+          </div>
+        ) : null}
+
+        {step === 'finish' && outcome ? (
+          isCreate ? (
+            <div className="flex flex-col gap-4">
+              <SuccessHeader
+                title="Signed in"
+                subtitle="Check that this is the right account."
+              />
+              <AccountCard
+                account={outcome.account}
+                provider={provider}
+                tone="ok"
+                label="Connected account"
+              />
+              <TokenLifetimeNote outcome={outcome} />
+              <Field label="Upstream name" error={oauthNameError ?? undefined}>
+                <Input
+                  className={INPUT_CLASS}
+                  value={oauthName}
+                  autoFocus
+                  readOnly={saving}
+                  onChange={(e) => {
+                    setOauthName(e.target.value);
+                    setOauthNameError(null);
+                  }}
+                />
+              </Field>
+              <CustomEndpointDisclosure
+                open={oauthEndpointOpen}
+                value={oauthBaseUrl}
+                busy={saving}
+                showProblem={oauthEndpointRefused}
+                onOpen={() => {
+                  setOauthBaseUrl('');
+                  setOauthEndpointRefused(false);
+                  setOauthEndpointOpen(true);
+                }}
+                onChange={setOauthBaseUrl}
+                onUseDefault={() => {
+                  setOauthBaseUrl('');
+                  setOauthEndpointOpen(false);
+                }}
+              />
+              {draftExpired ? (
+                <Notice tone="warning" role="alert">
+                  This sign-in expired. Sign in again.
+                </Notice>
+              ) : session.remainingMs < 300_000 ? (
+                <p className="text-body-sm text-warn-text tabular-nums">
+                  Add the upstream within {formatRemaining(session.remainingMs)}
+                  . The sign-in expires after that.
+                </p>
+              ) : null}
+              <AddedNote />
+              {oauthSaveError ? (
+                <Notice tone="danger" role="alert">
+                  {oauthSaveError}
+                </Notice>
+              ) : null}
+            </div>
+          ) : (
+            <div className="flex flex-col gap-4">
+              <SuccessHeader
+                title={firstConnect ? 'Connected' : 'Reconnected'}
+              />
+              {outcome.verdict !== 'different' && outcome.account ? (
+                <AccountCard
+                  account={outcome.account}
+                  provider={outcome.provider}
+                  tone="ok"
+                  label="Now"
+                />
+              ) : null}
+              <IdentityVerdictNotice
+                outcome={outcome}
+                onRetry={() => void session.retryAccount()}
+              />
+              <TokenLifetimeNote outcome={outcome} />
+              {upstream.enabled ? null : (
+                <SavingNote>
+                  {upstream.name} is still turned off. Turn it on to send
+                  requests to it.
+                </SavingNote>
               )}
             </div>
-          ) : null}
+          )
+        ) : null}
 
-          {step === 'paste' ? (
-            <div className="flex flex-col gap-4">
-              <StepHeading
-                title="Paste the code"
-                subtitle={
-                  provider === 'openai' && session.flow === 'paste_code'
-                    ? "After you approve, the tab lands on a page that won't load (localhost:1455). Copy the full address from that tab's address bar and paste it here."
-                    : provider === 'gemini'
-                      ? "After you approve, the tab lands on a page that won't load (localhost:51121). Copy the full address from that tab's address bar and paste it here. A bare authorization code also works."
-                      : 'Paste what you copied — the code, or the whole page address both work.'
-                }
-              />
-              <CodePasteField
-                session={session}
-                autoFocus
-                placeholder={
-                  provider === 'openai' && session.flow === 'paste_code'
-                    ? 'Paste the localhost:1455 address'
-                    : provider === 'gemini'
-                      ? 'Paste the localhost:51121 address or code'
-                      : undefined
-                }
-                onSubmit={(code) => void submitCode(code)}
-              />
-              {session.phase === 'expired' ? (
-                <Button
-                  size="sm"
-                  onClick={() => {
+        {step === 'signin' || step === 'paste' ? (
+          <div className="mt-4 flex flex-col gap-2">
+            {session.startNotice ? (
+              <Notice tone="info" role="status">
+                {session.startNotice}
+              </Notice>
+            ) : null}
+            <div className="flex items-center gap-4">
+              {/* An ended device sign-in says so where its code was. */}
+              {session.phase === 'expired' &&
+              session.flow === 'device_code' ? null : (
+                <SessionTimer
+                  session={session}
+                  onRestart={() => {
+                    setCode('');
                     void session.restart();
                     setStep('signin');
                   }}
-                >
-                  Sign in again
-                </Button>
-              ) : session.authorizeUrl ? (
-                <a
-                  href={session.authorizeUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex w-fit items-center gap-1 text-caption text-text-faint underline underline-offset-2 hover:text-text"
-                >
-                  <ExternalLink className="w-3 h-3" strokeWidth={1.75} />
-                  Open the sign-in page again
-                </a>
+                />
+              )}
+              {step === 'signin' &&
+              provider === 'anthropic' &&
+              session.phase === 'ready' ? (
+                <CopyLinkButton authorizeUrl={session.authorizeUrl} />
               ) : null}
             </div>
-          ) : null}
+            <SessionStartError session={session} />
+          </div>
+        ) : null}
+      </WizardDialog>
 
-          {step === 'finish' && outcome ? (
-            isCreate ? (
-              <div className="flex flex-col gap-4">
-                <SuccessHeader
-                  title="Signed in"
-                  subtitle="Check that this is the right account, then name the upstream."
-                />
-                <AccountCard
-                  account={outcome.account}
-                  provider={provider}
-                  tone="ok"
-                  label="Connected account"
-                />
-                <TokenLifetimeNote outcome={outcome} />
-                <Field label="Upstream name">
-                  <Input
-                    className={cx(INPUT_CLASS, PENDING_INPUT_CLASS)}
-                    value={oauthName}
-                    autoFocus
-                    disabled={saving}
-                    onChange={(e) => setOauthName(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' && oauthName.trim())
-                        void saveOauth();
-                    }}
-                  />
-                </Field>
-                <CustomEndpointDisclosure
-                  open={oauthEndpointOpen}
-                  value={oauthBaseUrl}
-                  busy={saving}
-                  hint={`Requests go here instead of ${PROVIDER_LABELS[provider]}.`}
-                  onOpen={() => {
-                    setOauthBaseUrl('');
-                    setOauthEndpointOpen(true);
-                  }}
-                  onChange={setOauthBaseUrl}
-                  onUseDefault={() => {
-                    setOauthBaseUrl('');
-                    setOauthEndpointOpen(false);
-                  }}
-                />
-                {draftExpired ? (
-                  <Notice tone="warning" role="alert">
-                    This sign-in expired before the upstream was added. Sign in
-                    again to continue — it only takes a moment.
-                  </Notice>
-                ) : session.remainingMs < 300_000 ? (
-                  <p className="text-body-sm text-warn-text tabular-nums">
-                    Add the upstream within{' '}
-                    {formatRemaining(session.remainingMs)} — the sign-in expires
-                    after that.
-                  </p>
-                ) : null}
-              </div>
-            ) : (
-              <div className="flex flex-col gap-4">
-                <SuccessHeader
-                  title={firstConnect ? 'Connected' : 'Reconnected'}
-                  subtitle={`${upstream.name} is signed in with a fresh credential.`}
-                />
-                {outcome.verdict !== 'different' && outcome.account ? (
-                  <AccountCard
-                    account={outcome.account}
-                    provider={outcome.provider}
-                    tone="ok"
-                    label="Now"
-                  />
-                ) : null}
-                <IdentityVerdictNotice outcome={outcome} />
-                <TokenLifetimeNote outcome={outcome} />
-              </div>
-            )
-          ) : null}
-
-          {step === 'signin' || step === 'paste' ? (
-            <div className="mt-4 flex flex-col gap-2">
-              {session.startNotice ? (
-                <Notice tone="info" role="status">
-                  {session.startNotice}
-                </Notice>
-              ) : null}
-              <div className="flex items-center gap-4">
-                <SessionTimer session={session} />
-                {step === 'signin' && provider === 'anthropic' ? (
-                  <CopyLinkButton authorizeUrl={session.authorizeUrl} />
-                ) : null}
-              </div>
-              <SessionStartError session={session} />
-            </div>
-          ) : null}
-        </WizardBody>
-      </Modal>
-
-      <ConfirmDialog
-        open={confirmDiscard}
-        onOpenChange={setConfirmDiscard}
-        title="Discard this connection?"
-        description={`You already authorized a ${PROVIDER_LABELS[provider]} account, but it has not been saved as an upstream yet. Closing now discards it.`}
-        confirmLabel="Discard"
-        destructive
-        onConfirm={onClose}
+      <DirtyGuardDialog
+        guard={guard}
+        description={losesSignIn ? 'Closing discards this sign-in.' : null}
       />
     </>
   );
@@ -1085,47 +1099,29 @@ function ConnectDialogBody({
 function stepMeta(
   id: Exclude<StepId, 'apikey' | 'wif'>,
   isCreate: boolean,
-  provider: ProviderFamily,
-): { title: string; hint: string } {
+): WizardStep {
   switch (id) {
     case 'provider':
-      return { title: 'Provider', hint: 'Choose a provider' };
+      return { title: 'Provider' };
     case 'kind':
-      return { title: 'Connect', hint: 'Choose a credential type' };
+      return { title: 'Method' };
     case 'vertex':
-      return { title: 'Google Cloud', hint: 'Add access' };
+      return { title: 'Type' };
     case 'signin':
-      return {
-        title: 'Sign in',
-        hint: `Approve access in a ${
-          provider === 'openai'
-            ? 'ChatGPT'
-            : provider === 'gemini'
-              ? 'Google'
-              : provider === 'xai'
-                ? 'Grok'
-                : provider === 'muse'
-                  ? 'Meta'
-                  : 'Claude'
-        } tab`,
-      };
+      return { title: 'Sign in' };
     case 'paste':
-      return { title: 'Paste code', hint: 'Bring the code back here' };
+      return { title: 'Paste code' };
     case 'finish':
-      return isCreate
-        ? { title: 'Name & save', hint: 'Confirm the account' }
-        : { title: 'Done', hint: 'Confirm the account' };
+      return { title: isCreate ? 'Name' : 'Done' };
   }
 }
 
 function ProviderStep({
-  provider,
   wifIdentityId,
   loading = false,
   allowedProviders,
   onSelectProvider,
 }: {
-  provider: ProviderFamily;
   wifIdentityId?: string;
   loading?: boolean;
   allowedProviders?: readonly ProviderFamily[];
@@ -1137,134 +1133,85 @@ function ProviderStep({
   return (
     <div className="flex flex-col gap-4">
       <StepHeading
-        title="Choose provider"
+        title="Choose a provider"
         subtitle={
-          wifIdentityId
-            ? `Choose which provider to bind with workload identity ${wifIdentityId}.`
-            : 'Add an upstream from any supported provider.'
+          wifIdentityId ? (
+            <>
+              The upstream signs in with workload identity{' '}
+              <span className="font-mono text-[0.8125rem] text-text">
+                {wifIdentityId}
+              </span>
+              .
+            </>
+          ) : undefined
         }
       />
-      {wifIdentityId ? (
-        <div className="well px-3 py-2 text-caption text-text-muted">
-          Bound identity:{' '}
-          <span className="font-mono text-data text-text">{wifIdentityId}</span>
-        </div>
-      ) : null}
       {loading ? (
-        <div className="flex flex-col gap-2">
-          <div className="h-12 w-full rounded-sm bg-overlay-2 animate-pulse" />
-          <div className="h-12 w-full rounded-sm bg-overlay-2 animate-pulse" />
+        <div
+          role="status"
+          aria-label="Loading providers"
+          className="flex flex-col gap-3 py-2"
+        >
+          <Skeleton className="h-10" />
+          <Skeleton className="h-10" />
         </div>
       ) : (
-        <fieldset className="flex flex-col gap-2">
-          <legend className="sr-only">Provider</legend>
+        <ChoiceList legend="Provider">
           {options.map((option) => (
-            <ChoiceCard
+            <ChoiceRow
               key={option}
-              selected={provider === option}
-              icon={
-                <ProviderLogo
-                  provider={option}
-                  size={20}
-                  className="shrink-0 text-text-muted"
-                />
-              }
-              title={
-                option === 'gemini' ? 'Google Gemini' : PROVIDER_LABELS[option]
-              }
+              icon={<ProviderLogo provider={option} size={18} />}
+              title={PROVIDER_LABELS[option]}
               onClick={() => onSelectProvider(option)}
             />
           ))}
-        </fieldset>
+        </ChoiceList>
       )}
     </div>
   );
 }
 
+/** The plans a subscription sign-in takes, where the word alone is not enough. */
+const PLANS: Partial<Record<ProviderFamily, string>> = {
+  anthropic: 'Claude Pro or Max',
+  openai: 'ChatGPT Plus, Pro or Team',
+  gemini: 'Google AI Pro or Ultra',
+  muse: 'Serves Muse Code only',
+};
+
 function KindStep({
   provider,
-  kind,
-  credentialMode,
   hideSubscription = false,
   wifConfigured,
   onSelectAndContinue,
 }: {
   provider: ProviderFamily;
-  kind: UpstreamKind;
-  credentialMode: CredentialMode;
   hideSubscription?: boolean;
+  /** `undefined` while the server settings are unknown. */
   wifConfigured?: boolean;
   onSelectAndContinue: (kind: UpstreamKind, mode: CredentialMode) => void;
 }) {
-  const descriptions: Record<
-    ProviderFamily,
-    {
-      subscription: string;
-      apiKey: string;
-      googleCloud: string;
-      wif?: string;
-    }
-  > = {
-    anthropic: {
-      subscription: 'Claude Pro/Max',
-      apiKey: 'Anthropic Console',
-      googleCloud: 'Not available for Anthropic',
-      wif: 'Short-lived tokens from your cluster or cloud',
-    },
-    openai: {
-      subscription: 'ChatGPT Plus/Pro/Team via Codex',
-      apiKey: 'OpenAI Platform',
-      googleCloud: 'Not available for OpenAI',
-      wif: 'Short-lived tokens from your cluster or cloud',
-    },
-    gemini: {
-      subscription: 'Google AI Pro/Ultra via Gemini/Antigravity',
-      apiKey: 'Google AI Studio',
-      googleCloud: 'Vertex AI Cloud and Express',
-      wif: 'Vertex AI or Gemini Direct API via STS or metadata',
-    },
-    xai: {
-      subscription: 'Grok subscription sign-in',
-      apiKey: 'xAI Console',
-      googleCloud: 'Not available for xAI',
-    },
-    muse: {
-      subscription: 'Muse Code subscription, for Muse Code only',
-      apiKey: 'Meta Model API',
-      googleCloud: 'Not available for Muse',
-    },
-  };
   const wifKind = wifUpstreamKindForProvider(provider);
-  const wifNotConfigured = wifConfigured === false;
+  const wifIcon = <Fingerprint className="size-4" strokeWidth={1.75} />;
 
   return (
     <div className="flex flex-col gap-4">
-      <StepHeading title="How to connect" />
-      <div className="flex flex-col gap-2">
+      <StepHeading title={`Sign in to ${PROVIDER_LABELS[provider]}`} />
+      <ChoiceList legend="Sign-in method">
         {hideSubscription ? null : (
-          <ChoiceCard
-            selected={
-              credentialMode !== 'wif' &&
-              upstreamAuthMode(kind) === 'subscription'
-            }
-            icon={<UserRound className="w-4 h-4" strokeWidth={1.75} />}
+          <ChoiceRow
+            icon={<UserRound className="size-4" strokeWidth={1.75} />}
             title="Subscription"
-            description={descriptions[provider].subscription}
+            description={PLANS[provider]}
             onClick={() =>
               onSelectAndContinue(`${provider}_oauth` as UpstreamKind, 'oauth')
             }
           />
         )}
-        <ChoiceCard
-          selected={
-            credentialMode !== 'wif' &&
-            (provider === 'gemini'
-              ? kind === 'gemini_api_key'
-              : upstreamAuthMode(kind) === 'api_key')
-          }
-          icon={<KeyRound className="w-4 h-4" strokeWidth={1.75} />}
+        <ChoiceRow
+          icon={<KeyRound className="size-4" strokeWidth={1.75} />}
           title="API key"
-          description={descriptions[provider].apiKey}
+          description="Billed by use"
           onClick={() =>
             onSelectAndContinue(
               `${provider}_api_key` as UpstreamKind,
@@ -1273,78 +1220,29 @@ function KindStep({
           }
         />
         {provider === 'gemini' ? (
-          <ChoiceCard
-            selected={credentialMode !== 'wif' && kind === 'vertex_api_key'}
-            icon={<Cloud className="w-4 h-4" strokeWidth={1.75} />}
+          <ChoiceRow
+            icon={<Cloud className="size-4" strokeWidth={1.75} />}
             title="Google Cloud"
-            description={descriptions.gemini.googleCloud}
+            description="Vertex AI, with a key or a credential file"
             onClick={() =>
               onSelectAndContinue('vertex_api_key', 'stored_secret')
             }
           />
         ) : null}
-        {wifKind && descriptions[provider].wif ? (
-          <ChoiceCard
-            selected={credentialMode === 'wif'}
-            icon={<Fingerprint className="w-4 h-4" strokeWidth={1.75} />}
-            title="Workload identity (WIF)"
-            badge={wifNotConfigured ? 'Not configured' : 'Keyless'}
-            badgeTone={wifNotConfigured ? 'neutral' : 'accent'}
-            description={
-              wifNotConfigured
-                ? 'Configure an identity in Settings → Workload identities first.'
-                : descriptions[provider].wif
-            }
-            onClick={() => onSelectAndContinue(wifKind, 'wif')}
-          />
+        {wifKind ? (
+          wifConfigured === false ? (
+            <UnavailableWifChoice icon={wifIcon} />
+          ) : (
+            <ChoiceRow
+              icon={wifIcon}
+              title="Workload identity"
+              badge="Keyless"
+              description="No stored secret"
+              onClick={() => onSelectAndContinue(wifKind, 'wif')}
+            />
+          )
         ) : null}
-      </div>
-    </div>
-  );
-}
-
-// A mock of Claude's post-approval page, drawn in HTML/CSS so it stays crisp
-// and theme-matched. It is an illustration, not a control: aria-hidden keeps
-// the fake "Copy Code" button out of the accessibility tree.
-function WhatYouWillSee() {
-  return (
-    <div>
-      <div className="mb-1.5 text-label text-text-muted">What you'll see</div>
-      <div
-        aria-hidden="true"
-        className="overflow-hidden rounded-sm border border-subtle bg-overlay-1"
-      >
-        {/* Miniature browser chrome */}
-        <div className="flex items-center gap-2 border-b border-subtle px-2.5 py-1.5">
-          <span className="flex gap-1">
-            <span className="h-1.5 w-1.5 rounded-full bg-overlay-4" />
-            <span className="h-1.5 w-1.5 rounded-full bg-overlay-4" />
-            <span className="h-1.5 w-1.5 rounded-full bg-overlay-4" />
-          </span>
-          <span className="flex-1 truncate rounded-sm bg-overlay-2 px-2 py-0.5 text-caption text-text-faint">
-            claude.ai — authentication
-          </span>
-        </div>
-        {/* Miniature callback page */}
-        <div className="flex flex-col gap-1.5 p-3">
-          <div className="text-label text-text">Authentication code</div>
-          <div className="text-caption text-text-faint">
-            Paste this into Claude Code
-          </div>
-          <div className="rounded-sm border border-subtle bg-bg px-2 py-1.5 font-mono text-data text-text-muted">
-            aB3x…#eyJ1…
-          </div>
-          <div className="mt-0.5">
-            <span className="inline-flex items-center rounded-sm bg-text px-2 py-1 text-caption font-medium text-bg">
-              Copy Code
-            </span>
-          </div>
-        </div>
-      </div>
-      <p className="mt-1.5 flex items-center gap-1 text-caption text-text-muted">
-        <CornerUpLeft className="w-3 h-3" strokeWidth={1.75} />
-        Click Copy Code, then come back here
-      </p>
+      </ChoiceList>
     </div>
   );
 }

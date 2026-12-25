@@ -19,11 +19,8 @@ const ALLOW_SELECT_FILES = new Set([
   // Pre-existing dev-only floating design preview toolbar, not shipped product UI.
   'src/lib/previewControls.tsx',
 ]);
-const ALLOW_H1_FILES = new Set([
-  'src/components/ui/primitives.tsx',
-  'src/components/AuthRequiredGate.tsx',
-]);
-const ALLOW_2XS_FILES = new Set(['src/components/layout/Sidebar.tsx']);
+// The shell shows the heading; pages only name themselves through a frame.
+const ALLOW_H1_FILES = new Set(['src/components/layout/PageHeading.tsx']);
 const ALLOW_PAGE_SHELL_FILES = new Set(['src/components/ui/PageFrame.tsx']);
 const ALLOW_PAGE_HEADER_FILES = new Set([
   'src/components/ui/PageFrame.tsx',
@@ -37,7 +34,6 @@ const ALLOW_TABS_TRAILING_FILES = new Set([
 const ALLOW_DIALOG_PRIMITIVE_FILES = new Set([
   'src/components/ui/primitives.tsx',
   'src/components/CommandPalette.tsx',
-  'src/components/layout/AppShell.tsx',
 ]);
 const VALID_FRAME_KINDS = new Set(['document', 'console', 'split']);
 const REQUIRED_INVARIANT_IDS = [
@@ -84,8 +80,7 @@ const BANNED_CLASS_RULES = [
   {
     name: 'banned-text-2xs',
     re: /\btext-2xs\b/,
-    allowFiles: ALLOW_2XS_FILES,
-    hint: 'text-2xs is reserved for the sidebar footer version line.',
+    hint: 'Use text-caption (12px floor); text-2xs is removed.',
   },
   {
     name: 'banned-heavy-weight',
@@ -578,7 +573,6 @@ function checkWebSourceStatic(rootDir, errors) {
     }
 
     for (const rule of BANNED_CLASS_RULES) {
-      if (rule.allowFiles?.has(relPath)) continue;
       reportCompiledPatternHits({
         compiled,
         rawLines,
@@ -614,7 +608,7 @@ function checkWebSourceStatic(rootDir, errors) {
         lineRe: /<h1\b/,
         relPath,
         ruleName: 'banned-raw-h1',
-        hint: 'Render page headings through a PageFrame (DocumentFrame/ConsoleFrame) or EntityList. Invariant H1.',
+        hint: 'Name the page through its frame (DocumentFrame/ConsoleFrame) or EntityList; the shell renders the heading with <PageHeading>. Invariant H1.',
         errors,
       });
     }

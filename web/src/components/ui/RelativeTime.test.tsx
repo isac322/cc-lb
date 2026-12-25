@@ -1,5 +1,12 @@
-import { act, cleanup, render, screen } from '@testing-library/react';
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+} from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { ago } from '../../lib/numbers';
 import { formatResetParts, RelativeTime, ResetCountdown } from './RelativeTime';
 
 describe('RelativeTime', () => {
@@ -18,7 +25,7 @@ describe('RelativeTime', () => {
 
     render(<RelativeTime ts={eventTime} />);
 
-    expect(screen.getByText('1 second ago').textContent).toBe('1 second ago');
+    expect(screen.getByText('1s ago')).toBeDefined();
 
     for (let i = 0; i < 4; i += 1) {
       act(() => {
@@ -26,15 +33,41 @@ describe('RelativeTime', () => {
       });
     }
 
-    expect(screen.getByText('5 seconds ago').textContent).toBe('5 seconds ago');
+    expect(screen.getByText('5s ago')).toBeDefined();
   });
 
-  test('supports compact relative labels for dense surfaces', () => {
-    const eventTime = new Date('2026-06-18T00:00:00.000Z');
+  test('the hint has the shared clock format and no native title beside it', () => {
+    const { container } = render(
+      <RelativeTime ts={new Date('2026-06-17T21:05:04.000Z')} />,
+    );
+    const text = screen.getByText('2h ago');
+    expect(container.querySelector('[title]:not([title=""])')).toBeNull();
+    fireEvent.pointerEnter(text.parentElement as HTMLElement);
+    act(() => {
+      vi.advanceTimersByTime(300);
+    });
+    expect(screen.getByRole('tooltip').textContent).toMatch(
+      /^(Yesterday|Today|Jun 1[78]), \d\d:05:04$/,
+    );
+  });
 
-    render(<RelativeTime compact ts={eventTime} />);
-
-    expect(screen.getByText('1s ago').textContent).toBe('1s ago');
+  test('says the same as the static formatter, before and after now', () => {
+    const now = Date.now();
+    for (const secs of [0, 59, 239, 7_300, 86_400 * 13, -240]) {
+      const { container, unmount } = render(
+        <RelativeTime ts={now - secs * 1000} />,
+      );
+      expect(container.textContent).toBe(ago(secs));
+      unmount();
+    }
+    expect([0, 59, 239, 7_300, 86_400 * 13, -240].map((s) => ago(s))).toEqual([
+      'just now',
+      '59s ago',
+      '3m ago',
+      '2h ago',
+      '1w ago',
+      'in 4m',
+    ]);
   });
 
   test('lets reset countdown callers choose detailed or compact durations', () => {
@@ -92,8 +125,7 @@ describe('RelativeTime under ko-KR locale', () => {
   test('renders compact past labels in Korean without English fragments', () => {
     const eventTime = new Date('2026-06-17T23:55:01.000Z');
 
-    render(<RelativeTime compact ts={eventTime} />);
-
+    render(<RelativeTime ts={eventTime} />);
     expect(screen.getByText('5분 전').textContent).toBe('5분 전');
   });
 

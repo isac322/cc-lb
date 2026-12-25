@@ -287,6 +287,14 @@ fn config_history_cap_50_postgres() {
 }
 
 #[test]
+fn config_history_mixed_releases_postgres() {
+    run_postgres_scenario(
+        "config_history_mixed_releases",
+        cc_lb_storage_conformance::scenarios::revisioning_meta::config_history_mixed_releases,
+    );
+}
+
+#[test]
 fn config_last_validated_revision_postgres() {
     run_postgres_scenario(
         "config_last_validated_revision",

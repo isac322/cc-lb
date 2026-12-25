@@ -2,7 +2,7 @@ use async_trait::async_trait;
 
 use crate::{
     ApiKeyMutation, AuditEntry, AuditPage, AuditPageQuery, AuditQueryScope, BackendKind,
-    CacheKeepaliveDecisionRow, ConfigDraftState, HistoryEntry, IssueParams,
+    CacheKeepaliveDecisionRow, ConfigDraftState, ConfigVersion, HistoryEntry, IssueParams,
     OverviewExcludedErrorBucket, PriceCatalogSnapshotFetch, RequestEvent,
     RequestEventHistogramBucket, RequestEventHistogramQuery, RequestEventKeyLastUsed,
     RequestEventKeyLastUsedQuery, RequestEventListItem, RequestEventListQuery,
@@ -476,13 +476,18 @@ pub trait ConfigStore: Send + Sync {
         validation: serde_json::Value,
     ) -> StorageResult<()>;
 
+    /// Records a saved version. `redacted_config` is stored as given, so the
+    /// caller must have removed every secret from it.
     async fn append_config_history(
         &self,
         revision: u64,
         applied_at_unix_secs: u64,
+        redacted_config: &serde_json::Value,
     ) -> StorageResult<()>;
 
     async fn list_config_history(&self, limit: usize) -> StorageResult<Vec<HistoryEntry>>;
+
+    async fn get_config_version(&self, revision: u64) -> StorageResult<Option<ConfigVersion>>;
 }
 
 #[async_trait]

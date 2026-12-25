@@ -1,4 +1,7 @@
 import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, test } from 'vitest';
 import type { FederationIssuer, FederationRule } from '../../lib/api';
 import {
@@ -165,6 +168,56 @@ describe('connectGenerators', () => {
     expect(prompt).toContain('muse_subscription_requires_muse_code');
     // The check must never imitate Muse Code to reach a subscription.
     expect(prompt).not.toMatch(/x-client-id|x-tbh-|user-agent/i);
+  });
+
+  describe('saving the proxy key', () => {
+    const input = { ...fedInput('claude'), authKind: 'static' as const };
+    const fromPrompt =
+      /`(umask 077 .*)`/.exec(buildConnectAgentPrompt(input))?.[1] ?? '';
+    const fromSnippet = snippetCode(
+      buildConnectManualSnippets(input),
+      'save-static-key',
+    );
+
+    test('asks without `read -p`, which zsh takes for a coprocess', () => {
+      expect(fromPrompt).toBe(
+        `umask 077 && mkdir -p "$HOME/.config/cc-lb" && printf 'Paste cc-lb proxy key: ' && read -rs K && echo && printf '%s' "$K" > "$HOME/.config/cc-lb/proxy-key" && unset K`,
+      );
+      expect(fromSnippet).toBe(
+        'umask 077 && mkdir -p "$HOME/.config/cc-lb"\nprintf "Paste cc-lb proxy key: " && read -rs K && echo && printf "%s" "$K" > "$HOME/.config/cc-lb/proxy-key" && unset K',
+      );
+    });
+
+    describe.each(['bash', 'zsh'])('in %s', (shell) => {
+      const installed = !spawnSync(shell, ['-c', ':']).error;
+      test.skipIf(!installed).each([
+        ['prompt', fromPrompt],
+        ['snippet', fromSnippet],
+      ])(
+        'the command of the %s writes the key and never shows it',
+        (_, command) => {
+          const home = mkdtempSync(join(tmpdir(), 'cclb-proxy-key-'));
+          try {
+            const key = 'sk-cclb-dummy\\n%s';
+            const result = spawnSync(shell, ['-c', command], {
+              encoding: 'utf8',
+              env: { PATH: process.env.PATH, HOME: home },
+              input: `${key}\n`,
+            });
+            expect(result).toMatchObject({
+              status: 0,
+              stdout: 'Paste cc-lb proxy key: \n',
+              stderr: '',
+            });
+            const file = join(home, '.config/cc-lb/proxy-key');
+            expect(readFileSync(file, 'utf8')).toBe(key);
+            expect(statSync(file).mode & 0o777).toBe(0o600);
+          } finally {
+            rmSync(home, { recursive: true });
+          }
+        },
+      );
+    });
   });
 
   test('buildConnectAgentPrompt covers all seven clients with zero-token verification in both static and federation modes', () => {

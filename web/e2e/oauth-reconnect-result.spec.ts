@@ -76,7 +76,10 @@ function completionFor(current: CurrentCase) {
       : 'refreshing',
     long_lived_fallback: false,
     fallback_reason: null,
-    granted_expires_in_secs: null,
+    granted_expires_in_secs:
+      current.scenario === 'lifetime' && current.provider === 'anthropic'
+        ? 365 * 86_400
+        : null,
   };
 }
 
@@ -242,6 +245,11 @@ function openReconnectDialogs(page: Page, provider: Provider) {
   });
 }
 
+/** The dialog has left history too, so that a new page load is not undone. */
+async function expectNoOverlayEntry(page: Page) {
+  await expect.poll(() => page.evaluate(() => window.history.state?.overlayEntry)).toBeUndefined();
+}
+
 async function openReconnect(page: Page, current: CurrentCase) {
   await page.goto(`/upstreams?selectedId=${UPSTREAM_ID}&action=reconnect`);
   const dialog = page.getByRole('dialog').last();
@@ -314,26 +322,22 @@ test('OAuth reconnect results stay readable at supported widths', async ({ page 
           await expect(dialog).toContainText('Now');
           await expect(dialog).toContainText('bills the new account');
         } else if (current.scenario === 'unknown') {
-          await expect(dialog).toContainText('Account details are still loading');
+          await expect(dialog).toContainText('Could not load the account');
+          await expect(dialog.getByRole('button', { name: 'Retry' })).toBeVisible();
         } else if (current.scenario === 'same') {
-          const sameCopy =
-            current.provider === 'anthropic'
-              ? 'Same account as before — nothing else changed.'
-              : current.provider === 'openai'
-                ? 'Same ChatGPT account as before — nothing else changed.'
-                : 'Same Google account as before — nothing else changed.';
-          await expect(dialog).toContainText(sameCopy);
+          await expect(dialog).toContainText('Same account as before.');
           if (current.provider !== 'anthropic')
             await expect(dialog).not.toContainText('Claude');
         } else if (current.scenario === 'lifetime' && current.provider === 'anthropic') {
-          await expect(dialog).toContainText('Long-lived connection');
+          await expect(dialog).toContainText('Sign in again in about 365 days.');
         } else {
-          await expect(dialog).toContainText('Refreshing connection — renews automatically.');
+          await expect(dialog).not.toContainText('Sign in again');
         }
         await assertGeometry(page, dialog);
         await dialog.getByRole('button', { name: 'Done' }).click();
       }
       await expect.poll(() => openReconnectDialogs(page, current.provider)).toHaveLength(0);
+      await expectNoOverlayEntry(page);
     }
   }
 });
@@ -353,7 +357,7 @@ test('OAuth upstream cards open reconnect directly for Anthropic, OpenAI, Gemini
     for (const provider of ['anthropic', 'openai', 'gemini', 'muse'] as const) {
       current.provider = provider;
       current.completed = false;
-      await page.goto(`/upstreams?selectedId=${UPSTREAM_ID}`);
+      await page.goto(`/upstreams?selectedId=${UPSTREAM_ID}&view=setup`);
       await expect(page.getByRole('alert')).toHaveCount(0);
       const reconnect = page.getByRole('button', { name: 'Reconnect', exact: true });
       await expect(reconnect).toBeVisible();
@@ -366,6 +370,8 @@ test('OAuth upstream cards open reconnect directly for Anthropic, OpenAI, Gemini
       await assertGeometry(page, dialog);
       await expect.poll(() => openReconnectDialogs(page, provider)).toHaveLength(1);
       await dialog.getByRole('button', { name: 'Cancel' }).click();
+      await expect(dialog).toBeHidden();
+      await expectNoOverlayEntry(page);
     }
   }
 });

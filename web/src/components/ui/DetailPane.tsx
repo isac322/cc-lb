@@ -1,14 +1,15 @@
 import { Button as SdkButton } from '@ui-sdk/react/button';
 import { Check, ChevronLeft, ChevronRight, Copy, Trash2 } from 'lucide-react';
 import {
-  createContext,
   type HTMLAttributes,
   type ReactNode,
   useContext,
+  useEffect,
   useId,
-  useState,
+  useRef,
 } from 'react';
 import { useCopyButton } from '../../lib/useCopyButton';
+import { SplitPaneContext } from './PageFrame';
 import {
   Button,
   cx,
@@ -19,30 +20,29 @@ import {
 } from './primitives';
 
 /**
- * The selected-item detail pane shared by Upstreams and Principals.
- *
- * `DetailPane` is the pane's scroll container. From `md` its `header` (a
- * `DetailHeader`) stays pinned at the top and gains a 1px bottom line once
- * the body scrolls under it; on phones it scrolls away with the body. The
- * body is the `detail` size container; it stacks optional `notices` and then
- * `DetailSection`s, each opened by a full-width rule. Wrap settings-like
- * sections in a `DetailSectionGrid` so they pair up in two columns when the
- * pane is wide.
+ * One object, laid out the same everywhere: header (mark, name, plan or kind,
+ * switch, overflow menu), one status sentence, a notice that holds the fix,
+ * then sections 40px apart. The pane is the scroll container
+ * and nothing in it is pinned, so focus is never covered. The body is the
+ * `detail` size container.
  */
 
-const DetailScrolledContext = createContext(false);
+/** The sheet padding, shared by the header and the body. */
+const PANE_INSET_CLASS = 'px-4 md:px-6 lg:px-7';
+
+let pendingTitleFocus: string | null = null;
 
 /**
- * Horizontal inset shared by the header and the body. From `lg` the right
- * inset is PageContainer's 40px gutter, so the pane's content ends on the
- * same edge as every other page's content.
+ * Opening an object moves focus to its title: at once if that object is
+ * already on screen, otherwise as soon as its `DetailHeader` mounts.
  */
-const PANE_INSET_CLASS = 'px-4 md:px-8 lg:pr-10';
-/**
- * Space between one section's content and the next section's rule. The body
- * stack and `DetailSectionGrid` rows share it so the rhythm never changes.
- */
-const SECTION_GAP_CLASS = 'gap-y-6 md:gap-y-8';
+export function focusDetailTitle(id: string) {
+  const title = document.querySelector<HTMLElement>(
+    `[data-detail-title="${CSS.escape(id)}"]`,
+  );
+  pendingTitleFocus = title ? null : id;
+  title?.focus({ preventScroll: true });
+}
 
 export function DetailPane({
   header,
@@ -56,61 +56,60 @@ export function DetailPane({
   notices?: ReactNode;
   children: ReactNode;
 } & Omit<HTMLAttributes<HTMLElement>, 'children'>) {
-  const [scrolled, setScrolled] = useState(false);
   return (
     <section
       {...rest}
       data-detail-pane=""
-      onScroll={(event) => setScrolled(event.currentTarget.scrollTop > 0)}
       className={cx(
-        '@container flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto',
+        '@container relative flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto',
         className,
       )}
     >
-      <DetailScrolledContext.Provider value={scrolled}>
-        {header}
-      </DetailScrolledContext.Provider>
+      {header}
       <div
         className={cx(
-          '@container/detail flex flex-col pb-10 md:pb-16',
-          SECTION_GAP_CLASS,
+          '@container/detail flex flex-col pb-10 lg:pb-14',
           PANE_INSET_CLASS,
         )}
       >
         {notices ? (
-          <div data-detail-notices="" className="flex flex-col gap-2">
+          <div data-detail-notices="" className="mb-5 flex flex-col gap-2">
             {notices}
           </div>
         ) : null}
-        {children}
+        <div className="flex min-w-0 flex-col gap-10">{children}</div>
       </div>
     </section>
   );
 }
 
 /**
- * Pane header, identical for every entity. Narrow panes (phones, and
- * split panes under 42rem): the back button (phones only) shares the first
- * row with the enabled switch and Delete, then the name (the one `h2`) with
- * its kind/plan badge gets a full-width line. Wide panes: name and badge on
- * the left, switch and Delete on the right. Then one muted meta line ending
- * in the mono ID with a copy button. Sticky from `md` only: on phones a
- * pinned header would hold a quarter of the screen.
+ * The object's header: an optional back link on its own row, then mark, name
+ * and plan on the left, switch and overflow menu on the right, then one status
+ * sentence. With `menu`, copying the ID and deleting live in that menu;
+ * without it the header shows the ID line and a Delete button itself.
  */
 export function DetailHeader({
   backLabel,
   onBack,
   title,
   titleId,
+  logo,
+  kind,
   badge,
   status,
+  statusSentence,
   meta,
   id,
   idLabel,
   enabled,
   onEnabledChange,
   enabledDisabled,
+  enabledLoading,
+  switchLabel = 'Enabled',
   pendingLabel,
+  actions,
+  menu,
   onDelete,
   deleteDisabled,
   deleting,
@@ -120,120 +119,170 @@ export function DetailHeader({
   onBack: () => void;
   title: ReactNode;
   titleId: string;
+  /** Provider mark or avatar before the name. */
+  logo?: ReactNode;
+  /** Plan or kind in faint text after the name: "Claude Max", "Service". */
+  kind?: ReactNode;
   badge?: ReactNode;
   /** At most one exception status, beside the badge. */
   status?: ReactNode;
+  /** The answer in one sentence: "Serving 14 principals. ..." */
+  statusSentence?: ReactNode;
   /** Muted facts before the ID, joined with ` · `. */
   meta?: ReactNode[];
   id: string;
   /** Noun for the copy toast, e.g. `Upstream ID`. */
   idLabel: string;
-  enabled: boolean;
-  onEnabledChange: (next: boolean) => void;
+  /** Leave out with `onEnabledChange` for objects that have no switch. */
+  enabled?: boolean;
+  onEnabledChange?: (next: boolean) => void;
   enabledDisabled?: boolean;
+  /** The switch's write runs: it keeps focus and ignores presses. */
+  enabledLoading?: boolean;
+  /** Accessible name of the switch: what it turns on. */
+  switchLabel?: string;
   /** `Enabling...` / `Disabling...` while the toggle is in flight. */
   pendingLabel?: string | null;
-  onDelete: () => void;
+  /** The frequent actions, as buttons. On a narrow pane they get their own row. */
+  actions?: ReactNode;
+  /** An `OverflowMenu`: copy ID, view in Audit, turn off, delete. */
+  menu?: ReactNode;
+  onDelete?: () => void;
   deleteDisabled?: boolean;
   deleting?: boolean;
 }) {
-  const scrolled = useContext(DetailScrolledContext);
+  const panes = useContext(SplitPaneContext);
+  const titleRef = useRef<HTMLHeadingElement>(null);
   const { copied, copy } = useCopyButton();
+  useEffect(() => {
+    if (pendingTitleFocus === null) return;
+    if (pendingTitleFocus === id) {
+      titleRef.current?.focus({ preventScroll: true });
+    }
+    pendingTitleFocus = null;
+  }, [id]);
   const facts = (meta ?? []).filter(
     (fact) => fact != null && fact !== false && fact !== '',
   );
   return (
     <header
       data-detail-header=""
-      data-scrolled={scrolled ? 'true' : undefined}
-      className={cx(
-        'z-20 grid shrink-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-6 border-b bg-bg pt-2 pb-4 transition-colors md:sticky md:top-0 md:pt-8',
-        scrolled ? 'border-subtle' : 'border-transparent',
-        PANE_INSET_CLASS,
-      )}
+      className={cx('shrink-0 pt-4 pb-5 md:pt-6', PANE_INSET_CLASS)}
     >
-      <SdkButton
-        type="button"
-        onClick={onBack}
-        className="col-start-1 row-start-1 -ml-1 inline-flex min-h-11 w-fit items-center gap-1 rounded-sm px-1 text-body text-text-muted hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1 md:hidden"
-      >
-        <ChevronLeft className="size-4" strokeWidth={1.75} /> {backLabel}
-      </SdkButton>
-      <div className="col-start-2 row-start-1 flex shrink-0 items-center justify-self-end gap-3">
-        {pendingLabel ? (
-          <span
-            role="status"
-            aria-live="polite"
-            data-testid="detail-enabled-pending"
-            className="inline-flex items-center gap-1.5 text-body-sm text-text-muted"
-          >
-            <Spinner className="size-3 text-text-muted" />
-            {pendingLabel}
-          </span>
-        ) : null}
-        <ToggleSwitch
-          variant="compact"
-          role="switch"
-          aria-label="Enabled"
-          label={
-            <span
-              className={
-                enabledDisabled ? 'text-text-faint' : 'text-text-muted'
-              }
+      {panes?.sideBySide ? null : (
+        <SdkButton
+          type="button"
+          onClick={onBack}
+          className={cx(
+            '-mt-2 mb-1 -ml-1 flex min-h-11 w-fit items-center gap-1 rounded-sm px-1 text-body text-text-muted hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2',
+            !panes && 'md:hidden',
+          )}
+        >
+          <ChevronLeft className="size-4" strokeWidth={1.75} /> {backLabel}
+        </SdkButton>
+      )}
+      {/* The controls stay beside the name; the name wraps first. They move
+          under it only when not even 8rem are left (large text). Phones set
+          the name one step smaller so most names keep to one line. */}
+      <div className="flex flex-wrap items-start gap-x-3 gap-y-2 @max-md:[--text-title-page--line-height:1.5rem] @max-md:[--text-title-page:1.125rem] @2xl:gap-x-6">
+        <div className="flex min-w-0 flex-1 basis-32 flex-wrap items-center gap-x-3">
+          <div className="flex min-h-11 min-w-0 items-center gap-2.5 lg:min-h-8">
+            {logo ? (
+              <span className="flex shrink-0 items-center text-text-muted">
+                {logo}
+              </span>
+            ) : null}
+            <h2
+              ref={titleRef}
+              id={titleId}
+              tabIndex={-1}
+              data-detail-title={id}
+              className="min-w-0 rounded-xs text-title-page text-text wrap-anywhere outline-none focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
             >
-              {enabled ? 'Enabled' : 'Disabled'}
+              {title}
+            </h2>
+          </div>
+          {kind ? (
+            <span className="text-body text-text-faint">{kind}</span>
+          ) : null}
+          {badge}
+          {status}
+        </div>
+        {actions ? (
+          <div className="flex min-h-11 flex-wrap items-center gap-2 @max-2xl:order-last @max-2xl:basis-full lg:min-h-8">
+            {actions}
+          </div>
+        ) : null}
+        <div className="flex min-h-11 shrink-0 items-center gap-2 lg:min-h-8">
+          {pendingLabel ? (
+            <span
+              role="status"
+              aria-live="polite"
+              data-testid="detail-enabled-pending"
+              className="inline-flex items-center gap-1.5 text-body-sm text-text-muted"
+            >
+              <Spinner className="size-3 text-text-muted" />
+              <span className="@max-2xl:sr-only">{pendingLabel}</span>
             </span>
-          }
-          checked={enabled}
-          disabled={enabledDisabled}
-          onChange={(event) => onEnabledChange(event.target.checked)}
-          className="flex-row-reverse"
-        />
-        <Button
-          size="sm"
-          variant="danger"
-          iconLeft={<Trash2 />}
-          loading={deleting}
-          disabled={deleteDisabled}
-          onClick={onDelete}
-        >
-          Delete
-        </Button>
+          ) : null}
+          {enabled !== undefined ? (
+            <ToggleSwitch
+              variant="compact"
+              role="switch"
+              aria-label={switchLabel}
+              checked={enabled}
+              disabled={enabledDisabled}
+              loading={enabledLoading}
+              onChange={(event) => onEnabledChange?.(event.target.checked)}
+            />
+          ) : null}
+          {menu ??
+            (onDelete ? (
+              <Button
+                variant="danger"
+                iconLeft={<Trash2 />}
+                loading={deleting}
+                disabled={deleteDisabled}
+                onClick={onDelete}
+              >
+                Delete
+              </Button>
+            ) : null)}
+        </div>
       </div>
-      <div className="col-span-2 row-start-2 mt-2 flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 @2xl:col-span-1 @2xl:col-start-1 @2xl:row-start-1 @2xl:mt-0">
-        <h2
-          id={titleId}
-          className="min-w-0 break-words text-title-page text-text"
-        >
-          {title}
-        </h2>
-        {badge}
-        {status}
-      </div>
-      <p className="col-span-2 mt-1 flex min-h-5 min-w-0 flex-wrap items-center gap-x-1.5 text-body-sm text-text-muted">
-        {facts.map((fact, index) => (
-          <span key={index} className="inline-flex min-w-0 items-center">
-            {fact}
-            <span aria-hidden="true" className="ml-1.5 text-text-faint">
-              ·
+      {statusSentence ? (
+        <div className="mt-1.5 text-body text-text-muted">{statusSentence}</div>
+      ) : null}
+      {menu == null || facts.length > 0 ? (
+        <p className="mt-1.5 flex min-h-5 min-w-0 flex-wrap items-center gap-x-1.5 text-body-sm text-text-faint">
+          {facts.map((fact, index) => (
+            <span key={index} className="inline-flex min-w-0 items-center">
+              {fact}
+              {menu == null || index < facts.length - 1 ? (
+                <span aria-hidden="true" className="ml-1.5">
+                  ·
+                </span>
+              ) : null}
             </span>
-          </span>
-        ))}
-        <span className="inline-flex min-w-0 items-center gap-0.5">
-          <span className="break-all font-mono text-data">{id}</span>
-          <IconButton
-            label={`Copy ${idLabel.toLowerCase()}`}
-            className="-my-3 md:-my-1.5 md:h-7 md:w-7 [&_svg]:size-3.5"
-            onClick={() => void copy(id, idLabel)}
-          >
-            {copied ? (
-              <Check strokeWidth={1.75} />
-            ) : (
-              <Copy strokeWidth={1.75} />
-            )}
-          </IconButton>
-        </span>
-      </p>
+          ))}
+          {menu == null ? (
+            <span className="inline-flex min-w-0 items-center gap-0.5">
+              <span className="break-all font-mono text-data">{id}</span>
+              <IconButton
+                label={`Copy ${idLabel.toLowerCase()}`}
+                className="-my-3 lg:-my-1.5 lg:h-7 lg:w-7"
+                onClick={() => void copy(id, idLabel)}
+              >
+                {copied ? (
+                  <Check strokeWidth={1.75} />
+                ) : (
+                  <Copy strokeWidth={1.75} />
+                )}
+              </IconButton>
+            </span>
+          ) : null}
+        </p>
+      ) : null}
     </header>
   );
 }
@@ -243,29 +292,19 @@ export function DetailHeaderSkeleton() {
   return (
     <header
       data-detail-header=""
-      className={cx(
-        'z-20 shrink-0 border-b border-transparent bg-bg pt-2 pb-4 md:sticky md:top-0 md:pt-8',
-        PANE_INSET_CLASS,
-      )}
+      className={cx('shrink-0 pt-4 pb-5 md:pt-6', PANE_INSET_CLASS)}
     >
-      <div className="flex min-h-11 items-center justify-between gap-3 @2xl:hidden">
-        <Skeleton className="h-4 w-28 md:invisible" />
-        <div className="flex items-center gap-3">
-          <Skeleton className="h-5 w-24" />
-          <Skeleton className="h-7 w-20" />
-        </div>
-      </div>
-      <div className="mt-2 flex flex-wrap items-center justify-between gap-x-6 gap-y-2 @2xl:mt-0">
-        <div className="flex min-h-8 items-center gap-3">
+      <div className="flex min-h-11 flex-wrap items-center justify-between gap-x-6 gap-y-2 lg:min-h-8">
+        <div className="flex max-w-full min-w-0 items-center gap-3">
           <Skeleton className="h-7 w-48" />
           <Skeleton className="h-5 w-20" />
         </div>
-        <div className="hidden min-h-11 items-center gap-3 @2xl:flex">
-          <Skeleton className="h-5 w-24" />
-          <Skeleton className="h-7 w-20" />
+        <div className="flex items-center gap-3">
+          <Skeleton className="h-5 w-16" />
+          <Skeleton className="h-8 w-20" />
         </div>
       </div>
-      <div className="mt-1 flex min-h-5 items-center">
+      <div className="mt-1.5 flex min-h-5 items-center">
         <Skeleton className="h-4 w-72 max-w-full" />
       </div>
     </header>
@@ -275,17 +314,14 @@ export function DetailHeaderSkeleton() {
 /**
  * Lays `DetailSection`s out in reading order: one column, then two equal
  * columns once the pane body (`@container/detail`) is 56rem wide. Sections in
- * one row share the row's top, so their rules line up; `span="full"` sections
+ * one row share the row's top; `span="full"` sections
  * take the whole row.
  */
 export function DetailSectionGrid({ children }: { children: ReactNode }) {
   return (
     <div
       data-detail-section-grid=""
-      className={cx(
-        'grid min-w-0 grid-cols-1 items-start @[56rem]/detail:grid-cols-2 @[56rem]/detail:gap-x-12',
-        SECTION_GAP_CLASS,
-      )}
+      className="grid min-w-0 grid-cols-1 items-start gap-y-10 @[56rem]/detail:grid-cols-2 @[56rem]/detail:gap-x-12"
     >
       {children}
     </div>
@@ -293,9 +329,9 @@ export function DetailSectionGrid({ children }: { children: ReactNode }) {
 }
 
 /**
- * One titled region of a detail pane: a full-width 1px rule, then a
- * `text-title-section` h3 with a one-line muted description and an optional
- * action, then the content. `collapsible` sections are a disclosure, closed
+ * One titled region of a detail pane, set apart by space: a
+ * `text-title-section` h3 with a faint context line on the same baseline and an
+ * optional action, then the content. `collapsible` sections are a disclosure, closed
  * unless `defaultOpen`. Each section is its own size container, so rows and
  * fact grids inside respond to the section's width, not the pane's.
  */
@@ -333,12 +369,12 @@ export function DetailSection({
   const hasChildren =
     children != null && children !== false && children !== true;
   const sectionClass = cx(
-    '@container flex min-w-0 flex-col border-t border-subtle pt-5 md:pt-6',
+    '@container flex min-w-0 flex-col',
     span === 'full' && '@[56rem]/detail:col-span-2',
     className,
   );
   const heading = (
-    <div className="min-w-0">
+    <div className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-0.5">
       <div className="flex items-center gap-1.5">
         <h3 id={headingId} className="text-title-section text-text">
           {title}
@@ -347,7 +383,7 @@ export function DetailSection({
       </div>
       {description ? (
         <div
-          className="mt-0.5 min-h-5 text-body-sm text-text-muted"
+          className="min-w-0 text-body text-text-faint"
           data-slot="section-subtitle"
         >
           {description}
@@ -368,9 +404,9 @@ export function DetailSection({
           <details open={defaultOpen || undefined} className="group/detail">
             <summary
               className={cx(
-                'group/summary -mx-1 flex cursor-pointer list-none justify-between gap-4 rounded-sm px-1 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1 [&::-webkit-details-marker]:hidden',
-                description ? 'items-start' : 'items-center',
-                Boolean(headerAction) && 'min-h-11 md:min-h-8 mr-12 md:mr-10',
+                'group/summary -mx-1 flex cursor-pointer list-none justify-between gap-4 rounded-sm px-1 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 [&::-webkit-details-marker]:hidden',
+                'min-h-11 items-center lg:min-h-8',
+                Boolean(headerAction) && 'mr-12 lg:mr-10',
               )}
             >
               {heading}
@@ -397,7 +433,7 @@ export function DetailSection({
             ) : null}
           </details>
           {headerAction ? (
-            <div className="absolute right-0 top-0 flex min-h-11 md:min-h-8 items-center gap-1.5">
+            <div className="absolute right-0 top-0 flex min-h-11 lg:min-h-8 items-center gap-1.5">
               {headerAction}
             </div>
           ) : null}
@@ -416,15 +452,10 @@ export function DetailSection({
       {/* The action shares the heading's line while both fit the section
           and wraps under it otherwise, so a half-width section never
           overflows. */}
-      <header
-        className={cx(
-          'flex flex-wrap justify-between gap-x-4 gap-y-3',
-          description ? 'items-start' : 'items-center',
-        )}
-      >
+      <header className="flex min-h-8 flex-wrap items-center justify-between gap-x-4 gap-y-2">
         {heading}
         {action ? (
-          <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <div className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-2">
             {action}
           </div>
         ) : null}
@@ -491,7 +522,10 @@ export function DetailRow({
   );
 }
 
-/** A 2–4 column grid of small related facts. */
+/**
+ * A 2-4 column grid of small related facts. Its second column starts where the
+ * values of the setting rows below it start.
+ */
 export function DetailFacts({
   children,
   className,
@@ -500,7 +534,7 @@ export function DetailFacts({
   return (
     <dl
       className={cx(
-        'grid grid-cols-2 gap-x-6 gap-y-4 @2xl:grid-cols-3 @4xl:grid-cols-4',
+        'grid grid-cols-2 gap-x-4 gap-y-4 @xl:grid-cols-[minmax(0,15rem)_minmax(0,1fr)] @2xl:grid-cols-[minmax(0,15rem)_repeat(2,minmax(0,1fr))] @4xl:grid-cols-[minmax(0,15rem)_repeat(3,minmax(0,1fr))]',
         className,
       )}
       {...rest}

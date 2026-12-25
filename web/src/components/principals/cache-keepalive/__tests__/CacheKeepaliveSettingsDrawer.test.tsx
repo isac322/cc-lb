@@ -1,909 +1,526 @@
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import {
   cleanup,
   fireEvent,
-  render,
   screen,
   waitFor,
   within,
 } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { useState } from 'react';
-import {
-  afterEach,
-  beforeEach,
-  describe,
-  expect,
-  it,
-  type Mock,
-  vi,
-} from 'vitest';
-
-vi.mock('sonner', () => ({
-  toast: {
-    error: vi.fn(),
-    success: vi.fn(),
-  },
-}));
-
-import { toast } from 'sonner';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '../../../../lib/api';
 import * as queries from '../../../../lib/queries';
+import {
+  pendingQuery,
+  successQuery,
+} from '../../../../lib/test-utils/hook-results';
+import { renderRouted } from '../../../../lib/test-utils/routed';
 import { createSdkTestAgent } from '../../../../lib/test-utils/ui-sdk';
 import { CacheKeepaliveSettingsDrawer } from '../CacheKeepaliveSettingsDrawer';
 
-const mockPrincipal: queries.Principal = {
+type Config = NonNullable<queries.Principal['cache_keepalive']>;
+
+const config: Config = {
+  enabled: true,
+  refresh_lead_time_5m_secs: 45,
+  refresh_lead_time_1h_secs: 400,
+  max_refreshes_per_session: 10,
+  max_total_duration_secs: 7200,
+  snapshot_max_bytes: 256_000,
+  min_cache_tokens: 12_345,
+  classifier: {
+    openai_responses_enabled: true,
+    extra_wait_for_user_tools: ['custom_tool'],
+    treat_end_turn_as_ambiguous: true,
+  },
+};
+
+const principalOf = (
+  overrides: Partial<Config> = {},
+  revision = 42,
+): queries.Principal => ({
   id: 'p-123',
   name: 'Test Principal',
   kind: 'machine',
   enabled: true,
-  revision: 42,
+  revision,
   allowed_models: [],
   allowed_upstreams: [],
   default_limits: [],
-  cache_keepalive: {
-    enabled: true,
-    refresh_lead_time_5m_secs: 45,
-    refresh_lead_time_1h_secs: 400,
-    max_refreshes_per_session: 10,
-    max_total_duration_secs: 7200,
-    snapshot_max_bytes: 256000,
-    min_cache_tokens: 12345,
-    classifier: {
-      openai_responses_enabled: true,
-      extra_wait_for_user_tools: ['custom_tool'],
-      treat_end_turn_as_ambiguous: true,
-    },
-  },
-};
+  cache_keepalive: { ...config, ...overrides },
+});
 
-const mockPrincipalEmpty: queries.Principal = {
-  ...mockPrincipal,
-  cache_keepalive: null,
-};
-function freshPrincipal(): queries.Principal {
-  return structuredClone(mockPrincipal);
-}
-function renderWithProviders(ui: React.ReactElement) {
-  const queryClient = new QueryClient({
-    defaultOptions: { queries: { retry: false } },
-  });
-  return render(
-    <QueryClientProvider client={queryClient}>{ui}</QueryClientProvider>,
+const SHORT = '5- and 30-minute caches: renew before expiry';
+const LONG = '1-hour caches: renew before expiry';
+const RENEWALS = 'Most renewals per session';
+const DURATION = 'Longest time to keep a session warm';
+const SIZE = 'Largest request to keep a copy of';
+
+const mutate = vi.fn();
+const field = (label: string) => screen.getByLabelText<HTMLInputElement>(label);
+const type = (label: string, value: string) =>
+  fireEvent.change(field(label), { target: { value } });
+const saveButton = () => screen.getByRole('button', { name: 'Save changes' });
+const save = () => fireEvent.click(saveButton());
+const openAdvanced = () =>
+  fireEvent.click(screen.getByRole('button', { name: /^Advanced/ }));
+const failWith = (error: Error) =>
+  mutate.mockImplementationOnce(
+    (_vars: unknown, options: { onError: (error: Error) => void }) =>
+      options.onError(error),
   );
+const conflictError = () =>
+  new ApiError(409, 'storage_conflict', null, 'principal revision changed');
+
+const drawer = (
+  principal = principalOf(),
+  props: Partial<Parameters<typeof CacheKeepaliveSettingsDrawer>[0]> = {},
+) => (
+  <CacheKeepaliveSettingsDrawer
+    open
+    onOpenChange={() => {}}
+    principal={principal}
+    {...props}
+  />
+);
+
+function mockLatest(principal: queries.Principal) {
+  const refetch = vi.fn().mockResolvedValue({
+    data: { principals: [principal] },
+  });
+  vi.mocked(queries.usePrincipals).mockReturnValue(
+    successQuery({ principals: [principal] }, { refetch }) as never,
+  );
+  return refetch;
 }
+
+beforeEach(() => {
+  mutate.mockReset();
+  vi.spyOn(queries, 'useUpdatePrincipalCacheKeepalive').mockReturnValue({
+    mutate,
+    isPending: false,
+  } as never);
+  vi.spyOn(queries, 'usePrincipalWritePending').mockReturnValue(0);
+  vi.spyOn(queries, 'usePrincipals').mockReturnValue(pendingQuery() as never);
+});
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
 
 describe('CacheKeepaliveSettingsDrawer', () => {
-  let mutateMock: Mock;
-  afterEach(() => {
-    cleanup();
-    document.body.innerHTML = '';
-    vi.restoreAllMocks();
-  });
-
-  beforeEach(() => {
-    mutateMock = vi.fn();
-    vi.mocked(toast.error).mockReset();
-    vi.mocked(toast.success).mockReset();
-    vi.spyOn(queries, 'useUpdatePrincipalCacheKeepalive').mockReturnValue({
-      mutate: mutateMock,
-      isPending: false,
-    } as unknown as ReturnType<
-      typeof queries.useUpdatePrincipalCacheKeepalive
-    >);
-    vi.spyOn(queries, 'usePrincipalWritePending').mockReturnValue(0);
-  });
-
-  it('renders exact field labels, helper text, and buttons', () => {
-    renderWithProviders(
-      <CacheKeepaliveSettingsDrawer
-        open={true}
-        onOpenChange={() => {}}
-        principal={mockPrincipal}
-      />,
-    );
-
-    const dialog = screen.getByRole('dialog', {
-      name: 'Cache keepalive settings',
-    });
-    expect(within(dialog).getAllByText('Test Principal')[0]).toBeDefined();
-    expect(within(dialog).getByRole('button', { name: 'Close' })).toBeDefined();
-
-    expect(screen.getAllByText('Cache keepalive enabled')[0]).toBeDefined();
-    const shortLead = screen.getByLabelText(
-      'Renewal lead time · 5m / 30m',
-    ) as HTMLInputElement;
-    const longLead = screen.getByLabelText(
-      'Renewal lead time · 1h / 12h',
-    ) as HTMLInputElement;
-    expect(shortLead.value).toBe('45');
-    expect(longLead.value).toBe('400');
-    expect(shortLead.getAttribute('min')).toBe('0');
-    expect(longLead.getAttribute('min')).toBe('0');
-    expect(screen.getByText('Seconds (= 45s)')).toBeDefined();
-    expect(screen.getByText('Seconds (= 400s)')).toBeDefined();
-    expect(
-      screen.getByRole('button', { name: 'Renewal lead time · 5m / 30m info' }),
-    ).toBeDefined();
-    expect(
-      screen.getByRole('button', { name: 'Renewal lead time · 1h / 12h info' }),
-    ).toBeDefined();
-    expect(screen.queryByText(/5m TTL|1h TTL/)).toBeNull();
-    expect(screen.getAllByText('Max renewals per session')[0]).toBeDefined();
-    expect(screen.getAllByText('Max total duration')[0]).toBeDefined();
-    expect(screen.getByText('Seconds. = 2h')).toBeDefined();
-    expect(screen.getAllByText('Snapshot max bytes')[0]).toBeDefined();
-    expect(screen.getByText('= 250 KiB')).toBeDefined();
-    expect(screen.getByText('Extra wait-for-user tools')).toBeDefined();
-    expect(screen.getAllByPlaceholderText('Add tool...')[0]).toBeDefined();
-    expect(screen.getByText('Press Enter to add')).toBeDefined();
-    expect(screen.getByText('Treat end of turn as ambiguous')).toBeDefined();
-    expect(
-      screen.getByRole('button', {
-        name: 'Treat end of turn as ambiguous info',
-      }),
-    ).toBeDefined();
-
-    expect(screen.getAllByText('Reset')[0]).toBeDefined();
-    expect(screen.getAllByText('Save changes')[0]).toBeDefined();
-  });
-
-  it('keeps dual-horizon lead labels static across provider configs and OpenAI switch toggles', () => {
-    const assertLeadCopy = () => {
-      expect(
-        screen.getByLabelText('Renewal lead time · 5m / 30m'),
-      ).toBeDefined();
-      expect(
-        screen.getByLabelText('Renewal lead time · 1h / 12h'),
-      ).toBeDefined();
-      expect(screen.getByText('Seconds (= 45s)')).toBeDefined();
-      expect(screen.getByText('Seconds (= 400s)')).toBeDefined();
-      expect(screen.queryByText(/5m TTL|1h TTL/)).toBeNull();
-    };
-
-    for (const config of [
-      {
-        allowed_models: ['claude-sonnet-4-6'],
-        openai_responses_enabled: false,
-      },
-      {
-        allowed_models: ['gpt-5.6'],
-        openai_responses_enabled: true,
-      },
-      {
-        allowed_models: ['claude-sonnet-4-6', 'gpt-5.6'],
-        openai_responses_enabled: true,
-      },
+  it('shows the stored settings in their largest whole unit', () => {
+    renderRouted(drawer());
+    openAdvanced();
+    for (const [label, value, unit] of [
+      [SHORT, '45', 'seconds'],
+      [LONG, '400', 'seconds'],
+      [DURATION, '2', 'hours'],
+      [SIZE, '250', 'KB'],
     ]) {
-      const principal = freshPrincipal();
-      principal.allowed_models = config.allowed_models;
-      principal.cache_keepalive!.classifier!.openai_responses_enabled =
-        config.openai_responses_enabled;
-      const { unmount } = renderWithProviders(
-        <CacheKeepaliveSettingsDrawer
-          open
-          onOpenChange={() => {}}
-          principal={principal}
-        />,
-      );
-      const openaiSwitch = screen.getByRole('switch', {
-        name: 'OpenAI Responses GPT-5.6+ keepalive',
-      }) as HTMLInputElement;
-
-      expect(openaiSwitch.checked).toBe(config.openai_responses_enabled);
-      assertLeadCopy();
-      fireEvent.click(openaiSwitch);
-      expect(openaiSwitch.checked).toBe(!config.openai_responses_enabled);
-      assertLeadCopy();
-      fireEvent.click(openaiSwitch);
-      expect(openaiSwitch.checked).toBe(config.openai_responses_enabled);
-      assertLeadCopy();
-      unmount();
+      expect(field(label).value).toBe(value);
+      expect(
+        screen.getByRole('combobox', { name: `${label}, unit` }).textContent,
+      ).toContain(unit);
+    }
+    expect(field(RENEWALS).value).toBe('10');
+    expect(screen.getByText('custom_tool')).toBeDefined();
+    for (const name of [
+      'Keep idle caches alive',
+      'Renew OpenAI Responses caches',
+      'Treat a finished turn as unclear',
+    ]) {
+      expect(screen.getByRole('switch', { name, checked: true })).toBeDefined();
     }
   });
 
-  it('helper text follows the edited values', () => {
-    cleanup();
-    renderWithProviders(
-      <CacheKeepaliveSettingsDrawer
-        open={true}
-        onOpenChange={() => {}}
-        principal={mockPrincipal}
-      />,
-    );
-
-    fireEvent.change(screen.getByLabelText('Max total duration'), {
-      target: { value: '14400' },
-    });
-    expect(screen.getByText('Seconds. = 4h')).toBeDefined();
-    fireEvent.change(screen.getByLabelText('Snapshot max bytes'), {
-      target: { value: String(2 * 1024 * 1024) },
-    });
-    expect(screen.getByText('= 2 MiB')).toBeDefined();
-  });
-
-  it('toggles have role switch and reflect the stored config', () => {
-    renderWithProviders(
-      <CacheKeepaliveSettingsDrawer
-        open={true}
-        onOpenChange={() => {}}
-        principal={freshPrincipal()}
-      />,
-    );
-
-    const enabledSwitch = screen.getByRole('switch', {
-      name: 'Cache keepalive enabled',
-    }) as HTMLInputElement;
-    expect(enabledSwitch.checked).toBe(true);
-
-    const treatAmbiguousSwitch = screen.getByRole('switch', {
-      name: 'Treat end of turn as ambiguous',
-    }) as HTMLInputElement;
-    expect(treatAmbiguousSwitch.checked).toBe(true);
-  });
-
-  it('populates fields from principal config', () => {
-    renderWithProviders(
-      <CacheKeepaliveSettingsDrawer
-        open={true}
-        onOpenChange={() => {}}
-        principal={mockPrincipal}
-      />,
-    );
-
-    const inputs = screen.getAllByRole('spinbutton') as HTMLInputElement[];
-    expect(inputs[0].value).toBe('45'); // lead5m
-    expect(inputs[1].value).toBe('400'); // lead1h
-    expect(inputs[2].value).toBe('10'); // maxRenewals
-    expect(inputs[3].value).toBe('7200'); // maxDuration
-    expect(inputs[4].value).toBe('256000'); // snapshotBytes
-
-    expect(screen.getAllByText('custom_tool')[0]).toBeDefined();
-  });
-
-  it('populates default values when config is null', () => {
-    renderWithProviders(
-      <CacheKeepaliveSettingsDrawer
-        open={true}
-        onOpenChange={() => {}}
-        principal={mockPrincipalEmpty}
-      />,
-    );
-
-    const inputs = screen.getAllByRole('spinbutton') as HTMLInputElement[];
-    expect(inputs[0].value).toBe('10');
-    expect(inputs[1].value).toBe('300');
-    expect(inputs[2].value).toBe('4');
-    expect(inputs[3].value).toBe('14400');
-    expect(inputs[4].value).toBe('8388608');
+  it('shows the defaults for a principal without settings', () => {
+    renderRouted(drawer({ ...principalOf(), cache_keepalive: null }));
+    openAdvanced();
     expect(
-      (
-        screen.getByLabelText(
-          'Renewal lead time · 5m / 30m',
-        ) as HTMLInputElement
-      ).value,
-    ).toBe('10');
+      [SHORT, LONG, RENEWALS, DURATION, SIZE].map(
+        (label) => field(label).value,
+      ),
+    ).toEqual(['10', '5', '4', '4', '8']);
     expect(
-      (
-        screen.getByLabelText(
-          'Renewal lead time · 1h / 12h',
-        ) as HTMLInputElement
-      ).value,
-    ).toBe('300');
-    expect(screen.getByText('Seconds (= 10s)')).toBeDefined();
-    expect(screen.getByText('Seconds (= 5m)')).toBeDefined();
+      screen.getByRole('switch', {
+        name: 'Renew OpenAI Responses caches',
+        checked: false,
+      }),
+    ).toBeDefined();
   });
 
-  it('calls update mutation on save', async () => {
-    renderWithProviders(
-      <CacheKeepaliveSettingsDrawer
-        open={true}
-        onOpenChange={() => {}}
-        principal={freshPrincipal()}
-      />,
-    );
-
-    const inputs = screen.getAllByRole('spinbutton') as HTMLInputElement[];
-    fireEvent.change(inputs[0], { target: { value: '50' } });
-
-    const saveButtons = screen.getAllByText('Save changes');
-    fireEvent.click(saveButtons[saveButtons.length - 1]);
-
-    expect(mutateMock).toHaveBeenCalledWith(
+  it('saves the edit with every other stored value and the opening revision', () => {
+    renderRouted(drawer());
+    expect(saveButton().hasAttribute('disabled')).toBe(true);
+    type(SHORT, '50');
+    type(DURATION, '1.5');
+    save();
+    expect(mutate).toHaveBeenCalledExactlyOnceWith(
       {
         id: 'p-123',
         expected_revision: 42,
         cache_keepalive: {
-          enabled: true,
+          ...config,
           refresh_lead_time_5m_secs: 50,
-          refresh_lead_time_1h_secs: 400,
-          max_refreshes_per_session: 10,
-          max_total_duration_secs: 7200,
-          snapshot_max_bytes: 256000,
-          min_cache_tokens: 12345,
-          classifier: {
-            openai_responses_enabled: true,
-            extra_wait_for_user_tools: ['custom_tool'],
-            treat_end_turn_as_ambiguous: true,
-          },
+          max_total_duration_secs: 5400,
         },
       },
       expect.any(Object),
     );
   });
 
-  it('enables OpenAI Responses keepalive from the default-off toggle', () => {
-    const principal = freshPrincipal();
-    principal.cache_keepalive!.classifier!.openai_responses_enabled = false;
-    renderWithProviders(
-      <CacheKeepaliveSettingsDrawer
-        open={true}
-        onOpenChange={() => {}}
-        principal={principal}
-      />,
+  it('keeps the number and changes its meaning when the unit changes', async () => {
+    const user = userEvent.setup();
+    renderRouted(drawer());
+    await user.click(
+      screen.getByRole('combobox', { name: `${DURATION}, unit` }),
     );
-    fireEvent.click(
-      screen.getByRole('switch', {
-        name: 'OpenAI Responses GPT-5.6+ keepalive',
-      }),
-    );
-    fireEvent.click(screen.getAllByText('Save changes').at(-1)!);
-    expect(mutateMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        cache_keepalive: expect.objectContaining({
-          classifier: expect.objectContaining({
-            openai_responses_enabled: true,
-          }),
-        }),
-      }),
-      expect.any(Object),
-    );
+    await user.click(await screen.findByRole('option', { name: 'minutes' }));
+    expect(field(DURATION).value).toBe('2');
+    save();
+    expect(mutate.mock.lastCall?.[0].cache_keepalive).toMatchObject({
+      max_total_duration_secs: 120,
+    });
   });
 
-  it('disables OpenAI Responses keepalive through the SDK without disabling other keepalive', async () => {
+  it('turns OpenAI renewals off without turning keepalive off', async () => {
     const sdk = createSdkTestAgent();
-    renderWithProviders(
-      <CacheKeepaliveSettingsDrawer
-        open
-        onOpenChange={() => {}}
-        principal={freshPrincipal()}
-      />,
-    );
-
+    renderRouted(drawer());
     const [openai] = await sdk.query({
       kind: 'switch',
-      text: 'OpenAI Responses GPT-5.6+ keepalive',
+      text: 'Renew OpenAI Responses caches',
     });
     expect(openai).toMatchObject({ checked: true });
     await sdk.act([{ ref: openai!.ref, action: 'setChecked', args: [false] }]);
+    expect(mutate).not.toHaveBeenCalled();
+    const [button] = await sdk.query({ kind: 'button', text: 'Save changes' });
+    await sdk.act([{ ref: button!.ref, action: 'press' }]);
+    expect(mutate.mock.lastCall?.[0].cache_keepalive).toEqual({
+      ...config,
+      classifier: { ...config.classifier, openai_responses_enabled: false },
+    });
+  });
+
+  it('adds tools on Enter, comma and leaving the field, without repeats', async () => {
+    const user = userEvent.setup();
+    renderRouted(drawer());
+    openAdvanced();
+    const tools = field('More tools that wait for a person');
+    await user.type(tools, 'ask{Enter}custom_tool{Enter}review,confirm');
+    await user.tab();
+    await user.click(screen.getByRole('button', { name: 'Remove ask' }));
+    save();
     expect(
-      screen.getByRole('switch', {
-        name: 'OpenAI Responses GPT-5.6+ keepalive',
-        checked: false,
-      }),
-    ).toBeDefined();
-    expect(mutateMock).not.toHaveBeenCalled();
-
-    const [save] = await sdk.query({ kind: 'button', text: 'Save changes' });
-    await sdk.act([{ ref: save!.ref, action: 'press' }]);
-    expect(mutateMock).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({
-        id: 'p-123',
-        expected_revision: 42,
-        cache_keepalive: expect.objectContaining({
-          enabled: true,
-          classifier: expect.objectContaining({
-            openai_responses_enabled: false,
-          }),
-        }),
-      }),
-      expect.any(Object),
-    );
+      mutate.mock.lastCall?.[0].cache_keepalive.classifier
+        .extra_wait_for_user_tools,
+    ).toEqual(['custom_tool', 'review', 'confirm']);
   });
 
-  it('keeps a same-principal draft and its opening revision until the drawer is reopened', () => {
-    const latestPrincipal: queries.Principal = {
-      ...mockPrincipal,
-      revision: 43,
-      cache_keepalive: {
-        ...mockPrincipal.cache_keepalive!,
-        refresh_lead_time_5m_secs: 10,
-      },
-    };
-    const queryClient = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
+  it('keeps the draft over live updates and starts fresh when reopened', () => {
+    const newer = principalOf({ refresh_lead_time_5m_secs: 10 }, 43);
+    const view = renderRouted(drawer());
+    type(SHORT, '77');
+    view.rerender(drawer(newer));
+    expect(field(SHORT).value).toBe('77');
+    save();
+    expect(mutate.mock.lastCall?.[0]).toMatchObject({
+      expected_revision: 42,
+      cache_keepalive: { refresh_lead_time_5m_secs: 77 },
     });
-    const drawer = (open: boolean, principal: queries.Principal) => (
-      <QueryClientProvider client={queryClient}>
-        <CacheKeepaliveSettingsDrawer
-          open={open}
-          onOpenChange={() => {}}
-          principal={principal}
-        />
-      </QueryClientProvider>
-    );
-    const { rerender } = render(drawer(true, mockPrincipal));
 
-    const initialInputs = screen.getAllByRole(
-      'spinbutton',
-    ) as HTMLInputElement[];
-    fireEvent.change(initialInputs[0], { target: { value: '77' } });
-
-    rerender(drawer(true, latestPrincipal));
-
-    const liveInputs = screen.getAllByRole('spinbutton') as HTMLInputElement[];
-    expect(liveInputs[0].value).toBe('77');
-    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
-    expect(mutateMock).toHaveBeenLastCalledWith(
-      expect.objectContaining({
-        id: 'p-123',
-        expected_revision: 42,
-        cache_keepalive: expect.objectContaining({
-          refresh_lead_time_5m_secs: 77,
-        }),
-      }),
-      expect.any(Object),
-    );
-
-    mutateMock.mockClear();
-    rerender(drawer(false, latestPrincipal));
-    rerender(drawer(true, latestPrincipal));
-
-    const reopenedInputs = screen.getAllByRole(
-      'spinbutton',
-    ) as HTMLInputElement[];
-    expect(reopenedInputs[0].value).toBe('10');
-    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
-    expect(mutateMock).toHaveBeenLastCalledWith(
-      expect.objectContaining({
-        id: 'p-123',
-        expected_revision: 43,
-        cache_keepalive: expect.objectContaining({
-          refresh_lead_time_5m_secs: 10,
-        }),
-      }),
-      expect.any(Object),
-    );
+    view.rerender(drawer(newer, { open: false }));
+    view.rerender(drawer(newer));
+    expect(field(SHORT).value).toBe('10');
+    type(SHORT, '11');
+    save();
+    expect(mutate.mock.lastCall?.[0]).toMatchObject({ expected_revision: 43 });
   });
 
-  it('starts a fresh draft and revision when the open principal identity changes', () => {
-    const otherPrincipal: queries.Principal = {
-      ...mockPrincipal,
-      id: 'p-456',
-      name: 'Other Principal',
-      revision: 9,
-      cache_keepalive: {
-        ...mockPrincipal.cache_keepalive!,
-        refresh_lead_time_5m_secs: 88,
-      },
-    };
-    const queryClient = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
-    });
-    const { rerender } = render(
-      <QueryClientProvider client={queryClient}>
-        <CacheKeepaliveSettingsDrawer
-          open={true}
-          onOpenChange={() => {}}
-          principal={mockPrincipal}
-        />
-      </QueryClientProvider>,
-    );
-    const initialInputs = screen.getAllByRole(
-      'spinbutton',
-    ) as HTMLInputElement[];
-    fireEvent.change(initialInputs[0], { target: { value: '77' } });
-
-    rerender(
-      <QueryClientProvider client={queryClient}>
-        <CacheKeepaliveSettingsDrawer
-          open={true}
-          onOpenChange={() => {}}
-          principal={otherPrincipal}
-        />
-      </QueryClientProvider>,
-    );
-
-    const otherInputs = screen.getAllByRole('spinbutton') as HTMLInputElement[];
-    expect(otherInputs[0].value).toBe('88');
-    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
-    expect(mutateMock).toHaveBeenLastCalledWith(
-      expect.objectContaining({
+  it('never carries a draft over to another principal', () => {
+    const view = renderRouted(drawer());
+    type(SHORT, '77');
+    view.rerender(
+      drawer({
+        ...principalOf({ refresh_lead_time_5m_secs: 88 }, 9),
         id: 'p-456',
-        expected_revision: 9,
-        cache_keepalive: expect.objectContaining({
-          refresh_lead_time_5m_secs: 88,
-        }),
       }),
-      expect.any(Object),
     );
-  });
-
-  it('resets fields on reset click', () => {
-    renderWithProviders(
-      <CacheKeepaliveSettingsDrawer
-        open={true}
-        onOpenChange={() => {}}
-        principal={mockPrincipal}
-      />,
-    );
-
-    const inputs = screen.getAllByRole('spinbutton') as HTMLInputElement[];
-    fireEvent.change(inputs[0], { target: { value: '999' } });
-    expect(inputs[0].value).toBe('999');
-
-    const resetButtons = screen.getAllByText('Reset');
-    fireEvent.click(resetButtons[resetButtons.length - 1]);
-    expect(inputs[0].value).toBe('45');
-  });
-
-  it('handles the backend storage conflict without discarding the draft', () => {
-    const onOpenChange = vi.fn();
-    mutateMock.mockImplementation(
-      (_vars: unknown, options: { onError: (err: Error) => void }) => {
-        options.onError(
-          new ApiError(
-            409,
-            'storage_conflict',
-            {
-              error: 'storage_conflict',
-              message: 'principal revision changed',
-            },
-            'principal revision changed',
-          ),
-        );
-      },
-    );
-
-    renderWithProviders(
-      <CacheKeepaliveSettingsDrawer
-        open={true}
-        onOpenChange={onOpenChange}
-        principal={mockPrincipal}
-      />,
-    );
-
-    const inputs = screen.getAllByRole('spinbutton') as HTMLInputElement[];
-    fireEvent.change(inputs[0], { target: { value: '77' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
-
-    expect(mutateMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        expected_revision: 42,
-        cache_keepalive: expect.objectContaining({
-          refresh_lead_time_5m_secs: 77,
-        }),
-      }),
-      expect.any(Object),
-    );
-    expect(inputs[0].value).toBe('77');
-    expect(onOpenChange).not.toHaveBeenCalled();
-    expect(toast.error).toHaveBeenCalledWith(
-      'Principal was modified by another user. Review the latest revision before saving again.',
-    );
-  });
-  it('merges latest server config into preserved edits before retrying a conflict', async () => {
-    const sdk = createSdkTestAgent();
-    const latestPrincipal: queries.Principal = {
-      ...mockPrincipal,
-      revision: 43,
-      cache_keepalive: {
-        ...mockPrincipal.cache_keepalive!,
-        refresh_lead_time_1h_secs: 301,
-      },
-    };
-    const refetch = vi.fn().mockResolvedValue({
-      data: { principals: [latestPrincipal] },
+    expect(field(SHORT).value).toBe('88');
+    type(RENEWALS, '3');
+    save();
+    expect(mutate.mock.lastCall?.[0]).toMatchObject({
+      id: 'p-456',
+      expected_revision: 9,
+      cache_keepalive: { refresh_lead_time_5m_secs: 88 },
     });
-    vi.spyOn(queries, 'usePrincipals').mockReturnValue({
-      data: { principals: [latestPrincipal] },
-      refetch,
-    } as never);
-    mutateMock
-      .mockImplementationOnce(
-        (_vars: unknown, options: { onError: (error: Error) => void }) => {
-          options.onError(
-            new ApiError(
-              409,
-              'stale_revision',
-              { error: 'stale_revision' },
-              'stale revision',
-            ),
-          );
-        },
-      )
-      .mockImplementationOnce(() => undefined);
+  });
 
-    renderWithProviders(
-      <CacheKeepaliveSettingsDrawer
-        open={true}
-        onOpenChange={() => {}}
-        principal={mockPrincipal}
-      />,
-    );
-
-    const inputs = screen.getAllByRole('spinbutton') as HTMLInputElement[];
-    fireEvent.change(inputs[0], { target: { value: '77' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
-    await waitFor(() => {
-      const useLatest = screen.getByRole('button', {
-        name: 'Use latest revision',
-      });
-      expect(useLatest.hasAttribute('disabled')).toBe(false);
-    });
-    const [save] = await sdk.query({ kind: 'button', text: 'Save changes' });
-    expect(save).toMatchObject({ disabled: true, actions: [] });
-    expect(screen.getByRole('alert').textContent).toContain(
-      'Your edits are preserved',
-    );
-    expect(inputs[0].value).toBe('77');
-    fireEvent.click(
-      screen.getByRole('button', { name: 'Use latest revision' }),
-    );
-    expect(sdk.snapshot()).toContainEqual(
-      expect.objectContaining({
-        ref: save!.ref,
-        actions: expect.arrayContaining(['press']),
-      }),
-    );
-    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
-
-    expect(mutateMock).toHaveBeenLastCalledWith(
-      expect.objectContaining({
-        expected_revision: 43,
-        cache_keepalive: expect.objectContaining({
-          refresh_lead_time_5m_secs: 77,
-          refresh_lead_time_1h_secs: 301,
-          classifier: expect.objectContaining({
-            openai_responses_enabled: true,
-          }),
-        }),
-      }),
-      expect.any(Object),
-    );
-    vi.mocked(queries.usePrincipals).mockRestore();
+  it('puts the stored values back on Reset', () => {
+    renderRouted(drawer());
+    type(SHORT, '999');
+    fireEvent.click(screen.getByRole('button', { name: 'Reset' }));
+    expect(field(SHORT).value).toBe('45');
+    expect(saveButton().hasAttribute('disabled')).toBe(true);
   });
 
   it.each([
-    [412, 'precondition_failed'],
+    [409, 'storage_conflict'],
     [409, 'stale_revision'],
-  ])('keeps legacy conflict handling for HTTP %i %s', (status, code) => {
-    mutateMock.mockImplementation(
-      (_vars: unknown, options: { onError: (err: Error) => void }) => {
-        options.onError(new ApiError(status, code, { error: code }, code));
-      },
-    );
+    [412, 'precondition_failed'],
+  ])(
+    'puts my edits on top of the latest settings after HTTP %i %s',
+    async (status, code) => {
+      const onOpenChange = vi.fn();
+      const refetch = mockLatest(
+        principalOf({ refresh_lead_time_1h_secs: 301 }, 43),
+      );
+      failWith(new ApiError(status, code, null, code));
+      renderRouted(drawer(principalOf(), { onOpenChange }));
+      type(SHORT, '77');
+      save();
+      expect(refetch).toHaveBeenCalledOnce();
+      expect(screen.getByRole('alert').textContent).toContain(
+        'Test Principal was changed somewhere else',
+      );
+      expect(saveButton().hasAttribute('disabled')).toBe(true);
+      expect(field(SHORT).value).toBe('77');
+      expect(onOpenChange).not.toHaveBeenCalled();
 
-    renderWithProviders(
-      <CacheKeepaliveSettingsDrawer
-        open={true}
-        onOpenChange={() => {}}
-        principal={mockPrincipal}
-      />,
-    );
+      const keep = screen.getByRole('button', {
+        name: 'Load latest and keep my changes',
+      });
+      await waitFor(() => expect(keep.hasAttribute('disabled')).toBe(false));
+      fireEvent.click(keep);
+      save();
+      expect(mutate.mock.lastCall?.[0]).toEqual({
+        id: 'p-123',
+        expected_revision: 43,
+        cache_keepalive: {
+          ...config,
+          refresh_lead_time_5m_secs: 77,
+          refresh_lead_time_1h_secs: 301,
+        },
+      });
+    },
+  );
 
-    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
-
-    expect(toast.error).toHaveBeenCalledWith(
-      'Principal was modified by another user. Review the latest revision before saving again.',
-    );
-  });
-
-  it('surfaces an unrelated 409 error instead of treating every conflict as stale', () => {
-    mutateMock.mockImplementation(
-      (_vars: unknown, options: { onError: (err: Error) => void }) => {
-        options.onError(
-          new ApiError(
-            409,
-            'principal_in_use',
-            { error: 'principal_in_use', message: 'Principal is in use' },
-            'Principal is in use',
-          ),
-        );
-      },
-    );
-
-    renderWithProviders(
-      <CacheKeepaliveSettingsDrawer
-        open={true}
-        onOpenChange={() => {}}
-        principal={mockPrincipal}
-      />,
-    );
-
-    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
-
-    expect(toast.error).toHaveBeenCalledWith('Principal is in use');
-  });
-
-  it('validates numeric inputs before saving', async () => {
-    renderWithProviders(
-      <CacheKeepaliveSettingsDrawer
-        open={true}
-        onOpenChange={() => {}}
-        principal={mockPrincipal}
-      />,
-    );
-
-    const input = screen.getByRole('spinbutton', {
-      name: 'Renewal lead time · 5m / 30m',
-    }) as HTMLInputElement;
-    fireEvent.change(input, { target: { value: '-5' } });
-    expect(input.validity.rangeUnderflow).toBe(true);
-
-    const saveButtons = screen.getAllByText('Save changes');
-    fireEvent.click(saveButtons[saveButtons.length - 1]);
-
-    expect(mutateMock).not.toHaveBeenCalled();
-  });
-
-  it('keeps blank numeric drafts distinct from intentional zero', () => {
-    cleanup();
-    mutateMock.mockReset();
-    renderWithProviders(
-      <CacheKeepaliveSettingsDrawer
-        open={true}
-        onOpenChange={() => {}}
-        principal={mockPrincipal}
-      />,
-    );
-
-    const dialog = screen.getByRole('dialog', {
-      name: 'Cache keepalive settings',
+  it('names a setting both sides changed, or takes theirs', async () => {
+    const latest = principalOf({ refresh_lead_time_5m_secs: 20 }, 43);
+    mockLatest(latest);
+    failWith(conflictError());
+    renderRouted(drawer());
+    type(SHORT, '77');
+    save();
+    const keep = screen.getByRole('button', {
+      name: 'Load latest and keep my changes',
     });
-    const input = within(dialog).getAllByLabelText(
-      'Renewal lead time · 5m / 30m',
-    )[0] as HTMLInputElement;
-    fireEvent.change(input, { target: { value: '' } });
-    expect(input.value).toBe('');
-    expect(within(dialog).getByText('Seconds (= —)')).toBeDefined();
-    fireEvent.click(
-      within(dialog).getByRole('button', { name: 'Save changes' }),
-    );
-    expect(mutateMock).not.toHaveBeenCalled();
-    expect(toast.error).toHaveBeenCalledWith(
-      'Numeric fields must be valid non-negative numbers',
-    );
+    await waitFor(() => expect(keep.hasAttribute('disabled')).toBe(false));
+    fireEvent.click(keep);
+    expect(field(SHORT).value).toBe('77');
+    expect(
+      screen.getByText('Also changed somewhere else. Your value is kept.'),
+    ).toBeDefined();
 
-    fireEvent.change(input, { target: { value: '0' } });
-    expect(input.value).toBe('0');
-    expect(within(dialog).getByText('Seconds (= 0s)')).toBeDefined();
-    fireEvent.click(
-      within(dialog).getByRole('button', { name: 'Save changes' }),
-    );
-    expect(mutateMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        cache_keepalive: expect.objectContaining({
-          refresh_lead_time_5m_secs: 0,
-          refresh_lead_time_1h_secs: 400,
-        }),
-      }),
-      expect.any(Object),
-    );
+    failWith(conflictError());
+    save();
+    const discard = screen.getByRole('button', { name: 'Discard mine' });
+    await waitFor(() => expect(discard.hasAttribute('disabled')).toBe(false));
+    fireEvent.click(discard);
+    expect(field(SHORT).value).toBe('20');
+    expect(saveButton().hasAttribute('disabled')).toBe(true);
   });
-  it('locks every control and retains the drawer while saving', () => {
-    cleanup();
+
+  it('shows any other refusal in its own words and keeps the draft', () => {
+    const onOpenChange = vi.fn();
+    failWith(
+      new ApiError(409, 'principal_in_use', null, 'Principal is in use'),
+    );
+    renderRouted(drawer(principalOf(), { onOpenChange }));
+    type(SHORT, '77');
+    save();
+    expect(screen.getByText('Principal is in use')).toBeDefined();
+    expect(screen.queryByText(/changed somewhere else/)).toBeNull();
+    expect(field(SHORT).value).toBe('77');
+    expect(onOpenChange).not.toHaveBeenCalled();
+    save();
+    expect(mutate).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['-5', ''])(
+    'refuses "%s" as a number, says so, but accepts zero',
+    async (typed) => {
+      renderRouted(drawer());
+      type(SHORT, typed);
+      save();
+      expect(mutate).not.toHaveBeenCalled();
+      expect(screen.getByText('Enter a number, 0 or more.')).toBeDefined();
+      expect(field(SHORT).value).toBe(typed);
+      await waitFor(() => expect(document.activeElement).toBe(field(SHORT)));
+      type(SHORT, '0');
+      expect(screen.queryByText('Enter a number, 0 or more.')).toBeNull();
+      save();
+      expect(mutate.mock.lastCall?.[0].cache_keepalive).toMatchObject({
+        refresh_lead_time_5m_secs: 0,
+        refresh_lead_time_1h_secs: 400,
+      });
+    },
+  );
+
+  it.each(['', '-1'])(
+    'opens Advanced on the wrong number "%s" and lets it be corrected',
+    async (typed) => {
+      const user = userEvent.setup();
+      renderRouted(drawer());
+      openAdvanced();
+      type(SIZE, typed);
+      openAdvanced();
+      expect(screen.queryByLabelText(SIZE)).toBeNull();
+      save();
+      expect(mutate).not.toHaveBeenCalled();
+      expect(field(SIZE).getAttribute('aria-invalid')).toBe('true');
+      await waitFor(() => expect(document.activeElement).toBe(field(SIZE)));
+      await user.clear(field(SIZE));
+      await user.type(field(SIZE), '16');
+      expect(document.activeElement).toBe(field(SIZE));
+      expect(field(SIZE).value).toBe('16');
+      save();
+      expect(mutate).toHaveBeenCalledOnce();
+    },
+  );
+
+  it('locks every control and stays open while saving', () => {
     const onOpenChange = vi.fn();
     vi.mocked(queries.useUpdatePrincipalCacheKeepalive).mockReturnValue({
-      mutate: mutateMock,
+      mutate,
       isPending: true,
     } as never);
-
-    renderWithProviders(
-      <CacheKeepaliveSettingsDrawer
-        open={true}
-        onOpenChange={onOpenChange}
-        principal={mockPrincipal}
-      />,
-    );
-
-    const drawer = screen.getByRole('dialog', {
-      name: 'Cache keepalive settings',
-    });
-    const fieldset = screen.getByTestId('cache-keepalive-settings-form');
-    expect(fieldset.hasAttribute('disabled')).toBe(true);
-    expect(fieldset.getAttribute('aria-busy')).toBe('true');
+    renderRouted(drawer(principalOf(), { onOpenChange }));
+    openAdvanced();
+    const dialog = screen.getByRole('dialog');
+    const form = screen.getByTestId('cache-keepalive-settings-form');
+    expect(form.getAttribute('aria-busy')).toBe('true');
     for (const control of [
-      ...screen.getAllByRole('spinbutton'),
-      ...screen.getAllByRole('switch'),
-      screen.getByPlaceholderText('Add tool...'),
+      ...within(form).getAllByRole('spinbutton'),
+      ...within(form).getAllByRole('switch'),
       screen.getByRole('button', { name: 'Remove custom_tool' }),
     ]) {
       expect(control.matches(':disabled')).toBe(true);
     }
-
-    // The close control stays focusable; the drawer refuses to close while
-    // the save is in flight.
-    const close = within(drawer).getByRole('button', { name: 'Close' });
-    const reset = screen.getByRole('button', { name: 'Reset' });
-    const saving = screen.getByRole('button', { name: 'Saving...' });
-    expect(reset.hasAttribute('disabled')).toBe(true);
-    expect(saving.hasAttribute('disabled')).toBe(true);
-    expect(saving.getAttribute('aria-busy')).toBe('true');
-    expect(saving.querySelector('svg.animate-spin')).not.toBeNull();
-
-    fireEvent.click(close);
-    fireEvent.keyDown(drawer, { key: 'Escape', code: 'Escape' });
-
+    // Busy, but it keeps focus.
+    expect(
+      screen
+        .getByRole('button', { name: 'Saving…' })
+        .getAttribute('aria-disabled'),
+    ).toBe('true');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Close' }));
+    fireEvent.keyDown(dialog, { key: 'Escape', code: 'Escape' });
     expect(onOpenChange).not.toHaveBeenCalled();
-    expect(
-      screen.getByRole('dialog', { name: 'Cache keepalive settings' }),
-    ).toBeDefined();
   });
 
-  it('honors the same-principal write lock without claiming save progress', () => {
+  it('waits for another write to the principal, but can be closed', () => {
     const onOpenChange = vi.fn();
-    cleanup();
     vi.mocked(queries.usePrincipalWritePending).mockReturnValue(1);
-
-    renderWithProviders(
-      <CacheKeepaliveSettingsDrawer
-        open={true}
-        onOpenChange={onOpenChange}
-        principal={mockPrincipal}
-      />,
-    );
-
+    renderRouted(drawer(principalOf(), { onOpenChange }));
     expect(queries.usePrincipalWritePending).toHaveBeenCalledWith('p-123');
-
-    const drawer = screen.getByRole('dialog', {
-      name: 'Cache keepalive settings',
-    });
-    const fieldset = screen.getByTestId('cache-keepalive-settings-form');
-    expect(fieldset.hasAttribute('disabled')).toBe(true);
-    expect(fieldset.getAttribute('aria-busy')).toBe('false');
-    expect(drawer.contains(fieldset)).toBe(true);
-
-    const save = screen.getByRole('button', { name: 'Save changes' });
-    expect(save.hasAttribute('disabled')).toBe(true);
-    expect(save.getAttribute('aria-busy')).toBeNull();
-    expect(
-      screen.getByRole('button', { name: 'Reset' }).hasAttribute('disabled'),
-    ).toBe(true);
-
-    const close = within(drawer).getByRole('button', { name: 'Close' });
-    expect(close.hasAttribute('disabled')).toBe(false);
-    fireEvent.click(close);
+    const form = screen.getByTestId('cache-keepalive-settings-form');
+    expect(form.hasAttribute('disabled')).toBe(true);
+    expect(form.getAttribute('aria-busy')).toBe('false');
+    save();
+    expect(mutate).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
     expect(onOpenChange).toHaveBeenCalledWith(false);
-
-    fireEvent.click(save);
-    expect(mutateMock).not.toHaveBeenCalled();
   });
 
-  it('handles open/close and focus return', async () => {
-    const Wrapper = () => {
+  it('asks before unsaved edits are thrown away', async () => {
+    const onOpenChange = vi.fn();
+    renderRouted(drawer(principalOf(), { onOpenChange }));
+    type(SHORT, '77');
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    expect(onOpenChange).not.toHaveBeenCalled();
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'Keep editing' }),
+    );
+    expect(field(SHORT).value).toBe('77');
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'Discard changes' }),
+    );
+    await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+    expect(mutate).not.toHaveBeenCalled();
+  });
+
+  it('drops the edits on Cancel without asking', () => {
+    const onOpenChange = vi.fn();
+    renderRouted(drawer(principalOf(), { onOpenChange }));
+    type(SHORT, '77');
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
+
+  it.each([
+    [SHORT, '300', 'Less than 5 minutes.'],
+    [LONG, '3600', 'Less than 1 hour.'],
+  ])('refuses to renew later than the cache lives: %s', (label, text, why) => {
+    renderRouted(drawer());
+    type(label, text);
+    expect(screen.getByText(why)).toBeDefined();
+    save();
+    expect(mutate).not.toHaveBeenCalled();
+    type(label, String(Number(text) - 1));
+    expect(screen.queryByText(why)).toBeNull();
+    save();
+    expect(mutate).toHaveBeenCalledOnce();
+  });
+
+  it('saves on Enter in a field', () => {
+    renderRouted(drawer());
+    type(SHORT, '50');
+    // Enter presses the submit button of the field's form.
+    const { form } = field(SHORT);
+    expect((saveButton() as HTMLButtonElement).form).toBe(form);
+    fireEvent.submit(form as HTMLFormElement);
+    expect(mutate).toHaveBeenCalledOnce();
+  });
+
+  it('splits a pasted list of tools', async () => {
+    const user = userEvent.setup();
+    renderRouted(drawer());
+    openAdvanced();
+    await user.click(field('More tools that wait for a person'));
+    await user.paste('WebAsk, Confirm\nThird');
+    save();
+    expect(
+      mutate.mock.lastCall?.[0].cache_keepalive.classifier
+        .extra_wait_for_user_tools,
+    ).toEqual(['custom_tool', 'WebAsk', 'Confirm', 'Third']);
+  });
+
+  it('closes after a save and gives focus back to its opener', async () => {
+    mutate.mockImplementationOnce(
+      (_vars: unknown, options: { onSuccess: () => void }) =>
+        options.onSuccess(),
+    );
+    function Page() {
       const [open, setOpen] = useState(false);
       return (
-        <QueryClientProvider
-          client={
-            new QueryClient({ defaultOptions: { queries: { retry: false } } })
-          }
-        >
-          <button data-testid="opener" onClick={() => setOpen(true)}>
+        <>
+          <button type="button" onClick={() => setOpen(true)}>
             Open
           </button>
-          <CacheKeepaliveSettingsDrawer
-            open={open}
-            onOpenChange={setOpen}
-            principal={mockPrincipal}
-          />
-        </QueryClientProvider>
+          {drawer(principalOf(), { open, onOpenChange: setOpen })}
+        </>
       );
-    };
-    render(<Wrapper />);
-
-    const opener = screen.getByTestId('opener');
+    }
+    renderRouted(<Page />);
+    const opener = screen.getByRole('button', { name: 'Open' });
     opener.focus();
     fireEvent.click(opener);
-
-    expect(
-      await screen.findByRole('dialog', { name: 'Cache keepalive settings' }),
-    ).toBeDefined();
-
-    const closeBtns = screen.getAllByRole('button', { name: 'Close' });
-    fireEvent.click(closeBtns[closeBtns.length - 1]);
-
-    await waitFor(() => {
-      expect(document.activeElement).toBe(opener);
-    });
+    await screen.findByRole('dialog');
+    type(SHORT, '50');
+    save();
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(document.activeElement).toBe(opener);
   });
 });
