@@ -18,6 +18,7 @@ import {
   buildConnectManualSnippets,
   type ConnectGeneratorInput,
 } from '../components/connect/connectGenerators';
+import { parseConnectSearch } from '../components/connect/connectSearch';
 import {
   ApiError,
   type FederationIssuer,
@@ -823,6 +824,11 @@ test('a copied link opens every choice again', async () => {
   await user.click(screen.getByRole('radio', { name: 'Codex CLI' }));
   openOptions();
   await choose(user, 'Identity provider', ACCESS_ISSUER.name);
+  await choose(
+    user,
+    'Federation auth mode',
+    'OIDC browser SSO (PKCE / Device)',
+  );
   await choose(
     user,
     'Mapping rule',

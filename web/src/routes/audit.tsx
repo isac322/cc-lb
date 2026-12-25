@@ -866,88 +866,84 @@ function AuditPage() {
           </div>
         </div>
       </div>
-      {/* 12px side gutters leave room for the mark of the open row. The
-          docked panel is as tall as this pane, not as the window. */}
-      <div
-        ref={listRef}
-        className="-mx-3 min-h-0 flex-1 px-3 md:overflow-y-auto md:[container-type:size] md:[&_aside]:top-0! md:[&_aside]:max-h-[calc(100cqh-1rem)]!"
+      <Inspector
+        fill
+        open={selectedKey !== null}
+        onClose={() => select(null)}
+        onStep={step}
+        ariaLabel="Audit entry"
+        title={
+          selected ? (
+            <span className="font-medium text-text-muted">
+              <AuditSentence
+                links={maps}
+                parts={auditSentence(selected.entry, selected.parsed, maps)}
+              />
+            </span>
+          ) : (
+            'Audit entry'
+          )
+        }
+        returnFocus={() =>
+          lastKeyRef.current ? rowElement(lastKeyRef.current) : null
+        }
+        content={
+          selected ? (
+            <AuditInspectorContent
+              key={selected.key}
+              row={selected}
+              // Beside the loaded entries an older one has no place yet.
+              rows={loadedRow ? loaded : NO_ROWS}
+              maps={maps}
+              onSelect={openEntry}
+              onFilterTarget={
+                target
+                  ? undefined
+                  : (item) => {
+                      void navigate({
+                        search: (previous) => ({
+                          ...previous,
+                          entry: undefined,
+                          ...setTarget(item.kind, item.id ?? undefined),
+                        }),
+                      });
+                    }
+              }
+              onFilterActor={
+                !hasActor &&
+                selected.entry.actor_authority &&
+                selected.entry.actor_subject
+                  ? () => {
+                      const {
+                        actor_authority: authority,
+                        actor_subject: subject,
+                      } = selected.entry;
+                      void navigate({
+                        search: (previous) => ({
+                          ...previous,
+                          entry: undefined,
+                          actor_authority: authority ?? undefined,
+                          actor_subject: subject ?? undefined,
+                        }),
+                      });
+                    }
+                  : undefined
+              }
+            />
+          ) : lookupKey && lookupState ? (
+            <InspectorLookup
+              noun="entry"
+              id={lookupKey.replace(/~\d+(?:~\d+)?$/, '')}
+              state={lookupState}
+              onRetry={() => void lookup.refetch()}
+            />
+          ) : null
+        }
       >
-        <Inspector
-          open={selectedKey !== null}
-          onClose={() => select(null)}
-          onStep={step}
-          ariaLabel="Audit entry"
-          title={
-            selected ? (
-              <span className="font-medium text-text-muted">
-                <AuditSentence
-                  links={maps}
-                  parts={auditSentence(selected.entry, selected.parsed, maps)}
-                />
-              </span>
-            ) : (
-              'Audit entry'
-            )
-          }
-          returnFocus={() =>
-            lastKeyRef.current ? rowElement(lastKeyRef.current) : null
-          }
-          content={
-            selected ? (
-              <AuditInspectorContent
-                key={selected.key}
-                row={selected}
-                // Beside the loaded entries an older one has no place yet.
-                rows={loadedRow ? loaded : NO_ROWS}
-                maps={maps}
-                onSelect={openEntry}
-                onFilterTarget={
-                  target
-                    ? undefined
-                    : (item) => {
-                        void navigate({
-                          search: (previous) => ({
-                            ...previous,
-                            entry: undefined,
-                            ...setTarget(item.kind, item.id ?? undefined),
-                          }),
-                        });
-                      }
-                }
-                onFilterActor={
-                  !hasActor &&
-                  selected.entry.actor_authority &&
-                  selected.entry.actor_subject
-                    ? () => {
-                        const {
-                          actor_authority: authority,
-                          actor_subject: subject,
-                        } = selected.entry;
-                        void navigate({
-                          search: (previous) => ({
-                            ...previous,
-                            entry: undefined,
-                            actor_authority: authority ?? undefined,
-                            actor_subject: subject ?? undefined,
-                          }),
-                        });
-                      }
-                    : undefined
-                }
-              />
-            ) : lookupKey && lookupState ? (
-              <InspectorLookup
-                noun="entry"
-                id={lookupKey.replace(/~\d+(?:~\d+)?$/, '')}
-                state={lookupState}
-                onRetry={() => void lookup.refetch()}
-              />
-            ) : null
-          }
-        >
+        <div ref={listRef} className={CONSOLE_PANE_CLASS}>
           {body}
-        </Inspector>
-      </div>
+        </div>
+      </Inspector>
     </ConsoleFrame>
   );
 }

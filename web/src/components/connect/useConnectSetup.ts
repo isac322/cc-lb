@@ -26,6 +26,7 @@ import {
   type ConnectGeneratorInput,
   validateStaticProxyOrigin,
 } from './connectGenerators';
+import { type ConnectSearch, isPlainLine } from './connectSearch';
 import type { SetupFormat } from './SetupText';
 
 const LAST_TOOL_KEY = 'cclb.connect.tool';
@@ -81,7 +82,18 @@ const WITHOUT_SETUP: readonly (ConnectProblem | null)[] = [
   'keys-off',
 ];
 
-export type ConnectField = 'origin' | 'profile' | 'configPath' | 'cfAppUrl';
+export type ConnectField =
+  'origin' | 'cfAppUrl' | 'clientId' | 'tokenFile' | 'profile' | 'configPath';
+
+/** Choices that are typed: they reach the address when the field is left. */
+type TypedChoice =
+  'origin' | 'access_url' | 'client_id' | 'token_file' | 'profile' | 'config';
+
+function lineError(value: string, label: string): string | null {
+  return isPlainLine(value)
+    ? null
+    : `${label} must be one line without backticks.`;
+}
 
 export interface ConnectSetup {
   client: ConnectClientId;
@@ -245,7 +257,8 @@ export function useConnectSetup(
     () => (issuer ? rules.filter((rule) => rule.issuer_id === issuer.id) : []),
     [issuer, rules],
   );
-  const rule = issuerRules.find((candidate) => candidate.id === ruleId) ?? null;
+  const rule =
+    issuerRules.find((candidate) => candidate.id === choices.rule) ?? null;
 
   const supportsProxyHeader =
     Boolean(issuer?.proxy_header?.trim()) && issuerRules.length > 0;

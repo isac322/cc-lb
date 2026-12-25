@@ -495,13 +495,13 @@ function LogsPage() {
     }).length === 0 ||
       (openEvent.ts ?? 0) < (sinceSecs ?? 0) ||
       (openEvent.ts ?? 0) > (until ?? Number.POSITIVE_INFINITY));
-      ...options,
-      search: (prev) => ({ ...prev, request: id ?? undefined }),
   const listRef = useRef<HTMLDivElement>(null);
   const openRequest = useOpenDetail(
     requestId,
     (id, options) => {
       void navigate({
+        ...options,
+        search: (prev) => ({ ...prev, request: id ?? undefined }),
       });
     },
     () => {
@@ -746,190 +746,190 @@ function LogsPage() {
   } as const;
 
   return (
-    <DocumentFrame title="Logs">
-      <div className="flex min-w-0 flex-col gap-3">
-        <div className="max-sm:@container">
-          <FilterBar
-            fields={fields}
-            value={values}
-            onChange={setValues}
-            placeholder="Filter, or paste a request or session ID"
-            ariaLabel="Filter requests"
-            trailing={
-              // On phones each control wraps on its own.
-              <div className="flex flex-wrap items-center gap-2 max-sm:contents">
-                <button
-                  type="button"
-                  aria-pressed={errorsOnly}
-                  onClick={() =>
-                    setValues([
-                      ...values.filter((entry) => entry.field !== 'status'),
-                      ...(errorsOnly
-                        ? []
-                        : [
-                            {
-                              field: 'status',
-                              value: 'errors',
-                              label: STATUS_LABELS.errors,
-                            },
-                          ]),
-                    ])
-                  }
-                  className={cx(
-                    buttonClassName('ghost'),
-                    errorsOnly && 'bg-raise-2 text-text',
-                  )}
-                >
-                  <TriangleAlert aria-hidden="true" strokeWidth={1.75} />
-                  Errors only
-                </button>
-                <RangeControl<LogsPreset>
-                  value={preset ?? { since: since || undefined, until }}
-                  onChange={(next) => setRange(next)}
-                  presets={TIME_PRESET_OPTIONS_WITH_ALL}
-                  allowCustom
-                  className={NARROW_LAST}
-                />
-                <LiveButton
-                  feed={feed}
-                  held={held && order === 'newest'}
-                  blockedReason={
-                    !canTail
-                      ? 'Your role can read past requests but not follow new ones.'
-                      : until != null
-                        ? 'The time range has a fixed end. Choose one that runs to now to follow new requests.'
-                        : null
-                  }
-                  onToggle={() => setWantsTail((wanted) => !wanted)}
-                />
-                <OverflowMenu
-                  label="More actions for logs"
-                  items={[
-                    {
-                      id: 'refresh',
-                      label: 'Refresh',
-                      icon: <RefreshCw />,
-                      onSelect: refresh,
-                    },
-                    {
-                      id: 'export',
-                      label: `Export ${loadedCount} loaded ${loadedCount === 1 ? 'row' : 'rows'}`,
-                      icon: <Download />,
-                      description: 'JSON',
-                      disabledReason:
-                        loadedCount === 0 ? 'Nothing is loaded.' : undefined,
-                      onSelect: () => downloadJson(feed.filteredRows),
-                    },
-                    ...ROW_ORDERS.filter(({ id }) => id !== order).map(
-                      ({ id, label, icon }) => ({
-                        id,
-                        label,
-                        icon,
-                        description:
-                          id === 'newest'
-                            ? undefined
-                            : 'Orders the rows loaded so far',
-                        onSelect: () => setOrder(id),
-                      }),
-                    ),
-                  ]}
-                />
-              </div>
-            }
-          />
-        </div>
-        <LogsTimeStrip
-          filters={feed.historyFilters}
-          status={filters.status}
-          preset={preset}
-          sinceSecs={sinceSecs}
-          untilSecs={until}
-          zoomed={zoomed}
-          onZoom={setZoomed}
-          onRange={setRange}
-        />
-        {/* Only the list makes room, so the filter and the chart hold still. */}
-        <RequestEventInspector
-          event={openEvent}
-          lookup={
-            requestId && !openEvent
-              ? {
-                  id: requestId,
-                  state:
-                    !canTail || isPermissionDenied(lookup.error)
-                      ? 'denied'
-                      : lookup.isError
-                        ? lookup.error instanceof ApiError &&
-                          lookup.error.status === 404
-                          ? 'missing'
-                          : 'failed'
-                        : 'loading',
+    <ConsoleFrame title="Logs">
+      <div className="shrink-0 max-sm:@container">
+        <FilterBar
+          fields={fields}
+          value={values}
+          onChange={setValues}
+          placeholder="Filter, or paste a request or session ID"
+          ariaLabel="Filter requests"
+          trailing={
+            // On phones each control wraps on its own.
+            <div className="flex flex-wrap items-center gap-2 max-sm:contents">
+              <button
+                type="button"
+                aria-pressed={errorsOnly}
+                onClick={() =>
+                  setValues([
+                    ...values.filter((entry) => entry.field !== 'status'),
+                    ...(errorsOnly
+                      ? []
+                      : [
+                          {
+                            field: 'status',
+                            value: 'errors',
+                            label: STATUS_LABELS.errors,
+                          },
+                        ]),
+                  ])
                 }
-              : null
-          }
-          principalName={
-            openEvent?.principal_id
-              ? (principalNameMap.get(openEvent.principal_id) ?? null)
-              : null
-          }
-          onRetryLookup={() => void lookup.refetch()}
-          providerByUpstream={providerByUpstream}
-          onClose={() => openRequest(null)}
-          onStep={(direction) => {
-            const next = listed[listedIndex + direction];
-            if (listedIndex >= 0 && next) openRequest(eventIdentity(next));
-          }}
-          canStep={{
-            previous: listedIndex > 0,
-            next: listedIndex >= 0 && listedIndex < listed.length - 1,
-          }}
-          returnFocus={() =>
-            findRequestRow(listRef.current, lastRequestRef.current)
-          }
-          onFilter={setFilter}
-          onAnchorRange={showAround}
-          outsideFilter={outsideFilter}
-          minMain={oneLineWidth()}
-        >
-          <div
-            ref={listRef}
-            className="scroll-mt-[calc(var(--shell-top)+1rem)]"
-          >
-            {order !== 'newest' ? (
-              <RankedRows
-                feed={feed}
-                word={order === 'slowest' ? 'Slowest' : 'Costliest'}
-                shown={ranked.length}
-                onExit={() => setOrder('newest')}
-              >
-                <FeedErrorNotice feed={feed} rowCount={ranked.length} />
-                {feedUnread(feed, ranked.length) ? null : (
-                  <RequestEventsTable
-                    {...tableProps}
-                    events={ranked}
-                    loading={feed.loading}
-                    searchedToMs={feed.searchedToMs}
-                    searchingOlder={feed.searchingOlder}
-                    onSearchOlder={() => void feed.searchOlder()}
-                    byDay={false}
-                  />
+                className={cx(
+                  buttonClassName('ghost'),
+                  errorsOnly && 'bg-raise-2 text-text',
                 )}
-              </RankedRows>
-            ) : (
-              <RequestEventsFeed
-                feed={feed}
-                onHeldChange={setHeld}
-                {...tableProps}
-                onPageChange={() => {
-                  if ((listRef.current?.getBoundingClientRect().top ?? 0) < 0) {
-                    listRef.current?.scrollIntoView({ block: 'start' });
-                  }
-                }}
+              >
+                <TriangleAlert aria-hidden="true" strokeWidth={1.75} />
+                Errors only
+              </button>
+              <RangeControl<LogsPreset>
+                value={preset ?? { since: since || undefined, until }}
+                onChange={(next) => setRange(next)}
+                presets={TIME_PRESET_OPTIONS_WITH_ALL}
+                allowCustom
+                className={NARROW_LAST}
               />
-            )}
-          </div>
-        </RequestEventInspector>
+              <LiveButton
+                feed={feed}
+                held={held && order === 'newest'}
+                blockedReason={
+                  !canTail
+                    ? 'Your role can read past requests but not follow new ones.'
+                    : until != null
+                      ? 'The time range has a fixed end. Choose one that runs to now to follow new requests.'
+                      : null
+                }
+                onToggle={() => setWantsTail((wanted) => !wanted)}
+              />
+              <OverflowMenu
+                label="More actions for logs"
+                items={[
+                  {
+                    id: 'refresh',
+                    label: 'Refresh',
+                    icon: <RefreshCw />,
+                    onSelect: refresh,
+                  },
+                  {
+                    id: 'export',
+                    label: `Export ${loadedCount} loaded ${loadedCount === 1 ? 'row' : 'rows'}`,
+                    icon: <Download />,
+                    description: 'JSON',
+                    disabledReason:
+                      loadedCount === 0 ? 'Nothing is loaded.' : undefined,
+                    onSelect: () => downloadJson(feed.filteredRows),
+                  },
+                  ...ROW_ORDERS.filter(({ id }) => id !== order).map(
+                    ({ id, label, icon }) => ({
+                      id,
+                      label,
+                      icon,
+                      description:
+                        id === 'newest'
+                          ? undefined
+                          : 'Orders the rows loaded so far',
+                      onSelect: () => setOrder(id),
+                    }),
+                  ),
+                ]}
+              />
+            </div>
+          }
+        />
       </div>
+      <LogsTimeStrip
+        filters={feed.historyFilters}
+        status={filters.status}
+        preset={preset}
+        sinceSecs={sinceSecs}
+        untilSecs={until}
+        zoomed={zoomed}
+        onZoom={setZoomed}
+        onRange={setRange}
+      />
+      {/* Only the list makes room, so the filter and the chart hold still. */}
+      <RequestEventInspector
+        event={openEvent}
+        lookup={
+          requestId && !openEvent
+            ? {
+                id: requestId,
+                state:
+                  !canTail || isPermissionDenied(lookup.error)
+                    ? 'denied'
+                    : lookup.isError
+                      ? lookup.error instanceof ApiError &&
+                        lookup.error.status === 404
+                        ? 'missing'
+                        : 'failed'
+                      : 'loading',
+              }
+            : null
+        }
+        principalName={
+          openEvent?.principal_id
+            ? (principalNameMap.get(openEvent.principal_id) ?? null)
+            : null
+        }
+        onRetryLookup={() => void lookup.refetch()}
+        providerByUpstream={providerByUpstream}
+        onClose={() => openRequest(null)}
+        onStep={(direction) => {
+          const next = listed[listedIndex + direction];
+          if (listedIndex >= 0 && next) openRequest(eventIdentity(next));
+        }}
+        canStep={{
+          previous: listedIndex > 0,
+          next: listedIndex >= 0 && listedIndex < listed.length - 1,
+        }}
+        returnFocus={() =>
+          findRequestRow(listRef.current, lastRequestRef.current)
+        }
+        onFilter={setFilter}
+        onAnchorRange={showAround}
+        outsideFilter={outsideFilter}
+        minMain={oneLineWidth()}
+        fill
+      >
+        <div
+          ref={listRef}
+          className="scroll-mt-[calc(var(--shell-top)+1rem)] tall:flex tall:min-h-0 tall:flex-1 tall:flex-col"
+        >
+          {order !== 'newest' ? (
+            <RankedRows
+              feed={feed}
+              word={order === 'slowest' ? 'Slowest' : 'Costliest'}
+              shown={ranked.length}
+              onExit={() => setOrder('newest')}
+            >
+              <FeedErrorNotice feed={feed} rowCount={ranked.length} />
+              {feedUnread(feed, ranked.length) ? null : (
+                <RequestEventsTable
+                  {...tableProps}
+                  events={ranked}
+                  loading={feed.loading}
+                  searchedToMs={feed.searchedToMs}
+                  searchingOlder={feed.searchingOlder}
+                  onSearchOlder={() => void feed.searchOlder()}
+                  byDay={false}
+                />
+              )}
+            </RankedRows>
+          ) : (
+            <RequestEventsFeed
+              feed={feed}
+              onHeldChange={setHeld}
+              fill
+              {...tableProps}
+              onPageChange={() => {
+                if ((listRef.current?.getBoundingClientRect().top ?? 0) < 0) {
+                  listRef.current?.scrollIntoView({ block: 'start' });
+                }
+              }}
+            />
+          )}
+        </div>
+      </RequestEventInspector>
     </ConsoleFrame>
   );
 }

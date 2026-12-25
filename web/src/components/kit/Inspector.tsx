@@ -207,7 +207,10 @@ export function Inspector({
   };
 
   return (
-    <div ref={frameRef} className={cx('min-w-0', className)}>
+    <div
+      ref={frameRef}
+      className={cx('min-w-0', fill && 'tall:min-h-64 tall:flex-1')}
+    >
       <KeepPlace
         docked={docked}
         main={() => mainRef.current}
@@ -236,7 +239,13 @@ export function Inspector({
             : undefined
         }
       >
-        <div ref={mainRef} className="min-w-0">
+        <div
+          ref={mainRef}
+          className={cx(
+            'min-w-0',
+            fill && 'tall:flex tall:h-full tall:flex-col',
+          )}
+        >
           {typeof children === 'function' ? children(docked) : children}
         </div>
         {docked ? (
