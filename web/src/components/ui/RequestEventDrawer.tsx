@@ -92,6 +92,7 @@ export interface RequestEventInspectorProps {
   onRetryLookup?: () => void;
   /** Room in pixels the feed keeps beside a docked inspector. */
   minMain?: number;
+  fill?: boolean;
   /** The feed; a function learns whether the inspector is docked beside it. */
   children?: ReactNode | ((docked: boolean) => ReactNode);
 }
@@ -116,6 +117,7 @@ export function RequestEventInspector({
   lookup = null,
   onRetryLookup,
   minMain,
+  fill,
   children,
 }: RequestEventInspectorProps) {
   // Stepping moves the selection from here, so the list follows it.
@@ -153,6 +155,7 @@ export function RequestEventInspector({
       onStep={step}
       returnFocus={returnFocus}
       minMain={minMain}
+      fill={fill}
       content={
         event && result ? (
           <RequestDetail

@@ -83,7 +83,7 @@ interface RouteScenario {
   /** The heading in the top bar. */
   title: string;
   readySelector: string;
-  expectedScrollPolicy: 'page' | 'panes-from-md' | 'panes-always';
+  expectedScrollPolicy: 'page' | 'panes-when-tall' | 'panes-always';
 }
 
 const ROUTE_SCENARIOS: readonly RouteScenario[] = [
@@ -133,15 +133,15 @@ const ROUTE_SCENARIOS: readonly RouteScenario[] = [
     routeKey: '/logs',
     url: '/logs',
     title: 'Logs',
-    readySelector: '[data-frame="document"]',
-    expectedScrollPolicy: 'page',
+    readySelector: '[data-frame="console"]',
+    expectedScrollPolicy: 'panes-when-tall',
   },
   {
     routeKey: '/audit',
     url: '/audit',
     title: 'Audit',
     readySelector: '[data-frame="console"]',
-    expectedScrollPolicy: 'panes-from-md',
+    expectedScrollPolicy: 'panes-when-tall',
   },
   {
     routeKey: '/plugins',
@@ -757,7 +757,7 @@ for (const vp of VIEWPORTS) {
 
       const panes =
         scenario.expectedScrollPolicy === 'panes-always' ||
-        (scenario.expectedScrollPolicy === 'panes-from-md' && vp.width >= 768);
+        (scenario.expectedScrollPolicy === 'panes-when-tall' && vp.height >= 640);
       if (panes) {
         expect(m.scrollHeight, `S1 no outer scroll ${at}`).toBeLessThanOrEqual(m.innerHeight + 1);
       }

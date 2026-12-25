@@ -166,8 +166,16 @@ export function DocumentFrame<T extends string = string>(
 }
 
 /**
- * Closed page frame for a stream that scrolls inside the viewport (`/audit`):
- * 12px between toolbar and feed, locked to `h-shell` from `md`.
+ * The rows of a console page, as a direct child of the `fill` inspector. The
+ * 12px side room holds the mark of the open row.
+ */
+export const CONSOLE_PANE_CLASS =
+  '-mx-3 min-w-0 px-3 tall:min-h-0 tall:flex-1 tall:overflow-y-auto tall:[--shell-bottom:0px] tall:[--shell-top:0px]';
+
+/**
+ * Closed page frame for a stream (`/logs`, `/audit`): 12px between toolbar and
+ * feed. In a tall window it fills the screen and only `CONSOLE_PANE_CLASS`
+ * scrolls; in a low one the page does.
  */
 export function ConsoleFrame({
   title,
@@ -185,10 +193,10 @@ export function ConsoleFrame({
   return (
     <div
       data-frame="console"
-      data-scroll-policy="panes-from-md"
+      data-scroll-policy="panes-when-tall"
       data-testid={testId}
       className={cx(
-        'flex min-h-0 flex-col gap-3 pt-4 pb-4 md:h-shell md:pt-6 lg:pt-7',
+        'flex min-h-0 flex-col gap-3 pt-4 pb-4 tall:h-shell md:pt-6 lg:pt-7',
         FRAME_CLASS,
       )}
     >

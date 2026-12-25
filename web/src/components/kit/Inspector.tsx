@@ -18,6 +18,7 @@ import {
   IconButton,
   Skeleton,
 } from '../ui/primitives';
+import { scrollParentOf } from './scrollParent';
 import { useElementWidth } from './useElementWidth';
 
 const PANEL_WIDTH = 400;
@@ -79,7 +80,7 @@ class KeepPlace extends Component<{
       if (!element.isConnected) return;
       const moved = element.getBoundingClientRect().top - top;
       if (Math.abs(moved) >= 1) {
-        window.scrollBy({ top: moved, behavior: 'instant' });
+        scrollParentOf(element).scrollTop += moved;
       }
     };
     restore();
@@ -133,7 +134,7 @@ export function Inspector({
   minMain = 640,
   ariaLabel,
   children,
-  className,
+  fill = false,
 }: {
   open: boolean;
   onClose: () => void;
@@ -149,7 +150,11 @@ export function Inspector({
   ariaLabel: string;
   /** The feed; a function learns whether the panel is docked beside it. */
   children: ReactNode | ((docked: boolean) => ReactNode);
-  className?: string;
+  /**
+   * On a console page: takes the rest of a tall screen, where the feed and the
+   * panel scroll on their own. The feed brings a `CONSOLE_PANE_CLASS` box.
+   */
+  fill?: boolean;
 }) {
   const [frameRef, width] = useElementWidth<HTMLDivElement>();
   const mainRef = useRef<HTMLDivElement>(null);
@@ -217,7 +222,11 @@ export function Inspector({
         }}
       />
       <div
-        className={cx(docked && 'grid items-start')}
+        className={cx(
+          docked && 'grid items-start',
+          fill && 'tall:h-full',
+          fill && docked && 'tall:grid-rows-[minmax(0,1fr)]',
+        )}
         style={
           docked
             ? {
@@ -234,7 +243,10 @@ export function Inspector({
           <aside
             aria-label={ariaLabel}
             onKeyDown={onKeyDown}
-            className="sticky top-[calc(var(--shell-top)+1rem)] max-h-[calc(100dvh-var(--shell-chrome)-2rem)] surface-raise overflow-y-auto rounded-md px-5 py-4"
+            className={cx(
+              'sticky top-[calc(var(--shell-top)+1rem)] max-h-[calc(100dvh-var(--shell-chrome)-2rem)] surface-raise overflow-y-auto rounded-md px-5 py-4',
+              fill && 'tall:static tall:max-h-full',
+            )}
           >
             <header className="flex items-start justify-between gap-3">
               <div className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-0.5 pt-1">

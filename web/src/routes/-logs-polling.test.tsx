@@ -528,7 +528,7 @@ describe('logs polling surfaces', () => {
     },
   );
 
-  test('uses the initial cursor and keeps scroll for a changed filter identity', async () => {
+  test('uses the initial cursor and starts at the top for a changed filter identity', async () => {
     const firstPage = fullPage('principal-a-request');
     const secondPage = page('principal-a-next');
     routeState.recent = {
@@ -579,8 +579,8 @@ describe('logs polling surfaces', () => {
     await waitFor(() =>
       expect(screen.getByText('principal-b-request')).toBeDefined(),
     );
-    // A filter change re-scopes the rows in place; the scroller stays.
-    expect(scrollContainer.scrollTop).toBe(120);
+    // Other rows are read from their beginning.
+    expect(scrollContainer.scrollTop).toBe(0);
     const changedFilterCalls = routeState.recentCalls.filter(
       ({ filters }) => filters.principal_id === 'principal-b',
     );

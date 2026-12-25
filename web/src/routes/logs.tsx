@@ -24,11 +24,12 @@ import {
 } from '../components/kit/FilterBar';
 import { OverflowMenu } from '../components/kit/OverflowMenu';
 import { RangeControl, type RangeValue } from '../components/kit/RangeControl';
+import { scrollParentOf } from '../components/kit/scrollParent';
 import { useOpenDetail } from '../components/kit/useOpenDetail';
 import { LOGS_EMPTY_COPY } from '../components/onboarding/logsEmptyCopy';
 import { knownCost } from '../components/ui/CostCell';
 import { HarnessLogo } from '../components/ui/HarnessLogo';
-import { DocumentFrame } from '../components/ui/PageFrame';
+import { CONSOLE_PANE_CLASS, ConsoleFrame } from '../components/ui/PageFrame';
 import { PermissionState } from '../components/ui/PermissionState';
 import { ProviderLogo } from '../components/ui/ProviderLogo';
 import { Button, buttonClassName, cx, Hint } from '../components/ui/primitives';
@@ -494,13 +495,23 @@ function LogsPage() {
     }).length === 0 ||
       (openEvent.ts ?? 0) < (sinceSecs ?? 0) ||
       (openEvent.ts ?? 0) > (until ?? Number.POSITIVE_INFINITY));
-  const openRequest = useOpenDetail(requestId, (id, options) => {
-    void navigate({
       ...options,
       search: (prev) => ({ ...prev, request: id ?? undefined }),
-    });
-  });
   const listRef = useRef<HTMLDivElement>(null);
+  const openRequest = useOpenDetail(
+    requestId,
+    (id, options) => {
+      void navigate({
+      });
+    },
+    () => {
+      const box = scrollParentOf(listRef.current?.querySelector('tr, li'));
+      const top = box.scrollTop;
+      return () => {
+        box.scrollTop = top;
+      };
+    },
+  );
   // Closing clears the URL first, so focus needs the last open request.
   const lastRequestRef = useRef(requestId);
   if (requestId) lastRequestRef.current = requestId;
@@ -693,9 +704,9 @@ function LogsPage() {
 
   if (isPermissionDenied(feed.error)) {
     return (
-      <DocumentFrame title="Logs">
+      <ConsoleFrame title="Logs">
         <PermissionState />
-      </DocumentFrame>
+      </ConsoleFrame>
     );
   }
 
@@ -919,7 +930,7 @@ function LogsPage() {
           </div>
         </RequestEventInspector>
       </div>
-    </DocumentFrame>
+    </ConsoleFrame>
   );
 }
 
@@ -1002,7 +1013,7 @@ function RankedRows({
   const unread = feedUnread(feed, loaded);
   return (
     <>
-      <div className="mb-1 flex flex-wrap items-center gap-x-1 gap-y-1 text-body text-text">
+      <div className="mb-1 flex shrink-0 flex-wrap items-center gap-x-1 gap-y-1 text-body text-text">
         {unread ? null : (
           <span className="mr-2" role="status">
             {loaded > shown
@@ -1030,7 +1041,7 @@ function RankedRows({
           Newest first
         </Button>
       </div>
-      {children}
+      <div className={CONSOLE_PANE_CLASS}>{children}</div>
     </>
   );
 }

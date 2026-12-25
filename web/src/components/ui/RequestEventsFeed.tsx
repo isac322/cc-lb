@@ -4,6 +4,7 @@ import {
   type ReactNode,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -14,7 +15,8 @@ import type { RequestEventsFeedState } from '../../lib/useRequestEventsFeed';
 import { LiveTailFailureBanner } from '../LiveTailFailureBanner';
 import { LogsPagination } from './LogsPagination';
 import { PermissionState } from './PermissionState';
-import { Button, Notice, StatusBadge } from './primitives';
+import { CONSOLE_PANE_CLASS } from './PageFrame';
+import { Button, cx, Notice, StatusBadge } from './primitives';
 import { RequestEventsTable } from './RequestEventsTable';
 import { eventIdentity } from './requestResult';
 
@@ -49,6 +51,8 @@ export interface RequestEventsFeedProps extends RequestEventsFeedTableProps {
    * comes near. New ones enter while it is at the top and nobody reads.
    */
   readonly boxed?: boolean;
+  /** The rows fill the rest of a console page and scroll there. */
+  readonly fill?: boolean;
   /** Leads to the older requests when the box holds no more of them. */
   readonly olderLink?: ReactNode;
 }
@@ -213,6 +217,7 @@ export function RequestEventsFeed({
   onPageChange,
   onHeldChange,
   boxed = false,
+  fill = false,
   olderLink,
   ...tableProps
 }: RequestEventsFeedProps) {
@@ -230,9 +235,16 @@ export function RequestEventsFeed({
         : new Set([...feed.liveFlashIds, ...revealed]),
     [feed.liveFlashIds, revealed],
   );
+  const toTop = () => {
+    if (containerRef.current) containerRef.current.scrollTop = 0;
+  };
+  // Other rows start at their beginning.
+  const filterKey = JSON.stringify(feed.historyFilters);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: runs for each new set of filters.
+  useLayoutEffect(toTop, [filterKey]);
   const showNew = () => {
     capture();
-    if (containerRef.current) containerRef.current.scrollTop = 0;
+    toTop();
     // The button goes away with the count; keep focus in the rows.
     requestAnimationFrame(() =>
       containerRef.current
@@ -323,7 +335,12 @@ export function RequestEventsFeed({
   };
 
   return (
-    <div className="flex min-w-0 flex-col">
+    <div
+      className={cx(
+        'flex min-w-0 flex-col',
+        fill && 'tall:min-h-0 tall:flex-1',
+      )}
+    >
       {showLiveFailureBanner && feed.liveEnabled && (
         <LiveTailFailureBanner
           permanentFailure={feed.live.permanentFailure}
@@ -339,9 +356,11 @@ export function RequestEventsFeed({
         className={
           boxed
             ? '-mx-3 max-h-[min(30rem,60vh)] overflow-y-auto px-3 [--shell-bottom:0px] [--shell-top:0px]'
-            : undefined
+            : fill
+              ? CONSOLE_PANE_CLASS
+              : undefined
         }
-        onScroll={boxed ? onScroll : undefined}
+        onScroll={boxed || fill ? onScroll : undefined}
         onPointerMove={captureOnce}
         onPointerLeave={onPointerLeave}
         onFocus={captureOnce}
@@ -385,10 +404,12 @@ export function RequestEventsFeed({
           loadingNext={feed.loadingNext}
           loading={feed.loading}
           onPrev={() => {
+            toTop();
             onPageChange?.(Math.max(0, feed.page - 1));
             feed.previousPage();
           }}
           onNext={() => {
+            toTop();
             onPageChange?.(feed.page + 1);
             void feed.nextPage();
           }}

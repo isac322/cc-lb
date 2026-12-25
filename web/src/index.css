@@ -143,6 +143,10 @@
   --color-series-latency-wait: var(--color-series-latency-wait);
 }
 
+/* A window tall enough for a console page: its rows scroll in a pane and the
+   page stands still. On a lower one the page scrolls as a whole. */
+@custom-variant tall (@media (height >= 40rem));
+
 /* `dark:` follows the app theme (data-theme on <html>), not only the OS. */
 @custom-variant dark {
   &:where([data-theme="dark"], [data-theme="dark"] *) {

@@ -38,7 +38,7 @@ import {
 import { Inspector, InspectorLookup } from '../components/kit/Inspector';
 import { RangeControl, type RangeValue } from '../components/kit/RangeControl';
 import { useOpenDetail } from '../components/kit/useOpenDetail';
-import { ConsoleFrame } from '../components/ui/PageFrame';
+import { CONSOLE_PANE_CLASS, ConsoleFrame } from '../components/ui/PageFrame';
 import { PermissionState } from '../components/ui/PermissionState';
 import {
   Button,
@@ -316,7 +316,7 @@ function AuditPage() {
     listRef.current?.querySelector<HTMLElement>(
       `[data-entry="${CSS.escape(key)}"]`,
     );
-  // From `md` on the list scrolls in its own pane, on phones with the page.
+  // The list scrolls in its own pane, in a low window with the page.
   const moveBack = ({ key, top }: { key: string; top: number }) => {
     const row = rowElement(key);
     if (!row || !listRef.current) return;
@@ -712,7 +712,7 @@ function AuditPage() {
                 <th
                   scope="rowgroup"
                   colSpan={hasNotes ? 3 : 2}
-                  className="sticky top-[var(--shell-top,0px)] z-10 border-b border-row bg-bg pt-4 pb-2 text-left text-body font-semibold text-text md:top-0"
+                  className="sticky top-[var(--shell-top,0px)] z-10 border-b border-row bg-bg pt-4 pb-2 text-left text-body font-semibold text-text tall:top-0"
                 >
                   {day.label}
                 </th>
