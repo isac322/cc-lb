@@ -6,8 +6,11 @@ use serde::{Deserialize, Serialize};
 /// Version 7 hashes string `system` and message `content` at the location of
 /// the equivalent singleton text block (`[0]`), so a string and its one-block
 /// array form share prefix identity.
+/// Version 8 excludes `defer_loading: true` tools from the prefix chain (using
+/// dense paths for eager tools) and omits default `defer_loading: false` from
+/// tool block digests, matching Anthropic Tool Search prefix semantics.
 /// The version filter cold-starts older persisted observations.
-pub const HASH_SCHEMA_VERSION: u8 = 7;
+pub const HASH_SCHEMA_VERSION: u8 = 8;
 
 /// Prompt cache TTL class: immutable after entry creation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]

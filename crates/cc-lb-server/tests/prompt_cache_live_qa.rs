@@ -12,9 +12,9 @@ const MODEL: &str = "claude-sonnet-4-5-20250929";
 const READ_DELAY_SECS: u64 = 3;
 const TOKEN_ESTIMATE_SOURCE: &str = "serialized_prefix_bytes_v1";
 const HASH_SCHEMA_VERSION: i64 = cc_lb_engine::lifecycle::HASH_SCHEMA_VERSION as i64;
-// Independent schema-7 oracle for the deepest resolved breakpoint in the explicit fixture below.
+// Independent schema-8 oracle for the deepest resolved breakpoint in the explicit fixture below.
 const UNPREDICTED_EXPLICIT_KEY: &str =
-    "ad0895504dc4a8fbdd0bc438ac5addb8796dc10cf9af62b1d843b536a2510f1d";
+    "d8209dd15aec27ed4ca511b2fa9242aba5f15e44aa62e4bf7f6b03eb061f608a";
 const UNPREDICTED_EXPLICIT_INDEX: i64 = 2;
 const UNPREDICTED_EXPLICIT_BYTES: i64 = 19_821;
 const UNPREDICTED_AUTOMATIC_BYTES: i64 = 19_677;
@@ -146,11 +146,12 @@ async fn full_proxy_write_then_non_breakpoint_lookback_hit_preserves_subscriptio
     assert!(observation.expires_at <= observation.last_observed_at + 300 - READ_DELAY_SECS as i64);
 }
 
-/// Clients send a turn as a wrapped text block while it carries `cache_control`, then replay it as
-/// plain string content once the marker moves forward. The replayed string must keep the cached
-/// prefix identity so the follow-up routes back to the upstream that holds the cache.
-#[tokio::test]
-async fn full_proxy_wrapped_turn_then_string_replay_lookback_routes_to_cache_owner() {
+async fn assert_lookback_routes_to_cache_owner(
+    first_request: &Value,
+    second_request: &Value,
+    expected_breakpoint_index: i64,
+    expected_matched_index: i64,
+) {
     let script = MessageScript::new();
     let mut creation = ScriptedMessageResponse::ok();
     creation.body["usage"]["cache_creation_input_tokens"] = json!(4096);
@@ -160,29 +161,22 @@ async fn full_proxy_wrapped_turn_then_string_replay_lookback_routes_to_cache_own
     read.body["usage"]["cache_read_input_tokens"] = json!(3072);
     script.push_response(creation);
     script.push_response(read);
-    let fake_config = AppConfig {
-        message_script: Some(script.clone()),
-        ..AppConfig::default()
-    };
-    let server =
-        common::spawn_test_server_with_two_upstreams(DIAGNOSTICS_CONFIG, fake_config).await;
+    let server = common::spawn_test_server_with_two_upstreams(
+        DIAGNOSTICS_CONFIG,
+        AppConfig {
+            message_script: Some(script),
+            ..AppConfig::default()
+        },
+    )
+    .await;
     let pool = support::open_sqlite_pool(&server).await;
     assert_eq!(support::fetch_upstreams(&pool).await.len(), 2);
 
-    let first_turn = "stable first user turn ".repeat(900);
-    let first_request = json!({
-        "model": MODEL,
-        "max_tokens": 16,
-        "messages": [{"role": "user", "content": [
-            {"type": "text", "text": first_turn, "cache_control": {"type": "ephemeral"}}
-        ]}]
-    });
-    let first_body = serde_json::to_string(&first_request).expect("serialize first request");
     let first_response = common::http_post(
         server.proxy_addr,
         "/v1/messages",
         &server.managed_key.plaintext,
-        &first_body,
+        &serde_json::to_string(first_request).expect("serialize first request"),
         &[],
     )
     .await
@@ -193,6 +187,47 @@ async fn full_proxy_wrapped_turn_then_string_replay_lookback_routes_to_cache_own
         .upstream_id;
     support::wait_for_committed_observation(&pool, &first_upstream_id, MODEL).await;
 
+    let second_response = common::http_post(
+        server.proxy_addr,
+        "/v1/messages",
+        &server.managed_key.plaintext,
+        &serde_json::to_string(second_request).expect("serialize second request"),
+        &[],
+    )
+    .await
+    .expect("send second request through cc-lb proxy");
+    assert_message_response(&second_response, "cache_read_input_tokens");
+
+    let event = support::wait_for_lookback_event(&server, MODEL).await;
+    assert_eq!(event.upstream_id, first_upstream_id);
+    assert_eq!(event.breakpoint_index, expected_breakpoint_index);
+    assert_eq!(event.matched_index, expected_matched_index);
+    assert_eq!(
+        event.lookback_distance,
+        expected_breakpoint_index - expected_matched_index
+    );
+    assert!(event.predicted_read_tokens > 0);
+    let observation = support::fetch_matched_observation(&pool, MODEL, &event, "0", 0).await;
+    assert_eq!(observation.hash_schema_version, HASH_SCHEMA_VERSION);
+    assert_eq!(
+        observation.prefix_content_block_index,
+        expected_matched_index
+    );
+}
+
+/// Clients send a turn as a wrapped text block while it carries `cache_control`, then replay it as
+/// plain string content once the marker moves forward. The replayed string must keep the cached
+/// prefix identity so the follow-up routes back to the upstream that holds the cache.
+#[tokio::test]
+async fn full_proxy_wrapped_turn_then_string_replay_lookback_routes_to_cache_owner() {
+    let first_turn = "stable first user turn ".repeat(900);
+    let first_request = json!({
+        "model": MODEL,
+        "max_tokens": 16,
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": first_turn, "cache_control": {"type": "ephemeral"}}
+        ]}]
+    });
     let second_request = json!({
         "model": MODEL,
         "max_tokens": 16,
@@ -204,27 +239,42 @@ async fn full_proxy_wrapped_turn_then_string_replay_lookback_routes_to_cache_own
             ]}
         ]
     });
-    let second_body = serde_json::to_string(&second_request).expect("serialize second request");
-    let second_response = common::http_post(
-        server.proxy_addr,
-        "/v1/messages",
-        &server.managed_key.plaintext,
-        &second_body,
-        &[],
-    )
-    .await
-    .expect("send second request through cc-lb proxy");
-    assert_message_response(&second_response, "cache_read_input_tokens");
+    assert_lookback_routes_to_cache_owner(&first_request, &second_request, 2, 0).await;
+}
 
-    let event = support::wait_for_lookback_event(&server, MODEL).await;
-    assert_eq!(event.upstream_id, first_upstream_id);
-    assert_eq!(event.breakpoint_index, 2);
-    assert_eq!(event.matched_index, 0);
-    assert!(event.lookback_distance > 0);
-    assert!(event.predicted_read_tokens > 0);
-    let observation = support::fetch_matched_observation(&pool, MODEL, &event, "0", 0).await;
-    assert_eq!(observation.hash_schema_version, HASH_SCHEMA_VERSION);
-    assert_eq!(observation.prefix_content_block_index, 0);
+/// Inserting/reordering `defer_loading: true` tools or setting explicit `defer_loading: false`
+/// on an eager tool must preserve lookback matching and route back to the cache owner.
+#[tokio::test]
+async fn full_proxy_deferred_tool_changes_preserve_cache_owner() {
+    let first_turn = "stable first user turn ".repeat(900);
+    let first_request = json!({
+        "model": MODEL,
+        "max_tokens": 16,
+        "tools": [
+            {"name": "Read", "input_schema": {"type": "object"}},
+            {"name": "mcp__a", "input_schema": {"type": "object"}, "defer_loading": true}
+        ],
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": first_turn, "cache_control": {"type": "ephemeral"}}
+        ]}]
+    });
+    let second_request = json!({
+        "model": MODEL,
+        "max_tokens": 16,
+        "tools": [
+            {"name": "mcp__b", "input_schema": {"type": "object"}, "defer_loading": true},
+            {"name": "Read", "input_schema": {"type": "object"}, "defer_loading": false},
+            {"name": "mcp__a", "input_schema": {"type": "object"}, "defer_loading": true}
+        ],
+        "messages": [
+            {"role": "user", "content": first_turn},
+            {"role": "assistant", "content": "reply"},
+            {"role": "user", "content": [
+                {"type": "text", "text": "follow-up", "cache_control": {"type": "ephemeral"}}
+            ]}
+        ]
+    });
+    assert_lookback_routes_to_cache_owner(&first_request, &second_request, 3, 1).await;
 }
 
 /// Top-level `cache_control` (automatic caching) must produce a breakpoint and hold affinity.
