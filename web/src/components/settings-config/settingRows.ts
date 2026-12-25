@@ -9,6 +9,7 @@ import {
   type CONFIG_EDITOR_CATEGORIES,
   type ConfigEditorLeaf,
   type ConfigEditorModel,
+  type ConfigPath,
   type ConfigSchema,
   checkConfigScalar,
   classifyConfigLeaf,
@@ -18,6 +19,7 @@ import {
   configSettingText,
   getConfigSchemaVariants,
   getConfigValue,
+  HIDDEN_URL_MARKER,
   isNullableConfigSchema,
   isRetiredSetting,
   OPAQUE_STORAGE_URL_SENTINEL,
@@ -669,6 +671,31 @@ export function secretProblem(
     : secretError(path, replacement);
 }
 
+/** Where a value holds the marker of a hidden URL. */
+export function hiddenUrlPaths(
+  value: unknown,
+  path: ConfigPath = [],
+): ConfigPath[] {
+  if (value === HIDDEN_URL_MARKER) return [path];
+  if (Array.isArray(value))
+    return value.flatMap((item, index) =>
+      hiddenUrlPaths(item, [...path, index]),
+    );
+  return isJsonObject(value)
+    ? Object.entries(value).flatMap(([key, item]) =>
+        hiddenUrlPaths(item, [...path, key]),
+      )
+    : [];
+}
+
+/** The value to show or edit: a hidden URL is an empty text. */
+export function withoutHiddenUrls(value: unknown): unknown {
+  return hiddenUrlPaths(value).reduce<unknown>(
+    (shown, path) => setConfigValue(shown, path, ''),
+    value,
+  );
+}
+
 /** The range cc-lb works with; the schema alone allows more. */
 export function boundsOf(
   path: string,
@@ -691,6 +718,7 @@ export function localError(
   locale: string,
 ): string | null {
   if (isSecretPath(path)) return null;
+  if (hiddenUrlPaths(value).length > 0) return 'Enter a value.';
   if (info.type === 'number') {
     const { minimum, maximum } = boundsOf(path, info);
     // Bounds are named in the units the value is typed in.
@@ -1053,7 +1081,7 @@ export interface SettingChange {
   /** Used where a side leaves the setting out. */
   fallback: unknown;
   secret: boolean;
-  /** The secret is said to stay, but the file has none. */
+  /** A hidden value is said to stay, but the file has none. */
   missing: boolean;
   /** Why this change needs a second look; null for an ordinary one. */
   risk: string | null;
@@ -1099,6 +1127,32 @@ export function changedPaths(
   return changes;
 }
 
+/** One path of the file and of the draft, side by side. */
+export function describeChange(
+  data: ConfigEditorResponse,
+  value: JsonObject,
+  path: string,
+): SettingChange {
+  const classification = classifyConfigLeaf(path);
+  const { draft, fallback, override } = readSetting(data, value, path);
+  return {
+    path,
+    name: configSettingName(path),
+    place: isConfigPlace(classification.categoryId)
+      ? classification.categoryId
+      : 'runtime',
+    before: getConfigValue(data.file_config, path),
+    after: getConfigValue(value, path),
+    fallback,
+    secret: isSecretPath(path) || Boolean(override?.sensitive),
+    missing:
+      isSecretMissing(data, value, path) ||
+      hiddenUrlPaths(getConfigValue(value, path)).length > 0,
+    risk: settingRisk(path, draft ?? fallback),
+    override,
+  };
+}
+
 /** Everything the draft would change in the config file, risky ones first. */
 export function listChanges(
   data: ConfigEditorResponse,
@@ -1115,24 +1169,7 @@ export function listChanges(
     if (replacements[path] !== null) paths.add(path);
   const placeOrder = CONFIG_PLACES.map((place) => place.id as string);
   return [...paths]
-    .map((path): SettingChange => {
-      const classification = classifyConfigLeaf(path);
-      const { draft, fallback, override } = readSetting(data, value, path);
-      return {
-        path,
-        name: configSettingName(path),
-        place: isConfigPlace(classification.categoryId)
-          ? classification.categoryId
-          : 'runtime',
-        before: getConfigValue(data.file_config, path),
-        after: getConfigValue(value, path),
-        fallback,
-        secret: isSecretPath(path) || Boolean(override?.sensitive),
-        missing: isSecretMissing(data, value, path),
-        risk: settingRisk(path, draft ?? fallback),
-        override,
-      };
-    })
+    .map((path) => describeChange(data, value, path))
     .sort(
       (left, right) =>
         Number(right.risk !== null) - Number(left.risk !== null) ||

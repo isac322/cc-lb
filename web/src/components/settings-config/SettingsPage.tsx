@@ -13,6 +13,7 @@ import { useOrdinaryPermission } from '../../lib/authSession';
 import {
   buildConfigEditorModel,
   classifyConfigLeaf,
+  configPathToString,
   configSettingName,
 } from '../../lib/configEditorModel';
 import { useLocale } from '../../lib/locale';
@@ -54,6 +55,7 @@ import {
   buildGroups,
   CONFIG_PLACES,
   countAwaitingRestart,
+  hiddenUrlPaths,
   isConfigPlace,
   isPlace,
   listChanges,
@@ -276,7 +278,19 @@ export function SettingsPage({
         ? [{ path, message, severity: 'error', code: 'local' }]
         : [];
     });
-    const own = [...local, ...secrets, ...providers];
+    // Also inside lists, whose rows show no fields of their own.
+    const hidden = hiddenUrlPaths(model.source)
+      .map(configPathToString)
+      .filter((path) => !local.some((issue) => issue.path === path))
+      .map(
+        (path): ListedIssue => ({
+          path,
+          message: 'Enter a value.',
+          severity: 'error',
+          code: 'local',
+        }),
+      );
+    const own = [...local, ...hidden, ...secrets, ...providers];
     const named = new Set(own.map((issue) => issue.path));
     return [...own, ...reported.filter((issue) => !named.has(issue.path))];
   }, [changes, data, locale, model, replacements, reported]);

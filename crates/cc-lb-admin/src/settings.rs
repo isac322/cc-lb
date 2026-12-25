@@ -21,6 +21,10 @@ use crate::{AdminState, StartupConfigOverrides};
 const INVALID_DRAFT_TTL_SECS: u64 = 24 * 60 * 60;
 const DATA_DIR_ENV: &str = "CC_LB_DATA_DIR";
 const ANTIGRAVITY_CLIENT_SECRET_POINTER: &str = "/oauth/antigravity/client_secret";
+/// Stands in the config history for a value that may carry a credential in a
+/// URL. Unlike `STORAGE_URL_REDACTION_SENTINEL` it never means "unchanged":
+/// a draft that still holds it is refused.
+const HIDDEN_URL_MARKER: &str = "__CC_LB_HIDDEN_URL__";
 
 #[derive(Debug, Error)]
 pub enum SettingsError {
@@ -424,6 +428,7 @@ pub async fn write_config_file(
         request.expected_fingerprint.as_deref(),
     )?;
     redact_config_secrets(&mut materialized.file_json);
+    hide_url_credentials(&mut materialized.file_json, "");
 
     Ok(WrittenConfigFile {
         storage,
@@ -572,6 +577,8 @@ fn materialize_and_validate(
     normalize_unset(&mut draft);
     let snapshot = file_snapshot_for_state(state)?;
     let current_file = partial_file_json(snapshot_text(&snapshot)?)?;
+    let mut issues = Vec::new();
+    collect_hidden_url_issues(&draft, "", &mut issues);
     if let Err(issue) = restore_config_secrets(
         &mut draft,
         &current_file,
@@ -579,11 +586,14 @@ fn materialize_and_validate(
         storage_listener_url_replacement,
         antigravity_client_secret_replacement,
     ) {
+        issues.push(issue);
+    }
+    if !issues.is_empty() {
         let report = ConfigValidationReport {
             revision,
             file: ConfigValidationResult {
                 valid: false,
-                issues: vec![issue],
+                issues,
             },
             effective: ConfigValidationResult {
                 valid: false,
@@ -1031,6 +1041,91 @@ fn redact_config_secrets(value: &mut Value) {
         && !matches!(secret.as_str(), Some("" | STORAGE_URL_REDACTION_SENTINEL))
     {
         *secret = Value::String(STORAGE_URL_REDACTION_SENTINEL.to_owned());
+    }
+}
+
+/// Replaces every value a credential may stand in as part of a URL. `key` is
+/// the name `value` or the list around it has.
+fn hide_url_credentials(value: &mut Value, key: &str) {
+    match value {
+        Value::String(text) if may_hold_url_credential(key, text) => {
+            *text = HIDDEN_URL_MARKER.to_owned();
+        }
+        Value::Array(items) => {
+            for item in items {
+                hide_url_credentials(item, key);
+            }
+        }
+        Value::Object(fields) => {
+            // A name cannot be marked, so its whole object goes.
+            if fields.keys().any(|name| may_hold_url_credential("", name)) {
+                *value = Value::String(HIDDEN_URL_MARKER.to_owned());
+                return;
+            }
+            for (name, field) in fields {
+                hide_url_credentials(field, name);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether `text` is or contains a URL with user info, a query or a fragment.
+fn may_hold_url_credential(key: &str, text: &str) -> bool {
+    const PARTS: [char; 3] = ['@', '?', '#'];
+    if text == cc_lb_oauth_protocol::ANTIGRAVITY_OAUTH_USERINFO_URL {
+        return false;
+    }
+    let exposes = |url: &url::Url| {
+        !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+    };
+    // An opaque one such as `repo:owner/name:ref` is an identifier, no address.
+    let parsed = url::Url::parse(text)
+        .ok()
+        .filter(|url| !url.cannot_be_a_base());
+    if parsed.as_ref().is_some_and(exposes) {
+        return true;
+    }
+    // Text around a URL, or one too malformed to parse: any such part counts.
+    let own_scheme = usize::from(parsed.is_some());
+    if text
+        .match_indices("://")
+        .skip(own_scheme)
+        .any(|(at, _)| text[at..].contains(PARTS))
+    {
+        return true;
+    }
+    // The OTLP exporter also takes an address without a scheme.
+    parsed.is_none()
+        && ["url", "uri", "endpoint", "origin"]
+            .iter()
+            .any(|suffix| key.ends_with(suffix))
+        && text.contains(PARTS)
+}
+
+/// A hidden URL cannot be read back, so it has to be entered again.
+fn collect_hidden_url_issues(value: &Value, path: &str, issues: &mut Vec<ConfigValidationIssue>) {
+    match value {
+        Value::String(text) if text.contains(HIDDEN_URL_MARKER) => issues.push(error_issue(
+            path,
+            "secret_source_missing",
+            "the saved version does not contain this value; enter it again",
+        )),
+        Value::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                collect_hidden_url_issues(item, &format!("{path}[{index}]"), issues);
+            }
+        }
+        Value::Object(fields) => {
+            for (name, field) in fields {
+                let separator = if path.is_empty() { "" } else { "." };
+                collect_hidden_url_issues(field, &format!("{path}{separator}{name}"), issues);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1675,6 +1770,27 @@ mod tests {
             changed_deployment_field(&before, &after),
             Some("upstream_wif")
         );
+    }
+
+    #[test]
+    fn url_credentials_are_found_in_every_shape() {
+        for (key, text, hidden) in [
+            ("url", "https://token@host", true),
+            ("url", "https://user:pa/ss@host", true),
+            ("url", r"https:\\user:pass@host", true),
+            ("url", "https://host/?key=x", true),
+            ("url", "https://host/#key", true),
+            ("url", "https://host/next/https://user:pass@inner", true),
+            ("otlp_endpoint", "user:pass@otel:4317", true),
+            ("name", "proxy=socks5://user:pass@host,other", true),
+            ("url", "https://host/@scope/list.json", false),
+            ("otlp_endpoint", "otel:4317", false),
+            ("sub_exact", "repo:owner@1/app@2:ref:refs/heads/a#1", false),
+            ("email", "ci@example.com", false),
+            ("user_agent", "agent/1.0 (+https://example.com)", false),
+        ] {
+            assert_eq!(may_hold_url_credential(key, text), hidden, "{text}");
+        }
     }
 
     #[test]

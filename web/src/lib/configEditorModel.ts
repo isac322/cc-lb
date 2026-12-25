@@ -10,6 +10,8 @@ export type ConfigSchema = Record<string, unknown>;
 
 export const OPAQUE_STORAGE_URL_SENTINEL =
   '__CC_LB_STORAGE_URL_UNCHANGED__' as const;
+/** Stands in a saved version for a URL that may carry a credential. */
+export const HIDDEN_URL_MARKER = '__CC_LB_HIDDEN_URL__' as const;
 export const ANTIGRAVITY_CLIENT_SECRET_PATH = 'oauth.antigravity.client_secret';
 
 export type ConfigEditorLeafKind =

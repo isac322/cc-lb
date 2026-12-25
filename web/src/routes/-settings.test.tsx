@@ -38,7 +38,11 @@ import {
 } from '../components/settings-config/marker';
 import type { ConfigEditorResponse, ConfigValidationReport } from '../lib/api';
 import { AuthSessionProvider } from '../lib/authSession';
-import { type ConfigSchema, setConfigValue } from '../lib/configEditorModel';
+import {
+  type ConfigSchema,
+  getConfigValue,
+  setConfigValue,
+} from '../lib/configEditorModel';
 import { queryClient } from '../lib/queryClient';
 import { ENROLLED_SESSION_POLICY } from '../lib/test-utils/sessionPolicy';
 import { createSdkUser } from '../lib/test-utils/ui-sdk';
@@ -2091,6 +2095,142 @@ describe('saved versions', () => {
     expect(
       within(reviewed).getByRole('button', { name: /^Save \d changes$/ }),
     ).toHaveProperty('disabled', false);
+  });
+
+  describe('with a hidden URL', () => {
+    const HIDDEN = '__CC_LB_HIDDEN_URL__';
+    const SIGNED = 'https://prices.example.com/list.json?signature=dummy';
+    const issuer = (id: string, more: Config = {}) => ({
+      id,
+      name: id,
+      issuer_url: `https://${id}.example.com`,
+      audiences: ['cc-lb'],
+      ...more,
+    });
+    const restore = async (user: User, dialog: HTMLElement) => {
+      await user.click(within(dialog).getByRole('button', { name: 'Restore' }));
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    };
+
+    it('keeps the current one and says so', async () => {
+      save(
+        6,
+        config({ 'price_catalog.url': HIDDEN, 'timeouts.drain_secs': 45 }),
+      );
+      server.setFile(config({ 'price_catalog.url': SIGNED }));
+      restartFrom(server.editor);
+      const { user } = await openSettings(HISTORY);
+      const dialog = await openVersion(user, 6);
+      const kept = within(dialog).getByRole('region', { name: 'Not restored' });
+      expect(within(kept).getByText('price_catalog.url')).toBeDefined();
+      expect(within(kept).getByText('Not shown')).toBeDefined();
+      expect(within(dialog).getAllByRole('listitem')).toHaveLength(2);
+      expect(dialog.textContent).not.toContain(HIDDEN);
+      await restore(user, dialog);
+      expect(currentDraft()?.value).toEqual(
+        config({ 'price_catalog.url': SIGNED, 'timeouts.drain_secs': 45 }),
+      );
+    });
+
+    it('asks for one the current file does not have', async () => {
+      save(6, config({ 'price_catalog.url': HIDDEN }));
+      const { user } = await openSettings(HISTORY);
+      const dialog = await openVersion(user, 6);
+      expect(within(dialog).getByText('Needs a value')).toBeDefined();
+      await restore(user, dialog);
+      await user.click(
+        await within(saveBar()).findByRole('button', { name: /^1 error/ }),
+      );
+      const field = await screen.findByRole('textbox', {
+        name: 'Price list URL',
+      });
+      expect(field).toHaveProperty('value', '');
+      expect(row('price_catalog.url').textContent).toContain('Enter a value.');
+      expect(row('price_catalog.url').textContent).not.toContain(HIDDEN);
+      await review(user);
+      expect(writes()).toEqual([]);
+      await user.click(screen.getByRole('button', { name: 'Keep editing' }));
+
+      await user.click(field);
+      await user.paste(SIGNED);
+      await user.tab();
+      expect(
+        within(saveBar()).queryByRole('button', { name: /error/ }),
+      ).toBeNull();
+      expect(currentDraft()?.value).toMatchObject({
+        price_catalog: { url: SIGNED },
+      });
+    });
+
+    it('finds its place in a list by id or name', async () => {
+      const keys = (id: string) => `https://${id}.example.com/jwks?key=dummy`;
+      save(
+        6,
+        config({
+          'federation.issuers': [
+            issuer('gone', { jwks_uri: HIDDEN }),
+            issuer('by-id', { jwks_uri: HIDDEN }),
+            { ...issuer('by-name', { jwks_uri: HIDDEN }), id: undefined },
+            issuer('list', { audiences: ['cc-lb', HIDDEN] }),
+          ],
+        }),
+      );
+      const audiences = ['https://cc-lb.example.com/?key=dummy'];
+      server.setFile(
+        config({
+          'federation.issuers': [
+            issuer('list', { audiences }),
+            issuer('by-name', { jwks_uri: keys('by-name') }),
+            issuer('by-id', { name: 'renamed', jwks_uri: keys('by-id') }),
+          ],
+        }),
+      );
+      restartFrom(server.editor);
+      const { user } = await openSettings(HISTORY);
+      const dialog = await openVersion(user, 6);
+      const kept = within(dialog).getByRole('region', { name: 'Not restored' });
+      expect(
+        within(kept)
+          .getAllByText(/^federation/)
+          .map((key) => key.textContent),
+      ).toEqual([
+        'federation.issuers[1].jwks_uri',
+        'federation.issuers[2].jwks_uri',
+        'federation.issuers[3].audiences',
+      ]);
+      expect(within(dialog).getByText('Needs a value')).toBeDefined();
+      await restore(user, dialog);
+      const issuers = () =>
+        getConfigValue(currentDraft()?.value, 'federation.issuers') as Config[];
+      expect(issuers()).toMatchObject([
+        { id: 'gone', jwks_uri: HIDDEN },
+        { id: 'by-id', name: 'by-id', jwks_uri: keys('by-id') },
+        { name: 'by-name', jwks_uri: keys('by-name') },
+        { id: 'list', audiences },
+      ]);
+
+      await user.click(
+        await within(saveBar()).findByRole('button', { name: /^1 error/ }),
+      );
+      const field = await screen.findByRole('textbox', {
+        name: 'federation.issuers[0].jwks_uri',
+      });
+      expect(field).toHaveProperty('value', '');
+      expect(row('federation.issuers').textContent).toContain('Enter a value.');
+      await user.click(field);
+      await user.paste(keys('gone'));
+      expect(issuers()[0]).toMatchObject({ jwks_uri: keys('gone') });
+      expect(
+        within(saveBar()).queryByRole('button', { name: /error/ }),
+      ).toBeNull();
+      expect(document.activeElement).toBe(field);
+      await user.click(
+        screen.getByRole('button', {
+          name: 'Done with Identity providers in the file',
+        }),
+      );
+      expect(field.isConnected).toBe(false);
+    });
   });
 
   it('shows a version to a role that may only read', async () => {

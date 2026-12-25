@@ -838,3 +838,26 @@ async fn a_bad_file_value_counts_only_while_cc_lb_would_use_it() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_hidden_url_of_a_saved_version_never_reaches_the_file() {
+    let (report, status, saved) = check_and_save(
+        "",
+        &[
+            ("price_catalog.url", json!("__CC_LB_HIDDEN_URL__")),
+            (
+                "federation.issuers",
+                json!([
+                    { "id": "a", "name": "a", "issuer_url": "https://a.example.com", "audiences": ["cc-lb"] },
+                    { "id": "b", "name": "b", "issuer_url": "https://b.example.com", "audiences": ["__CC_LB_HIDDEN_URL__"] },
+                ]),
+            ),
+        ],
+        false,
+    )
+    .await;
+    let paths = ["federation.issuers[1].audiences[0]", "price_catalog.url"];
+    assert_eq!(error_paths(&report), paths);
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{saved}");
+    assert_eq!(error_paths(&saved["validation"]), paths);
+}

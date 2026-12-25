@@ -6,6 +6,11 @@ import {
   isPermissionDenied,
 } from '../../lib/api';
 import { useOrdinaryPermission } from '../../lib/authSession';
+import {
+  configPathToString,
+  getConfigValue,
+  HIDDEN_URL_MARKER,
+} from '../../lib/configEditorModel';
 import { useConfigHistory, useConfigVersion } from '../../lib/queries';
 import { DirtyGuardDialog, useDirtyGuard } from '../kit/DirtyGuard';
 import { useOverlayHistory } from '../kit/useOverlayHistory';
@@ -22,7 +27,7 @@ import {
 import { ChangeList } from './ChangeList';
 import { NO_REPLACEMENTS, restoredFile, restoreVersion } from './draftStore';
 import { PlaceGroup } from './PlaceHeading';
-import { listChanges } from './settingRows';
+import { describeChange, listChanges, pathContains } from './settingRows';
 
 const savedAt = (entry: ConfigHistoryItem) =>
   new Date(entry.saved_at_unix_secs * 1000);
@@ -53,15 +58,25 @@ function VersionDialog({
   const guard = useDirtyGuard({ dirty: open && hasDraft });
   useOverlayHistory(open, onClose);
 
-  const changes = config
-    ? listChanges(data, restoredFile(data.file_config, config), NO_REPLACEMENTS)
+  const result = config ? restoredFile(data.file_config, config) : null;
+  const changes = result
+    ? listChanges(data, result.value, NO_REPLACEMENTS)
     : [];
   const restored = new Set(changes.map((change) => change.path));
-  const kept = config
-    ? listChanges(data, config, NO_REPLACEMENTS)
-        .filter((change) => !restored.has(change.path))
-        .map((change) => ({ ...change, risk: null, missing: false }))
-    : [];
+  const hidden = (result?.kept ?? []).map((path) => ({
+    ...describeChange(data, data.file_config, configPathToString(path)),
+    before: getConfigValue(result?.value, path),
+    after: HIDDEN_URL_MARKER,
+  }));
+  const kept = [
+    ...(config ? listChanges(data, config, NO_REPLACEMENTS) : []).filter(
+      (change) =>
+        !restored.has(change.path) &&
+        // The hidden URLs inside say it more exactly.
+        !hidden.some(({ path }) => pathContains(change.path, path)),
+    ),
+    ...hidden,
+  ].map((change) => ({ ...change, risk: null, missing: false }));
 
   return (
     <>

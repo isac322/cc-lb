@@ -14,11 +14,15 @@ import type { ConfigValidationIssue } from '../../lib/api';
 import {
   ANTIGRAVITY_CLIENT_SECRET_PATH,
   type ConfigEditorLeafKind,
+  type ConfigPath,
   classifyConfigLeaf,
   configKeyLabel,
+  configPathToString,
   configSettingName,
   configSettingText,
   getConfigValue,
+  HIDDEN_URL_MARKER,
+  parseConfigPath,
   resolveConfigSchema,
   setConfigValue,
   unsetConfigValue,
@@ -48,6 +52,7 @@ import {
   formatBound,
   formatInterval,
   formatSetting,
+  hiddenUrlPaths,
   isSecretMissing,
   isSecretPath,
   JOB_FIELD_LABELS,
@@ -63,6 +68,7 @@ import {
   schemaAtPath,
   secretProblem,
   settingRisk,
+  withoutHiddenUrls,
 } from './settingRows';
 
 export const INLINE_LINK_CLASS =
@@ -504,8 +510,13 @@ function ScalarRow({ row }: { row: Extract<SettingRow, { kind: 'value' }> }) {
     ? [{ text: local, error: true }]
     : toMessages(leaf.issues);
   const invalid = messages.some((message) => message.error);
+  const hidden = hiddenUrlPaths(reading.draft).length > 0;
   const shown =
-    reading.override && !reading.changed ? reading.running : reading.shown;
+    reading.override && !reading.changed
+      ? reading.running
+      : hidden
+        ? undefined
+        : reading.shown;
   const note = leaf.unknown
     ? reading.changed
       ? 'unknown key, changed'
@@ -563,7 +574,7 @@ function ScalarRow({ row }: { row: Extract<SettingRow, { kind: 'value' }> }) {
               label={name}
               path={path}
               info={info}
-              value={reading.draft}
+              value={withoutHiddenUrls(reading.draft)}
               fallback={reading.fallback}
               invalid={invalid}
               describedBy={messages.length > 0 ? errorId : undefined}
@@ -1163,12 +1174,30 @@ function focusRow(button: HTMLElement) {
 
 /** Objects that have their own page; the file may still carry some. */
 function ListRow({ path }: { path: string }) {
-  const { data, value, issues, canEdit, onChange } = useSettings();
+  const { data, value, issues, canEdit, isOpen, setOpen, onChange } =
+    useSettings();
   const { effective: locale } = useLocale();
+  const errorId = useId();
   const name = configSettingName(path);
   const { text } = configSettingText(path);
   const reading = readSetting(data, value, path);
-  const items = reading.shown;
+  const items = withoutHiddenUrls(reading.shown);
+  // A restored version left these out. A field stays while one types in it.
+  const hidden = hiddenUrlPaths(reading.draft);
+  const [asked, setAsked] = useState<readonly ConfigPath[]>(hidden);
+  const added = hidden.filter(
+    (path) => !asked.some((known) => isSameJson(known, path)),
+  );
+  if (added.length > 0) setAsked([...asked, ...added]);
+  const fields = reading.changed
+    ? asked
+        .map((entry) => [...parseConfigPath(path), ...entry])
+        .filter((entry) => getConfigValue(value, entry) !== undefined)
+    : [];
+  const messages = [
+    ...(hidden.length > 0 ? [{ text: 'Enter a value.', error: true }] : []),
+    ...toMessages(issues.filter((issue) => pathContains(path, issue.path))),
+  ];
   const count = Array.isArray(items)
     ? items.length
     : isJsonObject(items)
@@ -1182,15 +1211,58 @@ function ListRow({ path }: { path: string }) {
         <RowValue
           faint={count === 0}
           note={note === 'default' ? null : note}
-          messages={toMessages(
-            issues.filter((issue) => pathContains(path, issue.path)),
-          )}
+          messages={messages}
         >
           {count === 0 ? 'None' : count}
         </RowValue>
       }
       help={text?.help}
       editLabel={`Edit ${name}`}
+      onEdit={
+        canEdit && fields.length > 0 ? () => setOpen(path, true) : undefined
+      }
+      editor={
+        canEdit && fields.length > 0 && isOpen(path) ? (
+          <EditorFrame path={path}>
+            <div className="flex max-w-form flex-col gap-3">
+              {fields.map((entry) => {
+                const key = configPathToString(entry);
+                const current = getConfigValue(value, entry);
+                const missing = current === HIDDEN_URL_MARKER;
+                return (
+                  <div key={key} className="flex flex-col gap-1">
+                    <ConfigKey path={key} />
+                    <Input
+                      type="text"
+                      autoComplete="off"
+                      spellCheck={false}
+                      data-field-path={key}
+                      aria-label={key}
+                      aria-invalid={missing || undefined}
+                      aria-describedby={missing ? errorId : undefined}
+                      className={INPUT_CLASS}
+                      value={missing ? '' : String(current)}
+                      onChange={(event) =>
+                        onChange(
+                          setConfigValue(
+                            value,
+                            entry,
+                            event.currentTarget.value.trim() ||
+                              HIDDEN_URL_MARKER,
+                          ) as JsonObject,
+                        )
+                      }
+                    />
+                  </div>
+                );
+              })}
+            </div>
+            <div role="status" className="pt-1.5 empty:hidden">
+              <IssueText id={errorId} messages={messages} />
+            </div>
+          </EditorFrame>
+        ) : null
+      }
       details={
         <>
           {path.startsWith('federation.') ? (
@@ -1213,6 +1285,15 @@ function ListRow({ path }: { path: string }) {
           />
           {canEdit && (reading.changed || !reading.isDefault) ? (
             <div className="-ml-3 flex flex-wrap gap-1">
+              {fields.length > 0 && isOpen(path) ? (
+                <Button
+                  variant="ghost"
+                  aria-label={`Done with ${name}`}
+                  onClick={() => setOpen(path, false)}
+                >
+                  Done
+                </Button>
+              ) : null}
               {reading.changed ? (
                 <Button
                   variant="ghost"

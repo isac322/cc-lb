@@ -7,6 +7,7 @@ import {
   ADMIN_PROVIDERS_PATH,
   CONFIG_PLACES,
   formatSetting,
+  hiddenUrlPaths,
   overrideSource,
   type SettingChange,
 } from './settingRows';
@@ -18,9 +19,10 @@ function sideText(
   locale: string,
 ): string {
   const value = change[side];
+  if (side === 'after' && replaced) return 'New value, not shown';
+  if (side === 'after' && change.missing) return 'Needs a value';
+  if (hiddenUrlPaths(value).length > 0) return 'Not shown';
   if (change.secret) {
-    if (side === 'after' && replaced) return 'New value, not shown';
-    if (side === 'after' && change.missing) return 'Needs a value';
     return value === undefined || value === null || value === ''
       ? 'Not set'
       : 'Stored value, not shown';

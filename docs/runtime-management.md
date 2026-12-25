@@ -1775,6 +1775,11 @@ Validation, download, and save resolve the marker from the current file.
 marker in place of secrets, which are never stored in the history. It answers
 404 `config_version_not_found` for an unknown revision and 409
 `config_version_not_stored` for a version saved before contents were kept.
+A URL with user info, a query, or a fragment may carry a credential, so the
+history holds `__CC_LB_HIDDEN_URL__` in its place, or in place of any text that
+contains one. This marker does not mean "unchanged": validation, download, and
+save refuse a draft that still has it. A credential in the path of a URL is not
+recognized. The editor and drafts show such URLs in full.
 To change the Antigravity client secret, send
 `antigravity_client_secret_replacement` with `POST /admin/v1/config/draft/validate`,
 then with `POST /admin/v1/config/draft/download` or `POST /admin/v1/config/save`.

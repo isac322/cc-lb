@@ -5,7 +5,9 @@ import type {
 } from '../../lib/api';
 import {
   ANTIGRAVITY_CLIENT_SECRET_PATH,
+  type ConfigPath,
   getConfigValue,
+  HIDDEN_URL_MARKER,
   setConfigValue,
   unsetConfigValue,
 } from '../../lib/configEditorModel';
@@ -203,12 +205,65 @@ export function discardEdits(data: ConfigEditorResponse): () => boolean {
   };
 }
 
+/** The element of `list` that is `item`, by its id or else its name. */
+function sameElement(item: unknown, list: unknown): unknown {
+  if (!isJsonObject(item) || !Array.isArray(list)) return undefined;
+  return list.find((candidate) => {
+    if (!isJsonObject(candidate)) return false;
+    const key = item.id && candidate.id ? 'id' : 'name';
+    return Boolean(item[key]) && item[key] === candidate[key];
+  });
+}
+
+/**
+ * Puts the values of `current` where `value` has only the marker of a hidden
+ * URL, and adds those places to `kept`. Without a current value the marker
+ * stays, which the page and the server refuse.
+ */
+function fillHiddenUrls(
+  value: unknown,
+  current: unknown,
+  path: ConfigPath,
+  kept: ConfigPath[],
+): unknown {
+  const isHidden = (item: unknown) => item === HIDDEN_URL_MARKER;
+  // The items of a list of texts have no identity: the list stays as a whole.
+  const hidden =
+    isHidden(value) || (Array.isArray(value) && value.some(isHidden));
+  if (hidden) {
+    if (!current || (Array.isArray(current) && current.length === 0))
+      return value;
+    kept.push(path);
+    return current;
+  }
+  if (Array.isArray(value))
+    return value.map((item, index) =>
+      fillHiddenUrls(item, sameElement(item, current), [...path, index], kept),
+    );
+  if (!isJsonObject(value)) return value;
+  return Object.fromEntries(
+    Object.entries(value).map(([key, item]) => [
+      key,
+      fillHiddenUrls(
+        item,
+        isJsonObject(current) ? current[key] : undefined,
+        [...path, key],
+        kept,
+      ),
+    ]),
+  );
+}
+
 /**
  * The file as `version` had it, with the secrets of `file`. What only the
  * deployment may change keeps its current value too, because the server
- * refuses to save anything else.
+ * refuses to save anything else. `kept` names the hidden URLs of `version`
+ * that `file` had a value for.
  */
-export function restoredFile(file: JsonObject, version: JsonObject) {
+export function restoredFile(
+  file: JsonObject,
+  version: JsonObject,
+): { value: JsonObject; kept: readonly ConfigPath[] } {
   let value: unknown = version;
   const keepCurrent = (path: string) => {
     const current = getConfigValue(file, path);
@@ -236,7 +291,9 @@ export function restoredFile(file: JsonObject, version: JsonObject) {
   // server fills it in only where the draft has its marker.
   for (const path of SECRET_PATHS)
     if (getConfigValue(file, path)) keepCurrent(path);
-  return cloneJson(value as JsonObject);
+  const kept: ConfigPath[] = [];
+  value = fillHiddenUrls(value, file, [], kept);
+  return { value: cloneJson(value as JsonObject), kept };
 }
 
 /** Replaces the draft with a saved version; nothing is sent. */
@@ -247,7 +304,7 @@ export function restoreVersion(
   const from = draft && !isBehind(draft, data) ? draft : fromServer(data);
   publish({
     ...from,
-    value: restoredFile(data.file_config, version),
+    value: restoredFile(data.file_config, version).value,
     generation: ++generation,
     replacements: NO_REPLACEMENTS,
     report: null,
